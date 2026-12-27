@@ -1327,6 +1327,21 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
         ),
     }
 
+    assert stride.ALLOWED_MANIFEST_ROOT_KEYS == frozenset({"schema_version", "enums", "boundaries"})
+    assert stride.ALLOWED_MANIFEST_ENUM_KEYS == frozenset(
+        {"ring", "repo", "surface", "zero_trust_boundary", "symbol_kind"}
+    )
+    assert stride.ALLOWED_MANIFEST_BOUNDARY_KEYS == frozenset(
+        {"id", "ring", "repo", "surface", "zero_trust_boundary", "path", "symbol", "symbol_kind"}
+    )
+    declared_ids = {
+        entry["id"] for entry in manifest.get("boundaries", []) if isinstance(entry, dict)
+    }
+    expected_sb_ids = {f"SB-{num:03d}" for num in range(75, 89)}
+    assert expected_sb_ids.issubset(declared_ids), (
+        f"Manifesto omitiu IDs obrigatórios SB-075..SB-088: {sorted(expected_sb_ids - declared_ids)}"
+    )
+
     local_anchors, external_anchors = stride.load_required_surface_anchors(ROOT)
     for rel_doc, anchors in expected_new_local_by_doc.items():
         registered = set(local_anchors.get(rel_doc, ()))

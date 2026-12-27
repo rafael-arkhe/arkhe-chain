@@ -1,121 +1,169 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Modelo MJCF canônico do humanóide Arkhe de 33 DOF (18 superiores + 15 inferiores). -->
+<!-- Espelho 1:1 de docs/humanoid/models/humanoid_33dof.urdf e ActuatorMap::humanoid_33dof(),
+     com passo de integração de 1 kHz (0.001 s) acoplado ao SafetyPlane33Dof do arkhe-safety-daemon. -->
 <mujoco model="arkhe_humanoid_33dof">
-  <!-- Modelo fisico humanoide 33-DOF canônico Arkhe (18 DOF upper body + 15 DOF lower body).
-       Passo de integracao de 1 kHz (0.001 s) acoplado ao SafetyPlane33Dof do arkhe-safety-daemon. -->
-  <compiler angle="radian" inertiafromgeom="true"/>
+  <compiler angle="radian" inertiafromgeom="false"/>
   <option timestep="0.001" gravity="0 0 -9.81" integrator="RK4"/>
+  <size nuser_actuator="1"/>
 
   <default>
-    <joint limited="true" range="-2.5 2.5" damping="2.0" armature="0.02"/>
-    <geom contype="1" conaffinity="1" condim="3" friction="0.8 0.005 0.0001" density="1000"/>
-    <motor ctrllimited="false" gear="1"/>
+    <joint limited="true" damping="0.1" armature="0.02"/>
+    <geom contype="1" conaffinity="1" condim="3" friction="0.8 0.005 0.0001"/>
+    <motor gear="1"/>
   </default>
 
   <worldbody>
     <light pos="0 0 4" dir="0 0 -1" diffuse="0.8 0.8 0.8"/>
     <geom name="floor" type="plane" pos="0 0 0" size="20 20 0.1" friction="0.8 0.005 0.0001" rgba="0.85 0.88 0.9 1"/>
-
-    <!-- Base flutuante na pelve (altura nominal de postura ereta: 0.98 m) -->
-    <body name="pelvis_root" pos="0 0 0.98">
+    <body name="base_link" pos="0 0 0.98">
       <freejoint name="root_free"/>
-      <geom name="pelvis_base_geom" type="box" size="0.11 0.14 0.06" mass="6.0" rgba="0.2 0.35 0.55 1"/>
-
-      <!-- 3 DOF inferiores da pelve (pelvis_yaw, pelvis_pitch, pelvis_roll) -->
-      <body name="pelvis_articulated" pos="0 0 0.04">
-        <joint name="pelvis_yaw" type="hinge" axis="0 0 1" range="-0.8 0.8"/>
-        <joint name="pelvis_pitch" type="hinge" axis="0 1 0" range="-0.6 0.6"/>
-        <joint name="pelvis_roll" type="hinge" axis="1 0 0" range="-0.5 0.5"/>
-        <geom name="waist_geom" type="capsule" fromto="0 0 0 0 0 0.12" size="0.09" mass="5.0" rgba="0.25 0.4 0.6 1"/>
-
-        <!-- ================= UPPER BODY (18 DOF) ================= -->
-        <body name="torso" pos="0 0 0.14">
-          <joint name="torso_yaw" type="hinge" axis="0 0 1" range="-1.0 1.0"/>
-          <joint name="torso_pitch" type="hinge" axis="0 1 0" range="-0.9 0.9"/>
-          <joint name="torso_roll" type="hinge" axis="1 0 0" range="-0.7 0.7"/>
-          <geom name="torso_geom" type="box" size="0.11 0.15 0.18" pos="0 0 0.18" mass="14.0" rgba="0.2 0.45 0.7 1"/>
-
-          <!-- Pescoco e cabeca (3 DOF) -->
-          <body name="head" pos="0 0 0.39">
-            <joint name="neck_yaw" type="hinge" axis="0 0 1" range="-1.2 1.2"/>
-            <joint name="neck_pitch" type="hinge" axis="0 1 0" range="-0.8 0.8"/>
-            <joint name="neck_roll" type="hinge" axis="1 0 0" range="-0.6 0.6"/>
-            <geom name="head_geom" type="sphere" pos="0 0 0.09" size="0.09" mass="3.5" rgba="0.8 0.82 0.85 1"/>
-          </body>
-
-          <!-- Braco esquerdo (6 DOF) -->
-          <body name="left_upper_arm" pos="0 0.19 0.31">
-            <joint name="left_shoulder_pitch" type="hinge" axis="0 1 0" range="-2.4 2.4"/>
-            <joint name="left_shoulder_roll" type="hinge" axis="1 0 0" range="-1.5 2.0"/>
-            <joint name="left_shoulder_yaw" type="hinge" axis="0 0 1" range="-1.8 1.8"/>
-            <geom name="left_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 -0.26" size="0.042" mass="2.2" rgba="0.3 0.5 0.75 1"/>
-
-            <body name="left_forearm" pos="0 0 -0.28">
-              <joint name="left_elbow_pitch" type="hinge" axis="0 1 0" range="-2.3 0.2"/>
-              <geom name="left_forearm_geom" type="capsule" fromto="0 0 0 0 0 -0.24" size="0.036" mass="1.6" rgba="0.35 0.55 0.8 1"/>
-
-              <body name="left_hand" pos="0 0 -0.25">
-                <joint name="left_wrist_yaw" type="hinge" axis="0 0 1" range="-1.5 1.5"/>
-                <joint name="left_wrist_pitch" type="hinge" axis="0 1 0" range="-1.2 1.2"/>
-                <geom name="left_hand_geom" type="box" pos="0 0 -0.04" size="0.03 0.04 0.05" mass="0.6" rgba="0.75 0.78 0.82 1"/>
+      <inertial pos="0.000000 0.000000 0.000000" mass="1.000000" diaginertia="0.010000 0.010000 0.010000"/>
+      <geom name="base_link_geom" type="box" size="0.10 0.12 0.05" rgba="0.2 0.35 0.55 1"/>
+      <body name="pelvis_yaw_link" pos="0.000000 0.000000 0.000000">
+        <inertial pos="0.000000 0.000000 0.000000" mass="1.200000" diaginertia="0.008000 0.008000 0.008000"/>
+        <joint name="pelvis_yaw" type="hinge" axis="0 0 1" limited="true" range="-0.700000 0.700000"/>
+        <body name="pelvis_pitch_link" pos="0.000000 0.000000 0.000000">
+          <inertial pos="0.000000 0.000000 0.000000" mass="1.200000" diaginertia="0.008000 0.008000 0.008000"/>
+          <joint name="pelvis_pitch" type="hinge" axis="0 1 0" limited="true" range="-0.700000 0.700000"/>
+          <body name="pelvis_link" pos="0.000000 0.000000 0.000000">
+            <inertial pos="0.000000 0.000000 0.000000" mass="6.500000" diaginertia="0.075000 0.065000 0.080000"/>
+            <joint name="pelvis_roll" type="hinge" axis="1 0 0" limited="true" range="-0.700000 0.700000"/>
+            <geom name="pelvis_geom" type="capsule" fromto="0 0 0 0 0 0.12" size="0.09" rgba="0.25 0.4 0.6 1"/>
+            <body name="torso_yaw_link" pos="0.000000 0.000000 0.120000">
+              <inertial pos="0.000000 0.000000 0.000000" mass="1.500000" diaginertia="0.010000 0.010000 0.010000"/>
+              <joint name="torso_yaw" type="hinge" axis="0 0 1" limited="true" range="-0.900000 0.900000"/>
+              <body name="torso_pitch_link" pos="0.000000 0.000000 0.000000">
+                <inertial pos="0.000000 0.000000 0.000000" mass="1.500000" diaginertia="0.010000 0.010000 0.010000"/>
+                <joint name="torso_pitch" type="hinge" axis="0 1 0" limited="true" range="-0.900000 0.900000"/>
+                <body name="torso_link" pos="0.000000 0.000000 0.000000">
+                  <inertial pos="0.000000 0.000000 0.000000" mass="14.000000" diaginertia="0.220000 0.180000 0.120000"/>
+                  <joint name="torso_roll" type="hinge" axis="1 0 0" limited="true" range="-0.900000 0.900000"/>
+                  <geom name="torso_geom" type="box" pos="0 0 0.18" size="0.11 0.15 0.18" rgba="0.2 0.45 0.7 1"/>
+                  <body name="neck_yaw_link" pos="0.000000 0.000000 0.420000">
+                    <inertial pos="0.000000 0.000000 0.000000" mass="0.400000" diaginertia="0.002000 0.002000 0.002000"/>
+                    <joint name="neck_yaw" type="hinge" axis="0 0 1" limited="true" range="-1.100000 1.100000"/>
+                    <body name="neck_pitch_link" pos="0.000000 0.000000 0.000000">
+                      <inertial pos="0.000000 0.000000 0.000000" mass="0.400000" diaginertia="0.002000 0.002000 0.002000"/>
+                      <joint name="neck_pitch" type="hinge" axis="0 1 0" limited="true" range="-1.100000 1.100000"/>
+                      <body name="head_link" pos="0.000000 0.000000 0.080000">
+                        <inertial pos="0.000000 0.000000 0.000000" mass="3.200000" diaginertia="0.025000 0.025000 0.020000"/>
+                        <joint name="neck_roll" type="hinge" axis="1 0 0" limited="true" range="-1.100000 1.100000"/>
+                        <geom name="head_geom" type="sphere" pos="0 0 0.09" size="0.09" rgba="0.8 0.82 0.85 1"/>
+                      </body>
+                    </body>
+                  </body>
+                  <body name="left_shoulder_pitch_link" pos="0.000000 0.200000 0.360000">
+                    <inertial pos="0.000000 0.000000 0.000000" mass="0.700000" diaginertia="0.004000 0.004000 0.004000"/>
+                    <joint name="left_shoulder_pitch" type="hinge" axis="0 1 0" limited="true" range="-2.600000 2.600000"/>
+                    <body name="left_shoulder_roll_link" pos="0.000000 0.000000 0.000000">
+                      <inertial pos="0.000000 0.000000 0.000000" mass="0.700000" diaginertia="0.004000 0.004000 0.004000"/>
+                      <joint name="left_shoulder_roll" type="hinge" axis="1 0 0" limited="true" range="-2.600000 2.600000"/>
+                      <body name="left_upper_arm_link" pos="0.000000 0.000000 0.000000">
+                        <inertial pos="0.000000 0.000000 0.000000" mass="2.100000" diaginertia="0.018000 0.018000 0.006000"/>
+                        <joint name="left_shoulder_yaw" type="hinge" axis="0 0 1" limited="true" range="-2.600000 2.600000"/>
+                        <geom name="left_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 -0.28" size="0.045" rgba="0.3 0.5 0.75 1"/>
+                        <body name="left_forearm_link" pos="0.000000 0.000000 -0.300000">
+                          <inertial pos="0.000000 0.000000 0.000000" mass="1.600000" diaginertia="0.012000 0.012000 0.004000"/>
+                          <joint name="left_elbow_pitch" type="hinge" axis="0 1 0" limited="true" range="-2.400000 0.200000"/>
+                          <geom name="left_forearm_geom" type="capsule" fromto="0 0 0 0 0 -0.24" size="0.038" rgba="0.35 0.55 0.8 1"/>
+                          <body name="left_wrist_yaw_link" pos="0.000000 0.000000 -0.260000">
+                            <inertial pos="0.000000 0.000000 0.000000" mass="0.350000" diaginertia="0.001000 0.001000 0.001000"/>
+                            <joint name="left_wrist_yaw" type="hinge" axis="0 0 1" limited="true" range="-1.600000 1.600000"/>
+                            <body name="left_hand_link" pos="0.000000 0.000000 0.000000">
+                              <inertial pos="0.000000 0.000000 0.000000" mass="0.650000" diaginertia="0.003000 0.003000 0.002000"/>
+                              <joint name="left_wrist_pitch" type="hinge" axis="0 1 0" limited="true" range="-1.600000 1.600000"/>
+                              <geom name="left_hand_geom" type="box" pos="0 0 -0.05" size="0.03 0.04 0.05" rgba="0.8 0.82 0.85 1"/>
+                            </body>
+                          </body>
+                        </body>
+                      </body>
+                    </body>
+                  </body>
+                  <body name="right_shoulder_pitch_link" pos="0.000000 -0.200000 0.360000">
+                    <inertial pos="0.000000 0.000000 0.000000" mass="0.700000" diaginertia="0.004000 0.004000 0.004000"/>
+                    <joint name="right_shoulder_pitch" type="hinge" axis="0 1 0" limited="true" range="-2.600000 2.600000"/>
+                    <body name="right_shoulder_roll_link" pos="0.000000 0.000000 0.000000">
+                      <inertial pos="0.000000 0.000000 0.000000" mass="0.700000" diaginertia="0.004000 0.004000 0.004000"/>
+                      <joint name="right_shoulder_roll" type="hinge" axis="1 0 0" limited="true" range="-2.600000 2.600000"/>
+                      <body name="right_upper_arm_link" pos="0.000000 0.000000 0.000000">
+                        <inertial pos="0.000000 0.000000 0.000000" mass="2.100000" diaginertia="0.018000 0.018000 0.006000"/>
+                        <joint name="right_shoulder_yaw" type="hinge" axis="0 0 1" limited="true" range="-2.600000 2.600000"/>
+                        <geom name="right_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 -0.28" size="0.045" rgba="0.3 0.5 0.75 1"/>
+                        <body name="right_forearm_link" pos="0.000000 0.000000 -0.300000">
+                          <inertial pos="0.000000 0.000000 0.000000" mass="1.600000" diaginertia="0.012000 0.012000 0.004000"/>
+                          <joint name="right_elbow_pitch" type="hinge" axis="0 1 0" limited="true" range="-2.400000 0.200000"/>
+                          <geom name="right_forearm_geom" type="capsule" fromto="0 0 0 0 0 -0.24" size="0.038" rgba="0.35 0.55 0.8 1"/>
+                          <body name="right_wrist_yaw_link" pos="0.000000 0.000000 -0.260000">
+                            <inertial pos="0.000000 0.000000 0.000000" mass="0.350000" diaginertia="0.001000 0.001000 0.001000"/>
+                            <joint name="right_wrist_yaw" type="hinge" axis="0 0 1" limited="true" range="-1.600000 1.600000"/>
+                            <body name="right_hand_link" pos="0.000000 0.000000 0.000000">
+                              <inertial pos="0.000000 0.000000 0.000000" mass="0.650000" diaginertia="0.003000 0.003000 0.002000"/>
+                              <joint name="right_wrist_pitch" type="hinge" axis="0 1 0" limited="true" range="-1.600000 1.600000"/>
+                              <geom name="right_hand_geom" type="box" pos="0 0 -0.05" size="0.03 0.04 0.05" rgba="0.8 0.82 0.85 1"/>
+                            </body>
+                          </body>
+                        </body>
+                      </body>
+                    </body>
+                  </body>
+                </body>
               </body>
             </body>
-          </body>
-
-          <!-- Braco direito (6 DOF) -->
-          <body name="right_upper_arm" pos="0 -0.19 0.31">
-            <joint name="right_shoulder_pitch" type="hinge" axis="0 1 0" range="-2.4 2.4"/>
-            <joint name="right_shoulder_roll" type="hinge" axis="1 0 0" range="-2.0 1.5"/>
-            <joint name="right_shoulder_yaw" type="hinge" axis="0 0 1" range="-1.8 1.8"/>
-            <geom name="right_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 -0.26" size="0.042" mass="2.2" rgba="0.3 0.5 0.75 1"/>
-
-            <body name="right_forearm" pos="0 0 -0.28">
-              <joint name="right_elbow_pitch" type="hinge" axis="0 1 0" range="-2.3 0.2"/>
-              <geom name="right_forearm_geom" type="capsule" fromto="0 0 0 0 0 -0.24" size="0.036" mass="1.6" rgba="0.35 0.55 0.8 1"/>
-
-              <body name="right_hand" pos="0 0 -0.25">
-                <joint name="right_wrist_yaw" type="hinge" axis="0 0 1" range="-1.5 1.5"/>
-                <joint name="right_wrist_pitch" type="hinge" axis="0 1 0" range="-1.2 1.2"/>
-                <geom name="right_hand_geom" type="box" pos="0 0 -0.04" size="0.03 0.04 0.05" mass="0.6" rgba="0.75 0.78 0.82 1"/>
+            <body name="left_hip_yaw_link" pos="0.000000 0.100000 -0.060000">
+              <inertial pos="0.000000 0.000000 0.000000" mass="1.100000" diaginertia="0.007000 0.007000 0.007000"/>
+              <joint name="left_hip_yaw" type="hinge" axis="0 0 1" limited="true" range="-1.900000 1.900000"/>
+              <body name="left_hip_roll_link" pos="0.000000 0.000000 0.000000">
+                <inertial pos="0.000000 0.000000 0.000000" mass="1.100000" diaginertia="0.007000 0.007000 0.007000"/>
+                <joint name="left_hip_roll" type="hinge" axis="1 0 0" limited="true" range="-1.900000 1.900000"/>
+                <body name="left_thigh_link" pos="0.000000 0.000000 0.000000">
+                  <inertial pos="0.000000 0.000000 0.000000" mass="6.200000" diaginertia="0.095000 0.095000 0.020000"/>
+                  <joint name="left_hip_pitch" type="hinge" axis="0 1 0" limited="true" range="-1.900000 1.900000"/>
+                  <geom name="left_thigh_geom" type="capsule" fromto="0 0 0 0 0 -0.38" size="0.06" rgba="0.2 0.35 0.55 1"/>
+                  <body name="left_shin_link" pos="0.000000 0.000000 -0.400000">
+                    <inertial pos="0.000000 0.000000 0.000000" mass="3.800000" diaginertia="0.055000 0.055000 0.010000"/>
+                    <joint name="left_knee_pitch" type="hinge" axis="0 1 0" limited="true" range="-0.050000 2.350000"/>
+                    <geom name="left_shin_geom" type="capsule" fromto="0 0 0 0 0 -0.38" size="0.05" rgba="0.25 0.4 0.6 1"/>
+                    <body name="left_ankle_pitch_link" pos="0.000000 0.000000 -0.380000">
+                      <inertial pos="0.000000 0.000000 0.000000" mass="0.450000" diaginertia="0.002000 0.002000 0.002000"/>
+                      <joint name="left_ankle_pitch" type="hinge" axis="0 1 0" limited="true" range="-0.850000 0.850000"/>
+                      <body name="left_foot_link" pos="0.000000 0.000000 0.000000">
+                        <inertial pos="0.000000 0.000000 0.000000" mass="1.250000" diaginertia="0.004000 0.012000 0.014000"/>
+                        <joint name="left_ankle_roll" type="hinge" axis="1 0 0" limited="true" range="-0.850000 0.850000"/>
+                        <geom name="left_foot_geom" type="box" pos="0.03 0 -0.035" size="0.11 0.055 0.035" friction="0.8 0.005 0.0001" rgba="0.15 0.2 0.25 1"/>
+                      </body>
+                    </body>
+                  </body>
+                </body>
               </body>
             </body>
-          </body>
-        </body>
-      </body>
-
-      <!-- ================= LOWER BODY (12 DOF das pernas) ================= -->
-      <!-- Perna esquerda (6 DOF) -->
-      <body name="left_thigh" pos="0 0.10 -0.06">
-        <joint name="left_hip_yaw" type="hinge" axis="0 0 1" range="-1.0 1.0"/>
-        <joint name="left_hip_roll" type="hinge" axis="1 0 0" range="-0.8 0.8"/>
-        <joint name="left_hip_pitch" type="hinge" axis="0 1 0" range="-1.8 1.4"/>
-        <geom name="left_thigh_geom" type="capsule" fromto="0 0 0 0 0 -0.40" size="0.06" mass="7.0" rgba="0.2 0.35 0.55 1"/>
-
-        <body name="left_shin" pos="0 0 -0.42">
-          <joint name="left_knee_pitch" type="hinge" axis="0 1 0" range="-0.1 2.3"/>
-          <geom name="left_shin_geom" type="capsule" fromto="0 0 0 0 0 -0.40" size="0.05" mass="4.5" rgba="0.25 0.4 0.6 1"/>
-
-          <body name="left_foot" pos="0 0 -0.42">
-            <joint name="left_ankle_pitch" type="hinge" axis="0 1 0" range="-0.9 0.9"/>
-            <joint name="left_ankle_roll" type="hinge" axis="1 0 0" range="-0.6 0.6"/>
-            <geom name="left_foot_geom" type="box" pos="0.03 0 -0.035" size="0.11 0.055 0.035" mass="1.5" friction="0.8 0.005 0.0001" rgba="0.15 0.2 0.25 1"/>
-          </body>
-        </body>
-      </body>
-
-      <!-- Perna direita (6 DOF) -->
-      <body name="right_thigh" pos="0 -0.10 -0.06">
-        <joint name="right_hip_yaw" type="hinge" axis="0 0 1" range="-1.0 1.0"/>
-        <joint name="right_hip_roll" type="hinge" axis="1 0 0" range="-0.8 0.8"/>
-        <joint name="right_hip_pitch" type="hinge" axis="0 1 0" range="-1.8 1.4"/>
-        <geom name="right_thigh_geom" type="capsule" fromto="0 0 0 0 0 -0.40" size="0.06" mass="7.0" rgba="0.2 0.35 0.55 1"/>
-
-        <body name="right_shin" pos="0 0 -0.42">
-          <joint name="right_knee_pitch" type="hinge" axis="0 1 0" range="-0.1 2.3"/>
-          <geom name="right_shin_geom" type="capsule" fromto="0 0 0 0 0 -0.40" size="0.05" mass="4.5" rgba="0.25 0.4 0.6 1"/>
-
-          <body name="right_foot" pos="0 0 -0.42">
-            <joint name="right_ankle_pitch" type="hinge" axis="0 1 0" range="-0.9 0.9"/>
-            <joint name="right_ankle_roll" type="hinge" axis="1 0 0" range="-0.6 0.6"/>
-            <geom name="right_foot_geom" type="box" pos="0.03 0 -0.035" size="0.11 0.055 0.035" mass="1.5" friction="0.8 0.005 0.0001" rgba="0.15 0.2 0.25 1"/>
+            <body name="right_hip_yaw_link" pos="0.000000 -0.100000 -0.060000">
+              <inertial pos="0.000000 0.000000 0.000000" mass="1.100000" diaginertia="0.007000 0.007000 0.007000"/>
+              <joint name="right_hip_yaw" type="hinge" axis="0 0 1" limited="true" range="-1.900000 1.900000"/>
+              <body name="right_hip_roll_link" pos="0.000000 0.000000 0.000000">
+                <inertial pos="0.000000 0.000000 0.000000" mass="1.100000" diaginertia="0.007000 0.007000 0.007000"/>
+                <joint name="right_hip_roll" type="hinge" axis="1 0 0" limited="true" range="-1.900000 1.900000"/>
+                <body name="right_thigh_link" pos="0.000000 0.000000 0.000000">
+                  <inertial pos="0.000000 0.000000 0.000000" mass="6.200000" diaginertia="0.095000 0.095000 0.020000"/>
+                  <joint name="right_hip_pitch" type="hinge" axis="0 1 0" limited="true" range="-1.900000 1.900000"/>
+                  <geom name="right_thigh_geom" type="capsule" fromto="0 0 0 0 0 -0.38" size="0.06" rgba="0.2 0.35 0.55 1"/>
+                  <body name="right_shin_link" pos="0.000000 0.000000 -0.400000">
+                    <inertial pos="0.000000 0.000000 0.000000" mass="3.800000" diaginertia="0.055000 0.055000 0.010000"/>
+                    <joint name="right_knee_pitch" type="hinge" axis="0 1 0" limited="true" range="-0.050000 2.350000"/>
+                    <geom name="right_shin_geom" type="capsule" fromto="0 0 0 0 0 -0.38" size="0.05" rgba="0.25 0.4 0.6 1"/>
+                    <body name="right_ankle_pitch_link" pos="0.000000 0.000000 -0.380000">
+                      <inertial pos="0.000000 0.000000 0.000000" mass="0.450000" diaginertia="0.002000 0.002000 0.002000"/>
+                      <joint name="right_ankle_pitch" type="hinge" axis="0 1 0" limited="true" range="-0.850000 0.850000"/>
+                      <body name="right_foot_link" pos="0.000000 0.000000 0.000000">
+                        <inertial pos="0.000000 0.000000 0.000000" mass="1.250000" diaginertia="0.004000 0.012000 0.014000"/>
+                        <joint name="right_ankle_roll" type="hinge" axis="1 0 0" limited="true" range="-0.850000 0.850000"/>
+                        <geom name="right_foot_geom" type="box" pos="0.03 0 -0.035" size="0.11 0.055 0.035" friction="0.8 0.005 0.0001" rgba="0.15 0.2 0.25 1"/>
+                      </body>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
           </body>
         </body>
       </body>
@@ -124,38 +172,38 @@
 
   <!-- 33 atuadores na ordem exata de CANONICAL_JOINT_ACTUATOR_IDS (0..32) -->
   <actuator>
-    <motor name="torso_yaw" joint="torso_yaw"/>
-    <motor name="torso_pitch" joint="torso_pitch"/>
-    <motor name="torso_roll" joint="torso_roll"/>
-    <motor name="neck_yaw" joint="neck_yaw"/>
-    <motor name="neck_pitch" joint="neck_pitch"/>
-    <motor name="neck_roll" joint="neck_roll"/>
-    <motor name="left_shoulder_pitch" joint="left_shoulder_pitch"/>
-    <motor name="left_shoulder_roll" joint="left_shoulder_roll"/>
-    <motor name="left_shoulder_yaw" joint="left_shoulder_yaw"/>
-    <motor name="left_elbow_pitch" joint="left_elbow_pitch"/>
-    <motor name="left_wrist_yaw" joint="left_wrist_yaw"/>
-    <motor name="left_wrist_pitch" joint="left_wrist_pitch"/>
-    <motor name="right_shoulder_pitch" joint="right_shoulder_pitch"/>
-    <motor name="right_shoulder_roll" joint="right_shoulder_roll"/>
-    <motor name="right_shoulder_yaw" joint="right_shoulder_yaw"/>
-    <motor name="right_elbow_pitch" joint="right_elbow_pitch"/>
-    <motor name="right_wrist_yaw" joint="right_wrist_yaw"/>
-    <motor name="right_wrist_pitch" joint="right_wrist_pitch"/>
-    <motor name="pelvis_yaw" joint="pelvis_yaw"/>
-    <motor name="pelvis_pitch" joint="pelvis_pitch"/>
-    <motor name="pelvis_roll" joint="pelvis_roll"/>
-    <motor name="left_hip_yaw" joint="left_hip_yaw"/>
-    <motor name="left_hip_roll" joint="left_hip_roll"/>
-    <motor name="left_hip_pitch" joint="left_hip_pitch"/>
-    <motor name="left_knee_pitch" joint="left_knee_pitch"/>
-    <motor name="left_ankle_pitch" joint="left_ankle_pitch"/>
-    <motor name="left_ankle_roll" joint="left_ankle_roll"/>
-    <motor name="right_hip_yaw" joint="right_hip_yaw"/>
-    <motor name="right_hip_roll" joint="right_hip_roll"/>
-    <motor name="right_hip_pitch" joint="right_hip_pitch"/>
-    <motor name="right_knee_pitch" joint="right_knee_pitch"/>
-    <motor name="right_ankle_pitch" joint="right_ankle_pitch"/>
-    <motor name="right_ankle_roll" joint="right_ankle_roll"/>
+    <motor name="torso_yaw" joint="torso_yaw" ctrllimited="true" ctrlrange="-120.000000 120.000000" forcelimited="true" forcerange="-120.000000 120.000000" gear="1" user="4.500000"/>
+    <motor name="torso_pitch" joint="torso_pitch" ctrllimited="true" ctrlrange="-120.000000 120.000000" forcelimited="true" forcerange="-120.000000 120.000000" gear="1" user="4.500000"/>
+    <motor name="torso_roll" joint="torso_roll" ctrllimited="true" ctrlrange="-120.000000 120.000000" forcelimited="true" forcerange="-120.000000 120.000000" gear="1" user="4.500000"/>
+    <motor name="neck_yaw" joint="neck_yaw" ctrllimited="true" ctrlrange="-18.000000 18.000000" forcelimited="true" forcerange="-18.000000 18.000000" gear="1" user="6.000000"/>
+    <motor name="neck_pitch" joint="neck_pitch" ctrllimited="true" ctrlrange="-18.000000 18.000000" forcelimited="true" forcerange="-18.000000 18.000000" gear="1" user="6.000000"/>
+    <motor name="neck_roll" joint="neck_roll" ctrllimited="true" ctrlrange="-18.000000 18.000000" forcelimited="true" forcerange="-18.000000 18.000000" gear="1" user="6.000000"/>
+    <motor name="left_shoulder_pitch" joint="left_shoulder_pitch" ctrllimited="true" ctrlrange="-65.000000 65.000000" forcelimited="true" forcerange="-65.000000 65.000000" gear="1" user="8.000000"/>
+    <motor name="left_shoulder_roll" joint="left_shoulder_roll" ctrllimited="true" ctrlrange="-65.000000 65.000000" forcelimited="true" forcerange="-65.000000 65.000000" gear="1" user="8.000000"/>
+    <motor name="left_shoulder_yaw" joint="left_shoulder_yaw" ctrllimited="true" ctrlrange="-65.000000 65.000000" forcelimited="true" forcerange="-65.000000 65.000000" gear="1" user="8.000000"/>
+    <motor name="left_elbow_pitch" joint="left_elbow_pitch" ctrllimited="true" ctrlrange="-45.000000 45.000000" forcelimited="true" forcerange="-45.000000 45.000000" gear="1" user="9.000000"/>
+    <motor name="left_wrist_yaw" joint="left_wrist_yaw" ctrllimited="true" ctrlrange="-20.000000 20.000000" forcelimited="true" forcerange="-20.000000 20.000000" gear="1" user="10.000000"/>
+    <motor name="left_wrist_pitch" joint="left_wrist_pitch" ctrllimited="true" ctrlrange="-20.000000 20.000000" forcelimited="true" forcerange="-20.000000 20.000000" gear="1" user="10.000000"/>
+    <motor name="right_shoulder_pitch" joint="right_shoulder_pitch" ctrllimited="true" ctrlrange="-65.000000 65.000000" forcelimited="true" forcerange="-65.000000 65.000000" gear="1" user="8.000000"/>
+    <motor name="right_shoulder_roll" joint="right_shoulder_roll" ctrllimited="true" ctrlrange="-65.000000 65.000000" forcelimited="true" forcerange="-65.000000 65.000000" gear="1" user="8.000000"/>
+    <motor name="right_shoulder_yaw" joint="right_shoulder_yaw" ctrllimited="true" ctrlrange="-65.000000 65.000000" forcelimited="true" forcerange="-65.000000 65.000000" gear="1" user="8.000000"/>
+    <motor name="right_elbow_pitch" joint="right_elbow_pitch" ctrllimited="true" ctrlrange="-45.000000 45.000000" forcelimited="true" forcerange="-45.000000 45.000000" gear="1" user="9.000000"/>
+    <motor name="right_wrist_yaw" joint="right_wrist_yaw" ctrllimited="true" ctrlrange="-20.000000 20.000000" forcelimited="true" forcerange="-20.000000 20.000000" gear="1" user="10.000000"/>
+    <motor name="right_wrist_pitch" joint="right_wrist_pitch" ctrllimited="true" ctrlrange="-20.000000 20.000000" forcelimited="true" forcerange="-20.000000 20.000000" gear="1" user="10.000000"/>
+    <motor name="pelvis_yaw" joint="pelvis_yaw" ctrllimited="true" ctrlrange="-150.000000 150.000000" forcelimited="true" forcerange="-150.000000 150.000000" gear="1" user="5.000000"/>
+    <motor name="pelvis_pitch" joint="pelvis_pitch" ctrllimited="true" ctrlrange="-150.000000 150.000000" forcelimited="true" forcerange="-150.000000 150.000000" gear="1" user="5.000000"/>
+    <motor name="pelvis_roll" joint="pelvis_roll" ctrllimited="true" ctrlrange="-150.000000 150.000000" forcelimited="true" forcerange="-150.000000 150.000000" gear="1" user="5.000000"/>
+    <motor name="left_hip_yaw" joint="left_hip_yaw" ctrllimited="true" ctrlrange="-180.000000 180.000000" forcelimited="true" forcerange="-180.000000 180.000000" gear="1" user="7.500000"/>
+    <motor name="left_hip_roll" joint="left_hip_roll" ctrllimited="true" ctrlrange="-180.000000 180.000000" forcelimited="true" forcerange="-180.000000 180.000000" gear="1" user="7.500000"/>
+    <motor name="left_hip_pitch" joint="left_hip_pitch" ctrllimited="true" ctrlrange="-180.000000 180.000000" forcelimited="true" forcerange="-180.000000 180.000000" gear="1" user="7.500000"/>
+    <motor name="left_knee_pitch" joint="left_knee_pitch" ctrllimited="true" ctrlrange="-200.000000 200.000000" forcelimited="true" forcerange="-200.000000 200.000000" gear="1" user="8.500000"/>
+    <motor name="left_ankle_pitch" joint="left_ankle_pitch" ctrllimited="true" ctrlrange="-110.000000 110.000000" forcelimited="true" forcerange="-110.000000 110.000000" gear="1" user="8.000000"/>
+    <motor name="left_ankle_roll" joint="left_ankle_roll" ctrllimited="true" ctrlrange="-110.000000 110.000000" forcelimited="true" forcerange="-110.000000 110.000000" gear="1" user="8.000000"/>
+    <motor name="right_hip_yaw" joint="right_hip_yaw" ctrllimited="true" ctrlrange="-180.000000 180.000000" forcelimited="true" forcerange="-180.000000 180.000000" gear="1" user="7.500000"/>
+    <motor name="right_hip_roll" joint="right_hip_roll" ctrllimited="true" ctrlrange="-180.000000 180.000000" forcelimited="true" forcerange="-180.000000 180.000000" gear="1" user="7.500000"/>
+    <motor name="right_hip_pitch" joint="right_hip_pitch" ctrllimited="true" ctrlrange="-180.000000 180.000000" forcelimited="true" forcerange="-180.000000 180.000000" gear="1" user="7.500000"/>
+    <motor name="right_knee_pitch" joint="right_knee_pitch" ctrllimited="true" ctrlrange="-200.000000 200.000000" forcelimited="true" forcerange="-200.000000 200.000000" gear="1" user="8.500000"/>
+    <motor name="right_ankle_pitch" joint="right_ankle_pitch" ctrllimited="true" ctrlrange="-110.000000 110.000000" forcelimited="true" forcerange="-110.000000 110.000000" gear="1" user="8.000000"/>
+    <motor name="right_ankle_roll" joint="right_ankle_roll" ctrllimited="true" ctrlrange="-110.000000 110.000000" forcelimited="true" forcerange="-110.000000 110.000000" gear="1" user="8.000000"/>
   </actuator>
 </mujoco>
