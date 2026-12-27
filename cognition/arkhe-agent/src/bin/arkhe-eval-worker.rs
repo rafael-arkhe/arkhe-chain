@@ -1606,12 +1606,7 @@ impl DefaultEvalTaskExecutor {
                 })
             }
             GenericTaskKind::AcalAblation => {
-                let mut acal_obj = case.as_object().cloned().ok_or_else(|| {
-                    format!("invalid acal_ablation case {case_id}: expected JSON object")
-                })?;
-                acal_obj.remove("suite_version");
-                acal_obj.remove("domain");
-                let acal_case: AcalBenchmarkCase = serde_json::from_value(Value::Object(acal_obj))
+                let acal_case = parse_acal_benchmark_case_value(case.clone())
                     .map_err(|e| format!("invalid acal_ablation case {case_id}: {e}"))?;
                 let record_in_process =
                     self.emit_compute_accounting && self.seed_mode == SeedExecutionMode::InProcess;
@@ -3203,7 +3198,7 @@ fn run_acal_seed_measured(
     }
 
     let accounting = accounting_result?;
-    let response: SingleSeedResponse = serde_json::from_str(stdout_line.trim())
+    let response: SingleSeedResponse = arkhe_rag::from_strict_json_str(stdout_line.trim())
         .map_err(|e| format!("invalid SingleSeedResponse JSON: {e}"))?;
     if response.seed != expected_seed {
         return Err(format!(
@@ -3942,9 +3937,21 @@ enum WorkerSuiteError {
     Runtime(String),
 }
 
+fn parse_acal_benchmark_case_value(value: Value) -> Result<AcalBenchmarkCase, String> {
+    let mut obj = value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "expected JSON object for AcalBenchmarkCase".to_owned())?;
+    obj.remove("suite_version");
+    obj.remove("domain");
+    serde_json::from_value(Value::Object(obj)).map_err(|e| e.to_string())
+}
+
 fn run_single_seed_cli(case_json: &str, seed_idx: usize, await_eof: bool) -> Result<(), String> {
-    let acal: AcalBenchmarkCase =
-        serde_json::from_str(case_json).map_err(|e| format!("invalid --case-json payload: {e}"))?;
+    let raw_case: Value = arkhe_rag::from_strict_json_str(case_json)
+        .map_err(|e| format!("invalid --case-json payload: {e}"))?;
+    let acal = parse_acal_benchmark_case_value(raw_case)
+        .map_err(|e| format!("invalid --case-json payload: {e}"))?;
     let seed = acal_seed_for_index(&acal, seed_idx);
     let response = SingleSeedResponse {
         seed,
@@ -4004,7 +4011,7 @@ fn run_suite(
         if trimmed.is_empty() {
             continue;
         }
-        let case: Value = serde_json::from_str(trimmed).map_err(|e| {
+        let case: Value = arkhe_rag::from_strict_json_str(trimmed).map_err(|e| {
             WorkerSuiteError::Runtime(format!("invalid JSON on line {}: {e}", line_no + 1))
         })?;
         let case_id_hint = case["case_id"].as_str();
@@ -4213,8 +4220,12 @@ fn run_interactive(envelope: WorkerResourceEnvelope) {
         if line.len() > 65536 {
             break;
         }
-        let Ok(input) = serde_json::from_str::<Value>(&line) else {
-            break;
+        let input: Value = match arkhe_rag::from_strict_json_str(&line) {
+            Ok(val) => val,
+            Err(err) => {
+                eprintln!("FAIL invalid interactive JSON payload: {err}");
+                std::process::exit(1);
+            }
         };
         let req_id = input["id"]
             .as_str()

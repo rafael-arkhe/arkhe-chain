@@ -1200,7 +1200,8 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
     {
         let mut seen = std::collections::HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if !seen.insert(key.clone()) {
+            let normalized: String = key.nfc().collect();
+            if !seen.insert(normalized) {
                 *self.duplicate_key = Some(key);
                 return Err(serde::de::Error::custom("chave JSON duplicada"));
             }
