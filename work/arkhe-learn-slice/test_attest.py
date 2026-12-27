@@ -359,6 +359,7 @@ def build():
     ovb = {
         "bundle_version": A.BUNDLE_VERSION,
         "subject": "aluno:simulado:seed99",
+        "policy": "spaced",
         "exercise_bank_fingerprint": fp,
         "bank_items": len(bank),
         "mmr_root": root,
@@ -367,6 +368,7 @@ def build():
         "signatures": [signed_att.signature.hex()],
         "signed_attestation": signed_att.to_dict(),
         "calibration_summary": A.calibration(attempts),
+        "retention_methods": A.build_retention_summary(bank, attempts, policy="spaced"),
         "wormgraph_nodes": nodes,
         "attempts": attempts,
     }
@@ -563,6 +565,8 @@ def main():
     check("calibracao recomputada confere", r["calibration_ok"])
     check("calibration_summary recomputado confere", r["calibration_recomputed_ok"])
     check("bijecao attempts <-> wormgraph_nodes confere", r["attempts_bijection_ok"])
+    check("bijecao Feynman + card_state confere", r["feynman_bijection_ok"])
+    check("retention_methods recomputado confere", r["retention_recomputed_ok"])
     check("assinatura confiavel vinculada confere", r["signature_ok"])
     check(
         "calibracao foi medida, nao zerada",
@@ -795,6 +799,8 @@ class TestAttestProgress(unittest.TestCase):
         self.assertTrue(report["calibration_recomputed_ok"])
         self.assertTrue(report["attempts_bijection_ok"])
         self.assertTrue(report["attempts_match_nodes"])
+        self.assertTrue(report["feynman_bijection_ok"])
+        self.assertTrue(report["retention_recomputed_ok"])
         self.assertTrue(report["signature_ok"])
 
     def test_verify_rejects_forged_calibration_summary(self):
@@ -941,6 +947,8 @@ class TestAttestProgress(unittest.TestCase):
                 self.assertTrue(report_signed["calibration_ok"])
                 self.assertTrue(report_signed["calibration_recomputed_ok"])
                 self.assertTrue(report_signed["attempts_bijection_ok"])
+                self.assertTrue(report_signed["feynman_bijection_ok"])
+                self.assertTrue(report_signed["retention_recomputed_ok"])
         unsigned = copy.deepcopy(ovb)
         unsigned["signed_attestation"] = None
         # Modo padrao (fail-closed) rejeita bundle sem signed_attestation.
@@ -954,6 +962,87 @@ class TestAttestProgress(unittest.TestCase):
             self.assertTrue(report_offline["calibration_ok"])
             self.assertTrue(report_offline["calibration_recomputed_ok"])
             self.assertTrue(report_offline["attempts_bijection_ok"])
+            self.assertTrue(report_offline["feynman_bijection_ok"])
+            self.assertTrue(report_offline["retention_recomputed_ok"])
+
+    def test_verify_rejects_forged_retention_and_feynman_fields(self):
+        ovb, trusted_pub = self._build_signed_ovb()
+        baseline = A.verify(ovb, trusted_keys=[trusted_pub])
+        self.assertTrue(baseline["ok"], f"baseline deveria verificar: {baseline}")
+        self.assertTrue(baseline["retention_recomputed_ok"])
+        self.assertTrue(baseline["feynman_bijection_ok"])
+
+        # 1. Forjar retention_methods.feynman_passed
+        forged_feynman_count = copy.deepcopy(ovb)
+        forged_feynman_count["retention_methods"]["feynman_passed"] = 999
+        r1 = A.verify(forged_feynman_count, trusted_keys=[trusted_pub])
+        self.assertFalse(r1["ok"])
+        self.assertFalse(r1["retention_recomputed_ok"])
+
+        # 2. Forjar retention_methods.consolidated_items
+        forged_consolidated_count = copy.deepcopy(ovb)
+        forged_consolidated_count["retention_methods"]["consolidated_items"] = 999
+        r2 = A.verify(forged_consolidated_count, trusted_keys=[trusted_pub])
+        self.assertFalse(r2["ok"])
+        self.assertFalse(r2["retention_recomputed_ok"])
+
+        # 3. Forjar retention_methods.percent ou remover retention_methods
+        forged_percent = copy.deepcopy(ovb)
+        forged_percent["retention_methods"]["percent"] = 0.0
+        r3a = A.verify(forged_percent, trusted_keys=[trusted_pub])
+        self.assertFalse(r3a["ok"])
+        self.assertFalse(r3a["retention_recomputed_ok"])
+
+        missing_rm = copy.deepcopy(ovb)
+        del missing_rm["retention_methods"]
+        r3b = A.verify(missing_rm, trusted_keys=[trusted_pub])
+        self.assertFalse(r3b["ok"])
+        self.assertFalse(r3b["retention_recomputed_ok"])
+
+        # 4. Mutar attempts[0].feynman_gate_passed em divergencia com node.content
+        forged_attempt_feynman = copy.deepcopy(ovb)
+        forged_attempt_feynman["attempts"][0]["feynman_gate_passed"] = not forged_attempt_feynman[
+            "attempts"
+        ][0]["feynman_gate_passed"]
+        r4 = A.verify(forged_attempt_feynman, trusted_keys=[trusted_pub])
+        self.assertFalse(r4["ok"])
+        self.assertFalse(r4["feynman_bijection_ok"])
+
+        # 5. Forjar card_state.consolidated=True sem feynman_gate_passed=True
+        forged_consolidated_no_gate = copy.deepcopy(ovb)
+        idx_no_gate = next(
+            i
+            for i, a in enumerate(forged_consolidated_no_gate["attempts"])
+            if not a["feynman_gate_passed"]
+        )
+        forged_consolidated_no_gate["attempts"][idx_no_gate]["card_state"]["consolidated"] = True
+        forged_consolidated_no_gate["attempts"][idx_no_gate]["card_state"]["stability"] = (
+            S.CONSOLIDATION_STABILITY_THRESHOLD + 1.0
+        )
+        r5 = A.verify(forged_consolidated_no_gate, trusted_keys=[trusted_pub])
+        self.assertFalse(r5["ok"])
+        self.assertFalse(r5["feynman_bijection_ok"])
+
+        # 6. Forjar card_state.consolidated=True com stability abaixo do limiar
+        forged_consolidated_low_stab = copy.deepcopy(ovb)
+        idx_with_gate = next(
+            i
+            for i, a in enumerate(forged_consolidated_low_stab["attempts"])
+            if a["feynman_gate_passed"]
+        )
+        forged_consolidated_low_stab["attempts"][idx_with_gate]["card_state"]["stability"] = (
+            S.CONSOLIDATION_STABILITY_THRESHOLD - 0.5
+        )
+        forged_consolidated_low_stab["attempts"][idx_with_gate]["card_state"]["consolidated"] = True
+        r6 = A.verify(forged_consolidated_low_stab, trusted_keys=[trusted_pub])
+        self.assertFalse(r6["ok"])
+        self.assertFalse(r6["feynman_bijection_ok"])
+
+    def test_curriculum_doc_reflects_spaced_scheduler(self):
+        text = CURRICULUM_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("rng.choice(pool)", text)
+        self.assertNotIn("sem escalonador FSRS/SM-2", text)
+        self.assertIn("SpacedRepetitionScheduler", text)
 
     def test_curriculum_rubric_passes(self):
         test_curriculum_rubric()
