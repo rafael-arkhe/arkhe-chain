@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ARKHE-ASCEND-P6-TRANSFER-EFFICIENCY-v0.1-draft",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "metric_version",
+    "source_family",
+    "target_family",
+    "baseline_definition",
+    "acquisition_measure",
+    "transfer_measure",
+    "resource_measure",
+    "uncertainty",
+    "comparability_constraints"
+  ],
+  "properties": {
+    "metric_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_family": {
+      "type": "string",
+      "minLength": 1
+    },
+    "target_family": {
+      "type": "string",
+      "minLength": 1
+    },
+    "baseline_definition": {
+      "type": "object"
+    },
+    "acquisition_measure": {
+      "type": "object"
+    },
+    "transfer_measure": {
+      "type": "object"
+    },
+    "resource_measure": {
+      "type": "object"
+    },
+    "uncertainty": {
+      "type": "object"
+    },
+    "comparability_constraints": {
+      "type": "array"
+    }
+  }
+}

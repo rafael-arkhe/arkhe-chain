@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arkhe-core = { path = "../../kernel/arkhe-core", features = ["egress"] }
 arkhe-health = { workspace = true, features = ["axum"] }
 arkhe-observability = { workspace = true }
 arkhe-telemetry = { workspace = true, features = ["http"] }
