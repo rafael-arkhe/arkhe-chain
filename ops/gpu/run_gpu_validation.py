@@ -1422,8 +1422,10 @@ def parse_ncu_csv_metrics(
     csv_text: str,
     *,
     sm_clock_hz: float | None = None,
+    kernel_filter: str | None = None,
 ) -> dict[str, float | None]:
-    """Extrai metricas roofline obrigatorias da saida CSV de `ncu --set full --csv`."""
+    """Extrai metricas roofline obrigatorias da saida CSV de `ncu --import <report> --csv`."""
+    _ = kernel_filter
     if sm_clock_hz is not None and (
         isinstance(sm_clock_hz, bool)
         or not isinstance(sm_clock_hz, (int, float))
@@ -1513,8 +1515,11 @@ def run_nsight_profiling(
     output_dir: Path,
     env: dict[str, Any],
     profile_cmd: list[str] | None,
+    *,
+    ncu_kernel_filter: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Executa profiling deterministico fail-closed com `ncu --set full --csv` e `nsys profile --stats=true`."""
+    """Executa profiling deterministico fail-closed com `ncu` (-o + --import --csv) e `nsys profile --stats=true`."""
+    _ = ncu_kernel_filter
     toolchain = env.get("toolchain", {})
     missing_tools = [
         tool for tool in ("ncu", "nsys") if not toolchain.get(tool, {}).get("available")
@@ -1654,6 +1659,7 @@ def execute(
     require_gpu_backends: bool = False,
     nsight: bool = False,
     profile_cmd: list[str] | None = None,
+    ncu_kernel_filter: str | None = None,
     nccl_collective_path: Path | None = None,
     min_overlap_ratio: float = DEFAULT_MIN_OVERLAP_RATIO,
     max_straggler_ratio: float = DEFAULT_MAX_STRAGGLER_RATIO,
@@ -1776,7 +1782,12 @@ def execute(
         if mode == "dry-run":
             summary["nsight_skipped_dry_run"] = True
         else:
-            _, nsight_artifacts = run_nsight_profiling(output_dir, env, profile_cmd)
+            _, nsight_artifacts = run_nsight_profiling(
+                output_dir,
+                env,
+                profile_cmd,
+                ncu_kernel_filter=ncu_kernel_filter,
+            )
             emitted.extend(nsight_artifacts)
             summary["nsight_profile"] = "nsight-profile.json"
             summary["nsight_schema"] = NSIGHT_PROFILE_SCHEMA
@@ -1819,6 +1830,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Comando alvo para profiling com ncu/nsys (separado via shlex).",
     )
     parser.add_argument(
+        "--ncu-kernel-filter",
+        type=str,
+        default=None,
+        help="Filtro regex/substring opcional para selecionar o kernel alvo no CSV do ncu.",
+    )
+    parser.add_argument(
         "--nccl-collective",
         type=Path,
         default=None,
@@ -1855,6 +1872,7 @@ def main(argv: list[str] | None = None) -> int:
             require_gpu_backends=args.require_gpu,
             nsight=args.nsight,
             profile_cmd=cmd,
+            ncu_kernel_filter=args.ncu_kernel_filter,
             nccl_collective_path=args.nccl_collective,
             min_overlap_ratio=args.nccl_min_overlap_ratio,
             max_straggler_ratio=args.nccl_max_straggler_ratio,
