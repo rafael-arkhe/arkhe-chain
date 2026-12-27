@@ -242,6 +242,7 @@ private:
     // Used for dense core attention and full-context index attention.
     // Precondition: ratio > 0 (enforced via TORCH_CHECK_GT(ratio, 0)).
     static int64_t floor_prefix(int64_t n, int64_t ratio) {
+        TORCH_CHECK_GT(ratio, 0);
         const int64_t blocks = n / ratio;
         return blocks * (n + 1) - ratio * blocks * (blocks + 1) / 2;
     }
@@ -302,6 +303,7 @@ private:
             return decode_kproj_per_row * full.rows();
         int64_t total = 0;
         for (const auto &[ratio, coef] : kproj_terms) {
+            TORCH_CHECK_GT(ratio, 0);
             // Prefill packs completed blocks, keeping one placeholder if none complete.
             const int rows = std::max(1, full.end / ratio - full.begin / ratio);
             total += coef * rows;
