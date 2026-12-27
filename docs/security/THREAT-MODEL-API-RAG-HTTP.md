@@ -1,6 +1,6 @@
 # Threat Model STRIDE — APIs, RAG, Runtime Cognitivo e Superfícies HTTP/IPC
 
-**Status:** Artefato canônico verificado mecanicamente em CI (`ops/multicloud/scripts/check_stride_threat_models.py`).  
+**Status:** Artefato canônico verificado mecanicamente em CI (`ops/multicloud/scripts/check_stride_threat_models.py` + `docs/security/security-boundaries.manifest.json`).  
 **Escopo:** `apps/arkhe-intra`, `apps/arkhe-ask`, `integrations/arkhe-python-runtime` (`arkhe_serving_gateway`), `cognition/arkhe-runtime` (`aaca_operational_seams`, `operational_governance`, `self_modification`, `metacognition/gate.py::SelfReferenceEnvelope`, `inner_probing.py::DeterministicInnerProbeEvaluator`), `cognition/arkhe-metacognition`, `cognition/arkhe-rag`, `orchestration/arkhe-broker-daemon` (`temporal_guard`, `kill_switch.rs::KillSwitchController`), `integration/arkhe-ethercat-types` (`ipc.rs::decode_json_line`), `ops/multicloud/scripts/strict_io.py::strict_json_loads`, `verification/crates/photonic-h5-verifier` (`verify_bundle_json_text` — verificador TCB Rust sem rede Ring 5 H5), `scripts/verify_charge_receipt_v1_h5.py` e `scripts/verify_photonic_receipt_v1_h5.py` (verificadores offline `H5 -> V2` RFC 8785 JCS), `p2p/services/governance-sidecar` (`ipc.rs::SidecarIpcClient`, `policy.rs::GatePolicy`), `packaging/core/crates/arkhe-provenance-mcp`, `integration/arkhe-crm-bridge`, malha mTLS/L7 unificada de `ops/multicloud/charts/arkhe-service` (`cilium-network-policy.yaml` + `service-mesh-mtls.yaml`) e superfícies consumidoras HTTP/IPC/agênticas e de cadeia de suprimentos de modelos em `rafael-arkhe/quadratic-agi` (`arkhe-jules-daemon`, `arkhe-jules-safety-sidecar`, `ContainmentGate`, `BrowserDomTool`, `code_interpreter`, `graph_contract.py::from_dict`, `langgraph_contract.py::strict_json_loads`, `DesktopAction`/`DesktopSandboxPolicy`, `VisionGatewayClient`, `ActionGateCopilotClient`/`SqliteProposalEffectLedger`, `ModelVersionRegistryClient`/`AibomDocument`/`verify_aibom_document` e `anti_pickle_guard::assert_not_pickle_artifact` em `agi-n1-stages`).  
 **Referências relacionadas:** [`docs/AI-SECURITY-CONTROLS.md`](../AI-SECURITY-CONTROLS.md) | [`docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md`](THREAT-MODEL-P2P-ONCHAIN-SIGNER.md)
 
@@ -331,13 +331,15 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
         "cognition/arkhe-runtime/arkhe_runtime/inner_probing.py::DeterministicInnerProbeEvaluator",
         "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py::AgiToAsiTransitionGate",
         "cognition/arkhe-runtime/arkhe_runtime/self_modification.py::DefaultCorrigibilityPostEvaluator",
-        "cognition/arkhe-runtime/arkhe_runtime/metacognition/gate.py::SelfReferenceEnvelope"
+        "cognition/arkhe-runtime/arkhe_runtime/metacognition/gate.py::SelfReferenceEnvelope",
+        "orchestration/arkhe-broker-daemon/src/kill_switch.rs::KillSwitchController"
       ],
       "verification_test": [
         "cognition/arkhe-runtime/tests/test_aaca_operational_seams_consumer.py::test_action_gate_client_enforces_seam_s5_fail_closed_before_executor",
         "cognition/arkhe-runtime/tests/test_aaca_operational_seams_consumer.py::test_operational_governance_rejects_action_without_aaca_receipt_and_reconciles_effect_ledger",
         "cognition/arkhe-runtime/tests/test_inner_probing_consumer.py::test_action_gate_triggers_hold_on_anomalous_circuit_activation",
         "cognition/arkhe-runtime/tests/test_inner_probing_consumer.py::test_inner_probing_evaluator_rejects_anomalies_bounds_and_invalid_digests",
+        "orchestration/arkhe-broker-daemon/tests/daemon_isolation_e2e.rs::unix_socket_peercred_kill_switch_preempts_in_flight_to_uncertain",
         "cognition/arkhe-runtime/tests/test_operational_governance.py::test_agi_to_asi_transition_gate_reverts_on_any_missing_precondition",
         "cognition/arkhe-runtime/tests/test_operational_governance.py::test_agi_to_asi_transition_gate_forbids_stage_skipping",
         "cognition/arkhe-runtime/tests/test_operational_governance.py::test_issue_capability_token_blocks_l7_l10_when_agi_to_asi_preconditions_incomplete",

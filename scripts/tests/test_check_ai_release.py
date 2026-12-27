@@ -285,8 +285,14 @@ class AdversarialScorerAndReleaseGateTests(unittest.TestCase):
                     "import sys; "
                     f"sys.path.insert(0, {str(ROOT / 'scripts')!r}); "
                     "import behavioral_redteam as br; "
-                    "assert callable(br._LOCALIZE_RISK_STEP); "
-                    "assert br._LOCALIZE_RISK_STEP.__module__ == "
+                    "assert not any("
+                    "m == 'arkhe_runtime' or m.startswith('arkhe_runtime.') "
+                    "for m in sys.modules"
+                    "), 'import behavioral_redteam não deve carregar arkhe_runtime'; "
+                    "loc = br.get_trajectory_localizer(); "
+                    "assert callable(loc); "
+                    "assert loc is br.get_trajectory_localizer(); "
+                    "assert loc.__module__ == "
                     "'arkhe_runtime.eval_harness.trajectory_claim_registry'"
                 ),
             ],

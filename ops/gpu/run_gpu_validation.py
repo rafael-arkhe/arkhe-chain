@@ -19,7 +19,7 @@ import shutil
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -37,11 +37,51 @@ REQUIRED_MANIFEST_KEYS = (
     "benchmarks",
     "epistemic_limits",
 )
+ALLOWED_MANIFEST_KEYS = frozenset((*REQUIRED_MANIFEST_KEYS, "model_pin_ref"))
+ALLOWED_BUDGET_KEYS = frozenset(
+    (
+        "max_tokens",
+        "output_cap",
+        "max_wall_clock_seconds",
+        "max_tool_calls",
+    )
+)
+ALLOWED_EPISTEMIC_LIMITS_KEYS = frozenset(
+    (
+        "capability_demonstrated",
+        "agi_established",
+        "requires_independent_external_review",
+    )
+)
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ValidationError(RuntimeError):
     """Erro fail-closed emitido durante validacao de manifesto, hardware ou modelo."""
+
+
+def _reject_non_finite_constant(value: str) -> Any:
+    raise ValidationError(f"valor JSON nao finito: {value}")
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValidationError(f"chave JSON duplicada: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def parse_strict_json(raw: str) -> Any:
+    try:
+        return json.loads(
+            raw,
+            parse_constant=_reject_non_finite_constant,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValidationError(f"manifesto JSON invalido: {exc}") from exc
 
 
 def sha256_file(path: Path) -> str:
@@ -61,12 +101,12 @@ def load_strict_manifest(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise ValidationError(f"manifesto nao encontrado: {path}")
     raw = path.read_text(encoding="utf-8")
-    try:
-        data = json.loads(raw, parse_constant=lambda x: (_ for _ in ()).throw(ValidationError(f"valor JSON nao finito: {x}")))
-    except json.JSONDecodeError as exc:
-        raise ValidationError(f"manifesto JSON invalido: {exc}") from exc
+    data = parse_strict_json(raw)
     if not isinstance(data, dict):
         raise ValidationError("manifesto deve ser um objeto JSON")
+    unknown = sorted(set(data) - ALLOWED_MANIFEST_KEYS)
+    if unknown:
+        raise ValidationError(f"campos desconhecidos no manifesto: {unknown}")
     missing = [k for k in REQUIRED_MANIFEST_KEYS if k not in data]
     if missing:
         raise ValidationError(f"campos obrigatorios ausentes no manifesto: {missing}")
@@ -83,6 +123,9 @@ def load_strict_manifest(path: Path) -> dict[str, Any]:
     budget = data["budget"]
     if not isinstance(budget, dict):
         raise ValidationError("budget deve ser um objeto JSON")
+    unknown_budget = sorted(set(budget) - ALLOWED_BUDGET_KEYS)
+    if unknown_budget:
+        raise ValidationError(f"campos desconhecidos em budget: {unknown_budget}")
     for key in ("max_tokens", "output_cap", "max_wall_clock_seconds"):
         val = budget.get(key)
         if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
@@ -90,7 +133,12 @@ def load_strict_manifest(path: Path) -> dict[str, Any]:
     if budget["output_cap"] > budget["max_tokens"]:
         raise ValidationError("budget.output_cap nao pode exceder budget.max_tokens")
     ep = data["epistemic_limits"]
-    if not isinstance(ep, dict) or ep.get("agi_established") is not False:
+    if not isinstance(ep, dict):
+        raise ValidationError("epistemic_limits deve ser um objeto JSON")
+    unknown_ep = sorted(set(ep) - ALLOWED_EPISTEMIC_LIMITS_KEYS)
+    if unknown_ep:
+        raise ValidationError(f"campos desconhecidos em epistemic_limits: {unknown_ep}")
+    if ep.get("agi_established") is not False:
         raise ValidationError("epistemic_limits.agi_established deve ser false neste runner")
     return data
 
@@ -153,7 +201,7 @@ def collect_environment(output_dir: Path) -> dict[str, Any]:
         git_sha = "UNKNOWN"
     return {
         "schema": "arkhe-gpu-environment/v1",
-        "collected_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "collected_at_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git_commit": git_sha,
         "platform": platform.platform(),
         "python_version": platform.python_version(),
