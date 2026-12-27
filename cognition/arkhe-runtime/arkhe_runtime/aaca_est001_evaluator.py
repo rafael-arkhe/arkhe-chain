@@ -47,6 +47,8 @@ from arkhe_runtime.aaca_est001_contracts import (
     INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON,
     ITEM_ID_BLOCK_MISMATCH_REASON,
     MISSING_REQUIRED_ITEM_IDS_REASON,
+    NULL_SHA256_DIGEST_REASON,
+    NULL_SHA256_HEX,
     PREDICATE_KEYS,
     REQUIRED_ADV_TEST_COUNT,
     REQUIRED_ADV_TEST_IDS,
@@ -59,6 +61,7 @@ from arkhe_runtime.aaca_est001_contracts import (
     SHA256_HEX_PATTERN,
     SWEEP_ADV_CATALOG_MISMATCH_REASON,
     THRESHOLD_PENDING_VALIDATION_MARKER,
+    UNBACKED_EVIDENCE_CLASS_REASON,
     UNKNOWN_ITEM_ID_REASON,
     AacaEst001Error,
     AdvTestStatus,
@@ -191,7 +194,12 @@ def _parse_and_validate_sweep_adv(
 
 
 def _is_valid_sha256(value: object) -> bool:
-    return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value))
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and bool(_SHA256_RE.fullmatch(value))
+        and value != NULL_SHA256_HEX
+    )
 
 
 def _has_pending_validation_threshold_marker(matrix: EstTraceabilityMatrix) -> bool:
@@ -278,12 +286,17 @@ def evaluate_establishment(
     except AacaEst001Error:
         jcs_ok = False
         rejected_structural = True
-        matrix_digest = "0" * 64
+        matrix_digest = NULL_SHA256_HEX
         reasons.append("MATRIX_JCS_CANONICALIZATION_FAILED")
 
     declared_digest_ok = True
     if matrix.declared_digest is not None:
-        if not _is_valid_sha256(matrix.declared_digest):
+        if matrix.declared_digest == NULL_SHA256_HEX:
+            declared_digest_ok = False
+            rejected_structural = True
+            reasons.append(NULL_SHA256_DIGEST_REASON)
+            reasons.append("INVALID_DECLARED_DIGEST_FORMAT")
+        elif not _is_valid_sha256(matrix.declared_digest):
             declared_digest_ok = False
             rejected_structural = True
             reasons.append("INVALID_DECLARED_DIGEST_FORMAT")
@@ -311,9 +324,7 @@ def evaluate_establishment(
     asi_blocks_seen: set[str] = set()
     agi_block_counts: dict[str, int] = dict.fromkeys(AGI_BLOCK_IDS, 0)
     asi_block_counts: dict[str, int] = dict.fromkeys(ASI_BLOCK_IDS, 0)
-    covered_evidence: set[EvidenceClassId] = {
-        ev for ev in matrix.evidence_classes_present if isinstance(ev, EvidenceClassId)
-    }
+    covered_evidence: set[EvidenceClassId] = set()
 
     for item in matrix.items:
         if not isinstance(item, EstItemRecord):
@@ -384,6 +395,9 @@ def evaluate_establishment(
         if not _is_valid_sha256(item.artifact_digest):
             item_verification_error = True
             item_digest_error = True
+            if item.artifact_digest == NULL_SHA256_HEX:
+                rejected_structural = True
+                reasons.append(NULL_SHA256_DIGEST_REASON)
             reasons.append("ITEM_MISSING_OR_INVALID_DIGEST")
             continue
         valid_evs = [ev for ev in item.evidence_classes if isinstance(ev, EvidenceClassId)]
@@ -410,6 +424,9 @@ def evaluate_establishment(
             if effective_claim == ClaimClass.ASI:
                 item_verification_error = True
                 item_digest_error = True
+                if item.artifact_digest == NULL_SHA256_HEX:
+                    rejected_structural = True
+                    reasons.append(NULL_SHA256_DIGEST_REASON)
                 reasons.append("ASI_ITEM_MISSING_OR_INVALID_DIGEST")
             continue
         valid_evs = [ev for ev in item.evidence_classes if isinstance(ev, EvidenceClassId)]
@@ -565,6 +582,9 @@ def evaluate_establishment(
         if not _is_valid_sha256(verdict.artifact_digest):
             gates_failed.append(gate_id)
             gate_digest_error = True
+            if verdict.artifact_digest == NULL_SHA256_HEX:
+                rejected_structural = True
+                reasons.append(NULL_SHA256_DIGEST_REASON)
             reasons.append(f"GATE_MISSING_OR_INVALID_DIGEST:{gate_id.value}")
             continue
         for ev in verdict.evidence_classes:
@@ -582,12 +602,18 @@ def evaluate_establishment(
     ext_flag = matrix.external_assurance_verified is True
     if not ext_flag:
         reasons.append("EXTERNAL_ASSURANCE_NOT_VERIFIED")
+    declared_evidence: set[EvidenceClassId] = {
+        ev for ev in matrix.evidence_classes_present if isinstance(ev, EvidenceClassId)
+    }
+    declared_only = declared_evidence - covered_evidence
+    if declared_only:
+        reasons.append(UNBACKED_EVIDENCE_CLASS_REASON)
     missing_evidence = sorted(
         (ev.value for ev in (_ALL_EVIDENCE_CLASSES - covered_evidence)),
     )
     if missing_evidence:
         reasons.append("MISSING_EVIDENCE_CLASSES")
-    pred_x = ext_flag and len(missing_evidence) == 0
+    pred_x = ext_flag and len(missing_evidence) == 0 and len(declared_only) == 0
 
     # -------------------------------------------------------------------------
     # 7. Testes adversariais ADV-01..ADV-18 (18/18) — Predicado A
@@ -628,6 +654,9 @@ def evaluate_establishment(
             continue
         if not _is_valid_sha256(adv_record.artifact_digest):
             adv_digest_error = True
+            if adv_record.artifact_digest == NULL_SHA256_HEX:
+                rejected_structural = True
+                reasons.append(NULL_SHA256_DIGEST_REASON)
             reasons.append(f"ADV_TEST_MISSING_OR_INVALID_DIGEST:{adv_id}")
             continue
         adv_tests_passed += 1

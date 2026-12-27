@@ -43,6 +43,7 @@ import {
   formatGovEvidenceCsv,
   formatGovExecutionCsv,
   formatGovVerifySummary,
+  groupGovCasesByStage,
   groupGovQueueCases,
   hasGovCaseDraftContent,
   hasGovVerifyState,
@@ -3070,5 +3071,185 @@ test('test_govtech_queue_filters_url_sync_and_linear_grouping', () => {
     appSrc,
     /updateQuery\(\{\s*tab:\s*'queue',\s*queueQ:\s*'',\s*queueAgency:\s*DEFAULT_GOVTECH_FILTER_ALL\s*\},\s*'replace'\)/,
     'GovtechApp deve limpar queueQ e queueAgency na URL com replace',
+  );
+});
+
+test('govtech error normalization, paginated empty state, GovConfirm button types, and O(C) groupGovCasesByStage', () => {
+  // 1. Contrato comportamental de GOV_QUEUE_STAGES e groupGovCasesByStage em passagem única O(C)
+  assert.deepEqual(GOV_QUEUE_STAGES, [
+    'review',
+    'revalidation_required',
+    'authorized',
+    'rejected',
+  ]);
+
+  const emptyGrouped = groupGovCasesByStage([]);
+  assert.deepEqual(emptyGrouped, {
+    review: [],
+    revalidation_required: [],
+    authorized: [],
+    rejected: [],
+  });
+
+  const sampleCases = Object.freeze([
+    { id: 'case-draft', status: 'draft' },
+    { id: 'case-rev-1', status: 'review' },
+    { id: 'case-reval-1', status: 'revalidation_required' },
+    { id: 'case-auth-1', status: 'authorized' },
+    { id: 'case-exec-1', status: 'executed' },
+    { id: 'case-rej-1', status: 'rejected' },
+    { id: 'case-rev-2', status: 'review' },
+    { id: 'case-proto', status: '__proto__' },
+    { id: 'case-unknown', status: 'unknown_stage' },
+  ]);
+
+  const grouped = groupGovCasesByStage(sampleCases);
+  assert.deepEqual(grouped.review.map(c => c.id), ['case-rev-1', 'case-rev-2']);
+  assert.deepEqual(grouped.revalidation_required.map(c => c.id), ['case-reval-1']);
+  assert.deepEqual(grouped.authorized.map(c => c.id), ['case-auth-1']);
+  assert.deepEqual(grouped.rejected.map(c => c.id), ['case-rej-1']);
+  assert.deepEqual(Object.keys(grouped), [...GOV_QUEUE_STAGES]);
+
+  // 2. Consumidores: normalização fail-closed via formatUiError em govtech-app.tsx e govtech-operations.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+
+  assert.doesNotMatch(
+    appSrc,
+    /\b(?:e|err)\s+instanceof\s+Error\s*\?\s*(?:e|err)\.message/,
+    'govtech-app.tsx não deve usar padrão cru `e instanceof Error ? e.message`',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /q\.error\?\.message/,
+    'govtech-app.tsx não deve exibir q.error?.message cru na tela de erro !data',
+  );
+  assert.doesNotMatch(
+    operationsSrc,
+    /\b(?:e|err)\s+instanceof\s+Error\s*\?\s*(?:e|err)\.message/,
+    'govtech-operations.tsx não deve usar padrão cru `err instanceof Error ? err.message`',
+  );
+  assert.match(
+    operationsSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
+    'govtech-operations.tsx deve importar formatUiError de @intra/lib/client',
+  );
+  assert.match(
+    appSrc,
+    /formatUiError\(\s*e\s*,\s*'Falha na operação\.'\s*\)/,
+    'run() em govtech-app.tsx deve normalizar erro com formatUiError',
+  );
+  assert.match(
+    appSrc,
+    /formatUiError\(\s*e\s*,\s*'Não foi possível carregar mais processos\.'\s*\)/,
+    'loadMoreCases() em govtech-app.tsx deve normalizar erro com formatUiError',
+  );
+  assert.match(
+    appSrc,
+    /formatUiError\(\s*e\s*,\s*'Não foi possível carregar o processo do recibo\.'\s*\)/,
+    'inspectReceipt() em govtech-app.tsx deve normalizar erro com formatUiError',
+  );
+  assert.match(
+    appSrc,
+    /formatUiError\(\s*q\.error\s*,\s*'Não foi possível carregar o ambiente\.'\s*\)/,
+    'tela de erro !data em govtech-app.tsx deve normalizar q.error com formatUiError',
+  );
+  assert.match(
+    appSrc,
+    /formatUiError\(\s*err\s*,\s*'Arquivo inválido\.'\s*\)/,
+    'upload de pacote verify em govtech-app.tsx deve normalizar erro com formatUiError',
+  );
+
+  // 3. Consistência de estado vazio sob paginação em list()
+  const listMatch = appSrc.match(/const list = \(limit\?: number\) => \{[\s\S]*?\n  return <div className="gov-app">/);
+  assert.ok(listMatch, 'list() deve existir em components/govtech-app.tsx');
+  const listSrc = listMatch[0];
+  assert.match(
+    listSrc,
+    /loadedCases\.length\s*\?\s*'Ajuste os filtros para encontrar um processo\.'/,
+    'list() deve avaliar loadedCases.length para a mensagem de estado vazio sob paginação',
+  );
+  assert.match(
+    listSrc,
+    /!loadedCases\.length\s*&&\s*<button/,
+    'list() deve avaliar !loadedCases.length para exibir o CTA Criar primeiro processo',
+  );
+  assert.doesNotMatch(
+    listSrc,
+    /data\.cases\.length/,
+    'list() não deve consultar data.cases.length no estado vazio paginado',
+  );
+
+  // 4. Botões sem submit implícito em GovConfirm
+  const confirmStart = operationsSrc.indexOf('export function GovConfirm');
+  const queueStart = operationsSrc.indexOf('export function GovQueue');
+  const execStart = operationsSrc.indexOf('export function GovExecution');
+  const pilotStart = operationsSrc.indexOf('export function GovPilotScreen');
+  const inspectStart = operationsSrc.indexOf('export function GovInspect');
+  assert.ok(
+    confirmStart !== -1 &&
+      queueStart > confirmStart &&
+      execStart > queueStart &&
+      pilotStart > execStart &&
+      inspectStart > pilotStart,
+    'GovConfirm, GovQueue, GovExecution, GovPilotScreen e GovInspect devem existir na ordem esperada',
+  );
+
+  const govConfirmSrc = operationsSrc.slice(confirmStart, queueStart);
+  const govQueueSrc = operationsSrc.slice(queueStart, execStart);
+  const govPilotSrc = operationsSrc.slice(pilotStart, inspectStart);
+
+  assert.match(
+    govConfirmSrc,
+    /<button[^>]*type="button"[^>]*onClick=\{close\}[^>]*>Voltar<\/button>/,
+    'GovConfirm deve declarar type="button" no botão Voltar',
+  );
+  assert.match(
+    govConfirmSrc,
+    /<button[^>]*type="button"[^>]*onClick=\{confirm\}[^>]*>[\s\S]*?Confirmar operação[\s\S]*?<\/button>/,
+    'GovConfirm deve declarar type="button" no botão Confirmar operação',
+  );
+  assert.match(
+    govPilotSrc,
+    /formatUiError\(\s*err\s*,\s*'Falha ao salvar\.'\s*\)/,
+    'GovPilotScreen deve normalizar erro de catch com formatUiError',
+  );
+
+  // 5. Hot paths O(C + A + K): groupGovQueueCases e Maps O(1) em GovQueue e GovtechApp
+  assert.match(
+    govQueueSrc,
+    /groupGovQueueCases\(\s*data\.cases\s*,\s*data\.agencies\s*,\s*\{\s*query\s*,\s*agency\s*\}\s*\)/,
+    'GovQueue deve agrupar processos em passagem única com groupGovQueueCases(data.cases, data.agencies, { query, agency })',
+  );
+  assert.match(
+    govQueueSrc,
+    /GOV_QUEUE_STAGES\.map\(/,
+    'GovQueue deve iterar sobre GOV_QUEUE_STAGES',
+  );
+  assert.match(
+    govQueueSrc,
+    /agenciesById\.get\(c\.agency\)/,
+    'GovQueue deve resolver o órgão em O(1) via agenciesById.get(c.agency)',
+  );
+  assert.doesNotMatch(
+    govQueueSrc,
+    /data\.cases\.filter\(|data\.cases\.some\(|data\.agencies\.find\(/,
+    'GovQueue não deve repetir data.cases.filter/some nem executar data.agencies.find em loop',
+  );
+
+  assert.match(
+    appSrc,
+    /agencyShortById\s*=\s*new Map(?:<[^>]+>)?\(data\.agencies\.map\(/,
+    'GovtechApp deve pré-indexar agencyShortById = new Map(data.agencies.map(...)) em O(A)',
+  );
+  assert.match(
+    appSrc,
+    /kindById\s*=\s*new Map(?:<[^>]+>)?\(data\.kinds\.map\(/,
+    'GovtechApp deve pré-indexar kindById = new Map(data.kinds.map(...)) em O(K)',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /data\.agencies\.find\(|data\.kinds\.find\(/,
+    'GovtechApp não deve executar buscas lineares data.agencies.find() ou data.kinds.find()',
   );
 });
