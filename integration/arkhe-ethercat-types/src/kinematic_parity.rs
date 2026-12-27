@@ -399,11 +399,19 @@ impl KinematicModelSpec {
                             "inertial/@mass",
                             ModelFormat::Mjcf,
                         )?;
-                        let diag = parse_vec3(
-                            &require_attr(&attrs, "diaginertia", "inertial", ModelFormat::Mjcf)?,
-                            "inertial/@diaginertia",
-                            ModelFormat::Mjcf,
-                        )?;
+                        let diag = if let Some(raw_diag) = attrs.get("diaginertia") {
+                            parse_vec3(raw_diag, "inertial/@diaginertia", ModelFormat::Mjcf)?
+                        } else if let Some(raw_full) = attrs.get("fullinertia") {
+                            let full =
+                                parse_vec6(raw_full, "inertial/@fullinertia", ModelFormat::Mjcf)?;
+                            [full[0], full[1], full[2]]
+                        } else {
+                            return Err(ParityViolation::ParseError {
+                                format: ModelFormat::Mjcf,
+                                detail: "atributo obrigatório 'diaginertia' ou 'fullinertia' ausente em <inertial>"
+                                    .to_string(),
+                            });
+                        };
                         if let Some(frame) = body_stack.last_mut() {
                             frame.mass_kg = Some(mass);
                             frame.diagonal_inertia_kg_m2 = Some(diag);
@@ -1205,6 +1213,24 @@ fn parse_vec3(raw: &str, field: &str, format: ModelFormat) -> Result<[f64; 3], P
     ])
 }
 
+fn parse_vec6(raw: &str, field: &str, format: ModelFormat) -> Result<[f64; 6], ParityViolation> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 6 {
+        return Err(ParityViolation::ParseError {
+            format,
+            detail: format!("esperado vetor de 6 componentes em {field}, encontrado '{raw}'"),
+        });
+    }
+    Ok([
+        parse_f64(parts[0], field, format)?,
+        parse_f64(parts[1], field, format)?,
+        parse_f64(parts[2], field, format)?,
+        parse_f64(parts[3], field, format)?,
+        parse_f64(parts[4], field, format)?,
+        parse_f64(parts[5], field, format)?,
+    ])
+}
+
 struct UrdfLinkBuilder {
     name: String,
     mass_kg: Option<f64>,
@@ -1362,8 +1388,8 @@ mod tests {
     #[test]
     fn tampered_axis_triggers_axis_mismatch() {
         let tampered_mjcf = CANONICAL_HUMANOID_33DOF_MJCF.replacen(
-            r#"<joint name="left_knee_pitch" type="hinge" axis="0 1 0""#,
-            r#"<joint name="left_knee_pitch" type="hinge" axis="1 0 0""#,
+            r#"<joint name="left_knee_pitch" type="hinge" axis="0.000000 1.000000 0.000000""#,
+            r#"<joint name="left_knee_pitch" type="hinge" axis="1.000000 0.000000 0.000000""#,
             1,
         );
         assert_ne!(tampered_mjcf, CANONICAL_HUMANOID_33DOF_MJCF);
@@ -1382,7 +1408,7 @@ mod tests {
     #[test]
     fn non_positive_mass_is_rejected_fail_closed() {
         let tampered_urdf = CANONICAL_HUMANOID_33DOF_URDF.replacen(
-            r#"<mass value="1.000000"/>"#,
+            r#"<mass value="4.000000"/>"#,
             r#"<mass value="0.000000"/>"#,
             1,
         );

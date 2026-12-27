@@ -12,7 +12,6 @@ pub mod ring;
 pub mod sdo;
 pub mod sim_to_real;
 pub mod telemetry;
-pub mod urdf;
 
 pub use actuators::{
     ActuatorGroup, ActuatorMap, JointCommand, JointFeedback, JointId, JointLimits, JointSpec,
@@ -39,9 +38,11 @@ pub use kinematic_parity::{
     CANONICAL_URDF_REL_PATH,
 };
 pub use kinematics::{
-    CollisionEnvelope, CollisionGeometry, HumanoidModelValidator, InertiaTensor, InertialSpec,
-    JointKinematicSpec, KinematicJointType, KinematicModel33Dof, LinkSpec, ModelValidationError,
-    CANONICAL_LINK_COUNT, CANONICAL_MODEL_NAME, CANONICAL_ROOT_LINK, LIMIT_PARITY_EPSILON,
+    export_humanoid_33dof_actuator_map_json, export_humanoid_33dof_mjcf,
+    export_humanoid_33dof_urdf, CollisionEnvelope, CollisionGeometry, HumanoidModelValidator,
+    InertiaTensor, InertialSpec, JointKinematicSpec, KinematicExportConfig, KinematicJointType,
+    KinematicModel33Dof, LinkSpec, ModelValidationError, CANONICAL_LINK_COUNT,
+    CANONICAL_MODEL_NAME, CANONICAL_ROOT_LINK, LIMIT_PARITY_EPSILON,
 };
 pub use ring::{
     reconcile_domain_ring_cycle, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle,
@@ -69,9 +70,6 @@ pub use telemetry::{
     MCAP_PROFILE_ROBOTICS, MCAP_SCHEMA_ENCODING_JSONSCHEMA, NOMINAL_CYCLE_PERIOD_US,
     SCHEMA_ARKHE_SAFETY_STATE, SCHEMA_FOXGLOVE_IMU, SCHEMA_FOXGLOVE_JOINT_STATES, TOPIC_IMU,
     TOPIC_JOINT_STATES, TOPIC_SAFETY_STATE,
-};
-pub use urdf::{
-    export_humanoid_33dof_actuator_map_json, export_humanoid_33dof_urdf, KinematicExportConfig,
 };
 
 #[cfg(test)]
