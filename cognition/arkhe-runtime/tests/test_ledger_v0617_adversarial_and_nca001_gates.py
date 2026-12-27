@@ -53,6 +53,7 @@ from arkhe_runtime.ledger_v0616 import (
     NCA001SignedGateReport,
     PrincipalSigner,
     ProjectionV0616,
+    V0617ManifestVerificationResult,
     activate_reserved_ledger,
     apply_event_semantic,
     approval_op_journal_path,
@@ -76,6 +77,7 @@ from arkhe_runtime.ledger_v0616 import (
     write_append_fsync,
     write_atomic_exclusive_link,
     write_atomic_replace,
+    write_v0617_sha256_manifest,
 )
 from arkhe_runtime.ledger_v0616 import crypto_and_locks_v0616 as cl_mod
 from arkhe_runtime.ledger_v0616 import domain_semantics_v0616 as ds_mod
@@ -1073,6 +1075,96 @@ def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
                     output_dir=nca_ws,
                     requested_promotion=restricted,
                 )
+
+
+def test_verify_v0617_manifest_rejects_parent_traversal_and_symlinks(tmp_path: Path) -> None:
+    """Guardrail Mecânico 1: bloqueia `../`, caminhos absolutos, symlinks, duplicatas e
+    digests fora de `is_hex64`, registrando arquivos extras como `unmanifested_files`/`warnings`."""
+    outside_file = tmp_path / "outside_secret.txt"
+    outside_file.write_text("segredo-fora-da-raiz\n", encoding="utf-8")
+    outside_hex = sha256_bytes(outside_file.read_bytes())
+
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+    ok_file = evidence_dir / "report.json"
+    ok_file.write_text('{"status":"ok"}\n', encoding="utf-8")
+    ok_hex = sha256_bytes(ok_file.read_bytes())
+
+    # 1. Manifesto válido retorna V0617ManifestVerificationResult sem arquivos não manifestados
+    write_v0617_sha256_manifest(str(evidence_dir))
+    clean_res = verify_v0617_sha256_manifest(str(evidence_dir))
+    assert isinstance(clean_res, V0617ManifestVerificationResult)
+    assert clean_res["report.json"] == ok_hex
+    assert clean_res.verified_files == {"report.json": ok_hex}
+    assert clean_res.unmanifested_files == ()
+    assert clean_res.warnings == ()
+
+    mf_path = evidence_dir / "MANIFEST.sha256"
+
+    # 2. Path traversal com `../` (escapando da raiz e também interno `sub/../`) deve falhar fechado
+    mf_path.write_text(f"{outside_hex}  ../outside_secret.txt\n", encoding="utf-8")
+    with pytest.raises(IntegrityError, match="V0617_MANIFEST_PARENT_TRAVERSAL"):
+        verify_v0617_sha256_manifest(str(evidence_dir))
+
+    mf_path.write_text(f"{ok_hex}  sub/../report.json\n", encoding="utf-8")
+    with pytest.raises(IntegrityError, match="V0617_MANIFEST_PARENT_TRAVERSAL"):
+        verify_v0617_sha256_manifest(str(evidence_dir))
+
+    # 3. Caminho absoluto no manifesto deve falhar fechado
+    mf_path.write_text(f"{outside_hex}  {outside_file}\n", encoding="utf-8")
+    with pytest.raises(IntegrityError, match="V0617_MANIFEST_ABSOLUTE_PATH_REJECTED"):
+        verify_v0617_sha256_manifest(str(evidence_dir))
+
+    # 4. Symlink de arquivo e symlink em diretório ancestral devem falhar fechado
+    file_link = evidence_dir / "linked_report.json"
+    file_link.symlink_to(outside_file)
+    mf_path.write_text(f"{outside_hex}  linked_report.json\n", encoding="utf-8")
+    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+        verify_v0617_sha256_manifest(str(evidence_dir))
+    file_link.unlink()
+
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    nested_outside = outside_dir / "nested.txt"
+    nested_outside.write_text("fora\n", encoding="utf-8")
+    nested_hex = sha256_bytes(nested_outside.read_bytes())
+    dir_link = evidence_dir / "symdir"
+    dir_link.symlink_to(outside_dir)
+    mf_path.write_text(f"{nested_hex}  symdir/nested.txt\n", encoding="utf-8")
+    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+        verify_v0617_sha256_manifest(str(evidence_dir))
+    dir_link.unlink()
+
+    # 5. Entradas duplicadas (exatas e normalizadas `./`) devem falhar fechado
+    mf_path.write_text(
+        f"{ok_hex}  report.json\n{ok_hex}  report.json\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(IntegrityError, match="V0617_MANIFEST_DUPLICATE_ENTRY"):
+        verify_v0617_sha256_manifest(str(evidence_dir))
+
+    mf_path.write_text(
+        f"{ok_hex}  report.json\n{ok_hex}  ./report.json\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(IntegrityError, match="V0617_MANIFEST_DUPLICATE_ENTRY"):
+        verify_v0617_sha256_manifest(str(evidence_dir))
+
+    # 6. Digests inválidos fora de `is_hex64` (curto, maiúsculo, não-hex) devem falhar fechado
+    for bad_hex in ("abc123", ok_hex.upper(), "z" * 64):
+        mf_path.write_text(f"{bad_hex}  report.json\n", encoding="utf-8")
+        with pytest.raises(IntegrityError, match="V0617_MANIFEST_INVALID_HEX64"):
+            verify_v0617_sha256_manifest(str(evidence_dir))
+
+    # 7. Arquivo extra não manifestado gera aviso em `unmanifested_files`/`warnings` sem falha dura
+    mf_path.write_text(f"{ok_hex}  report.json\n", encoding="utf-8")
+    extra_file = evidence_dir / "legacy_extra.tmp"
+    extra_file.write_text("arquivo-legado-nao-manifestado\n", encoding="utf-8")
+    warn_res = verify_v0617_sha256_manifest(str(evidence_dir))
+    assert warn_res.verified_files == {"report.json": ok_hex}
+    assert warn_res.unmanifested_files == ("legacy_extra.tmp",)
+    assert warn_res.warnings == ("V0617_MANIFEST_UNMANIFESTED_FILE (legacy_extra.tmp)",)
+    assert warn_res.to_dict()["unmanifested_files"] == ["legacy_extra.tmp"]
 
 
 def run_v0617_evidence_bundle(output_dir: str) -> dict[str, Any]:
