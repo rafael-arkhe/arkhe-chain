@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -98,6 +99,21 @@ LEGACY_EPISTEMIC_EXEMPT_ADRS: frozenset[str] = frozenset(
 )
 
 
+# Mapeamento canônico entre os 9 ADRs selados em MANIFEST.sha256 (ADR-022..030)
+# e seus documentos complementares em docs/selados/ contendo os addenda epistêmicos.
+SEALED_ADR_COMPANION_DOCS: dict[str, str] = {
+    "docs/adr/ADR-022-append-only-via-revoke-and-trigger.md": "docs/selados/storage-sql.md",
+    "docs/adr/ADR-023-runtime-role-nosuperuser-nobypassrls.md": "docs/selados/storage-sql.md",
+    "docs/adr/ADR-024-partitioning-deferred.md": "docs/selados/storage-sql.md",
+    "docs/adr/ADR-025-mmr-checkpoint.md": "docs/selados/storage-sql.md",
+    "docs/adr/ADR-026-cqrs-materialized-views.md": "docs/selados/storage-sql.md",
+    "docs/adr/ADR-027-mcp-as-primary-surface.md": "docs/selados/verification-docs.md",
+    "docs/adr/ADR-028-cosign-as-container-bridge.md": "docs/selados/verification-docs.md",
+    "docs/adr/ADR-029-wormgraph-as-substrate.md": "docs/selados/verification-docs.md",
+    "docs/adr/ADR-030-golden-vectors-independence.md": "docs/selados/verification-docs.md",
+}
+
+
 @dataclass(frozen=True)
 class AdrEpistemicResult:
     """Resultado da avaliação epistêmica de um único arquivo ADR."""
@@ -107,9 +123,12 @@ class AdrEpistemicResult:
     is_stub: bool
     missing_clauses: tuple[str, ...]
     empty_clauses: tuple[str, ...]
+    companion_path: str | None = None
 
     @property
     def is_complete(self) -> bool:
+        if self.companion_path is not None:
+            return not self.missing_clauses and not self.empty_clauses
         return not self.is_stub and not self.missing_clauses and not self.empty_clauses
 
 
@@ -171,6 +190,12 @@ def _has_substantive_content(body: str) -> bool:
     ]
     joined = " ".join(part for part in substantive_chars if part)
     return len(joined) >= 10
+
+
+def extract_sealed_adr_addendum(companion_text: str, adr_id: str) -> str | None:
+    """Extrai a subseção de addendum epistêmico de um ADR selado no guia complementar."""
+    _ = (companion_text, adr_id)
+    return None
 
 
 def evaluate_adr_epistemic(rel_path: str, text: str) -> AdrEpistemicResult:
@@ -240,12 +265,14 @@ def check_adr_epistemic(
     adr_dir: str = ADR_DIR_REL_PATH,
     template_path: str | None = ADR_TEMPLATE_REL_PATH,
     legacy_exempt: frozenset[str] = LEGACY_EPISTEMIC_EXEMPT_ADRS,
+    sealed_companion_docs: Mapping[str, str] | None = None,
     changed_files: frozenset[str] = frozenset(),
     max_stubs: int | None = DEFAULT_MAX_STUBS,
     max_incomplete: int | None = DEFAULT_MAX_INCOMPLETE,
     allow_empty: bool = False,
 ) -> AdrEpistemicReport:
     """Executa a validação ratchet de completude epistêmica sobre um diretório de ADRs."""
+    _ = sealed_companion_docs
     root_resolved = Path(root).resolve()
     errors: list[str] = []
 
