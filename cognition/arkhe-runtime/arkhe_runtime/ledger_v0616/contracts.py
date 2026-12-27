@@ -74,6 +74,82 @@ ANCHOR_STATUSES = frozenset(
 )
 BRANCH_B_RESUMABLE_APPROVAL_PHASES = frozenset({"JOURNAL_RECORDED", "APPROVAL_PUBLISHED"})
 
+# ---------------------------------------------------------------------------
+# Matriz fechada de pré-condições de recuperação (P0-01) e pós-condições
+# do ramo APPROVED em resume_from_recovery() (P0-04)
+# ---------------------------------------------------------------------------
+
+QUARANTINE_ALLOWED_SOURCE_STATUSES = frozenset(
+    {
+        "REGISTERED_CLEAN",
+        "CLEAN_VERIFIED",
+        "APPROVED",
+    }
+)
+QUARANTINE_BLOCKED_SOURCE_STATUSES = frozenset(
+    {
+        "RESERVED",
+        "PENDING",
+        "QUARANTINED_SUPERSEDED",
+    }
+)
+
+# Códigos de falha fail-closed (P0-01 / P0-04)
+SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR = "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR"
+APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH = "APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH"
+
+
+@dataclass(frozen=True)
+class SourceRecoveryPreconditionResult:
+    """Resultado imutável da validação fail-closed de pré-condições de origem (P0-01).
+
+    Matriz fechada de pré-condições de `quarantine_and_recover_segment()` (P0-01),
+    validada integralmente ANTES da criação de `.recovery_op.json` ou da cópia de quarentena:
+      1. Status de origem no anchor:
+         - Permitidos para nova operação: `REGISTERED_CLEAN`, `CLEAN_VERIFIED`, `APPROVED`.
+         - Bloqueados explicitamente: `RESERVED`, `PENDING`, `QUARANTINED_SUPERSEDED`
+           (exceto retomada idempotente de crash com `.recovery_op.json` existente em
+           `phase == "ANCHOR_COMMITTED"` e entrada recuperada vinculada ao mesmo `recovery_op_id`).
+      2. Compromisso de conteúdo contra `src_entry["current_file_sha256"]`,
+         `src_entry["current_head_digest"]` e `src_entry["current_event_count"]`:
+         - Se `actual_file_sha256 == current_file_sha256`: exige replay completo sem erro de cauda
+           (`tail_integrity_failed is False`), `valid_prefix_event_count == current_event_count`
+           e `valid_prefix_head_digest == current_head_digest` (`recovery_mode="CLEAN_VERIFIED"`).
+         - Se `actual_file_sha256 != current_file_sha256`: exige falha de integridade de cauda
+           (`tail_integrity_failed is True`) com prefixo válido recuperável preservando
+           integralmente os `current_event_count` eventos já ancorados (contagem >= ancorada,
+           bytes de prefixo ancorado com SHA-256 == `current_file_sha256` e digest do evento
+           `current_event_count` igual a `current_head_digest`). Qualquer substituição total,
+           mutação não ancorada sem cauda corrompida ou truncamento abaixo do compromisso ancorado
+           falha de forma fechada com `IntegrityError(SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR)`.
+
+    Pós-condições do ramo `APPROVED` em `resume_from_recovery()` (P0-04), exigidas ANTES de
+    qualquer remoção de `.pending_recovery` ou `.approval_op.json` e do retorno
+    `IDEMPOTENT_RESUME_COMPLETED`:
+      - Replay completo de `self.persist_path` contra o trust store.
+      - Derivação do prefixo de snapshot: `actual_event_count >= snapshot_event_count`,
+        `sha256(prefix[:snapshot_event_count]) == mf["recovered_sha256"] == anchor["snapshot_recovered_sha256"]`
+        e `head_at_snapshot == anchor["snapshot_head_digest"] == mf["last_valid_event_digest"]`.
+      - Compromisso corrente integral do anchor:
+        `actual_file_sha256 == anchor["current_file_sha256"]`,
+        `actual_head == anchor["current_head_digest"]` e
+        `actual_event_count == anchor["current_event_count"]`.
+      - Qualquer divergência levanta `IntegrityError(APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH)`
+        preservando os sidecars em disco intactos.
+    """
+
+    source_status: str
+    actual_file_sha256: str
+    anchored_file_sha256: str
+    anchored_head_digest: str
+    anchored_event_count: int
+    valid_prefix_event_count: int
+    valid_prefix_head_digest: str
+    tail_integrity_failed: bool
+    recovery_mode: Literal["CLEAN_VERIFIED", "CORRUPT_TAIL_PREFIX_PRESERVED"]
+    resumed_after_anchor_commit: bool = False
+
+
 TX_INTENT_KEYS = frozenset(
     {
         "schema",
@@ -155,7 +231,6 @@ NCA001_DEFAULT_EPISTEMIC_BOUNDARY = (
     "LEDGER_V0617_PHASE1_ADVERSARIAL_ONLY | NCA001_DRAFT_NOT_PREREGISTERED | "
     "G7_FAIL_PENDING_NCA001_INTEGRATION | AGI_NOT_DEMONSTRATED"
 )
-
 EVENT_COMMON_KEYS: frozenset[str] = frozenset(
     {
         "event_id",
@@ -686,6 +761,7 @@ __all__ = [
     "APPROVAL_OP_SCHEMA",
     "APPROVAL_SCHEMA",
     "APPROVAL_SIGN_DOMAIN",
+    "APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH",
     "AUTHORITY_SCOPE",
     "AdjudicationError",
     "AnchorAuthorityServiceProtocol",
@@ -711,6 +787,8 @@ __all__ = [
     "OPERATION_ROLES",
     "POLICY_VERSION",
     "PrincipalSignerProtocol",
+    "QUARANTINE_ALLOWED_SOURCE_STATUSES",
+    "QUARANTINE_BLOCKED_SOURCE_STATUSES",
     "QUARANTINED_SUPERSEDED_RECOVERY_FIELDS",
     "QUARANTINED_SUPERSEDED_VARIANTS",
     "RECOVERY_OP_KEYS",
@@ -718,7 +796,9 @@ __all__ = [
     "RECOVERY_OP_PHASE_ORDER",
     "RECOVERY_OP_SCHEMA",
     "RETENTION_ENUM",
+    "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR",
     "SerializationContractProtocol",
+    "SourceRecoveryPreconditionResult",
     "StrictJsonLoaderProtocol",
     "TX_INTENT_KEYS",
     "TX_INTENT_SCHEMA",

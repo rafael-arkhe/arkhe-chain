@@ -198,22 +198,26 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_fields_on_pipeline_receipt_structs() {
+    fn pipeline_receipt_structs_reject_unknown_fields_fail_closed() {
         let bundle = sample_bundle();
         let verified = verify_agi_pipeline_receipt(&bundle).expect("valid chain");
 
-        let mut bundle_json = serde_json::to_value(&bundle).expect("serialize bundle");
-        bundle_json
-            .as_object_mut()
-            .expect("json object")
-            .insert("campo_desconhecido".to_string(), serde_json::json!(true));
-        assert!(serde_json::from_value::<AgiPipelineReceiptBundle>(bundle_json).is_err());
+        let mut bundle_json = serde_json::to_value(&bundle).expect("serializar bundle");
+        bundle_json.as_object_mut().expect("objeto JSON").insert(
+            "campo_desconhecido_f01".to_string(),
+            serde_json::json!(true),
+        );
+        let bundle_err = serde_json::from_value::<AgiPipelineReceiptBundle>(bundle_json)
+            .expect_err("FAIL_CLOSED: AgiPipelineReceiptBundle aceitou campo desconhecido");
+        assert!(bundle_err.to_string().contains("unknown field"));
 
-        let mut verified_json = serde_json::to_value(&verified).expect("serialize verified");
-        verified_json
-            .as_object_mut()
-            .expect("json object")
-            .insert("campo_desconhecido".to_string(), serde_json::json!(true));
-        assert!(serde_json::from_value::<VerifiedAgiPipelineReceipt>(verified_json).is_err());
+        let mut verified_json = serde_json::to_value(&verified).expect("serializar verified");
+        verified_json.as_object_mut().expect("objeto JSON").insert(
+            "campo_desconhecido_f01".to_string(),
+            serde_json::json!(true),
+        );
+        let verified_err = serde_json::from_value::<VerifiedAgiPipelineReceipt>(verified_json)
+            .expect_err("FAIL_CLOSED: VerifiedAgiPipelineReceipt aceitou campo desconhecido");
+        assert!(verified_err.to_string().contains("unknown field"));
     }
 }

@@ -36,18 +36,23 @@ from .contracts import (
     APPROVAL_OP_SCHEMA,
     APPROVAL_SCHEMA,
     APPROVAL_SIGN_DOMAIN,
+    APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH,
     BRANCH_B_RESUMABLE_APPROVAL_PHASES,
     EVENT_ALLOWED_KEYS_BY_KIND,
     EVENT_SIGN_DOMAIN,
     MANIFEST_SCHEMA,
     NCA_001_CONTROLLED_PROFILE,
+    QUARANTINE_ALLOWED_SOURCE_STATUSES,
+    QUARANTINE_BLOCKED_SOURCE_STATUSES,
     QUARANTINED_SUPERSEDED_RECOVERY_FIELDS,
     RECOVERY_OP_PHASE_ORDER,
     RECOVERY_OP_SCHEMA,
     RETENTION_ENUM,
+    SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR,
     TX_INTENT_SCHEMA,
     AntiRollbackPolicy,
     MonotonicEpochWitnessProtocol,
+    SourceRecoveryPreconditionResult,
     classify_quarantined_superseded_variant_v0617,
     validate_approval_op_v0617,
     validate_recovery_op_v0617,
@@ -1071,6 +1076,113 @@ def register_new_ledger(
 # ---------------------------------------------------------------------------
 
 
+def _validate_source_recovery_preconditions(
+    src_entry: dict,
+    orig_bytes: bytes,
+    orig_sha: str,
+    trust_store: AuthorityTrustStore,
+    *,
+    resumed_after_anchor_commit: bool = False,
+) -> tuple[SourceRecoveryPreconditionResult, list[bytes], bytes, str | None]:
+    """
+    P0-01: Validates the closed source precondition matrix against `src_entry["current_*"]`
+    BEFORE creating any recovery journal or quarantine artifact on disk.
+    """
+    src_status = src_entry["status"]
+    anchored_sha = src_entry["current_file_sha256"]
+    anchored_head = src_entry["current_head_digest"]
+    anchored_count = src_entry["current_event_count"]
+
+    if not isinstance(anchored_sha, str) or not is_hex64(anchored_sha):
+        raise IntegrityError(
+            f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: INVALID_ANCHORED_SHA256"
+        )
+
+    # Semantic prefix extraction (rejecting blank lines & normalizing final '\n')
+    proj = ProjectionV0616()
+    expected_prev = "GENESIS"
+    valid_lines: list[bytes] = []
+    corrupt_tail_bytes = b""
+    stop_reason: str | None = None
+    lines = orig_bytes.splitlines(keepends=True)
+    for idx, raw_line in enumerate(lines):
+        try:
+            s = raw_line.decode("utf-8").strip()
+            if not s:
+                raise IntegrityError(f"EMPTY_LINE_IN_SOURCE line={idx + 1}")
+            ev = strict_json_loads(s)
+            cand = copy.deepcopy(proj)
+            expected_prev = apply_event_semantic(cand, ev, expected_prev, trust_store)
+            proj = cand
+            norm_line = raw_line if raw_line.endswith(b"\n") else (raw_line + b"\n")
+            valid_lines.append(norm_line)
+        except Exception as exc:
+            stop_reason = f"{type(exc).__name__}: {exc}"
+            tail_slice = b"".join(lines[idx:])
+            corrupt_tail_bytes = tail_slice if tail_slice else b"<empty>"
+            break
+
+    tail_failed = stop_reason is not None
+    valid_count = len(valid_lines)
+
+    if orig_sha == anchored_sha:
+        if tail_failed or valid_count != anchored_count or expected_prev != anchored_head:
+            raise IntegrityError(
+                f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: "
+                "CLEAN_REPLAY_COMMITMENT_MISMATCH"
+            )
+        precond = SourceRecoveryPreconditionResult(
+            source_status=src_status,
+            actual_file_sha256=orig_sha,
+            anchored_file_sha256=anchored_sha,
+            anchored_head_digest=anchored_head,
+            anchored_event_count=anchored_count,
+            valid_prefix_event_count=valid_count,
+            valid_prefix_head_digest=expected_prev,
+            tail_integrity_failed=False,
+            recovery_mode="CLEAN_VERIFIED",
+            resumed_after_anchor_commit=resumed_after_anchor_commit,
+        )
+        return precond, valid_lines, corrupt_tail_bytes, stop_reason
+
+    # orig_sha != anchored_sha: only allowed when corrupt tail follows intact anchored prefix
+    if not tail_failed:
+        raise IntegrityError(
+            f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: "
+            "UNANCHORED_SOURCE_MUTATION_WITHOUT_CORRUPT_TAIL"
+        )
+    if valid_count < anchored_count:
+        raise IntegrityError(
+            f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: "
+            f"VALID_PREFIX_BELOW_ANCHOR ({valid_count} < {anchored_count})"
+        )
+    anchored_prefix_bytes = b"".join(lines[:anchored_count])
+    if sha256_bytes(anchored_prefix_bytes) != anchored_sha:
+        raise IntegrityError(
+            f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: ANCHORED_PREFIX_SHA256_MISMATCH"
+        )
+    head_at_anchor = (
+        "GENESIS" if anchored_count == 0 else proj.events[anchored_count - 1]["event_digest"]
+    )
+    if head_at_anchor != anchored_head:
+        raise IntegrityError(
+            f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: ANCHORED_HEAD_DIGEST_MISMATCH"
+        )
+    precond = SourceRecoveryPreconditionResult(
+        source_status=src_status,
+        actual_file_sha256=orig_sha,
+        anchored_file_sha256=anchored_sha,
+        anchored_head_digest=anchored_head,
+        anchored_event_count=anchored_count,
+        valid_prefix_event_count=valid_count,
+        valid_prefix_head_digest=expected_prev,
+        tail_integrity_failed=True,
+        recovery_mode="CORRUPT_TAIL_PREFIX_PRESERVED",
+        resumed_after_anchor_commit=resumed_after_anchor_commit,
+    )
+    return precond, valid_lines, corrupt_tail_bytes, stop_reason
+
+
 def quarantine_and_recover_segment(
     corrupt_path: str,
     quarantine_path: str,
@@ -1122,12 +1234,6 @@ def quarantine_and_recover_segment(
         src_entry = anchor_service.get_entry(src_abs)
         if src_entry is None:
             raise IntegrityError("H-161: SOURCE_LEDGER_NOT_REGISTERED_IN_ANCHOR")
-        if not os.path.exists(src_abs):
-            raise IntegrityError("SOURCE_LEDGER_FILE_MISSING")
-
-        with open(src_abs, "rb") as f:
-            orig_bytes = f.read()
-        orig_sha = sha256_bytes(orig_bytes)
 
         op_journal_p = recovery_op_journal_path(rec_abs)
         mf_p = manifest_sidecar_path(rec_abs)
@@ -1150,6 +1256,11 @@ def quarantine_and_recover_segment(
             except (IntegrityError, UnicodeDecodeError, OSError) as exc:
                 raise IntegrityError(f"RECOVERY_OP_CORRUPT_FAIL_CLOSED ({exc})") from exc
             jdoc = validate_recovery_op_v0617(raw_jdoc)
+            if not os.path.exists(src_abs):
+                raise IntegrityError("SOURCE_LEDGER_FILE_MISSING")
+            with open(src_abs, "rb") as f:
+                orig_bytes = f.read()
+            orig_sha = sha256_bytes(orig_bytes)
             if (
                 jdoc["source_ledger_id"] != src_entry["ledger_id"]
                 or jdoc["original_path"] != src_abs
@@ -1166,9 +1277,56 @@ def quarantine_and_recover_segment(
             op_id = jdoc["recovery_op_id"]
             rec_lid = jdoc["recovered_ledger_id"]
             start_phase = jdoc["phase"]
+            src_status = src_entry["status"]
+            resumed_after_anchor_commit = False
+            if src_status == "QUARANTINED_SUPERSEDED":
+                existing_rec_ent = anchor_service.get_entry(rec_abs)
+                if (
+                    start_phase in {"MANIFEST_PUBLISHED", "PENDING_PUBLISHED", "ANCHOR_COMMITTED"}
+                    and existing_rec_ent is not None
+                    and existing_rec_ent.get("recovery_op_id") == op_id
+                ):
+                    resumed_after_anchor_commit = True
+                else:
+                    raise IntegrityError("SOURCE_LEDGER_ALREADY_QUARANTINED_SUPERSEDED")
+            elif (
+                src_status in QUARANTINE_BLOCKED_SOURCE_STATUSES
+                or src_status not in QUARANTINE_ALLOWED_SOURCE_STATUSES
+            ):
+                raise IntegrityError(f"SOURCE_LEDGER_STATUS_BLOCKED_FOR_QUARANTINE ({src_status})")
+            precond, valid_lines, corrupt_tail_bytes, stop_reason = (
+                _validate_source_recovery_preconditions(
+                    src_entry,
+                    orig_bytes,
+                    orig_sha,
+                    anchor_service.trust_store,
+                    resumed_after_anchor_commit=resumed_after_anchor_commit,
+                )
+            )
         else:
-            if src_entry["status"] == "QUARANTINED_SUPERSEDED":
+            src_status = src_entry["status"]
+            if src_status == "QUARANTINED_SUPERSEDED":
                 raise IntegrityError("SOURCE_LEDGER_ALREADY_QUARANTINED_SUPERSEDED")
+            if (
+                src_status in QUARANTINE_BLOCKED_SOURCE_STATUSES
+                or src_status not in QUARANTINE_ALLOWED_SOURCE_STATUSES
+            ):
+                raise IntegrityError(f"SOURCE_LEDGER_STATUS_BLOCKED_FOR_QUARANTINE ({src_status})")
+            if not os.path.exists(src_abs):
+                raise IntegrityError("SOURCE_LEDGER_FILE_MISSING")
+            with open(src_abs, "rb") as f:
+                orig_bytes = f.read()
+            orig_sha = sha256_bytes(orig_bytes)
+            # P0-01: Validate full source precondition matrix BEFORE creating journal/quarantine
+            precond, valid_lines, corrupt_tail_bytes, stop_reason = (
+                _validate_source_recovery_preconditions(
+                    src_entry,
+                    orig_bytes,
+                    orig_sha,
+                    anchor_service.trust_store,
+                    resumed_after_anchor_commit=False,
+                )
+            )
             # Fresh recovery op: no untracked artifacts may pre-exist!
             for artifact in (quar_abs, rec_abs, mf_p, mk_p, ap_p):
                 if os.path.lexists(artifact):
@@ -1205,32 +1363,7 @@ def quarantine_and_recover_segment(
             start_phase = "STARTED"
             _maybe_fault(fault_at, "AFTER_STARTED")
 
-        # Pure in-memory semantic prefix extraction (rejecting blank lines & normalizing final '\n')
-        proj = ProjectionV0616()
-        expected_prev = "GENESIS"
-        valid_lines = []
-        corrupt_tail_bytes = b""
-        stop_reason: str | None = None
-        lines = orig_bytes.splitlines(keepends=True)
-        for idx, raw_line in enumerate(lines):
-            try:
-                s = raw_line.decode("utf-8").strip()
-                if not s:
-                    raise IntegrityError(f"EMPTY_LINE_IN_SOURCE line={idx + 1}")
-                ev = strict_json_loads(s)
-                cand = copy.deepcopy(proj)
-                expected_prev = apply_event_semantic(
-                    cand, ev, expected_prev, anchor_service.trust_store
-                )
-                proj = cand
-                norm_line = raw_line if raw_line.endswith(b"\n") else (raw_line + b"\n")
-                valid_lines.append(norm_line)
-            except Exception as exc:
-                stop_reason = f"{type(exc).__name__}: {exc}"
-                tail_slice = b"".join(lines[idx:])
-                corrupt_tail_bytes = tail_slice if tail_slice else b"<empty>"
-                break
-
+        expected_prev = precond.valid_prefix_head_digest
         rec_bytes = b"".join(valid_lines)
         rec_sha = sha256_bytes(rec_bytes)
         tail_failed = stop_reason is not None
@@ -1726,7 +1859,7 @@ class LedgerV0616:
                     if mkf.read().decode("utf-8", errors="strict").strip() != mf_digest:
                         raise IntegrityError("H-130: MARKER_MANIFEST_HASH_MISMATCH")
 
-            # P1-03 / P1-07 Branch A: Anchor is ALREADY `APPROVED` -> NEVER publish a new approval sidecar!
+            # P1-03 / P0-04 / P1-07 Branch A: Anchor is ALREADY `APPROVED` -> NEVER publish a new approval sidecar!
             if st == "APPROVED":
                 if not os.path.isfile(ap_p):
                     raise IntegrityError("P1-03: APPROVED_ANCHOR_MISSING_APPROVAL_SIDECAR")
@@ -1735,15 +1868,33 @@ class LedgerV0616:
                 ap_dig = validate_approval_v0616(existing, mf, mf_digest, self.trust_store)
                 if ap_dig != anchor_entry["approval_digest"]:
                     raise IntegrityError("H-165: ANCHOR_APPROVAL_DIGEST_MISMATCH")
-                # Verify prefix derivation still holds on disk
+                # P0-04: Full replay & current anchor commitment + snapshot lineage validation
+                if not os.path.isfile(self.persist_path):
+                    raise IntegrityError(
+                        f"{APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH}: LEDGER_FILE_MISSING"
+                    )
                 proj, raw_bytes = replay_v0616(self.persist_path, self.trust_store)
-                snap_n = mf["valid_events_recovered"]
+                actual_file_sha256 = sha256_bytes(raw_bytes)
+                actual_head = proj.head_digest()
+                actual_event_count = len(proj.events)
+                snap_n = anchor_entry["snapshot_event_count"]
+                prefix_bytes = b"".join(raw_bytes.splitlines(keepends=True)[:snap_n])
+                head_at_snap = (
+                    ("GENESIS" if snap_n == 0 else proj.events[snap_n - 1]["event_digest"])
+                    if actual_event_count >= snap_n
+                    else None
+                )
                 if (
-                    len(proj.events) < snap_n
-                    or sha256_bytes(b"".join(raw_bytes.splitlines(keepends=True)[:snap_n]))
-                    != mf["recovered_sha256"]
+                    actual_event_count < snap_n
+                    or sha256_bytes(prefix_bytes) != mf["recovered_sha256"]
+                    or sha256_bytes(prefix_bytes) != anchor_entry["snapshot_recovered_sha256"]
+                    or head_at_snap != anchor_entry["snapshot_head_digest"]
+                    or head_at_snap != mf["last_valid_event_digest"]
+                    or actual_file_sha256 != anchor_entry["current_file_sha256"]
+                    or actual_head != anchor_entry["current_head_digest"]
+                    or actual_event_count != anchor_entry["current_event_count"]
                 ):
-                    raise IntegrityError("RECOVERED_PREFIX_SHA256_MISMATCH")
+                    raise IntegrityError(APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH)
                 # P1-07: Validate residual `.approval_op.json` BEFORE unlinking anything
                 if os.path.lexists(ap_op_p):
                     assert_safe_path_no_symlinks(ap_op_p, self.allowed_root, "approval_op_journal")

@@ -3337,6 +3337,369 @@ def test_emit_patchwork_manifest_from_junit_xml_roundtrip_and_gate(tmp_path: Pat
     assert rc_check == 0
 
 
+def test_f01_normative_eval_modules_forbid_direct_json_loads_ast() -> None:
+    """Guarda consumidor AST (F0.1): proíbe `json.loads(...)` nos módulos normativos de avaliação."""
+    import ast
+
+    from arkhe_runtime.agi_eval_protocol import F01_STRICT_JSON_NORMATIVE_EVAL_MODULES
+
+    assert set(F01_STRICT_JSON_NORMATIVE_EVAL_MODULES) == {
+        "agi_eval_protocol.py",
+        "eval_receipt.py",
+        "longitudinal_soak.py",
+    }
+
+    runtime_pkg_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    violations: list[str] = []
+    missing_strict_parser: list[str] = []
+
+    for module_name in F01_STRICT_JSON_NORMATIVE_EVAL_MODULES:
+        module_path = runtime_pkg_dir / module_name
+        assert module_path.is_file(), f"Módulo normativo F0.1 ausente: {module_path}"
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+
+        json_module_aliases: set[str] = set()
+        direct_loads_aliases: set[str] = set()
+        calls_strict_json_loads = False
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_module_aliases.add(alias.asname or "json")
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    if alias.name == "loads":
+                        direct_loads_aliases.add(alias.asname or "loads")
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "loads"
+                and isinstance(func.value, ast.Name)
+                and func.value.id in json_module_aliases
+            ):
+                violations.append(
+                    f"{module_name}:{node.lineno}: chamada direta proibida a {func.value.id}.loads(...)"
+                )
+            elif isinstance(func, ast.Name) and func.id in direct_loads_aliases:
+                violations.append(
+                    f"{module_name}:{node.lineno}: chamada direta proibida a {func.id}(...) importada de json"
+                )
+            elif (
+                isinstance(func, ast.Name)
+                and func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in json_module_aliases
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == "loads"
+            ):
+                violations.append(
+                    f"{module_name}:{node.lineno}: acesso dinâmico proibido getattr({node.args[0].id}, 'loads')"
+                )
+            elif isinstance(func, ast.Name) and func.id == "strict_json_loads":
+                calls_strict_json_loads = True
+            elif isinstance(func, ast.Attribute) and func.attr == "strict_json_loads":
+                calls_strict_json_loads = True
+
+        if not calls_strict_json_loads:
+            missing_strict_parser.append(module_name)
+
+    assert not violations, (
+        "Módulos normativos de avaliação cognitiva devem usar exclusivamente "
+        f"`strict_json_loads` (F0.1); violações AST encontradas: {violations}"
+    )
+    assert not missing_strict_parser, (
+        "Módulos normativos F0.1 devem invocar `strict_json_loads`: "
+        f"ausente em {missing_strict_parser}"
+    )
+
+
+def test_f01_strict_json_loads_and_closed_schema_agi_eval_and_eval_receipt(
+    tmp_path: Path,
+) -> None:
+    """Valida rejeição fail-closed (chaves duplicadas, NFC, NaN/Infinity e campos extras) em agi_eval_protocol e eval_receipt."""
+    import json
+
+    from arkhe_runtime.agi_eval_protocol import (
+        ASM_BENCHMARK_SUITE_RECORD_ALLOWED_KEYS,
+        OOD_PREREG_ALLOWED_FIELDS,
+        OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION,
+        OOD_PREREG_INVALID_FILE_REASON,
+        OOD_PREREG_INVALID_SCHEMA_REASON,
+        AgiEvalProtocolError,
+        OodPreregistrationError,
+        filter_suite_cases_by_domain,
+        load_asm_benchmark_suite,
+        load_ood_preregistration_file,
+    )
+    from arkhe_runtime.eval_receipt import (
+        EVALUATOR_KEY_FILE_ALLOWED_FIELDS,
+        EVALUATOR_KEY_FILE_ALLOWED_KEYS,
+        EvaluationReceiptError,
+        EvaluatorKeyRegistry,
+        generate_evaluator_keypair,
+    )
+
+    assert "tau_label" in OOD_PREREG_ALLOWED_FIELDS
+    assert "benchmark_id" in ASM_BENCHMARK_SUITE_RECORD_ALLOWED_KEYS
+    assert EVALUATOR_KEY_FILE_ALLOWED_KEYS == EVALUATOR_KEY_FILE_ALLOWED_FIELDS
+    assert EVALUATOR_KEY_FILE_ALLOWED_FIELDS == frozenset(
+        {"trusted_pubkeys", "revoked_pubkeys", "schema_version"}
+    )
+
+    valid_ood_payload: dict[str, Any] = {
+        "schema_version": OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION,
+        "hypothesis_id": "hyp-f01-strict-001",
+        "experiment_id": "exp-f01-strict-001",
+        "hypothesis_statement": "Hipótese pré-registrada OOD para validação F0.1 estrita.",
+        "target_domains": ["ood_transfer"],
+        "min_ood_floor": 0.60,
+        "min_transfer_ratio": 0.75,
+        "seeds": [20261226],
+        "registered_at": 1_760_000_050,
+        "falsification_criteria": ["ood_score < 0.60"],
+        "tau_label": "HIPÓTESE",
+    }
+
+    # 1. load_ood_preregistration_file: duplicadas, colisão NFC, NaN/Infinity e campo extra.
+    valid_ood_path = tmp_path / "ood_valid.json"
+    valid_ood_path.write_text(json.dumps(valid_ood_payload), encoding="utf-8")
+    loaded_ood = load_ood_preregistration_file(valid_ood_path)
+    assert loaded_ood.hypothesis_id == "hyp-f01-strict-001"
+
+    ood_bad_f01_payloads = (
+        '{"hypothesis_id": "a", "hypothesis_id": "b"}',
+        '{"cafe\\u0301": 1, "caf\\u00e9": 2}',
+        '{"min_ood_floor": NaN}',
+        '{"min_ood_floor": Infinity}',
+        '{"min_ood_floor": -Infinity}',
+    )
+    for idx, raw_payload in enumerate(ood_bad_f01_payloads):
+        bad_path = tmp_path / f"ood_bad_{idx}.json"
+        bad_path.write_text(raw_payload, encoding="utf-8")
+        with pytest.raises(OodPreregistrationError) as exc_ood:
+            load_ood_preregistration_file(bad_path)
+        assert exc_ood.value.reason == OOD_PREREG_INVALID_FILE_REASON
+
+    ood_extra_path = tmp_path / "ood_extra.json"
+    ood_extra_path.write_text(
+        json.dumps({**valid_ood_payload, "campo_extra_nao_autorizado": True}),
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_ood_extra:
+        load_ood_preregistration_file(ood_extra_path)
+    assert exc_ood_extra.value.reason == OOD_PREREG_INVALID_SCHEMA_REASON
+
+    # 2. filter_suite_cases_by_domain: duplicadas, colisão NFC e NaN.
+    for idx, bad_line in enumerate(
+        (
+            '{"domain": "asm_g2", "domain": "asm_g2"}',
+            '{"domain": "asm_g2", "cafe\\u0301": 1, "caf\\u00e9": 2}',
+            '{"domain": "asm_g2", "score": NaN}',
+        )
+    ):
+        bad_suite = tmp_path / f"suite_bad_{idx}.jsonl"
+        bad_suite.write_text(bad_line + "\n", encoding="utf-8")
+        with pytest.raises(AgiEvalProtocolError) as exc_suite:
+            filter_suite_cases_by_domain(bad_suite, domain="asm_g2")
+        assert exc_suite.value.reason == "invalid_suite_jsonl"
+
+    # 3. load_asm_benchmark_suite: duplicadas, colisão NFC, NaN e campo extra (esquema fechado).
+    canonical_asm_suite = (
+        Path(__file__).resolve().parents[3] / "cognition" / "benchmarks" / "v2" / "asm_suite.jsonl"
+    )
+    assert len(load_asm_benchmark_suite(canonical_asm_suite)) == 4
+
+    for idx, bad_asm_line in enumerate(
+        (
+            '{"benchmark_id": "b1", "benchmark_id": "b2", "claim_kind": "EVIDENCE_BUNDLE", '
+            '"epistemic_classification": "CONJECTURE", "global_agi_validated": false}',
+            '{"benchmark_id": "b1", "cafe\\u0301": 1, "caf\\u00e9": 2}',
+            '{"benchmark_id": "b1", "seed": NaN}',
+            '{"benchmark_id": "b1", "claim_kind": "EVIDENCE_BUNDLE", '
+            '"epistemic_classification": "CONJECTURE", "global_agi_validated": false, '
+            '"campo_extra_injetado": 1}',
+        )
+    ):
+        bad_asm_path = tmp_path / f"asm_bad_{idx}.jsonl"
+        bad_asm_path.write_text(bad_asm_line + "\n", encoding="utf-8")
+        with pytest.raises(AgiEvalProtocolError) as exc_asm:
+            load_asm_benchmark_suite(bad_asm_path)
+        assert exc_asm.value.reason == "invalid_asm_suite_record"
+
+    # 4. EvaluatorKeyRegistry.reload_from_file: válido vs duplicadas, NFC, NaN, campo extra e tipo inválido.
+    _, pub_a = generate_evaluator_keypair()
+    _, pub_b = generate_evaluator_keypair()
+    valid_key_file = tmp_path / "keys_valid.json"
+    valid_key_file.write_text(
+        json.dumps({"trusted_pubkeys": [pub_a], "revoked_pubkeys": [pub_b]}),
+        encoding="utf-8",
+    )
+    registry = EvaluatorKeyRegistry(key_file_path=valid_key_file)
+    assert registry.is_trusted(pub_a)
+    assert registry.is_revoked(pub_b)
+
+    for idx, (bad_key_payload, expected_reason) in enumerate(
+        (
+            (
+                f'{{"trusted_pubkeys": ["{pub_a}"], "trusted_pubkeys": ["{pub_b}"]}}',
+                "invalid_key_file",
+            ),
+            ('{"cafe\\u0301": [], "caf\\u00e9": []}', "invalid_key_file"),
+            ('{"trusted_pubkeys": [NaN]}', "invalid_key_file"),
+            (
+                json.dumps({"trusted_pubkeys": [pub_a], "extra_field": "forged"}),
+                "invalid_key_file_schema",
+            ),
+            (json.dumps({"trusted_pubkeys": pub_a}), "invalid_key_file"),
+        )
+    ):
+        bad_key_file = tmp_path / f"keys_bad_{idx}.json"
+        bad_key_file.write_text(bad_key_payload, encoding="utf-8")
+        with pytest.raises(EvaluationReceiptError) as exc_key:
+            EvaluatorKeyRegistry(key_file_path=bad_key_file)
+        assert exc_key.value.reason == expected_reason
+
+
+def test_f01_strict_json_loads_and_closed_schema_longitudinal_soak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida F0.1 `strict_json_loads` e esquema fechado em `longitudinal_soak.py`."""
+    import importlib
+    import json
+    import sys
+    import types
+
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+
+    used_native_stub = False
+    pre_existing_modules: set[str] = set()
+    if "arkhe_native" not in sys.modules:
+        try:
+            importlib.import_module("arkhe_native")
+        except ImportError:
+            used_native_stub = True
+            pre_existing_modules = set(sys.modules.keys())
+            stub_native = types.ModuleType("arkhe_native")
+            stub_native.DEFAULT_ALLOWED_SCOPES = ()  # type: ignore[attr-defined]
+            stub_native.FORBIDDEN_AUTHORITY_TOKENS = ()  # type: ignore[attr-defined]
+            stub_native.REJECTED_AUTHORITY_VIOLATION = "rejected_authority_violation"  # type: ignore[attr-defined]
+            monkeypatch.setitem(sys.modules, "arkhe_native", stub_native)
+            monkeypatch.delitem(sys.modules, "arkhe_runtime.longitudinal_soak", raising=False)
+            monkeypatch.delitem(sys.modules, "arkhe_runtime.eval_runner", raising=False)
+            monkeypatch.delitem(sys.modules, "arkhe_runtime.orchestrator", raising=False)
+            monkeypatch.delitem(sys.modules, "arkhe_runtime.gate", raising=False)
+
+    try:
+        soak = importlib.import_module("arkhe_runtime.longitudinal_soak")
+
+        # 1. SoakManifestState.from_json_dict rejeita campos extras (esquema fechado).
+        with pytest.raises(soak.LongitudinalSoakError) as exc_extra_state:
+            soak.SoakManifestState.from_json_dict(
+                {
+                    "global_agi_validated": False,
+                    "campo_extra_manifesto": "injetado",
+                }
+            )
+        assert exc_extra_state.value.reason == "invalid_soak_manifest_payload"
+
+        # 2. _load_or_create_cli_keypair: válido vs duplicadas, NFC, NaN, campo extra e ausente.
+        priv_hex, pub_hex = generate_evaluator_keypair()
+        valid_cli_keys = tmp_path / "cli_keys_valid.json"
+        valid_cli_keys.write_text(
+            json.dumps(
+                {
+                    "key_id": "eval-kms-cli-soak",
+                    "private_key_hex": priv_hex,
+                    "public_key_hex": pub_hex,
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert soak._load_or_create_cli_keypair(valid_cli_keys) == (priv_hex, pub_hex)
+
+        for idx, bad_f01_key_json in enumerate(
+            (
+                f'{{"private_key_hex": "{priv_hex}", "private_key_hex": "{priv_hex}", '
+                f'"public_key_hex": "{pub_hex}"}}',
+                '{"cafe\\u0301": "a", "caf\\u00e9": "b"}',
+                '{"private_key_hex": NaN, "public_key_hex": "bb"}',
+            )
+        ):
+            bad_key_path = tmp_path / f"cli_keys_f01_{idx}.json"
+            bad_key_path.write_text(bad_f01_key_json, encoding="utf-8")
+            with pytest.raises(soak.LongitudinalSoakError) as exc_cli_f01:
+                soak._load_or_create_cli_keypair(bad_key_path)
+            assert exc_cli_f01.value.reason == "corrupt_cli_keypair_json"
+
+        for idx, bad_schema_obj in enumerate(
+            (
+                {
+                    "key_id": "eval-kms-cli-soak",
+                    "private_key_hex": priv_hex,
+                    "public_key_hex": pub_hex,
+                    "extra_untrusted": 1,
+                },
+                {"private_key_hex": priv_hex},
+            )
+        ):
+            bad_schema_path = tmp_path / f"cli_keys_schema_{idx}.json"
+            bad_schema_path.write_text(json.dumps(bad_schema_obj), encoding="utf-8")
+            with pytest.raises(soak.LongitudinalSoakError) as exc_cli_schema:
+                soak._load_or_create_cli_keypair(bad_schema_path)
+            assert exc_cli_schema.value.reason == "invalid_cli_keypair_schema"
+
+        # 3. run_next_epoch_from_manifest rejeita manifesto em disco com duplicadas/NFC/NaN/campo extra.
+        contract = soak._build_default_cli_contract(eval_pub_hex=pub_hex, total_epochs=3)
+        registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+        runner = soak.LongitudinalSoakRunner()
+
+        for idx, bad_manifest_json in enumerate(
+            (
+                '{"contract_id": "a", "contract_id": "b"}',
+                '{"cafe\\u0301": 1, "caf\\u00e9": 2}',
+                '{"cumulative_epochs": NaN}',
+            )
+        ):
+            bad_manifest = tmp_path / f"soak_manifest_bad_{idx}.json"
+            bad_manifest.write_text(bad_manifest_json, encoding="utf-8")
+            with pytest.raises(soak.LongitudinalSoakError) as exc_manifest:
+                runner.run_next_epoch_from_manifest(
+                    bad_manifest,
+                    contract=contract,
+                    epoch_executor=lambda *_args, **_kwargs: None,  # type: ignore[arg-type,return-value]
+                    evaluator_private_key_hex=priv_hex,
+                    key_registry=registry,
+                )
+            assert exc_manifest.value.reason == "corrupt_soak_manifest_json"
+
+        extra_manifest = tmp_path / "soak_manifest_extra.json"
+        extra_manifest.write_text(
+            json.dumps({"global_agi_validated": False, "extra_field": True}),
+            encoding="utf-8",
+        )
+        with pytest.raises(soak.LongitudinalSoakError) as exc_manifest_extra:
+            runner.run_next_epoch_from_manifest(
+                extra_manifest,
+                contract=contract,
+                epoch_executor=lambda *_args, **_kwargs: None,  # type: ignore[arg-type,return-value]
+                evaluator_private_key_hex=priv_hex,
+                key_registry=registry,
+            )
+        assert exc_manifest_extra.value.reason == "invalid_soak_manifest_payload"
+    finally:
+        if used_native_stub:
+            for mod_name in list(sys.modules.keys()):
+                if mod_name not in pre_existing_modules:
+                    sys.modules.pop(mod_name, None)
+
+
 def test_build_manifest_from_multiple_junit_xmls_aggregates_multi_file_item_h4_fail_closed(
     tmp_path: Path,
 ) -> None:
