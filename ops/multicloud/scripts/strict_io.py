@@ -7,7 +7,8 @@ Garantias de segurança deste módulo:
 - Rejeita constantes numéricas não finitas (``NaN``, ``Infinity``, ``-Infinity`` em JSON;
   ``.nan``, ``.inf``, ``-.inf`` em YAML).
 - Exige decodificação UTF-8 estrita (``errors="strict"``), rejeitando bytes inválidos e
-  surrogates isolados.
+  surrogates isolados — inclusive surrogates UTF-16 desemparelhados obtidos após a
+  decodificação de escapes JSON (``\\uD800``..``\\uDFFF``) em chaves ou valores.
 - Expõe hierarquia explícita de exceções (:class:`StrictParseError` e subclasses herdando
   de ``ValueError``) para tratamento determinístico fail-closed pelos auditores e CLIs.
 """
@@ -101,8 +102,13 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def strict_json_loads(raw: str | bytes, *, source: str = "<json>") -> Any:
     """Analisa JSON em modo estrito AACA/F0.1.
 
+    Contrato pós-decodificação: rejeita surrogates UTF-16 desemparelhados
+    (inclusive sequências escapadas ``\\uD800``..``\\uDFFF`` em strings, chaves
+    ou estruturas aninhadas) lançando :class:`StrictInvalidUtf8Error`.
+
     Raises:
-        StrictInvalidUtf8Error: Se ``raw`` contiver UTF-8 inválido ou surrogate isolado.
+        StrictInvalidUtf8Error: Se ``raw`` contiver UTF-8 inválido ou surrogate
+            UTF-16 isolado (bruto ou escapado após a decodificação JSON).
         StrictDuplicateKeyError: Se houver chave duplicada (literal ou NFC) em qualquer objeto.
         StrictNonFiniteNumberError: Se houver ``NaN``, ``Infinity`` ou ``-Infinity``.
         StrictParseError: Para qualquer outro erro sintático de JSON.
