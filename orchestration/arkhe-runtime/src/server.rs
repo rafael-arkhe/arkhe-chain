@@ -2082,6 +2082,10 @@ pub struct SimpleWorkRequest {
     pub review_decision: Option<ReviewDecision>,
     #[serde(default)]
     pub human_review: Option<HumanReviewEvidence>,
+    #[serde(default)]
+    pub phi_c: Option<f64>,
+    #[serde(default)]
+    pub declared_effect: Option<String>,
 }
 
 /// Traduz um `SimpleWorkRequest` em `ProposedWork` canônico sem pular verificação formal ou contenção.
@@ -2812,6 +2816,10 @@ pub struct FederatedWorkPayload {
     pub telemetry: Option<arkhe_runtime_client::TelemetryInput>,
     #[serde(default)]
     pub telemetry_attestation: Option<arkhe_runtime_client::SignedHostTelemetryBundle>,
+    #[serde(default)]
+    pub phi_c: Option<f64>,
+    #[serde(default)]
+    pub declared_effect: Option<String>,
 }
 
 async fn federated_work(
@@ -2936,6 +2944,8 @@ async fn federated_work(
                 counter: 1,
             }],
         }),
+        phi_c: payload.phi_c,
+        declared_effect: payload.declared_effect,
     };
     let (_, executor) = s.require_sync_dispatch(locale)?;
     let Some(telemetry_verifying_key) = s.telemetry_verifying_key.as_ref() else {

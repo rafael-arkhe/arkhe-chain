@@ -606,6 +606,8 @@ fn signed_intent(gateway_key: &SigningKey, version: &str) -> WorkIntent {
                 counter: 1,
             }],
         }),
+        phi_c: None,
+        declared_effect: None,
     };
     sign_work_intent(&mut intent, gateway_key);
     intent
