@@ -23,8 +23,9 @@ pub use crate::events_outbox::{
     SplitPgPools, SplitPgPoolsConfig,
 };
 pub use crate::events_pg::{
-    prepare_candidates_ordered, AnchorBatchSqlExecutor, AnchoredEventRow, BatchPrepareConcurrency,
-    IndexedPreparedCandidate, PgProofJournal, SealedBatchSqlExecutor, TopicCursorBatchSqlExecutor,
+    prefetch_partition_batches, prepare_candidates_ordered, AnchorBatchSqlExecutor,
+    AnchoredEventRow, BatchPrepareConcurrency, IndexedPreparedCandidate, PartitionFetchClient,
+    PgProofJournal, PrefetchedPartition, SealedBatchSqlExecutor, TopicCursorBatchSqlExecutor,
     DEFAULT_BATCH_PREPARE_CONCURRENCY, ENSURE_TOPIC_CURSORS_BATCH_SQL,
     FETCH_TOPIC_CURSORS_BATCH_SQL, INSERT_CUSTODY_ANCHORS_BATCH_SQL,
     INSERT_PLAIN_ANCHORS_BATCH_SQL, MARK_EVENTS_SEALED_BATCH_SQL, MAX_BATCH_PREPARE_CONCURRENCY,
