@@ -191,8 +191,18 @@ impl InferenceProofDispatcher {
         self.backend.image_id()
     }
 
+    /// Retorna o `chain_id` EVM fixado neste despachante.
+    pub fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
+
+    /// Retorna o endereço do contrato verificador EVM fixado neste despachante.
+    pub fn verifying_contract(&self) -> [u8; 20] {
+        self.verifying_contract
+    }
+
     /// Submete e aguarda a prova RISC Zero BN254 Groth16 da atestação de inferência,
-    /// validando fail-closed o selo canônico de 260 bytes.
+    /// validando fail-closed o selo canônico de 260 bytes e o `image_id`.
     pub async fn prove_routed_inference(
         &self,
         envelope: &RoutedInferenceEnvelope,
@@ -206,6 +216,14 @@ impl InferenceProofDispatcher {
         )?;
         let output = self.backend.prove_inference_claim(input).await?;
         validate_canonical_risc0_seal(&output.proof_bytes)?;
+        let expected_image_id = self.backend.image_id();
+        if output.image_id != expected_image_id {
+            return Err(ProverError::ReceiptVerificationFailed(format!(
+                "image_id divergente: esperado 0x{}, obtido 0x{}",
+                hex::encode(expected_image_id),
+                hex::encode(output.image_id)
+            )));
+        }
         Ok(output)
     }
 
@@ -318,6 +336,8 @@ mod tests {
         let dispatcher =
             InferenceProofDispatcher::new(backend, 31_337, [0x77u8; 20]).expect("dispatcher");
         assert_eq!(dispatcher.image_id(), PINNED_GUEST_IMAGE_ID);
+        assert_eq!(dispatcher.chain_id(), 31_337);
+        assert_eq!(dispatcher.verifying_contract(), [0x77u8; 20]);
 
         let envelope = sample_routed_inference_envelope();
         let proof = dispatcher
@@ -330,6 +350,18 @@ mod tests {
         assert_eq!(proof.proof_bytes.len(), RISC0_CANONICAL_SEAL_LEN);
         assert_eq!(&proof.proof_bytes[..4], &[0xe7, 0x1e, 0x66, 0x20]);
         assert_eq!(&proof.proof_bytes[..4], &RISC0_GROTH16_SELECTOR);
+        assert_eq!(proof.image_id, PINNED_GUEST_IMAGE_ID);
+
+        // Verifica alinhamento direto contra contracts/p2p/ArkheZkVerifier.sol.
+        let verifier_sol = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../contracts/p2p/ArkheZkVerifier.sol"
+        ))
+        .expect("contracts/p2p/ArkheZkVerifier.sol deve existir no repositório");
+        assert!(
+            verifier_sol.contains("0xe71e6620"),
+            "ArkheZkVerifier.sol deve fixar o seletor RISC Zero 3.1.0 0xe71e6620"
+        );
     }
 
     #[tokio::test]

@@ -915,3 +915,83 @@ export async function resolveCaseByCursor<TCase extends { id: string }>({
     pagesFetched,
   };
 }
+
+export const GOV_SELECTED_CASE_ERROR_FALLBACK = 'Não foi possível carregar o processo.';
+
+export type GovTechSelectedCaseViewState<T = unknown> =
+  | { kind: 'idle' }
+  | { kind: 'found'; item: T }
+  | { kind: 'loading' }
+  | { kind: 'not_found' }
+  | { kind: 'error'; message: string };
+
+export type ResolveGovTechSelectedCaseStateInput<T> = {
+  hasData: boolean;
+  tab: GovTechTab | string;
+  selected: string | null | undefined;
+  cachedCase: T | null | undefined;
+  fetchedCase: T | null | undefined;
+  isPending: boolean;
+  isError: boolean;
+  error?: unknown;
+  formatError?: (cause: unknown, fallback: string) => string;
+  fallbackMessage?: string;
+};
+
+export function isGovTechNotFoundError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false;
+  return (error as { status?: unknown }).status === 404;
+}
+
+function defaultFormatSelectedCaseError(cause: unknown, fallback: string): string {
+  if (cause instanceof Error && cause.message.trim()) {
+    return cause.message.trim();
+  }
+  if (typeof cause === 'string' && cause.trim()) {
+    return cause.trim();
+  }
+  return fallback;
+}
+
+export function resolveGovTechSelectedCaseState<T>({
+  hasData,
+  tab,
+  selected,
+  cachedCase,
+  fetchedCase,
+  isPending,
+  isError,
+  error,
+  formatError,
+  fallbackMessage = GOV_SELECTED_CASE_ERROR_FALLBACK,
+}: ResolveGovTechSelectedCaseStateInput<T>): GovTechSelectedCaseViewState<T> {
+  if (!hasData || tab !== 'cases' || typeof selected !== 'string' || !selected.trim()) {
+    return { kind: 'idle' };
+  }
+
+  const resolvedItem = cachedCase ?? fetchedCase ?? null;
+  if (resolvedItem != null) {
+    return { kind: 'found', item: resolvedItem };
+  }
+
+  if (isError) {
+    if (isGovTechNotFoundError(error)) {
+      return { kind: 'not_found' };
+    }
+    const safeFallback =
+      typeof fallbackMessage === 'string' && fallbackMessage.trim()
+        ? fallbackMessage.trim()
+        : GOV_SELECTED_CASE_ERROR_FALLBACK;
+    const message = formatError
+      ? formatError(error, safeFallback)
+      : defaultFormatSelectedCaseError(error, safeFallback);
+    return { kind: 'error', message };
+  }
+
+  if (isPending) {
+    return { kind: 'loading' };
+  }
+
+  return { kind: 'idle' };
+}
+

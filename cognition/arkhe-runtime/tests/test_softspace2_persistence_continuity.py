@@ -1399,10 +1399,13 @@ def test_episodic_json_loads_and_dumps_reject_non_finite_constants_fail_closed(
     )
     from arkhe_runtime.experiment_contract import ExperimentContractError
 
-    # 1. `_loads_json_bounded` deve rejeitar constantes não finitas sob disciplina F0.1.
+    # 1. `_loads_json_bounded` deve rejeitar constantes não finitas sob disciplina F0.1 (`str` e `bytes`).
     for token in ("NaN", "Infinity", "-Infinity"):
+        raw_str = f'{{"metric": {token}}}'
         with pytest.raises(ExperimentContractError):
-            _loads_json_bounded(f'{{"metric": {token}}}', context="unit_test")
+            _loads_json_bounded(raw_str, context="unit_test")
+        with pytest.raises(ExperimentContractError):
+            _loads_json_bounded(raw_str.encode("utf-8"), context="unit_test_bytes")
 
     # 2. `_default_json_rpc` deve rejeitar valores não finitos via `allow_nan=False` antes da chamada HTTP.
     for bad_value in (float("nan"), float("inf"), float("-inf")):
@@ -1425,6 +1428,7 @@ def test_episodic_json_loads_and_dumps_reject_non_finite_constants_fail_closed(
     for bad_value in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:CANONICAL_JCS_REJECTED"):
             wg._atomic_write_json("probe.json", {"bad": bad_value})
+        assert not (storage_dir / "probe.json").exists()
         with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:CANONICAL_JCS_REJECTED"):
             wg.store_subject_pii_payload(
                 receipt_hash=receipt_hashes[0],
@@ -1432,6 +1436,7 @@ def test_episodic_json_loads_and_dumps_reject_non_finite_constants_fail_closed(
                 pii_payload={"score": bad_value},
                 timestamp_unix=1_050,
             )
+        assert receipt_hashes[0] not in wg._pii_envelopes
 
     # 4. `read_subject_pii_payload` rejeita JSON decifrado com constante não finita (fail-closed).
     wg.store_subject_pii_payload(
@@ -1482,13 +1487,30 @@ def test_episodic_json_loads_and_dumps_reject_non_finite_constants_fail_closed(
         wg.recover_from_crash()
     history_path.write_text(original_history_text, encoding="utf-8")
 
-    # 6. `_load_vault_and_keys` rejeita constantes não finitas em `pii_vault.json`.
+    # 6. `_load_vault_and_keys` rejeita constantes não finitas em `pii_vault.json`, `subject_keys.json` e `replayed_tokens.json`.
     vault_path = storage_dir / "pii_vault.json"
     original_vault_text = vault_path.read_text(encoding="utf-8")
     vault_path.write_text('{"k": NaN}', encoding="utf-8")
     with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:VAULT_CORRUPTION"):
         wg.recover_from_crash()
     vault_path.write_text(original_vault_text, encoding="utf-8")
+
+    keys_path = storage_dir / "subject_keys.json"
+    original_keys_text = keys_path.read_text(encoding="utf-8")
+    keys_path.write_text('{"active_keys": Infinity}', encoding="utf-8")
+    with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:KEY_VAULT_CORRUPTION"):
+        wg.recover_from_crash()
+    keys_path.write_text(original_keys_text, encoding="utf-8")
+
+    tokens_path = storage_dir / "replayed_tokens.json"
+    original_tokens_text = tokens_path.read_text(encoding="utf-8") if tokens_path.exists() else None
+    tokens_path.write_text("[-Infinity]", encoding="utf-8")
+    with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:REPLAY_STORE_CORRUPTION"):
+        wg.recover_from_crash()
+    if original_tokens_text is None:
+        tokens_path.unlink()
+    else:
+        tokens_path.write_text(original_tokens_text, encoding="utf-8")
 
     # Recovery permanece saudável após restaurar os arquivos válidos.
     assert wg.recover_from_crash() == anchor_2

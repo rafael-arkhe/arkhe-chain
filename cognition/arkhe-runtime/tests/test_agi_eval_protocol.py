@@ -3340,16 +3340,21 @@ def test_emit_patchwork_manifest_from_junit_xml_roundtrip_and_gate(tmp_path: Pat
 def test_build_manifest_from_multiple_junit_xmls_aggregates_multi_file_item_h4_fail_closed(
     tmp_path: Path,
 ) -> None:
-    """Consumidor fail-closed: agrega H4 distribuído em 2 JUnit XMLs com determinismo e round-trip no gate."""
+    """Consumidor fail-closed: mantém isolamento por padrão e agrega item multi-arquivo H4 com opt-in determinístico."""
+    from arkhe_runtime.eval_receipt import canonical_json_bytes
     from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
         build_manifest_from_junit_xml,
         derive_required_test_ids_by_item,
+        load_patchwork_evidence_manifest_file,
         verify_patchwork_scorecard_gate,
+    )
+    from arkhe_runtime.patchwork_audit import (
+        main as patchwork_audit_main,
     )
 
     repo_root = Path(__file__).resolve().parents[3]
-    required = derive_required_test_ids_by_item()
-    h4_ids = required["H4"]
+    h4_ids = derive_required_test_ids_by_item()["H4"]
     assert len(h4_ids) == 3
 
     # Divide os 3 testes obrigatórios de H4 em 2 relatórios JUnit XML distintos.
@@ -3358,24 +3363,64 @@ def test_build_manifest_from_multiple_junit_xmls_aggregates_multi_file_item_h4_f
     _write_sample_junit_xml(xml_d5, h4_ids[:2])
     _write_sample_junit_xml(xml_h_soak, h4_ids[2:])
 
-    # 1. Agregação explícita de H4 cross-XML emite recibo consolidado determinístico.
+    # 1. Padrão (merge_across_xmls=False) preserva isolamento por arquivo e rejeita item distribuído entre XMLs.
+    with pytest.raises(PatchworkAuditError) as exc_isolated:
+        build_manifest_from_junit_xml(
+            (xml_d5, xml_h_soak),
+            item_ids=("H4",),
+            git_commit="abc1234",
+            suite_name="multi-xml-h4",
+        )
+    assert exc_isolated.value.reason == "missing_required_junit_test_id"
+    assert exc_isolated.value.item_id == "H4"
+
+    # CLI sem --merge-junit-xmls também falha em modo fail-closed.
+    rc_isolated = patchwork_audit_main(
+        [
+            "--emit-manifest",
+            "--junit-xml",
+            str(xml_d5),
+            "--junit-xml",
+            str(xml_h_soak),
+            "--item-ids",
+            "H4",
+            "--git-commit",
+            "abc1234",
+        ]
+    )
+    assert rc_isolated == 1
+
+    # Valor não booleano em merge_across_xmls é rejeitado fail-closed.
+    with pytest.raises(PatchworkAuditError) as exc_non_bool:
+        build_manifest_from_junit_xml(
+            (xml_d5, xml_h_soak),
+            item_ids=("H4",),
+            git_commit="abc1234",
+            merge_across_xmls="true",  # type: ignore[arg-type]
+        )
+    assert exc_non_bool.value.reason == "invalid_execution_receipt_payload"
+
+    # 2. Opt-in merge_across_xmls=True agrega os relatórios em recibo consolidado determinístico independente da ordem.
     manifest_ab = build_manifest_from_junit_xml(
         (xml_d5, xml_h_soak),
         item_ids=("H4",),
         git_commit="abc1234",
         suite_name="multi-xml-h4",
+        merge_across_xmls=True,
     )
     manifest_ba = build_manifest_from_junit_xml(
         (xml_h_soak, xml_d5),
         item_ids=("H4",),
         git_commit="abc1234",
         suite_name="multi-xml-h4",
+        merge_across_xmls=True,
     )
     assert manifest_ab.verify_digest()
     assert manifest_ab.manifest_digest == manifest_ba.manifest_digest
     assert len(manifest_ab.receipts) == 1
     consolidated = manifest_ab.receipts[0]
     assert consolidated.verify_digest()
+    assert consolidated.git_commit == "abc1234"
     assert consolidated.passed_tests == tuple(sorted(h4_ids))
     assert consolidated.failed_tests == ()
     assert consolidated.suite_command == manifest_ba.receipts[0].suite_command
@@ -3385,31 +3430,67 @@ def test_build_manifest_from_multiple_junit_xmls_aggregates_multi_file_item_h4_f
         "suite_h_soak.xml"
     )
 
-    # 2. Descoberta automática (item_ids=None) também cobre H4 e D5 cross-XML.
+    # Auto-descoberta (item_ids=None) com merge_across_xmls=True também cobre H4 cross-XML.
     manifest_auto = build_manifest_from_junit_xml(
         (xml_d5, xml_h_soak),
         git_commit="abc1234",
         suite_name="multi-xml-auto",
+        merge_across_xmls=True,
     )
     assert manifest_auto.verify_digest()
     assert len(manifest_auto.receipts) == 1
     assert set(h4_ids).issubset(set(manifest_auto.receipts[0].passed_tests))
 
-    # 3. Round-trip completo com `verify_patchwork_scorecard_gate` promove H4 preservando C2=0 e trava global.
+    # 3. CLI `--emit-manifest --merge-junit-xmls` gera bytes canônicos idênticos à API.
+    manifest_path = tmp_path / "merged_h4_manifest.json"
+    rc_merged = patchwork_audit_main(
+        [
+            "--emit-manifest",
+            "--merge-junit-xmls",
+            "--junit-xml",
+            str(xml_d5),
+            "--junit-xml",
+            str(xml_h_soak),
+            "--item-ids",
+            "H4",
+            "--git-commit",
+            "abc1234",
+            "--suite-name",
+            "multi-xml-h4",
+            "--output",
+            str(manifest_path),
+        ]
+    )
+    assert rc_merged == 0
+    assert manifest_path.read_bytes() == canonical_json_bytes(manifest_ab.to_dict())
+
+    # 4. Round-trip completo com `verify_patchwork_scorecard_gate` promove H4 preservando C2=0 e trava global.
+    loaded_manifest = load_patchwork_evidence_manifest_file(manifest_path)
     scorecard = verify_patchwork_scorecard_gate(
         repo_root,
-        evidence_manifest=manifest_ab,
+        evidence_manifest=loaded_manifest,
     )
     assert scorecard.items["H4"].level == 3
     assert all(len(ref.evidence_digest) == 64 for ref in scorecard.items["H4"].evidence)
     assert scorecard.items["C2"].level == 0
     assert scorecard.global_agi_validated is False
 
+    # 5. CLI `--check --merge-junit-xmls` falha em modo fail-closed (argumento exclusivo de --emit-manifest).
+    rc_conflict = patchwork_audit_main(
+        [
+            "--check",
+            "--repo-root",
+            str(repo_root),
+            "--merge-junit-xmls",
+        ]
+    )
+    assert rc_conflict == 1
+
 
 def test_build_manifest_from_multiple_junit_xmls_rejects_any_failing_or_skipped_xml(
     tmp_path: Path,
 ) -> None:
-    """Consumidor fail-closed: rejeita agregação se qualquer XML secundário tiver <failure>, <error>, <skipped>, tests=0 ou DOCTYPE."""
+    """Consumidor fail-closed: mesmo com merge_across_xmls=True, rejeita agregação se qualquer XML tiver <failure>, <error>, <skipped>, XML malformado, tests=0 ou DOCTYPE."""
     from arkhe_runtime.patchwork_audit import (
         PatchworkAuditError,
         build_manifest_from_junit_xml,
@@ -3418,11 +3499,14 @@ def test_build_manifest_from_multiple_junit_xmls_rejects_any_failing_or_skipped_
 
     required = derive_required_test_ids_by_item()
     h4_ids = required["H4"]
+    assert len(h4_ids) >= 3
 
     xml_part1 = tmp_path / "part1.xml"
+    xml_part2 = tmp_path / "part2.xml"
     _write_sample_junit_xml(xml_part1, h4_ids[:2])
+    _write_sample_junit_xml(xml_part2, h4_ids[2:])
 
-    # 1. Segundo XML contém <failure>, <error> ou <skipped> -> aborta toda a agregação.
+    # 1. Qualquer <failure>, <error> ou <skipped> em um dos XMLs (inclusive em um 3º XML extra) -> aborta toda a agregação.
     for tag in ("failure", "error", "skipped"):
         bad_part2 = tmp_path / f"part2_{tag}.xml"
         _write_sample_junit_xml(
@@ -3440,10 +3524,35 @@ def test_build_manifest_from_multiple_junit_xmls_rejects_any_failing_or_skipped_
                 item_ids=("H4",),
                 git_commit="abc1234",
                 suite_name="multi-xml-h4",
+                merge_across_xmls=True,
             )
         assert exc_bad.value.reason == "junit_xml_contains_failures_or_skipped"
 
-    # 2. Segundo XML vazio (tests="0") -> aborta mesmo se o 1º XML já cobrir todo o item.
+        # Mesmo que part1+part2 já cubram H4 integralmente, um 3º XML com falha/erro/skip deve falhar.
+        with pytest.raises(PatchworkAuditError) as exc_bad_third:
+            build_manifest_from_junit_xml(
+                (xml_part1, xml_part2, bad_part2),
+                item_ids=("H4",),
+                git_commit="abc1234",
+                suite_name="multi-xml-h4",
+                merge_across_xmls=True,
+            )
+        assert exc_bad_third.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # 2. XML malformado em qualquer posição -> aborta em modo fail-closed.
+    malformed_xml = tmp_path / "malformed.xml"
+    malformed_xml.write_text("<testsuites><testsuite><testcase", encoding="utf-8")
+    with pytest.raises(PatchworkAuditError) as exc_malformed:
+        build_manifest_from_junit_xml(
+            (xml_part1, xml_part2, malformed_xml),
+            item_ids=("H4",),
+            git_commit="abc1234",
+            suite_name="multi-xml-h4",
+            merge_across_xmls=True,
+        )
+    assert exc_malformed.value.reason == "invalid_junit_xml"
+
+    # 3. Segundo XML vazio (tests="0") -> aborta mesmo se o 1º XML já cobrir todo o item.
     xml_full_h4 = tmp_path / "full_h4.xml"
     _write_sample_junit_xml(xml_full_h4, h4_ids)
     empty_xml = tmp_path / "empty_secondary.xml"
@@ -3458,10 +3567,11 @@ def test_build_manifest_from_multiple_junit_xmls_rejects_any_failing_or_skipped_
             item_ids=("H4",),
             git_commit="abc1234",
             suite_name="multi-xml-h4",
+            merge_across_xmls=True,
         )
     assert exc_empty.value.reason == "empty_junit_testsuite"
 
-    # 3. Segundo XML com declaração <!DOCTYPE / <!ENTITY proibida -> aborta em modo fail-closed.
+    # 4. Segundo XML com declaração <!DOCTYPE / <!ENTITY proibida -> aborta em modo fail-closed.
     doctype_xml = tmp_path / "doctype_secondary.xml"
     doctype_xml.write_text(
         '<?xml version="1.0" encoding="utf-8"?>'
@@ -3477,6 +3587,7 @@ def test_build_manifest_from_multiple_junit_xmls_rejects_any_failing_or_skipped_
             item_ids=("H4",),
             git_commit="abc1234",
             suite_name="multi-xml-h4",
+            merge_across_xmls=True,
         )
     assert exc_doctype.value.reason == "invalid_junit_xml"
 
@@ -3507,6 +3618,7 @@ def test_build_manifest_from_multiple_junit_xmls_fails_closed_when_required_test
             item_ids=("H4",),
             git_commit="abc1234",
             suite_name="multi-xml-h4",
+            merge_across_xmls=True,
         )
     assert exc_missing.value.reason == "missing_required_junit_test_id"
     assert exc_missing.value.item_id == "H4"
@@ -3807,40 +3919,119 @@ def test_no_adhoc_json_loads_in_eval_and_soak_modules() -> None:
         )
 
 
-def test_patchwork_loaders_reject_duplicate_keys_and_nfc_collisions_f01(tmp_path: Path) -> None:
-    """Consumidor F0.1 fail-closed: os 3 loaders de patchwork_audit rejeitam chaves duplicadas, colisões NFC e não-finitos."""
+def test_patchwork_loaders_reject_duplicate_keys_and_nfc_collisions_f01(
+    tmp_path: Path,
+) -> None:
+    """Consumidor F0.1 fail-closed: os 3 loaders de patchwork_audit rejeitam chaves duplicadas, colisões NFC/NFD e NaN/Infinity via strict_json_loads."""
+    import json
+
     from arkhe_runtime.patchwork_audit import (
         PatchworkAuditError,
+        PatchworkEvidenceManifest,
+        build_default_execution_receipts,
         load_aaca_bundles_file,
         load_execution_receipts_file,
         load_patchwork_evidence_manifest_file,
     )
 
-    loaders = (
-        ("receipts", load_execution_receipts_file),
-        ("manifest", load_patchwork_evidence_manifest_file),
-        ("aaca_bundles", load_aaca_bundles_file),
+    default_receipts = build_default_execution_receipts()
+    valid_receipt_json = json.dumps(default_receipts[0].to_dict(), sort_keys=True)
+    valid_manifest = PatchworkEvidenceManifest(receipts=(default_receipts[0],))
+    valid_manifest_json = json.dumps(valid_manifest.to_dict(), sort_keys=True)
+
+    # 1. load_execution_receipts_file: chaves duplicadas, colisão NFC/NFD e NaN/Infinity
+    dup_receipts_path = tmp_path / "dup_receipts.json"
+    dup_receipts_path.write_text(
+        f'{{"receipts": [{valid_receipt_json}], "receipts": [{valid_receipt_json}]}}',
+        encoding="utf-8",
     )
+    with pytest.raises(PatchworkAuditError) as exc_rec_dup:
+        load_execution_receipts_file(dup_receipts_path)
+    assert exc_rec_dup.value.reason == "duplicate_json_key"
+    assert "jcs_duplicate_key" in str(exc_rec_dup.value)
 
-    for label, loader in loaders:
-        # 1. Chave duplicada exata (nível raiz e aninhado) -> fail-closed
-        dup_path = tmp_path / f"{label}_dup_key.json"
-        dup_path.write_text('{"receipts": [], "receipts": []}', encoding="utf-8")
-        with pytest.raises(PatchworkAuditError) as exc_dup:
-            loader(dup_path)
-        assert exc_dup.value.reason == "duplicate_json_key"
+    nfc_receipts_path = tmp_path / "nfc_receipts.json"
+    nfc_receipts_path.write_text(
+        f'{{"receipts": [{valid_receipt_json}], "caf\\u00e9": 1, "cafe\\u0301": 2}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_rec_nfc:
+        load_execution_receipts_file(nfc_receipts_path)
+    assert exc_rec_nfc.value.reason == "nfc_colliding_json_key"
+    assert "jcs_nfc_key_collision" in str(exc_rec_nfc.value)
 
-        # 2. Colisão de chaves após normalização Unicode NFC -> fail-closed
-        nfc_path = tmp_path / f"{label}_nfc_collision.json"
-        nfc_path.write_text('{"caf\\u00e9": 1, "cafe\\u0301": 2}', encoding="utf-8")
-        with pytest.raises(PatchworkAuditError) as exc_nfc:
-            loader(nfc_path)
-        assert exc_nfc.value.reason == "nfc_colliding_json_key"
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        nf_receipts_path = tmp_path / f"nf_receipts_{idx}.json"
+        nf_receipts_path.write_text(
+            f'{{"receipts": [{valid_receipt_json}], "extra": {token}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_rec_nf:
+            load_execution_receipts_file(nf_receipts_path)
+        assert exc_rec_nf.value.reason == "invalid_patchwork_manifest_payload"
+        assert "constante JSON não finita" in str(exc_rec_nf.value)
 
-        # 3. Constantes JSON não-finitas (NaN, Infinity, -Infinity) -> fail-closed
-        for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
-            nf_path = tmp_path / f"{label}_non_finite_{idx}.json"
-            nf_path.write_text(f'{{"score": {token}}}', encoding="utf-8")
-            with pytest.raises(PatchworkAuditError) as exc_nf:
-                loader(nf_path)
-            assert exc_nf.value.reason == "invalid_patchwork_manifest_payload"
+    # 2. load_patchwork_evidence_manifest_file: chaves duplicadas, colisão NFC/NFD e NaN/Infinity
+    assert valid_manifest_json.startswith("{")
+    dup_manifest_path = tmp_path / "dup_manifest.json"
+    dup_manifest_path.write_text(
+        '{"schema_version": "arkhe.patchwork.evidence-manifest.v1", ' + valid_manifest_json[1:],
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_man_dup:
+        load_patchwork_evidence_manifest_file(dup_manifest_path)
+    assert exc_man_dup.value.reason == "duplicate_json_key"
+    assert "jcs_duplicate_key" in str(exc_man_dup.value)
+
+    nfc_manifest_path = tmp_path / "nfc_manifest.json"
+    nfc_manifest_path.write_text(
+        '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_man_nfc:
+        load_patchwork_evidence_manifest_file(nfc_manifest_path)
+    assert exc_man_nfc.value.reason == "nfc_colliding_json_key"
+    assert "jcs_nfc_key_collision" in str(exc_man_nfc.value)
+
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        nf_manifest_path = tmp_path / f"nf_manifest_{idx}.json"
+        nf_manifest_path.write_text(
+            f'{{"schema_version": "arkhe.patchwork.evidence-manifest.v1", "extra": {token}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_man_nf:
+            load_patchwork_evidence_manifest_file(nf_manifest_path)
+        assert exc_man_nf.value.reason == "invalid_patchwork_manifest_payload"
+        assert "constante JSON não finita" in str(exc_man_nf.value)
+
+    # 3. load_aaca_bundles_file: chaves duplicadas, colisão NFC/NFD e NaN/Infinity
+    dup_aaca_path = tmp_path / "dup_aaca.json"
+    dup_aaca_path.write_text(
+        '{"aaca_bundles_by_item": {}, "aaca_bundles_by_item": {}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_aaca_dup:
+        load_aaca_bundles_file(dup_aaca_path)
+    assert exc_aaca_dup.value.reason == "duplicate_json_key"
+    assert "jcs_duplicate_key" in str(exc_aaca_dup.value)
+
+    nfc_aaca_path = tmp_path / "nfc_aaca.json"
+    nfc_aaca_path.write_text(
+        '{"caf\\u00e9": {}, "cafe\\u0301": {}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_aaca_nfc:
+        load_aaca_bundles_file(nfc_aaca_path)
+    assert exc_aaca_nfc.value.reason == "nfc_colliding_json_key"
+    assert "jcs_nfc_key_collision" in str(exc_aaca_nfc.value)
+
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        nf_aaca_path = tmp_path / f"nf_aaca_{idx}.json"
+        nf_aaca_path.write_text(
+            f'{{"aaca_bundles_by_item": {{}}, "extra": {token}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_aaca_nf:
+            load_aaca_bundles_file(nf_aaca_path)
+        assert exc_aaca_nf.value.reason == "invalid_patchwork_manifest_payload"
+        assert "constante JSON não finita" in str(exc_aaca_nf.value)

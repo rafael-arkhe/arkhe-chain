@@ -95,6 +95,7 @@ fn put_length_prefixed(
 
 /// Recibo AFiR v2 serializável para verificação offline independente de rede ou relógio.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AfirV2Receipt {
     pub version: u8,
     pub session_id: String,
