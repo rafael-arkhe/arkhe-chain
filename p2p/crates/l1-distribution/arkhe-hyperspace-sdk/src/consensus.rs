@@ -778,4 +778,75 @@ mod tests {
             Err(ConsensusError::MissingParent(missing_parent))
         );
     }
+
+    fn setup_n_validator_committee(n: usize) -> (Vec<(String, MlDsa65KeyPair)>, MysticetiDagState) {
+        let validators: Vec<(String, MlDsa65KeyPair)> = (1..=n)
+            .map(|i| (format!("val{i:02}"), MlDsa65KeyPair::generate()))
+            .collect();
+        let committee: BTreeMap<String, MlDsa65PublicKey> = validators
+            .iter()
+            .map(|(id, kp)| (id.clone(), kp.public.clone()))
+            .collect();
+        let dag = MysticetiDagState::from_committee(committee).unwrap();
+        (validators, dag)
+    }
+
+    #[test]
+    fn test_mysticeti_quorum_threshold_enforces_bft_intersection_for_all_committee_sizes() {
+        assert_eq!(MysticetiDagState::new().quorum_threshold(), 0);
+
+        for n in 1..=12 {
+            let (_validators, dag) = setup_n_validator_committee(n);
+            let q = dag.quorum_threshold();
+            let expected = arkhe_consensus_core::bft_quorum_threshold(n);
+            let f = (n - 1) / 3;
+            assert_eq!(
+                q, expected,
+                "quorum_threshold divergente do contrato BFT para N={n}"
+            );
+            assert!(
+                2 * q >= n + f + 1,
+                "interseção BFT violada para N={n}: q={q}, f={f}"
+            );
+        }
+
+        // Em N = 5 (q = 4) e N = 6 (q = 5), um sub-quórum de 3 validadores NÃO pode
+        // finalizar a onda em try_commit_waves().
+        for n in [5usize, 6usize] {
+            let (validators, mut dag) = setup_n_validator_committee(n);
+            let expected_quorum = arkhe_consensus_core::bft_quorum_threshold(n);
+
+            // Rodada 1 (Propose): todos os N validadores propõem.
+            let mut r1_hashes = Vec::new();
+            for (id, kp) in &validators {
+                let block = DagBlock::new_signed(1, id.clone(), vec![], b"r1-tx", kp);
+                r1_hashes.push(block.block_hash);
+                dag.insert_block(block).unwrap();
+            }
+            let leader_hash = r1_hashes[0];
+
+            // Rodada 2 (Vote): apenas 3 validadores votam no líder (sub-quórum para N=5 e N=6).
+            let mut r2_hashes = Vec::new();
+            for (id, kp) in &validators[..3] {
+                let block = DagBlock::new_signed(2, id.clone(), r1_hashes.clone(), b"r2-vote", kp);
+                r2_hashes.push(block.block_hash);
+                dag.insert_block(block).unwrap();
+            }
+
+            // Rodada 3 (Certificate): apenas 3 validadores certificam o sub-quórum.
+            for (id, kp) in &validators[..3] {
+                let block = DagBlock::new_signed(3, id.clone(), r2_hashes.clone(), b"r3-cert", kp);
+                dag.insert_block(block).unwrap();
+            }
+
+            assert!(
+                !dag.is_finalized(&leader_hash),
+                "sub-quórum de 3 validadores não deve finalizar o líder em N={n} (exige q={expected_quorum})"
+            );
+            assert!(
+                !dag.committed_waves().contains_key(&1),
+                "onda 1 não deve ser confirmada com apenas 3 validadores em N={n}"
+            );
+        }
+    }
 }

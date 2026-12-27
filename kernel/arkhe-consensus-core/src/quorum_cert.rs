@@ -304,6 +304,18 @@ impl ValidatorSet {
     }
 }
 
+/// Calcula o limiar estrito de quórum BFT: menor inteiro estritamente maior que
+/// `2/3 * total_nodes` (`floor(2 * total_nodes / 3) + 1`), preservando a interseção
+/// bizantina `2q - N >= f + 1` (com `f = (N - 1) / 3`) para qualquer `total_nodes >= 1`.
+///
+/// Retorna `0` para `total_nodes == 0`.
+pub const fn bft_quorum_threshold(total_nodes: usize) -> usize {
+    if total_nodes == 0 {
+        return 0;
+    }
+    total_nodes.saturating_mul(2) / 3 + 1
+}
+
 #[derive(Serialize)]
 struct CertifiedVoteSigningPayload<'a> {
     chain_id: &'a str,
@@ -617,5 +629,39 @@ mod tests {
         assert_eq!(next.total_nodes(), 3);
         assert!(!next.contains_voter("val-0"));
         assert!(next.contains_voter("val-1"));
+    }
+
+    #[test]
+    fn bft_quorum_threshold_enforces_strict_byzantine_intersection() {
+        assert_eq!(bft_quorum_threshold(0), 0);
+
+        let expected = [
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 3),
+            (5, 4),
+            (6, 5),
+            (7, 5),
+            (8, 6),
+            (9, 7),
+            (10, 7),
+            (11, 8),
+            (12, 9),
+        ];
+
+        for (n, expected_q) in expected {
+            let q = bft_quorum_threshold(n);
+            assert_eq!(q, expected_q, "limiar BFT incorreto para N={n}");
+            assert!(q <= n, "quórum não pode exceder N={n}");
+            let f = (n - 1) / 3;
+            assert!(
+                2 * q - n >= f + 1,
+                "interseção bizantina violada para N={n}: q={q}, f={f}"
+            );
+        }
+
+        // Garante ausência de overflow para limite superior de usize.
+        assert!(bft_quorum_threshold(usize::MAX) > 0);
     }
 }
