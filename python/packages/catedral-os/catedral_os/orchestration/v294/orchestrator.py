@@ -49,6 +49,8 @@ class CatedralOSv294:
         seed: int | None = None,
         ledger_path: str | None = None,
         use_ipfs: bool = False,
+        device: str | None = None,
+        allow_numpy_fallback: bool = False,
     ):
         self.nhse = NHSEngine(N=N, kappa=kappa, gamma=gamma, phi_0=phi_0, seed=seed)
         self.decider = NHSEDecider(
@@ -58,6 +60,8 @@ class CatedralOSv294:
             lr=lr,
             gamma=gamma_dqn,
             seed=seed,
+            device=device,
+            allow_numpy_fallback=allow_numpy_fallback,
         )
         self.ledger = IPFSLedger(
             use_ipfs=use_ipfs, local_path=ledger_path, ledger_name="catedral-os-v294"

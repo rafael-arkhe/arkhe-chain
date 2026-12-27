@@ -39,23 +39,33 @@ from catedral_os.orchestration.v294.quantum.nhse_engine import NHSEngine
 logger = logging.getLogger(__name__)
 
 
-class NHSE_DQN(nn.Module):
-    """Rede Q com gate de atenção sobre o estado NHSE."""
+if TORCH_AVAILABLE:
 
-    def __init__(self, state_dim: int = 6, hidden_dim: int = 64, output_dim: int = 4):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(state_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, output_dim),
-        )
-        self.attention = nn.Linear(state_dim, 1)
+    class NHSE_DQN(nn.Module):
+        """Rede Q com gate de atenção sobre o estado NHSE."""
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        att = torch.sigmoid(self.attention(x))
-        return self.net(x) * att
+        def __init__(self, state_dim: int = 6, hidden_dim: int = 64, output_dim: int = 4):
+            super().__init__()
+            self.net = nn.Sequential(
+                nn.Linear(state_dim, hidden_dim),
+                nn.ReLU(),
+                nn.Linear(hidden_dim, hidden_dim),
+                nn.ReLU(),
+                nn.Linear(hidden_dim, output_dim),
+            )
+            self.attention = nn.Linear(state_dim, 1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            att = torch.sigmoid(self.attention(x))
+            return self.net(x) * att
+
+else:
+
+    class NHSE_DQN:  # type: ignore[no-redef]
+        """Stub de NHSE_DQN quando PyTorch não está disponível."""
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            raise ImportError("PyTorch (torch) é necessário para instanciar NHSE_DQN.")
 
 
 class NHSEDecider:
@@ -73,17 +83,13 @@ class NHSEDecider:
         epsilon: float = 0.1,
         update_target_every: int = 100,
         seed: int | None = None,
+        device: str | None = None,
+        allow_numpy_fallback: bool = False,
     ):
         self.nhse = nhse_engine or NHSEngine()
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-        self.q_net = NHSE_DQN(state_dim, 64, action_dim).to(self.device)
-        self.target_net = NHSE_DQN(state_dim, 64, action_dim).to(self.device)
-        self.target_net.load_state_dict(self.q_net.state_dict())
-        self.target_net.eval()
-
-        self.optimizer = torch.optim.Adam(self.q_net.parameters(), lr=lr)
-        self.loss_fn = nn.MSELoss()
+        self.state_dim = int(state_dim)
+        self.action_dim = int(action_dim)
+        self.allow_numpy_fallback = bool(allow_numpy_fallback)
         self.gamma = gamma
         self.batch_size = batch_size
         self.buffer: deque[tuple] = deque(maxlen=buffer_size)
@@ -91,6 +97,35 @@ class NHSEDecider:
         self.update_target_every = update_target_every
         self.epsilon = epsilon
         self.rng = random.Random(seed)
+
+        if not TORCH_AVAILABLE:
+            if not self.allow_numpy_fallback:
+                raise ImportError(
+                    "PyTorch (torch) não está instalado. Instale `torch` ou informe "
+                    "`allow_numpy_fallback=True` para operar com a política determinística em NumPy."
+                )
+            self.backend = "numpy_fallback"
+            self.device = "cpu"
+            self.q_net = None
+            self.target_net = None
+            self.optimizer = None
+            self.loss_fn = None
+            return
+
+        self.backend = "torch"
+        self.device = (
+            torch.device(device)
+            if device is not None
+            else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        )
+
+        self.q_net = NHSE_DQN(self.state_dim, 64, self.action_dim).to(self.device)
+        self.target_net = NHSE_DQN(self.state_dim, 64, self.action_dim).to(self.device)
+        self.target_net.load_state_dict(self.q_net.state_dict())
+        self.target_net.eval()
+
+        self.optimizer = torch.optim.Adam(self.q_net.parameters(), lr=lr)
+        self.loss_fn = nn.MSELoss()
 
     # ------------------------------------------------------------------ #
     def act(self, state: np.ndarray, epsilon: float | None = None) -> int:
