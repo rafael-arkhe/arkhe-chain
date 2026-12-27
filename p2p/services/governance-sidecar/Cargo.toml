@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 default = []
+risc0-prover = ["dep:arkhe-zkvm-prover", "dep:async-trait"]
 
 [dependencies]
 arkhe-agi-lean-bridge.workspace = true
@@ -19,6 +20,8 @@ arkhe-observability = { workspace = true, features = ["tokio-server"] }
 arkhe-openclaw.workspace = true
 arkhe-sp1-prover.workspace = true
 arkhe-telemetry.workspace = true
+arkhe-zkvm-prover = { path = "../../crates/common/arkhe-zkvm-prover", optional = true }
+async-trait = { workspace = true, optional = true }
 blake3.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
