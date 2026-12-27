@@ -1554,6 +1554,23 @@ def build_execution_receipt_from_junit_xml(
     )
 
 
+def _collect_passing_testcases_across_junit_xmls(
+    xml_paths: tuple[Path, ...],
+    *,
+    suite_name: str,
+) -> tuple[tuple[str, str, str], ...]:
+    """Valida cada JUnit XML individualmente em modo fail-closed e agrega os testcases aprovados.
+
+    Cada relatório em `xml_paths` deve ser validado via `_parse_junit_xml_passing_testcases()`
+    (rejeitando XML malformado, `<!DOCTYPE`/`<!ENTITY`, suíte vazia `tests=0` e qualquer
+    `<failure>`, `<error>` ou `<skipped>`), retornando a união determinística e ordenada de
+    tuplas `(file_attr, classname, tc_name)`.
+    """
+    raise NotImplementedError(
+        "_collect_passing_testcases_across_junit_xmls ainda não implementado (contrato de interface)"
+    )
+
+
 def build_manifest_from_junit_xml(
     junit_xml_paths: Path | Sequence[Path],
     *,
@@ -1568,7 +1585,17 @@ def build_manifest_from_junit_xml(
     derivation_timestamp: int | None = _DEFAULT_AACA_DERIVATION_TIMESTAMP,
     repo_root: Path | None = None,
 ) -> PatchworkEvidenceManifest:
-    """Constrói fail-closed um `PatchworkEvidenceManifest` F0.1 a partir de relatórios JUnit XML."""
+    """Constrói fail-closed um `PatchworkEvidenceManifest` F0.1 a partir de relatórios JUnit XML.
+
+    Quando múltiplos relatórios JUnit XML são fornecidos (`len(xml_paths) > 1`), valida cada
+    arquivo individualmente em modo fail-closed (rejeitando `<!DOCTYPE`/`<!ENTITY`, `tests=0`,
+    `<failure>`, `<error>` ou `<skipped>` em qualquer relatório), agrega determinísticamente os
+    testcases aprovados cross-XML via `_collect_passing_testcases_across_junit_xmls()` para
+    cobrir itens multi-arquivo/multi-suíte (como `A1`, `A3`, `A4`, `A5`, `B1`, `B3`, `C1`,
+    `C3`, `C4`, `D3`, `D5`, `E2`, `F2`, `F4`, `G3`, `G4` e `H4`) e emite um
+    `ExecutionEvidenceReceipt` consolidado com `passed_tests` ordenados e `suite_command`
+    determinístico (baseado nos nomes ordenados dos arquivos XML quando `command is None`).
+    """
     if isinstance(junit_xml_paths, (str, Path)):
         xml_paths: tuple[Path, ...] = (Path(junit_xml_paths),)
     elif isinstance(junit_xml_paths, Sequence) and not isinstance(junit_xml_paths, bytes):
