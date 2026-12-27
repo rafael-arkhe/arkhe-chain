@@ -2211,6 +2211,10 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
         """Verificador forense rejeita divergência do alvo primário em quarantine-plan.json."""
         test_verify_forensic_bundle_rejects_primary_target_mismatch_in_quarantine_plan()
 
+    def test_tripwire_tw4_tw5_enforces_l5_and_sev1_floor_even_on_warning_alert(self) -> None:
+        """Tripwires TW4/TW5 impõem piso SEV-1 (300s) e contenção TRACE L5 mesmo em alerta warning."""
+        test_tripwire_tw4_tw5_enforces_l5_and_sev1_floor_even_on_warning_alert()
+
 
 def test_multi_alert_emits_quarantine_actions_for_all_firing_targets() -> None:
     """Falha se alertas firing secundários deixarem de gerar ações de contenção em quarantine-plan.json."""
@@ -3217,6 +3221,205 @@ def test_verify_forensic_bundle_rejects_primary_target_mismatch_in_quarantine_pl
         assert ir.QUARANTINE_TARGET_MISMATCH_CODE in codes, (
             f"Esperado {ir.QUARANTINE_TARGET_MISMATCH_CODE} nos achados; obtido {codes}."
         )
+
+
+def test_tripwire_tw4_tw5_enforces_l5_and_sev1_floor_even_on_warning_alert() -> None:
+    """Tripwires TW4/TW5 impõem piso SEV-1 (300s) e contenção TRACE L5 mesmo em alerta warning."""
+    assert ir.VALID_TRIPWIRE_IDS == frozenset({"TW1", "TW2", "TW3", "TW4", "TW5"})
+    assert ir.MANDATORY_L5_TRIPWIRES == frozenset({"TW4", "TW5"})
+
+    # 1. TW4 e TW5 (inclusive em minúsculas) elevam alerta warning não-L5 para SEV-1 + TRACE L5
+    for raw_tripwire, expected_tripwire in (("TW4", "TW4"), ("TW5", "TW5"), ("tw4", "TW4")):
+        warning_webhook: dict[str, Any] = {
+            "receiver": "soc-webhook-warning",
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "ArkheSocCustomTripwireWarning",
+                        "severity": "warning",
+                        "category": "ai-telemetry",
+                        "tripwire": raw_tripwire,
+                        "k8s_ns_name": "arkhe-prod",
+                        "k8s_pod_name": f"arkhe-tw-{expected_tripwire.lower()}-0",
+                    },
+                    "annotations": {
+                        "summary": f"Alerta warning com tripwire {expected_tripwire}",
+                    },
+                    "startsAt": "2026-12-27T12:00:00Z",
+                }
+            ],
+        }
+
+        parsed = ir.parse_alert_payload(warning_webhook, mode="dry-run")
+        assert parsed.tripwire == expected_tripwire
+        assert parsed.severity == "warning"
+        assert parsed.severity_level == "SEV-1", (
+            f"tripwire={expected_tripwire} deveria impor piso SEV-1 em alerta warning; "
+            f"obtido {parsed.severity_level!r}."
+        )
+        assert parsed.requires_l5 is True
+        assert ir._requires_l5_containment(parsed) is True
+
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-tw-{expected_tripwire}-") as tmp:
+            bundle_dir = Path(tmp) / "bundle"
+            _summary, verification = ir.execute_incident_response(
+                warning_webhook,
+                mode="dry-run",
+                output_dir=bundle_dir,
+                detected_at="2026-12-27T12:00:00Z",
+                contained_at="2026-12-27T12:00:20Z",
+            )
+            assert verification.ok, (
+                f"Bundle falhou para {expected_tripwire}: {verification.findings}"
+            )
+
+            metadata = json.loads(
+                (bundle_dir / "incident-metadata.json").read_text(encoding="utf-8")
+            )
+            assert metadata["alert"]["tripwire"] == expected_tripwire
+            assert metadata["alert"]["severity_level"] == "SEV-1"
+            assert metadata["playbook_containment_ceiling_seconds"] == 300.0
+            assert ir._requires_l5_alert_meta(metadata["alert"]) is True
+
+            timeline = json.loads((bundle_dir / "timeline.json").read_text(encoding="utf-8"))
+            assert timeline["playbook_containment_ceiling_seconds"] == 300.0
+            assert timeline["playbook_mttr_ceiling_seconds"] == 300.0
+
+            plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+            assert plan["trace_level"] == "L5"
+            assert plan["audit_anchor"] == ir.AUDIT_ANCHOR_FS_H5_V1
+            assert plan["v1_h5_integrity_check"] == {
+                "required": True,
+                "targets": ["V1", "H5"],
+                "preserve_before_termination": True,
+            }
+
+            # Negativo fail-closed: rebaixar severity_level/teto/trace_level/V1-H5 em bundle TW4/TW5
+            tampered_meta = json.loads(json.dumps(metadata))
+            tampered_meta["alert"]["severity_level"] = "SEV-2"
+            (bundle_dir / "incident-metadata.json").write_text(
+                json.dumps(tampered_meta, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            tampered_timeline = json.loads(json.dumps(timeline))
+            tampered_timeline["playbook_containment_ceiling_seconds"] = 900.0
+            tampered_timeline["playbook_mttr_ceiling_seconds"] = 900.0
+            (bundle_dir / "timeline.json").write_text(
+                json.dumps(tampered_timeline, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            tampered_plan = json.loads(json.dumps(plan))
+            tampered_plan["trace_level"] = "L4"
+            tampered_plan["v1_h5_integrity_check"]["required"] = False
+            (bundle_dir / "quarantine-plan.json").write_text(
+                json.dumps(tampered_plan, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+            tampered_res = ir.verify_forensic_bundle(bundle_dir)
+            assert not tampered_res.ok, (
+                f"verify_forensic_bundle aceitou rebaixamento de SEV-1/L5 em bundle {expected_tripwire}."
+            )
+            tampered_codes = {finding.code for finding in tampered_res.findings}
+            assert ir.L5_SEVERITY_FLOOR_VIOLATION_CODE in tampered_codes
+            assert ir.TIMELINE_CEILING_INFLATED_CODE in tampered_codes
+            assert ir.L5_TRACE_LEVEL_INVALID_CODE in tampered_codes
+            assert ir.V1_H5_INTEGRITY_REQUIRED_CODE in tampered_codes
+
+    # 2. Escopo tenant com warning + TW5 também impõe tenant_containment TRACE L5 e teto SEV-1 (300s)
+    tenant_tw5_webhook: dict[str, Any] = {
+        "receiver": "soc-webhook-warning",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": "ArkheSocTenantDriftWarning",
+                    "severity": "warning",
+                    "category": "ai-telemetry",
+                    "tripwire": "TW5",
+                    "tenant_id": "tenant-tw5-drift",
+                },
+                "startsAt": "2026-12-27T12:05:00Z",
+            }
+        ],
+    }
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-tenant-tw5-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _summary, verification = ir.execute_incident_response(
+            tenant_tw5_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T12:05:00Z",
+            contained_at="2026-12-27T12:05:15Z",
+        )
+        assert verification.ok, f"Bundle tenant TW5 falhou: {verification.findings}"
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert plan["trace_level"] == "L5"
+        assert plan["tenant_containment"]["trace_level"] == "L5"
+        assert plan["tenant_containment"]["v1_h5_integrity_check"]["required"] is True
+
+    # 3. Tripwires não-L5 (TW1/TW2/TW3) preservam SEV-2 em alerta warning sem forçar L5
+    for non_l5_tw in ("TW1", "TW2", "TW3"):
+        non_l5_webhook: dict[str, Any] = {
+            "receiver": "soc-webhook-warning",
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "ArkheSocCustomTripwireWarning",
+                        "severity": "warning",
+                        "category": "ai-telemetry",
+                        "tripwire": non_l5_tw,
+                        "k8s_ns_name": "arkhe-prod",
+                        "k8s_pod_name": f"arkhe-tw-{non_l5_tw.lower()}-0",
+                    },
+                    "startsAt": "2026-12-27T12:10:00Z",
+                }
+            ],
+        }
+        parsed_non_l5 = ir.parse_alert_payload(non_l5_webhook, mode="dry-run")
+        assert parsed_non_l5.tripwire == non_l5_tw
+        assert parsed_non_l5.severity_level == "SEV-2"
+        assert parsed_non_l5.requires_l5 is False
+        assert ir._requires_l5_containment(parsed_non_l5) is False
+
+    # 4. Negativo fail-closed: tripwire inválido deve ser rejeitado com ValueError
+    for bad_tw in ("TW0", "TW6", "TW99", "TW4;rm -rf /", 123):
+        bad_webhook: dict[str, Any] = {
+            "receiver": "soc-webhook-warning",
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "ArkheSocCustomTripwireWarning",
+                        "severity": "warning",
+                        "category": "ai-telemetry",
+                        "tripwire": bad_tw,
+                        "k8s_ns_name": "arkhe-prod",
+                        "k8s_pod_name": "arkhe-bad-tw-0",
+                    },
+                    "startsAt": "2026-12-27T12:15:00Z",
+                }
+            ],
+        }
+        try:
+            ir.parse_alert_payload(bad_webhook, mode="dry-run")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"parse_alert_payload deveria rejeitar tripwire inválido {bad_tw!r}."
+            )
 
 
 if __name__ == "__main__":
