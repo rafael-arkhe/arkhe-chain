@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -15,8 +17,16 @@ namespace py = pybind11;
 
 namespace deepinfer::cuda::utils {
 
+inline constexpr size_t kCudaPageSize = 4096;
+
+// Contrato fail-closed: rejeita sz == 0 ou overflow aritmético ao alinhar para kCudaPageSize.
+size_t checked_round_up_page_size(size_t sz);
+
+// Contrato fail-closed: exige size > 0 e alinhamento sem overflow antes de cuMemAlloc.
 std::optional<torch::Tensor> alloc_tensor(ssize_t size);
+// Contrato fail-closed: exige payload com tamanho exato e info.nbytes > 0 antes de cudaIpcOpenMemHandle.
 std::optional<torch::Tensor> import_ipc_tensor(py::bytes data);
+// Contrato fail-closed: exige ptr != 0 e nbytes > 0 antes de cudaIpcGetMemHandle.
 py::bytes export_ipc_tensor(size_t ptr, ssize_t nbytes);
 void pymodule_init(pybind11::module &m);
 
