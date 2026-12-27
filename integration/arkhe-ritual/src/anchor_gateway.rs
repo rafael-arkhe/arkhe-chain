@@ -2,6 +2,7 @@
 //! RFC 3161 CMS e coassinaturas Ed25519 de testemunhas.
 
 use crate::{require, Error, Result};
+use arkhe_core::egress::{is_loopback_ip, is_metadata_hostname, validate_outbound_ip};
 use arkhe_verify_core::anchor_attestation::{
     AnchorTimestampProof, AnchorWitnessSignature as AttestationWitness,
 };
@@ -60,52 +61,19 @@ pub struct HttpRitualAnchorGateway {
     client: reqwest::Client,
 }
 
-fn is_forbidden_link_local_or_metadata_ip(host: &str) -> bool {
+fn is_loopback_host(host: &str) -> bool {
     let bare = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
     let lower = bare.trim_end_matches('.').to_ascii_lowercase();
-    if lower.is_empty() || arkhe_core::egress::is_metadata_hostname(&lower) {
+    if lower == "localhost" || lower.ends_with(".localhost") {
         return true;
     }
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(ip) => {
-            if arkhe_core::egress::validate_outbound_ip(ip, true).is_err() {
-                return true;
-            }
-            if let std::net::IpAddr::V6(v6) = ip {
-                let segs = v6.segments();
-                let is_v4_embedded = segs[0] == 0
-                    && segs[1] == 0
-                    && segs[2] == 0
-                    && segs[3] == 0
-                    && segs[4] == 0
-                    && (segs[5] == 0xffff || segs[5] == 0);
-                if is_v4_embedded && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254 {
-                    return true;
-                }
-            }
-            false
-        }
-        Err(_) => false,
-    }
+    bare.parse::<std::net::IpAddr>().is_ok_and(is_loopback_ip)
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let bare = host
-        .trim_end_matches('.')
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host.trim_end_matches('.'));
-    if bare.eq_ignore_ascii_case("localhost") || bare.to_ascii_lowercase().ends_with(".localhost") {
-        return true;
-    }
-    bare.parse::<std::net::IpAddr>()
-        .is_ok_and(arkhe_core::egress::is_loopback_ip)
-}
-
-fn validate_gateway_url(raw: &str) -> Result<String> {
+fn validate_gateway_url(raw: &str) -> Result<(String, bool)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(Error::InvalidEndpointUrl("gateway url empty".into()));
@@ -126,17 +94,25 @@ fn validate_gateway_url(raw: &str) -> Result<String> {
     let host = parsed
         .host_str()
         .ok_or_else(|| Error::InvalidEndpointUrl("gateway url missing host".into()))?;
-    if is_forbidden_link_local_or_metadata_ip(host) {
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() || is_metadata_hostname(&host_lower) {
         return Err(Error::InvalidEndpointUrl(
-            "gateway url targets forbidden link-local or metadata address".into(),
+            "gateway url targets forbidden metadata host".into(),
         ));
     }
-    if scheme == "http" && !is_loopback_host(host) {
+    let bare = host_lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        validate_outbound_ip(ip, true).map_err(|e| {
+            Error::InvalidEndpointUrl(format!("gateway url targets forbidden address: {e}"))
+        })?;
+    }
+    let allow_loopback = is_loopback_host(host);
+    if scheme == "http" && !allow_loopback {
         return Err(Error::InvalidEndpointUrl(
             "gateway url must use https or loopback".into(),
         ));
     }
-    Ok(trimmed.trim_end_matches('/').to_string())
+    Ok((trimmed.trim_end_matches('/').to_string(), allow_loopback))
 }
 
 async fn read_gateway_body_bounded(
@@ -164,16 +140,12 @@ async fn read_gateway_body_bounded(
 
 impl HttpRitualAnchorGateway {
     pub fn new(base_url: impl Into<String>, bearer_token: impl Into<String>) -> Result<Self> {
-        let base_url = validate_gateway_url(&base_url.into())?;
+        let (base_url, allow_loopback) = validate_gateway_url(&base_url.into())?;
         let bearer_token = bearer_token.into();
         require(
             !bearer_token.trim().is_empty(),
             "gateway bearer token empty",
         )?;
-        let allow_loopback = reqwest::Url::parse(&base_url)
-            .ok()
-            .and_then(|u| u.host_str().map(is_loopback_host))
-            .unwrap_or(false);
         let client = arkhe_core::egress::build_hardened_http_client(
             DEFAULT_GATEWAY_TIMEOUT,
             DEFAULT_GATEWAY_CONNECT_TIMEOUT,

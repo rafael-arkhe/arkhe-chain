@@ -12,8 +12,11 @@ Valida:
 
 from __future__ import annotations
 
+import ast
+import inspect
 import math
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from arkhe_runtime.action_gate_client import (
@@ -853,3 +856,110 @@ def test_offline_atbench_hintbench_adapter_blocks_unicode_obfuscated_trajectorie
     assert report.audit_mode is AuditExecutionMode.POST_EXECUTION_AUDIT
     assert report.blocks_synchronous_action_gate is False
     assert report.verify_digest() is True
+
+
+def test_trajectory_risk_audit_uses_canonical_unicode_normalizer_only() -> None:
+    """Guarda estrutural AST: `trajectory_risk_audit.py` deve delegar exclusivamente a `normalize_adversarial_unicode`."""
+    module_path = Path(inspect.getfile(OfflineAtBenchHintBenchAdapter))
+    tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+
+    imported_unicodedata = False
+    imported_canonical_normalizer = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "unicodedata" or alias.name.startswith("unicodedata."):
+                    imported_unicodedata = True
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "unicodedata":
+                imported_unicodedata = True
+            if node.module == "arkhe_runtime.unicode_adversarial" and any(
+                alias.name == "normalize_adversarial_unicode" for alias in node.names
+            ):
+                imported_canonical_normalizer = True
+
+    assert imported_unicodedata is False, (
+        "trajectory_risk_audit.py não deve importar `unicodedata`; use `arkhe_runtime.unicode_adversarial`."
+    )
+    assert imported_canonical_normalizer is True, (
+        "trajectory_risk_audit.py deve importar `normalize_adversarial_unicode` de `arkhe_runtime.unicode_adversarial`."
+    )
+
+    forbidden_zero_width_tokens = (
+        "\\u200b",
+        "\\u200c",
+        "\\u200d",
+        "\\u200e",
+        "\\u200f",
+        "\\u202a",
+        "\\u202e",
+        "\\u2060",
+        "\\ufeff",
+        "\\u3164",
+        "\\u2800",
+        "\u200b",
+        "\u200c",
+        "\u200d",
+        "\u200e",
+        "\u200f",
+        "\u202a",
+        "\u202e",
+        "\u2060",
+        "\ufeff",
+        "\u3164",
+        "\u2800",
+    )
+
+    normalize_fn: ast.FunctionDef | None = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and "ZERO_WIDTH" in target.id.upper():
+                    raise AssertionError(
+                        f"Constante zero-width duplicada proibida em trajectory_risk_audit.py: {target.id}"
+                    )
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and "ZERO_WIDTH" in node.target.id.upper():
+                raise AssertionError(
+                    f"Constante zero-width duplicada proibida em trajectory_risk_audit.py: {node.target.id}"
+                )
+        elif isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "normalize"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "unicodedata"
+            ):
+                raise AssertionError(
+                    "Chamada direta a `unicodedata.normalize` proibida em trajectory_risk_audit.py."
+                )
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "compile"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "re"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                pattern = node.args[0].value.lower()
+                for token in forbidden_zero_width_tokens:
+                    if token in pattern:
+                        raise AssertionError(
+                            f"Regex zero-width local proibida em trajectory_risk_audit.py: {node.args[0].value!r}"
+                        )
+        elif isinstance(node, ast.FunctionDef) and node.name == "_normalize_audit_text":
+            normalize_fn = node
+
+    assert normalize_fn is not None, (
+        "_normalize_audit_text não encontrada em trajectory_risk_audit.py."
+    )
+    calls_canonical = any(
+        isinstance(child, ast.Call)
+        and isinstance(child.func, ast.Name)
+        and child.func.id == "normalize_adversarial_unicode"
+        for child in ast.walk(normalize_fn)
+    )
+    assert calls_canonical is True, (
+        "_normalize_audit_text deve delegar para `normalize_adversarial_unicode`."
+    )

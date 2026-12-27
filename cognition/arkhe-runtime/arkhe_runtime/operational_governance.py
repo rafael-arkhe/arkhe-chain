@@ -6969,6 +6969,7 @@ class OperationalGovernanceController:
         revoked_token_ids: Sequence[str] = (),
         affected_operation_ids: Sequence[str] = (),
     ) -> ContainmentEvent:
+        """Registra evento de contenção (`HOLD`/`REVOKED`) e rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` sempre que `effective_status == AuthorityStatus.REVOKED`."""
         prev = self._authority_status
         prev_autonomy = self._autonomy_stage
         # Nunca rebaixa REVOKED para HOLD sem recuperação verificável.
@@ -8415,7 +8416,13 @@ class OperationalGovernanceController:
         authority_expected_epoch_id: int | None = None,
         authority_required_scope: str | None = None,
     ) -> CapabilityVsAuthorityGate:
-        """Autoriza promoção de estágio L7–L10 e/ou transição `ASI-0..ASI-3` em modo fail-closed."""
+        """Autoriza promoção de estágio L7–L10 e/ou transição `ASI-0..ASI-3` em modo fail-closed.
+
+        Contrato `INT-10`: consulta obrigatoriamente `self.enforce_kill_switch(now=decided_at)`
+        antes de avaliar qualquer promoção de estágio ou o estado `self._authority_status`;
+        caso o `GlobalKillSwitch` esteja engajado ou inacessível, a autoridade entra em
+        `AuthorityStatus.REVOKED` com downgrade determinístico para `AutonomyStage.ASI_0`.
+        """
         decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
         self.enforce_kill_switch(now=decided_at)
         if self._authority_status != AuthorityStatus.ACTIVE:
@@ -8477,6 +8484,46 @@ class OperationalGovernanceController:
                     if authority_expected_epoch_id is None
                     else authority_expected_epoch_id
                 )
+                effective_asi3_rsi_evidence: Asi3SupervisedRsiEvidence | None = None
+                if isinstance(asi3_supervised_rsi_evidence, Asi3SupervisedRsiEvidence):
+                    effective_asi3_rsi_evidence = asi3_supervised_rsi_evidence
+                elif asi3_supervised_rsi_evidence is None and isinstance(
+                    transition_gate_preconditions, TransitionGatePreconditions
+                ):
+                    if isinstance(
+                        transition_gate_preconditions.asi3_supervised_rsi_evidence,
+                        Asi3SupervisedRsiEvidence,
+                    ):
+                        effective_asi3_rsi_evidence = (
+                            transition_gate_preconditions.asi3_supervised_rsi_evidence
+                        )
+                    elif transition_gate_preconditions.go_no_go_snapshot is not None and isinstance(
+                        transition_gate_preconditions.go_no_go_snapshot.asi3_supervised_rsi_evidence,
+                        Asi3SupervisedRsiEvidence,
+                    ):
+                        effective_asi3_rsi_evidence = transition_gate_preconditions.go_no_go_snapshot.asi3_supervised_rsi_evidence
+                token_stage_raw = (
+                    non_shadow_authority_token.autonomy_stage.value
+                    if isinstance(non_shadow_authority_token.autonomy_stage, Enum)
+                    else non_shadow_authority_token.autonomy_stage
+                )
+                c2_requires_asi3 = (
+                    isinstance(requested_c2_level, int)
+                    and not isinstance(requested_c2_level, bool)
+                    and requested_c2_level >= 3
+                )
+                expected_asi3_rsi_digest = (
+                    effective_asi3_rsi_evidence.evidence_digest()
+                    if effective_asi3_rsi_evidence is not None
+                    and (
+                        target_autonomy.level >= AutonomyStage.ASI_3.level
+                        or c2_requires_asi3
+                        or token_stage_raw == AutonomyStage.ASI_3.value
+                        or non_shadow_authority_token.asi3_supervised_rsi_evidence_digest
+                        is not None
+                    )
+                    else None
+                )
                 non_shadow_authority_token.verify(
                     key_registry=effective_authority_registry,
                     expected_epoch_id=effective_expected_epoch_id,
@@ -8486,6 +8533,7 @@ class OperationalGovernanceController:
                     require_non_shadow=True,
                     required_min_autonomy_stage=target_autonomy,
                     required_min_c2_level=requested_c2_level,
+                    expected_asi3_supervised_rsi_evidence_digest=expected_asi3_rsi_digest,
                 )
             c2_requires_budget = (
                 isinstance(requested_c2_level, int)
