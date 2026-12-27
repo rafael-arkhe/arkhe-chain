@@ -5,6 +5,7 @@ import { registerHooks } from 'node:module';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
+import { ApiError, isApiNotFoundError } from '../../arkhe-intra/lib/client.ts';
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -2292,4 +2293,19 @@ test('test_govtech_cursor_fallback_resolves_missing_case_and_blocks_silent_inspe
   });
   assert.equal(stuckHit.status, 'page_limit_reached');
   assert.equal(stuckCalls, 1);
+});
+
+test('test_is_api_not_found_error_distinguishes_404_from_operational_and_network_errors', () => {
+  assert.equal(isApiNotFoundError(new ApiError(404, 'Processo não encontrado.')), true);
+  assert.equal(isApiNotFoundError(new ApiError(500, 'Erro interno do servidor.')), false);
+  assert.equal(isApiNotFoundError(new ApiError(502, 'Bad Gateway')), false);
+  assert.equal(isApiNotFoundError(new ApiError(503, 'Serviço indisponível')), false);
+  assert.equal(isApiNotFoundError(new ApiError(401, 'Não autenticado')), false);
+  assert.equal(isApiNotFoundError(new ApiError(403, 'Sem permissão')), false);
+  assert.equal(isApiNotFoundError(new TypeError('Failed to fetch')), false);
+  assert.equal(isApiNotFoundError(new Error('Network timeout')), false);
+  assert.equal(isApiNotFoundError({ status: 404, message: 'fake' }), false);
+  assert.equal(isApiNotFoundError(null), false);
+  assert.equal(isApiNotFoundError(undefined), false);
+  assert.equal(isApiNotFoundError('404'), false);
 });
