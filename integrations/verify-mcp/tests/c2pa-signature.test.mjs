@@ -1,8 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createPrivateKey, createPublicKey, sign } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { verifyC2paSignature, verifyC2paStandardSignature } from "../dist/tools/verify-c2pa-signature.js";
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  SIDECAR_TIMEOUT_MS,
+  SidecarVerdictSchema,
+  VerifyC2paSignatureInput,
+  verifyC2paSignature,
+  verifyC2paStandardSignature,
+} from "../dist/tools/verify-c2pa-signature.js";
 
 const keyModule = await import("../../../verification/crates/arkhe-verify-wasm/pkg/arkhe_verify_wasm.js");
 const seed = Buffer.from("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "hex");
@@ -95,4 +103,221 @@ test("standard C2PA COSE_Sign1 + X.509 vector verifies via WASM and rejects tamp
   assert.equal(negRes.signature_verified, false);
   assert.equal(negRes.c2pa_standard_validation, "FAILED");
   assert.equal(negRes.authority, false);
+});
+
+const SAMPLE_PEM = "-----BEGIN CERTIFICATE-----\nMIIBTESTCERTDATA\n-----END CERTIFICATE-----\n";
+const SAMPLE_SIDE_INPUT = {
+  assetBase64: Buffer.from("arkhe-test-asset").toString("base64"),
+  assetMimeType: "image/png",
+  trustAnchorsPem: SAMPLE_PEM,
+};
+
+function makeSidecarVerdict(overrides = {}) {
+  return {
+    schema: 1,
+    profile: "arkhe-c2pa-sidecar-standard-v1",
+    status: "C2PA_STANDARD_VALID",
+    c2pa_standard_validation: "VALID",
+    provenance_verification: "OFFLINE_X509_CHAIN_VERIFIED",
+    asset_sha256: "a".repeat(64),
+    trust_anchors_sha256: "b".repeat(64),
+    claim_canonical_sha256: "c".repeat(64),
+    manifest_label: "urn:c2pa:test",
+    signer_subject: "CN=Arkhe Test",
+    issuer: "CN=Arkhe Root",
+    signature_algorithm: "ES256",
+    trust_chain_valid: true,
+    ocsp_network_disabled: true,
+    vector_id: null,
+    dsse_receipt: null,
+    authority: false,
+    findings: [],
+    ...overrides,
+  };
+}
+
+function createMockSidecar(dir, name, body) {
+  const scriptPath = join(dir, name);
+  writeFileSync(scriptPath, `#!${process.execPath}\n${body}\n`, "utf8");
+  chmodSync(scriptPath, 0o700);
+  return scriptPath;
+}
+
+async function withSidecarEnv(value, fn) {
+  const prev = process.env.ARKHE_C2PA_SIDECAR_BIN;
+  if (value === undefined) {
+    delete process.env.ARKHE_C2PA_SIDECAR_BIN;
+  } else {
+    process.env.ARKHE_C2PA_SIDECAR_BIN = value;
+  }
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) {
+      delete process.env.ARKHE_C2PA_SIDECAR_BIN;
+    } else {
+      process.env.ARKHE_C2PA_SIDECAR_BIN = prev;
+    }
+  }
+}
+
+test("test_verify_c2pa_rejects_caller_sidecar_path_and_enforces_5s_sla", async () => {
+  // 1. Contrato de entrada não pode expor sidecarBinaryPath ao chamador.
+  assert.equal(Object.hasOwn(VerifyC2paSignatureInput.shape, "sidecarBinaryPath"), false);
+  await assert.rejects(
+    verifyC2paSignature({
+      ...SAMPLE_SIDE_INPUT,
+      sidecarBinaryPath: "/bin/true",
+    }),
+  );
+
+  // 2. Timeout do sidecar deve estar alinhado ao SLA de 5000ms do catálogo MCP.
+  const blueprints = JSON.parse(
+    readFileSync(new URL("../../../docs/architecture/connectors-blueprints.json", import.meta.url), "utf8"),
+  );
+  assert.equal(blueprints.connectors.mcp.sla.timeout_ms, 5000);
+  assert.ok(SIDECAR_TIMEOUT_MS <= 5_000, `SIDECAR_TIMEOUT_MS (${SIDECAR_TIMEOUT_MS}) must be <= 5000`);
+
+  // 3. Execução assíncrona deve respeitar o limite de 5s sem bloquear o event loop.
+  const workDir = realpathSync(mkdtempSync(join(tmpdir(), "arkhe-c2pa-sla-")));
+  try {
+    const slowBin = createMockSidecar(
+      workDir,
+      "slow-sidecar.mjs",
+      "setTimeout(() => process.exit(0), 20000);",
+    );
+    await withSidecarEnv(slowBin, async () => {
+      let eventLoopTicks = 0;
+      const timer = setInterval(() => {
+        eventLoopTicks += 1;
+      }, 100);
+      const startedAt = Date.now();
+      try {
+        await assert.rejects(
+          verifyC2paSignature(SAMPLE_SIDE_INPUT),
+          /C2PA sidecar execution (timed out|failed)/,
+        );
+      } finally {
+        clearInterval(timer);
+      }
+      const elapsedMs = Date.now() - startedAt;
+      assert.ok(elapsedMs < 8_000, `sidecar timeout took ${elapsedMs}ms (expected ~5000ms SLA)`);
+      assert.ok(eventLoopTicks > 0, "event loop was blocked during sidecar execution");
+    });
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("sidecar path from ARKHE_C2PA_SIDECAR_BIN rejects relative, missing, directory and symlink paths", async () => {
+  const workDir = realpathSync(mkdtempSync(join(tmpdir(), "arkhe-c2pa-path-")));
+  try {
+    const realBin = createMockSidecar(
+      workDir,
+      "real-sidecar.mjs",
+      `process.stdout.write(${JSON.stringify(JSON.stringify(makeSidecarVerdict()))});`,
+    );
+    const directSymlink = join(workDir, "symlink-sidecar.mjs");
+    symlinkSync(realBin, directSymlink);
+
+    const parentSymlink = join(workDir, "symlink-dir");
+    symlinkSync(workDir, parentSymlink);
+    const viaSymlinkedDir = join(parentSymlink, "real-sidecar.mjs");
+
+    for (const invalidPath of [
+      "relative/path/sidecar",
+      join(workDir, "does-not-exist"),
+      workDir,
+      directSymlink,
+      viaSymlinkedDir,
+      `${workDir}/../${workDir.split("/").pop()}/real-sidecar.mjs`,
+    ]) {
+      await withSidecarEnv(invalidPath, async () => {
+        await assert.rejects(verifyC2paSignature(SAMPLE_SIDE_INPUT));
+      });
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("sidecar JSON output is strictly validated by SidecarVerdictSchema", async () => {
+  const validVerdict = makeSidecarVerdict();
+  assert.equal(SidecarVerdictSchema.parse(validVerdict).c2pa_standard_validation, "VALID");
+
+  const workDir = realpathSync(mkdtempSync(join(tmpdir(), "arkhe-c2pa-verdict-")));
+  try {
+    // 1. Saída válida (exit 0)
+    const okBin = createMockSidecar(
+      workDir,
+      "ok-sidecar.mjs",
+      `process.stdout.write(${JSON.stringify(JSON.stringify(validVerdict))});`,
+    );
+    await withSidecarEnv(okBin, async () => {
+      const res = await verifyC2paSignature(SAMPLE_SIDE_INPUT);
+      assert.equal(res.c2pa_standard_validation, "VALID");
+      assert.equal(res.trust_chain_valid, true);
+      assert.equal(res.verification_scope, "STANDARD_C2PA_SIDECAR");
+      assert.equal(res.authority, false);
+    });
+
+    // 2. Saída estruturada INVALID/UNTRUSTED com exit code 1
+    const invalidVerdict = makeSidecarVerdict({
+      status: "C2PA_STANDARD_UNTRUSTED",
+      c2pa_standard_validation: "UNTRUSTED",
+      provenance_verification: "FAILED",
+      trust_chain_valid: false,
+      findings: ["untrusted root"],
+    });
+    const exit1Bin = createMockSidecar(
+      workDir,
+      "exit1-sidecar.mjs",
+      `process.stdout.write(${JSON.stringify(JSON.stringify(invalidVerdict))}); process.exit(1);`,
+    );
+    await withSidecarEnv(exit1Bin, async () => {
+      const res = await verifyC2paSignature(SAMPLE_SIDE_INPUT);
+      assert.equal(res.c2pa_standard_validation, "UNTRUSTED");
+      assert.equal(res.trust_chain_valid, false);
+      assert.equal(res.authority, false);
+    });
+
+    // 3. Rejeita autoridade forjada, campos extras, OCSP habilitado e JSON malformado
+    const forgedOutputs = [
+      JSON.stringify(makeSidecarVerdict({ authority: true })),
+      JSON.stringify({ ...validVerdict, injected_field: "evil" }),
+      JSON.stringify(makeSidecarVerdict({ ocsp_network_disabled: false })),
+      JSON.stringify(makeSidecarVerdict({ c2pa_standard_validation: "FORGED" })),
+      "{not-json",
+    ];
+    for (let i = 0; i < forgedOutputs.length; i += 1) {
+      const badBin = createMockSidecar(
+        workDir,
+        `bad-sidecar-${i}.mjs`,
+        `process.stdout.write(${JSON.stringify(forgedOutputs[i])});`,
+      );
+      await withSidecarEnv(badBin, async () => {
+        await assert.rejects(verifyC2paSignature(SAMPLE_SIDE_INPUT));
+      });
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("test_verify_c2pa_rejects_sidecar_binary_path_fail_closed", async () => {
+  await assert.rejects(
+    verifyC2paSignature({
+      sidecarBinaryPath: "/bin/echo",
+      assetBase64: "AAAA",
+      assetMimeType: "image/png",
+      trustAnchorsPem: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----",
+    }),
+  );
+  await assert.rejects(
+    verifyC2paSignature({
+      envelopeJson: JSON.stringify(envelope(claim())),
+      trustRootsJson: JSON.stringify(roots()),
+      sidecarBinaryPath: "/bin/echo",
+    }),
+  );
 });

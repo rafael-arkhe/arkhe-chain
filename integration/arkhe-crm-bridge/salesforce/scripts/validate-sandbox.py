@@ -1,11 +1,10 @@
 """Compile/test via check-only deployment after verifying Organization.IsSandbox."""
 
 import argparse
-import json
 import subprocess
 from pathlib import Path
 
-from sandbox_tools import Sandbox
+from sandbox_tools import Sandbox, strict_json_dumps, strict_json_loads
 from validation_report import assess
 
 parser = argparse.ArgumentParser()
@@ -42,8 +41,8 @@ if args.test_level == "RunSpecifiedTests":
     command += ["--tests", "ArkheWriteGateTest", "ArkheDeliveryTest"]
 process = subprocess.run(command, cwd=project, capture_output=True, text=True)
 try:
-    result = json.loads(process.stdout)
-except json.JSONDecodeError:
+    result = strict_json_loads(process.stdout)
+except ValueError:
     raise SystemExit("CLI did not return deployment JSON; validation is unconfirmed")
 job = result.get("result", {})
 if job.get("id") and job.get("done") is not True:
@@ -66,13 +65,13 @@ if job.get("id") and job.get("done") is not True:
         text=True,
     )
     try:
-        result = json.loads(process.stdout)
-    except json.JSONDecodeError:
+        result = strict_json_loads(process.stdout)
+    except ValueError:
         raise SystemExit("Deployment report unavailable; validation is unconfirmed")
 decision = assess(result, project)
 args.evidence.parent.mkdir(parents=True, exist_ok=True)
 args.evidence.write_text(
-    json.dumps(
+    strict_json_dumps(
         {
             "sandbox_org_id": sandbox.org_id,
             "check_only": True,
@@ -83,5 +82,5 @@ args.evidence.write_text(
     ),
     encoding="utf-8",
 )
-print(json.dumps(decision))
+print(strict_json_dumps(decision))
 raise SystemExit(0 if process.returncode == 0 and decision["passed"] else 1)
