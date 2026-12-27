@@ -250,6 +250,10 @@ export interface InvoiceFilterCriteria {
   query: string;
 }
 
+export function hasActiveInvoiceFilters(criteria: InvoiceFilterCriteria): boolean {
+  return criteria.status !== 'all' || criteria.query.trim().length > 0;
+}
+
 export interface BillingInvoiceRecord {
   id: string;
   period: string;

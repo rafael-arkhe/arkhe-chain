@@ -13,6 +13,7 @@ import {
   createAlertRowDraft,
   filterInvoices,
   formatInvoicesCsv,
+  hasActiveInvoiceFilters,
   navigateToCheckoutUrl,
   openExternalPortalUrl,
   parseBillingViewQuery,
@@ -425,6 +426,23 @@ test('filterInvoices filters by status, ID/period search, combined criteria, and
     filterInvoices(sample, { status: 'paid', query: '2026-04' }),
     [],
   );
+});
+
+test('hasActiveInvoiceFilters detects active status or non-empty trimmed search query in O(1)', () => {
+  assert.equal(hasActiveInvoiceFilters({ status: 'all', query: '' }), false);
+  assert.equal(hasActiveInvoiceFilters({ status: 'all', query: '   \t\n  ' }), false);
+
+  for (const status of ['paid', 'open', 'uncollectible', 'void']) {
+    assert.equal(
+      hasActiveInvoiceFilters({ status, query: '' }),
+      true,
+      `expected active filter for status=${status}`,
+    );
+  }
+
+  assert.equal(hasActiveInvoiceFilters({ status: 'all', query: 'in_2026_03' }), true);
+  assert.equal(hasActiveInvoiceFilters({ status: 'all', query: '  2026-04  ' }), true);
+  assert.equal(hasActiveInvoiceFilters({ status: 'paid', query: '2026-03' }), true);
 });
 
 test('formatInvoicesCsv formats header/rows and neutralizes CSV formula injection (=, +, -, @)', () => {
