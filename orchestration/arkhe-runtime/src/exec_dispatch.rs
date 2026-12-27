@@ -875,12 +875,12 @@ fn build_outbox_bloom_filter(
         .saturating_mul(16)
         .max(DEFAULT_OUTBOX_BLOOM_MIN_BITS)
         .next_multiple_of(8);
-    let mut filter = ChecksummedBloomFilter::new(target_bits, DEFAULT_OUTBOX_BLOOM_HASH_COUNT)
-        .expect("parâmetros internos do ChecksummedBloomFilter do outbox devem ser válidos");
-    for key in entries.keys() {
-        filter.insert(key);
-    }
-    filter
+    ChecksummedBloomFilter::from_keys(
+        target_bits,
+        DEFAULT_OUTBOX_BLOOM_HASH_COUNT,
+        entries.keys().map(String::as_str),
+    )
+    .expect("parâmetros internos do ChecksummedBloomFilter do outbox devem ser válidos")
 }
 
 fn sync_parent_dir(path: &Path) -> Result<(), DispatchOutboxError> {
@@ -2751,15 +2751,26 @@ impl ChecksummedBloomFilter {
     }
 
     /// Constrói um filtro Bloom em lote a partir de um iterador de chaves, particionando
-    /// o vetor de bits em blocos fixos de [`Self::BLOCK_BYTES`] bytes protegidos por checksum BLAKE3.
+    /// o vetor de bits em blocos fixos de [`Self::BLOCK_BYTES`] bytes protegidos por checksum BLAKE3
+    /// computados uma única vez em `O(N)`.
     pub fn from_keys<'a, I>(bit_len: usize, hash_count: u8, keys: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = &'a str>,
     {
-        let mut filter = Self::new(bit_len, hash_count)?;
+        Self::validate_params(bit_len, hash_count)?;
+        let mut filter = Self {
+            bit_len,
+            hash_count,
+            bits: vec![0u8; bit_len / 8],
+            block_checksums: Vec::new(),
+        };
         for key in keys {
-            filter.insert(key);
+            for pos in filter.probe_positions(key) {
+                filter.bits[pos / 8] |= 1u8 << (pos % 8);
+            }
         }
+        filter.block_checksums =
+            Self::compute_all_block_checksums(bit_len, hash_count, &filter.bits);
         Ok(filter)
     }
 
@@ -2831,13 +2842,32 @@ impl ChecksummedBloomFilter {
         positions
     }
 
-    /// Insere uma chave no filtro e atualiza atomicamente os checksums BLAKE3 afetados.
+    fn recompute_block_checksum(&mut self, block_idx: usize) {
+        let (start, end) = Self::block_range(self.bits.len(), block_idx);
+        self.block_checksums[block_idx] = Self::compute_block_checksum(
+            self.bit_len,
+            self.hash_count,
+            block_idx,
+            &self.bits[start..end],
+        );
+    }
+
+    /// Insere uma chave no filtro e atualiza em `O(k * BLOCK_BYTES) = O(1)` apenas os
+    /// `<= k` blocos tocados.
     pub fn insert(&mut self, key: &str) {
-        for pos in self.probe_positions(key) {
+        let positions = self.probe_positions(key);
+        for &pos in &positions {
             self.bits[pos / 8] |= 1u8 << (pos % 8);
         }
-        self.block_checksums =
-            Self::compute_all_block_checksums(self.bit_len, self.hash_count, &self.bits);
+        for (idx, &pos) in positions.iter().enumerate() {
+            let block_idx = (pos / 8) / Self::BLOCK_BYTES;
+            let already_updated = positions[..idx]
+                .iter()
+                .any(|&prev_pos| (prev_pos / 8) / Self::BLOCK_BYTES == block_idx);
+            if !already_updated {
+                self.recompute_block_checksum(block_idx);
+            }
+        }
     }
 
     /// Verifica em `O(1)` a integridade de um único bloco de até [`Self::BLOCK_BYTES`] bytes
@@ -2883,14 +2913,26 @@ impl ChecksummedBloomFilter {
         Ok(())
     }
 
-    /// Consulta o filtro em modo fail-closed: rejeita com [`ERR_DB_ASI_FILTER_CORRUPTION`]
-    /// antes de responder qualquer negativo caso o checksum esteja corrompido.
+    /// Consulta o filtro em modo fail-closed em `O(k * BLOCK_BYTES) = O(1)`: verifica todos
+    /// os `<= k` blocos sondados via [`Self::verify_block_integrity`] antes de responder
+    /// qualquer negativo, rejeitando com [`ERR_DB_ASI_FILTER_CORRUPTION`] se qualquer bloco divergir.
     pub fn may_contain(&self, key: &str) -> Result<bool, FilterCorruptionError> {
-        self.verify_integrity()?;
-        Ok(self
-            .probe_positions(key)
-            .into_iter()
-            .all(|pos| (self.bits[pos / 8] & (1u8 << (pos % 8))) != 0))
+        let positions = self.probe_positions(key);
+        let mut all_set = true;
+        for (idx, &pos) in positions.iter().enumerate() {
+            let byte_idx = pos / 8;
+            let block_idx = byte_idx / Self::BLOCK_BYTES;
+            let already_verified = positions[..idx]
+                .iter()
+                .any(|&prev_pos| (prev_pos / 8) / Self::BLOCK_BYTES == block_idx);
+            if !already_verified {
+                self.verify_block_integrity(block_idx)?;
+            }
+            if (self.bits[byte_idx] & (1u8 << (pos % 8))) == 0 {
+                all_set = false;
+            }
+        }
+        Ok(all_set)
     }
 
     /// Inverte um bit específico sem atualizar o checksum para injeção determinística
