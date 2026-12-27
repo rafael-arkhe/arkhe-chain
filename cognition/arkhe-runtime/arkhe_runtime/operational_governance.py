@@ -5039,6 +5039,8 @@ class OperationalActionRequest:
     requested_c2_level: int = 0
     transition_gate_preconditions: TransitionGatePreconditions | None = None
     non_shadow_authority_token: bool = False
+    human_escalation_budget: Any | None = None
+    escalation_now_unix_ms: int | None = None
     aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
     containment_level: ContainmentLevel | None = None
     aaca_algorithm_id: str | None = None
@@ -7453,7 +7455,16 @@ class OperationalGovernanceController:
         *,
         now: int | None = None,
     ) -> ActionGateDecision:
-        """Avalia `OperationalEnvelope`, `CapabilityToken`, `ExperimentManifest` e abre `Prepare`."""
+        """Avalia `OperationalEnvelope`, `CapabilityToken`, `ExperimentManifest` e abre `Prepare`.
+
+        Regras fail-closed de transição AGI -> ASI:
+        - `self._autonomy_stage` é a única fonte autoritativa do estágio atual de autonomia;
+          qualquer `request.current_autonomy_stage != self._autonomy_stage` é rejeitado com
+          `AgiToAsiTransitionError(reason="current_autonomy_stage_mismatch", invariant="F0-I07")`.
+        - Operações em `ASI-2` / `ASI-3` (`C2 >= 2`), ou solicitações com
+          `request.human_escalation_budget` explícito, exigem `HumanEscalationBudget` válido
+          e não exaurido em modo fail-closed (`HOLD`).
+        """
         if not isinstance(request, OperationalActionRequest):
             raise ActionGateRejectedError(
                 "OperationalActionRequest válido é obrigatório.",
