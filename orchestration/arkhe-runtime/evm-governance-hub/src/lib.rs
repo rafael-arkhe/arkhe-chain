@@ -87,6 +87,14 @@ pub fn build_hardened_http_client() -> Result<Client, EvmHubError> {
     .map_err(EvmHubError::Transport)
 }
 
+fn apply_trace_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    arkhe_telemetry::apply_w3c_trace_headers(
+        req,
+        |_, _| false,
+        |req, name, value| req.header(name, value),
+    )
+}
+
 async fn read_json_bounded(response: Response, max_bytes: usize) -> Result<Value, EvmHubError> {
     let status = response.status();
     if status.is_redirection() {
@@ -206,7 +214,8 @@ impl EvmGovernanceHubClient {
             "method": method,
             "params": params,
         });
-        let response = self.http.post(&self.rpc_url).json(&payload).send().await?;
+        let req = apply_trace_headers(self.http.post(&self.rpc_url).json(&payload));
+        let response = req.send().await?;
         let resp = read_json_bounded(response, MAX_RPC_RESPONSE_BYTES).await?;
 
         if let Some(err) = resp.get("error") {
@@ -570,12 +579,8 @@ impl SolanaMmrRelayer {
             }]
         });
 
-        let response = self
-            .http
-            .post(&self.solana_rpc_url)
-            .json(&rpc_body)
-            .send()
-            .await?;
+        let req = apply_trace_headers(self.http.post(&self.solana_rpc_url).json(&rpc_body));
+        let response = req.send().await?;
         let resp = read_json_bounded(response, MAX_RPC_RESPONSE_BYTES).await?;
 
         if let Some(err) = resp.get("error") {
