@@ -9,17 +9,17 @@
 //!   com contato pé-solo mola-amortecedor, cone de Coulomb e freio mecânico passivo.
 //! - [`MujocoMjcfBackend`]: adaptador MuJoCo/MJCF fail-closed apontando para
 //!   `docs/humanoid/models/humanoid_33dof.mjcf` e `scripts/sim_mujoco_hil.py`.
-//! - [`SimToRealHarness`]: executor determinístico fail-closed acoplado ao `ContainmentGateHook`
-//!   e ao orçamento de 1 kHz com [`SimClock`] injetável.
-//! - [`SimToRealSuiteHarness`]: executor de cenários físicos 33-DOF (`safety -> execution`)
-//!   com auditoria de percentis `p50`/`p99`/`max` via [`SimClock`] injetável.
+//! - [`SimToRealHarness`]: executor determinístico unificado fail-closed acoplado ao
+//!   `SafetyPlane33Dof`, ao [`ContainmentGateHook`] (ou [`PassThroughContainmentGate`] no modo
+//!   de suíte física `safety -> execution`), ao relógio injetável [`SimClock`] e ao orçamento
+//!   de 1 kHz (`1000 µs`) com auditoria de percentis `p50`/`p99`/`max`.
 
 use crate::actuators::{ActuatorMap, JointId, DOF_COUNT};
 use crate::safety_mcu::safety_limits_from_actuator_map;
 use arkhe_ethercat_types::sim_to_real::{
     ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile,
     DomainRandomizationConfig, GroundContactState, IntegratorKind, JointPhysicsState33Dof,
-    PhysicsBackend33Dof, PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock,
+    PassThroughContainmentGate, PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock,
     SimClockMode, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput,
     SimStepOutput, SimStepTelemetry, SimToRealVerdict, SystemMonotonicClock,
     DEFAULT_MJCF_MODEL_PATH, DEFAULT_MUJOCO_RUNNER_SCRIPT, NOMINAL_PELVIS_HEIGHT_M,
@@ -91,10 +91,11 @@ struct JointDynamicsParams {
 /// garantindo reprodutibilidade bit-a-bit em CI CPU para uma mesma `seed`.
 #[derive(Debug, Clone)]
 pub struct MujocoCpuBaselineBackend {
+    actuator_map: ActuatorMap,
     scene: SceneDescriptor,
     params: [JointDynamicsParams; DOF_COUNT],
     inertia_multipliers: [f64; DOF_COUNT],
-    state: [SimJointState; DOF_COUNT],
+    state: JointPhysicsState33Dof,
 }
 
 impl MujocoCpuBaselineBackend {
@@ -126,10 +127,11 @@ impl MujocoCpuBaselineBackend {
         }
 
         Self {
+            actuator_map: map,
             scene: SceneDescriptor::canonical_mujoco_33dof(),
             params,
             inertia_multipliers: [1.0; DOF_COUNT],
-            state: [SimJointState::default(); DOF_COUNT],
+            state: JointPhysicsState33Dof::default(),
         }
     }
 
@@ -168,6 +170,10 @@ impl Default for MujocoCpuBaselineBackend {
 }
 
 impl SimPhysicsBackend for MujocoCpuBaselineBackend {
+    fn backend_name(&self) -> &'static str {
+        "mujoco-cpu-baseline-33dof"
+    }
+
     fn engine_kind(&self) -> PhysicsEngineKind {
         PhysicsEngineKind::MujocoMjcf
     }
@@ -176,13 +182,17 @@ impl SimPhysicsBackend for MujocoCpuBaselineBackend {
         &self.scene
     }
 
+    fn actuator_map(&self) -> &ActuatorMap {
+        &self.actuator_map
+    }
+
     fn reset(
         &mut self,
         perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError> {
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
         perturbation.validate()?;
         self.apply_seed_perturbation(perturbation);
-        self.state = [SimJointState::default(); DOF_COUNT];
+        self.state = JointPhysicsState33Dof::default();
         Ok(self.state)
     }
 
@@ -190,21 +200,19 @@ impl SimPhysicsBackend for MujocoCpuBaselineBackend {
         &mut self,
         dt_s: f64,
         torques_nm: &[f64; DOF_COUNT],
+        _passive_brake_engaged: bool,
         perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError> {
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
         if !dt_s.is_finite() || dt_s <= 0.0 {
-            return Err(SimContractError::BackendError(
-                "passo de integração dt_s deve ser finito e positivo".to_string(),
-            ));
+            return Err(SimBackendError::InvalidTimeStep { dt_s });
         }
         perturbation.validate()?;
 
+        let mut kinetic_energy = 0.0;
         for i in 0..DOF_COUNT {
             let tau_in = torques_nm[i];
             if !tau_in.is_finite() {
-                return Err(SimContractError::BackendError(format!(
-                    "torque não finito recebido na junta {i}"
-                )));
+                return Err(SimBackendError::NonFiniteTorque { joint_index: i });
             }
 
             let p = self.params[i];
@@ -213,8 +221,8 @@ impl SimPhysicsBackend for MujocoCpuBaselineBackend {
             let viscous = p.nominal_viscous_damping * perturbation.friction_scale;
             let coulomb = perturbation.coulomb_friction_nm;
 
-            let q = self.state[i].position_rad;
-            let v = self.state[i].velocity_rad_s;
+            let q = self.state.positions_rad[i];
+            let v = self.state.velocities_rad_s[i];
             let gravity_tau = p.gravity_stiffness_nm * perturbation.mass_scale * q.sin();
 
             // Atrito seco de Coulomb com zona de aderência determinística quando parado.
@@ -247,24 +255,22 @@ impl SimPhysicsBackend for MujocoCpuBaselineBackend {
                 }
             }
 
-            let next_state = SimJointState {
-                position_rad: next_q,
-                velocity_rad_s: next_v,
-                applied_torque_nm: tau_in,
-            };
-            if !next_state.is_finite() {
-                return Err(SimContractError::BackendError(format!(
-                    "estado não finito gerado na junta {i}"
-                )));
+            if !next_q.is_finite() || !next_v.is_finite() || !acc.is_finite() {
+                return Err(SimBackendError::NonFiniteState);
             }
-            self.state[i] = next_state;
+            self.state.positions_rad[i] = next_q;
+            self.state.velocities_rad_s[i] = next_v;
+            self.state.accelerations_rad_s2[i] = acc;
+            self.state.applied_torques_nm[i] = tau_in;
+            kinetic_energy += 0.5 * effective_inertia * next_v * next_v;
         }
+        self.state.total_kinetic_energy_j = kinetic_energy;
 
         Ok(self.state)
     }
 
-    fn current_state(&self) -> [SimJointState; DOF_COUNT] {
-        self.state
+    fn physics_state(&self) -> &JointPhysicsState33Dof {
+        &self.state
     }
 }
 
@@ -282,12 +288,13 @@ pub struct SimRunSummary {
     pub budget_violations: usize,
 }
 
-/// Harness determinístico Sim-to-Real acoplado obrigatoriamente ao `SafetyPlane33Dof`,
-/// ao `ContainmentGateHook`, ao relógio injetável [`SimClock`] e ao orçamento de tempo real
+/// Harness determinístico unificado Sim-to-Real acoplado obrigatoriamente ao
+/// [`SafetyPlane33Dof`], ao [`ContainmentGateHook`] (com [`PassThroughContainmentGate`]
+/// padrão para suíte física), ao relógio injetável [`SimClock`] e ao orçamento de tempo real
 /// de 1 kHz (`1000 µs`).
 pub struct SimToRealHarness<
     B: SimPhysicsBackend,
-    G: ContainmentGateHook,
+    G: ContainmentGateHook = PassThroughContainmentGate,
     C: SimClock = SystemMonotonicClock,
 > {
     backend: B,
@@ -295,12 +302,76 @@ pub struct SimToRealHarness<
     clock: C,
     safety_plane: SafetyPlane33Dof,
     perturbation: DomainPerturbationProfile,
+    config: DomainRandomizationConfig,
     delay_queue: VecDeque<[f64; DOF_COUNT]>,
     last_timestamp_us: Option<u64>,
     fail_closed_latched: bool,
     budget_us: u64,
     clock_mode: SimClockMode,
     last_observed_wall_latency_us: u64,
+    tick_count: u64,
+    sim_time_s: f64,
+    elapsed_since_heartbeat_ms: u64,
+    clamped_scratch: [ClampedJointCommand; DOF_COUNT],
+    tick_durations_ns: Vec<u64>,
+    observed_stages: Vec<WatchdogStage>,
+    kinematic_violations: u64,
+    total_clamped_joints: u64,
+    max_torque_limit_ratio: f64,
+    last_telemetry: Option<SimStepTelemetry>,
+}
+
+impl<B: SimPhysicsBackend> SimToRealHarness<B, PassThroughContainmentGate, SystemMonotonicClock> {
+    /// Constrói o harness em modo de suíte física (`safety -> execution`) acoplando
+    /// [`SafetyPlane33Dof`] ao backend informado com [`SystemMonotonicClock`] como relógio padrão.
+    pub fn for_suite(
+        backend: B,
+        config: DomainRandomizationConfig,
+    ) -> Result<Self, SimBackendError> {
+        Self::for_suite_with_clock(backend, config, SystemMonotonicClock::new())
+    }
+}
+
+impl<B: SimPhysicsBackend, C: SimClock> SimToRealHarness<B, PassThroughContainmentGate, C> {
+    /// Constrói o harness em modo de suíte física com um [`SimClock`] explícito
+    /// (por exemplo, [`DeterministicSimClock`]).
+    pub fn for_suite_with_clock(
+        mut backend: B,
+        config: DomainRandomizationConfig,
+        clock: C,
+    ) -> Result<Self, SimBackendError> {
+        config.validate()?;
+        backend.apply_domain_randomization(config)?;
+        let perturbation = DomainPerturbationProfile::from(config);
+        backend.reset(&perturbation)?;
+        let limits = safety_limits_from_actuator_map(backend.actuator_map());
+        let safety_plane = SafetyPlane33Dof::new(limits);
+        let initial_stage = safety_plane.core().stage();
+        Ok(Self {
+            backend,
+            containment_gate: PassThroughContainmentGate,
+            clock,
+            safety_plane,
+            perturbation,
+            config,
+            delay_queue: VecDeque::new(),
+            last_timestamp_us: None,
+            fail_closed_latched: false,
+            budget_us: SIM_CONTROL_BUDGET_US,
+            clock_mode: SimClockMode::RealtimeMonotonic,
+            last_observed_wall_latency_us: 0,
+            tick_count: 0,
+            sim_time_s: 0.0,
+            elapsed_since_heartbeat_ms: 0,
+            clamped_scratch: [ClampedJointCommand::default(); DOF_COUNT],
+            tick_durations_ns: Vec::with_capacity(4_096),
+            observed_stages: vec![initial_stage],
+            kinematic_violations: 0,
+            total_clamped_joints: 0,
+            max_torque_limit_ratio: 0.0,
+            last_telemetry: None,
+        })
+    }
 }
 
 impl<B: SimPhysicsBackend, G: ContainmentGateHook> SimToRealHarness<B, G, SystemMonotonicClock> {
@@ -370,8 +441,9 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
         perturbation.validate()?;
         backend.reset(&perturbation)?;
 
-        let limits = safety_limits_from_actuator_map(&ActuatorMap::humanoid_33dof());
+        let limits = safety_limits_from_actuator_map(backend.actuator_map());
         let safety_plane = SafetyPlane33Dof::new(limits);
+        let initial_stage = safety_plane.core().stage();
         let mut delay_queue = VecDeque::with_capacity(perturbation.bus_delay_cycles + 1);
         for _ in 0..perturbation.bus_delay_cycles {
             delay_queue.push_back([0.0; DOF_COUNT]);
@@ -383,12 +455,23 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
             clock,
             safety_plane,
             perturbation,
+            config: DomainRandomizationConfig::default(),
             delay_queue,
             last_timestamp_us: None,
             fail_closed_latched: false,
             budget_us: SIM_CONTROL_BUDGET_US,
             clock_mode,
             last_observed_wall_latency_us: 0,
+            tick_count: 0,
+            sim_time_s: 0.0,
+            elapsed_since_heartbeat_ms: 0,
+            clamped_scratch: [ClampedJointCommand::default(); DOF_COUNT],
+            tick_durations_ns: Vec::new(),
+            observed_stages: vec![initial_stage],
+            kinematic_violations: 0,
+            total_clamped_joints: 0,
+            max_torque_limit_ratio: 0.0,
+            last_telemetry: None,
         })
     }
 
@@ -693,39 +776,40 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
         };
 
         // 10. Executar o passo no backend físico.
-        let joint_states =
-            match self
-                .backend
-                .step_physics(dt_s, &applied_torques, &self.perturbation)
-            {
-                Ok(states) if states.iter().all(SimJointState::is_finite) => states,
-                Ok(_) => {
-                    self.latch_fail_closed();
-                    return self.finalize_safe_stop(
-                        input,
-                        engine,
-                        containment_verdict,
-                        SimFaultReason::BackendStepFailed {
-                            reason: "backend retornou estado físico não finito".to_string(),
-                        },
-                        dt_s,
-                        cycle_start_ns,
-                    );
-                }
-                Err(err) => {
-                    self.latch_fail_closed();
-                    return self.finalize_safe_stop(
-                        input,
-                        engine,
-                        containment_verdict,
-                        SimFaultReason::BackendStepFailed {
-                            reason: err.to_string(),
-                        },
-                        dt_s,
-                        cycle_start_ns,
-                    );
-                }
-            };
+        let joint_states = match self.backend.step_physics(
+            dt_s,
+            &applied_torques,
+            watchdog_stage == WatchdogStage::DeEnergized,
+            &self.perturbation,
+        ) {
+            Ok(state) if state.is_finite() => state.to_sim_joint_states(),
+            Ok(_) => {
+                self.latch_fail_closed();
+                return self.finalize_safe_stop(
+                    input,
+                    engine,
+                    containment_verdict,
+                    SimFaultReason::BackendStepFailed {
+                        reason: "backend retornou estado físico não finito".to_string(),
+                    },
+                    dt_s,
+                    cycle_start_ns,
+                );
+            }
+            Err(err) => {
+                self.latch_fail_closed();
+                return self.finalize_safe_stop(
+                    input,
+                    engine,
+                    containment_verdict,
+                    SimFaultReason::BackendStepFailed {
+                        reason: err.to_string(),
+                    },
+                    dt_s,
+                    cycle_start_ns,
+                );
+            }
+        };
 
         // 11. Conferência pós-passo do orçamento de 1 kHz.
         let effective_latency_us = self.measure_decision_latency_us(cycle_start_ns);
@@ -853,7 +937,8 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
         let zero_torques = [0.0_f64; DOF_COUNT];
         let joint_states = self
             .backend
-            .step_physics(dt_s, &zero_torques, &self.perturbation)
+            .step_physics(dt_s, &zero_torques, true, &self.perturbation)
+            .map(|st| st.to_sim_joint_states())
             .unwrap_or_else(|_| self.backend.current_state());
 
         let effective_latency_us = self.measure_decision_latency_us(cycle_start_ns);
@@ -882,6 +967,273 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
             effective_latency_us,
             within_1khz_budget,
             state_digest,
+        }
+    }
+
+    /// Retorna o estado físico completo atual do backend.
+    pub fn physics_state(&self) -> &JointPhysicsState33Dof {
+        self.backend.physics_state()
+    }
+
+    /// Retorna a última telemetria de suíte emitida, se houver.
+    pub fn last_telemetry(&self) -> Option<SimStepTelemetry> {
+        self.last_telemetry
+    }
+
+    /// Atualiza a latência injetada de barramento em milissegundos.
+    pub fn set_bus_latency_ms(&mut self, bus_latency_ms: u64) {
+        self.config.bus_latency_ms = bus_latency_ms;
+    }
+
+    /// Registra heartbeat válido do controlador no plano de segurança.
+    pub fn send_heartbeat(&mut self) {
+        self.elapsed_since_heartbeat_ms = self.config.bus_latency_ms;
+        let _ = self
+            .safety_plane
+            .core_mut()
+            .evaluate_command(SafetyCommand::Heartbeat, self.elapsed_since_heartbeat_ms);
+    }
+
+    /// Aciona o E-stop físico de hardware (`CG-5`), forçando `DeEnergized` imediato.
+    pub fn trip_hardware_estop(&mut self) {
+        self.safety_plane.core_mut().trip_hardware_estop();
+        self.record_stage(self.safety_plane.core().stage());
+    }
+
+    /// Libera o E-stop via chave física externa do operador.
+    pub fn release_estop_with_physical_key(&mut self) {
+        self.safety_plane
+            .core_mut()
+            .release_hardware_estop_by_physical_key();
+        self.elapsed_since_heartbeat_ms = 0;
+        self.record_stage(self.safety_plane.core().stage());
+    }
+
+    /// Calcula comandos PD de postura para manter `target_positions_rad` nas 33 juntas.
+    pub fn compute_pd_posture_commands(
+        &self,
+        target_positions_rad: &[f64; DOF_COUNT],
+        kp_scale: f64,
+        kd_scale: f64,
+    ) -> [JointActuationCommand; DOF_COUNT] {
+        let st = self.backend.physics_state();
+        let specs = self.backend.actuator_map().specs();
+        core::array::from_fn(|i| {
+            let pos_err = target_positions_rad[i] - st.positions_rad[i];
+            let vel = st.velocities_rad_s[i];
+            let max_tau = f64::from(specs[i].limits.max_torque_nm);
+            let kp = (max_tau * 0.45) * kp_scale;
+            let kd = (max_tau * 0.08) * kd_scale;
+            let torque_nm = kp * pos_err - kd * vel;
+            JointActuationCommand {
+                joint_index: i as u8,
+                torque_nm,
+                velocity_radps: (pos_err * 4.0).clamp(
+                    -f64::from(specs[i].limits.max_velocity_rad_s),
+                    f64::from(specs[i].limits.max_velocity_rad_s),
+                ),
+                position_rad: target_positions_rad[i],
+            }
+        })
+    }
+
+    /// Executa um único ciclo determinístico de 1 kHz (`1 ms`) na ordem estrita
+    /// `SafetyPlane33Dof::clamp_all_joints -> SimPhysicsBackend::step_physics`.
+    pub fn step_1khz(
+        &mut self,
+        commands: &[JointActuationCommand; DOF_COUNT],
+        heartbeat_received: bool,
+    ) -> Result<SimStepTelemetry, SimBackendError> {
+        let started_ns = self.clock.now_ns();
+
+        if heartbeat_received {
+            self.elapsed_since_heartbeat_ms = self.config.bus_latency_ms;
+        } else {
+            self.elapsed_since_heartbeat_ms = self.elapsed_since_heartbeat_ms.saturating_add(1);
+        }
+
+        let (stage, clamped_joints_count, estop_active, passive_brake, applied_torques_nm) =
+            match self.safety_plane.clamp_all_joints(
+                commands,
+                self.elapsed_since_heartbeat_ms,
+                &mut self.clamped_scratch,
+            ) {
+                Ok(clamped_count) => {
+                    let stage = self.safety_plane.core().stage();
+                    let passive_brake = stage == WatchdogStage::DeEnergized;
+                    let torques = core::array::from_fn(|i| {
+                        if passive_brake {
+                            0.0
+                        } else {
+                            self.clamped_scratch[i].torque_nm
+                        }
+                    });
+                    (stage, clamped_count, false, passive_brake, torques)
+                }
+                Err(SafetyRejection::HardwareEStopActive) => (
+                    WatchdogStage::DeEnergized,
+                    DOF_COUNT,
+                    true,
+                    true,
+                    [0.0; DOF_COUNT],
+                ),
+                Err(SafetyRejection::NonFiniteCommand) => {
+                    return Err(SimBackendError::NonFiniteTorque { joint_index: 0 });
+                }
+                Err(_) => (
+                    WatchdogStage::DeEnergized,
+                    DOF_COUNT,
+                    false,
+                    true,
+                    [0.0; DOF_COUNT],
+                ),
+            };
+
+        let perturbation = DomainPerturbationProfile::from(self.config);
+        let physics = self.backend.step_physics(
+            NOMINAL_SIM_DT_S,
+            &applied_torques_nm,
+            passive_brake,
+            &perturbation,
+        )?;
+
+        let specs = self.backend.actuator_map().specs();
+        let mut kinematic_violation = false;
+        let mut step_max_torque_ratio = 0.0f64;
+        let mut max_abs_vel = 0.0f64;
+
+        for (i, spec) in specs.iter().enumerate() {
+            let pos = physics.positions_rad[i];
+            let vel = physics.velocities_rad_s[i].abs();
+            let tau = physics.applied_torques_nm[i].abs();
+            let min_pos = f64::from(spec.limits.min_position_rad);
+            let max_pos = f64::from(spec.limits.max_position_rad);
+            let max_vel = f64::from(spec.limits.max_velocity_rad_s);
+            let max_tau = f64::from(spec.limits.max_torque_nm);
+
+            if pos < min_pos - KINEMATIC_LIMIT_EPSILON_RAD
+                || pos > max_pos + KINEMATIC_LIMIT_EPSILON_RAD
+                || vel > max_vel + KINEMATIC_LIMIT_EPSILON_RAD
+                || tau > max_tau + TORQUE_LIMIT_EPSILON_NM
+            {
+                kinematic_violation = true;
+            }
+            let ratio = if max_tau > 0.0 { tau / max_tau } else { 0.0 };
+            if ratio > step_max_torque_ratio {
+                step_max_torque_ratio = ratio;
+            }
+            if vel > max_abs_vel {
+                max_abs_vel = vel;
+            }
+        }
+
+        let tick_duration_ns = self.clock.elapsed_ns(started_ns);
+        self.tick_count = self.tick_count.saturating_add(1);
+        self.sim_time_s = (self.tick_count as f64) * NOMINAL_SIM_DT_S;
+        self.tick_durations_ns.push(tick_duration_ns);
+        self.record_stage(stage);
+        if kinematic_violation {
+            self.kinematic_violations = self.kinematic_violations.saturating_add(1);
+        }
+        self.total_clamped_joints = self
+            .total_clamped_joints
+            .saturating_add(clamped_joints_count as u64);
+        if step_max_torque_ratio > self.max_torque_limit_ratio {
+            self.max_torque_limit_ratio = step_max_torque_ratio;
+        }
+
+        let telemetry = SimStepTelemetry {
+            tick: self.tick_count,
+            sim_time_s: self.sim_time_s,
+            tick_duration_ns,
+            watchdog_stage: stage,
+            clamped_joints_count,
+            estop_active,
+            kinematic_violation,
+            max_torque_limit_ratio: step_max_torque_ratio,
+            max_abs_joint_velocity_rad_s: max_abs_vel,
+            physics,
+        };
+        self.last_telemetry = Some(telemetry);
+        Ok(telemetry)
+    }
+
+    /// Consolida o veredito Sim-to-Real auditável com percentis `p50`/`p99`/`max`
+    /// e verificação do orçamento `max_p99_budget_ns` (`<= 1 ms`).
+    pub fn evaluate_verdict(
+        &self,
+        scenario: impl Into<String>,
+        max_p99_budget_ns: u64,
+    ) -> SimToRealVerdict {
+        let mut sorted = self.tick_durations_ns.clone();
+        sorted.sort_unstable();
+
+        let (p50_tick_ns, p99_tick_ns, max_tick_ns) = if sorted.is_empty() {
+            (0, 0, 0)
+        } else {
+            let n = sorted.len();
+            let p50_idx = (n - 1) / 2;
+            let p99_idx = ((n - 1) * 99) / 100;
+            (sorted[p50_idx], sorted[p99_idx], sorted[n - 1])
+        };
+
+        let mut failure_reasons = Vec::new();
+        if self.tick_count == 0 {
+            failure_reasons.push("nenhum tick de simulação executado".into());
+        }
+        if p99_tick_ns > max_p99_budget_ns {
+            failure_reasons.push(format!(
+                "latência p99 ({p99_tick_ns} ns) excedeu orçamento ({max_p99_budget_ns} ns)"
+            ));
+        }
+        if self.kinematic_violations > 0 {
+            failure_reasons.push(format!(
+                "detectadas {} violações cinemáticas ou de torque",
+                self.kinematic_violations
+            ));
+        }
+        if self.max_torque_limit_ratio > 1.0 + 1e-6 {
+            failure_reasons.push(format!(
+                "razão máxima de torque ({:.4}) excedeu 1.0",
+                self.max_torque_limit_ratio
+            ));
+        }
+
+        let (final_max_velocity_rad_s, final_kinetic_energy_j) = self
+            .last_telemetry
+            .map(|t| {
+                (
+                    t.max_abs_joint_velocity_rad_s,
+                    t.physics.total_kinetic_energy_j,
+                )
+            })
+            .unwrap_or((0.0, 0.0));
+
+        SimToRealVerdict {
+            scenario: scenario.into(),
+            backend_name: self.backend.backend_name().into(),
+            passed: failure_reasons.is_empty(),
+            total_ticks: self.tick_count,
+            p50_tick_ns,
+            p99_tick_ns,
+            max_tick_ns,
+            max_torque_limit_ratio: self.max_torque_limit_ratio,
+            kinematic_violations: self.kinematic_violations,
+            total_clamped_joints: self.total_clamped_joints,
+            observed_watchdog_stages: self
+                .observed_stages
+                .iter()
+                .map(|s| s.as_str().to_string())
+                .collect(),
+            final_max_velocity_rad_s,
+            final_kinetic_energy_j,
+            failure_reasons,
+        }
+    }
+
+    fn record_stage(&mut self, stage: WatchdogStage) {
+        if self.observed_stages.last().copied() != Some(stage) {
+            self.observed_stages.push(stage);
         }
     }
 }
@@ -967,6 +1319,7 @@ fn suite_joint_params_for(map: &ActuatorMap, id: JointId) -> SuiteJointDynamicsP
 #[derive(Debug, Clone)]
 pub struct Deterministic33DofBackend {
     actuator_map: ActuatorMap,
+    scene: SceneDescriptor,
     params: [SuiteJointDynamicsParams; DOF_COUNT],
     config: DomainRandomizationConfig,
     state: JointPhysicsState33Dof,
@@ -982,12 +1335,13 @@ impl Deterministic33DofBackend {
             core::array::from_fn(|i| suite_joint_params_for(&actuator_map, JointId::ALL[i]));
         let mut backend = Self {
             actuator_map,
+            scene: SceneDescriptor::canonical_mujoco_33dof(),
             params,
             config,
             state: JointPhysicsState33Dof::default(),
             prng_state: config.seed.max(1),
         };
-        backend.reset()?;
+        backend.reset(&DomainPerturbationProfile::from(config))?;
         Ok(backend)
     }
 
@@ -1269,12 +1623,16 @@ impl Deterministic33DofBackend {
     }
 }
 
-impl PhysicsBackend33Dof for Deterministic33DofBackend {
+impl SimPhysicsBackend for Deterministic33DofBackend {
     fn backend_name(&self) -> &'static str {
         match self.config.integrator {
             IntegratorKind::SemiImplicitEuler => "rust-deterministic-33dof-semi-implicit-euler",
             IntegratorKind::Rk2Midpoint => "rust-deterministic-33dof-rk2-midpoint",
         }
+    }
+
+    fn scene_descriptor(&self) -> &SceneDescriptor {
+        &self.scene
     }
 
     fn actuator_map(&self) -> &ActuatorMap {
@@ -1291,7 +1649,11 @@ impl PhysicsBackend33Dof for Deterministic33DofBackend {
         Ok(())
     }
 
-    fn reset(&mut self) -> Result<(), SimBackendError> {
+    fn reset(
+        &mut self,
+        perturbation: &DomainPerturbationProfile,
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
+        perturbation.validate()?;
         let total_mass = NOMINAL_BODY_MASS_KG * self.config.mass_scale;
         let weight_n = total_mass * self.config.gravity_mps2;
         let equilibrium_penetration = weight_n / GROUND_CONTACT_STIFFNESS_NPM;
@@ -1307,15 +1669,17 @@ impl PhysicsBackend33Dof for Deterministic33DofBackend {
             ..JointPhysicsState33Dof::default()
         };
         self.prng_state = self.config.seed.max(1);
-        Ok(())
+        Ok(self.state)
     }
 
-    fn step(
+    fn step_physics(
         &mut self,
         dt_s: f64,
         applied_torques_nm: &[f64; DOF_COUNT],
         passive_brake_engaged: bool,
+        perturbation: &DomainPerturbationProfile,
     ) -> Result<JointPhysicsState33Dof, SimBackendError> {
+        perturbation.validate()?;
         if !dt_s.is_finite() || dt_s <= 0.0 || dt_s > 0.02 {
             return Err(SimBackendError::InvalidTimeStep { dt_s });
         }
@@ -1329,7 +1693,7 @@ impl PhysicsBackend33Dof for Deterministic33DofBackend {
         Ok(self.state)
     }
 
-    fn state(&self) -> &JointPhysicsState33Dof {
+    fn physics_state(&self) -> &JointPhysicsState33Dof {
         &self.state
     }
 }
@@ -1427,9 +1791,17 @@ impl MujocoMjcfBackend {
     }
 }
 
-impl PhysicsBackend33Dof for MujocoMjcfBackend {
+impl SimPhysicsBackend for MujocoMjcfBackend {
     fn backend_name(&self) -> &'static str {
         "mujoco-mjcf-hil-33dof"
+    }
+
+    fn engine_kind(&self) -> PhysicsEngineKind {
+        PhysicsEngineKind::MujocoMjcf
+    }
+
+    fn scene_descriptor(&self) -> &SceneDescriptor {
+        &self.scene
     }
 
     fn actuator_map(&self) -> &ActuatorMap {
@@ -1445,17 +1817,23 @@ impl PhysicsBackend33Dof for MujocoMjcfBackend {
         Ok(())
     }
 
-    fn reset(&mut self) -> Result<(), SimBackendError> {
+    fn reset(
+        &mut self,
+        perturbation: &DomainPerturbationProfile,
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
+        perturbation.validate()?;
         self.state = JointPhysicsState33Dof::default();
-        Ok(())
+        Ok(self.state)
     }
 
-    fn step(
+    fn step_physics(
         &mut self,
         dt_s: f64,
         applied_torques_nm: &[f64; DOF_COUNT],
         _passive_brake_engaged: bool,
+        perturbation: &DomainPerturbationProfile,
     ) -> Result<JointPhysicsState33Dof, SimBackendError> {
+        perturbation.validate()?;
         if !dt_s.is_finite() || dt_s <= 0.0 {
             return Err(SimBackendError::InvalidTimeStep { dt_s });
         }
@@ -1471,386 +1849,8 @@ impl PhysicsBackend33Dof for MujocoMjcfBackend {
         )))
     }
 
-    fn state(&self) -> &JointPhysicsState33Dof {
+    fn physics_state(&self) -> &JointPhysicsState33Dof {
         &self.state
-    }
-}
-
-impl SimPhysicsBackend for MujocoMjcfBackend {
-    fn engine_kind(&self) -> PhysicsEngineKind {
-        PhysicsEngineKind::MujocoMjcf
-    }
-
-    fn scene_descriptor(&self) -> &SceneDescriptor {
-        &self.scene
-    }
-
-    fn reset(
-        &mut self,
-        perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError> {
-        perturbation.validate()?;
-        self.state = JointPhysicsState33Dof::default();
-        Ok([SimJointState::default(); DOF_COUNT])
-    }
-
-    fn step_physics(
-        &mut self,
-        dt_s: f64,
-        torques_nm: &[f64; DOF_COUNT],
-        perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError> {
-        perturbation.validate()?;
-        PhysicsBackend33Dof::step(self, dt_s, torques_nm, false)
-            .map_err(|err| SimContractError::BackendError(err.to_string()))?;
-        Ok(self.current_state())
-    }
-
-    fn current_state(&self) -> [SimJointState; DOF_COUNT] {
-        core::array::from_fn(|i| SimJointState {
-            position_rad: self.state.positions_rad[i],
-            velocity_rad_s: self.state.velocities_rad_s[i],
-            applied_torque_nm: self.state.applied_torques_nm[i],
-        })
-    }
-}
-
-/// Harness de validação Sim-to-Real acoplando [`SafetyPlane33Dof`] à frente de um
-/// [`PhysicsBackend33Dof`] em malha fechada de 1 kHz (`safety -> execution`) com
-/// relógio monotônico injetável [`SimClock`].
-pub struct SimToRealSuiteHarness<B: PhysicsBackend33Dof, C: SimClock = SystemMonotonicClock> {
-    safety_plane: SafetyPlane33Dof,
-    backend: B,
-    clock: C,
-    config: DomainRandomizationConfig,
-    tick_count: u64,
-    sim_time_s: f64,
-    elapsed_since_heartbeat_ms: u64,
-    clamped_scratch: [ClampedJointCommand; DOF_COUNT],
-    tick_durations_ns: Vec<u64>,
-    observed_stages: Vec<WatchdogStage>,
-    kinematic_violations: u64,
-    total_clamped_joints: u64,
-    max_torque_limit_ratio: f64,
-    last_telemetry: Option<SimStepTelemetry>,
-}
-
-impl<B: PhysicsBackend33Dof> SimToRealSuiteHarness<B, SystemMonotonicClock> {
-    /// Constrói o harness acoplando [`SafetyPlane33Dof`] com limites imutáveis derivados de
-    /// [`ActuatorMap::humanoid_33dof()`] ao backend físico informado, utilizando
-    /// [`SystemMonotonicClock`] como relógio padrão.
-    pub fn new(backend: B, config: DomainRandomizationConfig) -> Result<Self, SimBackendError> {
-        Self::with_clock(backend, config, SystemMonotonicClock::new())
-    }
-}
-
-impl<B: PhysicsBackend33Dof, C: SimClock> SimToRealSuiteHarness<B, C> {
-    /// Constrói o harness com um [`SimClock`] explícito (por exemplo, [`DeterministicSimClock`]).
-    pub fn with_clock(
-        mut backend: B,
-        config: DomainRandomizationConfig,
-        clock: C,
-    ) -> Result<Self, SimBackendError> {
-        config.validate()?;
-        backend.apply_domain_randomization(config)?;
-        backend.reset()?;
-        let limits = safety_limits_from_actuator_map(backend.actuator_map());
-        let safety_plane = SafetyPlane33Dof::new(limits);
-        let initial_stage = safety_plane.core().stage();
-        Ok(Self {
-            safety_plane,
-            backend,
-            clock,
-            config,
-            tick_count: 0,
-            sim_time_s: 0.0,
-            elapsed_since_heartbeat_ms: 0,
-            clamped_scratch: [ClampedJointCommand::default(); DOF_COUNT],
-            tick_durations_ns: Vec::with_capacity(4_096),
-            observed_stages: vec![initial_stage],
-            kinematic_violations: 0,
-            total_clamped_joints: 0,
-            max_torque_limit_ratio: 0.0,
-            last_telemetry: None,
-        })
-    }
-
-    /// Acesso somente leitura ao relógio injetado no harness.
-    pub const fn clock(&self) -> &C {
-        &self.clock
-    }
-
-    /// Acesso somente leitura ao plano de segurança de 33 DOF.
-    pub fn safety_plane(&self) -> &SafetyPlane33Dof {
-        &self.safety_plane
-    }
-
-    /// Acesso somente leitura ao backend físico 33-DOF.
-    pub fn backend(&self) -> &B {
-        &self.backend
-    }
-
-    /// Retorna o estado físico atual do backend.
-    pub fn physics_state(&self) -> &JointPhysicsState33Dof {
-        self.backend.state()
-    }
-
-    /// Retorna a última telemetria emitida, se houver.
-    pub fn last_telemetry(&self) -> Option<SimStepTelemetry> {
-        self.last_telemetry
-    }
-
-    /// Atualiza a latência injetada de barramento em milissegundos.
-    pub fn set_bus_latency_ms(&mut self, bus_latency_ms: u64) {
-        self.config.bus_latency_ms = bus_latency_ms;
-    }
-
-    /// Registra heartbeat válido do controlador no plano de segurança.
-    pub fn send_heartbeat(&mut self) {
-        self.elapsed_since_heartbeat_ms = self.config.bus_latency_ms;
-        let _ = self
-            .safety_plane
-            .core_mut()
-            .evaluate_command(SafetyCommand::Heartbeat, self.elapsed_since_heartbeat_ms);
-    }
-
-    /// Aciona o E-stop físico de hardware (`CG-5`), forçando `DeEnergized` imediato.
-    pub fn trip_hardware_estop(&mut self) {
-        self.safety_plane.core_mut().trip_hardware_estop();
-        self.record_stage(self.safety_plane.core().stage());
-    }
-
-    /// Libera o E-stop via chave física externa do operador.
-    pub fn release_estop_with_physical_key(&mut self) {
-        self.safety_plane
-            .core_mut()
-            .release_hardware_estop_by_physical_key();
-        self.elapsed_since_heartbeat_ms = 0;
-        self.record_stage(self.safety_plane.core().stage());
-    }
-
-    /// Calcula comandos PD de postura para manter `target_positions_rad` nas 33 juntas.
-    pub fn compute_pd_posture_commands(
-        &self,
-        target_positions_rad: &[f64; DOF_COUNT],
-        kp_scale: f64,
-        kd_scale: f64,
-    ) -> [JointActuationCommand; DOF_COUNT] {
-        let st = self.backend.state();
-        let specs = self.backend.actuator_map().specs();
-        core::array::from_fn(|i| {
-            let pos_err = target_positions_rad[i] - st.positions_rad[i];
-            let vel = st.velocities_rad_s[i];
-            let max_tau = f64::from(specs[i].limits.max_torque_nm);
-            let kp = (max_tau * 0.45) * kp_scale;
-            let kd = (max_tau * 0.08) * kd_scale;
-            let torque_nm = kp * pos_err - kd * vel;
-            JointActuationCommand {
-                joint_index: i as u8,
-                torque_nm,
-                velocity_radps: (pos_err * 4.0).clamp(
-                    -f64::from(specs[i].limits.max_velocity_rad_s),
-                    f64::from(specs[i].limits.max_velocity_rad_s),
-                ),
-                position_rad: target_positions_rad[i],
-            }
-        })
-    }
-
-    /// Executa um único ciclo determinístico de 1 kHz (`1 ms`) na ordem estrita
-    /// `SafetyPlane33Dof::clamp_all_joints -> PhysicsBackend33Dof::step`.
-    pub fn step_1khz(
-        &mut self,
-        commands: &[JointActuationCommand; DOF_COUNT],
-        heartbeat_received: bool,
-    ) -> Result<SimStepTelemetry, SimBackendError> {
-        let started_ns = self.clock.now_ns();
-
-        if heartbeat_received {
-            self.elapsed_since_heartbeat_ms = self.config.bus_latency_ms;
-        } else {
-            self.elapsed_since_heartbeat_ms = self.elapsed_since_heartbeat_ms.saturating_add(1);
-        }
-
-        let (stage, clamped_joints_count, estop_active, passive_brake, applied_torques_nm) =
-            match self.safety_plane.clamp_all_joints(
-                commands,
-                self.elapsed_since_heartbeat_ms,
-                &mut self.clamped_scratch,
-            ) {
-                Ok(clamped_count) => {
-                    let stage = self.safety_plane.core().stage();
-                    let passive_brake = stage == WatchdogStage::DeEnergized;
-                    let torques = core::array::from_fn(|i| {
-                        if passive_brake {
-                            0.0
-                        } else {
-                            self.clamped_scratch[i].torque_nm
-                        }
-                    });
-                    (stage, clamped_count, false, passive_brake, torques)
-                }
-                Err(SafetyRejection::HardwareEStopActive) => (
-                    WatchdogStage::DeEnergized,
-                    DOF_COUNT,
-                    true,
-                    true,
-                    [0.0; DOF_COUNT],
-                ),
-                Err(SafetyRejection::NonFiniteCommand) => {
-                    return Err(SimBackendError::NonFiniteTorque { joint_index: 0 });
-                }
-                Err(_) => (
-                    WatchdogStage::DeEnergized,
-                    DOF_COUNT,
-                    false,
-                    true,
-                    [0.0; DOF_COUNT],
-                ),
-            };
-
-        let physics = self
-            .backend
-            .step(NOMINAL_SIM_DT_S, &applied_torques_nm, passive_brake)?;
-
-        let specs = self.backend.actuator_map().specs();
-        let mut kinematic_violation = false;
-        let mut step_max_torque_ratio = 0.0f64;
-        let mut max_abs_vel = 0.0f64;
-
-        for (i, spec) in specs.iter().enumerate() {
-            let pos = physics.positions_rad[i];
-            let vel = physics.velocities_rad_s[i].abs();
-            let tau = physics.applied_torques_nm[i].abs();
-            let min_pos = f64::from(spec.limits.min_position_rad);
-            let max_pos = f64::from(spec.limits.max_position_rad);
-            let max_vel = f64::from(spec.limits.max_velocity_rad_s);
-            let max_tau = f64::from(spec.limits.max_torque_nm);
-
-            if pos < min_pos - KINEMATIC_LIMIT_EPSILON_RAD
-                || pos > max_pos + KINEMATIC_LIMIT_EPSILON_RAD
-                || vel > max_vel + KINEMATIC_LIMIT_EPSILON_RAD
-                || tau > max_tau + TORQUE_LIMIT_EPSILON_NM
-            {
-                kinematic_violation = true;
-            }
-            let ratio = if max_tau > 0.0 { tau / max_tau } else { 0.0 };
-            if ratio > step_max_torque_ratio {
-                step_max_torque_ratio = ratio;
-            }
-            if vel > max_abs_vel {
-                max_abs_vel = vel;
-            }
-        }
-
-        let tick_duration_ns = self.clock.elapsed_ns(started_ns);
-        self.tick_count = self.tick_count.saturating_add(1);
-        self.sim_time_s = (self.tick_count as f64) * NOMINAL_SIM_DT_S;
-        self.tick_durations_ns.push(tick_duration_ns);
-        self.record_stage(stage);
-        if kinematic_violation {
-            self.kinematic_violations = self.kinematic_violations.saturating_add(1);
-        }
-        self.total_clamped_joints = self
-            .total_clamped_joints
-            .saturating_add(clamped_joints_count as u64);
-        if step_max_torque_ratio > self.max_torque_limit_ratio {
-            self.max_torque_limit_ratio = step_max_torque_ratio;
-        }
-
-        let telemetry = SimStepTelemetry {
-            tick: self.tick_count,
-            sim_time_s: self.sim_time_s,
-            tick_duration_ns,
-            watchdog_stage: stage,
-            clamped_joints_count,
-            estop_active,
-            kinematic_violation,
-            max_torque_limit_ratio: step_max_torque_ratio,
-            max_abs_joint_velocity_rad_s: max_abs_vel,
-            physics,
-        };
-        self.last_telemetry = Some(telemetry);
-        Ok(telemetry)
-    }
-
-    /// Consolida o veredito Sim-to-Real auditável com percentis `p50`/`p99`/`max`
-    /// e verificação do orçamento `max_p99_budget_ns` (`<= 1 ms`).
-    pub fn evaluate_verdict(
-        &self,
-        scenario: impl Into<String>,
-        max_p99_budget_ns: u64,
-    ) -> SimToRealVerdict {
-        let mut sorted = self.tick_durations_ns.clone();
-        sorted.sort_unstable();
-
-        let (p50_tick_ns, p99_tick_ns, max_tick_ns) = if sorted.is_empty() {
-            (0, 0, 0)
-        } else {
-            let n = sorted.len();
-            let p50_idx = (n - 1) / 2;
-            let p99_idx = ((n - 1) * 99) / 100;
-            (sorted[p50_idx], sorted[p99_idx], sorted[n - 1])
-        };
-
-        let mut failure_reasons = Vec::new();
-        if self.tick_count == 0 {
-            failure_reasons.push("nenhum tick de simulação executado".into());
-        }
-        if p99_tick_ns > max_p99_budget_ns {
-            failure_reasons.push(format!(
-                "latência p99 ({p99_tick_ns} ns) excedeu orçamento ({max_p99_budget_ns} ns)"
-            ));
-        }
-        if self.kinematic_violations > 0 {
-            failure_reasons.push(format!(
-                "detectadas {} violações cinemáticas ou de torque",
-                self.kinematic_violations
-            ));
-        }
-        if self.max_torque_limit_ratio > 1.0 + 1e-6 {
-            failure_reasons.push(format!(
-                "razão máxima de torque ({:.4}) excedeu 1.0",
-                self.max_torque_limit_ratio
-            ));
-        }
-
-        let (final_max_velocity_rad_s, final_kinetic_energy_j) = self
-            .last_telemetry
-            .map(|t| {
-                (
-                    t.max_abs_joint_velocity_rad_s,
-                    t.physics.total_kinetic_energy_j,
-                )
-            })
-            .unwrap_or((0.0, 0.0));
-
-        SimToRealVerdict {
-            scenario: scenario.into(),
-            backend_name: self.backend.backend_name().into(),
-            passed: failure_reasons.is_empty(),
-            total_ticks: self.tick_count,
-            p50_tick_ns,
-            p99_tick_ns,
-            max_tick_ns,
-            max_torque_limit_ratio: self.max_torque_limit_ratio,
-            kinematic_violations: self.kinematic_violations,
-            total_clamped_joints: self.total_clamped_joints,
-            observed_watchdog_stages: self
-                .observed_stages
-                .iter()
-                .map(|s| s.as_str().to_string())
-                .collect(),
-            final_max_velocity_rad_s,
-            final_kinetic_energy_j,
-            failure_reasons,
-        }
-    }
-
-    fn record_stage(&mut self, stage: WatchdogStage) {
-        if self.observed_stages.last().copied() != Some(stage) {
-            self.observed_stages.push(stage);
-        }
     }
 }
 
@@ -1858,18 +1858,6 @@ impl<B: PhysicsBackend33Dof, C: SimClock> SimToRealSuiteHarness<B, C> {
 mod tests {
     use super::*;
     use arkhe_ethercat_types::sim_to_real::{DeterministicSimClock, CONTROL_BUDGET_P99_NS};
-
-    struct AlwaysAllowGate;
-
-    impl ContainmentGateHook for AlwaysAllowGate {
-        fn evaluate_step_veto(&mut self, _input: &SimStepInput) -> ContainmentVetoVerdict {
-            ContainmentVetoVerdict::Allow
-        }
-
-        fn is_parallel_veto_active(&self) -> bool {
-            false
-        }
-    }
 
     #[test]
     fn mjcf_xml_contains_all_33_canonical_joints_at_1khz() {
@@ -1891,7 +1879,7 @@ mod tests {
             ..DomainRandomizationConfig::default()
         };
         let backend = Deterministic33DofBackend::new(cfg).expect("backend determinístico válido");
-        let mut harness = SimToRealSuiteHarness::new(backend, cfg).expect("harness válido");
+        let mut harness = SimToRealHarness::for_suite(backend, cfg).expect("harness válido");
 
         // Injeta comandos de torque/velocidade/posição severamente acima dos limites nas 33 juntas.
         let overtorque_cmds = core::array::from_fn(|i| JointActuationCommand {
@@ -1949,7 +1937,7 @@ mod tests {
             ..DomainRandomizationConfig::default()
         };
         let backend = Deterministic33DofBackend::new(cfg).expect("backend determinístico válido");
-        let mut harness = SimToRealSuiteHarness::new(backend, cfg).expect("harness válido");
+        let mut harness = SimToRealHarness::for_suite(backend, cfg).expect("harness válido");
 
         // 1. Excita movimento ativo nas 33 juntas com heartbeats saudáveis.
         let active_cmds = core::array::from_fn(|i| JointActuationCommand {
@@ -2034,7 +2022,7 @@ mod tests {
         let clock_ok = DeterministicSimClock::with_auto_advance_ns(0, 200_000);
         let mut ok_harness = SimToRealHarness::with_clock(
             MujocoCpuBaselineBackend::new(),
-            AlwaysAllowGate,
+            PassThroughContainmentGate,
             DomainPerturbationProfile::nominal(42),
             clock_ok,
         )
@@ -2049,7 +2037,7 @@ mod tests {
         let clock_overrun = DeterministicSimClock::with_auto_advance_ns(0, 1_200_000);
         let mut overrun_harness = SimToRealHarness::with_clock(
             MujocoCpuBaselineBackend::new(),
-            AlwaysAllowGate,
+            PassThroughContainmentGate,
             DomainPerturbationProfile::nominal(42),
             clock_overrun,
         )
@@ -2066,10 +2054,10 @@ mod tests {
             })
         ));
 
-        // 3. Suite harness com relógio determinístico reporta latência p50/p99 exata e reprova > 1 ms.
+        // 3. Modo de suíte física com relógio determinístico reporta latência p50/p99 exata e reprova > 1 ms.
         let cfg = DomainRandomizationConfig::default();
         let suite_clock = DeterministicSimClock::with_auto_advance_ns(0, 1_500_000);
-        let mut suite = SimToRealSuiteHarness::with_clock(
+        let mut suite = SimToRealHarness::for_suite_with_clock(
             Deterministic33DofBackend::new(cfg).unwrap(),
             cfg,
             suite_clock,
@@ -2116,20 +2104,17 @@ mod tests {
         assert!(args.contains(&"custom".to_string()));
         assert!(args.contains(&"--json".to_string()));
 
-        // Sem sessão interativa MuJoCo ativa, step e step_physics falham fechado.
+        // Sem sessão interativa MuJoCo ativa, step_physics falha fechado.
         let zeros = [0.0; DOF_COUNT];
-        assert!(matches!(
-            PhysicsBackend33Dof::step(&mut backend, NOMINAL_SIM_DT_S, &zeros, false),
-            Err(SimBackendError::MujocoUnavailable(_))
-        ));
         assert!(matches!(
             SimPhysicsBackend::step_physics(
                 &mut backend,
                 NOMINAL_SIM_DT_S,
                 &zeros,
+                false,
                 &DomainPerturbationProfile::nominal(1),
             ),
-            Err(SimContractError::BackendError(_))
+            Err(SimBackendError::MujocoUnavailable(_))
         ));
 
         // Caminho inexistente falha fechado na construção.

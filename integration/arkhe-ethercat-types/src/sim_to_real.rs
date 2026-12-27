@@ -395,6 +395,35 @@ impl Default for JointPhysicsState33Dof {
     }
 }
 
+impl JointPhysicsState33Dof {
+    /// Verifica se as posições, velocidades e torques das 33 juntas são estritamente finitos.
+    pub fn is_finite(&self) -> bool {
+        self.positions_rad.iter().all(|v| v.is_finite())
+            && self.velocities_rad_s.iter().all(|v| v.is_finite())
+            && self.applied_torques_nm.iter().all(|v| v.is_finite())
+    }
+
+    /// Converte o estado físico 33-DOF para o arranjo compacto `[SimJointState; DOF_COUNT]`.
+    pub fn to_sim_joint_states(&self) -> [SimJointState; DOF_COUNT] {
+        core::array::from_fn(|i| SimJointState {
+            position_rad: self.positions_rad[i],
+            velocity_rad_s: self.velocities_rad_s[i],
+            applied_torque_nm: self.applied_torques_nm[i],
+        })
+    }
+
+    /// Constrói um [`JointPhysicsState33Dof`] a partir de `[SimJointState; DOF_COUNT]`.
+    pub fn from_sim_joint_states(states: &[SimJointState; DOF_COUNT]) -> Self {
+        let mut out = Self::default();
+        for (i, st) in states.iter().enumerate() {
+            out.positions_rad[i] = st.position_rad;
+            out.velocities_rad_s[i] = st.velocity_rad_s;
+            out.applied_torques_nm[i] = st.applied_torque_nm;
+        }
+        out
+    }
+}
+
 /// Telemetria determinística de tamanho fixo emitida em cada tick de 1 kHz do harness.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SimStepTelemetry {
@@ -451,36 +480,6 @@ pub struct SimToRealVerdict {
     pub final_kinetic_energy_j: f64,
     /// Motivos objetivos de falha (vazio quando `passed == true`).
     pub failure_reasons: Vec<String>,
-}
-
-/// Contrato canônico para backends de simulação física 33-DOF (Rust puro ou MuJoCo/MJCF).
-pub trait PhysicsBackend33Dof: Send {
-    /// Nome estável do backend físico para auditoria e relatórios de veredito.
-    fn backend_name(&self) -> &'static str;
-
-    /// Referência ao mapa canônico de 33 atuadores utilizado para limites e parâmetros.
-    fn actuator_map(&self) -> &ActuatorMap;
-
-    /// Aplica uma nova configuração validada de randomização de domínio.
-    fn apply_domain_randomization(
-        &mut self,
-        config: DomainRandomizationConfig,
-    ) -> Result<(), SimBackendError>;
-
-    /// Reinicia o estado físico das 33 juntas e do contato com o solo para repouso ereto.
-    fn reset(&mut self) -> Result<(), SimBackendError>;
-
-    /// Avança a dinâmica física de 33 DOF em `dt_s` segundos aplicando `applied_torques_nm`
-    /// (já clampeados pelo `SafetyPlane33Dof`) e opcionalmente aplicando freio passivo de parada segura.
-    fn step(
-        &mut self,
-        dt_s: f64,
-        applied_torques_nm: &[f64; DOF_COUNT],
-        passive_brake_engaged: bool,
-    ) -> Result<JointPhysicsState33Dof, SimBackendError>;
-
-    /// Retorna o estado físico atual das 33 juntas e do contato com o solo.
-    fn state(&self) -> &JointPhysicsState33Dof;
 }
 
 /// Motor físico alvo do harness Sim-to-Real.
@@ -759,6 +758,26 @@ pub enum SimContractError {
     BackendError(String),
 }
 
+impl From<SimBackendError> for SimContractError {
+    fn from(err: SimBackendError) -> Self {
+        match err {
+            SimBackendError::InvalidDomainConfig(msg) => Self::InvalidPerturbation(msg),
+            other => Self::BackendError(other.to_string()),
+        }
+    }
+}
+
+impl From<SimContractError> for SimBackendError {
+    fn from(err: SimContractError) -> Self {
+        match err {
+            SimContractError::InvalidPerturbation(msg) => Self::InvalidDomainConfig(msg),
+            SimContractError::InvalidScene(msg) | SimContractError::BackendError(msg) => {
+                Self::MujocoUnavailable(msg)
+            }
+        }
+    }
+}
+
 /// Gancho obrigatório de acoplamento entre o harness Sim-to-Real e o `ContainmentGate`.
 ///
 /// Qualquer implementação deve falhar fechado retornando [`ContainmentVetoVerdict::Veto`]
@@ -772,30 +791,70 @@ pub trait ContainmentGateHook {
     fn is_parallel_veto_active(&self) -> bool;
 }
 
-/// Contrato extensível de backend físico Sim-to-Real (MuJoCo/MJCF em CPU ou Isaac Sim/USD).
-pub trait SimPhysicsBackend {
-    /// Retorna o motor físico implementado por este backend.
-    fn engine_kind(&self) -> PhysicsEngineKind;
+/// Gancho pass-through utilizado no modo de suíte física quando não há `ContainmentGate`
+/// externo acoplado, preservando todos os clamps e watchdogs do `SafetyPlane33Dof`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PassThroughContainmentGate;
 
-    /// Retorna o descritor da cena física carregada.
+impl ContainmentGateHook for PassThroughContainmentGate {
+    fn evaluate_step_veto(&mut self, _input: &SimStepInput) -> ContainmentVetoVerdict {
+        ContainmentVetoVerdict::Allow
+    }
+
+    fn is_parallel_veto_active(&self) -> bool {
+        false
+    }
+}
+
+/// Contrato canônico unificado para backends de simulação física Sim-to-Real 33-DOF
+/// (Rust puro, MuJoCo/MJCF em CPU/HIL ou Isaac Sim/OpenUSD).
+pub trait SimPhysicsBackend: Send {
+    /// Nome estável do backend físico para auditoria e relatórios de veredito.
+    fn backend_name(&self) -> &'static str;
+
+    /// Retorna o motor físico implementado por este backend.
+    fn engine_kind(&self) -> PhysicsEngineKind {
+        self.scene_descriptor().engine
+    }
+
+    /// Retorna o descritor imutável da cena física carregada.
     fn scene_descriptor(&self) -> &SceneDescriptor;
 
-    /// Reinicia o estado físico deterministicamente sob o perfil de perturbação informado.
+    /// Referência ao mapa canônico de 33 atuadores utilizado para limites e parâmetros.
+    fn actuator_map(&self) -> &ActuatorMap;
+
+    /// Aplica uma nova configuração validada de randomização de domínio.
+    fn apply_domain_randomization(
+        &mut self,
+        _config: DomainRandomizationConfig,
+    ) -> Result<(), SimBackendError> {
+        Ok(())
+    }
+
+    /// Reinicia o estado físico das 33 juntas e do contato com o solo deterministicamente
+    /// sob o perfil de perturbação informado.
     fn reset(
         &mut self,
         perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError>;
+    ) -> Result<JointPhysicsState33Dof, SimBackendError>;
 
-    /// Avança a simulação física por `dt_s` segundos aplicando `torques_nm` às 33 juntas.
+    /// Avança a dinâmica física de 33 DOF por `dt_s` segundos aplicando `torques_nm`
+    /// (já clampeados pelo `SafetyPlane33Dof`), opcionalmente com freio passivo de parada segura.
     fn step_physics(
         &mut self,
         dt_s: f64,
         torques_nm: &[f64; DOF_COUNT],
+        passive_brake_engaged: bool,
         perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError>;
+    ) -> Result<JointPhysicsState33Dof, SimBackendError>;
 
-    /// Retorna o estado atual das 33 juntas sem avançar o integrador.
-    fn current_state(&self) -> [SimJointState; DOF_COUNT];
+    /// Retorna o estado físico completo atual das 33 juntas e do contato com o solo.
+    fn physics_state(&self) -> &JointPhysicsState33Dof;
+
+    /// Retorna a projeção compacta `[SimJointState; DOF_COUNT]` do estado atual sem avançar o integrador.
+    fn current_state(&self) -> [SimJointState; DOF_COUNT] {
+        self.physics_state().to_sim_joint_states()
+    }
 }
 
 mod serde_watchdog_stage {
