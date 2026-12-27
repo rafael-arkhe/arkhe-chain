@@ -3,7 +3,7 @@ import { Suspense, useEffect, useState, type ChangeEvent } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, StopCircle } from 'lucide-react';
-import { api, readValidatedPemFile, signLocally, signHexLocally } from '@/lib/client';
+import { api, formatUiError, readValidatedPemFile, signLocally, signHexLocally } from '@/lib/client';
 import {
   developmentStateLabels as labels,
   type DevelopmentCatalog as Catalog,
@@ -18,6 +18,7 @@ import {
   LoadingCards,
   QueryPanelState,
   Digest,
+  Empty,
   LiveStatus,
   SearchFilterField,
   TauBadge,
@@ -182,7 +183,7 @@ function DevelopmentWorkbench() {
       await client.invalidateQueries({ queryKey: ['development-run'] });
       await client.invalidateQueries({ queryKey: ['native-preview'] });
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Operação indisponível.');
+      setError(formatUiError(e, 'Operação indisponível.'));
     } finally {
       setBusy(false);
     }
@@ -209,6 +210,7 @@ function DevelopmentWorkbench() {
   function submitRun() {
     if (
       runFormBusy ||
+      !catalog.data ||
       !overview.data?.policy.sandboxConfigured ||
       objective.trim().length < 10
     ) {
@@ -277,7 +279,7 @@ function DevelopmentWorkbench() {
                 <label htmlFor="development-module">Módulo</label>
                 <select
                   id="development-module"
-                  disabled={runFormBusy}
+                  disabled={runFormBusy || !catalog.data}
                   value={moduleId}
                   onChange={event => setModule(event.target.value)}
                 >
@@ -330,6 +332,7 @@ function DevelopmentWorkbench() {
                   className="button"
                   disabled={
                     runFormBusy ||
+                    !catalog.data ||
                     !overview.data?.policy.sandboxConfigured ||
                     trimmedLength < 10
                   }
@@ -749,51 +752,45 @@ function DevelopmentWorkbench() {
                 ))}
               </div>
             </div>
-            {catalog.isError && (
-              <div className="query-panel-error">
-                <Notice error>
-                  <span className="query-panel-error-text">
-                    {catalog.error instanceof Error && catalog.error.message.trim()
-                      ? catalog.error.message
-                      : 'Não foi possível carregar o catálogo estático de módulos.'}
-                  </span>
-                  <div className="query-panel-error-actions">
-                    <button
-                      type="button"
-                      className="billing-retry-btn"
-                      disabled={catalog.isFetching}
-                      onClick={() => void catalog.refetch()}
-                    >
-                      Tentar novamente
-                    </button>
-                  </div>
-                </Notice>
-              </div>
-            )}
-            <SearchFilterField
-              className="catalog-search"
-              value={catalogFilter}
-              onChange={setCatalogFilter}
-              ariaLabel="Filtrar catálogo de módulos"
-              placeholder="Filtrar por crate, caminho ou critério…"
-              clearLabel="Limpar filtro de módulos"
-              searchIconSize={17}
-              clearIconSize={15}
-            />
-            <div className="development-catalog">
-              {filteredCatalog.map(row => (
-                <article key={row.id} data-boundary={row.boundary}>
-                  <div className="development-run-head">
-                    <strong>{row.id}</strong>
-                    <span className="boundary-chip" data-boundary={row.boundary}>
-                      {boundaryLabel[row.boundary] || row.boundary}
-                    </span>
-                  </div>
-                  <p>{row.criterion}</p>
-                  <code>{row.path}</code>
-                </article>
-              ))}
-            </div>
+            <QueryPanelState
+              isPending={catalog.isPending}
+              isError={Boolean(catalog.error)}
+              error={catalog.error}
+              errorMessage="Não foi possível carregar o catálogo estático de módulos."
+              onRetry={() => void catalog.refetch()}
+              retryDisabled={catalog.isFetching}
+            >
+              <SearchFilterField
+                className="catalog-search"
+                value={catalogFilter}
+                onChange={setCatalogFilter}
+                ariaLabel="Filtrar catálogo de módulos"
+                placeholder="Filtrar por crate, caminho ou critério…"
+                clearLabel="Limpar filtro de módulos"
+                searchIconSize={17}
+                clearIconSize={15}
+              />
+              {filteredCatalog.length === 0 ? (
+                <Empty title="Nenhum módulo encontrado">
+                  <p>Ajuste o filtro de busca ou a fronteira selecionada.</p>
+                </Empty>
+              ) : (
+                <div className="development-catalog">
+                  {filteredCatalog.map(row => (
+                    <article key={row.id} data-boundary={row.boundary}>
+                      <div className="development-run-head">
+                        <strong>{row.id}</strong>
+                        <span className="boundary-chip" data-boundary={row.boundary}>
+                          {boundaryLabel[row.boundary] || row.boundary}
+                        </span>
+                      </div>
+                      <p>{row.criterion}</p>
+                      <code>{row.path}</code>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </QueryPanelState>
           </section>
         </QueryPanelState>
       )}
