@@ -2288,6 +2288,242 @@ async fn outbox_lookup_uses_checksummed_bloom_filter_with_authoritative_fallback
 }
 
 #[tokio::test]
+async fn outbox_bloom_filter_builds_linearly_and_detects_block_corruption_in_constant_time() {
+    use arkhe_runtime::exec_dispatch::{
+        ChecksummedBloomFilter, FilterLookupOutcome, OutboxWalTailAnchor,
+        ERR_DB_ASI_FILTER_CORRUPTION,
+    };
+    use std::time::Instant;
+
+    const ENTRY_COUNT: usize = 5_000;
+    let target_bits = (ENTRY_COUNT * 16).next_multiple_of(8);
+    let expected_blocks = (target_bits / 8).div_ceil(ChecksummedBloomFilter::BLOCK_BYTES);
+
+    let keys: Vec<String> = (0..ENTRY_COUNT)
+        .map(|i| Digest32::blake3(b"TEST:BLOOM:SCALE\0", &i.to_le_bytes()).to_hex())
+        .collect();
+
+    // 1. Construção em lote O(N) para N = 5.000 entradas (incluindo bloco final parcial de 16 bytes).
+    let build_start = Instant::now();
+    let mut filter =
+        ChecksummedBloomFilter::from_keys(target_bits, 4, keys.iter().map(String::as_str))
+            .expect("construção em lote do ChecksummedBloomFilter deve suceder");
+    let build_elapsed = build_start.elapsed();
+    assert_eq!(filter.block_count(), expected_blocks);
+    assert!(
+        build_elapsed < Duration::from_secs(5),
+        "construção em lote O(N) para N={ENTRY_COUNT} excedeu o limite linear esperado: {build_elapsed:?}"
+    );
+    filter
+        .verify_integrity()
+        .expect("filtro recém-construído deve passar na auditoria completa de integridade");
+
+    // 2. Detecção de bit-flip em qualquer bloco (primeiro, intermediário e último bloco parcial)
+    //    via verify_block_integrity(), verify_integrity(), may_contain() e fallback autoritativo.
+    let authoritative_map: BTreeMap<&str, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(idx, k)| (k.as_str(), idx))
+        .collect();
+
+    for &corrupted_block in &[0usize, expected_blocks / 2, expected_blocks - 1] {
+        let affected_key =
+            keys.iter()
+                .find(|key| {
+                    filter.probe_positions(key).into_iter().any(|pos| {
+                        (pos / 8) / ChecksummedBloomFilter::BLOCK_BYTES == corrupted_block
+                    })
+                })
+                .expect("deve existir chave sondando o bloco alvo");
+        let unaffected_key =
+            keys.iter()
+                .find(|key| {
+                    filter.probe_positions(key).into_iter().all(|pos| {
+                        (pos / 8) / ChecksummedBloomFilter::BLOCK_BYTES != corrupted_block
+                    })
+                })
+                .expect("deve existir chave sem sobreposição com o bloco corrompido");
+
+        let flip_bit = corrupted_block * ChecksummedBloomFilter::BLOCK_BYTES * 8;
+        filter.flip_bit_without_rechecksum(flip_bit);
+
+        // Auditoria de bloco e auditoria completa devem rejeitar com ERR_DB_ASI_FILTER_CORRUPTION.
+        let block_err = filter
+            .verify_block_integrity(corrupted_block)
+            .expect_err("bloco corrompido deve falhar em verify_block_integrity");
+        assert_eq!(block_err.code, ERR_DB_ASI_FILTER_CORRUPTION);
+
+        let full_err = filter
+            .verify_integrity()
+            .expect_err("auditoria completa deve detectar corrupção em qualquer bloco");
+        assert_eq!(full_err.code, ERR_DB_ASI_FILTER_CORRUPTION);
+
+        // Chave sondando o bloco corrompido falha fechado e aciona fallback autoritativo.
+        let probe_err = filter
+            .may_contain(affected_key)
+            .expect_err("may_contain deve falhar fechado ao sondar bloco corrompido");
+        assert_eq!(probe_err.code, ERR_DB_ASI_FILTER_CORRUPTION);
+
+        let fallback = filter.lookup_with_authoritative_fallback(affected_key, |k| {
+            authoritative_map.get(k).copied()
+        });
+        match fallback {
+            FilterLookupOutcome::CorruptionDetectedFallback {
+                error,
+                authoritative_value,
+            } => {
+                assert_eq!(error.code, ERR_DB_ASI_FILTER_CORRUPTION);
+                assert_eq!(
+                    authoritative_value,
+                    authoritative_map.get(affected_key.as_str()).copied(),
+                    "fallback autoritativo deve recuperar valor exato para o bloco {corrupted_block}"
+                );
+            }
+            other => panic!(
+                "esperado CorruptionDetectedFallback para bloco {corrupted_block}, obtido: {other:?}"
+            ),
+        }
+
+        // Verificação em O(1): chave cujos blocos sondados estão íntegros continua respondendo
+        // sem varrer o bloco corrompido não relacionado.
+        assert_eq!(
+            filter.may_contain(unaffected_key),
+            Ok(true),
+            "chave com blocos sondados íntegros deve responder em O(1) sem varrer bloco {corrupted_block}"
+        );
+
+        // Restaura o bit invertido antes da próxima iteração.
+        filter.flip_bit_without_rechecksum(flip_bit);
+        filter
+            .verify_block_integrity(corrupted_block)
+            .expect("restauração do bit deve restabelecer integridade do bloco");
+    }
+
+    // 3. Integração ponta a ponta no consumidor FileDurableDispatchOutbox com N = 5.000 entradas:
+    //    FileDurableDispatchOutbox::open reconstrói o filtro via build_outbox_bloom_filter() em O(N),
+    //    detecta bit-flip via ERR_DB_ASI_FILTER_CORRUPTION e executa fallback autoritativo.
+    let outbox_path = temp_outbox_path("db-t14b-scale-5000");
+    let anchor_path = OutboxWalTailAnchor::sidecar_path(&outbox_path);
+
+    let mut persisted_entries = BTreeMap::new();
+    for key in &keys {
+        let receipt = ExternalProviderReceipt {
+            provider_id: "scale-provider".into(),
+            receipt_id: format!("rcpt-{key}"),
+            status: Some("settled".into()),
+            raw: json!({"ok": true}),
+        };
+        let receipt_digest = compute_provider_receipt_digest(&receipt)
+            .expect("digest de recibo sintético deve ser válido");
+        persisted_entries.insert(
+            key.clone(),
+            DispatchOutboxEntry {
+                idempotency_key: key.clone(),
+                state: EffectLedgerState::Commit,
+                fence: 2,
+                request: ExternalProviderRequest {
+                    intent_digest: key.clone(),
+                    operation_id: key.clone(),
+                    idempotency_key: key.clone(),
+                    requested_by: "scale-tester".into(),
+                    intent_type: "DraftDocument".into(),
+                    target: "scale-target".into(),
+                    parameters_digest: "00".repeat(32),
+                    analysis_digest: "11".repeat(32),
+                    source_digest: "22".repeat(32),
+                    output_digest: "33".repeat(32),
+                    invariant_id: "INV-ARKHE-14".into(),
+                    module_id: "arkhe-runtime".into(),
+                },
+                receipt_digest: Some(receipt_digest.clone()),
+                receipt: Some(receipt),
+                reason: None,
+                transitions: vec![
+                    EffectLedgerTransitionRecord::new(
+                        key,
+                        EffectLedgerState::Prepare,
+                        EffectLedgerState::Execute,
+                        1,
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+                    EffectLedgerTransitionRecord::new(
+                        key,
+                        EffectLedgerState::Execute,
+                        EffectLedgerState::Commit,
+                        2,
+                        Some(receipt_digest),
+                        None,
+                    )
+                    .unwrap(),
+                ],
+            },
+        );
+    }
+    fs::write(
+        &outbox_path,
+        serde_json::to_string(&persisted_entries)
+            .expect("serialização do snapshot de 5.000 entradas"),
+    )
+    .expect("gravação do snapshot de 5.000 entradas");
+
+    let open_start = Instant::now();
+    let outbox = FileDurableDispatchOutbox::open(&outbox_path)
+        .expect("abertura do FileDurableDispatchOutbox com 5.000 entradas deve suceder");
+    let open_elapsed = open_start.elapsed();
+    assert!(
+        open_elapsed < Duration::from_secs(5),
+        "abertura do outbox com N={ENTRY_COUNT} (build_outbox_bloom_filter) excedeu limite linear: {open_elapsed:?}"
+    );
+
+    let sample_key = &keys[ENTRY_COUNT / 2];
+    let hit = outbox
+        .lookup_entry_with_filter_diagnostics(sample_key)
+        .await
+        .expect("consulta diagnóstica em outbox de 5.000 entradas deve suceder");
+    assert!(
+        matches!(hit, FilterLookupOutcome::AuthoritativeHit(ref entry) if entry.idempotency_key == *sample_key),
+        "esperado AuthoritativeHit para chave persistida, obtido: {hit:?}"
+    );
+
+    let _flipped = outbox
+        .inject_bloom_filter_bit_corruption(sample_key)
+        .await
+        .expect("injeção de corrupção de 1 bit no filtro do actor deve suceder");
+
+    let corrupted = outbox
+        .lookup_entry_with_filter_diagnostics(sample_key)
+        .await
+        .expect("consulta diagnóstica sob corrupção deve retornar fallback");
+    match corrupted {
+        FilterLookupOutcome::CorruptionDetectedFallback {
+            error,
+            authoritative_value,
+        } => {
+            assert_eq!(error.code, ERR_DB_ASI_FILTER_CORRUPTION);
+            let recovered = authoritative_value
+                .expect("fallback autoritativo deve recuperar entrada de 5.000 registros");
+            assert_eq!(recovered.idempotency_key, *sample_key);
+            assert_eq!(recovered.state, EffectLedgerState::Commit);
+        }
+        other => panic!(
+            "esperado CorruptionDetectedFallback com ERR_DB_ASI_FILTER_CORRUPTION, obtido: {other:?}"
+        ),
+    }
+
+    let via_get = outbox
+        .get_entry(sample_key)
+        .await
+        .expect("get_entry deve suceder via fallback autoritativo")
+        .expect("get_entry nunca pode retornar falso negativo silencioso");
+    assert_eq!(via_get.idempotency_key, *sample_key);
+
+    let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(&anchor_path);
+}
+
+#[tokio::test]
 async fn outbox_reopen_rejects_missing_tail_anchor_sidecar_on_non_empty_wal_fail_closed() {
     use arkhe_runtime::exec_dispatch::{OutboxWalTailAnchor, ERR_WAL_TAIL_SUPPRESSION};
 
