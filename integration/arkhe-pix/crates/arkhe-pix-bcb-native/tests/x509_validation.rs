@@ -1357,6 +1357,226 @@ fn cdp_and_aia_drive_live_ocsp_with_crl_fallback_and_fail_closed_on_expired_or_u
     handle4.join().unwrap();
 }
 
+#[cfg(feature = "psp-http")]
+#[test]
+fn cdp_and_aia_reject_imds_private_ips_userinfo_and_3xx_redirects() {
+    use arkhe_pix_bcb_native::x509::{
+        HttpCrlRevocationSource, HttpOcspRevocationSource, RevocationSource,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let ca = SyntheticIcpBrasilCa::new();
+    let policy = IcpBrasilPolicy::default();
+    let mut anchors = TrustAnchorStore::new();
+    anchors.add_root_ca(&ca.root_der).unwrap();
+
+    // 1. Pinned URL constructors reject IMDS, IPv6 IMDS, private IPs, and userinfo immediately.
+    for blocked in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[fd00:ec2::254]/",
+        "http://10.0.0.1/ca.crl",
+        "http://user@crl.example/ca.crl",
+        "http://metadata.google.internal/computeMetadata/v1/",
+    ] {
+        assert!(
+            HttpCrlRevocationSource::new(blocked, Duration::from_secs(2)).is_err(),
+            "HttpCrlRevocationSource::new must reject {blocked}"
+        );
+        assert!(
+            HttpOcspRevocationSource::new(blocked, Duration::from_secs(2)).is_err(),
+            "HttpOcspRevocationSource::new must reject {blocked}"
+        );
+    }
+
+    // 2. Certificates with CDP/AIA pointing to IMDS, IPv6 IMDS, private RFC1918, or userinfo
+    //    must be rejected before any network call (even with allow_loopback = true).
+    let strict_checker = HttpOcspCrlRevocationChecker::new(Duration::from_secs(2)).unwrap();
+    let loopback_checker = HttpOcspCrlRevocationChecker::with_config(
+        HttpRevocationConfig::new(Duration::from_secs(2)).with_allow_loopback(true),
+    )
+    .unwrap();
+    let mut reg = CertificateRegistry::empty();
+
+    for (idx, (ocsp_url, crl_url)) in [
+        (
+            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254/latest/meta-data/",
+        ),
+        ("http://[fd00:ec2::254]/", "http://[fd00:ec2::254]/"),
+        ("http://10.0.0.1/ocsp", "http://192.168.1.1/ca.crl"),
+        (
+            "http://user@crl.example/ocsp",
+            "http://user@crl.example/ca.crl",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = SigningKey::generate();
+        let leaf = issue_leaf_with_aia_and_cdp(&ca, 800 + idx as u64, &key, ocsp_url, crl_url);
+        let leaf_der = leaf.to_der().unwrap();
+        for checker in [&strict_checker, &loopback_checker] {
+            let err = reg
+                .register_x509(
+                    &leaf_der,
+                    &[],
+                    Purpose::CertpicChannel,
+                    Environment::Pix,
+                    &anchors,
+                    &policy,
+                    checker,
+                    NOW,
+                )
+                .unwrap_err();
+            match err {
+                CertificateError::RevocationCheckFailed(msg) => {
+                    assert!(
+                        msg.contains("blocked by anti-SSRF policy"),
+                        "expected anti-SSRF policy rejection for ({ocsp_url}, {crl_url}), got: {msg}"
+                    );
+                }
+                other => panic!(
+                    "expected RevocationCheckFailed for ({ocsp_url}, {crl_url}), got: {other:?}"
+                ),
+            }
+        }
+    }
+
+    // 3. Default production checker (allow_loopback = false) blocks loopback CDP/AIA without connecting.
+    let never_hit_loopback = Arc::new(AtomicBool::new(false));
+    let blocked_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let blocked_port = blocked_listener.local_addr().unwrap().port();
+    blocked_listener.set_nonblocking(true).unwrap();
+
+    let key_lb = SigningKey::generate();
+    let leaf_lb = issue_leaf_with_aia_and_cdp(
+        &ca,
+        850,
+        &key_lb,
+        &format!("http://127.0.0.1:{blocked_port}/ocsp"),
+        &format!("http://127.0.0.1:{blocked_port}/ca.crl"),
+    );
+    let err_lb = reg
+        .register_x509(
+            &leaf_lb.to_der().unwrap(),
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &anchors,
+            &policy,
+            &strict_checker,
+            NOW,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_lb, CertificateError::RevocationCheckFailed(ref m) if m.contains("blocked by anti-SSRF policy")),
+        "strict checker must block loopback CDP/AIA; got: {err_lb:?}"
+    );
+    if blocked_listener.accept().is_ok() {
+        never_hit_loopback.store(true, Ordering::SeqCst);
+    }
+    assert!(
+        !never_hit_loopback.load(Ordering::SeqCst),
+        "strict checker must never open TCP connection to loopback target"
+    );
+
+    // 4. 302 Location redirect from local OCSP/CRL server must be rejected and never followed.
+    let redirect_target_hit = Arc::new(AtomicBool::new(false));
+    let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    target_listener.set_nonblocking(true).unwrap();
+
+    let crl_der = build_crl(&ca.root_dn, &ca.root_key, NOW - 60, Some(GOOD_UNTIL), &[]);
+    let target_hit_clone = Arc::clone(&redirect_target_hit);
+    let target_crl = crl_der.clone();
+    let target_thread = thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_millis(600);
+        while std::time::Instant::now() < deadline {
+            if let Ok((mut stream, _)) = target_listener.accept() {
+                target_hit_clone.store(true, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    target_crl.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&target_crl);
+                let _ = stream.flush();
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redirect_port = redirect_listener.local_addr().unwrap().port();
+    let redirect_thread = thread::spawn(move || {
+        // Expect 3 requests: OCSP + CRL from HttpOcspCrlRevocationChecker, plus 1 from HttpCrlRevocationSource.
+        for _ in 0..3 {
+            let (mut stream, _) = redirect_listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf).unwrap();
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/followed.crl\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let key_redir = SigningKey::generate();
+    let leaf_redir = issue_leaf_with_aia_and_cdp(
+        &ca,
+        851,
+        &key_redir,
+        &format!("http://127.0.0.1:{redirect_port}/ocsp"),
+        &format!("http://127.0.0.1:{redirect_port}/ca.crl"),
+    );
+    let leaf_redir_der = leaf_redir.to_der().unwrap();
+    let err_redir = reg
+        .register_x509(
+            &leaf_redir_der,
+            &[],
+            Purpose::CertpicChannel,
+            Environment::Pix,
+            &anchors,
+            &policy,
+            &loopback_checker,
+            NOW,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_redir, CertificateError::RevocationCheckFailed(_)),
+        "302 redirect in AIA/CDP must fail closed; got: {err_redir:?}"
+    );
+
+    let crl_source = HttpCrlRevocationSource::with_config(
+        Some(format!("http://127.0.0.1:{redirect_port}/ca.crl")),
+        HttpRevocationConfig::new(Duration::from_secs(2)).with_allow_loopback(true),
+    )
+    .unwrap();
+    let crl_err = crl_source
+        .fetch_evidence(&RevocationCheckInput {
+            certificate_der: &leaf_redir_der,
+            issuer_der: &ca.root_der,
+            certificate_sha256: certificate_sha256(&leaf_redir_der),
+            now: NOW,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(crl_err, CertificateError::RevocationCheckFailed(_)),
+        "302 redirect in HttpCrlRevocationSource must fail closed; got: {crl_err:?}"
+    );
+
+    redirect_thread.join().unwrap();
+    target_thread.join().unwrap();
+    assert!(
+        !redirect_target_hit.load(Ordering::SeqCst),
+        "hardened revocation agent with max_redirects(0) must NEVER follow 3xx redirects"
+    );
+}
+
 #[test]
 fn bundled_icp_brasil_roots_parse_all_four_official_iti_fingerprints() {
     use arkhe_pix_bcb_native::x509::{parse_pem_certificates, BUNDLED_ICP_BRASIL_ROOTS_PEM};

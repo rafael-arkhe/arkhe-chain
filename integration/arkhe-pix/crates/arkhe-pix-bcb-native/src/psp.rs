@@ -277,11 +277,17 @@ pub mod rustls_http {
             let agent_config = Agent::config_builder()
                 .tls_config(tls)
                 .timeout_global(Some(config.timeout))
+                .max_redirects(0)
+                .max_redirects_will_error(true)
                 .http_status_as_error(false)
+                .proxy(None)
                 .build();
 
             Ok(Self {
-                agent: Agent::new_with_config(agent_config),
+                agent: arkhe_core::egress::build_hardened_ureq_agent(
+                    agent_config,
+                    config.allow_loopback,
+                ),
                 channel_certificate_sha256: config.channel_certificate_sha256,
                 allow_loopback: config.allow_loopback,
             })
@@ -295,7 +301,18 @@ pub mod rustls_http {
 
     impl PspTransport for RustlsPspTransport {
         fn send(&self, request: &PspHttpRequest) -> Result<PspHttpResponse, TransportError> {
-            if !request.url.starts_with("https://") {
+            let validated_uri =
+                arkhe_core::egress::validate_ureq_endpoint(&request.url, self.allow_loopback)
+                    .map_err(|err| match err {
+                        arkhe_core::egress::EgressError::CleartextNonLoopback(_) => {
+                            TransportError::InsecureUrl
+                        }
+                        other => TransportError::BlockedEgressUrl(other.to_string()),
+                    })?;
+            if !validated_uri
+                .scheme_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+            {
                 return Err(TransportError::InsecureUrl);
             }
             if request.channel_certificate_sha256 != self.channel_certificate_sha256 {
@@ -375,6 +392,11 @@ pub mod rustls_http {
             };
 
             let status = response.status().as_u16();
+            if (300..400).contains(&status) {
+                return Err(TransportError::BlockedEgressUrl(format!(
+                    "HTTP {status} redirect rejected by fail-closed PSP transport"
+                )));
+            }
             let body = response
                 .body_mut()
                 .with_config()

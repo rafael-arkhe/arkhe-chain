@@ -684,3 +684,274 @@ fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
 
     server_thread.join().unwrap();
 }
+
+#[test]
+fn rustls_mtls_transport_blocks_3xx_redirect_userinfo_and_imds_targets() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let not_before = now - 3_600;
+    let not_after = now + 86_400;
+
+    let ca_dn = "CN=AC Raiz ICP-Brasil SSRF Guard,O=ICP-Brasil,C=BR";
+    let ca_key = SigningKey::generate();
+    let ca_cert = build_cert(
+        20,
+        ca_dn,
+        ca_dn,
+        &ca_key,
+        &ca_key,
+        not_before,
+        not_after,
+        vec![
+            ext(
+                ID_CE_BASIC_CONSTRAINTS,
+                true,
+                &BasicConstraints {
+                    ca: true,
+                    path_len_constraint: Some(0),
+                },
+            ),
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::KeyCertSign | KeyUsages::CRLSign),
+            ),
+        ],
+    );
+
+    let server_key = SigningKey::generate();
+    let server_cert = build_cert(
+        21,
+        "CN=localhost,O=PSP Redirect Test,C=BR",
+        ca_dn,
+        &server_key,
+        &ca_key,
+        not_before,
+        not_after,
+        vec![
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature.into()),
+            ),
+            ext(
+                ID_CE_EXT_KEY_USAGE,
+                false,
+                &ExtendedKeyUsage(vec![ID_KP_SERVER_AUTH]),
+            ),
+            ext(
+                ID_CE_SUBJECT_ALT_NAME,
+                false,
+                &SubjectAltName(vec![GeneralName::DnsName(
+                    Ia5String::new("localhost").unwrap(),
+                )]),
+            ),
+        ],
+    );
+
+    let client_key = SigningKey::generate();
+    let client_cert = build_cert(
+        22,
+        "CN=certpic-ssrf.pix.example.br,O=Participante Teste,C=BR",
+        ca_dn,
+        &client_key,
+        &ca_key,
+        not_before,
+        not_after,
+        vec![
+            ext(
+                ID_CE_KEY_USAGE,
+                true,
+                &KeyUsage(KeyUsages::DigitalSignature.into()),
+            ),
+            ext(
+                ID_CE_EXT_KEY_USAGE,
+                false,
+                &ExtendedKeyUsage(vec![ID_KP_CLIENT_AUTH]),
+            ),
+            ext(
+                ID_CE_CERTIFICATE_POLICIES,
+                false,
+                &CertificatePolicies(vec![PolicyInformation {
+                    policy_identifier: ICP_BRASIL_PIX_OID,
+                    policy_qualifiers: None,
+                }]),
+            ),
+        ],
+    );
+
+    let ca_der = ca_cert.to_der().unwrap();
+    let ca_pem = ca_cert.to_pem(der::pem::LineEnding::LF).unwrap();
+    let client_der = client_cert.to_der().unwrap();
+    let client_pem = client_cert.to_pem(der::pem::LineEnding::LF).unwrap();
+    let client_key_pem = client_key
+        .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let client_fp = certificate_sha256(&client_der);
+
+    let mut client_roots = RootCertStore::empty();
+    client_roots
+        .add(CertificateDer::from(ca_der.clone()))
+        .unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
+            .build()
+            .unwrap();
+    let server_key_der =
+        PrivateKeyDer::try_from(server_key.to_pkcs8_der().unwrap().as_bytes().to_vec()).unwrap();
+    let server_config = Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(
+                vec![CertificateDer::from(server_cert.to_der().unwrap())],
+                server_key_der,
+            )
+            .unwrap(),
+    );
+
+    // Secondary target server that must NEVER receive a redirected request or bearer token.
+    let target_hit = Arc::new(AtomicBool::new(false));
+    let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    target_listener.set_nonblocking(true).unwrap();
+    let target_hit_clone = Arc::clone(&target_hit);
+    let target_server_config = Arc::clone(&server_config);
+    let target_thread = thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_millis(600);
+        while std::time::Instant::now() < deadline {
+            if let Ok((tcp, _)) = target_listener.accept() {
+                target_hit_clone.store(true, Ordering::SeqCst);
+                let conn = ServerConnection::new(target_server_config.clone()).unwrap();
+                let mut tls = StreamOwned::new(conn, tcp);
+                let mut buf = [0u8; 4096];
+                let _ = tls.read(&mut buf);
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+                let _ = tls.flush();
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    // Primary mTLS server that responds with 302 Location pointing to the secondary target.
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redirect_port = redirect_listener.local_addr().unwrap().port();
+    let redirect_server_config = Arc::clone(&server_config);
+    let redirect_thread = thread::spawn(move || {
+        let (tcp, _) = redirect_listener.accept().unwrap();
+        let conn = ServerConnection::new(redirect_server_config).unwrap();
+        let mut tls = StreamOwned::new(conn, tcp);
+        let mut buf = [0u8; 4096];
+        let _ = tls.read(&mut buf).unwrap();
+        let response = format!(
+            "HTTP/1.1 302 Found\r\nLocation: https://localhost:{target_port}/steal-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        tls.write_all(response.as_bytes()).unwrap();
+        tls.flush().unwrap();
+    });
+
+    // 1. Fail-closed production config (allow_loopback = false) blocks localhost, IMDS, private IPs, and userinfo.
+    let strict_transport = RustlsPspTransport::new(RustlsPspTransportConfig {
+        client_cert_chain_pem: client_pem.clone().into_bytes(),
+        client_private_key_pem: client_key_pem.clone(),
+        channel_certificate_sha256: client_fp,
+        server_ca_certs_pem: ca_pem.clone().into_bytes(),
+        timeout: Duration::from_secs(5),
+        allow_loopback: false,
+    })
+    .unwrap();
+    assert!(!strict_transport.allow_loopback());
+
+    for blocked_url in [
+        format!("https://localhost:{redirect_port}/pix/v2/cob"),
+        format!("https://user:pass@localhost:{redirect_port}/pix/v2/cob"),
+        "https://user@psp.example.br/pix/v2/cob".to_string(),
+        "https://169.254.169.254/latest/meta-data/".to_string(),
+        "https://[fd00:ec2::254]/latest/meta-data/".to_string(),
+        "https://10.0.0.1/pix/v2/cob".to_string(),
+        "https://metadata.google.internal/computeMetadata/v1/".to_string(),
+    ] {
+        let err = strict_transport
+            .send(&PspHttpRequest {
+                method: "GET".into(),
+                url: blocked_url.clone(),
+                channel_certificate_sha256: client_fp,
+                bearer_token: Some("secret-psp-bearer-token".into()),
+                content_type: None,
+                extra_headers: Vec::new(),
+                body: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, TransportError::BlockedEgressUrl(_)),
+            "strict transport must reject {blocked_url} with BlockedEgressUrl; got: {err:?}"
+        );
+    }
+
+    // 2. Even with allow_loopback = true, userinfo/IMDS are still blocked and 302 redirects fail closed without following.
+    let loopback_transport = RustlsPspTransport::new(RustlsPspTransportConfig {
+        client_cert_chain_pem: client_pem.into_bytes(),
+        client_private_key_pem: client_key_pem,
+        channel_certificate_sha256: client_fp,
+        server_ca_certs_pem: ca_pem.into_bytes(),
+        timeout: Duration::from_secs(5),
+        allow_loopback: true,
+    })
+    .unwrap();
+
+    for always_blocked in [
+        format!("https://user:pass@localhost:{redirect_port}/pix/v2/cob"),
+        "https://169.254.169.254/latest/meta-data/".to_string(),
+        "https://[fd00:ec2::254]/".to_string(),
+    ] {
+        let err = loopback_transport
+            .send(&PspHttpRequest {
+                method: "GET".into(),
+                url: always_blocked.clone(),
+                channel_certificate_sha256: client_fp,
+                bearer_token: Some("secret-psp-bearer-token".into()),
+                content_type: None,
+                extra_headers: Vec::new(),
+                body: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, TransportError::BlockedEgressUrl(_)),
+            "loopback transport must still reject {always_blocked} with BlockedEgressUrl; got: {err:?}"
+        );
+    }
+
+    let redirect_err = loopback_transport
+        .send(&PspHttpRequest {
+            method: "GET".into(),
+            url: format!("https://localhost:{redirect_port}/pix/v2/cob"),
+            channel_certificate_sha256: client_fp,
+            bearer_token: Some("secret-psp-bearer-token".into()),
+            content_type: None,
+            extra_headers: Vec::new(),
+            body: Vec::new(),
+        })
+        .unwrap_err();
+    assert!(
+        matches!(redirect_err, TransportError::BlockedEgressUrl(_)),
+        "302 redirect over mTLS must fail closed with BlockedEgressUrl; got: {redirect_err:?}"
+    );
+
+    redirect_thread.join().unwrap();
+    target_thread.join().unwrap();
+    assert!(
+        !target_hit.load(Ordering::SeqCst),
+        "hardened PSP transport with max_redirects(0) must NEVER follow 3xx redirects or leak bearer_token"
+    );
+}

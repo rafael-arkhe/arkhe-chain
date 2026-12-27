@@ -1391,25 +1391,53 @@ pub fn build_ocsp_request_der(
 const MAX_CRL_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg(feature = "psp-http")]
 const MAX_OCSP_RESPONSE_BYTES: u64 = 1024 * 1024;
+#[cfg(feature = "psp-http")]
+const MAX_REVOCATION_URLS: usize = 8;
+
+#[cfg(feature = "psp-http")]
+fn validate_revocation_url(url: &str, allow_loopback: bool) -> Result<(), CertificateError> {
+    match arkhe_core::egress::validate_ureq_endpoint(url, allow_loopback) {
+        Ok(_) => Ok(()),
+        // RFC 5280 (CDP) and RFC 6960 (OCSP) legitimately serve signed revocation artifacts
+        // over public cleartext HTTP. `validate_ureq_endpoint` only returns
+        // `CleartextNonLoopback` after verifying scheme, userinfo, metadata hostnames,
+        // loopback policy, and outbound IP ranges (RFC1918, IMDS, CGNAT, ULA, link-local).
+        Err(arkhe_core::egress::EgressError::CleartextNonLoopback(_)) => Ok(()),
+        Err(err) => Err(CertificateError::RevocationCheckFailed(format!(
+            "revocation URL blocked by anti-SSRF policy ({url}): {err}"
+        ))),
+    }
+}
 
 #[cfg(feature = "psp-http")]
 fn build_revocation_http_agent(
-    timeout: std::time::Duration,
+    config: HttpRevocationConfig,
 ) -> Result<ureq::Agent, CertificateError> {
-    if timeout.is_zero() {
+    if config.timeout.is_zero() {
         return Err(CertificateError::RevocationCheckFailed(
             "revocation HTTP timeout must be non-zero".into(),
         ));
     }
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
+    let agent_config = ureq::Agent::config_builder()
+        .timeout_global(Some(config.timeout))
+        .max_redirects(0)
+        .max_redirects_will_error(true)
         .http_status_as_error(false)
+        .proxy(None)
         .build();
-    Ok(ureq::Agent::new_with_config(config))
+    Ok(arkhe_core::egress::build_hardened_ureq_agent(
+        agent_config,
+        config.allow_loopback,
+    ))
 }
 
 #[cfg(feature = "psp-http")]
-fn fetch_crl_from_url(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, CertificateError> {
+fn fetch_crl_from_url(
+    agent: &ureq::Agent,
+    url: &str,
+    allow_loopback: bool,
+) -> Result<Vec<u8>, CertificateError> {
+    validate_revocation_url(url, allow_loopback)?;
     let mut response = agent.get(url).call().map_err(|err| {
         CertificateError::RevocationCheckFailed(format!("CRL HTTP fetch from {url} failed: {err}"))
     })?;
@@ -1434,7 +1462,9 @@ fn fetch_ocsp_from_url(
     agent: &ureq::Agent,
     url: &str,
     ocsp_req_der: &[u8],
+    allow_loopback: bool,
 ) -> Result<Vec<u8>, CertificateError> {
+    validate_revocation_url(url, allow_loopback)?;
     let mut response = agent
         .post(url)
         .header("Content-Type", "application/ocsp-request")
@@ -1519,13 +1549,9 @@ impl HttpCrlRevocationSource {
         config: HttpRevocationConfig,
     ) -> Result<Self, CertificateError> {
         if let Some(ref url) = crl_url {
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                return Err(CertificateError::RevocationCheckFailed(
-                    "CRL URL must use http:// or https://".into(),
-                ));
-            }
+            validate_revocation_url(url, config.allow_loopback)?;
         }
-        let agent = build_revocation_http_agent(config.timeout)?;
+        let agent = build_revocation_http_agent(config)?;
         Ok(Self {
             crl_url,
             agent,
@@ -1546,7 +1572,7 @@ impl RevocationSource for HttpCrlRevocationSource {
         input: &RevocationCheckInput<'_>,
     ) -> Result<RevocationEvidence, CertificateError> {
         if let Some(url) = &self.crl_url {
-            let der = fetch_crl_from_url(&self.agent, url)?;
+            let der = fetch_crl_from_url(&self.agent, url, self.allow_loopback)?;
             return Ok(RevocationEvidence::CrlDer(der));
         }
 
@@ -1560,8 +1586,8 @@ impl RevocationSource for HttpCrlRevocationSource {
         }
 
         let mut last_err = None;
-        for url in &urls {
-            match fetch_crl_from_url(&self.agent, url) {
+        for url in urls.iter().take(MAX_REVOCATION_URLS) {
+            match fetch_crl_from_url(&self.agent, url, self.allow_loopback) {
                 Ok(der) => return Ok(RevocationEvidence::CrlDer(der)),
                 Err(err) => last_err = Some(err),
             }
@@ -1602,13 +1628,9 @@ impl HttpOcspRevocationSource {
         config: HttpRevocationConfig,
     ) -> Result<Self, CertificateError> {
         if let Some(ref url) = ocsp_url {
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                return Err(CertificateError::RevocationCheckFailed(
-                    "OCSP URL must use http:// or https://".into(),
-                ));
-            }
+            validate_revocation_url(url, config.allow_loopback)?;
         }
-        let agent = build_revocation_http_agent(config.timeout)?;
+        let agent = build_revocation_http_agent(config)?;
         Ok(Self {
             ocsp_url,
             agent,
@@ -1648,7 +1670,7 @@ impl RevocationSource for HttpOcspRevocationSource {
         let ocsp_req_der = build_ocsp_request_der(&cert, &issuer)?;
 
         if let Some(url) = &self.ocsp_url {
-            let der = fetch_ocsp_from_url(&self.agent, url, &ocsp_req_der)?;
+            let der = fetch_ocsp_from_url(&self.agent, url, &ocsp_req_der, self.allow_loopback)?;
             return Ok(RevocationEvidence::OcspDer(der));
         }
 
@@ -1660,8 +1682,8 @@ impl RevocationSource for HttpOcspRevocationSource {
         }
 
         let mut last_err = None;
-        for url in &urls {
-            match fetch_ocsp_from_url(&self.agent, url, &ocsp_req_der) {
+        for url in urls.iter().take(MAX_REVOCATION_URLS) {
+            match fetch_ocsp_from_url(&self.agent, url, &ocsp_req_der, self.allow_loopback) {
                 Ok(der) => return Ok(RevocationEvidence::OcspDer(der)),
                 Err(err) => last_err = Some(err),
             }
@@ -1693,7 +1715,7 @@ impl HttpOcspCrlRevocationChecker {
 
     /// Creates an HTTP OCSP/CRL revocation checker with explicit [`HttpRevocationConfig`].
     pub fn with_config(config: HttpRevocationConfig) -> Result<Self, CertificateError> {
-        let agent = build_revocation_http_agent(config.timeout)?;
+        let agent = build_revocation_http_agent(config)?;
         Ok(Self {
             agent,
             allow_loopback: config.allow_loopback,
@@ -1722,8 +1744,8 @@ impl RevocationChecker for HttpOcspCrlRevocationChecker {
 
         if !ocsp_urls.is_empty() {
             let ocsp_req_der = build_ocsp_request_der(&cert, &issuer)?;
-            for url in &ocsp_urls {
-                match fetch_ocsp_from_url(&self.agent, url, &ocsp_req_der) {
+            for url in ocsp_urls.iter().take(MAX_REVOCATION_URLS) {
+                match fetch_ocsp_from_url(&self.agent, url, &ocsp_req_der, self.allow_loopback) {
                     Ok(ocsp_der) => match verify_ocsp(&ocsp_der, &cert, &issuer, input.now) {
                         Ok(decision) => return Ok(decision),
                         // Expired nextUpdate or CertStatus::Unknown must fail closed immediately.
@@ -1751,8 +1773,8 @@ impl RevocationChecker for HttpOcspCrlRevocationChecker {
         }
 
         let mut last_crl_err: Option<CertificateError> = None;
-        for url in &crl_urls {
-            match fetch_crl_from_url(&self.agent, url) {
+        for url in crl_urls.iter().take(MAX_REVOCATION_URLS) {
+            match fetch_crl_from_url(&self.agent, url, self.allow_loopback) {
                 Ok(crl_der) => match verify_crl(&crl_der, &cert, &issuer, input.now) {
                     Ok(decision) => return Ok(decision),
                     Err(CertificateError::TrustNotChecked) => {
