@@ -98,7 +98,7 @@ class Sandbox:
         )
         if process.returncode:
             raise RuntimeError("Cannot access the selected authenticated org")
-        result = json.loads(process.stdout)["result"]
+        result = strict_json_loads(process.stdout)["result"]
         self.url = result["instanceUrl"].rstrip("/")
         self.token = result["accessToken"]
         if urllib.parse.urlparse(self.url).scheme != "https":
@@ -111,7 +111,7 @@ class Sandbox:
         self.org_id = rows[0]["Id"]
 
     def request(self, method, resource, payload=None, evidence=None):
-        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        data = None if payload is None else strict_json_dumps(payload).encode("utf-8")
         request = urllib.request.Request(
             self.url + "/services/data/v65.0/" + resource,
             data=data,
@@ -130,7 +130,7 @@ class Sandbox:
                         if k.lower() in {"x-sfdc-request-id", "x-request-id", "sforce-request-id"}
                     }
                 body = response.read()
-                return response.status, json.loads(body) if body else None
+                return response.status, strict_json_loads(body) if body else None
         except urllib.error.HTTPError as error:
             if evidence is not None:
                 evidence["response_request_id_headers"] = {
@@ -139,7 +139,7 @@ class Sandbox:
                     if k.lower() in {"x-sfdc-request-id", "x-request-id", "sforce-request-id"}
                 }
             body = error.read()
-            return error.code, json.loads(body) if body else None
+            return error.code, strict_json_loads(body) if body else None
         finally:
             if evidence is not None:
                 evidence["client_finished_at"] = datetime.now(UTC).isoformat()
