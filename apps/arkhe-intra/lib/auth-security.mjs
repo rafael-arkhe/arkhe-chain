@@ -1,6 +1,12 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { appendEvent, db } from './store.mjs';
 import { demand, Fault } from './documents.mjs';
+export {
+  SECURITY_ALERT_SEVERITIES,
+  filterSecurityAlerts,
+  summarizeSecurityAlertsBySeverity,
+  formatSecurityAlertsCsv,
+} from './client.ts';
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const BASE32_LOOKUP = new Map([...BASE32_ALPHABET].map((char, index) => [char, index]));
