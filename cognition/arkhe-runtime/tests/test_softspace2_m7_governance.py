@@ -756,13 +756,11 @@ def test_m7_receipt_digest_enforces_utf8_nfc_jcs_and_rejects_non_finite_and_nfc_
 
 
 def test_softspace2_scoped_manifest_matches_repository_state() -> None:
-    """Teste consumidor obrigatório (`SS-I18`/`SS-I19`): valida que
-    `docs/contracts/SOFTSPACE2-MANIFEST.sha256` corresponde exatamente aos 10 arquivos
-    de `SOFTSPACE2_SCOPED_FILES` no estado atual do repositório.
+    """Teste consumidor obrigatório (`SS-I18`/`SS-I19`): valida integridade do manifesto escopado.
 
-    Falha imediatamente ao rodar `pytest cognition/arkhe-runtime/tests/` com instrução
-    explícita de resselagem caso qualquer arquivo escopado (ex.: `episodic_memory.py`)
-    sofra drift silencioso.
+    Invoca `scripts/source_manifest.py --scope softspace2 --emit-metadata` contra a raiz
+    do repositório (apenas stdlib, sem `numpy`) e falha fechado com instrução explícita
+    de resselagem caso qualquer um dos 10 arquivos de `SOFTSPACE2_SCOPED_FILES` divirja.
     """
     import json
     import subprocess
@@ -801,6 +799,12 @@ def test_softspace2_scoped_manifest_matches_repository_state() -> None:
         )
 
     metadata = json.loads(proc.stdout)
+    assert set(metadata.keys()) == {
+        "manifest_digest_sha256",
+        "signature_label",
+        "algorithm",
+        "claimed_pqc",
+    }
     assert metadata["signature_label"] == CryptoSignatureLabel.CLASSICAL_ED25519.value
     assert metadata["algorithm"] == "ed25519"
     assert metadata["claimed_pqc"] is False
