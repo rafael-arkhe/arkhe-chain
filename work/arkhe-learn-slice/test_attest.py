@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -79,19 +80,104 @@ def _install_pure_python_test_doubles() -> bool:
         att_mod.BUNDLE_VERSION = 1
 
         class _StubAttestation:
-            def __init__(self, **_kwargs) -> None:
-                pass
+            def __init__(self, **kwargs) -> None:
+                self.name = kwargs.get("name", "")
+                self.item_count = kwargs.get("item_count", 0)
+                self.falsifier_count = kwargs.get("falsifier_count", 0)
+                self.status = kwargs.get("status", "")
+                self.artifact_hash = kwargs.get("artifact_hash", "")
+                self.tree_commit = kwargs.get("tree_commit", "")
+                self.counterexamples_executed = kwargs.get("counterexamples_executed", 0)
+                self.record_hash = kwargs.get("record_hash", "")
+
+            def compute_digest(self) -> str:
+                payload = json.dumps(
+                    {
+                        "name": self.name,
+                        "item_count": self.item_count,
+                        "falsifier_count": self.falsifier_count,
+                        "status": self.status,
+                        "artifact_hash": self.artifact_hash,
+                        "tree_commit": self.tree_commit,
+                        "counterexamples_executed": self.counterexamples_executed,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                return hashlib.sha256(payload).hexdigest()
+
+            def to_dict(self) -> dict:
+                return {
+                    "name": self.name,
+                    "item_count": self.item_count,
+                    "falsifier_count": self.falsifier_count,
+                    "status": self.status,
+                    "artifact_hash": self.artifact_hash,
+                    "tree_commit": self.tree_commit,
+                    "counterexamples_executed": self.counterexamples_executed,
+                    "record_hash": self.record_hash,
+                }
 
         class _StubSignedAttestation:
-            @classmethod
-            def from_dict(cls, _data: dict):
-                raise ValueError("signed_attestation requer arkhe_attestation")
+            def __init__(
+                self,
+                attestation: _StubAttestation,
+                public_key: bytes,
+                signature: bytes,
+            ) -> None:
+                self.attestation = attestation
+                self.public_key = public_key
+                self.signature = signature
 
-        def _stub_evaluate_signed(*_args, **_kwargs):
-            return types.SimpleNamespace(allowed=False)
+            @classmethod
+            def sign_ed25519(
+                cls,
+                att: _StubAttestation,
+                _sec_key: bytes,
+                pub_key: bytes,
+            ) -> _StubSignedAttestation:
+                sig = hashlib.sha256(pub_key + b"|" + att.compute_digest().encode("utf-8")).digest()
+                return cls(att, pub_key, sig)
+
+            def to_dict(self) -> dict:
+                return {
+                    "attestation": self.attestation.to_dict(),
+                    "public_key": self.public_key.hex(),
+                    "signature": self.signature.hex(),
+                }
+
+            @classmethod
+            def from_dict(cls, data: dict) -> _StubSignedAttestation:
+                if not isinstance(data, dict):
+                    raise ValueError("signed_attestation invalido")
+                att_data = data.get("attestation")
+                if not isinstance(att_data, dict):
+                    raise ValueError("attestation ausente")
+                try:
+                    pub = bytes.fromhex(data["public_key"])
+                    sig = bytes.fromhex(data["signature"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValueError("chave ou assinatura invalida") from exc
+                return cls(_StubAttestation(**att_data), pub, sig)
+
+        def _stub_evaluate_signed(env: _StubSignedAttestation, *, trusted_keys=None):
+            if not trusted_keys or env.public_key not in trusted_keys:
+                return types.SimpleNamespace(allowed=False)
+            expected_digest = env.attestation.compute_digest()
+            if not hmac.compare_digest(env.attestation.record_hash, expected_digest):
+                return types.SimpleNamespace(allowed=False)
+            expected_sig = hashlib.sha256(
+                env.public_key + b"|" + expected_digest.encode("utf-8")
+            ).digest()
+            return types.SimpleNamespace(allowed=hmac.compare_digest(env.signature, expected_sig))
+
+        _key_counter = [0]
 
         def _stub_generate_ed25519_keypair():
-            raise NotImplementedError("generate_ed25519_keypair requer arkhe_attestation")
+            _key_counter[0] += 1
+            sec = hashlib.sha256(f"stub-sec-{_key_counter[0]}".encode()).digest()
+            pub = hashlib.sha256(b"stub-pub-" + sec).digest()
+            return pub, sec
 
         att_mod.Attestation = _StubAttestation
         att_mod.SignedAttestation = _StubSignedAttestation
@@ -242,6 +328,8 @@ def build():
         tree.append(leaf)
     root = tree.root_hex()
     ident = A.canonical_identity(nodes)
+    pub_key, sec_key = A.generate_ed25519_keypair()
+    signed_att = A.sign_progress_attestation(nodes, ident, root, sec_key, pub_key)
     ovb = {
         "bundle_version": A.BUNDLE_VERSION,
         "subject": "aluno:simulado:seed99",
@@ -250,28 +338,31 @@ def build():
         "mmr_root": root,
         "agent_identity": ident,
         "trust_root_id": "rekor:dryrun:" + A.h(root),
-        "signatures": [A.h(f"selfsig|{ident}")],
+        "signatures": [signed_att.signature.hex()],
+        "signed_attestation": signed_att.to_dict(),
         "calibration_summary": A.calibration(attempts),
         "wormgraph_nodes": nodes,
         "attempts": attempts,
     }
-    return ovb, leaves
+    return ovb, leaves, pub_key.hex()
 
 
 def main():
-    ovb, leaves = build()
+    ovb, leaves, trusted_pub = build()
     root_hex = ovb["mmr_root"]
 
     print("baseline")
-    r = A.verify(ovb)
+    r = A.verify(ovb, trusted_keys=[trusted_pub])
     check("bundle intacto verifica", r["ok"], f"{r['nodes_verified']} tentativas")
     check("identidade confere", r["identity_ok"])
     check("mmr_root confere", r["mmr_root_ok"])
     check("node_id recomputa", r["node_ids_recomputed_ok"])
     check("cadeia de pais intacta", r["parent_chain_ok"])
     check("compromissos de resposta conferem", r["answer_commitments_ok"])
-    check("bijecao attempts <-> wormgraph_nodes confere", r["attempts_bijection_ok"])
+    check("calibracao recomputada confere", r["calibration_ok"])
     check("calibration_summary recomputado confere", r["calibration_recomputed_ok"])
+    check("bijecao attempts <-> wormgraph_nodes confere", r["attempts_bijection_ok"])
+    check("assinatura confiavel vinculada confere", r["signature_ok"])
     check(
         "calibracao foi medida, nao zerada",
         ovb["calibration_summary"]["samples"] > 0,
@@ -296,7 +387,7 @@ def main():
         nd["content"],
     )["node_id"]
     t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check(
         "  o compromisso denuncia",
@@ -311,7 +402,7 @@ def main():
             nd["verdict"] = "Allow"
             nd["reject_reason"] = None
             break
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check("  node_id nao recomputa", not r["node_ids_recomputed_ok"])
 
@@ -319,7 +410,7 @@ def main():
     t = copy.deepcopy(ovb)
     t["wormgraph_nodes"] = [nd for nd in t["wormgraph_nodes"] if nd["verdict"] == "Allow"]
     t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check("  cadeia de pais quebra", not r["parent_chain_ok"])
 
@@ -328,20 +419,20 @@ def main():
     n = t["wormgraph_nodes"]
     n[2], n[9] = n[9], n[2]
     t["agent_identity"] = A.canonical_identity(n)
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
 
     print("\nviolacao 5: forjar o trust_root como a chave do criador")
     t = copy.deepcopy(ovb)
     t["trust_root_id"] = A.CREATOR_KEY_ID
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA (INV-CONSCIOUSNESS-04)", not r["ok"])
     check("  erro nomeia o invariante", any("CONSCIOUSNESS-04" in e for e in r.get("errors", [])))
 
     print("\nviolacao 6: mexer no array `attempts` sem tocar nos nos")
     t = copy.deepcopy(ovb)
     t["attempts"][3]["confianca"] = 0.5
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check("  attempts deixa de bater com os nos", not r["attempts_match_nodes"])
 
@@ -438,16 +529,23 @@ def main():
             a["verdict"] = "Allow"
             a["reject_reason"] = None
         a["node_id"] = x["node_id"]
-    t["calibration_summary"] = A.calibration(t["attempts"])
     new_tree = MmrV2()
     for x in t["wormgraph_nodes"]:
         new_tree.append(x["node_id"].encode("utf-8"))
     t["mmr_root"] = new_tree.root_hex()
     t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
     t["trust_root_id"] = "rekor:dryrun:" + A.h(t["mmr_root"])
+    t["calibration_summary"] = A.calibration(t["attempts"])
     t["signatures"] = [A.h(f"selfsig|{t['agent_identity']}")]
-    r = A.verify(t)
-    check("a forja completa PASSA offline", r["ok"], "esperado: DryRun nao tem ancora externa")
+    r_signed = A.verify(t, trusted_keys=[trusted_pub])
+    check("a forja completa FALHA com assinatura obrigatoria", not r_signed["ok"])
+    t["signed_attestation"] = None
+    r = A.verify(t, require_signature=False)
+    check(
+        "a forja completa PASSA offline sem assinatura",
+        r["ok"],
+        "esperado: DryRun sem assinatura nao tem ancora externa",
+    )
     check(
         "mas a identidade mudou, e e isso que denuncia",
         t["agent_identity"] != ovb["agent_identity"],
@@ -464,6 +562,11 @@ def main():
     except AssertionError as exc:
         check("rubrica dos 13 modulos e 4 clausulas valida", False, str(exc))
 
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestAttestProgress)
+    unit_result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if not unit_result.wasSuccessful():
+        _failed.append("TestAttestProgress")
+
     print()
     print(f"{len(_passed)} passaram, {len(_failed)} falharam")
     for f in _failed:
@@ -472,73 +575,94 @@ def main():
 
 
 class TestAttestProgress(unittest.TestCase):
-    """Testes estruturais de verify() independentes de arkhe_native."""
+    """Testes consumidores fail-closed para `attest_progress.verify`."""
+
+    @staticmethod
+    def _build_signed_ovb():
+        ovb, _leaves, trusted_pub = build()
+        return ovb, trusted_pub
 
     def test_verify_accepts_intact_bundle(self):
-        ovb, _ = build()
-        report = A.verify(ovb)
+        ovb, trusted_pub = self._build_signed_ovb()
+        report = A.verify(ovb, trusted_keys=[trusted_pub])
         self.assertTrue(report["ok"])
+        self.assertTrue(report["calibration_ok"])
         self.assertTrue(report["calibration_recomputed_ok"])
         self.assertTrue(report["attempts_bijection_ok"])
         self.assertTrue(report["attempts_match_nodes"])
+        self.assertTrue(report["signature_ok"])
 
     def test_verify_rejects_forged_calibration_summary(self):
-        ovb, _ = build()
+        ovb, trusted_pub = self._build_signed_ovb()
+        baseline = A.verify(ovb, trusted_keys=[trusted_pub])
+        self.assertTrue(baseline["ok"], f"baseline deveria verificar: {baseline}")
+        self.assertTrue(baseline.get("calibration_ok"))
 
         forged = copy.deepcopy(ovb)
-        forged["calibration_summary"] = {
-            "samples": len(forged["wormgraph_nodes"]),
-            "ece": 0.0,
-            "brier_score": 0.0,
-            "falsos_aprovados": 0,
-            "falsos_rejeitados": 0,
-        }
-        report = A.verify(forged)
-        self.assertFalse(report["ok"])
-        self.assertFalse(report["calibration_recomputed_ok"])
+        forged["calibration_summary"]["ece"] = 0.0
+        forged["calibration_summary"]["mean_gap"] = 0.0
+        forged["calibration_summary"]["falsos_aprovados"] = 0
+        forged["calibration_summary"]["brier_score"] = 0.0
+        r = A.verify(forged, trusted_keys=[trusted_pub])
+        self.assertFalse(r["ok"])
+        self.assertFalse(r.get("calibration_ok", True))
+        self.assertFalse(r.get("calibration_recomputed_ok", True))
 
         missing = copy.deepcopy(ovb)
-        missing["calibration_summary"] = None
-        report_missing = A.verify(missing)
-        self.assertFalse(report_missing["ok"])
-        self.assertFalse(report_missing["calibration_recomputed_ok"])
+        del missing["calibration_summary"]
+        r_missing = A.verify(missing, trusted_keys=[trusted_pub])
+        self.assertFalse(r_missing["ok"])
+        self.assertFalse(r_missing.get("calibration_ok", True))
+        self.assertFalse(r_missing.get("calibration_recomputed_ok", True))
 
-        tweaked = copy.deepcopy(ovb)
-        tweaked["calibration_summary"]["ece"] = 0.0
-        report_tweaked = A.verify(tweaked)
-        self.assertFalse(report_tweaked["ok"])
-        self.assertFalse(report_tweaked["calibration_recomputed_ok"])
+        drift = copy.deepcopy(ovb)
+        drift["calibration_summary"]["ece"] = round(drift["calibration_summary"]["ece"] + 2e-4, 6)
+        r_drift = A.verify(drift, trusted_keys=[trusted_pub])
+        self.assertFalse(r_drift["ok"])
+        self.assertFalse(r_drift.get("calibration_ok", True))
+        self.assertFalse(r_drift.get("calibration_recomputed_ok", True))
 
     def test_verify_rejects_attempts_node_mismatch(self):
-        ovb, _ = build()
+        ovb, trusted_pub = self._build_signed_ovb()
 
         empty_attempts = copy.deepcopy(ovb)
         empty_attempts["attempts"] = []
-        report_empty = A.verify(empty_attempts)
-        self.assertFalse(report_empty["ok"])
-        self.assertFalse(report_empty["attempts_bijection_ok"])
-        self.assertFalse(report_empty["attempts_match_nodes"])
+        r_empty = A.verify(empty_attempts, trusted_keys=[trusted_pub])
+        self.assertFalse(r_empty["ok"])
+        self.assertFalse(r_empty["attempts_match_nodes"])
+        self.assertFalse(r_empty["attempts_bijection_ok"])
 
         truncated = copy.deepcopy(ovb)
         truncated["attempts"] = truncated["attempts"][:-1]
-        report_trunc = A.verify(truncated)
-        self.assertFalse(report_trunc["ok"])
-        self.assertFalse(report_trunc["attempts_bijection_ok"])
+        r_trunc = A.verify(truncated, trusted_keys=[trusted_pub])
+        self.assertFalse(r_trunc["ok"])
+        self.assertFalse(r_trunc["attempts_match_nodes"])
+        self.assertFalse(r_trunc["attempts_bijection_ok"])
+
+        swapped = copy.deepcopy(ovb)
+        swapped["attempts"][0], swapped["attempts"][1] = (
+            swapped["attempts"][1],
+            swapped["attempts"][0],
+        )
+        r_swap = A.verify(swapped, trusted_keys=[trusted_pub])
+        self.assertFalse(r_swap["ok"])
+        self.assertFalse(r_swap["attempts_match_nodes"])
+        self.assertFalse(r_swap["attempts_bijection_ok"])
 
         wrong_node_id = copy.deepcopy(ovb)
         wrong_node_id["attempts"][0]["node_id"] = A.h("node-id-forjado")
-        report_node_id = A.verify(wrong_node_id)
-        self.assertFalse(report_node_id["ok"])
-        self.assertFalse(report_node_id["attempts_bijection_ok"])
+        r_node_id = A.verify(wrong_node_id, trusted_keys=[trusted_pub])
+        self.assertFalse(r_node_id["ok"])
+        self.assertFalse(r_node_id["attempts_bijection_ok"])
 
         forged_verdict = copy.deepcopy(ovb)
         target = next(i for i, a in enumerate(forged_verdict["attempts"]) if not a["acertou"])
         forged_verdict["attempts"][target]["acertou"] = True
         forged_verdict["attempts"][target]["verdict"] = "Allow"
         forged_verdict["attempts"][target]["reject_reason"] = None
-        report_verdict = A.verify(forged_verdict)
-        self.assertFalse(report_verdict["ok"])
-        self.assertFalse(report_verdict["attempts_bijection_ok"])
+        r_verdict = A.verify(forged_verdict, trusted_keys=[trusted_pub])
+        self.assertFalse(r_verdict["ok"])
+        self.assertFalse(r_verdict["attempts_bijection_ok"])
 
         recomputed_attempt_only = copy.deepcopy(ovb)
         att = recomputed_attempt_only["attempts"][0]
@@ -546,20 +670,72 @@ class TestAttestProgress(unittest.TestCase):
         att["answer_commit"] = A.h(
             A.DOM_ATTEMPT, att["nonce"], att["resposta"], f"{att['confianca']:.2f}"
         )
-        report_recomp = A.verify(recomputed_attempt_only)
-        self.assertFalse(report_recomp["ok"])
-        self.assertFalse(report_recomp["attempts_bijection_ok"])
+        r_recomp = A.verify(recomputed_attempt_only, trusted_keys=[trusted_pub])
+        self.assertFalse(r_recomp["ok"])
+        self.assertFalse(r_recomp["attempts_bijection_ok"])
+
+    def test_verify_fails_closed_without_trusted_bound_signature(self):
+        ovb, trusted_pub = self._build_signed_ovb()
+
+        unsigned = copy.deepcopy(ovb)
+        unsigned["signed_attestation"] = None
+        r_none = A.verify(unsigned, trusted_keys=[trusted_pub])
+        self.assertFalse(r_none["ok"])
+        self.assertFalse(r_none["signature_ok"])
+
+        r_no_keys = A.verify(ovb)
+        self.assertFalse(r_no_keys["ok"])
+        self.assertFalse(r_no_keys["signature_ok"])
+
+        r_empty_keys = A.verify(ovb, trusted_keys=[])
+        self.assertFalse(r_empty_keys["ok"])
+        self.assertFalse(r_empty_keys["signature_ok"])
+
+        other_pub, other_sec = A.generate_ed25519_keypair()
+        untrusted = copy.deepcopy(ovb)
+        untrusted_att = A.sign_progress_attestation(
+            untrusted["wormgraph_nodes"],
+            untrusted["agent_identity"],
+            untrusted["mmr_root"],
+            other_sec,
+            other_pub,
+        )
+        untrusted["signed_attestation"] = untrusted_att.to_dict()
+        r_untrusted = A.verify(untrusted, trusted_keys=[trusted_pub])
+        self.assertFalse(r_untrusted["ok"])
+        self.assertFalse(r_untrusted["signature_ok"])
+
+        # Assinatura valida da chave confiavel, mas vinculada a outro mmr_root/agent_identity
+        pub_m, sec_m = A.generate_ed25519_keypair()
+        mismatched = copy.deepcopy(ovb)
+        wrong_att = A.sign_progress_attestation(
+            mismatched["wormgraph_nodes"],
+            A.h("identidade-diferente"),
+            A.h("raiz-diferente"),
+            sec_m,
+            pub_m,
+        )
+        mismatched["signed_attestation"] = wrong_att.to_dict()
+        r_mismatch = A.verify(mismatched, trusted_keys=[pub_m.hex()])
+        self.assertFalse(r_mismatch["ok"])
+        self.assertFalse(r_mismatch["signature_ok"])
 
     def test_verify_preserves_ovb_json_without_signed_attestation(self):
         ovb_path = os.path.join(HERE, "progress", "ovb.json")
         with open(ovb_path, encoding="utf-8") as fh:
             ovb = json.load(fh)
         self.assertIsNone(ovb.get("signed_attestation"))
-        report = A.verify(ovb)
-        self.assertTrue(report["signature_ok"])
-        self.assertTrue(report["calibration_recomputed_ok"])
+        # Modo padrao (fail-closed) rejeita bundle sem signed_attestation.
+        report_default = A.verify(ovb)
+        self.assertFalse(report_default["ok"])
+        self.assertFalse(report_default["signature_ok"])
+        # Opt-out explicito (require_signature=False) preserva auditoria estrutural offline.
+        report_offline = A.verify(ovb, require_signature=False)
+        self.assertTrue(report_offline["signature_ok"])
         if HAS_REAL_BLAKE3:
-            self.assertTrue(report["attempts_bijection_ok"])
+            self.assertTrue(report_offline["calibration_ok"])
+            self.assertTrue(report_offline["calibration_recomputed_ok"])
+            self.assertTrue(report_offline["attempts_bijection_ok"])
 
     def test_curriculum_rubric_passes(self):
         test_curriculum_rubric()
