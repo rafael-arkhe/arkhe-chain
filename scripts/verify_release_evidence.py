@@ -4470,6 +4470,7 @@ def validate_pol_g1_bundle(
                     f"hhi_bps deve ser inteiro em [0, {POL_G1_BPS_MAX}] (obtido {hhi_bps!r})",
                 )
             else:
+                expected_hhi_bps: int | None = None
                 if len(dim_hhi_by_dim) == len(POL_G1_REQUIRED_DIMENSIONS):
                     expected_hhi_bps = max(dim_hhi_by_dim.values())
                     if hhi_bps != expected_hhi_bps:
@@ -4500,6 +4501,21 @@ def validate_pol_g1_bundle(
                         EVIDENCE_POL_G1_THRESHOLD_EXCEEDED,
                         f"{prefix}.hhi_bps",
                         f"hhi_bps={hhi_bps} bps excede max_hhi_bps={valid_thresholds['max_hhi_bps']} bps",
+                    )
+                if (
+                    expected_hhi_bps is not None
+                    and "max_hhi_bps" in valid_thresholds
+                    and expected_hhi_bps > valid_thresholds["max_hhi_bps"]
+                    and hhi_bps <= valid_thresholds["max_hhi_bps"]
+                ):
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G1_THRESHOLD_EXCEEDED,
+                        f"{prefix}.hhi_bps",
+                        (
+                            f"HHI recomputado ({expected_hhi_bps} bps) excede "
+                            f"max_hhi_bps={valid_thresholds['max_hhi_bps']} bps"
+                        ),
                     )
 
     validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_POL_G1, errors=errors)

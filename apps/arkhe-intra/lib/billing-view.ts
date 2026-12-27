@@ -525,33 +525,6 @@ export function sanitizeExternalHttpUrl(url: string | null | undefined): string 
   return parsed.toString();
 }
 
-export type CheckoutNavigationResult = 'navigated' | 'invalid';
-
-export type CheckoutNavigator = (url: string) => void;
-
-export function navigateToCheckoutUrl(
-  url: string,
-  assignFn?: CheckoutNavigator,
-): CheckoutNavigationResult {
-  const safeUrl = sanitizeExternalHttpUrl(url);
-  if (!safeUrl) return 'invalid';
-
-  const navigatorFn: CheckoutNavigator | undefined =
-    assignFn ??
-    (typeof window !== 'undefined' && typeof window.location?.assign === 'function'
-      ? targetUrl => window.location.assign(targetUrl)
-      : undefined);
-
-  if (!navigatorFn) return 'invalid';
-
-  try {
-    navigatorFn(safeUrl);
-    return 'navigated';
-  } catch {
-    return 'invalid';
-  }
-}
-
 export type PortalOpenResult = 'opened' | 'blocked' | 'invalid';
 
 export type ExternalPortalOpener = (
@@ -580,6 +553,35 @@ export function openExternalPortalUrl(
     return handle ? 'opened' : 'blocked';
   } catch {
     return 'blocked';
+  }
+}
+
+export type CheckoutNavigationResult = 'navigated' | 'invalid' | 'unavailable';
+
+export type CheckoutNavigator = (url: string) => void;
+
+export function navigateToCheckoutUrl(
+  url: string | null | undefined,
+  assignFn?: CheckoutNavigator,
+): CheckoutNavigationResult {
+  const safeUrl = sanitizeExternalHttpUrl(url);
+  if (!safeUrl) return 'invalid';
+
+  const assign: CheckoutNavigator | undefined =
+    assignFn ??
+    (typeof window !== 'undefined' &&
+    window.location &&
+    typeof window.location.assign === 'function'
+      ? targetUrl => window.location.assign(targetUrl)
+      : undefined);
+
+  if (!assign) return 'unavailable';
+
+  try {
+    assign(safeUrl);
+    return 'navigated';
+  } catch {
+    return 'unavailable';
   }
 }
 
