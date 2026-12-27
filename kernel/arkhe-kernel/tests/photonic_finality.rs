@@ -490,7 +490,10 @@ fn fixture_envelope() -> PhotonicPolicyEnvelope {
         max_freshness_window_ns: 500_000_000,
         allowed_routes: BTreeSet::from(["fabric-east:pod-a->pod-b".to_string()]),
         allowed_tenants: BTreeSet::from(["tenant-alpha".to_string()]),
-        allowed_data_classes: vec!["confidential".to_string(), "tensor-egress".to_string()],
+        allowed_data_classes: BTreeSet::from([
+            "confidential".to_string(),
+            "tensor-egress".to_string(),
+        ]),
         allowed_ietf_profiles: vec![
             PhotonicIetfProfile::Ietf204WavelengthRetune,
             PhotonicIetfProfile::Ietf205OpticalTensorEgress,

@@ -29,8 +29,8 @@ use arkhe_core::{
         PhotonicH5IoFingerprintView, PhotonicH5ReceiptView, PhotonicH5Ring6ChainView,
         PhotonicH5V1EnvelopeView, PhotonicIetfProfile, PhotonicPolicyEnvelope,
         PhotonicRejectionCode, RevocationState, GNMI_TELEMETRY_CADENCE_MS,
-        MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS, PHOTONIC_H5_ANCHOR_DOMAIN, PHOTONIC_H5_BUNDLE_SCHEMA,
-        PHOTONIC_RING6_CHAIN_DOMAIN, PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
+        MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS, MAX_PHOTONIC_REPLAY_ENTRIES, PHOTONIC_H5_ANCHOR_DOMAIN,
+        PHOTONIC_H5_BUNDLE_SCHEMA, PHOTONIC_RING6_CHAIN_DOMAIN, PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
         PHOTONIC_V1_H5_RECONCILIATION_ROUTE, RING6_PHOTONIC_ESCALATION_PATH,
         RING6_PHOTONIC_L2_L3_ESCALATION_PATH,
     },
@@ -488,6 +488,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     photonic_evidence_signer: Option<Arc<ed25519_dalek::SigningKey>>,
     photonic_mmr_frontier: Arc<Mutex<arkhe_verify_core::rbb::mmr::Frontier>>,
     photonic_evidence_records: Arc<Mutex<Vec<PhotonicEvidenceRecord>>>,
+    photonic_replay_capacity: usize,
     consumed_photonic_handles: Arc<Mutex<HashSet<String>>>,
     consumed_photonic_nonces: Arc<Mutex<HashSet<String>>>,
     ring6_photonic_escalations: Arc<Mutex<Vec<PhotonicRing6Escalation>>>,
@@ -558,10 +559,23 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
             photonic_evidence_records: Arc::new(Mutex::new(Vec::new())),
+            photonic_replay_capacity: MAX_PHOTONIC_REPLAY_ENTRIES,
             consumed_photonic_handles: Arc::new(Mutex::new(HashSet::new())),
             consumed_photonic_nonces: Arc::new(Mutex::new(HashSet::new())),
             ring6_photonic_escalations: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Configura a capacidade máxima explícita do cache anti-replay fotônico (`handle_id` e `nonce`)
+    /// por `policy_epoch` em modo fail-closed.
+    pub fn with_photonic_replay_capacity(mut self, max_entries: usize) -> Self {
+        self.photonic_replay_capacity = max_entries;
+        self
+    }
+
+    /// Retorna a capacidade máxima configurada para o cache anti-replay fotônico por `policy_epoch`.
+    pub fn photonic_replay_capacity(&self) -> usize {
+        self.photonic_replay_capacity
     }
 
     /// Configura a chave pública Ed25519 do serviço verificador isolado usada para
@@ -1211,10 +1225,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 format!("estado de revogação não ativo: {:?}", act.revocation_state),
             ));
         }
-        if policy_rules
-            .revoked_device_ids
-            .iter()
-            .any(|dev| dev == &act.package_id || dev == &act.chiplet_id)
+        if policy_rules.revoked_device_ids.contains(&act.package_id)
+            || policy_rules.revoked_device_ids.contains(&act.chiplet_id)
         {
             return Err(PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedStalePolicy,
@@ -1259,10 +1271,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         // 4. Validação de escopo de egresso (rota, tenant, data_class e perfil IETF).
         if !envelope.allowed_routes.contains(&act.route)
             || !envelope.allowed_tenants.contains(&act.tenant)
-            || !policy_rules
-                .allowed_tenants
-                .iter()
-                .any(|t| t == &act.tenant)
+            || !policy_rules.allowed_tenants.contains(&act.tenant)
         {
             return Err(PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedEgressOutOfScope,
@@ -1272,14 +1281,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 ),
             ));
         }
-        if !envelope
-            .allowed_data_classes
-            .iter()
-            .any(|d| d == &act.data_class)
-            || !policy_rules
-                .allowed_data_classes
-                .iter()
-                .any(|d| d == &act.data_class)
+        if !envelope.allowed_data_classes.contains(&act.data_class)
+            || !policy_rules.allowed_data_classes.contains(&act.data_class)
         {
             return Err(PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedDataClassNotAllowed,
@@ -1709,6 +1712,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
             photonic_evidence_records: Arc::new(Mutex::new(Vec::new())),
+            photonic_replay_capacity: MAX_PHOTONIC_REPLAY_ENTRIES,
             consumed_photonic_handles: Arc::new(Mutex::new(HashSet::new())),
             consumed_photonic_nonces: Arc::new(Mutex::new(HashSet::new())),
             ring6_photonic_escalations: Arc::new(Mutex::new(Vec::new())),
@@ -1751,6 +1755,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
             photonic_evidence_records: Arc::new(Mutex::new(Vec::new())),
+            photonic_replay_capacity: MAX_PHOTONIC_REPLAY_ENTRIES,
             consumed_photonic_handles: Arc::new(Mutex::new(HashSet::new())),
             consumed_photonic_nonces: Arc::new(Mutex::new(HashSet::new())),
             ring6_photonic_escalations: Arc::new(Mutex::new(Vec::new())),
