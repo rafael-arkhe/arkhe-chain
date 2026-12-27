@@ -22,6 +22,7 @@ import type { Dashboard, Document, User } from '@intra/lib/types';
 import { stateNames } from '@intra/lib/types';
 import {
   ENTERPRISE_DASHBOARD_ERROR_FALLBACK,
+  buildEnterpriseMetricCards,
   describeEvidenceVerdict,
   formatEnterpriseError,
   formatEvidenceJson,
@@ -32,6 +33,7 @@ import {
   resolveEvidenceDialogViewState,
   type EnterpriseDashboardQueryState,
   type EnterpriseDashboardViewState,
+  type EnterpriseMetricCard,
   type EvidenceDialogQueryState,
   type EvidenceDialogViewState,
   type EvidenceVerdictPresentation,
@@ -43,6 +45,7 @@ import { PersonaFocus } from './enterprise-persona-focus';
 
 export {
   ENTERPRISE_DASHBOARD_ERROR_FALLBACK,
+  buildEnterpriseMetricCards,
   describeEvidenceVerdict,
   formatEvidenceJson,
   formatProfileStatusNote,
@@ -51,6 +54,7 @@ export {
   resolveEvidenceDialogViewState,
   type EnterpriseDashboardQueryState,
   type EnterpriseDashboardViewState,
+  type EnterpriseMetricCard,
   type EvidenceDialogQueryState,
   type EvidenceDialogViewState,
   type EvidenceVerdictPresentation,
@@ -276,6 +280,7 @@ export function EnterpriseDashboard() {
   });
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const [selected, setSelected] = useState<Document | null>(null);
+  const [recordCopyError, setRecordCopyError] = useState<string | null>(null);
 
   const value = dashboard.data;
   const viewState = resolveEnterpriseDashboardViewState(dashboard);
@@ -286,7 +291,7 @@ export function EnterpriseDashboard() {
   const published = value?.counts.published || 0;
   const total = value?.counts.documents || 0;
   const coverage = total ? Math.round((published / total) * 100) : 0;
-  const metrics = [value?.counts.pending, value?.counts.published, value?.counts.documents];
+  const metricCards = buildEnterpriseMetricCards(persona.widgets, value?.counts, coreUrl);
   const auditIntegrityLabel =
     viewState === 'loading'
       ? 'Consultando…'
@@ -421,13 +426,18 @@ export function EnterpriseDashboard() {
       </section>
 
       <div className="ent-metrics" aria-busy={viewState === 'loading'}>
-        {persona.widgets.map((label, index) => (
-          <section key={label} className="ent-panel ent-metric">
-            <span>{label}</span>
-            <strong>{metrics[index] ?? '—'}</strong>
+        {metricCards.map(card => (
+          <a
+            key={card.key}
+            className="ent-panel ent-metric"
+            href={card.href}
+            aria-label={card.ariaLabel}
+          >
+            <span>{card.label}</span>
+            <strong>{card.displayValue}</strong>
             <small>Dados acessíveis à sua conta</small>
             <Fingerprint className="ent-metric-icon" size={44} aria-hidden="true" />
-          </section>
+          </a>
         ))}
       </div>
 
@@ -479,60 +489,76 @@ export function EnterpriseDashboard() {
               </a>
             </div>
           ) : value ? (
-            <div className="ent-records">
-              {value.documents.slice(0, 6).map(doc => {
-                const digestValue = typeof doc.digest === 'string' ? doc.digest.trim() : '';
-                const shortDigest = formatShortDigest(digestValue);
-                return (
-                  <article key={doc.id} className="ent-record">
-                    <div className="ent-record-icon">
-                      <FileText size={19} />
-                    </div>
-                    <div className="ent-record-main">
-                      <a href={`${coreUrl}/documentos/${doc.id}`}>
-                        <h3>{doc.title}</h3>
-                      </a>
-                      <p>
-                        {doc.department} · {new Date(doc.createdAt).toLocaleDateString('pt-BR')} ·{' '}
-                        {doc.signatures.length} assinatura(s)
-                      </p>
-                      <div className="ent-record-digest">
-                        <code>{shortDigest || '—'}</code>
-                        <CopyButton
-                          value={digestValue}
-                          label="Copiar digest"
-                          copiedLabel="Digest copiado"
-                          failedLabel="Falha ao copiar"
-                          ariaLabel={`Copiar digest de ${doc.title}`}
-                          copiedAnnouncement={`Digest de ${doc.title} copiado para a área de transferência.`}
-                          failedAnnouncement={`Não foi possível copiar o digest de ${doc.title}.`}
-                          className="ent-text-link"
-                          iconSize={13}
-                          disabled={!digestValue}
-                          stopPropagation
-                        />
+            <>
+              {recordCopyError ? (
+                <p role="alert" className="ent-alert">
+                  {recordCopyError}
+                </p>
+              ) : null}
+              <div className="ent-records">
+                {value.documents.slice(0, 6).map(doc => {
+                  const fullDigest = typeof doc.digest === 'string' ? doc.digest.trim() : '';
+                  const truncatedDigest = formatShortDigest(fullDigest) || '—';
+                  return (
+                    <article key={doc.id} className="ent-record">
+                      <div className="ent-record-icon">
+                        <FileText size={19} />
                       </div>
-                    </div>
-                    <div className="ent-record-end">
-                      <span
-                        className={'ent-status ' + (doc.state === 'published' ? 'published' : '')}
-                      >
-                        {stateNames[doc.state] || doc.state}
-                      </span>
-                      <button
-                        type="button"
-                        className="ent-text-link"
-                        aria-label={`Inspecionar evidências de ${doc.title}`}
-                        onClick={() => setSelected(doc)}
-                      >
-                        Inspecionar
-                        <ArrowRight size={14} />
-                      </button>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
+                      <div className="ent-record-main">
+                        <a href={`${coreUrl}/documentos/${doc.id}`}>
+                          <h3>{doc.title}</h3>
+                        </a>
+                        <p>
+                          {doc.department} · {new Date(doc.createdAt).toLocaleDateString('pt-BR')} ·{' '}
+                          {doc.signatures.length} assinatura(s)
+                        </p>
+                        <div className="ent-record-digest">
+                          <code title={fullDigest || undefined}>{truncatedDigest}</code>
+                          <CopyButton
+                            value={fullDigest}
+                            label="Copiar digest"
+                            copiedLabel="Digest copiado"
+                            failedLabel="Falha ao copiar"
+                            ariaLabel={`Copiar digest completo de ${doc.title}`}
+                            copiedAnnouncement={`Digest completo de ${doc.title} copiado para a área de transferência.`}
+                            failedAnnouncement={`Não foi possível copiar o digest de ${doc.title}.`}
+                            className="ent-record-copy"
+                            iconSize={13}
+                            disabled={!fullDigest}
+                            stopPropagation
+                            onCopySuccess={() => setRecordCopyError(null)}
+                            onCopyError={error =>
+                              setRecordCopyError(
+                                formatEnterpriseError(
+                                  error,
+                                  'Não foi possível copiar o digest para a área de transferência.',
+                                ),
+                              )
+                            }
+                          />
+                        </div>
+                      </div>
+                      <div className="ent-record-end">
+                        <span
+                          className={'ent-status ' + (doc.state === 'published' ? 'published' : '')}
+                        >
+                          {stateNames[doc.state] || doc.state}
+                        </span>
+                        <button
+                          type="button"
+                          className="ent-text-link"
+                          aria-label={`Inspecionar evidências de ${doc.title}`}
+                          onClick={() => setSelected(doc)}
+                        >
+                          Inspecionar
+                          <ArrowRight size={14} />
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </>
           ) : null}
         </div>
 

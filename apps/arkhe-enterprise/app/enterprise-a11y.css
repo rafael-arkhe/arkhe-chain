@@ -423,9 +423,67 @@
   margin: 12px 0 8px;
 }
 
+/* Cards KPI clicáveis (drill-down) com foco visível acessível (WCAG 2.2 SC 2.4.7 / 1.4.11) */
+a.ent-metric {
+  display: block;
+  text-decoration: none;
+  color: inherit;
+  cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+a.ent-metric:hover {
+  border-color: var(--arkhe-primary);
+  background: var(--arkhe-surface-low);
+}
+
+a.ent-metric:focus-visible {
+  outline: 2px solid var(--arkhe-primary);
+  outline-offset: 2px;
+  border-color: var(--arkhe-primary);
+}
+
+a.ent-metric:hover > span,
+a.ent-metric:focus-visible > span {
+  color: var(--arkhe-primary);
+}
+
+/* Digest truncado com ação CopyButton fail-closed em Registros recentes (WCAG 2.2 SC 2.5.8 / 2.4.7) */
 .ent-record-digest {
-  display: flex;
+  display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  margin-top: 4px;
+}
+
+.ent-record-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid var(--arkhe-input-border);
+  border-radius: 6px;
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ent-record-copy:hover:not(:disabled) {
+  border-color: var(--arkhe-primary);
+  color: var(--arkhe-primary);
+}
+
+.ent-record-copy:focus-visible {
+  outline: 2px solid var(--arkhe-primary);
+  outline-offset: 2px;
+}
+
+.ent-record-copy:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
 }
