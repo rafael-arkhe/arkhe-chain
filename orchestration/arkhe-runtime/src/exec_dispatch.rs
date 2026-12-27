@@ -2389,7 +2389,7 @@ pub struct ChecksummedBloomFilter {
 impl ChecksummedBloomFilter {
     /// Cria um novo filtro Bloom com checksum BLAKE3 válido.
     pub fn new(bit_len: usize, hash_count: u8) -> Result<Self, String> {
-        if bit_len == 0 || bit_len % 8 != 0 {
+        if bit_len == 0 || !bit_len.is_multiple_of(8) {
             return Err(format!(
                 "FAIL_CLOSED: {ERR_DB_ASI_FILTER_CORRUPTION}: bit_len ({bit_len}) deve ser múltiplo positivo de 8"
             ));
