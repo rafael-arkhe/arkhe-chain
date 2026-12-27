@@ -2,30 +2,64 @@
 //!
 //! Fronteira de segurança (fail-closed):
 //! - Nunca gera chaves efêmeras silenciosamente na inicialização.
-//! - Exige arquivo regular provisionado pelo operador.
-//! - Exige permissão exclusiva do proprietário `0600` (`mode & 0o077 == 0`) em sistemas Unix,
+//! - Abre o arquivo em descritor único com `O_NOFOLLOW` em Unix (sem janela TOCTOU e sem seguir symlinks).
+//! - Exige arquivo regular (`meta.is_file()`) provisionado pelo operador e tamanho limitado a `MAX_KEY_FILE_BYTES`.
+//! - Exige permissão exclusiva do proprietário sem bits de execução (`mode & 0o177 == 0`) em sistemas Unix,
 //!   falhando fechado diante de arquivos ausentes, inacessíveis ou com permissões excessivas.
+//! - Zeroiza deterministicamente buffers intermediários de material secreto com `Zeroizing`.
 
 use crate::{MlDsa65KeyPair, MLDSA65_PRIVATE_KEY_LEN, MLDSA65_PUBLIC_KEY_LEN};
 use ed25519_dalek::SigningKey;
+use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::path::Path;
+use zeroize::Zeroizing;
 
 /// Limite máximo de bytes aceito na leitura de arquivos locais de material de chave (64 KiB).
 pub const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
 
 /// Decodifica uma semente Ed25519 de 32 bytes (64 caracteres hexadecimais).
 pub fn decode_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
-    let raw = hex::decode(hex_str.trim())
-        .map_err(|e| format!("hexadecimal inválido para {label}: {e}"))?;
-    raw.try_into()
-        .map_err(|_| format!("{label} deve ter exatamente 32 bytes (64 caracteres hexadecimais)"))
+    let raw = Zeroizing::new(
+        hex::decode(hex_str.trim())
+            .map_err(|e| format!("hexadecimal inválido para {label}: {e}"))?,
+    );
+    if raw.len() != 32 {
+        return Err(format!(
+            "{label} deve ter exatamente 32 bytes (64 caracteres hexadecimais)"
+        ));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Ok(out)
 }
 
-/// Verifica que `path` é um arquivo regular acessível e possui permissão `0600` em Unix.
-pub fn verify_key_file_permissions(path: &Path, label: &str) -> Result<(), String> {
-    let meta = std::fs::metadata(path).map_err(|e| {
+fn open_key_file_strict(path: &Path, label: &str) -> Result<File, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return format!(
+                "chave de assinatura {label} '{}' é um symlink não permitido (O_NOFOLLOW): {e}",
+                path.display()
+            );
+        }
         format!(
             "chave de assinatura {label} '{}' inacessível: {e}",
+            path.display()
+        )
+    })?;
+
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "falha ao inspecionar metadados da chave {label} '{}': {e}",
             path.display()
         )
     })?;
@@ -39,50 +73,76 @@ pub fn verify_key_file_permissions(path: &Path, label: &str) -> Result<(), Strin
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
+        if (mode & 0o177) != 0 {
             return Err(format!(
-                "permissões {:o} da chave {label} '{}' são permissivas demais (exigido 0600)",
+                "permissões {:o} da chave {label} '{}' são permissivas demais (exigido 0600 sem bits de execução)",
                 mode,
                 path.display()
             ));
         }
     }
-    Ok(())
+    Ok(file)
 }
 
-/// Carrega uma chave de assinatura Ed25519 (semente hex de 32 bytes) de arquivo local `0600`.
-pub fn load_ed25519_signing_key_file(path: &Path, label: &str) -> Result<SigningKey, String> {
-    verify_key_file_permissions(path, label)?;
-    let raw = std::fs::read_to_string(path).map_err(|e| {
+fn read_key_file_strict(
+    path: &Path,
+    label: &str,
+    max_bytes: usize,
+) -> Result<Zeroizing<String>, String> {
+    let file = open_key_file_strict(path, label)?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take(limit).read_to_end(&mut buf).map_err(|e| {
         format!(
             "falha ao ler chave de assinatura {label} '{}': {e}",
             path.display()
         )
     })?;
-    let seed = decode_hex_32(&raw, label)?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "chave de assinatura {label} '{}' excede o limite máximo de {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    let text = std::str::from_utf8(&buf).map_err(|e| {
+        format!(
+            "conteúdo UTF-8 inválido na chave de assinatura {label} '{}': {e}",
+            path.display()
+        )
+    })?;
+    Ok(Zeroizing::new(text.to_owned()))
+}
+
+/// Verifica que `path` é um arquivo regular acessível (sem seguir symlinks em Unix)
+/// e possui permissão `0600` sem bits de execução (`mode & 0o177 == 0`) em Unix.
+pub fn verify_key_file_permissions(path: &Path, label: &str) -> Result<(), String> {
+    open_key_file_strict(path, label).map(|_| ())
+}
+
+/// Carrega uma chave de assinatura Ed25519 (semente hex de 32 bytes) de arquivo local `0600`.
+pub fn load_ed25519_signing_key_file(path: &Path, label: &str) -> Result<SigningKey, String> {
+    let raw = read_key_file_strict(path, label, MAX_KEY_FILE_BYTES)?;
+    let seed = Zeroizing::new(decode_hex_32(&raw, label)?);
     Ok(SigningKey::from_bytes(&seed))
 }
 
 /// Serializa um [`MlDsa65KeyPair`] como hexadecimal concatenado (`pk_bytes || sk_bytes`).
 pub fn encode_mldsa65_keypair_hex(keypair: &MlDsa65KeyPair) -> String {
-    let mut raw = Vec::with_capacity(MLDSA65_PUBLIC_KEY_LEN + MLDSA65_PRIVATE_KEY_LEN);
+    let mut raw = Zeroizing::new(Vec::with_capacity(
+        MLDSA65_PUBLIC_KEY_LEN + MLDSA65_PRIVATE_KEY_LEN,
+    ));
     raw.extend_from_slice(&keypair.public.key_bytes);
     raw.extend_from_slice(&keypair.private_key_bytes());
-    hex::encode(raw)
+    hex::encode(&*raw)
 }
 
 /// Carrega um par de chaves ML-DSA-65 (FIPS 204) de arquivo local `0600` contendo
 /// `pk_bytes || sk_bytes` em hexadecimal.
 pub fn load_mldsa65_keypair_file(path: &Path, label: &str) -> Result<MlDsa65KeyPair, String> {
-    verify_key_file_permissions(path, label)?;
-    let raw = std::fs::read_to_string(path).map_err(|e| {
-        format!(
-            "falha ao ler par de chaves ML-DSA-65 {label} '{}': {e}",
-            path.display()
-        )
-    })?;
-    let bytes =
-        hex::decode(raw.trim()).map_err(|e| format!("hexadecimal inválido para {label}: {e}"))?;
+    let raw = read_key_file_strict(path, label, MAX_KEY_FILE_BYTES)?;
+    let bytes = Zeroizing::new(
+        hex::decode(raw.trim()).map_err(|e| format!("hexadecimal inválido para {label}: {e}"))?,
+    );
     let expected_len = MLDSA65_PUBLIC_KEY_LEN + MLDSA65_PRIVATE_KEY_LEN;
     if bytes.len() != expected_len {
         return Err(format!(
