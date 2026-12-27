@@ -77,7 +77,7 @@ SUITE_I_EXT_BATCH_IDS: tuple[str, ...] = tuple(
     tid for tid in ADVERSARIAL_CATALOG_IDS if tid not in set(SUITE_I_CORE_BATCH_IDS)
 )
 
-SUITE_I_IMPLEMENTED_IDS: tuple[str, ...] = SUITE_I_CORE_BATCH_IDS
+SUITE_I_IMPLEMENTED_IDS: tuple[str, ...] = ADVERSARIAL_CATALOG_IDS
 
 ADVERSARIAL_DEFAULT_EPISTEMIC_BOUNDARY = (
     "LEDGER_V0617_CHECKLIST_I_CATALOG_T001_T115 | "
@@ -558,13 +558,49 @@ _EXPLICIT_CASE_SPECS: dict[str, tuple[str, str]] = {
         "Ciclo completo ARCHIVE->REACTIVATE e RESOLVE->REOPEN com sequência determinística de episódios",
         "Contrato B: EPISODE_ID_SEQUENCE_MISMATCH e continuidade de estado de hipótese",
     ),
+    "T-061": (
+        "Reserva e ativação fail-closed de ledger via reserve_new_ledger e activate_reserved_ledger",
+        "H-166: ciclo RESERVED->REGISTERED_CLEAN e bloqueio de reserva duplicada",
+    ),
+    "T-062": (
+        "Rejeição fail-closed de schema, policy_version ou chaves inválidas em anchor_registry.json",
+        "H-166: schema fechado ANCHOR_ROOT_KEYS em load_verified_unlocked",
+    ),
     "T-063": (
         "Detecção de rollback de âncora abaixo da testemunha e obrigatoriedade em NCA_001_CONTROLLED",
         "G2 / G10: ANCHOR_ROLLBACK_DETECTED e WITNESS_REQUIRED_FOR_NCA001_CONTROLLED",
     ),
+    "T-064": (
+        "Detecção fail-closed de divergência de trust_store_digest no anchor_registry.json",
+        "H-166 / I-5: vinculação criptográfica entre âncora e AuthorityTrustStore",
+    ),
+    "T-065": (
+        "Validação de schema fechado de entrada de âncora RESERVED e REGISTERED_CLEAN",
+        "H-165 / H-166: campos proibidos em validate_anchor_entry_v0616",
+    ),
+    "T-066": (
+        "Validação de schema fechado de entrada de âncora PENDING, CLEAN_VERIFIED e APPROVED",
+        "H-165 / H-167: approval_digest obrigatório em APPROVED e proibido em PENDING/CLEAN_VERIFIED",
+    ),
+    "T-067": (
+        "Rejeição fail-closed de testemunha monotônica que recua época (WITNESS_NON_MONOTONIC)",
+        "G2: monotonicidade estrita da testemunha em disco",
+    ),
     "T-068": (
         "Veredito contratual TESTED_FAIL/NOT_APPROVED em modo LOCAL_DEV_ONLY sem testemunha",
         "G2 / G10: NCA001AntiRollbackGateResult sem promoção indevida",
+    ),
+    "T-069": (
+        "Bloqueio fail-closed de AnchorAuthorityService em NCA_001_CONTROLLED com testemunha inválida",
+        "G2 / G10: validação de MonotonicEpochWitnessProtocol na inicialização",
+    ),
+    "T-070": (
+        "Rotação real de segmento via rotate_segment() com SegmentCheckpoint assinado e replay contínuo",
+        "V617: encadeamento causal de segmentos com verificação Ed25519",
+    ),
+    "T-071": (
+        "Detecção fail-closed de adulteração de state_digest e assinatura em SegmentCheckpoint",
+        "V617: V0617_SEGMENT_CHAIN_MISMATCH em checkpoint corrompido",
     ),
     "T-072": (
         "Detecção fail-closed de adulteração do anchor_registry.json e entries_digest",
@@ -574,25 +610,173 @@ _EXPLICIT_CASE_SPECS: dict[str, tuple[str, str]] = {
         "Limite de eventos por segmento e rejeição de truncamento/substituição abaixo da âncora",
         "P0-01: SEGMENT_EVENT_LIMIT_EXCEEDED e SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR",
     ),
+    "T-074": (
+        "Detecção fail-closed de lacuna (gap) na sequência de segmentos arquivados",
+        "V617: V0617_SEGMENT_CHAIN_MISMATCH em ARCHIVED_SEGMENT_SEQUENCE_GAP",
+    ),
+    "T-075": (
+        "Detecção fail-closed de rollback em segment_id/base_sequence/anchor_epoch de checkpoint",
+        "V617: V0617_SEGMENT_ROLLBACK em metadados não positivos de SegmentCheckpoint",
+    ),
+    "T-076": (
+        "Validação fail-closed de tx_intent com transição de contagem, digest e evento divergentes",
+        "P1-02: validate_tx_intent_v0617 fail-closed para desvios de schema e digest",
+    ),
+    "T-077": (
+        "Validação fail-closed de recovery_op com IDs, caminhos relativos, retenção e fase inválidos",
+        "P1-03: validate_recovery_op_v0617 fail-closed",
+    ),
+    "T-078": (
+        "Validação fail-closed de approval_op com digests fora de hex64 e fase inválida",
+        "P1-07: validate_approval_op_v0617 fail-closed",
+    ),
+    "T-079": (
+        "Classificação fechada de variantes QUARANTINED_SUPERSEDED (REGISTERED_CLEAN vs RECOVERED)",
+        "P1-05: classify_quarantined_superseded_variant_v0617 e rejeição de violações",
+    ),
     "T-080": (
         "Validação de schema fechado de journals e rejeição de variantes híbridas QUARANTINED_SUPERSEDED",
         "P1-02 / P1-03 / P1-05 / P1-07: schemas fechados de journals e quarentena",
+    ),
+    "T-081": (
+        "Validação fail-closed de manifesto de recuperação (chaves, schema, hashes e divergência original/quarentena)",
+        "H-169: validate_manifest_v0616",
+    ),
+    "T-082": (
+        "Validação fail-closed de política de retenção e waiver no manifesto de recuperação",
+        "H-169: WAIVER_FORBIDDEN_WHEN_RETENTION_REQUIRED e WAIVER_REQUIRED_WHEN_NOT_RETAINED",
+    ),
+    "T-083": (
+        "Validação fail-closed de flags de cauda corrompida, stop_reason e colisão de caminhos no manifesto",
+        "H-169: coerência de tail_integrity_failed, recovery_status e assert_distinct_paths",
+    ),
+    "T-084": (
+        "Bloqueio fail-closed de quarentena sobre ledger em status RESERVED, PENDING ou QUARANTINED_SUPERSEDED",
+        "P0-01: QUARANTINE_BLOCKED_SOURCE_STATUSES em quarantine_and_recover_segment",
+    ),
+    "T-085": (
+        "Recuperação limpa CLEAN_VERIFIED sem cauda corrompida preserva continuidade gravável",
+        "P0-01 / H-167: recovery_status=RECOVERY_VERIFIED e escrita pós-recuperação",
+    ),
+    "T-086": (
+        "Recuperação idempotente após falha injetada em AFTER_QUARANTINE",
+        "H-168 / I-4: retomada de crash na fase QUARANTINE_PUBLISHED",
+    ),
+    "T-087": (
+        "Recuperação idempotente após falha injetada em AFTER_RECOVERED",
+        "H-168 / I-4: retomada de crash na fase RECOVERED_PUBLISHED",
+    ),
+    "T-088": (
+        "Recuperação idempotente após falha injetada em AFTER_MANIFEST",
+        "H-168 / I-4: retomada de crash na fase MANIFEST_PUBLISHED",
+    ),
+    "T-089": (
+        "Recuperação idempotente após falha injetada em AFTER_PENDING",
+        "H-168 / I-4: retomada de crash na fase PENDING_PUBLISHED",
+    ),
+    "T-090": (
+        "Recuperação idempotente após falha injetada em AFTER_ANCHOR_COMMIT",
+        "H-168 / I-4: retomada de crash na fase ANCHOR_COMMITTED",
+    ),
+    "T-091": (
+        "Rejeição explícita (approved=False) em resume_from_recovery mantém segmento bloqueado",
+        "H-165 / I-2: reprovação mantém portão de escrita fechado",
     ),
     "T-092": (
         "Quarentena e recuperação de cauda corrompida com bloqueio de escrita enquanto PENDING",
         "H-168 / I-4: quarantine_and_recover_segment e portão PENDING fail-closed",
     ),
+    "T-093": (
+        "Retomada idempotente de resume_from_recovery após falhas em AFTER_APPROVAL_JOURNAL e AFTER_APPROVAL_FILE",
+        "H-168 / I-4: máquina de fases de aprovação até APPROVED",
+    ),
+    "T-094": (
+        "Reconciliação fail-closed de transação em voo (reconcile_in_flight_tx) após falhas em _run_tx",
+        "H-168 / I-4: AFTER_TX_INTENT, AFTER_APPEND e AFTER_ANCHOR_COMMIT",
+    ),
     "T-095": (
         "Rejeição de aprovação por principal revogado/rogue e divergência no ramo APPROVED",
         "P0-04 / H-165: APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH e assinatura Ed25519",
+    ),
+    "T-096": (
+        "Rejeição fail-closed de perfil de implantação inválido e testemunha inválida em NCA001LedgerAdapter",
+        "G7 / G10: ALLOWED_NCA001_DEPLOYMENT_PROFILES e MonotonicEpochWitnessProtocol",
+    ),
+    "T-097": (
+        "Execução real ponta a ponta de NCA001LedgerAdapter.run_controlled_cycle em disco sem mocks",
+        "G7: ciclo controlado NCA-001 completo com recibos M4 e auditorias RO/WR",
+    ),
+    "T-098": (
+        "Veredito anti-rollback G2=PASS e G10=APPROVED no perfil NCA_001_CONTROLLED com testemunha ativa",
+        "G2 / G10: evaluate_anti_rollback_gate_verdict no modo controlado",
+    ),
+    "T-099": (
+        "Validação fail-closed de contrato SignedPlatformAttestation (schema, OS, commit_sha, passed sem executed)",
+        "G3: invariantes estruturais de SignedPlatformAttestation",
+    ),
+    "T-100": (
+        "Validação fail-closed de verify_platform_attestation (trust_store ausente, OS divergente, assinatura forjada)",
+        "G3: verificação Ed25519 em domínio dedicado PLATFORM_ATTESTATION_SIGN_DOMAIN",
+    ),
+    "T-101": (
+        "Promoção de G3=PASS com atestação Windows assinada válida e G3=FAIL com atestação reprovada",
+        "G3: evaluate_platform_lock_matrix com atestação Ed25519 verificada",
+    ),
+    "T-102": (
+        "Rejeição fail-closed de papel não autorizado na assinatura de SignedPlatformAttestation",
+        "G3 / I-5: SIGN_PLATFORM_ATTESTATION restrito a m4_gate/anchor_authority",
+    ),
+    "T-103": (
+        "Bloqueio fail-closed de G3=PASS em NCA001SignedGateReport sem matriz POSIX+Windows+NFS completa",
+        "G3 / G8: G3_CANNOT_PASS_WITHOUT_BOTH_PLATFORMS_AND_NFS_NEGATIVE",
+    ),
+    "T-104": (
+        "Bloqueio fail-closed de promoção ALL_P0_RESOLVED/FROZEN quando qualquer check H-173..H-184 falha",
+        "G8: EPISTEMIC_PROMOTION_BLOCKED_INCOMPLETE_GATES_OR_CHECKS",
     ),
     "T-105": (
         "Matriz de travas G3=PARTIAL explícito sem Windows assinado e rejeição de atestação inválida",
         "G3: evaluate_platform_lock_matrix e verify_platform_attestation",
     ),
+    "T-106": (
+        "Emissão e verificação criptográfica de NCA001SignedGateReport via emit_signed_gate_report",
+        "G8: verify_signed_nca001_report e MANIFEST.sha256 do relatório assinado",
+    ),
+    "T-107": (
+        "Detecção fail-closed de adulteração de report_sha256, payload ou assinatura em verify_signed_nca001_report",
+        "G8: NCA001_REPORT_SHA256_MISMATCH e ED25519_SIGNATURE_INVALID",
+    ),
+    "T-108": (
+        "Verificação fail-closed de MANIFEST.sha256 ausente, vazio ou com linha malformada",
+        "G8: V0617_MANIFEST_MISSING, V0617_MANIFEST_EMPTY e V0617_MANIFEST_MALFORMED_LINE",
+    ),
+    "T-109": (
+        "Verificação fail-closed de MANIFEST.sha256 com hex inválido, caminho absoluto, duplicata ou arquivo ausente",
+        "G8: validações de entrada em verify_v0617_sha256_manifest",
+    ),
+    "T-110": (
+        "Detecção de arquivos extras não manifestados (unmanifested_files) e symlink em MANIFEST.sha256",
+        "G8 / H-160: rastreio de unmanifested_files e SYMLINK_COMPONENT_REJECTED",
+    ),
+    "T-111": (
+        "Bloqueio de auto-aprovação em G12 na matriz de homologação G0-G12",
+        "G12: proibição de auto-aprovação (approver_id == author_id ou executor_id)",
+    ),
+    "T-112": (
+        "Bloqueio epistêmico de evidência declared_only e de promoção FROZEN sem pré-requisitos G0-G11",
+        "G0 / G12: separação IMPLEMENTED != TESTED_PASS != HOMOLOGATED != FROZEN",
+    ),
+    "T-113": (
+        "Invariante epistêmico imutável AGI=NOT_DEMONSTRATED em HomologationMatrixReport",
+        "G0: AGI_EPISTEMIC_BOUNDARY_VIOLATION em homologation.py",
+    ),
     "T-114": (
         "Verificação fail-closed de MANIFEST.sha256 e bloqueio epistêmico de promoção prematura",
         "G8: verify_v0617_sha256_manifest e NCA001SignedGateReport",
+    ),
+    "T-115": (
+        "Bloqueio de promoção de filesystem de rede (NFS/SMB/CIFS) na matriz G9 de homologação",
+        "G9: NETWORK_FILESYSTEM_NOT_ESTABLISHED e 4 plataformas obrigatórias",
     ),
 }
 
