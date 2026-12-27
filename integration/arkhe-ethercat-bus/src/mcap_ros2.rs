@@ -601,9 +601,26 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
     }
 }
 
+/// Estado da máquina de estados de seções MCAP v0 no leitor (`O(1)` por registro).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McapSectionState {
+    /// Aguarda obrigatoriamente o registro inicial `Header` (0x01).
+    ExpectHeader,
+    /// Seção de dados ativa: aceita `Schema`, `Channel`, `Message`, registros opcionais
+    /// desconhecidos e encerra em `DataEnd` (0x0F).
+    InData,
+    /// Seção de sumário ativa (após `DataEnd`): aceita um único `Statistics`, registros
+    /// opcionais desconhecidos de sumário e encerra em `Footer` (0x02).
+    InSummary,
+    /// Após `Footer` (0x02): nenhum registro adicional é permitido antes do magic final.
+    Done,
+}
+
 /// Leitor/reprodutor determinístico offline de episódios em formato MCAP v0 / Foxglove.
 ///
 /// Invariantes fail-closed:
+/// - Impõe máquina de estados estrita de seções (`Header` -> `Data` -> `DataEnd` -> `Summary` -> `Footer` -> `EOF`),
+///   rejeitando com [`McapReplayError::OutOfOrderRecord`] injeção de `Message`/dados após `DataEnd` e registros duplicados ou fora de ordem.
 /// - Exige CRC-32 IEEE-802.3 não-zero e estritamente válido em `DataEnd` e `Footer` (`summary_end`).
 /// - Rejeita payloads JSON com chaves duplicadas em qualquer nível de aninhamento (AACA F0.1).
 /// - Exige arquivo regular (`metadata().is_file()`) e aplica teto estrito de bytes na leitura
@@ -728,9 +745,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
         let end_without_trailing_magic = self.bytes.len() - MCAP_MAGIC.len();
         let mut cursor = MCAP_MAGIC.len();
 
-        let mut seen_header = false;
-        let mut seen_data_end = false;
-        let mut seen_footer = false;
+        let mut section_state = McapSectionState::ExpectHeader;
         let mut unverified_crc = false;
         let mut stats_message_count: Option<u64> = None;
 
@@ -761,12 +776,53 @@ impl DeterministicMcapReader for McapEpisodeReader {
             let body = &self.bytes[cursor..body_end];
             cursor = body_end;
 
+            match section_state {
+                McapSectionState::ExpectHeader => {
+                    if opcode != MCAP_OP_HEADER {
+                        return Err(McapReplayError::OutOfOrderRecord {
+                            opcode,
+                            expected_section: "header",
+                        });
+                    }
+                }
+                McapSectionState::InData => {
+                    if matches!(opcode, MCAP_OP_HEADER | MCAP_OP_STATISTICS | MCAP_OP_FOOTER) {
+                        return Err(McapReplayError::OutOfOrderRecord {
+                            opcode,
+                            expected_section: "data",
+                        });
+                    }
+                }
+                McapSectionState::InSummary => {
+                    if matches!(
+                        opcode,
+                        MCAP_OP_HEADER
+                            | MCAP_OP_SCHEMA
+                            | MCAP_OP_CHANNEL
+                            | MCAP_OP_MESSAGE
+                            | MCAP_OP_DATA_END
+                    ) || (opcode == MCAP_OP_STATISTICS && stats_message_count.is_some())
+                    {
+                        return Err(McapReplayError::OutOfOrderRecord {
+                            opcode,
+                            expected_section: "summary",
+                        });
+                    }
+                }
+                McapSectionState::Done => {
+                    return Err(McapReplayError::OutOfOrderRecord {
+                        opcode,
+                        expected_section: "eof",
+                    });
+                }
+            }
+
             match opcode {
                 MCAP_OP_HEADER => {
                     let mut c = 0;
                     let _profile = read_string(body, &mut c)?;
                     let _library = read_string(body, &mut c)?;
-                    seen_header = true;
+                    section_state = McapSectionState::InData;
                 }
                 MCAP_OP_SCHEMA => {
                     let mut c = 0;
@@ -892,7 +948,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
                             });
                         }
                     }
-                    seen_data_end = true;
+                    section_state = McapSectionState::InSummary;
                 }
                 MCAP_OP_STATISTICS => {
                     let mut c = 0;
@@ -928,7 +984,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
                             });
                         }
                     }
-                    seen_footer = true;
+                    section_state = McapSectionState::Done;
                 }
                 _ => {
                     // Ignora registros opcionais desconhecidos mantendo validação estrutural.
@@ -936,7 +992,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
             }
         }
 
-        if !seen_header || !seen_data_end || !seen_footer {
+        if section_state != McapSectionState::Done {
             return Err(McapReplayError::TruncatedRecord);
         }
         if frames.is_empty() {
