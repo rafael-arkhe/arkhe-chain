@@ -1,16 +1,24 @@
 """Testes de consumidor/integração fail-closed para os contratos de fronteira de tensores do DeepInfer.
 
 Compila os headers e fontes C++20 reais (`csrc/tensor_boundary_utils.hpp`, `csrc/engine/outputs.hpp`,
-`csrc/engine/scheduler.hpp`, `csrc/asc_utils.cpp`) contra stubs mínimos de Torch/pybind11/ACL para
-validar em hosts somente CPU que:
+`csrc/engine/scheduler.hpp`, `csrc/engine/mtp_varlen.hpp`, `csrc/utils/object_pool.hpp`,
+`csrc/asc_utils.cpp`) contra stubs mínimos de Torch/pybind11/ACL para validar em hosts somente CPU que:
+- `RequestOutputPool::release` e `validate_live_ptr_any_pool` rejeitam ponteiro nulo, fora do pool,
+  desalinhado, double-free (em chamadas consecutivas ou duplicado no mesmo lote) e arrays NumPy
+  não-contíguos ou 2D;
+- `~BasicRequestOutputPool()` destrói objetos ainda vivos ao sair de escopo (contador de destrutor);
+- `ObjectPoolPyObject::release` rejeita double-free e objetos pooled estrangeiros sem UB;
 - `build_request_outputs` rejeita tensores não-contíguos (strided/transposed), `dtype` incompatível,
-  tensores CUDA onde CPU é exigido e tamanhos insuficientes;
+  tensores CUDA onde CPU é exigido, tamanhos insuficientes e `pushed_tokens_before_finish_py`
+  fatiado/não-contíguo ou 2D, retornando arrays NumPy donos da própria memória;
 - `Scheduler::process_outputs` rejeita `accepted_token_ids`/`output_token_ids` não-contíguos, CUDA,
   `dtype` incompatível e `num_output_tokens > scheduled_seqs.size()`;
 - `Scheduler::fork_seq` exige `py::array_t<int32_t, c_style | forcecast>` 1D, rejeita arrays 2D ou
   buffers inválidos/nulos e copia com segurança arrays strided 1D após materialização C-contiguous;
 - `clone_and_zero_states_and_blocks` rejeita `states`/`blocks` não-contíguos e `src`/`dst` fora de
-  `[0, size(0))` antes de invocar `cuda_copy_async`;
+  `[0, size(0))` antes de invocar `cuda_copy_async` e preserva integridade do primeiro retorno NumPy
+  após chamadas consecutivas (sem `static std::vector` com capsule vazio);
+- `MTPVarlen::update_runtime` rejeita curva vazia, `graph_size > max_curve` e `graph_size <= 0`;
 - `asc_utils.cpp::checked_round_up_page_size` e `alloc_tensor` rejeitam `0`, `SIZE_MAX - 1`,
   `SIZE_MAX` e `kMaxAllocBytes + 1` sem wrap-around nem chamada a `aclrtMalloc`.
 """
@@ -607,8 +615,11 @@ struct gil_scoped_release {};
 struct gil_scoped_acquire {};
 
 struct capsule {
+    std::shared_ptr<void> owner_;
+    capsule() = default;
     template <typename F>
     explicit capsule(F &&) {}
+    capsule(void *ptr, void (*deleter)(void *)) : owner_(ptr, deleter) {}
 };
 
 enum class return_value_policy { reference };
@@ -650,6 +661,7 @@ struct bytes {
 struct object {
     bool none_ = true;
     std::shared_ptr<void> payload_;
+    void *raw_ptr_ = nullptr;
     std::unordered_map<std::string, int> int_attrs_;
     std::unordered_map<std::string, bool> bool_attrs_;
     std::unordered_map<std::string, float> float_attrs_;
@@ -678,7 +690,11 @@ struct object {
 
     template <typename T>
     T cast() const {
-        if constexpr (std::is_same_v<T, bool>) {
+        if constexpr (std::is_same_v<T, object>) {
+            return *this;
+        } else if constexpr (std::is_pointer_v<T>) {
+            return static_cast<T>(raw_ptr_);
+        } else if constexpr (std::is_same_v<T, bool>) {
             auto it = bool_attrs_.find("__val__");
             return it != bool_attrs_.end() ? it->second : false;
         } else if constexpr (std::is_same_v<T, int>) {
@@ -720,12 +736,19 @@ struct list : object {
 };
 
 struct tuple : object {
+    std::vector<std::shared_ptr<void>> items;
     tuple() : object(false) {}
+    template <typename T>
+    const T &get(size_t i) const {
+        return *static_cast<const T *>(items.at(i).get());
+    }
 };
 
 template <typename... Args>
-inline tuple make_tuple(Args &&...) {
-    return tuple{};
+inline tuple make_tuple(Args &&...args) {
+    tuple t;
+    (t.items.push_back(std::make_shared<std::decay_t<Args>>(std::forward<Args>(args))), ...);
+    return t;
 }
 
 struct iterable : object {
@@ -735,17 +758,71 @@ struct iterable : object {
 };
 
 template <typename T>
-inline object cast(T *, return_value_policy) {
-    return object(false);
+inline object cast(T *ptr, return_value_policy) {
+    object obj(false);
+    obj.raw_ptr_ = ptr;
+    return obj;
 }
 
 template <typename T, int ExtraFlags = 0>
 class array_t : public object {
+    template <typename, int>
+    friend class array_t;
+
+    static std::vector<ssize_t> default_c_strides(const std::vector<ssize_t> &shape) {
+        std::vector<ssize_t> strides(shape.size(), static_cast<ssize_t>(sizeof(T)));
+        ssize_t acc = static_cast<ssize_t>(sizeof(T));
+        for (size_t i = shape.size(); i-- > 0;) {
+            strides[i] = acc;
+            acc *= std::max<ssize_t>(shape[i], 1);
+        }
+        return strides;
+    }
+
 public:
     array_t() : object(false) {}
-    array_t(size_t n, const T *src) : object(false), data_(src, src + n), shape_{static_cast<ssize_t>(n)}, valid_(true) {}
+    array_t(size_t n, const T *src)
+        : object(false),
+          data_(src, src + n),
+          shape_{static_cast<ssize_t>(n)},
+          strides_{static_cast<ssize_t>(sizeof(T))},
+          valid_(true) {}
     explicit array_t(std::vector<T> data, std::vector<ssize_t> shape)
-        : object(false), data_(std::move(data)), shape_(std::move(shape)), valid_(true) {}
+        : object(false),
+          data_(std::move(data)),
+          shape_(std::move(shape)),
+          strides_(default_c_strides(shape_)),
+          valid_(true) {}
+    array_t(std::initializer_list<ssize_t> shape, std::initializer_list<ssize_t> strides, const T *ptr, capsule base)
+        : object(false),
+          shape_(shape),
+          strides_(strides),
+          valid_(true),
+          uses_external_(true),
+          external_ptr_(ptr),
+          base_(std::move(base)) {}
+
+    template <int OtherFlags, std::enable_if_t<OtherFlags != ExtraFlags, int> = 0>
+    array_t(const array_t<T, OtherFlags> &other)
+        : object(other),
+          data_(other.data_),
+          shape_(other.shape_),
+          strides_(other.strides_),
+          valid_(other.valid_),
+          has_custom_info_(other.has_custom_info_),
+          custom_info_(other.custom_info_),
+          uses_external_(other.uses_external_),
+          external_ptr_(other.external_ptr_),
+          base_(other.base_) {}
+
+    static array_t make_strided(std::vector<T> backing, std::vector<ssize_t> shape, std::vector<ssize_t> strides) {
+        array_t out;
+        out.data_ = std::move(backing);
+        out.shape_ = std::move(shape);
+        out.strides_ = std::move(strides);
+        out.valid_ = true;
+        return out;
+    }
 
     static array_t ensure(const object &obj) {
         array_t out;
@@ -762,22 +839,25 @@ public:
                 out.data_ = obj.strided_logical_data_;
             }
             out.shape_ = {static_cast<ssize_t>(out.data_.size())};
+            out.strides_ = {static_cast<ssize_t>(sizeof(T))};
             out.has_custom_info_ = false;
         } else {
             out.shape_ = obj.buf_info_.shape;
+            out.strides_ = obj.buf_info_.strides.empty() ? default_c_strides(out.shape_) : obj.buf_info_.strides;
         }
         return out;
     }
 
     explicit operator bool() const { return valid_; }
 
-    const T *data() const { return data_.data(); }
-    T *mutable_data() { return data_.data(); }
+    const T *data() const { return uses_external_ ? external_ptr_ : data_.data(); }
+    T *mutable_data() { return uses_external_ ? const_cast<T *>(external_ptr_) : data_.data(); }
     ssize_t size() const {
-        if (has_custom_info_) {
+        if (has_custom_info_ || uses_external_ || !strides_.empty()) {
+            if (shape_.empty()) return 0;
             ssize_t total = 1;
             for (ssize_t d : shape_) total *= d;
-            return shape_.empty() ? 0 : total;
+            return total;
         }
         return static_cast<ssize_t>(data_.size());
     }
@@ -789,11 +869,13 @@ public:
             return custom_info_;
         }
         buffer_info info;
-        info.ptr = data_.empty() ? nullptr : const_cast<T *>(data_.data());
+        const ssize_t n = size();
+        info.ptr = n > 0 ? const_cast<T *>(data()) : nullptr;
         info.itemsize = static_cast<ssize_t>(sizeof(T));
-        info.size = static_cast<ssize_t>(data_.size());
+        info.size = n;
         info.ndim = static_cast<ssize_t>(shape_.size());
         info.shape = shape_;
+        info.strides = strides_.empty() ? default_c_strides(shape_) : strides_;
         return info;
     }
 
@@ -809,15 +891,19 @@ public:
 
     template <ssize_t Dims>
     Unchecked<Dims> unchecked() const {
-        return Unchecked<Dims>{data_.data(), shape_};
+        return Unchecked<Dims>{data(), shape_};
     }
 
 private:
     std::vector<T> data_;
     std::vector<ssize_t> shape_{0};
+    std::vector<ssize_t> strides_{static_cast<ssize_t>(sizeof(T))};
     bool valid_ = true;
     bool has_custom_info_ = false;
     buffer_info custom_info_{};
+    bool uses_external_ = false;
+    const T *external_ptr_ = nullptr;
+    capsule base_{};
 };
 
 class module {
@@ -853,7 +939,9 @@ _ENGINE_HARNESS_CPP = r"""
 
 #include "engine/outputs.hpp"
 #include "engine/scheduler.hpp"
+#include "engine/mtp_varlen.hpp"
 #include "tensor_boundary_utils.hpp"
+#include "utils/object_pool.hpp"
 
 using namespace deepinfer_engine_stub;
 
@@ -965,19 +1053,49 @@ static int test_build_request_outputs_boundaries() {
             c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, pushed, prompt_lp, &pool, cuda_ftp);
     });
 
-    // 6. Positive control: valid contiguous CPU tensors succeed.
+    // 5b. Sliced/non-contiguous pushed_tokens_before_finish_py -> FAIL_CLOSED.
+    auto strided_pushed = py::array_t<int, py::array::c_style>::make_strided(
+        std::vector<int>{1, 99}, {1}, {static_cast<py::ssize_t>(2 * sizeof(int))});
+    expect_fail_closed("build_request_outputs non-contiguous pushed_tokens_before_finish_py", [&] {
+        (void)build_request_outputs(sched_out, 64, valid_ids, valid_lps, c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt,
+            c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, strided_pushed, prompt_lp, &pool);
+    });
+
+    // 5c. 2D pushed_tokens_before_finish_py -> FAIL_CLOSED.
+    py::array_t<int, py::array::c_style> pushed_2d(std::vector<int>{1}, {1, 1});
+    expect_fail_closed("build_request_outputs 2D pushed_tokens_before_finish_py", [&] {
+        (void)build_request_outputs(sched_out, 64, valid_ids, valid_lps, c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt,
+            c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, pushed_2d, prompt_lp, &pool);
+    });
+
+    // 5d. Null request_output_pool -> FAIL_CLOSED.
+    expect_fail_closed("build_request_outputs null request_output_pool", [&] {
+        (void)build_request_outputs(sched_out, 64, valid_ids, valid_lps, c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt,
+            c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, pushed, prompt_lp, nullptr);
+    });
+
+    // 6. Positive control: valid contiguous CPU tensors succeed and consecutive calls do not alias.
     auto out_ptrs = build_request_outputs(sched_out, 64, valid_ids, valid_lps, c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt,
         c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, pushed, prompt_lp, &pool);
     if (out_ptrs.size() != 1) {
         std::cerr << "positive build_request_outputs returned unexpected count: " << out_ptrs.size() << "\n";
         return 1;
     }
-    auto *ro = reinterpret_cast<RequestOutput *>(out_ptrs.data()[0]);
+    const uint64_t first_ptr = out_ptrs.data()[0];
+    auto *ro = RequestOutputPool::validate_live_ptr_any_pool(first_ptr);
     if (ro->token_id != 42) {
         std::cerr << "positive build_request_outputs token_id mismatch: " << ro->token_id << "\n";
         return 1;
     }
+    valid_ids.mutable_data_ptr<int32_t>()[0] = 99;
+    auto out_ptrs_2 = build_request_outputs(sched_out, 64, valid_ids, valid_lps, c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt,
+        c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, pushed, prompt_lp, &pool);
+    if (out_ptrs.data()[0] != first_ptr || out_ptrs_2.data()[0] == first_ptr) {
+        std::cerr << "build_request_outputs aliased returned buffers across consecutive calls!\n";
+        return 1;
+    }
     pool.release(out_ptrs);
+    pool.release(out_ptrs_2);
     return 0;
 }
 
@@ -1138,8 +1256,11 @@ static int test_clone_and_zero_states_and_blocks_boundaries() {
         return 1;
     }
 
-    // 5. Positive control: valid contiguous tensors with in-bounds (src, dst) invoke cuda_copy_async.
-    (void)clone_and_zero_states_and_blocks(states_ok, blocks_ok, valid_pair, valid_pair, empty_zero);
+    // 5. Positive control: valid contiguous tensors with in-bounds (src, dst) invoke cuda_copy_async
+    //    and consecutive calls preserve integrity of the first returned NumPy arrays (no static buffer aliasing).
+    py::array_t<int> pair_states_1({1, 2}, {1, 2});
+    py::array_t<int> pair_blocks_1({2, 3}, {1, 2});
+    auto ret1 = clone_and_zero_states_and_blocks(states_ok, blocks_ok, pair_states_1, pair_blocks_1, empty_zero);
     if (g_copy_calls.size() != 2) {
         std::cerr << "expected 2 cuda_copy_async calls, got " << g_copy_calls.size() << "\n";
         return 1;
@@ -1150,6 +1271,182 @@ static int test_clone_and_zero_states_and_blocks_boundaries() {
         std::cerr << "unexpected copy byte sizes\n";
         return 1;
     }
+
+    py::array_t<int> pair_states_2({3, 0}, {1, 2});
+    py::array_t<int> pair_blocks_2({0, 1}, {1, 2});
+    auto ret2 = clone_and_zero_states_and_blocks(states_ok, blocks_ok, pair_states_2, pair_blocks_2, empty_zero);
+
+    const auto &rel1_states = ret1.get<py::array_t<int>>(0);
+    const auto &rel1_blocks = ret1.get<py::array_t<int>>(1);
+    const auto &rel2_states = ret2.get<py::array_t<int>>(0);
+    const auto &rel2_blocks = ret2.get<py::array_t<int>>(1);
+    if (rel1_states.size() != 1 || rel1_states.data()[0] != 1 || rel1_blocks.size() != 1 || rel1_blocks.data()[0] != 2) {
+        std::cerr << "first clone_and_zero_states_and_blocks return was clobbered by second call!\n";
+        return 1;
+    }
+    if (rel2_states.size() != 1 || rel2_states.data()[0] != 3 || rel2_blocks.size() != 1 || rel2_blocks.data()[0] != 0) {
+        std::cerr << "second clone_and_zero_states_and_blocks return mismatch!\n";
+        return 1;
+    }
+    return 0;
+}
+
+struct TrackedOutput {
+    static inline int destroyed_count = 0;
+    int value = 0;
+    explicit TrackedOutput(int v) : value(v) {}
+    ~TrackedOutput() { ++destroyed_count; }
+};
+
+static int test_request_output_pool_ownership_and_destructor() {
+    // (a) RequestOutputPool::release negative cases: null, out-of-pool, misaligned, double-free, non-contiguous, 2D.
+    RequestOutputPool pool;
+    const uint64_t live_ptr = pool.allocate(
+        "req-pool", 4, 77, "", false, 64, -0.1f, 1.0f, -1.0f, std::vector<float>{}, std::vector<int>{}, 1, PromptLogprobs{});
+
+    // Null pointer -> FAIL_CLOSED.
+    py::array_t<uint64_t, py::array::c_style> null_arr(std::vector<uint64_t>{0}, {1});
+    expect_fail_closed("RequestOutputPool::release null ptr", [&] { pool.release(null_arr); });
+
+    // Out-of-pool pointer -> FAIL_CLOSED.
+    int stack_dummy = 123;
+    py::array_t<uint64_t, py::array::c_style> foreign_arr(
+        std::vector<uint64_t>{reinterpret_cast<uint64_t>(&stack_dummy)}, {1});
+    expect_fail_closed("RequestOutputPool::release out-of-pool ptr", [&] { pool.release(foreign_arr); });
+
+    // Misaligned pointer inside pool -> FAIL_CLOSED.
+    py::array_t<uint64_t, py::array::c_style> misaligned_arr(std::vector<uint64_t>{live_ptr + 1}, {1});
+    expect_fail_closed("RequestOutputPool::release misaligned ptr", [&] { pool.release(misaligned_arr); });
+
+    // Non-contiguous 1D NumPy array -> FAIL_CLOSED.
+    auto strided_ptrs = py::array_t<uint64_t, py::array::c_style>::make_strided(
+        std::vector<uint64_t>{live_ptr, 0}, {1}, {static_cast<py::ssize_t>(2 * sizeof(uint64_t))});
+    expect_fail_closed("RequestOutputPool::release non-contiguous array", [&] { pool.release(strided_ptrs); });
+
+    // 2D NumPy array -> FAIL_CLOSED.
+    py::array_t<uint64_t, py::array::c_style> arr_2d(std::vector<uint64_t>{live_ptr}, {1, 1});
+    expect_fail_closed("RequestOutputPool::release 2D array", [&] { pool.release(arr_2d); });
+
+    // Duplicate pointer in the same batch (atomic double-free) -> FAIL_CLOSED, slot stays live.
+    py::array_t<uint64_t, py::array::c_style> dup_batch(std::vector<uint64_t>{live_ptr, live_ptr}, {2});
+    expect_fail_closed("RequestOutputPool::release duplicate in batch", [&] { pool.release(dup_batch); });
+    if (pool.live_count() != 1) {
+        std::cerr << "expected live_count() == 1 after rejected duplicate batch, got " << pool.live_count() << "\n";
+        return 1;
+    }
+
+    // pybind_output.cpp validator accepts live ptr, rejects null/misaligned/foreign.
+    if (RequestOutputPool::validate_live_ptr_any_pool(live_ptr)->token_id != 77) {
+        std::cerr << "validate_live_ptr_any_pool failed on live ptr\n";
+        return 1;
+    }
+    expect_fail_closed("validate_live_ptr_any_pool null", [] { (void)RequestOutputPool::validate_live_ptr_any_pool(0); });
+    expect_fail_closed("validate_live_ptr_any_pool misaligned",
+        [&] { (void)RequestOutputPool::validate_live_ptr_any_pool(live_ptr + 1); });
+    expect_fail_closed("validate_live_ptr_any_pool foreign",
+        [&] { (void)RequestOutputPool::validate_live_ptr_any_pool(reinterpret_cast<uint64_t>(&stack_dummy)); });
+
+    // Valid release succeeds, followed by double-free & use-after-free -> FAIL_CLOSED.
+    py::array_t<uint64_t, py::array::c_style> valid_arr(std::vector<uint64_t>{live_ptr}, {1});
+    pool.release(valid_arr);
+    if (pool.live_count() != 0) {
+        std::cerr << "expected live_count() == 0 after release, got " << pool.live_count() << "\n";
+        return 1;
+    }
+    expect_fail_closed("RequestOutputPool::release double-free", [&] { pool.release(valid_arr); });
+    expect_fail_closed("validate_live_ptr_any_pool use-after-free",
+        [&] { (void)RequestOutputPool::validate_live_ptr_any_pool(live_ptr); });
+
+    // (b) ~BasicRequestOutputPool() destroys all still-live objects.
+    TrackedOutput::destroyed_count = 0;
+    {
+        BasicRequestOutputPool<TrackedOutput> tracked_pool;
+        uint64_t p1 = tracked_pool.allocate(10);
+        (void)tracked_pool.allocate(20);
+        (void)tracked_pool.allocate(30);
+        py::array_t<uint64_t, py::array::c_style> rel_one(std::vector<uint64_t>{p1}, {1});
+        tracked_pool.release(rel_one);
+        if (TrackedOutput::destroyed_count != 1 || tracked_pool.live_count() != 2) {
+            std::cerr << "unexpected destructor/live count before pool destruction\n";
+            return 1;
+        }
+    }
+    if (TrackedOutput::destroyed_count != 3) {
+        std::cerr << "expected ~RequestOutputPool() to destroy 2 remaining live objects (total 3), got "
+                  << TrackedOutput::destroyed_count << "\n";
+        return 1;
+    }
+    return 0;
+}
+
+struct TrackedPoolObj : public deepinfer::EnableObjectPool {
+    static inline int destroyed_count = 0;
+    int id = 0;
+    TrackedPoolObj(int v, bool pooled) : deepinfer::EnableObjectPool(pooled), id(v) {}
+    ~TrackedPoolObj() { ++destroyed_count; }
+};
+
+static int test_object_pool_py_object_guards() {
+    TrackedPoolObj::destroyed_count = 0;
+    deepinfer::ObjectPoolPyObject<TrackedPoolObj> pool_a;
+    deepinfer::ObjectPoolPyObject<TrackedPoolObj> pool_b;
+
+    py::object obj_a = pool_a.allocate(1);
+    py::object obj_b = pool_b.allocate(2);
+
+    // Foreign pooled object (allocated by pool_b, released to pool_a) -> FAIL_CLOSED.
+    py::iterable foreign_batch;
+    foreign_batch.items.push_back(obj_b);
+    expect_fail_closed("ObjectPoolPyObject::release foreign pooled object", [&] { pool_a.release(foreign_batch); });
+
+    // Non-pooled object (allocated_from_object_pool_ == false) is skipped safely.
+    TrackedPoolObj non_pooled(3, false);
+    py::iterable non_pooled_batch;
+    non_pooled_batch.items.push_back(py::cast(&non_pooled, py::return_value_policy::reference));
+    pool_a.release(non_pooled_batch);
+    if (TrackedPoolObj::destroyed_count != 0) {
+        std::cerr << "non-pooled object should not be destroyed by ObjectPoolPyObject::release\n";
+        return 1;
+    }
+
+    // Valid release succeeds once; second release (double-free) -> FAIL_CLOSED.
+    py::iterable batch_a;
+    batch_a.items.push_back(obj_a);
+    pool_a.release(batch_a);
+    if (TrackedPoolObj::destroyed_count != 1 || pool_a.live_count() != 0) {
+        std::cerr << "expected TrackedPoolObj destroyed_count == 1 after release\n";
+        return 1;
+    }
+    expect_fail_closed("ObjectPoolPyObject::release double-free", [&] { pool_a.release(batch_a); });
+
+    // Release obj_b cleanly and free raw allocations so ASan/LSan stays clean.
+    py::iterable batch_b;
+    batch_b.items.push_back(obj_b);
+    pool_b.release(batch_b);
+    ::operator delete(obj_a.cast<TrackedPoolObj *>());
+    ::operator delete(obj_b.cast<TrackedPoolObj *>());
+    return 0;
+}
+
+static int test_mtp_varlen_update_runtime_bounds() {
+    MTPVarlen mtp;
+
+    // 1. Empty curve -> FAIL_CLOSED.
+    expect_fail_closed("MTPVarlen::update_runtime empty curve", [&] { mtp.update_runtime(1, 4, 10.0, 1.0); });
+
+    mtp.set_decode_perf_curve({{1, 1.0f}, {4, 2.0f}, {8, 3.5f}});
+
+    // 2. graph_size <= 0 -> FAIL_CLOSED.
+    expect_fail_closed("MTPVarlen::update_runtime graph_size == 0", [&] { mtp.update_runtime(1, 0, 10.0, 1.0); });
+    expect_fail_closed("MTPVarlen::update_runtime graph_size < 0", [&] { mtp.update_runtime(1, -2, 10.0, 1.0); });
+
+    // 3. graph_size > max_curve -> FAIL_CLOSED.
+    expect_fail_closed("MTPVarlen::update_runtime graph_size > max_curve", [&] { mtp.update_runtime(1, 16, 10.0, 1.0); });
+
+    // 4. Positive control: valid graph_size within curve succeeds.
+    mtp.update_runtime(1, 1, 1.5, 0.2);
+    mtp.update_runtime(2, 4, 2.8, 0.3);
+    mtp.update_runtime(4, 8, 4.3, 0.4);
     return 0;
 }
 
@@ -1157,6 +1454,9 @@ int main() {
     if (test_build_request_outputs_boundaries() != 0) return 1;
     if (test_scheduler_process_outputs_and_fork_seq_boundaries() != 0) return 1;
     if (test_clone_and_zero_states_and_blocks_boundaries() != 0) return 1;
+    if (test_request_output_pool_ownership_and_destructor() != 0) return 1;
+    if (test_object_pool_py_object_guards() != 0) return 1;
+    if (test_mtp_varlen_update_runtime_bounds() != 0) return 1;
     return 0;
 }
 """
