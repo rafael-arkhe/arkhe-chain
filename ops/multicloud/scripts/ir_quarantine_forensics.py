@@ -985,6 +985,45 @@ def _verify_target_containment_entry(
                 )
             )
 
+    if context_prefix.startswith("additional_targets") and alert_meta is not None:
+        expected_tripwire = alert_meta.get("tripwire")
+        actual_tripwire = entry.get("tripwire")
+        if (
+            expected_tripwire is not None or actual_tripwire is not None
+        ) and actual_tripwire != expected_tripwire:
+            findings.append(
+                VerificationFinding(
+                    code=TRIPWIRE_MISMATCH_CODE,
+                    path=rel,
+                    message=(
+                        f"{context_prefix}Campo 'tripwire' em quarantine-plan.json "
+                        f"({actual_tripwire!r}) diverge de incident-metadata.json "
+                        f"({expected_tripwire!r})."
+                    ),
+                )
+            )
+
+    entry_path_prefix = f"{rel}:{context_prefix.rstrip(': ')}" if context_prefix else rel
+    target_entry = entry.get("target")
+    if isinstance(target_entry, dict):
+        _check_closed_keys(
+            target_entry,
+            QUARANTINE_TARGET_ALLOWED_KEYS,
+            f"{entry_path_prefix}:target",
+            findings,
+        )
+
+    raw_actions = entry.get("containment_actions")
+    if isinstance(raw_actions, list):
+        for action_idx, action_item in enumerate(raw_actions):
+            if isinstance(action_item, dict):
+                _check_closed_keys(
+                    action_item,
+                    QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS,
+                    f"{entry_path_prefix}:containment_actions[{action_idx}]",
+                    findings,
+                )
+
     requires_l5 = _requires_l5_alert_meta(alert_meta) or _requires_l5_alert_meta(entry)
 
     if alert_meta is not None:
