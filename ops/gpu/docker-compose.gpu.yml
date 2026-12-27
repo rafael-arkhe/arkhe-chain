@@ -17,10 +17,15 @@ services:
       - ALL
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,nosuid,nodev,size=2g
     environment:
       ARKHE_MODELS_DIR: /models
       ARKHE_OUTPUT_DIR: /output
+      TMPDIR: /tmp
+      TRITON_CACHE_DIR: /tmp/triton-cache
+      CUDA_CACHE_PATH: /tmp/nv-compute-cache
+      XDG_CACHE_HOME: /tmp/xdg-cache
+      XDG_CONFIG_HOME: /tmp/xdg-config
       NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       TORCH_NCCL_ASYNC_ERROR_HANDLING: "1"
