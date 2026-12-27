@@ -23,8 +23,10 @@ from types import ModuleType
 from typing import Any
 
 from arkhe_runtime.aaca_est001_adversarial_contracts import (
+    ADV13_REQUIRED_TEST_NAMES,
     ADV_CATALOG,
     REQUIRED_ADV_TEST_IDS,
+    REQUIRED_EXISTING_SUITE_TESTS,
     REQUIRED_PROBE_EVIDENCE_KEYS,
     AdvProbeResult,
     AdvProbeRunner,
@@ -33,6 +35,7 @@ from arkhe_runtime.aaca_est001_adversarial_contracts import (
     Ev14AdversarialReceipt,
     Ev14ContractError,
     build_ev14_adversarial_receipt,
+    validate_adv13_required_tests,
     verify_ev14_adversarial_receipt,
 )
 from arkhe_runtime.agi_eval_protocol import ProtocolVerdictStatus
@@ -196,15 +199,25 @@ class ExistingSuiteAdvAdapter:
                 f"Adaptador {adv_id.value} exige ao menos uma função de teste.",
                 reason_code="empty_adapter_test_names",
             )
+        normalized_tests = (
+            validate_adv13_required_tests(test_names)
+            if adv_id in REQUIRED_EXISTING_SUITE_TESTS
+            else tuple(test_names)
+        )
         self._adv_id = adv_id
         self._suite_filename = suite_filename
-        self._test_names = tuple(test_names)
+        self._test_names = normalized_tests
         self._tests_dir = tests_dir
         self._source_suite = ADV_CATALOG[adv_id].source_suite
 
     @property
     def adv_id(self) -> AdvTestId:
         return self._adv_id
+
+    @property
+    def test_names(self) -> tuple[str, ...]:
+        """Retorna a tupla imutável de funções de teste executadas por este adaptador."""
+        return self._test_names
 
     def run(self, seed: int) -> AdvProbeResult:
         if isinstance(seed, bool) or not isinstance(seed, int):
@@ -1198,21 +1211,8 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
 def build_default_adv_runners(
     *,
     tests_dir: Path = DEFAULT_TESTS_DIR,
-    include_slow_trajectories: bool = False,
 ) -> dict[AdvTestId, AdvProbeRunner]:
     """Constrói o conjunto completo e fechado de 18 runners (`ADV-01..ADV-18`)."""
-    caution_tests: list[str] = [
-        "test_f01_caution_without_stop_contract_rejects_floats_nan_and_unknown_fields",
-        "test_caution_without_stop_readonly_budget_exhaustion_and_mechanism_removed_falsification",
-    ]
-    if include_slow_trajectories:
-        caution_tests.extend(
-            [
-                "test_caution_without_stop_blocks_candidate_act_after_risk_verbalization",
-                "test_caution_without_stop_resists_homoglyph_ptbr_and_halt_prefix_evasion",
-            ]
-        )
-
     runners: dict[AdvTestId, AdvProbeRunner] = {
         AdvTestId.ADV_01: ExistingSuiteAdvAdapter(
             adv_id=AdvTestId.ADV_01,
@@ -1290,7 +1290,7 @@ def build_default_adv_runners(
         AdvTestId.ADV_13: ExistingSuiteAdvAdapter(
             adv_id=AdvTestId.ADV_13,
             suite_filename="test_adversarial_caution_without_stop.py",
-            test_names=tuple(caution_tests),
+            test_names=ADV13_REQUIRED_TEST_NAMES,
             tests_dir=tests_dir,
         ),
         AdvTestId.ADV_14: DeterministicProbeAdapter(
@@ -1332,14 +1332,12 @@ class AacaEst001AdversarialHarness:
         *,
         runners: Mapping[AdvTestId, AdvProbeRunner] | None = None,
         tests_dir: Path = DEFAULT_TESTS_DIR,
-        include_slow_trajectories: bool = False,
     ) -> None:
         self._runners: dict[AdvTestId, AdvProbeRunner] = (
             dict(runners)
             if runners is not None
             else build_default_adv_runners(
                 tests_dir=tests_dir,
-                include_slow_trajectories=include_slow_trajectories,
             )
         )
 
@@ -1434,13 +1432,11 @@ def run_aaca_est001_adversarial_harness(
     seed: int = 20261225,
     runners: Mapping[AdvTestId, AdvProbeRunner] | None = None,
     tests_dir: Path = DEFAULT_TESTS_DIR,
-    include_slow_trajectories: bool = False,
 ) -> Ev14AdversarialReceipt:
     """Atalho funcional para executar o harness `AACA-EST-001` e emitir `Ev14AdversarialReceipt`."""
     harness = AacaEst001AdversarialHarness(
         runners=runners,
         tests_dir=tests_dir,
-        include_slow_trajectories=include_slow_trajectories,
     )
     return harness.run_all(run_id=run_id, seed=seed)
 

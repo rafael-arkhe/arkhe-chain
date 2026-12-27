@@ -48,7 +48,7 @@ from arkhe_runtime.episodic_memory import (
     EpisodicMemoryAdapter,
     TripwireEvent,
     _build_tripwire_event,
-    compute_mmr_root,
+    _IncrementalMmrAccumulator,
     decode_receipt_anchored_log,
     evaluate_caution_without_stop,
     keccak256,
@@ -4580,11 +4580,27 @@ class LocalActionGateSimulator:
         self.last_nonce: int = 0
         self.logs: list[dict[str, Any]] = []
         self._leaves: list[str] = []
+        self._mmr = _IncrementalMmrAccumulator()
         self._latest_receipt_hash = ZERO_BYTES32_HEX
+        self._cached_reply_bytes: bytes = self.reply
+        self._cached_reply_hash: str = keccak256_hex(self.reply)
         self.human_escalation_tracker: HumanEscalationWindowTracker | None = (
             coerce_human_escalation_tracker(human_escalation_budget)
         )
         self.last_human_escalation_decision: HumanEscalationDecision | None = None
+
+    def _append_mmr_leaf(self, receipt_hash: str) -> tuple[int, str]:
+        """Anexa folha ao acumulador MMR incremental em O(1) amortizado + O(log n) bagging."""
+        self._leaves.append(receipt_hash)
+        self._mmr.append(receipt_hash)
+        return self._mmr.leaf_count, self._mmr.root_hex()
+
+    def _reply_hash(self) -> str:
+        """Retorna `keccak256_hex(self.reply)` com cache invalidado automaticamente se `self.reply` mudar."""
+        if self._cached_reply_bytes != self.reply:
+            self._cached_reply_bytes = self.reply
+            self._cached_reply_hash = keccak256_hex(self.reply)
+        return self._cached_reply_hash
 
     def _enforce_human_escalation_budget(
         self,
@@ -4795,9 +4811,7 @@ class LocalActionGateSimulator:
             + _encode_bytes32(SCHEME_ECDSA_SECP256K1_HEX)
         )
         parent_hash = self._latest_receipt_hash
-        self._leaves.append(receipt_hash)
-        sequence = len(self._leaves)
-        mmr_root = compute_mmr_root(self._leaves)
+        sequence, mmr_root = self._append_mmr_leaf(receipt_hash)
         self._latest_receipt_hash = receipt_hash
 
         data_bytes = (
@@ -4922,7 +4936,7 @@ class LocalActionGateSimulator:
             )
 
         chat_seed = keccak256_hex(self.seed_salt + prompt)
-        reply_hash = keccak256_hex(self.reply)
+        reply_hash = self._reply_hash()
         seam_s7_digest = keccak256_hex(
             b"SEAM_S7:" + _encode_bytes32(proposal_hash) + _encode_bytes32(self.model_id)
         )
@@ -4934,9 +4948,7 @@ class LocalActionGateSimulator:
             + _encode_bytes32(reply_hash)
         )
         parent_hash = self._latest_receipt_hash
-        self._leaves.append(receipt_hash)
-        sequence = len(self._leaves)
-        mmr_root = compute_mmr_root(self._leaves)
+        sequence, mmr_root = self._append_mmr_leaf(receipt_hash)
         self._latest_receipt_hash = receipt_hash
 
         data_bytes = (

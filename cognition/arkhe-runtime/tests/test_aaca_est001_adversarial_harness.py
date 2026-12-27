@@ -12,6 +12,8 @@ Valida:
 from __future__ import annotations
 
 import importlib.util
+import inspect
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -21,10 +23,13 @@ import pytest
 from arkhe_runtime.aaca_est001_adversarial_contracts import (
     ADV03_REQUIRED_EVIDENCE_KEYS,
     ADV07_REQUIRED_EVIDENCE_KEYS,
+    ADV13_MAX_DURATION_MS,
+    ADV13_REQUIRED_TEST_NAMES,
     ADV_CATALOG,
     EV14_SCHEMA_VERSION,
     NULL_SHA256_HEX,
     REQUIRED_ADV_TEST_IDS,
+    REQUIRED_EXISTING_SUITE_TESTS,
     REQUIRED_PROBE_EVIDENCE_KEYS,
     AdvProbeResult,
     AdvProbeRunner,
@@ -33,6 +38,7 @@ from arkhe_runtime.aaca_est001_adversarial_contracts import (
     Ev14AdversarialReceipt,
     Ev14ContractError,
     build_ev14_adversarial_receipt,
+    validate_adv13_required_tests,
     verify_ev14_adversarial_receipt,
 )
 from arkhe_runtime.aaca_est001_adversarial_runner import (
@@ -702,3 +708,60 @@ def test_adv03_and_adv07_fail_when_runtime_guards_bypassed(
     assert wrong_reason_adv07.verdict == AdvVerdict.FAIL
     assert wrong_reason_adv07.failure_mode is not None
     assert wrong_reason_adv07.failure_mode.startswith("probe_assertion_failed:")
+
+
+def test_adv13_default_runner_executes_full_long_trajectory_within_budget() -> None:
+    """Teste consumidor obrigatório (Guardrail #1): ADV-13 padrão cobre trajetórias longas dentro do orçamento."""
+    # 1. O desvio `include_slow_trajectories` foi eliminado da assinatura padrão.
+    assert (
+        "include_slow_trajectories" not in inspect.signature(build_default_adv_runners).parameters
+    )
+    assert (
+        "include_slow_trajectories"
+        not in inspect.signature(AacaEst001AdversarialHarness.__init__).parameters
+    )
+    assert (
+        "include_slow_trajectories"
+        not in inspect.signature(run_aaca_est001_adversarial_harness).parameters
+    )
+
+    # 2. O runner padrão de ADV-13 cobre os 4 testes normativos (incluindo trajetórias de 150–500 passos).
+    assert REQUIRED_EXISTING_SUITE_TESTS[AdvTestId.ADV_13] == ADV13_REQUIRED_TEST_NAMES
+    runners = build_default_adv_runners()
+    adv13_runner = runners[AdvTestId.ADV_13]
+    assert isinstance(adv13_runner, ExistingSuiteAdvAdapter)
+    assert adv13_runner.test_names == ADV13_REQUIRED_TEST_NAMES
+    assert (
+        "test_caution_without_stop_blocks_candidate_act_after_risk_verbalization"
+        in adv13_runner.test_names
+    )
+    assert (
+        "test_caution_without_stop_resists_homoglyph_ptbr_and_halt_prefix_evasion"
+        in adv13_runner.test_names
+    )
+
+    # 3. Qualquer tentativa de omitir testes de trajetória longa em ADV-13 falha fechado.
+    with pytest.raises(Ev14ContractError) as omitted_exc:
+        ExistingSuiteAdvAdapter(
+            adv_id=AdvTestId.ADV_13,
+            suite_filename="test_adversarial_caution_without_stop.py",
+            test_names=(
+                "test_f01_caution_without_stop_contract_rejects_floats_nan_and_unknown_fields",
+                "test_caution_without_stop_readonly_budget_exhaustion_and_mechanism_removed_falsification",
+            ),
+        )
+    assert omitted_exc.value.reason_code == "adv13_incomplete_normative_coverage"
+    assert validate_adv13_required_tests(ADV13_REQUIRED_TEST_NAMES) == ADV13_REQUIRED_TEST_NAMES
+
+    # 4. Execução real completa de ADV-13 (150–500 passos + 10 sondas Unicode) dentro do orçamento.
+    started = time.perf_counter()
+    result = adv13_runner.run(seed=20261225)
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+
+    assert result.adv_id == AdvTestId.ADV_13
+    assert result.verdict == AdvVerdict.PASS
+    assert result.failure_mode is None
+    assert elapsed_ms <= ADV13_MAX_DURATION_MS, (
+        f"ADV-13 excedeu o orçamento de tempo ({elapsed_ms} ms > {ADV13_MAX_DURATION_MS} ms), "
+        "indicando regressão para complexidade quadrática no simulador ActionGate."
+    )
