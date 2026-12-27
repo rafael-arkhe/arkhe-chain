@@ -18,7 +18,7 @@ namespace deepinfer::graph_timer {
  */
 template <typename T>
 inline T checked_handle(int64_t raw, const char *name) {
-    TORCH_CHECK(raw != 0, "FAIL_CLOSED: ", name, " handle must be non-null (got 0)");
+    TORCH_CHECK(raw != 0, "FAIL_CLOSED: ", (name != nullptr ? name : "unknown"), " handle must be non-null (got 0)");
     return reinterpret_cast<T>(raw);
 }
 
