@@ -169,13 +169,16 @@ def copy_bundle(tmp: str) -> Path:
 
 class TestOciosoReproBundle(unittest.TestCase):
     def test_real_bundle_passes_integrity_and_code_ref(self) -> None:
-        res = vb.verify_bundle(BUNDLE_DIR, check_repo_files=True)
+        res = vb.verify_bundle(BUNDLE_DIR, check_repo_files=False)
         self.assertEqual(res["status"], "PASS")
         self.assertGreaterEqual(int(res["manifest_files_checked"]), 11)
         self.assertEqual(
             res["payload_sha256"],
             "4dc62a8c0029ddfed1fb5b514c5c85031c3d069e920addb078a080d9e5876825",
         )
+        code_ref = verify_code_ref_against_git(BUNDLE_DIR, REPO_ROOT)
+        self.assertEqual(code_ref["battery_commit"], "b6b9a4655")
+        self.assertEqual(code_ref["files_checked"], 4)
 
     def test_negative_detects_code_ref_mismatch_against_battery_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
