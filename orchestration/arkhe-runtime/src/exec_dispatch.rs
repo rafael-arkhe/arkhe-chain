@@ -2709,19 +2709,21 @@ pub enum FilterLookupOutcome<V> {
     },
 }
 
-/// Filtro Bloom protegido por checksum BLAKE3 com detecção fail-closed de corrupção e
-/// fallback autoritativo obrigatório (`DB-ASI-I14` / `DB-T14b`).
+/// Filtro Bloom protegido por checksums BLAKE3 por bloco fixo de [`Self::BLOCK_BYTES`] bytes
+/// com detecção fail-closed de corrupção e fallback autoritativo obrigatório (`DB-ASI-I14` / `DB-T14b`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChecksummedBloomFilter {
     bit_len: usize,
     hash_count: u8,
     bits: Vec<u8>,
-    checksum: Digest32,
+    block_checksums: Vec<Digest32>,
 }
 
 impl ChecksummedBloomFilter {
-    /// Cria um novo filtro Bloom com checksum BLAKE3 válido.
-    pub fn new(bit_len: usize, hash_count: u8) -> Result<Self, String> {
+    /// Tamanho fixo de cada bloco de bits protegido por checksum BLAKE3 independente (64 bytes = 512 bits).
+    pub const BLOCK_BYTES: usize = 64;
+
+    fn validate_params(bit_len: usize, hash_count: u8) -> Result<(), String> {
         if bit_len == 0 || !bit_len.is_multiple_of(8) {
             return Err(format!(
                 "FAIL_CLOSED: {ERR_DB_ASI_FILTER_CORRUPTION}: bit_len ({bit_len}) deve ser múltiplo positivo de 8"
@@ -2732,22 +2734,78 @@ impl ChecksummedBloomFilter {
                 "FAIL_CLOSED: {ERR_DB_ASI_FILTER_CORRUPTION}: hash_count deve ser >= 1"
             ));
         }
+        Ok(())
+    }
+
+    /// Cria um novo filtro Bloom vazio com checksums BLAKE3 válidos por bloco.
+    pub fn new(bit_len: usize, hash_count: u8) -> Result<Self, String> {
+        Self::validate_params(bit_len, hash_count)?;
         let bits = vec![0u8; bit_len / 8];
-        let checksum = Self::compute_checksum(bit_len, hash_count, &bits);
+        let block_checksums = Self::compute_all_block_checksums(bit_len, hash_count, &bits);
         Ok(Self {
             bit_len,
             hash_count,
             bits,
-            checksum,
+            block_checksums,
         })
     }
 
-    fn compute_checksum(bit_len: usize, hash_count: u8, bits: &[u8]) -> Digest32 {
-        let mut material = Vec::with_capacity(8 + 1 + bits.len());
-        material.extend_from_slice(&(bit_len as u64).to_le_bytes());
-        material.push(hash_count);
-        material.extend_from_slice(bits);
-        Digest32::blake3(b"ARKHE:DB_ASI_I14:BLOOM_CHECKSUM:v1\0", &material)
+    /// Constrói um filtro Bloom em lote a partir de um iterador de chaves, particionando
+    /// o vetor de bits em blocos fixos de [`Self::BLOCK_BYTES`] bytes protegidos por checksum BLAKE3.
+    pub fn from_keys<'a, I>(bit_len: usize, hash_count: u8, keys: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let mut filter = Self::new(bit_len, hash_count)?;
+        for key in keys {
+            filter.insert(key);
+        }
+        Ok(filter)
+    }
+
+    /// Retorna a quantidade de blocos de até [`Self::BLOCK_BYTES`] bytes no vetor de bits.
+    pub fn block_count(&self) -> usize {
+        self.block_checksums.len()
+    }
+
+    fn block_range(bits_len: usize, block_idx: usize) -> (usize, usize) {
+        let start = block_idx.saturating_mul(Self::BLOCK_BYTES);
+        let end = start.saturating_add(Self::BLOCK_BYTES).min(bits_len);
+        (start, end)
+    }
+
+    fn compute_block_checksum(
+        bit_len: usize,
+        hash_count: u8,
+        block_idx: usize,
+        block_bytes: &[u8],
+    ) -> Digest32 {
+        debug_assert!(block_bytes.len() <= Self::BLOCK_BYTES);
+        let mut material = [0u8; 8 + 1 + 8 + Self::BLOCK_BYTES];
+        material[0..8].copy_from_slice(&(bit_len as u64).to_le_bytes());
+        material[8] = hash_count;
+        material[9..17].copy_from_slice(&(block_idx as u64).to_le_bytes());
+        let end = 17 + block_bytes.len();
+        material[17..end].copy_from_slice(block_bytes);
+        Digest32::blake3(
+            b"ARKHE:DB_ASI_I14:BLOOM_BLOCK_CHECKSUM:v1\0",
+            &material[..end],
+        )
+    }
+
+    fn compute_all_block_checksums(bit_len: usize, hash_count: u8, bits: &[u8]) -> Vec<Digest32> {
+        let block_count = bits.len().div_ceil(Self::BLOCK_BYTES);
+        let mut checksums = Vec::with_capacity(block_count);
+        for block_idx in 0..block_count {
+            let (start, end) = Self::block_range(bits.len(), block_idx);
+            checksums.push(Self::compute_block_checksum(
+                bit_len,
+                hash_count,
+                block_idx,
+                &bits[start..end],
+            ));
+        }
+        checksums
     }
 
     /// Retorna os índices de bits determinísticos associados à chave.
@@ -2773,23 +2831,54 @@ impl ChecksummedBloomFilter {
         positions
     }
 
-    /// Insere uma chave no filtro e atualiza atomicamente o checksum BLAKE3.
+    /// Insere uma chave no filtro e atualiza atomicamente os checksums BLAKE3 afetados.
     pub fn insert(&mut self, key: &str) {
         for pos in self.probe_positions(key) {
             self.bits[pos / 8] |= 1u8 << (pos % 8);
         }
-        self.checksum = Self::compute_checksum(self.bit_len, self.hash_count, &self.bits);
+        self.block_checksums =
+            Self::compute_all_block_checksums(self.bit_len, self.hash_count, &self.bits);
     }
 
-    /// Verifica a integridade do vetor de bits contra o checksum BLAKE3 armazenado.
-    pub fn verify_integrity(&self) -> Result<(), FilterCorruptionError> {
-        let actual = Self::compute_checksum(self.bit_len, self.hash_count, &self.bits);
-        if actual != self.checksum {
+    /// Verifica em `O(1)` a integridade de um único bloco de até [`Self::BLOCK_BYTES`] bytes
+    /// contra seu checksum BLAKE3 armazenado.
+    pub fn verify_block_integrity(&self, block_idx: usize) -> Result<(), FilterCorruptionError> {
+        let Some(&expected) = self.block_checksums.get(block_idx) else {
             return Err(FilterCorruptionError {
                 code: ERR_DB_ASI_FILTER_CORRUPTION,
-                expected_checksum: self.checksum.to_hex(),
+                expected_checksum: format!("block[{block_idx}]:in_bounds"),
+                actual_checksum: format!("block_count:{}", self.block_checksums.len()),
+            });
+        };
+        let (start, end) = Self::block_range(self.bits.len(), block_idx);
+        let actual = Self::compute_block_checksum(
+            self.bit_len,
+            self.hash_count,
+            block_idx,
+            &self.bits[start..end],
+        );
+        if actual != expected {
+            return Err(FilterCorruptionError {
+                code: ERR_DB_ASI_FILTER_CORRUPTION,
+                expected_checksum: expected.to_hex(),
                 actual_checksum: actual.to_hex(),
             });
+        }
+        Ok(())
+    }
+
+    /// Verifica a integridade completa de todos os blocos do vetor de bits para auditoria explícita.
+    pub fn verify_integrity(&self) -> Result<(), FilterCorruptionError> {
+        let expected_blocks = self.bits.len().div_ceil(Self::BLOCK_BYTES);
+        if self.block_checksums.len() != expected_blocks {
+            return Err(FilterCorruptionError {
+                code: ERR_DB_ASI_FILTER_CORRUPTION,
+                expected_checksum: format!("block_count:{expected_blocks}"),
+                actual_checksum: format!("block_count:{}", self.block_checksums.len()),
+            });
+        }
+        for block_idx in 0..expected_blocks {
+            self.verify_block_integrity(block_idx)?;
         }
         Ok(())
     }
