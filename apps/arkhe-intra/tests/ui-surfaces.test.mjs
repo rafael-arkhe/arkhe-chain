@@ -3862,8 +3862,8 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
   );
   assert.match(
     avalSrc,
-    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*\]\s*\)/,
-    'app/avaliacoes/page.tsx deve agregar overview, runs e roleplay via aggregateQueryPanelStates',
+    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*,\s*roleplayChain\s*\]\s*\)/,
+    'app/avaliacoes/page.tsx deve agregar overview, runs, roleplay e roleplayChain via aggregateQueryPanelStates',
   );
   assert.match(
     avalSrc,
@@ -4315,8 +4315,8 @@ test('test_avaliacoes_root_query_panel_state_aggregates_overview_runs_and_rolepl
   );
   assert.match(
     avalSrc,
-    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*\]\s*\)/,
-    'app/avaliacoes/page.tsx deve consolidar overview, runs e roleplay em rootQueryState',
+    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*,\s*roleplayChain\s*\]\s*\)/,
+    'app/avaliacoes/page.tsx deve consolidar overview, runs, roleplay e roleplayChain em rootQueryState',
   );
   assert.match(
     avalSrc,
