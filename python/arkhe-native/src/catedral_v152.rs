@@ -26,8 +26,9 @@ fn parse_non_negative_usize(value: i64, field: &str) -> PyResult<usize> {
             "{field} não pode ser negativo ({value})"
         )));
     }
-    usize::try_from(value)
-        .map_err(|_| PyValueError::new_err(format!("{field} fora do intervalo suportado ({value})")))
+    usize::try_from(value).map_err(|_| {
+        PyValueError::new_err(format!("{field} fora do intervalo suportado ({value})"))
+    })
 }
 
 #[pyfunction]

@@ -159,6 +159,7 @@ def test_domain_validation_rejects_negative_counts():
 
 def test_spectral_and_entropy_delegate_to_arkhe_native(monkeypatch):
     import arkhe_native
+
     from catedral_os.orchestration.v152.core import entropy as ent
 
     calls: list[str] = []
