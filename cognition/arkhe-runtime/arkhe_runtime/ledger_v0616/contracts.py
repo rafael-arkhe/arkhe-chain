@@ -38,6 +38,7 @@ ANCHOR_SIGN_DOMAIN = "AACA-ANCHOR-REGISTRY-v0.6.16"
 APPROVAL_SIGN_DOMAIN = "AACA-RECOVERY-APPROVAL-v0.6.16"
 NCA001_REPORT_SIGN_DOMAIN = "AACA-NCA001-GATE-REPORT-v0.6.17"
 PLATFORM_ATTESTATION_SIGN_DOMAIN = "AACA-PLATFORM-LOCK-ATTESTATION-v0.6.17"
+G12_APPROVAL_SIGN_DOMAIN = "AACA-G12-HOMOLOGATION-APPROVAL-v0.6.17"
 ADVERSARIAL_ATTESTATION_DOMAIN_TAG = "ARKHE_LEDGER_V0617_ADVERSARIAL_RESULTS_V1"
 
 ANCHOR_SCHEMA = "aaca-anchor-registry-v0.6.16"
@@ -55,6 +56,7 @@ ROTATION_FAULT_POINTS: frozenset[str] = frozenset(
     }
 )
 PLATFORM_ATTESTATION_SCHEMA = "aaca-platform-lock-attestation-v0.6.17"
+G12_APPROVAL_SCHEMA = "aaca-g12-homologation-approval-v0.6.17"
 ADVERSARIAL_ATTESTATION_SCHEMA = "aaca-adversarial-results-attestation-v0.6.17"
 PLATFORM_ATTESTATION_OS_NAMES: frozenset[str] = frozenset({"posix", "nt"})
 PLATFORM_ATTESTATION_KEYS: frozenset[str] = frozenset(
@@ -132,6 +134,9 @@ OPERATION_ROLES: dict[str, frozenset[str]] = {
     "SIGN_NCA001_REPORT": frozenset({"m4_gate", "anchor_authority"}),
     "SIGN_PLATFORM_ATTESTATION": frozenset({"m4_gate", "anchor_authority"}),
     "SIGN_ADVERSARIAL_RESULTS": frozenset({"m4_gate", "anchor_authority"}),
+    "SIGN_G12_APPROVAL": frozenset(
+        {"recovery_approver", "adjudicator", "m4_gate", "anchor_authority"}
+    ),
 }
 
 RETENTION_ENUM = frozenset({"REQUIRED", "NOT_RETAINED"})
@@ -1534,6 +1539,8 @@ __all__ = [
     "FaultRecoveryStatus",
     "FilesystemTypeDetectorProtocol",
     "FsTypeDetector",
+    "G12_APPROVAL_SCHEMA",
+    "G12_APPROVAL_SIGN_DOMAIN",
     "H173_H184_CHECK_IDS",
     "IntegrityError",
     "LedgerV0616Protocol",
