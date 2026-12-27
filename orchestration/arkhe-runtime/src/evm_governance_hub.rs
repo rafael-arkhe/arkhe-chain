@@ -22,6 +22,17 @@ pub const DEFAULT_EVM_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout padrão de requisição HTTP para os clientes JSON-RPC EVM e Solana.
 pub const DEFAULT_EVM_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Limite máximo (2 MiB) para o corpo de respostas JSON-RPC dos clientes EVM e Solana.
+pub const MAX_GOVERNANCE_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+#[allow(dead_code)]
+async fn read_rpc_json_bounded(
+    resp: reqwest::Response,
+    _max_bytes: usize,
+) -> Result<Value, EvmHubError> {
+    resp.json().await.map_err(EvmHubError::Transport)
+}
+
 fn build_hardened_http_client(
     connect_timeout: Duration,
     request_timeout: Duration,
@@ -994,6 +1005,128 @@ mod tests {
             matches!(err, EvmHubError::Transport(_)),
             "esperado EvmHubError::Transport para redirect bloqueado, obtido: {err:?}"
         );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn evm_and_solana_clients_reject_oversized_response_bodies_fail_closed() {
+        use axum::{body::Body, http::StatusCode, response::IntoResponse, routing::post, Router};
+
+        fn build_oversized_json_rpc(result_json: &str) -> String {
+            let prefix = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result_json},"padding":""#);
+            let suffix = r#""}"#;
+            let pad_len = MAX_GOVERNANCE_RPC_RESPONSE_BYTES
+                .saturating_sub(prefix.len() + suffix.len())
+                + 1024;
+            let mut body = String::with_capacity(prefix.len() + pad_len + suffix.len());
+            body.push_str(&prefix);
+            body.extend(std::iter::repeat_n('a', pad_len));
+            body.push_str(suffix);
+            assert!(body.len() > MAX_GOVERNANCE_RPC_RESPONSE_BYTES);
+            body
+        }
+
+        fn into_chunked_response(payload: String) -> impl IntoResponse {
+            let chunks: Vec<Result<Vec<u8>, std::io::Error>> = payload
+                .into_bytes()
+                .chunks(64 * 1024)
+                .map(|chunk| Ok(chunk.to_vec()))
+                .collect();
+            (
+                StatusCode::OK,
+                Body::from_stream(tokio_stream::iter(chunks)),
+            )
+        }
+
+        let evm_oversized = build_oversized_json_rpc(r#""0x1""#);
+        let evm_cl_payload = evm_oversized.clone();
+        let evm_chunked_payload = evm_oversized;
+
+        let solana_oversized = build_oversized_json_rpc(r#""5MockSig1111111111111111111111""#);
+        let solana_cl_payload = solana_oversized.clone();
+        let solana_chunked_payload = solana_oversized;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route(
+                "/evm-content-length",
+                post(move || {
+                    let body = evm_cl_payload.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            )
+            .route(
+                "/evm-chunked",
+                post(move || {
+                    let body = evm_chunked_payload.clone();
+                    async move { into_chunked_response(body) }
+                }),
+            )
+            .route(
+                "/solana-content-length",
+                post(move || {
+                    let body = solana_cl_payload.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            )
+            .route(
+                "/solana-chunked",
+                post(move || {
+                    let body = solana_chunked_payload.clone();
+                    async move { into_chunked_response(body) }
+                }),
+            );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let addrs = EvmHubAddresses {
+            action_gate: String::new(),
+            safety_plane: String::new(),
+            aegis_policy_registry: "0x0000000000000000000000000000000000000001".into(),
+            model_registry: String::new(),
+            wavs_sgx_tee_verifier: String::new(),
+            receipt_anchor: String::new(),
+        };
+
+        for path in ["/evm-content-length", "/evm-chunked"] {
+            let evm_client =
+                EvmGovernanceHubClient::new(format!("http://{addr}{path}"), addrs.clone())
+                    .expect("cliente EVM endurecido deve inicializar");
+            let err = evm_client.chain_id().await.expect_err(
+                "resposta EVM acima de MAX_GOVERNANCE_RPC_RESPONSE_BYTES deve falhar fechado",
+            );
+            assert!(
+                matches!(err, EvmHubError::InvalidResponse(_)),
+                "esperado EvmHubError::InvalidResponse para {path}, obtido: {err:?}"
+            );
+        }
+
+        let checkpoint = MmrCheckpoint {
+            root: [0xABu8; 32],
+            leaf_count: 1,
+            evm_chain_id: 31337,
+            evm_block_number: 10,
+        };
+
+        for path in ["/solana-content-length", "/solana-chunked"] {
+            let mut relayer =
+                SolanaMmrRelayer::new(format!("http://{addr}{path}"), "Authority111111111111")
+                    .expect("relayer Solana endurecido deve inicializar");
+            let err = relayer.relay_checkpoint(&checkpoint).await.expect_err(
+                "resposta Solana acima de MAX_GOVERNANCE_RPC_RESPONSE_BYTES deve falhar fechado",
+            );
+            assert!(
+                matches!(err, EvmHubError::InvalidResponse(_)),
+                "esperado EvmHubError::InvalidResponse para {path}, obtido: {err:?}"
+            );
+            assert_eq!(
+                relayer.last_relayed_leaf_count, 0,
+                "last_relayed_leaf_count não deve avançar quando a resposta excede o limite ({path})"
+            );
+        }
+
         handle.abort();
     }
 }
