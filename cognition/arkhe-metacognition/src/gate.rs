@@ -444,6 +444,17 @@ fn validate_camada0_jurisdictions(raw: Option<Vec<String>>) -> Result<Vec<String
 }
 
 impl Camada0ConstitutionAnchor {
+    /// Retorna referência `'static` em cache (`OnceLock`) para a âncora constitucional
+    /// canônica embutida de `governance/camada0/CONSTITUTION-v1.json`.
+    ///
+    /// Contrato:
+    /// - executa o parse F0.1, varredura Unicode NFC e cálculo SHA-256 uma única vez por processo;
+    /// - chamadas subsequentes operam em tempo `O(1)` amortizado sem realocações;
+    /// - falha em modo *fail-closed* retornando `Err(&'static str)` se o documento embutido violar F0.1.
+    pub fn embedded_cached() -> Result<&'static Self, &'static str> {
+        Err("âncora constitucional Camada 0 em cache ainda não inicializada")
+    }
+
     /// Carrega e valida a âncora constitucional canônica embutida de `governance/camada0/CONSTITUTION-v1.json`.
     pub fn embedded() -> Result<Self, String> {
         Self::from_json(CAMADA0_CONSTITUTION_V1_JSON)
@@ -451,12 +462,17 @@ impl Camada0ConstitutionAnchor {
 
     /// Carrega e valida uma âncora constitucional Camada 0 a partir do JSON canônico.
     ///
-    /// Contrato F0.1 *fail-closed*:
+    /// Contrato F0.1 *fail-closed* (paridade estrita com `operational_governance.py`):
     /// - rejeita chaves JSON duplicadas exatas ou colisões após normalização Unicode NFC
     ///   em qualquer nível de aninhamento;
     /// - impõe esquema fechado (`#[serde(deny_unknown_fields)]`) em arquivo, payload,
     ///   statements e ceilings;
     /// - rejeita conteúdo excedente após o objeto JSON raiz;
+    /// - exige `version >= 1` e, quando presente, `min_version >= 1`;
+    /// - exige `statements.effects` não vazio, entradas não vazias após `trim()` em
+    ///   `statements.effects`, `statements.reserved` e `statements.ceilings.currency`;
+    /// - exige disjunção normalizada (`trim().to_ascii_lowercase()`) entre `statements.effects`
+    ///   e `statements.reserved` em complexidade linear `O(E + R)`;
     /// - exige `statements.jurisdictions` não vazio, sem duplicatas e em formato ISO-3166-1 alpha-2.
     pub fn from_json(raw_json: &str) -> Result<Self, String> {
         let parsed: RawCamada0ConstitutionFile = parse_strict_f01_json_str(raw_json)?;

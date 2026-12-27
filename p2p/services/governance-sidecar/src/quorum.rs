@@ -987,6 +987,10 @@ impl GovernanceEngine {
     /// dedicated `arkhe_metacognition::MetacognitiveGate` in `Strict` mode, verifies mandatory
     /// `RsiEvidenceBundle`, optional `ConstitutionalUpdatePackage`, and authority-owned Lean
     /// step-delta bounds, logs to `AuditLedger`, and returns a signed lease.
+    ///
+    /// Contrato *fail-closed* de âncora Camada 0:
+    /// - falha ao carregar a âncora constitucional embutida retorna `Err(GovernanceError::InvalidPolicy(...))`;
+    /// - nunca grava `constitution_sha256: null` no `AuditLedger`.
     pub fn evaluate_promotion(
         &mut self,
         req: PromotionRequest,
@@ -1429,6 +1433,10 @@ impl GovernanceEngine {
 
     /// Avalia uma proposta de atualização de pesos aplicando MG-1 a MG-7 no portão
     /// isolado do sidecar e persiste a decisão no `AuditLedger` encadeado por hash.
+    ///
+    /// Contrato *fail-closed* de âncora Camada 0:
+    /// - falha ao carregar a âncora constitucional embutida retorna `Err(GovernanceError::InvalidPolicy(...))`;
+    /// - nunca grava `constitution_sha256: null` no `AuditLedger`.
     pub fn evaluate_weight_proposal(
         &mut self,
         runtime_id: &str,
