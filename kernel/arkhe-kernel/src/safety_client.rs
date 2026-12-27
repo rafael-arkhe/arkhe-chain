@@ -30,15 +30,33 @@ pub const MAX_SAFETY_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 /// Consome no máximo `max_bytes + 1` bytes do leitor e exige `bytes_read > 0`,
 /// `bytes_read <= max_bytes` e terminador `'\n'`.
 #[cfg(unix)]
-#[allow(dead_code)]
 pub(crate) async fn read_bounded_ipc_line_async<R>(
-    _reader: R,
-    _max_bytes: usize,
+    reader: R,
+    max_bytes: usize,
 ) -> Result<String, SafetyClientError>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    unimplemented!("read_bounded_ipc_line_async: contrato pendente de implementação")
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let mut limited = BufReader::new(reader.take(max_bytes.saturating_add(1) as u64));
+    let mut line = String::new();
+    let bytes_read = limited.read_line(&mut line).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            SafetyClientError::InvalidResponse(e.to_string())
+        } else {
+            SafetyClientError::Transport(e.to_string())
+        }
+    })?;
+    if bytes_read == 0 {
+        return Err(SafetyClientError::InvalidResponse("empty_response".into()));
+    }
+    if bytes_read > max_bytes || !line.ends_with('\n') {
+        return Err(SafetyClientError::InvalidResponse(format!(
+            "resposta IPC excede o limite de {max_bytes} bytes ou não possui delimitador '\\n'"
+        )));
+    }
+    Ok(line)
 }
 
 /// Lê uma linha JSON IPC de forma síncrona com limite estrito de `max_bytes` bytes (fail-closed).
@@ -46,15 +64,38 @@ where
 /// Consome no máximo `max_bytes + 1` bytes do leitor e exige `bytes_read > 0`,
 /// `bytes_read <= max_bytes` e terminador `'\n'`.
 #[cfg(unix)]
-#[allow(dead_code)]
 pub(crate) fn read_bounded_ipc_line_sync<R>(
-    _reader: R,
-    _max_bytes: usize,
+    reader: R,
+    max_bytes: usize,
 ) -> Result<String, SafetyClientError>
 where
     R: std::io::Read,
 {
-    unimplemented!("read_bounded_ipc_line_sync: contrato pendente de implementação")
+    use std::io::{BufRead, BufReader};
+
+    let mut limited = BufReader::new(reader.take(max_bytes.saturating_add(1) as u64));
+    let mut line = String::new();
+    let bytes_read = limited.read_line(&mut line).map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) {
+            SafetyClientError::Timeout
+        } else if e.kind() == std::io::ErrorKind::InvalidData {
+            SafetyClientError::InvalidResponse(e.to_string())
+        } else {
+            SafetyClientError::Transport(e.to_string())
+        }
+    })?;
+    if bytes_read == 0 {
+        return Err(SafetyClientError::InvalidResponse("empty_response".into()));
+    }
+    if bytes_read > max_bytes || !line.ends_with('\n') {
+        return Err(SafetyClientError::InvalidResponse(format!(
+            "resposta IPC excede o limite de {max_bytes} bytes ou não possui delimitador '\\n'"
+        )));
+    }
+    Ok(line)
 }
 
 /// Backwards-compatible alias for the canonical Ed25519 + BLAKE3 hash-chained receipt.
@@ -338,7 +379,7 @@ impl UnixSocketCapabilityChecker {
 
         #[cfg(unix)]
         {
-            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::io::AsyncWriteExt;
             use tokio::net::UnixStream;
 
             let socket_path = self.socket_path().ok_or(SafetyClientError::Unconfigured)?;
@@ -353,15 +394,8 @@ impl UnixSocketCapabilityChecker {
                     .write_all(&payload)
                     .await
                     .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                let read = reader
-                    .read_line(&mut line)
-                    .await
-                    .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
-                if read == 0 {
-                    return Err(SafetyClientError::InvalidResponse("empty_response".into()));
-                }
+                let line =
+                    read_bounded_ipc_line_async(stream, MAX_SAFETY_IPC_RESPONSE_BYTES).await?;
                 decode_json_line::<CanonicalSafetyResponse>(&line)
                     .map_err(|e| SafetyClientError::InvalidResponse(e.to_string()))
             };
@@ -384,7 +418,7 @@ impl UnixSocketCapabilityChecker {
 
         #[cfg(unix)]
         {
-            use std::io::{BufRead, BufReader, Write};
+            use std::io::Write;
             use std::os::unix::net::UnixStream;
 
             let socket_path = self.socket_path().ok_or(SafetyClientError::Unconfigured)?;
@@ -406,21 +440,7 @@ impl UnixSocketCapabilityChecker {
                 .flush()
                 .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
 
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            let read = reader.read_line(&mut line).map_err(|e| {
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) {
-                    SafetyClientError::Timeout
-                } else {
-                    SafetyClientError::Transport(e.to_string())
-                }
-            })?;
-            if read == 0 {
-                return Err(SafetyClientError::InvalidResponse("empty_response".into()));
-            }
+            let line = read_bounded_ipc_line_sync(stream, MAX_SAFETY_IPC_RESPONSE_BYTES)?;
             decode_json_line::<CanonicalSafetyResponse>(&line)
                 .map_err(|e| SafetyClientError::InvalidResponse(e.to_string()))
         }
