@@ -6,10 +6,12 @@ pub mod actuators;
 pub mod barrier;
 pub mod cia402;
 pub mod ipc;
+pub mod kinematics;
 pub mod ring;
 pub mod sdo;
 pub mod sim_to_real;
 pub mod telemetry;
+pub mod urdf;
 
 pub use actuators::{
     ActuatorGroup, ActuatorMap, JointCommand, JointFeedback, JointId, JointLimits, JointSpec,
@@ -28,6 +30,11 @@ pub use ipc::{
     decode_ethercat_ipc_json, AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse,
     PreemptionSummary, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
+pub use kinematics::{
+    CollisionEnvelope, CollisionGeometry, HumanoidModelValidator, InertiaTensor, InertialSpec,
+    JointKinematicSpec, KinematicJointType, KinematicModel33Dof, LinkSpec, ModelValidationError,
+    CANONICAL_LINK_COUNT, CANONICAL_MODEL_NAME, CANONICAL_ROOT_LINK, LIMIT_PARITY_EPSILON,
+};
 pub use ring::{
     reconcile_domain_ring_cycle, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle,
     reconcile_ring_cycle, DualRingCycleReport, DualRingTransport, GroupRingCycleReport, PortId,
@@ -45,7 +52,37 @@ pub use sim_to_real::{
     SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
 };
 pub use telemetry::{
-    encode_transport_kind, BusTelemetrySnapshot, NonBlockingBusMailbox, RtTelemetryState,
-    TelemetrySeqlock, EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES,
+    encode_transport_kind, BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter,
+    McapChannelSchema, McapReplayError, McapReplaySummary, NonBlockingBusMailbox,
+    ReadOnlyRos2Bridge, RoboticsTelemetryFrame, Ros2BridgeDirection, Ros2BridgeError,
+    Ros2BridgeMetrics, Ros2PublishedMessage, Ros2ReadOnlySink, RtTelemetryState, TelemetrySeqlock,
+    DEFAULT_FOXGLOVE_SCHEMA_NAME, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EVIDENCE_RING_CAPACITY,
+    MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES, MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
     NOMINAL_CYCLE_PERIOD_US,
 };
+pub use urdf::{
+    export_humanoid_33dof_actuator_map_json, export_humanoid_33dof_urdf, KinematicExportConfig,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn exported_urdf_is_byte_identical_to_checked_in_model() {
+        let generated = export_humanoid_33dof_urdf(&KinematicExportConfig::default());
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/humanoid/models/humanoid_33dof.urdf");
+        let checked_in = std::fs::read_to_string(&model_path).unwrap_or_else(|err| {
+            panic!(
+                "modelo URDF canônico ausente ou ilegível em {}: {err}",
+                model_path.display()
+            )
+        });
+        assert_eq!(
+            generated, checked_in,
+            "docs/humanoid/models/humanoid_33dof.urdf divergiu de export_humanoid_33dof_urdf()"
+        );
+    }
+}

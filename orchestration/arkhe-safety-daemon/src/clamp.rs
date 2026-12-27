@@ -215,35 +215,46 @@ pub fn evaluate_actuator_command(
     }
 }
 
+/// Constrói o mapa canônico de limites das 33 juntas humanóides a partir de
+/// `arkhe_ethercat_types::ActuatorMap::humanoid_33dof()`, eliminando deriva
+/// entre o daemon de segurança e o modelo cinemático URDF.
+pub fn canonical_humanoid_33dof_limits() -> HashMap<String, JointLimits> {
+    let map = arkhe_ethercat_types::ActuatorMap::humanoid_33dof();
+    map.specs()
+        .iter()
+        .map(|spec| {
+            let joint_id = spec.id.name().to_string();
+            (
+                joint_id.clone(),
+                JointLimits {
+                    joint_id,
+                    max_torque_nm: f64::from(spec.limits.max_torque_nm),
+                    max_velocity_rad_s: f64::from(spec.limits.max_velocity_rad_s),
+                    min_position_rad: f64::from(spec.limits.min_position_rad),
+                    max_position_rad: f64::from(spec.limits.max_position_rad),
+                },
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arkhe_ethercat_types::JointId;
     use ed25519_dalek::{Signer, SigningKey};
-
-    fn default_limits() -> HashMap<String, JointLimits> {
-        let mut m = HashMap::new();
-        m.insert(
-            "hip_left".into(),
-            JointLimits {
-                joint_id: "hip_left".into(),
-                max_torque_nm: 45.0,
-                max_velocity_rad_s: 6.0,
-                min_position_rad: -1.5,
-                max_position_rad: 1.5,
-            },
-        );
-        m
-    }
 
     #[test]
     fn clamps_over_torque_even_when_token_is_missing_or_invalid() {
-        let limits = default_limits();
+        let limits = canonical_humanoid_33dof_limits();
+        let joint = JointId::LeftHipPitch;
+        let expected = &limits[joint.name()];
         let key = SigningKey::from_bytes(&[7u8; 32]);
         let vk = key.verifying_key();
 
         for token in [None, Some("not-hex".into()), Some("00".repeat(64))] {
             let cmd = ActuatorCommand {
-                joint_id: "hip_left".into(),
+                joint_id: joint.name().into(),
                 torque_nm: 250.0,
                 velocity_rad_s: -20.0,
                 position_rad: 5.0,
@@ -252,9 +263,9 @@ mod tests {
             };
             let eval = evaluate_actuator_command(&cmd, &limits, Some(&vk), EStopState::Nominal);
             assert!(eval.pre_token_clamp_applied);
-            assert_eq!(eval.clamped.torque_nm, 45.0);
-            assert_eq!(eval.clamped.velocity_rad_s, -6.0);
-            assert_eq!(eval.clamped.position_rad, 1.5);
+            assert_eq!(eval.clamped.torque_nm, expected.max_torque_nm);
+            assert_eq!(eval.clamped.velocity_rad_s, -expected.max_velocity_rad_s);
+            assert_eq!(eval.clamped.position_rad, expected.max_position_rad);
             assert!(eval.clamped.torque_clamped);
             assert!(!eval.released_to_wbc);
             assert_eq!(eval.applied_torque_nm, 0.0);
@@ -263,13 +274,15 @@ mod tests {
 
     #[test]
     fn valid_token_releases_clamped_command_in_nominal_state() {
-        let limits = default_limits();
+        let limits = canonical_humanoid_33dof_limits();
+        let joint = JointId::LeftHipPitch;
+        let expected = &limits[joint.name()];
         let key = SigningKey::from_bytes(&[9u8; 32]);
         let vk = key.verifying_key();
 
         let mut cmd = ActuatorCommand {
-            joint_id: "hip_left".into(),
-            torque_nm: 120.0,
+            joint_id: joint.name().into(),
+            torque_nm: 220.0,
             velocity_rad_s: 3.0,
             position_rad: 0.5,
             payload_nonce: 42,
@@ -282,14 +295,14 @@ mod tests {
         assert!(eval.pre_token_clamp_applied);
         assert_eq!(eval.token_verdict, TokenVerdict::Valid);
         assert!(eval.released_to_wbc);
-        assert_eq!(eval.applied_torque_nm, 45.0);
+        assert_eq!(eval.applied_torque_nm, expected.max_torque_nm);
     }
 
     #[test]
     fn nan_or_inf_command_fails_closed() {
-        let limits = default_limits();
+        let limits = canonical_humanoid_33dof_limits();
         let cmd = ActuatorCommand {
-            joint_id: "hip_left".into(),
+            joint_id: JointId::LeftHipPitch.name().into(),
             torque_nm: f64::NAN,
             velocity_rad_s: f64::INFINITY,
             position_rad: 0.0,

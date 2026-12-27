@@ -14,10 +14,11 @@
 use arkhe_core::decision::Decision;
 use arkhe_core::work::WorkIntent;
 use arkhe_core::Digest32;
+use arkhe_ethercat_bus::sim_to_real::SimToRealHarness;
 use arkhe_ethercat_bus::{
     ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, JointCommand, JointId,
     MujocoCpuBaselineBackend, OperationMode, PhysicsEngineKind, SceneDescriptor, SimContractError,
-    SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput, SimToRealHarness, DOF_COUNT,
+    SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput, DOF_COUNT,
     SIM_CONTROL_BUDGET_US,
 };
 use arkhe_governance::event_policy::{Resolution, RuleAction};
