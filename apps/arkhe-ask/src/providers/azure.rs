@@ -10,6 +10,9 @@
 //! claims — an unverifiable answer is not returned.
 
 use crate::pipeline::{GeneratedAnswer, LlmProvider, StoredChunk};
+use crate::providers::local_serving::{
+    validate_no_tool_calls, validate_openai_finish_reason, validate_prompt_budget,
+};
 use arkhe_rag::ncm_harness::ClaimData;
 use async_trait::async_trait;
 use reqwest::Client;
@@ -62,7 +65,6 @@ struct ChatResponse {
 
 #[derive(Deserialize)]
 struct Choice {
-    #[allow(dead_code)]
     finish_reason: Option<String>,
     message: ResponseMessage,
 }
@@ -70,7 +72,6 @@ struct Choice {
 #[derive(Deserialize)]
 struct ResponseMessage {
     content: Option<String>,
-    #[allow(dead_code)]
     tool_calls: Option<serde_json::Value>,
 }
 
@@ -206,7 +207,7 @@ impl AzureOpenAiProvider {
             return Err(format!("upstream status {status}"));
         }
         let raw = crate::custody_client::read_bounded_body(resp, MAX_AZURE_RESPONSE_BYTES).await?;
-        serde_json::from_slice(&raw).map_err(|e| format!("parse: {e}"))
+        arkhe_rag::from_strict_json_slice(&raw).map_err(|e| format!("parse: {e}"))
     }
 }
 
@@ -222,6 +223,13 @@ impl LlmProvider for AzureOpenAiProvider {
                       [{\"text\": string, \"evidence_id\": string}]}. Every claim must cite one of \
                       the provided chunk ids. Use only facts present in the context.";
         let user = format!("Context:\n{context}\n\nQuestion: {query}");
+        validate_prompt_budget(
+            "azure-openai",
+            system,
+            &user,
+            self.max_output_tokens,
+            self.max_context_tokens,
+        )?;
         let body = ChatRequest {
             messages: vec![
                 Message {
@@ -240,16 +248,17 @@ impl LlmProvider for AzureOpenAiProvider {
             },
         };
         let parsed: ChatResponse = self.post_json(&self.url("chat/completions"), &body).await?;
-        let content = parsed
-            .choices
-            .into_iter()
-            .next()
-            .ok_or("no choices")?
+        let choice = parsed.choices.into_iter().next().ok_or("no choices")?;
+        validate_openai_finish_reason("azure-openai", choice.finish_reason.as_deref())?;
+        validate_no_tool_calls("azure-openai", choice.message.tool_calls.as_ref())?;
+        let content = choice
             .message
             .content
-            .unwrap_or_default();
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "azure-openai: message.content ausente ou vazio".to_string())?;
         let answer: AnswerJson =
-            arkhe_rag::from_strict_json_str(&content).map_err(|e| format!("answer json: {e}"))?;
+            arkhe_rag::from_strict_json_str(content).map_err(|e| format!("answer json: {e}"))?;
         if answer.claims.is_empty() {
             return Err("model returned no claims; refusing unverifiable answer".into());
         }
