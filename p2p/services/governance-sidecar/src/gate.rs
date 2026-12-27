@@ -699,7 +699,7 @@ pub(crate) fn verify_evidence_claim_bindings(
             }
             "constraint_outcomes" => {
                 let expected_map: BTreeMap<String, VerificationOutcome> =
-                    serde_json::from_str(&tag[1]).map_err(|err| {
+                    arkhe_core::from_strict_json_slice(tag[1].as_bytes()).map_err(|err| {
                         format!("Tag constraint_outcomes JSON inválida em nostr_event.tags: {err}")
                     })?;
                 if &expected_map != constraint_outcomes {
@@ -881,5 +881,50 @@ mod tests {
         let d_fail = gate.enforce(&profile, &failing, None);
         assert!(!d_fail.allowed);
         assert_eq!(d_fail.action, GateAction::Rollback);
+    }
+
+    #[test]
+    fn test_nostr_constraint_outcomes_tag_rejects_duplicate_and_nfc_keys() {
+        let profile = MetacognitiveProfile {
+            metacognitive_accuracy: VerificationOutcome::Pass,
+            error_recovery: VerificationOutcome::Pass,
+        };
+        let mut constraints = BTreeMap::new();
+        constraints.insert("inv".to_string(), VerificationOutcome::Pass);
+
+        // Chave duplicada explícita: parser permissivo sobrescreveria "fail" por "pass".
+        let mut dup_bundle = make_valid_bundle();
+        dup_bundle.nostr_event.tags.push(vec![
+            "constraint_outcomes".to_string(),
+            r#"{"inv":"fail","inv":"pass"}"#.to_string(),
+        ]);
+        let dup_err = verify_evidence_claim_bindings(&dup_bundle, None, &profile, &constraints)
+            .expect_err("tag constraint_outcomes com chave duplicada deve ser rejeitada");
+        assert!(
+            dup_err.contains("Tag constraint_outcomes JSON inválida"),
+            "erro inesperado para chave duplicada: {dup_err}"
+        );
+
+        // Chave duplicada via escape Unicode (\u0076 == 'v').
+        let mut escaped_dup_bundle = make_valid_bundle();
+        escaped_dup_bundle.nostr_event.tags.push(vec![
+            "constraint_outcomes".to_string(),
+            r#"{"inv":"fail","in\u0076":"pass"}"#.to_string(),
+        ]);
+        assert!(
+            verify_evidence_claim_bindings(&escaped_dup_bundle, None, &profile, &constraints)
+                .is_err(),
+            "tag constraint_outcomes com chave duplicada via escape Unicode deve ser rejeitada"
+        );
+
+        // Controle positivo: mapa único e consistente continua sendo aceito.
+        let mut valid_bundle = make_valid_bundle();
+        valid_bundle.nostr_event.tags.push(vec![
+            "constraint_outcomes".to_string(),
+            r#"{"inv":"pass"}"#.to_string(),
+        ]);
+        assert!(
+            verify_evidence_claim_bindings(&valid_bundle, None, &profile, &constraints).is_ok()
+        );
     }
 }
