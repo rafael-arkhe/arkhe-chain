@@ -20,6 +20,7 @@ pub enum VerificationOutcome {
 /// Metacognitive profile submitted by a client runtime,
 /// matching `agi_core.metacognition.interrupt.MetacognitiveProfile`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MetacognitiveProfile {
     pub metacognitive_accuracy: VerificationOutcome,
     pub error_recovery: VerificationOutcome,
@@ -27,6 +28,7 @@ pub struct MetacognitiveProfile {
 
 /// Interrupt signal produced by `InterruptAuthority`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InterruptSignal {
     pub requires_interrupt: bool,
     pub reason: String,
@@ -54,6 +56,7 @@ impl GateAction {
 
 /// Teleological verdict aggregated from discrete MTF constraint outcomes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TeleologicalVerdict {
     pub veto: bool,
     pub reason: String,
@@ -878,5 +881,27 @@ mod tests {
         let d_fail = gate.enforce(&profile, &failing, None);
         assert!(!d_fail.allowed);
         assert_eq!(d_fail.action, GateAction::Rollback);
+    }
+
+    #[test]
+    fn test_nested_gate_structs_deny_unknown_fields() {
+        let profile_unknown =
+            r#"{"metacognitive_accuracy":"pass","error_recovery":"pass","extra_field":1}"#;
+        assert!(
+            serde_json::from_str::<MetacognitiveProfile>(profile_unknown).is_err(),
+            "MetacognitiveProfile deve rejeitar campos desconhecidos"
+        );
+
+        let signal_unknown = r#"{"requires_interrupt":false,"reason":"ok","suggested_action":"continue","extra_field":true}"#;
+        assert!(
+            serde_json::from_str::<InterruptSignal>(signal_unknown).is_err(),
+            "InterruptSignal deve rejeitar campos desconhecidos"
+        );
+
+        let verdict_unknown = r#"{"veto":false,"reason":"ok","outcome":"pass","outcomes":{"safety":"pass"},"extra_field":"x"}"#;
+        assert!(
+            serde_json::from_str::<TeleologicalVerdict>(verdict_unknown).is_err(),
+            "TeleologicalVerdict deve rejeitar campos desconhecidos"
+        );
     }
 }
