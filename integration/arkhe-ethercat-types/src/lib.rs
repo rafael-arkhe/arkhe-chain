@@ -9,6 +9,7 @@ pub mod ipc;
 pub mod ring;
 pub mod sdo;
 pub mod telemetry;
+pub mod urdf;
 
 pub use actuators::{
     ActuatorGroup, ActuatorMap, JointCommand, JointFeedback, JointId, JointLimits, JointSpec,
@@ -47,3 +48,29 @@ pub use telemetry::{
     MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES, MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
     NOMINAL_CYCLE_PERIOD_US,
 };
+pub use urdf::{
+    export_humanoid_33dof_actuator_map_json, export_humanoid_33dof_urdf, KinematicExportConfig,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn exported_urdf_is_byte_identical_to_checked_in_model() {
+        let generated = export_humanoid_33dof_urdf(&KinematicExportConfig::default());
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/humanoid/models/humanoid_33dof.urdf");
+        let checked_in = std::fs::read_to_string(&model_path).unwrap_or_else(|err| {
+            panic!(
+                "modelo URDF canônico ausente ou ilegível em {}: {err}",
+                model_path.display()
+            )
+        });
+        assert_eq!(
+            generated, checked_in,
+            "docs/humanoid/models/humanoid_33dof.urdf divergiu de export_humanoid_33dof_urdf()"
+        );
+    }
+}
