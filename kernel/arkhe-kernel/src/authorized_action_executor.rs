@@ -7904,6 +7904,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn canonical_joint_actuator_id_contract_rejects_legacy_joint_0() {
+        let canonical_zero = canonical_joint_actuator_id(0).expect("junta canônica 0");
+        assert_eq!(canonical_zero, CANONICAL_JOINT_ACTUATOR_IDS[0]);
+        assert_eq!(canonical_zero, "torso_yaw");
+
+        #[cfg(feature = "ethercat-dispatch")]
+        {
+            let accepted = validate_ethercat_joint_identity(0, canonical_zero)
+                .expect("identificador canônico da junta 0 deve ser aceito");
+            assert_eq!(accepted.index(), 0);
+            assert_eq!(accepted.name(), CANONICAL_JOINT_ACTUATOR_IDS[0]);
+
+            let err = validate_ethercat_joint_identity(0, "joint_0")
+                .expect_err("identificador legado 'joint_0' deve ser rejeitado fail-closed");
+            assert!(
+                err.contains("torso_yaw") && err.contains("joint_0"),
+                "mensagem de rejeição inesperada para identificador legado: {err}"
+            );
+        }
+    }
+
     #[cfg(feature = "test-utils")]
     #[test]
     fn execute_with_stage_profile_reports_stage_breakdown() {
