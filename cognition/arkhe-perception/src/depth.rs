@@ -4,6 +4,7 @@ use crate::clock::DEFAULT_MAX_SKEW_NS;
 use crate::proprioceptive::SensorFusionError;
 use crate::vision::{StereoCalibration, DEFAULT_VISION_STALE_THRESHOLD_NS};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Idade máxima padrão aceita para um quadro de profundidade (100 ms em nanossegundos).
 pub const DEFAULT_DEPTH_MAX_AGE_NS: u64 = DEFAULT_VISION_STALE_THRESHOLD_NS;
@@ -36,6 +37,21 @@ impl DepthIntrinsics {
             cy: cal.cy_px,
         }
     }
+
+    fn validate(&self) -> Result<(), SensorFusionError> {
+        if !self.fx.is_finite()
+            || !self.fy.is_finite()
+            || !self.cx.is_finite()
+            || !self.cy.is_finite()
+            || self.fx <= 0.0
+            || self.fy <= 0.0
+        {
+            return Err(SensorFusionError::InvalidDepthConfig(
+                "intrínsecos pinhole inválidos (fx/fy devem ser finitos e > 0)".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Configuração determinística de filtragem de faixa e downsampling por voxel.
@@ -65,6 +81,34 @@ impl Default for DepthFilterConfig {
             max_skew_ns: DEFAULT_MAX_SKEW_NS,
             max_invalid_ratio: MAX_INVALID_DEPTH_RATIO,
         }
+    }
+}
+
+impl DepthFilterConfig {
+    fn validate(&self) -> Result<(), SensorFusionError> {
+        if !self.z_min_m.is_finite()
+            || !self.z_max_m.is_finite()
+            || self.z_min_m <= 0.0
+            || self.z_max_m <= self.z_min_m
+        {
+            return Err(SensorFusionError::InvalidDepthConfig(
+                "faixa [z_min_m, z_max_m] inválida".into(),
+            ));
+        }
+        if !self.voxel_size_m.is_finite() || self.voxel_size_m <= 0.0 {
+            return Err(SensorFusionError::InvalidDepthConfig(
+                "voxel_size_m deve ser finito e > 0".into(),
+            ));
+        }
+        if !self.max_invalid_ratio.is_finite()
+            || self.max_invalid_ratio <= 0.0
+            || self.max_invalid_ratio > 1.0
+        {
+            return Err(SensorFusionError::InvalidDepthConfig(
+                "max_invalid_ratio deve estar em (0.0, 1.0]".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -100,15 +144,240 @@ pub struct PointCloud3D {
     pub points: Vec<Point3D>,
 }
 
+type VoxelKey = (i32, i32, i32);
+
+#[derive(Default)]
+struct VoxelAccumulator {
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    count: usize,
+}
+
 impl DepthFrame {
     /// Projeta o quadro de profundidade em uma nuvem de pontos 3D voxelizada em modo fail-closed.
+    ///
+    /// Rejeita imediatamente:
+    /// - dimensões nulas ou incompatíveis com `depth_m.len()`;
+    /// - configuração ou intrínsecos não finitos / fora de faixa;
+    /// - quadro obsoleto (`now_ns - captured_at_ns > config.max_age_ns`) ou skew adiantado;
+    /// - qualquer pixel `NaN` ou `±∞`;
+    /// - proporção de pixels fora de `[z_min_m, z_max_m]` superior a `config.max_invalid_ratio` (padrão 50%).
     pub fn to_point_cloud(
         &self,
-        _now_ns: u64,
-        _config: &DepthFilterConfig,
+        now_ns: u64,
+        config: &DepthFilterConfig,
     ) -> Result<PointCloud3D, SensorFusionError> {
-        Err(SensorFusionError::InvalidDepthConfig(
-            "contrato de interface DepthFrame::to_point_cloud aguardando implementação".into(),
-        ))
+        config.validate()?;
+        self.intrinsics.validate()?;
+
+        let w = usize::from(self.width);
+        let h = usize::from(self.height);
+        let total_pixels = w.saturating_mul(h);
+        if w == 0 || h == 0 || self.depth_m.len() != total_pixels {
+            return Err(SensorFusionError::InvalidDepthDimensions {
+                width: self.width,
+                height: self.height,
+                len: self.depth_m.len(),
+            });
+        }
+
+        if self.captured_at_ns > now_ns {
+            let skew_ns = self.captured_at_ns - now_ns;
+            if skew_ns > config.max_skew_ns {
+                return Err(SensorFusionError::DepthClockSkew {
+                    skew_ns,
+                    max_skew_ns: config.max_skew_ns,
+                });
+            }
+        } else {
+            let age_ns = now_ns - self.captured_at_ns;
+            if age_ns > config.max_age_ns {
+                return Err(SensorFusionError::StaleDepthFrame {
+                    age_ns,
+                    max_age_ns: config.max_age_ns,
+                });
+            }
+        }
+
+        let fx = f64::from(self.intrinsics.fx);
+        let fy = f64::from(self.intrinsics.fy);
+        let cx = f64::from(self.intrinsics.cx);
+        let cy = f64::from(self.intrinsics.cy);
+        let voxel_size = f64::from(config.voxel_size_m);
+
+        let mut voxels: BTreeMap<VoxelKey, VoxelAccumulator> = BTreeMap::new();
+        let mut valid_pixels = 0usize;
+        let mut invalid_pixels = 0usize;
+
+        for (idx, &z_f32) in self.depth_m.iter().enumerate() {
+            if !z_f32.is_finite() {
+                return Err(SensorFusionError::NonFiniteDepthPixel { index: idx });
+            }
+            if z_f32 < config.z_min_m || z_f32 > config.z_max_m {
+                invalid_pixels += 1;
+                continue;
+            }
+
+            let u = (idx % w) as f64;
+            let v = (idx / w) as f64;
+            let z = f64::from(z_f32);
+            let x = ((u - cx) * z) / fx;
+            let y = ((v - cy) * z) / fy;
+            if !x.is_finite() || !y.is_finite() {
+                return Err(SensorFusionError::NonFiniteDepthPixel { index: idx });
+            }
+
+            let key: VoxelKey = (
+                (x / voxel_size).floor() as i32,
+                (y / voxel_size).floor() as i32,
+                (z / voxel_size).floor() as i32,
+            );
+            let acc = voxels.entry(key).or_default();
+            acc.sx += x;
+            acc.sy += y;
+            acc.sz += z;
+            acc.count += 1;
+            valid_pixels += 1;
+        }
+
+        let invalid_ratio = (invalid_pixels as f64) / (total_pixels as f64);
+        if invalid_ratio > config.max_invalid_ratio {
+            return Err(SensorFusionError::ExcessiveInvalidDepthPixels {
+                invalid_count: invalid_pixels,
+                total_count: total_pixels,
+            });
+        }
+
+        let mut points = Vec::with_capacity(voxels.len());
+        for (_, acc) in voxels {
+            let inv_n = 1.0 / (acc.count as f64);
+            points.push(Point3D {
+                x_m: (acc.sx * inv_n) as f32,
+                y_m: (acc.sy * inv_n) as f32,
+                z_m: (acc.sz * inv_n) as f32,
+            });
+        }
+
+        Ok(PointCloud3D {
+            frame_id: self.frame_id,
+            captured_at_ns: self.captured_at_ns,
+            voxel_size_m: config.voxel_size_m,
+            total_pixels,
+            valid_pixels,
+            invalid_pixels,
+            points,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_intrinsics() -> DepthIntrinsics {
+        DepthIntrinsics {
+            fx: 500.0,
+            fy: 500.0,
+            cx: 2.0,
+            cy: 2.0,
+        }
+    }
+
+    #[test]
+    fn depth_pointcloud_rejects_nan_and_stale_frames_fail_closed() {
+        let cfg = DepthFilterConfig {
+            z_min_m: 0.25,
+            z_max_m: 6.0,
+            voxel_size_m: 0.10,
+            max_age_ns: 50_000_000,
+            max_skew_ns: 5_000_000,
+            max_invalid_ratio: 0.50,
+        };
+        let now_ns = 1_000_000_000u64;
+
+        // 1. Quadro com pixel NaN deve falhar fechado imediatamente.
+        let nan_frame = DepthFrame {
+            frame_id: 1,
+            width: 2,
+            height: 2,
+            captured_at_ns: now_ns - 1_000_000,
+            intrinsics: sample_intrinsics(),
+            depth_m: vec![1.0, f32::NAN, 1.5, 2.0],
+        };
+        assert_eq!(
+            nan_frame.to_point_cloud(now_ns, &cfg),
+            Err(SensorFusionError::NonFiniteDepthPixel { index: 1 })
+        );
+
+        // 2. Quadro com +Inf também falha fechado.
+        let inf_frame = DepthFrame {
+            depth_m: vec![1.0, 1.2, f32::INFINITY, 2.0],
+            ..nan_frame.clone()
+        };
+        assert_eq!(
+            inf_frame.to_point_cloud(now_ns, &cfg),
+            Err(SensorFusionError::NonFiniteDepthPixel { index: 2 })
+        );
+
+        // 3. Quadro obsoleto (> max_age_ns) falha fechado.
+        let stale_frame = DepthFrame {
+            frame_id: 2,
+            width: 2,
+            height: 2,
+            captured_at_ns: now_ns - 80_000_000,
+            intrinsics: sample_intrinsics(),
+            depth_m: vec![1.0, 1.1, 1.2, 1.3],
+        };
+        assert_eq!(
+            stale_frame.to_point_cloud(now_ns, &cfg),
+            Err(SensorFusionError::StaleDepthFrame {
+                age_ns: 80_000_000,
+                max_age_ns: 50_000_000,
+            })
+        );
+
+        // 4. Quadro com > 50% de pixels inválidos (3 de 4 fora de [z_min, z_max]) falha fechado.
+        let noisy_frame = DepthFrame {
+            frame_id: 3,
+            width: 2,
+            height: 2,
+            captured_at_ns: now_ns - 1_000_000,
+            intrinsics: sample_intrinsics(),
+            depth_m: vec![0.0, 0.1, 12.0, 1.5],
+        };
+        assert_eq!(
+            noisy_frame.to_point_cloud(now_ns, &cfg),
+            Err(SensorFusionError::ExcessiveInvalidDepthPixels {
+                invalid_count: 3,
+                total_count: 4,
+            })
+        );
+
+        // 5. Quadro válido com 25% fora de faixa é aceito e gera nuvem voxelizada determinística.
+        let valid_frame = DepthFrame {
+            frame_id: 4,
+            width: 2,
+            height: 2,
+            captured_at_ns: now_ns - 2_000_000,
+            intrinsics: sample_intrinsics(),
+            depth_m: vec![0.0, 2.0, 2.0, 4.0],
+        };
+        let cloud_a = valid_frame
+            .to_point_cloud(now_ns, &cfg)
+            .expect("quadro válido deve produzir PointCloud3D");
+        let cloud_b = valid_frame
+            .to_point_cloud(now_ns, &cfg)
+            .expect("voxelização deve ser determinística");
+        assert_eq!(cloud_a, cloud_b);
+        assert_eq!(cloud_a.total_pixels, 4);
+        assert_eq!(cloud_a.valid_pixels, 3);
+        assert_eq!(cloud_a.invalid_pixels, 1);
+        assert!(!cloud_a.points.is_empty());
+        assert!(cloud_a.points.len() <= cloud_a.valid_pixels);
+        assert!(cloud_a
+            .points
+            .iter()
+            .all(|p| p.z_m >= cfg.z_min_m && p.z_m <= cfg.z_max_m));
     }
 }

@@ -23,7 +23,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError:
+    np = None  # type: ignore[assignment]
 
 SHM_MAGIC = b"ARKV"
 SHM_PROTOCOL_VERSION = 1
@@ -77,12 +80,12 @@ def open_shm_mapping(shm_name: str, shm_size: int) -> tuple[int, mmap.mmap]:
     return fd, mm
 
 
-def read_shm_slot(
+def read_shm_slot_bytes(
     mm: mmap.mmap | memoryview,
     slot_index: int,
     slot_stride: int,
-) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
-    """Lê cabeçalho binário fixo (64 bytes) e cria visões NumPy zero-copy dos planos estéreo."""
+) -> tuple[dict[str, Any], memoryview, memoryview]:
+    """Lê cabeçalho binário fixo (64 bytes) e retorna visões zero-copy (`memoryview`) sem depender de NumPy."""
     offset = slot_index * slot_stride
     (
         magic,
@@ -111,12 +114,15 @@ def read_shm_slot(
 
     left_off = offset + SHM_HEADER_BYTES
     right_off = left_off + expected_len
-    left = np.frombuffer(mm, dtype=np.uint8, count=expected_len, offset=left_off).reshape(
-        (height, width)
-    )
-    right = np.frombuffer(mm, dtype=np.uint8, count=expected_len, offset=right_off).reshape(
-        (height, width)
-    )
+    view = memoryview(mm)
+    try:
+        if right_off + expected_len > len(view):
+            raise ValueError("Buffer shm truncado para o quadro estéreo declarado")
+        left_view = view[left_off : left_off + expected_len]
+        right_view = view[right_off : right_off + expected_len]
+    finally:
+        view.release()
+
     meta = {
         "frame_id": frame_id,
         "width": int(width),
@@ -128,7 +134,35 @@ def read_shm_slot(
         "slot_index": int(header_slot),
         "flags": int(flags),
     }
-    return meta, left, right
+    return meta, left_view, right_view
+
+
+def read_shm_slot(
+    mm: mmap.mmap | memoryview,
+    slot_index: int,
+    slot_stride: int,
+) -> tuple[dict[str, Any], Any, Any]:
+    """Lê cabeçalho binário fixo (64 bytes) e cria visões NumPy zero-copy dos planos estéreo."""
+    if np is None:
+        raise RuntimeError("NumPy indisponível: use read_shm_slot_bytes para leitura stdlib")
+    meta, left_view, right_view = read_shm_slot_bytes(mm, slot_index, slot_stride)
+    try:
+        height = int(meta["height"])
+        width = int(meta["width"])
+        expected_len = height * width
+        offset = slot_index * slot_stride
+        left_off = offset + SHM_HEADER_BYTES
+        right_off = left_off + expected_len
+        left = np.frombuffer(mm, dtype=np.uint8, count=expected_len, offset=left_off).reshape(
+            (height, width)
+        )
+        right = np.frombuffer(mm, dtype=np.uint8, count=expected_len, offset=right_off).reshape(
+            (height, width)
+        )
+        return meta, left, right
+    finally:
+        left_view.release()
+        right_view.release()
 
 
 class GpuStereoMatcher:
@@ -352,6 +386,7 @@ class TrtYoloV8Session:
             self.d_input.free()
         if hasattr(self.d_output, "free"):
             self.d_output.free()
+
 
 def _project_detections_3d(
     detections: list[dict[str, float | int]],
