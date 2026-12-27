@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "**/openapi.json"
+      - "schemas/aaca/*.openapi.v1.json"
       - "scripts/check_openapi_breaking.py"
       - ".github/workflows/openapi-contracts.yml"
   push:
@@ -11,6 +12,7 @@ on:
       - main
     paths:
       - "**/openapi.json"
+      - "schemas/aaca/*.openapi.v1.json"
       - "scripts/check_openapi_breaking.py"
       - ".github/workflows/openapi-contracts.yml"
   workflow_dispatch:

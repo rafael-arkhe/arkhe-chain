@@ -16,7 +16,7 @@ import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {SeamS6AxiomaticCore} from "../src/SeamS6AxiomaticCore.sol";
-import {SeamS7AuthorityVerifier} from "../src/SeamS7AuthorityVerifier.sol";
+import {ISeamS7OperationalEnvelope, SeamS7AuthorityVerifier} from "../src/SeamS7AuthorityVerifier.sol";
 import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title AegisSafetyPlaneTest
@@ -847,7 +847,7 @@ contract AegisSafetyPlaneTest is Test {
                 messageHash: messageHash2,
                 signerKey: signerKey,
                 tokenDigest: keccak256("authority-token-l9-002"),
-                expiresAt: 0,
+                expiresAt: uint64(block.timestamp + 3600),
                 preregRefutationHash: preregHash2
             })
         );
@@ -868,6 +868,44 @@ contract AegisSafetyPlaneTest is Test {
         assertEq(resRevoked.reasonCode, ReasonCodes.REJECTED_SEAM_S7_FAILED);
         assertEq(stage3Gate.lastTerminalState(), ReasonCodes.G_FAIL);
         assertEq(stage3Gate.lastNonce(signerKey), 1);
+    }
+
+    /// @notice Garante fail-closed em `registerAuthority` e `registerAuthorityWithEnvelope` para `expiresAt == 0`
+    ///         (sem sentinela perpétua), revertendo com `InvalidExpiration`.
+    function test_registerAuthority_reverts_on_zero_expiration() public {
+        address governance = address(0x60A2D1A9);
+        SeamS7AuthorityVerifier seamS7 = new SeamS7AuthorityVerifier(governance);
+
+        bytes32 proposalHash = keccak256("seam-s7-zero-exp-proposal-001");
+        bytes32 messageHash = keccak256("seam-s7-zero-exp-message-001");
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
+        bytes32 tokenDigest = keccak256("seam-s7-zero-exp-token-001");
+        bytes32 preregHash = keccak256("seam-s7-zero-exp-prereg-001");
+
+        ISeamS7.AuthorityGrant memory zeroExpGrant = ISeamS7.AuthorityGrant({
+            proposalHash: proposalHash,
+            modelId: MODEL_ID,
+            messageHash: messageHash,
+            signerKey: signerKey,
+            tokenDigest: tokenDigest,
+            expiresAt: 0,
+            preregRefutationHash: preregHash
+        });
+
+        ISeamS7OperationalEnvelope.OperationalEnvelope memory envelope = ISeamS7OperationalEnvelope.OperationalEnvelope({
+            modelId: MODEL_ID,
+            chainId: block.chainid,
+            maxLatencyMs: 5_000,
+            hardwareProfileHash: keccak256("hw-profile-zero-exp-test-v1")
+        });
+
+        vm.startPrank(governance);
+        vm.expectRevert(SeamS7AuthorityVerifier.InvalidExpiration.selector);
+        seamS7.registerAuthority(zeroExpGrant);
+
+        vm.expectRevert(SeamS7AuthorityVerifier.InvalidExpiration.selector);
+        seamS7.registerAuthorityWithEnvelope(zeroExpGrant, envelope);
+        vm.stopPrank();
     }
 
     /// @notice Garante que mesmo com quórum 2-de-3 de Wardens, `releaseProposalHold`, `disarmCircuitBreaker`

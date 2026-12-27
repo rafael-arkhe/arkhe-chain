@@ -14,13 +14,14 @@ sobre o usuario (assessor).
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import patterns as P  # noqa: E402
+
+import contracts as C  # noqa: E402
 
 # Funcoes conversacionais que o banco de exemplares cobre. Cada uma tem um
 # teste; a ordem importa porque o primeiro que casa leva a linha.
@@ -53,7 +54,7 @@ def pick_exemplars(out_dir):
     seen = set()
     with open(norm, encoding="utf-8") as fh:
         for raw in fh:
-            r = json.loads(raw)
+            r = C.loads_strict_json(raw)
             if r["sens"]:
                 continue
             claim, flags = P.provenance(r["text"])
@@ -91,20 +92,15 @@ def pick_exemplars(out_dir):
 def run(out_dir):
     pdir = os.path.join(out_dir, "persona")
     os.makedirs(pdir, exist_ok=True)
-    lex = json.load(open(os.path.join(pdir, "lexicon.json"), encoding="utf-8"))
-    prof = json.load(open(os.path.join(out_dir, "reasoning", "profile.json"), encoding="utf-8"))
-    atoms = [
-        json.loads(line)
-        for line in open(os.path.join(out_dir, "memory", "atoms.jsonl"), encoding="utf-8")
-    ]
+    with open(os.path.join(pdir, "lexicon.json"), encoding="utf-8") as fh:
+        lex = C.loads_strict_json(fh.read())
+    with open(os.path.join(out_dir, "reasoning", "profile.json"), encoding="utf-8") as fh:
+        prof = C.loads_strict_json(fh.read())
+    with open(os.path.join(out_dir, "memory", "atoms.jsonl"), encoding="utf-8") as fh:
+        atoms = [C.loads_strict_json(line) for line in fh]
     allow = [a for a in atoms if a["verdict"] == "Allow"]
-    restricted_n = sum(
-        1
-        for line in open(
-            os.path.join(out_dir, "memory", "atoms.restricted.jsonl"), encoding="utf-8"
-        )
-        if json.loads(line)["verdict"] == "Allow"
-    )
+    with open(os.path.join(out_dir, "memory", "atoms.restricted.jsonl"), encoding="utf-8") as fh:
+        restricted_n = sum(1 for line in fh if C.loads_strict_json(line)["verdict"] == "Allow")
 
     by_kind = defaultdict(list)
     for a in allow:
@@ -125,7 +121,7 @@ def run(out_dir):
     with open(os.path.join(pdir, "exemplars.jsonl"), "w", encoding="utf-8") as fh:
         for name, _ in EX_FUNCTIONS:
             for e in exemplars.get(name, []):
-                fh.write(json.dumps(e, ensure_ascii=False) + "\n")
+                fh.write(C.dumps_strict_json(e) + "\n")
 
     core = {
         "agente": "Corvo/Arkhe",
@@ -173,7 +169,7 @@ def run(out_dir):
         "exemplares_por_funcao": {k: len(v) for k, v in exemplars.items()},
     }
     with open(os.path.join(pdir, "core.json"), "w", encoding="utf-8") as fh:
-        json.dump(core, fh, ensure_ascii=False, indent=2)
+        fh.write(C.dumps_strict_json(core, indent=2))
 
     _write_mirror(pdir, core, lex, prof, exemplars)
     _write_advisor(pdir, core, lex, prof, allow, by_kind)
@@ -193,7 +189,8 @@ def _eval_reference(pdir):
     if not os.path.isfile(path):
         return None
     try:
-        band = json.load(open(path, encoding="utf-8"))["arms"]["real_band"]
+        with open(path, encoding="utf-8") as fh:
+            band = C.loads_strict_json(fh.read())["arms"]["real_band"]
         return {
             "voice": band["voice_score_medio"],
             "num": band["negacao_num_pct"],

@@ -34,6 +34,7 @@ pub enum NcmError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClaimData {
     pub text: String,
     pub evidence_id: String,

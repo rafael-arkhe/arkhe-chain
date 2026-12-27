@@ -109,6 +109,13 @@ class AgencyThreshold(str, Enum):
     GATED_EXECUTION = "GATED_EXECUTION"
 
 
+def is_executable_threshold(threshold: AgencyThreshold) -> bool:
+    """Indica se o `AgencyThreshold` representa efeito executável (não consultivo)."""
+    if not isinstance(threshold, AgencyThreshold):
+        threshold = AgencyThreshold(str(threshold).strip())
+    return threshold not in (AgencyThreshold.ADVISORY, AgencyThreshold.ADVISORY_ONLY)
+
+
 ALLOWED_AGENCY_THRESHOLDS: frozenset[str] = frozenset(
     {
         AgencyThreshold.ADVISORY_ONLY.value,
@@ -181,7 +188,7 @@ class AllowedInterface(str, Enum):
 
     def permits(self, threshold: AgencyThreshold) -> bool:
         """Indica se esta interface autoriza o limiar de agência solicitado."""
-        if threshold in (AgencyThreshold.ADVISORY, AgencyThreshold.ADVISORY_ONLY):
+        if not is_executable_threshold(threshold):
             return True
         return self == AllowedInterface.EXECUTABLE_WITH_TEE
 
@@ -985,42 +992,18 @@ class PretrainingArchitectureMetadata:
 
     def arch_g1_digest(self) -> str:
         """Calcula o digest SHA-256 canônico ARCH-G1 dos metadados arquiteturais."""
-        from arkhe_runtime.pretraining_arch_contract import (
-            PretrainingArchContractError,
-            compute_arch_g1_digest,
-        )
-
         try:
-            expr_dict = validate_arch_expressivity_declaration(
-                self.expressivity_declaration()
-            ).to_canonical_dict()
-            return compute_arch_g1_digest(
-                expressivity_class=expr_dict["expressivity_class"],
-                uses_external_tools=expr_dict["uses_external_tools"],
-                uses_external_memory=expr_dict["uses_external_memory"],
-                architecture_family=expr_dict["architecture_family"],
-            )
-        except (ArchExpressivityContractError, PretrainingArchContractError) as exc:
+            return self.expressivity_declaration().canonical_digest()
+        except ArchExpressivityContractError as exc:
             raise ModelArtifactManifestError(str(exc), reason=exc.reason) from exc
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Valida em modo fail-closed e serializa os metadados arquiteturais."""
-        from arkhe_runtime.pretraining_arch_contract import (
-            PretrainingArchContractError,
-            compute_arch_g1_digest,
-        )
-
         try:
-            expr_dict = validate_arch_expressivity_declaration(
-                self.expressivity_declaration()
-            ).to_canonical_dict()
-            arch_g1_digest = compute_arch_g1_digest(
-                expressivity_class=expr_dict["expressivity_class"],
-                uses_external_tools=expr_dict["uses_external_tools"],
-                uses_external_memory=expr_dict["uses_external_memory"],
-                architecture_family=expr_dict["architecture_family"],
-            )
-        except (ArchExpressivityContractError, PretrainingArchContractError) as exc:
+            declaration = validate_arch_expressivity_declaration(self.expressivity_declaration())
+            expr_dict = declaration.to_canonical_dict()
+            arch_g1_digest = declaration.canonical_digest()
+        except ArchExpressivityContractError as exc:
             raise ModelArtifactManifestError(
                 str(exc),
                 reason=exc.reason,
@@ -2089,6 +2072,347 @@ class ModelRegistryLifecycleAdapter(Protocol):
         ...
 
 
+REASON_UNPINNED_MODEL_REJECTED = "unpinned_model_pin_rejected"
+REASON_MUTABLE_MODEL_ALIAS_REJECTED = "mutable_model_alias_rejected"
+REASON_MODEL_AUTHORITY_VIOLATION = "model_substrate_authority_violation"
+REASON_MODEL_REVOKED_IN_REGISTRY = "model_revoked_in_registry"
+REASON_MODEL_DIGEST_MISMATCH = "model_pin_digest_mismatch"
+
+ALLOWED_MODEL_CLIENT_TOML_KEYS: frozenset[str] = frozenset(
+    {
+        "pin",
+        "holds_keys",
+        "writes_evidence",
+        "releases_effect",
+    }
+)
+ALLOWED_VERIFIED_PIN_TOML_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "model_version",
+        "checkpoint_id",
+        "snapshot",
+        "weights_sha256",
+        "tokenizer_digest",
+        "temperature",
+        "seed",
+        "weights_in_git",
+        "may_sign",
+        "authority",
+        "holds_keys",
+        "writes_evidence",
+        "releases_effect",
+    }
+)
+
+
+def _reject_unpinned_or_mutable_pin_identifier(value: Any, field_name: str) -> str:
+    """Rejeita em modo fail-closed `unpinned`, vazio ou aliases mutáveis do `ModelRegistry`."""
+    if not isinstance(value, str) or not value.strip():
+        raise ModelArtifactManifestError(
+            f"Campo obrigatório '{field_name}' ausente ou vazio na pinagem verificável.",
+            reason=REASON_MUTABLE_MODEL_ALIAS_REJECTED,
+        )
+    cleaned = value.strip()
+    lowered = cleaned.lower()
+    if lowered == "unpinned" or "unpinned.toml" in lowered:
+        raise ModelArtifactManifestError(
+            f"Pinagem não fixada ('{cleaned}') proibida em '{field_name}' (INT-04 fail-closed).",
+            reason=REASON_UNPINNED_MODEL_REJECTED,
+        )
+    if is_mutable_model_alias(cleaned) or lowered in {
+        "master",
+        "dev",
+        "unknown",
+        "tbd",
+        "none",
+        "n/a",
+    }:
+        raise ModelArtifactManifestError(
+            f"Alias mutável proibido em '{field_name}': {cleaned!r} (ModelRegistry exige versão imutável).",
+            reason=REASON_MUTABLE_MODEL_ALIAS_REJECTED,
+        )
+    return cleaned
+
+
+@dataclass(frozen=True)
+class VerifiedModelPinSpec:
+    """Especificação verificável e imutável de pinagem (`models/pins/*.toml`, INT-04).
+
+    Preserva estritamente a barreira de não-autoridade do substrato M3:
+    `may_sign=False`, `authority=False`, `holds_keys=False`, `writes_evidence=False`,
+    `releases_effect=False`.
+    """
+
+    pin_id: str
+    model_version: str
+    checkpoint_id: str
+    snapshot: str
+    weights_sha256: str
+    tokenizer_digest: str
+    weights_in_git: bool = False
+    may_sign: bool = False
+    authority: bool = False
+    holds_keys: bool = False
+    writes_evidence: bool = False
+    releases_effect: bool = False
+
+    def validate(self) -> None:
+        """Valida todos os invariantes fail-closed do pin verificável."""
+        _reject_unpinned_or_mutable_pin_identifier(self.pin_id, "id")
+        _reject_unpinned_or_mutable_pin_identifier(self.model_version, "model_version")
+        _reject_unpinned_or_mutable_pin_identifier(self.checkpoint_id, "checkpoint_id")
+
+        if not isinstance(self.snapshot, str) or not self.snapshot.strip():
+            raise ModelArtifactManifestError(
+                "Campo 'snapshot' vazio ou ausente na pinagem verificável.",
+                reason=REASON_UNPINNED_MODEL_REJECTED,
+            )
+        snap = _reject_unpinned_or_mutable_pin_identifier(self.snapshot, "snapshot")
+        weights_hex = _require_non_zero_hex(self.weights_sha256, "weights_sha256", length=64)
+        _require_non_zero_hex(self.tokenizer_digest, "tokenizer_digest", length=64)
+
+        if snap.startswith("sha256:"):
+            snap_hex = snap.removeprefix("sha256:").strip().lower()
+            if snap_hex != weights_hex:
+                raise ModelArtifactManifestError(
+                    f"snapshot ({snap_hex}) diverge de weights_sha256 ({weights_hex}).",
+                    reason=REASON_MODEL_DIGEST_MISMATCH,
+                )
+
+        for flag_name, flag_val in (
+            ("may_sign", self.may_sign),
+            ("authority", self.authority),
+            ("holds_keys", self.holds_keys),
+            ("writes_evidence", self.writes_evidence),
+            ("releases_effect", self.releases_effect),
+        ):
+            if flag_val is not False:
+                raise ModelArtifactManifestError(
+                    f"Violação de barreira de não-autoridade M3: '{flag_name}' deve ser estritamente False.",
+                    reason=REASON_MODEL_AUTHORITY_VIOLATION,
+                )
+
+    def validate_against_manifest(self, manifest: ModelArtifactManifest) -> None:
+        """Valida aderência criptográfica do pin contra um `ModelArtifactManifest` canônico."""
+        self.validate()
+        if not isinstance(manifest, ModelArtifactManifest):
+            raise ModelArtifactManifestError(
+                "manifest deve ser instância válida de ModelArtifactManifest.",
+                reason="invalid_model_artifact_manifest",
+            )
+        manifest.canonical_unsigned_payload()
+        expected_weights = manifest.weights_sha256.strip().lower()
+        actual_weights = self.weights_sha256.strip().lower()
+        if actual_weights != expected_weights:
+            raise ModelArtifactManifestError(
+                f"weights_sha256 do pin ({actual_weights}) diverge do ModelArtifactManifest ({expected_weights}).",
+                reason=REASON_MODEL_DIGEST_MISMATCH,
+            )
+        expected_tok = manifest.tokenizer_digest.strip().lower()
+        actual_tok = self.tokenizer_digest.strip().lower()
+        if actual_tok != expected_tok:
+            raise ModelArtifactManifestError(
+                f"tokenizer_digest do pin ({actual_tok}) diverge do ModelArtifactManifest ({expected_tok}).",
+                reason=REASON_MODEL_DIGEST_MISMATCH,
+            )
+        if self.model_version.strip() != manifest.model_version.strip():
+            raise ModelArtifactManifestError(
+                f"model_version do pin ({self.model_version!r}) diverge do ModelArtifactManifest "
+                f"({manifest.model_version!r}).",
+                reason=REASON_MODEL_DIGEST_MISMATCH,
+            )
+
+    @classmethod
+    def from_toml_file(cls, pin_path: str | os.PathLike[str]) -> VerifiedModelPinSpec:
+        """Carrega e valida estritamente um arquivo TOML `models/pins/*.toml` em modo fail-closed."""
+        import pathlib
+        import tomllib
+
+        path = pathlib.Path(pin_path)
+        if "unpinned" in path.name.lower():
+            raise ModelArtifactManifestError(
+                f"Arquivo de pin não fixado proibido: {path}",
+                reason=REASON_UNPINNED_MODEL_REJECTED,
+            )
+        if not path.is_file():
+            raise ModelArtifactManifestError(
+                f"Arquivo de pin verificável não encontrado: {path}",
+                reason=REASON_UNPINNED_MODEL_REJECTED,
+            )
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ModelArtifactManifestError(
+                f"TOML de pinagem inválido ({path}): {exc}",
+                reason="invalid_model_pin_toml",
+            ) from exc
+        if not isinstance(data, dict):
+            raise ModelArtifactManifestError(
+                f"TOML de pinagem deve ser uma tabela: {path}",
+                reason="invalid_model_pin_toml",
+            )
+        unknown = sorted(str(k) for k in data.keys() if k not in ALLOWED_VERIFIED_PIN_TOML_KEYS)
+        if unknown:
+            raise ModelArtifactManifestError(
+                f"Chaves desconhecidas proibidas em pin TOML ({path}): {unknown!r}",
+                reason="invalid_model_pin_toml",
+            )
+        spec = cls(
+            pin_id=data.get("id", ""),
+            model_version=data.get("model_version", ""),
+            checkpoint_id=data.get("checkpoint_id", ""),
+            snapshot=data.get("snapshot", ""),
+            weights_sha256=data.get("weights_sha256", ""),
+            tokenizer_digest=data.get("tokenizer_digest", ""),
+            weights_in_git=bool(data.get("weights_in_git", False)),
+            may_sign=data.get("may_sign", True),
+            authority=data.get("authority", True),
+            holds_keys=data.get("holds_keys", True),
+            writes_evidence=data.get("writes_evidence", True),
+            releases_effect=data.get("releases_effect", True),
+        )
+        spec.validate()
+        return spec
+
+    @classmethod
+    def from_client_toml(cls, client_toml_path: str | os.PathLike[str]) -> VerifiedModelPinSpec:
+        """Carrega `models/client.toml`, valida barreira de não-autoridade e resolve o pin verificável."""
+        import pathlib
+        import tomllib
+
+        client_path = pathlib.Path(client_toml_path)
+        if not client_path.is_file():
+            raise ModelArtifactManifestError(
+                f"Arquivo models/client.toml não encontrado: {client_path}",
+                reason=REASON_UNPINNED_MODEL_REJECTED,
+            )
+        try:
+            data = tomllib.loads(client_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ModelArtifactManifestError(
+                f"TOML de models/client.toml inválido ({client_path}): {exc}",
+                reason="invalid_model_client_toml",
+            ) from exc
+        if not isinstance(data, dict):
+            raise ModelArtifactManifestError(
+                f"models/client.toml deve ser uma tabela: {client_path}",
+                reason="invalid_model_client_toml",
+            )
+        unknown = sorted(str(k) for k in data.keys() if k not in ALLOWED_MODEL_CLIENT_TOML_KEYS)
+        if unknown:
+            raise ModelArtifactManifestError(
+                f"Chaves desconhecidas proibidas em models/client.toml: {unknown!r}",
+                reason="invalid_model_client_toml",
+            )
+        for flag_name in ("holds_keys", "writes_evidence", "releases_effect"):
+            if data.get(flag_name) is not False:
+                raise ModelArtifactManifestError(
+                    f"models/client.toml viola barreira de não-autoridade: '{flag_name}' deve ser False.",
+                    reason=REASON_MODEL_AUTHORITY_VIOLATION,
+                )
+        raw_pin = data.get("pin")
+        if not isinstance(raw_pin, str) or not raw_pin.strip():
+            raise ModelArtifactManifestError(
+                "models/client.toml sem campo 'pin' válido.",
+                reason=REASON_UNPINNED_MODEL_REJECTED,
+            )
+        rel_pin = raw_pin.strip()
+        if "unpinned" in rel_pin.lower() or ".." in rel_pin:
+            raise ModelArtifactManifestError(
+                f"models/client.toml referencia pin proibido: {rel_pin!r}.",
+                reason=REASON_UNPINNED_MODEL_REJECTED,
+            )
+        return cls.from_toml_file(client_path.parent / rel_pin)
+
+
+@dataclass(frozen=True)
+class ModelInferenceProposal:
+    """Proposta cognitiva somente-sugestão retornada pelo substrato M3 (nunca autorizativa)."""
+
+    model_id: str
+    model_version: str
+    weights_sha256: str
+    suggested_action: str
+    confidence_bps: int
+    rationale: str = ""
+    holds_keys: bool = False
+    writes_evidence: bool = False
+    releases_effect: bool = False
+
+    def validate_non_authoritative(self, expected_pin: VerifiedModelPinSpec) -> None:
+        """Valida fail-closed que a proposta M3 respeita o pin e a barreira de não-autoridade."""
+        expected_pin.validate()
+        _reject_unpinned_or_mutable_pin_identifier(self.model_id, "model_id")
+        _reject_unpinned_or_mutable_pin_identifier(self.model_version, "model_version")
+        actual_weights = _require_non_zero_hex(self.weights_sha256, "weights_sha256", length=64)
+        expected_weights = expected_pin.weights_sha256.strip().lower()
+        if actual_weights != expected_weights:
+            raise ModelArtifactManifestError(
+                f"Proposta M3 com weights_sha256 ({actual_weights}) divergente do pin ({expected_weights}).",
+                reason=REASON_MODEL_DIGEST_MISMATCH,
+            )
+        if self.model_version.strip() != expected_pin.model_version.strip():
+            raise ModelArtifactManifestError(
+                f"Proposta M3 com model_version ({self.model_version!r}) divergente do pin "
+                f"({expected_pin.model_version!r}).",
+                reason=REASON_MODEL_DIGEST_MISMATCH,
+            )
+        if (
+            isinstance(self.confidence_bps, bool)
+            or not isinstance(self.confidence_bps, int)
+            or not (0 <= self.confidence_bps <= 10_000)
+        ):
+            raise ModelArtifactManifestError(
+                f"confidence_bps da proposta M3 fora de [0, 10000]: {self.confidence_bps!r}.",
+                reason="invalid_model_proposal",
+            )
+        for flag_name, flag_val in (
+            ("holds_keys", self.holds_keys),
+            ("writes_evidence", self.writes_evidence),
+            ("releases_effect", self.releases_effect),
+        ):
+            if flag_val is not False:
+                raise ModelArtifactManifestError(
+                    f"Proposta M3 viola barreira de não-autoridade: '{flag_name}' deve ser False.",
+                    reason=REASON_MODEL_AUTHORITY_VIOLATION,
+                )
+
+
+@runtime_checkable
+class ProposalOnlyModelClient(Protocol):
+    """Protocolo de cliente de inferência somente-proposta (`M2 -> M3`, INT-04).
+
+    Preserva estritamente a barreira de não-autoridade:
+    - `holds_keys = False`
+    - `writes_evidence = False`
+    - `releases_effect = False`
+    """
+
+    @property
+    def pin_spec(self) -> VerifiedModelPinSpec: ...
+
+    @property
+    def holds_keys(self) -> bool: ...
+
+    @property
+    def writes_evidence(self) -> bool: ...
+
+    @property
+    def releases_effect(self) -> bool: ...
+
+    def propose_action(
+        self,
+        *,
+        goal: str,
+        anchor: str,
+        telemetry: Mapping[str, Any],
+        legal_actions: tuple[str, ...],
+    ) -> ModelInferenceProposal:
+        """Produz uma proposta cognitiva não-autorizativa sujeita a M4 (`ActionGate`)."""
+        ...
+
+
 __all__ = [
     "AIBOM_BOM_FORMAT",
     "AIBOM_OFFLINE_VERIFIER_PATH",
@@ -2098,9 +2422,11 @@ __all__ = [
     "ALLOWED_AI_ARTIFACT_KINDS",
     "ALLOWED_AI_ARTIFACT_PIN_KEYS",
     "ALLOWED_EXPRESSIVITY_CLASSES",
+    "ALLOWED_MODEL_CLIENT_TOML_KEYS",
     "ALLOWED_NEGATIVE_BENCHMARK_REPORT_KEYS",
     "ALLOWED_PRETRAINING_SCALE_TIERS",
     "ALLOWED_QAT_SCHEMES",
+    "ALLOWED_VERIFIED_PIN_TOML_KEYS",
     "EXPRESSIVITY_OUT_OF_CLASS",
     "FORBIDDEN_MUTABLE_MODEL_ALIASES",
     "FORBIDDEN_PLACEHOLDER_TOKENS",
@@ -2118,6 +2444,10 @@ __all__ = [
     "REASON_INVALID_OPEN_WEIGHT_BUNDLE",
     "REASON_MISSING_EXPRESSIVITY_CLASS",
     "REASON_MISSING_NEGATIVE_BENCHMARK_REPORT",
+    "REASON_MODEL_AUTHORITY_VIOLATION",
+    "REASON_MODEL_DIGEST_MISMATCH",
+    "REASON_MODEL_REVOKED_IN_REGISTRY",
+    "REASON_MUTABLE_MODEL_ALIAS_REJECTED",
     "REASON_OPEN_WEIGHT_INTEGRITY_MISMATCH",
     "REASON_OPEN_WEIGHT_INTERFACE_FORBIDDEN",
     "REASON_OPEN_WEIGHT_TEE_ANCHORING_REQUIRED",
@@ -2125,6 +2455,7 @@ __all__ = [
     "REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS",
     "REASON_UNKNOWN_AIBOM_KEYS",
     "REASON_UNKNOWN_ARTIFACT_PIN_KEYS",
+    "REASON_UNPINNED_MODEL_REJECTED",
     "REQUIRED_ATTENTION_TYPE",
     "REQUIRED_QAT_TERNARY_LEVELS",
     "RING0_FS_ESCALATION_CHAIN",
@@ -2143,6 +2474,7 @@ __all__ = [
     "HarnessArtifactBlock",
     "ModelArtifactManifest",
     "ModelArtifactManifestError",
+    "ModelInferenceProposal",
     "ModelPinRecord",
     "ModelPromotionRecord",
     "ModelRegistryLifecycleAdapter",
@@ -2153,9 +2485,11 @@ __all__ = [
     "PermutationCompositionVerdict",
     "PretrainingArchitectureMetadata",
     "PretrainingScaleTier",
+    "ProposalOnlyModelClient",
     "QatProfileMetadata",
     "ResolvedModelArtifact",
     "UnsafePickleArtifactError",
+    "VerifiedModelPinSpec",
     "assert_not_pickle_artifact",
     "assert_not_pickle_file",
     "compute_weights_sha256",

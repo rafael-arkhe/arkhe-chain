@@ -173,6 +173,21 @@ def test_metacognition_gate_mg1_to_mg7():
     )
     assert gate.active_model_hash == h0
 
+    # Fail-closed without phi_c
+    missing_phi = gate.evaluate_proposal(
+        proposal_id="prop-missing-phi",
+        delta_norm=0.5,
+        budget_ratio=0.2,
+        forgetting_estimate=0.05,
+        weights_before=w0,
+        weights_after=w1,
+        model_hash_before=h0,
+        target_scope="lifelong_projector.encoder",
+        verified_forgetting_estimate=0.05,
+    )
+    assert missing_phi.approved is False
+    assert missing_phi.status == "REJECTED_PHI_C_INCONCLUSIVE"
+
     # Fail-closed without verified_forgetting_estimate
     unverified = gate.evaluate_proposal(
         proposal_id="prop-unverified",
@@ -183,11 +198,13 @@ def test_metacognition_gate_mg1_to_mg7():
         weights_after=w1,
         model_hash_before=h0,
         target_scope="lifelong_projector.encoder",
+        phi_c=0.75,
+        declared_effect="run_tests",
     )
     assert unverified.approved is False
     assert unverified.status == "REJECTED_UNVERIFIED_FORGETTING"
 
-    # Approved with verified_forgetting_estimate
+    # Approved with verified_forgetting_estimate, valid phi_c and Layer 0 effect
     decision = gate.evaluate_proposal(
         proposal_id="prop-1",
         delta_norm=0.5,
@@ -198,6 +215,8 @@ def test_metacognition_gate_mg1_to_mg7():
         model_hash_before=h0,
         target_scope="lifelong_projector.encoder",
         verified_forgetting_estimate=0.05,
+        phi_c=0.75,
+        declared_effect="run_tests",
     )
     assert decision.approved is True
     assert len(decision.proof_hash) == 64
@@ -219,6 +238,8 @@ def test_metacognition_gate_mg1_to_mg7():
         model_hash_before=h1,
         target_scope="lifelong_projector.encoder",
         verified_forgetting_estimate=0.01,
+        phi_c=0.75,
+        declared_effect="run_tests",
     )
     assert z1.approved is True
     z2 = gate.evaluate_proposal(
@@ -231,6 +252,8 @@ def test_metacognition_gate_mg1_to_mg7():
         model_hash_before=h1,
         target_scope="lifelong_projector.encoder",
         verified_forgetting_estimate=0.01,
+        phi_c=0.75,
+        declared_effect="run_tests",
     )
     assert z2.approved is False
     assert z2.status == "REJECTED_APPROVAL_REPLAY"

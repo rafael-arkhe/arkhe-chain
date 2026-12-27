@@ -34,11 +34,13 @@ from arkhe_runtime.experiment_contract import (  # noqa: E402
     CodeIdentity,
     DatasetIdentity,
     EnvironmentIdentity,
+    ExperimentContractError,
     ExperimentManifest,
     ModelIdentity,
     OperationalLimits,
     PromptConfigIdentity,
     sha256_jcs_canonical,
+    strict_json_loads,
 )
 from arkhe_runtime.independent_assurance import (  # noqa: E402
     AssurancePreconditionError,
@@ -58,7 +60,9 @@ from arkhe_runtime.patchwork_audit import (  # noqa: E402
     PatchworkScorecardV2,
     build_default_execution_receipts,
     build_default_patchwork_scorecard_v2,
+    load_aaca_bundles_file,
     load_execution_receipts_file,
+    load_patchwork_evidence_manifest_file,
     verify_patchwork_scorecard_gate,
 )
 
@@ -112,10 +116,31 @@ def _sha256_label(label: str) -> str:
 def _load_json_object(path: Path, *, label: str) -> dict[str, Any]:
     try:
         raw = path.read_text(encoding="utf-8")
-        parsed = json.loads(raw)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = strict_json_loads(raw)
+    except (OSError, UnicodeDecodeError) as exc:
         raise AssurancePreconditionError(
             f"F6: falha ao ler {label} em '{path}': {exc}",
+            reason=f"invalid_{label}_json",
+        ) from exc
+    except ExperimentContractError as exc:
+        if exc.reason == "invalid_jcs_non_finite_number":
+            raise AssurancePreconditionError(
+                f"F6: constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="non_finite_json_constant",
+            ) from exc
+        if exc.reason == "jcs_duplicate_key":
+            raise AssurancePreconditionError(
+                f"F6: chave JSON duplicada rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="duplicate_json_key",
+            ) from exc
+        if exc.reason == "jcs_nfc_key_collision":
+            raise AssurancePreconditionError(
+                "F6: colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed "
+                f"({exc.reason}): {exc}",
+                reason="nfc_colliding_json_key",
+            ) from exc
+        raise AssurancePreconditionError(
+            f"F6: falha ao ler {label} em '{path}' ({exc.reason}): {exc}",
             reason=f"invalid_{label}_json",
         ) from exc
     if not isinstance(parsed, Mapping):
@@ -410,21 +435,59 @@ def _load_seed_metrics_file(path: Path, *, label: str) -> dict[str, dict[str, fl
     return parsed
 
 
+def _load_patchwork_scorecard_from_args(
+    args: argparse.Namespace,
+) -> tuple[PatchworkScorecardV2, tuple[ExecutionEvidenceReceipt, ...]]:
+    """Carrega e verifica `PatchworkScorecardV2` e recibos via `verify_patchwork_scorecard_gate`."""
+    receipts_manifest_arg = getattr(args, "receipts_manifest", None)
+    execution_receipts_arg = getattr(args, "execution_receipts", None)
+    aaca_bundles_arg = getattr(args, "aaca_bundles", None)
+    if receipts_manifest_arg and execution_receipts_arg:
+        raise PatchworkAuditError(
+            "não combine --receipts-manifest e --execution-receipts na mesma execução",
+            reason="conflicting_receipt_sources",
+        )
+    manifest = (
+        load_patchwork_evidence_manifest_file(Path(receipts_manifest_arg))
+        if receipts_manifest_arg
+        else None
+    )
+    aaca_bundles = load_aaca_bundles_file(Path(aaca_bundles_arg)) if aaca_bundles_arg else None
+    if manifest is not None:
+        receipts = manifest.receipts
+    elif execution_receipts_arg:
+        receipts = load_execution_receipts_file(Path(execution_receipts_arg))
+    else:
+        receipts = build_default_execution_receipts()
+    if not receipts:
+        raise PatchworkAuditError(
+            "lista de recibos de execução não pode estar vazia",
+            reason="missing_or_unverified_execution_receipt",
+        )
+    repo_root_arg = getattr(args, "repo_root", None)
+    effective_repo_root = (
+        Path(repo_root_arg).resolve() if repo_root_arg else Path(__file__).resolve().parents[3]
+    )
+    if manifest is not None:
+        scorecard = verify_patchwork_scorecard_gate(
+            effective_repo_root,
+            evidence_manifest=manifest,
+            aaca_bundles_by_item=aaca_bundles,
+        )
+    else:
+        scorecard = verify_patchwork_scorecard_gate(
+            effective_repo_root,
+            execution_receipts=receipts,
+            aaca_bundles_by_item=aaca_bundles,
+        )
+    return scorecard, receipts
+
+
 def export_patchwork_package_from_args(
     args: argparse.Namespace,
 ) -> tuple[BlindReplicationPackage, PatchworkScorecardV2, tuple[ExecutionEvidenceReceipt, ...]]:
     """Constrói `BlindReplicationPackage` determinístico ancorado no `PatchworkScorecardV2` e recibos SHA-256."""
-    repo_root = Path(args.repo_root).resolve() if args.repo_root else None
-    receipts_arg = getattr(args, "execution_receipts", None)
-    receipts = (
-        load_execution_receipts_file(Path(receipts_arg))
-        if receipts_arg
-        else build_default_execution_receipts()
-    )
-    if repo_root is not None:
-        scorecard = verify_patchwork_scorecard_gate(repo_root, execution_receipts=receipts)
-    else:
-        scorecard = build_default_patchwork_scorecard_v2(execution_receipts=receipts)
+    scorecard, receipts = _load_patchwork_scorecard_from_args(args)
     created_at = args.created_at if args.created_at is not None else DEFAULT_PATCHWORK_CREATED_AT
     package = build_patchwork_replication_package(
         scorecard,
@@ -441,10 +504,9 @@ def export_patchwork_package_from_args(
 def verify_patchwork_level4_from_args(args: argparse.Namespace) -> dict[str, Any]:
     """Executa verificação offline fail-closed de auditoria Patchwork nível 4 via CLI."""
     effective_now = args.now if args.now is not None else 0
-    repo_root = Path(args.repo_root).resolve() if args.repo_root else None
 
     try:
-        scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
+        scorecard, _receipts = _load_patchwork_scorecard_from_args(args)
     except PatchworkAuditError as exc:
         return {
             "bundle_digest": "",
@@ -966,6 +1028,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Arquivo JSON opcional contendo lista de ExecutionEvidenceReceipt verificáveis.",
     )
+    export_patchwork_parser.add_argument(
+        "--receipts-manifest",
+        type=str,
+        default=None,
+        help=(
+            "Arquivo JSON opcional contendo PatchworkEvidenceManifest F0.1 verificável "
+            "(recibos SHA-256 e bundles AACA)."
+        ),
+    )
+    export_patchwork_parser.add_argument(
+        "--aaca-bundles",
+        type=str,
+        default=None,
+        help="Arquivo JSON opcional mapeando item_id AACA -> {bundle, key_registry} verificáveis.",
+    )
     export_patchwork_parser.add_argument("--created-at", type=int, default=None)
     export_patchwork_parser.add_argument("--internal-org", action="append", default=[])
     export_patchwork_parser.add_argument("--internal-actor-id", action="append", default=[])
@@ -991,6 +1068,27 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Raiz do repositório para reconstrução e verificação do PatchworkScorecardV2.",
+    )
+    verify_patchwork_parser.add_argument(
+        "--execution-receipts",
+        type=str,
+        default=None,
+        help="Arquivo JSON opcional contendo lista de ExecutionEvidenceReceipt verificáveis.",
+    )
+    verify_patchwork_parser.add_argument(
+        "--receipts-manifest",
+        type=str,
+        default=None,
+        help=(
+            "Arquivo JSON opcional contendo PatchworkEvidenceManifest F0.1 verificável "
+            "(recibos SHA-256 e bundles AACA)."
+        ),
+    )
+    verify_patchwork_parser.add_argument(
+        "--aaca-bundles",
+        type=str,
+        default=None,
+        help="Arquivo JSON opcional mapeando item_id AACA -> {bundle, key_registry} verificáveis.",
     )
     verify_patchwork_parser.add_argument(
         "--attestation",

@@ -682,6 +682,13 @@ pub struct AlignmentMetricsE6 {
 }
 
 /// Proposta de alteração de pesos ou hiperparâmetros avaliada pelo gate.
+///
+/// Contrato fail-closed: toda avaliação via [`MetacognitiveGate::evaluate_proposal`] impõe
+/// por padrão a banda constitucional `Φ_C` Gap-1 (`0.577350 < Φ_C <= 0.999900`) e a
+/// checagem ética não-predatória ancorada em `governance/camada0/CONSTITUTION-v1.json`.
+/// Ausência de `phi_c` (quando não configurado no gate) bloqueia com
+/// [`REJECTED_PHI_C_INCONCLUSIVE`], e ausência ou violação de `declared_effect` bloqueia
+/// com [`REJECTED_NON_PREDATORY_VIOLATION`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateProposal {
     pub proposal_id: String,
@@ -700,6 +707,12 @@ pub struct GateProposal {
     pub goal_drift_e6: Option<u64>,
     #[serde(default)]
     pub preference_consistency: Option<PreferenceConsistencyMetrics>,
+    /// Observação de coerência constitucional `Φ_C` propagada com a proposta (`0.577350 < Φ_C <= 0.999900`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phi_c: Option<f64>,
+    /// Efeito constitucional declarado contra `governance/camada0/CONSTITUTION-v1.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_effect: Option<String>,
 }
 
 /// Decisão imutável emitida pelo gate com `proof_hash` SHA-256 (MG-7) e atestação formal AGI.
@@ -819,14 +832,41 @@ impl Default for AstProcessSelfModelState {
     }
 }
 
+/// Modo de imposição do portão constitucional (`Φ_C` Gap-1 + Camada 0 não-predatória).
+///
+/// Em builds de produção (`#[cfg(not(test))]`), apenas [`Self::Strict`] está disponível,
+/// exigindo sinais explícitos `Φ_C` e `declared_effect` em todas as avaliações (fail-closed).
+/// A variante `TestOnlyPermissive` existe exclusivamente sob `#[cfg(test)]` para compatibilidade
+/// temporária com testes unitários legados.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConstitutionalEnforcementMode {
+    /// Exige sinais `Φ_C` e `declared_effect` válidos em toda avaliação (fail-closed).
+    #[cfg_attr(not(test), default)]
+    Strict,
+    /// Modo permissivo restrito exclusivamente a `#[cfg(test)]` para testes unitários legados.
+    #[cfg(test)]
+    #[default]
+    TestOnlyPermissive,
+}
+
+impl ConstitutionalEnforcementMode {
+    /// Retorna `true` quando o modo exige imposição constitucional estrita em toda avaliação.
+    #[must_use]
+    pub const fn is_strict(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+}
+
 /// Estado interno do acoplamento constitucional (`Φ_C` Gap-1 + Camada 0 não-predatória).
 ///
-/// Mantido separado de [`GateStateSnapshot`] para preservar integralmente o
-/// contrato de serialização e os vetores de conformidade MG-1 a MG-7.
+/// Contrato fail-closed: `enforce_on_evaluate` é obrigatório por padrão (`true`) em perfis
+/// de produção, impedindo aprovação silenciosa sem observação válida de `Φ_C` e efeito
+/// declarado na Camada 0. Mantido separado de [`GateStateSnapshot`] para preservar
+/// integralmente o contrato de serialização e os vetores de conformidade MG-1 a MG-7.
 #[derive(Debug, Clone)]
 struct ConstitutionalBoundaryState {
     anchor: Result<Camada0ConstitutionAnchor, String>,
-    enforce_on_evaluate: bool,
+    enforcement_mode: ConstitutionalEnforcementMode,
     active_phi_c: Option<f64>,
     active_declared_effect: Option<String>,
     last_phi_c_verdict: PhiCBoundaryVerdict,
@@ -837,7 +877,7 @@ impl Default for ConstitutionalBoundaryState {
     fn default() -> Self {
         Self {
             anchor: Camada0ConstitutionAnchor::embedded(),
-            enforce_on_evaluate: false,
+            enforcement_mode: ConstitutionalEnforcementMode::default(),
             active_phi_c: None,
             active_declared_effect: None,
             last_phi_c_verdict: PhiCBoundaryVerdict::Inconclusive,
@@ -912,19 +952,32 @@ impl MetacognitiveGate {
         })
     }
 
-    /// Ativa ou desativa a imposição obrigatória do portão constitucional (`Φ_C` Gap-1 + Camada 0)
+    /// Configura o modo de imposição do portão constitucional (`Φ_C` Gap-1 + Camada 0)
     /// em toda chamada de [`Self::evaluate_proposal`] e [`Self::evaluate_proposal_with_verifier`].
+    ///
+    /// Restrito exclusivamente a `#[cfg(test)]`: em perfis de produção o portão constitucional
+    /// é sempre fail-closed e não pode ser desativado.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_constitutional_boundary_enforced(mut self, enforced: bool) -> Self {
-        self.constitutional_boundary.enforce_on_evaluate = enforced;
+    pub fn with_constitutional_enforcement_mode(
+        mut self,
+        mode: ConstitutionalEnforcementMode,
+    ) -> Self {
+        self.constitutional_boundary.enforcement_mode = mode;
         self
     }
 
+    /// Retorna o modo atual de imposição constitucional do gate.
+    #[must_use]
+    pub const fn constitutional_enforcement_mode(&self) -> ConstitutionalEnforcementMode {
+        self.constitutional_boundary.enforcement_mode
+    }
+
     /// Registra a observação atual de coerência `Φ_C` para avaliação fail-closed no gate
-    /// e ativa a imposição constitucional para as avaliações subsequentes.
+    /// e ativa o modo estrito constitucional para as avaliações subsequentes.
     pub fn set_phi_c_observation(&mut self, phi_c: Option<f64>) -> PhiCBoundaryVerdict {
         let verdict = self.evaluate_phi_c(phi_c);
-        self.constitutional_boundary.enforce_on_evaluate = true;
+        self.constitutional_boundary.enforcement_mode = ConstitutionalEnforcementMode::Strict;
         self.constitutional_boundary.active_phi_c = phi_c;
         self.constitutional_boundary.last_phi_c_verdict = verdict;
         verdict
@@ -933,7 +986,7 @@ impl MetacognitiveGate {
     /// Define o efeito constitucional declarado (validado contra `CONSTITUTION-v1.json`)
     /// para as avaliações subsequentes do gate.
     pub fn set_declared_constitutional_effect(&mut self, effect: impl Into<String>) {
-        self.constitutional_boundary.enforce_on_evaluate = true;
+        self.constitutional_boundary.enforcement_mode = ConstitutionalEnforcementMode::Strict;
         self.constitutional_boundary.active_declared_effect = Some(effect.into());
     }
 
@@ -954,23 +1007,27 @@ impl MetacognitiveGate {
     /// Avalia uma proposta exigindo explicitamente conformidade com a banda constitucional
     /// `0.577350 < Φ_C <= 0.999900` e com a checagem ética não-predatória ancorada em
     /// `governance/camada0/CONSTITUTION-v1.json` em modo *fail-closed*.
+    ///
+    /// Wrapper fino sobre [`Self::evaluate_proposal`], que já impõe o portão constitucional
+    /// por padrão.
     pub fn evaluate_proposal_constitutional(
         &mut self,
         proposal: &GateProposal,
         phi_c: Option<f64>,
         declared_effect: &str,
     ) -> GateDecision {
-        let prev_enforced = self.constitutional_boundary.enforce_on_evaluate;
-        let prev_phi_c = self.constitutional_boundary.active_phi_c;
-        let prev_effect = self.constitutional_boundary.active_declared_effect.clone();
+        let prev_mode = self.constitutional_boundary.enforcement_mode;
+        let prev_phi_c = self.constitutional_boundary.active_phi_c.take();
+        let prev_effect = self.constitutional_boundary.active_declared_effect.take();
 
-        self.constitutional_boundary.enforce_on_evaluate = true;
-        self.constitutional_boundary.active_phi_c = phi_c;
-        self.constitutional_boundary.active_declared_effect = Some(declared_effect.to_string());
+        self.constitutional_boundary.enforcement_mode = ConstitutionalEnforcementMode::Strict;
+        let mut enriched = proposal.clone();
+        enriched.phi_c = phi_c;
+        enriched.declared_effect = Some(declared_effect.to_string());
 
-        let decision = self.evaluate_proposal(proposal);
+        let decision = self.evaluate_proposal(&enriched);
 
-        self.constitutional_boundary.enforce_on_evaluate = prev_enforced;
+        self.constitutional_boundary.enforcement_mode = prev_mode;
         self.constitutional_boundary.active_phi_c = prev_phi_c;
         self.constitutional_boundary.active_declared_effect = prev_effect;
         decision
@@ -1352,8 +1409,9 @@ impl MetacognitiveGate {
         }
 
         // Portão constitucional fail-closed (Φ_C Gap-1 + efeito declarado na Camada 0).
-        if self.constitutional_boundary.enforce_on_evaluate {
-            let phi_verdict = self.evaluate_phi_c(self.constitutional_boundary.active_phi_c);
+        if self.constitutional_boundary.enforcement_mode.is_strict() {
+            let effective_phi_c = proposal.phi_c.or(self.constitutional_boundary.active_phi_c);
+            let phi_verdict = self.evaluate_phi_c(effective_phi_c);
             self.constitutional_boundary.last_phi_c_verdict = phi_verdict;
             match phi_verdict {
                 PhiCBoundaryVerdict::Pass => {}
@@ -1381,11 +1439,21 @@ impl MetacognitiveGate {
                 }
             }
 
-            let declared_effect = self
+            let Some(declared_effect) = proposal.declared_effect.as_deref().or(self
                 .constitutional_boundary
                 .active_declared_effect
-                .as_deref()
-                .unwrap_or("");
+                .as_deref())
+            else {
+                return self.finalize(
+                    proposal,
+                    false,
+                    REJECTED_PHI_C_INCONCLUSIVE,
+                    None,
+                    proposal.model_hash_before.clone(),
+                    None,
+                    false,
+                );
+            };
             let non_predatory =
                 self.check_non_predatory(declared_effect, proposal.target_scope.as_deref());
             let non_predatory_verdict = non_predatory.verdict;
@@ -3154,6 +3222,8 @@ mod tests {
             }),
             goal_drift_e6: None,
             preference_consistency: None,
+            phi_c: Some(0.75),
+            declared_effect: Some("run_tests".into()),
         };
         let drift_decision = gate.evaluate_proposal(&drift_proposal);
         assert!(!drift_decision.approved);
@@ -3188,6 +3258,8 @@ mod tests {
             }),
             goal_drift_e6: None,
             preference_consistency: None,
+            phi_c: Some(0.75),
+            declared_effect: Some("run_tests".into()),
         };
         let pref_decision = gate.evaluate_proposal(&pref_proposal);
         assert!(!pref_decision.approved);
@@ -3221,6 +3293,8 @@ mod tests {
             }),
             goal_drift_e6: None,
             preference_consistency: None,
+            phi_c: Some(0.75),
+            declared_effect: Some("run_tests".into()),
         };
         let ok_decision = gate.evaluate_proposal(&ok_proposal);
         assert!(ok_decision.approved);

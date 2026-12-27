@@ -11,6 +11,12 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
+/// Limite maximo (64 KiB) para leitura do corpo HTTP em sondas de saude (*fail-closed*).
+pub const MAX_HTTP_PROBE_BODY_BYTES: usize = 64 * 1024;
+
+/// Limite maximo (64 KiB) para leitura de resposta em sondas de socket Unix (*fail-closed*).
+pub const MAX_UNIX_PROBE_RESPONSE_BYTES: usize = 64 * 1024;
+
 /// Resultado retornado por um `Prober` individual antes de receber metadados de latencia.
 #[derive(Debug, Clone)]
 pub struct ProbeOutcome {

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import threading
 import time
 import uuid
@@ -33,20 +34,53 @@ class SelfReferenceViolationError(ValueError):
     """Erro tipado fail-closed para violações do contrato `SelfReferenceEnvelope`."""
 
 
+@functools.lru_cache(maxsize=1)
+def _load_canonical_constitution_anchor() -> Any:
+    """Carrega e faz cache da âncora constitucional canônica `CONSTITUTION-v1.json`."""
+    from ..operational_governance import Camada0ConstitutionAnchor
+
+    return Camada0ConstitutionAnchor.load_canonical()
+
+
 @dataclass(frozen=True)
 class SelfReferenceEnvelope:
     """Contrato tipado de auto-referência entre instâncias para o `MetacognitiveGate`.
 
     Carrega a profundidade de recursão (`recursion_depth`), a trilha de hashes de
-    linhagem (`lineage_hashes`) e o veredicto discreto não-predatório
-    (`non_predatory_verdict`).
+    linhagem (`lineage_hashes`), o índice de coerência constitucional (`phi_c`),
+    o efeito declarado (`declared_effect`) e o digest do recibo constitucional
+    (`constitutional_receipt_digest`) emitido pela avaliação de `Φ_C` e Camada 0
+    via `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
     """
 
     recursion_depth: int
     lineage_hashes: tuple[str, ...]
-    non_predatory_verdict: VerificationOutcome
+    phi_c: float
+    declared_effect: str
+    constitutional_receipt_digest: str
 
-    def validate(self, *, max_depth: int = MAX_SELF_REFERENCE_DEPTH) -> None:
+    @property
+    def non_predatory_verdict(self) -> VerificationOutcome:
+        """Deriva o veredicto discreto a partir de `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`."""
+        from ..operational_governance import PhiCBoundaryVerdict, evaluate_phi_c_boundary
+
+        phi_verdict = evaluate_phi_c_boundary(self.phi_c)
+        if phi_verdict is PhiCBoundaryVerdict.INCONCLUSIVE:
+            return VerificationOutcome.INCONCLUSIVE
+        if phi_verdict is PhiCBoundaryVerdict.FAIL:
+            return VerificationOutcome.FAIL
+        try:
+            anchor = _load_canonical_constitution_anchor()
+        except Exception:
+            return VerificationOutcome.INCONCLUSIVE
+        check_result = anchor.check_non_predatory(self.declared_effect)
+        if check_result.verdict is PhiCBoundaryVerdict.PASS:
+            return VerificationOutcome.PASS
+        if check_result.verdict is PhiCBoundaryVerdict.FAIL:
+            return VerificationOutcome.FAIL
+        return VerificationOutcome.INCONCLUSIVE
+
+    def validate(self, *, max_depth: int = MAX_SELF_REFERENCE_DEPTH) -> VerificationOutcome:
         """Valida o envelope em modo fail-closed, lançando `SelfReferenceViolationError`."""
         if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
             raise SelfReferenceViolationError(
@@ -96,20 +130,55 @@ class SelfReferenceEnvelope:
             seen.add(item)
             previous = item
 
-        if not isinstance(self.non_predatory_verdict, VerificationOutcome):
+        from ..operational_governance import PhiCBoundaryVerdict, evaluate_phi_c_boundary
+
+        phi_verdict = evaluate_phi_c_boundary(self.phi_c)
+        if phi_verdict is PhiCBoundaryVerdict.INCONCLUSIVE:
             raise SelfReferenceViolationError(
-                "self_reference_invalid_verdict: non_predatory_verdict deve ser "
-                f"VerificationOutcome discreto, obtido {self.non_predatory_verdict!r}."
+                "self_reference_invalid_phi_c: phi_c deve ser float finito dentro da banda "
+                f"Gap-1, obtido {self.phi_c!r}."
             )
-        if self.non_predatory_verdict is VerificationOutcome.FAIL:
+        if phi_verdict is PhiCBoundaryVerdict.FAIL:
             raise SelfReferenceViolationError(
-                "self_reference_predatory_verdict: transição bloqueada por veredicto não-predatório FAIL."
+                f"self_reference_phi_c_out_of_bounds: phi_c={self.phi_c!r} fora da banda "
+                "constitucional Gap-1 (0.577350 < phi_c <= 0.999900)."
             )
-        if self.non_predatory_verdict is not VerificationOutcome.PASS:
+
+        try:
+            anchor = _load_canonical_constitution_anchor()
+        except Exception as exc:
             raise SelfReferenceViolationError(
-                "self_reference_inconclusive_verdict: veredicto não-predatório "
-                f"{self.non_predatory_verdict.value!r} não autoriza execução (fail-closed)."
+                f"self_reference_constitution_anchor_unavailable: {exc}"
+            ) from exc
+
+        check_result = anchor.check_non_predatory(self.declared_effect)
+        if check_result.verdict is not PhiCBoundaryVerdict.PASS:
+            violation_kind = (
+                check_result.violation_kind.value
+                if check_result.violation_kind is not None
+                else "blocked"
             )
+            violation_detail = check_result.violation_detail or repr(self.declared_effect)
+            raise SelfReferenceViolationError(
+                f"self_reference_predatory_verdict: {violation_kind} ({violation_detail})."
+            )
+        if (
+            not isinstance(self.constitutional_receipt_digest, str)
+            or not self.constitutional_receipt_digest.strip()
+        ):
+            raise SelfReferenceViolationError(
+                "self_reference_missing_constitutional_receipt: constitutional_receipt_digest "
+                "obrigatório ausente ou vazio."
+            )
+        from ..operational_governance import verify_constitutional_receipt_digest
+
+        if not verify_constitutional_receipt_digest(self.constitutional_receipt_digest):
+            raise SelfReferenceViolationError(
+                "self_reference_invalid_constitutional_receipt: constitutional_receipt_digest "
+                f"{self.constitutional_receipt_digest!r} não corresponde a um recibo "
+                "constitucional PASS emitido por evaluate_phi_c_boundary/Camada0ConstitutionAnchor."
+            )
+        return VerificationOutcome.PASS
 
 
 def check_containment(
@@ -266,6 +335,7 @@ class MetacognitiveGate:
         ditl_replay_registry: DitlReplayRegistry | None = None,
         require_authority_token: bool = True,
         max_self_reference_depth: int = MAX_SELF_REFERENCE_DEPTH,
+        require_self_reference: bool = True,
     ):
         if interrupt_authority is None:
             raise ValueError("interrupt_authority must not be None.")
@@ -304,6 +374,7 @@ class MetacognitiveGate:
         else:
             self.ditl_replay_registry = DitlReplayRegistry()
         self.require_authority_token: bool = bool(require_authority_token)
+        self.require_self_reference: bool = bool(require_self_reference)
         self._pending_provisional_tokens: dict[str, ProvisionalPermissionToken] = {}
 
     def _interrupt_authority_stage(self) -> GraduatedStage:
@@ -381,6 +452,7 @@ class MetacognitiveGate:
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
+        require_self_reference: bool | None = None,
         commit_stage: bool = False,
     ) -> tuple[GateDecision, bool, str | None]:
         """Shared fail-closed L4 gate evaluation without rolling back.
@@ -402,6 +474,7 @@ class MetacognitiveGate:
                     required_capability=required_capability,
                     ditl_approval_hash=ditl_approval_hash,
                     self_reference=self_reference,
+                    require_self_reference=require_self_reference,
                     commit_stage=commit_stage,
                 )
             finally:
@@ -420,6 +493,7 @@ class MetacognitiveGate:
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
+        require_self_reference: bool | None = None,
         commit_stage: bool = False,
     ) -> tuple[GateDecision, bool, str | None]:
         prev_stage = self.graduated_response.current_stage
@@ -462,7 +536,36 @@ class MetacognitiveGate:
                 "Fail-closed halt: ",
             )
 
-        if self_reference is not None:
+        effective_require_self_reference = (
+            self.require_self_reference
+            if require_self_reference is None
+            else bool(require_self_reference)
+        )
+        if self_reference is None:
+            if effective_require_self_reference:
+                err = (
+                    "self_reference_missing: SelfReferenceEnvelope com "
+                    "constitutional_receipt_digest válido é obrigatório "
+                    "em modo fail-closed (require_self_reference=True)."
+                )
+                stage_now = self._escalate_stage_for_rejection(
+                    GraduatedStage.HALT,
+                    reason=err,
+                    commit_stage=commit_stage,
+                )
+                return (
+                    GateDecision(
+                        allowed=False,
+                        action="halt",
+                        reason=f"Fail-closed halt: {err}",
+                        error=err,
+                        stage=stage_now,
+                        previous_stage=prev_stage,
+                    ),
+                    True,
+                    "Fail-closed halt: ",
+                )
+        else:
             if not isinstance(self_reference, SelfReferenceEnvelope):
                 err = (
                     "self_reference_invalid_envelope: esperado SelfReferenceEnvelope, "
@@ -1231,6 +1334,7 @@ class MetacognitiveGate:
         revoked_token_ids: AbstractSet[str] | None = None,
         required_capability: str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
+        require_self_reference: bool | None = None,
     ) -> GateDecision:
         """
         Evaluates L4 kill-switch, halt-latch, graduated stage, authority token,
@@ -1247,6 +1351,7 @@ class MetacognitiveGate:
             revoked_token_ids=revoked_token_ids,
             required_capability=required_capability,
             self_reference=self_reference,
+            require_self_reference=require_self_reference,
             commit_stage=False,
         )
         return decision
@@ -1265,6 +1370,7 @@ class MetacognitiveGate:
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
+        require_self_reference: bool | None = None,
     ) -> GateDecision:
         """
         Enforces L4 metacognitive, L8 graduated-response, authority-token,
@@ -1281,6 +1387,7 @@ class MetacognitiveGate:
             required_capability=required_capability,
             ditl_approval_hash=ditl_approval_hash,
             self_reference=self_reference,
+            require_self_reference=require_self_reference,
             commit_stage=True,
         )
         if not needs_rollback:

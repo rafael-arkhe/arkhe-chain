@@ -9,11 +9,15 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -212,8 +216,40 @@ func TestConsumerPostgresForceRLSPolicyRequired(t *testing.T) {
 	}
 }
 
+// assertRFC9457Problem valida que a resposta HTTP segue RFC 9457
+// (Content-Type: application/problem+json e campos obrigatórios type, title,
+// status, detail, code, traceparent).
+func assertRFC9457Problem(t *testing.T, rec *httptest.ResponseRecorder, expectedStatus int, expectedCode string) {
+	t.Helper()
+	if rec.Code != expectedStatus {
+		t.Fatalf("esperado status HTTP %d, obtido %d: %s", expectedStatus, rec.Code, rec.Body.String())
+	}
+	ct := rec.Header().Get("Content-Type")
+	if !strings.HasPrefix(ct, "application/problem+json") {
+		t.Fatalf("esperado Content-Type application/problem+json para HTTP %d, obtido %q (body=%s)", expectedStatus, ct, rec.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("falha ao decodificar ProblemDetails JSON (HTTP %d): %v (body=%s)", expectedStatus, err, rec.Body.String())
+	}
+	for _, field := range []string{"type", "title", "detail", "code", "traceparent"} {
+		v, ok := payload[field].(string)
+		if !ok || strings.TrimSpace(v) == "" {
+			t.Fatalf("campo RFC 9457 obrigatório %q ausente ou vazio em HTTP %d: %v", field, expectedStatus, payload)
+		}
+	}
+	statusNum, ok := payload["status"].(float64)
+	if !ok || int(statusNum) != expectedStatus {
+		t.Fatalf("campo RFC 9457 status divergente em HTTP %d: esperado %d, obtido %v", expectedStatus, expectedStatus, payload["status"])
+	}
+	if expectedCode != "" && payload["code"] != expectedCode {
+		t.Fatalf("campo RFC 9457 code divergente em HTTP %d: esperado %q, obtido %v", expectedStatus, expectedCode, payload["code"])
+	}
+}
+
 // TestConsumerOpenAPIContractAlignment valida que o contrato OpenAPI 3.1
-// declara os 4 endpoints obrigatórios e proíbe loops cognitivos e aprovação de gates.
+// declara os 4 endpoints obrigatórios, proíbe loops cognitivos e aprovação de gates,
+// e alinha todas as respostas de erro 400/403/404/409/422/503 com RFC 9457 ProblemDetails.
 func TestConsumerOpenAPIContractAlignment(t *testing.T) {
 	specPath := filepath.Join("..", "..", "schemas", "aaca", "aaca-evidence-api.openapi.v1.json")
 	raw, err := os.ReadFile(specPath)
@@ -222,9 +258,12 @@ func TestConsumerOpenAPIContractAlignment(t *testing.T) {
 	}
 
 	var doc struct {
-		OpenAPI string                     `json:"openapi"`
-		Scope   map[string]any             `json:"x-aaca-operational-scope"`
-		Paths   map[string]json.RawMessage `json:"paths"`
+		OpenAPI    string                     `json:"openapi"`
+		Scope      map[string]any             `json:"x-aaca-operational-scope"`
+		Paths      map[string]json.RawMessage `json:"paths"`
+		Components struct {
+			Schemas map[string]json.RawMessage `json:"schemas"`
+		} `json:"components"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatalf("OpenAPI JSON inválido: %v", err)
@@ -243,6 +282,387 @@ func TestConsumerOpenAPIContractAlignment(t *testing.T) {
 	if allowed, _ := doc.Scope["scientific_gate_approval_allowed"].(bool); allowed {
 		t.Fatal("escopo operacional violado: scientific_gate_approval_allowed deve ser false")
 	}
+	if _, hasLegacy := doc.Components.Schemas["ErrorResponse"]; hasLegacy {
+		t.Fatal("contrato OpenAPI não deve manter schema legado ErrorResponse")
+	}
+	if _, hasProblem := doc.Components.Schemas["ProblemDetails"]; !hasProblem {
+		t.Fatal("contrato OpenAPI deve declarar components.schemas.ProblemDetails (RFC 9457)")
+	}
+
+	// Valida contrato OpenAPI 3.1 de caching HTTP condicional (AACA-I2).
+	var getByIDPath struct {
+		Get struct {
+			Parameters []struct {
+				Name     string `json:"name"`
+				In       string `json:"in"`
+				Required bool   `json:"required"`
+			} `json:"parameters"`
+			Responses map[string]struct {
+				Headers map[string]json.RawMessage `json:"headers"`
+			} `json:"responses"`
+		} `json:"get"`
+	}
+	if err := json.Unmarshal(doc.Paths["/v1/evidences/{id}"], &getByIDPath); err != nil {
+		t.Fatalf("falha ao decodificar path /v1/evidences/{id}: %v", err)
+	}
+	hasIfNoneMatch := false
+	for _, p := range getByIDPath.Get.Parameters {
+		if p.Name == "If-None-Match" && p.In == "header" && !p.Required {
+			hasIfNoneMatch = true
+			break
+		}
+	}
+	if !hasIfNoneMatch {
+		t.Fatal("contrato OpenAPI de GET /v1/evidences/{id} deve declarar parâmetro opcional de header If-None-Match")
+	}
+	for _, statusCode := range []string{"200", "304"} {
+		respSpec, ok := getByIDPath.Get.Responses[statusCode]
+		if !ok {
+			t.Fatalf("contrato OpenAPI de GET /v1/evidences/{id} deve declarar resposta %s", statusCode)
+		}
+		for _, hdr := range []string{"ETag", "Cache-Control", "Vary"} {
+			if _, ok := respSpec.Headers[hdr]; !ok {
+				t.Fatalf("contrato OpenAPI de GET /v1/evidences/{id} (%s) deve declarar header %s", statusCode, hdr)
+			}
+		}
+	}
+	for _, noStorePath := range []struct {
+		path     string
+		statuses []string
+	}{
+		{path: "/readyz", statuses: []string{"200", "503"}},
+		{path: "/metrics", statuses: []string{"200"}},
+	} {
+		var opPath struct {
+			Get struct {
+				Responses map[string]struct {
+					Headers map[string]json.RawMessage `json:"headers"`
+				} `json:"responses"`
+			} `json:"get"`
+		}
+		if err := json.Unmarshal(doc.Paths[noStorePath.path], &opPath); err != nil {
+			t.Fatalf("falha ao decodificar path %s: %v", noStorePath.path, err)
+		}
+		for _, sc := range noStorePath.statuses {
+			if _, ok := opPath.Get.Responses[sc].Headers["Cache-Control"]; !ok {
+				t.Fatalf("contrato OpenAPI de GET %s (%s) deve declarar header Cache-Control", noStorePath.path, sc)
+			}
+		}
+	}
+
+	// Valida alinhamento em runtime para 400, 403, 404, 409, 422 e 503.
+	handler, priv, store := helperNewTestAPI(t, PostgresRLSMigrationSQL)
+
+	// 400 Bad Request (JSON malformado).
+	req400 := httptest.NewRequest(http.MethodPost, "/v1/evidences", strings.NewReader("{invalid"))
+	req400.Header.Set(HeaderTenantID, "tenant-alpha")
+	rec400 := httptest.NewRecorder()
+	handler.ServeHTTP(rec400, req400)
+	assertRFC9457Problem(t, rec400, http.StatusBadRequest, CodeInvalidEnvelope)
+
+	// 403 Forbidden (sem cabeçalho X-Arkhe-Tenant-ID).
+	req403 := httptest.NewRequest(http.MethodPost, "/v1/evidences", strings.NewReader("{}"))
+	rec403 := httptest.NewRecorder()
+	handler.ServeHTTP(rec403, req403)
+	assertRFC9457Problem(t, rec403, http.StatusForbidden, CodeRLSTenantViolation)
+
+	// 404 Not Found (evidência inexistente).
+	req404 := httptest.NewRequest(http.MethodGet, "/v1/evidences/evd-inexistente", nil)
+	req404.Header.Set(HeaderTenantID, "tenant-alpha")
+	rec404 := httptest.NewRecorder()
+	handler.ServeHTTP(rec404, req404)
+	assertRFC9457Problem(t, rec404, http.StatusNotFound, CodeEvidenceNotFound)
+
+	// 409 Conflict (mesma idempotency_key com payload divergente).
+	envBase := helperSignedEnvelope(t, priv, "tenant-alpha", "key-aaca-1", "idem-rfc9457-409", `{"v":1}`)
+	bodyBase, _ := json.Marshal(envBase)
+	reqSeed := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyBase))
+	reqSeed.Header.Set(HeaderTenantID, "tenant-alpha")
+	recSeed := httptest.NewRecorder()
+	handler.ServeHTTP(recSeed, reqSeed)
+	if recSeed.Code != http.StatusCreated {
+		t.Fatalf("esperado 201 no seed de 409, obtido %d: %s", recSeed.Code, recSeed.Body.String())
+	}
+	var seededRecord EvidenceRecord
+	if err := json.Unmarshal(recSeed.Body.Bytes(), &seededRecord); err != nil {
+		t.Fatalf("falha ao decodificar registro seed: %v", err)
+	}
+	expectedETag := fmt.Sprintf(`"%s"`, seededRecord.PayloadSHA256)
+
+	// Caching HTTP condicional em GET /v1/evidences/{id}:
+	// 1) 200 OK emite ETag, Cache-Control e Vary: X-Arkhe-Tenant-ID.
+	reqGet200 := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+seededRecord.ID, nil)
+	reqGet200.Header.Set(HeaderTenantID, "tenant-alpha")
+	recGet200 := httptest.NewRecorder()
+	handler.ServeHTTP(recGet200, reqGet200)
+	if recGet200.Code != http.StatusOK {
+		t.Fatalf("esperado 200 em GET /v1/evidences/%s, obtido %d: %s", seededRecord.ID, recGet200.Code, recGet200.Body.String())
+	}
+	if got := recGet200.Header().Get("ETag"); got != expectedETag {
+		t.Fatalf("ETag inesperado em 200: esperado %q, obtido %q", expectedETag, got)
+	}
+	if got := recGet200.Header().Get("Cache-Control"); got != "private, max-age=60, must-revalidate" {
+		t.Fatalf("Cache-Control inesperado em 200: obtido %q", got)
+	}
+	if got := recGet200.Header().Get("Vary"); got != HeaderTenantID {
+		t.Fatalf("Vary inesperado em 200: esperado %q, obtido %q", HeaderTenantID, got)
+	}
+
+	// 2) If-None-Match correspondente (exato, lista separada por vírgula, forma fraca W/ e *) -> 304 Not Modified sem corpo.
+	for _, inm := range []string{
+		expectedETag,
+		fmt.Sprintf(`"%s", %s`, strings.Repeat("0", 64), expectedETag),
+		fmt.Sprintf(`"%s", W/%s`, strings.Repeat("0", 64), expectedETag),
+		"*",
+	} {
+		req304 := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+seededRecord.ID, nil)
+		req304.Header.Set(HeaderTenantID, "tenant-alpha")
+		req304.Header.Set("If-None-Match", inm)
+		rec304 := httptest.NewRecorder()
+		handler.ServeHTTP(rec304, req304)
+		if rec304.Code != http.StatusNotModified {
+			t.Fatalf("esperado 304 Not Modified para If-None-Match=%q, obtido %d: %s", inm, rec304.Code, rec304.Body.String())
+		}
+		if rec304.Body.Len() != 0 {
+			t.Fatalf("304 Not Modified não deve conter corpo para If-None-Match=%q, obtido %q", inm, rec304.Body.String())
+		}
+		if got := rec304.Header().Get("ETag"); got != expectedETag {
+			t.Fatalf("304 deve preservar ETag %q, obtido %q", expectedETag, got)
+		}
+		if got := rec304.Header().Get("Cache-Control"); got != "private, max-age=60, must-revalidate" {
+			t.Fatalf("304 deve preservar Cache-Control, obtido %q", got)
+		}
+		if got := rec304.Header().Get("Vary"); got != HeaderTenantID {
+			t.Fatalf("304 deve preservar Vary %q, obtido %q", HeaderTenantID, got)
+		}
+	}
+
+	// 3) If-None-Match divergente -> 200 OK com corpo completo.
+	reqMiss := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+seededRecord.ID, nil)
+	reqMiss.Header.Set(HeaderTenantID, "tenant-alpha")
+	reqMiss.Header.Set("If-None-Match", fmt.Sprintf(`"%s"`, strings.Repeat("f", 64)))
+	recMiss := httptest.NewRecorder()
+	handler.ServeHTTP(recMiss, reqMiss)
+	if recMiss.Code != http.StatusOK || recMiss.Body.Len() == 0 {
+		t.Fatalf("esperado 200 com corpo para If-None-Match divergente, obtido %d (len=%d)", recMiss.Code, recMiss.Body.Len())
+	}
+
+	// 4) Isolamento multi-tenant/RLS fail-closed: tenant cruzado com If-None-Match válido ou * DEVE retornar 403 sem vazar ETag.
+	for _, inm := range []string{expectedETag, "*"} {
+		reqCrossINM := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+seededRecord.ID, nil)
+		reqCrossINM.Header.Set(HeaderTenantID, "tenant-beta")
+		reqCrossINM.Header.Set("If-None-Match", inm)
+		recCrossINM := httptest.NewRecorder()
+		handler.ServeHTTP(recCrossINM, reqCrossINM)
+		assertRFC9457Problem(t, recCrossINM, http.StatusForbidden, CodeRLSTenantViolation)
+		if gotETag := recCrossINM.Header().Get("ETag"); gotETag != "" {
+			t.Fatalf("403 cross-tenant não pode vazar ETag, obtido %q", gotETag)
+		}
+	}
+
+	// 5) /readyz (200) e /metrics (200) devem emitir Cache-Control: no-store.
+	reqReadyOK := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	recReadyOK := httptest.NewRecorder()
+	handler.ServeHTTP(recReadyOK, reqReadyOK)
+	if recReadyOK.Code != http.StatusOK || recReadyOK.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("esperado 200 e Cache-Control=no-store em /readyz, obtido %d / %q", recReadyOK.Code, recReadyOK.Header().Get("Cache-Control"))
+	}
+	reqMetricsOK := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	recMetricsOK := httptest.NewRecorder()
+	handler.ServeHTTP(recMetricsOK, reqMetricsOK)
+	if recMetricsOK.Code != http.StatusOK || recMetricsOK.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("esperado 200 e Cache-Control=no-store em /metrics, obtido %d / %q", recMetricsOK.Code, recMetricsOK.Header().Get("Cache-Control"))
+	}
+
+	envConflict := helperSignedEnvelope(t, priv, "tenant-alpha", "key-aaca-1", "idem-rfc9457-409", `{"v":2}`)
+	bodyConflict, _ := json.Marshal(envConflict)
+	req409 := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyConflict))
+	req409.Header.Set(HeaderTenantID, "tenant-alpha")
+	rec409 := httptest.NewRecorder()
+	handler.ServeHTTP(rec409, req409)
+	assertRFC9457Problem(t, rec409, http.StatusConflict, CodeIdempotencyConflict)
+
+	// 422 Unprocessable Entity (payload_sha256 adulterado).
+	env422 := helperSignedEnvelope(t, priv, "tenant-alpha", "key-aaca-1", "idem-rfc9457-422", `{"v":3}`)
+	env422.PayloadSHA256 = strings.Repeat("0", 64)
+	body422, _ := json.Marshal(env422)
+	req422 := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(body422))
+	req422.Header.Set(HeaderTenantID, "tenant-alpha")
+	rec422 := httptest.NewRecorder()
+	handler.ServeHTTP(rec422, req422)
+	assertRFC9457Problem(t, rec422, http.StatusUnprocessableEntity, CodePayloadHashMismatch)
+
+	// 503 Service Unavailable (POST /v1/evidences e GET /readyz com store indisponível).
+	store.SetReady(false)
+	req503Post := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyBase))
+	req503Post.Header.Set(HeaderTenantID, "tenant-alpha")
+	rec503Post := httptest.NewRecorder()
+	handler.ServeHTTP(rec503Post, req503Post)
+	assertRFC9457Problem(t, rec503Post, http.StatusServiceUnavailable, CodeServiceNotReady)
+
+	req503Readyz := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	rec503Readyz := httptest.NewRecorder()
+	handler.ServeHTTP(rec503Readyz, req503Readyz)
+	assertRFC9457Problem(t, rec503Readyz, http.StatusServiceUnavailable, CodeServiceNotReady)
+	if gotCC := rec503Readyz.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("esperado Cache-Control=no-store em /readyz 503, obtido %q", gotCC)
+	}
+
+	// GET /v1/evidences/{id} com If-None-Match válido e store indisponível DEVE falhar fechado com 503 (nunca 304).
+	req503Get := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+seededRecord.ID, nil)
+	req503Get.Header.Set(HeaderTenantID, "tenant-alpha")
+	req503Get.Header.Set("If-None-Match", expectedETag)
+	rec503Get := httptest.NewRecorder()
+	handler.ServeHTTP(rec503Get, req503Get)
+	assertRFC9457Problem(t, rec503Get, http.StatusServiceUnavailable, CodeServiceNotReady)
+}
+
+// TestConsumerMetricsBoundedCardinalityAndHistogramBuckets é o teste consumidor
+// (Guardrail #1) que falha imediatamente se /metrics voltar a expor label trace_id
+// de cardinalidade ilimitada, se o histograma Prometheus 0.0.4 completo
+// (aaca_evidence_request_duration_seconds) perder buckets cumulativos ou se o
+// log estruturado JSON via log/slog deixar de correlacionar trace_id, route,
+// method, status e duration_ms.
+func TestConsumerMetricsBoundedCardinalityAndHistogramBuckets(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("falha ao gerar chave Ed25519 de teste: %v", err)
+	}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	handler := NewHandler(Config{
+		Store:      NewInMemoryEvidenceStore(),
+		Verifier:   NewStaticEd25519Verifier(map[string]ed25519.PublicKey{"key-aaca-1": pub}),
+		RLSAuditor: NewSQLRLSPolicyAuditor(PostgresRLSMigrationSQL),
+		Metrics:    NewPrometheusMetrics(),
+		Logger:     logger,
+	})
+
+	traceIDs := []string{
+		"11111111111111111111111111111111",
+		"22222222222222222222222222222222",
+		"33333333333333333333333333333333",
+	}
+
+	// Executa múltiplas requisições concorrentes com traceparent distintos para
+	// validar ausência de data races e cardinalidade limitada em /metrics.
+	var wg sync.WaitGroup
+	errCh := make(chan string, len(traceIDs))
+	for i, tid := range traceIDs {
+		wg.Add(1)
+		go func(idx int, traceID string) {
+			defer wg.Done()
+			idemKey := fmt.Sprintf("idem-obs-%d", idx)
+			env := helperSignedEnvelope(t, priv, "tenant-alpha", "key-aaca-1", idemKey, fmt.Sprintf(`{"seq":%d}`, idx))
+			bodyBytes, _ := json.Marshal(env)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyBytes))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(HeaderTenantID, "tenant-alpha")
+			req.Header.Set(HeaderTraceparent, fmt.Sprintf("00-%s-00f067aa0ba902b%d-01", traceID, idx))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusCreated {
+				errCh <- fmt.Sprintf("req %d: esperado 201, obtido %d: %s", idx, rec.Code, rec.Body.String())
+			}
+		}(i, tid)
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
+	}
+
+	// Consulta /metrics e verifica cardinalidade limitada e formato de histograma 0.0.4.
+	reqMetrics := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	recMetrics := httptest.NewRecorder()
+	handler.ServeHTTP(recMetrics, reqMetrics)
+	if recMetrics.Code != http.StatusOK {
+		t.Fatalf("esperado 200 em /metrics, obtido %d", recMetrics.Code)
+	}
+	metricsBody := recMetrics.Body.String()
+
+	if strings.Contains(metricsBody, "trace_id=") {
+		t.Fatalf("métrica com label trace_id= de cardinalidade ilimitada detectada em /metrics:\n%s", metricsBody)
+	}
+	if strings.Contains(metricsBody, "aaca_evidence_last_trace_id_info") {
+		t.Fatalf("métrica legada aaca_evidence_last_trace_id_info não deveria estar presente em /metrics:\n%s", metricsBody)
+	}
+	if !strings.Contains(metricsBody, "# TYPE aaca_evidence_request_duration_seconds histogram") {
+		t.Fatalf("cabeçalho Prometheus '# TYPE aaca_evidence_request_duration_seconds histogram' ausente em /metrics:\n%s", metricsBody)
+	}
+	if strings.Contains(metricsBody, "# TYPE aaca_evidence_request_duration_seconds_count counter") ||
+		strings.Contains(metricsBody, "# TYPE aaca_evidence_request_duration_seconds_sum counter") {
+		t.Fatalf("declarações counter isoladas para _count/_sum não devem coexistir com histograma:\n%s", metricsBody)
+	}
+
+	var prevBucket uint64
+	for _, bound := range DefaultDurationBuckets {
+		le := strconv.FormatFloat(bound, 'g', -1, 64)
+		prefix := fmt.Sprintf(`aaca_evidence_request_duration_seconds_bucket{route="/v1/evidences",le=%q} `, le)
+		idx := strings.Index(metricsBody, prefix)
+		if idx < 0 {
+			t.Fatalf("bucket cumulativo ausente para le=%q em /metrics:\n%s", le, metricsBody)
+		}
+		lineRest := metricsBody[idx+len(prefix):]
+		if nl := strings.IndexByte(lineRest, '\n'); nl >= 0 {
+			lineRest = lineRest[:nl]
+		}
+		val, parseErr := strconv.ParseUint(strings.TrimSpace(lineRest), 10, 64)
+		if parseErr != nil {
+			t.Fatalf("valor de bucket inválido para le=%q (%q): %v", le, lineRest, parseErr)
+		}
+		if val < prevBucket {
+			t.Fatalf("buckets não monotônicos em le=%q: %d < %d", le, val, prevBucket)
+		}
+		prevBucket = val
+	}
+
+	expectedInf := fmt.Sprintf(`aaca_evidence_request_duration_seconds_bucket{route="/v1/evidences",le="+Inf"} %d`, len(traceIDs))
+	if !strings.Contains(metricsBody, expectedInf) {
+		t.Fatalf("bucket +Inf esperado ausente: %q\nSaída:\n%s", expectedInf, metricsBody)
+	}
+	expectedCount := fmt.Sprintf(`aaca_evidence_request_duration_seconds_count{route="/v1/evidences"} %d`, len(traceIDs))
+	if !strings.Contains(metricsBody, expectedCount) {
+		t.Fatalf("contagem do histograma esperada ausente: %q\nSaída:\n%s", expectedCount, metricsBody)
+	}
+	if !strings.Contains(metricsBody, `aaca_evidence_request_duration_seconds_sum{route="/v1/evidences"} `) {
+		t.Fatalf("soma do histograma esperada ausente em /metrics:\n%s", metricsBody)
+	}
+
+	// Verifica buffer JSON do slog.Logger: cada trace_id submetido deve aparecer com
+	// trace_id, route, method, status e duration_ms.
+	seenTraceIDs := make(map[string]bool, len(traceIDs))
+	lines := strings.Split(strings.TrimSpace(logBuf.String()), "\n")
+	if len(lines) == 0 || (len(lines) == 1 && lines[0] == "") {
+		t.Fatal("buffer JSON do slog.Logger está vazio; esperado registro estruturado por requisição")
+	}
+	for _, line := range lines {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("linha de log não é JSON válido: %v (linha=%q)", err, line)
+		}
+		tid, okTID := entry["trace_id"].(string)
+		route, okRoute := entry["route"].(string)
+		method, okMethod := entry["method"].(string)
+		statusVal, okStatus := entry["status"].(float64)
+		durationVal, okDur := entry["duration_ms"].(float64)
+		if !okTID || strings.TrimSpace(tid) == "" ||
+			!okRoute || strings.TrimSpace(route) == "" ||
+			!okMethod || strings.TrimSpace(method) == "" ||
+			!okStatus || int(statusVal) <= 0 ||
+			!okDur || durationVal < 0 {
+			t.Fatalf("entrada de log estruturado incompleta (esperado trace_id, route, method, status, duration_ms): %v", entry)
+		}
+		if route == "/v1/evidences" && method == http.MethodPost && int(statusVal) == http.StatusCreated {
+			seenTraceIDs[tid] = true
+		}
+	}
+	for _, tid := range traceIDs {
+		if !seenTraceIDs[tid] {
+			t.Fatalf("trace_id %q não foi correlacionado no log estruturado JSON para POST /v1/evidences (201)\nLogs:\n%s", tid, logBuf.String())
+		}
+	}
 }
 
 // --- Suíte Unitária e de Integração (Commit 2) ---
@@ -260,6 +680,9 @@ func TestPositiveSubmitGetReadyzMetricsAndTraceparent(t *testing.T) {
 	handler.ServeHTTP(recReady, reqReady)
 	if recReady.Code != http.StatusOK {
 		t.Fatalf("esperado 200 em /readyz, obtido %d: %s", recReady.Code, recReady.Body.String())
+	}
+	if gotCC := recReady.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("esperado Cache-Control=no-store em /readyz, obtido %q", gotCC)
 	}
 	if gotTP := recReady.Header().Get(HeaderTraceparent); !strings.Contains(gotTP, incomingTraceID) {
 		t.Fatalf("esperado traceparent propagando trace_id=%s, obtido %q", incomingTraceID, gotTP)
@@ -308,6 +731,36 @@ func TestPositiveSubmitGetReadyzMetricsAndTraceparent(t *testing.T) {
 	if fetched.ID != created.ID || fetched.PayloadSHA256 != created.PayloadSHA256 {
 		t.Fatalf("registro recuperado diverge do criado: %+v vs %+v", fetched, created)
 	}
+	expectedETag := fmt.Sprintf(`"%s"`, created.PayloadSHA256)
+	if gotETag := recGet.Header().Get("ETag"); gotETag != expectedETag {
+		t.Fatalf("ETag inesperado em GET /v1/evidences/%s: esperado %q, obtido %q", created.ID, expectedETag, gotETag)
+	}
+	if gotCC := recGet.Header().Get("Cache-Control"); gotCC != "private, max-age=60, must-revalidate" {
+		t.Fatalf("Cache-Control inesperado em GET /v1/evidences/%s: obtido %q", created.ID, gotCC)
+	}
+	if gotVary := recGet.Header().Get("Vary"); gotVary != HeaderTenantID {
+		t.Fatalf("Vary inesperado em GET /v1/evidences/%s: esperado %q, obtido %q", created.ID, HeaderTenantID, gotVary)
+	}
+
+	// 3b. Revalidação condicional com If-None-Match -> 304 Not Modified sem corpo.
+	reqGet304 := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+created.ID, nil)
+	reqGet304.Header.Set(HeaderTenantID, "tenant-alpha")
+	reqGet304.Header.Set(HeaderTraceparent, incomingTraceparent)
+	reqGet304.Header.Set("If-None-Match", expectedETag)
+	recGet304 := httptest.NewRecorder()
+	handler.ServeHTTP(recGet304, reqGet304)
+	if recGet304.Code != http.StatusNotModified {
+		t.Fatalf("esperado 304 Not Modified em revalidação condicional, obtido %d: %s", recGet304.Code, recGet304.Body.String())
+	}
+	if recGet304.Body.Len() != 0 {
+		t.Fatalf("esperado corpo vazio em 304 Not Modified, obtido %q", recGet304.Body.String())
+	}
+	if gotETag := recGet304.Header().Get("ETag"); gotETag != expectedETag {
+		t.Fatalf("ETag inesperado em 304: esperado %q, obtido %q", expectedETag, gotETag)
+	}
+	if gotVary := recGet304.Header().Get("Vary"); gotVary != HeaderTenantID {
+		t.Fatalf("Vary inesperado em 304: esperado %q, obtido %q", HeaderTenantID, gotVary)
+	}
 
 	// 4. GET /metrics -> Prometheus exposition + correlação de traceparent W3C.
 	reqMetrics := httptest.NewRequest(http.MethodGet, "/metrics", nil)
@@ -316,17 +769,25 @@ func TestPositiveSubmitGetReadyzMetricsAndTraceparent(t *testing.T) {
 	if recMetrics.Code != http.StatusOK {
 		t.Fatalf("esperado 200 em /metrics, obtido %d", recMetrics.Code)
 	}
+	if gotCC := recMetrics.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("esperado Cache-Control=no-store em /metrics, obtido %q", gotCC)
+	}
 	metricsBody := recMetrics.Body.String()
 	for _, needle := range []string{
 		`aaca_evidence_requests_total{method="POST",route="/v1/evidences",status="201"} 1`,
 		`aaca_evidence_requests_total{method="GET",route="/v1/evidences/{id}",status="200"} 1`,
+		`aaca_evidence_requests_total{method="GET",route="/v1/evidences/{id}",status="304"} 1`,
+		`# TYPE aaca_evidence_request_duration_seconds histogram`,
+		`aaca_evidence_request_duration_seconds_bucket{route="/v1/evidences",le="+Inf"} 1`,
 		`aaca_evidence_traceparent_propagated_total{valid="true"}`,
-		`aaca_evidence_last_trace_id_info{trace_id="` + incomingTraceID + `"} 1`,
 		`aaca_evidence_readyz_status 1`,
 	} {
 		if !strings.Contains(metricsBody, needle) {
 			t.Fatalf("métrica Prometheus esperada ausente: %q\nSaída:\n%s", needle, metricsBody)
 		}
+	}
+	if strings.Contains(metricsBody, "trace_id=") {
+		t.Fatalf("label trace_id= de cardinalidade ilimitada não deve aparecer em /metrics:\n%s", metricsBody)
 	}
 }
 

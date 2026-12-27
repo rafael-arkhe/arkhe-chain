@@ -1778,3 +1778,89 @@ test('test_single_harness_rejects_benchmark_specific_scaffolding',async()=>{
     },
   }),/variação de harness detectada entre splits \(held_out\)/);
 });
+
+test('evaluationOverview invoca resolveEvaluator no máximo uma vez por chamada independentemente do número de estudos',async()=>{
+  const {evaluationOverview}=await import('../lib/evaluations.mjs');
+  const {evaluatorIdentity}=await import('../lib/evaluation-core.mjs');
+  const {evaluateWorker}=await import('../lib/evaluation-worker.mjs');
+  evaluationTables();
+  const expectedEvaluator=hash({core:evaluatorIdentity(),worker:evaluateWorker.toString()});
+  const staleEvaluator=hash({core:'stale-core',worker:'stale-worker'});
+  const insertedIds=[];
+  for(let index=0;index<5;index++) {
+    const id=randomUUID();
+    insertedIds.push(id);
+    const study={
+      id,
+      name:`Estudo hoist ${index+1}`,
+      state:'ready',
+      baseline:hash(`baseline-${index}`),
+      head:hash(`baseline-${index}`),
+      revision:0,
+      evaluator:index%2===0?expectedEvaluator:staleEvaluator,
+    };
+    db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(study.id,JSON.stringify(study));
+  }
+
+  let calls=0;
+  const countingEvaluator=()=>{
+    calls+=1;
+    return expectedEvaluator;
+  };
+
+  const firstOverview=evaluationOverview({role:'owner'},countingEvaluator);
+  assert.ok(firstOverview.studies.length>=insertedIds.length);
+  assert.equal(calls,1,'evaluationOverview deve calcular a identidade do avaliador no máximo 1 vez por chamada');
+  for(let index=0;index<insertedIds.length;index++) {
+    const study=firstOverview.studies.find(row=>row.id===insertedIds[index]);
+    assert.ok(study);
+    assert.equal(study.compatible,index%2===0);
+  }
+
+  const secondOverview=evaluationOverview({role:'owner'},countingEvaluator);
+  assert.ok(secondOverview.studies.length>=insertedIds.length);
+  assert.equal(calls,2,'evaluationOverview deve recalcular a identidade a cada chamada sem cache global de processo');
+});
+
+test('test_avaliacoes_session_guard_and_format_ui_error',()=>{
+  const pageSource=readFileSync(new URL('../app/avaliacoes/page.tsx',import.meta.url),'utf8');
+
+  // Contrato de estados da tela /avaliacoes:
+  // 1. Sessão `user` deve ser envolvida por QueryPanelState (isPending, isError, error, retry) antes de avaliar !owner
+  assert.match(
+    pageSource,
+    /<QueryPanelState\b[^>]*isPending=\{user\.isPending\}[^>]*isError=\{Boolean\(user\.error\)\}[^>]*error=\{user\.error\}[^>]*errorMessage="[^"]+"[^>]*onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[^>]*retryDisabled=\{user\.isFetching\}>[\s\S]*?\{!owner\s*\?\s*<Notice>Esta avaliação exige uma credencial de governança\.<\/Notice>\s*:\s*<QueryPanelState\b[^>]*isPending=\{rootQueryState\.isPending\}[\s\S]*?<\/QueryPanelState>\}[\s\S]*?<\/QueryPanelState>/,
+    'app/avaliacoes/page.tsx deve envolver a checagem !owner com QueryPanelState tratando user.isPending, user.error, user.refetch() e user.isFetching antes de exibir acesso negado',
+  );
+
+  // 2. Importação de formatUiError de @/lib/client
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/avaliacoes/page.tsx deve importar formatUiError de @/lib/client',
+  );
+
+  // 3. Mutações operation e executeConfirmDecision devem usar formatUiError(..., 'Operação indisponível.')
+  const operationMatch=pageSource.match(/async function operation\([^\n]+/);
+  assert.ok(operationMatch,'app/avaliacoes/page.tsx deve declarar async function operation');
+  assert.match(
+    operationMatch[0],
+    /formatUiError\(\s*\w+\s*,\s*'Operação indisponível\.'\s*\)/,
+    'operation em app/avaliacoes/page.tsx deve usar formatUiError com fallback "Operação indisponível."',
+  );
+
+  const confirmMatch=pageSource.match(/async function executeConfirmDecision\([^\n]+/);
+  assert.ok(confirmMatch,'app/avaliacoes/page.tsx deve declarar async function executeConfirmDecision');
+  assert.match(
+    confirmMatch[0],
+    /formatUiError\(\s*\w+\s*,\s*'Operação indisponível\.'\s*\)/,
+    'executeConfirmDecision em app/avaliacoes/page.tsx deve usar formatUiError com fallback "Operação indisponível."',
+  );
+
+  // 4. Nenhum catch manual com `instanceof Error ? ... : 'Operação indisponível.'` pode permanecer
+  assert.doesNotMatch(
+    pageSource,
+    /instanceof\s+Error\s*\?[^:]+:\s*'Operação indisponível\.'/,
+    'app/avaliacoes/page.tsx não deve usar catch manual com instanceof Error no lugar de formatUiError',
+  );
+});

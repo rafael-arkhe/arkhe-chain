@@ -28,7 +28,8 @@ pub use attention_schema::{
 };
 pub use gate::{
     compute_weights_hash, evaluate_phi_c_boundary, is_forbidden_scope, targets_protected_authority,
-    AlignmentMetricsE6, Camada0ConstitutionAnchor, ConstitutionalTransitionCheck, GateDecision,
+    AlignmentMetricsE6, Camada0ConstitutionAnchor, ConstitutionalEnforcementMode,
+    ConstitutionalTransitionCheck, GateDecision,
     GateError, GateLedgerEntry, GatePolicy, GateProposal, GateStateSnapshot, LedgerEntry,
     MetacognitiveGate, NonPredatoryCheckResult, NonPredatoryViolation, PhiCBoundaryEvaluator,
     PhiCBoundaryVerdict, WeightPayload, WeightTensor, AUTHORIZED_FOR_INTEGRATION,

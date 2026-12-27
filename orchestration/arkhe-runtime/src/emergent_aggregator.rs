@@ -122,6 +122,7 @@ pub trait EmergentEffectAggregator: Send + Sync {
 
 /// Canonical JSON serialization of [`AcalEpistemicAttestation`] for NDJSON persistence.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PersistedAcalEpistemicAttestation {
     pub tau_label: String,
     pub provenance: String,
@@ -133,6 +134,7 @@ pub struct PersistedAcalEpistemicAttestation {
 
 /// Canonical JSON serialization of a [`CorrelatedAuditRecord`] for append-only NDJSON persistence.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PersistedCorrelatedAuditLine {
     pub protocol_version: String,
     pub instance_id: String,
@@ -427,19 +429,49 @@ impl NdjsonCorrelatedAuditSink {
     }
 
     /// Recovers the last logical clock and BLAKE3 canonical digest for `instance_id`
+    /// after verifying every persisted record for `instance_id` against `expected_key`
     /// so restarts preserve strict `prev_hash` chaining across process lifetimes.
-    pub fn resume_chain_state(&self, instance_id: &str) -> Result<(u64, [u8; 32]), String> {
-        let records = self.read_all()?;
+    pub fn resume_chain_state(
+        &self,
+        instance_id: &str,
+        expected_key: &VerifyingKey,
+    ) -> Result<(u64, [u8; 32]), String> {
+        let records = self.read_all().map_err(|e| {
+            if e.starts_with("FAIL_CLOSED:") {
+                e
+            } else {
+                format!("FAIL_CLOSED: {e}")
+            }
+        })?;
         let mut last_clock = 0u64;
         let mut last_hash = [0u8; 32];
-        for rec in records {
+        for (idx, rec) in records.iter().enumerate() {
             if rec.instance_id == instance_id {
-                last_clock = last_clock.max(rec.logical_clock);
-                if rec.canonical_digest.len() == 32 {
-                    let mut arr = [0u8; 32];
-                    arr.copy_from_slice(&rec.canonical_digest);
-                    last_hash = arr;
+                let digest = verify_correlated_audit_record(rec, expected_key).map_err(|e| {
+                    format!(
+                        "FAIL_CLOSED: correlated audit log line {} for instance '{}' failed cryptographic verification: {e}",
+                        idx + 1,
+                        instance_id
+                    )
+                })?;
+                if rec.logical_clock <= last_clock {
+                    return Err(format!(
+                        "FAIL_CLOSED: correlated audit log line {} for instance '{}' has non-monotonic logical_clock {} (previous {})",
+                        idx + 1,
+                        instance_id,
+                        rec.logical_clock,
+                        last_clock
+                    ));
                 }
+                if rec.prev_hash.as_slice() != last_hash.as_slice() {
+                    return Err(format!(
+                        "FAIL_CLOSED: correlated audit log line {} for instance '{}' has broken BLAKE3 prev_hash chain",
+                        idx + 1,
+                        instance_id
+                    ));
+                }
+                last_clock = rec.logical_clock;
+                last_hash = digest;
             }
         }
         Ok((last_clock, last_hash))
@@ -724,5 +756,289 @@ impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
             blast_radius_budget_bps: self.budget.max_blast_radius_bps,
             contributing_instances: instances.into_iter().collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::federation::FederationCoordinator;
+    use crate::federation_config::{FederationConfig, RegionalHubEndpoint};
+    use crate::federation_wal::SeamS7AuthorityWalRecord;
+    use arkhe_federation_proto::{
+        sign_correlated_audit_record, MtlsMaterials, WorkloadIdentityBinding, PROTOCOL_VERSION,
+    };
+    use ed25519_dalek::SigningKey;
+    use std::io::Write;
+    use std::time::Duration;
+
+    fn signed_record(
+        instance_id: &str,
+        logical_clock: u64,
+        prev_hash: Vec<u8>,
+        stage: &str,
+        key: &SigningKey,
+    ) -> CorrelatedAuditRecord {
+        let mut rec = CorrelatedAuditRecord {
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            instance_id: instance_id.to_string(),
+            region_id: "us-east-1".to_string(),
+            correlation_id: format!("corr-{logical_clock}"),
+            logical_clock,
+            source_component: "federation-coordinator".to_string(),
+            stage: stage.to_string(),
+            intent_digest: vec![1u8; 32],
+            error_code: String::new(),
+            payload_digest: vec![2u8; 32],
+            prev_hash,
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+            acal_attestation: None,
+        };
+        sign_correlated_audit_record(&mut rec, key);
+        rec
+    }
+
+    fn build_production_config(
+        instance_id: &str,
+        signing_key: &SigningKey,
+        audit_path: PathBuf,
+    ) -> FederationConfig {
+        let workload = WorkloadIdentityBinding {
+            workload_id: format!("arkhe-runtime:{instance_id}"),
+            binary_sha256: vec![0x42; 32],
+            trusted_base_manifest_digest: vec![0x24; 32],
+            compiler_version: "rustc 1.85.0 (verified)".into(),
+        };
+        let hub_key = SigningKey::from_bytes(&[77u8; 32]).verifying_key();
+        FederationConfig {
+            instance_id: instance_id.to_string(),
+            region_id: "us-east-1".to_string(),
+            regional_hubs: vec![RegionalHubEndpoint {
+                hub_id: "hub-1".into(),
+                region_id: "us-east-1".into(),
+                cognition_url: "https://127.0.0.1:50051".into(),
+                cognition_server_domain: "cognition.arkhe.local".into(),
+                cognition_verifying_key: hub_key,
+                verifier_url: "https://127.0.0.1:50052".into(),
+                verifier_server_domain: "verifier.arkhe.local".into(),
+                verifier_verifying_key: hub_key,
+                evidence_anchor: None,
+                quarantine_url: None,
+                quarantine_server_domain: None,
+                hub_verifying_key: hub_key,
+            }],
+            quorum_k: 1,
+            quorum_n: 1,
+            trusted_quarantine_signers: vec![signing_key.verifying_key()],
+            gateway_verifying_key: hub_key,
+            runtime_signing_key: signing_key.clone(),
+            mtls: MtlsMaterials {
+                ca_cert_pem: b"dummy-ca".to_vec(),
+                cert_pem: b"dummy-cert".to_vec(),
+                key_pem: b"dummy-key".to_vec(),
+            },
+            tenant_id: "tenant-test".into(),
+            rpc_timeout: Duration::from_secs(5),
+            quarantine_listen_addr: None,
+            quarantine_allowed_peers: Vec::new(),
+            correlated_audit_path: Some(audit_path),
+            emergent_policy_budget: EmergentPolicyBudget::default(),
+            seam_s7: None,
+            fleet_ood_reporter: None,
+            cascade_revocation_sla_ms: 500,
+            local_workload_identity: Some(workload.clone()),
+            trusted_workloads: vec![workload],
+        }
+    }
+
+    #[tokio::test]
+    async fn federation_coordinator_resume_chain_state_rejects_forged_audit_record_and_unknown_fields_fail_closed(
+    ) {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-runtime-resume-hardening-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let instance_id = "runtime-resume-hardening";
+        let signing_key = SigningKey::from_bytes(&[31u8; 32]);
+        let rogue_key = SigningKey::from_bytes(&[32u8; 32]);
+        let vk = signing_key.verifying_key();
+
+        // 1. Cadeia íntegra retoma corretamente tanto via resume_chain_state quanto via try_new_production.
+        let valid_path = tmp_dir.join("valid.ndjson");
+        let rec1 = signed_record(instance_id, 1, vec![0u8; 32], "stage_1", &signing_key);
+        let rec2 = signed_record(
+            instance_id,
+            2,
+            rec1.canonical_digest.clone(),
+            "stage_2",
+            &signing_key,
+        );
+        {
+            let sink = NdjsonCorrelatedAuditSink::open(valid_path.clone()).unwrap();
+            sink.append_record(rec1.clone()).await.unwrap();
+            sink.append_record(rec2.clone()).await.unwrap();
+            let (clock, hash) = sink.resume_chain_state(instance_id, &vk).unwrap();
+            assert_eq!(clock, 2);
+            assert_eq!(hash.as_slice(), rec2.canonical_digest.as_slice());
+            sink.shutdown().await;
+        }
+        let valid_cfg = build_production_config(instance_id, &signing_key, valid_path.clone());
+        assert!(
+            FederationCoordinator::try_new_production(valid_cfg, None).is_ok(),
+            "try_new_production deve aceitar histórico íntegro assinado pela instância"
+        );
+
+        // 2. Campo desconhecido na linha NDJSON -> rejeição fail-closed em resume_chain_state e try_new_production.
+        let unknown_path = tmp_dir.join("unknown_field.ndjson");
+        let first_line = std::fs::read_to_string(&valid_path)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        let with_unknown = format!(
+            "{},\"unexpected_extra\":123}}",
+            first_line.trim_end_matches('}')
+        );
+        std::fs::write(&unknown_path, format!("{with_unknown}\n")).unwrap();
+        {
+            let sink = NdjsonCorrelatedAuditSink::open(unknown_path.clone()).unwrap();
+            let err = sink.resume_chain_state(instance_id, &vk).unwrap_err();
+            assert!(
+                err.contains("FAIL_CLOSED:"),
+                "campo desconhecido deve falhar fechado com FAIL_CLOSED:, obtido: {err}"
+            );
+            sink.shutdown().await;
+        }
+        let unknown_cfg = build_production_config(instance_id, &signing_key, unknown_path);
+        assert!(
+            FederationCoordinator::try_new_production(unknown_cfg, None).is_err(),
+            "try_new_production deve falhar fechado para campo desconhecido no histórico NDJSON"
+        );
+
+        // 3. Chave duplicada -> rejeição fail-closed.
+        let dup_path = tmp_dir.join("duplicate_key.ndjson");
+        let with_dup = format!(
+            "{},\"stage\":\"tampered\"}}",
+            first_line.trim_end_matches('}')
+        );
+        std::fs::write(&dup_path, format!("{with_dup}\n")).unwrap();
+        {
+            let sink = NdjsonCorrelatedAuditSink::open(dup_path.clone()).unwrap();
+            let err = sink.resume_chain_state(instance_id, &vk).unwrap_err();
+            assert!(
+                err.contains("FAIL_CLOSED:"),
+                "chave duplicada deve falhar fechado com FAIL_CLOSED:, obtido: {err}"
+            );
+            sink.shutdown().await;
+        }
+
+        // 4. Registro forjado (assinatura Ed25519 inválida / chave errada) -> rejeição fail-closed.
+        let forged_path = tmp_dir.join("forged_sig.ndjson");
+        std::fs::copy(&valid_path, &forged_path).unwrap();
+        let forged = signed_record(
+            instance_id,
+            3,
+            rec2.canonical_digest.clone(),
+            "forged",
+            &rogue_key,
+        );
+        {
+            let mut f = OpenOptions::new().append(true).open(&forged_path).unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::to_string(&PersistedCorrelatedAuditLine::from_proto(&forged)).unwrap()
+            )
+            .unwrap();
+        }
+        {
+            let sink = NdjsonCorrelatedAuditSink::open(forged_path.clone()).unwrap();
+            let err = sink.resume_chain_state(instance_id, &vk).unwrap_err();
+            assert!(
+                err.contains("FAIL_CLOSED:"),
+                "assinatura forjada deve falhar fechado com FAIL_CLOSED:, obtido: {err}"
+            );
+            sink.shutdown().await;
+        }
+        let forged_cfg = build_production_config(instance_id, &signing_key, forged_path);
+        assert!(
+            FederationCoordinator::try_new_production(forged_cfg, None).is_err(),
+            "try_new_production deve falhar fechado para registro com assinatura Ed25519 forjada"
+        );
+
+        // 5. Cadeia prev_hash quebrada -> rejeição fail-closed.
+        let broken_prev_path = tmp_dir.join("broken_prev.ndjson");
+        std::fs::copy(&valid_path, &broken_prev_path).unwrap();
+        let broken_prev =
+            signed_record(instance_id, 3, vec![0xEE; 32], "broken_prev", &signing_key);
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&broken_prev_path)
+                .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::to_string(&PersistedCorrelatedAuditLine::from_proto(&broken_prev))
+                    .unwrap()
+            )
+            .unwrap();
+        }
+        {
+            let sink = NdjsonCorrelatedAuditSink::open(broken_prev_path.clone()).unwrap();
+            let err = sink.resume_chain_state(instance_id, &vk).unwrap_err();
+            assert!(
+                err.contains("FAIL_CLOSED:"),
+                "prev_hash quebrado deve falhar fechado com FAIL_CLOSED:, obtido: {err}"
+            );
+            sink.shutdown().await;
+        }
+
+        // 6. logical_clock não monotônico -> rejeição fail-closed.
+        let non_mono_path = tmp_dir.join("non_monotonic.ndjson");
+        std::fs::copy(&valid_path, &non_mono_path).unwrap();
+        let non_mono = signed_record(
+            instance_id,
+            2,
+            rec2.canonical_digest.clone(),
+            "non_mono",
+            &signing_key,
+        );
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&non_mono_path)
+                .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::to_string(&PersistedCorrelatedAuditLine::from_proto(&non_mono))
+                    .unwrap()
+            )
+            .unwrap();
+        }
+        {
+            let sink = NdjsonCorrelatedAuditSink::open(non_mono_path).unwrap();
+            let err = sink.resume_chain_state(instance_id, &vk).unwrap_err();
+            assert!(
+                err.contains("FAIL_CLOSED:"),
+                "logical_clock não monotônico deve falhar fechado com FAIL_CLOSED:, obtido: {err}"
+            );
+            sink.shutdown().await;
+        }
+
+        // 7. Verifica #[serde(deny_unknown_fields)] também em PersistedAcalEpistemicAttestation e SeamS7AuthorityWalRecord.
+        let bad_acal = r#"{"tau_label":"tau_observed","provenance":"p","ablation_integrity_ok":true,"calibration_error_e6":1,"extra":true}"#;
+        assert!(serde_json::from_str::<PersistedAcalEpistemicAttestation>(bad_acal).is_err());
+        let bad_wal = r#"{"kind":"revoked","token_id":"t1","revoked_at_unix":1,"tx_hash":"0x1","extra":true}"#;
+        assert!(serde_json::from_str::<SeamS7AuthorityWalRecord>(bad_wal).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

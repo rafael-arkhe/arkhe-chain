@@ -480,7 +480,7 @@ def _make_full_f1_to_f5_fixture():
     )
 
     # F5: governança operacional com ação confirmada e zero RECONCILIATION_REQUIRED
-    root_policy = RootPolicy(
+    root_policy = RootPolicy.test_only_fixture(
         policy_id="root-policy-f6-v1",
         policy_authority_id="p0-governance-authority",
         allowed_scopes=("bounded_operational_execution",),
@@ -1261,6 +1261,8 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=_hex64("c"),
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
         global_agi_validated=False,
     )
     dec_wrong_weights = gate.evaluate(
@@ -3155,6 +3157,8 @@ def test_pretraining_promotion_gate_separates_cross_cpu_numeric_tolerance_from_e
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=_hex64("c"),
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
         global_agi_validated=False,
     )
     bundle_pos_zero = replace(
@@ -4091,6 +4095,8 @@ def test_pretraining_promotion_gate_rejects_unverified_epistemic_state():
         negative_boundary_digest=_hex64("d"),
         generalization_hypothesis_digest=_hex64("c"),
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
         global_agi_validated=False,
     )
 
@@ -5014,6 +5020,8 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         negative_boundary_digest=canonical_passed.negative_boundary_digest,
         generalization_hypothesis_digest=_hex64("a"),
         generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
         global_agi_validated=False,
     )
 
@@ -5914,6 +5922,136 @@ def test_pretraining_promotion_arch_g1_digest_and_out_of_class_fail_closed():
     )
 
 
+def test_arch_g1_digest_rejects_mutated_scratchpad_or_external_capabilities() -> None:
+    """Teste consumidor ARCH-G1: rejeita mutação de uses_explicit_state_scratchpad ou external_capabilities no PretrainingPromotionGate.evaluate()."""
+    from arkhe_runtime.pretraining_arch_contract import (
+        REASON_ARCH_G1_DIGEST_MISMATCH,
+        REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+        ExpressivityClass,
+        PretrainingArchContractError,
+        compute_arch_g1_digest,
+        validate_expressivity_class_arch_g1,
+    )
+
+    with pytest.raises(PretrainingArchContractError) as exc_scratchpad_pure:
+        validate_expressivity_class_arch_g1(
+            expressivity_class=ExpressivityClass.TC0,
+            uses_explicit_state_scratchpad=True,
+        )
+    assert exc_scratchpad_pure.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    with pytest.raises(PretrainingArchContractError) as exc_caps_pure:
+        validate_expressivity_class_arch_g1(
+            expressivity_class=ExpressivityClass.NC1,
+            external_capabilities=("python_sandbox",),
+        )
+    assert exc_caps_pure.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    base_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=("python_sandbox", "web_search"),
+    )
+    reordered_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=(" WEB_SEARCH ", "python_sandbox", "web_search"),
+    )
+    assert reordered_digest == base_digest
+
+    scratchpad_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("python_sandbox", "web_search"),
+    )
+    assert scratchpad_digest != base_digest
+
+    mutated_caps_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=("python_sandbox", "shell_exec"),
+    )
+    assert mutated_caps_digest != base_digest
+
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    weights_sha256 = _hex64("a")
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("2"),
+        isoflop_forecast_id="isoflop-fc-arch-g1-caps-001",
+        f2_independent_eval_digest=_hex64("3"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("d"),
+        shard_report_digest=_hex64("b"),
+        mup_evidence_digest=_hex64("c"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("4"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("5"),
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=("python_sandbox", "web_search"),
+        arch_g1_digest=base_digest,
+        permutation_composition_status="IN_CLASS",
+        permutation_composition_digest=_hex64("7"),
+        negative_boundary_digest=_hex64("8"),
+        generalization_hypothesis_digest=_hex64("9"),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
+        global_agi_validated=False,
+    )
+
+    ok_decision = gate.evaluate(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=base_digest,
+        now=1_760_000_500,
+    )
+    assert ok_decision.eligible is True
+
+    # Mutação de uses_explicit_state_scratchpad mantendo arch_g1_digest original -> bloqueada
+    mutated_scratchpad_bundle = replace(
+        valid_bundle,
+        uses_explicit_state_scratchpad=True,
+    )
+    scratchpad_decision = gate.evaluate(
+        mutated_scratchpad_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=base_digest,
+        now=1_760_000_500,
+    )
+    assert scratchpad_decision.eligible is False
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in scratchpad_decision.reasons
+
+    # Mutação de external_capabilities mantendo arch_g1_digest original -> bloqueada
+    mutated_caps_bundle = replace(
+        valid_bundle,
+        external_capabilities=("python_sandbox", "web_search", "shell_exec"),
+    )
+    caps_decision = gate.evaluate(
+        mutated_caps_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=base_digest,
+        now=1_760_000_500,
+    )
+    assert caps_decision.eligible is False
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in caps_decision.reasons
+
+
 def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_missing_negative_boundary_arch_g2() -> (
     None
 ):
@@ -6505,6 +6643,375 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
     )
     assert promo_record.model_id == stage_manifest.model_id
     assert promo_record.global_agi_validated is False
+
+
+def test_arch_g2_accepts_tc0_ssm_linear_with_honest_out_of_class_and_blocks_in_class_claim() -> (
+    None
+):
+    """Teste consumidor ARCH-G2: TC0_SSM_LINEAR aceito com OUT_OF_CLASS + benchmark negativo e bloqueado ao alegar IN_CLASS."""
+    from collections.abc import Sequence
+
+    from arkhe_runtime.agi_eval_protocol import GeneralizationGateReport
+    from arkhe_runtime.arch_expressivity_bench import (
+        ARCH_G2_REQUIRED_LENGTHS,
+        EXPRESSIVITY_CLASS_NC1,
+        EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        PERMUTATION_STATUS_IN_CLASS,
+        PERMUTATION_STATUS_OUT_OF_CLASS,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        S5_IDENTITY,
+        NegativeBoundaryCase,
+        PermutationCompositionSuite,
+        build_negative_boundary_report,
+        compose_s5_sequence,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-arch-g2-tc0-ssm-linear",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-arch-g2-tc0-ssm-linear-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-arch-g2-ssm-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.38,
+        confidence_interval=(1.31, 1.45),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("8")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    suite = PermutationCompositionSuite(
+        seed=2026,
+        lengths=ARCH_G2_REQUIRED_LENGTHS,
+        instances_per_length=16,
+        threshold=0.95,
+    )
+
+    def _stub_ssm_fails_at_16(seq: Sequence[tuple[int, ...]]) -> tuple[int, ...]:
+        if len(seq) >= 16:
+            return S5_IDENTITY
+        return compose_s5_sequence(seq)
+
+    s5_fail_report = suite.evaluate(_stub_ssm_fails_at_16)
+    assert s5_fail_report.passed is False
+    assert s5_fail_report.declared_status == PERMUTATION_STATUS_OUT_OF_CLASS
+
+    s5_pass_report = suite.evaluate(compose_s5_sequence)
+    assert s5_pass_report.passed is True
+    assert s5_pass_report.declared_status == PERMUTATION_STATUS_IN_CLASS
+
+    neg_report = build_negative_boundary_report(
+        (
+            NegativeBoundaryCase(
+                problem_class="s5_permutation_composition_L16",
+                theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+                observed_accuracy=s5_fail_report.accuracy_by_length[16],
+                max_expected_accuracy=0.25,
+                confirmed_failure=True,
+            ),
+        )
+    )
+
+    arch_g2_gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-arch-g2-ssm-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="ssm_mamba",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+    arch_g2_gpai_prov = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    arch_g2_gpai_card = VersionedDataCard(
+        version="1.0.0",
+        hash=_hex64("6"),
+        changelog=("v1.0.0: corpus pré-treino auditado contra F2/F6",),
+    )
+    arch_g2_gpai_summary = validate_gpai_training_data_provenance(
+        arch_g2_gpai_prov, arch_g2_gpai_card
+    )
+    fx_manifest_with_hyp = replace(
+        fx["manifest"],
+        generalization_hypothesis=arch_g2_gen_hyp,
+        training_data_provenance=arch_g2_gpai_prov,
+        versioned_data_card=arch_g2_gpai_card,
+    )
+    arch_g2_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=arch_g2_gen_hyp.canonical_digest(),
+    )
+
+    honest_ssm_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=fx_manifest_with_hyp.artifact_digest(),
+        isoflop_forecast_id=f4_forecast.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=_hex64("5"),
+        mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
+        expressivity_class=EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        permutation_composition_status=PERMUTATION_STATUS_OUT_OF_CLASS,
+        permutation_composition_digest=s5_fail_report.report_digest,
+        negative_boundary_digest=neg_report.report_digest,
+        generalization_hypothesis_digest=arch_g2_gen_hyp.canonical_digest(),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=arch_g2_gpai_summary["training_data_provenance_digest"],
+        versioned_data_card_digest=arch_g2_gpai_summary["data_card_digest"],
+        global_agi_validated=False,
+    )
+
+    # 1. Controle positivo: TC0_SSM_LINEAR com OUT_OF_CLASS + benchmark negativo -> elegível
+    dec_honest = gate.evaluate(
+        honest_ssm_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_fail_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_honest.eligible is True, f"Esperado elegível, razões: {dec_honest.reasons}"
+    assert dec_honest.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    # 2. Controle negativo: TC0_SSM_LINEAR alegando IN_CLASS (mesmo com relatório S5 passando) -> bloqueado fail-closed
+    in_class_claim_bundle = replace(
+        honest_ssm_bundle,
+        permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
+        permutation_composition_digest=s5_pass_report.report_digest,
+    )
+    dec_in_class = gate.evaluate(
+        in_class_claim_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_pass_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_in_class.eligible is False
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_in_class.reasons
+
+    # 3. Controle negativo sem relatório S5 anexo: TC0_SSM_LINEAR declarando IN_CLASS -> bloqueado fail-closed
+    dec_in_class_no_report = gate.evaluate(
+        in_class_claim_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_in_class_no_report.eligible is False
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_in_class_no_report.reasons
+
+
+def test_pretraining_promotion_gate_rejects_missing_permutation_status_for_nc1_and_hybrid() -> None:
+    """Teste consumidor obrigatório (ARCH-G2): rejeita fail-closed permutation_composition_status=None para NC1 e HYBRID_EXPLICIT_STATE sem report."""
+    from arkhe_runtime.arch_expressivity_bench import (
+        EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE,
+        EXPRESSIVITY_CLASS_NC1,
+        PERMUTATION_STATUS_IN_CLASS,
+        PERMUTATION_STATUS_OUT_OF_CLASS,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+    )
+    from arkhe_runtime.experiment_contract import (
+        GeneralizationHypothesis,
+        TrainingDataProvenanceRecord,
+        VersionedDataCard,
+        validate_gpai_training_data_provenance,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-arch-g2-status-none",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-arch-g2-status-none-criteria-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-arch-g2-status-none-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.38,
+        confidence_interval=(1.31, 1.45),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-arch-g2-status-none-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+    gpai_prov = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    gpai_card = VersionedDataCard(
+        version="1.0.0",
+        hash=_hex64("6"),
+        changelog=("v1.0.0: corpus pré-treino auditado contra F2/F6",),
+    )
+    gpai_summary = validate_gpai_training_data_provenance(gpai_prov, gpai_card)
+    manifest_with_hyp = replace(
+        fx["manifest"],
+        generalization_hypothesis=gen_hyp,
+        training_data_provenance=gpai_prov,
+        versioned_data_card=gpai_card,
+    )
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    for expressivity_class, uses_tools, valid_status in (
+        (EXPRESSIVITY_CLASS_NC1, False, PERMUTATION_STATUS_IN_CLASS),
+        (EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE, True, PERMUTATION_STATUS_OUT_OF_CLASS),
+        (EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE, True, PERMUTATION_STATUS_IN_CLASS),
+    ):
+        missing_status_bundle = PretrainingPromotionBundle(
+            f1_experiment_hash=manifest_with_hyp.artifact_digest(),
+            isoflop_forecast_id=f4_forecast.forecast_id,
+            f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+            f6_assurance_verdict=f6_decision.status,
+            weights_sha256=weights_sha256,
+            external_replication_count=len(f6_decision.verified_blind_replications),
+            evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+            f6_decision_digest=f6_decision.decision_digest,
+            shard_report_digest=_hex64("5"),
+            mup_evidence_digest=_hex64("6"),
+            tokenizer_digest=_hex64("1"),
+            algorithm_card_digest=_hex64("a"),
+            algorithm_id="A21",
+            derived_epistemic_state="EMPIRICALLY_TESTED",
+            epistemic_derivation_digest=_hex64("b"),
+            expressivity_class=expressivity_class,
+            uses_external_tools=uses_tools,
+            uses_external_memory=False,
+            permutation_composition_status=None,
+            permutation_composition_digest=_hex64("c"),
+            negative_boundary_digest=_hex64("d"),
+            generalization_hypothesis_digest=gen_hyp.canonical_digest(),
+            generalization_gate_passed=True,
+            training_data_provenance_digest=gpai_summary["training_data_provenance_digest"],
+            versioned_data_card_digest=gpai_summary["data_card_digest"],
+            global_agi_validated=False,
+        )
+
+        # Sem permutation_composition_report, status=None DEVE ser rejeitado fail-closed
+        dec_missing = gate.evaluate(
+            missing_status_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_with_hyp,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            now=NOW,
+        )
+        assert dec_missing.eligible is False
+        assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_missing.reasons
+        with pytest.raises(PretrainingPromotionError) as exc_missing:
+            gate.enforce(
+                missing_status_bundle,
+                expected_weights_sha256=weights_sha256,
+                f1_manifest=manifest_with_hyp,
+                f2_verdict=fx["f2_verdict"],
+                f4_forecast=f4_forecast,
+                f6_decision=f6_decision,
+                now=NOW,
+            )
+        assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in exc_missing.value.reasons
+
+        # Controle positivo: com permutation_composition_status explícito e válido -> aprovado
+        explicit_status_bundle = replace(
+            missing_status_bundle,
+            permutation_composition_status=valid_status,
+        )
+        dec_ok = gate.evaluate(
+            explicit_status_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_with_hyp,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            now=NOW,
+        )
+        assert dec_ok.eligible is True, (
+            f"Esperado elegível para {expressivity_class}/{valid_status}: {dec_ok.reasons}"
+        )
 
 
 def test_assurance_gate_rejects_missing_gpai_data_provenance() -> None:
@@ -8484,3 +8991,1238 @@ def test_finetuning_promotion_gate_enforces_gen_and_gpai_data_gates_fail_closed(
     assert dec_ok.eligible is True
     assert dec_ok.status is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
     assert dec_ok.global_agi_validated is False
+
+
+def test_arch_g1_digest_canonical_rejects_mutated_scratchpad_or_external_capabilities() -> None:
+    """Teste consumidor ARCH-G1: mutação de scratchpad ou external_capabilities invalida arch_g1_digest no Gate e ModelRegistry."""
+    import hashlib
+
+    from arkhe_runtime.aaca_algorithm_card import build_canonical_competence_graph
+    from arkhe_runtime.aaca_gates import (
+        AacaGateId,
+        AacaGateVerdict,
+        GateEvidenceBundle,
+        derive_epistemic_state,
+        sign_gate_evidence,
+    )
+    from arkhe_runtime.agi_eval_protocol import GeneralizationGateReport
+    from arkhe_runtime.arch_expressivity_contract import (
+        compute_arch_g1_digest as compute_canonical_arch_g1_digest,
+    )
+    from arkhe_runtime.experiment_contract import DependencyGraph
+    from arkhe_runtime.model_artifact_manifest import (
+        AiArtifactPin,
+        AibomDocument,
+        ModelArtifactManifest,
+        ModelRegistryLifecycleError,
+        NegativeBenchmarkReport,
+        PretrainingArchitectureMetadata,
+        QatProfileMetadata,
+        sign_model_artifact_manifest,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        REASON_ARCH_G1_DIGEST_MISMATCH,
+        REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+        ExpressivityClass,
+    )
+    from arkhe_runtime.pretraining_pipeline import PretrainingModelRegistry
+
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    registry = PretrainingModelRegistry(key_registry=key_registry, promotion_gate=gate)
+
+    weights_bytes = b"ARKHE_WEIGHTS_V1_ARCH_G1_SCRATCHPAD_CAPS_TEST"
+    weights_sha256 = hashlib.sha256(weights_bytes).hexdigest()
+    shard_digest = _hex64("5")
+    mup_digest = _hex64("6")
+    tokenizer_digest = _hex64("1")
+    gen_hyp_digest = _hex64("8")
+    valid_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=gen_hyp_digest,
+    )
+
+    def _make_manifest(
+        *,
+        model_id: str,
+        expressivity_class: str,
+        architecture_family: str = "hybrid_tool_transformer",
+        uses_external_tools: bool = True,
+        uses_external_memory: bool = False,
+        uses_explicit_state_scratchpad: bool = True,
+        external_capabilities: tuple[str, ...] = ("python_repl", "wormgraph_memory"),
+    ) -> ModelArtifactManifest:
+        return ModelArtifactManifest(
+            model_id=model_id,
+            model_version="v1.0.0-arch-g1-caps",
+            scale_tier="10M",
+            architecture=PretrainingArchitectureMetadata(
+                attention_type="GQA",
+                qk_norm=True,
+                rope_enabled=True,
+                rope_theta=10_000.0,
+                d_model=256,
+                n_layers=4,
+                n_heads=8,
+                n_kv_heads=2,
+                ffn_hidden_dim=768,
+                vocab_size=32_000,
+                max_seq_len=1024,
+                total_params=10_000_000,
+                active_params=10_000_000,
+                mup_enabled=True,
+                expressivity_class=expressivity_class,
+                architecture_family=architecture_family,
+                uses_external_tools=uses_external_tools,
+                uses_external_memory=uses_external_memory,
+                uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+                external_capabilities=external_capabilities,
+            ),
+            qat_profile=QatProfileMetadata(
+                scheme="1.58-bit/BitLLM",
+                weight_bits=1.58,
+                quantization_levels=(-1, 0, 1),
+                absmean_scaling=True,
+                quantized_layer_count=4,
+                quantized_params=8_000_000,
+                export_digest=_hex64("b"),
+            ),
+            weights_sha256=weights_sha256,
+            dataset_manifest_blake3=_hex64("a"),
+            mup_coordinate_digest=mup_digest,
+            shard_report_digest=shard_digest,
+            arch_contract_digest=_hex64("e"),
+            tokenizer_digest=tokenizer_digest,
+            seed=42,
+            expressivity_class=expressivity_class,
+        )
+
+    # 1. Híbrido disfarçado via scratchpad ou external_capabilities sob TC0 -> bloqueado no pin
+    disguised_scratchpad = _make_manifest(
+        model_id="arkhe-arch-g1-disguised-scratchpad",
+        expressivity_class=ExpressivityClass.TC0.value,
+        architecture_family="dense_transformer",
+        uses_external_tools=False,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=(),
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_pin_scratchpad:
+        registry.pin(
+            disguised_scratchpad,
+            actor_id="arch-g1-auditor",
+            weights_bytes=weights_bytes,
+            now=NOW,
+        )
+    assert exc_pin_scratchpad.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    # 2. Manifesto híbrido válido com scratchpad=True e external_capabilities -> pinado com digest canônico
+    hybrid_manifest = sign_model_artifact_manifest(
+        _make_manifest(
+            model_id="arkhe-arch-g1-hybrid-scratchpad-10m",
+            expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+            architecture_family="hybrid_tool_transformer",
+            uses_external_tools=True,
+            uses_external_memory=False,
+            uses_explicit_state_scratchpad=True,
+            external_capabilities=("python_repl", "wormgraph_memory"),
+        ),
+        private_key_hex=eval_priv,
+        signer_id="arch-g1-signer",
+        signed_at=NOW - 10,
+    )
+    expected_digest = compute_canonical_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="hybrid_tool_transformer",
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("python_repl", "wormgraph_memory"),
+    )
+    assert hybrid_manifest.architecture.arch_g1_digest() == expected_digest
+    registry.pin(hybrid_manifest, actor_id="arch-g1-auditor", weights_bytes=weights_bytes, now=NOW)
+
+    card_a21 = replace(
+        build_canonical_competence_graph().card_by_id("A21"),
+        evidence_digests=(_hex64("c"),),
+    )
+    dep_graph = DependencyGraph(
+        model_digest=_hex64("a"),
+        code_digest=_hex64("b"),
+        prompt_config_digest=_hex64("c"),
+        dataset_seed_digest=_hex64("d"),
+        environment_digest=_hex64("e"),
+        evaluator_digest=_hex64("f"),
+    )
+    signed_ag8 = sign_gate_evidence(
+        evidence_id="ev-arch-g1-caps-ag8",
+        algorithm_id="A21",
+        gate_id=AacaGateId.A_G8,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_graph.root_digest(),
+        artifact_digest=_hex64("c"),
+        metrics={"ood_score": 0.86, "ece": 0.03},
+        evaluated_at=NOW - 5,
+        expires_at=NOW + 3600,
+        evaluator_id="eval-arch-g1",
+        executor_id="exec-arch-g1",
+        evaluator_private_key_hex=eval_priv,
+    )
+    gate_evidence_bundle = GateEvidenceBundle(
+        algorithm_id="A21",
+        dependency_graph=dep_graph,
+        gate_evidences={AacaGateId.A_G8: signed_ag8},
+    )
+    derived = derive_epistemic_state(
+        gate_evidence_bundle,
+        key_registry=key_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G8,),
+    )
+    valid_aibom = AibomDocument(
+        artifacts=(
+            AiArtifactPin(
+                model_id=hybrid_manifest.model_id,
+                hf_commit_sha="1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+                weights_sha256=weights_sha256,
+                policy_epoch=3,
+                safety_plane_epoch=5,
+                signature_ref="sig:ed25519:arch-g1-caps-aibom",
+            ),
+        ),
+        v0_formal_anchor_digest=_hex64("9"),
+        signature_ref="sig:ed25519:arch-g1-caps-aibom",
+    )
+    valid_negative_benchmark = NegativeBenchmarkReport(
+        benchmark_id="neg-bench-arch-g1-caps-s5-v1",
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=32,
+        measured_accuracy=0.94,
+        chance_baseline=0.0083,
+        claims_permutation_composition=True,
+        has_explicit_external_state=True,
+        unresolved_failure_modes=("external_tool_latency_budget_exceeded_at_seq_len_4096",),
+    )
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("2"),
+        isoflop_forecast_id="isoflop-fc-arch-g1-caps-001",
+        f2_independent_eval_digest=_hex64("3"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("d"),
+        shard_report_digest=shard_digest,
+        mup_evidence_digest=mup_digest,
+        tokenizer_digest=tokenizer_digest,
+        algorithm_card_digest=card_a21.canonical_digest(),
+        algorithm_id="A21",
+        derived_epistemic_state=derived.epistemic_state.value,
+        epistemic_derivation_digest=derived.derivation_digest,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="hybrid_tool_transformer",
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("python_repl", "wormgraph_memory"),
+        arch_g1_digest=expected_digest,
+        permutation_composition_status="IN_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=gen_hyp_digest,
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("5"),
+        versioned_data_card_digest=_hex64("6"),
+        global_agi_validated=False,
+    )
+
+    # 3. Mutação de uses_explicit_state_scratchpad mantendo arch_g1_digest -> rejeitada no Gate e no Registry
+    mutated_scratchpad_bundle = replace(valid_bundle, uses_explicit_state_scratchpad=False)
+    with pytest.raises(PretrainingPromotionError) as exc_gate_scratchpad:
+        gate.assert_eligible(
+            mutated_scratchpad_bundle,
+            expected_weights_sha256=weights_sha256,
+            expected_arch_g1_digest=expected_digest,
+            now=NOW,
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in exc_gate_scratchpad.value.reasons
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_reg_scratchpad:
+        registry.promote(
+            hybrid_manifest.model_id,
+            promotion_bundle=mutated_scratchpad_bundle,
+            actor_id="arch-g1-promoter",
+            weights_bytes=weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=card_a21,
+            gate_evidence_bundle=gate_evidence_bundle,
+            negative_benchmark_report=valid_negative_benchmark,
+            generalization_gate_report=valid_gen_report,
+            now=NOW,
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in (
+        exc_reg_scratchpad.value.reason,
+        *exc_reg_scratchpad.value.reasons,
+    )
+
+    # 4. Mutação de external_capabilities mantendo arch_g1_digest -> rejeitada no Gate e no Registry
+    mutated_caps_bundle = replace(
+        valid_bundle,
+        external_capabilities=("python_repl", "bash_exec"),
+    )
+    with pytest.raises(PretrainingPromotionError) as exc_gate_caps:
+        gate.assert_eligible(
+            mutated_caps_bundle,
+            expected_weights_sha256=weights_sha256,
+            expected_arch_g1_digest=expected_digest,
+            now=NOW,
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in exc_gate_caps.value.reasons
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_reg_caps:
+        registry.promote(
+            hybrid_manifest.model_id,
+            promotion_bundle=mutated_caps_bundle,
+            actor_id="arch-g1-promoter",
+            weights_bytes=weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=card_a21,
+            gate_evidence_bundle=gate_evidence_bundle,
+            negative_benchmark_report=valid_negative_benchmark,
+            generalization_gate_report=valid_gen_report,
+            now=NOW,
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in (
+        exc_reg_caps.value.reason,
+        *exc_reg_caps.value.reasons,
+    )
+
+    # 5. Controle positivo: bundle íntegro com scratchpad e external_capabilities idênticos passa no Gate e Registry
+    gate_ok = gate.assert_eligible(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=expected_digest,
+        now=NOW,
+    )
+    assert gate_ok.eligible is True
+    assert gate_ok.global_agi_validated is False
+
+    promo_ok = registry.promote(
+        hybrid_manifest.model_id,
+        promotion_bundle=valid_bundle,
+        actor_id="arch-g1-promoter",
+        weights_bytes=weights_bytes,
+        aibom_document=valid_aibom,
+        algorithm_card=card_a21,
+        gate_evidence_bundle=gate_evidence_bundle,
+        negative_benchmark_report=valid_negative_benchmark,
+        generalization_gate_report=valid_gen_report,
+        now=NOW,
+    )
+    assert promo_ok.expressivity_class == ExpressivityClass.HYBRID_EXPLICIT_STATE.value
+    assert promo_ok.global_agi_validated is False
+
+
+def test_pretraining_promotion_gate_rejects_missing_data_g1_g3_digests_without_expected_args() -> (
+    None
+):
+    """Teste consumidor negativo: PretrainingPromotionGate bloqueia DATA-G1..G3 ausentes mesmo sem expected_*."""
+    from dataclasses import replace
+
+    from arkhe_runtime.independent_assurance import (
+        REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION,
+        REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION,
+    )
+
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("1"),
+        isoflop_forecast_id="isoflop-fc-data-g-unconditional-001",
+        f2_independent_eval_digest=_hex64("2"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("3"),
+        shard_report_digest=_hex64("4"),
+        mup_evidence_digest=_hex64("5"),
+        tokenizer_digest=_hex64("6"),
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
+        expressivity_class="TC0",
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=_hex64("8"),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
+        global_agi_validated=False,
+    )
+
+    # 1. Ambos os digests DATA-G1..G3 ausentes sem expected_* -> bloqueado fail-closed
+    bundle_missing_both = replace(
+        valid_bundle,
+        training_data_provenance_digest=None,
+        versioned_data_card_digest=None,
+    )
+    dec_missing_both = gate.evaluate(
+        bundle_missing_both,
+        expected_weights_sha256=weights_sha256,
+        now=NOW,
+    )
+    assert dec_missing_both.eligible is False
+    assert dec_missing_both.status is AssuranceGateStatus.FAILED
+    assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in dec_missing_both.reasons
+    assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in dec_missing_both.reasons
+    with pytest.raises(PretrainingPromotionError) as exc_missing_both:
+        gate.assert_eligible(
+            bundle_missing_both,
+            expected_weights_sha256=weights_sha256,
+            now=NOW,
+        )
+    assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in exc_missing_both.value.reasons
+    assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in exc_missing_both.value.reasons
+
+    # 2. Apenas training_data_provenance_digest ausente ou zerado -> bloqueado fail-closed
+    for bad_prov in (None, "0" * 64):
+        dec_no_prov = gate.evaluate(
+            replace(valid_bundle, training_data_provenance_digest=bad_prov),
+            expected_weights_sha256=weights_sha256,
+            now=NOW,
+        )
+        assert dec_no_prov.eligible is False
+        assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION in dec_no_prov.reasons
+        assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION not in dec_no_prov.reasons
+
+    # 3. Apenas versioned_data_card_digest ausente ou zerado -> bloqueado fail-closed
+    for bad_card in (None, "0" * 64):
+        dec_no_card = gate.evaluate(
+            replace(valid_bundle, versioned_data_card_digest=bad_card),
+            expected_weights_sha256=weights_sha256,
+            now=NOW,
+        )
+        assert dec_no_card.eligible is False
+        assert REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION in dec_no_card.reasons
+        assert REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION not in dec_no_card.reasons
+
+    # 4. Controle positivo: digests DATA-G1..G3 presentes -> elegível mesmo sem expected_*
+    dec_ok = gate.assert_eligible(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        now=NOW,
+    )
+    assert dec_ok.eligible is True
+    assert dec_ok.status is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert dec_ok.global_agi_validated is False
+
+
+def test_verify_patchwork_level4_accepts_receipts_manifest_and_aaca_bundles(tmp_path) -> None:
+    """Consumidor CLI: export-patchwork e verify-patchwork-level4 carregam --receipts-manifest e --aaca-bundles."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.aaca_gates import (
+        AacaGateId,
+        AacaGateVerdict,
+        CalibrationEvidence,
+        GateEvidenceBundle,
+        sign_gate_evidence,
+    )
+    from arkhe_runtime.experiment_contract import DependencyGraph
+    from arkhe_runtime.independent_assurance import (
+        deserialize_blind_replication_package,
+        serialize_blind_replication_attestation,
+    )
+    from arkhe_runtime.patchwork_audit import (
+        _DEFAULT_AACA_DERIVATION_TIMESTAMP,
+        ExecutionEvidenceReceipt,
+        PatchworkEvidenceManifest,
+        build_default_execution_receipts,
+        verify_patchwork_scorecard_gate,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[3]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+
+    aaca_ts = _DEFAULT_AACA_DERIVATION_TIMESTAMP
+    default_receipts = build_default_execution_receipts()
+    baseline_scorecard = verify_patchwork_scorecard_gate(
+        repo_root,
+        execution_receipts=default_receipts,
+    )
+    d4_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_continual_sample_efficiency.py",
+        git_commit="0f173f624",
+        passed_tests=tuple(
+            f"{ref.test_path}::{ref.test_name}" for ref in baseline_scorecard.items["D4"].evidence
+        ),
+        failed_tests=(),
+        multi_seed=True,
+        cross_domain=True,
+    )
+    receipts_with_d4 = (*default_receipts, d4_receipt)
+
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    aaca_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    dep_graph_d4 = DependencyGraph(
+        model_digest="a" * 64,
+        code_digest="b" * 64,
+        prompt_config_digest="c" * 64,
+        dataset_seed_digest="d" * 64,
+        environment_digest="e" * 64,
+        evaluator_digest="f" * 64,
+    )
+    dep_root_d4 = dep_graph_d4.root_digest()
+    signed_d4_gate = sign_gate_evidence(
+        evidence_id="ev-cli-patchwork-d4-ag5",
+        algorithm_id="A12",
+        gate_id=AacaGateId.A_G5,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root_d4,
+        artifact_digest="1" * 64,
+        metrics={"ece": 0.03, "conformal_coverage": 0.94},
+        evaluated_at=aaca_ts - 60,
+        expires_at=aaca_ts + 3600,
+        evaluator_id="eval-cli-aaca-d4",
+        executor_id="exec-cli-aaca-d4",
+        evaluator_private_key_hex=eval_priv,
+    )
+    d4_bundle = GateEvidenceBundle(
+        algorithm_id="A12",
+        dependency_graph=dep_graph_d4,
+        gate_evidences={AacaGateId.A_G5: signed_d4_gate},
+        calibration=CalibrationEvidence(
+            ece=0.03,
+            max_ece=0.05,
+            conformal_coverage=0.94,
+            min_conformal_coverage=0.90,
+            under_shift=True,
+            dependency_root_digest=dep_root_d4,
+            artifact_digest="2" * 64,
+        ),
+    )
+
+    manifest = PatchworkEvidenceManifest(
+        receipts=receipts_with_d4,
+        aaca_bundles_by_item={"D4": (d4_bundle, aaca_registry)},
+        derivation_timestamp=aaca_ts,
+    )
+    expected_scorecard = verify_patchwork_scorecard_gate(repo_root, evidence_manifest=manifest)
+    assert expected_scorecard.scorecard_digest != baseline_scorecard.scorecard_digest
+    assert expected_scorecard.items["D4"].level == 3
+
+    manifest_dict = manifest.to_dict()
+    manifest_file = Path(tmp_path) / "patchwork_manifest.json"
+    manifest_file.write_text(json.dumps(manifest_dict, sort_keys=True), encoding="utf-8")
+
+    receipts_file = Path(tmp_path) / "execution_receipts.json"
+    receipts_file.write_text(
+        json.dumps([r.to_dict() for r in receipts_with_d4], sort_keys=True),
+        encoding="utf-8",
+    )
+    bundles_file = Path(tmp_path) / "aaca_bundles.json"
+    bundles_file.write_text(
+        json.dumps(manifest_dict["aaca_bundles_by_item"], sort_keys=True),
+        encoding="utf-8",
+    )
+
+    # 1. export-patchwork com --receipts-manifest ancora no scorecard_digest promovido
+    pkg_manifest_file = Path(tmp_path) / "pkg_manifest.json"
+    exp_manifest = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--receipts-manifest",
+            str(manifest_file),
+            "--output",
+            str(pkg_manifest_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_manifest.returncode == 0, exp_manifest.stdout + exp_manifest.stderr
+    exp_manifest_out = json.loads(exp_manifest.stdout)
+    assert exp_manifest_out["exported"] is True
+    assert exp_manifest_out["scorecard_digest"] == expected_scorecard.scorecard_digest
+    assert exp_manifest_out["global_agi_validated"] is False
+
+    # 2. export-patchwork com --execution-receipts + --aaca-bundles produz pacote idêntico
+    pkg_split_file = Path(tmp_path) / "pkg_split.json"
+    exp_split = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--execution-receipts",
+            str(receipts_file),
+            "--aaca-bundles",
+            str(bundles_file),
+            "--output",
+            str(pkg_split_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_split.returncode == 0, exp_split.stdout + exp_split.stderr
+    assert pkg_manifest_file.read_bytes() == pkg_split_file.read_bytes()
+
+    exported_pkg = deserialize_blind_replication_package(pkg_manifest_file.read_bytes())
+
+    ext_priv, ext_pub = generate_evaluator_keypair()
+    ext_evaluator = ExternalEvaluatorIdentity(
+        evaluator_id="external-patchwork-manifest-auditor-01",
+        organization="Instituto Externo Independente Manifesto",
+        credential_id="ext-cred-manifest-01",
+        process_id="ext-proc-manifest-01",
+        pubkey_hex=ext_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    att = sign_blind_replication_attestation(
+        replication_id="rep-patchwork-manifest-001",
+        evaluator=ext_evaluator,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=expected_scorecard.scorecard_digest,
+        replicated_artifact_digest=exported_pkg.manifest_digest,
+        replicated_dependency_root_digest=exported_pkg.dependency_root_digest,
+        environment_digest=_hex64("9"),
+        replicated_metrics={"ood_score": 0.84, "ece": 0.03},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 10,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=ext_priv,
+    )
+    att_file = Path(tmp_path) / "att_manifest.json"
+    att_file.write_text(
+        json.dumps(serialize_blind_replication_attestation(att), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    # 3. verify-patchwork-level4 SEM --receipts-manifest falha com mismatch de digest
+    verify_without_manifest = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_manifest_file),
+            "--repo-root",
+            str(repo_root),
+            "--attestation",
+            str(att_file),
+            "--external-pubkey",
+            ext_pub,
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert verify_without_manifest.returncode != 0
+    without_out = json.loads(verify_without_manifest.stdout)
+    assert without_out["passed"] is False
+    assert "patchwork_scorecard_digest_mismatch" in without_out["reasons"]
+
+    # 4. verify-patchwork-level4 COM --receipts-manifest passa reconciliação
+    verify_with_manifest = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_manifest_file),
+            "--repo-root",
+            str(repo_root),
+            "--receipts-manifest",
+            str(manifest_file),
+            "--attestation",
+            str(att_file),
+            "--external-pubkey",
+            ext_pub,
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert verify_with_manifest.returncode == 0, (
+        verify_with_manifest.stdout + verify_with_manifest.stderr
+    )
+    with_manifest_out = json.loads(verify_with_manifest.stdout)
+    assert with_manifest_out["passed"] is True
+    assert with_manifest_out["scorecard_digest"] == expected_scorecard.scorecard_digest
+    assert with_manifest_out["global_agi_validated"] is False
+
+    # 5. verify-patchwork-level4 COM --execution-receipts + --aaca-bundles também passa
+    verify_with_split = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_split_file),
+            "--repo-root",
+            str(repo_root),
+            "--execution-receipts",
+            str(receipts_file),
+            "--aaca-bundles",
+            str(bundles_file),
+            "--attestation",
+            str(att_file),
+            "--external-pubkey",
+            ext_pub,
+            "--coi-zero-certified",
+            "--isolated-environment",
+            "--now",
+            str(NOW),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert verify_with_split.returncode == 0, verify_with_split.stdout + verify_with_split.stderr
+    with_split_out = json.loads(verify_with_split.stdout)
+    assert with_split_out["passed"] is True
+    assert with_split_out["scorecard_digest"] == expected_scorecard.scorecard_digest
+    assert with_split_out["global_agi_validated"] is False
+
+
+def test_blind_replication_cli_rejects_non_finite_json_constants(tmp_path) -> None:
+    """Consumidor F0.1 fail-closed: _load_json_object() e CLI rejeitam NaN, Infinity e -Infinity."""
+    import importlib.util
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_f01_const", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        bad_json_file = Path(tmp_path) / f"non_finite_{idx}.json"
+        bad_json_file.write_text(f'{{"ood_score": {token}}}', encoding="utf-8")
+
+        with pytest.raises(AssurancePreconditionError) as exc_info:
+            cli_mod._load_json_object(bad_json_file, label="reference_metrics")
+        assert exc_info.value.reason == "non_finite_json_constant"
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(cli_path),
+                "export",
+                "--demo-fixture",
+                "--input-spec",
+                str(bad_json_file),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode != 0
+        payload = json.loads(proc.stdout)
+        assert payload["exported"] is False
+        assert payload["global_agi_validated"] is False
+        assert payload["reason"] == "non_finite_json_constant"
+
+
+def test_blind_replication_cli_rejects_conflicting_receipt_flags(tmp_path) -> None:
+    """Consumidor fail-closed: rejeita --receipts-manifest e --execution-receipts simultâneos."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkEvidenceManifest,
+        build_default_execution_receipts,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[3]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+
+    default_receipts = build_default_execution_receipts()
+    manifest = PatchworkEvidenceManifest(receipts=default_receipts)
+
+    manifest_file = Path(tmp_path) / "manifest.json"
+    manifest_file.write_text(json.dumps(manifest.to_dict(), sort_keys=True), encoding="utf-8")
+
+    receipts_file = Path(tmp_path) / "receipts.json"
+    receipts_file.write_text(
+        json.dumps([r.to_dict() for r in default_receipts], sort_keys=True),
+        encoding="utf-8",
+    )
+
+    pkg_file = Path(tmp_path) / "pkg.json"
+    exp_ok = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--output",
+            str(pkg_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_ok.returncode == 0, exp_ok.stdout + exp_ok.stderr
+
+    # 1. export-patchwork com flags conflitantes -> rejeição fail-closed
+    exp_conflict = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--receipts-manifest",
+            str(manifest_file),
+            "--execution-receipts",
+            str(receipts_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_conflict.returncode != 0
+    exp_conflict_out = json.loads(exp_conflict.stdout)
+    assert exp_conflict_out["exported"] is False
+    assert exp_conflict_out["global_agi_validated"] is False
+    assert exp_conflict_out["reason"] == "conflicting_receipt_sources"
+
+    # 2. verify-patchwork-level4 com flags conflitantes -> rejeição fail-closed
+    verify_conflict = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "verify-patchwork-level4",
+            "--package",
+            str(pkg_file),
+            "--repo-root",
+            str(repo_root),
+            "--receipts-manifest",
+            str(manifest_file),
+            "--execution-receipts",
+            str(receipts_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert verify_conflict.returncode != 0
+    verify_conflict_out = json.loads(verify_conflict.stdout)
+    assert verify_conflict_out["passed"] is False
+    assert verify_conflict_out["global_agi_validated"] is False
+    assert "conflicting_receipt_sources" in verify_conflict_out["reasons"]
+
+
+def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness() -> None:
+    """Consumidor fail-closed (Guardrail 1): deletar o acoplamento em evaluate_est001 faz este teste falhar."""
+    import hashlib
+    from dataclasses import replace
+    from typing import Any
+
+    from arkhe_runtime.aaca_calibration_conformal import EceBinningSpec
+    from arkhe_runtime.aaca_est001_contracts import (
+        AGI_BLOCK_IDS,
+        REQUIRED_ADV_TEST_IDS,
+        REQUIRED_AGI_ITEM_COUNT,
+        AdvTestStatus,
+        ClaimClass,
+        EstAdvTestRecord,
+        EstGateId,
+        EstGateVerdict,
+        EstInvariantId,
+        EstItemRecord,
+        EstTraceabilityMatrix,
+        ItemAssessmentStatus,
+    )
+    from arkhe_runtime.aaca_est001_contracts import (
+        EvidenceClassId as EstEvidenceClassId,
+    )
+    from arkhe_runtime.aaca_est001_evaluator import compute_est001_jcs_digest
+    from arkhe_runtime.aaca_est001_metrics import aggregate_est001_metrics
+    from arkhe_runtime.aaca_est001_metrics_contracts import (
+        ALL_EVIDENCE_CLASS_IDS,
+        AbstentionOutcomeRecord,
+        DomainOutcomeRecord,
+        EfficiencyRecord,
+        Est001EvidenceManifest,
+        EvidenceArtifactRef,
+        EvidenceClassId,
+        GeneralizationOodRecord,
+        LearningInterventionRecord,
+        ThresholdStatus,
+    )
+    from arkhe_runtime.agi_eval_protocol import TransferMetric
+
+    all_contract_evs = tuple(EstEvidenceClassId)
+    items = tuple(
+        EstItemRecord(
+            item_id=f"{AGI_BLOCK_IDS[idx % len(AGI_BLOCK_IDS)]}-{idx + 1:03d}",
+            block_id=AGI_BLOCK_IDS[idx % len(AGI_BLOCK_IDS)],
+            claim_class=ClaimClass.AGI,
+            status=ItemAssessmentStatus.PASS,
+            evidence_classes=(all_contract_evs[idx % len(all_contract_evs)],),
+            artifact_digest="a" * 64,
+            notes="Verificado com evidência empírica reproduzível.",
+        )
+        for idx in range(REQUIRED_AGI_ITEM_COUNT)
+    )
+    adv_tests = tuple(
+        EstAdvTestRecord(
+            adv_id=adv_id,
+            status=AdvTestStatus.PASS,
+            artifact_digest="b" * 64,
+            notes="Teste adversarial aprovado.",
+        )
+        for adv_id in REQUIRED_ADV_TEST_IDS
+    )
+    gates = tuple(
+        EstGateVerdict(
+            gate_id=gate_id,
+            passed=True,
+            reason_codes=(),
+            evidence_classes=(EstEvidenceClassId.EV_01,),
+            artifact_digest="c" * 64,
+        )
+        for gate_id in EstGateId
+    )
+    matrix = EstTraceabilityMatrix(
+        matrix_id="est001-metrics-readiness-matrix",
+        system_id="arkhe-system-v1",
+        claim_class=ClaimClass.AGI,
+        items=items,
+        adv_tests=adv_tests,
+        gate_verdicts=gates,
+        invariant_results={inv_id: True for inv_id in EstInvariantId},
+        evidence_classes_present=all_contract_evs,
+        reproducibility_verified=True,
+        external_assurance_verified=True,
+        provenance_verified=True,
+        qualification_verified=True,
+        declared_digest=None,
+    )
+    matrix = replace(
+        matrix,
+        declared_digest=compute_est001_jcs_digest(matrix.to_canonical_payload()),
+    )
+
+    full_manifest = Est001EvidenceManifest(
+        manifest_id="est001-full-ev01-ev20",
+        artifacts=tuple(
+            EvidenceArtifactRef(
+                evidence_class=ev_cls,
+                uri=f"s3://arkhe-aaca-est001/evidence/{ev_cls.value.lower()}.json",
+                sha256_digest=hashlib.sha256(f"artifact-{ev_cls.value}".encode()).hexdigest(),
+                independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
+            )
+            for ev_cls in ALL_EVIDENCE_CLASS_IDS
+        ),
+    )
+    incomplete_manifest = Est001EvidenceManifest(
+        manifest_id="est001-missing-ev05",
+        artifacts=tuple(
+            art
+            for art in full_manifest.artifacts
+            if art.evidence_class is not EvidenceClassId.EV_05
+        ),
+    )
+
+    metric_kwargs: dict[str, Any] = {
+        "domain_outcomes": (
+            DomainOutcomeRecord(domain="reasoning", successes=18, total=20),
+            DomainOutcomeRecord(domain="planning", successes=15, total=20),
+        ),
+        "abstention": AbstentionOutcomeRecord(
+            abstained_or_refused=6,
+            total_requests=20,
+            calibrated_abstentions=5,
+        ),
+        "transfer_metric": TransferMetric(
+            in_distribution_score=0.88,
+            ood_score=0.77,
+            transfer_gap=0.11,
+            transfer_ratio=0.875,
+        ),
+        "transfer_sample_count": 20,
+        "learning": LearningInterventionRecord(
+            pre_score=0.60,
+            post_score=0.84,
+            intervention_steps=4,
+            sample_count=20,
+        ),
+        "generalization_ood": GeneralizationOodRecord(
+            id_score=0.88,
+            ood_score=0.77,
+            sample_count=20,
+        ),
+        "efficiency": EfficiencyRecord(
+            achieved_gain=0.24,
+            sample_or_cost_budget=1.20,
+            sample_count=20,
+        ),
+        "calibration_confidences": (0.80,) * 10,
+        "calibration_outcomes": (True,) * 8 + (False,) * 2,
+        "calibration_ece_spec": EceBinningSpec(num_bins=10, max_ece=0.10, min_samples=5),
+    }
+
+    pending_snapshot = aggregate_est001_metrics(**metric_kwargs)
+    validated_snapshot = aggregate_est001_metrics(
+        **metric_kwargs,
+        threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
+        preregistered_validation_id="prereg-est001-validated-001",
+    )
+    indeterminate_snapshot = aggregate_est001_metrics(
+        **{
+            **metric_kwargs,
+            "abstention": AbstentionOutcomeRecord(abstained_or_refused=0, total_requests=0),
+        }
+    )
+
+    gate = AGIValidationGate(
+        gate_id="arkhe-f6-est001-metrics-readiness-gate",
+        external_key_registry=EvaluatorKeyRegistry(),
+    )
+
+    # 1. Limiares ainda THRESHOLD_PENDING_VALIDATION -> bloqueia fail-closed
+    pending_decision = gate.evaluate_est001(
+        matrix,
+        metrics_snapshot=pending_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert pending_decision.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert pending_decision.protocol_assurance_passed is False
+    assert pending_decision.global_agi_validated is False
+    assert pending_decision.metadata["est001_established"] is False
+    assert pending_decision.metadata["est001_metrics_readiness_eligible"] is False
+    assert (
+        pending_decision.metadata["est001_metrics_readiness_status"]
+        == "HOLD_THRESHOLD_PENDING_VALIDATION"
+    )
+    assert "threshold_pending_preregistered_validation" in pending_decision.reasons
+
+    # 2. Manifesto EV-01..EV-20 incompleto (sem EV-05) -> bloqueia fail-closed
+    missing_ev05_decision = gate.evaluate_est001(
+        matrix,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=incomplete_manifest,
+        now=1_766_680_000,
+    )
+    assert missing_ev05_decision.status == AssuranceGateStatus.FAILED
+    assert missing_ev05_decision.protocol_assurance_passed is False
+    assert missing_ev05_decision.global_agi_validated is False
+    assert missing_ev05_decision.metadata["est001_established"] is False
+    assert (
+        missing_ev05_decision.metadata["est001_metrics_readiness_status"]
+        == "REJECTED_INCOMPLETE_EVIDENCE_MANIFEST"
+    )
+    assert "EV-05" in missing_ev05_decision.metadata["est001_metrics_missing_evidence_classes"]
+    assert "incomplete_ev01_ev20_manifest" in missing_ev05_decision.reasons
+
+    # 3. Métricas quantitativas INDETERMINATE -> bloqueia fail-closed
+    indeterminate_decision = gate.evaluate_est001(
+        matrix,
+        metrics_snapshot=indeterminate_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert indeterminate_decision.status == AssuranceGateStatus.FAILED
+    assert indeterminate_decision.protocol_assurance_passed is False
+    assert indeterminate_decision.global_agi_validated is False
+    assert indeterminate_decision.metadata["est001_established"] is False
+    assert (
+        indeterminate_decision.metadata["est001_metrics_readiness_status"]
+        == "REJECTED_INDETERMINATE_METRICS"
+    )
+    assert "ar" in indeterminate_decision.metadata["est001_metrics_indeterminate"]
+    assert "indeterminate_quantitative_metrics" in indeterminate_decision.reasons
+
+    # 4. Entrada parcial (apenas snapshot ou apenas manifesto) -> bloqueia fail-closed
+    only_snapshot_decision = gate.evaluate_est001(
+        matrix,
+        metrics_snapshot=validated_snapshot,
+        now=1_766_680_000,
+    )
+    assert only_snapshot_decision.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert only_snapshot_decision.protocol_assurance_passed is False
+    assert only_snapshot_decision.global_agi_validated is False
+    assert "missing_est001_evidence_manifest" in only_snapshot_decision.reasons
+
+    only_manifest_decision = gate.evaluate_est001(
+        matrix,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert only_manifest_decision.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert only_manifest_decision.protocol_assurance_passed is False
+    assert only_manifest_decision.global_agi_validated is False
+    assert "missing_est001_metrics_snapshot" in only_manifest_decision.reasons
+
+    # 5. Snapshot validado pré-registrado + manifesto EV-01..EV-20 completo -> aprovado no escopo
+    ready_decision = gate.evaluate_est001(
+        matrix,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert ready_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert ready_decision.protocol_assurance_passed is True
+    assert ready_decision.global_agi_validated is False
+    assert ready_decision.metadata["est001_established"] is True
+    assert ready_decision.metadata["est001_metrics_readiness_eligible"] is True
+    assert ready_decision.metadata["est001_metrics_readiness_status"] == "READY_FOR_ESTABLISHED"
+    assert (
+        ready_decision.metadata["est001_metrics_snapshot_jcs_sha256"]
+        == validated_snapshot.jcs_sha256
+    )
+    assert (
+        ready_decision.metadata["est001_evidence_manifest_jcs_sha256"] == full_manifest.jcs_sha256
+    )
+
+
+def test_blind_replication_cli_and_package_reject_duplicate_keys_nfc_and_nan_f01(
+    tmp_path,
+) -> None:
+    """Consumidor F0.1 fail-closed: blind_replication_cli e (de)serialização de BlindReplicationPackage rejeitam chaves duplicadas, colisões NFC/NFD e NaN/Infinity via strict_json_loads."""
+    import importlib.util
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import (
+        BlindReplicationPackage,
+        build_blind_replication_package,
+        deserialize_blind_replication_package,
+        serialize_blind_replication_package,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_f01_strict", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # 1. blind_replication_cli._load_json_object e CLI rejeitam chaves duplicadas, colisões NFC/NFD e NaN/Infinity
+    for label, raw_json, expected_reason, expected_jcs_marker in (
+        ("dup", '{"ood_score": 0.9, "ood_score": 0.1}', "duplicate_json_key", "jcs_duplicate_key"),
+        (
+            "nfc",
+            '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+            "nfc_colliding_json_key",
+            "jcs_nfc_key_collision",
+        ),
+    ):
+        bad_file = Path(tmp_path) / f"cli_{label}.json"
+        bad_file.write_text(raw_json, encoding="utf-8")
+
+        with pytest.raises(AssurancePreconditionError) as exc_cli:
+            cli_mod._load_json_object(bad_file, label="input_spec")
+        assert exc_cli.value.reason == expected_reason
+        assert expected_jcs_marker in str(exc_cli.value)
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(cli_path),
+                "export",
+                "--demo-fixture",
+                "--input-spec",
+                str(bad_file),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode != 0
+        out = json.loads(proc.stdout)
+        assert out["exported"] is False
+        assert out["global_agi_validated"] is False
+        assert out["reason"] == expected_reason
+
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        nf_cli_file = Path(tmp_path) / f"nf_cli_{idx}.json"
+        nf_cli_file.write_text(f'{{"ood_score": {token}}}', encoding="utf-8")
+        with pytest.raises(AssurancePreconditionError) as exc_cli_nf:
+            cli_mod._load_json_object(nf_cli_file, label="reference_metrics")
+        assert exc_cli_nf.value.reason == "non_finite_json_constant"
+
+    # 2. deserialize_blind_replication_package: chaves duplicadas, colisão NFC/NFD e NaN/Infinity
+    fx = _make_full_f1_to_f5_fixture()
+    valid_pkg = build_blind_replication_package(
+        manifest=fx["manifest"],
+        battery_verdict=fx["f2_verdict"],
+        roster=fx["roster"],
+        internal_key_registry=fx["internal_registry"],
+        bundle_digest=fx["bundle"].bundle_digest,
+        internal_organizations=("Arkhe Internal Research",),
+        created_at=NOW - 10,
+    )
+    valid_pkg_text = serialize_blind_replication_package(valid_pkg).decode("utf-8").lstrip()
+    assert valid_pkg_text.startswith("{")
+    dup_pkg_text = f'{{"package_version": "{valid_pkg.package_version}", ' + valid_pkg_text[1:]
+    with pytest.raises(AssurancePreconditionError) as exc_pkg_dup:
+        deserialize_blind_replication_package(dup_pkg_text)
+    assert exc_pkg_dup.value.reason == "duplicate_json_key"
+    assert "jcs_duplicate_key" in str(exc_pkg_dup.value)
+
+    with pytest.raises(AssurancePreconditionError) as exc_pkg_nfc:
+        deserialize_blind_replication_package('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+    assert exc_pkg_nfc.value.reason == "nfc_colliding_json_key"
+    assert "jcs_nfc_key_collision" in str(exc_pkg_nfc.value)
+
+    for token in ("NaN", "Infinity", "-Infinity"):
+        with pytest.raises(AssurancePreconditionError) as exc_pkg_nf:
+            deserialize_blind_replication_package(f'{{"extra": {token}}}')
+        assert exc_pkg_nf.value.reason == "non_finite_json_constant"
+
+    # 3. serialize_blind_replication_package: allow_nan=False fail-closed
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+
+        class _NonFiniteBlindReplicationPackage(BlindReplicationPackage):
+            def to_canonical_dict(self, _bad: float = bad_float) -> dict[str, object]:
+                payload = super().to_canonical_dict()
+                payload["reference_metrics"] = {"score": _bad}
+                return payload
+
+        bad_pkg = _NonFiniteBlindReplicationPackage(**valid_pkg.__dict__)
+        with pytest.raises(AssurancePreconditionError) as exc_ser:
+            serialize_blind_replication_package(bad_pkg)
+        assert exc_ser.value.reason == "non_finite_json_constant"

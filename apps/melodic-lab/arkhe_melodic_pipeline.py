@@ -24,13 +24,47 @@ import subprocess
 import sys
 import tempfile
 import time
-import unicodedata
 import urllib.parse
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
+
+try:
+    from f01_json import (
+        _normalize_utf8_nfc_str,
+        canonical,
+        dumps_strict_json,
+        is_strict_finite_number,
+        loads_strict_json,
+    )
+    from f01_json import (
+        is_strict_int as is_strict_int,
+    )
+    from f01_json import (
+        normalize_nfc_structure as normalize_nfc_structure,
+    )
+except ImportError:
+    _melodic_lab_dir = str(Path(__file__).resolve().parent)
+    if _melodic_lab_dir not in sys.path:
+        sys.path.insert(0, _melodic_lab_dir)
+    from f01_json import (
+        _normalize_utf8_nfc_str,
+        canonical,
+        dumps_strict_json,
+        is_strict_finite_number,
+        loads_strict_json,
+    )
+    from f01_json import (
+        is_strict_int as is_strict_int,
+    )
+    from f01_json import (
+        normalize_nfc_structure as normalize_nfc_structure,
+    )
+
+_dumps_strict_json = dumps_strict_json
+_loads_strict_json = loads_strict_json
 
 try:
     import requests
@@ -233,68 +267,6 @@ REQUIRED_CALIBRATION_LABELS = frozenset({"positive", "negative"})
 log = logging.getLogger("arkhe")
 
 
-def _normalize_utf8_nfc_str(value: str) -> str:
-    """Valida UTF-8 estrito (rejeita surrogates isolados) e normaliza em Unicode NFC."""
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"String inválida para UTF-8 estrito: {exc}") from exc
-    return unicodedata.normalize("NFC", value)
-
-
-def normalize_nfc_structure(obj: Any) -> Any:
-    """Normaliza recursivamente estruturas JSON segundo o contrato UTF-8 -> NFC -> JCS.
-
-    Contrato normativo (F0.1/F0.2):
-    - Validação UTF-8 estrita e normalização Unicode NFC em chaves e strings;
-    - Rejeição fail-closed de colisão de chaves após normalização NFC;
-    - Rejeição fail-closed de floats não finitos (NaN, +Inf, -Inf).
-    """
-    if obj is None or isinstance(obj, bool):
-        return obj
-    if isinstance(obj, int):
-        return obj
-    if isinstance(obj, float):
-        if not math.isfinite(obj):
-            raise ValueError(
-                f"Valor numérico não finito proibido em serialização canônica: {obj!r}"
-            )
-        return 0.0 if obj == 0.0 else obj
-    if isinstance(obj, str):
-        return _normalize_utf8_nfc_str(obj)
-    if isinstance(obj, (list, tuple)):
-        return [normalize_nfc_structure(item) for item in obj]
-    if isinstance(obj, dict):
-        normalized: dict[str, Any] = {}
-        for raw_key, raw_val in obj.items():
-            if not isinstance(raw_key, str):
-                raise ValueError(
-                    f"Chave JSON deve ser string UTF-8, recebido: {type(raw_key).__name__}"
-                )
-            norm_key = _normalize_utf8_nfc_str(raw_key)
-            if norm_key in normalized:
-                raise ValueError(f"Colisão de chave após normalização NFC: {norm_key!r}")
-            normalized[norm_key] = normalize_nfc_structure(raw_val)
-        return normalized
-    raise TypeError(f"Tipo não suportado em serialização canônica JSON: {type(obj).__name__}")
-
-
-def canonical(obj: Any) -> str:
-    """Serialização canônica (UTF-8 -> NFC -> JCS / RFC 8785, allow_nan=False).
-
-    Rejeita valores não finitos (NaN/Infinity), strings UTF-8 inválidas e
-    colisões de chaves após normalização Unicode NFC.
-    """
-    normalized = normalize_nfc_structure(obj)
-    return json.dumps(
-        normalized,
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
-
-
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -320,12 +292,7 @@ class ContentCache:
 
     def __init__(self, db_path: str, ttl_seconds: int | float | None = None):
         resolved_ttl = CONFIG["cache_ttl_seconds"] if ttl_seconds is None else ttl_seconds
-        if (
-            isinstance(resolved_ttl, bool)
-            or not isinstance(resolved_ttl, (int, float))
-            or not math.isfinite(resolved_ttl)
-            or resolved_ttl < 0
-        ):
+        if not is_strict_finite_number(resolved_ttl) or resolved_ttl < 0:
             raise ValueError("ttl_seconds deve ser um número finito e não negativo")
         self.db_path = db_path
         self.ttl_seconds = float(resolved_ttl)
@@ -371,7 +338,10 @@ class ContentCache:
             self.conn.execute("DELETE FROM cache WHERE key = ?", (key,))
             self.conn.commit()
             return None
-        return json.loads(row[0])
+        parsed = _loads_strict_json(row[0])
+        if not isinstance(parsed, dict):
+            raise ValueError("Entrada em ContentCache inválida: esperado objeto JSON (dict)")
+        return parsed
 
     def purge_expired(self, now_utc: datetime | None = None) -> int:
         """Remove entradas expiradas do cache SQLite e retorna a quantidade removida."""
@@ -620,7 +590,7 @@ def lookup_deezer_isrc(isrc: str, cache: ContentCache | None = None) -> dict | N
                         f"Resposta Deezer excedeu o limite de {MAX_DEEZER_RESPONSE_BYTES} bytes"
                     )
                 chunks.append(chunk)
-            data = json.loads(b"".join(chunks).decode("utf-8"))
+            data = _loads_strict_json(b"".join(chunks).decode("utf-8"))
         finally:
             if hasattr(resp, "close"):
                 resp.close()
@@ -762,7 +732,9 @@ def acrcloud_identify(
                 }
             )
             res_str = recognizer.recognize_by_file(audio_path, start_seconds=0)
-            result = json.loads(res_str)
+            result = _loads_strict_json(res_str)
+            if not isinstance(result, dict):
+                raise ValueError("Resposta ACRCloud inválida: esperado objeto JSON (dict)")
             status = result.get("status", {})
             if status.get("code") == 0:
                 recordings = []
@@ -823,7 +795,10 @@ def acrcloud_identify(
                         f"Resposta ACRCloud excedeu o limite de {MAX_ACRCLOUD_RESPONSE_BYTES} bytes"
                     )
                 chunks.append(chunk)
-            return json.loads(b"".join(chunks).decode("utf-8"))
+            parsed = _loads_strict_json(b"".join(chunks).decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("Resposta ACRCloud inválida: esperado objeto JSON (dict)")
+            return parsed
         finally:
             if hasattr(resp, "close"):
                 resp.close()
@@ -1379,6 +1354,15 @@ def validate_calibration_pairs(raw: Any) -> list[dict]:
     return validated
 
 
+def load_calibration_pairs_json(raw: str) -> list[dict[str, Any]]:
+    """Carrega e valida calibration_pairs.json em modo fail-closed (F0.1 + Gate A-G0).
+
+    Garante decodificação JSON estrita (sem NaN/Infinity, sem chaves duplicadas e sem
+    colisões pós-NFC) antes de aplicar validate_calibration_pairs().
+    """
+    return validate_calibration_pairs(_loads_strict_json(raw))
+
+
 def _pair_paths(pair: dict) -> tuple[Path, Path]:
     """Caminhos MIDI de um par (chaves midi_a/midi_b; audio_a/audio_b por compat.)."""
     return (
@@ -1693,7 +1677,7 @@ def _emit_progress(
         payload["detail"] = detail
     if score is not None:
         payload["score"] = score
-    print(f"ARKHE_PROGRESS:{json.dumps(payload, ensure_ascii=False)}", file=sys.stderr, flush=True)
+    print(f"ARKHE_PROGRESS:{_dumps_strict_json(payload)}", file=sys.stderr, flush=True)
 
 
 def main():
@@ -2017,8 +2001,8 @@ def main():
 
                 calibration = None
                 if args.calibration_pairs:
-                    pairs = validate_calibration_pairs(
-                        json.loads(args.calibration_pairs.read_text())
+                    pairs = load_calibration_pairs_json(
+                        args.calibration_pairs.read_text(encoding="utf-8")
                     )
                     calibration = calibrate_threshold(pairs, cache, alpha=args.alpha)
                 melodic["calibration"] = calibration

@@ -1,0 +1,2534 @@
+# AACA-SD-SPEC-AUDIT-RECONCILIATION-v1.1-draft
+
+**Document ID:** `AACA-SD-SPEC-AUDIT-RECONCILIATION`
+**Version:** `1.1-draft`
+**Date:** 26 December 2026
+**Status:** `DRAFT` | `NOT_FROZEN` | `DOCUMENTARY_ONLY`
+**Parent:** `AACA-SD-SPEC-AUDIT-RECONCILIATION-v1.0-draft`
+**Related:** `AACA-COMPLETE-SOFTWARE-DELIVERY-SPECIFICATION-v1.0-draft`
+**Classification:** Normative Engineering Specification — Audit Reconciliation
+
+---
+
+## 1. DECLARATION AND EPISTEMIC BOUNDARIES
+
+### 1.1 Purpose
+
+This document revises `AACA-SD-SPEC-AUDIT-RECONCILIATION-v1.0-draft` to address identified gaps before normative use. It adds:
+
+1. Acceptance criteria for each correction (COR-001 to COR-015).
+2. Responsibility separation without assigning non-existent persons.
+3. Formal JSON Schema for the correction register.
+4. Dependency graph between corrections.
+5. Resilience requirements (SPOF, zero trust, chaos engineering).
+6. Relative timeline with entry/exit conditions.
+
+### 1.2 Fundamental distinction
+
+The following states MUST remain separate:
+
+| State | Meaning |
+| --- | --- |
+| `DOCUMENTARY_ONLY` | Text exists but no implementation evidence attached |
+| `SPECIFIED` | Requirements defined with acceptance criteria |
+| `IMPLEMENTED` | Code exists and compiles |
+| `VERIFIED` | Tests pass with evidence |
+| `INDEPENDENTLY_VERIFIED` | External reviewer reproduced results |
+| `APPROVED` | Authorized person recorded approval |
+
+No state MUST be inferred from another.
+
+### 1.3 Normative language
+
+- **MUST**: Absolute requirement with objective verification.
+- **MUST NOT**: Absolute prohibition with negative test.
+- **SHOULD**: Strong recommendation, deviation requires justification.
+- **MAY**: Optional, no verification required.
+
+### 1.4 Initial status
+
+```javascript
+DOCUMENT_STATUS = DRAFT
+FREEZE_STATUS = NOT_FROZEN
+IMPLEMENTATION_STATUS = NOT_ASSERTED
+VERIFICATION_STATUS = NOT_RUN
+INDEPENDENT_REVIEW_STATUS = NOT_RUN
+APPROVAL_STATUS = NOT_RECORDED
+```
+
+---
+
+## 2. CORRECTIVE REGISTER WITH ACCEPTANCE CRITERIA
+
+### 2.1 Schema definition
+
+Every correction MUST conform to this schema:
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aaca.arkhe.io/schemas/correction-register-v1.1.json",
+  "title": "AACA Correction Register Entry",
+  "type": "object",
+  "required": [
+    "correction_id",
+    "title",
+    "description",
+    "priority",
+    "acceptance_criteria",
+    "rejection_criteria",
+    "required_evidence",
+    "responsibilities",
+    "dependencies",
+    "verification_method",
+    "approval_authority",
+    "status"
+  ],
+  "properties": {
+    "correction_id": {
+      "type": "string",
+      "pattern": "^COR-\d{3}$"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 10,
+      "maxLength": 200
+    },
+    "description": {
+      "type": "string",
+      "minLength": 50
+    },
+    "priority": {
+      "type": "string",
+      "enum": ["P0", "P1", "P2"]
+    },
+    "acceptance_criteria": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["criterion_id", "description", "verification_method", "threshold"],
+        "properties": {
+          "criterion_id": {
+            "type": "string",
+            "pattern": "^AC-[A-Z]+-\d{3}$"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 20
+          },
+          "verification_method": {
+            "type": "string",
+            "enum": ["inspection", "test", "analysis", "demonstration", "review"]
+          },
+          "threshold": {
+            "type": "string",
+            "description": "Quantitative or qualitative threshold for acceptance"
+          }
+        }
+      },
+      "minItems": 1
+    },
+    "rejection_criteria": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Conditions that automatically reject the correction"
+    },
+    "required_evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["evidence_type", "format", "location"],
+        "properties": {
+          "evidence_type": {
+            "type": "string",
+            "enum": ["document", "code", "test_result", "signature", "log", "attestation"]
+          },
+          "format": {
+            "type": "string",
+            "examples": ["pdf", "json", "xml", "txt", "sig"]
+          },
+          "location": {
+            "type": "string",
+            "description": "URI or path to evidence"
+          }
+        }
+      }
+    },
+    "responsibilities": {
+      "type": "object",
+      "required": ["author", "implementer", "verifier", "approver"],
+      "properties": {
+        "author": {
+          "type": "string",
+          "description": "Person or role who wrote the specification"
+        },
+        "implementer": {
+          "type": "string",
+          "description": "Person or role who implements the correction"
+        },
+        "verifier": {
+          "type": "string",
+          "description": "Person or role who verifies implementation"
+        },
+        "approver": {
+          "type": "string",
+          "description": "Person or role with authority to approve"
+        }
+      }
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^COR-\d{3}$"
+      },
+      "description": "Corrections that must complete before this one"
+    },
+    "verification_method": {
+      "type": "string",
+      "enum": ["inspection", "test", "analysis", "demonstration", "review", "combination"]
+    },
+    "approval_authority": {
+      "type": "string",
+      "description": "Role or person with authority to approve completion"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "SPECIFIED",
+        "IN_PROGRESS",
+        "IMPLEMENTED",
+        "VERIFIED",
+        "INDEPENDENTLY_VERIFIED",
+        "APPROVED",
+        "REJECTED",
+        "BLOCKED"
+      ]
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "completed_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}
+```
+
+### 2.2 Correction entries
+
+#### COR-001: Protected Action Contract
+
+**Title:** Define formal protected-action contract and authorization boundary
+
+**Description:**
+
+The term "protected action" is used throughout the specification without formal definition. This correction establishes the contract, including identity, policy, evidence, and revocation requirements.
+
+**Priority:** P0
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-CONTRACT-001 | Protected Action contract document exists | inspection | Document contains all required fields per schema |
+| AC-CONTRACT-002 | Formal logic specification exists | inspection | Formula `EXECUTABLE(a) => VALID_IDENTITY(a) AND VALID_POLICY(a) AND VALID_EVIDENCE(a) AND NOT_REVOKED(a) AND WITHIN_SCOPE(a)` is present and unambiguous |
+| AC-CONTRACT-003 | Negative test cases defined | test | At least 5 negative test cases (missing identity, invalid policy, insufficient evidence, revoked authorization, out of scope) |
+| AC-CONTRACT-004 | Contract is machine-readable | analysis | JSON Schema or equivalent formal specification exists |
+
+**Rejection Criteria:**
+
+- Contract uses undefined terms
+- Formula contains logical contradictions
+- No negative test cases provided
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/specifications/protected-action-contract-v1.0.pdf` |
+| code | json | `/schemas/protected-action-schema.json` |
+| test_result | json | `/tests/protected-action-negative-tests.json` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:SPECIFICATION_ARCHITECT` |
+| implementer | `ROLE:SECURITY_ENGINEER` |
+| verifier | `ROLE:SECURITY_REVIEWER` |
+| approver | `ROLE:CHIEF_SECURITY_OFFICER` |
+
+**Dependencies:** None
+
+**Verification Method:** combination (inspection + test + review)
+
+**Approval Authority:** `ROLE:CHIEF_SECURITY_OFFICER`
+
+**Status:** `SPECIFIED`
+
+---
+
+#### COR-002: Package D Failure Behavior
+
+**Title:** Define fail-safe ShadowForge behavior
+
+**Description:**
+
+Package D (`aaca-shadowforge`) lacks defined failure behavior. This correction specifies how the system behaves when ShadowForge fails during experiment execution or promotion proposal generation.
+
+**Priority:** P0
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-FAIL-001 | Failure detection defined | inspection | All failure modes listed with detection mechanism |
+| AC-FAIL-002 | Failure classification defined | inspection | Each failure mode has severity classification |
+| AC-FAIL-003 | Externally observable behavior defined | inspection | For each failure mode, system behavior is specified |
+| AC-FAIL-004 | State consistency requirements defined | inspection | Recovery procedure maintains state consistency |
+| AC-FAIL-005 | Recovery procedure defined | inspection | Step-by-step recovery procedure exists |
+| AC-FAIL-006 | Evidence emitted defined | inspection | Log/evidence format specified for each failure |
+| AC-FAIL-007 | Negative tests defined | test | At least 3 negative test cases |
+| AC-FAIL-008 | Escalation behavior defined | inspection | Escalation path for unrecoverable failures |
+
+**Rejection Criteria:**
+
+- Any failure mode without defined behavior
+- Recovery procedure that violates I05 (Evidence Integrity)
+- No negative test cases
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/specifications/shadowforge-failure-behavior-v1.0.pdf` |
+| test_result | json | `/tests/shadowforge-failure-tests.json` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:SPECIFICATION_ARCHITECT` |
+| implementer | `ROLE:RUNTIME_ENGINEER` |
+| verifier | `ROLE:QUALITY_ASSURANCE` |
+| approver | `ROLE:CHIEF_TECHNOLOGY_OFFICER` |
+
+**Dependencies:** COR-001
+
+**Verification Method:** combination (inspection + test)
+
+**Approval Authority:** `ROLE:CHIEF_TECHNOLOGY_OFFICER`
+
+**Status:** `SPECIFIED`
+
+---
+
+#### COR-003: Package E Failure Behavior
+
+**Title:** Define interface-independent authorization behavior
+
+**Description:**
+
+Package E (`arkhe-interface-suite`) lacks defined failure behavior. This correction specifies how the system maintains authorization integrity when interfaces fail.
+
+**Priority:** P0
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-FAIL-009 | Interface failure modes enumerated | inspection | At least 5 failure modes identified (network, authentication, authorization, timeout, malformed request) |
+| AC-FAIL-010 | Fail-closed behavior verified | test | All protected endpoints deny access when interface fails |
+| AC-FAIL-011 | No privilege escalation via interface failure | test | Fuzzing with 1000 malformed requests produces no authorization |
+| AC-FAIL-012 | Error responses do not leak sensitive information | analysis | Error messages contain no stack traces, internal paths, or credentials |
+
+**Rejection Criteria:**
+
+- Any failure mode that grants unauthorized access
+- Error messages containing sensitive data
+- No fuzzing test results
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/specifications/interface-failure-behavior-v1.0.pdf` |
+| test_result | json | `/tests/interface-failure-fuzz-results.json` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:SPECIFICATION_ARCHITECT` |
+| implementer | `ROLE:INTERFACE_ENGINEER` |
+| verifier | `ROLE:SECURITY_REVIEWER` |
+| approver | `ROLE:CHIEF_SECURITY_OFFICER` |
+
+**Dependencies:** COR-001
+
+**Verification Method:** combination (inspection + test + analysis)
+
+**Approval Authority:** `ROLE:CHIEF_SECURITY_OFFICER`
+
+**Status:** `SPECIFIED`
+
+---
+
+#### COR-004: Package F Failure Behavior
+
+**Title:** Define atomic installation, rollback and recovery
+
+**Description:**
+
+Package F (`aaca-deployment-suite`) lacks defined failure behavior. This correction specifies how installation, update, and rollback maintain system integrity.
+
+**Priority:** P0
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-FAIL-013 | Installation failure atomicity defined | inspection | Partial installation does not leave system in inconsistent state |
+| AC-FAIL-014 | Rollback procedure defined | inspection | Step-by-step rollback with verification at each step |
+| AC-FAIL-015 | Recovery from interrupted installation | test | System recovers to pre-installation state after power loss at 25%, 50%, 75% progress |
+| AC-FAIL-016 | No silent policy downgrade | test | Attempted downgrade is detected and blocked |
+| AC-FAIL-017 | Evidence preservation during upgrade | test | EffectLedger intact after successful upgrade |
+
+**Rejection Criteria:**
+
+- Installation can leave system in unknown state
+- Rollback can cause data loss
+- No interruption tests performed
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/specifications/deployment-failure-behavior-v1.0.pdf` |
+| test_result | json | `/tests/deployment-interruption-tests.json` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:SPECIFICATION_ARCHITECT` |
+| implementer | `ROLE:DEPLOYMENT_ENGINEER` |
+| verifier | `ROLE:QUALITY_ASSURANCE` |
+| approver | `ROLE:CHIEF_TECHNOLOGY_OFFICER` |
+
+**Dependencies:** COR-001
+
+**Verification Method:** combination (inspection + test)
+
+**Approval Authority:** `ROLE:CHIEF_TECHNOLOGY_OFFICER`
+
+**Status:** `SPECIFIED`
+
+---
+
+#### COR-005: A/B Dependency Ambiguity
+
+**Title:** Define package dependency direction and M4 authority
+
+**Description:**
+
+Clarify the dependency relationship between Package A (`aaca-runtime`) and Package B (`arkhe-control-plane`), specifically regarding M4 (ActionGate) authority.
+
+**Priority:** P0
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-DEPS-001 | Dependency graph documented | inspection | Directed acyclic graph showing A→B or B→A |
+| AC-DEPS-002 | M4 authority unambiguous | inspection | Single repository identified as M4 source of truth |
+| AC-DEPS-003 | No circular dependency at package level | analysis | Build completes without circular dependency errors |
+| AC-DEPS-004 | Interface contract defined | inspection | A and B interact only through defined interface |
+
+**Rejection Criteria:**
+
+- Both A and B claim M4 authority
+- Circular dependency exists
+- Interface contract absent
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/architecture/package-dependency-graph-v1.0.pdf` |
+| code | json | `/build/dependency-graph.json` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:SYSTEMS_ARCHITECT` |
+| implementer | `ROLE:RUNTIME_ENGINEER` |
+| verifier | `ROLE:BUILD_ENGINEER` |
+| approver | `ROLE:CHIEF_TECHNOLOGY_OFFICER` |
+
+**Dependencies:** COR-006
+
+**Verification Method:** combination (inspection + analysis)
+
+**Approval Authority:** `ROLE:CHIEF_TECHNOLOGY_OFFICER`
+
+**Status:** `SPECIFIED`
+
+---
+
+#### COR-006: Repository Coupling
+
+**Title:** Resolve crate-level source authority and dependency direction
+
+**Description:**
+
+Establish authoritative source for each crate and resolve dependency direction between `arkhe` and `arkhe-chain`.
+
+**Priority:** P0
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-REPO-001 | Crate authority matrix exists | inspection | Every crate has exactly one authoritative source |
+| AC-REPO-002 | Dependency direction resolved | analysis | No circular dependency in crate graph |
+| AC-REPO-003 | Migration path documented | inspection | For each crate in `arkhe`, path to `arkhe-chain` or explicit retention |
+| AC-REPO-004 | Build succeeds from authoritative sources | test | `cargo build` completes without errors |
+
+**Rejection Criteria:**
+
+- Any crate with multiple authoritative sources
+- Circular dependency in crate graph
+- Build failure from authoritative sources
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/architecture/crate-authority-matrix-v1.0.pdf` |
+| code | json | `/build/crate-dependency-graph.json` |
+| test_result | txt | `/build/cargo-build-log.txt` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:SYSTEMS_ARCHITECT` |
+| implementer | `ROLE:BUILD_ENGINEER` |
+| verifier | `ROLE:BUILD_ENGINEER` |
+| approver | `ROLE:CHIEF_TECHNOLOGY_OFFICER` |
+
+**Dependencies:** None
+
+**Verification Method:** combination (inspection + analysis + test)
+
+**Approval Authority:** `ROLE:CHIEF_TECHNOLOGY_OFFICER`
+
+**Status:** `SPECIFIED`
+
+---
+
+#### COR-007: arkhe-health Revision Divergence
+
+**Title:** Compare source, API, features and tests for divergent revisions
+
+**Description:**
+
+`arkhe-os` and `quadratic-agi` use different pinned revisions of `arkhe-health`. This correction compares the revisions and determines compatibility.
+
+**Priority:** P1
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-REV-001 | Source diff analyzed | analysis | Diff between `a2d5941...` and `2c7c96c...` documented |
+| AC-REV-002 | API compatibility assessed | analysis | Public API changes identified and classified (breaking/non-breaking) |
+| AC-REV-003 | Feature compatibility assessed | analysis | Feature flags compared |
+| AC-REV-004 | Test coverage compared | analysis | Test suite differences documented |
+| AC-REV-005 | Compatibility decision recorded | inspection | Single revision selected or explicit multi-version support justified |
+
+**Rejection Criteria:**
+
+- No documented comparison
+- Incompatible changes without migration plan
+- No decision on authoritative revision
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/analysis/arkhe-health-revision-comparison-v1.0.pdf` |
+| code | diff | `/analysis/arkhe-health-diff.patch` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:BUILD_ENGINEER` |
+| implementer | `ROLE:BUILD_ENGINEER` |
+| verifier | `ROLE:QUALITY_ASSURANCE` |
+| approver | `ROLE:CHIEF_TECHNOLOGY_OFFICER` |
+
+**Dependencies:** COR-006
+
+**Verification Method:** combination (analysis + inspection)
+
+**Approval Authority:** `ROLE:CHIEF_TECHNOLOGY_OFFICER`
+
+**Status:** `SPECIFIED`
+
+---
+
+#### COR-008: Verifier Duplication
+
+**Title:** Establish canonical source and distribution synchronization for arkhe-verify
+
+**Description:**
+
+`arkhe-chain/verification/crates/arkhe-verify-core` and `arkhe-verify/verification/crates/arkhe-verify-core` may diverge. This correction establishes authority and synchronization.
+
+**Priority:** P1
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-DUP-001 | Canonical source designated | inspection | Single repository identified as source of truth |
+| AC-DUP-002 | Distribution procedure defined | inspection | Reproducible procedure to distribute from canonical to consumers |
+| AC-DUP-003 | Synchronization test | test | Changes to canonical source propagate to all consumers within defined time |
+| AC-DUP-004 | Divergence detection | test | Automated check detects unsynchronized changes |
+
+**Rejection Criteria:**
+
+- No canonical source designated
+- No synchronization procedure
+- Divergence not detectable
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/specifications/verifier-authority-v1.0.pdf` |
+| test_result | json | `/tests/verifier-sync-test.json` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:SYSTEMS_ARCHITECT` |
+| implementer | `ROLE:VERIFICATION_ENGINEER` |
+| verifier | `ROLE:QUALITY_ASSURANCE` |
+| approver | `ROLE:CHIEF_TECHNOLOGY_OFFICER` |
+
+**Dependencies:** COR-006
+
+**Verification Method:** combination (inspection + test)
+
+**Approval Authority:** `ROLE:CHIEF_TECHNOLOGY_OFFICER`
+
+**Status:** `SPECIFIED`
+
+---
+
+#### COR-009: Reproducible Build Undefined
+
+**Title:** Define reproducibility profile and verification procedure
+
+**Description:**
+
+"Reproducible build" is required but not defined. This correction specifies the reproducibility level and verification procedure.
+
+**Priority:** P1
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-BUILD-001 | Reproducibility level defined | inspection | SLSA level or equivalent specified (e.g., SLSA 3) |
+| AC-BUILD-002 | Build environment specified | inspection | Toolchain versions, OS, dependencies documented |
+| AC-BUILD-003 | Independent rebuild procedure | test | Second builder reproduces identical artifact digest |
+| AC-BUILD-004 | Provenance attestation | test | Build generates SLSA provenance or equivalent |
+
+**Rejection Criteria:**
+
+- No reproducibility level specified
+- Independent rebuild produces different digest
+- No provenance attestation
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/specifications/reproducible-build-v1.0.pdf` |
+| test_result | json | `/tests/reproducible-build-test.json` |
+| attestation | sig | `/attestations/build-provenance.sig` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:BUILD_ENGINEER` |
+| implementer | `ROLE:BUILD_ENGINEER` |
+| verifier | `ROLE:SECURITY_REVIEWER` |
+| approver | `ROLE:CHIEF_SECURITY_OFFICER` |
+
+**Dependencies:** COR-006
+
+**Verification Method:** combination (inspection + test)
+
+**Approval Authority:** `ROLE:CHIEF_SECURITY_OFFICER`
+
+**Status:** `SPECIFIED`
+
+---
+
+#### COR-010: Security Gate Subjective
+
+**Title:** Define contextual severity and vulnerability acceptance rules
+
+**Description:**
+
+Security gate (G4) lacks objective criteria. This correction defines how severity, exploitability, and context combine for acceptance decisions.
+
+**Priority:** P1
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-SEC-001 | Severity classification defined | inspection | CVSS v3.1 or v4.0 used with environmental modifiers |
+| AC-SEC-002 | Exploitability assessment defined | inspection | Attack vector, complexity, privileges required documented |
+| AC-SEC-003 | Contextual impact defined | inspection | Impact on authorization, evidence, tenant isolation assessed |
+| AC-SEC-004 | Compensating controls documented | inspection | For accepted vulnerabilities, mitigations documented |
+| AC-SEC-005 | Waiver process defined | inspection | Time-bound waivers with approval and review dates |
+
+**Rejection Criteria:**
+
+- CVSS used as sole criterion
+- No waiver process
+- No compensating controls for accepted vulnerabilities
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/specifications/security-gate-criteria-v1.0.pdf` |
+| document | pdf | `/security/vulnerability-assessment-template-v1.0.pdf` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:SECURITY_ARCHITECT` |
+| implementer | `ROLE:SECURITY_ENGINEER` |
+| verifier | `ROLE:SECURITY_REVIEWER` |
+| approver | `ROLE:CHIEF_SECURITY_OFFICER` |
+
+**Dependencies:** None
+
+**Verification Method:** combination (inspection + review)
+
+**Approval Authority:** `ROLE:CHIEF_SECURITY_OFFICER`
+
+**Status:** `SPECIFIED`
+
+---
+
+#### COR-011: Capability Evaluation Lacks Thresholds
+
+**Title:** Define task-specific metrics and baselines for capability evaluation
+
+**Description:**
+
+Gate G8 (Evaluation) lacks quantitative thresholds. This correction defines how capabilities are measured and what constitutes "supported."
+
+**Priority:** P1
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-CAP-001 | Task taxonomy defined | inspection | Capabilities categorized by type (reasoning, planning, tool use, etc.) |
+| AC-CAP-002 | Metrics per task type defined | inspection | For each type, quantitative metric specified (accuracy, completion rate, latency) |
+| AC-CAP-003 | Baseline comparison defined | inspection | Comparison to baseline system documented |
+| AC-CAP-004 | Statistical methodology defined | inspection | Confidence intervals, sample sizes, significance tests specified |
+| AC-CAP-005 | Falsification conditions defined | inspection | Conditions under which capability claim is refuted |
+
+**Rejection Criteria:**
+
+- No quantitative metrics
+- No baseline comparison
+- No falsification conditions
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/specifications/capability-evaluation-v1.0.pdf` |
+| code | json | `/benchmarks/capability-metrics.json` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:EVALUATION_SCIENTIST` |
+| implementer | `ROLE:EVALUATION_ENGINEER` |
+| verifier | `ROLE:INDEPENDENT_REVIEWER` |
+| approver | `ROLE:CHIEF_SCIENTIST` |
+
+**Dependencies:** None
+
+**Verification Method:** combination (inspection + review)
+
+**Approval Authority:** `ROLE:CHIEF_SCIENTIST`
+
+**Status:** `SPECIFIED`
+
+---
+
+#### COR-012: Reviewer Independence Undefined
+
+**Title:** Define independence and conflict-of-interest rules for reviewers
+
+**Description:**
+
+Gate G11 (Independent Review) lacks criteria for "independence." This correction defines objective requirements.
+
+**Priority:** P1
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-IND-001 | No direct authorship | inspection | Reviewer has no commits in reviewed code |
+| AC-IND-002 | Conflict of interest disclosure | inspection | Signed disclosure statement exists |
+| AC-IND-003 | Reproduction capability | test | Reviewer reproduces at least one key result |
+| AC-IND-004 | Findings published | inspection | Report with scope and limitations published |
+| AC-IND-005 | Organizational separation | inspection | Reviewer not in same reporting chain as implementer |
+
+**Rejection Criteria:**
+
+- Reviewer has commits in reviewed code
+- No conflict of interest disclosure
+- No reproduction of results
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/reviews/independence-criteria-v1.0.pdf` |
+| document | pdf | `/reviews/conflict-of-interest-disclosure-template.pdf` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:GOVERNANCE_OFFICER` |
+| implementer | `ROLE:GOVERNANCE_OFFICER` |
+| verifier | `ROLE:COMPLIANCE_OFFICER` |
+| approver | `ROLE:CHIEF_EXECUTIVE_OFFICER` |
+
+**Dependencies:** None
+
+**Verification Method:** combination (inspection + test)
+
+**Approval Authority:** `ROLE:CHIEF_EXECUTIVE_OFFICER`
+
+**Status:** `SPECIFIED`
+
+---
+
+#### COR-013: Cryptographic Trust Model Incomplete
+
+**Title:** Define algorithms, key lifecycle, signatures and rotation
+
+**Description:**
+
+The trust model mentions signatures and keys but lacks algorithm specification, lifecycle management, and rotation procedures.
+
+**Priority:** P0
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-CRYPTO-001 | Signature algorithm specified | inspection | Algorithm (e.g., Ed25519, ECDSA P-256) and parameters documented |
+| AC-CRYPTO-002 | Hash algorithm specified | inspection | Algorithm (e.g., SHA-256, SHA-3) documented |
+| AC-CRYPTO-003 | Key generation specified | inspection | Procedure for generating keys documented |
+| AC-CRYPTO-004 | Key storage specified | inspection | HSM, KMS, or software storage with protection level |
+| AC-CRYPTO-005 | Key rotation specified | inspection | Rotation schedule and emergency rotation procedure |
+| AC-CRYPTO-006 | Key revocation specified | inspection | Revocation procedure and CRL/OCSP equivalent |
+| AC-CRYPTO-007 | Trust root distribution specified | inspection | How trust anchors are distributed and updated |
+| AC-CRYPTO-008 | Algorithm agility specified | inspection | Procedure for migrating to new algorithms |
+
+**Rejection Criteria:**
+
+- No algorithm specified
+- No key rotation procedure
+- No revocation procedure
+- No algorithm agility plan
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/specifications/cryptographic-trust-model-v1.0.pdf` |
+| code | json | `/crypto/key-lifecycle-policy.json` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:CRYPTOGRAPHIC_ARCHITECT` |
+| implementer | `ROLE:CRYPTOGRAPHIC_ENGINEER` |
+| verifier | `ROLE:SECURITY_REVIEWER` |
+| approver | `ROLE:CHIEF_SECURITY_OFFICER` |
+
+**Dependencies:** None
+
+**Verification Method:** combination (inspection + review)
+
+**Approval Authority:** `ROLE:CHIEF_SECURITY_OFFICER`
+
+**Status:** `SPECIFIED`
+
+---
+
+#### COR-014: Performance Requirements Absent
+
+**Title:** Define operational profiles and benchmarks
+
+**Description:**
+
+No performance requirements exist. This correction defines profiles for Cloud, Enterprise, and Sovereign deployments.
+
+**Priority:** P1
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-PERF-001 | Inference latency defined | test | p50, p95, p99 latency for standard workloads |
+| AC-PERF-002 | Throughput defined | test | Requests/second or tokens/second for standard workloads |
+| AC-PERF-003 | Concurrent sessions defined | test | Maximum supported concurrent users |
+| AC-PERF-004 | Resource utilization defined | test | CPU, RAM, GPU utilization under load |
+| AC-PERF-005 | Evidence write latency defined | test | Time to persist event to EffectLedger |
+| AC-PERF-006 | Authorization latency defined | test | Time to evaluate protected action |
+| AC-PERF-007 | Hardware requirements defined | inspection | Minimum and recommended specs per profile |
+
+**Rejection Criteria:**
+
+- No latency measurements
+- No throughput measurements
+- No hardware requirements
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/specifications/performance-profiles-v1.0.pdf` |
+| test_result | json | `/benchmarks/performance-results.json` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:PERFORMANCE_ENGINEER` |
+| implementer | `ROLE:PERFORMANCE_ENGINEER` |
+| verifier | `ROLE:QUALITY_ASSURANCE` |
+| approver | `ROLE:CHIEF_TECHNOLOGY_OFFICER` |
+
+**Dependencies:** COR-006
+
+**Verification Method:** combination (inspection + test)
+
+**Approval Authority:** `ROLE:CHIEF_TECHNOLOGY_OFFICER`
+
+**Status:** `SPECIFIED`
+
+---
+
+#### COR-015: RTO/RPO Undefined
+
+**Title:** Define recovery profiles and measurement procedure
+
+**Description:**
+
+Recovery Time Objective (RTO) and Recovery Point Objective (RPO) are not defined. This correction specifies targets per deployment profile.
+
+**Priority:** P1
+
+**Acceptance Criteria:**
+
+| ID | Description | Verification Method | Threshold |
+| --- | --- | --- | --- |
+| AC-REC-001 | RTO defined per profile | inspection | Maximum acceptable downtime documented for Cloud, Enterprise, Sovereign |
+| AC-REC-002 | RPO defined per profile | inspection | Maximum acceptable data loss documented |
+| AC-REC-003 | Recovery procedure tested | test | Actual recovery time measured and within RTO |
+| AC-REC-004 | Data loss measured | test | Actual data loss measured and within RPO |
+| AC-REC-005 | Recovery verification defined | inspection | Procedure to verify system integrity after recovery |
+
+**Rejection Criteria:**
+
+- No RTO/RPO targets
+- Recovery test exceeds RTO
+- Data loss exceeds RPO
+- No recovery verification procedure
+
+**Required Evidence:**
+
+| Evidence Type | Format | Location |
+| --- | --- | --- |
+| document | pdf | `/specifications/recovery-profiles-v1.0.pdf` |
+| test_result | json | `/tests/recovery-test-results.json` |
+
+**Responsibilities:**
+
+| Role | Assignment |
+| --- | --- |
+| author | `ROLE:RELIABILITY_ENGINEER` |
+| implementer | `ROLE:RELIABILITY_ENGINEER` |
+| verifier | `ROLE:QUALITY_ASSURANCE` |
+| approver | `ROLE:CHIEF_TECHNOLOGY_OFFICER` |
+
+**Dependencies:** COR-006, COR-014
+
+**Verification Method:** combination (inspection + test)
+
+**Approval Authority:** `ROLE:CHIEF_TECHNOLOGY_OFFICER`
+
+**Status:** `SPECIFIED`
+
+---
+
+## 3. DEPENDENCY GRAPH
+
+### 3.1 Correction dependencies
+
+```javascript
+COR-001 (Protected Action)
+    |
+    v
+COR-002 (ShadowForge Failure) ---+
+COR-003 (Interface Failure) -----+
+COR-004 (Deployment Failure) ---+
+    |
+    v
+COR-005 (A/B Dependency) <------ COR-006 (Repository Coupling)
+    |                                |
+    v                                v
+COR-007 (arkhe-health)          COR-008 (Verifier Duplication)
+    |                                |
+    v                                v
+COR-009 (Reproducible Build) <--+
+    |
+    v
+COR-014 (Performance) <--------- COR-015 (RTO/RPO)
+
+Independent corrections:
+- COR-010 (Security Gate)
+- COR-011 (Capability Evaluation)
+- COR-012 (Reviewer Independence)
+- COR-013 (Cryptographic Trust Model)
+```
+
+### 3.2 Critical path
+
+The longest dependency chain is:
+
+```javascript
+COR-006 → COR-005 → COR-002/003/004 → COR-009 → COR-014 → COR-015
+```
+
+Estimated completion requires all P0 corrections (COR-001 to COR-006, COR-013) before normative freeze.
+
+---
+
+## 4. RESILIENCE REQUIREMENTS
+
+### 4.1 Single Point of Failure (SPOF) Analysis
+
+Every correction MUST include SPOF analysis:
+
+| Requirement | Verification |
+| --- | --- |
+| Identify SPOFs in corrected component | Inspection of architecture diagram |
+| Eliminate or mitigate SPOFs | Redundancy, failover, or graceful degradation |
+| Test SPOF mitigation | Chaos engineering or failure injection |
+
+**Acceptance oracle:** No single component failure causes total system unavailability.
+
+### 4.2 Zero Trust Architecture
+
+Zero trust principles MUST be applied to corrected components:
+
+| Principle | Implementation |
+| --- | --- |
+| Never trust, always verify | Every request authenticated and authorized |
+| Least privilege | Minimal permissions for each component |
+| Assume breach | Design for containment and detection |
+| Verify explicitly | Continuous validation of security posture |
+
+**Acceptance oracle:** Penetration test demonstrates no implicit trust between components.
+
+### 4.3 Chaos Engineering
+
+Corrected components MUST undergo chaos engineering:
+
+| Test Type | Description |
+| --- | --- |
+| Instance termination | Randomly terminate component instances |
+| Network partition | Simulate network splits between components |
+| Resource exhaustion | Consume CPU, memory, or disk |
+| Latency injection | Add artificial delay to network calls |
+| Error injection | Force internal errors |
+
+**Acceptance oracle:** System maintains specified availability and consistency under chaos.
+
+---
+
+## 5. TIMELINE AND MILESTONES
+
+### 5.1 Relative timeline
+
+No absolute dates are specified. Timeline is relative to project start (T0).
+
+| Milestone | Relative Time | Entry Condition | Exit Condition |
+| --- | --- | --- | --- |
+| M1: P0 Corrections Specified | T0 + 2 weeks | COR-001 to COR-006, COR-013 documented | All P0 corrections have acceptance criteria |
+| M2: P0 Corrections Implemented | T0 + 6 weeks | M1 complete | All P0 corrections pass acceptance tests |
+| M3: P0 Corrections Verified | T0 + 8 weeks | M2 complete | Independent verification of P0 corrections |
+| M4: P1 Corrections Specified | T0 + 4 weeks | M1 complete | All P1 corrections have acceptance criteria |
+| M5: P1 Corrections Implemented | T0 + 10 weeks | M4 complete | All P1 corrections pass acceptance tests |
+| M6: All Corrections Approved | T0 + 12 weeks | M3 and M5 complete | All corrections approved by designated authority |
+
+### 5.2 Promotion rule
+
+```javascript
+CORRECTION_COMPLETE = 
+    ACCEPTANCE_CRITERIA_MET 
+    AND EVIDENCE_ATTACHED 
+    AND INDEPENDENT_VERIFICATION_PASSED 
+    AND APPROVAL_RECORDED
+```
+
+No correction may be marked complete based solely on documentation existence.
+
+---
+
+## 6. RESPONSIBILITY MATRIX
+
+### 6.1 Role definitions
+
+| Role | Responsibility |
+| --- | --- |
+| `SPECIFICATION_ARCHITECT` | Writes and maintains specifications |
+| `SYSTEMS_ARCHITECT` | Designs system architecture |
+| `SECURITY_ARCHITECT` | Designs security controls |
+| `CRYPTOGRAPHIC_ARCHITECT` | Designs cryptographic systems |
+| `BUILD_ENGINEER` | Maintains build system |
+| `RUNTIME_ENGINEER` | Implements runtime components |
+| `INTERFACE_ENGINEER` | Implements interface components |
+| `DEPLOYMENT_ENGINEER` | Implements deployment components |
+| `VERIFICATION_ENGINEER` | Implements verification components |
+| `PERFORMANCE_ENGINEER` | Measures and optimizes performance |
+| `RELIABILITY_ENGINEER` | Designs for reliability and recovery |
+| `EVALUATION_SCIENTIST` | Designs evaluation methodology |
+| `EVALUATION_ENGINEER` | Implements evaluation systems |
+| `SECURITY_ENGINEER` | Implements security controls |
+| `CRYPTOGRAPHIC_ENGINEER` | Implements cryptographic systems |
+| `QUALITY_ASSURANCE` | Verifies implementation quality |
+| `SECURITY_REVIEWER` | Reviews security implementations |
+| `INDEPENDENT_REVIEWER` | External verification |
+| `GOVERNANCE_OFFICER` | Maintains governance processes |
+| `COMPLIANCE_OFFICER` | Ensures regulatory compliance |
+| `CHIEF_TECHNOLOGY_OFFICER` | Approves technical decisions |
+| `CHIEF_SECURITY_OFFICER` | Approves security decisions |
+| `CHIEF_SCIENTIST` | Approves scientific claims |
+| `CHIEF_EXECUTIVE_OFFICER` | Approves organizational decisions |
+
+### 6.2 Separation of duties
+
+| Activity | Author | Implementer | Verifier | Approver |
+| --- | --- | --- | --- | --- |
+| Specification | Architect | — | QA | CTO |
+| Security Control | Security Architect | Security Engineer | Security Reviewer | CSO |
+| Cryptographic System | Crypto Architect | Crypto Engineer | Security Reviewer | CSO |
+| Build System | Build Engineer | Build Engineer | QA | CTO |
+| Evaluation | Eval Scientist | Eval Engineer | Independent Reviewer | Chief Scientist |
+
+**Rule:** No person may hold more than two roles in a single correction.
+
+---
+
+## 7. VERIFICATION AND APPROVAL
+
+### 7.1 Verification levels
+
+| Level | Description | Evidence |
+| --- | --- | --- |
+| L1: Self-verification | Implementer tests own work | Test logs |
+| L2: Peer verification | Another engineer verifies | Review record |
+| L3: Independent verification | External party verifies | Independent report |
+| L4: Formal verification | Mathematical proof or model checking | Proof script |
+
+**Minimum for P0 corrections:** L2
+
+**Minimum for P1 corrections:** L1
+
+### 7.2 Approval requirements
+
+| Correction Priority | Minimum Verification | Approval Authority |
+| --- | --- | --- |
+| P0 | L2 + L3 | C-level officer |
+| P1 | L2 | Director-level |
+
+---
+
+## 8. FINAL STATUS
+
+```javascript
+DOCUMENT_VERSION = 1.1-draft
+DOCUMENT_STATUS = DRAFT
+FREEZE_STATUS = NOT_FROZEN
+IMPLEMENTATION_STATUS = NOT_ASSERTED
+VERIFICATION_STATUS = NOT_RUN
+INDEPENDENT_REVIEW_STATUS = NOT_RUN
+APPROVAL_STATUS = NOT_RECORDED
+
+CORRECTIONS_SPECIFIED = 15
+CORRECTIONS_IMPLEMENTED = 0
+CORRECTIONS_VERIFIED = 0
+CORRECTIONS_APPROVED = 0
+
+RESILIENCE_ANALYSIS_INCLUDED = YES
+ZERO_TRUST_SPECIFIED = YES
+CHAOS_ENGINEERING_SPECIFIED = YES
+SPOF_ANALYSIS_REQUIRED = YES
+```
+
+---
+
+## 9. NEXT ACTIONS
+
+1. **Review this document** for completeness and correctness.
+2. **Assign actual persons** to roles (currently role placeholders).
+3. **Begin COR-006** (Repository Coupling) as it unblocks multiple corrections.
+4. **Schedule independent review** of this document before v1.2.
+5. **Do not implement** before specification is approved.
+
+---
+
+**Document status:** `AACA-SD-SPEC-AUDIT-RECONCILIATION-v1.1-draft` — `DRAFT | NOT_FROZEN | DOCUMENTARY_ONLY`
+
+**No AGI confirmation, production readiness, or commercial homologation is implied by this document.**
+
+A revisão v1.1 abaixo incorpora os oito grupos de recomendações da avaliação de 26/12/2026, preserva os 15 registros COR e acrescenta critérios verificáveis de conclusão, papéis de responsabilidade, dependências, schema JSON, controles de resiliência e condições de congelamento.
+
+O documento permanece estritamente documental: **nenhuma correção é declarada implementada, verificada ou aprovada por antecipação.**
+
+# AACA-SD-SPEC-AUDIT-RECONCILIATION-v1.1-draft
+
+**Document ID:** `AACA-SD-SPEC-AUDIT-RECONCILIATION`\
+**Version:** `1.1-draft`\
+**Date:** 26 December 2026\
+**Status:** `DRAFT` | `NOT_FROZEN` | `DOCUMENTARY_ONLY`\
+**Classification:** `AUDIT_RECONCILIATION_AND_CORRECTIVE_REQUIREMENTS`\
+**Supersedes:** `AACA-SD-SPEC-AUDIT-RECONCILIATION-v1.0-draft`\
+**Source assessment:** `AACA-SD-RECON-AUDIT-2026-12-26`\
+**Source assessment status:** `REVIEWED` — externally assigned score, not independently reproduced\
+**Normative effect:** No implementation authorization; no normative freeze; no production approval.
+
+---
+
+## 0. Document control and epistemic status
+
+### 0.1 Purpose
+
+This document consolidates the corrective requirements arising from the technical assessment of `AACA-SD-SPEC-AUDIT-RECONCILIATION-v1.0-draft`.
+
+Its purpose is to make the correction register:
+
+- structurally validatable;
+- individually testable;
+- traceable to evidence;
+- assignable to accountable roles;
+- explicit about dependencies;
+- reviewable by independent parties;
+- suitable for a later normative-freeze decision.
+
+This document does not establish that any correction has been implemented.
+
+### 0.2 Epistemic labels
+
+Every relevant assertion must use the following distinctions:
+
+| Label          | Meaning                                                               |
+| -------------- | --------------------------------------------------------------------- |
+| `SPECIFIED`    | Requirement or procedure is documented.                               |
+| `IMPLEMENTED`  | Corresponding implementation exists in an identified source snapshot. |
+| `TESTED`       | A test procedure was executed and its result recorded.                |
+| `VERIFIED`     | Evidence satisfies the defined verification oracle.                   |
+| `APPROVED`     | An authorized reviewer accepted the result within a declared scope.   |
+| `FROZEN`       | A formal governance decision froze the applicable version.            |
+| `NOT_ASSESSED` | No adequate assessment has been performed.                            |
+| `BLOCKED`      | A prerequisite or acceptance condition is unmet.                      |
+| `REJECTED`     | Evidence or result failed an acceptance condition.                    |
+
+These labels are not interchangeable.
+
+In particular:
+
+`SPECIFIED != IMPLEMENTED != TESTED != VERIFIED != APPROVED != FROZEN`
+
+### 0.3 Assessment score
+
+The score `75.5/100` is retained only as an assessment result attributed to the source evaluation.
+
+It is not an independently reproduced measurement, a certification, a test result, or a normative acceptance threshold.
+
+### 0.4 Explicit treatment of unresolved assignments
+
+No fictitious names, dates, approvals, or evidence identifiers may be inserted.
+
+Until formally assigned, the relevant values must remain:
+
+- `UNASSIGNED` for an accountable person;
+- `UNSCHEDULED` for a calendar deadline;
+- `NOT_PROVIDED` for missing evidence;
+- `NOT_ASSESSED` for an unperformed evaluation.
+
+These values are explicit states, not TODO placeholders.
+
+---
+
+## 1. Normative invariants
+
+The following invariants govern this register and every subsequent revision.
+
+### INV-01 — Evidence-backed completion
+
+A correction cannot be marked complete solely because its documentation exists.
+
+`CORRECTION_COMPLETE(c) => ACCEPTANCE_MET(c) AND EVIDENCE_ATTACHED(c) AND INDEPENDENT_VERIFICATION_PASSED(c) AND APPROVAL_RECORDED(c)`
+
+### INV-02 — No fabricated evidence
+
+Every evidence reference must identify an actual artifact, source snapshot, test execution, or signed review record.
+
+`EVIDENCE_REFERENCED(e) => EXISTS(e) AND IDENTIFIABLE(e)`
+
+A digest must never be invented or copied from an unrelated source.
+
+### INV-03 — Scope-bounded approval
+
+An approval applies only to the version, source snapshot, tests, and claims explicitly identified in the approval record.
+
+`APPROVAL_SCOPE != DECLARED_SCOPE => APPROVAL_INVALID`
+
+### INV-04 — Independent verification
+
+The person or process verifying a correction must be distinguishable from its author and implementer.
+
+Any conflict of interest must be disclosed and handled under the review policy.
+
+### INV-05 — Fail-closed promotion
+
+Missing evidence, invalid schema, failed tests, unresolved critical dependencies, or absent approval must prevent promotion.
+
+`MISSING_REQUIRED_CONDITION => PROMOTION_BLOCKED`
+
+### INV-06 — No inferred completion
+
+Completion of one COR does not imply completion of another.
+
+`COMPLETE(COR_i) ⇏ COMPLETE(COR_j)`
+
+### INV-07 — Version immutability after freeze
+
+A frozen document or specification cannot be silently modified. Changes require a new version and traceable change record.
+
+### INV-08 — No normative expansion by recommendation
+
+A recommendation from an audit becomes a normative requirement only when its applicability, scope, rationale, acceptance conditions, and approval are explicitly established.
+
+---
+
+## 2. Correction lifecycle
+
+Each correction follows this lifecycle:
+
+`REGISTERED → SPECIFIED → ASSIGNED → READY_FOR_IMPLEMENTATION → IMPLEMENTED → TESTED → INDEPENDENTLY_VERIFIED → APPROVED → COMPLETE`
+
+A correction may instead enter:
+
+- `BLOCKED`;
+- `REJECTED`;
+- `DEFERRED`;
+- `NOT_APPLICABLE`, with documented rationale and approval.
+
+### 2.1 Completion rule
+
+A correction is complete only when all applicable conditions are satisfied:
+
+1. Acceptance criteria are explicit.
+2. Required implementation or documentary changes are identified.
+3. Source snapshot or artifact identity is recorded.
+4. Required tests have been executed.
+5. Test results are linked to evidence.
+6. Independent verification has passed.
+7. The approving authority has recorded its decision.
+8. No unresolved blocking dependency remains.
+
+A documentary correction may have no software implementation. In that case, its acceptance criteria must identify the required normative artifact and its review evidence.
+
+### 2.2 Rejection rule
+
+A correction must be rejected or remain blocked when:
+
+- required evidence is absent;
+- a test oracle is ambiguous;
+- a required negative test is missing;
+- the source snapshot cannot be identified;
+- the verification scope differs from the claimed scope;
+- the reviewer lacks the required independence;
+- an unresolved failure violates a mandatory invariant.
+
+---
+
+## 3. Responsibility and approval model
+
+### 3.1 Roles
+
+| Role                    | Responsibility                                                | May approve own work?                                           |
+| ----------------------- | ------------------------------------------------------------- | --------------------------------------------------------------- |
+| `COR_AUTHOR`            | Defines the correction and its acceptance criteria.           | No                                                              |
+| `IMPLEMENTATION_OWNER`  | Implements the approved change.                               | No                                                              |
+| `TEST_OWNER`            | Defines and executes the test procedure.                      | No, unless separately authorized and independent                |
+| `INDEPENDENT_VERIFIER`  | Reproduces or independently inspects evidence.                | May issue verification verdict, not self-approve implementation |
+| `SECURITY_REVIEWER`     | Reviews security and trust requirements.                      | Only within declared security authority                         |
+| `ARCHITECTURE_REVIEWER` | Reviews architecture, dependencies, and package boundaries.   | Only within declared architecture authority                     |
+| `APPROVING_AUTHORITY`   | Accepts or rejects the correction.                            | Must be independent of implementation                           |
+| `DOCUMENT_CONTROL`      | Maintains versions, schema, traceability, and change records. | Does not approve technical correctness                          |
+
+### 3.2 Assignment requirements
+
+Every COR record must declare:
+
+- accountable role;
+- assigned person or process identity, if available;
+- assignment status;
+- conflict-of-interest declaration;
+- approval authority;
+- review scope.
+
+An unassigned role must remain `UNASSIGNED`.
+
+No person is appointed by this specification.
+
+### 3.3 Separation of duties
+
+For security-critical corrections, the implementation owner cannot be the sole test owner, independent verifier, and approving authority.
+
+Where organizational constraints prevent full separation, the exception must be documented, risk-assessed, and approved by an authority independent of the implementation.
+
+Such an exception must never be represented as fully independent verification.
+
+---
+
+## 4. Formal correction register schema
+
+### 4.1 Schema policy
+
+The correction register must be machine-validatable.
+
+The schema defines the minimum structure and permitted values. It does not prove the truth of the supplied data.
+
+Semantic verification remains necessary.
+
+The canonical schema version is:
+
+`AACA-COR-REGISTER-SCHEMA-v1.0`
+
+### 4.2 JSON Schema
+
+The following schema uses JSON Schema Draft 2020-12.
+
+```
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.example/schemas/aaca-cor-register-v1.0.schema.json",
+  "title": "AACA Corrective Register",
+  "description": "Machine-validatable register for AACA audit corrections.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "document_id",
+    "schema_version",
+    "register_status",
+    "corrections"
+  ],
+  "properties": {
+    "document_id": {
+      "const": "AACA-SD-SPEC-AUDIT-RECONCILIATION"
+    },
+    "schema_version": {
+      "const": "1.0"
+    },
+    "register_status": {
+      "enum": [
+        "DRAFT",
+        "NOT_FROZEN",
+        "FROZEN"
+      ]
+    },
+    "corrections": {
+      "type": "array",
+      "minItems": 15,
+      "items": {
+        "$ref": "#/$defs/correction"
+      }
+    }
+  },
+  "$defs": {
+    "correction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cor_id",
+        "title",
+        "priority",
+        "status",
+        "requirement",
+        "acceptance_criteria",
+        "evidence_requirements",
+        "dependencies",
+        "responsibility",
+        "verification",
+        "approval"
+      ],
+      "properties": {
+        "cor_id": {
+          "type": "string",
+          "pattern": "^COR-[0-9]{3}$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 3
+        },
+        "priority": {
+          "enum": [
+            "P0",
+            "P1",
+            "P2",
+            "P3"
+          ]
+        },
+        "status": {
+          "enum": [
+            "REGISTERED",
+            "SPECIFIED",
+            "ASSIGNED",
+            "READY_FOR_IMPLEMENTATION",
+            "IMPLEMENTED",
+            "TESTED",
+            "INDEPENDENTLY_VERIFIED",
+            "APPROVED",
+            "COMPLETE",
+            "BLOCKED",
+            "REJECTED",
+            "DEFERRED",
+            "NOT_APPLICABLE"
+          ]
+        },
+        "requirement": {
+          "type": "string",
+          "minLength": 10
+        },
+        "acceptance_criteria": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/acceptanceCriterion"
+          }
+        },
+        "evidence_requirements": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 3
+          }
+        },
+        "dependencies": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^COR-[0-9]{3}$"
+          }
+        },
+        "responsibility": {
+          "$ref": "#/$defs/responsibility"
+        },
+        "verification": {
+          "$ref": "#/$defs/verification"
+        },
+        "approval": {
+          "$ref": "#/$defs/approval"
+        },
+        "source_snapshot": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "acceptanceCriterion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "criterion_id",
+        "condition",
+        "oracle",
+        "blocking"
+      ],
+      "properties": {
+        "criterion_id": {
+          "type": "string",
+          "minLength": 3
+        },
+        "condition": {
+          "type": "string",
+          "minLength": 5
+        },
+        "oracle": {
+          "type": "string",
+          "minLength": 5
+        },
+        "blocking": {
+          "type": "boolean"
+        }
+      }
+    },
+    "responsibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "accountable_role",
+        "assignee",
+        "assignment_status",
+        "approving_role",
+        "conflict_disclosure"
+      ],
+      "properties": {
+        "accountable_role": {
+          "enum": [
+            "COR_AUTHOR",
+            "IMPLEMENTATION_OWNER",
+            "TEST_OWNER",
+            "INDEPENDENT_VERIFIER",
+            "SECURITY_REVIEWER",
+            "ARCHITECTURE_REVIEWER",
+            "DOCUMENT_CONTROL"
+          ]
+        },
+        "assignee": {
+          "type": "string",
+          "minLength": 1
+        },
+        "assignment_status": {
+          "enum": [
+            "UNASSIGNED",
+            "ASSIGNED",
+            "ACCEPTED",
+            "DECLINED"
+          ]
+        },
+        "approving_role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "conflict_disclosure": {
+          "enum": [
+            "NOT_DECLARED",
+            "NONE_DECLARED",
+            "CONFLICT_DECLARED",
+            "CONFLICT_MITIGATED"
+          ]
+        }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required",
+        "status",
+        "test_ids",
+        "verdict"
+      ],
+      "properties": {
+        "required": {
+          "type": "boolean"
+        },
+        "status": {
+          "enum": [
+            "NOT_ASSESSED",
+            "PENDING",
+            "PASSED",
+            "FAILED",
+            "BLOCKED",
+            "NOT_APPLICABLE"
+          ]
+        },
+        "test_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "verdict": {
+          "type": "string"
+        },
+        "evidence_refs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "authority",
+        "decision_ref"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "PENDING",
+            "APPROVED",
+            "REJECTED",
+            "NOT_REQUIRED"
+          ]
+        },
+        "authority": {
+          "type": "string",
+          "minLength": 1
+        },
+        "decision_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decision_scope": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}
+```
+
+**Schema limitation:** JSON Schema validates structure and local constraints. It does not, by itself, enforce unique COR identifiers across the array, dependency acyclicity, evidence existence, reviewer independence, or the completion formula. Those are semantic validation requirements.
+
+### 4.3 Additional semantic validation
+
+A conforming validator must also check:
+
+| Rule   | Condition                                                              | Failure result         |
+| ------ | ---------------------------------------------------------------------- | ---------------------- |
+| SEM-01 | All COR IDs are unique.                                                | `INVALID_REGISTER`     |
+| SEM-02 | Exactly the registered COR-001 through COR-015 exist in this revision. | `INCOMPLETE_REGISTER`  |
+| SEM-03 | Every dependency references an existing COR.                           | `INVALID_DEPENDENCY`   |
+| SEM-04 | The dependency graph contains no cycles.                               | `DEPENDENCY_CYCLE`     |
+| SEM-05 | Every `COMPLETE` record satisfies the completion formula.              | `FALSE_COMPLETION`     |
+| SEM-06 | Every evidence reference resolves to an identifiable artifact.         | `MISSING_EVIDENCE`     |
+| SEM-07 | A verifier is independent within the declared scope.                   | `INDEPENDENCE_FAILURE` |
+| SEM-08 | Every approval identifies authority and scope.                         | `INVALID_APPROVAL`     |
+| SEM-09 | A failed blocking criterion prevents completion.                       | `FAIL_OPEN`            |
+| SEM-10 | No unassigned responsibility is silently treated as assigned.          | `INVALID_ASSIGNMENT`   |
+
+---
+
+## 5. Acceptance matrix — COR-001 through COR-015
+
+The criteria below define what must be demonstrated. They do not assert that the demonstrations have occurred.
+
+### COR-001 — Protected Action contract
+
+**Priority:** P0\
+**Accountable role:** `ARCHITECTURE_REVIEWER`\
+**Status:** `REGISTERED`
+
+**Requirement:** Define the complete authorization and execution contract for a Protected Action.
+
+Required logical condition:
+
+`EXECUTABLE(a) => VALID_IDENTITY(a) AND VALID_POLICY(a) AND VALID_EVIDENCE(a) AND NOT_REVOKED(a) AND WITHIN_SCOPE(a)`
+
+**Acceptance criteria:**
+
+- `COR-001-A`: Define the Protected Action data model, including `action_id`, `principal_id`, `tenant_id` when applicable, `target_resource`, `requested_effect`, `policy_context`, `evidence_context`, `authorization_decision`, `authorization_expiry`, `revocation_state`, `execution_result`, and `effect_record`.
+- `COR-001-B`: Define the authoritative source for each authorization input.
+- `COR-001-C`: Define behavior for expired, revoked, malformed, missing, and contradictory authorization data.
+- `COR-001-D`: Define atomicity or consistency requirements between authorization and execution.
+- `COR-001-E`: Define how execution results and effects are recorded and reconciled.
+- `COR-001-F`: Define positive, negative, boundary, replay, and revocation tests.
+
+**Evidence required:** Contract specification, data schema, state-transition model, test cases, execution records, and independent review.
+
+**Acceptance oracle:** Every unauthorized or out-of-scope action is rejected; every accepted action is traceable to a valid authorization decision and corresponding effect record.
+
+**Blocking:** Any path to execution that bypasses a required predicate.
+
+### COR-002 — Package D failure contract
+
+**Priority:** P0\
+**Accountable role:** `ARCHITECTURE_REVIEWER`
+
+**Acceptance criteria:**
+
+- `COR-002-A`: Define Package D responsibilities and failure boundaries.
+- `COR-002-B`: Enumerate detectable failure classes.
+- `COR-002-C`: Specify observable behavior for each failure class.
+- `COR-002-D`: Define consistency and recovery requirements.
+- `COR-002-E`: Define required evidence and telemetry.
+- `COR-002-F`: Define negative and fault-injection tests.
+- `COR-002-G`: Define escalation and operator intervention.
+- `COR-002-H`: Define fail-closed behavior where the package participates in authorization or safety enforcement.
+
+**Acceptance oracle:** Every specified failure class has a defined detection mechanism, expected behavior, recovery rule, and test oracle. No unspecified failure path may silently authorize a protected effect.
+
+**Evidence required:** Failure-mode table, package contract, tests, logs, recovery evidence, independent review.
+
+### COR-003 — Package E failure contract
+
+**Priority:** P0\
+**Accountable role:** `ARCHITECTURE_REVIEWER`
+
+**Acceptance criteria:**
+
+- `COR-003-A`: Define Package E responsibilities and failure boundaries.
+- `COR-003-B`: Enumerate detectable failure classes.
+- `COR-003-C`: Specify observable behavior for each failure class.
+- `COR-003-D`: Define consistency and recovery requirements.
+- `COR-003-E`: Define required evidence and telemetry.
+- `COR-003-F`: Define negative and fault-injection tests.
+- `COR-003-G`: Define escalation and operator intervention.
+- `COR-003-H`: Define fail-closed behavior where Package E affects a protected transition.
+
+**Acceptance oracle:** All identified failure classes have deterministic expected outcomes and reproducible tests. No failure may be interpreted as successful authorization or successful evidence validation.
+
+**Evidence required:** Failure-mode table, package contract, test results, recovery records, independent review.
+
+### COR-004 — Package F failure contract
+
+**Priority:** P0\
+**Accountable role:** `ARCHITECTURE_REVIEWER`
+
+**Acceptance criteria:**
+
+- `COR-004-A`: Define Package F responsibilities and failure boundaries.
+- `COR-004-B`: Enumerate detectable failure classes.
+- `COR-004-C`: Specify observable behavior for each failure class.
+- `COR-004-D`: Define consistency and recovery requirements.
+- `COR-004-E`: Define required evidence and telemetry.
+- `COR-004-F`: Define negative and fault-injection tests.
+- `COR-004-G`: Define escalation and operator intervention.
+- `COR-004-H`: Define fail-closed behavior for protected effects.
+
+**Acceptance oracle:** Each declared failure has an observable and testable response, with no silent transition to an authorized state.
+
+**Evidence required:** Failure-mode table, package contract, tests, logs, recovery evidence, independent review.
+
+### COR-005 — Authority and dependency boundaries for Packages A/B
+
+**Priority:** P0\
+**Accountable role:** `ARCHITECTURE_REVIEWER`
+
+**Acceptance criteria:**
+
+- `COR-005-A`: Identify the authoritative owner of each shared type, contract, and state transition.
+- `COR-005-B`: Define the direction of dependencies between A and B.
+- `COR-005-C`: Identify prohibited reverse dependencies.
+- `COR-005-D`: Define interface and version compatibility rules.
+- `COR-005-E`: Demonstrate that ownership is unambiguous for every shared authority-bearing artifact.
+- `COR-005-F`: Provide a dependency graph and independent architecture review.
+
+**Acceptance oracle:** Every shared authority-bearing contract has exactly one declared owner. Dependency direction is explicit and no prohibited cycle or ambiguous authority remains.
+
+**Evidence required:** Package ownership registry, dependency graph, manifests, interface contracts, review record.
+
+### COR-006 — Cross-repository coupling reconciliation
+
+**Priority:** P0\
+**Accountable role:** `ARCHITECTURE_REVIEWER`
+
+**Acceptance criteria:**
+
+- `COR-006-A`: Distinguish repository-level coupling from crate/package-level dependencies.
+- `COR-006-B`: Identify exact repository snapshots and relevant manifests.
+- `COR-006-C`: Enumerate actual package dependencies, including version and revision.
+- `COR-006-D`: Verify whether a compilable package dependency cycle exists.
+- `COR-006-E`: Record historical pins and migration decisions.
+- `COR-006-F`: Define a canonical dependency direction or explicitly justify the retained topology.
+- `COR-006-G`: Reproduce dependency resolution using the identified source snapshot.
+
+**Acceptance oracle:** The result must distinguish `CROSS_REPOSITORY_COUPLING_CONFIRMED` from `PACKAGE_DEPENDENCY_CYCLE_CONFIRMED` or `PACKAGE_DEPENDENCY_CYCLE_NOT_FOUND`.
+
+No conclusion about a crate-level cycle may be inferred solely from repository-level coupling.
+
+**Evidence required:** Exact source snapshots, manifests, lockfiles, dependency graph, resolver output, independent review.
+
+### COR-007 — `arkhe-health` revision divergence
+
+**Priority:** P1\
+**Accountable role:** `ARCHITECTURE_REVIEWER`
+
+**Acceptance criteria:**
+
+- `COR-007-A`: Identify every consuming repository and exact package revision.
+- `COR-007-B`: Identify the API and behavioral differences between the revisions.
+- `COR-007-C`: Determine whether the divergence is intentional or accidental.
+- `COR-007-D`: Define the canonical revision or a documented compatibility strategy.
+- `COR-007-E`: Demonstrate compatibility for each declared consumer.
+- `COR-007-F`: Record the migration or retention decision.
+
+**Acceptance oracle:** No consumer remains on an unexplained revision. Every retained divergence has documented ownership, compatibility constraints, and approval.
+
+**Evidence required:** Manifests, lockfiles, source comparison, compatibility tests, migration decision.
+
+### COR-008 — Verifier duplication and authority
+
+**Priority:** P1\
+**Accountable role:** `ARCHITECTURE_REVIEWER`
+
+**Acceptance criteria:**
+
+- `COR-008-A`: Inventory verifier implementations and their capabilities.
+- `COR-008-B`: Identify overlapping verification responsibilities.
+- `COR-008-C`: Declare the canonical verification authority for each artifact class.
+- `COR-008-D`: Define interoperability and compatibility requirements.
+- `COR-008-E`: Define how duplicate implementations are tested against common vectors.
+- `COR-008-F`: Document consolidation, coexistence, or deprecation decisions.
+
+**Acceptance oracle:** Every artifact class has an explicit verification authority. Duplicate implementations cannot silently produce contradictory acceptance decisions.
+
+**Evidence required:** Verifier inventory, contracts, common vectors, comparative test results, architecture decision record.
+
+### COR-009 — Reproducible build and provenance
+
+**Priority:** P1\
+**Accountable role:** `IMPLEMENTATION_OWNER`
+
+**Acceptance criteria:**
+
+- `COR-009-A`: Define source identity, including repository, revision, and tree identity where available.
+- `COR-009-B`: Define compiler, toolchain, build system, and dependency versions.
+- `COR-009-C`: Define relevant environment and build configuration.
+- `COR-009-D`: Define artifact digest generation and recording.
+- `COR-009-E`: Define independent rebuild procedure.
+- `COR-009-F`: Define acceptable reproducibility criteria and documented exceptions.
+- `COR-009-G`: Define provenance signing and verification requirements.
+
+**Acceptance oracle:** An independent party can reproduce the declared build from the identified inputs and compare the resulting artifacts under the declared reproducibility policy.
+
+**Evidence required:** Build manifest, source snapshot, lockfiles, toolchain record, build logs, artifact digests, independent rebuild report.
+
+### COR-010 — Contextual security gate
+
+**Priority:** P0\
+**Accountable role:** `SECURITY_REVIEWER`
+
+**Acceptance criteria:**
+
+- `COR-010-A`: Define the security finding classification model.
+- `COR-010-B`: Include severity, exploitability, impact, affected security boundary, and compensating controls.
+- `COR-010-C`: Define CVSS as an input where applicable, not the sole blocking oracle.
+- `COR-010-D`: Define mandatory blocking conditions.
+- `COR-010-E`: Define exception and waiver authority.
+- `COR-010-F`: Define retest and closure requirements.
+- `COR-010-G`: Define how unresolved findings affect release approval.
+
+**Acceptance oracle:** Every finding has a contextual decision with rationale and traceable evidence. A high-impact exploitable issue cannot be dismissed solely because a numerical score is below a threshold.
+
+**Evidence required:** Security gate specification, threat model, finding register, tests, waiver records, independent security review.
+
+### COR-011 — Capability thresholds and claims
+
+**Priority:** P1\
+**Accountable role:** `COR_AUTHOR`
+
+**Acceptance criteria:**
+
+- `COR-011-A`: Define each capability claim and its scope.
+- `COR-011-B`: Define operational metrics and thresholds for each claim.
+- `COR-011-C`: Define benchmark population, task distribution, and sampling policy.
+- `COR-011-D`: Define baseline and comparison methodology.
+- `COR-011-E`: Define uncertainty, confidence, and failure reporting.
+- `COR-011-F`: Define transfer and generalization limits.
+- `COR-011-G`: Define rules preventing benchmark performance from being promoted into unsupported AGI or ASI claims.
+
+**Acceptance oracle:** Every capability claim is linked to an explicit evaluation protocol, threshold, evidence set, and declared limitations. No general-intelligence claim is inferred from a narrow benchmark.
+
+**Evidence required:** Claim registry, benchmark specification, raw results, analysis, reproducibility package, independent evaluation.
+
+### COR-012 — Reviewer independence
+
+**Priority:** P0\
+**Accountable role:** `DOCUMENT_CONTROL`
+
+**Acceptance criteria:**
+
+- `COR-012-A`: Define independence criteria.
+- `COR-012-B`: Require disclosure of authorship, implementation involvement, financial or organizational conflicts, and relevant dependencies.
+- `COR-012-C`: Identify the exact source snapshot reviewed.
+- `COR-012-D`: Require reproducible evidence for technical conclusions.
+- `COR-012-E`: Require explicit review scope and limitations.
+- `COR-012-F`: Define how conflicts are mitigated or disqualify a review.
+- `COR-012-G`: Preserve the reviewer verdict and its provenance.
+
+**Acceptance oracle:** A reviewer is demonstrably independent within the declared scope, or the review is explicitly classified as non-independent.
+
+**Evidence required:** Reviewer declaration, conflict disclosure, source identity, review report, reproducibility evidence.
+
+### COR-013 — Cryptographic trust model and Zero Trust
+
+**Priority:** P0\
+**Accountable role:** `SECURITY_REVIEWER`
+
+**Acceptance criteria:**
+
+- `COR-013-A`: Define the trust boundaries and security principals.
+- `COR-013-B`: Define identity establishment, authentication, authorization, and revocation.
+- `COR-013-C`: Define key ownership, generation, storage, rotation, compromise response, and retirement.
+- `COR-013-D`: Define algorithms, protocol versions, signature formats, key identifiers, and domain separation.
+- `COR-013-E`: Define trust roots, certificate or key distribution, and verification rules.
+- `COR-013-F`: Define replay protection, freshness, and anti-equivocation requirements where applicable.
+- `COR-013-G`: Define behavior under unavailable trust services and compromised credentials.
+- `COR-013-H`: Define how cryptographic verification binds evidence to the exact source, action, and decision scope.
+- `COR-013-I`: Define Zero Trust requirements for every relevant request and protected resource.
+- `COR-013-J`: Define security tests for invalid identity, expired credentials, revoked keys, replay, substitution, and trust-root compromise.
+
+**Acceptance oracle:** No identity, request, signature, or artifact is trusted merely because it originates from an internal network, previously trusted session, or familiar component.
+
+Each protected request must be evaluated against the declared identity, resource, action, policy, and evidence context.
+
+Cryptographic verification must be reproducible and must fail closed for invalid or unverifiable trust material.
+
+**Evidence required:** Threat model, cryptographic protocol specification, key-management policy, trust graph, test vectors, negative tests, key-compromise procedure, independent security review.
+
+**Important:** The phrase `Zero Trust` does not constitute an implementation claim. Each applicable control requires a concrete enforcement point and evidence.
+
+### COR-014 — Performance profiles and operational benchmarks
+
+**Priority:** P1\
+**Accountable role:** `TEST_OWNER`
+
+**Acceptance criteria:**
+
+- `COR-014-A`: Define deployment profiles and their resource limits.
+- `COR-014-B`: Define inference latency measurement methodology.
+- `COR-014-C`: Define throughput and concurrency methodology.
+- `COR-014-D`: Define CPU, RAM, accelerator, and storage measurement.
+- `COR-014-E`: Define evidence I/O and authorization latency measurement.
+- `COR-014-F`: Define workload, warm-up, duration, and sampling policy.
+- `COR-014-G`: Define percentiles, error rates, and acceptable variance.
+- `COR-014-H`: Define resource exhaustion and degradation behavior.
+- `COR-014-I`: Define performance regression thresholds and reporting.
+
+**Acceptance oracle:** Every declared performance result identifies workload, hardware, software version, configuration, sampling method, and raw measurements.
+
+No performance claim may be generalized beyond its tested deployment profile.
+
+**Evidence required:** Benchmark protocol, environment manifest, raw results, analysis, regression report, independent reproduction.
+
+### COR-015 — RTO/RPO and operational recovery
+
+**Priority:** P1\
+**Accountable role:** `IMPLEMENTATION_OWNER`
+
+**Acceptance criteria:**
+
+- `COR-015-A`: Define the system components and data classes covered by recovery objectives.
+- `COR-015-B`: Define RTO per relevant failure scenario.
+- `COR-015-C`: Define RPO per relevant data class.
+- `COR-015-D`: Define backup, replication, restoration, and reconciliation procedures.
+- `COR-015-E`: Define recovery integrity checks.
+- `COR-015-F`: Define behavior when recovery objectives cannot be met.
+- `COR-015-G`: Define disaster-recovery exercises and evidence retention.
+- `COR-015-H`: Define dependencies on external infrastructure and recovery providers.
+
+**Acceptance oracle:** Recovery exercises demonstrate that the declared RTO/RPO objectives are met for the tested scenarios, or the objectives are explicitly marked unmet.
+
+A documented target without an executed recovery exercise is not verified recovery capability.
+
+**Evidence required:** Recovery plan, backup/restore procedures, exercise logs, integrity checks, measured RTO/RPO, independent review.
+
+---
+
+## 6. Dependency graph and precedence
+
+### 6.1 Dependency policy
+
+Dependencies are divided into:
+
+- `HARD`: the dependent correction cannot be accepted before its prerequisite.
+- `SOFT`: the prerequisite provides useful context but does not prevent independent work.
+- `CONDITIONAL`: applies only if a declared architectural or deployment condition is true.
+
+No dependency may be inferred from the order of COR identifiers.
+
+### 6.2 Proposed precedence graph
+
+The following graph is a proposed planning model, not a verified property of the repositories.
+
+| Correction | Proposed prerequisite     | Type        | Rationale                                                                         |
+| ---------- | ------------------------- | ----------- | --------------------------------------------------------------------------------- |
+| COR-001    | COR-005                   | HARD        | Protected Action requires unambiguous package authority.                          |
+| COR-001    | COR-006                   | CONDITIONAL | Repository reconciliation is needed where the action contract spans repositories. |
+| COR-002    | COR-005                   | HARD        | Package failure behavior depends on declared package boundaries.                  |
+| COR-003    | COR-005                   | HARD        | Same rationale.                                                                   |
+| COR-004    | COR-005                   | HARD        | Same rationale.                                                                   |
+| COR-005    | COR-006                   | SOFT        | Repository coupling evidence informs package authority decisions.                 |
+| COR-007    | COR-006                   | HARD        | Revision divergence must be reconciled against exact dependency evidence.         |
+| COR-008    | COR-005                   | SOFT        | Verifier authority depends on package ownership.                                  |
+| COR-009    | COR-006                   | HARD        | Reproducible builds require exact source and dependency identity.                 |
+| COR-010    | COR-013                   | SOFT        | Security gates should align with the trust model.                                 |
+| COR-011    | COR-014                   | SOFT        | Capability thresholds may rely on performance profiles.                           |
+| COR-012    | None                      | —           | Independence governance can be specified in parallel.                             |
+| COR-013    | COR-005                   | SOFT        | Trust boundaries should align with package and authority boundaries.              |
+| COR-014    | COR-009                   | SOFT        | Reproducible performance results require reproducible build provenance.           |
+| COR-015    | COR-002, COR-003, COR-004 | SOFT        | Recovery objectives should account for package failure contracts.                 |
+
+### 6.3 Dependency acceptance
+
+The graph is accepted only when:
+
+1. Every referenced COR exists.
+2. Every dependency has a rationale.
+3. Every dependency has a type.
+4. No dependency cycle exists.
+5. Every HARD dependency is satisfied before dependent completion.
+6. Conditional dependencies have explicit applicability decisions.
+7. An architecture reviewer approves the graph.
+
+### 6.4 Dependency changes
+
+A change in dependency relationships requires:
+
+- updated graph;
+- rationale;
+- impact analysis;
+- affected COR review;
+- versioned change record.
+
+---
+
+## 7. Resilience, SPOF, Zero Trust, and Chaos Engineering
+
+### 7.1 Single Points of Failure (SPOF)
+
+A SPOF assessment is required for every component whose failure could compromise:
+
+- identity or authentication;
+- authorization;
+- evidence integrity;
+- revocation;
+- action execution;
+- audit logging;
+- recovery;
+- cryptographic trust.
+
+For each candidate SPOF, record:
+
+| Field                 | Requirement                                              |
+| --------------------- | -------------------------------------------------------- |
+| `component_id`        | Unique component identity.                               |
+| `failure_mode`        | Specific failure scenario.                               |
+| `affected_invariants` | Invariants threatened by the failure.                    |
+| `impact`              | Security, integrity, availability, or governance impact. |
+| `detection`           | How failure is detected.                                 |
+| `containment`         | How propagation is limited.                              |
+| `recovery`            | How the system returns to an acceptable state.           |
+| `residual_risk`       | Risk remaining after controls.                           |
+| `evidence_ref`        | Supporting test or analysis.                             |
+
+A component must not be declared redundant solely because multiple instances exist. Shared credentials, shared storage, shared control planes, and common failure domains can preserve a SPOF.
+
+**Acceptance:** All critical SPOF candidates are identified, assessed, and either mitigated or explicitly accepted by an authorized risk owner.
+
+### 7.2 Zero Trust
+
+The Zero Trust specification must define:
+
+1. Explicit identity for each principal.
+2. Authentication appropriate to the resource and risk.
+3. Authorization scoped to the requested action.
+4. Least-privilege access.
+5. Continuous or event-triggered re-evaluation where required.
+6. Credential revocation and expiration.
+7. Isolation between tenants and security domains.
+8. Verification of evidence and integrity at trust boundaries.
+9. Fail-closed handling of unavailable authorization services.
+10. Auditable decisions and effects.
+
+**Acceptance:** Every protected interface has a declared enforcement point and tests for unauthorized, expired, revoked, replayed, and out-of-scope requests.
+
+A network perimeter or authenticated session alone does not satisfy Zero Trust.
+
+### 7.3 Chaos Engineering
+
+Chaos Engineering must be treated as a controlled verification method, not an unrestricted production experiment.
+
+The specification must define:
+
+- experiment hypothesis;
+- target component;
+- failure injection method;
+- preconditions;
+- blast-radius limit;
+- abort conditions;
+- expected invariant preservation;
+- recovery procedure;
+- evidence capture;
+- reviewer and authorization.
+
+Required experiment classes include, where applicable:
+
+| Experiment                        | Expected property                                                 |
+| --------------------------------- | ----------------------------------------------------------------- |
+| Network partition                 | No unauthorized action during loss of required authority.         |
+| Authorization service unavailable | Protected execution fails closed.                                 |
+| Evidence store unavailable        | Evidence-dependent decisions are blocked.                         |
+| Audit sink unavailable            | Required audit guarantees are preserved or execution is blocked.  |
+| Key service unavailable           | Invalid or unverifiable credentials are not accepted.             |
+| Process crash                     | State recovery does not invent authorization or effects.          |
+| Storage corruption                | Integrity failure is detected and reported.                       |
+| Clock skew                        | Expiry and freshness checks do not silently accept invalid state. |
+| Duplicate delivery                | Replay or duplicate effect is prevented or reconciled.            |
+| Recovery interruption             | Partial recovery does not produce a falsely healthy state.        |
+
+**Acceptance:** Each experiment has a reproducible procedure, an oracle, a safe abort mechanism, and evidence showing whether the declared invariants survived.
+
+No chaos experiment is considered successful merely because the system remained available.
+
+### 7.4 Safety restrictions
+
+Chaos experiments must not:
+
+- target uncontrolled third-party systems;
+- expose production users to unapproved failure;
+- destroy irreplaceable evidence;
+- disable required emergency controls;
+- bypass normal change authorization.
+
+---
+
+## 8. Timeline and milestone governance
+
+### 8.1 Scheduling policy
+
+Calendar deadlines are not assigned in this document.
+
+The project must use relative milestones until an accountable owner approves a schedule.
+
+### 8.2 Proposed milestones
+
+| Milestone                     | Scope                                         | Exit criteria                                                             |
+| ----------------------------- | --------------------------------------------- | ------------------------------------------------------------------------- |
+| M0 — Register completion      | Schema, all 15 COR records, acceptance matrix | Schema and semantic checks pass.                                          |
+| M1 — Authority and contracts  | COR-005, COR-006, COR-001, COR-002–004        | Package authority and action/failure contracts reviewed.                  |
+| M2 — Security and provenance  | COR-010, COR-012, COR-013, COR-009            | Trust, security gate, independence, and provenance requirements approved. |
+| M3 — Operational verification | COR-014, COR-015, COR-007, COR-008            | Performance, recovery, revision, and verifier decisions evidenced.        |
+| M4 — Capability evaluation    | COR-011                                       | Capability thresholds and claims have reproducible evaluation protocols.  |
+| M5 — Normative review         | All COR items                                 | Every mandatory correction independently verified and approved.           |
+
+### 8.3 Schedule assignment
+
+Each milestone must receive:
+
+- accountable owner;
+- start condition;
+- target date;
+- dependencies;
+- exit criteria;
+- risk register;
+- approval authority.
+
+Until assigned, the schedule state is `UNSCHEDULED`.
+
+### 8.4 Deadline changes
+
+A missed deadline must produce a schedule deviation record. It must not cause automatic acceptance, silent scope reduction, or deletion of a blocking criterion.
+
+---
+
+## 9. Evidence and traceability requirements
+
+### 9.1 Evidence record
+
+Every evidence artifact must identify, where applicable:
+
+- evidence ID;
+- COR ID;
+- artifact type;
+- source repository;
+- source revision;
+- source tree identity;
+- file path or artifact URI;
+- digest algorithm;
+- digest value;
+- creation timestamp;
+- producer identity;
+- test or review procedure;
+- result;
+- scope;
+- limitations.
+
+### 9.2 Evidence integrity
+
+A digest is meaningful only when:
+
+1. Its algorithm is declared.
+2. Its input bytes are identified.
+3. Its computation procedure is reproducible.
+4. The artifact is retrievable or otherwise independently inspectable.
+5. Its provenance is documented.
+
+A digest alone does not establish correctness.
+
+### 9.3 Evidence absence
+
+If an artifact cannot be retrieved or verified, its state must be:
+
+`NOT_PROVIDED` or `UNVERIFIABLE`
+
+It must not be replaced with an inferred digest, guessed path, or reconstructed claim.
+
+---
+
+## 10. Verification protocol
+
+### 10.1 Verification layers
+
+| Layer | Verification target | Example                                              |
+| ----- | ------------------- | ---------------------------------------------------- |
+| V0    | Structural          | JSON Schema validation.                              |
+| V1    | Semantic            | Unique IDs, valid dependencies, completion formula.  |
+| V2    | Documentary         | Contract completeness and traceability.              |
+| V3    | Source              | Exact repository, revision, and manifest inspection. |
+| V4    | Behavioral          | Executed positive and negative tests.                |
+| V5    | Independent         | Reproduction or independent review.                  |
+| V6    | Governance          | Authorized approval and scope record.                |
+
+Passing one layer does not imply passing the next.
+
+### 10.2 Mandatory negative tests
+
+Where applicable, every security- or safety-relevant correction must test:
+
+- missing identity;
+- invalid identity;
+- expired authorization;
+- revoked authorization;
+- invalid signature;
+- missing evidence;
+- corrupted evidence;
+- wrong tenant or resource;
+- out-of-scope action;
+- replay;
+- duplicate request;
+- dependency unavailability;
+- inconsistent state;
+- incomplete recovery.
+
+### 10.3 Verification verdict
+
+Every verification report must include:
+
+- `PASS`, `FAIL`, or `BLOCKED`;
+- exact scope;
+- source snapshot;
+- test identifiers;
+- environment;
+- evidence references;
+- limitations;
+- reviewer identity;
+- timestamp;
+- signature or authenticated provenance, where required.
+
+### 10.4 No silent pass
+
+Missing test output, missing logs, missing reviewer identity, or missing evidence must never be interpreted as success.
+
+---
+
+## 11. Normative freeze criteria
+
+This document cannot be frozen merely because its sections and schema are complete.
+
+A normative freeze requires:
+
+1. All 15 COR records are present and schema-valid.
+2. All mandatory acceptance criteria are explicit.
+3. All accountable roles are assigned.
+4. The dependency graph is semantically valid and approved.
+5. The JSON Schema and semantic validation rules are independently checked.
+6. Blocking corrections are complete.
+7. Required evidence is attached and retrievable.
+8. Required independent verification has passed.
+9. Security and architecture reviews are recorded.
+10. All exceptions and residual risks are declared.
+11. The approving authority is identified.
+12. The final decision identifies the exact document and source versions.
+
+### 11.1 Freeze decision values
+
+Permitted outcomes:
+
+- `APPROVE_FOR_NORMATIVE_FREEZE`
+- `APPROVE_WITH_EXPLICIT_LIMITATIONS`
+- `RETURN_FOR_CORRECTION`
+- `REJECT`
+- `DEFER`
+
+A decision of `APPROVE_WITH_EXPLICIT_LIMITATIONS` cannot waive a mandatory security or safety invariant.
+
+### 11.2 Current freeze decision
+
+`NOT_FROZEN`
+
+Rationale:
+
+- acceptance criteria are now specified in this draft but not yet independently verified;
+- responsibility roles are defined but actual assignments are pending;
+- dependencies are proposed and require architecture review;
+- schema is specified but not validated by an executed validator;
+- SPOF, Zero Trust, and Chaos Engineering requirements are documented but not implemented or tested;
+- no new evidence of implementation or independent approval is supplied by this revision.
+
+---
+
+## 12. Change control
+
+Any change to this document must identify:
+
+- changed section or COR;
+- prior value;
+- new value;
+- rationale;
+- affected invariants;
+- affected dependencies;
+- acceptance impact;
+- reviewer;
+- approval;
+- new document version.
+
+A correction cannot be silently removed, weakened, or marked not applicable.
+
+A `NOT_APPLICABLE` decision requires a written technical rationale and approval.
+
+---
+
+## 13. Audit checklist
+
+| ID     | Audit question                                            | Required result |
+| ------ | --------------------------------------------------------- | --------------- |
+| AUD-01 | Are all 15 COR records present?                           | Yes             |
+| AUD-02 | Does the register pass JSON Schema validation?            | Yes             |
+| AUD-03 | Are COR IDs unique?                                       | Yes             |
+| AUD-04 | Are acceptance criteria testable?                         | Yes             |
+| AUD-05 | Are evidence requirements explicit?                       | Yes             |
+| AUD-06 | Are responsibility roles declared?                        | Yes             |
+| AUD-07 | Are actual assignees distinguished from unassigned roles? | Yes             |
+| AUD-08 | Is the dependency graph acyclic?                          | Yes             |
+| AUD-09 | Are HARD dependencies satisfied before completion?        | Yes             |
+| AUD-10 | Are SPOFs assessed?                                       | Yes             |
+| AUD-11 | Are Zero Trust controls mapped to enforcement points?     | Yes             |
+| AUD-12 | Are chaos experiments controlled and reproducible?        | Yes             |
+| AUD-13 | Are negative tests specified and executed where required? | Yes             |
+| AUD-14 | Is independent verification evidenced?                    | Yes             |
+| AUD-15 | Is approval traceable to an authority and scope?          | Yes             |
+| AUD-16 | Are all claims bounded by evidence?                       | Yes             |
+| AUD-17 | Is the freeze decision explicit?                          | Yes             |
+
+A `Yes` in this table means the condition has been demonstrated with evidence, not merely described in this document.
+
+---
+
+## 14. Revision 1.1 status
+
+| Item                                  | Status                      |
+| ------------------------------------- | --------------------------- |
+| Previous 15 COR identifiers preserved | `SPECIFIED`                 |
+| Acceptance matrix for 15 COR items    | `SPECIFIED`                 |
+| JSON Schema                           | `SPECIFIED`                 |
+| Semantic validation rules             | `SPECIFIED`                 |
+| Responsibility model                  | `SPECIFIED`                 |
+| Individual assignments                | `UNASSIGNED`                |
+| Dependency graph                      | `PROPOSED_NOT_APPROVED`     |
+| SPOF analysis requirements            | `SPECIFIED_NOT_EXECUTED`    |
+| Zero Trust requirements               | `SPECIFIED_NOT_IMPLEMENTED` |
+| Chaos Engineering requirements        | `SPECIFIED_NOT_EXECUTED`    |
+| Relative milestone plan               | `SPECIFIED`                 |
+| Calendar deadlines                    | `UNSCHEDULED`               |
+| JSON Schema execution                 | `NOT_ASSESSED`              |
+| Semantic validation execution         | `NOT_ASSESSED`              |
+| Implementation verification           | `NOT_ASSESSED`              |
+| Independent review                    | `NOT_ASSESSED`              |
+| Normative approval                    | `NOT_APPROVED`              |
+| Normative freeze                      | `NOT_FROZEN`                |
+
+### Final disposition
+
+`ACCEPTED_AS_CORRECTIVE_SPECIFICATION_DRAFT`
+
+This disposition means only that the v1.1 document establishes a more complete proposed specification for corrective work.
+
+It does not mean that the corrections have been implemented, that their acceptance criteria have been met, or that AACA has passed an independent technical audit.
+
+**Final status:**
+
+`DRAFT | NOT_FROZEN | DOCUMENTARY_ONLY | IMPLEMENTATION_NOT_AUTHORIZED_BY_THIS_DOCUMENT`
+
+**Next required milestone:**
+
+`AACA-SD-P0.2 — CANONICAL PACKAGE AUTHORITY & MIGRATION DECISION REGISTER`
+
+The next milestone should reconcile the actual package ownership and repository dependency graph before implementation work is authorized for the affected contracts.
+
+## **Estado da revisão**
+
+A v1.1 agora tem critérios de aceitação para os 15 CORs e um schema formal proposto. Mas há uma diferença importante entre especificar esses controles e demonstrar que funcionam.
+
+**Não considero o documento pronto para normative freeze.** A próxima etapa é validar estruturalmente o schema, revisar semanticamente o grafo de dependências e obter decisões explícitas de arquitetura sobre os pacotes e seus responsáveis. Só então a especificação estará pronta para orientar implementação.
+
+A sequência recomendada é iniciar pelo `P0.2`, mantendo `COR-001` e `COR-005`–`COR-006` como bloqueadores de arquitetura.

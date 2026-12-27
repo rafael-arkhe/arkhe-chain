@@ -345,3 +345,187 @@ def test_asm_state_manager_propagates_trajectory_state_with_default_fail_closed_
         2,
     ]
     assert asm.replay_verify() is True
+
+
+def test_belief_state_separates_observation_hypothesis_inference_verified_fact_and_unknown() -> (
+    None
+):
+    """F2/M1: separa estritamente OBSERVATION, HYPOTHESIS, INFERENCE, VERIFIED_FACT e UNKNOWN
+    alinhados a `AacaEpistemicState`, impede sobrescrita silenciosa, exige proveniência em fatos
+    verificados e impõe consulta somente leitura de `BeliefStateSnapshot` em `M2` (`INT-03`).
+    """
+    from arkhe_runtime.aaca_algorithm_card import AacaEpistemicState
+    from arkhe_runtime.autonomous_state_management import (
+        BELIEF_STATE_SCHEMA_VERSION,
+        BeliefKind,
+        BeliefRecord,
+        BeliefStateError,
+        InMemoryBeliefStateStore,
+    )
+    from arkhe_runtime.orchestrator import AgenticCognitiveCycle, SimulatedBody
+
+    # 1. Variantes fechadas alinhadas a AacaEpistemicState (sem enum epistêmico paralelo).
+    assert tuple(kind.value for kind in BeliefKind) == (
+        "OBSERVATION",
+        "HYPOTHESIS",
+        "INFERENCE",
+        "VERIFIED_FACT",
+        "UNKNOWN",
+    )
+    assert BeliefKind.OBSERVATION.aaca_epistemic_state == AacaEpistemicState.EMPIRICALLY_MEASURED
+    assert BeliefKind.HYPOTHESIS.aaca_epistemic_state == AacaEpistemicState.HYPOTHESIS
+    assert BeliefKind.INFERENCE.aaca_epistemic_state == AacaEpistemicState.EMPIRICALLY_TESTED
+    assert BeliefKind.VERIFIED_FACT.aaca_epistemic_state == AacaEpistemicState.FORMALLY_VERIFIED
+    assert BeliefKind.UNKNOWN.aaca_epistemic_state == AacaEpistemicState.UNVERIFIED
+    assert BeliefKind.VERIFIED_FACT.can_be_verified_fact_premise is True
+    for non_fact_kind in (
+        BeliefKind.OBSERVATION,
+        BeliefKind.HYPOTHESIS,
+        BeliefKind.INFERENCE,
+        BeliefKind.UNKNOWN,
+    ):
+        assert non_fact_kind.can_be_verified_fact_premise is False
+
+    # 2. Validação fail-closed de campos obrigatórios.
+    with pytest.raises(BeliefStateError, match="provenance_refs"):
+        BeliefRecord(
+            belief_id="fact-sem-proveniencia",
+            kind=BeliefKind.VERIFIED_FACT,
+            content_digest="a" * 64,
+            provenance_refs=(),
+            epistemic_uncertainty_bps=100,
+            aleatoric_uncertainty_bps=50,
+        )
+
+    with pytest.raises(BeliefStateError, match="epistemic_uncertainty_bps"):
+        BeliefRecord(
+            belief_id="obs-bps-invalido",
+            kind=BeliefKind.OBSERVATION,
+            content_digest="b" * 64,
+            provenance_refs=("sensor://node-1",),
+            epistemic_uncertainty_bps=10_001,
+            aleatoric_uncertainty_bps=0,
+        )
+
+    with pytest.raises(BeliefStateError, match="aleatoric_uncertainty_bps"):
+        BeliefRecord(
+            belief_id="obs-aleatoric-invalido",
+            kind=BeliefKind.OBSERVATION,
+            content_digest="c" * 64,
+            provenance_refs=("sensor://node-1",),
+            epistemic_uncertainty_bps=0,
+            aleatoric_uncertainty_bps=-1,
+        )
+
+    # 3. Store append-only: registra os 5 tipos, bloqueia sobrescrita silenciosa e registra conflito.
+    store = InMemoryBeliefStateStore()
+    store.assert_belief(
+        BeliefRecord(
+            belief_id="b-obs",
+            kind=BeliefKind.OBSERVATION,
+            content_digest="1" * 64,
+            provenance_refs=("telemetry://cpu-35",),
+            epistemic_uncertainty_bps=2500,
+            aleatoric_uncertainty_bps=1200,
+        )
+    )
+    store.assert_belief(
+        BeliefRecord(
+            belief_id="b-hyp",
+            kind=BeliefKind.HYPOTHESIS,
+            content_digest="2" * 64,
+            provenance_refs=(),
+            epistemic_uncertainty_bps=6000,
+            aleatoric_uncertainty_bps=2000,
+        )
+    )
+    store.assert_belief(
+        BeliefRecord(
+            belief_id="b-inf",
+            kind=BeliefKind.INFERENCE,
+            content_digest="3" * 64,
+            provenance_refs=("causal://step-1",),
+            epistemic_uncertainty_bps=1800,
+            aleatoric_uncertainty_bps=900,
+        )
+    )
+    store.assert_belief(
+        BeliefRecord(
+            belief_id="b-fact",
+            kind=BeliefKind.VERIFIED_FACT,
+            content_digest="4" * 64,
+            provenance_refs=("0x" + "ab" * 32,),
+            epistemic_uncertainty_bps=100,
+            aleatoric_uncertainty_bps=50,
+        )
+    )
+    store.assert_belief(
+        BeliefRecord(
+            belief_id="b-unk",
+            kind=BeliefKind.UNKNOWN,
+            content_digest="5" * 64,
+            provenance_refs=(),
+            epistemic_uncertainty_bps=10_000,
+            aleatoric_uncertainty_bps=10_000,
+        )
+    )
+
+    # Sobrescrita silenciosa do mesmo belief_id deve falhar fechado.
+    with pytest.raises(BeliefStateError, match="Sobrescrita silenciosa proibida"):
+        store.assert_belief(
+            BeliefRecord(
+                belief_id="b-fact",
+                kind=BeliefKind.VERIFIED_FACT,
+                content_digest="f" * 64,
+                provenance_refs=("0x" + "cd" * 32,),
+                epistemic_uncertainty_bps=50,
+                aleatoric_uncertainty_bps=50,
+            )
+        )
+
+    # Conflito explícito preserva ambos os registros sem apagar o histórico.
+    conflict = store.record_conflict(
+        belief_id="b-hyp",
+        conflicting_belief_id="b-fact",
+        reason="hipótese contradiz fato verificado ancorado",
+    )
+    assert conflict.belief_id == "b-hyp"
+    assert conflict.conflicting_belief_id == "b-fact"
+    assert store.get_belief("b-hyp") is not None
+    assert store.get_belief("b-fact") is not None
+
+    snap = store.snapshot()
+    assert snap.schema_version == BELIEF_STATE_SCHEMA_VERSION
+    assert snap.revision_epoch == 6
+    assert len(snap.records) == 5
+    assert len(snap.conflicts) == 1
+    assert [r.belief_id for r in snap.verified_facts()] == ["b-fact"]
+    snap.verify_canonical_integrity()
+
+    # 4. Consulta obrigatória INT-03 em AgenticCognitiveCycle.decide():
+    # aceita VERIFIED_FACT ativo e rejeita fail-closed OBSERVATION/HYPOTHESIS/INFERENCE/UNKNOWN.
+    cycle = AgenticCognitiveCycle(
+        identity="f2-m1-belief-separation-node",
+        encoder_seed=42,
+        body=SimulatedBody(),
+        belief_state_store=store,
+    )
+    telemetry = {
+        "cpu_usage": 32.0,
+        "memory_usage": 41.0,
+        "network_latency": 22.0,
+        "active_connections": 120,
+    }
+    decision = cycle.decide(
+        telemetry=telemetry,
+        required_verified_beliefs=("b-fact",),
+    )
+    assert decision["belief_state_snapshot"].snapshot_digest == snap.snapshot_digest
+    assert decision["belief_state_snapshot"].is_admissible_fact_premise("b-fact") is True
+
+    for forbidden_id in ("b-obs", "b-hyp", "b-inf", "b-unk"):
+        with pytest.raises(BeliefStateError, match="não pode ser promovida a fato verificado"):
+            cycle.decide(
+                telemetry=telemetry,
+                required_verified_beliefs=(forbidden_id,),
+            )

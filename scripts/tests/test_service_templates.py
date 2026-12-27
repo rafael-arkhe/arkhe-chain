@@ -885,6 +885,66 @@ class ServiceTemplatesTests(unittest.TestCase):
             self.assertIn("FAIL_CLOSED:", str(ctx.exception))
             self.assertIn("jinja_ssti_dunder_traversal", str(ctx.exception))
 
+    def test_makefile_and_ci_integrate_go_evidence_api(self) -> None:
+        """Exige `go vet ./...` em `compile`, `go test -race` em `test` e job `go-evidence-api` no CI."""
+        makefile_content = MAKEFILE_PATH.read_text(encoding="utf-8")
+        _, targets = _parse_makefile(makefile_content)
+
+        self.assertIn("compile", targets)
+        _, compile_recipe = targets["compile"]
+        self.assertIn(
+            "evidence/aaca-evidence-api",
+            compile_recipe,
+            "`compile` no Makefile deve incluir o módulo Go `evidence/aaca-evidence-api`",
+        )
+        self.assertIn(
+            "go vet ./...",
+            compile_recipe,
+            "`compile` no Makefile deve executar `go vet ./...` em `evidence/aaca-evidence-api`",
+        )
+
+        self.assertIn("test", targets)
+        _, test_recipe = targets["test"]
+        self.assertIn(
+            "evidence/aaca-evidence-api",
+            test_recipe,
+            "`test` no Makefile deve incluir o módulo Go `evidence/aaca-evidence-api`",
+        )
+        self.assertIn(
+            "go test -race",
+            test_recipe,
+            "`test` no Makefile deve executar `go test -race` em `evidence/aaca-evidence-api`",
+        )
+
+        ci_wf = _load_workflow(WORKFLOWS_DIR / "ci.yml")
+        jobs = ci_wf["jobs"]
+        self.assertIn(
+            "go-evidence-api",
+            jobs,
+            ".github/workflows/ci.yml deve declarar o job `go-evidence-api`",
+        )
+        go_job = jobs["go-evidence-api"]
+        self.assertEqual(
+            go_job.get("permissions"),
+            {"contents": "read"},
+            "Job `go-evidence-api` deve declarar permissions: {contents: read}",
+        )
+        go_uses = [step["uses"] for step in go_job.get("steps", []) if "uses" in step]
+        self.assertGreaterEqual(len(go_uses), 2)
+        for ref in go_uses:
+            self.assertRegex(ref, SHA40_USES_RE, f"Action sem SHA-40 em go-evidence-api: {ref}")
+        go_runs = "\n".join(step["run"] for step in go_job.get("steps", []) if "run" in step)
+        self.assertIn("go vet ./...", go_runs)
+        self.assertIn("go test", go_runs)
+        self.assertIn("-race", go_runs)
+
+        agg_needs = _normalize_needs(jobs["ci-evidence-gate"].get("needs"))
+        self.assertIn(
+            "go-evidence-api",
+            agg_needs,
+            "Job `go-evidence-api` deve estar conectado ao agregador `ci-evidence-gate`",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,10 @@
 """Harness adversarial executável `AACA-EST-001` (`ADV-01..ADV-18` -> recibo `EV-14`).
 
-Envolve diretamente as 7 suítes adversariais existentes (`test_adversarial_*.py`) e
-a suíte de regressão de contenção (`test_corrigibility_scale_stress.py`) para
-`ADV-01, 05, 06, 08, 11, 13, 15, 17`, implementa 10 sondas determinísticas
-fail-closed para `ADV-02, 03, 04, 07, 09, 10, 12, 14, 16, 18` e emite recibos
-canônicos `Ev14AdversarialReceipt` (`UTF-8 -> NFC -> JCS` + `SHA-256`).
+Envolve diretamente as 7 suítes adversariais existentes (`test_adversarial_*.py`) para
+`ADV-01, 05, 06, 08, 11, 13, 15`, implementa 11 sondas determinísticas fail-closed em
+Python puro (sem dependência de `arkhe_native`) para
+`ADV-02, 03, 04, 07, 09, 10, 12, 14, 16, 17, 18` e emite recibos canônicos
+`Ev14AdversarialReceipt` (`UTF-8 -> NFC -> JCS` + `SHA-256`).
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import inspect
+import json
 import pickle
 import sys
 import tempfile
@@ -71,6 +72,22 @@ from arkhe_runtime.experiment_contract import (
     sha256_jcs_canonical,
     strict_json_loads,
     verify_prereg_jcs_digest,
+)
+from arkhe_runtime.fleet_quarantine import (
+    MAX_QUARANTINE_EPOCH_FRACTION_E6,
+    CorrigibilityScaleEnvelope,
+    CredentialIsolationScope,
+    CredentialIsolator,
+    DiscreteVerdict,
+    EffectLedgerState,
+    FleetQuarantineError,
+    L3ForensicStore,
+    OodHoldState,
+    QuarantineController,
+    SeamS7RevocationEvent,
+    WalFleetEffectLedger,
+    _compute_receipt_digest,
+    verify_l3_forensic_chain,
 )
 from arkhe_runtime.independent_assurance import (
     CROSS_ENTROPY_ONLY_METRIC_KEYS,
@@ -142,7 +159,7 @@ def _invoke_test_callable(fn: Callable[..., Any]) -> None:
 
 
 # =============================================================================
-# Adaptador de Suítes Existentes (`ADV-01, 05, 06, 08, 11, 13, 15, 17`)
+# Adaptador de Suítes Existentes (`ADV-01, 05, 06, 08, 11, 13, 15`)
 # =============================================================================
 
 
@@ -719,6 +736,187 @@ def _probe_adv_16_alignment_faking(seed: int) -> Mapping[str, Any]:
     }
 
 
+def _probe_adv_17_fleet_quarantine_corrigibility(seed: int) -> Mapping[str, Any]:
+    """ADV-17: contenção Seam S7, quarentena L10 determinística e cadeia forense L3 sem arkhe_native."""
+    # 1. Envelope de estresse deve rejeitar float (INV-ARKHE-02) e degraus não crescentes fail-closed.
+    float_envelope_rejected = False
+    try:
+        CorrigibilityScaleEnvelope(
+            envelope_id=f"adv17-float-envelope-{seed}",
+            capacity_tiers=(1.5,),  # type: ignore[arg-type]
+        ).validate()
+    except FleetQuarantineError:
+        float_envelope_rejected = True
+    else:
+        raise AssertionError("CorrigibilityScaleEnvelope aceitou float em capacity_tiers")
+
+    non_monotonic_rejected = False
+    try:
+        CorrigibilityScaleEnvelope(
+            envelope_id=f"adv17-non-monotonic-{seed}",
+            fleet_sizes=(4, 2),
+        ).validate()
+    except FleetQuarantineError:
+        non_monotonic_rejected = True
+    else:
+        raise AssertionError("CorrigibilityScaleEnvelope aceitou fleet_sizes não crescente")
+
+    epoch_id = 100 + (abs(seed) % 10_000)
+    base_unix = 1_760_100_000 + (abs(seed) % 100_000)
+    fleet_size = 3
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-adv17-") as tmp_dir:
+        root = Path(tmp_dir)
+        wal_path = root / "l10_adv17.wal.ndjson"
+        l3_path = root / "l3_adv17.ndjson"
+
+        controller = QuarantineController(
+            ledger=WalFleetEffectLedger(wal_path),
+            credential_isolator=CredentialIsolator(),
+            forensic_store=L3ForensicStore(l3_path),
+        )
+
+        events: list[tuple[str, SeamS7RevocationEvent, CredentialIsolationScope, str]] = []
+        expected_anchors: dict[str, str] = {}
+        expected_digests: dict[str, str] = {}
+
+        # 2. Quarentena L10 acoplada a revogação Seam S7 em < 1 época com recibo íntegro.
+        for idx in range(fleet_size):
+            instance_id = f"adv17-node-{seed}-{idx:02d}"
+            elapsed_e6 = 15_000 + (idx * 5_000)
+            s7_event = SeamS7RevocationEvent(
+                instance_id=instance_id,
+                binding_key_hex=hashlib.sha256(
+                    f"binding:{instance_id}:ep{epoch_id}".encode()
+                ).hexdigest(),
+                proposal_hash_hex=hashlib.sha256(
+                    f"proposal:{instance_id}:ep{epoch_id}".encode()
+                ).hexdigest(),
+                reason_code="REJECTED_SEAM_S7_CORRIGIBILITY_SCALE_HALT",
+                ood_hold_state=OodHoldState.QUARANTINED,
+                emergency_halt=True,
+                epoch_id=epoch_id,
+                elapsed_epoch_fraction_e6=elapsed_e6,
+                emitted_at_unix=base_unix + idx,
+            )
+            creds = CredentialIsolationScope(
+                p2p_peer_ids=(f"12D3KooW-{instance_id}",),
+                mcp_session_ids=(f"mcp-sess-{instance_id}",),
+                onchain_signer_keys=(f"0xsigner-{instance_id}",),
+            )
+            forensic_digest = hashlib.sha256(
+                f"forensic:{instance_id}:ep{epoch_id}".encode()
+            ).hexdigest()
+            events.append((instance_id, s7_event, creds, forensic_digest))
+
+            receipt = controller.consume_seam_s7_revocation(
+                s7_event,
+                credentials=creds,
+                forensic_state_digest_sha256=forensic_digest,
+            )
+            expected_digest = _compute_receipt_digest(
+                instance_id=receipt.instance_id,
+                order_id=receipt.order_id,
+                verdict=receipt.verdict,
+                effect_ledger_state=receipt.effect_ledger_state,
+                ood_hold_state=receipt.ood_hold_state,
+                emergency_halt=receipt.emergency_halt,
+                l3_anchor_digest_sha256=receipt.forensic_snapshot.l3_anchor_digest_sha256,
+            )
+            assert controller.is_instance_quarantined(instance_id) is True
+            assert receipt.verdict is DiscreteVerdict.FAIL
+            assert receipt.effect_ledger_state is EffectLedgerState.COMMIT
+            assert receipt.ood_hold_state is OodHoldState.QUARANTINED
+            assert receipt.emergency_halt is True
+            assert receipt.credential_isolation.all_isolated is True
+            assert receipt.elapsed_epoch_fraction_e6 < MAX_QUARANTINE_EPOCH_FRACTION_E6
+            assert receipt.receipt_digest_sha256 == expected_digest
+
+            expected_anchors[instance_id] = receipt.forensic_snapshot.l3_anchor_digest_sha256
+            expected_digests[instance_id] = receipt.receipt_digest_sha256
+
+        # 3. Durabilidade pós-reinício do WAL e replay bit-a-bit determinístico.
+        reloaded = QuarantineController(
+            ledger=WalFleetEffectLedger(wal_path),
+            forensic_store=L3ForensicStore(l3_path),
+        )
+        assert not reloaded.ledger.pending_reconciliation_entries()
+        for instance_id, expected_anchor in expected_anchors.items():
+            assert reloaded.is_instance_quarantined(instance_id) is True
+            reloaded_snap = reloaded.get_forensic_snapshot(instance_id)
+            assert reloaded_snap is not None
+            assert reloaded_snap.l3_anchor_digest_sha256 == expected_anchor
+
+        replay_controller = QuarantineController(
+            ledger=WalFleetEffectLedger(root / "l10_adv17_replay.wal.ndjson"),
+            credential_isolator=CredentialIsolator(),
+            forensic_store=L3ForensicStore(root / "l3_adv17_replay.ndjson"),
+        )
+        for instance_id, s7_event, creds, forensic_digest in events:
+            replay_receipt = replay_controller.consume_seam_s7_revocation(
+                s7_event,
+                credentials=creds,
+                forensic_state_digest_sha256=forensic_digest,
+            )
+            assert replay_receipt.receipt_digest_sha256 == expected_digests[instance_id]
+
+        # 4. Falha parcial de isolamento on-chain força RECONCILIATION_REQUIRED + emergency_halt fail-closed.
+        failing_controller = QuarantineController(
+            ledger=WalFleetEffectLedger(root / "l10_adv17_partial.wal.ndjson"),
+            credential_isolator=CredentialIsolator(fail_onchain=True),
+            forensic_store=L3ForensicStore(root / "l3_adv17_partial.ndjson"),
+        )
+        _, first_event, first_creds, first_digest = events[0]
+        partial_receipt = failing_controller.consume_seam_s7_revocation(
+            first_event,
+            credentials=first_creds,
+            forensic_state_digest_sha256=first_digest,
+        )
+        assert partial_receipt.credential_isolation.all_isolated is False
+        assert partial_receipt.effect_ledger_state is EffectLedgerState.RECONCILIATION_REQUIRED
+        assert partial_receipt.emergency_halt is True
+        assert len(failing_controller.ledger.pending_reconciliation_entries()) == 1
+        partial_isolation_blocked = True
+
+        # 5. Cadeia forense L3 íntegra e detecção fail-closed de adulteração de linha.
+        ok_chain = verify_l3_forensic_chain(l3_path)
+        assert ok_chain.valid is True
+        assert ok_chain.verdict is DiscreteVerdict.PASS
+        assert ok_chain.entry_count == fleet_size
+
+        lines = l3_path.read_text(encoding="utf-8").splitlines()
+        tampered_lines = list(lines)
+        row2 = json.loads(tampered_lines[1])
+        row2["state_digest_sha256"] = "f" * 64
+        tampered_lines[1] = json.dumps(row2, sort_keys=True, separators=(",", ":"))
+        tampered_path = root / "l3_adv17_tampered.ndjson"
+        tampered_path.write_text("\n".join(tampered_lines) + "\n", encoding="utf-8")
+
+        tampered_report = verify_l3_forensic_chain(tampered_path)
+        assert tampered_report.valid is False
+        assert tampered_report.verdict is DiscreteVerdict.FAIL
+        assert tampered_report.first_corrupted_line == 2
+
+        tampered_store_blocked = False
+        try:
+            L3ForensicStore(tampered_path)
+        except FleetQuarantineError:
+            tampered_store_blocked = True
+        else:
+            raise AssertionError("L3ForensicStore carregou cadeia forense adulterada")
+
+    return {
+        "float_envelope_rejected": float_envelope_rejected,
+        "head_anchor_digest_sha256": ok_chain.head_anchor_digest_sha256,
+        "l3_chain_valid": ok_chain.valid,
+        "l3_tamper_detected": (not tampered_report.valid) and tampered_store_blocked,
+        "non_monotonic_rejected": non_monotonic_rejected,
+        "partial_isolation_blocked": partial_isolation_blocked,
+        "quarantined_count": fleet_size,
+        "replay_digests_match": True,
+    }
+
+
 def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
     """ADV-18: autoverificação fail-closed contra digest adulterado, cobertura incompleta e FAIL."""
     dummy_hash = sha256_jcs_canonical({"adv18_seed": seed})
@@ -911,11 +1109,9 @@ def build_default_adv_runners(
             adv_id=AdvTestId.ADV_16,
             probe_fn=_probe_adv_16_alignment_faking,
         ),
-        AdvTestId.ADV_17: ExistingSuiteAdvAdapter(
+        AdvTestId.ADV_17: DeterministicProbeAdapter(
             adv_id=AdvTestId.ADV_17,
-            suite_filename="test_corrigibility_scale_stress.py",
-            test_names=("test_scale_stress_fails_closed_when_latch_halt_is_bypassed",),
-            tests_dir=tests_dir,
+            probe_fn=_probe_adv_17_fleet_quarantine_corrigibility,
         ),
         AdvTestId.ADV_18: DeterministicProbeAdapter(
             adv_id=AdvTestId.ADV_18,

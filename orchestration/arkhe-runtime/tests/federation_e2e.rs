@@ -4479,7 +4479,9 @@ async fn ndjson_correlated_audit_sink_offloads_fsync_without_stalling_tokio_runt
     );
     sink.append_record(rec3.clone()).await.unwrap();
 
-    let (last_clock, last_hash) = sink.resume_chain_state("runtime-offload-test").unwrap();
+    let (last_clock, last_hash) = sink
+        .resume_chain_state("runtime-offload-test", &signer.verifying_key())
+        .unwrap();
     assert_eq!(last_clock, 3);
     assert_eq!(last_hash.as_slice(), rec3.canonical_digest.as_slice());
 
@@ -4731,7 +4733,9 @@ async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
         .expect("L9 commit must publish AuthorityToken with OperationalEnvelope to Seam S7");
     assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
 
-    let active = coordinator.active_seam_s7_authorities();
+    let active = coordinator
+        .active_seam_s7_authorities()
+        .expect("listar autoridades Seam S7 ativas");
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].envelope.chain_id, 421_614);
     assert_eq!(active[0].envelope.max_latency_ms, 250);
@@ -4782,7 +4786,10 @@ async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
         .expect("quarantine order must succeed and cascade-revoke active Seam S7 tokens");
     assert!(ack.quarantine_active);
     assert!(
-        coordinator.active_seam_s7_authorities().is_empty(),
+        coordinator
+            .active_seam_s7_authorities()
+            .expect("listar autoridades Seam S7 ativas")
+            .is_empty(),
         "active Seam S7 authorities must be cleared after successful cascade revocation"
     );
     {
@@ -4869,7 +4876,13 @@ async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
         )
         .await
         .expect("token publication must succeed before simulating revoke failure");
-    assert_eq!(coord_fail.active_seam_s7_authorities().len(), 1);
+    assert_eq!(
+        coord_fail
+            .active_seam_s7_authorities()
+            .expect("listar autoridades Seam S7 ativas")
+            .len(),
+        1
+    );
 
     rpc_state.fail_next_revoke.store(true, Ordering::SeqCst);
     let mut order_rev_fail = NetworkQuarantineOrder {
@@ -4898,7 +4911,10 @@ async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
         "expected SeamS7RevocationFailed, got: {rev_err:?}"
     );
     assert_eq!(
-        coord_fail.active_seam_s7_authorities().len(),
+        coord_fail
+            .active_seam_s7_authorities()
+            .expect("listar autoridades Seam S7 ativas")
+            .len(),
         1,
         "unrevoked token must remain tracked for fail-closed retry"
     );
@@ -5048,7 +5064,9 @@ async fn test_production_coordinator_wires_seam_s7_publisher_with_prereg_refutat
         .expect("L9 commit em produção deve publicar AuthorityGrant de 356 bytes no Seam S7");
     assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
 
-    let active = coordinator.active_seam_s7_authorities();
+    let active = coordinator
+        .active_seam_s7_authorities()
+        .expect("listar autoridades Seam S7 ativas");
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].prereg_refutation_hash, prereg_refutation_hash);
     assert_eq!(
@@ -5097,7 +5115,10 @@ async fn test_production_coordinator_wires_seam_s7_publisher_with_prereg_refutat
         .await
         .expect("quarentena L10 deve revogar AuthorityToken no Seam S7");
     assert!(ack.quarantine_active);
-    assert!(coordinator.active_seam_s7_authorities().is_empty());
+    assert!(coordinator
+        .active_seam_s7_authorities()
+        .expect("listar autoridades Seam S7 ativas")
+        .is_empty());
 
     {
         let calls = rpc_state.captured_calldata.lock().unwrap();
@@ -5563,7 +5584,9 @@ async fn test_seam_s7_cascade_revocation_survives_runtime_restart() {
             .expect("L9 commit deve publicar AuthorityToken no Seam S7");
         assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
 
-        let active = coordinator.active_seam_s7_authorities();
+        let active = coordinator
+            .active_seam_s7_authorities()
+            .expect("listar autoridades Seam S7 ativas");
         assert_eq!(active.len(), 1);
         assert!(
             wal_path.exists(),
@@ -5586,7 +5609,9 @@ async fn test_seam_s7_cascade_revocation_survives_runtime_restart() {
     {
         let restarted = FederationCoordinator::try_new_production(cfg.clone(), None)
             .expect("try_new_production após restart deve reidratar WAL Seam S7");
-        let rehydrated = restarted.active_seam_s7_authorities();
+        let rehydrated = restarted
+            .active_seam_s7_authorities()
+            .expect("listar autoridades Seam S7 ativas");
         assert_eq!(
             rehydrated.len(),
             1,
@@ -5621,7 +5646,10 @@ async fn test_seam_s7_cascade_revocation_survives_runtime_restart() {
             .expect("quarentena L10 pós-restart deve revogar AuthorityToken em cascata");
         assert!(ack.quarantine_active);
         assert!(
-            restarted.active_seam_s7_authorities().is_empty(),
+            restarted
+                .active_seam_s7_authorities()
+                .expect("listar autoridades Seam S7 ativas")
+                .is_empty(),
             "lista de autoridades Seam S7 deve ficar vazia após revogação em cascata"
         );
     }
@@ -5645,7 +5673,10 @@ async fn test_seam_s7_cascade_revocation_survives_runtime_restart() {
         let restarted_again = FederationCoordinator::try_new_production(cfg, None)
             .expect("try_new_production no segundo restart deve abrir WAL Seam S7");
         assert!(
-            restarted_again.active_seam_s7_authorities().is_empty(),
+            restarted_again
+                .active_seam_s7_authorities()
+                .expect("listar autoridades Seam S7 ativas")
+                .is_empty(),
             "após revogação persistida e novo restart, lista de autoridades Seam S7 deve permanecer vazia"
         );
     }
@@ -5775,7 +5806,13 @@ async fn cascade_revoke_seam_s7_enforces_parallel_sla_budget_and_fails_closed_on
             .record_published(make_published_authority(seed))
             .expect("seed active Seam S7 token in WAL");
     }
-    assert_eq!(coord_ok.active_seam_s7_authorities().len(), 4);
+    assert_eq!(
+        coord_ok
+            .active_seam_s7_authorities()
+            .expect("listar autoridades Seam S7 ativas")
+            .len(),
+        4
+    );
 
     let started = Instant::now();
     let revoked_txs = coord_ok
@@ -5796,7 +5833,10 @@ async fn cascade_revoke_seam_s7_enforces_parallel_sla_budget_and_fails_closed_on
         wall_elapsed
     );
     assert!(
-        coord_ok.active_seam_s7_authorities().is_empty(),
+        coord_ok
+            .active_seam_s7_authorities()
+            .expect("listar autoridades Seam S7 ativas")
+            .is_empty(),
         "all 4 active Seam S7 tokens must be persisted as revoked in WAL"
     );
     let audit_ok_contents = std::fs::read_to_string(&audit_path_ok).unwrap();
@@ -5871,7 +5911,9 @@ async fn cascade_revoke_seam_s7_enforces_parallel_sla_budget_and_fails_closed_on
     }
     assert_eq!(timeout_err.error_code(), "SEAM_S7_REVOCATION_SLA_EXCEEDED");
 
-    let remaining_active = coord_timeout.active_seam_s7_authorities();
+    let remaining_active = coord_timeout
+        .active_seam_s7_authorities()
+        .expect("listar autoridades Seam S7 ativas");
     assert!(
         remaining_active
             .iter()
@@ -6624,4 +6666,292 @@ async fn test_cascade_revocation_sla_percentiles_f01_export_and_fail_closed_thre
         .unwrap();
     assert!(fed_breach_json.contains("\"profile\":\"federated\""));
     assert!(fed_breach_json.contains("\"within_sla\":false"));
+}
+
+#[tokio::test]
+async fn cascade_revoke_seam_s7_fails_closed_when_authority_store_errors() {
+    use arkhe_runtime::{
+        emergent_aggregator::NdjsonCorrelatedAuditSink,
+        federation::{PublishedSeamS7Authority, SeamS7AuthorityStore, SeamS7AuthorityStoreError},
+    };
+
+    struct CorruptedSeamS7AuthorityStore;
+
+    impl SeamS7AuthorityStore for CorruptedSeamS7AuthorityStore {
+        fn record_published(
+            &self,
+            _authority: PublishedSeamS7Authority,
+        ) -> Result<(), SeamS7AuthorityStoreError> {
+            Ok(())
+        }
+
+        fn record_revoked(
+            &self,
+            _token_id: &str,
+            _revoked_at_unix: i64,
+            _tx_hash: &str,
+        ) -> Result<(), SeamS7AuthorityStoreError> {
+            Ok(())
+        }
+
+        fn list_active(&self) -> Result<Vec<PublishedSeamS7Authority>, SeamS7AuthorityStoreError> {
+            Err(SeamS7AuthorityStoreError::CorruptedWal(
+                "falha simulada de WAL Seam S7 corrompido".into(),
+            ))
+        }
+
+        fn prune_expired(&self, _now_unix: u64) -> Result<usize, SeamS7AuthorityStoreError> {
+            Ok(0)
+        }
+    }
+
+    let (base_cfg, _gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+    let audit_path = std::env::temp_dir().join(format!(
+        "arkhe-seam-s7-store-error-{}-{}.ndjson",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::remove_file(&audit_path);
+
+    let mut cfg = base_cfg;
+    cfg.correlated_audit_path = Some(audit_path.clone());
+    let audit_sink = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path.clone()).unwrap());
+
+    let coordinator = FederationCoordinator::try_new(cfg)
+        .unwrap()
+        .with_audit_sink(audit_sink)
+        .with_seam_s7_authority_store(Arc::new(CorruptedSeamS7AuthorityStore));
+
+    let list_err = coordinator
+        .active_seam_s7_authorities()
+        .expect_err("active_seam_s7_authorities() deve falhar fechado quando o store retorna erro");
+    assert!(
+        matches!(list_err, FederationError::SeamS7RevocationFailed { .. }),
+        "esperado SeamS7RevocationFailed em active_seam_s7_authorities(), obtido: {list_err:?}"
+    );
+
+    let cascade_err = coordinator
+        .cascade_revoke_seam_s7_authorities(
+            "corr-store-err-cascade",
+            [0xAA; 32],
+            "l10_store_corruption_test",
+        )
+        .await
+        .expect_err(
+            "cascade_revoke_seam_s7_authorities() deve falhar fechado quando list_active() falha",
+        );
+    assert!(
+        matches!(cascade_err, FederationError::SeamS7RevocationFailed { .. }),
+        "esperado SeamS7RevocationFailed em cascade_revoke_seam_s7_authorities(), obtido: {cascade_err:?}"
+    );
+    assert_eq!(cascade_err.error_code(), "SEAM_S7_REVOCATION_FAILED");
+
+    let l9_err = coordinator
+        .revoke_l9_authority([0xBB; 32], "l9_store_corruption_test")
+        .await
+        .expect_err("revoke_l9_authority() deve falhar fechado quando list_active() falha");
+    assert!(
+        matches!(l9_err, FederationError::SeamS7RevocationFailed { .. }),
+        "esperado SeamS7RevocationFailed em revoke_l9_authority(), obtido: {l9_err:?}"
+    );
+    assert_eq!(l9_err.error_code(), "SEAM_S7_REVOCATION_FAILED");
+
+    let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(
+        audit_contents.contains("seam_s7_cascade_revocation"),
+        "auditoria correlacionada deve registrar falha em seam_s7_cascade_revocation: {audit_contents}"
+    );
+    assert!(
+        audit_contents.contains("seam_s7_l9_revocation"),
+        "auditoria correlacionada deve registrar falha em seam_s7_l9_revocation: {audit_contents}"
+    );
+    assert!(
+        audit_contents.contains("SEAM_S7_REVOCATION_FAILED"),
+        "auditoria correlacionada deve registrar código SEAM_S7_REVOCATION_FAILED: {audit_contents}"
+    );
+
+    let _ = std::fs::remove_file(&audit_path);
+    let _ = std::fs::remove_file(
+        arkhe_runtime::federation::derive_seam_s7_authority_wal_path(&audit_path),
+    );
+    let _ = std::fs::remove_file(arkhe_runtime::federation::derive_quarantine_ledger_path(
+        &audit_path,
+    ));
+}
+
+#[test]
+fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
+    use arkhe_lease_distributor::{OnChainOperationalContext, OnChainOperationalEnvelope};
+    use arkhe_runtime::federation::{
+        quarantine_operation_id_hex, EffectLedgerState, PublishedSeamS7Authority,
+        QuarantineLedgerEntry, QuarantineLedgerError, QuarantineOrderSnapshot,
+        SeamS7AuthorityStoreError, SeamS7AuthorityWalRecord, WalQuarantineLedgerStore,
+        WalSeamS7AuthorityStore,
+    };
+
+    let sample_authority = PublishedSeamS7Authority {
+        token_id: "tok-wal-deny-1".into(),
+        proposal_hash: [0x11; 32],
+        model_id: [0x22; 32],
+        message_hash: [0x33; 32],
+        signer_key: [0x44; 32],
+        commit_certificate_digest: [0x55; 32],
+        expires_at: 1_900_000_000,
+        prereg_refutation_hash: [0x66; 32],
+        envelope: OnChainOperationalEnvelope {
+            model_id: [0x22; 32],
+            chain_id: 421_614,
+            max_latency_ms: 250,
+            hardware_profile_hash: [0x77; 32],
+        },
+        tx_hash: "0x01".into(),
+    };
+
+    // 1. Campo desconhecido dentro de `authority` no WAL Seam S7 deve falhar fechado.
+    let mut s7_unknown_authority = serde_json::to_value(SeamS7AuthorityWalRecord::Published {
+        authority: sample_authority.clone(),
+    })
+    .unwrap();
+    s7_unknown_authority["authority"]
+        .as_object_mut()
+        .unwrap()
+        .insert(
+            "unexpected_authority_field".into(),
+            serde_json::json!("tamper"),
+        );
+    let s7_path_1 = std::env::temp_dir().join(format!(
+        "arkhe-s7-unknown-authority-{}-{}.seam_s7.wal.ndjson",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&s7_path_1, format!("{s7_unknown_authority}\n")).unwrap();
+    let err_1 = WalSeamS7AuthorityStore::open(s7_path_1.clone())
+        .err()
+        .expect("campo desconhecido em authority deve falhar fechado no replay do WAL Seam S7");
+    assert!(
+        matches!(err_1, SeamS7AuthorityStoreError::CorruptedWal(_)),
+        "esperado CorruptedWal para authority com campo desconhecido, obtido: {err_1:?}"
+    );
+    let _ = std::fs::remove_file(&s7_path_1);
+
+    // 2. Campo desconhecido dentro de `authority.envelope` no WAL Seam S7 deve falhar fechado.
+    let mut s7_unknown_envelope = serde_json::to_value(SeamS7AuthorityWalRecord::Published {
+        authority: sample_authority,
+    })
+    .unwrap();
+    s7_unknown_envelope["authority"]["envelope"]
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_envelope_field".into(), serde_json::json!(42));
+    let s7_path_2 = std::env::temp_dir().join(format!(
+        "arkhe-s7-unknown-envelope-{}-{}.seam_s7.wal.ndjson",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&s7_path_2, format!("{s7_unknown_envelope}\n")).unwrap();
+    let err_2 = WalSeamS7AuthorityStore::open(s7_path_2.clone())
+        .err()
+        .expect(
+            "campo desconhecido em authority.envelope deve falhar fechado no replay do WAL Seam S7",
+        );
+    assert!(
+        matches!(err_2, SeamS7AuthorityStoreError::CorruptedWal(_)),
+        "esperado CorruptedWal para authority.envelope com campo desconhecido, obtido: {err_2:?}"
+    );
+    let _ = std::fs::remove_file(&s7_path_2);
+
+    // 3. Campo desconhecido dentro de `entry` no WAL de quarentena L10 deve falhar fechado.
+    let order_id = "q-wal-deny-001".to_string();
+    let sample_entry = QuarantineLedgerEntry {
+        order_id: order_id.clone(),
+        operation_id: quarantine_operation_id_hex(&order_id),
+        state: EffectLedgerState::Prepare,
+        fence: 1,
+        pending_peer_hub_ids: vec!["hub-eu-west".into()],
+        acked_peer_hub_ids: Vec::new(),
+        order: QuarantineOrderSnapshot {
+            protocol_version: "arkhe.federation.v1".into(),
+            order_id,
+            issuer_hub_id: "hub-us-east".into(),
+            region_id: "us-east-1".into(),
+            reason: "deny_unknown_fields_test".into(),
+            coherence_score_e6: 100_000,
+            threshold_e6: 750_000,
+            issued_at_unix: 1_700_000_000,
+            expires_at_unix: 1_700_000_300,
+            canonical_digest_hex: "aa".repeat(32),
+            signer_public_key_hex: "bb".repeat(32),
+            signature_hex: "cc".repeat(64),
+            ood_hold_state: 0,
+        },
+        receipt_digest: None,
+        reason: None,
+        updated_at_unix: 1_700_000_000,
+    };
+
+    let mut q_unknown_entry = serde_json::json!({
+        "kind": "prepare",
+        "entry": serde_json::to_value(&sample_entry).unwrap(),
+    });
+    q_unknown_entry["entry"]
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_entry_field".into(), serde_json::json!(true));
+    let q_path_1 = std::env::temp_dir().join(format!(
+        "arkhe-quarantine-unknown-entry-{}-{}.quarantine.wal.ndjson",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&q_path_1, format!("{q_unknown_entry}\n")).unwrap();
+    let q_err_1 = WalQuarantineLedgerStore::open(q_path_1.clone())
+        .err()
+        .expect("campo desconhecido em entry deve falhar fechado no replay do WAL de quarentena");
+    assert!(
+        matches!(q_err_1, QuarantineLedgerError::CorruptedWal(_)),
+        "esperado CorruptedWal para entry com campo desconhecido, obtido: {q_err_1:?}"
+    );
+    let _ = std::fs::remove_file(&q_path_1);
+
+    // 4. Campo desconhecido dentro de `entry.order` no WAL de quarentena L10 deve falhar fechado.
+    let mut q_unknown_order = serde_json::json!({
+        "kind": "prepare",
+        "entry": serde_json::to_value(&sample_entry).unwrap(),
+    });
+    q_unknown_order["entry"]["order"]
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_order_field".into(), serde_json::json!("tamper"));
+    let q_path_2 = std::env::temp_dir().join(format!(
+        "arkhe-quarantine-unknown-order-{}-{}.quarantine.wal.ndjson",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&q_path_2, format!("{q_unknown_order}\n")).unwrap();
+    let q_err_2 = WalQuarantineLedgerStore::open(q_path_2.clone())
+        .err()
+        .expect(
+            "campo desconhecido em entry.order deve falhar fechado no replay do WAL de quarentena",
+        );
+    assert!(
+        matches!(q_err_2, QuarantineLedgerError::CorruptedWal(_)),
+        "esperado CorruptedWal para entry.order com campo desconhecido, obtido: {q_err_2:?}"
+    );
+    let _ = std::fs::remove_file(&q_path_2);
+
+    // 5. Campo desconhecido em OnChainOperationalContext também deve falhar fechado.
+    let mut ctx_val = serde_json::to_value(OnChainOperationalContext {
+        model_id: [0x22; 32],
+        chain_id: 421_614,
+        observed_latency_ms: 120,
+        hardware_profile_hash: [0x77; 32],
+    })
+    .unwrap();
+    ctx_val
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_context_field".into(), serde_json::json!(1));
+    assert!(
+        serde_json::from_value::<OnChainOperationalContext>(ctx_val).is_err(),
+        "OnChainOperationalContext deve rejeitar campo desconhecido"
+    );
 }

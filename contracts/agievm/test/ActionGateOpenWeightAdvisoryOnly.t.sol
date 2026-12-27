@@ -3,12 +3,16 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {ActionGate} from "../src/ActionGate.sol";
+import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
+import {BitLlmReceiptValidator} from "../src/BitLlmReceiptValidator.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
+import {IBitLlmReceiptValidator} from "../src/IBitLlmReceiptValidator.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IModelVersionPromotionTarget} from "../src/IModelVersionPromotionTarget.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title ActionGateOpenWeightAdvisoryOnlyTest
@@ -269,69 +273,235 @@ contract ActionGateOpenWeightAdvisoryOnlyTest is Test {
         assertEq(registry.activeModelId(), modelId);
     }
 
-    /// @notice Teste consumidor: `setOpenWeightSpec` rejeita `weightsHash == 0`, exige
-    ///         `_openWeightBundleSpecs[modelId].configured == true` (com hash sincronizado)
-    ///         e bloqueia sobrescrita após binding.
-    function test_setOpenWeightSpec_reverts_without_bundle_or_on_overwrite() public {
-        registry.setModel(OPEN_WEIGHT_MODEL_ID, address(openWeightModel));
+    /// @notice Teste consumidor fail-closed: `ActionType.STATE_TRANSITION` de modelo open-weight
+    ///         registrado via `bindModelWeightsHash` sem prova V2 nem recibo BitLLM/TEE e âncora
+    ///         `WormGraphReceiptAnchor` deve falhar fechado (`REASON_AGENCY_THRESHOLD_DENIED` ou
+    ///         `MissingAttestedEvidentiaryAnchor`), aprovando apenas com recibo BitLLM/TEE ancorado.
+    function test_state_transition_open_weight_without_tee_or_anchor_reverts_fail_closed() public {
+        bytes32 openModelId = keccak256("open-weight-state-transition-v1");
+        bytes32 canonicalWeights = sha256("open-weight-state-transition-weights-v1");
+        bytes32 skillId = keccak256("skill.openweight.state-transition.v1");
+        bytes32 skillHash = sha256("skill-manifest-openweight-state-transition-v1");
+        bytes32 actionScope = keccak256("scope:openweight:state-transition:v1");
 
-        // 1. Rejeita weightsHash == 0.
+        registry.setModel(openModelId, address(openWeightModel));
+        registry.bindModelWeightsHash(openModelId, canonicalWeights);
+
+        AegisPolicyRegistry policyReg = new AegisPolicyRegistry();
+        address skillGov = address(0x607E);
+        policyReg.setGovernance(skillGov);
+        vm.prank(skillGov);
+        policyReg.pinSkill(skillId, skillHash);
+        gate.setPolicyRegistry(policyReg);
+
+        assertEq(
+            uint256(gate.classifyAgencyThreshold(ActionGate.ActionType.STATE_TRANSITION)),
+            uint256(ActionGate.AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE)
+        );
+
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        ActionGate.ActionRequestV2 memory req;
+        req.proposalHash = PROPOSAL_HASH_1;
+        req.modelId = openModelId;
+        req.nonce = 1;
+        req.prompt = PROMPT;
+        req.pubkey = pubkey;
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = gate.CAP_SKILL_PIN();
+        req.skillId = skillId;
+        req.skillHash = skillHash;
+        req.actionType = ActionGate.ActionType.STATE_TRANSITION;
+        req.actionScope = actionScope;
+        req.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
+        req.signature = _signRequestV2(req);
+
+        // 1. Sem CAP_PROOF_ENVELOPE/CAP_DUAL_FACTOR_BN254_TEE e sem recibo BitLLM/âncora:
+        //    rejeita fail-closed com REASON_AGENCY_THRESHOLD_DENIED e zero chamadas a chat().
+        vm.expectCall(address(openWeightModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory resDenied = gate.executeRequestV2(req);
+        assertFalse(resDenied.approved);
+        assertEq(resDenied.reasonCode, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED);
+        assertEq(resDenied.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 2. Com BitLlmReceiptValidator configurado, mas sem WormGraphReceiptAnchor:
+        //    STATE_TRANSITION com recibo BitLLM deve reverter com MissingAttestedEvidentiaryAnchor.
+        BitLlmReceiptValidator bitLlmValidator = new BitLlmReceiptValidator();
+        gate.setBitLlmReceiptValidator(bitLlmValidator);
+
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory validReceipt =
+            _buildBitLlmReceipt(bitLlmValidator, PROPOSAL_HASH_1, openModelId, canonicalWeights);
+
+        vm.expectRevert(ActionGate.MissingAttestedEvidentiaryAnchor.selector);
+        gate.executeRequestV2WithBitLlmReceipt(req, validReceipt);
+
+        // 3. Com WormGraphReceiptAnchor e BitLlmReceiptValidator configurados, mas sem recibo BitLLM nem prova V2:
+        //    STATE_TRANSITION em executeRequestV2 deve reverter com MissingAttestedEvidentiaryAnchor.
+        WormGraphReceiptAnchor anchor = new WormGraphReceiptAnchor(address(gate));
+        gate.setReceiptAnchor(anchor);
+
+        vm.expectRevert(ActionGate.MissingAttestedEvidentiaryAnchor.selector);
+        gate.executeRequestV2(req);
+        assertEq(gate.lastNonce(signerKey), 0);
+        assertEq(anchor.sequence(), 0);
+
+        // 4. Controle positivo: STATE_TRANSITION com recibo BitLLM/TEE válido + WormGraphReceiptAnchor aprova e ancora.
+        ActionGate.GateResult memory resOk = gate.executeRequestV2WithBitLlmReceipt(req, validReceipt);
+        assertTrue(resOk.approved);
+        assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
+        assertTrue(resOk.receiptHash != bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 1);
+        assertEq(anchor.sequence(), 1);
+
+        (
+            bytes32 anchoredReceiptHash,
+            bytes32 anchoredWeights,
+            bytes32 anchoredTeeQuote,
+            bytes32 anchoredPolicy,
+            uint64 anchoredSeq,
+            bytes32 anchoredMmrRoot
+        ) = gate.receiptEvidentiaryAnchoring(resOk.receiptHash);
+        assertEq(anchoredReceiptHash, resOk.receiptHash);
+        assertEq(anchoredWeights, canonicalWeights);
+        assertEq(anchoredTeeQuote, validReceipt.teeQuoteHash);
+        assertEq(anchoredPolicy, validReceipt.microkernelPolicyHash);
+        assertEq(anchoredSeq, 1);
+        assertTrue(anchoredMmrRoot != bytes32(0));
+    }
+
+    function _buildBitLlmReceipt(
+        BitLlmReceiptValidator bitLlmValidator,
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 weightsClaim
+    ) internal pure returns (IBitLlmReceiptValidator.BitLlmInferenceReceipt memory receipt) {
+        uint256 clientPk = 0xC11E17;
+        uint256 serverPk = 0x5E20E2;
+        address clientSigner = vm.addr(clientPk);
+        address serverSigner = vm.addr(serverPk);
+        bytes memory responseBytes = bytes("state-transition-open-weight-attested");
+        bytes32 responseSha = sha256(responseBytes);
+        uint64 promptTokens = 80;
+        uint64 completionTokens = 20;
+        uint64 accountedTokens = uint64((uint256(promptTokens) / 4) + uint256(completionTokens));
+        bytes32 teeQuoteHash = keccak256("bitllm-state-transition-tee-quote-v1");
+        bytes32 microkernelPolicyHash = keccak256("bitllm-state-transition-policy-v1");
+        bytes32 digest = bitLlmValidator.computeReceiptDigest(
+            proposalHash,
+            modelId,
+            weightsClaim,
+            responseSha,
+            promptTokens,
+            completionTokens,
+            accountedTokens,
+            clientSigner,
+            serverSigner,
+            teeQuoteHash,
+            microkernelPolicyHash
+        );
+        (uint8 cv, bytes32 cr, bytes32 cs) = vm.sign(clientPk, digest);
+        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(serverPk, digest);
+
+        receipt = IBitLlmReceiptValidator.BitLlmInferenceReceipt({
+            weights: weightsClaim,
+            responseBytes: responseBytes,
+            responseSha256: responseSha,
+            promptTokens: promptTokens,
+            completionTokens: completionTokens,
+            accountedTokens: accountedTokens,
+            clientSigner: clientSigner,
+            serverSigner: serverSigner,
+            clientSig: abi.encodePacked(cr, cs, cv),
+            serverSig: abi.encodePacked(sr, ss, sv),
+            teeQuoteHash: teeQuoteHash,
+            microkernelPolicyHash: microkernelPolicyHash
+        });
+    }
+
+    /// @notice Guardrail OW-G1 (fonte única imutável): rejeita sobrescrita via `setOpenWeightSpec`,
+    ///         rejeita `weightsHash == 0` / `provenanceHash == 0`, deriva `openWeightSpec()` diretamente
+    ///         de `_openWeightBundleSpecs` + `_modelWeightsHashes` e exige
+    ///         `requiresProvenanceAndIntegrityOnActivate(modelId) == true` por padrão para modelos
+    ///         open-weight ou com `weightsHash != 0`.
+    function test_ow_g1_cannot_overwrite_or_zero_provenance_via_setOpenWeightSpec() public {
+        bytes32 legacyModelId = keccak256("ow-g1-legacy-adapter-model-v1");
+        registry.setModel(legacyModelId, address(openWeightModel));
+
+        // 1. setOpenWeightSpec rejeita weightsHash == 0 (fail-closed).
         vm.expectRevert(ModelRegistry.InvalidWeightsHash.selector);
+        registry.setOpenWeightSpec(legacyModelId, true, ModelRegistry.AllowedInterface.EPISTEMIC_ONLY, bytes32(0));
+
+        // 2. setOpenWeightSpec rejeita elevar open-weight para INFRASTRUCTURAL_WITH_TEE.
+        vm.expectRevert(IModelVersionPromotionTarget.OpenWeightRequiresAdvisoryOnly.selector);
         registry.setOpenWeightSpec(
-            OPEN_WEIGHT_MODEL_ID, true, ModelRegistry.AllowedInterface.EPISTEMIC_ONLY, bytes32(0)
+            legacyModelId, true, ModelRegistry.AllowedInterface.INFRASTRUCTURAL_WITH_TEE, INTEGRITY_HASH
         );
 
-        // 2. Rejeita quando _openWeightBundleSpecs[modelId].configured == false.
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                IModelVersionPromotionTarget.OpenWeightBundleRequired.selector, OPEN_WEIGHT_MODEL_ID
-            )
-        );
-        registry.setOpenWeightSpec(
-            OPEN_WEIGHT_MODEL_ID, true, ModelRegistry.AllowedInterface.EPISTEMIC_ONLY, INTEGRITY_HASH
-        );
-
-        // 3. Após vincular OpenWeightBundleSpec, weightsHash divergente falha fechado.
+        // 3. bindOpenWeightBundleSpec rejeita provenanceHash == 0 e integrityHash == 0.
+        vm.expectRevert(IModelVersionPromotionTarget.InvalidProvenanceHash.selector);
         registry.bindOpenWeightBundleSpec(
-            OPEN_WEIGHT_MODEL_ID,
-            PROVENANCE_HASH,
-            INTEGRITY_HASH,
-            IModelVersionPromotionTarget.AgencyThreshold.ADVISORY_ONLY,
-            true
+            legacyModelId, bytes32(0), INTEGRITY_HASH, IModelVersionPromotionTarget.AgencyThreshold.ADVISORY_ONLY, true
         );
-        bytes32 mismatchedWeights = keccak256("sha256:mismatched-weights-hash");
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                ModelRegistry.ModelWeightsHashMismatch.selector,
-                OPEN_WEIGHT_MODEL_ID,
-                INTEGRITY_HASH,
-                mismatchedWeights
-            )
-        );
-        registry.setOpenWeightSpec(
-            OPEN_WEIGHT_MODEL_ID, true, ModelRegistry.AllowedInterface.EPISTEMIC_ONLY, mismatchedWeights
+        vm.expectRevert(IModelVersionPromotionTarget.InvalidIntegrityHash.selector);
+        registry.bindOpenWeightBundleSpec(
+            legacyModelId, PROVENANCE_HASH, bytes32(0), IModelVersionPromotionTarget.AgencyThreshold.ADVISORY_ONLY, true
         );
 
-        // 4. Binding válido sincronizado com o bundle sucede exatamente uma vez.
-        registry.setOpenWeightSpec(
-            OPEN_WEIGHT_MODEL_ID, true, ModelRegistry.AllowedInterface.EPISTEMIC_ONLY, INTEGRITY_HASH
-        );
-        ModelRegistry.OpenWeightSpec memory bound = registry.openWeightSpec(OPEN_WEIGHT_MODEL_ID);
-        assertTrue(bound.isOpenWeight);
-        assertEq(uint8(bound.allowedInterface), uint8(ModelRegistry.AllowedInterface.EPISTEMIC_ONLY));
-        assertEq(bound.weightsHash, INTEGRITY_HASH);
+        // 4. Vinculação inicial via adaptador estrito setOpenWeightSpec popula fonte única + weightsHash.
+        registry.setOpenWeightSpec(legacyModelId, true, ModelRegistry.AllowedInterface.EPISTEMIC_ONLY, INTEGRITY_HASH);
+        assertEq(registry.modelWeightsHash(legacyModelId), INTEGRITY_HASH);
+        assertTrue(registry.isOpenWeightAdvisoryOnly(legacyModelId));
+        assertTrue(registry.requiresProvenanceAndIntegrityOnActivate(legacyModelId));
 
-        // 5. Tentativa de sobrescrita após binding falha fechado com OpenWeightSpecAlreadyBound.
+        ModelRegistry.OpenWeightSpec memory derived = registry.openWeightSpec(legacyModelId);
+        assertTrue(derived.isOpenWeight);
+        assertEq(uint8(derived.allowedInterface), uint8(ModelRegistry.AllowedInterface.EPISTEMIC_ONLY));
+        assertEq(derived.weightsHash, INTEGRITY_HASH);
+
+        IModelVersionPromotionTarget.OpenWeightBundleSpec memory bundle = registry.openWeightBundleSpec(legacyModelId);
+        assertTrue(bundle.configured);
+        assertTrue(bundle.provenanceHash != bytes32(0));
+        assertEq(bundle.integrityHash, INTEGRITY_HASH);
+
+        // 5. Qualquer tentativa de sobrescrever via setOpenWeightSpec reverte com OpenWeightSpecAlreadyBound.
         vm.expectRevert(
-            abi.encodeWithSelector(
-                IModelVersionPromotionTarget.OpenWeightSpecAlreadyBound.selector, OPEN_WEIGHT_MODEL_ID
-            )
+            abi.encodeWithSelector(IModelVersionPromotionTarget.OpenWeightSpecAlreadyBound.selector, legacyModelId)
         );
         registry.setOpenWeightSpec(
-            OPEN_WEIGHT_MODEL_ID,
-            false,
-            ModelRegistry.AllowedInterface.INFRASTRUCTURAL_WITH_TEE,
-            INTEGRITY_HASH
+            legacyModelId, false, ModelRegistry.AllowedInterface.INFRASTRUCTURAL_WITH_TEE, GATED_INTEGRITY_HASH
         );
+
+        // 6. Consumidor ActionGate bloqueia fail-closed efeito do modelo vinculado via setOpenWeightSpec.
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes memory sig = _signAction(PROPOSAL_HASH_1, legacyModelId, 1, PROMPT);
+        vm.expectCall(address(openWeightModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory res = gate.executeAction(
+            PROPOSAL_HASH_1,
+            legacyModelId,
+            1,
+            PROMPT,
+            sig,
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            safetyPlane.currentPolicyEpoch().epochId
+        );
+        assertFalse(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.REJECTED_OPEN_WEIGHT_ADVISORY_ONLY);
+
+        // 7. Modelo com weightsHash != 0 exige proveniência/integridade na ativação por padrão
+        //    mesmo sem setRequireProvenanceAndIntegrityOnActivate(true).
+        bytes32 preregHash = keccak256("ow-g1-default-activate-prereg");
+        bytes32 weightedModelId =
+            registry.registerModelVersion("arkhe-ow-weighted", "1.0.0", address(gatedModel), preregHash);
+        registry.bindModelWeightsHash(weightedModelId, GATED_INTEGRITY_HASH);
+        assertTrue(registry.requiresProvenanceAndIntegrityOnActivate(weightedModelId));
+        registry.setGateAdapter(address(this));
+
+        vm.expectRevert(
+            abi.encodeWithSelector(IModelVersionPromotionTarget.MissingProvenanceOrIntegrity.selector, weightedModelId)
+        );
+        registry.promote("arkhe-ow-weighted", "1.0.0");
     }
 }

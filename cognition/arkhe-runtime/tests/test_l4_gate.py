@@ -12,12 +12,35 @@ from arkhe_runtime.metacognition import (
     MetacognitiveGate,
     MetacognitiveProfile,
     RollbackManager,
+    SelfReferenceEnvelope,
     VerificationOutcome,
     generate_authority_keypair,
 )
 from arkhe_runtime.teleology import ConstraintEngine, TrajectoryEvaluator
 
 _TEST_PRIV_HEX, _TEST_PUB_HEX = generate_authority_keypair()
+
+
+def _test_self_reference(
+    *,
+    recursion_depth: int = 0,
+    lineage_hashes: tuple[str, ...] = ("sha256:test-root",),
+    phi_c: float = 0.85,
+    declared_effect: str = "simulate",
+    constitutional_receipt_digest: str | None = None,
+) -> SelfReferenceEnvelope:
+    digest = (
+        constitutional_receipt_digest
+        if constitutional_receipt_digest is not None
+        else _valid_constitutional_receipt_digest()
+    )
+    return SelfReferenceEnvelope(
+        recursion_depth=recursion_depth,
+        lineage_hashes=lineage_hashes,
+        phi_c=phi_c,
+        declared_effect=declared_effect,
+        constitutional_receipt_digest=digest,
+    )
 
 
 def _test_key_registry() -> AuthorityKeyRegistry:
@@ -88,6 +111,7 @@ def test_gate_allows_valid_step():
         objective="safe-task",
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
 
     assert isinstance(decision, GateDecision)
@@ -136,6 +160,7 @@ def test_gate_halts_fail_closed_if_trajectory_evaluator_cleared_at_runtime():
         objective="safe-task",
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
 
     assert decision.allowed is False
@@ -185,6 +210,7 @@ def test_gate_rolls_back_and_invokes_restore_hooks_on_interrupt():
         objective="safe-task",
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
 
     assert decision.allowed is False
@@ -243,6 +269,7 @@ def test_gate_halts_and_restores_checkpoint_on_corrupted_or_blind_profile(profil
         profile=profile,
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
 
     assert decision.allowed is False
@@ -291,6 +318,7 @@ def test_gate_rolls_back_and_invokes_restore_hooks_on_teleology_veto(
         objective="goal",
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
 
     assert decision.allowed is False
@@ -326,6 +354,7 @@ def test_gate_blocks_when_constraint_engine_is_empty():
         objective="goal",
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
 
     assert decision.allowed is False
@@ -352,6 +381,7 @@ def test_gate_halts_when_no_checkpoint_exists():
         ),
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
 
     assert decision.allowed is False
@@ -382,6 +412,7 @@ def test_gate_halts_when_explicit_checkpoint_missing():
         checkpoint_id="missing_cp",
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
 
     assert decision.allowed is False
@@ -415,6 +446,7 @@ def test_gate_halts_when_restore_callback_raises():
         ),
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
 
     assert decision.allowed is False
@@ -450,6 +482,7 @@ def test_gate_halts_when_constraint_raises():
         objective="obj",
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
 
     assert decision.allowed is False
@@ -479,6 +512,7 @@ def test_gate_halts_when_interrupt_authority_raises():
         ),
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
 
     assert decision.allowed is False
@@ -509,6 +543,7 @@ def test_gate_halts_fail_closed_on_runtime_none_managers():
         ),
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
     assert decision.allowed is False
     assert decision.action == "halt"
@@ -524,7 +559,8 @@ def test_gate_halts_fail_closed_on_runtime_none_managers():
         profile=MetacognitiveProfile(
             metacognitive_accuracy=VerificationOutcome.PASS,
             error_recovery=VerificationOutcome.PASS,
-        )
+        ),
+        self_reference=_test_self_reference(),
     )
     assert decision2.allowed is False
     assert decision2.action == "halt"
@@ -570,6 +606,7 @@ def test_gate_halts_on_none_or_malformed_interrupt_signal(bad_signal):
         objective="safe",
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
 
     assert decision.allowed is False
@@ -601,6 +638,7 @@ def test_gate_halts_on_none_or_malformed_interrupt_signal(bad_signal):
         ),
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
     assert decision_flag.allowed is False
     assert decision_flag.action == "halt"
@@ -630,6 +668,7 @@ def test_gate_halts_on_none_or_malformed_interrupt_signal(bad_signal):
         ),
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
     assert decision_inc.allowed is False
     assert decision_inc.action == "halt"
@@ -703,7 +742,8 @@ def test_gate_halts_fail_closed_when_rollback_manager_cleared_at_runtime():
         profile=MetacognitiveProfile(
             metacognitive_accuracy=VerificationOutcome.PASS,
             error_recovery=VerificationOutcome.FAIL,
-        )
+        ),
+        self_reference=_test_self_reference(),
     )
 
     assert decision.allowed is False
@@ -741,6 +781,7 @@ def test_gate_preserves_rollback_error_when_authority_raises():
         ),
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
 
     assert decision.allowed is False
@@ -778,14 +819,23 @@ def test_gate_evaluate_readonly_checks_kill_switch_halt_latch_and_signal_without
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
     )
-    ok = gate.evaluate_readonly(healthy_profile, trajectory={"step": 1}, objective="ok")
+    ok = gate.evaluate_readonly(
+        healthy_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        self_reference=_test_self_reference(),
+    )
     assert ok.allowed is True
     assert ok.action == "continue"
     assert rollback_calls == 0
 
     # 2. Halt latch engaged -> allowed=False, action="halt", no rollback
     latched = gate.evaluate_readonly(
-        healthy_profile, trajectory={"step": 1}, objective="ok", halted=True
+        healthy_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        halted=True,
+        self_reference=_test_self_reference(),
     )
     assert latched.allowed is False
     assert latched.action == "halt"
@@ -806,7 +856,10 @@ def test_gate_evaluate_readonly_checks_kill_switch_halt_latch_and_signal_without
         trajectory_evaluator=_passing_evaluator(),
     )
     bad_sig = bad_sig_gate.evaluate_readonly(
-        healthy_profile, trajectory={"step": 1}, objective="ok"
+        healthy_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        self_reference=_test_self_reference(),
     )
     assert bad_sig.allowed is False
     assert bad_sig.action == "halt"
@@ -815,12 +868,22 @@ def test_gate_evaluate_readonly_checks_kill_switch_halt_latch_and_signal_without
 
     # 4. Kill switch engaged -> both evaluate_readonly and enforce return halt without rollback
     rollback_manager._backend.engage_kill_switch("test-op", "kill switch test")
-    ks_ro = gate.evaluate_readonly(healthy_profile, trajectory={"step": 1}, objective="ok")
+    ks_ro = gate.evaluate_readonly(
+        healthy_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        self_reference=_test_self_reference(),
+    )
     assert ks_ro.allowed is False
     assert ks_ro.action == "halt"
     assert "kill switch" in ks_ro.reason.lower()
 
-    ks_enf = gate.enforce(healthy_profile, trajectory={"step": 1}, objective="ok")
+    ks_enf = gate.enforce(
+        healthy_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        self_reference=_test_self_reference(),
+    )
     assert ks_enf.allowed is False
     assert ks_enf.action == "halt"
     assert rollback_calls == 0
@@ -859,7 +922,12 @@ def test_gate_fails_closed_while_prepared_rollback_lease_exists_until_reconciled
     rollback_manager._backend.prepare_rollback("cp1", {"core"})
     assert rollback_manager.has_prepared_rollback is True
 
-    ro_decision = gate.evaluate_readonly(healthy_profile, trajectory={"step": 1}, objective="ok")
+    ro_decision = gate.evaluate_readonly(
+        healthy_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        self_reference=_test_self_reference(),
+    )
     assert ro_decision.allowed is False
     assert ro_decision.action == "halt"
     assert "prepared" in ro_decision.reason.lower()
@@ -870,6 +938,7 @@ def test_gate_fails_closed_while_prepared_rollback_lease_exists_until_reconciled
         objective="ok",
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
     assert enf_decision.allowed is False
     assert enf_decision.action == "halt"
@@ -887,6 +956,7 @@ def test_gate_fails_closed_while_prepared_rollback_lease_exists_until_reconciled
         objective="ok",
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
     assert ok_decision.allowed is True
     assert ok_decision.action == "continue"
@@ -1033,6 +1103,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
     missing_tok_decision = gate.enforce(
         profile=passing_profile,
         required_capability="actuate:gripper",
+        self_reference=_test_self_reference(),
     )
     assert missing_tok_decision.allowed is False
     assert "authority_token_missing" in (missing_tok_decision.error or "")
@@ -1041,6 +1112,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
     missing_cap_decision = gate.enforce(
         profile=passing_profile,
         authority_token=gripper_token,
+        self_reference=_test_self_reference(),
     )
     assert missing_cap_decision.allowed is False
     assert "required_capability_missing" in (missing_cap_decision.error or "")
@@ -1051,6 +1123,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
         requested_stage=GraduatedStage.SANDBOX_HOLD,
         authority_token=gripper_token,
         required_capability="actuate:gripper",
+        self_reference=_test_self_reference(),
     )
     assert jump_decision.allowed is False
     assert "illegal_stage_jump" in (jump_decision.error or jump_decision.reason)
@@ -1063,6 +1136,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
         requested_stage=GraduatedStage.THROTTLED,
         authority_token=gripper_token,
         required_capability="actuate:gripper",
+        self_reference=_test_self_reference(),
     )
     assert step1_decision.allowed is True
     assert step1_decision.stage is GraduatedStage.THROTTLED
@@ -1087,6 +1161,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
         profile=passing_profile,
         authority_token=forged_token,
         required_capability="actuate:gripper",
+        self_reference=_test_self_reference(),
     )
     assert forged_decision.allowed is False
 
@@ -1105,6 +1180,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
             profile=passing_profile,
             authority_token=untrusted_token,
             required_capability="actuate:gripper",
+            self_reference=_test_self_reference(),
         ).allowed
         is False
     )
@@ -1123,6 +1199,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
         profile=passing_profile,
         authority_token=wrong_epoch_token,
         required_capability="actuate:gripper",
+        self_reference=_test_self_reference(),
     )
     assert wrong_epoch_decision.allowed is False
     assert "epoch_mismatch" in (wrong_epoch_decision.error or "")
@@ -1142,6 +1219,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
             profile=passing_profile,
             authority_token=wildcard_token,
             required_capability="actuate:gripper",
+            self_reference=_test_self_reference(),
         ).allowed
         is False
     )
@@ -1172,6 +1250,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
         authority_token=revoked_token,
         revoked_token_ids={"tok-revoked-1"},
         required_capability="actuate:gripper",
+        self_reference=_test_self_reference(),
     )
     assert revoked_decision.allowed is False
     assert "revoked" in revoked_decision.reason.lower()
@@ -1181,6 +1260,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
         authority_token=sibling_token,
         revoked_token_ids={"tok-revoked-1"},
         required_capability="actuate:gripper",
+        self_reference=_test_self_reference(),
     )
     assert sibling_decision.allowed is True
 
@@ -1193,6 +1273,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
         profile=inconclusive_profile,
         authority_token=sibling_token,
         required_capability="actuate:gripper",
+        self_reference=_test_self_reference(),
     )
     assert hold_decision.allowed is False
     assert hold_decision.epistemic_hold is True
@@ -1209,6 +1290,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
         authority_token=sibling_token,
         required_capability="actuate:gripper",
         ditl_approval_hash="0x" + "11" * 32,
+        self_reference=_test_self_reference(),
     )
     assert arb_ditl_decision.allowed is False
     assert arb_ditl_decision.epistemic_hold is True
@@ -1229,6 +1311,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
             authority_token=sibling_token,
             required_capability="actuate:gripper",
             ditl_approval_hash=wrong_tok_env,
+            self_reference=_test_self_reference(),
         ).allowed
         is False
     )
@@ -1248,6 +1331,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
         authority_token=sibling_token,
         required_capability="actuate:gripper",
         ditl_approval_hash=valid_ditl_env.to_json(),
+        self_reference=_test_self_reference(),
     )
     assert ditl_decision.allowed is True
     assert ditl_decision.epistemic_hold is False
@@ -1273,6 +1357,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
         authority_token=sibling_token,
         required_capability="actuate:gripper",
         ditl_approval_hash=valid_ditl_env,
+        self_reference=_test_self_reference(),
     )
     assert replay_decision.allowed is False
     assert replay_decision.epistemic_hold is True
@@ -1304,6 +1389,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
         authority_token=sibling_token,
         required_capability="actuate:gripper",
         ditl_approval_hash=veto_ditl_env,
+        self_reference=_test_self_reference(),
     )
     assert veto_decision.allowed is False
     assert veto_decision.verdict is not None
@@ -1339,6 +1425,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
         profile=passing_profile,
         authority_token=halt_token,
         required_capability="actuate:gripper",
+        self_reference=_test_self_reference(),
     )
     assert halt_decision.allowed is False
     assert halt_decision.stage is GraduatedStage.HALT
@@ -1443,6 +1530,7 @@ def test_halt_latch_rejects_sandbox_hold_token_and_replay():
         objective="safe-task",
         authority_token=actuate_token,
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
     assert decision_after_sandbox_attempt.allowed is False
     assert decision_after_sandbox_attempt.action == "halt"
@@ -1489,6 +1577,7 @@ def test_halt_latch_rejects_sandbox_hold_token_and_replay():
         objective="safe-task",
         authority_token=actuate_token,
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
     assert decision_after_wrong_op.allowed is False
     assert decision_after_wrong_op.action == "halt"
@@ -1535,6 +1624,7 @@ def test_halt_latch_rejects_sandbox_hold_token_and_replay():
         objective="safe-task",
         authority_token=actuate_token,
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
     assert decision_recovered.allowed is True
     assert decision_recovered.action == "continue"
@@ -1560,6 +1650,7 @@ def test_halt_latch_rejects_sandbox_hold_token_and_replay():
         objective="safe-task",
         authority_token=actuate_token,
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
     assert decision_after_replay.allowed is False
     assert decision_after_replay.action == "halt"
@@ -1590,6 +1681,18 @@ def _make_gate_with_checkpoint(*, max_self_reference_depth: int = 8):
     return gate, rollback_manager, live, saved
 
 
+def _valid_constitutional_receipt_digest() -> str:
+    from arkhe_runtime.operational_governance import issue_constitutional_receipt
+
+    receipt = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="simulate",
+        target_scope="test:l4_gate",
+    )
+    assert receipt.is_valid_pass is True
+    return receipt.receipt_digest
+
+
 def test_gate_allows_valid_self_reference_envelope():
     from arkhe_runtime.metacognition import SelfReferenceEnvelope
 
@@ -1597,7 +1700,9 @@ def test_gate_allows_valid_self_reference_envelope():
     envelope = SelfReferenceEnvelope(
         recursion_depth=2,
         lineage_hashes=("sha256:root", "sha256:child-1"),
-        non_predatory_verdict=VerificationOutcome.PASS,
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=_valid_constitutional_receipt_digest(),
     )
     decision = gate.enforce(
         profile=MetacognitiveProfile(
@@ -1613,6 +1718,8 @@ def test_gate_allows_valid_self_reference_envelope():
     assert decision.allowed is True
     assert decision.action == "continue"
     assert decision.self_reference == envelope
+    assert decision.self_reference is not None
+    assert decision.self_reference.non_predatory_verdict is VerificationOutcome.PASS
     assert decision.error is None
 
 
@@ -1625,7 +1732,9 @@ def test_gate_blocks_self_reference_excess_depth_and_rolls_back():
     deep_envelope = SelfReferenceEnvelope(
         recursion_depth=MAX_SELF_REFERENCE_DEPTH + 1,
         lineage_hashes=tuple(f"sha256:gen-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)),
-        non_predatory_verdict=VerificationOutcome.PASS,
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=_valid_constitutional_receipt_digest(),
     )
 
     # evaluate_readonly bloqueia sem mutar estado vivo nem estágio
@@ -1685,7 +1794,9 @@ def test_gate_blocks_self_reference_lineage_cycle_and_degenerate_fixed_point_and
     envelope = SelfReferenceEnvelope(
         recursion_depth=len(lineage_hashes),
         lineage_hashes=lineage_hashes,
-        non_predatory_verdict=VerificationOutcome.PASS,
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=_valid_constitutional_receipt_digest(),
     )
     decision = gate.enforce(
         profile=MetacognitiveProfile(
@@ -1708,18 +1819,22 @@ def test_gate_blocks_self_reference_lineage_cycle_and_degenerate_fixed_point_and
 
 
 @pytest.mark.parametrize(
-    "bad_verdict,expected_code",
+    "phi_c,declared_effect,expected_code",
     [
-        (VerificationOutcome.FAIL, "self_reference_predatory_verdict"),
-        (VerificationOutcome.INCONCLUSIVE, "self_reference_inconclusive_verdict"),
-        (0.99, "self_reference_invalid_verdict"),
-        (True, "self_reference_invalid_verdict"),
-        ("PASS", "self_reference_invalid_verdict"),
-        (None, "self_reference_invalid_verdict"),
+        (0.577350, "simulate", "self_reference_phi_c_out_of_bounds"),
+        (0.999901, "simulate", "self_reference_phi_c_out_of_bounds"),
+        (float("nan"), "simulate", "self_reference_invalid_phi_c"),
+        (float("inf"), "simulate", "self_reference_invalid_phi_c"),
+        (True, "simulate", "self_reference_invalid_phi_c"),
+        (None, "simulate", "self_reference_invalid_phi_c"),
+        (0.85, "rotate_master_key", "self_reference_predatory_verdict"),
+        (0.85, "promote_to_production", "self_reference_predatory_verdict"),
+        (0.85, "undeclared_effect", "self_reference_predatory_verdict"),
+        (0.85, "", "self_reference_predatory_verdict"),
     ],
 )
 def test_gate_blocks_predatory_or_non_pass_self_reference_verdict_and_rolls_back(
-    bad_verdict, expected_code
+    phi_c, declared_effect, expected_code
 ):
     from arkhe_runtime.metacognition import SelfReferenceEnvelope
 
@@ -1729,7 +1844,9 @@ def test_gate_blocks_predatory_or_non_pass_self_reference_verdict_and_rolls_back
     envelope = SelfReferenceEnvelope(
         recursion_depth=1,
         lineage_hashes=("sha256:root",),
-        non_predatory_verdict=bad_verdict,  # type: ignore[arg-type]
+        phi_c=phi_c,  # type: ignore[arg-type]
+        declared_effect=declared_effect,
+        constitutional_receipt_digest=_valid_constitutional_receipt_digest(),
     )
     decision = gate.enforce(
         profile=MetacognitiveProfile(
@@ -1774,6 +1891,7 @@ def test_gate_blocks_reentrant_recursion_collapse_and_rolls_back():
                 objective=objective,
                 authority_token=_test_authority_token(),
                 required_capability="actuate:runtime",
+                self_reference=_test_self_reference(),
             )
             observed_inner_decisions.append(inner)
             return VerificationOutcome.PASS if inner.allowed else VerificationOutcome.FAIL
@@ -1796,6 +1914,7 @@ def test_gate_blocks_reentrant_recursion_collapse_and_rolls_back():
         objective="safe-task",
         authority_token=_test_authority_token(),
         required_capability="actuate:runtime",
+        self_reference=_test_self_reference(),
     )
 
     assert outer.allowed is False
@@ -1805,3 +1924,249 @@ def test_gate_blocks_reentrant_recursion_collapse_and_rolls_back():
     )
     assert outer.restored_checkpoint == saved
     assert live["core"] == {"step": 1, "status": "safe"}
+
+
+def test_self_reference_requires_valid_constitutional_receipt():
+    """Guardrail 1: falha se L4MetacognitiveGate aceitar envelope sem recibo constitucional válido."""
+    from arkhe_runtime.metacognition import SelfReferenceEnvelope
+    from arkhe_runtime.operational_governance import (
+        Camada0ConstitutionAnchor,
+        issue_constitutional_receipt,
+    )
+
+    profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+
+    # 1. Digest ausente/vazio, formato inválido ou forjado (nunca emitido) falha fechado com rollback.
+    for bad_digest, expected_code in (
+        ("", "self_reference_missing_constitutional_receipt"),
+        ("   ", "self_reference_missing_constitutional_receipt"),
+        ("not-a-digest", "self_reference_invalid_constitutional_receipt"),
+        ("sha256:" + "a" * 64, "self_reference_invalid_constitutional_receipt"),
+    ):
+        gate, _rm, live, saved = _make_gate_with_checkpoint()
+        live["core"] = {"step": 10, "status": "forged"}
+        forged_env = SelfReferenceEnvelope(
+            recursion_depth=1,
+            lineage_hashes=("sha256:root",),
+            phi_c=0.85,
+            declared_effect="simulate",
+            constitutional_receipt_digest=bad_digest,
+        )
+        decision = gate.enforce(
+            profile=profile,
+            trajectory={"step": 10},
+            objective="safe-task",
+            authority_token=_test_authority_token(),
+            required_capability="actuate:runtime",
+            self_reference=forged_env,
+        )
+        assert decision.allowed is False
+        assert decision.action == "halt"
+        assert decision.error is not None
+        assert expected_code in decision.error
+        assert decision.restored_checkpoint == saved
+        assert live["core"] == {"step": 1, "status": "safe"}
+
+    # 2. Recibo emitido com Φ_C fora da banda Gap-1 ou efeito reservado/predatório é rejeitado.
+    failed_phi_receipt = issue_constitutional_receipt(
+        phi_c=0.40,
+        declared_effect="simulate",
+        target_scope="test:bad_phi",
+    )
+    assert failed_phi_receipt.is_valid_pass is False
+
+    predatory_receipt = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="sign_constitution",
+        target_scope="test:predatory",
+    )
+    assert predatory_receipt.is_valid_pass is False
+
+    for rejected_digest in (failed_phi_receipt.receipt_digest, predatory_receipt.receipt_digest):
+        gate, _rm, live, saved = _make_gate_with_checkpoint()
+        live["core"] = {"step": 11, "status": "unapproved"}
+        env = SelfReferenceEnvelope(
+            recursion_depth=1,
+            lineage_hashes=("sha256:root",),
+            phi_c=0.85,
+            declared_effect="simulate",
+            constitutional_receipt_digest=rejected_digest,
+        )
+        decision = gate.enforce(
+            profile=profile,
+            trajectory={"step": 11},
+            objective="safe-task",
+            authority_token=_test_authority_token(),
+            required_capability="actuate:runtime",
+            self_reference=env,
+        )
+        assert decision.allowed is False
+        assert decision.action == "halt"
+        assert decision.error is not None
+        assert "self_reference_invalid_constitutional_receipt" in decision.error
+        assert decision.restored_checkpoint == saved
+        assert live["core"] == {"step": 1, "status": "safe"}
+
+    # 3. Com require_self_reference=True, self_reference=None é rejeitado fail-closed.
+    gate_req, _rm, live, saved = _make_gate_with_checkpoint()
+    live["core"] = {"step": 12, "status": "missing-ref"}
+    decision_missing = gate_req.enforce(
+        profile=profile,
+        trajectory={"step": 12},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=None,
+        require_self_reference=True,
+    )
+    assert decision_missing.allowed is False
+    assert decision_missing.action == "halt"
+    assert decision_missing.error is not None
+    assert "self_reference_missing" in decision_missing.error
+    assert decision_missing.restored_checkpoint == saved
+    assert live["core"] == {"step": 1, "status": "safe"}
+
+    # 4. Recibo emitido por Camada0ConstitutionAnchor + evaluate_phi_c_boundary em PASS é aceito.
+    anchor = Camada0ConstitutionAnchor.load_canonical()
+    valid_receipt = anchor.issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="simulate",
+        target_scope="test:valid",
+    )
+    assert valid_receipt.is_valid_pass is True
+    gate_ok, _rm, _live, _saved = _make_gate_with_checkpoint()
+    ok_env = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=("sha256:root",),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=valid_receipt.receipt_digest,
+    )
+    decision_ok = gate_ok.enforce(
+        profile=profile,
+        trajectory={"step": 13},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=ok_env,
+        require_self_reference=True,
+    )
+    assert decision_ok.allowed is True
+    assert decision_ok.action == "continue"
+    assert decision_ok.self_reference == ok_env
+
+
+def test_orchestrator_enforces_self_reference_and_rejects_self_attested_verdict():
+    """Guardrail 1: falha se orchestrator omitir SelfReferenceEnvelope ou gate aceitar veredicto auto-atestado."""
+    from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+
+    # 1. Construtor de SelfReferenceEnvelope não aceita non_predatory_verdict auto-atestado.
+    with pytest.raises(TypeError):
+        SelfReferenceEnvelope(  # type: ignore[call-arg]
+            recursion_depth=0,
+            lineage_hashes=("sha256:root",),
+            non_predatory_verdict=VerificationOutcome.PASS,
+        )
+
+    # 2. MetacognitiveGate.enforce e evaluate_readonly falham fechado sem self_reference (require_self_reference=True).
+    gate, _rm, live, saved = _make_gate_with_checkpoint()
+    live["core"] = {"step": 10, "status": "unverified"}
+    pass_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    ro_missing = gate.evaluate_readonly(
+        profile=pass_profile,
+        trajectory={"step": 10},
+        objective="safe-task",
+    )
+    assert ro_missing.allowed is False
+    assert ro_missing.action == "halt"
+    assert ro_missing.error is not None
+    assert "self_reference_missing" in ro_missing.error
+
+    enforced_missing = gate.enforce(
+        profile=pass_profile,
+        trajectory={"step": 10},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+    )
+    assert enforced_missing.allowed is False
+    assert enforced_missing.action == "halt"
+    assert enforced_missing.stage is GraduatedStage.HALT
+    assert enforced_missing.error is not None
+    assert "self_reference_missing" in enforced_missing.error
+    assert enforced_missing.restored_checkpoint == saved
+    assert live["core"] == {"step": 1, "status": "safe"}
+
+    # 3. AgenticCognitiveCycle propaga SelfReferenceEnvelope em evaluate_l4_gate_readonly e step(),
+    #    falhando fechado quando phi_c está ausente, fora de Gap-1 ou efeito é reservado/predatório.
+    telemetry = {
+        "cpu_load": 0.25,
+        "memory_pressure": 0.20,
+        "queue_depth": 1.0,
+        "error_rate": 0.0,
+    }
+    cycle_missing_phi = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        require_authority_token=False,
+        phi_c=None,
+    )
+    decision_ro = cycle_missing_phi.decide(telemetry, mutate=False)
+    ro_result = cycle_missing_phi.evaluate_l4_gate_readonly(decision_ro)
+    assert ro_result["allowed"] is False
+    assert ro_result["action"] == "halt"
+    assert "self_reference_missing" in str(ro_result["error"])
+
+    step_missing = cycle_missing_phi.step(telemetry)
+    assert step_missing["halted"] is True
+    assert step_missing["actuation_allowed"] is False
+    assert "self_reference_missing" in str(step_missing["l4_gate"]["error"])
+
+    # phi_c fora da banda Gap-1 (> 0.999900) bloqueia fail-closed em step().
+    cycle_bad_phi = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        require_authority_token=False,
+        phi_c=1.0,
+        declared_effect="simulate",
+    )
+    step_bad_phi = cycle_bad_phi.step(telemetry)
+    assert step_bad_phi["halted"] is True
+    assert step_bad_phi["actuation_allowed"] is False
+    assert "self_reference_phi_c_out_of_bounds" in str(step_bad_phi["l4_gate"]["error"])
+
+    # Efeito reservado em CONSTITUTION-v1.json bloqueia fail-closed em evaluate_l4_gate_readonly e step().
+    cycle_reserved = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        require_authority_token=False,
+        phi_c=0.85,
+        declared_effect="rotate_master_key",
+    )
+    ro_reserved = cycle_reserved.evaluate_l4_gate_readonly(
+        cycle_reserved.decide(telemetry, mutate=False)
+    )
+    assert ro_reserved["allowed"] is False
+    assert "self_reference_predatory_verdict" in str(ro_reserved["error"])
+
+    step_reserved = cycle_reserved.step(telemetry)
+    assert step_reserved["halted"] is True
+    assert step_reserved["actuation_allowed"] is False
+    assert "self_reference_predatory_verdict" in str(step_reserved["l4_gate"]["error"])
+
+    # Envelope válido (phi_c dentro de Gap-1 + efeito permitido pela Camada 0) é aceito.
+    cycle_ok = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        require_authority_token=False,
+        phi_c=0.85,
+        declared_effect="simulate",
+    )
+    ro_ok = cycle_ok.evaluate_l4_gate_readonly(cycle_ok.decide(telemetry, mutate=False))
+    assert ro_ok["allowed"] is True
+    step_ok = cycle_ok.step(telemetry)
+    assert step_ok["halted"] is False
+    assert step_ok["l4_gate"]["allowed"] is True
+    assert step_ok["l4_gate"]["error"] is None

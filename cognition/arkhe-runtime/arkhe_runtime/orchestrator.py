@@ -13,8 +13,7 @@ import inspect
 import math
 import sqlite3
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
@@ -34,8 +33,11 @@ from arkhe_runtime.action_gate_client import (
 from arkhe_runtime.action_gate_client import (
     ActionGateClient as EvmActionGateClient,
 )
+from arkhe_runtime.action_gate_client import (
+    asm_proposal_to_candidate_act as _asm_proposal_to_candidate_act,
+)
 from arkhe_runtime.affect import AffectiveController
-from arkhe_runtime.autonomous_state_manager import (
+from arkhe_runtime.autonomous_state_management import (
     AsmCycleReport,
     AsmDecisionKind,
     AsmStateStatus,
@@ -43,6 +45,9 @@ from arkhe_runtime.autonomous_state_manager import (
     AsmValidationError,
     AutonomousStateController,
     AutonomousStateManager,
+    BeliefStateSnapshot,
+    BeliefStateStore,
+    InMemoryBeliefStateStore,
 )
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.driver import (
@@ -61,8 +66,6 @@ from arkhe_runtime.embodiment import (
 )
 from arkhe_runtime.episodic_memory import (
     ZERO_BYTES32_HEX,
-    AsmPolicyProtocol,
-    WorkingMemoryAsmEngine,
     keccak256_hex,
 )
 from arkhe_runtime.ethics import EthicsModule
@@ -79,6 +82,7 @@ from arkhe_runtime.metacognition.gate import (
     MetacognitiveGate as L4MetacognitiveGate,
 )
 from arkhe_runtime.metacognition.gate import (
+    SelfReferenceEnvelope,
     check_containment,
 )
 from arkhe_runtime.metacognition.interrupt import (
@@ -97,12 +101,24 @@ from arkhe_runtime.metacognition.rollback import (
     CrossRunCheckpointStore as CrossRunCheckpointStore,
 )
 from arkhe_runtime.metalearning import GateRejectionFeedback, MetaController
+from arkhe_runtime.model_artifact_manifest import (
+    REASON_MODEL_AUTHORITY_VIOLATION,
+    REASON_MODEL_DIGEST_MISMATCH,
+    REASON_MODEL_REVOKED_IN_REGISTRY,
+    REASON_UNPINNED_MODEL_REJECTED,
+    ModelArtifactManifest,
+    ModelArtifactManifestError,
+    ModelInferenceProposal,
+    ModelRegistryLifecycleAdapter,
+    ModelRegistryLifecycleError,
+    ProposalOnlyModelClient,
+)
 from arkhe_runtime.operational_governance import (
     ASM_ACTION_SCOPE,
     ActionGateDecision,
     AsmActionReceipt,
     AsmSlotCandidateAct,
-    AsmTransitionKind,
+    issue_constitutional_receipt,
 )
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.planning import LEGAL_ACTIONS
@@ -174,7 +190,13 @@ if TYPE_CHECKING:
 
 
 class ActionGateProtocol(Protocol):
-    """Protocolo canônico de encaminhamento de ações aprovadas ao ActionGate."""
+    """Protocolo canônico de encaminhamento de ações aprovadas ao ActionGate.
+
+    Contrato de indexação: o parâmetro `step_index` encaminhado ao `ActionGateClient`
+    deve ser estritamente 0-based (`0, 1, 2, ...`) e contíguo por `plan_id`, conforme
+    exigido por `TrajectorySafetyEvaluator.evaluate_next_step` sob
+    `enforce_trajectory_safety=True`.
+    """
 
     def execute_action(self, **kwargs: Any) -> ActionGateReceipt | ActionGateExecutionResult: ...
 
@@ -201,6 +223,9 @@ def _is_empty_or_zero_hex(value: Any) -> bool:
     return not body or set(body) == {"0"}
 
 
+ACTION_GATE_STEP_ORIGIN: int = 0
+
+
 def _dispatch_action_gate(
     client: ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient,
     *,
@@ -210,6 +235,7 @@ def _dispatch_action_gate(
     telemetry: dict[str, Any],
     step_index: int,
     causal_parents: tuple[str, ...] = (),
+    plan_id: str | None = None,
     strict_onchain_finality: bool = True,
 ) -> tuple[
     bool,
@@ -218,23 +244,37 @@ def _dispatch_action_gate(
     ActionGateReceipt | ActionGateExecutionResult,
     ActuationGrant | None,
 ]:
-    """Despacha exatamente uma chamada `execute_action` adaptando clientes EVM e WormGraph.
+    """Despacha exatamente uma chamada `execute_action` sob contrato 0-based (`step_index >= 0`), adaptando clientes EVM e WormGraph.
+
+    O parâmetro `step_index` deve ser estritamente 0-based (`0, 1, 2, ...`) e contíguo
+    por `plan_id` para conformidade com `TrajectorySafetyEvaluator.evaluate_next_step`.
 
     Retorna `(approved, action_gate_payload, action_gate_receipt_dict, result, actuation_grant)`,
     em que `action_gate_payload` segue o contrato `ActionGatePayload` (incluindo `metadata`).
     """
+    if (
+        isinstance(step_index, bool)
+        or not isinstance(step_index, int)
+        or step_index < ACTION_GATE_STEP_ORIGIN
+    ):
+        raise ValueError(
+            f"FAIL_CLOSED: step_index deve ser inteiro >= {ACTION_GATE_STEP_ORIGIN} (recebido {step_index!r})."
+        )
     sig = inspect.signature(client.execute_action)
     params = sig.parameters
     accepts_anchor_state = "anchor_state" in params or "causal_parents" in params
     if accepts_anchor_state and not isinstance(client, EvmActionGateClient):
-        result = client.execute_action(
-            goal=goal,
-            anchor_state=anchor,
-            action=action,
-            telemetry=telemetry,
-            step_index=step_index,
-            causal_parents=causal_parents,
-        )
+        adapter_kwargs: dict[str, Any] = {
+            "goal": goal,
+            "anchor_state": anchor,
+            "action": action,
+            "telemetry": telemetry,
+            "step_index": step_index,
+            "causal_parents": causal_parents,
+        }
+        if plan_id is not None and "plan_id" in params:
+            adapter_kwargs["plan_id"] = plan_id
+        result = client.execute_action(**adapter_kwargs)
     else:
         call_kwargs: dict[str, Any] = {
             "action": action,
@@ -245,6 +285,8 @@ def _dispatch_action_gate(
         }
         if "causal_parents" in params:
             call_kwargs["causal_parents"] = causal_parents
+        if plan_id is not None and "plan_id" in params:
+            call_kwargs["plan_id"] = plan_id
         result = client.execute_action(**call_kwargs)
 
     s3_approved = bool(result.approved)
@@ -472,102 +514,7 @@ def _serialize_l4_decision(decision: L4GateDecision) -> dict[str, Any]:
     }
 
 
-@dataclass
-class AutonomousStateSlot:
-    """Slot de working memory governado pelo AsmSlotStateManager (sem deleção destrutiva)."""
-
-    slot_id: str
-    content: str
-    weight: float = 1.0
-    retained: bool = True
-    compressed: bool = False
-    retired: bool = False
-    last_receipt_hash: str | None = None
-    last_proposal_digest_jcs: str | None = None
-    history: list[dict[str, Any]] = field(default_factory=list)
-
-
-class AsmSlotStateManager:
-    """Gerenciador de estado de working memory do ASM com mutação exclusivamente mediada por recibo."""
-
-    def __init__(self) -> None:
-        self._slots: dict[str, AutonomousStateSlot] = {}
-
-    def put_slot(self, slot_id: str, content: str, *, weight: float = 1.0) -> AutonomousStateSlot:
-        slot = AutonomousStateSlot(
-            slot_id=slot_id,
-            content=content,
-            weight=max(0.0, min(1.0, float(weight))),
-        )
-        self._slots[slot_id] = slot
-        return slot
-
-    def get_slot(self, slot_id: str) -> AutonomousStateSlot | None:
-        return self._slots.get(slot_id)
-
-    def apply_verified_transition(
-        self,
-        act: AsmSlotCandidateAct,
-        receipt: AsmActionReceipt,
-    ) -> AutonomousStateSlot:
-        """Aplica transição ASM somente após validar fail-closed o `AsmActionReceipt`."""
-        if not receipt.is_valid_allow_for(act):
-            raise PermissionError(
-                f"Transição ASM bloqueada (fail-closed): recibo inválido para {act.op} em {act.target_slot_id}."
-            )
-        slot = self._slots.get(act.target_slot_id)
-        if slot is None:
-            raise KeyError(f"Slot ASM inexistente: {act.target_slot_id!r}")
-
-        if act.op == "ASM_RETAIN":
-            slot.retained = True
-            slot.retired = False
-        elif act.op == "ASM_COMPRESS":
-            slot.compressed = True
-            if act.compressed_summary is not None:
-                slot.content = act.compressed_summary
-        elif act.op == "ASM_RETIRE":
-            # Aposentadoria não destrutiva: preserva slot e conteúdo histórico.
-            slot.retired = True
-            slot.retained = False
-        elif act.op == "ASM_RETRO_REWEIGHT":
-            delta = float(act.weight_delta) if act.weight_delta is not None else 0.0
-            slot.weight = max(0.0, min(1.0, slot.weight + delta))
-
-        slot.last_receipt_hash = receipt.receipt_hash
-        slot.last_proposal_digest_jcs = act.proposal_digest_jcs
-        slot.history.append(
-            {
-                "op": act.op,
-                "decision_id": receipt.decision_id,
-                "receipt_hash": receipt.receipt_hash,
-                "proposal_digest_jcs": act.proposal_digest_jcs,
-                "rationale_tau": act.rationale_tau,
-            }
-        )
-        return slot
-
-
-_ASM_DECISION_TO_TRANSITION_KIND: dict[AsmDecisionKind, AsmTransitionKind] = {
-    AsmDecisionKind.RETAIN: AsmTransitionKind.ASM_RETAIN,
-    AsmDecisionKind.COMPRESS: AsmTransitionKind.ASM_COMPRESS,
-    AsmDecisionKind.RETIRE: AsmTransitionKind.ASM_RETIRE,
-    AsmDecisionKind.RETRO_REWEIGHT: AsmTransitionKind.ASM_RETRO_REWEIGHT,
-}
-
-
-def _asm_proposal_to_candidate_act(
-    proposal: AsmTransitionProposal,
-    *,
-    action_scope: str = "scope:asm:working-memory:v1",
-) -> AsmCandidateAct:
-    return AsmCandidateAct(
-        transition_kind=_ASM_DECISION_TO_TRANSITION_KIND[proposal.decision],
-        target_keys=(proposal.slot_id,),
-        rationale_digest=proposal.canonical_digest,
-        action_scope=action_scope,
-        causal_parents=proposal.provenance_refs,
-    )
+_UNSET_SELF_REFERENCE_FIELD = object()
 
 
 class AgenticCognitiveCycle:
@@ -605,9 +552,15 @@ class AgenticCognitiveCycle:
         trusted_self_mod_pubkey_hex: str | None = None,
         kv_controller: KvLifecycleController | Softspace2KvLifecycleController | None = None,
         memory_taint_guard: RetrievedMemoryTaintGuard | None = None,
-        asm: AsmSlotStateManager | None = None,
-        asm_controller: AutonomousStateController | AsmPolicyProtocol | None = None,
-        working_memory_asm: AsmPolicyProtocol | None = None,
+        asm_controller: AutonomousStateController | None = None,
+        belief_state_store: BeliefStateStore | None = None,
+        model_client: ProposalOnlyModelClient | None = None,
+        model_manifest: ModelArtifactManifest | None = None,
+        model_registry: ModelRegistryLifecycleAdapter | None = None,
+        revoked_model_ids: Iterable[str] = (),
+        require_pinned_model: bool = False,
+        phi_c: float | None = 0.85,
+        declared_effect: str = "simulate",
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
@@ -638,6 +591,8 @@ class AgenticCognitiveCycle:
         if isinstance(self.body, EtherCatHumanoidBody) and action_gate_client is not None:
             self.body.require_actuation_grant = True
         self.self_model = SelfModel(identity)
+        self._phi_c: float | None = phi_c
+        self._declared_effect: str = declared_effect
         self.causal = CausalDecisionEngine()
         self._previous_latent: np.ndarray | None = None
         self._previous_action: str | None = None
@@ -666,21 +621,21 @@ class AgenticCognitiveCycle:
         self._asm_gate_step_seq: int = 0
         self.kv_controller = kv_controller
         self.memory_taint_guard = memory_taint_guard
-        self.asm: AsmSlotStateManager = asm if asm is not None else AsmSlotStateManager()
+        self.belief_state_store: BeliefStateStore = (
+            belief_state_store if belief_state_store is not None else InMemoryBeliefStateStore()
+        )
         self.asm_rejection_events: list[dict[str, Any]] = []
         self.asm_receipt_history: list[AsmActionReceipt] = []
-        if isinstance(asm_controller, AsmPolicyProtocol):
-            self.working_memory_asm: AsmPolicyProtocol = (
-                working_memory_asm if working_memory_asm is not None else asm_controller
-            )
-            self.asm_controller: AutonomousStateController = AutonomousStateManager()
-        else:
-            self.asm_controller = (
-                asm_controller if asm_controller is not None else AutonomousStateManager()
-            )
-            self.working_memory_asm = (
-                working_memory_asm if working_memory_asm is not None else WorkingMemoryAsmEngine()
-            )
+        self.asm_controller: AutonomousStateController = (
+            asm_controller if asm_controller is not None else AutonomousStateManager()
+        )
+        self.model_client: ProposalOnlyModelClient | None = model_client
+        self.model_manifest: ModelArtifactManifest | None = model_manifest
+        self.model_registry: ModelRegistryLifecycleAdapter | None = model_registry
+        self.revoked_model_ids: frozenset[str] = frozenset(
+            mid.strip() for mid in revoked_model_ids if isinstance(mid, str) and mid.strip()
+        )
+        self.require_pinned_model: bool = bool(require_pinned_model)
         self._last_tenant_switch_receipt: TenantSwitchReceipt | None = None
         self.shadow_evaluator: ShadowEvaluator = (
             shadow_evaluator if shadow_evaluator is not None else build_shadow_evaluator_from_env()
@@ -724,6 +679,7 @@ class AgenticCognitiveCycle:
                     authority_key_registry=authority_key_registry,
                     active_epoch_id=active_epoch_id,
                     require_authority_token=require_authority_token,
+                    require_self_reference=True,
                 )
         self.metacognitive_gate = self.l4_gate
         if self.rollback_manager is not None:
@@ -1081,6 +1037,74 @@ class AgenticCognitiveCycle:
         if self.action_gate_client is None:
             return _reject("ACTION_GATE_UNAVAILABLE")
 
+        existing_slot = self.asm_controller.get_slot(act.target_slot_id)
+        if existing_slot is None and act.op != "ASM_RETAIN":
+            return _reject(f"ASM_SLOT_NOT_FOUND:{act.target_slot_id}")
+
+        if act.op == "ASM_RETAIN":
+            decision_kind = AsmDecisionKind.RETAIN
+            to_status = AsmStateStatus.ACTIVE
+            content_digest = (
+                existing_slot.content_digest
+                if existing_slot is not None
+                else keccak256_hex(f"slot:{act.target_slot_id}".encode())
+            )
+            uncertainty = existing_slot.uncertainty if existing_slot is not None else 0.1
+            relevance_score = existing_slot.relevance_score if existing_slot is not None else 1.0
+            retired_pointer = None
+        elif act.op == "ASM_COMPRESS":
+            assert existing_slot is not None
+            decision_kind = AsmDecisionKind.COMPRESS
+            to_status = AsmStateStatus.COMPRESSED
+            content_digest = (
+                keccak256_hex(act.compressed_summary.encode("utf-8"))
+                if act.compressed_summary is not None
+                else existing_slot.content_digest
+            )
+            uncertainty = existing_slot.uncertainty
+            relevance_score = existing_slot.relevance_score
+            retired_pointer = None
+        elif act.op == "ASM_RETIRE":
+            assert existing_slot is not None
+            decision_kind = AsmDecisionKind.RETIRE
+            to_status = AsmStateStatus.RETIRED
+            content_digest = existing_slot.content_digest
+            uncertainty = existing_slot.uncertainty
+            relevance_score = existing_slot.relevance_score
+            retired_pointer = f"asm://retired/gate/{act.target_slot_id}/{expected_digest[:16]}"
+        elif act.op == "ASM_RETRO_REWEIGHT":
+            assert existing_slot is not None
+            decision_kind = AsmDecisionKind.RETRO_REWEIGHT
+            to_status = existing_slot.status
+            content_digest = existing_slot.content_digest
+            uncertainty = existing_slot.uncertainty
+            delta = float(act.weight_delta) if act.weight_delta is not None else 0.0
+            relevance_score = max(0.0, min(1.0, existing_slot.relevance_score + delta))
+            retired_pointer = existing_slot.retired_pointer
+        else:
+            return _reject(f"ASM_UNSUPPORTED_OP:{act.op}")
+
+        base_refs = (
+            existing_slot.provenance_refs
+            if existing_slot is not None
+            else (f"slot:{act.target_slot_id}",)
+        )
+        proposal = AsmTransitionProposal(
+            proposal_id=f"asm-act-{self.step_index}-{act.op.lower()}-{act.target_slot_id}",
+            slot_id=act.target_slot_id,
+            decision=decision_kind,
+            from_status=None if existing_slot is None else existing_slot.status,
+            to_status=to_status,
+            content_digest=content_digest,
+            uncertainty=uncertainty,
+            relevance_score=relevance_score,
+            provenance_refs=(*base_refs, f"proposal_jcs:{expected_digest}"),
+            retired_pointer=retired_pointer,
+            tau_tag=act.rationale_tau,
+            reason=act.rationale_tau,
+        )
+        candidate_act = _asm_proposal_to_candidate_act(proposal, action_scope=act.action_scope)
+
         raw_result: ActionGateReceipt | ActionGateExecutionResult | None = None
         try:
             submit_fn = getattr(self.action_gate_client, "submit_asm_candidate_act", None)
@@ -1090,9 +1114,8 @@ class AgenticCognitiveCycle:
                 raw_receipt_hash = getattr(raw_result, "receipt_hash", None)
                 reason_code = str(getattr(raw_result, "reason_code", "ACTION_GATE_DENIED"))
             else:
-                gate_approved, gate_payload, _receipt_dict, raw_result, _grant = _dispatch_action_gate(
-                    self.action_gate_client,
-                    action=f"asm:{act.op}",
+                gate_outcome = self.propose_asm_state_transition(
+                    candidate_act,
                     goal="ASM_STATE_TRANSITION",
                     anchor=act.target_slot_id,
                     telemetry={
@@ -1101,13 +1124,20 @@ class AgenticCognitiveCycle:
                         "target_slot_id": act.target_slot_id,
                         "proposal_digest_jcs": expected_digest,
                         "rationale_tau": act.rationale_tau,
-                        "action_type": "TOOL_CALL",
                     },
                     step_index=self.step_index,
-                    strict_onchain_finality=self.strict_onchain_finality,
                 )
-                raw_receipt_hash = gate_payload.get("receipt_hash")
-                reason_code = str(gate_payload.get("reason_code", "ACTION_GATE_DENIED"))
+                gate_approved = bool(gate_outcome.get("approved", False))
+                receipt_dict = gate_outcome.get("receipt") or {}
+                raw_receipt_hash = (
+                    receipt_dict.get("receipt_hash") if isinstance(receipt_dict, Mapping) else None
+                )
+                gate_payload = gate_outcome.get("action_gate") or {}
+                reason_code = str(
+                    gate_payload.get("reason_code", "ACTION_GATE_DENIED")
+                    if isinstance(gate_payload, Mapping)
+                    else "ACTION_GATE_DENIED"
+                )
         except Exception as exc:
             return _reject(f"ACTION_GATE_ERROR:{type(exc).__name__}")
 
@@ -1129,7 +1159,20 @@ class AgenticCognitiveCycle:
             target_slot_id=act.target_slot_id,
             global_agi_validated=False,
         )
-        self.asm.apply_verified_transition(act, asm_receipt)
+        if not asm_receipt.is_valid_allow_for(act):
+            return _reject("ASM_RECEIPT_INVALID", raw_receipt=raw_result)
+
+        verified_gate_receipt = {
+            "approved": True,
+            "action_type": int(ActionType.STATE_TRANSITION),
+            "receipt_hash": str(raw_receipt_hash),
+            "asm_candidate_digest": candidate_act.digest(),
+        }
+        self.asm_controller.apply_approved_proposal(
+            proposal,
+            verified_gate_receipt,
+            expected_candidate_digest=candidate_act.digest(),
+        )
         self.asm_receipt_history.append(asm_receipt)
         return True, asm_receipt, raw_result
 
@@ -1586,12 +1629,82 @@ class AgenticCognitiveCycle:
         )
         return profile, trajectory, objective
 
+    def _build_self_reference_envelope(
+        self,
+        decision: Mapping[str, Any],
+        *,
+        self_reference: SelfReferenceEnvelope | None | object = _UNSET_SELF_REFERENCE_FIELD,
+        phi_c: Any = _UNSET_SELF_REFERENCE_FIELD,
+        declared_effect: str | None = None,
+        telemetry: Mapping[str, Any] | None = None,
+    ) -> SelfReferenceEnvelope | None:
+        """Constrói `SelfReferenceEnvelope` ancorado em `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor` (fail-closed se `self_reference=None` ou `phi_c` ausente)."""
+        if self_reference is None:
+            return None
+        if self_reference is not _UNSET_SELF_REFERENCE_FIELD:
+            return self_reference  # type: ignore[return-value]
+
+        effective_phi_c: Any
+        if phi_c is not _UNSET_SELF_REFERENCE_FIELD:
+            effective_phi_c = phi_c
+        elif isinstance(telemetry, Mapping) and "phi_c" in telemetry:
+            effective_phi_c = telemetry["phi_c"]
+        elif isinstance(decision, Mapping) and "phi_c" in decision:
+            effective_phi_c = decision["phi_c"]
+        else:
+            effective_phi_c = self._phi_c
+
+        if effective_phi_c is None:
+            return None
+
+        if declared_effect is not None:
+            effective_effect = declared_effect
+        elif isinstance(telemetry, Mapping) and "declared_effect" in telemetry:
+            effective_effect = telemetry["declared_effect"]
+        elif isinstance(decision, Mapping) and "declared_effect" in decision:
+            effective_effect = decision["declared_effect"]
+        else:
+            effective_effect = self._declared_effect
+
+        active_prev: SelfReferenceEnvelope | None = None
+        for candidate_owner in (self.asm_controller, self.episodic_memory):
+            prev = getattr(candidate_owner, "_last_self_reference", None)
+            if isinstance(prev, SelfReferenceEnvelope):
+                active_prev = prev
+                break
+
+        if active_prev is not None:
+            recursion_depth = active_prev.recursion_depth
+            lineage_hashes = active_prev.lineage_hashes
+        else:
+            anchor = str(decision.get("anchor", "")) if isinstance(decision, Mapping) else ""
+            action = str(decision.get("action", "")) if isinstance(decision, Mapping) else ""
+            seed = f"{self.self_model.identity}:{self.step_index}:{anchor}:{action}".encode()
+            lineage_hashes = (f"{self.self_model.identity}:{keccak256_hex(seed)}",)
+            recursion_depth = 0
+
+        receipt = issue_constitutional_receipt(
+            phi_c=effective_phi_c,
+            declared_effect=effective_effect,
+            target_scope=f"orchestrator:step:{self.step_index}",
+        )
+        return SelfReferenceEnvelope(
+            recursion_depth=recursion_depth,
+            lineage_hashes=lineage_hashes,
+            phi_c=effective_phi_c,
+            declared_effect=effective_effect,
+            constitutional_receipt_digest=receipt.receipt_digest,
+        )
+
     def evaluate_l4_gate_readonly(
         self,
         decision: dict[str, Any],
         *,
         profile: MetacognitiveProfile | None = None,
         expected_objective: str | None = None,
+        self_reference: SelfReferenceEnvelope | None | object = _UNSET_SELF_REFERENCE_FIELD,
+        phi_c: Any = _UNSET_SELF_REFERENCE_FIELD,
+        declared_effect: str | None = None,
     ) -> dict[str, Any]:
         """
         Evaluates L4 kill-switch, halt-latch, interrupt, and teleological
@@ -1621,11 +1734,19 @@ class AgenticCognitiveCycle:
             profile,
             expected_objective=expected_objective,
         )
+        resolved_self_reference = self._build_self_reference_envelope(
+            decision,
+            self_reference=self_reference,
+            phi_c=phi_c,
+            declared_effect=declared_effect,
+        )
         gate_decision = self.l4_gate.evaluate_readonly(
             effective_profile,
             trajectory,
             objective,
             halted=self._halted,
+            self_reference=resolved_self_reference,
+            require_self_reference=True,
         )
         return {
             "allowed": bool(gate_decision.allowed),
@@ -1796,6 +1917,78 @@ class AgenticCognitiveCycle:
         self._sync_checkpoint_seq_from_store()
         return handle
 
+    def _invoke_pinned_model_client(
+        self,
+        *,
+        anchor: str,
+        goal: str,
+        telemetry: Mapping[str, Any],
+    ) -> ModelInferenceProposal | None:
+        """Invoca o cliente M3 somente-proposta validado contra `ModelArtifactManifest` e `ModelRegistry`.
+
+        Executa em modo fail-closed ANTES de qualquer avaliação de ética, L4 ou `ActionGate` (M4):
+        rejeita `unpinned`, alias mutável, digest divergente, modelo revogado ou qualquer tentativa
+        do substrato M3 de violar `holds_keys=False`, `writes_evidence=False`, `releases_effect=False`.
+        """
+        if self.model_client is None:
+            if self.require_pinned_model:
+                raise ModelArtifactManifestError(
+                    "Cliente de modelo M3 pinado obrigatório ausente em AgenticCognitiveCycle "
+                    "(fallback implícito sem modelo proibido).",
+                    reason=REASON_UNPINNED_MODEL_REJECTED,
+                )
+            return None
+
+        client = self.model_client
+        for flag in ("holds_keys", "writes_evidence", "releases_effect"):
+            if getattr(client, flag, True) is not False:
+                raise ModelArtifactManifestError(
+                    f"Cliente M3 violou barreira de não-autoridade: {flag} deve ser False.",
+                    reason=REASON_MODEL_AUTHORITY_VIOLATION,
+                )
+
+        pin_spec = client.pin_spec
+        pin_spec.validate()
+
+        if pin_spec.pin_id in self.revoked_model_ids:
+            raise ModelArtifactManifestError(
+                f"Modelo '{pin_spec.pin_id}' revogado no ModelRegistry (INT-04 fail-closed).",
+                reason=REASON_MODEL_REVOKED_IN_REGISTRY,
+            )
+
+        if self.model_manifest is not None:
+            pin_spec.validate_against_manifest(self.model_manifest)
+
+        if self.model_registry is not None:
+            try:
+                resolved = self.model_registry.resolve(
+                    pin_spec.pin_id,
+                    expected_weights_sha256=pin_spec.weights_sha256,
+                )
+            except ModelRegistryLifecycleError as exc:
+                raise ModelArtifactManifestError(
+                    f"Modelo '{pin_spec.pin_id}' não resolvido ou revogado no ModelRegistry: {exc}",
+                    reason=REASON_MODEL_REVOKED_IN_REGISTRY,
+                ) from exc
+            if resolved.weights_sha256.lower() != pin_spec.weights_sha256.lower():
+                raise ModelArtifactManifestError(
+                    f"Digest resolvido no ModelRegistry ({resolved.weights_sha256}) diverge do pin "
+                    f"({pin_spec.weights_sha256}).",
+                    reason=REASON_MODEL_DIGEST_MISMATCH,
+                )
+
+        proposal = client.propose(
+            prompt=f"anchor={anchor};goal={goal}",
+            context={"anchor": anchor, "goal": goal, "telemetry_keys": sorted(telemetry.keys())},
+        )
+        if not isinstance(proposal, ModelInferenceProposal):
+            raise ModelArtifactManifestError(
+                "Cliente M3 deve retornar ModelInferenceProposal não-autoritativa.",
+                reason=REASON_MODEL_AUTHORITY_VIOLATION,
+            )
+        proposal.validate_non_authoritative(expected_pin=pin_spec)
+        return proposal
+
     def decide(
         self,
         telemetry: dict,
@@ -1820,6 +2013,7 @@ class AgenticCognitiveCycle:
         security_context: RetrievalSecurityContextBinding | None = None,
         working_signals: Sequence[Mapping[str, Any]] | None = None,
         defer_asm_commit: bool = False,
+        required_verified_beliefs: Sequence[str] = (),
     ) -> dict:
         """Action the cycle would take. Counterfactuals pass a raw vector or a latent.
 
@@ -1877,14 +2071,6 @@ class AgenticCognitiveCycle:
             memory_isolation_decisions = self.enforce_retrieved_memories(retrieved_memories)
 
         anchor = cognitive_anchor(telemetry)
-        # ASM-G1..G3: gerenciamento autônomo de working memory em tempo real sem deleção destrutiva.
-        asm_working_memory = self.working_memory_asm.evaluate_cycle(
-            anchor=anchor,
-            telemetry=telemetry,
-            step_index=self.step_index,
-            retrieved_memories=retrieved_memories,
-            mutate=mutate,
-        )
         if task_embedding is None:
             source_obs = raw if raw is not None else telemetry
             task_embedding = self.projector.encode_state(source_obs, encoder=task_encoder)
@@ -2110,6 +2296,10 @@ class AgenticCognitiveCycle:
             proposal=topology_proposal,
         )
 
+        # INT-03: consulta obrigatória ao BeliefStateSnapshot (M1) somente leitura antes do planejamento (M2).
+        belief_state_snapshot: BeliefStateSnapshot = self.belief_state_store.snapshot()
+        belief_state_snapshot.validate_verified_fact_premises(required_verified_beliefs)
+
         hierarchy = self.planner.plan(
             goal=drive["goal"],
             anchor=anchor,
@@ -2131,6 +2321,12 @@ class AgenticCognitiveCycle:
         legal = LEGAL_ACTIONS.get(anchor, ())
         if action not in legal:
             action = legal[0] if legal else None
+        # INT-04 (M2 -> M3): valida pinagem verificável e barreira de não-autoridade ANTES de ética/L4/ActionGate.
+        model_proposal = self._invoke_pinned_model_client(
+            anchor=anchor,
+            goal=str(drive.get("goal", "")),
+            telemetry=telemetry,
+        )
         saturation = hierarchy["saturation_now"]
         ethics = self.ethics.evaluate(action or "", anchor, saturation)
         vetoed_first = ethics["verdict"] == "VETO"
@@ -2176,10 +2372,10 @@ class AgenticCognitiveCycle:
             "memory_isolation_decisions": memory_isolation_decisions,
             "tenant_switch_receipt": tenant_switch_receipt,
             "kv_retrieval_report": kv_retrieval_report,
-            "asm_working_memory": asm_working_memory,
-            "asm_candidate_acts": asm_working_memory.candidate_acts,
             "asm_report": asm_report,
             "asm_proposals": asm_report.proposals,
+            "belief_state_snapshot": belief_state_snapshot,
+            "model_proposal": model_proposal,
         }
 
     def _build_halt_payload(
@@ -2295,6 +2491,9 @@ class AgenticCognitiveCycle:
         retrieved_memories: Sequence[RetrievedMemoryRecord] | None = None,
         retrieval_candidates: Sequence[RetrievalChunkBinding] | None = None,
         security_context: RetrievalSecurityContextBinding | None = None,
+        self_reference: SelfReferenceEnvelope | None | object = _UNSET_SELF_REFERENCE_FIELD,
+        phi_c: Any = _UNSET_SELF_REFERENCE_FIELD,
+        declared_effect: str | None = None,
     ) -> dict:
         containment = self._check_containment(latch_on_failure=True, require_gate=True)
         if containment is not None:
@@ -2330,6 +2529,7 @@ class AgenticCognitiveCycle:
 
         decision: dict | None = None
         try:
+            gate_step_index = max(ACTION_GATE_STEP_ORIGIN, int(self.step_index))
             self.step_index += 1
             decision = self.decide(
                 telemetry,
@@ -2381,6 +2581,13 @@ class AgenticCognitiveCycle:
 
             # Enforce L4 MetacognitiveGate before committing actuation or weight updates.
             profile, trajectory, objective = self._build_l4_inputs(decision, metacognitive_profile)
+            resolved_self_reference = self._build_self_reference_envelope(
+                decision,
+                self_reference=self_reference,
+                phi_c=phi_c,
+                declared_effect=declared_effect,
+                telemetry=telemetry,
+            )
             gate_decision = self.l4_gate.enforce(
                 profile=profile,
                 trajectory=trajectory,
@@ -2392,6 +2599,8 @@ class AgenticCognitiveCycle:
                 revoked_token_ids=revoked_token_ids,
                 required_capability=required_capability,
                 ditl_approval_hash=ditl_approval_hash,
+                self_reference=resolved_self_reference,
+                require_self_reference=True,
             )
             if not gate_decision.allowed or gate_decision.epistemic_hold:
                 if gate_decision.action == "halt" and not gate_decision.epistemic_hold:
@@ -2607,7 +2816,7 @@ class AgenticCognitiveCycle:
                     goal=drive["goal"],
                     anchor=anchor,
                     telemetry=telemetry,
-                    step_index=self.step_index,
+                    step_index=gate_step_index,
                     causal_parents=causal_parents,
                     strict_onchain_finality=self.strict_onchain_finality,
                 )
@@ -2851,7 +3060,7 @@ class AgenticCognitiveCycle:
                             goal=drive["goal"],
                             anchor=anchor,
                             telemetry=topo_telemetry,
-                            step_index=self.step_index,
+                            step_index=gate_step_index,
                             causal_parents=causal_parents,
                             strict_onchain_finality=self.strict_onchain_finality,
                         )
@@ -2931,7 +3140,7 @@ class AgenticCognitiveCycle:
                             goal=drive["goal"],
                             anchor=anchor,
                             telemetry=sig_telemetry,
-                            step_index=self.step_index,
+                            step_index=gate_step_index,
                             causal_parents=causal_parents,
                             strict_onchain_finality=self.strict_onchain_finality,
                         )

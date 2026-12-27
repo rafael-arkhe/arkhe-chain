@@ -1,4 +1,4 @@
-pin = "pins/unpinned.toml"
+pin = "pins/verified-baseline.toml"
 holds_keys = false
 writes_evidence = false
 releases_effect = false

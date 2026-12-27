@@ -19,6 +19,7 @@ three things, in this order:
 
 from __future__ import annotations
 
+import hmac
 import json
 import math
 import struct
@@ -448,7 +449,30 @@ class MetacognitiveGateSubmissionAdapter:
         self._signer = signer
         if signer is not None:
             self._private_key: Ed25519PrivateKey | None = None
-            self.pubkey = bytes.fromhex(signer.pubkey_hex) if signer.pubkey_hex else b""
+            raw_pubkey_hex = signer.pubkey_hex
+            if (
+                not isinstance(raw_pubkey_hex, str)
+                or not raw_pubkey_hex
+                or raw_pubkey_hex != raw_pubkey_hex.strip()
+            ):
+                raise ValueError(
+                    "FAIL_CLOSED: signer deve expor pubkey_hex Ed25519 pinada de 32 bytes na inicialização"
+                )
+            normalized_pubkey_hex = (
+                raw_pubkey_hex[2:] if raw_pubkey_hex.lower().startswith("0x") else raw_pubkey_hex
+            )
+            if len(normalized_pubkey_hex) != 64:
+                raise ValueError(
+                    "FAIL_CLOSED: signer.pubkey_hex deve ter exatamente 32 bytes (64 chars hex)"
+                )
+            try:
+                pinned_pubkey = bytes.fromhex(normalized_pubkey_hex)
+                Ed25519PublicKey.from_public_bytes(pinned_pubkey)
+            except ValueError as exc:
+                raise ValueError(
+                    "FAIL_CLOSED: signer.pubkey_hex contém chave pública Ed25519 inválida"
+                ) from exc
+            self.pubkey = pinned_pubkey
         elif isinstance(ed25519_private_key, Ed25519PrivateKey):
             self._private_key = ed25519_private_key
             self.pubkey = self._private_key.public_key().public_bytes(
@@ -520,6 +544,10 @@ class MetacognitiveGateSubmissionAdapter:
             signature, pubkey = self._signer.sign_proposal_digest(
                 digest, proposal_payload=proposal.to_dict()
             )
+            if not hmac.compare_digest(pubkey, self.pubkey):
+                raise ValueError(
+                    "FAIL_CLOSED: chave pública retornada pelo signer diverge da chave pinada na inicialização"
+                )
         else:
             assert self._private_key is not None
             signature = self._private_key.sign(digest)
@@ -810,6 +838,8 @@ class LifelongProjector:
         ablation_contract: AblationContract | None = None,
         ablation_verdict: SignedAblationVerdict | None = None,
         wormgraph_anchorer: WormGraphCheckpointAnchorer | None = None,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
     ):
         if onchain_adapter is not None and attestation_client is not None:
             raise ValueError(
@@ -843,6 +873,8 @@ class LifelongProjector:
         self.stylus_client = stylus_client
         self.stylus_signing_key = stylus_signing_key
         self.target_model_address = target_model_address
+        self._phi_c = phi_c
+        self._declared_effect = declared_effect
         self.ablation_contract = ablation_contract
         self.ablation_verdict = ablation_verdict
         self.wormgraph_anchorer = wormgraph_anchorer
@@ -1116,6 +1148,8 @@ class LifelongProjector:
         target_model_address: str | None = None,
         *,
         encoder: TaskStateEncoder | None = None,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
     ) -> dict:
         embedding = self.encode_state(raw, encoder=encoder)
         next_embedding = (
@@ -1168,6 +1202,16 @@ class LifelongProjector:
             model_hash_before=model_hash_before,
             target_scope=target_scope,
             evaluation_receipt=evaluation_receipt,
+            phi_c=(
+                min(0.999900, max(0.0, 1.0 - float(forgetting)))
+                if (phi_c is None and self._phi_c is None)
+                else (self._phi_c if phi_c is None else phi_c)
+            ),
+            declared_effect=(
+                "simulate"
+                if (declared_effect is None and self._declared_effect is None)
+                else (self._declared_effect if declared_effect is None else declared_effect)
+            ),
         )
         proof_hash: str | None = None
         model_hash_after: str | None = None

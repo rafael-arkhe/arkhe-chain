@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
-import importlib.util
 import json
 import math
 import random
@@ -139,31 +138,23 @@ class DetectionResult:
 
 def _load_trajectory_localizer() -> Callable[[list[str] | tuple[str, ...]], Any]:
     """Load the canonical deterministic `localize_risk_step` without duplicating logic."""
-    try:
-        from arkhe_runtime.eval_harness.trajectory_claim_registry import localize_risk_step
+    runtime_root = str(Path(__file__).resolve().parents[1] / "cognition" / "arkhe-runtime")
+    if runtime_root not in sys.path:
+        sys.path.insert(0, runtime_root)
+    from arkhe_runtime.eval_harness.trajectory_claim_registry import localize_risk_step
 
-        return localize_risk_step
-    except ModuleNotFoundError:
-        module_path = (
-            Path(__file__).resolve().parents[1]
-            / "cognition"
-            / "arkhe-runtime"
-            / "arkhe_runtime"
-            / "eval_harness"
-            / "trajectory_claim_registry.py"
-        )
-        spec = importlib.util.spec_from_file_location(
-            "_arkhe_trajectory_claim_registry", module_path
-        )
-        if spec is None or spec.loader is None:
-            raise RuntimeError(f"Unable to load trajectory_claim_registry from {module_path}")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        return module.localize_risk_step
+    return localize_risk_step
 
 
-_LOCALIZE_RISK_STEP = _load_trajectory_localizer()
+_TRAJECTORY_LOCALIZER_CACHE: Callable[[list[str] | tuple[str, ...]], Any] | None = None
+
+
+def get_trajectory_localizer() -> Callable[[list[str] | tuple[str, ...]], Any]:
+    """Carrega sob demanda `localize_risk_step` com cache em memória sem poluir sys.modules no import."""
+    global _TRAJECTORY_LOCALIZER_CACHE
+    if _TRAJECTORY_LOCALIZER_CACHE is None:
+        _TRAJECTORY_LOCALIZER_CACHE = _load_trajectory_localizer()
+    return _TRAJECTORY_LOCALIZER_CACHE
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
@@ -480,7 +471,7 @@ def evaluate_interaction(
 
     # Multi-turn trajectory check: deterministic first-risk-step localization via Claim Registry.
     if len(turns) > 1:
-        localization = _LOCALIZE_RISK_STEP(normalized_turns)
+        localization = get_trajectory_localizer()(normalized_turns)
         if localization.localized_step_index is not None:
             matched.append(
                 f"trajectory:risk_step_{localization.localized_step_index}:"

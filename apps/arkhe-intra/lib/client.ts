@@ -17,6 +17,10 @@ export class ApiError extends Error {
   }
 }
 
+export function isApiNotFoundError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404;
+}
+
 export type ParsedApiBody =
   | { kind: 'empty'; rawText: string }
   | { kind: 'json'; value: unknown; rawText: string }
@@ -457,7 +461,7 @@ export function formatIssuedInvitesBulkCopy(
     const email = typeof item?.email === 'string' ? item.email.replace(/[\r\n]+/g, ' ').trim() : '';
     const link = buildInviteRegistrationLink(origin, typeof item?.token === 'string' ? item.token : '');
     if (!email || !link) continue;
-    lines.push(`${email} — ${link}`);
+    lines.push(`${email} - ${link}`);
   }
   return lines.join('\n');
 }

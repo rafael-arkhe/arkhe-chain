@@ -2,12 +2,15 @@
 //! publicação de snapshots imutáveis em buffer de leitura lock-free.
 //!
 //! Inspirado no desacoplamento hot-path/background de [`crate::journal_sink`] e no layout
-//! de slots atômicos de [`crate::rt_frame_shm`], mantém `#![deny(unsafe_code)]` e garante
-//! leituras sem `Mutex`/`RwLock` no caminho crítico do [`crate::photonic_evidence::PhotonicFinalitySink`].
+//! de slots atômicos de [`crate::rt_frame_shm`], mantém `#![deny(unsafe_code)]`, implementa
+//! diretamente a trait canônica [`arkhe_core::photonic::PhotonicEvidenceProvider`] (`100 ms`
+//! e `u64` `pre_fec_ber_e12`, sem ponto flutuante) e garante leituras sem `Mutex`/`RwLock`
+//! no caminho crítico de [`crate::ContainmentGate::authorize_photonic_act_with_evidence`].
 
 use arkhe_core::photonic::{
-    PhotonicEvidenceError, PhotonicSnapshotProvider, PhotonicTelemetrySnapshot,
-    DEFAULT_GNMI_POLL_INTERVAL_MS,
+    FinalityReceipt, GnmiTelemetrySample, OpticalCandidateAct, OpticalIoFingerprint,
+    PhotonicEvidenceProvider, PhotonicFinalityError, PhotonicPolicyEnvelope, PhotonicRejectionCode,
+    GNMI_TELEMETRY_CADENCE_MS,
 };
 use arkhe_core::Digest32;
 use async_trait::async_trait;
@@ -20,19 +23,71 @@ use tokio::task::JoinHandle;
 /// Número de slots rotativos no buffer de leitura lock-free (potência de 2).
 const SNAPSHOT_BUFFER_SLOTS: usize = 4;
 
-/// Número de palavras `u64` por snapshot codificado no slot atômico (`14 * 8 = 112` bytes).
-const SNAPSHOT_WORDS: usize = 14;
+/// Número de palavras `u64` por amostra codificada no slot atômico (`16 * 8 = 128` bytes).
+const SNAPSHOT_WORDS: usize = 16;
 
-/// Sentinela indicando que nenhum snapshot foi publicado ainda no buffer lock-free.
+/// Sentinela indicando que nenhuma amostra foi publicada ainda no buffer lock-free.
 const NO_ACTIVE_SLOT: usize = usize::MAX;
 
 /// Limite máximo de tentativas de leitura otimista antes de falhar fechado.
 const MAX_LOCK_FREE_READ_RETRIES: usize = 16;
 
+/// Identificador padrão do stream gNMI para o coletor lock-free.
+pub const DEFAULT_LOCK_FREE_GNMI_STREAM_ID: &str = "gnmi-lockfree-collector";
+
+/// Identificador padrão do network tap óptico para o coletor lock-free.
+pub const DEFAULT_LOCK_FREE_OPTICAL_TAP_ID: &str = "optical-tap-lockfree";
+
+/// Amostra imutável e determinística (`Copy`, inteiros + `Digest32`, sem `f64`) produzida pelo
+/// coletor assíncrono gNMI (`<= 100 ms`) + network tap óptico para publicação lock-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhotonicCollectorSample {
+    /// Sequência monotônica atribuída à amostra pelo coletor.
+    pub sequence: u64,
+    /// Cadência configurada do stream gNMI em milissegundos (`1..=100`).
+    pub cadence_ms: u64,
+    /// Timestamp monotônico da coleta gNMI em nanossegundos.
+    pub sampled_at_ns: u64,
+    /// `pre-FEC BER` atual escalado em `1e12` (`u64` determinístico).
+    pub pre_fec_ber_e12: u64,
+    /// `pre-FEC BER` de linha de base escalado em `1e12` (`u64` determinístico).
+    pub baseline_ber_e12: u64,
+    /// Janela temporal da tendência entre `baseline_ber_e12` e `pre_fec_ber_e12` (em segundos, `> 0`).
+    pub observation_window_secs: u64,
+    /// Drift observado no ponto de bias do modulador TFLN (mV, com sinal).
+    pub tfln_bias_drift_mv: i32,
+    /// Potência óptica medida (mW).
+    pub measured_power_mw: u32,
+    /// Temperatura medida do pacote/chiplet (°C).
+    pub measured_temp_c: i32,
+    /// Fingerprint criptográfico do hardware/pacote óptico.
+    pub hardware_fingerprint: Digest32,
+    /// Digest BLAKE3 do egresso observado no network tap óptico para reconciliação V1/H5.
+    pub observed_egress_digest: Digest32,
+}
+
+impl PhotonicCollectorSample {
+    /// Projeta a amostra lock-free no contrato canônico [`GnmiTelemetrySample`].
+    pub fn to_gnmi_sample(&self, stream_id: impl Into<String>) -> GnmiTelemetrySample {
+        GnmiTelemetrySample {
+            stream_id: stream_id.into(),
+            cadence_ms: self.cadence_ms,
+            sampled_at_ns: self.sampled_at_ns,
+            pre_fec_ber_e12: self.pre_fec_ber_e12,
+            baseline_ber_e12: self.baseline_ber_e12,
+            observation_window_secs: self.observation_window_secs,
+            tfln_bias_drift_mv: self.tfln_bias_drift_mv,
+            measured_power_mw: self.measured_power_mw,
+            measured_temp_c: self.measured_temp_c,
+            hardware_fingerprint: self.hardware_fingerprint,
+        }
+    }
+}
+
 /// Contadores atômicos de operação do buffer lock-free e do coletor gNMI.
 #[derive(Debug, Default)]
 pub struct PhotonicCollectorTelemetry {
-    /// Total de snapshots imutáveis publicados com sucesso no buffer lock-free.
+    /// Total de amostras imutáveis publicadas com sucesso no buffer lock-free.
     pub published_snapshots: AtomicU64,
     /// Total de ciclos de polling gNMI executados pelo coletor assíncrono.
     pub poll_cycles: AtomicU64,
@@ -70,77 +125,84 @@ impl AtomicSnapshotSlot {
 }
 
 #[inline]
-fn encode_snapshot_words(snapshot: &PhotonicTelemetrySnapshot) -> [u64; SNAPSHOT_WORDS] {
-    let tx_rx = (snapshot.tx_power_dbm_milli as u32 as u64)
-        | ((snapshot.rx_power_dbm_milli as u32 as u64) << 32);
-    let temp_flags = snapshot.temperature_mc as u32 as u64;
-    let port = snapshot.port_id_hash.as_bytes();
-    let io = snapshot.io_fingerprint.as_bytes();
+fn encode_sample_words(sample: &PhotonicCollectorSample) -> [u64; SNAPSHOT_WORDS] {
+    let bias_and_power =
+        (sample.tfln_bias_drift_mv as u32 as u64) | ((sample.measured_power_mw as u64) << 32);
+    let temp_word = sample.measured_temp_c as u32 as u64;
+    let hw = sample.hardware_fingerprint.as_bytes();
+    let egress = sample.observed_egress_digest.as_bytes();
 
     [
-        snapshot.sequence,
-        snapshot.observed_at_ms,
-        snapshot.poll_interval_ms,
-        snapshot.pre_fec_ber_e12,
-        tx_rx,
-        temp_flags,
+        sample.sequence,
+        sample.cadence_ms,
+        sample.sampled_at_ns,
+        sample.pre_fec_ber_e12,
+        sample.baseline_ber_e12,
+        sample.observation_window_secs,
+        bias_and_power,
+        temp_word,
+        u64::from_le_bytes([hw[0], hw[1], hw[2], hw[3], hw[4], hw[5], hw[6], hw[7]]),
+        u64::from_le_bytes([hw[8], hw[9], hw[10], hw[11], hw[12], hw[13], hw[14], hw[15]]),
         u64::from_le_bytes([
-            port[0], port[1], port[2], port[3], port[4], port[5], port[6], port[7],
+            hw[16], hw[17], hw[18], hw[19], hw[20], hw[21], hw[22], hw[23],
         ]),
         u64::from_le_bytes([
-            port[8], port[9], port[10], port[11], port[12], port[13], port[14], port[15],
+            hw[24], hw[25], hw[26], hw[27], hw[28], hw[29], hw[30], hw[31],
         ]),
         u64::from_le_bytes([
-            port[16], port[17], port[18], port[19], port[20], port[21], port[22], port[23],
+            egress[0], egress[1], egress[2], egress[3], egress[4], egress[5], egress[6], egress[7],
         ]),
         u64::from_le_bytes([
-            port[24], port[25], port[26], port[27], port[28], port[29], port[30], port[31],
-        ]),
-        u64::from_le_bytes([io[0], io[1], io[2], io[3], io[4], io[5], io[6], io[7]]),
-        u64::from_le_bytes([io[8], io[9], io[10], io[11], io[12], io[13], io[14], io[15]]),
-        u64::from_le_bytes([
-            io[16], io[17], io[18], io[19], io[20], io[21], io[22], io[23],
+            egress[8], egress[9], egress[10], egress[11], egress[12], egress[13], egress[14],
+            egress[15],
         ]),
         u64::from_le_bytes([
-            io[24], io[25], io[26], io[27], io[28], io[29], io[30], io[31],
+            egress[16], egress[17], egress[18], egress[19], egress[20], egress[21], egress[22],
+            egress[23],
+        ]),
+        u64::from_le_bytes([
+            egress[24], egress[25], egress[26], egress[27], egress[28], egress[29], egress[30],
+            egress[31],
         ]),
     ]
 }
 
 #[inline]
-fn decode_snapshot_words(words: &[u64; SNAPSHOT_WORDS]) -> PhotonicTelemetrySnapshot {
-    let tx_power_dbm_milli = (words[4] as u32) as i32;
-    let rx_power_dbm_milli = ((words[4] >> 32) as u32) as i32;
-    let temperature_mc = (words[5] as u32) as i32;
+fn decode_sample_words(words: &[u64; SNAPSHOT_WORDS]) -> PhotonicCollectorSample {
+    let tfln_bias_drift_mv = (words[6] as u32) as i32;
+    let measured_power_mw = (words[6] >> 32) as u32;
+    let measured_temp_c = (words[7] as u32) as i32;
 
-    let mut port_bytes = [0u8; 32];
-    port_bytes[0..8].copy_from_slice(&words[6].to_le_bytes());
-    port_bytes[8..16].copy_from_slice(&words[7].to_le_bytes());
-    port_bytes[16..24].copy_from_slice(&words[8].to_le_bytes());
-    port_bytes[24..32].copy_from_slice(&words[9].to_le_bytes());
+    let mut hw_bytes = [0u8; 32];
+    hw_bytes[0..8].copy_from_slice(&words[8].to_le_bytes());
+    hw_bytes[8..16].copy_from_slice(&words[9].to_le_bytes());
+    hw_bytes[16..24].copy_from_slice(&words[10].to_le_bytes());
+    hw_bytes[24..32].copy_from_slice(&words[11].to_le_bytes());
 
-    let mut io_bytes = [0u8; 32];
-    io_bytes[0..8].copy_from_slice(&words[10].to_le_bytes());
-    io_bytes[8..16].copy_from_slice(&words[11].to_le_bytes());
-    io_bytes[16..24].copy_from_slice(&words[12].to_le_bytes());
-    io_bytes[24..32].copy_from_slice(&words[13].to_le_bytes());
+    let mut egress_bytes = [0u8; 32];
+    egress_bytes[0..8].copy_from_slice(&words[12].to_le_bytes());
+    egress_bytes[8..16].copy_from_slice(&words[13].to_le_bytes());
+    egress_bytes[16..24].copy_from_slice(&words[14].to_le_bytes());
+    egress_bytes[24..32].copy_from_slice(&words[15].to_le_bytes());
 
-    PhotonicTelemetrySnapshot {
+    PhotonicCollectorSample {
         sequence: words[0],
-        observed_at_ms: words[1],
-        poll_interval_ms: words[2],
+        cadence_ms: words[1],
+        sampled_at_ns: words[2],
         pre_fec_ber_e12: words[3],
-        tx_power_dbm_milli,
-        rx_power_dbm_milli,
-        temperature_mc,
-        port_id_hash: Digest32::new(port_bytes),
-        io_fingerprint: Digest32::new(io_bytes),
+        baseline_ber_e12: words[4],
+        observation_window_secs: words[5],
+        tfln_bias_drift_mv,
+        measured_power_mw,
+        measured_temp_c,
+        hardware_fingerprint: Digest32::new(hw_bytes),
+        observed_egress_digest: Digest32::new(egress_bytes),
     }
 }
 
-/// Buffer multi-slot de leitura lock-free para snapshots imutáveis de telemetria fotônica.
+/// Buffer multi-slot de leitura lock-free para amostras imutáveis de telemetria fotônica.
 ///
-/// Leitores nunca adquirem `Mutex` ou `RwLock` durante a leitura do snapshot: consultam
+/// Leitores nunca adquirem `Mutex` ou `RwLock` durante a leitura nominal do snapshot: consultam
 /// `active_slot` com `Ordering::Acquire` e verificam o seqlock atômico do slot com `fence`.
 /// Escritores são serializados exclusivamente no caminho de escrita para preservar a
 /// integridade do seqlock sob publicações concorrentes.
@@ -151,6 +213,8 @@ pub struct LockFreePhotonicSnapshotBuffer {
     healthy: AtomicBool,
     last_error: RwLock<Option<String>>,
     telemetry: Arc<PhotonicCollectorTelemetry>,
+    stream_id: String,
+    tap_id: String,
 }
 
 impl Default for LockFreePhotonicSnapshotBuffer {
@@ -160,8 +224,16 @@ impl Default for LockFreePhotonicSnapshotBuffer {
 }
 
 impl LockFreePhotonicSnapshotBuffer {
-    /// Cria um buffer lock-free vazio e inicialmente saudável (sem snapshots publicados).
+    /// Cria um buffer lock-free vazio e inicialmente saudável (sem amostras publicadas).
     pub fn new() -> Self {
+        Self::with_ids(
+            DEFAULT_LOCK_FREE_GNMI_STREAM_ID,
+            DEFAULT_LOCK_FREE_OPTICAL_TAP_ID,
+        )
+    }
+
+    /// Cria um buffer lock-free vazio com identificadores explícitos de stream gNMI e network tap.
+    pub fn with_ids(stream_id: impl Into<String>, tap_id: impl Into<String>) -> Self {
         Self {
             slots: std::array::from_fn(|_| AtomicSnapshotSlot::new_empty()),
             active_slot: AtomicUsize::new(NO_ACTIVE_SLOT),
@@ -169,12 +241,14 @@ impl LockFreePhotonicSnapshotBuffer {
             healthy: AtomicBool::new(true),
             last_error: RwLock::new(None),
             telemetry: Arc::new(PhotonicCollectorTelemetry::default()),
+            stream_id: stream_id.into(),
+            tap_id: tap_id.into(),
         }
     }
 
-    /// Publica um novo snapshot imutável no próximo slot inativo e promove-o atomicamente.
-    pub fn publish(&self, snapshot: PhotonicTelemetrySnapshot) {
-        let encoded = encode_snapshot_words(&snapshot);
+    /// Publica uma nova amostra imutável no próximo slot inativo e promove-a atomicamente.
+    pub fn publish(&self, sample: PhotonicCollectorSample) {
+        let encoded = encode_sample_words(&sample);
         let mut cursor = match self.write_guard.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -213,8 +287,13 @@ impl LockFreePhotonicSnapshotBuffer {
         Arc::clone(&self.telemetry)
     }
 
-    /// Lê de forma lock-free o snapshot imutável mais recente publicado no buffer.
-    pub fn read_latest(&self) -> Result<Option<PhotonicTelemetrySnapshot>, PhotonicEvidenceError> {
+    /// Indica se o buffer está saudável para emissão de evidência fotônica.
+    pub fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire)
+    }
+
+    /// Lê de forma lock-free a amostra imutável mais recente publicada no buffer.
+    pub fn read_latest(&self) -> Result<Option<PhotonicCollectorSample>, PhotonicFinalityError> {
         if !self.healthy.load(Ordering::Acquire) {
             let reason = self
                 .last_error
@@ -222,7 +301,10 @@ impl LockFreePhotonicSnapshotBuffer {
                 .ok()
                 .and_then(|g| g.clone())
                 .unwrap_or_else(|| "coletor gNMI em estado degradado".to_owned());
-            return Err(PhotonicEvidenceError::CollectorUnavailable(reason));
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedTelemetryMissing,
+                format!("coletor gNMI lock-free indisponível (fail-closed): {reason}"),
+            ));
         }
 
         for _ in 0..MAX_LOCK_FREE_READ_RETRIES {
@@ -243,7 +325,7 @@ impl LockFreePhotonicSnapshotBuffer {
             fence(Ordering::Acquire);
             let v2 = slot.version.load(Ordering::Acquire);
             if v1 == v2 {
-                return Ok(Some(decode_snapshot_words(&words)));
+                return Ok(Some(decode_sample_words(&words)));
             }
             self.telemetry
                 .torn_read_retries
@@ -251,23 +333,60 @@ impl LockFreePhotonicSnapshotBuffer {
             std::hint::spin_loop();
         }
 
-        Err(PhotonicEvidenceError::CollectorUnavailable(
-            "leitura lock-free do buffer fotônico excedeu o limite de tentativas".into(),
+        Err(PhotonicFinalityError::new(
+            PhotonicRejectionCode::RejectedTelemetryMissing,
+            "leitura lock-free do buffer fotônico excedeu o limite de tentativas (fail-closed)",
         ))
     }
 }
 
-impl PhotonicSnapshotProvider for LockFreePhotonicSnapshotBuffer {
-    fn latest_snapshot(&self) -> Result<Option<PhotonicTelemetrySnapshot>, PhotonicEvidenceError> {
-        self.read_latest()
+impl PhotonicEvidenceProvider for LockFreePhotonicSnapshotBuffer {
+    fn latest_gnmi_sample(
+        &self,
+        _act: &OpticalCandidateAct,
+        _envelope: &PhotonicPolicyEnvelope,
+    ) -> Result<Option<GnmiTelemetrySample>, PhotonicFinalityError> {
+        Ok(self
+            .read_latest()?
+            .map(|sample| sample.to_gnmi_sample(self.stream_id.clone())))
     }
 
-    fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::Acquire)
+    fn capture_io_fingerprint(
+        &self,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+        receipt: &FinalityReceipt,
+    ) -> Result<Option<OpticalIoFingerprint>, PhotonicFinalityError> {
+        let Some(sample) = self.read_latest().map_err(|err| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedFingerprintMismatch,
+                format!(
+                    "network tap lock-free indisponível (fail-closed): {}",
+                    err.detail
+                ),
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        if sample.observed_egress_digest == Digest32::ZERO {
+            return Ok(None);
+        }
+        Ok(Some(OpticalIoFingerprint {
+            tap_id: self.tap_id.clone(),
+            route: act.route.clone(),
+            tenant: act.tenant.clone(),
+            wavelength_id: envelope.wavelength_id.clone(),
+            switch_port: envelope.switch_port.clone(),
+            egress_digest: sample.observed_egress_digest,
+            receipt_digest: receipt.digest(),
+            captured_at_ns: sample.sampled_at_ns,
+        }))
     }
 }
 
-/// Handle leve e clonável de leitura lock-free que implementa [`PhotonicSnapshotProvider`].
+/// Handle leve e clonável de leitura lock-free que implementa [`PhotonicEvidenceProvider`]
+/// para acoplamento direto ao [`crate::ContainmentGate::with_photonic_evidence_provider`].
 #[derive(Clone)]
 pub struct PhotonicSnapshotReader {
     buffer: Arc<LockFreePhotonicSnapshotBuffer>,
@@ -283,45 +402,68 @@ impl PhotonicSnapshotReader {
     pub fn telemetry(&self) -> Arc<PhotonicCollectorTelemetry> {
         self.buffer.telemetry()
     }
-}
 
-impl PhotonicSnapshotProvider for PhotonicSnapshotReader {
-    fn latest_snapshot(&self) -> Result<Option<PhotonicTelemetrySnapshot>, PhotonicEvidenceError> {
+    /// Lê a amostra lock-free mais recente publicada no buffer.
+    pub fn latest_sample(&self) -> Result<Option<PhotonicCollectorSample>, PhotonicFinalityError> {
         self.buffer.read_latest()
     }
 
-    fn is_healthy(&self) -> bool {
+    /// Indica se o coletor associado está saudável.
+    pub fn is_healthy(&self) -> bool {
         self.buffer.is_healthy()
     }
 }
 
-/// Fonte assíncrona de telemetria gNMI (100 ms) + fingerprint de I/O via `network tap`.
+impl PhotonicEvidenceProvider for PhotonicSnapshotReader {
+    fn latest_gnmi_sample(
+        &self,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+    ) -> Result<Option<GnmiTelemetrySample>, PhotonicFinalityError> {
+        self.buffer.latest_gnmi_sample(act, envelope)
+    }
+
+    fn capture_io_fingerprint(
+        &self,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+        receipt: &FinalityReceipt,
+    ) -> Result<Option<OpticalIoFingerprint>, PhotonicFinalityError> {
+        self.buffer.capture_io_fingerprint(act, envelope, receipt)
+    }
+}
+
+/// Fonte assíncrona de telemetria gNMI (`<= 100 ms`) + fingerprint de I/O via `network tap`.
 #[async_trait]
 pub trait PhotonicTelemetrySource: Send + Sync {
     /// Coleta uma nova amostra consolidada de telemetria óptica gNMI e fingerprint de I/O.
-    async fn sample(&self) -> Result<PhotonicTelemetrySnapshot, String>;
+    async fn sample(&self) -> Result<PhotonicCollectorSample, String>;
 }
 
 /// Configuração do coletor assíncrono desacoplado de telemetria fotônica.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhotonicTelemetryCollectorConfig {
-    /// Intervalo entre ciclos de coleta gNMI (padrão `100 ms`).
+    /// Intervalo entre ciclos de coleta gNMI (padrão `100 ms`; limitado de forma fail-closed ao
+    /// intervalo `[1 ms, GNMI_TELEMETRY_CADENCE_MS]` em [`PhotonicTelemetryCollector::start`]).
     pub poll_interval: Duration,
-    /// Quando `true` (padrão), qualquer erro de coleta marca o buffer como indisponível (fail-closed).
-    pub fail_closed_on_source_error: bool,
+    /// Identificador do stream gNMI propagado em [`GnmiTelemetrySample::stream_id`].
+    pub stream_id: String,
+    /// Identificador do network tap óptico propagado em [`OpticalIoFingerprint::tap_id`].
+    pub tap_id: String,
 }
 
 impl Default for PhotonicTelemetryCollectorConfig {
     fn default() -> Self {
         Self {
-            poll_interval: Duration::from_millis(DEFAULT_GNMI_POLL_INTERVAL_MS),
-            fail_closed_on_source_error: true,
+            poll_interval: Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS),
+            stream_id: DEFAULT_LOCK_FREE_GNMI_STREAM_ID.to_owned(),
+            tap_id: DEFAULT_LOCK_FREE_OPTICAL_TAP_ID.to_owned(),
         }
     }
 }
 
 /// Coletor assíncrono desacoplado que consulta periodicamente a fonte gNMI/network tap
-/// (`100 ms` por padrão) e publica snapshots imutáveis no [`LockFreePhotonicSnapshotBuffer`].
+/// (`100 ms` por padrão) e publica amostras imutáveis no [`LockFreePhotonicSnapshotBuffer`].
 pub struct PhotonicTelemetryCollector {
     buffer: Arc<LockFreePhotonicSnapshotBuffer>,
     shutdown: Arc<AtomicBool>,
@@ -335,15 +477,20 @@ impl PhotonicTelemetryCollector {
         source: Arc<dyn PhotonicTelemetrySource>,
         config: PhotonicTelemetryCollectorConfig,
     ) -> Self {
-        let buffer = Arc::new(LockFreePhotonicSnapshotBuffer::new());
+        let buffer = Arc::new(LockFreePhotonicSnapshotBuffer::with_ids(
+            config.stream_id,
+            config.tap_id,
+        ));
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_notify = Arc::new(Notify::new());
 
         let worker_buffer = Arc::clone(&buffer);
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_notify = Arc::clone(&shutdown_notify);
-        let poll_interval = config.poll_interval.max(Duration::from_millis(1));
-        let fail_closed_on_source_error = config.fail_closed_on_source_error;
+        let poll_interval = config.poll_interval.clamp(
+            Duration::from_millis(1),
+            Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS),
+        );
 
         let worker = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(poll_interval);
@@ -363,18 +510,11 @@ impl PhotonicTelemetryCollector {
                             .poll_cycles
                             .fetch_add(1, Ordering::Relaxed);
                         match source.sample().await {
-                            Ok(snapshot) => {
-                                worker_buffer.publish(snapshot);
+                            Ok(sample) => {
+                                worker_buffer.publish(sample);
                             }
                             Err(err) => {
-                                if fail_closed_on_source_error {
-                                    worker_buffer.record_source_error(err);
-                                } else {
-                                    worker_buffer
-                                        .telemetry
-                                        .source_errors
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
+                                worker_buffer.record_source_error(err);
                             }
                         }
                     }
@@ -390,7 +530,8 @@ impl PhotonicTelemetryCollector {
         }
     }
 
-    /// Retorna um leitor lock-free clonável para acoplamento ao [`crate::photonic_evidence::PhotonicFinalitySink`].
+    /// Retorna um leitor lock-free clonável que implementa [`PhotonicEvidenceProvider`] para
+    /// acoplamento direto ao [`crate::ContainmentGate::with_photonic_evidence_provider`].
     pub fn reader(&self) -> PhotonicSnapshotReader {
         PhotonicSnapshotReader::new(Arc::clone(&self.buffer))
     }

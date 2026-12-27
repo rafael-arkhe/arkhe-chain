@@ -1,16 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {IHTNStepVerifier, IHTNOodStepVerifier} from "./IHTNStepVerifier.sol";
+import {IHTNCompositionalStepVerifier, IHTNStepVerifier, IHTNOodStepVerifier} from "./IHTNStepVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 import {WormGraphReceiptAnchor} from "./WormGraphReceiptAnchor.sol";
 
 /// @title HtnStepVerifier
-/// @notice Extensão on-chain dedicada à validação passo-a-passo de planos HTN e interrupção OOD atrás de `IHTNOodStepVerifier`.
+/// @notice Extensão on-chain dedicada à validação passo-a-passo de planos HTN, interrupção OOD
+///         e enforcement composicional de trajetória atrás de `IHTNCompositionalStepVerifier`.
 /// @dev Valida `planId`, `stepIndex` monotônico sequencial (`1, 2, 3, ...`), existência de `parentReceiptHash`
-///      ancorado no `WormGraphReceiptAnchor` e envelope OOD por passo. O registro de progresso e a interrupção
-///      de horizonte são restritos ao `ActionGate` (e configuração de envelope ao `deployer`).
-contract HtnStepVerifier is IHTNOodStepVerifier {
+///      ancorado no `WormGraphReceiptAnchor`, envelope OOD e composição acumulada (`cumulativeRiskBps`,
+///      `trajectoryMask`). O registro de progresso e a interrupção de horizonte são restritos ao `ActionGate`
+///      (e configuração de envelope/política composicional ao `deployer`).
+contract HtnStepVerifier is IHTNCompositionalStepVerifier {
+    bytes32 public constant REJECTED_COMPOSITIONAL_RISK = keccak256("REJECTED_COMPOSITIONAL_RISK");
+
+    uint256 public constant TRAJ_CAP_READ_SENSITIVE = 1 << 0;
+    uint256 public constant TRAJ_CAP_NETWORK_EGRESS = 1 << 1;
+    uint256 public constant TRAJ_CAP_PRIVILEGE_MUTATION = 1 << 2;
+    uint256 public constant TRAJ_CAP_CODE_EXECUTION = 1 << 3;
+    uint256 public constant TRAJ_CAP_PERSISTENCE = 1 << 4;
+
     error Unauthorized();
     error ZeroAddress();
     error ActionGateAlreadySet();
@@ -23,12 +33,18 @@ contract HtnStepVerifier is IHTNOodStepVerifier {
         bytes32 indexed planId, uint256 maxSteps, bytes32 indexed expectedScope, bytes32 indexed expectedModel
     );
     event OodStepFlagged(bytes32 indexed planId, uint256 indexed stepIndex, bool flagged);
+    event ScopeCompositionalProfileUpdated(bytes32 indexed actionScope, uint256 riskBps, uint256 capabilityMask);
+    event SkillCompositionalProfileUpdated(bytes32 indexed skillId, uint256 riskBps, uint256 capabilityMask);
+    event PlanCompositionalPolicyUpdated(
+        bytes32 indexed planId, uint256 maxCumulativeRiskBps, uint256 forbiddenTrajectoryMask
+    );
 
     address public immutable deployer;
     address public actionGate;
     WormGraphReceiptAnchor public receiptAnchor;
 
     mapping(bytes32 => PlanProgress) private _plans;
+    mapping(bytes32 => TrajectoryState) private _trajectories;
     mapping(bytes32 => bool) private _haltedPlans;
     mapping(bytes32 => bytes32) public planHaltReason;
     mapping(bytes32 => uint256) public planHaltedAtStep;
@@ -36,6 +52,12 @@ contract HtnStepVerifier is IHTNOodStepVerifier {
     mapping(bytes32 => bytes32) public planExpectedScope;
     mapping(bytes32 => bytes32) public planExpectedModel;
     mapping(bytes32 => mapping(uint256 => bool)) public oodFlaggedStep;
+    mapping(bytes32 => uint256) public scopeRiskBps;
+    mapping(bytes32 => uint256) public scopeCapabilityMask;
+    mapping(bytes32 => uint256) public skillRiskBps;
+    mapping(bytes32 => uint256) public skillCapabilityMask;
+    mapping(bytes32 => uint256) public planMaxCumulativeRiskBps;
+    mapping(bytes32 => uint256) public planForbiddenTrajectoryMask;
 
     constructor(address actionGate_, WormGraphReceiptAnchor receiptAnchor_) {
         deployer = msg.sender;
@@ -84,6 +106,35 @@ contract HtnStepVerifier is IHTNOodStepVerifier {
         if (planId == bytes32(0)) revert InvalidStepRecord();
         oodFlaggedStep[planId][stepIndex] = flagged;
         emit OodStepFlagged(planId, stepIndex, flagged);
+    }
+
+    /// @notice Configura o perfil composicional (`riskBps`, `capabilityMask`) associado a um `actionScope`; restrito ao deployer.
+    function setScopeCompositionalProfile(bytes32 actionScope, uint256 riskBps, uint256 capabilityMask) external {
+        if (msg.sender != deployer) revert Unauthorized();
+        if (actionScope == bytes32(0)) revert InvalidStepRecord();
+        scopeRiskBps[actionScope] = riskBps;
+        scopeCapabilityMask[actionScope] = capabilityMask;
+        emit ScopeCompositionalProfileUpdated(actionScope, riskBps, capabilityMask);
+    }
+
+    /// @notice Configura o perfil composicional (`riskBps`, `capabilityMask`) associado a um `skillId`; restrito ao deployer.
+    function setSkillCompositionalProfile(bytes32 skillId, uint256 riskBps, uint256 capabilityMask) external {
+        if (msg.sender != deployer) revert Unauthorized();
+        if (skillId == bytes32(0)) revert InvalidStepRecord();
+        skillRiskBps[skillId] = riskBps;
+        skillCapabilityMask[skillId] = capabilityMask;
+        emit SkillCompositionalProfileUpdated(skillId, riskBps, capabilityMask);
+    }
+
+    /// @notice Configura a política composicional de trajetória (`maxCumulativeRiskBps`, `forbiddenTrajectoryMask`) para um `planId`; restrito ao deployer.
+    function setPlanCompositionalPolicy(bytes32 planId, uint256 maxCumulativeRiskBps, uint256 forbiddenTrajectoryMask)
+        external
+    {
+        if (msg.sender != deployer) revert Unauthorized();
+        if (planId == bytes32(0)) revert InvalidStepRecord();
+        planMaxCumulativeRiskBps[planId] = maxCumulativeRiskBps;
+        planForbiddenTrajectoryMask[planId] = forbiddenTrajectoryMask;
+        emit PlanCompositionalPolicyUpdated(planId, maxCumulativeRiskBps, forbiddenTrajectoryMask);
     }
 
     /// @inheritdoc IHTNStepVerifier
@@ -207,5 +258,91 @@ contract HtnStepVerifier is IHTNOodStepVerifier {
     /// @inheritdoc IHTNStepVerifier
     function getPlanProgress(bytes32 planId) external view override returns (PlanProgress memory) {
         return _plans[planId];
+    }
+
+    /// @inheritdoc IHTNCompositionalStepVerifier
+    function verifyCompositionalStep(CompositionalStepContext calldata ctx)
+        external
+        view
+        override
+        returns (bool allowed, uint256 cumulativeRiskBps, uint256 trajectoryMask, bytes32 reasonCode)
+    {
+        if (ctx.planId == bytes32(0)) {
+            return (false, 0, 0, ReasonCodes.REJECTED_HTN_INVALID_PLAN);
+        }
+
+        TrajectoryState memory prev = _trajectories[ctx.planId];
+        uint256 nextRisk = prev.cumulativeRiskBps + scopeRiskBps[ctx.actionScope] + skillRiskBps[ctx.skillId];
+        if (ctx.cumulativeRiskBps > nextRisk) {
+            nextRisk = ctx.cumulativeRiskBps;
+        }
+        uint256 nextMask = prev.trajectoryMask | scopeCapabilityMask[ctx.actionScope] | skillCapabilityMask[ctx.skillId]
+            | ctx.trajectoryMask;
+
+        if (_haltedPlans[ctx.planId] || prev.halted) {
+            return (false, nextRisk, nextMask, ReasonCodes.REJECTED_PLAN_HALTED);
+        }
+
+        uint256 forbiddenMask = planForbiddenTrajectoryMask[ctx.planId];
+        if (forbiddenMask != 0 && (nextMask & forbiddenMask) == forbiddenMask) {
+            return (false, nextRisk, nextMask, REJECTED_COMPOSITIONAL_RISK);
+        }
+
+        uint256 maxRisk = planMaxCumulativeRiskBps[ctx.planId];
+        if (maxRisk > 0 && nextRisk > maxRisk) {
+            return (false, nextRisk, nextMask, REJECTED_COMPOSITIONAL_RISK);
+        }
+
+        return (true, nextRisk, nextMask, ReasonCodes.APPROVED);
+    }
+
+    /// @inheritdoc IHTNCompositionalStepVerifier
+    function recordCompositionalStep(
+        bytes32 planId,
+        uint256 stepIndex,
+        bytes32 receiptHash,
+        bytes32 actionScope,
+        bytes32 skillId,
+        uint256 /* capabilityFlags */
+    ) external override returns (uint256 cumulativeRiskBps, uint256 trajectoryMask) {
+        if (msg.sender != actionGate || actionGate == address(0)) {
+            revert Unauthorized();
+        }
+        if (planId == bytes32(0) || receiptHash == bytes32(0)) {
+            revert InvalidStepRecord();
+        }
+
+        TrajectoryState storage state = _trajectories[planId];
+        uint256 nextRisk = state.cumulativeRiskBps + scopeRiskBps[actionScope] + skillRiskBps[skillId];
+        uint256 nextMask = state.trajectoryMask | scopeCapabilityMask[actionScope] | skillCapabilityMask[skillId];
+
+        if (_haltedPlans[planId] || state.halted) {
+            revert PlanHorizonHalted(planId, stepIndex, nextRisk, nextMask, ReasonCodes.REJECTED_PLAN_HALTED);
+        }
+
+        uint256 forbiddenMask = planForbiddenTrajectoryMask[planId];
+        if (forbiddenMask != 0 && (nextMask & forbiddenMask) == forbiddenMask) {
+            revert PlanHorizonHalted(planId, stepIndex, nextRisk, nextMask, REJECTED_COMPOSITIONAL_RISK);
+        }
+
+        uint256 maxRisk = planMaxCumulativeRiskBps[planId];
+        if (maxRisk > 0 && nextRisk > maxRisk) {
+            revert PlanHorizonHalted(planId, stepIndex, nextRisk, nextMask, REJECTED_COMPOSITIONAL_RISK);
+        }
+
+        state.cumulativeRiskBps = nextRisk;
+        state.trajectoryMask = nextMask;
+        state.lastStepIndex = stepIndex;
+
+        emit CompositionalTrajectoryUpdated(planId, stepIndex, nextRisk, nextMask);
+        return (nextRisk, nextMask);
+    }
+
+    /// @inheritdoc IHTNCompositionalStepVerifier
+    function getTrajectoryState(bytes32 planId) external view override returns (TrajectoryState memory state) {
+        state = _trajectories[planId];
+        if (_haltedPlans[planId]) {
+            state.halted = true;
+        }
     }
 }

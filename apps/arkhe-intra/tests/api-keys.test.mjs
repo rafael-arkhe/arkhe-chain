@@ -29,12 +29,18 @@ const {
   revokeApiKey,
 } = await import('../lib/api-keys.mjs');
 const {
+  API_KEY_FILTERS_STORAGE_KEY,
   clearResettableTimer,
   DEFAULT_API_KEY_FILTERS,
   inferApiKeyEnvironment,
   hasActiveApiKeyFilters,
   filterApiKeys,
+  loadApiKeyFilters,
+  parseApiKeyFilters,
+  parseApiKeyFiltersFromSearchParams,
+  saveApiKeyFilters,
   scheduleResettableTimer,
+  serializeApiKeyFiltersToSearchParams,
 } = await import('../lib/api-keys-client.mjs');
 const { db, auditIntegrity } = await import('../lib/store.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
@@ -426,6 +432,102 @@ test('filterApiKeys filters by text query, environment, status, and hideRevoked'
     [],
   );
   assert.deepEqual(filterApiKeys(null, DEFAULT_API_KEY_FILTERS), []);
+});
+
+test('test_api_keys_filter_storage_roundtrip', () => {
+  const backing = new Map();
+  const mockSessionStorage = {
+    getItem(key) {
+      return backing.has(key) ? backing.get(key) : null;
+    },
+    setItem(key, value) {
+      backing.set(key, String(value));
+    },
+    removeItem(key) {
+      backing.delete(key);
+    },
+  };
+
+  // Estado vazio retorna filtros padrão sem mutar DEFAULT_API_KEY_FILTERS
+  assert.deepEqual(loadApiKeyFilters(mockSessionStorage), DEFAULT_API_KEY_FILTERS);
+
+  // Roundtrip completo: salva filtros ativos e recarrega exatamente o mesmo estado
+  const activeFilters = {
+    query: 'prod-core',
+    environment: 'live',
+    status: 'rotating',
+    hideRevoked: true,
+  };
+  assert.equal(saveApiKeyFilters(activeFilters, mockSessionStorage), true);
+  assert.equal(backing.has(API_KEY_FILTERS_STORAGE_KEY), true);
+  assert.deepEqual(loadApiKeyFilters(mockSessionStorage), activeFilters);
+
+  // Voltar aos filtros padrão remove a chave do sessionStorage
+  assert.equal(saveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS }, mockSessionStorage), true);
+  assert.equal(backing.has(API_KEY_FILTERS_STORAGE_KEY), false);
+  assert.deepEqual(loadApiKeyFilters(mockSessionStorage), DEFAULT_API_KEY_FILTERS);
+
+  // Sanitização de payloads corrompidos, tipos inválidos e conflito status=revoked + hideRevoked=true
+  backing.set(API_KEY_FILTERS_STORAGE_KEY, '{json-invalido');
+  assert.deepEqual(loadApiKeyFilters(mockSessionStorage), DEFAULT_API_KEY_FILTERS);
+
+  assert.deepEqual(
+    parseApiKeyFilters({
+      query: 123,
+      environment: 'staging',
+      status: 'revoked',
+      hideRevoked: true,
+    }),
+    {
+      query: '',
+      environment: 'all',
+      status: 'revoked',
+      hideRevoked: false,
+    },
+  );
+  assert.deepEqual(parseApiKeyFilters('["array"]'), DEFAULT_API_KEY_FILTERS);
+  assert.deepEqual(parseApiKeyFilters(null), DEFAULT_API_KEY_FILTERS);
+
+  // Falha resiliente quando sessionStorage não está disponível ou lança erro (modo privado/cota)
+  assert.deepEqual(loadApiKeyFilters(null), DEFAULT_API_KEY_FILTERS);
+  assert.equal(saveApiKeyFilters(activeFilters, null), false);
+
+  const throwingStorage = {
+    getItem() {
+      throw new Error('SecurityError');
+    },
+    setItem() {
+      throw new Error('QuotaExceededError');
+    },
+    removeItem() {
+      throw new Error('SecurityError');
+    },
+  };
+  assert.deepEqual(loadApiKeyFilters(throwingStorage), DEFAULT_API_KEY_FILTERS);
+  assert.equal(saveApiKeyFilters(activeFilters, throwingStorage), false);
+
+  // Contrato no consumidor components/api-keys-tab.tsx: substitui inicialização fixa e persiste via sessionStorage
+  const tabSource = readFileSync(join(cwd, 'components/api-keys-tab.tsx'), 'utf8');
+  assert.match(
+    tabSource,
+    /import\s*\{[^}]*\bloadApiKeyFilters\b[^}]*\bsaveApiKeyFilters\b[^}]*\}\s*from\s*['"]@\/lib\/api-keys-client\.mjs['"]/,
+    'api-keys-tab.tsx deve importar loadApiKeyFilters e saveApiKeyFilters de @/lib/api-keys-client.mjs',
+  );
+  assert.match(
+    tabSource,
+    /useState<ApiKeyFilterState>\(\(\)\s*=>\s*\{[\s\S]*?\bloadApiKeyFilters\(\)[\s\S]*?\}\)/,
+    'api-keys-tab.tsx deve inicializar filters com fallback via loadApiKeyFilters()',
+  );
+  assert.doesNotMatch(
+    tabSource,
+    /useState<ApiKeyFilterState>\(\{\s*\.\.\.DEFAULT_API_KEY_FILTERS\s*\}\)/,
+    'api-keys-tab.tsx não deve manter inicialização fixa com DEFAULT_API_KEY_FILTERS',
+  );
+  assert.match(
+    tabSource,
+    /useEffect\(\(\)\s*=>\s*\{\s*saveApiKeyFilters\(filters\);\s*\},\s*\[filters\]\)/,
+    'api-keys-tab.tsx deve persistir alterações de filters via saveApiKeyFilters(filters)',
+  );
 });
 
 test('scheduleResettableTimer cancels prior pending timers on re-click and clears on unmount', () => {
@@ -968,4 +1070,174 @@ test('api_key_rotation_e2e_with_infisical_sync_enforces_grace_and_revocation_wit
     }
     await new Promise(resolve => infisicalServer.close(resolve));
   }
+});
+
+test('test_api_keys_tab_syncs_filters_with_url_search_params', () => {
+  // 1. Parsing fail-closed: defaults, valores válidos, normalização de desconhecidos e conflito revoked/hideRevoked
+  assert.deepEqual(parseApiKeyFiltersFromSearchParams(null), DEFAULT_API_KEY_FILTERS);
+  assert.deepEqual(parseApiKeyFiltersFromSearchParams(undefined), DEFAULT_API_KEY_FILTERS);
+  assert.deepEqual(parseApiKeyFiltersFromSearchParams(''), DEFAULT_API_KEY_FILTERS);
+  assert.deepEqual(parseApiKeyFiltersFromSearchParams(new URLSearchParams()), DEFAULT_API_KEY_FILTERS);
+
+  assert.deepEqual(
+    parseApiKeyFiltersFromSearchParams(
+      new URLSearchParams('tab=api-keys&keyQ=%20prod-core%20&keyEnv=live&keyStatus=active&hideRevoked=1'),
+    ),
+    {
+      query: 'prod-core',
+      environment: 'live',
+      status: 'active',
+      hideRevoked: true,
+    },
+  );
+
+  assert.deepEqual(
+    parseApiKeyFiltersFromSearchParams(
+      new URLSearchParams('keyEnv=test&keyStatus=rotating&hideRevoked=true'),
+    ),
+    {
+      query: '',
+      environment: 'test',
+      status: 'rotating',
+      hideRevoked: true,
+    },
+  );
+
+  // Valores desconhecidos ou inválidos normalizam em modo fail-closed para DEFAULT_API_KEY_FILTERS
+  assert.deepEqual(
+    parseApiKeyFiltersFromSearchParams(
+      new URLSearchParams('keyQ=%20%20%20&keyEnv=staging&keyStatus=deleted&hideRevoked=yes'),
+    ),
+    DEFAULT_API_KEY_FILTERS,
+  );
+
+  // Quando keyStatus === 'revoked', hideRevoked deve ser sempre false
+  assert.deepEqual(
+    parseApiKeyFiltersFromSearchParams(
+      new URLSearchParams('keyStatus=revoked&hideRevoked=1'),
+    ),
+    {
+      query: '',
+      environment: 'all',
+      status: 'revoked',
+      hideRevoked: false,
+    },
+  );
+  assert.deepEqual(
+    parseApiKeyFiltersFromSearchParams(
+      new URLSearchParams('keyStatus=revoked&hideRevoked=true'),
+    ),
+    {
+      query: '',
+      environment: 'all',
+      status: 'revoked',
+      hideRevoked: false,
+    },
+  );
+
+  // 2. Serialização pura e determinística: preserva tab=api-keys e parâmetros externos, omite defaults e não muta baseParams
+  const baseParams = new URLSearchParams('tab=api-keys&from=dashboard&keyQ=antigo&keyEnv=test');
+  const baseSnapshot = baseParams.toString();
+
+  const serializedActive = serializeApiKeyFiltersToSearchParams(baseParams, {
+    query: '  verify:read ',
+    environment: 'live',
+    status: 'rotating',
+    hideRevoked: true,
+  });
+  assert.equal(baseParams.toString(), baseSnapshot, 'baseParams não deve ser mutado');
+  assert.equal(serializedActive.get('tab'), 'api-keys');
+  assert.equal(serializedActive.get('from'), 'dashboard');
+  assert.equal(serializedActive.get('keyQ'), 'verify:read');
+  assert.equal(serializedActive.get('keyEnv'), 'live');
+  assert.equal(serializedActive.get('keyStatus'), 'rotating');
+  assert.equal(serializedActive.get('hideRevoked'), '1');
+
+  // Round-trip de parsing após serialização preserva o estado exato
+  assert.deepEqual(parseApiKeyFiltersFromSearchParams(serializedActive), {
+    query: 'verify:read',
+    environment: 'live',
+    status: 'rotating',
+    hideRevoked: true,
+  });
+
+  // Retornar ao default remove keyQ, keyEnv, keyStatus e hideRevoked mantendo tab=api-keys e externos
+  const serializedReset = serializeApiKeyFiltersToSearchParams(
+    serializedActive,
+    DEFAULT_API_KEY_FILTERS,
+  );
+  assert.equal(serializedReset.get('tab'), 'api-keys');
+  assert.equal(serializedReset.get('from'), 'dashboard');
+  assert.equal(serializedReset.has('keyQ'), false);
+  assert.equal(serializedReset.has('keyEnv'), false);
+  assert.equal(serializedReset.has('keyStatus'), false);
+  assert.equal(serializedReset.has('hideRevoked'), false);
+
+  // Serialização com status='revoked' nunca escreve hideRevoked
+  const serializedRevoked = serializeApiKeyFiltersToSearchParams(
+    new URLSearchParams('tab=api-keys&hideRevoked=1'),
+    {
+      query: '',
+      environment: 'all',
+      status: 'revoked',
+      hideRevoked: true,
+    },
+  );
+  assert.equal(serializedRevoked.get('tab'), 'api-keys');
+  assert.equal(serializedRevoked.get('keyStatus'), 'revoked');
+  assert.equal(serializedRevoked.has('hideRevoked'), false);
+
+  // 3. Consumo direto em components/api-keys-tab.tsx
+  const tabSource = readFileSync(join(cwd, 'components/api-keys-tab.tsx'), 'utf8');
+  assert.match(
+    tabSource,
+    /import\s*\{[^}]*\buseSearchParams\b[^}]*\}\s*from\s*['"]next\/navigation['"]/,
+    'api-keys-tab.tsx deve importar useSearchParams de next/navigation',
+  );
+  assert.match(
+    tabSource,
+    /import\s*\{[^}]*\buseRouter\b[^}]*\}\s*from\s*['"]next\/navigation['"]/,
+    'api-keys-tab.tsx deve importar useRouter de next/navigation',
+  );
+  assert.match(
+    tabSource,
+    /\bparseApiKeyFiltersFromSearchParams\s*\(/,
+    'api-keys-tab.tsx deve hidratar filtros via parseApiKeyFiltersFromSearchParams',
+  );
+  assert.match(
+    tabSource,
+    /\bserializeApiKeyFiltersToSearchParams\s*\(/,
+    'api-keys-tab.tsx deve serializar filtros via serializeApiKeyFiltersToSearchParams',
+  );
+  assert.match(
+    tabSource,
+    /router\.replace\([\s\S]*?\{\s*scroll:\s*false\s*\}\)/,
+    'api-keys-tab.tsx deve sincronizar URL via router.replace(..., { scroll: false })',
+  );
+  assert.doesNotMatch(
+    tabSource,
+    /useState<ApiKeyFilterState>\(\{\s*\.\.\.DEFAULT_API_KEY_FILTERS\s*\}\)/,
+    'api-keys-tab.tsx deve remover a inicialização isolada sem URL search params',
+  );
+
+  // 4. Limpeza de parâmetros na troca de aba em app/credenciais/page.tsx
+  const credenciaisSource = readFileSync(join(cwd, 'app/credenciais/page.tsx'), 'utf8');
+  const handleTabChangeMatch = credenciaisSource.match(
+    /function handleTabChange\([\s\S]*?\n  \}/,
+  );
+  assert.ok(handleTabChangeMatch, 'handleTabChange deve existir em app/credenciais/page.tsx');
+  const handleTabChangeSrc = handleTabChangeMatch[0];
+  assert.equal(
+    handleTabChangeSrc.includes('serializeApiKeyFiltersToSearchParams') ||
+      (['keyQ', 'keyEnv', 'keyStatus', 'hideRevoked'].every(key =>
+        handleTabChangeSrc.includes(key),
+      )),
+    true,
+    'handleTabChange deve limpar keyQ, keyEnv, keyStatus e hideRevoked ao sair da aba api-keys',
+  );
+  assert.match(
+    handleTabChangeSrc,
+    /api-keys/,
+    'handleTabChange deve preservar filtros apenas na aba api-keys e limpá-los ao sair dela',
+  );
 });

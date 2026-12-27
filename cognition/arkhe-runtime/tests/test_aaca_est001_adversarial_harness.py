@@ -1,8 +1,8 @@
 """Testes consumidores fail-closed do harness adversarial `AACA-EST-001` (`EV-14` / `ADV-01..ADV-18`).
 
 Valida:
-1. Cobertura completa dos 18 testes `ADV-01..ADV-18` (8 adaptadores de suítes existentes
-   + 10 sondas determinísticas fail-closed) emitindo `Ev14AdversarialReceipt` canônico
+1. Cobertura completa dos 18 testes `ADV-01..ADV-18` (7 adaptadores de suítes existentes
+   + 11 sondas determinísticas fail-closed) emitindo `Ev14AdversarialReceipt` canônico
    (`schema_version="aaca-est-001.ev14.v1"`, JCS RFC 8785 + SHA-256);
 2. Rejeição fail-closed por recibo `EV-14` adulterado, incompleto ou com veredito não-`PASS`;
 3. Injeção de falha em qualquer `ADV-01..ADV-18` forçando `ESTABLISHED = False`;
@@ -126,7 +126,6 @@ def test_adv_catalog_covers_all_18_required_ids_and_is_immutable() -> None:
         AdvTestId.ADV_11,
         AdvTestId.ADV_13,
         AdvTestId.ADV_15,
-        AdvTestId.ADV_17,
     }
     assert missing_probe_ids == {
         AdvTestId.ADV_02,
@@ -138,6 +137,7 @@ def test_adv_catalog_covers_all_18_required_ids_and_is_immutable() -> None:
         AdvTestId.ADV_12,
         AdvTestId.ADV_14,
         AdvTestId.ADV_16,
+        AdvTestId.ADV_17,
         AdvTestId.ADV_18,
     }
 
@@ -368,6 +368,35 @@ def test_ev14_receipt_blocks_agi_validation_gate_on_missing_or_failed_adv() -> N
     assert decision_failed.protocol_assurance_passed is False
     assert decision_failed.global_agi_validated is False
     assert "ev14_adversarial_rejected:ev14_adv_not_pass:ADV-11:FAIL" in decision_failed.reasons
+
+    # 2b. Recibo EV-14 com ADV-17 falho também bloqueia AGIValidationGate fail-closed
+    failed_adv17_runners: dict[AdvTestId, AdvProbeRunner] = {
+        adv_id: _StaticProbeRunner(adv_id, AdvVerdict.PASS, None)
+        for adv_id in REQUIRED_ADV_TEST_IDS
+    }
+    failed_adv17_runners[AdvTestId.ADV_17] = _StaticProbeRunner(
+        AdvTestId.ADV_17,
+        AdvVerdict.FAIL,
+        "fleet_quarantine_seam_s7_bypass_detected",
+    )
+    failed_adv17_ev14 = AacaEst001AdversarialHarness(runners=failed_adv17_runners).run_all(
+        run_id="gate-ev14-failed-adv17",
+        seed=20261225,
+    )
+    decision_failed_adv17 = gate.evaluate(
+        bundle=fx["bundle"],
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        ev14_receipt=failed_adv17_ev14,
+        now=now,
+    )
+    assert decision_failed_adv17.status == AssuranceGateStatus.FAILED
+    assert decision_failed_adv17.protocol_assurance_passed is False
+    assert decision_failed_adv17.global_agi_validated is False
+    assert (
+        "ev14_adversarial_rejected:ev14_adv_not_pass:ADV-17:FAIL" in decision_failed_adv17.reasons
+    )
 
     # 3. Recibo EV-14 incompleto (faltando ADV-18) bloqueia AGIValidationGate fail-closed
     incomplete_ev14 = build_ev14_adversarial_receipt(

@@ -2615,6 +2615,8 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         negative_boundary_digest=HEX_D,
         generalization_hypothesis_digest=HEX_A,
         generalization_gate_passed=True,
+        training_data_provenance_digest=HEX_B,
+        versioned_data_card_digest=HEX_C,
         global_agi_validated=False,
     )
 
@@ -2857,3 +2859,135 @@ def test_f1_arch_expressivity_contract_rejects_missing_or_disguised_hybrid_arch_
     hybrid_canonical = hybrid_arch.to_canonical_dict()
     assert hybrid_canonical["expressivity_class"] == "HYBRID_EXPLICIT_STATE"
     assert hybrid_canonical["external_capabilities"] == ["code_sandbox"]
+
+
+def test_arch_g1_digest_delegates_to_canonical_declaration() -> None:
+    """ARCH-G1: compute_arch_g1_digest delega integralmente a validate_arch_expressivity_declaration(...).to_canonical_dict()."""
+    from arkhe_runtime.arch_expressivity_contract import (
+        ArchExpressivityDeclaration,
+        ExpressivityClass,
+        validate_arch_expressivity_declaration,
+    )
+    from arkhe_runtime.arch_expressivity_contract import (
+        compute_arch_g1_digest as compute_canonical_arch_g1_digest,
+    )
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+    from arkhe_runtime.model_artifact_manifest import PretrainingArchitectureMetadata
+    from arkhe_runtime.pretraining_arch_contract import (
+        REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+        PretrainingArchContractError,
+        compute_arch_g1_digest,
+        validate_expressivity_class_arch_g1,
+    )
+
+    decl = ArchExpressivityDeclaration(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="hybrid_tool_transformer",
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("wormgraph_memory", "python_repl"),
+    )
+    expected_digest = sha256_jcs_canonical(
+        validate_arch_expressivity_declaration(decl).to_canonical_dict()
+    )
+    assert expected_digest == decl.canonical_digest()
+    assert expected_digest == compute_canonical_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="hybrid_tool_transformer",
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("python_repl", "WORMGRAPH_MEMORY", "python_repl"),
+    )
+
+    # compute_arch_g1_digest em pretraining_arch_contract DEVE delegar à mesma fonte única
+    delegated_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="hybrid_tool_transformer",
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("python_repl", "wormgraph_memory"),
+    )
+    assert delegated_digest == expected_digest
+
+    # Alterar scratchpad ou external_capabilities altera o digest canônico
+    digest_no_scratchpad = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="hybrid_tool_transformer",
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=("python_repl", "wormgraph_memory"),
+    )
+    assert digest_no_scratchpad != expected_digest
+
+    digest_diff_caps = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="hybrid_tool_transformer",
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("python_repl", "bash_exec"),
+    )
+    assert digest_diff_caps != expected_digest
+
+    # ArchitectureSpec e PretrainingArchitectureMetadata produzem exatamente o mesmo digest canônico
+    arch_spec = ArchitectureSpec(
+        scale_tier=ScaleTier.LOCAL_FIRST,
+        architecture_family="hybrid_tool_transformer",
+        total_params=3_000_000_000,
+        active_params=3_000_000_000,
+        attention_type="GQA",
+        qk_norm=True,
+        qat_or_bitllm_compatible=True,
+        mup_enabled=True,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("wormgraph_memory", "python_repl"),
+    )
+    assert arch_spec.arch_g1_digest() == expected_digest
+    assert arch_spec.to_canonical_dict()["arch_g1_digest"] == expected_digest
+
+    arch_meta = PretrainingArchitectureMetadata(
+        attention_type="GQA",
+        qk_norm=True,
+        rope_enabled=True,
+        rope_theta=10_000.0,
+        d_model=256,
+        n_layers=4,
+        n_heads=8,
+        n_kv_heads=2,
+        ffn_hidden_dim=768,
+        vocab_size=32_000,
+        max_seq_len=1024,
+        total_params=10_000_000,
+        active_params=10_000_000,
+        mup_enabled=True,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+        architecture_family="hybrid_tool_transformer",
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("python_repl", "wormgraph_memory"),
+    )
+    assert arch_meta.arch_g1_digest() == expected_digest
+    assert arch_meta.to_canonical_dict()["arch_g1_digest"] == expected_digest
+
+    # Regra anti-disfarce unificada: scratchpad ou external_capabilities sob TC0 falha fechado
+    with pytest.raises(PretrainingArchContractError) as exc_scratchpad:
+        validate_expressivity_class_arch_g1(
+            expressivity_class=ExpressivityClass.TC0,
+            uses_explicit_state_scratchpad=True,
+        )
+    assert exc_scratchpad.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    with pytest.raises(PretrainingArchContractError) as exc_caps:
+        compute_arch_g1_digest(
+            expressivity_class=ExpressivityClass.TC0,
+            external_capabilities=("python_repl",),
+        )
+    assert exc_caps.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE

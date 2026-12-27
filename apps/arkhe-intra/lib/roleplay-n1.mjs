@@ -631,62 +631,98 @@ export function validateCapabilityEvaluationReceipt(receipt, manifest = null) {
   };
 }
 
-export function verifyReceiptChain(receipts = null, manifestsByDigest = null) {
-  let list = receipts;
-  let manifestLookup = manifestsByDigest;
-  if (list === null || list === undefined) {
-    roleplayTables();
-    const rows = db()
-      .prepare('SELECT value FROM roleplay_n1_receipts ORDER BY chain_seq ASC, rowid ASC')
-      .all();
-    list = rows.map(row => JSON.parse(row.value));
-    if (!manifestLookup) {
-      const mRows = db().prepare('SELECT id, value FROM roleplay_n1_manifests').all();
-      manifestLookup = Object.fromEntries(mRows.map(row => [row.id, JSON.parse(row.value)]));
+const roleplayChainWatermarks = new WeakMap();
+
+/**
+ * Remove o watermark incremental de verificação da cadeia de recibos para a conexão SQLite informada,
+ * forçando uma varredura completa na próxima chamada a `verifyReceiptChain()`.
+ *
+ * @param {import('node:sqlite').DatabaseSync} [connection]
+ */
+export function resetRoleplayChainWatermark(connection = db()) {
+  if (connection && typeof connection === 'object') {
+    roleplayChainWatermarks.delete(connection);
+  }
+}
+
+function readDataVersion(conn) {
+  const row = conn.prepare('PRAGMA data_version').get();
+  return Number(row?.data_version ?? 0);
+}
+
+function loadManifestsByDigests(conn, digests) {
+  const unique = [...new Set(digests)];
+  if (unique.length === 0) return {};
+  const lookup = {};
+  const CHUNK_SIZE = 500;
+  for (let offset = 0; offset < unique.length; offset += CHUNK_SIZE) {
+    const chunk = unique.slice(offset, offset + CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = conn
+      .prepare(`SELECT id, value FROM roleplay_n1_manifests WHERE id IN (${placeholders})`)
+      .all(...chunk);
+    for (const row of rows) {
+      lookup[row.id] = JSON.parse(row.value);
     }
   }
-  if (!Array.isArray(list)) {
-    return {
-      valid: false,
-      status: 422,
-      code: 'invalid_receipt_chain',
-      reason: 'Lista de recibos inválida para verificação da cadeia.',
-      length: 0,
-      headReceiptDigest: null,
-      headChainHash: null,
-      brokenAtIndex: 0,
-      brokenReceiptId: null,
-    };
-  }
-  if (list.length === 0) {
-    return {
-      valid: true,
-      status: 200,
-      code: 'empty_chain',
-      reason: 'Cadeia de recibos vazia (nenhum recibo emitido até o momento).',
-      length: 0,
-      headReceiptDigest: null,
-      headChainHash: null,
-      brokenAtIndex: null,
-      brokenReceiptId: null,
-    };
-  }
+  return lookup;
+}
 
-  let expectedPrev = GENESIS_RECEIPT_DIGEST;
-  let headReceiptDigest = null;
-  let headChainHash = null;
+function isWatermarkHeadIntact(conn, watermark) {
+  const headRow = conn
+    .prepare('SELECT receipt_digest, chain_hash, value FROM roleplay_n1_receipts WHERE rowid = ?')
+    .get(watermark.headRowid);
+  return Boolean(
+    headRow
+    && headRow.receipt_digest === watermark.headReceiptDigest
+    && headRow.chain_hash === watermark.headChainHash
+    && headRow.value === watermark.headValue,
+  );
+}
 
-  for (let i = 0; i < list.length; i += 1) {
-    const item = list[i];
+function emptyChainResult() {
+  return {
+    verificationMode: 'full',
+    valid: true,
+    status: 200,
+    code: 'empty_chain',
+    reason: 'Cadeia de recibos vazia (nenhum recibo emitido até o momento).',
+    length: 0,
+    headReceiptDigest: null,
+    headChainHash: null,
+    brokenAtIndex: null,
+    brokenReceiptId: null,
+  };
+}
+
+function verifyReceiptSlice(
+  slice,
+  manifestLookup,
+  {
+    startIndex = 0,
+    totalLength = slice.length,
+    initialPrev = GENESIS_RECEIPT_DIGEST,
+    initialHeadReceiptDigest = null,
+    initialHeadChainHash = null,
+  } = {},
+) {
+  let expectedPrev = initialPrev;
+  let headReceiptDigest = initialHeadReceiptDigest;
+  let headChainHash = initialHeadChainHash;
+
+  for (let j = 0; j < slice.length; j += 1) {
+    const i = startIndex + j;
+    const item = slice[j];
     const manifest = manifestLookup && item?.manifestDigest ? manifestLookup[item.manifestDigest] ?? null : null;
     const check = validateCapabilityEvaluationReceipt(item, manifest);
     if (!check.valid) {
       return {
+        verificationMode: 'full',
         valid: false,
         status: check.status,
         code: check.code,
         reason: `Falha na cadeia no índice ${i}: ${check.reason}`,
-        length: list.length,
+        length: totalLength,
         headReceiptDigest,
         headChainHash,
         brokenAtIndex: i,
@@ -695,11 +731,12 @@ export function verifyReceiptChain(receipts = null, manifestsByDigest = null) {
     }
     if (item.chainSeq !== i + 1) {
       return {
+        verificationMode: 'full',
         valid: false,
         status: 409,
         code: 'chain_sequence_mismatch',
         reason: `Sequência da cadeia inválida no índice ${i} (esperado ${i + 1}, recebido ${item.chainSeq}).`,
-        length: list.length,
+        length: totalLength,
         headReceiptDigest,
         headChainHash,
         brokenAtIndex: i,
@@ -709,13 +746,14 @@ export function verifyReceiptChain(receipts = null, manifestsByDigest = null) {
     if (item.prevReceiptDigest !== expectedPrev) {
       const code = i === 0 ? 'chain_genesis_mismatch' : 'chain_link_mismatch';
       return {
+        verificationMode: 'full',
         valid: false,
         status: 409,
         code,
         reason: i === 0
           ? 'Primeiro recibo da cadeia não ancora no digest gênese esperado.'
           : `Quebra de encadeamento no índice ${i}: prevReceiptDigest não corresponde ao recibo anterior.`,
-        length: list.length,
+        length: totalLength,
         headReceiptDigest,
         headChainHash,
         brokenAtIndex: i,
@@ -728,16 +766,177 @@ export function verifyReceiptChain(receipts = null, manifestsByDigest = null) {
   }
 
   return {
+    verificationMode: 'full',
     valid: true,
     status: 200,
     code: 'ok',
-    reason: `Cadeia append-only verificada com ${list.length} recibo(s) íntegro(s) e encadeado(s).`,
-    length: list.length,
+    reason: `Cadeia append-only verificada com ${totalLength} recibo(s) íntegro(s) e encadeado(s).`,
+    length: totalLength,
     headReceiptDigest,
     headChainHash,
     brokenAtIndex: null,
     brokenReceiptId: null,
   };
+}
+
+/**
+ * Verifica a integridade criptográfica e o encadeamento append-only dos recibos Roleplay N1.
+ *
+ * Contrato (modo persistido, quando `receipts == null`):
+ * - Mantém watermark incremental por conexão em `WeakMap<DatabaseSync, ChainWatermarkState>`,
+ *   validado por `(COUNT(*), MAX(chain_seq), MAX(rowid))`, `PRAGMA data_version` e integridade do topo.
+ * - Steady-state sem alterações: retorna resultado íntegro em cache com `0` re-verificações Ed25519.
+ * - Delta append-only: verifica apenas recibos com `chain_seq > watermark.lastSeq` e seus manifestos referenciados.
+ * - Fail-closed: qualquer regressão de contagem/sequência, escrita externa (`data_version`), falha de integridade
+ *   ou `{ forceFull: true }` executa varredura completa e nunca persiste watermark em estado inválido.
+ *
+ * @param {Array<object> | null} [receipts]
+ * @param {Record<string, object> | null} [manifestsByDigest]
+ * @param {{ forceFull?: boolean, connection?: import('node:sqlite').DatabaseSync }} [options]
+ */
+export function verifyReceiptChain(receipts = null, manifestsByDigest = null, options = {}) {
+  if (receipts !== null && receipts !== undefined) {
+    if (!Array.isArray(receipts)) {
+      return {
+        verificationMode: 'full',
+        valid: false,
+        status: 422,
+        code: 'invalid_receipt_chain',
+        reason: 'Lista de recibos inválida para verificação da cadeia.',
+        length: 0,
+        headReceiptDigest: null,
+        headChainHash: null,
+        brokenAtIndex: 0,
+        brokenReceiptId: null,
+      };
+    }
+    if (receipts.length === 0) return emptyChainResult();
+    return verifyReceiptSlice(receipts, manifestsByDigest);
+  }
+
+  const conn = options?.connection ?? db();
+  const forceFull = Boolean(options?.forceFull);
+  const hasCustomManifests = manifestsByDigest !== null && manifestsByDigest !== undefined;
+  const canUseWatermark = !forceFull && !hasCustomManifests;
+
+  roleplayTables(conn);
+  const dataVersion = readDataVersion(conn);
+  const stats = conn
+    .prepare('SELECT COUNT(*) AS cnt, MAX(chain_seq) AS max_seq, MAX(rowid) AS max_rowid FROM roleplay_n1_receipts')
+    .get();
+  const cnt = Number(stats?.cnt || 0);
+  if (cnt === 0) {
+    if (!conn.isTransaction && !hasCustomManifests) {
+      roleplayChainWatermarks.delete(conn);
+    }
+    return emptyChainResult();
+  }
+
+  const maxSeq = Number(stats?.max_seq ?? 0);
+  const maxRowid = Number(stats?.max_rowid ?? 0);
+  const watermark = canUseWatermark ? roleplayChainWatermarks.get(conn) : undefined;
+
+  if (
+    watermark
+    && dataVersion === watermark.dataVersion
+    && cnt === watermark.length
+    && maxSeq === watermark.lastSeq
+    && maxRowid === watermark.lastRowid
+    && isWatermarkHeadIntact(conn, watermark)
+  ) {
+    return { ...watermark.result };
+  }
+
+  if (
+    watermark
+    && dataVersion === watermark.dataVersion
+    && cnt > watermark.length
+    && maxSeq > watermark.lastSeq
+    && maxRowid > watermark.lastRowid
+    && isWatermarkHeadIntact(conn, watermark)
+  ) {
+    const deltaRows = conn
+      .prepare('SELECT rowid, value FROM roleplay_n1_receipts WHERE chain_seq > ? ORDER BY chain_seq ASC, rowid ASC')
+      .all(watermark.lastSeq);
+    if (deltaRows.length === cnt - watermark.length && deltaRows.length > 0) {
+      const deltaList = deltaRows.map(row => JSON.parse(row.value));
+      const referencedDigests = deltaList
+        .map(item => (typeof item?.manifestDigest === 'string' ? item.manifestDigest : null))
+        .filter(Boolean);
+      const deltaManifestLookup = loadManifestsByDigests(conn, referencedDigests);
+      const deltaResult = verifyReceiptSlice(deltaList, deltaManifestLookup, {
+        startIndex: watermark.length,
+        totalLength: cnt,
+        initialPrev: watermark.headReceiptDigest,
+        initialHeadReceiptDigest: watermark.headReceiptDigest,
+        initialHeadChainHash: watermark.headChainHash,
+      });
+      if (!deltaResult.valid) {
+        if (!conn.isTransaction) roleplayChainWatermarks.delete(conn);
+        return deltaResult;
+      }
+      const newHeadRow = deltaRows[deltaRows.length - 1];
+      if (!conn.isTransaction) {
+        roleplayChainWatermarks.set(conn, {
+          length: cnt,
+          lastSeq: maxSeq,
+          lastRowid: maxRowid,
+          headRowid: Number(newHeadRow.rowid),
+          dataVersion,
+          headReceiptDigest: deltaResult.headReceiptDigest,
+          headChainHash: deltaResult.headChainHash,
+          headValue: newHeadRow.value,
+          result: { ...deltaResult },
+        });
+      }
+      return { ...deltaResult };
+    }
+  }
+
+  const rows = conn
+    .prepare('SELECT rowid, value FROM roleplay_n1_receipts ORDER BY chain_seq ASC, rowid ASC')
+    .all();
+  if (rows.length === 0) {
+    if (!conn.isTransaction && !hasCustomManifests) {
+      roleplayChainWatermarks.delete(conn);
+    }
+    return emptyChainResult();
+  }
+  const list = rows.map(row => JSON.parse(row.value));
+  let manifestLookup = manifestsByDigest;
+  if (!hasCustomManifests) {
+    const referencedDigests = list
+      .map(item => (typeof item?.manifestDigest === 'string' ? item.manifestDigest : null))
+      .filter(Boolean);
+    manifestLookup = loadManifestsByDigests(conn, referencedDigests);
+  }
+  const fullResult = verifyReceiptSlice(list, manifestLookup);
+  if (!fullResult.valid) {
+    if (!conn.isTransaction && !hasCustomManifests) {
+      roleplayChainWatermarks.delete(conn);
+    }
+    return fullResult;
+  }
+  if (!conn.isTransaction && !hasCustomManifests) {
+    let fullMaxRowid = 0;
+    for (const row of rows) {
+      const rowid = Number(row.rowid);
+      if (rowid > fullMaxRowid) fullMaxRowid = rowid;
+    }
+    const headRow = rows[rows.length - 1];
+    roleplayChainWatermarks.set(conn, {
+      length: list.length,
+      lastSeq: list[list.length - 1].chainSeq,
+      lastRowid: fullMaxRowid,
+      headRowid: Number(headRow.rowid),
+      dataVersion,
+      headReceiptDigest: fullResult.headReceiptDigest,
+      headChainHash: fullResult.headChainHash,
+      headValue: headRow.value,
+      result: { ...fullResult },
+    });
+  }
+  return { ...fullResult };
 }
 
 export function evaluateQueueN1Eligibility({ receipt = null, manifest = null, chain = null, candidateId = null } = {}) {
@@ -1407,6 +1606,23 @@ function getChainHead() {
   return { chainSeq: Number(row.chain_seq) || 0, receiptDigest: row.receipt_digest, chainHash: row.chain_hash };
 }
 
+export function getRoleplayChainSummary(connection = db()) {
+  roleplayTables(connection);
+  const stats = connection
+    .prepare('SELECT COUNT(*) AS total, COALESCE(MAX(chain_seq), 0) AS maxChainSeq FROM roleplay_n1_receipts')
+    .get();
+  const head = connection
+    .prepare('SELECT chain_seq, receipt_digest, chain_hash FROM roleplay_n1_receipts ORDER BY chain_seq DESC, rowid DESC LIMIT 1')
+    .get();
+  return {
+    verificationMode: 'summary',
+    length: Number(stats?.total || 0),
+    maxChainSeq: Number(stats?.maxChainSeq || 0),
+    headReceiptDigest: head?.receipt_digest || null,
+    headChainHash: head?.chain_hash || null,
+  };
+}
+
 export function getRoleplayMetrics() {
   roleplayTables();
   const agg = db().prepare(`
@@ -1457,7 +1673,7 @@ export function roleplayOverview(user) {
     .all()
     .map(row => JSON.parse(row.value));
   const metrics = getRoleplayMetrics();
-  const chain = verifyReceiptChain();
+  const chainSummary = getRoleplayChainSummary();
   return {
     protocol: ROLEPLAY_N1_PROTOCOL,
     evaluator: {
@@ -1469,7 +1685,7 @@ export function roleplayOverview(user) {
     manifests,
     receipts,
     metrics,
-    chain,
+    chainSummary,
   };
 }
 
@@ -1481,9 +1697,9 @@ export function roleplayMetricsReport(user) {
   };
 }
 
-export function roleplayChainStatus(user) {
+export function roleplayChainStatus(user, options = {}) {
   requireOwner(user);
-  const chain = verifyReceiptChain();
+  const chain = verifyReceiptChain(null, null, { forceFull: Boolean(options?.forceFull) });
   if (!chain.valid) {
     recordVerificationEvent(chain.brokenReceiptId, false, chain.code);
   }

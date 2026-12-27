@@ -12,7 +12,9 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
@@ -20,6 +22,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import verify_federation_contract as contract  # noqa: E402
+import verify_photonic_receipt_v1_h5 as photonic_wrapper  # noqa: E402
 
 PROTO_REL = Path("integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto")
 LIB_RS_REL = Path("integration/arkhe-federation-proto/src/lib.rs")
@@ -780,6 +783,119 @@ class VerifyFederationContractTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn(contract.CANONICAL_CHAIN_REPO_URL, stderr)
 
+    def test_resolves_workspace_inherited_federation_proto_pin_fail_closed(self) -> None:
+        """Valida resolução fail-closed de `workspace = true` via `[workspace.dependencies]` ancestral."""
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            chain_dir = workspace / "arkhe-chain"
+            shas = _init_chain_fixture(chain_dir, with_git_history=True)
+            arkhe_dir = workspace / "arkhe"
+            quadratic_dir = workspace / "quadratic-agi"
+
+            _write_file(
+                arkhe_dir,
+                "safe-core-monorepo/crates/arkhe-federation-services/Cargo.toml",
+                (
+                    '[package]\nname = "arkhe-federation-services"\nversion = "0.1.0"\n\n'
+                    "[dependencies]\n"
+                    f'arkhe-federation-proto = {{ git = "{contract.CANONICAL_CHAIN_REPO_URL}", '
+                    f'rev = "{shas["canonical"]}", default-features = false, features = ["ring"] }}\n'
+                ),
+            )
+            _write_file(
+                quadratic_dir,
+                "arkhe/crates/integration-tests/Cargo.toml",
+                (
+                    '[package]\nname = "integration-tests"\nversion = "0.1.0"\n\n'
+                    "[dev-dependencies]\n"
+                    "arkhe-federation-proto.workspace = true\n"
+                ),
+            )
+            _write_file(
+                quadratic_dir,
+                "arkhe-jules/crates/arkhe-jules-daemon/Cargo.toml",
+                (
+                    '[package]\nname = "arkhe-jules-daemon"\nversion = "0.1.0"\n\n'
+                    "[dependencies]\n"
+                    "arkhe-federation-proto = { workspace = true }\n"
+                ),
+            )
+
+            # (a) Herança workspace = true válida com [workspace.dependencies] no Cargo.toml ancestral.
+            ws_cargo = _write_file(
+                quadratic_dir,
+                "Cargo.toml",
+                (
+                    '[workspace]\nresolver = "2"\n\n'
+                    "[workspace.dependencies]\n"
+                    f'arkhe-federation-proto = {{ git = "{contract.CANONICAL_CHAIN_REPO_URL}", '
+                    f'rev = "{shas["canonical"]}", default-features = false, features = ["ring"] }}\n'
+                ),
+            )
+            rc, stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 0, msg=stderr)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(len(payload["pinned_proto_revs"]), 3)
+            self.assertEqual(set(payload["pinned_proto_revs"].values()), {shas["canonical"]})
+
+            # (b.1) Falha fail-closed quando [workspace.dependencies].arkhe-federation-proto está ausente.
+            ws_cargo.write_text(
+                '[workspace]\nresolver = "2"\n\n[workspace.dependencies]\n',
+                encoding="utf-8",
+            )
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("workspace inheritance failed", stderr)
+            self.assertIn("[workspace.dependencies].arkhe-federation-proto", stderr)
+
+            # (b.2) Falha fail-closed quando não existe Cargo.toml de workspace ancestral até repo_root.
+            ws_cargo.unlink()
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("workspace inheritance failed", stderr)
+            self.assertIn("no ancestor Cargo.toml", stderr)
+
+            # (b.3) Falha fail-closed quando [workspace.dependencies].arkhe-federation-proto omite `git`.
+            ws_cargo.write_text(
+                (
+                    '[workspace]\nresolver = "2"\n\n'
+                    "[workspace.dependencies]\n"
+                    f'arkhe-federation-proto = {{ rev = "{shas["canonical"]}" }}\n'
+                ),
+                encoding="utf-8",
+            )
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn(f"must point to {contract.CANONICAL_CHAIN_REPO_URL}", stderr)
+
+            # (b.4) Falha fail-closed quando [workspace.dependencies].arkhe-federation-proto omite `rev`.
+            ws_cargo.write_text(
+                (
+                    '[workspace]\nresolver = "2"\n\n'
+                    "[workspace.dependencies]\n"
+                    f'arkhe-federation-proto = {{ git = "{contract.CANONICAL_CHAIN_REPO_URL}" }}\n'
+                ),
+                encoding="utf-8",
+            )
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("must pin an explicit git commit SHA", stderr)
+
+            # (c) Falha fail-closed quando o SHA resolvido via workspace diverge de outro consumidor.
+            ws_cargo.write_text(
+                (
+                    '[workspace]\nresolver = "2"\n\n'
+                    "[workspace.dependencies]\n"
+                    f'arkhe-federation-proto = {{ git = "{contract.CANONICAL_CHAIN_REPO_URL}", '
+                    f'rev = "{shas["descendant"]}", default-features = false, features = ["ring"] }}\n'
+                ),
+                encoding="utf-8",
+            )
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("divergent arkhe-federation-proto pins across consumers", stderr)
+
     def test_workload_identity_binding_required_in_l9_proofs(self) -> None:
         """Valida rejeição fail-closed quando WorkloadIdentityBinding ou seu vínculo nas provas L9 é omitido."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -927,6 +1043,49 @@ def _find_bare_json_loads_calls(source: str, filename: str) -> list[str]:
     return violations
 
 
+def _find_permissive_json_dumps_calls(source: str, filename: str) -> list[str]:
+    """Inspeciona AST Python e retorna violações de `json.dumps`/`json.dump` sem `allow_nan=False`."""
+    tree = ast.parse(source, filename=filename)
+    json_module_aliases: set[str] = set()
+    json_dump_fn_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    json_module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                if alias.name in ("dumps", "dump"):
+                    json_dump_fn_aliases.add(alias.asname or alias.name)
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        is_json_dump_call = False
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("dumps", "dump")
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+        ):
+            is_json_dump_call = True
+        elif isinstance(node.func, ast.Name) and node.func.id in json_dump_fn_aliases:
+            is_json_dump_call = True
+        if not is_json_dump_call:
+            continue
+
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+        has_allow_nan_false = (
+            "allow_nan" in kw_map
+            and isinstance(kw_map["allow_nan"], ast.Constant)
+            and kw_map["allow_nan"].value is False
+        )
+        if not has_allow_nan_false:
+            violations.append(f"{filename}:{node.lineno}")
+    return violations
+
+
 class VerifyFederationContractTests(unittest.TestCase):
     """Guarda AST F0.1, contrato JSON estrito/NFC-JCS e cobertura dos 5 espelhos federados."""
 
@@ -982,6 +1141,141 @@ class VerifyFederationContractTests(unittest.TestCase):
             f"`verify_federation_contract`): {violations}",
         )
 
+    def test_verify_scripts_ast_forbids_permissive_json_dumps(self) -> None:
+        """Guarda estrutural (AST): proíbe `json.dumps`/`json.dump` sem `allow_nan=False` em verificadores."""
+        # Anti-vacuidade: o próprio detector deve sinalizar `json.dumps` / `json.dump` sem `allow_nan=False`.
+        self.assertEqual(
+            _find_permissive_json_dumps_calls("import json\nx = json.dumps(obj)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls("import json\njson.dump(obj, fp)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "from json import dumps as jd\nx = jd(obj, sort_keys=True)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "from json import dump as jdump\njdump(obj, fp, allow_nan=True)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "import json\nx = json.dumps(obj, allow_nan=flag)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "import json\nx = json.dumps(obj, allow_nan=0)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "import json\n"
+                "x = json.dumps(obj, allow_nan=False)\n"
+                "json.dump(obj, fp, allow_nan=False)\n",
+                "<synthetic>",
+            ),
+            [],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "from json import dumps as jd, dump as jdump\n"
+                "x = jd(obj, allow_nan=False)\n"
+                "jdump(obj, fp, allow_nan=False)\n",
+                "<synthetic>",
+            ),
+            [],
+        )
+
+        verifier_files = sorted(SCRIPTS_DIR.glob("verify_*.py"))
+        verify_vectors_path = REPO_ROOT / "verification" / "scripts" / "verify-vectors.py"
+        self.assertTrue(verifier_files, "Nenhum script `scripts/verify_*.py` encontrado")
+        self.assertTrue(verify_vectors_path.is_file(), f"Ausente: {verify_vectors_path}")
+
+        audit_targets = [*verifier_files, verify_vectors_path]
+        violations: list[str] = []
+        for path in audit_targets:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(
+                _find_permissive_json_dumps_calls(path.read_text(encoding="utf-8"), rel)
+            )
+
+        self.assertEqual(
+            violations,
+            [],
+            "Chamadas a `json.dumps`/`json.dump` sem `allow_nan=False` detectadas em "
+            f"verificadores (AACA/F0.1 exige serialização JSON estrita): {violations}",
+        )
+
+    def test_photonic_receipt_wrapper_enforces_strict_json_f01(self) -> None:
+        """Valida fail-closed F0.1 em `verify_photonic_receipt_v1_h5` para saída e entrada JSON."""
+        fake_bin = Path("/fake/photonic-h5-verifier")
+        invalid_outputs = (
+            ("duplicate_raw_key", '{"status": "PASS", "status": "FAIL_CLOSED"}'),
+            ("duplicate_nfc_key", '{"caf\\u00e9": 1, "cafe\\u0301": 2, "status": "PASS"}'),
+            ("non_finite_nan", '{"status": "PASS", "score": NaN}'),
+            ("non_finite_infinity", '{"status": "PASS", "score": Infinity}'),
+            ("non_finite_neg_infinity", '{"status": "PASS", "score": -Infinity}'),
+            ("non_object_root", "[1, 2, 3]"),
+        )
+        for case_name, bad_stdout in invalid_outputs:
+            with self.subTest(case=case_name):
+                fake_proc = subprocess.CompletedProcess(
+                    args=[str(fake_bin)],
+                    returncode=0,
+                    stdout=bad_stdout.encode("utf-8"),
+                    stderr=b"",
+                )
+                with (
+                    mock.patch.object(
+                        photonic_wrapper, "resolve_verifier_binary", return_value=fake_bin
+                    ) as mock_resolve,
+                    mock.patch.object(
+                        photonic_wrapper.subprocess, "run", return_value=fake_proc
+                    ) as mock_run,
+                ):
+                    verdict = photonic_wrapper.verify_bundle_json_text('{"schema": "v1"}')
+                mock_resolve.assert_called_once_with()
+                mock_run.assert_called_once()
+                self.assertEqual(verdict["status"], "FAIL_CLOSED", verdict)
+                self.assertEqual(verdict["rejection_codes"], ["VERIFIER_INVALID_OUTPUT"], verdict)
+
+        # Controle positivo: objeto JSON estrito válido deve ser preservado.
+        valid_payload = '{"schema": "arkhe-photonic-h5-verification-verdict/v1", "status": "PASS"}'
+        valid_proc = subprocess.CompletedProcess(
+            args=[str(fake_bin)],
+            returncode=0,
+            stdout=valid_payload.encode("utf-8"),
+            stderr=b"",
+        )
+        with (
+            mock.patch.object(photonic_wrapper, "resolve_verifier_binary", return_value=fake_bin),
+            mock.patch.object(photonic_wrapper.subprocess, "run", return_value=valid_proc),
+        ):
+            ok_verdict = photonic_wrapper.verify_bundle_json_text('{"schema": "v1"}')
+        self.assertEqual(ok_verdict["status"], "PASS", ok_verdict)
+
+        # Entrada não-finita em `verify_bundle_dict` deve falhar fechado antes de invocar o binário.
+        for label, bad_value in (
+            ("nan", float("nan")),
+            ("inf", float("inf")),
+            ("neg_inf", float("-inf")),
+        ):
+            with self.subTest(bundle_value=label):
+                with mock.patch.object(photonic_wrapper, "verify_bundle_json_text") as mock_verify:
+                    verdict = photonic_wrapper.verify_bundle_dict({"x": bad_value})
+                mock_verify.assert_not_called()
+                self.assertEqual(verdict["status"], "FAIL_CLOSED", verdict)
+                self.assertEqual(verdict["rejection_codes"], ["INVALID_BUNDLE_TYPE"], verdict)
+
     def test_strict_json_f01_and_nfc_jcs_contract(self) -> None:
         """Valida o contrato F0.1 (`loads_strict_json`, `loads_strict_json_object`, `sha256_nfc_jcs_json`)."""
         self.assertEqual(contract.loads_strict_json("[1, 2, 3]"), [1, 2, 3])
@@ -1001,6 +1295,35 @@ class VerifyFederationContractTests(unittest.TestCase):
             contract.loads_strict_json('{"a": 1, "a": 2}')
         with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
             contract.loads_strict_json_object('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+
+        parsed_decimal = contract.loads_strict_json_object(
+            '{"safety_floor": 0.85, "step": 0.1}',
+            context="agi_params.json",
+            parse_float=Decimal,
+        )
+        self.assertEqual(
+            parsed_decimal,
+            {"safety_floor": Decimal("0.85"), "step": Decimal("0.1")},
+        )
+        self.assertIsInstance(parsed_decimal["safety_floor"], Decimal)
+        self.assertEqual(
+            contract.loads_strict_json("[0.1, 0.2]", parse_float=Decimal),
+            [Decimal("0.1"), Decimal("0.2")],
+        )
+        for bad_payload in (
+            '{"safety_floor": NaN}',
+            '{"safety_floor": Infinity}',
+            '{"safety_floor": -Infinity}',
+            '{"safety_floor": 0.8, "safety_floor": 0.9}',
+            '{"caf\\u00e9": 0.8, "cafe\\u0301": 0.9}',
+        ):
+            with self.subTest(parse_float="Decimal", bad_payload=bad_payload):
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    contract.loads_strict_json_object(
+                        bad_payload,
+                        context="agi_params.json",
+                        parse_float=Decimal,
+                    )
 
         digest_nfc = contract.sha256_nfc_jcs_json({"caf\u00e9": "a\u00e7\u00e3o", "z": 1})
         digest_nfd = contract.sha256_nfc_jcs_json({"z": 1, "cafe\u0301": "ac\u0327a\u0303o"})

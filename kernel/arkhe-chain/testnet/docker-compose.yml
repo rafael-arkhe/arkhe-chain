@@ -11,6 +11,7 @@ name: arkhe-testnet
 
 x-node: &node
   image: ${ARKHE_RUNTIME_IMAGE:-debian:bookworm-slim}
+  security_opt: ["no-new-privileges:true"]
   working_dir: /workspace
   volumes:
     - ../../../../:/workspace:rw
@@ -25,28 +26,28 @@ services:
     environment:
       ARKHE_ENV: /workspace/kernel/arkhe-chain/testnet/local/node1.env
     ports:
-      - "19001:19001"
+      - "127.0.0.1:19001:19001"
 
   node2:
     <<: *node
     environment:
       ARKHE_ENV: /workspace/kernel/arkhe-chain/testnet/local/node2.env
     ports:
-      - "19002:19002"
+      - "127.0.0.1:19002:19002"
 
   node3:
     <<: *node
     environment:
       ARKHE_ENV: /workspace/kernel/arkhe-chain/testnet/local/node3.env
     ports:
-      - "19003:19003"
+      - "127.0.0.1:19003:19003"
 
   observer:
     <<: *node
     environment:
       ARKHE_ENV: /workspace/kernel/arkhe-chain/testnet/local/observer.env
     ports:
-      - "19004:19004"
+      - "127.0.0.1:19004:19004"
 
 networks:
   arkhe_testnet:
