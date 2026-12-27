@@ -126,8 +126,9 @@ if TORCH_AVAILABLE:  # pragma: no cover
         ):
             if not TORCH_AVAILABLE:
                 raise ImportError("PyTorch é necessário. `pip install 'arkhe-rf[ml]'`")
-            torch.manual_seed(seed)
-            np.random.seed(seed)
+            if seed is not None:
+                torch.manual_seed(seed)
+            self._rng = np.random.default_rng(seed)
             self.device = device
             self.sigma = float(sigma)
             self.model = MultiModalAutoencoder(rf_dim=rf_dim, elf_dim=elf_dim, latent_dim=latent_dim).to(
@@ -253,12 +254,14 @@ if TORCH_AVAILABLE:  # pragma: no cover
 
     def train_autoencoder(
         model: MultiModalAutoencoder,
-        rf: np.ndarray,
-        elf: np.ndarray,
+        rf: np.ndarray | torch.Tensor,
+        elf: np.ndarray | torch.Tensor,
         epochs: int = _config.AE_EPOCHS,
         batch_size: int = _config.AE_BATCH_SIZE,
         lr: float = _config.AE_LR,
         verbose: int = 0,
+        rng: np.random.Generator | None = None,
+        seed: int | None = None,
     ) -> dict:
         """
         Treina o modelo com SGD/Adam em minilotes. `rf`/`elf` devem estar
