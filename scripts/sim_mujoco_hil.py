@@ -11,19 +11,92 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
-import os
-import selectors
-import subprocess
 import sys
-import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+try:
+    import mujoco
+except ModuleNotFoundError:
+    mujoco = None  # type: ignore[assignment]
+
+try:
+    from scripts.safety_daemon_bridge import (
+        DEFAULT_IPC_STEP_TIMEOUT_S,
+        DEFAULT_KILL_TIMEOUT_SECS,
+        DEFAULT_MAX_RESPONSE_BYTES,
+        DEFAULT_MAX_STDERR_BYTES,
+        DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+        DEFAULT_STDERR_READ_TIMEOUT_SECS,
+        DEFAULT_STEP_TIMEOUT_SECS,
+        MAX_IPC_LINE_BYTES,
+        MAX_IPC_STDERR_BYTES,
+        REPO_ROOT,
+        SafetyDaemonBridge,
+        SafetyLimitsConfig,
+        parse_strict_json_object,
+        resolve_safety_daemon_binary,
+    )
+except ModuleNotFoundError:
+    _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+    if _SCRIPTS_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPTS_DIR)
+    from safety_daemon_bridge import (  # type: ignore[no-redef]
+        DEFAULT_IPC_STEP_TIMEOUT_S,
+        DEFAULT_KILL_TIMEOUT_SECS,
+        DEFAULT_MAX_RESPONSE_BYTES,
+        DEFAULT_MAX_STDERR_BYTES,
+        DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+        DEFAULT_STDERR_READ_TIMEOUT_SECS,
+        DEFAULT_STEP_TIMEOUT_SECS,
+        MAX_IPC_LINE_BYTES,
+        MAX_IPC_STDERR_BYTES,
+        REPO_ROOT,
+        SafetyDaemonBridge,
+        SafetyLimitsConfig,
+        parse_strict_json_object,
+        resolve_safety_daemon_binary,
+    )
+
 DEFAULT_MJCF_PATH = REPO_ROOT / "docs" / "humanoid" / "models" / "humanoid_33dof.mjcf"
+
+__all__ = [
+    "CANONICAL_JOINT_IDS",
+    "DEFAULT_IPC_STEP_TIMEOUT_S",
+    "DEFAULT_KILL_TIMEOUT_SECS",
+    "DEFAULT_MAX_RESPONSE_BYTES",
+    "DEFAULT_MAX_STDERR_BYTES",
+    "DEFAULT_MJCF_PATH",
+    "DEFAULT_SHUTDOWN_TIMEOUT_SECS",
+    "DEFAULT_STDERR_READ_TIMEOUT_SECS",
+    "DEFAULT_STEP_TIMEOUT_SECS",
+    "DOF_COUNT",
+    "HilScenarioReport",
+    "MAX_IPC_LINE_BYTES",
+    "MAX_IPC_STDERR_BYTES",
+    "MujocoHilRunner",
+    "PerturbationConfig",
+    "REPO_ROOT",
+    "SafetyDaemonBridge",
+    "SafetyLimitsConfig",
+    "TickTelemetry",
+    "main",
+    "parse_strict_json_object",
+    "resolve_safety_daemon_binary",
+    "run_scenario_suite",
+]
+
+
+def _require_mujoco() -> Any:
+    """Garante fail-closed que `mujoco` está disponível antes de executar a simulação."""
+    if mujoco is None:
+        raise RuntimeError(
+            "Dependência opcional 'mujoco' indisponível neste host para execução do loop MuJoCo HIL."
+        )
+    return mujoco
+
 
 # Tabela canônica de 33 DOF idêntica a `CANONICAL_JOINT_ACTUATOR_IDS` em `arkhe-safety-core`.
 CANONICAL_JOINT_IDS: tuple[str, ...] = (
@@ -62,46 +135,6 @@ CANONICAL_JOINT_IDS: tuple[str, ...] = (
     "right_ankle_roll",
 )
 DOF_COUNT = len(CANONICAL_JOINT_IDS)
-
-MAX_IPC_LINE_BYTES = 65_536
-MAX_IPC_STDERR_BYTES = 16_384
-DEFAULT_IPC_STEP_TIMEOUT_S = 5.0
-
-
-def parse_strict_json_object(raw: str) -> dict[str, Any]:
-    """Decodifica objeto JSON em modo estrito F0.1 (sem chaves duplicadas nem NaN/Infinity)."""
-
-    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        obj: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in obj:
-                raise ValueError(f"chave JSON duplicada rejeitada (F0.1): {key!r}")
-            obj[key] = value
-        return obj
-
-    def _reject_non_finite_constant(token: str) -> Any:
-        raise ValueError(f"constante JSON não finita rejeitada (F0.1): {token!r}")
-
-    parsed = json.loads(
-        raw,
-        object_pairs_hook=_reject_duplicate_keys,
-        parse_constant=_reject_non_finite_constant,
-    )
-    if not isinstance(parsed, dict):
-        raise ValueError(
-            f"resposta JSON deve ser um objeto (dict), recebido {type(parsed).__name__}"
-        )
-    return parsed
-
-
-@dataclass(frozen=True)
-class SafetyLimitsConfig:
-    """Limites físicos imutáveis aplicados pelo `arkhe-safety-daemon sim-bridge`."""
-
-    max_torque_nm: float = 60.0
-    max_velocity_radps: float = 6.0
-    min_position_rad: float = -2.5
-    max_position_rad: float = 2.5
 
 
 @dataclass(frozen=True)
@@ -161,234 +194,6 @@ class HilScenarioReport:
         payload = asdict(self)
         payload.pop("ticks", None)
         return payload
-
-
-def _require_mujoco() -> Any:
-    """Carrega `mujoco` sob demanda apenas quando o caminho de simulação física é executado."""
-    try:
-        import mujoco
-    except ModuleNotFoundError as exc:
-        raise ModuleNotFoundError(
-            "dependência opcional 'mujoco' não instalada; instale 'mujoco' para executar simulações HIL"
-        ) from exc
-    return mujoco
-
-
-def resolve_safety_daemon_binary(explicit_path: Path | None = None) -> Path:
-    """Localiza ou compila o binário `arkhe-safety-daemon` no workspace Cargo."""
-    candidates: list[Path] = []
-    if explicit_path is not None:
-        candidates.append(explicit_path)
-    env_bin = os.environ.get("ARKHE_SAFETY_DAEMON_BIN", "").strip()
-    if env_bin:
-        candidates.append(Path(env_bin))
-
-    cargo_target_env = os.environ.get("CARGO_TARGET_DIR", "").strip()
-    cargo_target_dir: Path | None = None
-    if cargo_target_env:
-        cargo_target_dir = Path(cargo_target_env)
-        if not cargo_target_dir.is_absolute():
-            cargo_target_dir = REPO_ROOT / cargo_target_dir
-        candidates.extend(
-            [
-                cargo_target_dir / "release" / "arkhe-safety-daemon",
-                cargo_target_dir / "debug" / "arkhe-safety-daemon",
-            ]
-        )
-
-    candidates.extend(
-        [
-            REPO_ROOT / "target" / "release" / "arkhe-safety-daemon",
-            REPO_ROOT / "target" / "debug" / "arkhe-safety-daemon",
-        ]
-    )
-    for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
-
-    env = os.environ.copy()
-    env.setdefault("RUSTUP_TOOLCHAIN", "stable")
-    subprocess.run(
-        [
-            "cargo",
-            "build",
-            "--manifest-path",
-            str(REPO_ROOT / "Cargo.toml"),
-            "-p",
-            "arkhe-safety-daemon",
-            "--bin",
-            "arkhe-safety-daemon",
-        ],
-        cwd=REPO_ROOT,
-        env=env,
-        check=True,
-    )
-    build_root = cargo_target_dir if cargo_target_dir is not None else (REPO_ROOT / "target")
-    built = build_root / "debug" / "arkhe-safety-daemon"
-    if not (built.is_file() and os.access(built, os.X_OK)):
-        raise FileNotFoundError(f"binário arkhe-safety-daemon não encontrado após build: {built}")
-    return built
-
-
-class SafetyDaemonBridge:
-    """Cliente síncrono NDJSON sobre `stdin`/`stdout` do `arkhe-safety-daemon sim-bridge`."""
-
-    def __init__(
-        self,
-        daemon_bin: Path,
-        limits: SafetyLimitsConfig | None = None,
-        step_timeout_s: float = DEFAULT_IPC_STEP_TIMEOUT_S,
-    ) -> None:
-        if not math.isfinite(step_timeout_s) or step_timeout_s <= 0.0:
-            raise ValueError("step_timeout_s deve ser finito e > 0.0")
-        self._daemon_bin = daemon_bin
-        self._limits = limits or SafetyLimitsConfig()
-        self._step_timeout_s = float(step_timeout_s)
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._stdout_buf = bytearray()
-
-    def __enter__(self) -> SafetyDaemonBridge:
-        cmd = [
-            str(self._daemon_bin),
-            "sim-bridge",
-            f"--max-torque-nm={self._limits.max_torque_nm}",
-            f"--max-velocity-radps={self._limits.max_velocity_radps}",
-            f"--min-position-rad={self._limits.min_position_rad}",
-            f"--max-position-rad={self._limits.max_position_rad}",
-        ]
-        self._stdout_buf = bytearray()
-        self._proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-        )
-        return self
-
-    def _kill_proc(self) -> None:
-        if self._proc is None:
-            return
-        if self._proc.poll() is None:
-            self._proc.kill()
-            try:
-                self._proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                pass
-
-    def _read_bounded_stderr(self) -> str:
-        if self._proc is None or self._proc.stderr is None or self._proc.stderr.closed:
-            return ""
-        stderr_fd = self._proc.stderr.fileno()
-        chunks = bytearray()
-        deadline = time.monotonic() + 0.2
-        with selectors.DefaultSelector() as selector:
-            selector.register(stderr_fd, selectors.EVENT_READ)
-            while len(chunks) < MAX_IPC_STDERR_BYTES:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    break
-                if not selector.select(timeout=remaining):
-                    break
-                data = os.read(stderr_fd, MAX_IPC_STDERR_BYTES - len(chunks))
-                if not data:
-                    break
-                chunks.extend(data)
-        return chunks.decode("utf-8", errors="replace").strip()
-
-    def _read_ipc_line(self) -> str:
-        assert self._proc is not None and self._proc.stdout is not None
-        nl_idx = self._stdout_buf.find(b"\n")
-        if nl_idx != -1:
-            line_bytes = bytes(self._stdout_buf[: nl_idx + 1])
-            del self._stdout_buf[: nl_idx + 1]
-            if len(line_bytes) > MAX_IPC_LINE_BYTES:
-                self._kill_proc()
-                raise ValueError(
-                    f"resposta IPC excedeu o limite máximo de {MAX_IPC_LINE_BYTES} bytes"
-                )
-            return line_bytes.decode("utf-8")
-
-        if len(self._stdout_buf) >= MAX_IPC_LINE_BYTES:
-            self._kill_proc()
-            raise ValueError(f"resposta IPC excedeu o limite máximo de {MAX_IPC_LINE_BYTES} bytes")
-
-        stdout_fd = self._proc.stdout.fileno()
-        deadline = time.monotonic() + self._step_timeout_s
-        with selectors.DefaultSelector() as selector:
-            selector.register(stdout_fd, selectors.EVENT_READ)
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    self._kill_proc()
-                    raise TimeoutError(
-                        f"timeout IPC após {self._step_timeout_s:.3f}s aguardando "
-                        "arkhe-safety-daemon sim-bridge"
-                    )
-                events = selector.select(timeout=remaining)
-                if not events:
-                    self._kill_proc()
-                    raise TimeoutError(
-                        f"timeout IPC após {self._step_timeout_s:.3f}s aguardando "
-                        "arkhe-safety-daemon sim-bridge"
-                    )
-                max_read = min(4096, (MAX_IPC_LINE_BYTES + 1) - len(self._stdout_buf))
-                chunk = os.read(stdout_fd, max_read)
-                if not chunk:
-                    stderr = self._read_bounded_stderr()
-                    raise RuntimeError(
-                        f"arkhe-safety-daemon sim-bridge encerrou inesperadamente: {stderr}"
-                    )
-                self._stdout_buf.extend(chunk)
-                nl_idx = self._stdout_buf.find(b"\n")
-                if nl_idx != -1:
-                    line_bytes = bytes(self._stdout_buf[: nl_idx + 1])
-                    del self._stdout_buf[: nl_idx + 1]
-                    if len(line_bytes) > MAX_IPC_LINE_BYTES:
-                        self._kill_proc()
-                        raise ValueError(
-                            f"resposta IPC excedeu o limite máximo de {MAX_IPC_LINE_BYTES} bytes"
-                        )
-                    return line_bytes.decode("utf-8")
-                if len(self._stdout_buf) >= MAX_IPC_LINE_BYTES:
-                    self._kill_proc()
-                    raise ValueError(
-                        f"resposta IPC excedeu o limite máximo de {MAX_IPC_LINE_BYTES} bytes"
-                    )
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._proc is None:
-            return
-        try:
-            if self._proc.stdin is not None and not self._proc.stdin.closed:
-                self._proc.stdin.close()
-            self._proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            self._kill_proc()
-        finally:
-            for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
-                if stream is not None and not stream.closed:
-                    stream.close()
-            self._proc = None
-            self._stdout_buf.clear()
-
-    def step(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Envia um `SimTickRequest` e aguarda o `SimTickResponse` correspondente."""
-        if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
-            raise RuntimeError("SafetyDaemonBridge não foi iniciado via context manager")
-        payload = (json.dumps(request, separators=(",", ":"), allow_nan=False) + "\n").encode(
-            "utf-8"
-        )
-        try:
-            self._proc.stdin.write(payload)
-            self._proc.stdin.flush()
-        except BrokenPipeError as exc:
-            stderr = self._read_bounded_stderr()
-            raise RuntimeError(
-                f"arkhe-safety-daemon sim-bridge encerrou inesperadamente: {stderr}"
-            ) from exc
-        line = self._read_ipc_line()
-        return parse_strict_json_object(line)
 
 
 class MujocoHilRunner:
