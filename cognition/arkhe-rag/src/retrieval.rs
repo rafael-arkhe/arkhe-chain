@@ -5,7 +5,7 @@ use crate::lgpd_retention::{
 };
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -1723,11 +1723,11 @@ impl HybridRetriever {
         };
         let lexical: Vec<String> = self
             .lexical
-            .search(query, self.lexical.doc_count())
+            .search_filtered(query, self.candidate_limit, |id| {
+                self.lexical.document(id).is_some_and(is_eligible)
+            })
             .into_iter()
-            .filter(|hit| self.lexical.document(&hit.id).is_some_and(is_eligible))
-            .take(self.candidate_limit)
-            .map(|hit| hit.id)
+            .map(|(id, _score)| id)
             .collect();
         reciprocal_rank_fusion(
             Ok(lexical),
@@ -2178,11 +2178,11 @@ pub fn tokenize(text: &str) -> Vec<String> {
 
 pub struct Bm25Index {
     documents: BTreeMap<String, Document>,
-    postings: BTreeMap<String, Vec<(String, usize)>>,
-    lengths: BTreeMap<String, usize>,
+    doc_ids: Vec<String>,
+    norm_factors: Vec<f64>,
+    postings: HashMap<String, Vec<(u32, u32)>>,
     average_length: f64,
     k1: f64,
-    b: f64,
 }
 
 impl Bm25Index {
@@ -2190,41 +2190,65 @@ impl Bm25Index {
         if !k1.is_finite() || k1 <= 0.0 || !b.is_finite() || !(0.0..=1.0).contains(&b) {
             return Err("BM25 requires finite k1 > 0 and 0 <= b <= 1".into());
         }
-        let mut index = Self {
-            documents: BTreeMap::new(),
-            postings: BTreeMap::new(),
-            lengths: BTreeMap::new(),
-            average_length: 0.0,
-            k1,
-            b,
-        };
+        if u32::try_from(documents.len()).is_err() {
+            return Err("BM25 index exceeds u32 document capacity".into());
+        }
+        let cap = documents.len();
+        let mut doc_map = BTreeMap::new();
+        let mut doc_ids = Vec::with_capacity(cap);
+        let mut lengths = Vec::with_capacity(cap);
+        let mut postings: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+        let mut total_length: usize = 0;
+
         for document in documents {
             if document.id.trim().is_empty()
                 || document.id != document.id.trim()
-                || index.documents.contains_key(&document.id)
+                || doc_map.contains_key(&document.id)
             {
                 return Err("empty, padded, or duplicate document ID".into());
             }
+            let doc_idx = doc_ids.len() as u32;
             let tokens = tokenize(&document.text);
-            index.lengths.insert(document.id.clone(), tokens.len());
-            let mut frequencies = BTreeMap::new();
+            let doc_len = tokens.len();
+            total_length += doc_len;
+            lengths.push(doc_len);
+
+            let mut frequencies: HashMap<String, u32> = HashMap::new();
             for token in tokens {
-                *frequencies.entry(token).or_insert(0usize) += 1;
+                let entry = frequencies.entry(token).or_insert(0u32);
+                *entry = entry
+                    .checked_add(1)
+                    .ok_or_else(|| "BM25 term frequency exceeds u32 capacity".to_string())?;
             }
             for (term, frequency) in frequencies {
-                index
-                    .postings
-                    .entry(term)
-                    .or_default()
-                    .push((document.id.clone(), frequency));
+                postings.entry(term).or_default().push((doc_idx, frequency));
             }
-            index.documents.insert(document.id.clone(), document);
+            doc_ids.push(document.id.clone());
+            doc_map.insert(document.id.clone(), document);
         }
-        if !index.documents.is_empty() {
-            index.average_length =
-                index.lengths.values().sum::<usize>() as f64 / index.documents.len() as f64;
-        }
-        Ok(index)
+
+        let average_length = if doc_ids.is_empty() {
+            0.0
+        } else {
+            total_length as f64 / doc_ids.len() as f64
+        };
+        let norm_factors = if average_length > 0.0 {
+            lengths
+                .into_iter()
+                .map(|len| 1.0 - b + b * len as f64 / average_length)
+                .collect()
+        } else {
+            vec![0.0; doc_ids.len()]
+        };
+
+        Ok(Self {
+            documents: doc_map,
+            doc_ids,
+            norm_factors,
+            postings,
+            average_length,
+            k1,
+        })
     }
 
     /// Constrói um índice BM25 validando previamente o lote contra chaff/duplicação por tenant
@@ -2256,39 +2280,102 @@ impl Bm25Index {
         self.postings.get(term).map_or(0, Vec::len)
     }
 
-    /// Positive Robertson IDF: ln(1 + (N - df + .5)/(df + .5)).
-    /// Repeated query terms contribute once. Zero-match documents are omitted.
-    pub fn search(&self, query: &str, k: usize) -> Vec<Hit> {
+    fn search_filtered_raw<F: FnMut(&str) -> bool>(
+        &self,
+        query: &str,
+        k: usize,
+        mut predicate: F,
+    ) -> Vec<(u32, f64)> {
         if k == 0 || self.average_length == 0.0 {
             return Vec::new();
         }
-        let mut scores = BTreeMap::<String, f64>::new();
-        for term in tokenize(query).into_iter().collect::<BTreeSet<_>>() {
-            if let Some(postings) = self.postings.get(&term) {
+        let mut terms = tokenize(query);
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        terms.sort_unstable();
+        terms.dedup();
+
+        let n = self.doc_ids.len();
+        let n_f64 = n as f64;
+        let mut term_postings: Vec<(&[(u32, u32)], f64)> = Vec::with_capacity(terms.len());
+        for term in &terms {
+            if let Some(postings) = self.postings.get(term.as_str()) {
                 let df = postings.len() as f64;
-                let idf = (1.0 + (self.documents.len() as f64 - df + 0.5) / (df + 0.5)).ln();
-                for (id, tf) in postings {
-                    let tf = *tf as f64;
-                    let norm =
-                        1.0 - self.b + self.b * self.lengths[id] as f64 / self.average_length;
-                    // Equivalent forms avoid overflow for very large k1 and
-                    // reciprocal overflow for tiny positive k1.
-                    let weight = if self.k1 >= 1.0 {
-                        (1.0 + 1.0 / self.k1) / (1.0 / self.k1 + norm / tf)
-                    } else {
-                        tf * (self.k1 + 1.0) / (tf + self.k1 * norm)
-                    };
-                    *scores.entry(id.clone()).or_default() += idf * weight;
+                let idf = (1.0 + (n_f64 - df + 0.5) / (df + 0.5)).ln();
+                term_postings.push((postings.as_slice(), idf));
+            }
+        }
+        if term_postings.is_empty() {
+            return Vec::new();
+        }
+
+        let mut scores = vec![0.0_f64; n];
+        let mut touched: Vec<u32> = Vec::new();
+
+        // Equivalent forms avoid overflow for very large k1 and
+        // reciprocal overflow for tiny positive k1.
+        if self.k1 >= 1.0 {
+            let inv_k1 = 1.0 / self.k1;
+            let one_plus_inv_k1 = 1.0 + inv_k1;
+            for (postings, idf) in term_postings {
+                for &(doc_idx, tf) in postings {
+                    let idx = doc_idx as usize;
+                    let norm = self.norm_factors[idx];
+                    let weight = one_plus_inv_k1 / (inv_k1 + norm / tf as f64);
+                    let delta = idf * weight;
+                    if scores[idx] == 0.0 {
+                        touched.push(doc_idx);
+                    }
+                    scores[idx] += delta;
+                }
+            }
+        } else {
+            let k1 = self.k1;
+            let k1_plus_one = k1 + 1.0;
+            for (postings, idf) in term_postings {
+                for &(doc_idx, tf) in postings {
+                    let idx = doc_idx as usize;
+                    let tf_f64 = tf as f64;
+                    let norm = self.norm_factors[idx];
+                    let weight = tf_f64 * k1_plus_one / (tf_f64 + k1 * norm);
+                    let delta = idf * weight;
+                    if scores[idx] == 0.0 {
+                        touched.push(doc_idx);
+                    }
+                    scores[idx] += delta;
                 }
             }
         }
-        let mut hits: Vec<_> = scores
+
+        let mut candidates: Vec<(u32, f64)> = touched
             .into_iter()
-            .map(|(id, score)| Hit { id, score })
+            .filter(|&doc_idx| predicate(&self.doc_ids[doc_idx as usize]))
+            .map(|doc_idx| (doc_idx, scores[doc_idx as usize]))
             .collect();
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-        hits.truncate(k);
-        hits
+
+        let cmp = |a: &(u32, f64), b: &(u32, f64)| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| self.doc_ids[a.0 as usize].cmp(&self.doc_ids[b.0 as usize]))
+        };
+        if candidates.len() > k {
+            candidates.select_nth_unstable_by(k, cmp);
+            candidates.truncate(k);
+        }
+        candidates.sort_unstable_by(cmp);
+        candidates
+    }
+
+    /// Positive Robertson IDF: ln(1 + (N - df + .5)/(df + .5)).
+    /// Repeated query terms contribute once. Zero-match documents are omitted.
+    pub fn search(&self, query: &str, k: usize) -> Vec<Hit> {
+        self.search_filtered_raw(query, k, |_| true)
+            .into_iter()
+            .map(|(doc_idx, score)| Hit {
+                id: self.doc_ids[doc_idx as usize].clone(),
+                score,
+            })
+            .collect()
     }
 
     /// Busca BM25 filtrada por predicado sobre o identificador do documento,
@@ -2298,16 +2385,11 @@ impl Bm25Index {
         &self,
         query: &str,
         k: usize,
-        mut predicate: F,
+        predicate: F,
     ) -> Vec<(String, f64)> {
-        if k == 0 || self.average_length == 0.0 {
-            return Vec::new();
-        }
-        self.search(query, self.doc_count())
+        self.search_filtered_raw(query, k, predicate)
             .into_iter()
-            .filter(|hit| predicate(&hit.id))
-            .take(k)
-            .map(|hit| (hit.id, hit.score))
+            .map(|(doc_idx, score)| (self.doc_ids[doc_idx as usize].clone(), score))
             .collect()
     }
 }
