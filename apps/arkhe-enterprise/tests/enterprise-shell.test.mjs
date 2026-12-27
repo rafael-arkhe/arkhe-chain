@@ -17,6 +17,7 @@ import {
   mergeIntermediateFiles,
   mergeIntermediatePems,
   persistProfilePreference,
+  resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
   validateCertificatePemFile,
   validatePemChainDraft,
@@ -1518,58 +1519,106 @@ test('test_enterprise_evidence_dialog_exposes_digest_copy', async () => {
   assert.equal(failedCopy.ok, false);
 });
 
-test('EnterpriseDashboard: retry travado com isFetching, fallback de erro e ramos explícitos em erro', () => {
-  const src = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
-  const dashboardSection = src.slice(src.indexOf('export function EnterpriseDashboard'));
+test('resolveEnterpriseDashboardViewState cobre transições loading, error, empty e ready', () => {
+  const transitions = [
+    { isPending: true, isError: false, isFetching: true, data: undefined },
+    { isPending: false, isError: true, isFetching: false, data: undefined },
+    { isPending: false, isError: true, isFetching: true, data: undefined },
+    { isPending: false, isError: false, isFetching: false, data: { documents: [] } },
+    { isPending: false, isError: false, isFetching: false, data: { documents: [{ id: 'doc-1' }] } },
+  ];
+  assert.deepEqual(
+    transitions.map(state => resolveEnterpriseDashboardViewState(state)),
+    ['loading', 'error', 'error', 'empty', 'ready'],
+  );
+});
 
-  // Alerta de erro deve usar fallback seguro (sem {dashboard.error.message} nu) e travar retry durante isFetching.
+test('EnterpriseDashboard conecta resolveEnterpriseDashboardViewState, trava retry com isFetching e nunca exibe empty state em erro', () => {
+  const dashboardSource = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  assert.match(
+    dashboardSource,
+    /export\s*\{[\s\S]*resolveEnterpriseDashboardViewState[\s\S]*\}/,
+    'enterprise-dashboard.tsx deve reexportar resolveEnterpriseDashboardViewState',
+  );
+  assert.match(
+    dashboardSource,
+    /export\s*\{[\s\S]*ENTERPRISE_DASHBOARD_ERROR_FALLBACK[\s\S]*\}/,
+    'enterprise-dashboard.tsx deve reexportar ENTERPRISE_DASHBOARD_ERROR_FALLBACK',
+  );
+
+  const dashboardSection = dashboardSource.slice(
+    dashboardSource.indexOf('export function EnterpriseDashboard'),
+  );
+
+  // Ternários legados e acesso direto a dashboard.error.message devem ter sido removidos.
   assert.equal(
     dashboardSection.includes('{dashboard.error.message}'),
     false,
-    'EnterpriseDashboard não deve renderizar {dashboard.error.message} sem fallback seguro',
+    'EnterpriseDashboard não pode renderizar {dashboard.error.message} sem fallback seguro',
+  );
+  assert.equal(
+    dashboardSection.includes(": 'Consultando…'"),
+    false,
+    'EnterpriseDashboard não pode manter ternários soltos caindo em "Consultando…"',
+  );
+  assert.equal(
+    dashboardSection.includes('dashboard.isPending ?'),
+    false,
+    'EnterpriseDashboard deve substituir dashboard.isPending ? por resolveEnterpriseDashboardViewState(dashboard)',
+  );
+
+  // Máquina de estados fechada e mensagem segura com fallback.
+  assert.match(
+    dashboardSection,
+    /resolveEnterpriseDashboardViewState\(dashboard\)/,
+    'EnterpriseDashboard deve derivar viewState via resolveEnterpriseDashboardViewState(dashboard)',
   );
   assert.match(
     dashboardSection,
-    /\{dashboard\.isError\s*\?[\s\S]*?<div className="ent-alert" role="alert">[\s\S]*?dashboard\.error\?\.message\?\.trim\(\)\s*\|\|\s*'[^']+'[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?disabled=\{dashboard\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?>\s*\{dashboard\.isFetching\s*\?\s*'Tentando novamente…'\s*:\s*'Tentar novamente'\}\s*<\/button>/,
-    'Alerta de erro do EnterpriseDashboard deve expor fallback seguro, disabled={dashboard.isFetching} e rótulo condicional de carregamento',
+    /formatEnterpriseError\(dashboard\.error,\s*ENTERPRISE_DASHBOARD_ERROR_FALLBACK\)/,
+    'EnterpriseDashboard deve formatar erros via formatEnterpriseError com ENTERPRISE_DASHBOARD_ERROR_FALLBACK',
   );
 
-  // Integridade da trilha local e Rekor devem ter ramo explícito para dashboard.isError (nunca manter "Consultando…").
-  const integrityStart = dashboardSection.indexOf('INTEGRIDADE DA TRILHA LOCAL');
-  const metricsStart = dashboardSection.indexOf('className="ent-metrics"');
-  assert.ok(
-    integrityStart !== -1 && metricsStart > integrityStart,
-    'Seção INTEGRIDADE DA TRILHA LOCAL deve existir em EnterpriseDashboard',
-  );
-  const integritySection = dashboardSection.slice(integrityStart, metricsStart);
+  // Alerta de erro e botão de retry desabilitado durante refetch com rótulo condicional.
   assert.match(
-    integritySection,
-    /value\.auditIntegrity[\s\S]*?:\s*dashboard\.isError\s*\?\s*'Indisponível'\s*:\s*'Consultando…'/,
-    'Integridade da trilha local deve exibir "Indisponível" em dashboard.isError em vez de "Consultando…"',
-  );
-  assert.match(
-    integritySection,
-    /value\.rekorConfigured[\s\S]*?:\s*dashboard\.isError\s*\?\s*'Indisponível'\s*:\s*'Consultando…'/,
-    'Status Rekor deve exibir "Indisponível" em dashboard.isError em vez de "Consultando…"',
+    dashboardSection,
+    /\{dashboard\.isError\s*\?\s*\(\s*<div className="ent-alert" role="alert">[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?disabled=\{dashboard\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?>\s*\{dashboard\.isFetching\s*\?\s*'Tentando novamente…'\s*:\s*'Tentar novamente'\}\s*<\/button>/,
+    'Banner de erro em EnterpriseDashboard deve expor disabled={dashboard.isFetching} e rótulo "Tentando novamente…"',
   );
 
-  // Registros recentes deve ter ramo explícito de erro antes do empty state de primeiro uso.
-  const recordsStart = dashboardSection.indexOf('Registros recentes');
-  const asideStart = dashboardSection.indexOf('<aside>');
-  assert.ok(
-    recordsStart !== -1 && asideStart > recordsStart,
-    'Seção Registros recentes deve existir em EnterpriseDashboard',
-  );
-  const recordsSection = dashboardSection.slice(recordsStart, asideStart);
+  // Badges de integridade e Rekor exibem "Indisponível" em erro em vez de "Consultando…".
   assert.match(
-    recordsSection,
-    /dashboard\.isPending\s*\?[\s\S]*?:\s*dashboard\.isError\s*\?[\s\S]*?:\s*value\?\.documents\.length\s*\?/,
-    'Registros recentes deve tratar dashboard.isError em ramo explícito antes de cair no empty state de primeiro uso',
+    dashboardSection,
+    /auditIntegrityLabel[\s\S]*?viewState === 'loading'[\s\S]*?'Consultando…'[\s\S]*?viewState === 'error'[\s\S]*?'Indisponível'/,
+    'Badge de integridade deve exibir "Indisponível" quando viewState === "error"',
   );
-  const errorBranchIdx = recordsSection.indexOf('dashboard.isError ?');
-  const emptyStateIdx = recordsSection.indexOf('O primeiro registro começa aqui');
+  assert.match(
+    dashboardSection,
+    /rekorLabel[\s\S]*?viewState === 'loading'[\s\S]*?'Consultando…'[\s\S]*?viewState === 'error'[\s\S]*?'Indisponível'/,
+    'Badge de Rekor deve exibir "Indisponível" quando viewState === "error"',
+  );
+
+  // Seção Registros recentes: erro explícito separado de empty state de primeiro uso.
+  assert.match(
+    dashboardSection,
+    /viewState === 'loading'\s*\?\s*\(\s*<p role="status">Carregando registros…<\/p>/,
+    'Registros recentes deve exibir "Carregando registros…" quando viewState === "loading"',
+  );
+  assert.match(
+    dashboardSection,
+    /viewState === 'error'\s*\?\s*\(\s*<div className="ent-empty">[\s\S]*?Não foi possível carregar os registros[\s\S]*?disabled=\{dashboard\.isFetching\}[\s\S]*?'Tentando novamente…'/,
+    'Registros recentes deve exibir estado explícito de falha com retry quando viewState === "error"',
+  );
+  assert.match(
+    dashboardSection,
+    /viewState === 'empty'\s*\?\s*\(\s*<div className="ent-empty">[\s\S]*?O primeiro registro começa aqui/,
+    'Empty state "O primeiro registro começa aqui" só pode renderizar quando viewState === "empty"',
+  );
+  const errorBranchIdx = dashboardSection.indexOf("viewState === 'error' ?");
+  const emptyBranchIdx = dashboardSection.indexOf("viewState === 'empty' ?");
+  const firstRecordCopyIdx = dashboardSection.indexOf('O primeiro registro começa aqui');
   assert.ok(
-    errorBranchIdx !== -1 && emptyStateIdx !== -1 && errorBranchIdx < emptyStateIdx,
-    'Ramo de erro de Registros recentes deve preceder o empty state "O primeiro registro começa aqui"',
+    errorBranchIdx !== -1 && emptyBranchIdx > errorBranchIdx && firstRecordCopyIdx > emptyBranchIdx,
+    'Em isError, o ramo de erro deve preceder e isolar o ramo viewState === "empty" ("O primeiro registro começa aqui")',
   );
 });

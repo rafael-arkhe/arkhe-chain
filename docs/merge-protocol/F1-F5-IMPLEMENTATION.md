@@ -1,52 +1,57 @@
-# Portão de merge somente leitura AACA (F1–F5)
+# AACA Merge Gate Somente Leitura (F1–F5)
 
 > Versão de referência em inglês: [`F1-F5-IMPLEMENTATION.en.md`](./F1-F5-IMPLEMENTATION.en.md).
 
 Status: `DRAFT` / `NOT_FROZEN` / `NOT_IMPLEMENTED_AS_PRODUCTION_CONTROL`.
 
-Este pacote fornece quatro contratos JSON Schema Draft 2020-12 e um avaliador de
-pré-voo somente leitura. Ele lê quatro documentos JSON, valida seus esquemas e a
-consistência entre documentos, e grava um único resultado JSON na saída padrão (`stdout`).
+Este pacote consolida os quatro contratos JSON Schema Draft 2020-12 em
+`schemas/merge-protocol/` e o avaliador canônico somente leitura em
+`ops/merge_gate/readonly_actiongate.py` (`evaluate_merge_gate`,
+`evaluate_delete_gate`, `validate_authorization_record`, `canonical_sha256` e
+`REQUIRED_GATES = AG-01..AG-10`).
 
-Ele **não** chama APIs do GitHub, altera refs, cria ou fecha PRs, realiza merge,
-exclui, arquiva, implanta, executa subprocessos nem grava arquivos de evidência.
-Não é um serviço de autorização. Mesmo `ELIGIBLE_FOR_HUMAN_MERGE_DECISION` é apenas
-um resultado de pré-voo e nunca executa uma ação.
+Ele **não** chama APIs do GitHub, não altera refs, não cria ou fecha PRs, não
+executa merge, delete, archive, deploy, subprocessos ou gravação de arquivos.
+Mesmo o estado `ELIGIBLE_PENDING_EXECUTION` é apenas um resultado de preflight
+e nunca executa mutação nem promove competência AGI (`executes_merge: false`,
+`capability_promotion: false`).
 
-O portão verifica a presença de um registro de proveniência verificado externamente;
-ele não reverifica assinaturas Cosign/Sigstore nem atestações SLSA. Sua saída
-informa explicitamente `external_attestation_reverified: false`.
+A verificação de proveniência é explicitamente declarativa e reporta
+`signature_verification_mode: "DECLARATION_ONLY_NOT_CRYPTOGRAPHICALLY_VERIFIED"`.
 
-## Entradas
+## Schemas Canônicos (`schemas/merge-protocol/`)
 
-- `merge-readiness-manifest.schema.json`
-- `invariant-impact-matrix.schema.json`
-- `authorization-record.schema.json`
-- `merge-decision-record.schema.json`
+- `schemas/merge-protocol/merge-readiness-manifest.schema.json`
+- `schemas/merge-protocol/invariant-impact-matrix.schema.json`
+- `schemas/merge-protocol/authorization-record.schema.json`
+- `schemas/merge-protocol/merge-decision-record.schema.json`
 
-## Execução
+## Uso (API Python Somente Leitura)
 
-Instale `jsonschema==4.26.0` e, em seguida, execute:
+Instale `jsonschema==4.26.0` e utilize as funções puras de
+`ops/merge_gate/readonly_actiongate.py`:
 
-```bash
-python ops/merge_gate/action_gate.py \
-  --manifest manifest.json \
-  --impact-matrix impact-matrix.json \
-  --authorization authorization.json \
-  --decision decision.json
-```
-
-O código de saída `2` significa `BLOCKED`; o código de saída `0` significa que os
-documentos atingiram um estado de pré-voo não bloqueado para a próxima decisão
-humana. Nenhum dos códigos de saída constitui uma operação de merge.
+- `evaluate_merge_gate(...)` — avalia manifesto, matriz de impacto de invariantes,
+  gates `AG-01..AG-10`, revisão independente e registro `MERGE_AUTHORIZED`
+  (validado contra `authorization-record.schema.json`).
+- `evaluate_delete_gate(...)` — avalia elegibilidade fail-closed de exclusão de
+  branch usando allowlist fechada (`ELIGIBLE_DELETE_CATEGORIES`) e registro
+  `DELETE_AUTHORIZED` (validado contra `authorization-record.schema.json`).
 
 ## Testes
 
 ```bash
-python -m unittest scripts.tests.test_aaca_merge_action_gate -v
+python -m unittest scripts.tests.test_merge_protocol_f1_f5 -v
 ```
 
-Os testes incluem validação de esquema e casos negativos para campos ausentes ou
-desconhecidos, SHAs divergentes, autorização expirada, revogada ou fora de escopo,
-evidências ausentes ou com falha, impacto desconhecido em invariantes, conflitos
-de revisores e aprovação de revisão vinculada ao SHA.
+Ou via `uv` + `pytest` e `ruff`:
+
+```bash
+uv run --no-project --with pytest --with jsonschema pytest scripts/tests/test_merge_protocol_f1_f5.py -v
+uv run --no-project --with ruff ruff check ops/merge_gate/ scripts/tests/test_merge_protocol_f1_f5.py
+```
+
+A suíte valida os quatro schemas Draft 2020-12, a unicidade do gate canônico
+(sem duplicatas em `ops/merge_gate/` ou na raiz de `schemas/`), separação tripla
+de papéis, vínculo de escopo de autorização, invariantes `AFFECTED`/`UNKNOWN`,
+allowlist fechada de exclusão e rejeição fail-closed de timestamps inválidos.

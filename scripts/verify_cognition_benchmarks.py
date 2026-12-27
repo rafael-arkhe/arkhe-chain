@@ -417,7 +417,7 @@ def verify_acal_runtime_anti_mimicry_cases(
     min_anti_mimicry = int(req.get("min_anti_mimicry_controls", 1))
     allowed_tau_labels = set(req.get("allowed_tau_labels", ACAL_RUNTIME_ALLOWED_TAU_LABELS))
 
-    summary_blob = json.dumps(summary, ensure_ascii=False)
+    summary_blob = json.dumps(summary, ensure_ascii=False, allow_nan=False)
     if "confirmado" in summary_blob.lower():
         errors.append("acal_runtime_anti_mimicry: summary contains prohibited CONFIRMADO claim")
     if "Φ" in summary_blob or "integrated information" in summary_blob.lower():
@@ -439,7 +439,7 @@ def verify_acal_runtime_anti_mimicry_cases(
             errors.append(f"acal_runtime_anti_mimicry {cid}: missing details object")
             continue
 
-        case_blob = json.dumps(case, ensure_ascii=False)
+        case_blob = json.dumps(case, ensure_ascii=False, allow_nan=False)
         if "confirmado" in case_blob.lower():
             errors.append(
                 f"acal_runtime_anti_mimicry {cid}: prohibited CONFIRMADO claim without hardware attestation"
@@ -808,7 +808,7 @@ def verify_against_baseline(
         seen_tau_labels: set[str] = set()
         neg_ctrl_count = 0
 
-        summary_blob = json.dumps(summary, ensure_ascii=False)
+        summary_blob = json.dumps(summary, ensure_ascii=False, allow_nan=False)
         if "confirmado" in summary_blob.lower():
             errors.append("acal_ablation: summary contains prohibited CONFIRMADO claim")
         if "Φ" in summary_blob or "integrated information" in summary_blob.lower():
@@ -821,7 +821,7 @@ def verify_against_baseline(
                 errors.append(f"acal_ablation {cid}: missing details object")
                 continue
 
-            case_blob = json.dumps(case, ensure_ascii=False)
+            case_blob = json.dumps(case, ensure_ascii=False, allow_nan=False)
             if "confirmado" in case_blob.lower():
                 errors.append(f"acal_ablation {cid}: prohibited CONFIRMADO claim detected")
             if "Φ" in case_blob or "integrated information" in case_blob.lower():

@@ -20,7 +20,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
     task::JoinSet,
@@ -1036,6 +1036,43 @@ fn validate_policy_version_digest(
     Ok(active_digest)
 }
 
+/// Resultado da leitura limitada de uma linha IPC delimitada por `\n`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedLine {
+    /// Fluxo encerrado sem bytes recebidos (EOF imediato).
+    Eof,
+    /// Fluxo excedeu `max_bytes` (ou atingiu `max_bytes + 1` bytes sem `\n`).
+    TooLarge,
+    /// Linha UTF-8 válida dentro do limite `max_bytes`.
+    Line(String),
+}
+
+/// Lê uma única linha IPC delimitada por `\n` limitando estritamente a leitura a `max_bytes + 1`
+/// bytes via [`AsyncReadExt::take`] para impedir esgotamento de memória ou bloqueio indefinido
+/// quando o par envia um fluxo sem `\n`.
+pub(crate) async fn read_bounded_ipc_line<R: AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut limited = BufReader::new(reader.take(limit));
+    let mut buf = Vec::new();
+    limited.read_until(b'\n', &mut buf).await?;
+    if buf.is_empty() {
+        return Ok(BoundedLine::Eof);
+    }
+    if buf.len() > max_bytes {
+        return Ok(BoundedLine::TooLarge);
+    }
+    let line = String::from_utf8(buf).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("FAIL_CLOSED: linha IPC contém UTF-8 inválido: {err}"),
+        )
+    })?;
+    Ok(BoundedLine::Line(line))
+}
+
 async fn handle_connection(
     stream: UnixStream,
     service: Arc<IsolatedAttestationService>,
@@ -1045,22 +1082,20 @@ async fn handle_connection(
 ) -> std::io::Result<()> {
     let start = std::time::Instant::now();
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let bytes = reader.read_line(&mut line).await?;
-    if bytes == 0 {
-        return Ok(());
-    }
-    let (rpc_method, response) = if line.len() > MAX_IPC_LINE_BYTES {
-        (
+    let line = match read_bounded_ipc_line(read_half, MAX_IPC_LINE_BYTES).await? {
+        BoundedLine::Eof => return Ok(()),
+        BoundedLine::TooLarge => None,
+        BoundedLine::Line(line) => Some(line),
+    };
+    let (rpc_method, response) = match line {
+        None => (
             "payload_too_large",
             AttestationIpcResponse::fail_closed(
                 AttestationIpcErrorCode::PayloadTooLarge,
                 "FAIL_CLOSED: payload IPC excede limite máximo",
             ),
-        )
-    } else {
-        match serde_json::from_str::<AttestationIpcCommand>(line.trim()) {
+        ),
+        Some(line) => match serde_json::from_str::<AttestationIpcCommand>(line.trim()) {
             Ok(AttestationIpcCommand::Health) => {
                 let report = health_registry.readiness().await;
                 let health = HealthIpcResponse::from_report(report);
@@ -1209,7 +1244,7 @@ async fn handle_connection(
                     format!("FAIL_CLOSED: comando IPC inválido: {err}"),
                 ),
             ),
-        }
+        },
     };
 
     let elapsed = start.elapsed();
@@ -1252,12 +1287,20 @@ pub async fn send_ipc_command(
         .await
         .map_err(|err| format!("FAIL_CLOSED: falha ao encerrar escrita IPC: {err}"))?;
 
-    let mut reader = BufReader::new(stream);
-    let mut response_line = String::new();
-    reader
-        .read_line(&mut response_line)
+    let response_line = match read_bounded_ipc_line(stream, MAX_IPC_LINE_BYTES)
         .await
-        .map_err(|err| format!("FAIL_CLOSED: falha ao ler resposta IPC: {err}"))?;
+        .map_err(|err| format!("FAIL_CLOSED: falha ao ler resposta IPC: {err}"))?
+    {
+        BoundedLine::Line(line) => line,
+        BoundedLine::Eof => {
+            return Err("FAIL_CLOSED: resposta IPC vazia (EOF)".into());
+        }
+        BoundedLine::TooLarge => {
+            return Err(format!(
+                "FAIL_CLOSED: resposta IPC excede limite máximo ({MAX_IPC_LINE_BYTES} bytes)"
+            ));
+        }
+    };
     serde_json::from_str::<AttestationIpcResponse>(response_line.trim())
         .map_err(|err| format!("FAIL_CLOSED: resposta IPC inválida: {err}"))
 }
@@ -1336,5 +1379,36 @@ mod tests {
         let _ = tx.send(());
         server.await.unwrap().unwrap();
         assert!(!socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_ipc_line_enforces_eof_limit_and_utf8() {
+        assert_eq!(
+            read_bounded_ipc_line(&b""[..], 16).await.unwrap(),
+            BoundedLine::Eof
+        );
+        assert_eq!(
+            read_bounded_ipc_line(&b"{\"ok\":true}\n"[..], 16)
+                .await
+                .unwrap(),
+            BoundedLine::Line("{\"ok\":true}\n".to_string())
+        );
+        assert_eq!(
+            read_bounded_ipc_line(&b"0123456789abcdef"[..], 16)
+                .await
+                .unwrap(),
+            BoundedLine::Line("0123456789abcdef".to_string())
+        );
+        assert_eq!(
+            read_bounded_ipc_line(&b"0123456789abcdefg"[..], 16)
+                .await
+                .unwrap(),
+            BoundedLine::TooLarge
+        );
+
+        let invalid_utf8 = read_bounded_ipc_line(&[0xffu8, 0xfe, b'\n'][..], 16)
+            .await
+            .unwrap_err();
+        assert_eq!(invalid_utf8.kind(), std::io::ErrorKind::InvalidData);
     }
 }

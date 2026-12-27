@@ -297,13 +297,33 @@ def _strict_json_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, An
     return result
 
 
-def _loads_strict_json(raw: str) -> Any:
-    """Decodifica JSON em modo fail-closed sob disciplina F0.1 (UTF-8 -> NFC -> JCS).
+def is_strict_int(v: Any) -> bool:
+    """Valida inteiro estrito sob contrato F0.1/F0.2, rejeitando ``bool``.
 
-    Rejeita com ValueError:
-    - entrada que não seja string UTF-8 estrita (incluindo surrogates isolados);
-    - constantes não finitas (NaN, Infinity, -Infinity) e overflow para infinito;
-    - chaves duplicadas e colisões de chaves após normalização Unicode NFC.
+    Em Python ``bool`` é subclasse de ``int`` (``isinstance(True, int) is True``);
+    campos inteiros de governança e MMR (``leaf_index``, ``leaf_count``,
+    ``peak_index``, ``peaks[].height``) devem rejeitar booleanos em modo fail-closed.
+    """
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def is_strict_finite_number(v: Any) -> bool:
+    """Valida número finito estrito sob contrato F0.1/F0.2, rejeitando ``bool`` e não finitos.
+
+    Aceita apenas ``int`` ou ``float`` (excluindo ``bool``) com ``math.isfinite(v)`` verdadeiro,
+    bloqueando ``NaN``, ``+Infinity`` e ``-Infinity`` em escores e parâmetros numéricos.
+    """
+    return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+
+
+def loads_strict_json(raw: str) -> Any:
+    """Decodifica JSON em modo fail-closed sob contrato F0.1/F0.2 (UTF-8 -> NFC -> JCS).
+
+    Contrato normativo (F0.1/F0.2):
+    - rejeita entrada que não seja string UTF-8 estrita (incluindo surrogates isolados);
+    - rejeita constantes não finitas (NaN, Infinity, -Infinity) e overflow para infinito;
+    - rejeita chaves duplicadas e colisões de chaves após normalização Unicode NFC;
+    - normaliza recursivamente chaves e strings para Unicode NFC.
     """
     if not isinstance(raw, str):
         raise ValueError(f"Entrada JSON deve ser string UTF-8, recebido: {type(raw).__name__}")
@@ -317,6 +337,9 @@ def _loads_strict_json(raw: str) -> Any:
         object_pairs_hook=_strict_json_object_pairs_hook,
     )
     return normalize_nfc_structure(parsed)
+
+
+_loads_strict_json = loads_strict_json
 
 
 def _dumps_strict_json(

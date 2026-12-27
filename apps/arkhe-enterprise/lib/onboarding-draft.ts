@@ -425,6 +425,36 @@ export function formatEvidenceJson(data: unknown): string | null {
   }
 }
 
+export const ENTERPRISE_DASHBOARD_ERROR_FALLBACK =
+  'Não foi possível carregar o painel corporativo.';
+
+export type EnterpriseDashboardViewState = 'loading' | 'error' | 'empty' | 'ready';
+
+export type EnterpriseDashboardQueryState = {
+  isPending: boolean;
+  isError: boolean;
+  isFetching?: boolean;
+  data?: { documents?: readonly unknown[] | null } | null;
+};
+
+export function resolveEnterpriseDashboardViewState({
+  isPending,
+  isError,
+  data,
+}: EnterpriseDashboardQueryState): EnterpriseDashboardViewState {
+  if (isPending && !data) {
+    return 'loading';
+  }
+  if (isError && !data) {
+    return 'error';
+  }
+  if (!data) {
+    return 'loading';
+  }
+  const documents = Array.isArray(data.documents) ? data.documents : [];
+  return documents.length === 0 ? 'empty' : 'ready';
+}
+
 export const MAX_ICP_PEM_BYTES = 65536;
 
 export type PemChainFileDraft = {

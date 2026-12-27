@@ -75,8 +75,9 @@ impl EndpointPolicy {
         {
             return false;
         }
-        let host_bare = host_lower.trim_matches(['[', ']']);
-        if let Ok(ip) = host_bare.parse::<std::net::IpAddr>() {
+        let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+        let parsed_ip = ip_candidate.parse::<std::net::IpAddr>().ok();
+        if let Some(ip) = parsed_ip {
             if arkhe_core::egress::validate_outbound_ip(ip, self.allow_cleartext_loopback).is_err()
             {
                 return false;
@@ -87,8 +88,6 @@ impl EndpointPolicy {
         url.scheme() == secure
             || (self.allow_cleartext_loopback
                 && url.scheme() == clear
-                && host_bare
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(arkhe_core::egress::is_loopback_ip))
+                && parsed_ip.is_some_and(arkhe_core::egress::is_loopback_ip))
     }
 }

@@ -11,6 +11,9 @@ use tokio::task::JoinSet;
 use tokio_util::io::StreamReader;
 use url::Url;
 
+const DEFAULT_BLOSSOM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_BLOSSOM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Debug)]
 struct OriginHealth {
     successes: u64,
@@ -51,9 +54,6 @@ impl OriginHealth {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
     }
 }
-
-const DEFAULT_BLOSSOM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_BLOSSOM_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct BlossomTransport {
     client: reqwest::Client,
@@ -102,7 +102,7 @@ impl BlossomTransport {
             return Err(Error::InvalidInput);
         }
         let client = arkhe_core::egress::build_hardened_http_client(
-            DEFAULT_BLOSSOM_TIMEOUT,
+            DEFAULT_BLOSSOM_REQUEST_TIMEOUT,
             DEFAULT_BLOSSOM_CONNECT_TIMEOUT,
             policy.allow_cleartext_loopback,
         )?;
