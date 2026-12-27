@@ -299,4 +299,46 @@ contract ActionGateCostAccountingTest is Test {
         (bool found,,,,,,,) = _extractReceiptAnchored(vm.getRecordedLogs());
         assertFalse(found, "Acao rejeitada nao pode emitir ReceiptAnchored");
     }
+
+    function testUnsetOrRevertingMaxGasFailsClosedWithoutCallingChat() public {
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encode(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        uint64 epochId = gate.safetyPlane().currentPolicyEpoch().epochId;
+
+        // 1. effectiveMaxGas == 0 (nao configurado) deve falhar fechado sem chamar IChatModel.chat()
+        safetyPlane.setEffectiveMaxGas(0);
+        bytes32 unsetProposal = keccak256("proposal-max-gas-unset");
+        bytes memory sigUnset = _signAction(unsetProposal, MODEL_ID, 1, PROMPT);
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        vm.recordLogs();
+        ActionGate.GateResult memory resUnset = gate.executeAction(
+            unsetProposal, MODEL_ID, 1, PROMPT, sigUnset, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1, epochId
+        );
+
+        assertFalse(resUnset.approved, "maxGas == 0 deve falhar fechado");
+        assertEq(resUnset.reasonCode, ReasonCodes.REJECTED_MAX_GAS_UNSET);
+        assertEq(resUnset.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0, "Nonce nao pode avancar quando maxGas == 0");
+        (bool foundUnset,,,,,,,) = _extractReceiptAnchored(vm.getRecordedLogs());
+        assertFalse(foundUnset, "maxGas == 0 nao pode emitir ReceiptAnchored");
+
+        // 2. effectiveMaxGas revertendo deve falhar fechado sem chamar IChatModel.chat()
+        safetyPlane.setEffectiveMaxGas(1_500_000);
+        safetyPlane.setRevertEffectiveMaxGas(true);
+        bytes32 revertProposal = keccak256("proposal-max-gas-reverts");
+        bytes memory sigRevert = _signAction(revertProposal, MODEL_ID, 1, PROMPT);
+
+        vm.recordLogs();
+        ActionGate.GateResult memory resRevert = gate.executeAction(
+            revertProposal, MODEL_ID, 1, PROMPT, sigRevert, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1, epochId
+        );
+
+        assertFalse(resRevert.approved, "Reversao em effectiveMaxGas deve falhar fechado");
+        assertEq(resRevert.reasonCode, ReasonCodes.REJECTED_MAX_GAS_UNSET);
+        assertEq(resRevert.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0, "Nonce nao pode avancar quando effectiveMaxGas reverte");
+        (bool foundRevert,,,,,,,) = _extractReceiptAnchored(vm.getRecordedLogs());
+        assertFalse(foundRevert, "Reversao em effectiveMaxGas nao pode emitir ReceiptAnchored");
+    }
 }
