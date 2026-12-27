@@ -507,6 +507,7 @@ impl From<AttestationIpcCommandWire> for AttestationIpcCommand {
 #[serde(rename_all = "snake_case")]
 pub enum AttestationIpcErrorCode {
     PayloadTooLarge,
+    ReadTimeout,
     InvalidCommand,
     PolicyVersionMismatch,
     ServiceUnavailable,
@@ -1102,22 +1103,39 @@ async fn handle_connection(
 ) -> std::io::Result<()> {
     let start = std::time::Instant::now();
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let bytes = reader.read_line(&mut line).await?;
-    if bytes == 0 {
-        return Ok(());
-    }
-    let (rpc_method, response) = if line.len() > MAX_IPC_LINE_BYTES {
-        (
+    let (rpc_method, response) = match read_bounded_ipc_line(
+        read_half,
+        MAX_IPC_LINE_BYTES,
+        DEFAULT_IPC_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(None) => return Ok(()),
+        Err(BoundedIpcReadError::PayloadTooLarge { .. }) => (
             "payload_too_large",
             AttestationIpcResponse::fail_closed(
                 AttestationIpcErrorCode::PayloadTooLarge,
                 "FAIL_CLOSED: payload IPC excede limite máximo",
             ),
-        )
-    } else {
-        match serde_json::from_str::<AttestationIpcCommand>(line.trim()) {
+        ),
+        Err(BoundedIpcReadError::Timeout { timeout }) => {
+            tracing::warn!(
+                    timeout_ms = timeout.as_millis(),
+                    "timeout de leitura no socket IPC de atestação; encerrando peer ocioso em modo fail-closed"
+                );
+            (
+                "read_timeout",
+                AttestationIpcResponse::fail_closed(
+                    AttestationIpcErrorCode::ReadTimeout,
+                    format!(
+                        "FAIL_CLOSED: timeout de leitura IPC após {} ms",
+                        timeout.as_millis()
+                    ),
+                ),
+            )
+        }
+        Err(BoundedIpcReadError::Io(err)) => return Err(err),
+        Ok(Some(line)) => match serde_json::from_str::<AttestationIpcCommand>(line.trim()) {
             Ok(AttestationIpcCommand::Health) => {
                 let report = health_registry.readiness().await;
                 let health = HealthIpcResponse::from_report(report);
@@ -1266,7 +1284,7 @@ async fn handle_connection(
                     format!("FAIL_CLOSED: comando IPC inválido: {err}"),
                 ),
             ),
-        }
+        },
     };
 
     let elapsed = start.elapsed();
@@ -1309,12 +1327,29 @@ pub async fn send_ipc_command(
         .await
         .map_err(|err| format!("FAIL_CLOSED: falha ao encerrar escrita IPC: {err}"))?;
 
-    let mut reader = BufReader::new(stream);
-    let mut response_line = String::new();
-    reader
-        .read_line(&mut response_line)
-        .await
-        .map_err(|err| format!("FAIL_CLOSED: falha ao ler resposta IPC: {err}"))?;
+    let response_line =
+        match read_bounded_ipc_line(stream, MAX_IPC_LINE_BYTES, DEFAULT_IPC_READ_TIMEOUT).await {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                return Err(
+                    "FAIL_CLOSED: serviço de atestação encerrou conexão antes de responder".into(),
+                );
+            }
+            Err(BoundedIpcReadError::PayloadTooLarge { max_bytes }) => {
+                return Err(format!(
+                    "FAIL_CLOSED: resposta IPC excede limite máximo de {max_bytes} bytes"
+                ));
+            }
+            Err(BoundedIpcReadError::Timeout { timeout }) => {
+                return Err(format!(
+                    "FAIL_CLOSED: timeout de leitura ao aguardar resposta IPC ({} ms)",
+                    timeout.as_millis()
+                ));
+            }
+            Err(BoundedIpcReadError::Io(err)) => {
+                return Err(format!("FAIL_CLOSED: falha ao ler resposta IPC: {err}"));
+            }
+        };
     serde_json::from_str::<AttestationIpcResponse>(response_line.trim())
         .map_err(|err| format!("FAIL_CLOSED: resposta IPC inválida: {err}"))
 }
