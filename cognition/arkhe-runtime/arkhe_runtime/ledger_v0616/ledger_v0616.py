@@ -41,6 +41,7 @@ from .contracts import (
     EVENT_ALLOWED_KEYS_BY_KIND,
     EVENT_SIGN_DOMAIN,
     MANIFEST_SCHEMA,
+    MAX_EVENTS_PER_SEGMENT,
     NCA_001_CONTROLLED_PROFILE,
     QUARANTINE_ALLOWED_SOURCE_STATUSES,
     QUARANTINE_BLOCKED_SOURCE_STATUSES,
@@ -48,6 +49,7 @@ from .contracts import (
     RECOVERY_OP_PHASE_ORDER,
     RECOVERY_OP_SCHEMA,
     RETENTION_ENUM,
+    SEGMENT_EVENT_LIMIT_EXCEEDED,
     SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR,
     TX_INTENT_SCHEMA,
     AntiRollbackPolicy,
@@ -1590,7 +1592,10 @@ class LedgerV0616:
         persist_path: str,
         anchor_service: AnchorAuthorityService,
         lock_timeout_sec: float = 5.0,
+        max_events_per_segment: int = MAX_EVENTS_PER_SEGMENT,
     ):
+        if not is_pos_int(max_events_per_segment):
+            raise IntegrityError(f"INVALID_MAX_EVENTS_PER_SEGMENT ({max_events_per_segment!r})")
         self.anchor_service = anchor_service
         self.trust_store = anchor_service.trust_store
         self.allowed_root = anchor_service.allowed_root
@@ -1599,6 +1604,7 @@ class LedgerV0616:
         )
         self.lock_path = self.persist_path + ".lock"
         self.lock_timeout_sec = lock_timeout_sec
+        self.max_events_per_segment = max_events_per_segment
 
     # -----------------------------------------------------------------------
     # Gate & Lineage Continuity Verification (I-1, I-2, I-3 / H-165, H-166, H-167)
@@ -2186,6 +2192,14 @@ class LedgerV0616:
             anchor_entry, proj, raw_bytes = self._verify_writable_and_replay_unlocked()
             prev_head = proj.head_digest()
             prev_count = len(proj.events)
+            # Teto operacional K1–K24: cada transição executa replay integral O(N),
+            # produzindo custo acumulado O(N²) sem rotação de segmento ou checkpoint.
+            if prev_count >= self.max_events_per_segment:
+                raise IntegrityError(
+                    f"{SEGMENT_EVENT_LIMIT_EXCEEDED} "
+                    f"(event_count={prev_count} >= max_events_per_segment={self.max_events_per_segment}; "
+                    "rotacao_de_segmento_ou_checkpoint_obrigatoria)"
+                )
             prev_sha = sha256_bytes(raw_bytes)
 
             ev_core = build_fn(proj)

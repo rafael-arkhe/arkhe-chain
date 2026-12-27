@@ -155,6 +155,13 @@ NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED = "NETWORK_FILESYSTEM_UNSUPPORTED_FAI
 MACOS_APFS_FULLFSYNC_STATUS = "BLOCKED"
 MATRIX_J1_J12_VALIDATION_STATUS = "BLOCKED"
 
+# Limites anti-DoS fail-closed de desserialização JSON estrita (K1–K24) e teto de segmento
+DEFAULT_MAX_JSON_BYTES: int = 1_048_576
+DEFAULT_MAX_JSON_DEPTH: int = 32
+JSON_DOS_LIMIT_EXCEEDED: str = "JSON_DOS_LIMIT_EXCEEDED"
+MAX_EVENTS_PER_SEGMENT: int = 1_000
+SEGMENT_EVENT_LIMIT_EXCEEDED: str = "SEGMENT_EVENT_LIMIT_EXCEEDED"
+
 
 @dataclass(frozen=True)
 class SourceRecoveryPreconditionResult:
@@ -770,7 +777,7 @@ def classify_quarantined_superseded_variant_v0617(
 
 @runtime_checkable
 class StrictJsonLoaderProtocol(Protocol):
-    """Contrato F0.1 de desserialização JSON estrita (rejeita chaves duplicadas, NaN/Infinity e limites anti-DoS)."""
+    """Contrato F0.1 de desserialização JSON estrita (rejeita chaves duplicadas, NaN/Infinity e limites anti-DoS de bytes e profundidade)."""
 
     def __call__(
         self,
@@ -913,6 +920,7 @@ class LedgerV0616Protocol(Protocol):
     """Contrato operacional público do LedgerV0616 (H-172)."""
 
     persist_path: str
+    max_events_per_segment: int
 
     def register_evidence(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
 
