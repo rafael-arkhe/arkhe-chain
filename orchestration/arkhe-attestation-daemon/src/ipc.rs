@@ -635,6 +635,9 @@ impl AttestationPersistenceError {
 
 /// Prova verificável de persistência durável (ledger + MMR) emitida somente após confirmação
 /// de escrita durável antes do retorno do recibo IPC.
+///
+/// Contrato de esquema fechado (F0.1): rejeita campos desconhecidos em modo fail-closed
+/// (`#[serde(deny_unknown_fields)]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurablePersistenceProof {
     pub operation_id_hex: String,
@@ -716,6 +719,9 @@ impl AttestationPersistence for LedgerMmrPersistence {
 }
 
 /// Resposta estruturada do `arkhe-attestation-daemon`.
+///
+/// Contrato de esquema fechado (F0.1): rejeita campos desconhecidos em modo fail-closed
+/// (`#[serde(deny_unknown_fields)]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttestationIpcResponse {
     pub ok: bool,

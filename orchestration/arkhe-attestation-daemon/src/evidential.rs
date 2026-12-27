@@ -247,6 +247,9 @@ pub enum EvidentialError {
 
 /// Recibo evidencial assinado com `ML-DSA-65` (FIPS 204) sobre o estado comprometido no `WormGraph`,
 /// criptograficamente vinculado à [`WorkloadIdentity`] canônica do workload emissor.
+///
+/// Contrato de esquema fechado (F0.1): rejeita campos desconhecidos em modo fail-closed
+/// (`#[serde(deny_unknown_fields)]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedEvidentialReceipt {
     pub record_hash: Digest32,
@@ -361,6 +364,9 @@ pub enum EvidentialIpcCommand {
 }
 
 /// Resposta NDJSON estruturada da superfície IPC evidencial.
+///
+/// Contrato de esquema fechado (F0.1): rejeita campos desconhecidos em modo fail-closed
+/// (`#[serde(deny_unknown_fields)]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidentialIpcResponse {
     pub ok: bool,
@@ -378,6 +384,10 @@ pub struct EvidentialIpcResponse {
     pub error: Option<String>,
 }
 
+/// Formato JSON persistido da chave `ML-DSA-65` (`0o600`).
+///
+/// Contrato de esquema fechado (F0.1): rejeita campos desconhecidos em modo fail-closed
+/// (`#[serde(deny_unknown_fields)]`).
 #[derive(Serialize, Deserialize)]
 struct PersistedMlDsa65KeyFile {
     public_key_hex: String,
