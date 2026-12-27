@@ -34,9 +34,11 @@ import {
   createAlertRowDraft,
   filterInvoices,
   formatInvoicesCsv,
+  navigateToCheckoutUrl,
   openExternalPortalUrl,
   parseBillingViewQuery,
   resolvePanelState,
+  sanitizeExternalHttpUrl,
   toAlertRowDrafts,
   validateAlertRowDrafts,
   type AlertRowDraft,
@@ -720,8 +722,10 @@ function FaturamentoPageContent() {
         currency,
       });
       if (result.url) {
-        window.location.assign(result.url);
-        return;
+        const outcome = navigateToCheckoutUrl(result.url);
+        if (outcome === 'navigated') {
+          return;
+        }
       }
       setCheckoutError('O gateway não retornou uma URL válida do Stripe Checkout.');
     } catch (err) {
@@ -1434,6 +1438,8 @@ function FaturamentoPageContent() {
                     <tbody>
                       {filteredInvoices.map(inv => {
                         const badge = invoiceStatusMeta(inv.status);
+                        const safePdfUrl = sanitizeExternalHttpUrl(inv.invoicePdfUrl);
+                        const safeHostedUrl = sanitizeExternalHttpUrl(inv.hostedInvoiceUrl);
                         return (
                           <tr key={inv.id}>
                             <td className="billing-mono">{inv.id}</td>
@@ -1446,9 +1452,9 @@ function FaturamentoPageContent() {
                             </td>
                             <td>
                               <span className="billing-invoice-actions">
-                                {inv.invoicePdfUrl ? (
+                                {safePdfUrl ? (
                                   <a
-                                    href={inv.invoicePdfUrl}
+                                    href={safePdfUrl}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                   >
@@ -1457,9 +1463,9 @@ function FaturamentoPageContent() {
                                 ) : (
                                   <span className="billing-cycle-range">PDF indisponível</span>
                                 )}
-                                {inv.hostedInvoiceUrl ? (
+                                {safeHostedUrl ? (
                                   <a
-                                    href={inv.hostedInvoiceUrl}
+                                    href={safeHostedUrl}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     aria-label={`Abrir fatura hospedada ${inv.id}`}
