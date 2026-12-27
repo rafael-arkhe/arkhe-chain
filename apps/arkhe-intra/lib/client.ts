@@ -882,6 +882,40 @@ export function resolveGovernanceAccessState({
   return data.role === 'owner' ? 'ready' : 'forbidden';
 }
 
+export type SessionBootstrapState = 'loading' | 'unauthenticated' | 'session_error' | 'ready';
+
+export interface SessionBootstrapStateInput {
+  readonly isPending: boolean;
+  readonly isError?: boolean;
+  readonly error?: unknown;
+  readonly data?: unknown;
+}
+
+function isUnauthorizedSessionError(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    return error.status === 401;
+  }
+  if (error !== null && typeof error === 'object' && 'status' in error) {
+    return (error as { status?: unknown }).status === 401;
+  }
+  return false;
+}
+
+export function resolveSessionBootstrapState(
+  query: SessionBootstrapStateInput,
+): SessionBootstrapState {
+  if (query.isPending && !query.data) {
+    return 'loading';
+  }
+  if (query.isError || Boolean(query.error)) {
+    return isUnauthorizedSessionError(query.error) ? 'unauthenticated' : 'session_error';
+  }
+  if (query.data) {
+    return 'ready';
+  }
+  return 'unauthenticated';
+}
+
 export type HomeDashboardState = 'loading' | 'error' | 'ready';
 
 export interface HomeDashboardStateInput {

@@ -15,6 +15,9 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   `test_precommit_hook_tracks_every_manifest_artifact_path` falha imediatamente.
 - Se `--generate --check --manifest <caminho_externo>` voltar a lançar `ValueError` em
   `relative_to(repo_root)`, `test_generate_and_check_supports_external_manifest_path` falha imediatamente.
+- Se `scripts/unified_release_packaging.py --check` for removido de
+  `tools/scripts/guardrail_preflight.py::PREFLIGHT_STEPS`,
+  `test_guardrail_preflight_runs_unified_release_manifest_check` falha imediatamente.
 """
 
 from __future__ import annotations
@@ -49,6 +52,7 @@ from release_governance_contract import (  # noqa: E402
 )
 
 RELEASE_GOVERNANCE_CONTRACT_REL = "scripts/release_governance_contract.py"
+GUARDRAIL_PREFLIGHT_SCRIPT_REL = "tools/scripts/guardrail_preflight.py"
 PRECOMMIT_HOOK_ID = "unified-release-manifest-check"
 
 
@@ -361,6 +365,34 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             path for path in watched_paths if re.compile(mutated_regex).search(path) is None
         )
         self.assertIn(sample_path, mutated_uncovered)
+
+    def test_guardrail_preflight_runs_unified_release_manifest_check(self) -> None:
+        """Falha se `guardrail_preflight.py::PREFLIGHT_STEPS` omitir `unified_release_packaging.py --check`."""
+        preflight = _import_module("guardrail_preflight", GUARDRAIL_PREFLIGHT_SCRIPT_REL)
+        steps = getattr(preflight, "PREFLIGHT_STEPS", None)
+        self.assertIsInstance(
+            steps,
+            list,
+            msg="`tools/scripts/guardrail_preflight.py` deve expor `PREFLIGHT_STEPS` como lista.",
+        )
+        matching_steps = [
+            (name, cmd)
+            for name, cmd in steps
+            if UNIFIED_RELEASE_PACKAGING_SCRIPT_REL in cmd and "--check" in cmd
+        ]
+        self.assertTrue(
+            matching_steps,
+            msg=(
+                "`tools/scripts/guardrail_preflight.py::PREFLIGHT_STEPS` deve incluir uma etapa "
+                f"invocando `{UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --check`."
+            ),
+        )
+        step_name, step_cmd = matching_steps[0]
+        self.assertEqual(step_name, "unified-release-manifest")
+        self.assertEqual(
+            step_cmd,
+            [sys.executable, UNIFIED_RELEASE_PACKAGING_SCRIPT_REL, "--check"],
+        )
 
 
 if __name__ == "__main__":

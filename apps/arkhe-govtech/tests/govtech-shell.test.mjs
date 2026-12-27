@@ -59,7 +59,12 @@ import {
   triggerGovBlobDownload,
   writeGovCaseDraft,
 } from '../lib/govtech-tabs.ts';
-import { ApiError, formatUiError, isApiNotFoundError } from '../../arkhe-intra/lib/client.ts';
+import {
+  ApiError,
+  formatUiError,
+  isApiNotFoundError,
+  resolveSessionBootstrapState,
+} from '../../arkhe-intra/lib/client.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -2749,5 +2754,91 @@ test('test_govtech_execution_filters_csv_map_lookup_and_copy_controls', () => {
     appSrc,
     /updateQuery\(\{\s*tab:\s*'execution',\s*execQ\s*\},\s*'replace'\)/,
     'GovtechApp deve atualizar execQ na URL com replace',
+  );
+});
+
+test('govtech shell does not redirect to login on 5xx /api/me error and exposes inline retry', () => {
+  // 1. Contrato compartilhado resolveSessionBootstrapState
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(401, 'Não autenticado'),
+      data: undefined,
+    }),
+    'unauthenticated',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(502, 'Bad Gateway'),
+      data: undefined,
+    }),
+    'session_error',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(429, 'Muitas requisições'),
+      data: { id: 'cached-gov-user' },
+    }),
+    'session_error',
+  );
+
+  // 2. Contrato de consumidor em apps/arkhe-govtech/components/govtech-shell.tsx
+  const shellSrc = readFileSync(resolve(root, 'components/govtech-shell.tsx'), 'utf8');
+  assert.match(
+    shellSrc,
+    /import\s*\{[^}]*\bresolveSessionBootstrapState\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
+    'govtech-shell.tsx deve importar resolveSessionBootstrapState de @intra/lib/client',
+  );
+  assert.match(
+    shellSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
+    'govtech-shell.tsx deve importar formatUiError de @intra/lib/client',
+  );
+  assert.match(
+    shellSrc,
+    /const\s+sessionState\s*=\s*resolveSessionBootstrapState\(\s*userQuery\s*\)/,
+    'govtech-shell.tsx deve derivar sessionState via resolveSessionBootstrapState(userQuery)',
+  );
+
+  // Remoção do redirecionamento incondicional em qualquer userQuery.isError
+  assert.equal(
+    /if\s*\(\s*userQuery\.isError\s*\)/.test(shellSrc),
+    false,
+    'govtech-shell.tsx não deve redirecionar incondicionalmente em userQuery.isError',
+  );
+  const redirectEffectMatch = shellSrc.match(
+    /useEffect\(\(\)\s*=>\s*\{([\s\S]*?)\},\s*\[[^\]]*\]\);/,
+  );
+  assert.ok(redirectEffectMatch, 'govtech-shell.tsx deve manter useEffect de redirecionamento para unauthenticated');
+  assert.match(
+    redirectEffectMatch[1],
+    /if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\)[\s\S]*?window\.location\.replace\(/,
+    'govtech-shell.tsx deve chamar window.location.replace apenas quando sessionState === "unauthenticated"',
+  );
+
+  // Painel inline de erro operacional com role="alert" e retry
+  const errorBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'session_error'\s*\)\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/,
+  );
+  assert.ok(
+    errorBranchMatch,
+    'govtech-shell.tsx deve renderizar painel explícito quando sessionState === "session_error"',
+  );
+  const errorBranch = errorBranchMatch[1];
+  assert.match(errorBranch, /role="alert"/, 'painel session_error deve declarar role="alert"');
+  assert.match(
+    errorBranch,
+    /formatUiError\(\s*userQuery\.error\s*,\s*'Não foi possível verificar sua sessão agora\.'\s*\)/,
+    'painel session_error deve formatar userQuery.error com formatUiError',
+  );
+  assert.match(
+    errorBranch,
+    /<button[^>]*type="button"[^>]*disabled=\{userQuery\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+userQuery\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
+    'painel session_error deve expor botão Tentar novamente chamando userQuery.refetch() desabilitado durante userQuery.isFetching',
   );
 });
