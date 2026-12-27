@@ -2769,6 +2769,12 @@ class EpisodicMemoryWormGraphAdapter:
                     validated_envelope,
                     max_depth=self._max_self_reference_depth,
                 )
+            elif self._last_self_reference is not None or (
+                self._last_anchor is not None and self._last_anchor.self_reference is not None
+            ):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN"
+                )
 
             leaves = self.leaf_hashes()
             mmr_root = compute_mmr_root(leaves)
@@ -3207,6 +3213,11 @@ class EpisodicMemoryWormGraphAdapter:
                 max_depth=self._max_self_reference_depth,
                 max_state_depth=self._max_state_depth,
             )
+            if target_clean in frozenset(validated_env.lineage_hashes):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
+                    f"target_session_already_in_lineage:{target_clean}"
+                )
             serialized_self_ref = serialize_self_reference_envelope(
                 validated_env,
                 max_depth=self._max_self_reference_depth,
@@ -3228,6 +3239,11 @@ class EpisodicMemoryWormGraphAdapter:
                 max_depth=self._max_self_reference_depth,
                 max_state_depth=self._max_state_depth,
             )
+            if target_clean in frozenset(prev_env.lineage_hashes):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
+                    f"target_session_already_in_lineage:{target_clean}"
+                )
             advanced_env = envelope_cls(
                 recursion_depth=prev_env.recursion_depth + 1,
                 lineage_hashes=(*prev_env.lineage_hashes, anchor.anchor_hash),
@@ -3324,22 +3340,40 @@ class EpisodicMemoryWormGraphAdapter:
                 )
 
         effective_env = caller_env if caller_env is not None else token_env
-        if effective_env is not None and self._last_self_reference is not None:
-            prior_lineage_set = frozenset(self._last_self_reference.lineage_hashes)
-            latest_lineage_hash = (
-                effective_env.lineage_hashes[-1] if effective_env.lineage_hashes else None
-            )
-            if token.anchor_hash in prior_lineage_set or (
-                latest_lineage_hash is not None and latest_lineage_hash in prior_lineage_set
-            ):
-                raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
-                    f"anchor_or_lineage_already_visited:{token.anchor_hash}"
-                )
-
+        pre_recovery_self_ref = self._last_self_reference
         recovered = self.recover_from_crash()
         if recovered is None:
             raise PersistenceContinuityError("FAIL_CLOSED:NO_SNAPSHOT_TO_RESUME")
+
+        if effective_env is not None:
+            effective_lineage_set = frozenset(effective_env.lineage_hashes)
+            if str(session_id) in effective_lineage_set:
+                if pre_recovery_self_ref is not None:
+                    self._last_self_reference = pre_recovery_self_ref
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
+                    f"session_already_in_lineage:{session_id}"
+                )
+            prior_lineage_hashes: set[str] = set()
+            if pre_recovery_self_ref is not None:
+                prior_lineage_hashes.update(pre_recovery_self_ref.lineage_hashes)
+            if self._last_self_reference is not None:
+                prior_lineage_hashes.update(self._last_self_reference.lineage_hashes)
+            if prior_lineage_hashes:
+                prior_lineage_set = frozenset(prior_lineage_hashes)
+                latest_lineage_hash = (
+                    effective_env.lineage_hashes[-1] if effective_env.lineage_hashes else None
+                )
+                if token.anchor_hash in prior_lineage_set or (
+                    latest_lineage_hash is not None and latest_lineage_hash in prior_lineage_set
+                ):
+                    if pre_recovery_self_ref is not None:
+                        self._last_self_reference = pre_recovery_self_ref
+                    raise SelfReferenceContinuityError(
+                        "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
+                        f"anchor_or_lineage_already_visited:{token.anchor_hash}"
+                    )
+
         if token.token_id in self._used_replay_tokens:
             raise PersistenceContinuityError("FAIL_CLOSED:REPLAY_TOKEN_ALREADY_CONSUMED")
         if (

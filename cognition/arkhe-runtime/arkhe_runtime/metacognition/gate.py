@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import functools
 import hmac
 import threading
 import time
@@ -35,7 +34,6 @@ class SelfReferenceViolationError(ValueError):
     """Erro tipado fail-closed para violações do contrato `SelfReferenceEnvelope`."""
 
 
-@functools.lru_cache(maxsize=1)
 def _load_canonical_constitution_anchor() -> Any:
     """Carrega a âncora constitucional canônica `CONSTITUTION-v1.json`.
 
@@ -123,10 +121,20 @@ class SelfReferenceEnvelope:
                 "self_reference_invalid_lineage: lineage_hashes deve ser tuple[str, ...], "
                 f"obtido {type(self.lineage_hashes).__name__}."
             )
+        if len(self.lineage_hashes) > max_depth + 1:
+            raise SelfReferenceViolationError(
+                "self_reference_lineage_length_exceeded: "
+                f"len(lineage_hashes)={len(self.lineage_hashes)} excede max_depth + 1 ({max_depth + 1})."
+            )
         if self.recursion_depth > 0 and len(self.lineage_hashes) == 0:
             raise SelfReferenceViolationError(
                 "self_reference_missing_lineage: lineage_hashes vazio para "
                 f"recursion_depth={self.recursion_depth}."
+            )
+        if self.recursion_depth > 0 and len(self.lineage_hashes) < self.recursion_depth:
+            raise SelfReferenceViolationError(
+                "self_reference_lineage_depth_mismatch: "
+                f"len(lineage_hashes)={len(self.lineage_hashes)} < recursion_depth={self.recursion_depth}."
             )
         seen: set[str] = set()
         previous: str | None = None
