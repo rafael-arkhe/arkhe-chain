@@ -955,6 +955,9 @@ class CloudSecuritySocTests(unittest.TestCase):
     def test_soc_ai_atlas_scrape_and_alertmanager_tenant_grouping(self) -> None:
         test_soc_ai_atlas_scrape_and_alertmanager_tenant_grouping()
 
+    def test_alertmanager_inhibit_rules_never_suppress_soc_alerts(self) -> None:
+        test_alertmanager_inhibit_rules_never_suppress_soc_alerts()
+
     def test_real_repository_passes_all_cloud_security_soc_checks(self) -> None:
         findings = soc.run_all_checks(ROOT, run_helm=True)
         self.assertEqual(
@@ -1415,6 +1418,118 @@ def test_soc_manifest_audit_rejects_unknown_keys_and_duplicate_anchors() -> None
         f"Auditor SOC deve rejeitar âncora duplicada com ID distinto, obtido: {soc_codes}"
     )
     assert stride.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID in stride_codes
+
+
+def test_alertmanager_inhibit_rules_never_suppress_soc_alerts() -> None:
+    """Garante que inhibit_rules em alertmanager.yml nunca suprimam alertas SOC (fail-closed)."""
+    am_cfg = yaml.safe_load((PROMETHEUS / "alertmanager.yml").read_text(encoding="utf-8"))
+    inhibit_rules = am_cfg.get("inhibit_rules") or []
+    assert inhibit_rules, "ops/prometheus/alertmanager.yml deve declarar `inhibit_rules` para SLO."
+
+    first_rule = inhibit_rules[0]
+    src_matchers = {soc._normalize_matcher(m) for m in (first_rule.get("source_matchers") or [])}
+    tgt_matchers = {soc._normalize_matcher(m) for m in (first_rule.get("target_matchers") or [])}
+    for required in ('soc!="true"', 'slo=~".+"', 'service_name=~".+"'):
+        assert required in src_matchers, (
+            f"inhibit_rules[0].source_matchers deve exigir `{required}`, obtido: {src_matchers}"
+        )
+        assert required in tgt_matchers, (
+            f"inhibit_rules[0].target_matchers deve exigir `{required}`, obtido: {tgt_matchers}"
+        )
+    assert first_rule.get("equal") == ["service_name", "slo"]
+
+    runbooks = ROOT / "ops/runbooks"
+    assert (
+        soc.audit_falco_and_prometheus_soc(
+            PROMETHEUS,
+            base=ROOT,
+            runbooks_dir=runbooks,
+        )
+        == []
+    )
+
+    def _audit_mutated_inhibit_rules(mutated_rules: list[dict[str, object]]) -> list[soc.Finding]:
+        with tempfile.TemporaryDirectory(prefix="arkhe-am-inhibit-") as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            am_path = prom_copy / "alertmanager.yml"
+            mut_am = yaml.safe_load(am_path.read_text(encoding="utf-8"))
+            mut_am["inhibit_rules"] = mutated_rules
+            am_path.write_text(yaml.safe_dump(mut_am), encoding="utf-8")
+            return soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+
+    # Negativo 1: regra aberta original (sem soc!="true" e sem slo=~".+" / service_name=~".+")
+    # suprime alertas warning do SOC porque labels ausentes satisfazem "" == "" no Alertmanager.
+    findings_open = _audit_mutated_inhibit_rules(
+        [
+            {
+                "source_matchers": ['severity="critical"'],
+                "target_matchers": ['severity="warning"'],
+                "equal": ["service_name", "slo"],
+            }
+        ]
+    )
+    assert soc.AM_SOC_INHIBIT_SUPPRESSION in {f.code for f in findings_open}, (
+        f"Regra aberta sem soc!='true'/slo=~'.+' deveria falhar com "
+        f"{soc.AM_SOC_INHIBIT_SUPPRESSION}, obtido: {findings_open}"
+    )
+
+    # Negativo 2: omitir soc!="true" mantendo slo=~".+" e service_name=~".+" ainda permite
+    # suprimir alertas SOC enriquecidos com labels de métrica em runtime.
+    findings_no_soc_guard = _audit_mutated_inhibit_rules(
+        [
+            {
+                "source_matchers": ['severity="critical"', 'slo=~".+"', 'service_name=~".+"'],
+                "target_matchers": ['severity="warning"', 'slo=~".+"', 'service_name=~".+"'],
+                "equal": ["service_name", "slo"],
+            }
+        ]
+    )
+    assert soc.AM_SOC_INHIBIT_SUPPRESSION in {f.code for f in findings_no_soc_guard}, (
+        f"Omitir soc!='true' em inhibit_rules deveria falhar com "
+        f"{soc.AM_SOC_INHIBIT_SUPPRESSION}, obtido: {findings_no_soc_guard}"
+    )
+
+    # Negativo 3: omitir soc!="true" apenas em target_matchers permite que um alerta crítico
+    # não-SOC suprima um alerta warning do SOC.
+    findings_target_unprotected = _audit_mutated_inhibit_rules(
+        [
+            {
+                "source_matchers": [
+                    'severity="critical"',
+                    'soc!="true"',
+                    'slo=~".+"',
+                    'service_name=~".+"',
+                ],
+                "target_matchers": ['severity="warning"', 'slo=~".+"', 'service_name=~".+"'],
+                "equal": ["service_name", "slo"],
+            }
+        ]
+    )
+    assert soc.AM_SOC_INHIBIT_SUPPRESSION in {f.code for f in findings_target_unprotected}, (
+        f"Omitir soc!='true' em target_matchers deveria falhar com "
+        f"{soc.AM_SOC_INHIBIT_SUPPRESSION}, obtido: {findings_target_unprotected}"
+    )
+
+    # Negativo 4: sintaxe legada source_match/target_match sem exclusão SOC também é bloqueada.
+    findings_legacy = _audit_mutated_inhibit_rules(
+        [
+            {
+                "source_match": {"severity": "critical"},
+                "target_match": {"severity": "warning"},
+                "equal": ["service_name", "slo"],
+            }
+        ]
+    )
+    assert soc.AM_SOC_INHIBIT_SUPPRESSION in {f.code for f in findings_legacy}, (
+        f"Regra legada source_match/target_match suprimindo SOC deveria falhar com "
+        f"{soc.AM_SOC_INHIBIT_SUPPRESSION}, obtido: {findings_legacy}"
+    )
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include <torch/extension.h>
@@ -13,6 +14,17 @@ namespace deepinfer::graph_timer {
 
 class BorrowedEventView;
 class OwnedEventHandle;
+
+/**
+ * Validate that a raw integer handle is non-zero before casting to a typed CUDA/platform handle.
+ * Fails closed via TORCH_CHECK on null (0) handles.
+ */
+template <typename T>
+inline T checked_handle(int64_t raw, const char *name) {
+    TORCH_CHECK(raw != 0, "FAIL_CLOSED: ", name, " handle must be non-null (got 0)");
+    return reinterpret_cast<T>(raw);
+}
+
 class EventRecordNodeHandle;
 
 #ifndef WITH_NPU
@@ -130,15 +142,40 @@ private:
 
 class EventRecordNodeHandle {
 public:
+    EventRecordNodeHandle(const EventRecordNodeHandle &) = default;
+    EventRecordNodeHandle &operator=(const EventRecordNodeHandle &) = default;
+#ifndef WITH_NPU
+    EventRecordNodeHandle(EventRecordNodeHandle &&other) noexcept
+        : graph_owner_(std::move(other.graph_owner_)),
+          raw_node_(std::exchange(other.raw_node_, 0)),
+          raw_graph_exec_(std::exchange(other.raw_graph_exec_, 0)) {}
+
+    EventRecordNodeHandle &operator=(EventRecordNodeHandle &&other) noexcept {
+        if (this != &other) {
+            graph_owner_ = std::move(other.graph_owner_);
+            raw_node_ = std::exchange(other.raw_node_, 0);
+            raw_graph_exec_ = std::exchange(other.raw_graph_exec_, 0);
+        }
+        return *this;
+    }
+#else
+    EventRecordNodeHandle(EventRecordNodeHandle &&) noexcept = default;
+    EventRecordNodeHandle &operator=(EventRecordNodeHandle &&) noexcept = default;
+#endif
+    ~EventRecordNodeHandle() = default;
+
     BorrowedEventView get_event() const;
 
     void set_event(const OwnedEventHandle &event);
 
+    const py::object &graph_owner() const noexcept { return graph_owner_; }
+
 private:
     friend class GraphHandle;
 
+    py::object graph_owner_;
 #ifndef WITH_NPU
-    EventRecordNodeHandle(int64_t raw_node, int64_t raw_graph_exec);
+    EventRecordNodeHandle(int64_t raw_node, int64_t raw_graph_exec, py::object graph_owner);
 
     int64_t raw_node_{0};
     int64_t raw_graph_exec_{0};

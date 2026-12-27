@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { ArrowLeft, Plus, X, ArrowUpRight, ShieldCheck, Check, Landmark, History } from 'lucide-react';
 import { cents, govSha, money, reais, type GovState } from '@intra/lib/govtech-types';
+import { formatUiError } from '@intra/lib/client';
 import {
   clearGovCaseDraft,
   formatGovDraftSavedTime,
@@ -176,7 +177,7 @@ export function GovNewCase({ data, busy, cancel, submit, onDirtyChange }: { data
       }
     } catch (err) {
       submittedRef.current = false;
-      setError(err instanceof Error ? err.message : 'Dados inválidos.');
+      setError(formatUiError(err, 'Dados inválidos.'));
     }
   }
 
@@ -188,7 +189,7 @@ export function GovNewCase({ data, busy, cancel, submit, onDirtyChange }: { data
       setSource(await readGovSourceDigest(f, govSha));
     } catch (err) {
       setSource('');
-      setError(err instanceof Error ? err.message : 'Falha ao ler fonte.');
+      setError(formatUiError(err, 'Falha ao ler fonte.'));
     } finally {
       e.target.value = '';
     }
@@ -240,10 +241,10 @@ export function GovPolicy({ p, name, disabled, submit }: { p: GovState['config']
       const f = new FormData(e.currentTarget);
       submit({ limit: cents(String(f.get('limit'))), humanAbove: cents(String(f.get('humanAbove'))) });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Valor inválido.');
+      setError(formatUiError(err, 'Valor inválido.'));
     }
   }
-  return <form className="gov-panel gov-pad" onSubmit={onPolicySubmit}><Landmark size={24} /><h2>{name}</h2><label className="gov-field">Alçada máxima (R$)<input name="limit" defaultValue={reais(p.limit)} inputMode="decimal" required disabled={disabled} /></label><label className="gov-field">Limiar registrado (R$)<input name="humanAbove" defaultValue={reais(p.humanAbove)} inputMode="decimal" required disabled={disabled} /></label><p className="gov-muted">Até {p.maxItems} itens. O limiar fica gravado e não dispensa a revisão humana.</p>{error && <p role="alert">{error}</p>}<button type="submit" className="gov-secondary" disabled={disabled}>Salvar nova versão</button></form>;
+  return <form className="gov-panel gov-pad" onSubmit={onPolicySubmit}><Landmark size={24} /><h2>{name}</h2><label className="gov-field">Alçada máxima (R$)<input name="limit" defaultValue={reais(p.limit)} inputMode="decimal" required disabled={disabled} /></label><label className="gov-field">Limiar registrado (R$)<input name="humanAbove" defaultValue={reais(p.humanAbove)} inputMode="decimal" required disabled={disabled} /></label><p className="gov-muted">Até {p.maxItems} itens. O limiar fica gravado e não dispensa a revisão humana.</p>{error && <p role="alert" className="gov-message error">{error}</p>}<button type="submit" className="gov-secondary" disabled={disabled}>Salvar nova versão</button></form>;
 }
 
 export function GovReview({ busy, cancel, submit, serverError }: { busy: boolean; serverError?: string; cancel: () => void; submit: (pem: string) => void }) {
@@ -256,7 +257,7 @@ export function GovReview({ busy, cancel, submit, serverError }: { busy: boolean
       setKey(await readGovSigningPem(f));
     } catch (err) {
       setKey('');
-      setError(err instanceof Error ? err.message : 'Chave inválida.');
+      setError(formatUiError(err, 'Chave inválida.'));
     } finally {
       e.target.value = '';
     }
