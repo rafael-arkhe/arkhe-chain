@@ -1,0 +1,211 @@
+"""Testes unitários e de integração do validador epistêmico de ADRs."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from check_adr_epistemic import (  # noqa: E402
+    ADR_TEMPLATE_REL_PATH,
+    DEFAULT_MAX_STUBS,
+    STUB_BYTE_THRESHOLD,
+    check_adr_epistemic,
+    evaluate_adr_epistemic,
+    validate_adr_template,
+)
+
+
+def _complete_epistemic_adr(title: str = "ADR-032 — Decisão Epistêmica Completa") -> str:
+    return (
+        f"# {title}\n\n"
+        "Status: Proposto\n"
+        "Data: 2026-12-27\n"
+        "Escopo: GLOBAL\n"
+        "Reversibilidade: 2-way\n\n"
+        "## Contexto\n\n"
+        "Contexto técnico detalhado explicando a motivação arquitetural, os invariantes "
+        "de segurança fail-closed e as restrições operacionais observadas no runtime.\n\n"
+        "## Decisão\n\n"
+        "Adotar a interface normativa com validação determinística em tempo de compilação "
+        "e portão de CI bloqueante, mantendo compatibilidade estrita com o catálogo mestre.\n\n"
+        "## Alternativas Rejeitadas\n\n"
+        "- **Alternativa A (revisão manual em PR):** rejeitada por depender de disciplina "
+        "humana não determinística e permitir regressão silenciosa de stubs.\n"
+        "- **Alternativa B (linter apenas em modo aviso):** rejeitada por não bloquear "
+        "ADRs incompletos antes do merge.\n\n"
+        "## Premissas & Incertezas\n\n"
+        "- **Premissas:** todo ADR editável é versionado em Markdown UTF-8 no diretório "
+        "canônico e validado antes do merge.\n"
+        "- **Incertezas:** o limiar de 800 bytes pode exigir ajuste fino caso ADRs muito "
+        "concisos precisem ser diferenciados de stubs superficiais.\n\n"
+        "## Tensões / Paradoxos Aceitos\n\n"
+        "- **Rigor epistêmico vs. velocidade de escrita:** aceitamos maior custo inicial "
+        "na redação de cada ADR para evitar decisões opacas e dívida arquitetural oculta.\n\n"
+        "## Critério de Falsificação / Gatilho de Revisão\n\n"
+        "- **Falsificação:** se mais de 20% dos ADRs aprovados cumprirem as seções com "
+        "texto genérico sem valor decisório auditável, o critério estrutural deverá ser "
+        "endurecido com revisão semântica.\n"
+        "- **Gatilho de revisão:** revisão obrigatória em 2027-06-30 ou se o tempo médio "
+        "de aprovação de ADRs exceder 5 dias úteis.\n\n"
+        "## Responsável pela Revisão\n\n"
+        "- **Equipe responsável:** Arquitetura Core & Governança Documental (cadência semestral).\n\n"
+        "## Consequências\n\n"
+        "- **Positivas:** rastreabilidade completa de alternativas, riscos e gatilhos.\n"
+        "- **Negativas:** exige preenchimento explícito das 5 cláusulas em novos ADRs.\n"
+    )
+
+
+class AdrEpistemicValidatorTests(unittest.TestCase):
+    def test_adr_epistemic_lint_rejects_stub_without_alternatives_or_falsification(self) -> None:
+        """Teste consumidor fail-closed: rejeita stub <800B sem alternativas ou falsificação."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adr_dir = root / "docs" / "adr"
+            adr_dir.mkdir(parents=True, exist_ok=True)
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                _complete_epistemic_adr("ADR-XXXX — Template"), encoding="utf-8"
+            )
+            stub_rel = "docs/adr/ADR-032-stub-incompleto.md"
+            (root / stub_rel).write_text(
+                "# ADR-032 — Stub Incompleto\n\n"
+                "Status: Proposto\n\n"
+                "## Contexto\n\n"
+                "Stub mínimo sem análise epistêmica.\n\n"
+                "## Decisão\n\n"
+                "Adotar abordagem X.\n",
+                encoding="utf-8",
+            )
+
+            report = check_adr_epistemic(
+                root,
+                legacy_exempt=frozenset(),
+                max_stubs=0,
+            )
+            self.assertEqual(report.stub_count, 1)
+            self.assertEqual(report.complete_adrs, 0)
+            self.assertTrue(
+                any(stub_rel in err and f"<{STUB_BYTE_THRESHOLD}B" in err for err in report.errors),
+                msg=f"esperado erro de stub <800B, obtido: {report.errors}",
+            )
+            self.assertTrue(
+                any("Alternativas Rejeitadas" in err for err in report.errors),
+                msg=f"esperado erro de Alternativas Rejeitadas ausente, obtido: {report.errors}",
+            )
+            self.assertTrue(
+                any("Critério de Falsificação" in err for err in report.errors),
+                msg=f"esperado erro de Critério de Falsificação ausente, obtido: {report.errors}",
+            )
+
+    def test_complete_adr_passes_epistemic_evaluation(self) -> None:
+        """Um ADR >=800B com todas as 5 cláusulas preenchidas deve passar sem erros."""
+        body = _complete_epistemic_adr()
+        result = evaluate_adr_epistemic("docs/adr/ADR-032-completo.md", body)
+        self.assertGreaterEqual(result.byte_size, STUB_BYTE_THRESHOLD)
+        self.assertFalse(result.is_stub)
+        self.assertEqual(result.missing_clauses, ())
+        self.assertEqual(result.empty_clauses, ())
+        self.assertTrue(result.is_complete)
+
+    def test_empty_epistemic_section_is_rejected(self) -> None:
+        """Cabeçalhos vazios sem conteúdo substantivo devem ser rejeitados fail-closed."""
+        body = _complete_epistemic_adr().replace(
+            "- **Equipe responsável:** Arquitetura Core & Governança Documental (cadência semestral).\n",
+            "\n",
+        )
+        result = evaluate_adr_epistemic("docs/adr/ADR-032-secao-vazia.md", body)
+        self.assertFalse(result.is_complete)
+        self.assertIn("Responsável pela Revisão", result.empty_clauses)
+
+    def test_ratchet_blocks_stub_count_increase_and_modified_legacy_adr(self) -> None:
+        """O ratchet impede aumento de stubs e exige 100% em ADR legado modificado."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adr_dir = root / "docs" / "adr"
+            adr_dir.mkdir(parents=True, exist_ok=True)
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                _complete_epistemic_adr("ADR-XXXX — Template"), encoding="utf-8"
+            )
+            legacy_rel = "docs/adr/ADR-001-legado.md"
+            (root / legacy_rel).write_text(
+                "# ADR-001 — Legado\n\n" + ("Texto legado longo. " * 60) + "\n",
+                encoding="utf-8",
+            )
+            stub_rel = "docs/adr/ADR-022-stub-selado.md"
+            (root / stub_rel).write_text("# ADR-022 — Stub Selado\nCurto.\n", encoding="utf-8")
+
+            exempt = frozenset({legacy_rel, stub_rel})
+
+            # Baseline passa com max_stubs=1 quando nenhum arquivo legado foi alterado.
+            ok_report = check_adr_epistemic(root, legacy_exempt=exempt, max_stubs=1)
+            self.assertEqual(ok_report.errors, ())
+            self.assertEqual(ok_report.stub_count, 1)
+
+            # Se o ADR legado for modificado no diff, passa a ser validado com rigor total.
+            mod_report = check_adr_epistemic(
+                root,
+                legacy_exempt=exempt,
+                changed_files=frozenset({legacy_rel}),
+                max_stubs=1,
+            )
+            self.assertTrue(
+                any(legacy_rel in err for err in mod_report.errors),
+                msg=f"esperado bloqueio de ADR legado modificado, obtido: {mod_report.errors}",
+            )
+
+            # Se surgir um novo stub excedendo o teto ratchet, falha fechado.
+            extra_stub = "docs/adr/ADR-023-novo-stub.md"
+            (root / extra_stub).write_text("# ADR-023 — Novo Stub\nCurto.\n", encoding="utf-8")
+            ratchet_report = check_adr_epistemic(
+                root,
+                legacy_exempt=exempt | {extra_stub},
+                max_stubs=1,
+            )
+            self.assertTrue(
+                any(
+                    "ratchet" in err.lower() and "stub" in err.lower()
+                    for err in ratchet_report.errors
+                ),
+                msg=f"esperado erro de teto ratchet de stubs, obtido: {ratchet_report.errors}",
+            )
+
+    def test_template_validation_requires_all_five_clauses(self) -> None:
+        """O template real docs/adr/0000-template.md deve conter as 5 cláusulas obrigatórias."""
+        template_text = (ROOT / ADR_TEMPLATE_REL_PATH).read_text(encoding="utf-8")
+        self.assertEqual(validate_adr_template(template_text), [])
+
+        broken = template_text.replace("## Tensões / Paradoxos Aceitos", "## Notas Gerais")
+        errors = validate_adr_template(broken)
+        self.assertTrue(
+            any("Tensões / Paradoxos Aceitos" in err for err in errors),
+            msg=f"esperado erro no template sem Tensões / Paradoxos Aceitos, obtido: {errors}",
+        )
+
+    def test_real_repository_passes_epistemic_ratchet(self) -> None:
+        """O repositório real deve passar no ratchet com ADR-011..017 completos e <=9 stubs selados."""
+        report = check_adr_epistemic(ROOT)
+        self.assertEqual(report.errors, (), msg=f"erros no repositório real: {report.errors}")
+        self.assertLessEqual(report.stub_count, DEFAULT_MAX_STUBS)
+        by_path = {item.rel_path: item for item in report.results}
+        for migrated in (
+            "docs/adr/ADR-011-receipt-not-settlement.md",
+            "docs/adr/ADR-012-pix-txid-as-evidence.md",
+            "docs/adr/ADR-013-pinned-signer-poc.md",
+            "docs/adr/ADR-014-afir-as-default.md",
+            "docs/adr/ADR-015-omninode-for-weights.md",
+            "docs/adr/ADR-016-mobile-mmr-strongbox.md",
+            "docs/adr/ADR-017-bft-limits.md",
+        ):
+            self.assertIn(migrated, by_path)
+            self.assertTrue(
+                by_path[migrated].is_complete,
+                msg=f"{migrated} deveria estar 100% completo: {by_path[migrated]}",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

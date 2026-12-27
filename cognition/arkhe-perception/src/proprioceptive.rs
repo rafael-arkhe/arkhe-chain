@@ -4,12 +4,44 @@ use crate::clock::{CaptureTiming, MonotonicClock, TemporalAlignmentValidator};
 use crate::lockfree::FixedWords;
 use crate::vision::VisionSnapshot;
 use arkhe_cognition_sdk::Digest32;
-use arkhe_ethercat_types::{Cia402State, JointFeedback, JointId, DOF_COUNT};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Número canônico de graus de liberdade articulares fundidos pelo EKF proprioceptivo.
-pub const JOINT_DOF_COUNT: usize = DOF_COUNT;
+pub const JOINT_DOF_COUNT: usize = 33;
+
+/// Amostra pura somente-leitura de encoder articular para fusão proprioceptiva 33-DOF,
+/// desacoplada de tipos de barramento/controle EtherCAT (`PC-4`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ProprioceptiveJointEncoderSample {
+    /// Índice canônico da junta (`0..JOINT_DOF_COUNT`).
+    pub joint_index: u8,
+    /// Posição angular medida pelo encoder em radianos.
+    pub position_rad: f32,
+    /// Velocidade angular medida pelo encoder em rad/s.
+    pub velocity_rad_s: f32,
+    /// Torque estimado/medido na junta em N·m.
+    pub torque_nm: f32,
+    /// Temperatura medida do atuador em °C.
+    pub temperature_c: f32,
+    /// Código de falha reportado pelo encoder/drive (`0` indica nominal).
+    pub error_code: u16,
+}
+
+impl ProprioceptiveJointEncoderSample {
+    /// Constrói uma amostra nominal inicial para a junta especificada.
+    #[inline]
+    pub const fn initial(joint_index: u8) -> Self {
+        Self {
+            joint_index,
+            position_rad: 0.0,
+            velocity_rad_s: 0.0,
+            torque_nm: 0.0,
+            temperature_c: 28.0,
+            error_code: 0,
+        }
+    }
+}
 
 /// Flag indicando que há snapshot de visão válido associado.
 pub const FLAG_VISION_AVAILABLE: u64 = 1 << 0;
@@ -149,7 +181,7 @@ pub enum SensorFusionError {
     InvalidDt { dt_s: f64 },
     /// Encoder articular contém valor não finito (`NaN` ou `±∞`).
     NonFiniteEncoder { joint_index: usize, field: String },
-    /// Ordem do vetor `[JointFeedback; 33]` diverge do mapa canônico `JointId::ALL`.
+    /// Ordem do vetor `[ProprioceptiveJointEncoderSample; 33]` diverge do mapa canônico `0..JOINT_DOF_COUNT`.
     JointOrderMismatch {
         expected_index: usize,
         actual_index: usize,
@@ -299,27 +331,26 @@ impl std::error::Error for SensorFusionError {}
 /// Número de palavras `u64` para serialização lock-free de `JointEncoderVector33` (`1 + 3 * 33 = 100`).
 pub const JOINT_ENCODER_VECTOR33_WORDS: usize = 1 + 3 * JOINT_DOF_COUNT;
 
-/// Vetor determinístico de feedback dos 33 encoders articulares (`arkhe-ethercat-types`)
+/// Vetor determinístico de amostras dos 33 encoders articulares
 /// carimbado no relógio monotônico comum.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct JointEncoderVector33 {
-    /// Timestamp monotônico da captura do quadro PDO de 33 DOF (ns).
+    /// Timestamp monotônico da captura do quadro de 33 DOF (ns).
     pub captured_at_ns: u64,
     /// Telemetria articular canônica das 33 juntas do humanóide.
     #[serde(with = "serde_joint_feedback_33")]
-    pub joints: [JointFeedback; DOF_COUNT],
+    pub joints: [ProprioceptiveJointEncoderSample; JOINT_DOF_COUNT],
 }
 
 mod serde_joint_feedback_33 {
-    use super::JOINT_DOF_COUNT;
-    use arkhe_ethercat_types::{JointFeedback, JointId};
+    use super::{ProprioceptiveJointEncoderSample, JOINT_DOF_COUNT};
     use serde::de::{Error as DeError, SeqAccess, Visitor};
     use serde::ser::SerializeTuple;
     use serde::{Deserializer, Serializer};
     use std::fmt;
 
     pub fn serialize<S>(
-        arr: &[JointFeedback; JOINT_DOF_COUNT],
+        arr: &[ProprioceptiveJointEncoderSample; JOINT_DOF_COUNT],
         serializer: S,
     ) -> Result<S::Ok, S::Error>
     where
@@ -334,24 +365,28 @@ mod serde_joint_feedback_33 {
 
     pub fn deserialize<'de, D>(
         deserializer: D,
-    ) -> Result<[JointFeedback; JOINT_DOF_COUNT], D::Error>
+    ) -> Result<[ProprioceptiveJointEncoderSample; JOINT_DOF_COUNT], D::Error>
     where
         D: Deserializer<'de>,
     {
         struct FeedbackArray33Visitor;
 
         impl<'de> Visitor<'de> for FeedbackArray33Visitor {
-            type Value = [JointFeedback; JOINT_DOF_COUNT];
+            type Value = [ProprioceptiveJointEncoderSample; JOINT_DOF_COUNT];
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(formatter, "um arranjo de {JOINT_DOF_COUNT} JointFeedback")
+                write!(
+                    formatter,
+                    "um arranjo de {JOINT_DOF_COUNT} ProprioceptiveJointEncoderSample"
+                )
             }
 
             fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
             where
                 A: SeqAccess<'de>,
             {
-                let mut out = core::array::from_fn(|i| JointFeedback::initial(JointId::ALL[i]));
+                let mut out =
+                    core::array::from_fn(|i| ProprioceptiveJointEncoderSample::initial(i as u8));
                 for (idx, slot) in out.iter_mut().enumerate() {
                     *slot = seq
                         .next_element()?
@@ -372,9 +407,7 @@ impl FixedWords<JOINT_ENCODER_VECTOR33_WORDS> for JointEncoderVector33 {
         words[0] = self.captured_at_ns;
         for (idx, fb) in self.joints.iter().enumerate() {
             let base = 1 + idx * 3;
-            let meta = (fb.joint.index() as u64)
-                | (u64::from(fb.state.to_statusword()) << 8)
-                | (u64::from(fb.error_code) << 24);
+            let meta = u64::from(fb.joint_index) | (u64::from(fb.error_code) << 24);
             words[base] = meta;
             words[base + 1] = u64::from(fb.position_rad.to_bits())
                 | (u64::from(fb.velocity_rad_s.to_bits()) << 32);
@@ -389,18 +422,12 @@ impl FixedWords<JOINT_ENCODER_VECTOR33_WORDS> for JointEncoderVector33 {
         let joints = core::array::from_fn(|idx| {
             let base = 1 + idx * 3;
             let meta = words[base];
-            let joint_idx = (meta & 0xFF) as usize;
-            let joint = JointId::ALL
-                .get(joint_idx)
-                .copied()
-                .unwrap_or(JointId::ALL[idx]);
-            let statusword = ((meta >> 8) & 0xFFFF) as u16;
+            let joint_index = (meta & 0xFF) as u8;
             let error_code = ((meta >> 24) & 0xFFFF) as u16;
             let pos_vel = words[base + 1];
             let torque_temp = words[base + 2];
-            JointFeedback {
-                joint,
-                state: Cia402State::from_statusword(statusword),
+            ProprioceptiveJointEncoderSample {
+                joint_index,
                 position_rad: f32::from_bits(pos_vel as u32),
                 velocity_rad_s: f32::from_bits((pos_vel >> 32) as u32),
                 torque_nm: f32::from_bits(torque_temp as u32),
@@ -416,9 +443,12 @@ impl FixedWords<JOINT_ENCODER_VECTOR33_WORDS> for JointEncoderVector33 {
 }
 
 impl JointEncoderVector33 {
-    /// Constrói um vetor de encoders 33-DOF a partir do timestamp monotônico e dos 33 feedbacks PDO.
+    /// Constrói um vetor de encoders 33-DOF a partir do timestamp monotônico e das 33 amostras.
     #[inline]
-    pub const fn new(captured_at_ns: u64, joints: [JointFeedback; DOF_COUNT]) -> Self {
+    pub const fn new(
+        captured_at_ns: u64,
+        joints: [ProprioceptiveJointEncoderSample; JOINT_DOF_COUNT],
+    ) -> Self {
         Self {
             captured_at_ns,
             joints,
@@ -450,7 +480,7 @@ impl JointEncoderVector33 {
         }
 
         for (idx, fb) in self.joints.iter().enumerate() {
-            let actual = fb.joint.index();
+            let actual = usize::from(fb.joint_index);
             if actual != idx {
                 return Err(SensorFusionError::JointOrderMismatch {
                     expected_index: idx,
@@ -602,23 +632,23 @@ pub trait EncoderFrameSource: Send {
 /// Adaptador de fonte de encoders 33-DOF baseado em quadros calibrados ou gravados em bancada.
 #[derive(Debug, Clone)]
 pub struct RecordedEncoderFrameSource {
-    frames: Vec<[JointFeedback; JOINT_DOF_COUNT]>,
+    frames: Vec<[ProprioceptiveJointEncoderSample; JOINT_DOF_COUNT]>,
     cursor: usize,
 }
 
 impl RecordedEncoderFrameSource {
     /// Cria uma fonte de encoders 33-DOF validando ordem canônica e finitude em modo fail-closed.
     pub fn from_frames(
-        frames: Vec<[JointFeedback; JOINT_DOF_COUNT]>,
+        frames: Vec<[ProprioceptiveJointEncoderSample; JOINT_DOF_COUNT]>,
     ) -> Result<Self, &'static str> {
         if frames.is_empty() {
             return Err("lista de quadros de encoders gravados não pode ser vazia");
         }
         for joints in &frames {
             for (idx, fb) in joints.iter().enumerate() {
-                if fb.joint.index() != idx {
+                if usize::from(fb.joint_index) != idx {
                     return Err(
-                        "quadro de encoders gravado diverge da ordem canônica JointId::ALL",
+                        "quadro de encoders gravado diverge da ordem canônica 0..JOINT_DOF_COUNT",
                     );
                 }
                 if !fb.position_rad.is_finite()
@@ -635,7 +665,8 @@ impl RecordedEncoderFrameSource {
 
     /// Cria uma fonte de encoders 33-DOF calibrada em repouso nominal (todas as juntas em zero).
     pub fn calibrated_stationary() -> Self {
-        let joints = core::array::from_fn(|idx| JointFeedback::initial(JointId::ALL[idx]));
+        let joints =
+            core::array::from_fn(|idx| ProprioceptiveJointEncoderSample::initial(idx as u8));
         Self {
             frames: vec![joints],
             cursor: 0,
@@ -955,7 +986,7 @@ impl ProprioceptiveEkf {
         self.current_state()
     }
 
-    /// Executa fusão conjunta determinística (IMU 6-eixos + vetor `[JointFeedback; 33]`)
+    /// Executa fusão conjunta determinística (IMU 6-eixos + vetor `[ProprioceptiveJointEncoderSample; 33]`)
     /// em modo fail-closed: rejeita `NaN`/`Inf`, ordem incorreta das juntas ou feedback
     /// obsoleto/desalinhado (`> max_stale_ns`, padrão 5 ms) sem mutar o estado interno.
     pub fn step_with_encoders(
@@ -1092,13 +1123,13 @@ impl ProprioceptiveEkf {
     }
 
     /// Executa a fusão proprioceptiva de IMU 6-eixos com os 33 encoders articulares
-    /// (`[JointFeedback; 33]`), validando frescor temporal (`max_joint_age_ns`), finitude e
+    /// (`[ProprioceptiveJointEncoderSample; 33]`), validando frescor temporal (`max_joint_age_ns`), finitude e
     /// integridade por junta sem alocação dinâmica (`PC-4`).
     #[inline]
     pub fn update_with_joints(
         &mut self,
         imu: &ImuSample,
-        joints: &[JointFeedback; JOINT_DOF_COUNT],
+        joints: &[ProprioceptiveJointEncoderSample; JOINT_DOF_COUNT],
         joint_timestamp_ns: u64,
         dt_s: f64,
         max_joint_age_ns: u64,
@@ -1134,7 +1165,7 @@ impl ProprioceptiveEkf {
         for (i, fb) in joints.iter().enumerate() {
             let pos_meas = f64::from(fb.position_rad);
             let vel_meas = f64::from(fb.velocity_rad_s);
-            let joint_ok = fb.joint.index() == i
+            let joint_ok = usize::from(fb.joint_index) == i
                 && fb.error_code == 0
                 && pos_meas.is_finite()
                 && pos_meas.abs() <= MAX_JOINT_POSITION_RAD
@@ -2466,7 +2497,6 @@ mod tests {
     use super::*;
     use crate::clock::DEFAULT_MAX_SKEW_NS;
     use crate::vision::DEFAULT_VISION_STALE_THRESHOLD_NS;
-    use arkhe_ethercat_types::{Cia402State, JointId};
 
     fn make_imu(seq: u64, captured_at_ns: u64, accel: [f64; 3], gyro: [f64; 3]) -> ImuSample {
         ImuSample {
@@ -2481,10 +2511,12 @@ mod tests {
         }
     }
 
-    fn make_33dof_feedback(pos_scale: f32, vel_scale: f32) -> [JointFeedback; JOINT_DOF_COUNT] {
-        core::array::from_fn(|i| JointFeedback {
-            joint: JointId::ALL[i],
-            state: Cia402State::OperationEnabled,
+    fn make_33dof_feedback(
+        pos_scale: f32,
+        vel_scale: f32,
+    ) -> [ProprioceptiveJointEncoderSample; JOINT_DOF_COUNT] {
+        core::array::from_fn(|i| ProprioceptiveJointEncoderSample {
+            joint_index: i as u8,
             position_rad: pos_scale * ((i as f32) + 1.0) * 0.02,
             velocity_rad_s: vel_scale * (((i as f32) % 5.0) - 2.0) * 0.1,
             torque_nm: 1.5,
@@ -2495,7 +2527,7 @@ mod tests {
 
     fn make_encoders(ts_ns: u64, base_pos: f32, base_vel: f32) -> JointEncoderVector33 {
         let joints = core::array::from_fn(|idx| {
-            let mut fb = JointFeedback::initial(JointId::ALL[idx]);
+            let mut fb = ProprioceptiveJointEncoderSample::initial(idx as u8);
             fb.position_rad = base_pos + (idx as f32) * 0.01;
             fb.velocity_rad_s = base_vel + (idx as f32) * 0.002;
             fb

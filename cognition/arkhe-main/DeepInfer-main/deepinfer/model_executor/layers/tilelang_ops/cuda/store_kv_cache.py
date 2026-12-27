@@ -21,7 +21,6 @@ def _amax_to_ue8m0_scales(blk: int, groups: int, amax: T.Buffer, scale_local: T.
     target="cuda",
     pass_configs={
         "tl.disable_tma_lower": True,
-        "tl.disable_data_race_check": True,
     },
 )
 def store_kv_cache_tl(

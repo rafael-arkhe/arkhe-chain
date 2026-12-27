@@ -1173,7 +1173,7 @@ contract ActionGate {
             digests.replyBytes = bitLlmReceipt.responseBytes;
         } else {
             (bool maxGasOk, uint256 maxGas) = _resolveMaxGas(req.modelId);
-            if (!maxGasOk) {
+            if (!maxGasOk || maxGas == 0) {
                 lastNonce[signerKey] = previousNonce;
                 return _shortCircuitGFail(ReasonCodes.REJECTED_MAX_GAS_UNSET, req.proposalHash);
             }
@@ -1183,6 +1183,7 @@ contract ActionGate {
                 lastNonce[signerKey] = previousNonce;
                 return _shortCircuitGFail(ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED, req.proposalHash);
             }
+            ISafetyPlaneV2(address(safetyPlane)).recordGasConsumption(req.modelId, gasUsed);
             digests.chatSeed = answer.seed;
             digests.chatGasUsed = gasUsed;
             digests.replyHash = keccak256(answer.reply);

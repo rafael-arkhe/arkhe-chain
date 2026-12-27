@@ -9,7 +9,6 @@ import tilelang.language as T
     target="cuda",
     pass_configs={
         "tl.disable_tma_lower": True,
-        "tl.disable_data_race_check": True,  # NOTE: only available in new tilelang versions
     },
 )
 def load_kv_index_tl(
@@ -71,7 +70,6 @@ def load_kv_index_tl(
     target="cuda",
     pass_configs={
         "tl.disable_tma_lower": True,
-        "tl.disable_data_race_check": True,
     },
 )
 def get_fused_dflash_get_input_tl(
