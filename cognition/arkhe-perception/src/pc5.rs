@@ -4,7 +4,7 @@
 //! - validação determinística de contrato/manifesto em CPU (`ContractValidCpuOnly`, nunca PASS de hardware);
 //! - verificação em bancada/hardware real Jetson Orin GPU (`HardwarePass` apenas com evidência real).
 
-use crate::vision::AiArtifactPin;
+use crate::vision::{normalize_sha256_hex, AiArtifactPin};
 use arkhe_cognition_sdk::Digest32;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -192,4 +192,356 @@ pub trait Pc5ContractVerifier {
         contract: &Pc5AcceleratorContract,
         observation: &Pc5RuntimeObservation,
     ) -> Pc5VerificationResult;
+}
+
+const PC5_CONTRACT_DIGEST_DOMAIN: &[u8] = b"AKG:PERCEPTION:PC5_CONTRACT:v1\0";
+const EPISTEMIC_HARDWARE_CONFIRMED: &str = "CONFIRMADO_HARDWARE_ORIN";
+const EPISTEMIC_CPU_CONTRACT_ONLY: &str = "NAO_VERIFICADO_EM_HARDWARE_CPU";
+const EPISTEMIC_FAIL_CLOSED: &str = "REJEITADO_FAIL_CLOSED";
+
+impl Pc5AcceleratorContract {
+    /// Calcula o digest BLAKE3 determinístico sobre os campos normativos do contrato `PC-5`.
+    pub fn contract_digest(&self) -> Digest32 {
+        let mut payload = Vec::with_capacity(256);
+        payload.extend_from_slice(self.contract_version.trim().as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(self.manifest.engine_name.trim().as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(
+            self.manifest
+                .engine_sha256
+                .trim()
+                .to_ascii_lowercase()
+                .as_bytes(),
+        );
+        payload.push(0);
+        payload.extend_from_slice(self.manifest.precision.as_str().as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&self.manifest.input_width.to_le_bytes());
+        payload.extend_from_slice(&self.manifest.input_height.to_le_bytes());
+        payload.extend_from_slice(&self.manifest.max_batch_size.to_le_bytes());
+        payload.extend_from_slice(&self.manifest.expected_tensorrt_major.to_le_bytes());
+        payload.extend_from_slice(&self.manifest.expected_cuda_major.to_le_bytes());
+        payload.extend_from_slice(&self.latency_budget_p95_ms.to_bits().to_le_bytes());
+        payload.extend_from_slice(&self.latency_budget_p99_ms.to_bits().to_le_bytes());
+        payload.extend_from_slice(&self.min_fps.to_bits().to_le_bytes());
+        payload.push(u8::from(self.require_hardware_acceleration_for_pass));
+        if let Some(pin) = &self.manifest.artifact_pin {
+            payload.extend_from_slice(pin.model_id.trim().as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(pin.hf_commit_sha.trim().to_ascii_lowercase().as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(pin.expected_sha256.trim().to_ascii_lowercase().as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(&pin.policy_epoch.to_le_bytes());
+            payload.extend_from_slice(&pin.safety_plane_epoch.to_le_bytes());
+            payload.extend_from_slice(pin.signature_ref.trim().as_bytes());
+        }
+        Digest32::blake3(PC5_CONTRACT_DIGEST_DOMAIN, &payload)
+    }
+
+    /// Valida estaticamente todos os invariantes do contrato e manifesto TensorRT em modo fail-closed.
+    pub fn validate_static(&self) -> Result<String, Vec<String>> {
+        let mut violations = Vec::new();
+        if self.contract_version.trim() != PC5_CONTRACT_VERSION {
+            violations.push(format!(
+                "contract_version inválido: esperado '{PC5_CONTRACT_VERSION}', recebido '{}'",
+                self.contract_version
+            ));
+        }
+        if self.manifest.engine_name.trim().is_empty() {
+            violations.push("manifest.engine_name não pode ser vazio".into());
+        }
+        let normalized_sha = match normalize_sha256_hex(&self.manifest.engine_sha256) {
+            Ok(hex) => Some(hex),
+            Err(err) => {
+                violations.push(format!("manifest.engine_sha256 inválido: {err}"));
+                None
+            }
+        };
+        if let Some(pin) = &self.manifest.artifact_pin {
+            match pin.validate() {
+                Ok(pin_sha) => {
+                    if let Some(ref engine_sha) = normalized_sha {
+                        if engine_sha != &pin_sha {
+                            violations.push(format!(
+                                "divergência SHA-256 entre manifest.engine_sha256 ({engine_sha}) e artifact_pin ({pin_sha})"
+                            ));
+                        }
+                    }
+                }
+                Err(err) => {
+                    violations.push(format!("manifest.artifact_pin inválido: {err}"));
+                }
+            }
+        }
+        if self.manifest.input_width == 0 || self.manifest.input_height == 0 {
+            violations.push("dimensões de entrada TensorRT devem ser maiores que zero".into());
+        }
+        if self.manifest.max_batch_size == 0 {
+            violations.push("manifest.max_batch_size deve ser >= 1".into());
+        }
+        if self.manifest.expected_tensorrt_major < PC5_MIN_TENSORRT_MAJOR {
+            violations.push(format!(
+                "expected_tensorrt_major ({}) abaixo do mínimo Orin ({PC5_MIN_TENSORRT_MAJOR})",
+                self.manifest.expected_tensorrt_major
+            ));
+        }
+        if self.manifest.expected_cuda_major < PC5_MIN_ORIN_CUDA_MAJOR {
+            violations.push(format!(
+                "expected_cuda_major ({}) abaixo do mínimo Orin ({PC5_MIN_ORIN_CUDA_MAJOR})",
+                self.manifest.expected_cuda_major
+            ));
+        }
+        if !self.latency_budget_p95_ms.is_finite()
+            || self.latency_budget_p95_ms <= 0.0
+            || self.latency_budget_p95_ms > PC5_MAX_LATENCY_P95_MS
+        {
+            violations.push(format!(
+                "latency_budget_p95_ms ({}) deve estar em (0.0, {PC5_MAX_LATENCY_P95_MS}]",
+                self.latency_budget_p95_ms
+            ));
+        }
+        if !self.latency_budget_p99_ms.is_finite()
+            || self.latency_budget_p99_ms < self.latency_budget_p95_ms
+            || self.latency_budget_p99_ms > PC5_MAX_LATENCY_P99_MS
+        {
+            violations.push(format!(
+                "latency_budget_p99_ms ({}) deve estar em [p95, {PC5_MAX_LATENCY_P99_MS}]",
+                self.latency_budget_p99_ms
+            ));
+        }
+        if !self.min_fps.is_finite() || self.min_fps <= 0.0 {
+            violations.push(format!("min_fps ({}) deve ser finito e > 0", self.min_fps));
+        }
+        if !self.require_hardware_acceleration_for_pass {
+            violations.push(
+                "require_hardware_acceleration_for_pass deve permanecer true (proibido forjar PASS de hardware em CPU)"
+                    .into(),
+            );
+        }
+
+        if violations.is_empty() {
+            Ok(normalized_sha.expect("sha256 válido quando sem violações"))
+        } else {
+            Err(violations)
+        }
+    }
+}
+
+/// Verificador canônico fail-closed do contrato de execução `PC-5` para Jetson Orin / TensorRT.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultPc5ContractVerifier;
+
+impl DefaultPc5ContractVerifier {
+    /// Cria uma nova instância do verificador `PC-5`.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Pc5ContractVerifier for DefaultPc5ContractVerifier {
+    fn verify_contract(
+        &self,
+        contract: &Pc5AcceleratorContract,
+        observation: &Pc5RuntimeObservation,
+    ) -> Pc5VerificationResult {
+        let contract_digest = contract.contract_digest();
+        let (contract_valid, expected_sha256, mut violations) = match contract.validate_static() {
+            Ok(sha) => (true, Some(sha), Vec::new()),
+            Err(errs) => (false, None, errs),
+        };
+
+        match observation.environment {
+            Pc5ExecutionEnvironment::CpuContractValidation => {
+                // Disciplina epistemológica estrita: CPU NUNCA pode reivindicar hardware_accelerated=true
+                // nem emitir HardwarePass.
+                if observation.hardware_accelerated {
+                    violations.push(
+                        "FAIL_CLOSED: hardware_accelerated=true é proibido em ambiente CpuContractValidation (tentativa de forjar PASS de GPU em CPU)"
+                            .into(),
+                    );
+                }
+                if let Some(ref obs_sha) = observation.observed_engine_sha256 {
+                    match normalize_sha256_hex(obs_sha) {
+                        Ok(norm) => {
+                            if let Some(ref expected) = expected_sha256 {
+                                if &norm != expected {
+                                    violations.push(format!(
+                                        "divergência SHA-256 em observação CPU: esperado {expected}, recebido {norm}"
+                                    ));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            violations
+                                .push(format!("observed_engine_sha256 inválido em CPU: {err}"));
+                        }
+                    }
+                }
+                if let Some(obs_prec) = observation.observed_precision {
+                    if obs_prec != contract.manifest.precision {
+                        violations.push(format!(
+                            "precisão observada ({obs_prec}) diverge do manifesto ({})",
+                            contract.manifest.precision
+                        ));
+                    }
+                }
+                for (name, val) in [
+                    ("observed_p50_ms", observation.observed_p50_ms),
+                    ("observed_p95_ms", observation.observed_p95_ms),
+                    ("observed_p99_ms", observation.observed_p99_ms),
+                ] {
+                    if let Some(v) = val {
+                        if !v.is_finite() || v <= 0.0 {
+                            violations.push(format!(
+                                "{name} inválido em observação CPU: deve ser finito e > 0"
+                            ));
+                        }
+                    }
+                }
+
+                if violations.is_empty() {
+                    Pc5VerificationResult {
+                        status: Pc5VerificationStatus::ContractValidCpuOnly,
+                        environment: observation.environment,
+                        contract_valid,
+                        hardware_verified: false,
+                        epistemic_label: EPISTEMIC_CPU_CONTRACT_ONLY.into(),
+                        violations,
+                        contract_digest,
+                    }
+                } else {
+                    Pc5VerificationResult {
+                        status: Pc5VerificationStatus::Failed,
+                        environment: observation.environment,
+                        contract_valid,
+                        hardware_verified: false,
+                        epistemic_label: EPISTEMIC_FAIL_CLOSED.into(),
+                        violations,
+                        contract_digest,
+                    }
+                }
+            }
+            Pc5ExecutionEnvironment::JetsonOrinGpu => {
+                if !observation.hardware_accelerated {
+                    violations
+                        .push("FAIL_CLOSED: JetsonOrinGpu exige hardware_accelerated=true".into());
+                }
+                match observation.device_name.as_deref() {
+                    Some(name) if name.to_ascii_lowercase().contains("orin") => {}
+                    Some(name) => {
+                        violations.push(format!(
+                            "dispositivo GPU '{}' não corresponde a hardware Jetson Orin",
+                            name
+                        ));
+                    }
+                    None => {
+                        violations.push(
+                            "device_name obrigatório para confirmação em JetsonOrinGpu".into(),
+                        );
+                    }
+                }
+                match observation.cuda_major {
+                    Some(major) if major >= contract.manifest.expected_cuda_major => {}
+                    Some(major) => violations.push(format!(
+                        "CUDA major observado ({major}) abaixo do exigido ({})",
+                        contract.manifest.expected_cuda_major
+                    )),
+                    None => violations.push("cuda_major obrigatório em JetsonOrinGpu".into()),
+                }
+                match observation.tensorrt_major {
+                    Some(major) if major >= contract.manifest.expected_tensorrt_major => {}
+                    Some(major) => violations.push(format!(
+                        "TensorRT major observado ({major}) abaixo do exigido ({})",
+                        contract.manifest.expected_tensorrt_major
+                    )),
+                    None => violations.push("tensorrt_major obrigatório em JetsonOrinGpu".into()),
+                }
+                match observation.observed_engine_sha256.as_deref() {
+                    Some(raw_sha) => match normalize_sha256_hex(raw_sha) {
+                        Ok(norm) => {
+                            if let Some(ref expected) = expected_sha256 {
+                                if &norm != expected {
+                                    violations.push(format!(
+                                        "divergência SHA-256 do engine TensorRT: esperado {expected}, observado {norm}"
+                                    ));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            violations.push(format!("observed_engine_sha256 inválido: {err}"));
+                        }
+                    },
+                    None => violations.push(
+                        "observed_engine_sha256 obrigatório para atestação em JetsonOrinGpu".into(),
+                    ),
+                }
+                match observation.observed_precision {
+                    Some(prec) if prec == contract.manifest.precision => {}
+                    Some(prec) => violations.push(format!(
+                        "precisão TensorRT observada ({prec}) diverge do contrato ({})",
+                        contract.manifest.precision
+                    )),
+                    None => {
+                        violations.push("observed_precision obrigatório em JetsonOrinGpu".into());
+                    }
+                }
+                if observation.observed_frames == 0 {
+                    violations.push("observed_frames deve ser >= 1 em JetsonOrinGpu".into());
+                }
+                match observation.observed_p95_ms {
+                    Some(p95) if p95.is_finite() && p95 > 0.0 => {
+                        if p95 > contract.latency_budget_p95_ms {
+                            violations.push(format!(
+                                "latência p95 observada ({p95:.3} ms) excede orçamento PC-5 ({:.3} ms)",
+                                contract.latency_budget_p95_ms
+                            ));
+                        }
+                    }
+                    Some(p95) => {
+                        violations.push(format!("observed_p95_ms inválido ({p95})"));
+                    }
+                    None => violations.push("observed_p95_ms obrigatório em JetsonOrinGpu".into()),
+                }
+                if let Some(p99) = observation.observed_p99_ms {
+                    if !p99.is_finite() || p99 <= 0.0 {
+                        violations.push(format!("observed_p99_ms inválido ({p99})"));
+                    } else if p99 > contract.latency_budget_p99_ms {
+                        violations.push(format!(
+                            "latência p99 observada ({p99:.3} ms) excede orçamento PC-5 ({:.3} ms)",
+                            contract.latency_budget_p99_ms
+                        ));
+                    }
+                }
+                if let Some(p50) = observation.observed_p50_ms {
+                    if !p50.is_finite() || p50 <= 0.0 {
+                        violations.push(format!("observed_p50_ms inválido ({p50})"));
+                    }
+                }
+
+                if violations.is_empty() {
+                    Pc5VerificationResult {
+                        status: Pc5VerificationStatus::HardwarePass,
+                        environment: observation.environment,
+                        contract_valid,
+                        hardware_verified: true,
+                        epistemic_label: EPISTEMIC_HARDWARE_CONFIRMED.into(),
+                        violations,
+                        contract_digest,
+                    }
+                } else {
+                    Pc5VerificationResult {
+                        status: Pc5VerificationStatus::Failed,
+                        environment: observation.environment,
+                        contract_valid,
+                        hardware_verified: false,
+                        epistemic_label: EPISTEMIC_FAIL_CLOSED.into(),
+                        violations,
+                        contract_digest,
+                    }
+                }
+            }
+        }
+    }
 }
