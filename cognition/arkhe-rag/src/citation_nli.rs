@@ -10,10 +10,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::{
-    extract_entities, fold_latin_diacritics, has_negation_mismatch,
-    has_scoped_negation_or_role_inversion, keyword_overlap, keyword_set, tokenize, CitationError,
-    CitationVerifier, Claim, Evidence, NliLabel, NliModelError, NliScore, OverlapVerifier, Token,
-    STOPWORDS_LOWER,
+    extract_entities, fold_latin_diacritics, has_clause_antonym_or_role_inversion_from_analyzed,
+    has_negation_mismatch, has_negation_mismatch_from_analyzed,
+    has_scoped_negation_or_role_inversion, keyword_overlap, keyword_set, tokenize, AnalyzedText,
+    CitationError, CitationVerifier, Claim, Evidence, NliLabel, NliModelError, NliScore,
+    OverlapVerifier, Token, STOPWORDS_LOWER,
 };
 
 // ---- Pinned local ONNX NLI cross-encoder ----
@@ -140,13 +141,87 @@ pub(super) fn has_antonym_inversion_sets(
     false
 }
 
+#[allow(dead_code)]
+pub(super) fn has_antonym_inversion_from_analyzed(
+    premise: &AnalyzedText,
+    hypothesis: &AnalyzedText,
+) -> bool {
+    has_antonym_inversion_sets(&premise.folded_keywords, &hypothesis.folded_keywords)
+}
+
 pub(super) fn has_antonym_inversion(premise: &str, hypothesis: &str) -> bool {
     let p_words = folded_keyword_set(premise);
     let h_words = folded_keyword_set(hypothesis);
     has_antonym_inversion_sets(&p_words, &h_words)
 }
 
-fn cross_encoder_features(premise: &str, hypothesis: &str) -> [f32; 8] {
+#[allow(dead_code)]
+pub(super) fn cross_encoder_features_from_analyzed(
+    premise_text: &str,
+    premise: &AnalyzedText,
+    hypothesis: &AnalyzedText,
+) -> [f32; 8] {
+    let p_words = &premise.keywords;
+    let h_words = &hypothesis.keywords;
+    let inter = h_words.intersection(p_words).count();
+    let union = h_words.len() + p_words.len() - inter;
+    let overlap = if union == 0 {
+        0.0_f64
+    } else {
+        inter as f64 / union as f64
+    } as f32;
+    let coverage = if h_words.is_empty() {
+        0.0
+    } else {
+        inter as f32 / h_words.len() as f32
+    };
+    let novel_ratio = if h_words.is_empty() {
+        1.0
+    } else {
+        (h_words.len() - inter) as f32 / h_words.len() as f32
+    };
+    let neg_mismatch_bool = has_negation_mismatch_from_analyzed(hypothesis, premise);
+    let neg_mismatch = if neg_mismatch_bool { 1.0 } else { 0.0 };
+    let antonym_inv = if has_antonym_inversion_from_analyzed(premise, hypothesis) {
+        1.0
+    } else {
+        0.0
+    };
+    let entity_mismatch = if hypothesis
+        .entities
+        .iter()
+        .any(|e| !premise_text.contains(&e.text))
+    {
+        1.0
+    } else {
+        0.0
+    };
+    let h_norm = hypothesis.lowercased.trim();
+    let exact_substr = if !h_norm.is_empty() && premise.lowercased.contains(h_norm) {
+        1.0
+    } else {
+        0.0
+    };
+    let scoped_or_role_inv = if neg_mismatch_bool
+        || has_clause_antonym_or_role_inversion_from_analyzed(hypothesis, premise)
+    {
+        1.0
+    } else {
+        0.0
+    };
+    [
+        overlap,
+        coverage,
+        neg_mismatch,
+        antonym_inv,
+        novel_ratio,
+        entity_mismatch,
+        exact_substr,
+        scoped_or_role_inv,
+    ]
+}
+
+pub(super) fn cross_encoder_features(premise: &str, hypothesis: &str) -> [f32; 8] {
     let p_words = keyword_set(premise);
     let h_words = keyword_set(hypothesis);
     let overlap = keyword_overlap(hypothesis, premise) as f32;
@@ -745,6 +820,30 @@ impl NliEntailmentVerifier {
 
     pub fn model_digest(&self) -> &str {
         &self.model_digest
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn score_pair_analyzed(
+        &self,
+        premise_text: &str,
+        premise: &AnalyzedText,
+        hypothesis: &AnalyzedText,
+    ) -> Result<NliScore, NliModelError> {
+        let features = cross_encoder_features_from_analyzed(premise_text, premise, hypothesis);
+        let [contradiction, neutral, entailment] = self.graph.run_cross_encoder(&features)?;
+        let label = if entailment >= contradiction && entailment >= neutral {
+            NliLabel::Entailment
+        } else if contradiction >= neutral {
+            NliLabel::Contradiction
+        } else {
+            NliLabel::Neutral
+        };
+        Ok(NliScore {
+            label,
+            contradiction,
+            neutral,
+            entailment,
+        })
     }
 
     pub fn score_pair(&self, premise: &str, hypothesis: &str) -> Result<NliScore, NliModelError> {
