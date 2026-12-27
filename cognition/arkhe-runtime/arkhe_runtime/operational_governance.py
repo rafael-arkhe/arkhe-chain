@@ -6798,8 +6798,10 @@ class OperationalGovernanceController:
             self._kill_switch_provider = None
         self._last_kill_switch_epoch: int = root_policy.kill_switch_epoch
         self._active_token_ids: set[str] = set()
+        self._active_authority_token_ids: set[str] = set()
         self._session_identities: dict[str, SessionIdentityBinding] = {}
         self._revoked_token_ids: set[str] = set()
+        self._revoked_authority_token_ids: set[str] = set()
         self._idempotency_to_operation: dict[str, str] = {}
         self._operations: dict[str, _PreparedOperationContext] = {}
         self._operation_states: dict[str, EffectLedgerState] = {}
@@ -6946,6 +6948,11 @@ class OperationalGovernanceController:
         return tuple(self._recovery_records)
 
     @property
+    def revoked_authority_token_ids(self) -> tuple[str, ...]:
+        """Retorna os identificadores de `AuthorityToken` revogados de forma segregada e ordenada."""
+        return tuple(sorted(self._revoked_authority_token_ids))
+
+    @property
     def aaca_reconciliation_records(self) -> tuple[SeamS6ReconciliationRecord, ...]:
         """Retorna o histórico imutável de reconciliações pós-efeito do Seam S6."""
         return tuple(self._aaca_reconciliation_records)
@@ -6969,7 +6976,7 @@ class OperationalGovernanceController:
         revoked_token_ids: Sequence[str] = (),
         affected_operation_ids: Sequence[str] = (),
     ) -> ContainmentEvent:
-        """Registra evento de contenção (`HOLD`/`REVOKED`) e rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` sempre que `effective_status == AuthorityStatus.REVOKED`."""
+        """Registra evento de contenção (`HOLD`/`REVOKED`), rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` e drena tokens ativos (`_active_authority_token_ids` e `_active_token_ids`) para `_revoked_authority_token_ids` e `_revoked_token_ids` sempre que `effective_status == AuthorityStatus.REVOKED`."""
         prev = self._authority_status
         prev_autonomy = self._autonomy_stage
         # Nunca rebaixa REVOKED para HOLD sem recuperação verificável.
@@ -8701,7 +8708,7 @@ class OperationalGovernanceController:
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> Any:
-        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow."""
+        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow e registra `token.token_id` como ativo (`_active_authority_token_ids` e `_active_token_ids`) para revogação fail-closed em contenção `REVOKED`."""
         self.enforce_kill_switch(
             now=int(issued_at_unix_secs)
             if isinstance(issued_at_unix_secs, (int, float))
