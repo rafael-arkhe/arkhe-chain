@@ -26,7 +26,10 @@ Compila os headers e fontes C++20 reais (`csrc/tensor_boundary_utils.hpp`, `csrc
   `OwnedEventHandle`, `== 0` para `BorrowedEventView`, tolerância a `cudaErrorCudartUnloading` no
   destrutor, rejeição fail-closed em handle `0`/movido antes de qualquer `reinterpret_cast`/chamada
   CUDA, holder `std::unique_ptr` em `pybind.cpp` e retenção de `graph_owner_` em
-  `EventRecordNodeHandle`.
+  `EventRecordNodeHandle`;
+- `prepare_tensor_input_v4.cpp` (`prepare_prompt_v4` e `prepare_decode_v4`) rejeita fail-closed
+  `p_seq == nullptr`, `block_table` fora dos limites (prompt e decode), `swa_block_size <= 0`,
+  `state_id < 0`, `window_size < 0`, `block_size <= 0` e `seq_data == nullptr` no modo YoCo.
 """
 
 from __future__ import annotations
@@ -2360,3 +2363,695 @@ def test_graph_timer_event_handle_raii_and_null_guards(tmp_path: Path) -> None:
     assert "OwnedEventHandle" in timer_src
     assert "BorrowedEventView" in timer_src
     assert "EventHandle" not in timer_src.replace("OwnedEventHandle", "")
+
+
+_PREPARE_V4_TORCH_EXTENSION_H = r"""
+#pragma once
+
+#include <algorithm>
+#include <any>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <initializer_list>
+#include <memory>
+#include <optional>
+#include <ostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <sys/types.h>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace deepinfer_v4_stub {
+
+template <typename T>
+inline void format_check_arg(std::ostringstream &oss, const T &arg) {
+    oss << arg;
+}
+
+inline void format_check_arg(std::ostringstream &oss, const std::vector<int64_t> &v) {
+    oss << "[";
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) oss << ", ";
+        oss << v[i];
+    }
+    oss << "]";
+}
+
+template <typename... Args>
+inline std::string format_check_msg(Args &&...args) {
+    std::ostringstream oss;
+    (format_check_arg(oss, std::forward<Args>(args)), ...);
+    return oss.str();
+}
+
+struct TorchCheckStream {
+    bool failed;
+    std::ostringstream oss;
+
+    TorchCheckStream(bool cond, const char *expr) : failed(!cond) {
+        if (failed) {
+            oss << expr << ": ";
+        }
+    }
+
+    template <typename T>
+    TorchCheckStream &operator<<(const T &v) {
+        if (failed) {
+            oss << v;
+        }
+        return *this;
+    }
+
+    ~TorchCheckStream() noexcept(false) {
+        if (failed && std::uncaught_exceptions() == 0) {
+            throw std::runtime_error(oss.str());
+        }
+    }
+};
+
+} // namespace deepinfer_v4_stub
+
+#define TORCH_CHECK(cond, ...)                                                                  \
+    do {                                                                                        \
+        if (!(cond)) {                                                                          \
+            throw std::runtime_error(::deepinfer_v4_stub::format_check_msg(__VA_ARGS__));       \
+        }                                                                                       \
+    } while (0)
+
+#define TORCH_CHECK_EQ(a, b) ::deepinfer_v4_stub::TorchCheckStream((a) == (b), "TORCH_CHECK_EQ(" #a ", " #b ")")
+#define TORCH_CHECK_NE(a, b) ::deepinfer_v4_stub::TorchCheckStream((a) != (b), "TORCH_CHECK_NE(" #a ", " #b ")")
+#define TORCH_CHECK_GT(a, b) ::deepinfer_v4_stub::TorchCheckStream((a) > (b), "TORCH_CHECK_GT(" #a ", " #b ")")
+#define TORCH_CHECK_GE(a, b) ::deepinfer_v4_stub::TorchCheckStream((a) >= (b), "TORCH_CHECK_GE(" #a ", " #b ")")
+#define TORCH_CHECK_LT(a, b) ::deepinfer_v4_stub::TorchCheckStream((a) < (b), "TORCH_CHECK_LT(" #a ", " #b ")")
+#define TORCH_CHECK_LE(a, b) ::deepinfer_v4_stub::TorchCheckStream((a) <= (b), "TORCH_CHECK_LE(" #a ", " #b ")")
+
+namespace c10 {
+
+enum class DeviceType { CPU, CUDA };
+
+struct Device {
+    DeviceType type = DeviceType::CPU;
+    Device(DeviceType t = DeviceType::CPU) : type(t) {}
+    bool is_cpu() const { return type == DeviceType::CPU; }
+    bool is_cuda() const { return type == DeviceType::CUDA; }
+};
+
+inline std::ostream &operator<<(std::ostream &os, const Device &d) {
+    return os << (d.type == DeviceType::CPU ? "cpu" : "cuda");
+}
+
+enum class ScalarType { Bool, Byte, Int, Long, Float, Double };
+
+inline std::ostream &operator<<(std::ostream &os, ScalarType st) {
+    switch (st) {
+        case ScalarType::Bool: return os << "bool";
+        case ScalarType::Byte: return os << "uint8";
+        case ScalarType::Int: return os << "int32";
+        case ScalarType::Long: return os << "int64";
+        case ScalarType::Float: return os << "float32";
+        case ScalarType::Double: return os << "float64";
+    }
+    return os << "unknown";
+}
+
+template <typename T>
+struct CppTypeToScalarType;
+template <> struct CppTypeToScalarType<bool> { static constexpr ScalarType value = ScalarType::Bool; };
+template <> struct CppTypeToScalarType<uint8_t> { static constexpr ScalarType value = ScalarType::Byte; };
+template <> struct CppTypeToScalarType<int32_t> { static constexpr ScalarType value = ScalarType::Int; };
+template <> struct CppTypeToScalarType<int64_t> { static constexpr ScalarType value = ScalarType::Long; };
+template <> struct CppTypeToScalarType<float> { static constexpr ScalarType value = ScalarType::Float; };
+template <> struct CppTypeToScalarType<double> { static constexpr ScalarType value = ScalarType::Double; };
+
+} // namespace c10
+
+namespace at {
+
+using c10::Device;
+using c10::DeviceType;
+using c10::ScalarType;
+
+using IntArrayRef = std::vector<int64_t>;
+
+inline std::ostream &operator<<(std::ostream &os, const IntArrayRef &v) {
+    os << "[";
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) os << ", ";
+        os << v[i];
+    }
+    return os << "]";
+}
+
+struct TensorOptions {
+    Device dev = Device(DeviceType::CPU);
+    ScalarType dt = ScalarType::Int;
+    TensorOptions() = default;
+    explicit TensorOptions(ScalarType t) : dt(t) {}
+    TensorOptions &device(Device d) { dev = d; return *this; }
+    TensorOptions &device(DeviceType d) { dev = Device(d); return *this; }
+    TensorOptions &dtype(ScalarType t) { dt = t; return *this; }
+    TensorOptions &pinned_memory(bool) { return *this; }
+};
+
+inline size_t scalar_itemsize(ScalarType st) {
+    switch (st) {
+        case ScalarType::Bool: return sizeof(bool);
+        case ScalarType::Byte: return sizeof(uint8_t);
+        case ScalarType::Int: return sizeof(int32_t);
+        case ScalarType::Long: return sizeof(int64_t);
+        case ScalarType::Float: return sizeof(float);
+        case ScalarType::Double: return sizeof(double);
+    }
+    return 1;
+}
+
+class Tensor {
+public:
+    Tensor() = default;
+
+    static Tensor make(std::vector<int64_t> sizes, ScalarType dtype, Device dev = Device(DeviceType::CPU), bool contiguous = true) {
+        Tensor t;
+        t.defined_ = true;
+        t.sizes_ = std::move(sizes);
+        t.dtype_ = dtype;
+        t.device_ = dev;
+        t.contiguous_ = contiguous;
+        int64_t n = 1;
+        for (int64_t s : t.sizes_) n *= s;
+        t.numel_ = t.sizes_.empty() ? 0 : n;
+        t.storage_ = std::make_shared<std::vector<uint8_t>>(
+            static_cast<size_t>(std::max<int64_t>(t.numel_, 1)) * scalar_itemsize(dtype), 0);
+        return t;
+    }
+
+    bool defined() const { return defined_; }
+    Device device() const { return device_; }
+    bool is_contiguous() const { return contiguous_; }
+    ScalarType scalar_type() const { return dtype_; }
+    int64_t dim() const { return static_cast<int64_t>(sizes_.size()); }
+    const std::vector<int64_t> &sizes() const { return sizes_; }
+    int64_t size(int64_t d) const { return sizes_.at(static_cast<size_t>(d)); }
+    int64_t numel() const { return numel_; }
+    void *data_ptr() const { return storage_ ? storage_->data() : nullptr; }
+    template <typename T>
+    T *data_ptr() const { return reinterpret_cast<T *>(data_ptr()); }
+    template <typename T>
+    T *mutable_data_ptr() { return reinterpret_cast<T *>(data_ptr()); }
+
+private:
+    bool defined_ = false;
+    std::vector<int64_t> sizes_;
+    ScalarType dtype_ = ScalarType::Int;
+    Device device_ = Device(DeviceType::CPU);
+    bool contiguous_ = true;
+    int64_t numel_ = 0;
+    std::shared_ptr<std::vector<uint8_t>> storage_;
+};
+
+} // namespace at
+
+namespace torch {
+
+using at::Device;
+using at::IntArrayRef;
+using at::ScalarType;
+using at::Tensor;
+using at::TensorOptions;
+
+inline constexpr c10::DeviceType kCPU = c10::DeviceType::CPU;
+inline constexpr c10::DeviceType kCUDA = c10::DeviceType::CUDA;
+inline constexpr ScalarType kBool = ScalarType::Bool;
+inline constexpr ScalarType kInt32 = ScalarType::Int;
+inline constexpr ScalarType kInt64 = ScalarType::Long;
+
+inline Tensor empty(const IntArrayRef &sizes, const TensorOptions &opts) {
+    return Tensor::make(sizes, opts.dt, opts.dev, true);
+}
+
+inline Tensor empty(std::initializer_list<int64_t> sizes, const TensorOptions &opts) {
+    return Tensor::make(std::vector<int64_t>(sizes), opts.dt, opts.dev, true);
+}
+
+} // namespace torch
+
+namespace pybind11 {
+
+using ssize_t = ::ssize_t;
+
+struct str {
+    std::string value;
+    str() = default;
+    str(const char *s) : value(s ? s : "") {}
+    str(std::string s) : value(std::move(s)) {}
+    operator const std::string &() const { return value; }
+};
+
+struct object {
+    bool none_ = true;
+    std::any payload_;
+    std::unordered_map<std::string, int> int_attrs_;
+    std::unordered_map<std::string, bool> bool_attrs_;
+    std::unordered_map<std::string, double> double_attrs_;
+
+    object() = default;
+    explicit object(bool is_none) : none_(is_none) {}
+    template <typename T, typename = std::enable_if_t<!std::is_same_v<std::decay_t<T>, object> && !std::is_same_v<std::decay_t<T>, bool>>>
+    object(T &&val) : none_(false), payload_(std::forward<T>(val)) {}
+
+    bool is_none() const { return none_; }
+
+    object attr(const char *name) const {
+        object res(false);
+        std::string k(name);
+        if (auto it = int_attrs_.find(k); it != int_attrs_.end()) res.int_attrs_["__val__"] = it->second;
+        if (auto it = bool_attrs_.find(k); it != bool_attrs_.end()) res.bool_attrs_["__val__"] = it->second;
+        if (auto it = double_attrs_.find(k); it != double_attrs_.end()) res.double_attrs_["__val__"] = it->second;
+        return res;
+    }
+
+    template <typename T>
+    T cast() const {
+        if constexpr (std::is_same_v<T, object>) {
+            return *this;
+        } else if (payload_.has_value()) {
+            return std::any_cast<T>(payload_);
+        } else if constexpr (std::is_same_v<T, bool>) {
+            auto it = bool_attrs_.find("__val__");
+            return it != bool_attrs_.end() ? it->second : false;
+        } else if constexpr (std::is_same_v<T, int>) {
+            auto it = int_attrs_.find("__val__");
+            return it != int_attrs_.end() ? it->second : 0;
+        } else if constexpr (std::is_same_v<T, int64_t>) {
+            auto it = int_attrs_.find("__val__");
+            return it != int_attrs_.end() ? static_cast<int64_t>(it->second) : int64_t{0};
+        } else if constexpr (std::is_same_v<T, uint64_t>) {
+            auto it = int_attrs_.find("__val__");
+            return it != int_attrs_.end() ? static_cast<uint64_t>(it->second) : uint64_t{0};
+        } else if constexpr (std::is_same_v<T, double>) {
+            auto it = double_attrs_.find("__val__");
+            return it != double_attrs_.end() ? it->second : 0.0;
+        } else {
+            return T{};
+        }
+    }
+};
+
+inline object none() { return object(true); }
+
+struct dict : object {
+    std::shared_ptr<std::unordered_map<std::string, object>> map_ =
+        std::make_shared<std::unordered_map<std::string, object>>();
+
+    dict() : object(false) {}
+
+    struct EntryProxy {
+        std::shared_ptr<std::unordered_map<std::string, object>> map_;
+        std::string key_;
+
+        template <typename T>
+        EntryProxy &operator=(T &&val) {
+            (*map_)[key_] = object(std::forward<T>(val));
+            return *this;
+        }
+
+        template <typename T>
+        T cast() const {
+            return map_->at(key_).cast<T>();
+        }
+    };
+
+    EntryProxy operator[](const char *key) { return EntryProxy{map_, key}; }
+    EntryProxy operator[](const str &key) { return EntryProxy{map_, key.value}; }
+    EntryProxy operator[](const char *key) const { return EntryProxy{map_, key}; }
+    EntryProxy operator[](const str &key) const { return EntryProxy{map_, key.value}; }
+
+    bool contains(const char *key) const { return map_->find(key) != map_->end(); }
+};
+
+struct capsule {
+    capsule() = default;
+    capsule(void *, void (*)(void *)) {}
+};
+
+enum class return_value_policy { reference };
+
+struct iterable : object {
+    std::vector<object> items;
+    auto begin() { return items.begin(); }
+    auto end() { return items.end(); }
+};
+
+template <typename T>
+inline object cast(T *, return_value_policy) {
+    return object(false);
+}
+
+struct buffer_info {
+    void *ptr = nullptr;
+    ssize_t itemsize = 0;
+    ssize_t size = 0;
+    ssize_t ndim = 0;
+    std::vector<ssize_t> shape;
+    std::vector<ssize_t> strides;
+};
+
+struct array {
+    static constexpr int c_style = 1;
+    static constexpr int forcecast = 2;
+};
+
+template <typename T, int ExtraFlags = 0>
+class array_t : public object {
+public:
+    array_t() = default;
+    array_t(std::initializer_list<ssize_t>, std::initializer_list<ssize_t>, T *, capsule) {}
+    struct UncheckedView {
+        const T *ptr_ = nullptr;
+        ssize_t n_ = 0;
+        ssize_t shape(ssize_t) const { return n_; }
+        const T *data(ssize_t i) const { return ptr_ + i; }
+    };
+    template <ssize_t Dims>
+    UncheckedView unchecked() const { return UncheckedView{nullptr, 0}; }
+    explicit operator bool() const { return false; }
+    buffer_info request() const { return buffer_info{}; }
+    ssize_t size() const { return 0; }
+    static array_t ensure(const object &) { return array_t{}; }
+};
+
+} // namespace pybind11
+
+namespace py = pybind11;
+"""
+
+_PREPARE_V4_HARNESS_CPP = r"""
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "engine/input_metadata/prepare_tensor_input.hpp"
+
+static int g_prompt_base_calls = 0;
+static int g_decode_base_calls = 0;
+
+torch::TensorOptions pinned(torch::ScalarType dtype) { return torch::TensorOptions(dtype).pinned_memory(true); }
+
+torch::Tensor get_or_create_tensor(
+    const py::dict &dict, bool has_out, const py::str &name, const torch::IntArrayRef &size, const torch::ScalarType &dtype) {
+    if (has_out) {
+        torch::Tensor ret = dict[name].cast<torch::Tensor>();
+        validate_cpu_contiguous_out(ret, size, dtype);
+        return ret;
+    }
+    torch::Tensor ret = torch::empty(size, pinned(dtype));
+    dict[name] = ret;
+    return ret;
+}
+
+BlockLoadPlan make_paged_block_load_plan(const PrepareArgs &args, int compress_ratio) {
+    BlockLoadPlanBuilder builder(args.block_size / compress_ratio);
+    for (auto p_seq : args.seq_metadata_list) {
+        const int32_t num_tokens = p_seq->seqlen_k / compress_ratio;
+        if (num_tokens == 0) {
+            builder.append_zero_fill(1);
+        } else {
+            builder.append_paged_range(p_seq->block_table, 0, num_tokens);
+        }
+    }
+    return builder.build();
+}
+
+py::dict prepare_prompt_base(const PrepareArgs &) {
+    ++g_prompt_base_calls;
+    return py::dict();
+}
+
+py::dict prepare_decode_base(const PrepareArgs &) {
+    ++g_decode_base_calls;
+    return py::dict();
+}
+
+void fill_decode_context_lens(const PrepareArgs &, py::dict &) {}
+void fill_decode_block_tables(const PrepareArgs &, py::dict &, int) {}
+void fill_decode_query_indices(const PrepareArgs &, py::dict &) {}
+
+static void expect_fail_closed(const std::string &label, const std::function<void()> &fn) {
+    bool threw = false;
+    std::string msg;
+    try {
+        fn();
+    } catch (const std::runtime_error &e) {
+        threw = true;
+        msg = e.what();
+    }
+    if (!threw) {
+        std::cerr << "EXPECTED FAIL_CLOSED exception for " << label << " but succeeded\n";
+        std::exit(1);
+    }
+    if (msg.find("FAIL_CLOSED") == std::string::npos) {
+        std::cerr << "EXPECTED FAIL_CLOSED prefix for " << label << ", got: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+static SequenceMetadata make_seq_meta(
+    SequenceData *seq_data, bool is_prompt, std::vector<int> block_table, int seqlen_q, int seqlen_k, int state_id) {
+    py::object dummy_params(false);
+    return SequenceMetadata(
+        "req-1", /*seq_id=*/1, is_prompt, seq_data, seq_data, py::none(), dummy_params, std::move(block_table),
+        seqlen_q, seqlen_k, /*last_output_token=*/-1, {}, {}, /*mtp_info_write_slot=*/0, state_id);
+}
+
+static PrepareArgs make_valid_prompt_args(SequenceMetadata *seq) {
+    PrepareArgs args;
+    args.seq_metadata_list = {seq};
+    args.block_size = 8;
+    args.is_prompt = true;
+    args.window_size = 4;
+    args.swa_block_size = 4;
+    args.dense_compress_ratios = {2};
+    args.sparse_compress_ratios = {2};
+    return args;
+}
+
+static PrepareArgs make_valid_decode_args(SequenceMetadata *seq) {
+    PrepareArgs args;
+    args.seq_metadata_list = {seq};
+    args.block_size = 8;
+    args.is_prompt = false;
+    args.max_num_blocks = 4;
+    args.window_size = 4;
+    args.swa_block_size = 4;
+    args.dense_compress_ratios = {2};
+    args.sparse_compress_ratios = {2};
+    return args;
+}
+
+int main() {
+    SequenceData seq_data(std::vector<int>(16, 42));
+
+    // 1. Null p_seq must fail closed BEFORE invoking prepare_prompt_base / prepare_decode_base.
+    {
+        g_prompt_base_calls = 0;
+        g_decode_base_calls = 0;
+        PrepareArgs p_args = make_valid_prompt_args(nullptr);
+        expect_fail_closed("prepare_prompt_v4 null p_seq", [&] { (void)prepare_prompt_v4(p_args); });
+        PrepareArgs d_args = make_valid_decode_args(nullptr);
+        expect_fail_closed("prepare_decode_v4 null p_seq", [&] { (void)prepare_decode_v4(d_args); });
+        if (g_prompt_base_calls != 0 || g_decode_base_calls != 0) {
+            std::cerr << "base prepare was called despite null p_seq!\n";
+            return 1;
+        }
+    }
+
+    // 2. swa_block_size <= 0 must fail closed without SIGFPE in prompt and decode.
+    {
+        auto p_seq = make_seq_meta(&seq_data, /*is_prompt=*/true, {10, 11}, /*seqlen_q=*/8, /*seqlen_k=*/8, /*state_id=*/2);
+        auto d_seq = make_seq_meta(&seq_data, /*is_prompt=*/false, {10, 11}, /*seqlen_q=*/2, /*seqlen_k=*/8, /*state_id=*/2);
+        for (int32_t bad_swa : {0, -4}) {
+            PrepareArgs p_args = make_valid_prompt_args(&p_seq);
+            p_args.swa_block_size = bad_swa;
+            expect_fail_closed("prepare_prompt_v4 swa_block_size=" + std::to_string(bad_swa), [&] { (void)prepare_prompt_v4(p_args); });
+
+            PrepareArgs d_args = make_valid_decode_args(&d_seq);
+            d_args.swa_block_size = bad_swa;
+            expect_fail_closed("prepare_decode_v4 swa_block_size=" + std::to_string(bad_swa), [&] { (void)prepare_decode_v4(d_args); });
+        }
+    }
+
+    // 3. state_id < 0 must fail closed in prompt and decode.
+    {
+        auto p_seq = make_seq_meta(&seq_data, /*is_prompt=*/true, {10, 11}, /*seqlen_q=*/8, /*seqlen_k=*/8, /*state_id=*/-1);
+        auto d_seq = make_seq_meta(&seq_data, /*is_prompt=*/false, {10, 11}, /*seqlen_q=*/2, /*seqlen_k=*/8, /*state_id=*/-1);
+        PrepareArgs p_args = make_valid_prompt_args(&p_seq);
+        expect_fail_closed("prepare_prompt_v4 negative state_id", [&] { (void)prepare_prompt_v4(p_args); });
+        PrepareArgs d_args = make_valid_decode_args(&d_seq);
+        expect_fail_closed("prepare_decode_v4 negative state_id", [&] { (void)prepare_decode_v4(d_args); });
+    }
+
+    // 4. Out-of-bounds block_table must fail closed in prompt (L60) and decode (L85-86).
+    {
+        // block_size=8, ratio=2 => compressed_block_size=4.
+        // seqlen_k=10 => compressed_idx up to 4 => block_idx = 4 / 4 = 1, requires block_table.size() >= 2.
+        auto p_seq_short = make_seq_meta(&seq_data, /*is_prompt=*/true, {10}, /*seqlen_q=*/10, /*seqlen_k=*/10, /*state_id=*/1);
+        PrepareArgs p_args = make_valid_prompt_args(&p_seq_short);
+        expect_fail_closed("prepare_prompt_v4 block_table OOB", [&] { (void)prepare_prompt_v4(p_args); });
+
+        // Decode with orig_pos=9 => (9 + 1) % 2 == 0, compressed_idx=4, block_idx=1 >= block_table.size()==1.
+        auto d_seq_short = make_seq_meta(&seq_data, /*is_prompt=*/false, {10}, /*seqlen_q=*/2, /*seqlen_k=*/10, /*state_id=*/1);
+        PrepareArgs d_args = make_valid_decode_args(&d_seq_short);
+        expect_fail_closed("prepare_decode_v4 block_table OOB", [&] { (void)prepare_decode_v4(d_args); });
+
+        // Empty block_table on prompt and decode.
+        auto p_seq_empty = make_seq_meta(&seq_data, /*is_prompt=*/true, {}, /*seqlen_q=*/4, /*seqlen_k=*/4, /*state_id=*/1);
+        PrepareArgs p_args_empty = make_valid_prompt_args(&p_seq_empty);
+        expect_fail_closed("prepare_prompt_v4 empty block_table", [&] { (void)prepare_prompt_v4(p_args_empty); });
+
+        auto d_seq_empty = make_seq_meta(&seq_data, /*is_prompt=*/false, {}, /*seqlen_q=*/2, /*seqlen_k=*/2, /*state_id=*/1);
+        PrepareArgs d_args_empty = make_valid_decode_args(&d_seq_empty);
+        expect_fail_closed("prepare_decode_v4 empty block_table", [&] { (void)prepare_decode_v4(d_args_empty); });
+    }
+
+    // 5. Negative window_size, non-positive block_size with compress_ratios, and YoCo COMPACT with null seq_data must fail closed.
+    {
+        auto d_seq = make_seq_meta(&seq_data, /*is_prompt=*/false, {10, 11}, /*seqlen_q=*/2, /*seqlen_k=*/8, /*state_id=*/1);
+        PrepareArgs d_args = make_valid_decode_args(&d_seq);
+        d_args.window_size = -1;
+        expect_fail_closed("prepare_decode_v4 negative window_size", [&] { (void)prepare_decode_v4(d_args); });
+
+        PrepareArgs p_bad_bs = make_valid_prompt_args(&d_seq);
+        p_bad_bs.block_size = 0;
+        expect_fail_closed("prepare_prompt_v4 block_size=0", [&] { (void)prepare_prompt_v4(p_bad_bs); });
+
+        auto p_seq_yoco = make_seq_meta(&seq_data, /*is_prompt=*/true, {10, 11}, /*seqlen_q=*/8, /*seqlen_k=*/8, /*state_id=*/1);
+        p_seq_yoco.seq_data = nullptr;
+        PrepareArgs p_yoco_args = make_valid_prompt_args(&p_seq_yoco);
+        p_yoco_args.yoco_prefill_truncation_mode = YocoPrefillTruncationMode::COMPACT;
+        p_yoco_args.yoco_prefill_keep_tokens = 4;
+        expect_fail_closed("prepare_prompt_v4 YoCo null seq_data", [&] { (void)prepare_prompt_v4(p_yoco_args); });
+    }
+
+    // 6. Positive controls: valid prompt (with YoCo COMPACT) and valid decode produce exact expected values.
+    {
+        // Prompt: block_size=8, ratio=2 => compressed_block_size=4, seqlen_q=seqlen_k=10, block_table={3, 7}, state_id=2, swa_block_size=4.
+        auto p_seq = make_seq_meta(&seq_data, /*is_prompt=*/true, {3, 7}, /*seqlen_q=*/10, /*seqlen_k=*/10, /*state_id=*/2);
+        PrepareArgs p_args = make_valid_prompt_args(&p_seq);
+        p_args.yoco_prefill_truncation_mode = YocoPrefillTruncationMode::COMPACT;
+        p_args.yoco_prefill_keep_tokens = 8;
+        py::dict p_res = prepare_prompt_v4(p_args);
+
+        auto slot_ca_dict = p_res["slot_mapping_store_ca"].cast<py::dict>();
+        auto slot_ca = slot_ca_dict["2"].cast<torch::Tensor>();
+        // j in [0..4]: blocks [3,3,3,3,7] => slots [12, 13, 14, 15, 28].
+        const int32_t expected_p_ca[5] = {12, 13, 14, 15, 28};
+        if (slot_ca.numel() != 5) {
+            std::cerr << "unexpected prompt slot_mapping_store_ca numel=" << slot_ca.numel() << "\n";
+            return 1;
+        }
+        for (int i = 0; i < 5; ++i) {
+            if (slot_ca.data_ptr<int32_t>()[i] != expected_p_ca[i]) {
+                std::cerr << "prompt slot_mapping_store_ca[" << i << "] mismatch\n";
+                return 1;
+            }
+        }
+        auto slot_swa = p_res["slot_mapping_store_swa"].cast<torch::Tensor>();
+        // Last 4 tokens (j=6,7,8,9): state_id*4 + j%4 = 8 + {2,3,0,1} = {10,11,8,9}; earlier tokens = -1.
+        const int32_t expected_p_swa[10] = {-1, -1, -1, -1, -1, -1, 10, 11, 8, 9};
+        for (int i = 0; i < 10; ++i) {
+            if (slot_swa.data_ptr<int32_t>()[i] != expected_p_swa[i]) {
+                std::cerr << "prompt slot_mapping_store_swa[" << i << "] mismatch\n";
+                return 1;
+            }
+        }
+        auto yoco_swa = p_res["yoco_consumer_slot_mapping_store_swa"].cast<torch::Tensor>();
+        // data_len=16, keep_tokens=8 => rect_lo=8, clip_prefix=8 => j in {8,9}, in_rect=true => slots {8, 9}.
+        if (yoco_swa.numel() != 2 || yoco_swa.data_ptr<int32_t>()[0] != 8 || yoco_swa.data_ptr<int32_t>()[1] != 9) {
+            std::cerr << "prompt yoco_consumer_slot_mapping_store_swa mismatch\n";
+            return 1;
+        }
+    }
+
+    {
+        // Decode: block_size=8, ratio=2 => compressed_block_size=4, seqlen_q=2, seqlen_k=10 (orig_pos=8,9),
+        // block_table={3, 7}, state_id=2, swa_block_size=4, window_size=4.
+        auto d_seq = make_seq_meta(&seq_data, /*is_prompt=*/false, {3, 7}, /*seqlen_q=*/2, /*seqlen_k=*/10, /*state_id=*/2);
+        PrepareArgs d_args = make_valid_decode_args(&d_seq);
+        py::dict d_res = prepare_decode_v4(d_args);
+
+        auto slot_ca_dict = d_res["slot_mapping_store_ca"].cast<py::dict>();
+        auto slot_ca = slot_ca_dict["2"].cast<torch::Tensor>();
+        // orig_pos=8 => pad (-1); orig_pos=9 => compressed_idx=4 => block_table[1]*4 + 0 = 28.
+        if (slot_ca.numel() != 2 || slot_ca.data_ptr<int32_t>()[0] != -1 || slot_ca.data_ptr<int32_t>()[1] != 28) {
+            std::cerr << "decode slot_mapping_store_ca mismatch\n";
+            return 1;
+        }
+        auto kv_swa = d_res["kv_swa_index_offset_len"].cast<torch::Tensor>();
+        // j=0: orig_pos=8, real_window=4 => start=5 => 2*4 + 5%4 = 9, len=4.
+        // j=1: orig_pos=9, real_window=4 => start=6 => 2*4 + 6%4 = 10, len=4.
+        const int32_t *kv_swa_ptr = kv_swa.data_ptr<int32_t>();
+        if (kv_swa.numel() != 4 || kv_swa_ptr[0] != 9 || kv_swa_ptr[1] != 4 || kv_swa_ptr[2] != 10 || kv_swa_ptr[3] != 4) {
+            std::cerr << "decode kv_swa_index_offset_len mismatch\n";
+            return 1;
+        }
+    }
+
+    return 0;
+}
+"""
+
+
+def test_prepare_v4_block_table_and_swa_guards(tmp_path: Path) -> None:
+    """Compila e executa `prepare_tensor_input_v4.cpp` real contra stubs mínimos de Torch/pybind11.
+
+    Valida rejeição fail-closed (`FAIL_CLOSED`) para `p_seq == nullptr`, `block_table` fora dos limites
+    (prompt L60 e decode L85-86), `swa_block_size <= 0`, `state_id < 0`, `window_size < 0`,
+    `block_size <= 0` e `seq_data == nullptr` no modo YoCo, além de controles positivos.
+    """
+    compiler = _find_cxx_compiler()
+    stub_inc = tmp_path / "stubs"
+    (stub_inc / "torch").mkdir(parents=True)
+    (stub_inc / "pybind11").mkdir(parents=True)
+
+    (stub_inc / "torch" / "extension.h").write_text(_PREPARE_V4_TORCH_EXTENSION_H, encoding="utf-8")
+    (stub_inc / "torch" / "types.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+    (stub_inc / "pybind11" / "pybind11.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+    (stub_inc / "pybind11" / "numpy.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+
+    harness = tmp_path / "prepare_v4_harness.cpp"
+    harness.write_text(_PREPARE_V4_HARNESS_CPP, encoding="utf-8")
+    binary = tmp_path / "prepare_v4_harness"
+
+    cmd = [
+        compiler,
+        "-std=c++20",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-DDEEPINFER_SPAN_BOUNDS_CHECK=1",
+        "-I",
+        str(stub_inc),
+        "-I",
+        str(_CSRC_DIR),
+        str(_CSRC_DIR / "engine" / "input_metadata" / "prepare_tensor_input_v4.cpp"),
+        str(_CSRC_DIR / "engine" / "input_metadata" / "block_load_plan.cpp"),
+        str(harness),
+        "-o",
+        str(binary),
+    ]
+    res_compile = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert res_compile.returncode == 0, f"Falha ao compilar prepare_tensor_input_v4.cpp:\n{res_compile.stderr}"
+
+    res_run = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
+    assert res_run.returncode == 0, f"Harness prepare_tensor_input_v4 falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
