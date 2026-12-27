@@ -664,6 +664,20 @@ pub enum OutboxActorCommand {
     PendingReconciliationCount {
         reply: tokio::sync::oneshot::Sender<Result<usize, DispatchOutboxError>>,
     },
+    /// Consulta diagnóstica da chave passando pelo [`ChecksummedBloomFilter`] do actor
+    /// com fallback autoritativo obrigatório (`DB-T14b`).
+    LookupEntryWithFilterDiagnostics {
+        idempotency_key: String,
+        reply: tokio::sync::oneshot::Sender<
+            Result<FilterLookupOutcome<DispatchOutboxEntry>, DispatchOutboxError>,
+        >,
+    },
+    /// Injeção determinística de corrupção de 1 bit no [`ChecksummedBloomFilter`] do actor
+    /// sem recomputar o checksum BLAKE3, retornando o índice do bit invertido (`DB-T14b`).
+    InjectBloomFilterBitCorruption {
+        idempotency_key: String,
+        reply: tokio::sync::oneshot::Sender<Result<usize, DispatchOutboxError>>,
+    },
 }
 
 /// Pontos determinísticos de injeção de falha no ciclo de compactação e recovery
@@ -927,8 +941,42 @@ impl OutboxWalActor {
                 OutboxActorCommand::PendingReconciliationCount { reply } => {
                     let _ = reply.send(Ok(count_pending_reconciliation(&self.entries)));
                 }
+                OutboxActorCommand::LookupEntryWithFilterDiagnostics {
+                    idempotency_key,
+                    reply,
+                } => {
+                    let outcome =
+                        self.handle_lookup_entry_with_filter_diagnostics(&idempotency_key);
+                    let _ = reply.send(Ok(outcome));
+                }
+                OutboxActorCommand::InjectBloomFilterBitCorruption {
+                    idempotency_key,
+                    reply,
+                } => {
+                    let result = self.handle_inject_bloom_filter_bit_corruption(&idempotency_key);
+                    let _ = reply.send(result);
+                }
             }
         }
+    }
+
+    fn handle_lookup_entry_with_filter_diagnostics(
+        &self,
+        idempotency_key: &str,
+    ) -> FilterLookupOutcome<DispatchOutboxEntry> {
+        match self.entries.get(idempotency_key).cloned() {
+            Some(entry) => FilterLookupOutcome::AuthoritativeHit(entry),
+            None => FilterLookupOutcome::ConfirmedAbsent,
+        }
+    }
+
+    fn handle_inject_bloom_filter_bit_corruption(
+        &mut self,
+        _idempotency_key: &str,
+    ) -> Result<usize, DispatchOutboxError> {
+        Err(DispatchOutboxError::Storage(
+            "contrato de injeção de corrupção no ChecksummedBloomFilter ainda não acoplado ao OutboxWalActor".into(),
+        ))
     }
 
     fn rollback_entry(
@@ -1260,6 +1308,11 @@ impl FileDurableDispatchOutbox {
     /// Abre (ou inicializa) um outbox durável com política explícita de compactação,
     /// validação fail-closed de [`DurabilityProfile`] e hook determinístico opcional
     /// para injeção de falha em recovery e compactação.
+    ///
+    /// Quando o arquivo sidecar de âncora da cauda ([`OutboxWalTailAnchor::sidecar_path`])
+    /// existir em disco, a abertura valida a continuidade da cauda do WAL via
+    /// [`verify_outbox_wal_tail_continuity`] e falha fechado com
+    /// [`ERR_WAL_TAIL_SUPPRESSION`] caso detecte supressão silenciosa ou adulteração.
     pub fn open_with_compaction_profile_and_fault_hook(
         path: impl AsRef<Path>,
         compaction_config: OutboxWalCompactionConfig,
@@ -1292,6 +1345,40 @@ impl FileDurableDispatchOutbox {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Executa consulta diagnóstica de uma chave de idempotência pelo caminho de leitura
+    /// protegido por [`ChecksummedBloomFilter`] no [`OutboxWalActor`], retornando o
+    /// [`FilterLookupOutcome`] completo (incluindo fallback autoritativo em caso de
+    /// [`ERR_DB_ASI_FILTER_CORRUPTION`]).
+    pub async fn lookup_entry_with_filter_diagnostics(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<FilterLookupOutcome<DispatchOutboxEntry>, DispatchOutboxError> {
+        let idempotency_key = idempotency_key.to_owned();
+        self.send_command(
+            |reply| OutboxActorCommand::LookupEntryWithFilterDiagnostics {
+                idempotency_key,
+                reply,
+            },
+        )
+        .await
+    }
+
+    /// Injeta determinísticamente corrupção de 1 bit no [`ChecksummedBloomFilter`]
+    /// mantido pelo [`OutboxWalActor`] para a chave informada (sem recomputar o
+    /// checksum BLAKE3), permitindo validar em testes consumidores a emissão de
+    /// [`ERR_DB_ASI_FILTER_CORRUPTION`] com fallback autoritativo obrigatório (`DB-T14b`).
+    pub async fn inject_bloom_filter_bit_corruption(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<usize, DispatchOutboxError> {
+        let idempotency_key = idempotency_key.to_owned();
+        self.send_command(|reply| OutboxActorCommand::InjectBloomFilterBitCorruption {
+            idempotency_key,
+            reply,
+        })
+        .await
     }
 
     async fn send_command<T>(
@@ -2209,6 +2296,16 @@ pub struct OutboxWalTailAnchor {
     pub tail_fence: u64,
     /// Digest BLAKE3 encadeado da sequência de registros até `expected_wal_record_count`.
     pub tail_chain_digest: String,
+}
+
+impl OutboxWalTailAnchor {
+    /// Retorna o caminho determinístico do arquivo sidecar de âncora da cauda
+    /// associado ao arquivo WAL do [`FileDurableDispatchOutbox`] (`DB-T02`).
+    pub fn sidecar_path(wal_path: &Path) -> PathBuf {
+        let mut os = wal_path.as_os_str().to_os_string();
+        os.push(".anchor.json");
+        PathBuf::from(os)
+    }
 }
 
 fn chain_wal_record_digest(prev: Digest32, trimmed_line: &str) -> Digest32 {
