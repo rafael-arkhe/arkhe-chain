@@ -2,11 +2,12 @@ use arkhe_afir::AFIR_V2_FIPS204_CONTEXT;
 use arkhe_crypto::MlDsa65KeyPair;
 use arkhe_hyperspace_sdk::payment::{PaymentChannel, SETTLEMENT_DOMAIN as SDK_SETTLEMENT_DOMAIN};
 use arkhe_zkvm_prover::{
-    afir_claim_payload, encode_canonical_risc0_seal, guest_image_id, hash_blake3, sha256_bytes,
-    verify_journal_header, EmbeddedZkvmProver, GuestError, GuestProvenanceRoute, GuestRequest,
-    InferenceClaimInput, ProverConfig, ProverError, SettlementBatchInput, SettlementVoucher,
-    AFIR_INFERENCE_FIPS204_CONTEXT, DEFAULT_MAX_CONCURRENT_PROOFS, INFERENCE_CLAIM_WORKLOAD_ID,
-    PINNED_GUEST_IMAGE_ID, RISC0_GROTH16_SELECTOR, SETTLEMENT_DOMAIN as GUEST_SETTLEMENT_DOMAIN,
+    afir_receipt_v2_signing_payload, encode_canonical_risc0_seal, guest_image_id, hash_blake3,
+    hash_keccak256, sha256_bytes, verify_journal_header, AfirReceiptClaimInput, EmbeddedZkvmProver,
+    GuestError, GuestProvenanceRoute, GuestRequest, InferenceClaimInput, ProverConfig, ProverError,
+    SettlementBatchInput, SettlementVoucher, AFIR_INFERENCE_FIPS204_CONTEXT, AFIR_RECEIPT_VERSION,
+    DEFAULT_MAX_CONCURRENT_PROOFS, INFERENCE_CLAIM_WORKLOAD_ID, PINNED_GUEST_IMAGE_ID,
+    RISC0_GROTH16_SELECTOR, SETTLEMENT_DOMAIN as GUEST_SETTLEMENT_DOMAIN,
     SETTLEMENT_FIPS204_CONTEXT, SETTLEMENT_WORKLOAD_ID, ZKVM_JOURNAL_ABI_VERSION,
 };
 #[cfg(feature = "local-prover")]
@@ -136,10 +137,23 @@ fn build_inference_claim_input_with_context(context: &[u8]) -> InferenceClaimInp
     let chain_id = 31337u64;
     let contract = [0x77u8; 20];
     let root = hash_blake3(b"spice-inference-root-prover-test");
-    let cid_hash = hash_blake3(b"bafk2-llama3-weights");
-    let proof_digest = hash_blake3(b"afir-receipt-body");
+    let cid = "bafk2-llama3-weights";
+    let cid_hash = hash_keccak256(cid.as_bytes());
+    let pk_bytes = pk.to_bytes().to_vec();
 
-    let payload = afir_claim_payload(chain_id, &contract, &root, &cid_hash, &proof_digest);
+    let receipt = AfirReceiptClaimInput {
+        version: AFIR_RECEIPT_VERSION,
+        session_id: "sess-prover-afir-v2".into(),
+        sequence_number: 1,
+        timestamp: 1_770_000_000,
+        nonce: [0x44u8; 16],
+        model_weights_cid: cid.into(),
+        input_digest: hash_blake3(b"prompt"),
+        output_digest: hash_blake3(b"completion"),
+    };
+    let payload =
+        afir_receipt_v2_signing_payload(&receipt, &root, &pk_bytes).expect("guest signing payload");
+
     let sig = if context.is_empty() {
         sk.sign_deterministic_legacy_empty_context(&payload)
             .unwrap()
@@ -147,6 +161,7 @@ fn build_inference_claim_input_with_context(context: &[u8]) -> InferenceClaimInp
     } else {
         sk.sign(&payload, context).unwrap().to_vec()
     };
+    let proof_digest = hash_blake3(&sig);
 
     InferenceClaimInput {
         chain_id,
@@ -156,8 +171,9 @@ fn build_inference_claim_input_with_context(context: &[u8]) -> InferenceClaimInp
         provenance_route: GuestProvenanceRoute::AfirDefault,
         proof_digest,
         measurement_digest: [0u8; 32],
-        prover_pubkey: pk.to_bytes().to_vec(),
+        prover_pubkey: pk_bytes,
         signature_or_evidence: sig,
+        afir_receipt: Some(receipt),
         tdx_collateral: None,
         zkml_input: None,
     }
@@ -226,7 +242,7 @@ fn risc0_guest_matches_arkhe_zk_verifier_selector_and_claim_digest() {
     const EXPECTED_SELECTOR: [u8; 4] = [0xe7, 0x1e, 0x66, 0x20];
     const GOLDEN_JOURNAL: &[u8] = b"arkhe-p2p-golden-risc0-journal-v1";
     const EXPECTED_CLAIM_DIGEST_HEX: &str =
-        "d6796a99aec428f9e53d52cd76fe659ad965c4fd79fd6135bce7e8ec9ae07bfa";
+        "c0158d78ec233b2eb3e2bee3fc3492436299a76340043dc9f7dc98089c94a419";
 
     assert_eq!(
         RISC0_GROTH16_SELECTOR, EXPECTED_SELECTOR,
@@ -347,6 +363,7 @@ fn preflight_rejects_forged_tee_and_zkml_inference_claims() {
         measurement_digest: hash_blake3(b"tdx-mrtd"),
         prover_pubkey: b"tdx-enclave-key".to_vec(),
         signature_or_evidence: payload.clone(),
+        afir_receipt: None,
         tdx_collateral: None,
         zkml_input: None,
     };
@@ -368,6 +385,7 @@ fn preflight_rejects_forged_tee_and_zkml_inference_claims() {
         measurement_digest: [0u8; 32],
         prover_pubkey: b"zkml-prover".to_vec(),
         signature_or_evidence: payload,
+        afir_receipt: None,
         tdx_collateral: None,
         zkml_input: None,
     };

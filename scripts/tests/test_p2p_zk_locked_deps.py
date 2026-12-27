@@ -228,6 +228,133 @@ jobs:
         violations = _audit_mutated_yaml(workflow_yaml)
         self.assertTrue(any("SHA-256 verification" in v.message for v in violations))
 
+    def test_rejects_conditional_lock_flag_array_in_referenced_script(self) -> None:
+        """Rejeita fail-closed script referenciado que passa `--locked` via variável/array condicional."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            script_rel = Path("p2p/scripts/verify_guest_conditional.sh")
+            script_abs = root / script_rel
+            script_abs.parent.mkdir(parents=True, exist_ok=True)
+            script_abs.write_text(
+                "\n".join(
+                    [
+                        "#!/usr/bin/env bash",
+                        "set -euo pipefail",
+                        "lock_flag=()",
+                        'if [[ -f "Cargo.lock" ]]; then',
+                        "  lock_flag=(--locked)",
+                        "fi",
+                        'cargo build --release "${lock_flag[@]}"',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            workflow_yaml = f"""
+name: Synthetic Conditional Lock Flag Workflow
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  zkvm-guest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Guard
+        run: python3 scripts/check_workflow_permissions.py .github/workflows/p2p-zk-contracts.yml
+      - name: Verify guest ELF
+        run: bash {script_rel.as_posix()}
+"""
+            violations = _audit_mutated_yaml(workflow_yaml, repo_root=root)
+            self.assertEqual(len(violations), 1, msg=str(violations))
+            msg = violations[0].message
+            self.assertIn("FAIL_CLOSED:", msg)
+            self.assertIn("cargo build", msg)
+            self.assertIn("conditional/dynamic lock flag expansion", msg)
+            self.assertIn("${lock_flag[@]}", msg)
+            self.assertIn("literal mandatory --locked or --frozen", msg)
+
+    def test_rejects_generic_array_assigned_locked_flag_in_referenced_script(self) -> None:
+        """Rejeita fail-closed array genérico atribuído a `--locked` em script referenciado."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            script_rel = Path("p2p/scripts/verify_guest_generic_array.sh")
+            script_abs = root / script_rel
+            script_abs.parent.mkdir(parents=True, exist_ok=True)
+            script_abs.write_text(
+                "\n".join(
+                    [
+                        "#!/usr/bin/env bash",
+                        "set -euo pipefail",
+                        "extra_args=()",
+                        'if [[ -f "Cargo.lock" ]]; then',
+                        "  extra_args=(--locked)",
+                        "fi",
+                        'cargo +risc0 build --release "${extra_args[@]}"',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            workflow_yaml = f"""
+name: Synthetic Generic Array Lock Flag Workflow
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  zkvm-guest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Guard
+        run: python3 scripts/check_workflow_permissions.py .github/workflows/p2p-zk-contracts.yml
+      - name: Verify guest ELF
+        run: bash {script_rel.as_posix()}
+"""
+            violations = _audit_mutated_yaml(workflow_yaml, repo_root=root)
+            self.assertEqual(len(violations), 1, msg=str(violations))
+            msg = violations[0].message
+            self.assertIn("FAIL_CLOSED:", msg)
+            self.assertIn("conditional/dynamic lock flag expansion", msg)
+            self.assertIn("${extra_args[@]}", msg)
+            self.assertIn("literal mandatory --locked or --frozen", msg)
+
+    def test_accepts_literal_locked_flag_with_other_array_expansions(self) -> None:
+        """Aceita expansões de array de features quando `--locked` literal obrigatório está presente."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            script_rel = Path("p2p/scripts/verify_guest_literal_locked.sh")
+            script_abs = root / script_rel
+            script_abs.parent.mkdir(parents=True, exist_ok=True)
+            script_abs.write_text(
+                "\n".join(
+                    [
+                        "#!/usr/bin/env bash",
+                        "set -euo pipefail",
+                        "PROVER_FEATURES=()",
+                        'cargo test --locked -p arkhe-zkvm-prover "${PROVER_FEATURES[@]}"',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            workflow_yaml = f"""
+name: Synthetic Literal Locked With Features Array
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  zkvm-guest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Guard
+        run: python3 scripts/check_workflow_permissions.py .github/workflows/p2p-zk-contracts.yml
+      - name: Verify guest ELF
+        run: bash {script_rel.as_posix()}
+"""
+            self.assertEqual(_audit_mutated_yaml(workflow_yaml, repo_root=root), [])
+
     def test_stdlib_yaml_fallback_parses_real_p2p_zk_workflow(self) -> None:
         raw = P2P_ZK_WORKFLOW.read_text(encoding="utf-8")
         parsed = cwp._parse_yaml_stdlib(raw)

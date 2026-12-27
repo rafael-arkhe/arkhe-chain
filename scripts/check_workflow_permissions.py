@@ -481,6 +481,14 @@ _SHA256_CHECK_RE = re.compile(r"\bsha256sum\b[^\n]*(?:-c\b|--check\b)")
 _LOCAL_SHELL_SCRIPT_RE = re.compile(
     r"""(?:^|[;&|(\s])(?:bash|sh)\s+["']?([A-Za-z0-9_./-]+\.sh)["']?"""
 )
+_DYNAMIC_LOCK_VAR_ASSIGN_RE = re.compile(
+    r"""(?:^|[;\s])(?:(?:local|export|declare|typeset|readonly)\s+(?:-[A-Za-z]+\s+)*)?"""
+    r"""([A-Za-z_][A-Za-z0-9_]*)\+?=\s*(?:\([^)]*(?:--locked|--frozen)[^)]*\)|[^\n;#]*(?:--locked|--frozen))"""
+)
+_SHELL_VAR_EXPANSION_RE = re.compile(
+    r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:[^}]*)\}|([A-Za-z_][A-Za-z0-9_]*))$"
+)
+_LOCK_FLAG_VAR_NAME_RE = re.compile(r"(?:lock|frozen)", re.IGNORECASE)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -669,6 +677,7 @@ class LockedInstallWorkflowRule:
     require_sha256_for_downloads: bool = True
     require_static_guard_step: bool = True
     inspect_referenced_shell_scripts: bool = True
+    forbid_conditional_lock_flag_expansion: bool = True
 
 
 DEFAULT_LOCKED_INSTALL_WORKFLOW_RULE = LockedInstallWorkflowRule()
@@ -1750,10 +1759,71 @@ def _extract_js_subcommand(
     return None, []
 
 
+def _extract_dynamic_lock_var_names(script: str) -> set[str]:
+    """Extrai nomes de variáveis/arrays shell atribuídos a `--locked`/`--frozen`."""
+    names: set[str] = set()
+    for raw_line in script.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        for match in _DYNAMIC_LOCK_VAR_ASSIGN_RE.finditer(stripped):
+            names.add(match.group(1))
+    return names
+
+
+def _find_conditional_lock_flag_tokens(
+    sub_args: list[str],
+    *,
+    required_flags: tuple[str, ...],
+    dynamic_lock_vars: set[str] | None = None,
+) -> list[str]:
+    """Identifica expansões condicionais/dinâmicas usadas no lugar de `--locked`/`--frozen` literal."""
+    known_vars = dynamic_lock_vars or set()
+    matched: list[str] = []
+    for tok in sub_args:
+        var_match = _SHELL_VAR_EXPANSION_RE.match(tok)
+        if not var_match:
+            continue
+        var_name = var_match.group(1) or var_match.group(2) or ""
+        if (
+            var_name in known_vars
+            or _LOCK_FLAG_VAR_NAME_RE.search(var_name)
+            or any(flag in tok for flag in required_flags)
+        ):
+            if tok not in matched:
+                matched.append(tok)
+    return matched
+
+
+def _format_missing_cargo_lock_error(
+    *,
+    context_label: str,
+    cargo_cmd: str,
+    sub_args: list[str],
+    rule: LockedInstallWorkflowRule,
+    dynamic_lock_vars: set[str] | None = None,
+) -> str:
+    required = " or ".join(rule.cargo_required_flags)
+    if rule.forbid_conditional_lock_flag_expansion:
+        dynamic_tokens = _find_conditional_lock_flag_tokens(
+            sub_args,
+            required_flags=rule.cargo_required_flags,
+            dynamic_lock_vars=dynamic_lock_vars,
+        )
+        if dynamic_tokens:
+            return (
+                f"FAIL_CLOSED: {context_label} invokes '{cargo_cmd}' with conditional/dynamic "
+                f"lock flag expansion ({', '.join(dynamic_tokens)}) instead of literal mandatory "
+                f"{required}"
+            )
+    return f"FAIL_CLOSED: {context_label} invokes '{cargo_cmd}' without {required}"
+
+
 def _audit_shell_command_tokens(
     tokens: list[str],
     rule: LockedInstallWorkflowRule,
     context_label: str,
+    dynamic_lock_vars: set[str] | None = None,
 ) -> list[str]:
     cmd = _strip_command_wrappers(tokens)
     if not cmd:
@@ -1781,15 +1851,25 @@ def _audit_shell_command_tokens(
             if sub_args and sub_args[0] == "build":
                 if not any(flag in sub_args for flag in rule.cargo_required_flags):
                     errors.append(
-                        f"FAIL_CLOSED: {context_label} invokes 'cargo prove build' without "
-                        f"{' or '.join(rule.cargo_required_flags)}"
+                        _format_missing_cargo_lock_error(
+                            context_label=context_label,
+                            cargo_cmd="cargo prove build",
+                            sub_args=sub_args[1:],
+                            rule=rule,
+                            dynamic_lock_vars=dynamic_lock_vars,
+                        )
                     )
             return errors
         if subcmd in rule.cargo_locked_subcommands:
             if not any(flag in sub_args for flag in rule.cargo_required_flags):
                 errors.append(
-                    f"FAIL_CLOSED: {context_label} invokes 'cargo {subcmd}' without "
-                    f"{' or '.join(rule.cargo_required_flags)}"
+                    _format_missing_cargo_lock_error(
+                        context_label=context_label,
+                        cargo_cmd=f"cargo {subcmd}",
+                        sub_args=sub_args,
+                        rule=rule,
+                        dynamic_lock_vars=dynamic_lock_vars,
+                    )
                 )
         return errors
 
@@ -1951,11 +2031,13 @@ def audit_locked_install_workflow(
                     )
                 )
 
+            step_dynamic_lock_vars = _extract_dynamic_lock_var_names(run_script)
             for cmd_tokens in _split_shell_commands(run_script):
                 for err in _audit_shell_command_tokens(
                     cmd_tokens,
                     rule=rule,
                     context_label=f"step '{step_name}'",
+                    dynamic_lock_vars=step_dynamic_lock_vars,
                 ):
                     violations.append(Violation(label, job_id, err))
 
@@ -1974,11 +2056,13 @@ def audit_locked_install_workflow(
                         )
                         continue
                     script_text = script_path.read_text(encoding="utf-8")
+                    script_dynamic_lock_vars = _extract_dynamic_lock_var_names(script_text)
                     for cmd_tokens in _split_shell_commands(script_text):
                         for err in _audit_shell_command_tokens(
                             cmd_tokens,
                             rule=rule,
                             context_label=f"referenced script '{rel_script}' (from step '{step_name}')",
+                            dynamic_lock_vars=script_dynamic_lock_vars,
                         ):
                             violations.append(Violation(label, job_id, err))
 

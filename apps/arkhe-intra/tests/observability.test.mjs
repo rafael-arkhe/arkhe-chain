@@ -18,7 +18,7 @@ test('observability uses bounded routes, histogram buckets and JSON without iden
 function isHealthProbeRoute(route) {
   const name = String(route?.name ?? '').trim().toLowerCase();
   const path = String(route?.path ?? '').trim().toLowerCase();
-  const healthPattern = /(^|[/_-])(healthz?|readyz?)([/_-]|$)/i;
+  const healthPattern = /(^|[/_-])(healthz?|readyz?|metrics)([/_-]|$)/i;
   return healthPattern.test(name) || healthPattern.test(path);
 }
 
@@ -84,6 +84,7 @@ function validateSloBudgetsParity(budgets, blueprints) {
     'arkhe-intra',
     'arkhe-custody',
     'arkhe_serving_gateway',
+    'aaca-evidence-api',
   ];
   const services = budgets.services ?? {};
   for (const svcName of requiredServices) {
@@ -168,8 +169,8 @@ test('scripts/load/slo-budgets.json mantém paridade estrita com docs/architectu
   relaxedService.services['arkhe-ask'].p99_ms = blueprints.connectors.mcp.sla.p99_ms + 50;
   assert.ok(validateSloBudgetsParity(relaxedService, blueprints).some((e) => e.includes('services.arkhe-ask.p99_ms')));
 
-  // Teste negativo: remover arkhe-custody ou arkhe_serving_gateway deve falhar fechado.
-  for (const criticalService of ['arkhe-custody', 'arkhe_serving_gateway']) {
+  // Teste negativo: remover arkhe-custody, arkhe_serving_gateway ou aaca-evidence-api deve falhar fechado.
+  for (const criticalService of ['arkhe-custody', 'arkhe_serving_gateway', 'aaca-evidence-api']) {
     const missingSvc = structuredClone(budgets);
     delete missingSvc.services[criticalService];
     assert.ok(
@@ -474,6 +475,9 @@ test('scripts/load/slo-budgets.json mantém aderência de requestBody e expected
     arkhe_serving_gateway: JSON.parse(
       readFileSync(new URL('../../../integrations/arkhe-python-runtime/openapi.json', import.meta.url), 'utf8'),
     ),
+    'aaca-evidence-api': JSON.parse(
+      readFileSync(new URL('../../../schemas/aaca/aaca-evidence-api.openapi.v1.json', import.meta.url), 'utf8'),
+    ),
   };
 
   for (const [serviceName, spec] of Object.entries(specs)) {
@@ -613,6 +617,50 @@ test('scripts/load/slo-budgets.json mantém aderência de requestBody e expected
   assert.equal(parsedServingPayload.model, 'arkhe-serving-slo-probe');
   assert.equal(typeof parsedServingPayload.prompt, 'string');
   assert.equal(parsedServingPayload.query, undefined);
+
+  // Execução VM de http-slo.k6.js: aaca-evidence-api exige EVIDENCE_SUBMIT_BODY_FILE em load e interpola headers.
+  assert.throws(
+    () => loadK6SloScript({ TARGET_SERVICE: 'aaca-evidence-api', PROFILE: 'load' }),
+    /FAIL_CLOSED[\s\S]*EVIDENCE_SUBMIT_BODY_FILE/,
+    'aaca-evidence-api em load sem EVIDENCE_SUBMIT_BODY_FILE deve falhar fechado',
+  );
+
+  const evidenceSmokeRun = loadK6SloScript({ TARGET_SERVICE: 'aaca-evidence-api', PROFILE: 'smoke' });
+  evidenceSmokeRun.runSloIteration();
+  assert.deepEqual(
+    evidenceSmokeRun.requests.map((req) => req.params.tags.route),
+    ['readyz', 'metrics'],
+    'smoke sem fixture assinada para aaca-evidence-api deve manter /readyz e /metrics ativos',
+  );
+
+  const evidenceSubmitRoute = budgets.services['aaca-evidence-api'].routes.find((r) => r.path === '/v1/evidences');
+  assert.ok(evidenceSubmitRoute, 'aaca-evidence-api deve definir rota /v1/evidences');
+  const signedEvidenceFixture = structuredClone(evidenceSubmitRoute.body_schema_example);
+  const evidenceLoadRun = loadK6SloScript(
+    {
+      TARGET_SERVICE: 'aaca-evidence-api',
+      PROFILE: 'load',
+      EVIDENCE_SUBMIT_BODY_FILE: '/tmp/aaca-evidence-signed.json',
+    },
+    null,
+    {
+      vu: 4,
+      iterStart: 0,
+      statusByRoute: { submit_evidence: 201 },
+      files: { '/tmp/aaca-evidence-signed.json': signedEvidenceFixture },
+    },
+  );
+  evidenceLoadRun.runSloIteration();
+  evidenceLoadRun.runSloIteration();
+  const evidenceReqs = evidenceLoadRun.requests.filter((r) => r.params.tags.route === 'submit_evidence');
+  assert.equal(evidenceReqs.length, 2);
+  assert.equal(evidenceReqs[0].params.headers['Idempotency-Key'], 'slo-evidence-4-0');
+  assert.equal(evidenceReqs[1].params.headers['Idempotency-Key'], 'slo-evidence-4-1');
+  assert.equal(evidenceReqs[0].params.headers['X-Arkhe-Tenant-ID'], 'slo-probe');
+  assert.ok(
+    evidenceLoadRun.checkResults.some((c) => c.label === 'aaca-evidence-api:submit_evidence status 201' && c.passed),
+    'check de aaca-evidence-api:submit_evidence deve validar status 201',
+  );
 });
 
 test('scripts/load/http-slo.k6.js falha fechado sem AUTH_TOKEN nos perfis load e stress quando há rotas requires_auth', () => {

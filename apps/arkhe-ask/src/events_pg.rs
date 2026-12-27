@@ -22,7 +22,7 @@ use futures_util::stream::{self, StreamExt};
 use rskafka::client::partition::{OffsetAt, PartitionClient};
 use sqlx::{PgConnection, PgPool};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -356,7 +356,9 @@ impl CustodyAnchorBatchColumns {
     }
 }
 
-enum BatchCandidate {
+/// Candidato classificado para commit em lote a partir do pré-carregamento de outbox e âncoras.
+#[derive(Debug, Clone)]
+pub enum BatchCandidate {
     AlreadyAnchored {
         envelope: EvidenceEnvelope,
     },
@@ -1178,73 +1180,6 @@ impl PgProofJournal {
         Ok(true)
     }
 
-    async fn prepare_batch_candidate(
-        &self,
-        event: VerifiedEvent,
-    ) -> Result<BatchCandidate, ConsumeRecordError> {
-        let value = serde_json::to_value(&event)
-            .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-
-        // Short read transaction: verify outbox admission and check existing anchor.
-        let mut tx = self
-            .pool
-            .begin_tenant(&event.proof.tenant_id)
-            .await
-            .map_err(ConsumeRecordError::Transient)?;
-        let expected: Option<(String, serde_json::Value)> =
-            sqlx::query_as("SELECT tenant_id,payload FROM ask_verified_outbox WHERE event_id=$1")
-                .bind(&event.event_id)
-                .fetch_optional(tx.conn())
-                .await
-                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-        if expected != Some((event.proof.tenant_id.clone(), value.clone())) {
-            return Err(ConsumeRecordError::Permanent {
-                reason: PoisonPillReason::UnadmittedEvent,
-                detail: "Kafka event is not admitted by the verified outbox".into(),
-            });
-        }
-
-        if let Some(ref cfg) = self.custody {
-            let already_anchored: Option<(serde_json::Value, serde_json::Value, Option<String>)> =
-                sqlx::query_as(
-                    "SELECT payload, envelope, policy_digest \
-                 FROM ask_proof_anchors WHERE event_id=$1",
-                )
-                .bind(&event.event_id)
-                .fetch_optional(tx.conn())
-                .await
-                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-            if let Some((stored_payload, stored_env, stored_policy)) = already_anchored {
-                let policy_hex = cfg.policy_digest.to_hex();
-                if stored_payload != value || stored_policy.as_deref() != Some(policy_hex.as_str())
-                {
-                    return Err(ConsumeRecordError::Permanent {
-                        reason: PoisonPillReason::AnchorCollision,
-                        detail: "anchor id collision".into(),
-                    });
-                }
-                let envelope: EvidenceEnvelope = serde_json::from_value(stored_env)
-                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                tx.commit().await.map_err(ConsumeRecordError::Transient)?;
-                return Ok(BatchCandidate::AlreadyAnchored { envelope });
-            }
-        }
-        tx.commit().await.map_err(ConsumeRecordError::Transient)?;
-
-        // Validate envelope construction early so invalid events quarantine cleanly.
-        event
-            .envelope_with_policy(self.custody.as_ref().map(|c| c.policy_digest))
-            .map_err(|e| ConsumeRecordError::Permanent {
-                reason: PoisonPillReason::InvalidEvent,
-                detail: e,
-            })?;
-
-        Ok(BatchCandidate::New {
-            event,
-            payload_json: value,
-        })
-    }
-
     async fn quarantine_and_advance_cursor(
         &self,
         entry: QuarantineRecord<'_>,
@@ -1513,11 +1448,13 @@ impl PgProofJournal {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn flush_pending_batch(
         &self,
         topic: &str,
         partition: i32,
         pending_batch: &mut Vec<PendingBatchEntry>,
+        prepared_lookup: &mut PreparedBatchLookup,
         current_offset: &mut i64,
         processed: &mut usize,
     ) -> Result<bool, ConsumeRecordError> {
@@ -1529,6 +1466,25 @@ impl PgProofJournal {
             .expect("non-empty pending_batch")
             .next_offset;
         let batch_len = pending_batch.len();
+        let mut already_count = 0usize;
+        let mut new_committed_meta = Vec::new();
+        for entry in pending_batch.iter() {
+            match &entry.candidate {
+                BatchCandidate::AlreadyAnchored { .. } => {
+                    already_count += 1;
+                }
+                BatchCandidate::New {
+                    event,
+                    payload_json,
+                } => {
+                    new_committed_meta.push((
+                        event.proof.tenant_id.clone(),
+                        event.event_id.clone(),
+                        payload_json.clone(),
+                    ));
+                }
+            }
+        }
         let committed = self
             .commit_batch_and_cursor(
                 topic,
@@ -1541,6 +1497,23 @@ impl PgProofJournal {
         pending_batch.clear();
         match committed {
             Some(envelopes) => {
+                let policy_hex = self.custody.as_ref().map(|cfg| cfg.policy_digest.to_hex());
+                if policy_hex.is_some() {
+                    for ((tenant_id, event_id, payload_json), envelope) in new_committed_meta
+                        .into_iter()
+                        .zip(envelopes.iter().skip(already_count))
+                    {
+                        if let Ok(env_json) = serde_json::to_value(envelope) {
+                            prepared_lookup.record_committed_anchor(
+                                &tenant_id,
+                                event_id,
+                                payload_json,
+                                env_json,
+                                policy_hex.clone(),
+                            );
+                        }
+                    }
+                }
                 for envelope in envelopes {
                     self.graph
                         .append_verified(envelope)
@@ -1644,91 +1617,95 @@ impl PgProofJournal {
             let records = prefetched.records;
             let high_watermark = prefetched.high_watermark;
 
-            let mut pending_batch: Vec<PendingBatchEntry> =
-                Vec::with_capacity(records.len().min(batch_cap));
+            let batch_records = &records[..records.len().min(batch_cap)];
+            let parsed_records: Vec<Result<VerifiedEvent, ConsumeRecordError>> =
+                batch_records.iter().map(parse_kafka_record).collect();
+            let policy_digest = self.custody.as_ref().map(|c| c.policy_digest);
+            let mut prepare_executor = PgPoolBatchPrepareExecutor(&self.pool);
+            let mut prepared_lookup = Self::preload_batch_lookup_refs_with_executor(
+                &mut prepare_executor,
+                parsed_records.iter().filter_map(|res| res.as_ref().ok()),
+                policy_digest.is_some(),
+            )
+            .await
+            .map_err(|err| match err {
+                ConsumeRecordError::Transient(msg)
+                | ConsumeRecordError::Permanent { detail: msg, .. } => msg,
+            })?;
+
+            let mut pending_batch: Vec<PendingBatchEntry> = Vec::with_capacity(batch_records.len());
             let mut seen_in_batch: HashMap<String, serde_json::Value> = HashMap::new();
             let mut cursor_contested = false;
 
-            let batch_records: Vec<(usize, i64, &rskafka::record::RecordAndOffset)> = records
-                .iter()
-                .take(batch_cap)
-                .enumerate()
-                .map(|(offset_index, record)| (offset_index, record.offset, record))
-                .collect();
-
-            let prepared_candidates = prepare_candidates_ordered(
-                batch_records,
-                self.batch_prepare_concurrency,
-                |record| async move {
-                    let prepared_res = match parse_kafka_record(record) {
-                        Ok(event) => {
-                            let context: HashMap<String, String> = record
-                                .record
-                                .headers
-                                .iter()
-                                .filter(|(k, v)| {
-                                    matches!(k.as_str(), "traceparent" | "tracestate")
-                                        && v.len() <= 512
-                                })
-                                .filter_map(|(k, v)| {
-                                    String::from_utf8(v.clone()).ok().map(|v| (k.clone(), v))
-                                })
-                                .collect();
-                            let consumer = tracing::info_span!(
-                                "arkhe.ask.proof.consume",
-                                otel.kind = "consumer",
-                                messaging.system = "kafka"
-                            );
-                            crate::telemetry::restore_parent(&consumer, &context);
-                            let anchor =
-                                tracing::info_span!(parent: &consumer, "arkhe.ask.proof.anchor");
-                            self.prepare_batch_candidate(event).instrument(anchor).await
-                        }
-                        Err(err) => Err(err),
-                    };
-                    (record, prepared_res)
-                },
-            )
-            .await?;
-
-            for prepared in prepared_candidates {
-                let (record, prepared_res) = prepared.outcome;
+            for (record, parsed_event) in batch_records.iter().zip(parsed_records) {
                 let next_offset = record
                     .offset
                     .checked_add(1)
                     .ok_or("Kafka offset overflow")?;
 
-                let candidate_res: Result<BatchCandidate, ConsumeRecordError> = match prepared_res {
-                    Ok(BatchCandidate::New {
-                        event,
-                        payload_json,
-                    }) => {
-                        if let Some(prev_payload) = seen_in_batch.get(&event.event_id) {
-                            if prev_payload != &payload_json {
-                                Err(ConsumeRecordError::Permanent {
-                                    reason: PoisonPillReason::AnchorCollision,
-                                    detail: "anchor id collision".into(),
-                                })
-                            } else {
-                                event
-                                    .envelope_with_policy(
-                                        self.custody.as_ref().map(|c| c.policy_digest),
-                                    )
-                                    .map(|envelope| BatchCandidate::AlreadyAnchored { envelope })
-                                    .map_err(|e| ConsumeRecordError::Permanent {
-                                        reason: PoisonPillReason::InvalidEvent,
-                                        detail: e,
-                                    })
-                            }
-                        } else {
-                            seen_in_batch.insert(event.event_id.clone(), payload_json.clone());
+                let candidate_res: Result<BatchCandidate, ConsumeRecordError> = match parsed_event {
+                    Ok(event) => {
+                        let context: HashMap<String, String> = record
+                            .record
+                            .headers
+                            .iter()
+                            .filter(|(k, v)| {
+                                matches!(k.as_str(), "traceparent" | "tracestate") && v.len() <= 512
+                            })
+                            .filter_map(|(k, v)| {
+                                String::from_utf8(v.clone()).ok().map(|v| (k.clone(), v))
+                            })
+                            .collect();
+                        let consumer = tracing::info_span!(
+                            "arkhe.ask.proof.consume",
+                            otel.kind = "consumer",
+                            messaging.system = "kafka"
+                        );
+                        crate::telemetry::restore_parent(&consumer, &context);
+                        let anchor =
+                            tracing::info_span!(parent: &consumer, "arkhe.ask.proof.anchor");
+                        let candidate = anchor.in_scope(|| {
+                            Self::prepare_batch_candidate_from_lookup(
+                                event,
+                                &prepared_lookup,
+                                policy_digest,
+                            )
+                        });
+                        match candidate {
                             Ok(BatchCandidate::New {
                                 event,
                                 payload_json,
-                            })
+                            }) => {
+                                if let Some(prev_payload) = seen_in_batch.get(&event.event_id) {
+                                    if prev_payload != &payload_json {
+                                        Err(ConsumeRecordError::Permanent {
+                                            reason: PoisonPillReason::AnchorCollision,
+                                            detail: "anchor id collision".into(),
+                                        })
+                                    } else {
+                                        event
+                                            .envelope_with_policy(policy_digest)
+                                            .map(|envelope| BatchCandidate::AlreadyAnchored {
+                                                envelope,
+                                            })
+                                            .map_err(|e| ConsumeRecordError::Permanent {
+                                                reason: PoisonPillReason::InvalidEvent,
+                                                detail: e,
+                                            })
+                                    }
+                                } else {
+                                    seen_in_batch
+                                        .insert(event.event_id.clone(), payload_json.clone());
+                                    Ok(BatchCandidate::New {
+                                        event,
+                                        payload_json,
+                                    })
+                                }
+                            }
+                            other => other,
                         }
                     }
-                    other => other,
+                    Err(err) => Err(err),
                 };
 
                 match candidate_res {
@@ -1745,6 +1722,7 @@ impl PgProofJournal {
                                 &bus.topic,
                                 partition_id,
                                 &mut pending_batch,
+                                &mut prepared_lookup,
                                 &mut current_offset,
                                 &mut total_processed,
                             )
@@ -1805,6 +1783,7 @@ impl PgProofJournal {
                         &bus.topic,
                         partition_id,
                         &mut pending_batch,
+                        &mut prepared_lookup,
                         &mut current_offset,
                         &mut total_processed,
                     )
@@ -1909,6 +1888,253 @@ impl ProofJournal for PgProofJournal {
         }
         tx.commit().await?;
         Ok(())
+    }
+}
+
+/// Consulta SQL vetorizada para pré-carregar admissão de eventos em `ask_verified_outbox` por tenant.
+pub const SELECT_OUTBOX_BATCH_SQL: &str =
+    "SELECT event_id, tenant_id, payload FROM ask_verified_outbox WHERE event_id = ANY($1::text[])";
+
+/// Consulta SQL vetorizada para pré-carregar âncoras existentes em `ask_proof_anchors` no modo custódia.
+pub const SELECT_PROOF_ANCHORS_BATCH_SQL: &str =
+    "SELECT event_id, payload, envelope, policy_digest \
+     FROM ask_proof_anchors WHERE event_id = ANY($1::text[])";
+
+/// Linha retornada pelo pré-carregamento em lote de `ask_verified_outbox`.
+pub type OutboxBatchLookupRow = (String, String, serde_json::Value);
+
+/// Linha retornada pelo pré-carregamento em lote de `ask_proof_anchors`.
+pub type ProofAnchorBatchLookupRow = (String, serde_json::Value, serde_json::Value, Option<String>);
+
+/// Cache em memória do pré-carregamento em lote de `ask_verified_outbox` e `ask_proof_anchors`,
+/// indexado por `(tenant_id, event_id)`.
+#[derive(Debug, Default, Clone)]
+pub struct PreparedBatchLookup {
+    outbox: HashMap<(String, String), (String, serde_json::Value)>,
+    anchors: HashMap<(String, String), (serde_json::Value, serde_json::Value, Option<String>)>,
+}
+
+impl PreparedBatchLookup {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert_outbox_rows(&mut self, tenant_id: &str, rows: Vec<OutboxBatchLookupRow>) {
+        for (event_id, row_tenant_id, payload) in rows {
+            self.outbox
+                .insert((tenant_id.to_owned(), event_id), (row_tenant_id, payload));
+        }
+    }
+
+    pub fn insert_anchor_rows(&mut self, tenant_id: &str, rows: Vec<ProofAnchorBatchLookupRow>) {
+        for (event_id, payload, envelope, policy_digest) in rows {
+            self.anchors.insert(
+                (tenant_id.to_owned(), event_id),
+                (payload, envelope, policy_digest),
+            );
+        }
+    }
+
+    pub fn record_committed_anchor(
+        &mut self,
+        tenant_id: &str,
+        event_id: String,
+        payload: serde_json::Value,
+        envelope: serde_json::Value,
+        policy_digest: Option<String>,
+    ) {
+        self.anchors.insert(
+            (tenant_id.to_owned(), event_id),
+            (payload, envelope, policy_digest),
+        );
+    }
+
+    pub fn get_outbox(
+        &self,
+        tenant_id: &str,
+        event_id: &str,
+    ) -> Option<&(String, serde_json::Value)> {
+        self.outbox
+            .get(&(tenant_id.to_owned(), event_id.to_owned()))
+    }
+
+    pub fn get_anchor(
+        &self,
+        tenant_id: &str,
+        event_id: &str,
+    ) -> Option<&(serde_json::Value, serde_json::Value, Option<String>)> {
+        self.anchors
+            .get(&(tenant_id.to_owned(), event_id.to_owned()))
+    }
+
+    pub fn outbox_len(&self) -> usize {
+        self.outbox.len()
+    }
+
+    pub fn anchors_len(&self) -> usize {
+        self.anchors.len()
+    }
+}
+
+/// Contrato de execução SQL para pré-carregamento em lote de admissão de outbox
+/// e âncoras existentes por tenant único via `WHERE event_id = ANY($1::text[])`.
+#[async_trait]
+pub trait BatchPrepareSqlExecutor: Send {
+    /// Executa o pré-carregamento para um único `tenant_id` em uma única transação RLS
+    /// (`begin_tenant`), disparando 1 query (`outbox_sql`) em modo simples ou 2 queries
+    /// (`outbox_sql` + `anchors_sql`) em modo custódia.
+    async fn fetch_tenant_prepare_batch(
+        &mut self,
+        tenant_id: &str,
+        outbox_sql: &'static str,
+        anchors_sql: Option<&'static str>,
+        event_ids: &[String],
+    ) -> Result<(Vec<OutboxBatchLookupRow>, Vec<ProofAnchorBatchLookupRow>), String>;
+}
+
+struct PgPoolBatchPrepareExecutor<'a>(&'a RlsPool);
+
+#[async_trait]
+impl BatchPrepareSqlExecutor for PgPoolBatchPrepareExecutor<'_> {
+    async fn fetch_tenant_prepare_batch(
+        &mut self,
+        tenant_id: &str,
+        outbox_sql: &'static str,
+        anchors_sql: Option<&'static str>,
+        event_ids: &[String],
+    ) -> Result<(Vec<OutboxBatchLookupRow>, Vec<ProofAnchorBatchLookupRow>), String> {
+        let mut tx = self.0.begin_tenant(tenant_id).await?;
+        let outbox_rows: Vec<OutboxBatchLookupRow> = sqlx::query_as(outbox_sql)
+            .bind(event_ids)
+            .fetch_all(tx.conn())
+            .await
+            .map_err(|e| e.to_string())?;
+        let anchor_rows: Vec<ProofAnchorBatchLookupRow> = if let Some(sql) = anchors_sql {
+            sqlx::query_as(sql)
+                .bind(event_ids)
+                .fetch_all(tx.conn())
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            Vec::new()
+        };
+        tx.commit().await?;
+        Ok((outbox_rows, anchor_rows))
+    }
+}
+
+impl PgProofJournal {
+    async fn preload_batch_lookup_refs_with_executor<'a>(
+        executor: &mut dyn BatchPrepareSqlExecutor,
+        events: impl IntoIterator<Item = &'a VerifiedEvent>,
+        include_anchors: bool,
+    ) -> Result<PreparedBatchLookup, ConsumeRecordError> {
+        let mut grouped: BTreeMap<&'a str, (Vec<String>, HashSet<&'a str>)> = BTreeMap::new();
+        for event in events {
+            let entry = grouped
+                .entry(event.proof.tenant_id.as_str())
+                .or_insert_with(|| (Vec::new(), HashSet::new()));
+            if entry.1.insert(event.event_id.as_str()) {
+                entry.0.push(event.event_id.clone());
+            }
+        }
+
+        let anchors_sql = include_anchors.then_some(SELECT_PROOF_ANCHORS_BATCH_SQL);
+        let mut lookup = PreparedBatchLookup::new();
+        for (tenant_id, (event_ids, _)) in grouped {
+            let (outbox_rows, anchor_rows) = executor
+                .fetch_tenant_prepare_batch(
+                    tenant_id,
+                    SELECT_OUTBOX_BATCH_SQL,
+                    anchors_sql,
+                    &event_ids,
+                )
+                .await
+                .map_err(ConsumeRecordError::Transient)?;
+            lookup.insert_outbox_rows(tenant_id, outbox_rows);
+            lookup.insert_anchor_rows(tenant_id, anchor_rows);
+        }
+        Ok(lookup)
+    }
+
+    /// Pré-carrega em lote registros de `ask_verified_outbox` (e `ask_proof_anchors` no modo
+    /// custódia) abrindo exatamente 1 transação `begin_tenant` por `tenant_id` único via `ANY($1)`.
+    pub async fn preload_batch_lookup_with_executor(
+        executor: &mut dyn BatchPrepareSqlExecutor,
+        events: &[VerifiedEvent],
+        include_anchors: bool,
+    ) -> Result<PreparedBatchLookup, ConsumeRecordError> {
+        Self::preload_batch_lookup_refs_with_executor(executor, events.iter(), include_anchors)
+            .await
+    }
+
+    /// Resolve um único candidato de lote em memória a partir do [`PreparedBatchLookup`],
+    /// preservando estritamente a semântica fail-closed (`UnadmittedEvent`, `AnchorCollision`,
+    /// `AlreadyAnchored`, `InvalidEvent`).
+    pub fn prepare_batch_candidate_from_lookup(
+        event: VerifiedEvent,
+        lookup: &PreparedBatchLookup,
+        policy_digest: Option<Digest32>,
+    ) -> Result<BatchCandidate, ConsumeRecordError> {
+        let value = serde_json::to_value(&event)
+            .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+
+        let expected = lookup.get_outbox(&event.proof.tenant_id, &event.event_id);
+        if expected.map(|(tenant_id, payload)| (tenant_id.as_str(), payload))
+            != Some((event.proof.tenant_id.as_str(), &value))
+        {
+            return Err(ConsumeRecordError::Permanent {
+                reason: PoisonPillReason::UnadmittedEvent,
+                detail: "Kafka event is not admitted by the verified outbox".into(),
+            });
+        }
+
+        if let Some(policy_digest) = policy_digest {
+            if let Some((stored_payload, stored_env, stored_policy)) =
+                lookup.get_anchor(&event.proof.tenant_id, &event.event_id)
+            {
+                let policy_hex = policy_digest.to_hex();
+                if stored_payload != &value || stored_policy.as_deref() != Some(policy_hex.as_str())
+                {
+                    return Err(ConsumeRecordError::Permanent {
+                        reason: PoisonPillReason::AnchorCollision,
+                        detail: "anchor id collision".into(),
+                    });
+                }
+                let envelope: EvidenceEnvelope = serde_json::from_value(stored_env.clone())
+                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                return Ok(BatchCandidate::AlreadyAnchored { envelope });
+            }
+        }
+
+        // Valida a construção do envelope antecipadamente para quarentena limpa de eventos inválidos.
+        event
+            .envelope_with_policy(policy_digest)
+            .map_err(|e| ConsumeRecordError::Permanent {
+                reason: PoisonPillReason::InvalidEvent,
+                detail: e,
+            })?;
+
+        Ok(BatchCandidate::New {
+            event,
+            payload_json: value,
+        })
+    }
+
+    /// Pré-carrega em lote por tenant único e classifica todos os eventos preservando a ordem
+    /// original dos registros Kafka.
+    pub async fn prepare_batch_candidates_with_executor(
+        executor: &mut dyn BatchPrepareSqlExecutor,
+        events: Vec<VerifiedEvent>,
+        policy_digest: Option<Digest32>,
+    ) -> Result<Vec<Result<BatchCandidate, ConsumeRecordError>>, ConsumeRecordError> {
+        let lookup =
+            Self::preload_batch_lookup_with_executor(executor, &events, policy_digest.is_some())
+                .await?;
+        Ok(events
+            .into_iter()
+            .map(|event| Self::prepare_batch_candidate_from_lookup(event, &lookup, policy_digest))
+            .collect())
     }
 }
 

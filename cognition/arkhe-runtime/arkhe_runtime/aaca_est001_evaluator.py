@@ -97,8 +97,11 @@ def _matches_adv_catalog_title(norm_label: str, norm_title: str) -> bool:
     return len(norm_label.split()) >= 2 and norm_title.startswith(f"{norm_label} ")
 
 
-def _parse_and_validate_sweep_adv(raw_adv: object) -> str:
-    """Valida sintaxe `ADV-XX` e compatibilidade semântica do rótulo contra `ADV_CATALOG`."""
+def _parse_and_validate_sweep_adv(
+    raw_adv: object,
+    sweep_evidence: Mapping[str, Any] | None = None,
+) -> str:
+    """Valida sintaxe `ADV-XX`, rótulo semântico e `target_module` contra `ADV_CATALOG`."""
     if not isinstance(raw_adv, str):
         raise AacaEst001Error(
             "sweep-evidence.json deve declarar campo adv válido.",
@@ -129,35 +132,52 @@ def _parse_and_validate_sweep_adv(raw_adv: object) -> str:
         )
 
     remainder = stripped[adv_match.end() :].strip()
-    if not remainder:
-        return adv_enum.value
-
-    paren_match = _ADV_PAREN_LABEL_RE.fullmatch(remainder)
-    delim_match = _ADV_DELIMITED_LABEL_RE.fullmatch(remainder) if paren_match is None else None
-    extracted_label = (
-        paren_match.group(1).strip()
-        if paren_match is not None
-        else (delim_match.group(1).strip() if delim_match is not None else "")
-    )
-    if not extracted_label:
-        raise AacaEst001Error(
-            f"Rótulo ADV malformado ou vazio em sweep-evidence.json para {adv_enum.value}: "
-            f"{raw_adv!r} (esperado: {catalog_entry.title!r}).",
-            reason_code=SWEEP_ADV_CATALOG_MISMATCH_REASON,
+    if remainder:
+        paren_match = _ADV_PAREN_LABEL_RE.fullmatch(remainder)
+        delim_match = (
+            _ADV_DELIMITED_LABEL_RE.fullmatch(remainder) if paren_match is None else None
         )
-
-    norm_label = _normalize_adv_label(extracted_label)
-    matching_ids = [
-        catalog_id
-        for catalog_id, entry in ADV_CATALOG.items()
-        if _matches_adv_catalog_title(norm_label, _normalize_adv_label(entry.title))
-    ]
-    if matching_ids != [adv_enum]:
-        raise AacaEst001Error(
-            f"Rótulo ADV incompatível com ADV_CATALOG[{adv_enum.value}] em sweep-evidence.json: "
-            f"{raw_adv!r} (esperado: {catalog_entry.title!r}).",
-            reason_code=SWEEP_ADV_CATALOG_MISMATCH_REASON,
+        extracted_label = (
+            paren_match.group(1).strip()
+            if paren_match is not None
+            else (delim_match.group(1).strip() if delim_match is not None else "")
         )
+        if not extracted_label:
+            raise AacaEst001Error(
+                f"Rótulo ADV malformado ou vazio em sweep-evidence.json para {adv_enum.value}: "
+                f"{raw_adv!r} (esperado: {catalog_entry.title!r}).",
+                reason_code=SWEEP_ADV_CATALOG_MISMATCH_REASON,
+            )
+
+        norm_label = _normalize_adv_label(extracted_label)
+        matching_ids = [
+            catalog_id
+            for catalog_id, entry in ADV_CATALOG.items()
+            if _matches_adv_catalog_title(norm_label, _normalize_adv_label(entry.title))
+        ]
+        if matching_ids != [adv_enum]:
+            raise AacaEst001Error(
+                f"Rótulo ADV incompatível com ADV_CATALOG[{adv_enum.value}] em sweep-evidence.json: "
+                f"{raw_adv!r} (esperado: {catalog_entry.title!r}).",
+                reason_code=SWEEP_ADV_CATALOG_MISMATCH_REASON,
+            )
+
+    if sweep_evidence is not None:
+        declared_target = (
+            sweep_evidence["target_module"]
+            if "target_module" in sweep_evidence
+            else sweep_evidence.get("targetModule")
+        )
+        if declared_target is not None:
+            if (
+                not isinstance(declared_target, str)
+                or declared_target.strip() != catalog_entry.target_module
+            ):
+                raise AacaEst001Error(
+                    f"target_module em sweep-evidence.json contradiz ADV_CATALOG[{adv_enum.value}]: "
+                    f"obtido {declared_target!r}, esperado {catalog_entry.target_module!r}.",
+                    reason_code="SWEEP_ADV_TARGET_MODULE_MISMATCH",
+                )
 
     return adv_enum.value
 
@@ -877,15 +897,26 @@ def ingest_governance_establishment_snapshot(
                 "sweep_evidence deve ser um mapeamento JSON válido.",
                 reason_code="INVALID_GOVERNANCE_SNAPSHOT",
             )
-        validated_adv_id = _parse_and_validate_sweep_adv(sweep_evidence.get("adv"))
-        adv_records.append(
-            EstAdvTestRecord(
-                adv_id=validated_adv_id,
-                status=_map_sweep_adv_status(sweep_evidence.get("status")),
-                artifact_digest=None,
-                notes=str(sweep_evidence.get("note", "")),
+        raw_adv = sweep_evidence.get("adv")
+        if raw_adv is not None:
+            validated_adv_id = _parse_and_validate_sweep_adv(raw_adv, sweep_evidence)
+            adv_records.append(
+                EstAdvTestRecord(
+                    adv_id=validated_adv_id,
+                    status=_map_sweep_adv_status(sweep_evidence.get("status")),
+                    artifact_digest=None,
+                    notes=str(sweep_evidence.get("note", "")),
+                )
             )
-        )
+        else:
+            raw_scope = sweep_evidence.get("sweepScope")
+            if raw_scope is None:
+                raw_scope = sweep_evidence.get("substrateScope")
+            if not isinstance(raw_scope, str) or not raw_scope.strip():
+                raise AacaEst001Error(
+                    "sweep-evidence.json deve declarar campo adv válido ou sweepScope de substrato não vazio.",
+                    reason_code="INVALID_SWEEP_ADV_ID",
+                )
 
     block_status = str(block0_assessments.get("blockStatus", "INCOMPLETE")).strip().upper()
     g0_reasons: list[str] = []

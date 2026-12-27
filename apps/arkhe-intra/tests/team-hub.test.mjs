@@ -25,6 +25,7 @@ const {
   extractInviteTokenFromHash,
   parseBulkInviteInput,
   formatIssuedInvitesBulkCopy,
+  resolveGovernanceAccessState,
 } = await import('../lib/client.ts');
 const {
   DEFAULT_TEAM_HUB_QUERY,
@@ -1188,4 +1189,43 @@ test('EquipePage synchronizes invitation filters with URL, 200ms debounce, Limpa
     status: 'all',
     page: 1,
   });
+});
+
+test('equipe page gates governance access via resolveGovernanceAccessState without false forbidden on /api/me error', () => {
+  assert.equal(resolveGovernanceAccessState({ isPending: true, error: null, data: undefined }), 'loading');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: new Error('503'), data: undefined }), 'session_error');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'author' } }), 'forbidden');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'owner' } }), 'ready');
+
+  const source = readFileSync(join(cwd, 'app/equipe/page.tsx'), 'utf8');
+  assert.match(
+    source,
+    /const\s+accessState\s*=\s*resolveGovernanceAccessState\(\s*user\s*\)/,
+    'EquipePage must derive accessState via resolveGovernanceAccessState(user)',
+  );
+  assert.equal(
+    /\bif\s*\(\s*user\.isPending\s*\)/.test(source),
+    false,
+    'EquipePage must not keep duplicated inline if (user.isPending) check',
+  );
+  assert.equal(
+    /\bif\s*\(\s*!isOwner\s*\)/.test(source),
+    false,
+    'EquipePage must not fall through /api/me error into inline if (!isOwner)',
+  );
+  assert.match(
+    source,
+    /if\s*\(\s*accessState\s*===\s*'loading'\s*\)\s*return\s*<LoadingCards\s*\/>/,
+    'EquipePage must render <LoadingCards /> when accessState === loading',
+  );
+  assert.match(
+    source,
+    /if\s*\(\s*accessState\s*===\s*'session_error'\s*\)[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError(?:\s|=\s*\{true\})[\s\S]*?error=\{user\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[\s\S]*?retryDisabled=\{user\.isFetching\}[\s\S]*?\/>/,
+    'EquipePage must render QueryPanelState with user.refetch() retry when accessState === session_error',
+  );
+  assert.match(
+    source,
+    /if\s*\(\s*accessState\s*===\s*'forbidden'\s*\)[\s\S]*?Esta área é restrita à governança\./,
+    'EquipePage must render governance restricted notice only when accessState === forbidden',
+  );
 });
