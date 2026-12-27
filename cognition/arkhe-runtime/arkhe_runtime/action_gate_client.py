@@ -48,6 +48,7 @@ from arkhe_runtime.episodic_memory import (
     EpisodicMemoryAdapter,
     TripwireEvent,
     _build_tripwire_event,
+    _IncrementalMmrAccumulator,
     compute_mmr_root,
     decode_receipt_anchored_log,
     evaluate_caution_without_stop,
@@ -4580,6 +4581,7 @@ class LocalActionGateSimulator:
         self.last_nonce: int = 0
         self.logs: list[dict[str, Any]] = []
         self._leaves: list[str] = []
+        self._mmr_accumulator = _IncrementalMmrAccumulator()
         self._latest_receipt_hash = ZERO_BYTES32_HEX
         self.human_escalation_tracker: HumanEscalationWindowTracker | None = (
             coerce_human_escalation_tracker(human_escalation_budget)
@@ -4634,6 +4636,12 @@ class LocalActionGateSimulator:
             if callable(checker) and bool(checker(self.model_id)):
                 return True
         return False
+
+    def _append_mmr_leaf(self, receipt_hash: str) -> tuple[int, str]:
+        """Anexa uma folha ao simulador e atualiza a raiz MMR de forma incremental O(log N)."""
+        self._leaves.append(receipt_hash)
+        self._mmr_accumulator.append(receipt_hash)
+        return len(self._leaves), self._mmr_accumulator.root_hex()
 
     def execute_with_bitllm_receipt(
         self,
