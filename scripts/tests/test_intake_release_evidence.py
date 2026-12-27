@@ -3,6 +3,7 @@ Windows & Podman evidence bundles, On-Prem staging vs production separation, and
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import re
@@ -763,6 +764,202 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
             text = (ROOT / isolated).read_text(encoding="utf-8")
             self.assertNotRegex(
                 text, r"(?m)^\s+pull_request(_target)?:", msg=f"{isolated} must not trigger on PRs"
+            )
+
+    def test_intake_builders_reject_duplicate_keys_nfc_collisions_and_nan(self) -> None:
+        """AACA/F0.1: builders/CLI de intake rejeitam chaves duplicadas, colisões NFC e NaN/Infinity, mais guarda AST."""
+        malicious_payloads = [
+            ("duplicate_key", '{"technical_preview":"OPEN","technical_preview":"CLOSED"}'),
+            ("nfc_collision", '{"caf\u00e9":1,"cafe\u0301":2}'),
+            ("nan_constant", '{"metric":NaN}'),
+            ("infinity_constant", '{"metric":Infinity}'),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            valid_obj_path = tmp / "valid_obj.json"
+            valid_obj_path.write_text('{"ok": true}', encoding="utf-8")
+            report_path = tmp / "gate0-report.md"
+            report_path.write_text(_valid_gate0_report(), encoding="utf-8")
+            out_path = tmp / "out.json"
+
+            for label, raw_json in malicious_payloads:
+                bad_path = tmp / f"bad_{label}.json"
+                bad_path.write_text(raw_json, encoding="utf-8")
+
+                with self.subTest(target="build_salesforce_bundle_from_validation", case=label):
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        intake.build_salesforce_bundle_from_validation(
+                            bad_path,
+                            commit_sha=COMMIT_SHA,
+                            ci_run_id="99887766",
+                            signer_identity="ci@example.org",
+                        )
+
+                with self.subTest(target="build_podman_bundle_from_report", case=label):
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        intake.build_podman_bundle_from_report(
+                            bad_path,
+                            release_tag="v0.2.0",
+                            commit_sha=COMMIT_SHA,
+                            ci_run_id="99887766",
+                            runner_os="ubuntu-24.04",
+                            podman_version="5.0.0",
+                            oci_runtime="crun",
+                            signer_identity="ci@example.org",
+                        )
+
+                with self.subTest(target="build_onprem_staging_bundle", case=label):
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        intake.build_onprem_staging_bundle(
+                            bad_path,
+                            target_commit_sha=COMMIT_SHA,
+                            target_host_id="staging-host-01",
+                            signer_identity="ci@example.org",
+                        )
+
+                with self.subTest(target="ingest_verified_bundle", case=label):
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        intake.ingest_verified_bundle(bad_path, root=tmp, sync_manifest=False)
+
+                with self.subTest(target="cli_build_m1_prereg", case=label):
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        intake.main(
+                            [
+                                "build-m1",
+                                "--report",
+                                str(report_path),
+                                "--prereg-manifest-ref",
+                                str(bad_path),
+                                "--trusted-base-manifest",
+                                str(valid_obj_path),
+                                "--signer-identity",
+                                "auditor@independent-lab.org",
+                                "--out",
+                                str(out_path),
+                            ]
+                        )
+
+                with self.subTest(target="cli_build_m1_tcb", case=label):
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        intake.main(
+                            [
+                                "build-m1",
+                                "--report",
+                                str(report_path),
+                                "--prereg-manifest-ref",
+                                str(valid_obj_path),
+                                "--trusted-base-manifest",
+                                str(bad_path),
+                                "--signer-identity",
+                                "auditor@independent-lab.org",
+                                "--out",
+                                str(out_path),
+                            ]
+                        )
+
+                with self.subTest(target="cli_build_m4_prereg", case=label):
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        intake.main(
+                            [
+                                "build-m4",
+                                "--invoice-id",
+                                "INV-2026-001",
+                                "--payer-organization",
+                                "Acme Corp",
+                                "--payment-reference",
+                                "PIX-001",
+                                "--settlement-adapter",
+                                "pix",
+                                "--settled-at-utc",
+                                "2026-12-12T10:00:00Z",
+                                "--production-receipt-id",
+                                "rcpt-001",
+                                "--trust-root-purpose",
+                                "commercial-ga",
+                                "--witness",
+                                "finance@acme.example",
+                                "--prereg-manifest-ref",
+                                str(bad_path),
+                                "--trusted-base-manifest",
+                                str(valid_obj_path),
+                                "--signer-identity",
+                                "auditor@independent-lab.org",
+                                "--out",
+                                str(out_path),
+                            ]
+                        )
+
+                with self.subTest(target="cli_build_m4_tcb", case=label):
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        intake.main(
+                            [
+                                "build-m4",
+                                "--invoice-id",
+                                "INV-2026-001",
+                                "--payer-organization",
+                                "Acme Corp",
+                                "--payment-reference",
+                                "PIX-001",
+                                "--settlement-adapter",
+                                "pix",
+                                "--settled-at-utc",
+                                "2026-12-12T10:00:00Z",
+                                "--production-receipt-id",
+                                "rcpt-001",
+                                "--trust-root-purpose",
+                                "commercial-ga",
+                                "--witness",
+                                "finance@acme.example",
+                                "--prereg-manifest-ref",
+                                str(valid_obj_path),
+                                "--trusted-base-manifest",
+                                str(bad_path),
+                                "--signer-identity",
+                                "auditor@independent-lab.org",
+                                "--out",
+                                str(out_path),
+                            ]
+                        )
+
+        # Guarda AST: garantir 0 chamadas nuas a json.loads / json.load nos dois scripts
+        for rel_script in (
+            "scripts/check_release_gates.py",
+            "scripts/intake_release_evidence.py",
+        ):
+            script_path = ROOT / rel_script
+            tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=rel_script)
+            bare_json_calls: list[str] = []
+            json_aliases: set[str] = {"json"}
+            direct_loader_names: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "json":
+                            json_aliases.add(alias.asname or alias.name)
+                elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                    for alias in node.names:
+                        if alias.name in {"load", "loads"}:
+                            direct_loader_names.add(alias.asname or alias.name)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr in {"load", "loads"}
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in json_aliases
+                ):
+                    bare_json_calls.append(
+                        f"{rel_script}:{node.lineno}:{func.value.id}.{func.attr}"
+                    )
+                elif isinstance(func, ast.Name) and func.id in direct_loader_names:
+                    bare_json_calls.append(f"{rel_script}:{node.lineno}:{func.id}")
+            self.assertEqual(
+                bare_json_calls,
+                [],
+                msg=f"Chamadas json.loads/json.load nuas proibidas por AACA/F0.1 em {rel_script}: {bare_json_calls}",
             )
 
 
