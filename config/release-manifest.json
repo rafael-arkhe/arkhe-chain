@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "22cb3e6f610b7d04605c2532eb961b3c6e1439c4f3e073b573ef6a089cbb5abd"
+    "manifest_content_sha256": "c408d3c4774ff1bb3795f13a1ade193e75c8b3bdf26b87577e8d99dd683a020e"
   },
   "interfaces": [
     {
@@ -36,8 +36,8 @@
           "id": "arkhe-provenance-mcp-cli-manifest",
           "path": "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
           "kind": "cargo-manifest",
-          "sha256": "82bfb616f3b9591f7335e59760a02a568fcc7c93addc833115b01b71f1b0eacb",
-          "size_bytes": 1540
+          "sha256": "2f017e679639819e286bc6b9d7071f4b573a4c039f7220e10af855be79c8dd81",
+          "size_bytes": 1461
         },
         {
           "id": "arkhe-pix-cli-manifest",
@@ -333,8 +333,8 @@
           "id": "provenance-mcp-crate",
           "path": "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
           "kind": "cargo-manifest",
-          "sha256": "82bfb616f3b9591f7335e59760a02a568fcc7c93addc833115b01b71f1b0eacb",
-          "size_bytes": 1540
+          "sha256": "2f017e679639819e286bc6b9d7071f4b573a4c039f7220e10af855be79c8dd81",
+          "size_bytes": 1461
         }
       ],
       "smoke_test": {

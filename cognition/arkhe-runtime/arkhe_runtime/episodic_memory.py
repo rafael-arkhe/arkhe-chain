@@ -239,13 +239,9 @@ def validate_state_recursion_guard(
         ) from exc
 
 
-def _reject_non_finite_json_constant(constant: str) -> Any:
-    """Rejeita constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) em modo fail-closed."""
-    raise json.JSONDecodeError(
-        f"FAIL_CLOSED:NON_FINITE_JSON_CONSTANT:{constant}",
-        constant,
-        0,
-    )
+def _reject_non_finite_json_constant(token: str) -> Any:
+    """Rejeita constantes JSON não finitas (`NaN`, `Infinity`, `-Infinity`) em modo fail-closed."""
+    raise json.JSONDecodeError(f"constante JSON não finita proibida: {token!r}", token, 0)
 
 
 def _loads_json_bounded(
@@ -254,7 +250,7 @@ def _loads_json_bounded(
     max_depth: int | None = None,
     context: str = "json",
 ) -> Any:
-    """Decodifica JSON com guarda fail-closed contra constantes não-finitas, `RecursionError`, ciclos e profundidade `> MAX_STATE_DEPTH`."""
+    """Decodifica JSON com guarda fail-closed contra constantes não finitas, `RecursionError`, ciclos e profundidade `> MAX_STATE_DEPTH`."""
     try:
         parsed = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
     except RecursionError as exc:
@@ -3369,9 +3365,9 @@ class EpisodicMemoryWormGraphAdapter:
         except SelfReferenceContinuityError:
             raise
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise PersistenceContinuityError(f"FAIL_CLOSED:PII_DECRYPT_INVALID_JSON:{exc}") from exc
+            raise PersistenceContinuityError(f"FAIL_CLOSED:PII_PAYLOAD_INVALID_JSON:{exc}") from exc
         if not isinstance(decoded, dict):
-            raise PersistenceContinuityError("FAIL_CLOSED:PII_DECRYPT_INVALID_SCHEMA")
+            raise PersistenceContinuityError("FAIL_CLOSED:PII_PAYLOAD_INVALID_SCHEMA")
         return dict(decoded)
 
     def apply_lgpd_tombstone(
@@ -3794,5 +3790,3 @@ class CrossInstanceContinuityProtocol(Protocol):
     ) -> WorkingMemorySnapshot:
         """Restaura snapshot cross-instância com validação fail-closed e rollback determinístico."""
         ...
-
-
