@@ -24,7 +24,7 @@ import {
   type BillingState,
   type User,
 } from '@/lib/types';
-import { LoadingCards, Notice, QueryPanelState } from '@/components/ui';
+import { CopyButton, LoadingCards, Notice, QueryPanelState } from '@/components/ui';
 import {
   MAX_BILLING_ALERT_THRESHOLDS,
   aggregateMonthlySeries,
@@ -35,6 +35,7 @@ import {
   createAlertRowDraft,
   filterInvoices,
   formatInvoicesCsv,
+  hasActiveInvoiceFilters,
   navigateToCheckoutUrl,
   openExternalPortalUrl,
   parseBillingViewQuery,
@@ -542,6 +543,11 @@ function FaturamentoPageContent() {
       }),
     [invoices, invoiceStatusFilter, invoiceSearchQuery],
   );
+
+  const invoiceFiltersActive = hasActiveInvoiceFilters({
+    status: invoiceStatusFilter,
+    query: invoiceSearchQuery,
+  });
 
   const replaceBillingUrl = useCallback(
     (nextState: {
@@ -1384,22 +1390,22 @@ function FaturamentoPageContent() {
                     <input
                       id="billing-invoice-search"
                       type="search"
+                      className="billing-invoice-search"
                       aria-label="Buscar fatura por ID ou período"
                       placeholder="ID ou período (ex.: 2026-03)"
                       value={invoiceSearchQuery}
                       onChange={e => setInvoiceSearchQuery(e.target.value)}
-                      style={{
-                        minHeight: 34,
-                        minWidth: 200,
-                        padding: '0 10px',
-                        border: '1px solid var(--arkhe-input-border)',
-                        borderRadius: 'var(--radius-lg, 8px)',
-                        background: 'var(--arkhe-surface-lowest)',
-                        color: 'var(--arkhe-on-surface)',
-                        fontSize: 13,
-                      }}
                     />
                   </div>
+                  {invoiceFiltersActive ? (
+                    <button
+                      type="button"
+                      className="billing-alert-add-btn"
+                      onClick={handleClearInvoiceFilters}
+                    >
+                      Limpar filtros
+                    </button>
+                  ) : null}
                 </div>
                 <div className="billing-header-actions">
                   <span
@@ -1463,7 +1469,20 @@ function FaturamentoPageContent() {
                         const safeHostedInvoiceUrl = sanitizeExternalHttpUrl(inv.hostedInvoiceUrl);
                         return (
                           <tr key={inv.id}>
-                            <td className="billing-mono">{inv.id}</td>
+                            <td className="billing-mono">
+                              <span className="billing-invoice-id-cell">
+                                <span>{inv.id}</span>
+                                <CopyButton
+                                  value={inv.id}
+                                  className="billing-invoice-copy-btn"
+                                  iconSize={13}
+                                  title={`Copiar ID da fatura ${inv.id}`}
+                                  ariaLabel={`Copiar ID da fatura ${inv.id}`}
+                                  copiedAnnouncement={`ID da fatura ${inv.id} copiado para a área de transferência.`}
+                                  failedAnnouncement="Não foi possível copiar o ID da fatura."
+                                />
+                              </span>
+                            </td>
                             <td>{formatPeriodLabel(inv.period)}</td>
                             <td>
                               <span className={`billing-pill ${badge.tone}`}>{badge.label}</span>

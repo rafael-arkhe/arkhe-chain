@@ -1063,3 +1063,79 @@ test('billing UI surface contracts: formatUiError nos fluxos de cobrança e look
     'alertRows.map não deve chamar alertValidation.duplicatePercents.includes(...) em O(A²)',
   );
 });
+
+test('billing UI surface contracts: inline clear filters and CopyButton per invoice ID', () => {
+  const page = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+  const billingCss = readFileSync(join(root, 'app/billing.css'), 'utf8');
+
+  // 1. Existing <input id="billing-invoice-search" type="search"> preserved without inline style
+  const searchInputMatch = page.match(/<input[\s\S]*?id="billing-invoice-search"[\s\S]*?\/>/);
+  assert.ok(
+    searchInputMatch,
+    'app/faturamento/page.tsx must preserve <input id="billing-invoice-search" type="search">',
+  );
+  assert.ok(
+    searchInputMatch[0].includes('type="search"'),
+    '#billing-invoice-search must keep type="search"',
+  );
+  assert.ok(
+    searchInputMatch[0].includes('className="billing-invoice-search"'),
+    '#billing-invoice-search must apply the CSS class billing-invoice-search',
+  );
+  assert.equal(
+    searchInputMatch[0].includes('style={{'),
+    false,
+    '#billing-invoice-search must not retain inline style={{ ... }}',
+  );
+  assert.ok(
+    billingCss.includes('.billing-invoice-search'),
+    'app/billing.css must define .billing-invoice-search',
+  );
+
+  // 2. Inline "Limpar filtros" button in the invoice toolbar gated by hasActiveInvoiceFilters
+  assert.match(
+    page,
+    /import\s*\{[^}]*\bhasActiveInvoiceFilters\b[^}]*\}\s*from\s*['"]@\/lib\/billing-view['"]/,
+    'app/faturamento/page.tsx must import hasActiveInvoiceFilters from @/lib/billing-view',
+  );
+  assert.ok(
+    page.includes('hasActiveInvoiceFilters('),
+    'app/faturamento/page.tsx must compute active invoice filter state via hasActiveInvoiceFilters',
+  );
+  const toolbarStart = page.indexOf('aria-label="Filtros e exportação de faturas"');
+  const emptyBranchStart = page.indexOf('filteredInvoices.length === 0 ? (');
+  assert.ok(
+    toolbarStart > 0 && emptyBranchStart > toolbarStart,
+    'invoice toolbar must precede the filteredInvoices empty state',
+  );
+  const toolbarSection = page.slice(toolbarStart, emptyBranchStart);
+  assert.ok(
+    toolbarSection.includes('Limpar filtros') &&
+      toolbarSection.includes('handleClearInvoiceFilters'),
+    'invoice toolbar must render an inline "Limpar filtros" button wired to handleClearInvoiceFilters',
+  );
+
+  // 3. CopyButton per invoice row for inv.id with pt-BR aria-label
+  assert.match(
+    page,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    'app/faturamento/page.tsx must import CopyButton from @/components/ui',
+  );
+  const rowsStart = page.indexOf('filteredInvoices.map(inv =>');
+  const rowsEnd = page.indexOf('</tbody>', rowsStart);
+  assert.ok(rowsStart > 0 && rowsEnd > rowsStart, 'invoices table must map over filteredInvoices');
+  const rowsSection = page.slice(rowsStart, rowsEnd);
+  assert.ok(
+    rowsSection.includes('<CopyButton') && rowsSection.includes('value={inv.id}'),
+    'each invoice row must render a CopyButton bound to value={inv.id}',
+  );
+  assert.ok(
+    rowsSection.includes('ariaLabel={`Copiar ID da fatura ${inv.id}`}'),
+    'each invoice CopyButton must expose aria-label="Copiar ID da fatura ${inv.id}"',
+  );
+  assert.ok(
+    billingCss.includes('.billing-invoice-id-cell') &&
+      billingCss.includes('.billing-invoice-copy-btn'),
+    'app/billing.css must style .billing-invoice-id-cell and .billing-invoice-copy-btn',
+  );
+});
