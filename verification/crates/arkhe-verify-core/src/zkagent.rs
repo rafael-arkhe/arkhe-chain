@@ -462,7 +462,48 @@ pub fn encode_zkagent_bytes(package: &ZkAgentPackage) -> Result<Vec<u8>, ZkAgent
     Ok(out)
 }
 
-/// Decodifica um envelope binário `.zkagent`, validando o limite de tamanho e o cabeçalho mágico.
+/// Chaves canônicas exatas aceitas em `afir_mmr.mmr_inclusion_proof` (`arkhe_mmr::InclusionProof`).
+const MMR_INCLUSION_PROOF_EXACT_KEYS: [&str; 5] = [
+    "profile",
+    "leaf_index",
+    "total_leaves",
+    "hashes",
+    "directions",
+];
+
+fn validate_mmr_inclusion_proof_exact_keys(raw: &serde_json::Value) -> Result<(), ZkAgentError> {
+    let proof_obj = raw
+        .get("afir_mmr")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|afir_mmr| afir_mmr.get("mmr_inclusion_proof"))
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| ZkAgentError::MalformedEnvelope {
+            reason: "FAIL_CLOSED: `afir_mmr.mmr_inclusion_proof` ausente ou inválido".to_string(),
+        })?;
+
+    for key in proof_obj.keys() {
+        if !MMR_INCLUSION_PROOF_EXACT_KEYS.contains(&key.as_str()) {
+            return Err(ZkAgentError::MalformedEnvelope {
+                reason: format!(
+                    "FAIL_CLOSED: campo desconhecido `{key}` em `afir_mmr.mmr_inclusion_proof`"
+                ),
+            });
+        }
+    }
+    for required in MMR_INCLUSION_PROOF_EXACT_KEYS {
+        if !proof_obj.contains_key(required) {
+            return Err(ZkAgentError::MalformedEnvelope {
+                reason: format!(
+                    "FAIL_CLOSED: campo obrigatório `{required}` ausente em `afir_mmr.mmr_inclusion_proof`"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Decodifica um envelope binário `.zkagent`, validando o limite de tamanho, o cabeçalho mágico
+/// e o conjunto exato de chaves de `afir_mmr.mmr_inclusion_proof`.
 pub fn decode_zkagent_bytes(bytes: &[u8]) -> Result<ZkAgentPackage, ZkAgentError> {
     if bytes.len() > ZKAGENT_ENVELOPE_MAX_BYTES {
         return Err(ZkAgentError::EnvelopeTooLarge {
@@ -473,11 +514,17 @@ pub fn decode_zkagent_bytes(bytes: &[u8]) -> Result<ZkAgentPackage, ZkAgentError
     if !bytes.starts_with(ZKAGENT_MAGIC) {
         return Err(ZkAgentError::InvalidMagic);
     }
-    serde_json::from_slice(&bytes[ZKAGENT_MAGIC.len()..]).map_err(|err| {
-        ZkAgentError::MalformedEnvelope {
+    let json_bytes = &bytes[ZKAGENT_MAGIC.len()..];
+    let raw: serde_json::Value =
+        serde_json::from_slice(json_bytes).map_err(|err| ZkAgentError::MalformedEnvelope {
             reason: format!("falha ao desserializar pacote `.zkagent`: {err}"),
-        }
-    })
+        })?;
+    let package: ZkAgentPackage =
+        serde_json::from_slice(json_bytes).map_err(|err| ZkAgentError::MalformedEnvelope {
+            reason: format!("falha ao desserializar pacote `.zkagent`: {err}"),
+        })?;
+    validate_mmr_inclusion_proof_exact_keys(&raw)?;
+    Ok(package)
 }
 
 fn validate_metadata_and_io(
@@ -982,6 +1029,7 @@ mod tests {
 
         assert_rejects_unknown_field(&metadata, "AgentExecutionMetadata");
         assert_rejects_unknown_field(&io_commitments, "AgentIoCommitments");
+        assert_rejects_unknown_field(&afir_mmr.afir_receipt, "AfirV2Receipt");
         assert_rejects_unknown_field(&afir_mmr, "AfirMmrBinding");
         assert_rejects_unknown_field(&afir_mmr.afir_receipt, "AfirV2Receipt");
         assert_rejects_unknown_field(&afir_mmr.mmr_inclusion_proof, "InclusionProof");
@@ -1005,6 +1053,7 @@ mod tests {
             Err(ZkAgentError::MalformedEnvelope { .. })
         ));
 
+        // Campo desconhecido em `afir_mmr.afir_receipt` deve ser rejeitado em `decode_zkagent_bytes`.
         let mut nested_afir_json =
             serde_json::to_value(&package).expect("serializar ZkAgentPackage");
         nested_afir_json["afir_mmr"]["afir_receipt"]
@@ -1019,6 +1068,7 @@ mod tests {
             Err(ZkAgentError::MalformedEnvelope { .. })
         ));
 
+        // Campo desconhecido em `afir_mmr.mmr_inclusion_proof` deve ser rejeitado em `decode_zkagent_bytes`.
         let mut nested_mmr_json =
             serde_json::to_value(&package).expect("serializar ZkAgentPackage");
         nested_mmr_json["afir_mmr"]["mmr_inclusion_proof"]

@@ -551,3 +551,45 @@ fn zkagent_rejects_invalid_magic_oversized_and_malformed_envelopes() {
         })
     );
 }
+
+#[test]
+fn zkagent_rejects_unknown_fields_in_afir_receipt_and_mmr_inclusion_proof() {
+    let (package, policy, verifier) = build_valid_fixture();
+
+    // 1. Campo extra em `afir_mmr.afir_receipt` deve falhar fechado via `deny_unknown_fields`.
+    let mut extra_afir_json = serde_json::to_value(&package).expect("serializar ZkAgentPackage");
+    extra_afir_json["afir_mmr"]["afir_receipt"]
+        .as_object_mut()
+        .expect("objeto afir_receipt")
+        .insert("campo_extra_afir".to_string(), serde_json::json!(true));
+    let mut wire_extra_afir = ZKAGENT_MAGIC.to_vec();
+    wire_extra_afir.extend_from_slice(&serde_json::to_vec(&extra_afir_json).expect("json bytes"));
+    assert!(matches!(
+        decode_zkagent_bytes(&wire_extra_afir),
+        Err(ZkAgentError::MalformedEnvelope { .. })
+    ));
+    assert!(matches!(
+        verifier.verify_bytes(&wire_extra_afir, &policy),
+        Err(ZkAgentError::MalformedEnvelope { .. })
+    ));
+
+    // 2. Campo extra em `afir_mmr.mmr_inclusion_proof` deve falhar fechado via guarda de chaves exatas.
+    let mut extra_mmr_json = serde_json::to_value(&package).expect("serializar ZkAgentPackage");
+    extra_mmr_json["afir_mmr"]["mmr_inclusion_proof"]
+        .as_object_mut()
+        .expect("objeto mmr_inclusion_proof")
+        .insert(
+            "campo_extra_mmr_proof".to_string(),
+            serde_json::json!("injetado"),
+        );
+    let mut wire_extra_mmr = ZKAGENT_MAGIC.to_vec();
+    wire_extra_mmr.extend_from_slice(&serde_json::to_vec(&extra_mmr_json).expect("json bytes"));
+    assert!(matches!(
+        decode_zkagent_bytes(&wire_extra_mmr),
+        Err(ZkAgentError::MalformedEnvelope { .. })
+    ));
+    assert!(matches!(
+        verifier.verify_bytes(&wire_extra_mmr, &policy),
+        Err(ZkAgentError::MalformedEnvelope { .. })
+    ));
+}
