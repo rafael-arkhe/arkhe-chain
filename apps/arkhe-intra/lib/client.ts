@@ -802,30 +802,55 @@ export const INTRA_RECOVERY_SHORTCUTS: readonly ArkheRecoveryShortcut[] = [
 
 export type ShellStatusBannerVerdict = 'PASS' | 'FAIL' | 'INCONCLUSIVE';
 
+export type ShellRekorBannerState =
+  | {
+      readonly kind: 'loading';
+      readonly label: 'Rekor: consultando…';
+    }
+  | {
+      readonly kind: 'error';
+      readonly label: 'Rekor indisponível';
+    }
+  | {
+      readonly kind: 'configured';
+      readonly label: 'Rekor configurado';
+    }
+  | {
+      readonly kind: 'not_configured';
+      readonly label: 'Rekor não configurado';
+    };
+
 export type ShellStatusBannerState =
   | {
       readonly kind: 'ready';
       readonly verdict: 'PASS' | 'FAIL';
       readonly summaryText: string;
       readonly liveMessage: string;
+      readonly rekorStatus: Extract<
+        ShellRekorBannerState,
+        { readonly kind: 'configured' | 'not_configured' }
+      >;
     }
   | {
       readonly kind: 'error';
       readonly verdict: 'INCONCLUSIVE';
       readonly summaryText: 'Falha ao consultar trilha local';
       readonly liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local';
+      readonly rekorStatus: Extract<ShellRekorBannerState, { readonly kind: 'error' }>;
     }
   | {
       readonly kind: 'loading';
       readonly verdict: 'INCONCLUSIVE';
       readonly summaryText: 'Consultando…';
       readonly liveMessage: 'Integridade da trilha local: Consultando…';
+      readonly rekorStatus: Extract<ShellRekorBannerState, { readonly kind: 'loading' }>;
     };
 
 export interface ShellStatusBannerInput {
   readonly data?: {
     readonly auditIntegrity: boolean;
     readonly counts: { readonly events: number };
+    readonly rekorConfigured?: boolean | null;
   } | null;
   readonly isError: boolean;
 }

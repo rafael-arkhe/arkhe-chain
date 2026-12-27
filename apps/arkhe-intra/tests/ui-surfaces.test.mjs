@@ -4692,6 +4692,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'PASS',
       summaryText: '42 eventos registrados',
       liveMessage: 'Integridade da trilha local: Aprovado · 42 eventos registrados',
+      rekorStatus: {
+        kind: 'not_configured',
+        label: 'Rekor não configurado',
+      },
     },
     'dashboard.data com auditIntegrity=true deve resolver estado ready/PASS',
   );
@@ -4705,6 +4709,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'FAIL',
       summaryText: '7 eventos registrados',
       liveMessage: 'Integridade da trilha local: Reprovado · 7 eventos registrados',
+      rekorStatus: {
+        kind: 'not_configured',
+        label: 'Rekor não configurado',
+      },
     },
     'dashboard.data com auditIntegrity=false deve resolver estado ready/FAIL',
   );
@@ -4718,6 +4726,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'INCONCLUSIVE',
       summaryText: 'Falha ao consultar trilha local',
       liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
+      rekorStatus: {
+        kind: 'error',
+        label: 'Rekor indisponível',
+      },
     },
     'dashboard.isError=true sem data deve resolver estado error/INCONCLUSIVE sem ficar preso em Consultando…',
   );
@@ -4731,6 +4743,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'INCONCLUSIVE',
       summaryText: 'Consultando…',
       liveMessage: 'Integridade da trilha local: Consultando…',
+      rekorStatus: {
+        kind: 'loading',
+        label: 'Rekor: consultando…',
+      },
     },
     'sem data e sem erro deve resolver estado loading/INCONCLUSIVE',
   );
@@ -5549,6 +5565,83 @@ test('Certificate normaliza query.error via formatUiError sem renderizar alerta 
     certSrc,
     /formatUiError\(\s*query\.error\s*,\s*'Não foi possível emitir o laudo\.'\s*\)/,
     'components/certificate.tsx deve normalizar query.error via formatUiError(query.error, fallback)',
+  );
+});
+
+test('Shell status-banner expõe estado estruturado de Rekor sem falso negativo', () => {
+  // 1. Contrato fechado de 4 estados em resolveShellStatusBannerState (O(1))
+  const loadingState = resolveShellStatusBannerState({
+    data: undefined,
+    isError: false,
+  });
+  assert.deepEqual(
+    loadingState.rekorStatus,
+    { kind: 'loading', label: 'Rekor: consultando…' },
+    'estado loading não deve emitir falso negativo "Rekor não configurado"',
+  );
+
+  const errorState = resolveShellStatusBannerState({
+    data: undefined,
+    isError: true,
+  });
+  assert.deepEqual(
+    errorState.rekorStatus,
+    { kind: 'error', label: 'Rekor indisponível' },
+    'estado error não deve emitir falso negativo "Rekor não configurado"',
+  );
+
+  const configuredState = resolveShellStatusBannerState({
+    data: { auditIntegrity: true, counts: { events: 18 }, rekorConfigured: true },
+    isError: false,
+  });
+  assert.deepEqual(
+    configuredState.rekorStatus,
+    { kind: 'configured', label: 'Rekor configurado' },
+    'estado ready com rekorConfigured=true deve resolver rekorStatus configured',
+  );
+
+  const notConfiguredState = resolveShellStatusBannerState({
+    data: { auditIntegrity: true, counts: { events: 18 }, rekorConfigured: false },
+    isError: false,
+  });
+  assert.deepEqual(
+    notConfiguredState.rekorStatus,
+    { kind: 'not_configured', label: 'Rekor não configurado' },
+    'estado ready com rekorConfigured=false deve resolver rekorStatus not_configured',
+  );
+
+  // 2. Contrato de tipos exportado em lib/client.ts
+  const clientSrc = readFileSync(join(root, 'lib/client.ts'), 'utf8');
+  assert.match(
+    clientSrc,
+    /export type ShellRekorBannerState\s*=[\s\S]*?kind:\s*'loading'[\s\S]*?kind:\s*'error'[\s\S]*?kind:\s*'configured'[\s\S]*?kind:\s*'not_configured'/,
+    'lib/client.ts deve exportar a união discriminada fechada ShellRekorBannerState com 4 estados',
+  );
+
+  // 3. Consumidor components/shell.tsx sem ternário legado e com aria-live restrito a error/ready
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.equal(
+    shellSrc.includes('dashboard.data?.rekorConfigured ?'),
+    false,
+    'components/shell.tsx não deve manter o ternário legado dashboard.data?.rekorConfigured ?',
+  );
+  assert.match(
+    shellSrc,
+    /<span\s+className="banner-secondary">[\s\S]*?<span[\s\S]*?className="banner-rekor-status"[\s\S]*?data-rekor-state=\{bannerState\.rekorStatus\.kind\}[\s\S]*?aria-live=\{bannerState\.kind === 'error' \|\| bannerState\.kind === 'ready' \? 'polite' : 'off'\}[\s\S]*?>[\s\S]*?\{bannerState\.rekorStatus\.label\}[\s\S]*?<\/span>[\s\S]*?Sem\s+atestação de tenant[\s\S]*?<\/span>/,
+    'components/shell.tsx deve renderizar bannerState.rekorStatus.label com indicador visual explícito e aria-live apenas na transição para error ou ready',
+  );
+
+  // 4. Reflow responsivo em 320px e estilos de estado no app/base.css
+  const baseCss = readFileSync(join(root, 'app/base.css'), 'utf8');
+  assert.match(
+    baseCss,
+    /\.status-banner\s*\{[^}]*flex-wrap:\s*wrap;/,
+    'app/base.css deve habilitar flex-wrap: wrap em .status-banner para reflow em 320px',
+  );
+  assert.match(
+    baseCss,
+    /\.banner-rekor-status\[data-rekor-state="loading"\][\s\S]*?\.banner-rekor-status\[data-rekor-state="error"\][\s\S]*?\.banner-rekor-status\[data-rekor-state="configured"\][\s\S]*?\.banner-rekor-status\[data-rekor-state="not_configured"\]/,
+    'app/base.css deve estilizar os 4 estados fechados de .banner-rekor-status',
   );
 });
 
