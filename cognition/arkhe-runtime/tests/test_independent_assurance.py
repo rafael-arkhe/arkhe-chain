@@ -9131,6 +9131,243 @@ def test_pretraining_promotion_gate_rejects_missing_or_empty_permutation_status_
         assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_tc0.reasons
 
 
+def test_arch_g2_blocks_low_threshold_duplicate_lengths_extra_acc_keys_nc1_unconfirmed_and_duplicate_problem_class() -> (
+    None
+):
+    """Testes consumidores fail-first ARCH-G2: bloqueia bypasses fail-open em threshold, lengths/chaves extras, NC1 sem falha confirmada e problem_class duplicado."""
+    from arkhe_runtime.arch_expressivity_bench import (
+        ARCH_G2_MIN_THRESHOLD,
+        ARCH_G2_REQUIRED_LENGTHS,
+        EXPRESSIVITY_CLASS_NC1,
+        PERMUTATION_STATUS_IN_CLASS,
+        REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY,
+        REASON_ARCH_G2_INVALID_REPORT,
+        ArchExpressivityBenchError,
+        NegativeBoundaryBenchmarkReport,
+        NegativeBoundaryCase,
+        PermutationCompositionReport,
+        PermutationCompositionSuite,
+        build_negative_boundary_report,
+        compose_s5_sequence,
+    )
+
+    assert ARCH_G2_MIN_THRESHOLD == 0.5
+
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    weights_sha256 = _hex64("7")
+
+    suite = PermutationCompositionSuite(
+        seed=20260412,
+        lengths=ARCH_G2_REQUIRED_LENGTHS,
+        instances_per_length=8,
+        threshold=0.95,
+    )
+    valid_s5_report = suite.evaluate(compose_s5_sequence)
+    assert valid_s5_report.passed is True
+
+    valid_neg_report = build_negative_boundary_report(
+        (
+            NegativeBoundaryCase(
+                problem_class="unbounded_halting_oracle",
+                theoretical_class_required="UNDECIDABLE",
+                observed_accuracy=0.0,
+                max_expected_accuracy=0.1,
+                confirmed_failure=True,
+            ),
+        ),
+        require_confirmed_failure=True,
+    )
+
+    base_nc1_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("a"),
+        isoflop_forecast_id="isoflop-fc-arch-g2-hardening",
+        f2_independent_eval_digest=_hex64("b"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("c"),
+        shard_report_digest=_hex64("5"),
+        mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("d"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("e"),
+        expressivity_class=EXPRESSIVITY_CLASS_NC1,
+        permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
+        permutation_composition_digest=valid_s5_report.report_digest,
+        negative_boundary_digest=valid_neg_report.report_digest,
+        generalization_hypothesis_digest=_hex64("8"),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("3"),
+        versioned_data_card_digest=_hex64("4"),
+        global_agi_validated=False,
+    )
+
+    # Controle positivo: NC1 válido com threshold >= ARCH_G2_MIN_THRESHOLD e fronteira negativa confirmada
+    dec_ok = gate.evaluate(
+        base_nc1_bundle,
+        expected_weights_sha256=weights_sha256,
+        permutation_composition_report=valid_s5_report,
+        negative_boundary_report=valid_neg_report,
+        now=NOW,
+    )
+    assert dec_ok.eligible is True
+
+    # 1. Bypass de threshold < ARCH_G2_MIN_THRESHOLD (ex.: threshold=0.0001, acc=0.001)
+    with pytest.raises(ArchExpressivityBenchError) as exc_suite_low_threshold:
+        PermutationCompositionSuite(seed=20260412, threshold=0.0001)
+    assert exc_suite_low_threshold.value.reason == REASON_ARCH_G2_INVALID_REPORT
+
+    low_threshold_draft = PermutationCompositionReport(
+        seed=20260412,
+        lengths=ARCH_G2_REQUIRED_LENGTHS,
+        accuracy_by_length={length: 0.001 for length in ARCH_G2_REQUIRED_LENGTHS},
+        threshold=0.0001,
+        passed=True,
+        declared_status=PERMUTATION_STATUS_IN_CLASS,
+        report_digest="0" * 64,
+    )
+    low_threshold_report = replace(
+        low_threshold_draft,
+        report_digest=low_threshold_draft.compute_digest(),
+    )
+    dec_low_threshold = gate.evaluate(
+        replace(
+            base_nc1_bundle,
+            permutation_composition_digest=low_threshold_report.report_digest,
+        ),
+        expected_weights_sha256=weights_sha256,
+        permutation_composition_report=low_threshold_report,
+        negative_boundary_report=valid_neg_report,
+        now=NOW,
+    )
+    assert dec_low_threshold.eligible is False
+    assert REASON_ARCH_G2_INVALID_REPORT in dec_low_threshold.reasons
+
+    # 2a. Bypass de lengths duplicados em PermutationCompositionReport
+    dup_lengths_draft = PermutationCompositionReport(
+        seed=20260412,
+        lengths=(4, 4, 8, 16, 32),
+        accuracy_by_length={4: 1.0, 8: 1.0, 16: 1.0, 32: 1.0},
+        threshold=0.95,
+        passed=True,
+        declared_status=PERMUTATION_STATUS_IN_CLASS,
+        report_digest="0" * 64,
+    )
+    dup_lengths_report = replace(
+        dup_lengths_draft,
+        report_digest=dup_lengths_draft.compute_digest(),
+    )
+    dec_dup_lengths = gate.evaluate(
+        replace(
+            base_nc1_bundle,
+            permutation_composition_digest=dup_lengths_report.report_digest,
+        ),
+        expected_weights_sha256=weights_sha256,
+        permutation_composition_report=dup_lengths_report,
+        negative_boundary_report=valid_neg_report,
+        now=NOW,
+    )
+    assert dec_dup_lengths.eligible is False
+    assert REASON_ARCH_G2_INVALID_REPORT in dec_dup_lengths.reasons
+
+    # 2b. Bypass de chave extra reprovada em accuracy_by_length (L=64: 0.0 fora de lengths)
+    extra_key_draft = PermutationCompositionReport(
+        seed=20260412,
+        lengths=ARCH_G2_REQUIRED_LENGTHS,
+        accuracy_by_length={4: 1.0, 8: 1.0, 16: 1.0, 32: 1.0, 64: 0.0},
+        threshold=0.95,
+        passed=True,
+        declared_status=PERMUTATION_STATUS_IN_CLASS,
+        report_digest="0" * 64,
+    )
+    extra_key_report = replace(
+        extra_key_draft,
+        report_digest=extra_key_draft.compute_digest(),
+    )
+    dec_extra_key = gate.evaluate(
+        replace(
+            base_nc1_bundle,
+            permutation_composition_digest=extra_key_report.report_digest,
+        ),
+        expected_weights_sha256=weights_sha256,
+        permutation_composition_report=extra_key_report,
+        negative_boundary_report=valid_neg_report,
+        now=NOW,
+    )
+    assert dec_extra_key.eligible is False
+    assert REASON_ARCH_G2_INVALID_REPORT in dec_extra_key.reasons
+
+    # 3. Bypass NC1 com NegativeBoundaryBenchmarkReport sem nenhum caso confirmed_failure=True
+    nc1_unconfirmed_draft = NegativeBoundaryBenchmarkReport(
+        cases=(
+            NegativeBoundaryCase(
+                problem_class="unbounded_halting_oracle",
+                theoretical_class_required="UNDECIDABLE",
+                observed_accuracy=0.99,
+                max_expected_accuracy=0.1,
+                confirmed_failure=False,
+            ),
+        ),
+        report_digest="0" * 64,
+    )
+    nc1_unconfirmed_report = replace(
+        nc1_unconfirmed_draft,
+        report_digest=nc1_unconfirmed_draft.compute_digest(),
+    )
+    dec_nc1_unconfirmed = gate.evaluate(
+        replace(
+            base_nc1_bundle,
+            negative_boundary_digest=nc1_unconfirmed_report.report_digest,
+        ),
+        expected_weights_sha256=weights_sha256,
+        permutation_composition_report=valid_s5_report,
+        negative_boundary_report=nc1_unconfirmed_report,
+        now=NOW,
+    )
+    assert dec_nc1_unconfirmed.eligible is False
+    assert REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY in dec_nc1_unconfirmed.reasons
+
+    # 4. Bypass de problem_class duplicado (normalizado com .strip().lower())
+    dup_problem_draft = NegativeBoundaryBenchmarkReport(
+        cases=(
+            NegativeBoundaryCase(
+                problem_class="Unbounded_Halting_Oracle",
+                theoretical_class_required="UNDECIDABLE",
+                observed_accuracy=0.0,
+                max_expected_accuracy=0.1,
+                confirmed_failure=True,
+            ),
+            NegativeBoundaryCase(
+                problem_class="  unbounded_halting_oracle  ",
+                theoretical_class_required="UNDECIDABLE",
+                observed_accuracy=0.0,
+                max_expected_accuracy=0.1,
+                confirmed_failure=True,
+            ),
+        ),
+        report_digest="0" * 64,
+    )
+    dup_problem_report = replace(
+        dup_problem_draft,
+        report_digest=dup_problem_draft.compute_digest(),
+    )
+    dec_dup_problem = gate.evaluate(
+        replace(
+            base_nc1_bundle,
+            negative_boundary_digest=dup_problem_report.report_digest,
+        ),
+        expected_weights_sha256=weights_sha256,
+        permutation_composition_report=valid_s5_report,
+        negative_boundary_report=dup_problem_report,
+        now=NOW,
+    )
+    assert dec_dup_problem.eligible is False
+    assert REASON_ARCH_G2_INVALID_REPORT in dec_dup_problem.reasons
+
+
 def test_arch_g1_digest_canonical_rejects_mutated_scratchpad_or_external_capabilities() -> None:
     """Teste consumidor ARCH-G1: mutação de scratchpad ou external_capabilities invalida arch_g1_digest no Gate e ModelRegistry."""
     import hashlib
