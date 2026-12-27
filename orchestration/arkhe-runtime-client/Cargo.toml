@@ -10,7 +10,7 @@ default = ["telemetry"]
 telemetry = ["dep:arkhe-telemetry"]
 
 [dependencies]
-arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-core = { path = "../../kernel/arkhe-core", features = ["egress"] }
 arkhe-telemetry = { path = "../arkhe-telemetry", optional = true }
 base64.workspace = true
 chrono.workspace = true

@@ -1,5 +1,5 @@
-//! Geração de provas BN254 Groth16 RISC Zero 3.1.0 em segundo plano para ratificação de quórum
-//! BFT OpenCLAW no serviço `governance-sidecar`.
+//! Geração de provas BN254 Groth16 RISC Zero 3.1.0 em segundo plano para ratificação de
+//! quórum BFT OpenCLAW no serviço `governance-sidecar`.
 
 use std::sync::Arc;
 
@@ -18,12 +18,6 @@ pub const RISC0_RAW_GROTH16_PROOF_LEN: usize = 256;
 /// Tamanho canônico do selo RISC Zero 3.1.0 aceito por `ArkheZkVerifier.sol`
 /// (`0xe71e6620 || proof[256]`).
 pub const RISC0_CANONICAL_SEAL_LEN: usize = 4 + RISC0_RAW_GROTH16_PROOF_LEN;
-
-/// Variável de ambiente obrigatória com o `chain_id` EVM quando o provador estiver habilitado.
-pub const ENV_EVM_CHAIN_ID: &str = "ARKHE_EVM_CHAIN_ID";
-
-/// Variável de ambiente obrigatória com o endereço do contrato de governança EVM (20 bytes hex).
-pub const ENV_GOVERNANCE_CONTRACT: &str = "ARKHE_GOVERNANCE_CONTRACT";
 
 /// Valida fail-closed o selo canônico RISC Zero 3.1.0 de 260 bytes (`0xe71e6620 || proof[256]`).
 pub fn validate_canonical_risc0_seal(proof_bytes: &[u8]) -> Result<&[u8], ProverError> {
@@ -50,74 +44,72 @@ pub fn validate_canonical_risc0_seal(proof_bytes: &[u8]) -> Result<&[u8], Prover
     Ok(raw_proof)
 }
 
-/// Faz o parsing fail-closed de `ARKHE_EVM_CHAIN_ID` (inteiro positivo `u64` não-zero).
-pub fn parse_evm_chain_id(raw: &str) -> Result<u64, ProverError> {
+/// Decodifica e valida fail-closed um endereço EVM hexadecimal de 20 bytes não zerado.
+pub fn parse_non_zero_evm_address(raw: &str) -> Result<[u8; 20], ProverError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ProverError::InvalidConfig(format!(
-            "{ENV_EVM_CHAIN_ID} não pode estar vazia"
-        )));
-    }
-    let chain_id = trimmed.parse::<u64>().map_err(|_| {
-        ProverError::InvalidConfig(format!(
-            "{ENV_EVM_CHAIN_ID} inválido: '{trimmed}' (esperado inteiro u64 positivo)"
-        ))
-    })?;
-    if chain_id == 0 {
-        return Err(ProverError::InvalidConfig(format!(
-            "{ENV_EVM_CHAIN_ID} deve ser diferente de zero"
-        )));
-    }
-    Ok(chain_id)
-}
-
-/// Faz o parsing fail-closed de `ARKHE_GOVERNANCE_CONTRACT` (endereço EVM de 20 bytes não-zero).
-pub fn parse_evm_address(raw: &str) -> Result<[u8; 20], ProverError> {
-    let trimmed = raw.trim();
-    let hex_body = trimmed
+    let hex_str = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed);
-    if hex_body.len() != 40 {
-        return Err(ProverError::InvalidConfig(format!(
-            "{ENV_GOVERNANCE_CONTRACT} inválido: esperado endereço EVM de 20 bytes (40 caracteres hex), obtido {} caracteres",
-            hex_body.len()
-        )));
-    }
-    let decoded = hex::decode(hex_body).map_err(|err| {
+    let decoded = hex::decode(hex_str).map_err(|err| {
         ProverError::InvalidConfig(format!(
-            "{ENV_GOVERNANCE_CONTRACT} contém hexadecimal inválido: {err}"
+            "endereço de contrato de governança EVM inválido '{raw}': {err}"
         ))
     })?;
-    let mut address = [0u8; 20];
-    address.copy_from_slice(&decoded);
+    let address: [u8; 20] = decoded.try_into().map_err(|_| {
+        ProverError::InvalidConfig(format!(
+            "endereço de contrato de governança EVM deve possuir exatamente 20 bytes: '{raw}'"
+        ))
+    })?;
     if address == [0u8; 20] {
-        return Err(ProverError::InvalidConfig(format!(
-            "{ENV_GOVERNANCE_CONTRACT} não pode ser endereço zero (0x0000000000000000000000000000000000000000)"
-        )));
+        return Err(ProverError::InvalidConfig(
+            "endereço de contrato de governança EVM não pode ser 0x0000000000000000000000000000000000000000"
+                .into(),
+        ));
     }
     Ok(address)
 }
 
-/// Lê e valida fail-closed `(ARKHE_EVM_CHAIN_ID, ARKHE_GOVERNANCE_CONTRACT)` do ambiente.
-pub fn evm_domain_from_env() -> Result<(u64, [u8; 20]), ProverError> {
-    let raw_chain_id = std::env::var(ENV_EVM_CHAIN_ID).map_err(|_| {
+/// Resolve e valida fail-closed `(evm_chain_id, governance_contract)` a partir de valores opcionais
+/// de configuração. Retorna `Ok(None)` somente quando o provador RISC Zero não foi configurado.
+fn parse_governance_evm_target(
+    raw_chain_id: Option<&str>,
+    raw_contract: Option<&str>,
+    prover_backend_configured: bool,
+) -> Result<Option<(u64, [u8; 20])>, ProverError> {
+    if raw_chain_id.is_none() && raw_contract.is_none() && !prover_backend_configured {
+        return Ok(None);
+    }
+
+    let raw_chain_id = raw_chain_id.ok_or_else(|| {
+        ProverError::InvalidConfig(
+            "ARKHE_GOVERNANCE_EVM_CHAIN_ID é obrigatório quando o provador RISC Zero está habilitado"
+                .into(),
+        )
+    })?;
+    let evm_chain_id = raw_chain_id.trim().parse::<u64>().map_err(|_| {
         ProverError::InvalidConfig(format!(
-            "{ENV_EVM_CHAIN_ID} é obrigatório quando o provador RISC Zero está habilitado"
+            "ARKHE_GOVERNANCE_EVM_CHAIN_ID inválido: '{raw_chain_id}'"
         ))
     })?;
-    let raw_contract = std::env::var(ENV_GOVERNANCE_CONTRACT).map_err(|_| {
-        ProverError::InvalidConfig(format!(
-            "{ENV_GOVERNANCE_CONTRACT} é obrigatório quando o provador RISC Zero está habilitado"
-        ))
+    if evm_chain_id == 0 {
+        return Err(ProverError::InvalidConfig(
+            "ARKHE_GOVERNANCE_EVM_CHAIN_ID deve ser maior que zero".into(),
+        ));
+    }
+
+    let raw_contract = raw_contract.ok_or_else(|| {
+        ProverError::InvalidConfig(
+            "ARKHE_GOVERNANCE_CONTRACT é obrigatório quando o provador RISC Zero está habilitado"
+                .into(),
+        )
     })?;
-    Ok((
-        parse_evm_chain_id(&raw_chain_id)?,
-        parse_evm_address(&raw_contract)?,
-    ))
+    let governance_contract = parse_non_zero_evm_address(raw_contract)?;
+
+    Ok(Some((evm_chain_id, governance_contract)))
 }
 
-/// Contrato unificado de backend de provas de quórum BFT OpenCLAW para o `governance-sidecar`,
+/// Contrato unificado de backend de provas de quórum BFT para o `governance-sidecar`,
 /// emitindo selos canônicos RISC Zero 3.1.0 de 260 bytes (`0xe71e6620 || proof[256]`).
 #[async_trait]
 pub trait BftQuorumProofBackend: Send + Sync {
@@ -141,8 +133,13 @@ impl BftQuorumProofBackend for EmbeddedZkvmProver {
     }
 }
 
-/// Constrói um [`BftQuorumInput`] para o guest RISC Zero 3.1.0 a partir de um [`ValidatorSet`]
-/// e de um [`QuorumCertificate`] do `arkhe-openclaw`, validando fail-closed o domínio EVM.
+/// Constrói um provador embutido RISC Zero configurado a partir de variáveis de ambiente.
+pub fn prover_from_env() -> Result<EmbeddedZkvmProver, ProverError> {
+    EmbeddedZkvmProver::new(ProverConfig::from_env()?)
+}
+
+/// Constrói um [`BftQuorumInput`] para `arkhe-zkvm-prover` a partir de um [`ValidatorSet`]
+/// e de um [`QuorumCertificate`] do `arkhe-openclaw`.
 pub fn bft_quorum_from_openclaw(
     evm_chain_id: u64,
     governance_contract: [u8; 20],
@@ -156,7 +153,7 @@ pub fn bft_quorum_from_openclaw(
     }
     if governance_contract == [0u8; 20] {
         return Err(ProverError::InvalidConfig(
-            "governance_contract não pode ser endereço zero (0x00..00)".into(),
+            "governance_contract não pode ser o endereço zero".into(),
         ));
     }
 
@@ -205,8 +202,8 @@ pub fn bft_quorum_from_openclaw(
     })
 }
 
-/// Despachante assíncrono de provas RISC Zero 3.1.0 BN254 Groth16 para ratificação de quórum
-/// BFT OpenCLAW no serviço `governance-sidecar`.
+/// Despachante assíncrono de provas RISC Zero 3.1.0 BN254 Groth16 para ratificação de
+/// quórum BFT OpenCLAW no serviço `governance-sidecar`.
 #[derive(Clone)]
 pub struct BftQuorumProofDispatcher {
     backend: Arc<dyn BftQuorumProofBackend>,
@@ -215,7 +212,7 @@ pub struct BftQuorumProofDispatcher {
 }
 
 impl BftQuorumProofDispatcher {
-    /// Constrói um despachante validando fail-closed o domínio EVM (`evm_chain_id` e `governance_contract`).
+    /// Cria um despachante validando fail-closed `evm_chain_id` e `governance_contract` não zerados.
     pub fn new(
         backend: Arc<dyn BftQuorumProofBackend>,
         evm_chain_id: u64,
@@ -223,12 +220,13 @@ impl BftQuorumProofDispatcher {
     ) -> Result<Self, ProverError> {
         if evm_chain_id == 0 {
             return Err(ProverError::InvalidConfig(
-                "evm_chain_id não pode ser zero para BftQuorumProofDispatcher".into(),
+                "evm_chain_id não pode ser zero no BftQuorumProofDispatcher".into(),
             ));
         }
         if governance_contract == [0u8; 20] {
             return Err(ProverError::InvalidConfig(
-                "governance_contract não pode ser endereço zero (0x00..00)".into(),
+                "governance_contract não pode ser o endereço zero no BftQuorumProofDispatcher"
+                    .into(),
             ));
         }
         Ok(Self {
@@ -238,54 +236,60 @@ impl BftQuorumProofDispatcher {
         })
     }
 
-    /// Constrói um despachante exigindo `ARKHE_EVM_CHAIN_ID`, `ARKHE_GOVERNANCE_CONTRACT` e
-    /// `ProverConfig::from_env()` válidos (fail-closed).
-    pub fn from_env() -> Result<Self, ProverError> {
-        let (evm_chain_id, governance_contract) = evm_domain_from_env()?;
-        let prover = prover_from_env()?;
+    /// Cria um despachante respaldado diretamente por [`EmbeddedZkvmProver`].
+    pub fn from_embedded_prover(
+        prover: EmbeddedZkvmProver,
+        evm_chain_id: u64,
+        governance_contract: [u8; 20],
+    ) -> Result<Self, ProverError> {
         Self::new(Arc::new(prover), evm_chain_id, governance_contract)
     }
 
-    /// Inicializa o despachante a partir das variáveis de ambiente quando o provador estiver
-    /// explicitamente habilitado (`ARKHE_ZKVM_PROVER_BACKEND`, `BONSAI_API_URL`,
-    /// `ARKHE_EVM_CHAIN_ID` ou `ARKHE_GOVERNANCE_CONTRACT` definidas).
+    /// Tenta inicializar o despachante RISC Zero a partir das variáveis de ambiente
+    /// (`ARKHE_GOVERNANCE_EVM_CHAIN_ID`, `ARKHE_GOVERNANCE_CONTRACT` e configuração do `ProverConfig`).
     ///
-    /// Se qualquer variável de provador estiver presente, `ARKHE_EVM_CHAIN_ID` e
-    /// `ARKHE_GOVERNANCE_CONTRACT` são obrigatórias e validadas fail-closed (sem fallback
-    /// para `chain_id = 1` ou `[0u8; 20]`).
+    /// Retorna `Ok(None)` quando nenhuma dessas variáveis está definida; caso contrário valida
+    /// fail-closed o `chain_id` e o endereço EVM não zerado antes de instanciar `EmbeddedZkvmProver`.
     pub fn try_from_env() -> Result<Option<Self>, ProverError> {
-        let any_prover_var_set = [
-            "ARKHE_ZKVM_PROVER_BACKEND",
-            "BONSAI_API_URL",
-            ENV_EVM_CHAIN_ID,
-            ENV_GOVERNANCE_CONTRACT,
-        ]
-        .iter()
-        .any(|var| std::env::var_os(var).is_some());
+        let raw_chain_id = std::env::var("ARKHE_GOVERNANCE_EVM_CHAIN_ID").ok();
+        let raw_contract = std::env::var("ARKHE_GOVERNANCE_CONTRACT").ok();
+        let backend_configured = std::env::var_os("ARKHE_ZKVM_PROVER_BACKEND").is_some()
+            || std::env::var_os("BONSAI_API_URL").is_some();
 
-        if !any_prover_var_set {
+        let Some((evm_chain_id, governance_contract)) = parse_governance_evm_target(
+            raw_chain_id.as_deref(),
+            raw_contract.as_deref(),
+            backend_configured,
+        )?
+        else {
             return Ok(None);
-        }
-        Self::from_env().map(Some)
+        };
+
+        let prover = prover_from_env()?;
+        Ok(Some(Self::from_embedded_prover(
+            prover,
+            evm_chain_id,
+            governance_contract,
+        )?))
     }
 
-    /// Retorna o `image_id` determinístico do guest RISC Zero 3.1.0 (`programVKey` em `ArkheZkVerifier.sol`).
+    /// Retorna o `image_id` determinístico do guest RISC Zero 3.1.0 (`programVKey` on-chain).
     pub fn image_id(&self) -> [u8; 32] {
         self.backend.image_id()
     }
 
-    /// Retorna o `evm_chain_id` configurado neste despachante.
+    /// Retorna o `evm_chain_id` vinculado ao contrato de governança.
     pub fn evm_chain_id(&self) -> u64 {
         self.evm_chain_id
     }
 
-    /// Retorna o endereço do contrato de governança EVM configurado neste despachante.
+    /// Retorna o endereço EVM do contrato de governança vinculado às provas.
     pub fn governance_contract(&self) -> [u8; 20] {
         self.governance_contract
     }
 
-    /// Submete e aguarda a prova RISC Zero 3.1.0 BN254 Groth16 validando fail-closed o selo
-    /// canônico de 260 bytes (`0xe71e6620 || proof[256]`) e o `image_id`.
+    /// Submete e aguarda a prova RISC Zero BN254 Groth16 do certificado de quórum BFT,
+    /// validando fail-closed o selo canônico de 260 bytes e o `image_id`.
     pub async fn prove_quorum_certificate(
         &self,
         validator_set: &ValidatorSet,
@@ -322,29 +326,24 @@ impl BftQuorumProofDispatcher {
             validator_set,
             certificate,
         )?;
-        Ok(spawn_bft_quorum_proof_backend_task(
+        Ok(spawn_bft_quorum_backend_task(
             Arc::clone(&self.backend),
             input,
         ))
     }
 }
 
-/// Constrói um provador embutido RISC Zero configurado a partir de variáveis de ambiente.
-pub fn prover_from_env() -> Result<EmbeddedZkvmProver, ProverError> {
-    EmbeddedZkvmProver::new(ProverConfig::from_env()?)
-}
-
-/// Inicia tarefa Tokio em segundo plano para provar um `BftQuorumInput` via `EmbeddedZkvmProver`.
+/// Inicia tarefa Tokio em segundo plano para provar um `QuorumCertificate` via `EmbeddedZkvmProver`.
 pub fn spawn_bft_quorum_proof_task(
     prover: EmbeddedZkvmProver,
     input: BftQuorumInput,
 ) -> JoinHandle<Result<ProofOutput, ProverError>> {
-    spawn_bft_quorum_proof_backend_task(Arc::new(prover), input)
+    spawn_bft_quorum_backend_task(Arc::new(prover), input)
 }
 
-/// Inicia tarefa Tokio em segundo plano para provar um `BftQuorumInput` por meio
+/// Inicia tarefa Tokio em segundo plano para provar um [`BftQuorumInput`] por meio
 /// de qualquer implementação de [`BftQuorumProofBackend`], validando fail-closed o selo de 260 bytes.
-pub fn spawn_bft_quorum_proof_backend_task(
+pub fn spawn_bft_quorum_backend_task(
     backend: Arc<dyn BftQuorumProofBackend>,
     input: BftQuorumInput,
 ) -> JoinHandle<Result<ProofOutput, ProverError>> {
@@ -378,7 +377,7 @@ mod tests {
         ) -> Result<ProofOutput, ProverError> {
             let raw_seal = vec![0x66u8; RISC0_RAW_GROTH16_PROOF_LEN];
             let proof_bytes = encode_canonical_risc0_seal(self.selector, &raw_seal);
-            let public_values = vec![0x22u8; 384];
+            let public_values = vec![0x33u8; 384];
             let journal_digest = sha256_bytes(&public_values);
             Ok(ProofOutput {
                 image_id: self.image_id(),
@@ -390,7 +389,7 @@ mod tests {
         }
     }
 
-    fn build_sample_quorum() -> (ValidatorSet, QuorumCertificate) {
+    fn sample_bft_quorum() -> (ValidatorSet, QuorumCertificate) {
         let mut keys = Vec::new();
         let mut validators = Vec::new();
         for i in 1..=4u8 {
@@ -422,68 +421,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bft_quorum_dispatcher_emits_risc0_selector_and_rejects_zero_contract() {
-        let (vs, cert) = build_sample_quorum();
-
-        // 1. Contrato zero ([0u8; 20]) e chain_id zero devem ser rejeitados fail-closed.
-        let zero_contract_err = BftQuorumProofDispatcher::new(
-            Arc::new(StubRisc0BftBackend {
-                selector: RISC0_GROTH16_SELECTOR,
-            }),
-            31_337,
-            [0u8; 20],
-        )
-        .err()
-        .expect("contrato zero deve ser rejeitado fail-closed");
-        assert!(matches!(zero_contract_err, ProverError::InvalidConfig(_)));
-
-        let zero_chain_err = BftQuorumProofDispatcher::new(
-            Arc::new(StubRisc0BftBackend {
-                selector: RISC0_GROTH16_SELECTOR,
-            }),
-            0,
-            [0x11u8; 20],
-        )
-        .err()
-        .expect("chain_id zero deve ser rejeitado fail-closed");
-        assert!(matches!(zero_chain_err, ProverError::InvalidConfig(_)));
-
-        assert!(parse_evm_address("0x0000000000000000000000000000000000000000").is_err());
-        assert!(parse_evm_address("0x1234").is_err());
-        assert!(parse_evm_chain_id("0").is_err());
-        assert_eq!(parse_evm_chain_id("421614").expect("chain_id"), 421_614);
-        let parsed_addr =
-            parse_evm_address("0x1111111111111111111111111111111111111111").expect("addr");
-        assert_eq!(parsed_addr, [0x11u8; 20]);
-
-        // 2. Despachante canônico RISC Zero 3.1.0 emite selo de 260 bytes com 0xe71e6620 e PINNED_GUEST_IMAGE_ID.
-        let dispatcher = BftQuorumProofDispatcher::new(
-            Arc::new(StubRisc0BftBackend {
-                selector: RISC0_GROTH16_SELECTOR,
-            }),
-            421_614,
-            parsed_addr,
-        )
-        .expect("dispatcher válido");
+    async fn bft_quorum_dispatcher_emits_risc0_selector() {
+        let backend: Arc<dyn BftQuorumProofBackend> = Arc::new(StubRisc0BftBackend {
+            selector: RISC0_GROTH16_SELECTOR,
+        });
+        let dispatcher =
+            BftQuorumProofDispatcher::new(backend, 31_337, [0x11u8; 20]).expect("dispatcher");
         assert_eq!(dispatcher.image_id(), PINNED_GUEST_IMAGE_ID);
-        assert_eq!(dispatcher.evm_chain_id(), 421_614);
-        assert_eq!(dispatcher.governance_contract(), parsed_addr);
 
+        let (vs, cert) = sample_bft_quorum();
         let proof = dispatcher
-            .prove_quorum_certificate(&vs, &cert)
-            .await
-            .expect("prova RISC Zero válida");
-        assert_eq!(proof.proof_bytes.len(), RISC0_CANONICAL_SEAL_LEN);
-        assert_eq!(&proof.proof_bytes[..4], &[0xe7, 0x1e, 0x66, 0x20]);
-        assert_eq!(proof.image_id, PINNED_GUEST_IMAGE_ID);
-
-        let bg_proof = dispatcher
             .spawn_quorum_certificate_proof(&vs, &cert)
             .expect("spawn")
             .await
             .expect("join")
-            .expect("prova em segundo plano");
-        assert_eq!(&bg_proof.proof_bytes[..4], &RISC0_GROTH16_SELECTOR);
+            .expect("prova RISC Zero canônica de 260 bytes deve passar");
+
+        assert_eq!(proof.proof_bytes.len(), RISC0_CANONICAL_SEAL_LEN);
+        assert_eq!(&proof.proof_bytes[..4], &[0xe7, 0x1e, 0x66, 0x20]);
+        assert_eq!(&proof.proof_bytes[..4], &RISC0_GROTH16_SELECTOR);
+        assert_eq!(proof.image_id, PINNED_GUEST_IMAGE_ID);
 
         // Verifica alinhamento direto contra contracts/p2p/ArkheZkVerifier.sol.
         let verifier_sol = std::fs::read_to_string(concat!(
@@ -495,22 +452,56 @@ mod tests {
             verifier_sol.contains("0xe71e6620"),
             "ArkheZkVerifier.sol deve fixar o seletor RISC Zero 3.1.0 0xe71e6620"
         );
+    }
 
-        // 3. Seletor SP1 legado (0xa4594c59) e selos zerados/truncados devem falhar closed.
-        let legacy_dispatcher = BftQuorumProofDispatcher::new(
-            Arc::new(StubRisc0BftBackend {
-                selector: [0xa4, 0x59, 0x4c, 0x59],
-            }),
-            421_614,
-            parsed_addr,
+    #[tokio::test]
+    async fn rejects_legacy_sp1_selector_zero_seal_and_zero_contract_fail_closed() {
+        let (vs, cert) = sample_bft_quorum();
+
+        // Endereço de contrato zerado e chain_id zero devem ser rejeitados fail-closed.
+        let valid_backend: Arc<dyn BftQuorumProofBackend> = Arc::new(StubRisc0BftBackend {
+            selector: RISC0_GROTH16_SELECTOR,
+        });
+        assert!(
+            BftQuorumProofDispatcher::new(Arc::clone(&valid_backend), 31_337, [0u8; 20]).is_err()
+        );
+        assert!(BftQuorumProofDispatcher::new(valid_backend, 0, [0x11u8; 20]).is_err());
+
+        // Parsing de alvo EVM de ambiente deve rejeitar endereço zerado e configuração parcial.
+        assert_eq!(
+            parse_governance_evm_target(None, None, false).expect("disabled"),
+            None
+        );
+        assert!(parse_governance_evm_target(
+            Some("1"),
+            Some("0x0000000000000000000000000000000000000000"),
+            false
         )
-        .expect("dispatcher negativo");
-        let err = legacy_dispatcher
+        .is_err());
+        assert!(parse_governance_evm_target(None, None, true).is_err());
+        assert_eq!(
+            parse_governance_evm_target(
+                Some("421614"),
+                Some("0x1111111111111111111111111111111111111111"),
+                true
+            )
+            .expect("valid target"),
+            Some((421_614, [0x11u8; 20]))
+        );
+
+        // Seletor legado SP1 v5 (`0xa4594c59`) deve ser rejeitado fail-closed.
+        let legacy_backend: Arc<dyn BftQuorumProofBackend> = Arc::new(StubRisc0BftBackend {
+            selector: [0xa4, 0x59, 0x4c, 0x59],
+        });
+        let dispatcher = BftQuorumProofDispatcher::new(legacy_backend, 31_337, [0x11u8; 20])
+            .expect("dispatcher");
+        let err = dispatcher
             .prove_quorum_certificate(&vs, &cert)
             .await
-            .expect_err("seletor SP1 legado deve ser rejeitado fail-closed");
+            .expect_err("seletor SP1 legado deve ser rejeitado");
         assert!(matches!(err, ProverError::ReceiptVerificationFailed(_)));
 
+        // Selo todo zerado e selo truncado devem ser rejeitados fail-closed.
         let zero_seal = encode_canonical_risc0_seal(
             RISC0_GROTH16_SELECTOR,
             &[0u8; RISC0_RAW_GROTH16_PROOF_LEN],

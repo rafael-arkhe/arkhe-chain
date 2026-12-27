@@ -44,7 +44,7 @@ pub fn validate_canonical_risc0_seal(proof_bytes: &[u8]) -> Result<&[u8], Prover
     Ok(raw_proof)
 }
 
-/// Contrato unificado de backend de provas de atestação de inferência para o `omninode`,
+/// Contrato unificado de backend de provas de inferência para o `omninode`,
 /// emitindo selos canônicos RISC Zero 3.1.0 de 260 bytes (`0xe71e6620 || proof[256]`).
 #[async_trait]
 pub trait InferenceProofBackend: Send + Sync {
@@ -74,8 +74,13 @@ impl InferenceProofBackend for EmbeddedZkvmProver {
     }
 }
 
-/// Constrói um [`InferenceClaimInput`] para o guest RISC Zero 3.1.0 a partir de um
-/// [`RoutedInferenceEnvelope`] já validado pelo `SemanticInferenceRouter`.
+/// Constrói um provador embutido RISC Zero configurado a partir de variáveis de ambiente.
+pub fn prover_from_env() -> Result<EmbeddedZkvmProver, ProverError> {
+    EmbeddedZkvmProver::new(ProverConfig::from_env()?)
+}
+
+/// Converte um [`RoutedInferenceEnvelope`] validado pelo `SemanticInferenceRouter`
+/// em [`InferenceClaimInput`] para `arkhe-zkvm-prover`.
 pub fn inference_claim_from_envelope(
     chain_id: u64,
     verifying_contract: [u8; 20],
@@ -89,7 +94,7 @@ pub fn inference_claim_from_envelope(
     }
     if verifying_contract == [0u8; 20] {
         return Err(ProverError::InvalidConfig(
-            "verifying_contract não pode ser endereço zero (0x00..00)".into(),
+            "verifying_contract não pode ser o endereço zero".into(),
         ));
     }
 
@@ -116,19 +121,18 @@ pub fn inference_claim_from_envelope(
         }
         (ProvenanceRoute::TeeAccelerated, VerifiedProofArtifact::Tee(_)) => {
             Err(ProverError::InvalidConfig(
-                "cotação Intel TDX DCAP completa e colateral estruturado são obrigatórios para TeeAccelerated"
-                    .into(),
+                "rota TeeAccelerated exige cotação Intel TDX DCAP completa e colateral".into(),
             ))
         }
         (ProvenanceRoute::ZkmlCertified, VerifiedProofArtifact::Zkml(_))
         | (ProvenanceRoute::DualTeeZkml, VerifiedProofArtifact::DualTeeZkml { .. }) => {
             Err(ProverError::InvalidConfig(
-                "chave de verificação fixada e compromisso de entradas públicas são obrigatórios para ZkmlCertified"
+                "rota ZKML exige chave de verificação fixada e compromisso vinculado à cadeia"
                     .into(),
             ))
         }
         _ => Err(ProverError::InvalidConfig(
-            "rota de proveniência de inferência incompatível com o artefato verificado".into(),
+            "combinação inválida ou não suportada de rota de proveniência e artefato".into(),
         )),
     }
 }
@@ -143,7 +147,7 @@ pub struct InferenceProofDispatcher {
 }
 
 impl InferenceProofDispatcher {
-    /// Constrói um despachante validando fail-closed o domínio EVM (`chain_id` e `verifying_contract`).
+    /// Cria um despachante validando fail-closed `chain_id` e `verifying_contract` não zerados.
     pub fn new(
         backend: Arc<dyn InferenceProofBackend>,
         chain_id: u64,
@@ -151,12 +155,13 @@ impl InferenceProofDispatcher {
     ) -> Result<Self, ProverError> {
         if chain_id == 0 {
             return Err(ProverError::InvalidConfig(
-                "chain_id não pode ser zero para InferenceProofDispatcher".into(),
+                "chain_id não pode ser zero no InferenceProofDispatcher".into(),
             ));
         }
         if verifying_contract == [0u8; 20] {
             return Err(ProverError::InvalidConfig(
-                "verifying_contract não pode ser endereço zero (0x00..00)".into(),
+                "verifying_contract não pode ser o endereço zero no InferenceProofDispatcher"
+                    .into(),
             ));
         }
         Ok(Self {
@@ -166,13 +171,22 @@ impl InferenceProofDispatcher {
         })
     }
 
-    /// Constrói um despachante usando [`EmbeddedZkvmProver`] configurado por variáveis de ambiente.
-    pub fn from_env(chain_id: u64, verifying_contract: [u8; 20]) -> Result<Self, ProverError> {
-        let prover = prover_from_env()?;
+    /// Cria um despachante respaldado diretamente por [`EmbeddedZkvmProver`].
+    pub fn from_embedded_prover(
+        prover: EmbeddedZkvmProver,
+        chain_id: u64,
+        verifying_contract: [u8; 20],
+    ) -> Result<Self, ProverError> {
         Self::new(Arc::new(prover), chain_id, verifying_contract)
     }
 
-    /// Retorna o `image_id` determinístico do guest RISC Zero 3.1.0 (`programVKey` em `ArkheZkVerifier.sol`).
+    /// Inicializa um despachante RISC Zero a partir das variáveis de ambiente.
+    pub fn from_env(chain_id: u64, verifying_contract: [u8; 20]) -> Result<Self, ProverError> {
+        let prover = prover_from_env()?;
+        Self::from_embedded_prover(prover, chain_id, verifying_contract)
+    }
+
+    /// Retorna o `image_id` determinístico do guest RISC Zero 3.1.0 (`programVKey` on-chain).
     pub fn image_id(&self) -> [u8; 32] {
         self.backend.image_id()
     }
@@ -187,20 +201,20 @@ impl InferenceProofDispatcher {
         self.verifying_contract
     }
 
-    /// Submete e aguarda a prova RISC Zero 3.1.0 BN254 Groth16 validando fail-closed o selo
-    /// canônico de 260 bytes (`0xe71e6620 || proof[256]`) e o `image_id`.
+    /// Submete e aguarda a prova RISC Zero BN254 Groth16 da atestação de inferência,
+    /// validando fail-closed o selo canônico de 260 bytes e o `image_id`.
     pub async fn prove_routed_inference(
         &self,
         envelope: &RoutedInferenceEnvelope,
         model_weights_cid: &str,
     ) -> Result<ProofOutput, ProverError> {
-        let claim = inference_claim_from_envelope(
+        let input = inference_claim_from_envelope(
             self.chain_id,
             self.verifying_contract,
             envelope,
             model_weights_cid,
         )?;
-        let output = self.backend.prove_inference_claim(claim).await?;
+        let output = self.backend.prove_inference_claim(input).await?;
         validate_canonical_risc0_seal(&output.proof_bytes)?;
         let expected_image_id = self.backend.image_id();
         if output.image_id != expected_image_id {
@@ -219,35 +233,30 @@ impl InferenceProofDispatcher {
         envelope: &RoutedInferenceEnvelope,
         model_weights_cid: &str,
     ) -> Result<JoinHandle<Result<ProofOutput, ProverError>>, ProverError> {
-        let claim = inference_claim_from_envelope(
+        let input = inference_claim_from_envelope(
             self.chain_id,
             self.verifying_contract,
             envelope,
             model_weights_cid,
         )?;
-        Ok(spawn_inference_claim_proof_backend_task(
+        Ok(spawn_inference_claim_backend_task(
             Arc::clone(&self.backend),
-            claim,
+            input,
         ))
     }
 }
 
-/// Constrói um provador embutido RISC Zero configurado a partir de variáveis de ambiente.
-pub fn prover_from_env() -> Result<EmbeddedZkvmProver, ProverError> {
-    EmbeddedZkvmProver::new(ProverConfig::from_env()?)
-}
-
-/// Inicia tarefa Tokio em segundo plano para provar um `InferenceClaimInput` via `EmbeddedZkvmProver`.
+/// Inicia tarefa Tokio em segundo plano para provar uma reivindicação de inferência via `EmbeddedZkvmProver`.
 pub fn spawn_inference_claim_proof_task(
     prover: EmbeddedZkvmProver,
     input: InferenceClaimInput,
 ) -> JoinHandle<Result<ProofOutput, ProverError>> {
-    spawn_inference_claim_proof_backend_task(Arc::new(prover), input)
+    spawn_inference_claim_backend_task(Arc::new(prover), input)
 }
 
-/// Inicia tarefa Tokio em segundo plano para provar um `InferenceClaimInput` por meio
+/// Inicia tarefa Tokio em segundo plano para provar um [`InferenceClaimInput`] por meio
 /// de qualquer implementação de [`InferenceProofBackend`], validando fail-closed o selo de 260 bytes.
-pub fn spawn_inference_claim_proof_backend_task(
+pub fn spawn_inference_claim_backend_task(
     backend: Arc<dyn InferenceProofBackend>,
     input: InferenceClaimInput,
 ) -> JoinHandle<Result<ProofOutput, ProverError>> {
@@ -281,7 +290,7 @@ mod tests {
         ) -> Result<ProofOutput, ProverError> {
             let raw_seal = vec![0x77u8; RISC0_RAW_GROTH16_PROOF_LEN];
             let proof_bytes = encode_canonical_risc0_seal(self.selector, &raw_seal);
-            let public_values = vec![0x11u8; 320];
+            let public_values = vec![0x22u8; 320];
             let journal_digest = sha256_bytes(&public_values);
             Ok(ProofOutput {
                 image_id: self.image_id(),
@@ -293,7 +302,7 @@ mod tests {
         }
     }
 
-    fn build_sample_afir_envelope() -> RoutedInferenceEnvelope {
+    fn sample_routed_inference_envelope() -> RoutedInferenceEnvelope {
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
         let in_d = arkhe_core::hash_blake3(b"prompt");
         let out_d = arkhe_core::hash_blake3(b"completion");
@@ -320,36 +329,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inference_proof_dispatcher_emits_risc0_selector_and_matches_verifier_contract() {
-        let envelope = build_sample_afir_envelope();
-
-        // 1. Contrato canônico RISC Zero 3.1.0 emite selo de 260 bytes com seletor 0xe71e6620
-        // e image_id fixado compatível com contracts/p2p/ArkheZkVerifier.sol.
-        let dispatcher = InferenceProofDispatcher::new(
-            Arc::new(StubRisc0InferenceBackend {
-                selector: RISC0_GROTH16_SELECTOR,
-            }),
-            31_337,
-            [0x77u8; 20],
-        )
-        .expect("dispatcher válido");
+    async fn inference_proof_dispatcher_emits_risc0_selector() {
+        let backend: Arc<dyn InferenceProofBackend> = Arc::new(StubRisc0InferenceBackend {
+            selector: RISC0_GROTH16_SELECTOR,
+        });
+        let dispatcher =
+            InferenceProofDispatcher::new(backend, 31_337, [0x77u8; 20]).expect("dispatcher");
         assert_eq!(dispatcher.image_id(), PINNED_GUEST_IMAGE_ID);
+        assert_eq!(dispatcher.chain_id(), 31_337);
+        assert_eq!(dispatcher.verifying_contract(), [0x77u8; 20]);
 
+        let envelope = sample_routed_inference_envelope();
         let proof = dispatcher
-            .prove_routed_inference(&envelope, "bafk2-llama3")
-            .await
-            .expect("selo canônico RISC Zero deve ser aceito");
-        assert_eq!(proof.proof_bytes.len(), RISC0_CANONICAL_SEAL_LEN);
-        assert_eq!(&proof.proof_bytes[..4], &[0xe7, 0x1e, 0x66, 0x20]);
-        assert_eq!(proof.image_id, PINNED_GUEST_IMAGE_ID);
-
-        let bg_proof = dispatcher
             .spawn_routed_inference_proof(&envelope, "bafk2-llama3")
             .expect("spawn")
             .await
             .expect("join")
-            .expect("prova em segundo plano");
-        assert_eq!(&bg_proof.proof_bytes[..4], &RISC0_GROTH16_SELECTOR);
+            .expect("prova RISC Zero canônica de 260 bytes deve passar");
+
+        assert_eq!(proof.proof_bytes.len(), RISC0_CANONICAL_SEAL_LEN);
+        assert_eq!(&proof.proof_bytes[..4], &[0xe7, 0x1e, 0x66, 0x20]);
+        assert_eq!(&proof.proof_bytes[..4], &RISC0_GROTH16_SELECTOR);
+        assert_eq!(proof.image_id, PINNED_GUEST_IMAGE_ID);
 
         // Verifica alinhamento direto contra contracts/p2p/ArkheZkVerifier.sol.
         let verifier_sol = std::fs::read_to_string(concat!(
@@ -361,40 +362,34 @@ mod tests {
             verifier_sol.contains("0xe71e6620"),
             "ArkheZkVerifier.sol deve fixar o seletor RISC Zero 3.1.0 0xe71e6620"
         );
+    }
 
-        // 2. Seletor SP1 legado (0xa4594c59) deve ser rejeitado fail-closed.
-        let legacy_dispatcher = InferenceProofDispatcher::new(
-            Arc::new(StubRisc0InferenceBackend {
-                selector: [0xa4, 0x59, 0x4c, 0x59],
-            }),
-            31_337,
-            [0x77u8; 20],
-        )
-        .expect("dispatcher para teste negativo");
-        let err = legacy_dispatcher
+    #[tokio::test]
+    async fn rejects_legacy_sp1_selector_zero_seal_and_zero_contract_fail_closed() {
+        let envelope = sample_routed_inference_envelope();
+
+        // Endereço de contrato zerado deve ser rejeitado fail-closed.
+        let valid_backend: Arc<dyn InferenceProofBackend> = Arc::new(StubRisc0InferenceBackend {
+            selector: RISC0_GROTH16_SELECTOR,
+        });
+        assert!(
+            InferenceProofDispatcher::new(Arc::clone(&valid_backend), 31_337, [0u8; 20]).is_err()
+        );
+        assert!(InferenceProofDispatcher::new(valid_backend, 0, [0x77u8; 20]).is_err());
+
+        // Seletor legado SP1 v5 (`0xa4594c59`) deve ser rejeitado fail-closed.
+        let legacy_backend: Arc<dyn InferenceProofBackend> = Arc::new(StubRisc0InferenceBackend {
+            selector: [0xa4, 0x59, 0x4c, 0x59],
+        });
+        let dispatcher = InferenceProofDispatcher::new(legacy_backend, 31_337, [0x77u8; 20])
+            .expect("dispatcher");
+        let err = dispatcher
             .prove_routed_inference(&envelope, "bafk2-llama3")
             .await
-            .expect_err("seletor SP1 legado deve ser rejeitado fail-closed");
+            .expect_err("seletor SP1 legado deve ser rejeitado");
         assert!(matches!(err, ProverError::ReceiptVerificationFailed(_)));
 
-        // 3. Domínio EVM zerado e selos inválidos devem falhar closed.
-        assert!(InferenceProofDispatcher::new(
-            Arc::new(StubRisc0InferenceBackend {
-                selector: RISC0_GROTH16_SELECTOR,
-            }),
-            0,
-            [0x77u8; 20],
-        )
-        .is_err());
-        assert!(InferenceProofDispatcher::new(
-            Arc::new(StubRisc0InferenceBackend {
-                selector: RISC0_GROTH16_SELECTOR,
-            }),
-            31_337,
-            [0u8; 20],
-        )
-        .is_err());
-
+        // Selo todo zerado e selo truncado devem ser rejeitados fail-closed.
         let zero_seal = encode_canonical_risc0_seal(
             RISC0_GROTH16_SELECTOR,
             &[0u8; RISC0_RAW_GROTH16_PROOF_LEN],
