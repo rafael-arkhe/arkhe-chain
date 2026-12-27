@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -15,17 +17,28 @@ namespace py = pybind11;
 
 namespace deepinfer::cuda::utils {
 
-/// Allocates a 1D byte tensor directly via device memory allocation.
-/// Precondition: size > 0 (enforced fail-closed with TORCH_CHECK_GT before unsigned rounding).
+// Contrato fail-closed para alinhamento de página e limites de alocação CUDA.
+// Qualquer violação de pré-condição abaixo deve falhar fechado via TORCH_CHECK
+// (lançando c10::Error / RuntimeError em Python com prefixo "FAIL_CLOSED:").
+inline constexpr size_t kCudaPageSize = 4096;
+inline constexpr size_t kMaxAllocBytes = std::numeric_limits<size_t>::max() - (kCudaPageSize - 1);
+
+// Pré-condições fail-closed:
+// - size > 0
+// - static_cast<size_t>(size) <= kMaxAllocBytes (SIZE_MAX - 4095) antes de round_up_page_size
+// Erro: lança c10::Error (RuntimeError em Python) se violado; nunca chama cuMemAlloc com size inválido.
 std::optional<torch::Tensor> alloc_tensor(ssize_t size);
 
-/// Imports a serialized device IPC memory handle as a 1D byte tensor.
-/// Precondition: payload matches ipc_mem_handle_info, nbytes > 0, and opened device pointer != nullptr
-/// (enforced fail-closed with TORCH_CHECK).
+// Pré-condições fail-closed:
+// - data possui exatamente sizeof(ipc_mem_handle_info) bytes
+// - info.nbytes > 0
+// Erro: lança c10::Error (RuntimeError em Python) se violado; nunca chama cudaIpcOpenMemHandle com nbytes <= 0.
 std::optional<torch::Tensor> import_ipc_tensor(py::bytes data);
 
-/// Exports a device memory allocation at [ptr, ptr + nbytes) as an IPC handle.
-/// Precondition: ptr != 0 && nbytes > 0 (enforced fail-closed with TORCH_CHECK).
+// Pré-condições fail-closed:
+// - ptr != 0
+// - nbytes > 0
+// Erro: lança c10::Error (RuntimeError em Python) se violado; nunca chama cudaIpcGetMemHandle com ponteiro nulo ou nbytes <= 0.
 py::bytes export_ipc_tensor(size_t ptr, ssize_t nbytes);
 void pymodule_init(pybind11::module &m);
 

@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(ROOT, "pipeline"))
 sys.path.insert(0, os.path.join(ROOT, "loader"))
 
 import attest  # noqa: E402
+import patterns  # noqa: E402
 import pytest  # noqa: E402
 import run_all  # noqa: E402
 from arkhe_attestation.bundle import compute_ovb_mmr_root, sign_ovb_bundle  # noqa: E402
@@ -553,6 +554,32 @@ def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
     manifest_bytes = (out_dir / "lineage_manifest.json").read_bytes()
     assert manifest_bytes == emitted.to_canonical_json().encode("utf-8")
     assert hashlib.sha256(manifest_bytes).hexdigest() == emitted.manifest_sha256()
+
+
+def test_refuse_certainty_matches_num_and_nao():
+    """Alinha REASONING_RE['refuse_certainty'] ao contrato de reasoning.py (`num sei`, `num manjo`)."""
+    rx = patterns.REASONING_RE["refuse_certainty"]
+
+    for phrase in (
+        "num sei se isso funciona em producao",
+        "num manjo desse protocolo",
+        "num tenho certeza disso",
+        "num domino esse assunto",
+        "Num sei direito",
+        "não sei dizer",
+        "nao manjo nada",
+        "não tenho certeza",
+        "nao domino rust",
+        "chuto uns 10%",
+    ):
+        assert rx.search(phrase), f"esperava match de refuse_certainty em: {phrase!r}"
+
+    for non_match in (
+        "nenhum sei disso",
+        "numero sei la",
+        "eu sei exatamente como funciona",
+    ):
+        assert not rx.search(non_match), f"nao esperava match de refuse_certainty em: {non_match!r}"
 
 
 if __name__ == "__main__":
