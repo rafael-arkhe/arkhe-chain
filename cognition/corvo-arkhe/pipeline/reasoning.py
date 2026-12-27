@@ -40,6 +40,28 @@ if ASSERTION is None:
 
 EX_MIN, EX_MAX = 45, 230
 EX_PER_MOVE = 6
+NA_LABEL = "N/A (sem ocorrencias)"
+
+
+def _safe_ratio(num: int, denom: int, digits: int = 4) -> float | None:
+    """Retorna num/denom arredondado ou None quando denom == 0 (regra #24: indefinido != 0)."""
+    if denom <= 0:
+        return None
+    return round(num / denom, digits)
+
+
+def _safe_pct(num: int, denom: int, digits: int = 2) -> float | None:
+    """Retorna 100*num/denom arredondado ou None quando denom == 0 (regra #24)."""
+    if denom <= 0:
+        return None
+    return round(100.0 * num / denom, digits)
+
+
+def _fmt_pct(ratio: float | None, digits: int = 1) -> str:
+    """Formata razao [0, 1] em percentual ou NA_LABEL quando indefinida."""
+    if ratio is None:
+        return NA_LABEL
+    return f"{100 * ratio:.{digits}f}%"
 
 
 def run(out_dir):
@@ -100,8 +122,10 @@ def run(out_dir):
                 if len(mv) >= 3 and len(chains) < 40:
                     chains.append({"ln": r["ln"], "epoch": r["epoch"], "text": claim, "moves": mv})
 
-    def per_k(c):
-        return round(1000.0 * c / max(n, 1), 2)
+    total_moves = sum(move_lines.values())
+
+    def per_k(c: int) -> float | None:
+        return round(1000.0 * c / n, 2) if n > 0 else None
 
     ranked = [
         {
@@ -109,23 +133,23 @@ def run(out_dir):
             "descricao": P.REASONING_MOVES[m][1],
             "linhas": c,
             "por_1k": per_k(c),
-            "share_pct": round(100.0 * c / max(sum(move_lines.values()), 1), 2),
+            "share_pct": _safe_pct(c, total_moves, digits=2),
         }
         for m, c in move_lines.most_common()
     ]
 
-    hedge_ratio: float | None = round(hedged_assertions / max(assertion_lines, 1), 4)
-    fp_hedge_ratio: float | None = round(fp_hedged / max(fp_lines, 1), 4)
+    hedge_ratio: float | None = _safe_ratio(hedged_assertions, assertion_lines)
+    fp_hedge_ratio: float | None = _safe_ratio(fp_hedged, fp_lines)
     # Linhas que carregam ao menos um movimento explicito. O denominador certo
     # pra falar de "dominancia" de um movimento e este, nao o corpus inteiro.
     lines_with_move = n - moves_per_line.get(0, 0)
-    move_coverage: float | None = round(lines_with_move / max(n, 1), 4)
-    hedge_among_reasoning: float | None = round(
-        move_lines.get("hedge_epistemic", 0) / max(lines_with_move, 1), 4
+    move_coverage: float | None = _safe_ratio(lines_with_move, n)
+    hedge_among_reasoning: float | None = _safe_ratio(
+        move_lines.get("hedge_epistemic", 0), lines_with_move
     )
 
     profile = {
-        "base": {"signal_lines": n, "movimentos_detectados": sum(move_lines.values())},
+        "base": {"signal_lines": n, "movimentos_detectados": total_moves},
         "movimentos": ranked,
         "movimentos_por_linha": {str(k): v for k, v in sorted(moves_per_line.items())},
         "calibracao": {
@@ -139,12 +163,12 @@ def run(out_dir):
             "cobertura_de_movimento": move_coverage,
             "hedge_entre_linhas_que_raciocinam": hedge_among_reasoning,
             "leitura": (
-                f"Marcador explicito de raciocinio aparece em {100 * move_coverage:.1f}% das linhas de "
+                f"Marcador explicito de raciocinio aparece em {_fmt_pct(move_coverage)} das linhas de "
                 "sinal: a esmagadora maioria do corpus e conversa casual, nao "
                 "argumento. Mas quando ele argumenta, o movimento que ele puxa "
-                f"primeiro e modalidade -- {100 * hedge_among_reasoning:.1f}% das linhas com raciocinio levam "
+                f"primeiro e modalidade -- {_fmt_pct(hedge_among_reasoning)} das linhas com raciocinio levam "
                 "hedge, mais que o dobro do segundo colocado. Em relacao a TODAS "
-                f"as afirmacoes o hedge cai pra {100 * hedge_ratio:.1f}%, porque o denominador vira "
+                f"as afirmacoes o hedge cai pra {_fmt_pct(hedge_ratio)}, porque o denominador vira "
                 "o corpus casual inteiro. As duas leituras sao verdadeiras e "
                 "medem coisas diferentes."
             ),
@@ -183,9 +207,10 @@ def run(out_dir):
     L.append("| movimento | linhas | /1k | share | o que faz |")
     L.append("|:--|--:|--:|--:|:--|")
     for r in ranked:
+        per_k_str = str(r["por_1k"]) if r["por_1k"] is not None else NA_LABEL
+        share_str = f"{r['share_pct']}%" if r["share_pct"] is not None else NA_LABEL
         L.append(
-            f"| `{r['move']}` | {r['linhas']} | {r['por_1k']} | "
-            f"{r['share_pct']}% | {r['descricao']} |"
+            f"| `{r['move']}` | {r['linhas']} | {per_k_str} | {share_str} | {r['descricao']} |"
         )
     L.append("")
     L.append("## Calibracao")
@@ -193,24 +218,25 @@ def run(out_dir):
     c = profile["calibracao"]
     L.append(
         f"- Linhas com marcador explicito de raciocinio: "
-        f"**{100 * move_coverage:.1f}%** ({br(lines_with_move)} de {br(n)})"
+        f"**{_fmt_pct(move_coverage)}** ({br(lines_with_move)} de {br(n)})"
     )
-    L.append(f"- Entre as que raciocinam, levam hedge: **{100 * hedge_among_reasoning:.1f}%**")
+    L.append(f"- Entre as que raciocinam, levam hedge: **{_fmt_pct(hedge_among_reasoning)}**")
     L.append(
-        f"- Sobre todas as afirmacoes do corpus: **{100 * hedge_ratio:.1f}%** "
+        f"- Sobre todas as afirmacoes do corpus: **{_fmt_pct(hedge_ratio)}** "
         f"({br(c['afirmacoes_com_modalidade'])} de "
         f"{br(c['linhas_com_afirmacao'])})"
     )
-    L.append(f"- Falas de primeira pessoa com hedge: **{100 * fp_hedge_ratio:.1f}%**")
+    L.append(f"- Falas de primeira pessoa com hedge: **{_fmt_pct(fp_hedge_ratio)}**")
     L.append(
         f"- Linhas que declaram ignorancia (`num sei`, `num manjo`): "
         f"**{br(c['recusa_de_certeza_linhas'])}**"
     )
     L.append("")
+    casual_ratio: float | None = (1.0 - move_coverage) if move_coverage is not None else None
     L.append(
         "Os tres primeiros numeros medem coisas diferentes e todos sao "
         "verdadeiros. O corpus e conversa casual: "
-        f"{100 * (1 - move_coverage):.1f}% das linhas nao carregam marcador "
+        f"{_fmt_pct(casual_ratio)} das linhas nao carregam marcador "
         "de raciocinio nenhum. Mas no subconjunto em que ele argumenta, "
         "modalidade e o movimento dominante, com folga de mais de 2x sobre "
         "encadeamento causal. Em termos operacionais: ele nao evita "
@@ -233,9 +259,11 @@ def run(out_dir):
     L.append("## Limites desta medicao")
     L.append("")
     L.append(
-        f"- `steelman` deu {move_lines.get('steelman', 0)} ocorrencias. Isso e "
-        'artefato do regex, que e estreito demais (exige frases como "o lado '
-        'dele"). Nao leia como ausencia do movimento.'
+        f"- `steelman` deu {move_lines.get('steelman', 0)} ocorrencias com o regex "
+        "expandido de `patterns.py` (cobrindo reconstrucoes caridosas como "
+        "`por um lado`, `faz sentido o argumento` e `do ponto de vista d[eoa]`). "
+        "Sem conjunto anotado, a contagem por regex segue sendo um limite inferior "
+        "e nao mede precisao/recall."
     )
     L.append(
         f"- Linhas com 3+ movimentos: apenas {len(chains)}. A mediana de "
@@ -270,9 +298,9 @@ def run(out_dir):
     with open(os.path.join(rdir, "profile.md"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(L) + "\n")
 
-    print(f"[reasoning] {sum(move_lines.values())} movimentos em {n} linhas")
-    print(f"[reasoning] hedge ratio (afirmacoes): {100 * hedge_ratio:.1f}%")
-    print(f"[reasoning] hedge ratio (1a pessoa):  {100 * fp_hedge_ratio:.1f}%")
+    print(f"[reasoning] {total_moves} movimentos em {n} linhas")
+    print(f"[reasoning] hedge ratio (afirmacoes): {_fmt_pct(hedge_ratio)}")
+    print(f"[reasoning] hedge ratio (1a pessoa):  {_fmt_pct(fp_hedge_ratio)}")
     print(f"[reasoning] cadeias 3+ movimentos: {len(chains)}")
     return profile
 

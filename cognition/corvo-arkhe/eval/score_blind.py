@@ -35,7 +35,15 @@ def classify_blind_accuracy(right: int, n: int) -> dict:
     half = 1.96 * math.sqrt(0.25 / n)
     lo, hi = 0.5 - half, 0.5 + half
 
-    if acc <= hi:
+    if acc < lo:
+        veredito = "inversao_sistematica"
+        mensagem = [
+            "VEREDITO: inversao sistematica (rejeita H0: p = 0.5 abaixo do limite",
+            "inferior). Voce separou as duas pilhas, mas com os rotulos invertidos.",
+            "Isto NAO e indistinguibilidade do chute -- verifique os criterios de",
+            "rotulagem e a tabela de desvios em report.md.",
+        ]
+    elif acc <= hi:
         veredito = "indistinguivel_do_chute"
         mensagem = [
             "VEREDITO: indistinguivel do chute. A especificacao sobrevive",
@@ -91,10 +99,9 @@ def main():
         else:
             false_r.append(i + 1)  # gerada, julgada real
 
+    res = classify_blind_accuracy(right, n)
     acc = right / n
-    # IC 95% binomial normal-aproximado em torno de 0.5
-    half = 1.96 * math.sqrt(0.25 / n)
-    lo, hi = 0.5 - half, 0.5 + half
+    lo, hi = res["ic95_chute"]
 
     print(f"acerto: {right}/{n} = {100 * acc:.1f}%")
     print(
@@ -102,18 +109,8 @@ def main():
         f"{100 * lo:.1f}% a {100 * hi:.1f}%"
     )
     print()
-    if acc <= hi:
-        print("VEREDITO: indistinguivel do chute. A especificacao sobrevive")
-        print("a este teste. Isto nao prova que ela e boa -- prova que voce")
-        print("nao conseguiu separar as duas pilhas com 60 itens.")
-    elif acc <= 0.75:
-        print("VEREDITO: acima do chute, mas nao muito. A especificacao pega")
-        print("a maior parte do estilo e escapa em algo. Os itens que voce")
-        print("marcou certo como G sao onde olhar.")
-    else:
-        print("VEREDITO: voce separa as pilhas com facilidade. A especificacao")
-        print("NAO reproduz sua voz. Veja a tabela de desvios em report.md e")
-        print("os itens listados abaixo.")
+    for line in res["mensagem"]:
+        print(line)
     print()
     print(f"falso G (suas, julgadas geradas): {len(false_g)} -> {false_g}")
     print(f"falso R (geradas, passaram por suas): {len(false_r)} -> {false_r}")
@@ -124,15 +121,19 @@ def main():
             print(f"  {i:2d}. (ver blind-test.md)")
     print()
     print("Pra registrar o resultado no honesty-note, item 18, anote:")
-    print(f"  n={n}, acerto={100 * acc:.1f}%, faixa de chute ate {100 * hi:.1f}%")
+    print(
+        f"  n={n}, acerto={100 * acc:.1f}%, faixa de chute {100 * lo:.1f}% a {100 * hi:.1f}%, "
+        f"veredito={res['veredito']}"
+    )
 
     with open(os.path.join(HERE, "blind-result.json"), "w", encoding="utf-8") as fh:
         json.dump(
             {
                 "n": n,
                 "acertos": right,
-                "acuracia": round(acc, 4),
-                "ic95_chute": [round(lo, 4), round(hi, 4)],
+                "acuracia": res["acuracia"],
+                "ic95_chute": res["ic95_chute"],
+                "veredito": res["veredito"],
                 "falso_g": false_g,
                 "falso_r": false_r,
                 "respostas": ans,
