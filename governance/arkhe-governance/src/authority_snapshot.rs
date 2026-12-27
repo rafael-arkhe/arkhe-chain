@@ -349,13 +349,16 @@ impl GovernanceAuthoritySnapshot {
     pub fn verify_integrity_with_revocation_epoch(
         &self,
         trust_store: &TrustStore,
-        _min_revocation_epoch: u64,
+        min_revocation_epoch: u64,
         signature_policy: SignaturePolicy,
         now: i64,
     ) -> Result<PolicyBinding, AuthoritySnapshotError> {
         if signature_policy == SignaturePolicy::Required && trust_store.is_empty() {
             return Err(AuthoritySnapshotError::TrustStoreRequired);
         }
+        trust_store
+            .check_freshness(min_revocation_epoch, now)
+            .map_err(AuthoritySnapshotError::TrustStoreFreshness)?;
         if signature_policy == SignaturePolicy::Required
             && self.key_id.contains("NOT-FOR-PRODUCTION")
         {
