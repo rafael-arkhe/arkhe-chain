@@ -251,6 +251,7 @@ pub enum EvidentialError {
 /// Contrato de esquema fechado (F0.1): rejeita campos desconhecidos em modo fail-closed
 /// (`#[serde(deny_unknown_fields)]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedEvidentialReceipt {
     pub record_hash: Digest32,
     pub mmr_root: Digest32,
@@ -368,6 +369,7 @@ pub enum EvidentialIpcCommand {
 /// Contrato de esquema fechado (F0.1): rejeita campos desconhecidos em modo fail-closed
 /// (`#[serde(deny_unknown_fields)]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvidentialIpcResponse {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -389,6 +391,7 @@ pub struct EvidentialIpcResponse {
 /// Contrato de esquema fechado (F0.1): rejeita campos desconhecidos em modo fail-closed
 /// (`#[serde(deny_unknown_fields)]`).
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PersistedMlDsa65KeyFile {
     public_key_hex: String,
     private_key_hex: String,

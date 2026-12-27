@@ -74,18 +74,21 @@ pub enum FederationVerifyError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VectorClockEntryClaim {
     pub node_id: String,
     pub counter: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LogicalClockClaim {
     pub lamport: u64,
     pub vector: Vec<VectorClockEntryClaim>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FederatedIntentClaim {
     pub protocol_version: String,
     pub requested_by: String,
@@ -104,6 +107,7 @@ pub struct FederatedIntentClaim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CognitiveProposalClaim {
     pub protocol_version: String,
     pub proposal_id: String,
@@ -125,6 +129,7 @@ pub struct CognitiveProposalClaim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrepareVoteClaim {
     pub protocol_version: String,
     pub round: u64,
@@ -143,6 +148,7 @@ pub struct PrepareVoteClaim {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkloadIdentityBindingClaim {
     pub workload_id: String,
     pub binary_sha256: Vec<u8>,
@@ -151,6 +157,7 @@ pub struct WorkloadIdentityBindingClaim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommitCertificateClaim {
     pub protocol_version: String,
     pub round: u64,
@@ -167,6 +174,7 @@ pub struct CommitCertificateClaim {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcalEpistemicAttestationClaim {
     pub tau_label: String,
     pub provenance: String,
@@ -177,6 +185,7 @@ pub struct AcalEpistemicAttestationClaim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorityTokenClaim {
     pub protocol_version: String,
     pub token_id: String,
@@ -196,6 +205,7 @@ pub struct AuthorityTokenClaim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FormalVerdictClaim {
     pub protocol_version: String,
     pub verdict_id: String,
@@ -215,6 +225,7 @@ pub struct FormalVerdictClaim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvidenceEnvelopeClaim {
     pub protocol_version: String,
     pub record_hash: Vec<u8>,
@@ -231,6 +242,7 @@ pub struct EvidenceEnvelopeClaim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionReceiptClaim {
     pub protocol_version: String,
     pub receipt_id: String,
@@ -260,6 +272,7 @@ pub struct ExecutionReceiptClaim {
 /// Contrato de esquema fechado (F0.1): tanto este pacote quanto todos os claims internos
 /// rejeitam campos desconhecidos em modo fail-closed (`#[serde(deny_unknown_fields)]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FederatedReceiptBundle {
     pub intent: FederatedIntentClaim,
     pub proposal: CognitiveProposalClaim,

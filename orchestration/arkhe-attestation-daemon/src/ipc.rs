@@ -639,6 +639,7 @@ impl AttestationPersistenceError {
 /// Contrato de esquema fechado (F0.1): rejeita campos desconhecidos em modo fail-closed
 /// (`#[serde(deny_unknown_fields)]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DurablePersistenceProof {
     pub operation_id_hex: String,
     pub mmr_root_hex: String,
@@ -723,6 +724,7 @@ impl AttestationPersistence for LedgerMmrPersistence {
 /// Contrato de esquema fechado (F0.1): rejeita campos desconhecidos em modo fail-closed
 /// (`#[serde(deny_unknown_fields)]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttestationIpcResponse {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
