@@ -2468,8 +2468,13 @@ class ActionGateClient:
             verdict.effective_containment_level,
         )
 
-    def _is_model_open_weight_advisory_only(self) -> bool:
+    def _is_model_open_weight_advisory_only(
+        self,
+        *,
+        model_registry: ModelWeightsRegistryProtocol | None = None,
+    ) -> bool:
         """Retorna True se o modelo alvo for open-weight ou restrito a `ADVISORY_ONLY`."""
+        del model_registry
         if self.is_open_weight:
             return True
         if self.allowed_interface == AgencyThreshold.ADVISORY_ONLY.value:
@@ -4451,12 +4456,17 @@ class ActionGateClient:
         parent_receipt_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
+        capability_flags: int | None = None,
     ) -> ActionGateReceipt:
         """Executa um `StateCandidateAct` de ASM no `ActionGate` em modo fail-closed.
 
         Rejeita imediatamente qualquer decisão de estado sem `StateCandidateAct` válido
         ou com digest divergente, sem invocar o executor ou emitir `receipt_hash`.
         """
+        del open_weight_bundle, agency_threshold, evidential_anchoring, capability_flags
         if not isinstance(candidate_act, StateCandidateAct):
             return ActionGateReceipt(
                 approved=False,
@@ -5359,6 +5369,10 @@ class EvmActionGateAdapter:
         parent_receipt_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
+        capability_flags: int | None = None,
     ) -> ActionGateExecutionResult:
         """Encaminha um `StateCandidateAct` ao `ActionGateClient` e registra metadados no `WormGraph` L3."""
         receipt = self.client.execute_state_candidate_act(
@@ -5368,6 +5382,10 @@ class EvmActionGateAdapter:
             parent_receipt_hash=parent_receipt_hash,
             aaca_competence_receipt=aaca_competence_receipt,
             containment_level=containment_level,
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
+            capability_flags=capability_flags,
         )
         self.history.append(receipt)
         if receipt.approved and self.episodic_memory is not None and candidate_act is not None:
