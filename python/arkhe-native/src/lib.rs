@@ -27,6 +27,7 @@ use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple,
 };
 
+mod catedral_v152;
 mod co_attestation;
 
 // ---------------------------------------------------------------------------
@@ -1660,6 +1661,9 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // arkhe-tee co-attestation
     co_attestation::register(py, m)?;
+
+    // arkhe-catedral-v152 (I157-I160, I167)
+    catedral_v152::register(m)?;
 
     Ok(())
 }
