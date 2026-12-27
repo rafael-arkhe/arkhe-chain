@@ -46,6 +46,7 @@ def _render_tree(
     replacements: dict[str, str],
     *,
     strip_jinja_suffix: bool = False,
+    strip_liquid_suffix: bool = False,
     skip_names: frozenset[str] = frozenset(),
 ) -> None:
     """Copia um diretório de template aplicando substituições em caminhos e arquivos texto."""
@@ -61,6 +62,8 @@ def _render_tree(
             rel_parts.append(rendered_part)
         if strip_jinja_suffix and src_path.is_file() and rel_parts[-1].endswith(".jinja"):
             rel_parts[-1] = rel_parts[-1].removesuffix(".jinja")
+        if strip_liquid_suffix and src_path.is_file() and rel_parts[-1].endswith(".liquid"):
+            rel_parts[-1] = rel_parts[-1].removesuffix(".liquid")
 
         target_path = dst_dir.joinpath(*rel_parts)
         if src_path.is_dir():
@@ -183,6 +186,7 @@ class ServiceTemplatesTests(unittest.TestCase):
                     "{{layer}}": "orchestration",
                     "{{registry_section}}": "domain_crates",
                 },
+                strip_liquid_suffix=True,
             )
 
             cargo_toml = rust_dst / "Cargo.toml"
@@ -968,7 +972,7 @@ class ServiceTemplatesTests(unittest.TestCase):
             probe_crate = upstream_repo / "crates" / "probe-dep"
             (probe_crate / "src").mkdir(parents=True)
             (probe_crate / "src" / "lib.rs").write_text(
-                "pub fn ping() -> &'static str { \"ok\" }\n",
+                'pub fn ping() -> &\'static str { "ok" }\n',
                 encoding="utf-8",
             )
             (probe_crate / "Cargo.toml").write_text(
