@@ -3,12 +3,15 @@ pragma solidity 0.8.28;
 
 import {Test, Vm} from "forge-std/Test.sol";
 import {ActionGate} from "../src/ActionGate.sol";
+import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
+import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {ISeamS7} from "../src/ISeamS7.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 
 contract CostAccountingSeamS7Stub is ISeamS7 {
@@ -298,5 +301,155 @@ contract ActionGateCostAccountingTest is Test {
         assertEq(res.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
         (bool found,,,,,,,) = _extractReceiptAnchored(vm.getRecordedLogs());
         assertFalse(found, "Acao rejeitada nao pode emitir ReceiptAnchored");
+    }
+
+    function testUnsetOrRevertingMaxGasFailsClosedWithoutCallingChat() public {
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encode(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        uint64 epochId = gate.safetyPlane().currentPolicyEpoch().epochId;
+
+        // 1. effectiveMaxGas == 0 (nao configurado) deve falhar fechado sem chamar IChatModel.chat()
+        safetyPlane.setEffectiveMaxGas(0);
+        bytes32 unsetProposal = keccak256("proposal-max-gas-unset");
+        bytes memory sigUnset = _signAction(unsetProposal, MODEL_ID, 1, PROMPT);
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        vm.recordLogs();
+        ActionGate.GateResult memory resUnset = gate.executeAction(
+            unsetProposal, MODEL_ID, 1, PROMPT, sigUnset, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1, epochId
+        );
+
+        assertFalse(resUnset.approved, "maxGas == 0 deve falhar fechado");
+        assertEq(resUnset.reasonCode, ReasonCodes.REJECTED_MAX_GAS_UNSET);
+        assertEq(resUnset.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0, "Nonce nao pode avancar quando maxGas == 0");
+        (bool foundUnset,,,,,,,) = _extractReceiptAnchored(vm.getRecordedLogs());
+        assertFalse(foundUnset, "maxGas == 0 nao pode emitir ReceiptAnchored");
+
+        // 2. effectiveMaxGas revertendo deve falhar fechado sem chamar IChatModel.chat()
+        safetyPlane.setEffectiveMaxGas(1_500_000);
+        safetyPlane.setRevertEffectiveMaxGas(true);
+        bytes32 revertProposal = keccak256("proposal-max-gas-reverts");
+        bytes memory sigRevert = _signAction(revertProposal, MODEL_ID, 1, PROMPT);
+
+        vm.recordLogs();
+        ActionGate.GateResult memory resRevert = gate.executeAction(
+            revertProposal, MODEL_ID, 1, PROMPT, sigRevert, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1, epochId
+        );
+
+        assertFalse(resRevert.approved, "Reversao em effectiveMaxGas deve falhar fechado");
+        assertEq(resRevert.reasonCode, ReasonCodes.REJECTED_MAX_GAS_UNSET);
+        assertEq(resRevert.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0, "Nonce nao pode avancar quando effectiveMaxGas reverte");
+        (bool foundRevert,,,,,,,) = _extractReceiptAnchored(vm.getRecordedLogs());
+        assertFalse(foundRevert, "Reversao em effectiveMaxGas nao pode emitir ReceiptAnchored");
+    }
+
+    function testWindowGasBudgetRejectsHeavyModelExhaustion() public {
+        bytes memory pubkey = abi.encodePacked(signer);
+
+        // Implanta SafetyPlane real para validar inicializacao de defaultMaxGas > 0 e orcamento economico de gas.
+        AegisPolicyRegistry policyRegistry = new AegisPolicyRegistry();
+        uint256 policyVersion = policyRegistry.registerPolicy(
+            POLICY_ID,
+            bytes32(0),
+            AegisPolicyRegistry.RiskLevel.LOW,
+            keccak256("scope-cost-gas-budget"),
+            uint64(block.timestamp + 1 days),
+            keccak256("policy-doc-cost-gas-budget")
+        );
+
+        SafetyPlane realPlane = new SafetyPlane(policyRegistry);
+        assertGt(realPlane.defaultMaxGas(), 0, "SafetyPlane deve inicializar defaultMaxGas > 0 no construtor");
+
+        realPlane.commitAtomicPolicyEpoch(
+            ISafetyPlane.AtomicPolicyEpoch({
+                epochId: 1,
+                policyId: POLICY_ID,
+                policyVersion: policyVersion,
+                requireRegisteredClaim: false,
+                requireActionScope: false,
+                policyBundleHash: keccak256("bundle-cost-gas-budget"),
+                activatedAt: uint64(block.timestamp)
+            })
+        );
+        realPlane.setModelAllowed(MODEL_ID_HEAVY, true);
+
+        ActionGate realGate = new ActionGate(realPlane, verifier, registry, GATE_VERSION, POLICY_ID);
+        realGate.setSeamS7(new CostAccountingSeamS7Stub());
+        realPlane.setAuthorizedGate(address(realGate));
+
+        // Mede custo real de MeteredChatModel(200, ...) e define orcamento de gas para comportar 2 chamadas,
+        // mantendo o teto de contagem de acoes alto (100) para provar bloqueio pelo orcamento economico de gas.
+        uint256 directHeavyGasBefore = gasleft();
+        IChatModel(address(heavyModel)).chat(PROMPT);
+        uint256 directHeavyGasUsed = directHeavyGasBefore - gasleft();
+        uint256 gasBudget = (directHeavyGasUsed * 3) / 2;
+
+        realPlane.setWindowConfig(3600, 100);
+        realPlane.setDefaultWindowGasBudget(gasBudget);
+        assertEq(realPlane.defaultWindowGasBudget(), gasBudget);
+
+        uint64 epochId = realPlane.currentPolicyEpoch().epochId;
+        uint256 windowId = block.timestamp / realPlane.windowDuration();
+
+        // 1a chamada pesada: aprovada e contabiliza gas na janela.
+        bytes32 p1 = keccak256("proposal-heavy-gas-1");
+        bytes32 d1 = realGate.computeMessageHash(p1, MODEL_ID_HEAVY, 1, PROMPT, epochId);
+        (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(SIGNER_PK, d1);
+        ActionGate.GateResult memory res1 = realGate.executeAction(
+            p1,
+            MODEL_ID_HEAVY,
+            1,
+            PROMPT,
+            abi.encodePacked(r1, s1, v1),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            epochId
+        );
+        assertTrue(res1.approved, "primeira chamada pesada dentro do orcamento deve ser aprovada");
+        uint256 gasAfter1 = realPlane.windowGasUsed(MODEL_ID_HEAVY, windowId);
+        assertGt(gasAfter1, 0, "windowGasUsed deve registrar gas consumido apos primeira chamada");
+        assertLt(gasAfter1, gasBudget, "primeira chamada nao deve esgotar o orcamento de 1.5x");
+
+        // 2a chamada pesada: aprovada e excede o orcamento economico da janela.
+        bytes32 p2 = keccak256("proposal-heavy-gas-2");
+        bytes32 d2 = realGate.computeMessageHash(p2, MODEL_ID_HEAVY, 2, PROMPT, epochId);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(SIGNER_PK, d2);
+        ActionGate.GateResult memory res2 = realGate.executeAction(
+            p2,
+            MODEL_ID_HEAVY,
+            2,
+            PROMPT,
+            abi.encodePacked(r2, s2, v2),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            epochId
+        );
+        assertTrue(res2.approved, "segunda chamada iniciada abaixo do teto deve completar");
+        uint256 gasAfter2 = realPlane.windowGasUsed(MODEL_ID_HEAVY, windowId);
+        assertGe(gasAfter2, gasBudget, "duas chamadas pesadas devem esgotar o orcamento de gas da janela");
+        assertEq(
+            realPlane.windowActionCount(MODEL_ID_HEAVY, windowId), 2, "contagem de acoes ainda longe do teto de 100"
+        );
+
+        // 3a chamada pesada: bloqueada pelo orcamento economico de gas sem invocar IChatModel.chat.
+        bytes32 p3 = keccak256("proposal-heavy-gas-3");
+        bytes32 d3 = realGate.computeMessageHash(p3, MODEL_ID_HEAVY, 3, PROMPT, epochId);
+        (uint8 v3, bytes32 r3, bytes32 s3) = vm.sign(SIGNER_PK, d3);
+
+        vm.expectCall(address(heavyModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory res3 = realGate.executeAction(
+            p3,
+            MODEL_ID_HEAVY,
+            3,
+            PROMPT,
+            abi.encodePacked(r3, s3, v3),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            epochId
+        );
+        assertFalse(res3.approved, "terceira chamada apos esgotamento do orcamento de gas deve ser bloqueada");
+        assertEq(res3.reasonCode, ReasonCodes.REJECTED_RATE_LIMIT);
     }
 }

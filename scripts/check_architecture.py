@@ -2,6 +2,7 @@
 
 import datetime
 import hashlib
+import json
 import math
 import os
 import re
@@ -179,6 +180,8 @@ MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 ASCII_DIAGRAM_TOKENS = ("-->", "->", "┌", "+---")
 ADR_CATALOG_REL_PATH = "docs/adr/README.md"
 ADR_TEMPLATE_REL_PATH = "docs/adr/0000-template.md"
+ADR_DECISION_SCHEMA_REL_PATH = "schemas/adr-decision-record.v1.schema.json"
+ADR_FRONTMATTER_MIN_NUM = 32
 ADR_FILENAME_RE = re.compile(r"^ADR-(\d+)(?:-.+)?\.md$")
 ADR_SCOPED_ID_RE = re.compile(r"^`?([A-Z][A-Z0-9]*)-(\d+)`?$")
 ADR_MARKDOWN_LINK_RE = re.compile(r"^\[([^\]]+)\]\(([^)]+)\)$")
@@ -191,7 +194,8 @@ STRATEGIC_ADR_MIN_NUM = 32
 STRATEGIC_ADR_SCOPES = frozenset({"institutional"})
 GEOPOLITICAL_POWER_SECTION_LABEL = "Contexto Geopolítico, Histórico e de Sistemas de Poder"
 ADR_REVERSIBILITY_LINE_RE = re.compile(
-    r"^\s*(?:\*\*)?Reversibilidade(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.+?)\s*$", re.IGNORECASE
+    r"^\s*(?:\*\*)?(?:Reversibilidade|Reversibility)(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.+?)\s*$",
+    re.IGNORECASE,
 )
 ADR_SCOPE_DIRS = {
     "ADR": "docs/adr",
@@ -233,6 +237,7 @@ REQUIRED_ADR_SECTION_MATCHERS = (
             "analise estrutural",
             "pre-mortem",
             "premortem",
+            "pré-mortem",
             "vieses",
         ),
     ),
@@ -241,7 +246,7 @@ REQUIRED_ADR_SECTION_MATCHERS = (
         ("validação", "validacao", "testes consumidores", "validation"),
     ),
 )
-# Historical and MANIFEST.sha256-sealed ADRs predating ADR-032 reversibility/pre-mortem enforcement (ADR-021).
+# Historical and MANIFEST.sha256-sealed ADRs predating ADR-032 reversibility/pre-mortem enforcement (ADR-001..ADR-031, ADR-021).
 # These are still validated for catalog indexing, existence, and ID uniqueness,
 # but are exempt from retroactive section/header rewrites so sealed hashes remain intact.
 LEGACY_EXEMPT_ADRS = frozenset(
@@ -406,14 +411,383 @@ def _has_institutional_strategic_scope(text):
     return False
 
 
+def extract_adr_frontmatter(text):
+    """Extract leading YAML frontmatter delimited by '---' lines.
+
+    Returns (frontmatter_text | None, body_text, error_message | None).
+    """
+    normalized = text.removeprefix("\ufeff")
+    lines = normalized.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None, normalized, None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() in {"---", "..."}:
+            frontmatter = "\n".join(lines[1:idx])
+            body = "\n".join(lines[idx + 1 :])
+            return frontmatter, body, None
+    return None, normalized, "unterminated YAML frontmatter (missing closing '---')"
+
+
+def _strip_yaml_inline_comment(raw):
+    """Strip an unquoted YAML inline comment (# preceded by start-of-string or whitespace)."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#" and (idx == 0 or raw[idx - 1].isspace()):
+                return raw[:idx]
+    return raw
+
+
+def _split_yaml_flow_list(inner):
+    """Split a YAML flow sequence body by top-level commas, respecting quotes."""
+    items = []
+    buf = []
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in inner:
+        if in_double:
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+                buf.append(ch)
+            elif ch == "'":
+                in_single = True
+                buf.append(ch)
+            elif ch == ",":
+                items.append("".join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+    if in_single or in_double:
+        raise ValueError("unterminated quoted string inside inline list")
+    tail = "".join(buf).strip()
+    if tail or items:
+        items.append(tail)
+    return items
+
+
+def _parse_yaml_scalar(raw):
+    """Parse a YAML 1.2 scalar or inline flow list into a JSON-compatible Python value."""
+    val = raw.strip()
+    if not val:
+        return None
+    if val.startswith('"'):
+        if len(val) < 2 or not val.endswith('"'):
+            raise ValueError(f"unterminated double-quoted string: {val!r}")
+        try:
+            decoded = json.loads(val)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid double-quoted string {val!r}: {exc}") from exc
+        if not isinstance(decoded, str):
+            raise ValueError(f"expected string literal, got {val!r}")
+        return decoded
+    if val.startswith("'"):
+        if len(val) < 2 or not val.endswith("'"):
+            raise ValueError(f"unterminated single-quoted string: {val!r}")
+        return val[1:-1].replace("''", "'")
+    if val.startswith("["):
+        if not val.endswith("]"):
+            raise ValueError(f"unterminated inline list: {val!r}")
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        parts = _split_yaml_flow_list(inner)
+        if any(not part for part in parts):
+            raise ValueError(f"empty item in inline list: {val!r}")
+        return [_parse_yaml_scalar(part) for part in parts]
+    if val in {"true", "True", "TRUE"}:
+        return True
+    if val in {"false", "False", "FALSE"}:
+        return False
+    if val in {"null", "Null", "NULL", "~"}:
+        return None
+    lower = val.lower()
+    if lower in {".nan", "nan", ".inf", "+.inf", "-.inf", "inf", "+inf", "-inf"}:
+        raise ValueError(f"non-finite numeric literal not allowed: {val!r}")
+    if re.fullmatch(r"[+-]?\d+", val):
+        return int(val)
+    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+|\d+(?:\.\d+)?[eE][+-]?\d+)", val):
+        num = float(val)
+        if not math.isfinite(num):
+            raise ValueError(f"non-finite numeric literal not allowed: {val!r}")
+        return num
+    return val
+
+
+def parse_yaml_frontmatter(yaml_text):
+    """Parse a flat/list YAML frontmatter mapping in fail-closed mode using stdlib only.
+
+    Returns (mapping | None, error_message | None).
+    """
+    lines = yaml_text.splitlines()
+    data = {}
+    idx = 0
+    total = len(lines)
+
+    while idx < total:
+        raw_line = lines[idx]
+        if "\t" in raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]:
+            return None, f"line {idx + 1}: tabs are not allowed for YAML indentation"
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        if raw_line[0].isspace():
+            return None, f"line {idx + 1}: unexpected indentation outside a block value"
+        if ":" not in raw_line:
+            return None, f"line {idx + 1}: expected 'key: value' mapping entry, got {stripped!r}"
+        key_raw, val_raw = raw_line.split(":", 1)
+        key = key_raw.strip()
+        if not key or not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
+            return None, f"line {idx + 1}: invalid YAML mapping key {key_raw!r}"
+        if key in data:
+            return None, f"line {idx + 1}: duplicate YAML key {key!r}"
+
+        rest = _strip_yaml_inline_comment(val_raw).strip()
+        idx += 1
+
+        if rest in {"|", "|-", "|+", ">", ">-", ">+"}:
+            block_lines = []
+            while idx < total:
+                next_line = lines[idx]
+                if not next_line.strip():
+                    block_lines.append("")
+                    idx += 1
+                    continue
+                if next_line[0].isspace():
+                    if "\t" in next_line[: len(next_line) - len(next_line.lstrip(" \t"))]:
+                        return None, f"line {idx + 1}: tabs are not allowed for YAML indentation"
+                    block_lines.append(next_line)
+                    idx += 1
+                    continue
+                break
+            non_empty_indents = [
+                len(line) - len(line.lstrip(" ")) for line in block_lines if line.strip()
+            ]
+            min_indent = min(non_empty_indents) if non_empty_indents else 0
+            dedented = [line[min_indent:] if line.strip() else "" for line in block_lines]
+            if rest.startswith(">"):
+                joined = " ".join(line.strip() for line in dedented if line.strip())
+            else:
+                joined = "\n".join(dedented).strip("\n")
+            data[key] = joined
+            continue
+
+        if rest == "":
+            seq_items = []
+            while idx < total:
+                next_line = lines[idx]
+                next_stripped = next_line.strip()
+                if not next_stripped or next_stripped.startswith("#"):
+                    idx += 1
+                    continue
+                if "\t" in next_line[: len(next_line) - len(next_line.lstrip(" \t"))]:
+                    return None, f"line {idx + 1}: tabs are not allowed for YAML indentation"
+                if next_stripped == "-" or next_stripped.startswith("- "):
+                    item_raw = _strip_yaml_inline_comment(next_stripped[1:]).strip()
+                    try:
+                        seq_items.append(_parse_yaml_scalar(item_raw))
+                    except ValueError as exc:
+                        return None, f"line {idx + 1}: {exc}"
+                    idx += 1
+                    continue
+                if not next_line[0].isspace():
+                    break
+                return None, f"line {idx + 1}: expected list item '- ...' under {key!r}"
+            data[key] = seq_items if seq_items else None
+            continue
+
+        try:
+            data[key] = _parse_yaml_scalar(rest)
+        except ValueError as exc:
+            return None, f"line {idx}: {exc}"
+
+    return data, None
+
+
+def _load_adr_decision_schema(schema_path):
+    """Load and sanity-check the closed JSON Schema for ADR frontmatter."""
+    try:
+        schema = strict_json_load_object(schema_path)
+    except (OSError, StrictParseError) as exc:
+        return None, f"invalid ADR decision schema {schema_path}: {exc}"
+    if schema.get("type") != "object":
+        return None, f"ADR decision schema {schema_path} must declare root type 'object'"
+    if schema.get("additionalProperties") is not False:
+        return None, f"ADR decision schema {schema_path} must declare additionalProperties=false"
+    if not isinstance(schema.get("required"), list) or not isinstance(
+        schema.get("properties"), dict
+    ):
+        return (
+            None,
+            f"ADR decision schema {schema_path} must declare 'required' list and 'properties' object",
+        )
+    return schema, None
+
+
+def _matches_json_schema_type(value, expected_type):
+    """Return True if value satisfies the given JSON Schema primitive type."""
+    if expected_type == "object":
+        return isinstance(value, dict)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "string":
+        return isinstance(value, str)
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == "number":
+        return (
+            isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        )
+    if expected_type == "null":
+        return value is None
+    return False
+
+
+def validate_against_json_schema(instance, schema, path="$"):
+    """Validate an instance against a Draft 2020-12 JSON Schema subset (stdlib-only, fail-closed)."""
+    errors = []
+    expected_type = schema.get("type")
+    if isinstance(expected_type, str):
+        if not _matches_json_schema_type(instance, expected_type):
+            return [f"{path}: expected type '{expected_type}', got {type(instance).__name__}"]
+    elif isinstance(expected_type, list):
+        if not any(_matches_json_schema_type(instance, t) for t in expected_type):
+            return [f"{path}: expected one of types {expected_type}, got {type(instance).__name__}"]
+
+    if "const" in schema:
+        expected_const = schema["const"]
+        if type(instance) is not type(expected_const) or instance != expected_const:
+            errors.append(f"{path}: value must equal {expected_const!r}, got {instance!r}")
+
+    if "enum" in schema:
+        allowed = schema["enum"]
+        if not any(
+            (
+                type(instance) is type(opt)
+                or (
+                    isinstance(instance, (int, float))
+                    and not isinstance(instance, bool)
+                    and isinstance(opt, (int, float))
+                    and not isinstance(opt, bool)
+                )
+            )
+            and instance == opt
+            for opt in allowed
+        ):
+            errors.append(f"{path}: invalid value {instance!r} (expected one of {allowed})")
+
+    if isinstance(instance, dict):
+        required_keys = schema.get("required", [])
+        for key in required_keys:
+            if key not in instance:
+                errors.append(f"{path}: missing required field '{key}'")
+        properties = schema.get("properties", {})
+        if schema.get("additionalProperties") is False:
+            unknown = sorted(set(instance.keys()) - set(properties.keys()))
+            for key in unknown:
+                errors.append(
+                    f"{path}: additional property '{key}' is not allowed (additionalProperties: false)"
+                )
+        for key, prop_schema in properties.items():
+            if key in instance and isinstance(prop_schema, dict):
+                errors.extend(
+                    validate_against_json_schema(instance[key], prop_schema, f"{path}.{key}")
+                )
+
+    elif isinstance(instance, list):
+        min_items = schema.get("minItems")
+        if isinstance(min_items, int) and len(instance) < min_items:
+            errors.append(f"{path}: must contain at least {min_items} item(s), got {len(instance)}")
+        max_items = schema.get("maxItems")
+        if isinstance(max_items, int) and len(instance) > max_items:
+            errors.append(f"{path}: must contain at most {max_items} item(s), got {len(instance)}")
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, item in enumerate(instance):
+                errors.extend(validate_against_json_schema(item, item_schema, f"{path}[{idx}]"))
+
+    elif isinstance(instance, str):
+        min_length = schema.get("minLength")
+        if isinstance(min_length, int) and len(instance) < min_length:
+            errors.append(f"{path}: string length must be >= {min_length}")
+        pattern = schema.get("pattern")
+        if isinstance(pattern, str) and re.search(pattern, instance) is None:
+            errors.append(f"{path}: string {instance!r} does not match pattern {pattern!r}")
+
+    elif isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        minimum = schema.get("minimum")
+        if minimum is not None and instance < minimum:
+            errors.append(f"{path}: value {instance} is less than minimum {minimum}")
+        maximum = schema.get("maximum")
+        if maximum is not None and instance > maximum:
+            errors.append(f"{path}: value {instance} exceeds maximum {maximum}")
+        exc_min = schema.get("exclusiveMinimum")
+        if exc_min is not None and instance <= exc_min:
+            errors.append(f"{path}: value {instance} must be > {exc_min}")
+        exc_max = schema.get("exclusiveMaximum")
+        if exc_max is not None and instance >= exc_max:
+            errors.append(f"{path}: value {instance} must be < {exc_max}")
+
+    return errors
+
+
+def _validate_adr_frontmatter(rel_path, text, schema):
+    """Validate structured YAML frontmatter on an ADR against the closed decision schema."""
+    frontmatter_raw, _body, extract_err = extract_adr_frontmatter(text)
+    if extract_err is not None:
+        return [f"adr_catalog: {rel_path} {extract_err}"]
+    if frontmatter_raw is None:
+        return [
+            f"adr_catalog: {rel_path} missing mandatory YAML frontmatter "
+            f"(required for >= ADR-{ADR_FRONTMATTER_MIN_NUM:03d} by {ADR_DECISION_SCHEMA_REL_PATH})"
+        ]
+    parsed, parse_err = parse_yaml_frontmatter(frontmatter_raw)
+    if parse_err is not None:
+        return [f"adr_catalog: {rel_path} invalid YAML frontmatter: {parse_err}"]
+    violations = validate_against_json_schema(parsed, schema)
+    return [f"adr_catalog: {rel_path} frontmatter schema violation: {err}" for err in violations]
+
+
 def _validate_new_adr_document(rel_path, text, adr_num=None):
     """Validate mandatory Status/Reversibilidade headers and MADR sections on non-legacy ADR documents."""
     errors = []
+    _frontmatter_raw, body_text, _extract_err = extract_adr_frontmatter(text)
     status_token = None
     reversibility_token = None
     headings = []
     in_fence = False
-    for raw_line in text.splitlines():
+    for raw_line in body_text.splitlines():
         stripped = raw_line.strip()
         if stripped.startswith("```"):
             in_fence = not in_fence
@@ -466,12 +840,17 @@ def _validate_new_adr_document(rel_path, text, adr_num=None):
     return errors
 
 
-def check_adr_catalog(root=ROOT, legacy_exempt=LEGACY_EXEMPT_ADRS):
+def check_adr_catalog(root=ROOT, legacy_exempt=LEGACY_EXEMPT_ADRS, schema_path=None):
     """Fail closed if any ADR is unindexed, collides IDs within a scope, or lacks required MADR structure."""
     errors = []
     root_resolved = Path(root).resolve()
     catalog_path = root_resolved / ADR_CATALOG_REL_PATH
     template_path = root_resolved / ADR_TEMPLATE_REL_PATH
+    resolved_schema_path = (
+        Path(schema_path)
+        if schema_path is not None
+        else (root_resolved / ADR_DECISION_SCHEMA_REL_PATH)
+    )
 
     if not template_path.is_file():
         errors.append(f"adr_catalog: missing standard template {ADR_TEMPLATE_REL_PATH}")
@@ -595,6 +974,32 @@ def check_adr_catalog(root=ROOT, legacy_exempt=LEGACY_EXEMPT_ADRS):
             )
 
     discovered = discover_adr_files(root_resolved)
+    has_frontmatter_required_adr = any(
+        (m := ADR_FILENAME_RE.match(Path(rel_path).name)) is not None
+        and int(m.group(1)) >= ADR_FRONTMATTER_MIN_NUM
+        for rel_path in discovered
+    )
+    decision_schema = None
+    if (
+        schema_path is not None
+        or root_resolved == ROOT.resolve()
+        or has_frontmatter_required_adr
+        or resolved_schema_path.is_file()
+    ):
+        if not resolved_schema_path.is_file():
+            errors.append(
+                f"adr_catalog: missing ADR decision record schema {ADR_DECISION_SCHEMA_REL_PATH}"
+            )
+        else:
+            decision_schema, schema_err = _load_adr_decision_schema(resolved_schema_path)
+            if schema_err is not None:
+                errors.append(f"adr_catalog: {schema_err}")
+            elif template_path.is_file():
+                template_text = template_path.read_text(encoding="utf-8")
+                errors.extend(
+                    _validate_adr_frontmatter(ADR_TEMPLATE_REL_PATH, template_text, decision_schema)
+                )
+
     discovered_by_dir_num = {}
     for rel_path in discovered:
         path_obj = Path(rel_path)
@@ -618,9 +1023,13 @@ def check_adr_catalog(root=ROOT, legacy_exempt=LEGACY_EXEMPT_ADRS):
                 f"(register it in {ADR_CATALOG_REL_PATH})"
             )
 
-        if rel_path not in legacy_exempt:
+        requires_frontmatter = file_num is not None and file_num >= ADR_FRONTMATTER_MIN_NUM
+        if rel_path not in legacy_exempt or requires_frontmatter:
             text = (root_resolved / rel_path).read_text(encoding="utf-8")
-            errors.extend(_validate_new_adr_document(rel_path, text, adr_num=file_num))
+            if rel_path not in legacy_exempt:
+                errors.extend(_validate_new_adr_document(rel_path, text, adr_num=file_num))
+            if requires_frontmatter and decision_schema is not None:
+                errors.extend(_validate_adr_frontmatter(rel_path, text, decision_schema))
 
     return errors
 

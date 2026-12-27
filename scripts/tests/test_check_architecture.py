@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_architecture import (  # noqa: E402
     ADR_CATALOG_REL_PATH,
+    ADR_DECISION_SCHEMA_REL_PATH,
     ADR_TEMPLATE_REL_PATH,
     CONNECTOR_BLUEPRINTS_REL_PATH,
     OPENAPI_SPEC_TO_SLO_SERVICE,
@@ -87,6 +89,30 @@ def _write_minimal_catalog(root: Path, rows: list[str]) -> None:
         "",
     ]
     (root / ADR_CATALOG_REL_PATH).write_text("\n".join(table), encoding="utf-8")
+
+
+ADR_TEMPLATE_REQUIRED_EPISTEMIC_SECTIONS = (
+    "## Alternativas Rejeitadas",
+    "## Premissas & Incertezas",
+    "## Tensões / Paradoxos Aceitos",
+    "## Critério de Falsificação / Gatilho de Revisão",
+)
+
+
+def _find_missing_adr_template_epistemic_sections(content: str) -> list[str]:
+    """Retorna erros caso alguma seção epistêmica obrigatória esteja ausente ou vazia no template."""
+    errors: list[str] = []
+    for heading in ADR_TEMPLATE_REQUIRED_EPISTEMIC_SECTIONS:
+        marker = f"\n{heading}\n"
+        padded = f"\n{content}\n"
+        if marker not in padded:
+            errors.append(f"missing epistemic section '{heading}'")
+            continue
+        _, after_heading = padded.split(marker, 1)
+        section_body = after_heading.split("\n## ", 1)[0].strip()
+        if not section_body:
+            errors.append(f"empty epistemic section '{heading}'")
+    return errors
 
 
 class AdrCatalogCheckTests(unittest.TestCase):
@@ -198,8 +224,26 @@ class AdrCatalogCheckTests(unittest.TestCase):
                 msg=f"template {ADR_TEMPLATE_REL_PATH} deve cobrir {required_term!r}",
             )
 
+        schema_src = ROOT / ADR_DECISION_SCHEMA_REL_PATH
+        valid_frontmatter = (
+            "---\n"
+            "reversibility: partially_reversible\n"
+            "confidence_p: 0.8\n"
+            "premortem_failure_modes:\n"
+            '  - "Deriva silenciosa de governança sem alerta em CI"\n'
+            "second_order_effects:\n"
+            '  - "Maior rigor na revisão institucional de novos ADRs"\n'
+            'steelman_alternative: "Validar apenas revisão manual reduz atrito inicial"\n'
+            'revisit_trigger: "Revisar após 10 ADRs publicados caso falso positivo > 5%"\n'
+            "---\n\n"
+        )
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).parent.mkdir(parents=True, exist_ok=True)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).write_text(
+                schema_src.read_text(encoding="utf-8"), encoding="utf-8"
+            )
             adr31 = "docs/adr/ADR-031-legado-recente.md"
             (root / adr31).parent.mkdir(parents=True, exist_ok=True)
             (root / adr31).write_text(_valid_madr_body("ADR-031 — Recente"), encoding="utf-8")
@@ -210,12 +254,18 @@ class AdrCatalogCheckTests(unittest.TestCase):
                     "[docs/adr/ADR-031-legado-recente.md](ADR-031-legado-recente.md) |"
                 ],
             )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                valid_frontmatter
+                + _valid_madr_body("ADR-XXXX — Template", include_geopolitical_context=True),
+                encoding="utf-8",
+            )
             # ADR-031 sem strategic_scope: institutional continua válido.
             self.assertEqual(check_adr_catalog(root, legacy_exempt=frozenset()), [])
 
             # 2. Template sem a seção obrigatória deve falhar fechado.
             (root / ADR_TEMPLATE_REL_PATH).write_text(
-                _valid_madr_body("ADR-XXXX — Template sem seção"), encoding="utf-8"
+                valid_frontmatter + _valid_madr_body("ADR-XXXX — Template sem seção"),
+                encoding="utf-8",
             )
             template_errors = check_adr_catalog(root, legacy_exempt=frozenset())
             self.assertTrue(
@@ -228,14 +278,16 @@ class AdrCatalogCheckTests(unittest.TestCase):
             )
             # Restaurar template válido.
             (root / ADR_TEMPLATE_REL_PATH).write_text(
-                _valid_madr_body("ADR-XXXX — Template", include_geopolitical_context=True),
+                valid_frontmatter
+                + _valid_madr_body("ADR-XXXX — Template", include_geopolitical_context=True),
                 encoding="utf-8",
             )
 
             # 3. Novo ADR-032 sem a seção obrigatória deve falhar fechado.
             adr32 = "docs/adr/ADR-032-governanca-custodia.md"
             (root / adr32).write_text(
-                _valid_madr_body("ADR-032 — Governança e Custódia"), encoding="utf-8"
+                valid_frontmatter + _valid_madr_body("ADR-032 — Governança e Custódia"),
+                encoding="utf-8",
             )
             _write_minimal_catalog(
                 root,
@@ -245,6 +297,11 @@ class AdrCatalogCheckTests(unittest.TestCase):
                     "| `ADR-032` | Governança e Custódia | Proposto | 2026-12-27 | "
                     "[docs/adr/ADR-032-governanca-custodia.md](ADR-032-governanca-custodia.md) |",
                 ],
+            )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                valid_frontmatter
+                + _valid_madr_body("ADR-XXXX — Template", include_geopolitical_context=True),
+                encoding="utf-8",
             )
             adr32_errors = check_adr_catalog(root, legacy_exempt=frozenset())
             self.assertTrue(
@@ -259,7 +316,8 @@ class AdrCatalogCheckTests(unittest.TestCase):
 
             # ADR-032 com a seção obrigatória deve passar.
             (root / adr32).write_text(
-                _valid_madr_body(
+                valid_frontmatter
+                + _valid_madr_body(
                     "ADR-032 — Governança e Custódia", include_geopolitical_context=True
                 ),
                 encoding="utf-8",
@@ -287,6 +345,11 @@ class AdrCatalogCheckTests(unittest.TestCase):
                     "[docs/adr/ADR-032-governanca-custodia.md](ADR-032-governanca-custodia.md) |",
                 ],
             )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                valid_frontmatter
+                + _valid_madr_body("ADR-XXXX — Template", include_geopolitical_context=True),
+                encoding="utf-8",
+            )
             inst_errors = check_adr_catalog(root, legacy_exempt=frozenset())
             self.assertTrue(
                 any(
@@ -309,10 +372,184 @@ class AdrCatalogCheckTests(unittest.TestCase):
             )
             self.assertEqual(check_adr_catalog(root, legacy_exempt=frozenset()), [])
 
-    def test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem(self):
-        """Fail closed when a new ADR (>= ADR-032) omits Reversibilidade, uses invalid value, or lacks structural pre-mortem section."""
+    def test_adr_frontmatter_rejects_missing_decision_schema_fields(self):
+        """ADRs >= ADR-032 devem validar frontmatter YAML fechado contra schemas/adr-decision-record.v1.schema.json."""
+        schema_src = ROOT / ADR_DECISION_SCHEMA_REL_PATH
+        self.assertTrue(schema_src.is_file(), msg=f"missing schema {ADR_DECISION_SCHEMA_REL_PATH}")
+        schema_obj = json.loads(schema_src.read_text(encoding="utf-8"))
+        self.assertIs(schema_obj.get("additionalProperties"), False)
+        self.assertEqual(
+            set(schema_obj.get("required", [])),
+            {
+                "reversibility",
+                "confidence_p",
+                "premortem_failure_modes",
+                "second_order_effects",
+                "steelman_alternative",
+                "revisit_trigger",
+            },
+        )
+
+        valid_frontmatter = (
+            "---\n"
+            "reversibility: partially_reversible\n"
+            "confidence_p: 0.8\n"
+            "premortem_failure_modes:\n"
+            '  - "Deriva silenciosa de schema sem erro em CI"\n'
+            "second_order_effects:\n"
+            '  - "Aumento do tempo de autoria de ADR compensado por revisões mais rápidas"\n'
+            'steelman_alternative: "Validar apenas seções Markdown livres reduz atrito inicial"\n'
+            'revisit_trigger: "Revisar após 10 ADRs publicados caso taxa de falso positivo > 5%"\n'
+            "---\n\n"
+        )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).parent.mkdir(parents=True, exist_ok=True)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).write_text(
+                schema_src.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+
+            # 0. ADR-031 sem frontmatter permanece isento (retrocompatibilidade) e ADR-032 completo passa.
+            adr31 = "docs/adr/ADR-031-legado.md"
+            adr32 = "docs/adr/ADR-032-decisao-estruturada.md"
+            (root / adr31).parent.mkdir(parents=True, exist_ok=True)
+            (root / adr31).write_text(_valid_madr_body("ADR-031 — Legado"), encoding="utf-8")
+            (root / adr32).write_text(
+                valid_frontmatter
+                + _valid_madr_body(
+                    "ADR-032 — Decisão Estruturada", include_geopolitical_context=True
+                ),
+                encoding="utf-8",
+            )
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `ADR-031` | Legado | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-031-legado.md](ADR-031-legado.md) |",
+                    "| `ADR-032` | Decisão Estruturada | Proposto | 2026-12-27 | "
+                    "[docs/adr/ADR-032-decisao-estruturada.md](ADR-032-decisao-estruturada.md) |",
+                ],
+            )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                (ROOT / ADR_TEMPLATE_REL_PATH).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_adr_catalog(root, legacy_exempt=frozenset()), [])
+
+            # 1. ADR-032 sem frontmatter YAML deve falhar fechado.
+            (root / adr32).write_text(
+                _valid_madr_body("ADR-032 — Sem Frontmatter"), encoding="utf-8"
+            )
+            missing_fm_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    adr32 in err and "missing mandatory YAML frontmatter" in err
+                    for err in missing_fm_errors
+                ),
+                msg=f"expected missing frontmatter error, got: {missing_fm_errors}",
+            )
+
+            # 2. ADR-032 com campos obrigatórios ausentes no frontmatter deve falhar fechado.
+            partial_frontmatter = "---\nreversibility: reversible\nconfidence_p: 0.7\n---\n\n"
+            (root / adr32).write_text(
+                partial_frontmatter + _valid_madr_body("ADR-032 — Incompleto"),
+                encoding="utf-8",
+            )
+            missing_field_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            for field in (
+                "premortem_failure_modes",
+                "second_order_effects",
+                "steelman_alternative",
+                "revisit_trigger",
+            ):
+                self.assertTrue(
+                    any(
+                        adr32 in err and f"missing required field '{field}'" in err
+                        for err in missing_field_errors
+                    ),
+                    msg=f"expected missing required field '{field}' error, got: {missing_field_errors}",
+                )
+
+            # 3. Propriedade extra não declarada viola additionalProperties: false.
+            extra_prop_frontmatter = valid_frontmatter.replace(
+                "---\n\n",
+                'unexpected_extra_key: "proibido"\n---\n\n',
+            )
+            (root / adr32).write_text(
+                extra_prop_frontmatter + _valid_madr_body("ADR-032 — Extra"),
+                encoding="utf-8",
+            )
+            extra_prop_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    adr32 in err and "additional property 'unexpected_extra_key'" in err
+                    for err in extra_prop_errors
+                ),
+                msg=f"expected additionalProperties error, got: {extra_prop_errors}",
+            )
+
+            # 4. Valores fora do domínio (enum, intervalo [0,1] e lista vazia) devem falhar fechado.
+            invalid_values_frontmatter = (
+                "---\n"
+                "reversibility: talvez\n"
+                "confidence_p: 1.5\n"
+                "premortem_failure_modes: []\n"
+                "second_order_effects:\n"
+                '  - "   "\n'
+                'steelman_alternative: "Alternativa válida"\n'
+                'revisit_trigger: "Gatilho válido"\n'
+                "---\n\n"
+            )
+            (root / adr32).write_text(
+                invalid_values_frontmatter + _valid_madr_body("ADR-032 — Inválido"),
+                encoding="utf-8",
+            )
+            invalid_val_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any("$.reversibility" in err for err in invalid_val_errors),
+                msg=f"expected reversibility enum error, got: {invalid_val_errors}",
+            )
+            self.assertTrue(
+                any(
+                    "$.confidence_p" in err and "exceeds maximum" in err
+                    for err in invalid_val_errors
+                ),
+                msg=f"expected confidence_p maximum error, got: {invalid_val_errors}",
+            )
+            self.assertTrue(
+                any(
+                    "$.premortem_failure_modes" in err and "at least 1 item" in err
+                    for err in invalid_val_errors
+                ),
+                msg=f"expected premortem_failure_modes minItems error, got: {invalid_val_errors}",
+            )
+            self.assertTrue(
+                any("$.second_order_effects[0]" in err for err in invalid_val_errors),
+                msg=f"expected whitespace-only second_order_effects item error, got: {invalid_val_errors}",
+            )
+
+    def test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem(self):
+        """Fail closed when a new ADR (>= ADR-032) omits Reversibilidade, uses invalid value, or lacks structural pre-mortem section."""
+        valid_frontmatter = (
+            "---\n"
+            "reversibility: reversible\n"
+            "confidence_p: 0.8\n"
+            "premortem_failure_modes:\n"
+            '  - "Deriva silenciosa sem alerta em CI"\n'
+            "second_order_effects:\n"
+            '  - "Maior rigor na revisão de novos ADRs"\n'
+            'steelman_alternative: "Validar apenas revisão manual reduz custo inicial"\n'
+            'revisit_trigger: "Revisar após 10 ADRs publicados caso falso positivo > 5%"\n'
+            "---\n\n"
+        )
+        schema_src = ROOT / ADR_DECISION_SCHEMA_REL_PATH
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).parent.mkdir(parents=True, exist_ok=True)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).write_text(
+                schema_src.read_text(encoding="utf-8"), encoding="utf-8"
+            )
             adr_path = "docs/adr/ADR-032-nova-decisao.md"
             (root / adr_path).parent.mkdir(parents=True, exist_ok=True)
             catalog_row = (
@@ -320,10 +557,15 @@ class AdrCatalogCheckTests(unittest.TestCase):
                 "[docs/adr/ADR-032-nova-decisao.md](ADR-032-nova-decisao.md) |"
             )
             _write_minimal_catalog(root, [catalog_row])
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                (ROOT / ADR_TEMPLATE_REL_PATH).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
 
             # 1. Valid new ADR with 1-way reversibility and structural pre-mortem section passes.
             (root / adr_path).write_text(
-                _valid_madr_body(
+                valid_frontmatter
+                + _valid_madr_body(
                     "ADR-032 — Nova Decisão",
                     reversibility="1-way",
                     include_geopolitical_context=True,
@@ -333,7 +575,7 @@ class AdrCatalogCheckTests(unittest.TestCase):
             self.assertEqual(check_adr_catalog(root), [])
 
             # 2. Missing Reversibilidade header must fail closed.
-            no_rev_body = _valid_madr_body(
+            no_rev_body = valid_frontmatter + _valid_madr_body(
                 "ADR-032 — Nova Decisão", include_geopolitical_context=True
             ).replace("Reversibilidade: 2-way\n", "")
             (root / adr_path).write_text(no_rev_body, encoding="utf-8")
@@ -345,7 +587,7 @@ class AdrCatalogCheckTests(unittest.TestCase):
 
             # 3. Invalid Reversibilidade values (including unfilled template placeholder) must fail closed.
             for invalid_rev in ("3-way", "1-way | 2-way"):
-                invalid_rev_body = _valid_madr_body(
+                invalid_rev_body = valid_frontmatter + _valid_madr_body(
                     "ADR-032 — Nova Decisão",
                     reversibility=invalid_rev,
                     include_geopolitical_context=True,
@@ -359,7 +601,7 @@ class AdrCatalogCheckTests(unittest.TestCase):
 
             # 4. Missing '## Análise Estrutural, Pre-mortem e Vieses' section must fail closed.
             no_premortem_body = (
-                "# ADR-032 — Nova Decisão\n\n"
+                valid_frontmatter + "# ADR-032 — Nova Decisão\n\n"
                 "Status: Proposto\n"
                 "Data: 2026-12-27\n"
                 "Escopo: GLOBAL\n"
@@ -379,6 +621,39 @@ class AdrCatalogCheckTests(unittest.TestCase):
                     for err in no_premortem_errors
                 ),
                 msg=f"expected missing pre-mortem section error, got: {no_premortem_errors}",
+            )
+
+    def test_adr_template_has_epistemic_sections(self):
+        """Garante que docs/adr/0000-template.md mantém as quatro seções epistêmicas obrigatórias (fail-closed)."""
+        template_path = ROOT / ADR_TEMPLATE_REL_PATH
+        self.assertTrue(
+            template_path.is_file(),
+            msg=f"template de ADR obrigatório ausente: {template_path}",
+        )
+        content = template_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            _find_missing_adr_template_epistemic_sections(content),
+            [],
+            msg="docs/adr/0000-template.md deve manter todas as seções epistêmicas obrigatórias",
+        )
+
+        # Controle negativo fail-closed: remover ou esvaziar qualquer seção epistêmica deve falhar imediatamente.
+        for heading in ADR_TEMPLATE_REQUIRED_EPISTEMIC_SECTIONS:
+            without_heading = content.replace(heading, "## Seção Removida")
+            missing_errors = _find_missing_adr_template_epistemic_sections(without_heading)
+            self.assertTrue(
+                any(f"missing epistemic section '{heading}'" in err for err in missing_errors),
+                msg=f"remoção de '{heading}' deve falhar fechado, obtido: {missing_errors}",
+            )
+
+            before, after = content.split(f"{heading}\n", 1)
+            next_idx = after.find("\n## ")
+            tail = after[next_idx:] if next_idx != -1 else "\n"
+            emptied = f"{before}{heading}\n{tail}"
+            empty_errors = _find_missing_adr_template_epistemic_sections(emptied)
+            self.assertTrue(
+                any(f"empty epistemic section '{heading}'" in err for err in empty_errors),
+                msg=f"esvaziamento de '{heading}' deve falhar fechado, obtido: {empty_errors}",
             )
 
 
@@ -894,6 +1169,69 @@ class ConnectorBlueprintsGuardTests(unittest.TestCase):
             )
 
 
+PR_TEMPLATE_DECISION_SECTION = "## Checagem Decisória (Reversibilidade & Anti-Viés)"
+PR_TEMPLATE_REQUIRED_DECISION_ITEMS = (
+    "Classificação de porta (`2-way` vs `1-way`)",
+    "*Steelman* da alternativa descartada (anti-viés de confirmação)",
+    "Pre-mortem e efeito de 2ª ordem",
+    "rollback",
+)
+
+
+def _find_missing_pr_template_decision_checks(content: str) -> list[str]:
+    """Valida a presença da seção de checagem decisória e dos 3 itens de reversibilidade e anti-viés."""
+    if PR_TEMPLATE_DECISION_SECTION not in content:
+        return [f"missing section '{PR_TEMPLATE_DECISION_SECTION}'"]
+    _, after_heading = content.split(PR_TEMPLATE_DECISION_SECTION, 1)
+    next_heading = re.search(r"^##\s+", after_heading, flags=re.MULTILINE)
+    section_body = after_heading[: next_heading.start()] if next_heading else after_heading
+    checkbox_lines = [
+        line.strip() for line in section_body.splitlines() if line.strip().startswith("- [ ]")
+    ]
+    errors: list[str] = []
+    if len(checkbox_lines) < 3:
+        errors.append(
+            f"expected at least 3 checklist items ('- [ ]') in '{PR_TEMPLATE_DECISION_SECTION}', found {len(checkbox_lines)}"
+        )
+    for item in PR_TEMPLATE_REQUIRED_DECISION_ITEMS:
+        if not any(item in line for line in checkbox_lines):
+            errors.append(f"missing decision check item '{item}'")
+    return errors
+
+
+class PrTemplateDecisionChecksTests(unittest.TestCase):
+    def test_pr_template_includes_reversibility_and_antibias_checks(self):
+        """Garante que .github/PULL_REQUEST_TEMPLATE.md mantém a seção de reversibilidade e anti-viés (fail-closed)."""
+        template_path = ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
+        self.assertTrue(
+            template_path.is_file(),
+            msg=f"template obrigatório ausente: {template_path}",
+        )
+        content = template_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            _find_missing_pr_template_decision_checks(content),
+            [],
+            msg=".github/PULL_REQUEST_TEMPLATE.md deve manter o bloco de reversibilidade e anti-viés",
+        )
+
+        # Controle negativo fail-closed: remover a seção ou qualquer item obrigatório deve falhar imediatamente.
+        without_section = content.replace(PR_TEMPLATE_DECISION_SECTION, "## Outra Seção")
+        self.assertTrue(
+            any(
+                PR_TEMPLATE_DECISION_SECTION in err
+                for err in _find_missing_pr_template_decision_checks(without_section)
+            ),
+            msg="remoção da seção de checagem decisória deve falhar fechado",
+        )
+        for required_item in PR_TEMPLATE_REQUIRED_DECISION_ITEMS:
+            mutated = content.replace(required_item, "item-removido")
+            errors = _find_missing_pr_template_decision_checks(mutated)
+            self.assertTrue(
+                any(required_item in err for err in errors),
+                msg=f"remoção do item '{required_item}' deve falhar fechado, obtido: {errors}",
+            )
+
+
 def test_adr_catalog_check():
     AdrCatalogCheckTests("test_adr_catalog_check").test_adr_catalog_check()
 
@@ -910,10 +1248,22 @@ def test_strategic_adr_requires_geopolitical_and_power_context_section():
     ).test_strategic_adr_requires_geopolitical_and_power_context_section()
 
 
+def test_adr_frontmatter_rejects_missing_decision_schema_fields():
+    AdrCatalogCheckTests(
+        "test_adr_frontmatter_rejects_missing_decision_schema_fields"
+    ).test_adr_frontmatter_rejects_missing_decision_schema_fields()
+
+
 def test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem():
     AdrCatalogCheckTests(
         "test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem"
     ).test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem()
+
+
+def test_adr_template_has_epistemic_sections():
+    AdrCatalogCheckTests(
+        "test_adr_template_has_epistemic_sections"
+    ).test_adr_template_has_epistemic_sections()
 
 
 def test_fuzz_workspace_member_registered_in_architecture_json():
@@ -950,6 +1300,12 @@ def test_every_openapi_gateway_has_slo_budget_entry():
     SloBudgetsParityTests(
         "test_every_openapi_gateway_has_slo_budget_entry"
     ).test_every_openapi_gateway_has_slo_budget_entry()
+
+
+def test_pr_template_includes_reversibility_and_antibias_checks():
+    PrTemplateDecisionChecksTests(
+        "test_pr_template_includes_reversibility_and_antibias_checks"
+    ).test_pr_template_includes_reversibility_and_antibias_checks()
 
 
 if __name__ == "__main__":

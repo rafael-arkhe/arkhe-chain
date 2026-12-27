@@ -1,3 +1,14 @@
+---
+reversibility: reversible
+confidence_p: 0.75
+premortem_failure_modes:
+  - "Modo de falha concreto assumindo que esta decisão falhou em produção e qual sinal a detecta."
+second_order_effects:
+  - "Efeito de segunda ordem, deslocamento de incentivos ou externalidade operacional prevista."
+steelman_alternative: "Melhor argumento técnico a favor da principal alternativa rejeitada e sob qual premissa ela seria superior."
+revisit_trigger: "Métrica objetiva, prazo ou evento verificável que dispara a revisão ou reversão desta decisão."
+---
+
 # ADR-XXXX — Título Conciso da Decisão Arquitetural
 
 Status: Proposto
@@ -13,6 +24,8 @@ Reversibilidade: 1-way | 2-way
 > - `2-way` (*porta de mão dupla*): decisão reversível com baixo custo operacional (por exemplo, ajuste de configuração, *feature flag*, refatoração interna sem quebra de contrato externo).
 >
 > **Escopo estratégico (`strategic_scope: institutional`):** obrigatório em todos os novos ADRs (`ADR-032+`) e em qualquer ADR que toque **governança, criptografia, rede, regulação ou custódia**. O verificador `scripts/check_architecture.py` falha fechado caso a seção `## Contexto Geopolítico, Histórico e de Sistemas de Poder` esteja ausente.
+>
+> **Frontmatter YAML obrigatório (`>= ADR-032`):** todo novo ADR deve declarar o bloco YAML acima conforme o contrato fechado [`schemas/adr-decision-record.v1.schema.json`](../../schemas/adr-decision-record.v1.schema.json) (`additionalProperties: false`), validado automaticamente por `scripts/check_architecture.py`.
 >
 > **Numeração e registro:** todos os novos ADRs são criados diretamente em `docs/adr/` usando o próximo número sequencial livre após o último ADR do Índice Mestre (atualmente `ADR-032`). Consulte [`docs/adr/README.md`](README.md) e registre toda nova entrada na tabela mestra antes de abrir o pull request.
 
@@ -37,6 +50,24 @@ Declare de forma clara, normativa e verificável a decisão adotada, especifican
 
 - **Alternativa A:** motivo técnico, operacional ou de segurança pelo qual foi descartada.
 - **Alternativa B:** motivo pelo qual não atende aos invariantes do sistema.
+
+## Premissas & Incertezas
+
+- **Premissas verificadas:** fatos, benchmarks ou contratos já comprovados sobre os quais esta decisão se apoia.
+- **Incertezas declaradas:** hipóteses não verificadas, lacunas de evidência empírica ou dependências externas cuja variação pode alterar a decisão.
+
+## Tensões / Paradoxos Aceitos
+
+- **Trade-off principal:** declare explicitamente qual propriedade é priorizada sobre qual outra (por exemplo, segurança *fail-closed* vs. latência ou conveniência operacional) e por que essa tensão é aceita conscientemente.
+
+## Critério de Falsificação / Gatilho de Revisão
+
+- **Critério de falsificação:** condição empírica, falha de invariante ou evidência que invalida a hipótese central desta decisão.
+- **Gatilho de revisão:** métrica mensurável, limite de SLO, evento de segurança ou marco temporal (`AAAA-MM-DD`) que obriga a reavaliar ou substituir este ADR.
+
+## Responsável pela Revisão
+
+- **Papel / Equipe responsável:** indique o papel ou grupo responsável pela reavaliação periódica (por exemplo, `Arquitetura Core & Segurança`) e a cadência mínima de revisão (por exemplo, `semestral` ou `por marco de release`).
 
 ## Consequências
 
