@@ -41,6 +41,7 @@ STRIDE_SYMBOL_NOT_FOUND = "STRIDE_SYMBOL_NOT_FOUND"
 STRIDE_EXTERNAL_REF_NOT_FOUND = "STRIDE_EXTERNAL_REF_NOT_FOUND"
 STRIDE_REQUIRED_SURFACE_MISSING = "STRIDE_REQUIRED_SURFACE_MISSING"
 STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING = "STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING"
+STRIDE_UNKNOWN_FIELD = "STRIDE_UNKNOWN_FIELD"
 SECURITY_BOUNDARIES_MANIFEST_REL_PATH = "docs/security/security-boundaries.manifest.json"
 SECURITY_BOUNDARIES_MANIFEST_MISSING = "SECURITY_BOUNDARIES_MANIFEST_MISSING"
 SECURITY_BOUNDARIES_MANIFEST_INVALID_JSON = "SECURITY_BOUNDARIES_MANIFEST_INVALID_JSON"
@@ -144,6 +145,18 @@ REQUIRED_THREAT_FIELDS: tuple[str, ...] = (
     "residual_risk",
     "owner_role",
 )
+
+ALLOWED_STRIDE_ROOT_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "surface",
+        "assets",
+        "trust_boundaries",
+        "external_refs",
+        "threats",
+    }
+)
+ALLOWED_STRIDE_THREAT_KEYS: frozenset[str] = frozenset(REQUIRED_THREAT_FIELDS)
 
 STRIDE_FENCE_RE = re.compile(
     r"```json\s+stride-threat-model[ \t]*\r?\n(.*?)\r?\n```",
