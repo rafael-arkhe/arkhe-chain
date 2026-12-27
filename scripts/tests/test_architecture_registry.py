@@ -821,6 +821,47 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 blocked_errors,
             )
 
+    def test_juno_cw_hooks_allows_check_adr_epistemic_adr_reference_and_blocks_prod(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir(parents=True)
+            (scripts_dir / "check_adr_epistemic.py").write_text(
+                "LEGACY_EPISTEMIC_EXEMPT_ADRS = frozenset({\n"
+                '    "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md",\n'
+                "})\n",
+                encoding="utf-8",
+            )
+
+            # A referência documental ao ADR-020 em scripts/check_adr_epistemic.py deve passar.
+            ok_errors = guard.validate_excluded_integrations(
+                root, "rafael-arkhe/arkhe-chain", registry
+            )
+            self.assertEqual(ok_errors, [], ok_errors)
+
+            # Scripts arbitrários fora da allowlist continuam estritamente rejeitados fail-closed.
+            (scripts_dir / "prod_helper.py").write_text(
+                'HOOK_ENDPOINT = "cwhooks://juno"\n',
+                encoding="utf-8",
+            )
+
+            blocked_errors = guard.validate_excluded_integrations(
+                root, "rafael-arkhe/arkhe-chain", registry
+            )
+            self.assertEqual(len(blocked_errors), 1, blocked_errors)
+            self.assertTrue(
+                any(
+                    "scripts/prod_helper.py" in e and "juno-cw-hooks" in e and "ADR-020" in e
+                    for e in blocked_errors
+                ),
+                blocked_errors,
+            )
+            self.assertFalse(
+                any("scripts/check_adr_epistemic.py" in e for e in blocked_errors),
+                blocked_errors,
+            )
+
     def test_blocks_cosmwasm_supervisor_duplication_in_sibling_repos(self) -> None:
         registry = guard.load_registry(self.registry_path)
         for repo_name in (
