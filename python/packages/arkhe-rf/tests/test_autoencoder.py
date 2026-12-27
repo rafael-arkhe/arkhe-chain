@@ -219,3 +219,115 @@ def test_anomaly_event_schema_and_list():
     assert ev["channels"] == ["RF", "ELF"]
     ev2 = anomaly_event(total_err=0.9, threshold=0.5, sigma=3.0, ts=2.0)
     assert ev2["exceeds_by_sigma"] > 0.0
+
+
+def test_forward_and_train_forbid_implicit_cuda_sync(cuda_sync_guard, monkeypatch):
+    """Garante zero `.item()`/`.numpy()` síncronos em forward, perda e laço de treino."""
+    model = MultiModalAutoencoder()
+    rf, elf = _normal_batch(32, seed=7)
+    t_rf = torch.from_numpy(rf.astype(np.float32))
+    t_elf = torch.from_numpy(elf.astype(np.float32))
+
+    # Controle negativo: o guarda deve rejeitar chamadas síncronas explícitas.
+    with cuda_sync_guard():
+        with pytest.raises(RuntimeError, match="Sincronização CUDA implícita proibida"):
+            _ = torch.tensor(1.0).item()
+        with pytest.raises(RuntimeError, match="Sincronização CUDA implícita proibida"):
+            _ = torch.tensor([1.0]).numpy()
+
+    model.eval()
+    with cuda_sync_guard(), torch.no_grad():
+        rf_out, elf_out = model(t_rf, t_elf)
+        loss = model.reconstruction_loss(t_rf, t_elf)
+        _, _, tot = model.reconstruction_error(t_rf, t_elf)
+    assert rf_out.shape == (32, 68)
+    assert elf_out.shape == (32, 20)
+    assert loss.ndim == 0
+    assert tot.shape == (32,)
+
+    # `Adam.step()` em CPU lê seu contador interno `step_t` em CPU; autorizamos
+    # apenas o passo interno do otimizador enquanto mantemos o guarda ativo em
+    # todo o laço de `train_autoencoder` (rejeitando `.item()`/`.numpy()`).
+    orig_step = torch.optim.Adam.step
+
+    def _allowed_adam_step(opt_self, *args, **kwargs):
+        with allow_cuda_sync():
+            return orig_step(opt_self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.optim.Adam, "step", _allowed_adam_step)
+
+    with cuda_sync_guard():
+        history = train_autoencoder(model, t_rf, t_elf, epochs=3, batch_size=8, lr=1e-3, seed=0)
+    assert len(history) == 3
+    assert model.training
+
+
+def test_detector_preserves_global_numpy_rng_and_toggles_train_eval(monkeypatch):
+    """Detector não muta `np.random.seed` global, evita `.cpu().numpy()` em `fit()` e alterna train/eval."""
+    np.random.seed(12345)
+    expected_next = np.random.random(4)
+
+    np.random.seed(12345)
+    det = ReconstructionAnomalyDetector(sigma=3.0, seed=0)
+    rf, elf = _normal_batch(40, seed=11)
+
+    observed_inputs: list[tuple[type, type]] = []
+    real_train = train_autoencoder
+
+    def _spy_train(model, tr_rf, tr_elf, *args, **kwargs):
+        observed_inputs.append((type(tr_rf), type(tr_elf)))
+        return real_train(model, tr_rf, tr_elf, *args, **kwargs)
+
+    import arkhe_rf.autoencoder as ae_mod
+
+    monkeypatch.setattr(ae_mod, "train_autoencoder", _spy_train)
+    det.fit(rf, elf, epochs=5, batch_size=16)
+
+    # `fit()` passou tensores diretamente sem roundtrip `.cpu().numpy()`.
+    assert observed_inputs == [(torch.Tensor, torch.Tensor)]
+    # Após validação/calibração, o modelo termina em modo eval().
+    assert not det.model.training
+
+    # Estado global do RNG NumPy preservado após __init__ + fit().
+    actual_next = np.random.random(4)
+    np.testing.assert_array_equal(actual_next, expected_next)
+
+    det.detect(rf[:4], elf[:4])
+    assert not det.model.training
+
+
+def test_train_autoencoder_does_not_transfer_per_minibatch(monkeypatch):
+    """`train_autoencoder` com tensores no device não chama `.to()` por minilote."""
+    model = MultiModalAutoencoder()
+    rf, elf = _normal_batch(32, seed=9)
+    t_rf = torch.from_numpy(rf.astype(np.float32))
+    t_elf = torch.from_numpy(elf.astype(np.float32))
+
+    to_calls = 0
+    orig_to = torch.Tensor.to
+
+    def _counting_to(self, *args, **kwargs):
+        nonlocal to_calls
+        to_calls += 1
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", _counting_to)
+    history = train_autoencoder(model, t_rf, t_elf, epochs=4, batch_size=8, lr=1e-3, seed=0)
+    assert len(history) == 4
+    assert to_calls == 0
+
+
+def test_cuda_sync_guard_nesting_and_baseline_restore(monkeypatch):
+    """Valida aninhamento `forbid_cuda_sync`/`allow_cuda_sync` e restauração do baseline."""
+    assert not _sync_debug_arbiter._stacks
+    state = {"mode": "warn"}
+    monkeypatch.setattr(torch.cuda, "set_sync_debug_mode", lambda m: state.__setitem__("mode", m))
+    monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: state["mode"])
+
+    with forbid_cuda_sync():
+        assert state["mode"] == "error"
+        with allow_cuda_sync():
+            assert state["mode"] == "default"
+            assert torch.tensor(5.0).item() == 5.0
+        assert state["mode"] == "error"
+    assert state["mode"] == "warn"
