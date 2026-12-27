@@ -19,6 +19,7 @@ use arkhe_metacognition::{
     assess_with_snapshot, self_model::HistoryStatus, CalibrationSnapshotContext,
 };
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -1526,6 +1527,29 @@ impl CausalTaskEmbedding {
         })
     }
 
+    #[inline]
+    fn edge_similarity_bps(w1: i32, w2: i32) -> u64 {
+        let opposite_sign = (w1 > 0 && w2 < 0) || (w1 < 0 && w2 > 0);
+        if opposite_sign {
+            return 0;
+        }
+        let diff = (i64::from(w1) - i64::from(w2)).unsigned_abs();
+        let denom = i64::from(w1)
+            .unsigned_abs()
+            .max(i64::from(w2).unsigned_abs())
+            .max(10_000);
+        let penalty = (diff.saturating_mul(10_000) / denom).min(10_000);
+        10_000u64 - penalty
+    }
+
+    #[inline]
+    fn is_strictly_ordered_by_edge(mechanisms: &[CausalMechanismSignature]) -> bool {
+        mechanisms.windows(2).all(|pair| {
+            (pair[0].from.as_str(), pair[0].to.as_str())
+                < (pair[1].from.as_str(), pair[1].to.as_str())
+        })
+    }
+
     /// Calcula a similaridade causal estrutural e mecanística entre duas tarefas em basis points (`0..=10_000`).
     ///
     /// Complexidade alvo no caminho canônico (ambos os `mechanisms` estritamente ordenados por `(from, to)`):
@@ -1533,18 +1557,7 @@ impl CausalTaskEmbedding {
     /// fallback determinístico caso um `CausalTaskEmbedding` tenha sido construído manualmente fora de ordem.
     #[must_use]
     pub fn causal_similarity_bps(&self, other: &Self) -> u16 {
-        let self_edges: BTreeMap<(&str, &str), i32> = self
-            .mechanisms
-            .iter()
-            .map(|m| ((m.from.as_str(), m.to.as_str()), m.weight_bps))
-            .collect();
-        let other_edges: BTreeMap<(&str, &str), i32> = other
-            .mechanisms
-            .iter()
-            .map(|m| ((m.from.as_str(), m.to.as_str()), m.weight_bps))
-            .collect();
-
-        if self_edges.is_empty() && other_edges.is_empty() {
+        if self.mechanisms.is_empty() && other.mechanisms.is_empty() {
             let union = self.causal_variables.union(&other.causal_variables).count() as u64;
             if union == 0 {
                 return 0;
@@ -1556,27 +1569,72 @@ impl CausalTaskEmbedding {
             return ((inter.saturating_mul(10_000)) / union).min(10_000) as u16;
         }
 
-        let mut keys: BTreeSet<(&str, &str)> = BTreeSet::new();
-        keys.extend(self_edges.keys().copied());
-        keys.extend(other_edges.keys().copied());
+        if Self::is_strictly_ordered_by_edge(&self.mechanisms)
+            && Self::is_strictly_ordered_by_edge(&other.mechanisms)
+        {
+            let (mut i, mut j) = (0usize, 0usize);
+            let (mut total_sim_bps, mut union_len) = (0u64, 0u64);
+            while i < self.mechanisms.len() && j < other.mechanisms.len() {
+                let a = &self.mechanisms[i];
+                let b = &other.mechanisms[j];
+                match (a.from.as_str(), a.to.as_str()).cmp(&(b.from.as_str(), b.to.as_str())) {
+                    Ordering::Less => {
+                        i += 1;
+                        union_len += 1;
+                    }
+                    Ordering::Greater => {
+                        j += 1;
+                        union_len += 1;
+                    }
+                    Ordering::Equal => {
+                        total_sim_bps = total_sim_bps
+                            .saturating_add(Self::edge_similarity_bps(a.weight_bps, b.weight_bps));
+                        i += 1;
+                        j += 1;
+                        union_len += 1;
+                    }
+                }
+            }
+            union_len += (self.mechanisms.len() - i) as u64;
+            union_len += (other.mechanisms.len() - j) as u64;
+            return ((total_sim_bps / union_len).min(10_000)) as u16;
+        }
 
-        let mut total_sim_bps = 0u64;
-        for key in &keys {
-            if let (Some(&w1), Some(&w2)) = (self_edges.get(key), other_edges.get(key)) {
-                let opposite_sign = (w1 > 0 && w2 < 0) || (w1 < 0 && w2 > 0);
-                if !opposite_sign {
-                    let diff = (i64::from(w1) - i64::from(w2)).unsigned_abs();
-                    let denom = i64::from(w1)
-                        .unsigned_abs()
-                        .max(i64::from(w2).unsigned_abs())
-                        .max(10_000);
-                    let penalty = (diff.saturating_mul(10_000) / denom).min(10_000);
-                    total_sim_bps = total_sim_bps.saturating_add(10_000u64 - penalty);
+        // Fallback determinístico para embeddings construídos manualmente fora de ordem ou com arestas duplicadas.
+        let self_edges: BTreeMap<(&str, &str), i32> = self
+            .mechanisms
+            .iter()
+            .map(|m| ((m.from.as_str(), m.to.as_str()), m.weight_bps))
+            .collect();
+        let other_edges: BTreeMap<(&str, &str), i32> = other
+            .mechanisms
+            .iter()
+            .map(|m| ((m.from.as_str(), m.to.as_str()), m.weight_bps))
+            .collect();
+
+        let mut iter_a = self_edges.iter().peekable();
+        let mut iter_b = other_edges.iter().peekable();
+        let (mut total_sim_bps, mut union_len) = (0u64, 0u64);
+        while let (Some(&(&ka, &wa)), Some(&(&kb, &wb))) = (iter_a.peek(), iter_b.peek()) {
+            match ka.cmp(&kb) {
+                Ordering::Less => {
+                    iter_a.next();
+                    union_len += 1;
+                }
+                Ordering::Greater => {
+                    iter_b.next();
+                    union_len += 1;
+                }
+                Ordering::Equal => {
+                    total_sim_bps = total_sim_bps.saturating_add(Self::edge_similarity_bps(wa, wb));
+                    iter_a.next();
+                    iter_b.next();
+                    union_len += 1;
                 }
             }
         }
-
-        let union_len = keys.len() as u64;
+        union_len += iter_a.count() as u64;
+        union_len += iter_b.count() as u64;
         ((total_sim_bps / union_len).min(10_000)) as u16
     }
 
@@ -1634,28 +1692,33 @@ impl CausalTaskEmbedding {
         if self.causal_variables.is_empty() {
             return Err(SimulationError::EmptyGraph);
         }
-        let mut sorted_mechanisms = self.mechanisms.clone();
-        sorted_mechanisms.sort();
-        if sorted_mechanisms != self.mechanisms {
-            return Err(SimulationError::MissingAlgorithmCardMetadata(
-                "mechanisms_canonical_order".into(),
-            ));
-        }
-        let mut seen_edges: BTreeSet<(&str, &str)> = BTreeSet::new();
-        let mut graph_edges: Vec<CausalEdge> = Vec::with_capacity(self.mechanisms.len());
-        for m in &self.mechanisms {
-            if !seen_edges.insert((m.from.as_str(), m.to.as_str())) {
-                return Err(SimulationError::DuplicateMechanismEdge {
-                    from: m.from.clone(),
-                    to: m.to.clone(),
-                });
+        let mut duplicate_edge: Option<(&str, &str)> = None;
+        for pair in self.mechanisms.windows(2) {
+            if pair[0] > pair[1] {
+                return Err(SimulationError::MissingAlgorithmCardMetadata(
+                    "mechanisms_canonical_order".into(),
+                ));
             }
-            graph_edges.push(CausalEdge {
+            if duplicate_edge.is_none() && pair[0].from == pair[1].from && pair[0].to == pair[1].to
+            {
+                duplicate_edge = Some((pair[1].from.as_str(), pair[1].to.as_str()));
+            }
+        }
+        if let Some((from, to)) = duplicate_edge {
+            return Err(SimulationError::DuplicateMechanismEdge {
+                from: from.to_owned(),
+                to: to.to_owned(),
+            });
+        }
+        let graph_edges: Vec<CausalEdge> = self
+            .mechanisms
+            .iter()
+            .map(|m| CausalEdge {
                 from: m.from.clone(),
                 to: m.to.clone(),
                 weight_bps: m.weight_bps,
-            });
-        }
+            })
+            .collect();
         let graph = CausalGraph {
             nodes: self.causal_variables.iter().cloned().collect(),
             edges: graph_edges,
