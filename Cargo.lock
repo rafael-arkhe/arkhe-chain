@@ -2552,7 +2552,7 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
- "ureq 2.12.1",
+ "ureq 3.6.0",
 ]
 
 [[package]]

@@ -513,35 +513,99 @@ fn store_entitlement(raw: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+const MAX_LICENSE_ISSUER_URL_LEN: usize = 2048;
+const MAX_ACTIVATION_ERROR_BODY_BYTES: u64 = 4096;
+
+fn validate_license_issuer_url_with_policy(
+    issuer: &str,
+    allow_loopback: bool,
+) -> anyhow::Result<String> {
+    let policy = if allow_loopback {
+        arkhe_core::egress::EgressUrlPolicy::HTTPS_OR_LOOPBACK_HTTP
+    } else {
+        arkhe_core::egress::EgressUrlPolicy::STRICT_HTTPS_NO_QUERY
+    };
+    let trimmed = issuer.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_LICENSE_ISSUER_URL_LEN {
+        anyhow::bail!(
+            "license issuer URL rejected: URL vazia ou excede limite de {MAX_LICENSE_ISSUER_URL_LEN} bytes"
+        );
+    }
+    if !policy.allow_query_and_fragment && trimmed.contains('#') {
+        anyhow::bail!("license issuer URL rejected: fragmento não permitido na URL base");
+    }
+    let base_uri = arkhe_core::egress::validate_ureq_endpoint(trimmed, allow_loopback)
+        .map_err(|err| anyhow::anyhow!("license issuer URL rejected: {err}"))?;
+    if !policy.allow_loopback_http
+        && !base_uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
+        anyhow::bail!("license issuer URL rejected: esquema HTTPS obrigatório");
+    }
+    if !policy.allow_query_and_fragment && base_uri.query().is_some() {
+        anyhow::bail!("license issuer URL rejected: query string não permitida na URL base");
+    }
+
+    let url = format!("{}/v1/activate", trimmed.trim_end_matches('/'));
+    if url.len() > MAX_LICENSE_ISSUER_URL_LEN {
+        anyhow::bail!(
+            "license issuer URL rejected: URL final excede limite de {MAX_LICENSE_ISSUER_URL_LEN} bytes"
+        );
+    }
+    arkhe_core::egress::validate_ureq_endpoint(&url, allow_loopback)
+        .map_err(|err| anyhow::anyhow!("license issuer URL rejected: {err}"))?;
+    Ok(url)
+}
+
 fn validate_license_issuer_url(issuer: &str) -> anyhow::Result<String> {
-    Ok(format!("{}/v1/activate", issuer.trim_end_matches('/')))
+    validate_license_issuer_url_with_policy(issuer, false)
 }
 
 fn activate_license_request_with_policy(
     issuer: &str,
     key: &str,
     name: &str,
-    _allow_loopback: bool,
+    allow_loopback: bool,
 ) -> anyhow::Result<Vec<u8>> {
     use arkhe_verify_core::entitlement::MAX_TOKEN;
     use std::io::Read;
 
-    let url = validate_license_issuer_url(issuer)?;
-    let body = serde_json::json!({ "key": key.trim(), "instance_name": name });
-    let response = match ureq::post(&url)
-        .timeout(std::time::Duration::from_secs(30))
-        .set("content-type", "application/json")
-        .send_string(&body.to_string())
-    {
-        Ok(r) => r,
-        Err(ureq::Error::Status(code, r)) => anyhow::bail!(
-            "activation refused ({code}): {}",
-            r.into_string().unwrap_or_default()
-        ),
-        Err(e) => return Err(anyhow::Error::new(e).context("contact license issuer")),
+    let url = if allow_loopback {
+        validate_license_issuer_url_with_policy(issuer, true)?
+    } else {
+        validate_license_issuer_url(issuer)?
     };
+    let body = serde_json::to_vec(&serde_json::json!({
+        "key": key.trim(),
+        "instance_name": name
+    }))?;
+    let agent_config = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .max_redirects(0)
+        .max_redirects_will_error(true)
+        .http_status_as_error(false)
+        .proxy(None)
+        .build();
+    let agent = arkhe_core::egress::build_hardened_ureq_agent(agent_config, allow_loopback);
+    let mut response = agent
+        .post(&url)
+        .header("content-type", "application/json")
+        .send(body.as_slice())
+        .map_err(|e| anyhow::Error::new(e).context("contact license issuer"))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        let err_body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_ACTIVATION_ERROR_BODY_BYTES)
+            .read_to_string()
+            .unwrap_or_default();
+        anyhow::bail!("activation refused ({status}): {err_body}");
+    }
     let mut raw = Vec::new();
     response
+        .into_body()
         .into_reader()
         .take(MAX_TOKEN as u64 + 1)
         .read_to_end(&mut raw)?;
