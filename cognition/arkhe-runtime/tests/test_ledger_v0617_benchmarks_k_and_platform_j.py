@@ -40,6 +40,7 @@ from arkhe_runtime.ledger_v0616 import (
     PrincipalSigner,
     classify_g9_filesystem,
     collect_native_platform_j_evidence,
+    detect_native_filesystem_type,
     detect_quadratic_regression,
     run_benchmarks_k1_k24,
     sha256_json,
@@ -532,55 +533,91 @@ def test_platform_j_collector_all_four_real_filesystems_promote_g9_and_verify_ed
 
 
 def test_cli_emits_verified_manifest_and_exits_nonzero_on_overlay(tmp_path: Path) -> None:
-    """CLI emite JSON determinístico + ``MANIFEST.sha256`` e retorna código != 0 em ``overlay``."""
-    out_ok = tmp_path / "out_ok"
-    rc_ok = bp_mod.main(
+    """CLI emite JSON determinístico + ``MANIFEST.sha256`` via detecção nativa; casos injetados usam a API Python."""
+    work_all = tmp_path / "work_all"
+    out_all = tmp_path / "out_all"
+    rc_all = bp_mod.main(
         [
             "--mode",
             "all",
             "--work-dir",
-            str(tmp_path / "work_ok"),
+            str(work_all),
             "--output-dir",
-            str(out_ok),
+            str(out_all),
             "--commit-sha",
             _COMMIT_SHA,
-            "--fs-type-override",
-            "ext4",
             "--sign-ephemeral",
         ]
     )
-    assert rc_ok == 0
-    manifest_ok = verify_v0617_sha256_manifest(str(out_ok))
-    assert "benchmarks_k1_k24_report.json" in manifest_ok.verified_files
-    assert "platform_j1_j12_probe.json" in manifest_ok.verified_files
-    bench_doc = strict_json_loads((out_ok / "benchmarks_k1_k24_report.json").read_text("utf-8"))
+    native_fs = detect_native_filesystem_type(
+        str(work_all / "platform_j1_j12" / "platform_j_probe")
+    )
+    _, expected_promotable, _ = classify_g9_filesystem(native_fs)
+    assert rc_all == (0 if expected_promotable else 1)
+
+    manifest_all = verify_v0617_sha256_manifest(str(out_all))
+    assert "benchmarks_k1_k24_report.json" in manifest_all.verified_files
+    assert "platform_j1_j12_probe.json" in manifest_all.verified_files
+    bench_doc = strict_json_loads((out_all / "benchmarks_k1_k24_report.json").read_text("utf-8"))
     assert bench_doc["all_passed"] is True
     assert len(bench_doc["cases"]) == 24
-    probe_doc = strict_json_loads((out_ok / "platform_j1_j12_probe.json").read_text("utf-8"))
-    assert probe_doc["g9_promotable"] is True
-    assert probe_doc["signed_attestation"]["passed"] is True
+    probe_doc = strict_json_loads((out_all / "platform_j1_j12_probe.json").read_text("utf-8"))
+    assert probe_doc["g9_promotable"] is expected_promotable
+    assert probe_doc["signed_attestation"]["passed"] is expected_promotable
 
-    out_overlay = tmp_path / "out_overlay"
-    rc_overlay = bp_mod.main(
-        [
-            "--mode",
-            "platform-j",
-            "--work-dir",
-            str(tmp_path / "work_overlay"),
-            "--output-dir",
-            str(out_overlay),
-            "--commit-sha",
-            _COMMIT_SHA,
-            "--fs-type-override",
-            "overlay",
-            "--sign-ephemeral",
-        ]
+    signer, ts = _make_attestation_signer_and_trust_store()
+    probe_ext4 = collect_native_platform_j_evidence(
+        str(tmp_path / "api_ext4"),
+        commit_sha=_COMMIT_SHA,
+        verifier_id="arkhe-api-k1-k24-j1-j12",
+        signer=signer,
+        trust_store=ts,
+        fs_type_detector=lambda _p: "ext4",
     )
-    assert rc_overlay == 1
-    probe_ov = strict_json_loads((out_overlay / "platform_j1_j12_probe.json").read_text("utf-8"))
-    assert probe_ov["g9_promotable"] is False
-    assert probe_ov["effective_state"] == "BLOCKED"
-    assert probe_ov["signed_attestation"]["passed"] is False
+    assert probe_ext4.g9_promotable is True
+    assert probe_ext4.signed_attestation is not None
+    assert probe_ext4.signed_attestation.passed is True
+
+    probe_ov = collect_native_platform_j_evidence(
+        str(tmp_path / "api_overlay"),
+        commit_sha=_COMMIT_SHA,
+        verifier_id="arkhe-api-k1-k24-j1-j12",
+        signer=signer,
+        trust_store=ts,
+        fs_type_detector=lambda _p: "overlay",
+    )
+    assert probe_ov.g9_promotable is False
+    assert probe_ov.effective_state is ChecklistItemState.BLOCKED
+    assert probe_ov.signed_attestation is not None
+    assert probe_ov.signed_attestation.passed is False
+
+
+def test_cli_rejects_fs_type_override_argument(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI rejeita fail-closed a flag removida ``--fs-type-override`` com código de erro do argparse."""
+    out_dir = tmp_path / "out_rejected"
+    with pytest.raises(SystemExit) as exc_info:
+        bp_mod.main(
+            [
+                "--mode",
+                "platform-j",
+                "--work-dir",
+                str(tmp_path / "work_rejected"),
+                "--output-dir",
+                str(out_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--fs-type-override",
+                "ext4",
+                "--sign-ephemeral",
+            ]
+        )
+    assert exc_info.value.code == 2
+    stderr = capsys.readouterr().err
+    assert "--fs-type-override" in stderr
+    assert not (out_dir / "platform_j1_j12_probe.json").exists()
 
 
 def test_production_modules_contain_zero_assert_statements_for_python_dash_o() -> None:

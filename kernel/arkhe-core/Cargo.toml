@@ -8,6 +8,7 @@ license.workspace = true
 default = []
 compat-l4 = ["dep:ciborium", "dep:hex"]
 egress = ["dep:reqwest", "dep:tokio"]
+egress-blocking = ["egress", "reqwest/blocking"]
 egress-ureq = ["dep:ureq"]
 rfc0002-attestation = ["dep:ed25519-dalek", "dep:arkhe-pqc-core", "dep:hex", "dep:rand"]
 # Modo de auditoria opt-in para registros RFC-0002 pré-migração assinados sob `&[]`.
