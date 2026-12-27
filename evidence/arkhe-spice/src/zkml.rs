@@ -17,6 +17,7 @@ pub const RISC0_PROOF_SYSTEM: &str = "RISC0-STARK";
 /// Prova ZKML opcional (certeza matemática forte, overhead elevado).
 /// Utilizada seletivamente em rotas críticas de verificação.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ZkmlProof {
     pub proof_system: String, // ex.: "Halo2-IPA" ou "RISC0-STARK"
     pub model_commitment: Digest32,
@@ -87,6 +88,7 @@ mod risc0_stark {
 
     /// Estrutura pública decodificada do `Receipt::journal` de um convidado RISC0 zkVM.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct Risc0ZkmlJournal {
         pub model_commitment: Digest32,
         pub input_digest: Digest32,
@@ -95,6 +97,7 @@ mod risc0_stark {
 
     /// Envelope versionado contendo `version`, `image_id` e o `risc0_zkvm::Receipt` real.
     #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct Risc0ProofEnvelope {
         #[serde(default = "default_risc0_envelope_version")]
         pub version: u8,
@@ -560,5 +563,65 @@ mod tests {
                 proof_system: "Unknown-ZKP".into(),
             })
         );
+    }
+
+    #[test]
+    fn zkml_proof_and_envelope_reject_unknown_fields_fail_closed() {
+        let proof = ZkmlProof {
+            proof_system: HALO2_IPA_PROOF_SYSTEM.into(),
+            model_commitment: Digest32::ZERO,
+            proof_bytes: vec![1, 2, 3],
+        };
+        let mut proof_val = serde_json::to_value(&proof).expect("serialize ZkmlProof");
+        assert_eq!(
+            serde_json::from_value::<ZkmlProof>(proof_val.clone()).expect("roundtrip ZkmlProof"),
+            proof
+        );
+        proof_val
+            .as_object_mut()
+            .expect("json object")
+            .insert("unknown_extra_field".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<ZkmlProof>(proof_val).is_err());
+
+        #[cfg(all(feature = "zkml-risc0", not(target_arch = "wasm32")))]
+        {
+            use risc0_zkvm::{
+                Digest as Risc0Digest, FakeReceipt, InnerReceipt, Receipt, ReceiptClaim,
+            };
+
+            let journal = Risc0ZkmlJournal {
+                model_commitment: Digest32::ZERO,
+                input_digest: Digest32::ZERO,
+                output_digest: Digest32::ZERO,
+            };
+            let mut journal_val =
+                serde_json::to_value(&journal).expect("serialize Risc0ZkmlJournal");
+            assert_eq!(
+                serde_json::from_value::<Risc0ZkmlJournal>(journal_val.clone())
+                    .expect("roundtrip Risc0ZkmlJournal"),
+                journal
+            );
+            journal_val
+                .as_object_mut()
+                .expect("json object")
+                .insert("unknown_extra_field".into(), serde_json::json!(1));
+            assert!(serde_json::from_value::<Risc0ZkmlJournal>(journal_val).is_err());
+
+            let image_id = Digest32::ZERO;
+            let claim = ReceiptClaim::ok(Risc0Digest::from_bytes(*image_id.as_bytes()), vec![]);
+            let envelope = Risc0ProofEnvelope {
+                version: RISC0_ENVELOPE_VERSION,
+                image_id,
+                receipt: Receipt::new(InnerReceipt::Fake(FakeReceipt::new(claim)), vec![]),
+            };
+            let mut env_val =
+                serde_json::to_value(&envelope).expect("serialize Risc0ProofEnvelope");
+            assert!(serde_json::from_value::<Risc0ProofEnvelope>(env_val.clone()).is_ok());
+            env_val
+                .as_object_mut()
+                .expect("json object")
+                .insert("unknown_extra_field".into(), serde_json::json!("bad"));
+            assert!(serde_json::from_value::<Risc0ProofEnvelope>(env_val).is_err());
+        }
     }
 }
