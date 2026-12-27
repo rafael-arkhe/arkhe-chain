@@ -1930,8 +1930,18 @@ impl FederationCoordinator {
             .await;
     }
 
-    /// Executes the full 5-layer multi-hub `k-of-n` pipeline with collective quarantine,
-    /// fail-closed emergent effect aggregation, and durable correlated auditing.
+    /// Executa o pipeline completo de 5 camadas multi-hub `k-of-n` com quarentena coletiva,
+    /// agregação fail-closed de efeitos emergentes e auditoria correlacionada durável.
+    ///
+    /// # Invariante de Ordenação (Fail-Closed / Seam S7)
+    ///
+    /// A publicação on-chain do `AuthorityToken` no Seam S7 **só pode ocorrer** após a aprovação
+    /// integral de todos os portões fail-closed locais e de frota, obedecendo estritamente à ordem:
+    ///
+    /// `L9 commit -> Containment/InvArkhe17 -> EmergentEffectAggregator -> EvidenceStore -> Seam S7 publish -> E_EXEC`
+    ///
+    /// Nenhuma chamada `registerAuthorityTokenWithEnvelope` ou gravação em `WalSeamS7AuthorityStore`
+    /// pode ser efetuada se qualquer portão anterior rejeitar a intenção.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_federated_work<
         R: PolicyResolver,
