@@ -20,8 +20,8 @@ modo fail-closed valores não finitos (`NaN`/`Inf`) e colisões de chave após N
 
 Pré-requisitos Python obrigatórios (fail-closed, TCB mínimo `SS-I19`, sem `numpy`):
 - `cryptography`: exigido por `cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py`
-  (`PiiMaskVault` / `AESGCM`) e `arkhe_runtime/eval_receipt.py`
-  (instale via `cognition/arkhe-runtime/pyproject.toml` ou `formal/requirements-proofs.lock`).
+  (`PiiMaskVault` / `AESGCM`; instale via `cognition/arkhe-runtime/pyproject.toml`
+  ou `formal/requirements-proofs.lock`).
 """
 
 from __future__ import annotations
@@ -588,9 +588,9 @@ def _check_python_prerequisites(
     if missing:
         joined = ", ".join(missing)
         error = (
-            f"Pré-requisito Python obrigatório ausente para SS-I19 (TCB mínimo): {joined}. "
-            "Instale `cryptography` conforme cognition/arkhe-runtime/pyproject.toml "
-            "ou formal/requirements-proofs.lock."
+            f"Pré-requisito Python obrigatório ausente para SS-I19: {joined}. "
+            "Instale cryptography via cognition/arkhe-runtime/pyproject.toml "
+            "ou formal/requirements-proofs.lock (TCB mínimo SS-I19, sem numpy)."
         )
     return {
         "required": list(required),
@@ -1043,7 +1043,7 @@ def main(argv: list[str] | None = None) -> int:
         description=(
             "Executa e consolida o relatório determinístico SS-I19 do contrato Softspace² "
             "compatível com M7GovernanceGate. Requer apenas o pré-requisito Python explícito "
-            "do TCB mínimo (cryptography, sem numpy)."
+            "de TCB mínimo SS-I19 (cryptography, sem numpy)."
         )
     )
     parser.add_argument(

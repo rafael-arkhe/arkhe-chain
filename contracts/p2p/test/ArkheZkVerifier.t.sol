@@ -25,12 +25,12 @@ contract ArkheZkVerifierTest is ZkTestHelper {
     address internal attacker = address(0xBAD);
 
     // `image_id` fixado do ELF RISC Zero 3.1.0 em `p2p/crates/common/arkhe-zkvm-guest/elf/arkhe-zkvm-guest.elf`.
-    bytes32 internal constant GOLDEN_P2P_IMAGE_ID = 0x3f52c1aa0f23ce1026da5a1b4a0d1e22b964c19ad3f6b8bc760f25c3332369c6;
+    bytes32 internal constant GOLDEN_P2P_IMAGE_ID = 0x5517789255fe4dacb71018a459c60c8f96976a6ab6acf83bbc90903e5eaf6a2f;
 
     // `ReceiptClaim::ok(GOLDEN_P2P_IMAGE_ID, sha256("arkhe-p2p-golden-risc0-journal-v1")).digest()`
     // calculado pelo `risc0-zkvm 3.1.0` nos testes de integração do `arkhe-zkvm-prover`.
     bytes32 internal constant GOLDEN_RECEIPT_CLAIM_DIGEST =
-        0xbca3acd7f5ddffa8db9862bee6e74c9f62338a759c75383c4fe64fe90ffa11f9;
+        0xd6796a99aec428f9e53d52cd76fe659ad965c4fd79fd6135bce7e8ec9ae07bfa;
 
     bytes internal constant GOLDEN_JOURNAL = bytes("arkhe-p2p-golden-risc0-journal-v1");
 

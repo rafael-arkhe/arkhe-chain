@@ -847,3 +847,75 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
 
     daemon_restarted.stop();
 }
+
+#[test]
+fn f01_rejects_unknown_fields_in_attestation_ipc_response_and_persistence_proof() {
+    use arkhe_attestation_daemon::{AttestationIpcResponse, DurablePersistenceProof};
+    use serde_json::json;
+
+    // 1. DurablePersistenceProof: controle positivo e rejeição fail-closed de campo desconhecido.
+    let proof = DurablePersistenceProof {
+        operation_id_hex: Digest32::blake3(b"IPC:F01:OP", b"op-1").to_hex(),
+        mmr_root_hex: Digest32::blake3(b"IPC:F01:MMR", b"mmr-1").to_hex(),
+        leaf_index: 7,
+        policy_version_digest: Digest32::blake3(b"IPC:F01:POL", b"pol-1"),
+    };
+    let proof_val = serde_json::to_value(&proof).expect("serializar DurablePersistenceProof");
+    let _: DurablePersistenceProof = serde_json::from_value(proof_val.clone())
+        .expect("DurablePersistenceProof válido deve desserializar");
+
+    let mut bad_proof = proof_val;
+    bad_proof
+        .as_object_mut()
+        .unwrap()
+        .insert("injected_f01".into(), json!(99));
+    let err = serde_json::from_value::<DurablePersistenceProof>(bad_proof)
+        .expect_err("F0.1 fail-closed: DurablePersistenceProof deve rejeitar campo desconhecido");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "erro em DurablePersistenceProof deve citar 'unknown field', obtido: {err}"
+    );
+
+    // 2. AttestationIpcResponse: controle positivo e rejeição fail-closed de campo desconhecido
+    //    tanto na raiz quanto dentro de `persistence_proof`.
+    let response = AttestationIpcResponse {
+        ok: true,
+        verifying_key_hex: Some("aa".repeat(32)),
+        policy_version_digest: Some(proof.policy_version_digest),
+        attestation: None,
+        persistence_proof: Some(proof),
+        window_closing_alert: None,
+        health: None,
+        error_code: None,
+        error: None,
+    };
+    let response_val = serde_json::to_value(&response).expect("serializar AttestationIpcResponse");
+    let _: AttestationIpcResponse = serde_json::from_value(response_val.clone())
+        .expect("AttestationIpcResponse válida deve desserializar");
+
+    let mut bad_root = response_val.clone();
+    bad_root
+        .as_object_mut()
+        .unwrap()
+        .insert("injected_f01".into(), json!("bad"));
+    let err_root = serde_json::from_value::<AttestationIpcResponse>(bad_root).expect_err(
+        "F0.1 fail-closed: AttestationIpcResponse deve rejeitar campo desconhecido na raiz",
+    );
+    assert!(
+        err_root.to_string().contains("unknown field"),
+        "erro em AttestationIpcResponse deve citar 'unknown field', obtido: {err_root}"
+    );
+
+    let mut bad_nested = response_val;
+    bad_nested["persistence_proof"]
+        .as_object_mut()
+        .unwrap()
+        .insert("injected_f01".into(), json!("bad"));
+    let err_nested = serde_json::from_value::<AttestationIpcResponse>(bad_nested).expect_err(
+        "F0.1 fail-closed: AttestationIpcResponse deve rejeitar campo desconhecido em persistence_proof",
+    );
+    assert!(
+        err_nested.to_string().contains("unknown field"),
+        "erro em persistence_proof aninhado deve citar 'unknown field', obtido: {err_nested}"
+    );
+}

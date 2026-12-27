@@ -1610,11 +1610,10 @@ def test_verify_softspace2_contract_registry_section_tamper_vs_unrelated_edit() 
 
 
 def test_verify_softspace2_contract_enforces_minimal_tcb_prerequisites_fail_closed() -> None:
-    """Teste consumidor/integração (`SS-I19` TCB mínimo): garante que apenas `cryptography`
-    é exigido em modo fail-closed por `scripts/verify_softspace2_contract.py` (sem `numpy`)
-    e que a suíte `test_softspace2_*.py` não importa `numpy` nem `orchestrator`.
-    Falha imediatamente caso `numpy` seja reintroduzido em `REQUIRED_PYTHON_PREREQUISITES`
-    ou a verificação fail-closed de `cryptography` seja removida.
+    """Teste consumidor/integração (`SS-I19` Rank 2): garante que o verificador exige
+    estritamente o TCB mínimo (`cryptography`, sem `numpy`), falha fechado quando
+    `cryptography` está ausente e confirma que a suíte `test_softspace2_*.py` não
+    importa `numpy` nem `orchestrator`.
     """
     import ast
     import subprocess
@@ -1623,7 +1622,7 @@ def test_verify_softspace2_contract_enforces_minimal_tcb_prerequisites_fail_clos
     script_path = ROOT / "scripts" / "verify_softspace2_contract.py"
     vsc = _load_module("_test_verify_softspace2_contract_minimal_tcb_prereq", script_path)
 
-    # 1. Contrato explícito de TCB mínimo (`cryptography` apenas, sem `numpy`) e schema preservado.
+    # 1. Contrato explícito de TCB mínimo (`cryptography`, sem `numpy`) e schema preservado.
     assert hasattr(vsc, "REQUIRED_PYTHON_PREREQUISITES")
     assert vsc.REQUIRED_PYTHON_PREREQUISITES == ("cryptography",)
     assert "numpy" not in vsc.REQUIRED_PYTHON_PREREQUISITES
@@ -1632,42 +1631,43 @@ def test_verify_softspace2_contract_enforces_minimal_tcb_prerequisites_fail_clos
     for field in ("required_prerequisites", "missing_prerequisites", "prerequisite_error"):
         assert field in suite_schema, f"campo {field!r} ausente em CONTRACT_OUTPUT_SCHEMA"
 
-    # 2. A suíte `test_softspace2_*.py` não pode importar `numpy` nem `orchestrator`,
-    # preservando o teste de continuidade/retração em `test_softspace2_persistence_continuity.py`.
-    softspace2_test_files = sorted(
-        (ROOT / "cognition" / "arkhe-runtime" / "tests").glob("test_softspace2_*.py")
+    # 2. Preserva o teste de continuidade/retração e confirma ausência de imports de
+    # `numpy` ou `orchestrator` em toda a suíte `test_softspace2_*.py`.
+    tests_dir = ROOT / "cognition" / "arkhe-runtime" / "tests"
+    softspace2_test_files = sorted(tests_dir.glob("test_softspace2_*.py"))
+    assert softspace2_test_files, f"nenhum test_softspace2_*.py encontrado em {tests_dir}"
+
+    continuity_test = (tests_dir / "test_softspace2_persistence_continuity.py").read_text(
+        encoding="utf-8"
     )
-    assert softspace2_test_files, "Nenhum arquivo test_softspace2_*.py encontrado."
+    assert (
+        "def test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mmr("
+        in continuity_test
+    )
+
+    forbidden_imports: list[str] = []
     for test_file in softspace2_test_files:
         tree = ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    assert alias.name != "numpy" and not alias.name.startswith("numpy."), (
-                        f"{test_file.name} não pode importar numpy: {alias.name}"
-                    )
-                    assert "orchestrator" not in alias.name.split("."), (
-                        f"{test_file.name} não pode importar orchestrator: {alias.name}"
-                    )
+                    parts = alias.name.split(".")
+                    if "numpy" in parts or "orchestrator" in parts:
+                        forbidden_imports.append(f"{test_file.name}:{node.lineno}:{alias.name}")
             elif isinstance(node, ast.ImportFrom):
-                module_name = node.module or ""
-                assert module_name != "numpy" and not module_name.startswith("numpy."), (
-                    f"{test_file.name} não pode importar numpy: {module_name}"
-                )
-                assert "orchestrator" not in module_name.split("."), (
-                    f"{test_file.name} não pode importar orchestrator: {module_name}"
-                )
-                for alias in node.names:
-                    assert alias.name not in {"numpy", "orchestrator"}, (
-                        f"{test_file.name} não pode importar {alias.name} de {module_name}"
+                module_parts = (node.module or "").split(".")
+                imported_names = [alias.name for alias in node.names]
+                if (
+                    "numpy" in module_parts
+                    or "orchestrator" in module_parts
+                    or "numpy" in imported_names
+                    or "orchestrator" in imported_names
+                ):
+                    forbidden_imports.append(
+                        f"{test_file.name}:{node.lineno}:{node.module}:{','.join(imported_names)}"
                     )
-
-    continuity_test = (
-        ROOT / "cognition" / "arkhe-runtime" / "tests" / "test_softspace2_persistence_continuity.py"
-    ).read_text(encoding="utf-8")
-    assert (
-        "def test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mmr("
-        in continuity_test
+    assert not forbidden_imports, (
+        f"suíte test_softspace2_*.py não deve importar numpy ou orchestrator: {forbidden_imports}"
     )
 
     # 3. Verificação unitária fail-closed quando `cryptography` está ausente.
@@ -1729,9 +1729,7 @@ def test_verify_softspace2_contract_enforces_minimal_tcb_prerequisites_fail_clos
         "errors_count": 0,
         "required_prerequisites": ["cryptography"],
         "missing_prerequisites": ["cryptography"],
-        "prerequisite_error": (
-            "Pré-requisito Python obrigatório ausente para SS-I19 (TCB mínimo): cryptography."
-        ),
+        "prerequisite_error": "Pré-requisito Python obrigatório ausente para SS-I19: cryptography.",
     }
     m7_blocked, _ = vsc._build_m7_governance(
         phase0=valid_phase0,
@@ -1751,9 +1749,8 @@ def test_verify_softspace2_contract_enforces_minimal_tcb_prerequisites_fail_clos
     }
     assert vsc._evaluate_exit_code(forged_bundle, strict=True, independent_run_requested=False) == 1
 
-    # 4. Integração CLI em subprocesso: `--json --strict` sem `cryptography` falha fechado
-    # (EXIT=1), emite JSON determinístico com `missing_prerequisites == ["cryptography"]`
-    # e diagnóstico em stderr.
+    # 4. Integração CLI em subprocesso: `--json --strict` sem `cryptography` falha fechado (EXIT=1),
+    # emite JSON determinístico com `missing_prerequisites == ["cryptography"]` e diagnóstico em stderr.
     env = dict(os.environ)
     runtime_dir = str(ROOT / "cognition" / "arkhe-runtime")
     existing_pythonpath = env.get("PYTHONPATH", "")
