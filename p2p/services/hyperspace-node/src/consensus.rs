@@ -19,6 +19,7 @@ use arkhe_crypto::{
     CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, ProposalScope,
     RsiAdmissionCertificate,
 };
+use arkhe_hyperspace_sdk::consensus::required_remote_acks_for_peers;
 use arkhe_hyperspace_sdk::{ConsensusError, DagBlock, MysticetiDagState};
 use arkhe_p2p_guard::{
     AfirReplayGuard, AfirReplayPolicy, BoundedWorkerPool, P2pGuardPolicy, ReplayError,
@@ -1893,7 +1894,7 @@ impl MysticetiConsensusEngine {
         }
 
         let total_peers = peers.len();
-        let required_acks = total_peers.div_ceil(2);
+        let required_acks = required_remote_acks_for_peers(total_peers);
         let msg = HyperspaceMessage::DagBlockBroadcast {
             block: block.clone(),
             anchor: anchor.clone(),

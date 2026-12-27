@@ -329,14 +329,14 @@ impl MysticetiDagState {
         Self::with_validators(validators, trust_roots)
     }
 
-    /// Returns the BFT quorum threshold `2f + 1` where `f = (n - 1) / 3`.
+    /// Retorna o limiar estrito de quórum BFT: menor inteiro estritamente maior que `2/3 * n`
+    /// (`n.saturating_mul(2) / 3 + 1`), preservando interseção bizantina para qualquer `n >= 1`.
     pub fn quorum_threshold(&self) -> usize {
         let n = self.ordered_validators.len();
         if n == 0 {
             return 0;
         }
-        let f = (n - 1) / 3;
-        2 * f + 1
+        n.saturating_mul(2) / 3 + 1
     }
 
     /// Deterministically selects the leader for 1-indexed `wave`, excluding jailed validators.
@@ -815,8 +815,8 @@ mod tests {
                 "quorum_threshold incorreto para N={n}: esperado {expected_quorum}, obtido {q}"
             );
             assert!(
-                2 * q - n >= f + 1,
-                "interseção BFT violada para N={n} (f={f}, q={q}): 2q - N = {} < f + 1",
+                2 * q - n > f,
+                "interseção BFT violada para N={n} (f={f}, q={q}): 2q - N = {} <= f",
                 2 * q - n
             );
             assert_eq!(
