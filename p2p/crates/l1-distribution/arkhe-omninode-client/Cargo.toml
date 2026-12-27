@@ -11,6 +11,7 @@ mock-fetcher = []
 
 [dependencies]
 arkhe-core = { package = "arkhe-p2p-core", path = "../../common/arkhe-p2p-core" }
+arkhe-kernel-core = { package = "arkhe-core", path = "../../../../kernel/arkhe-core", features = ["egress"] }
 arkhe-p2p.workspace = true
 arkhe-p2p-guard = { workspace = true, features = ["libp2p"] }
 futures = "0.3"

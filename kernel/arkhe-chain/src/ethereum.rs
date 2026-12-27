@@ -34,37 +34,36 @@ pub(crate) const DEFAULT_RPC_REQUEST_TIMEOUT: std::time::Duration =
 /// Limite máximo de bytes aceitos no corpo de resposta HTTP de endpoints RPC (`2 MiB`).
 pub(crate) const MAX_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Valida uma URL de endpoint RPC com política fail-closed canônica (`arkhe_core::egress`):
-/// exige `https://` fora de loopback, bloqueia `user:pass@`, metadados de nuvem,
-/// RFC1918, CGNAT, ULA, link-local e equivalentes IPv4 mapeados em IPv6.
+/// Valida uma URL de endpoint RPC com política fail-closed via [`arkhe_core::egress`]:
+/// exige `https://` fora de loopback, bloqueia `user:pass@` e rejeita IPs privados
+/// (RFC1918, CGNAT, ULA), link-local e metadados de nuvem (`169.254.0.0/16`, `fe80::/10`,
+/// `fd00:ec2::254`, `::ffff:169.254.0.0/112`, `metadata.google.internal`).
 pub(crate) fn validate_rpc_endpoint_url(raw: &str) -> Result<reqwest::Url, ChainError> {
     arkhe_core::egress::validate_rpc_or_http_endpoint(raw, true)
         .map_err(|_| ChainError::RpcUnavailable)
 }
 
-/// Constrói um `reqwest::Client` endurecido delegando ao construtor canônico
-/// [`arkhe_core::egress::build_hardened_http_client`] (`Policy::none()`, `connect_timeout`,
-/// `timeout`, [`arkhe_core::egress::SafeEgressResolver`] e certificado raiz PEM/DER opcional).
+/// Constrói um `reqwest::Client` endurecido canônico via [`arkhe_core::egress`] com
+/// `Policy::none()`, `SafeEgressResolver`, `connect_timeout`, `timeout` e certificado raiz PEM/DER opcional.
 pub(crate) fn build_hardened_rpc_client(
     timeout: std::time::Duration,
     custom_root_ca_pem: Option<&[u8]>,
 ) -> Result<reqwest::Client, ChainError> {
     let connect_timeout = DEFAULT_RPC_CONNECT_TIMEOUT.min(timeout);
-    match custom_root_ca_pem {
-        None => arkhe_core::egress::build_hardened_http_client(timeout, connect_timeout, true)
-            .map_err(|_| ChainError::RpcUnavailable),
-        Some(ca_bytes) => {
-            let cert = reqwest::Certificate::from_pem(ca_bytes)
-                .or_else(|_| reqwest::Certificate::from_der(ca_bytes))
-                .map_err(|_| ChainError::RpcAuth)?;
-            arkhe_core::egress::build_hardened_http_client_with_root_ca(
-                timeout,
-                connect_timeout,
-                true,
-                Some(cert),
-            )
+    if let Some(ca_bytes) = custom_root_ca_pem {
+        let cert = reqwest::Certificate::from_pem(ca_bytes)
+            .or_else(|_| reqwest::Certificate::from_der(ca_bytes))
+            .map_err(|_| ChainError::RpcAuth)?;
+        arkhe_core::egress::build_hardened_http_client_with_root_ca(
+            timeout,
+            connect_timeout,
+            true,
+            Some(cert),
+        )
+        .map_err(|_| ChainError::RpcUnavailable)
+    } else {
+        arkhe_core::egress::build_hardened_http_client(timeout, connect_timeout, true)
             .map_err(|_| ChainError::RpcUnavailable)
-        }
     }
 }
 
@@ -1801,9 +1800,14 @@ mod tests {
             "http://rpc.example.com",
             "http://10.0.0.1:8545",
             "https://10.0.0.1:8545",
+            "https://10.0.0.1",
             "https://172.16.0.1:8545",
             "https://192.168.1.1:8545",
             "https://100.64.0.1:8545",
+            "https://100.64.0.1",
+            "https://[fc00::1]",
+            "https://[fd00:ec2::254]",
+            "https://metadata.google.internal",
             "https://user:pass@rpc.example.com",
             "http://user:pass@127.0.0.1:8545",
             "http://169.254.169.254/latest/meta-data",
@@ -1821,6 +1825,22 @@ mod tests {
                 validate_rpc_endpoint_url(bad_url).unwrap_err(),
                 ChainError::RpcUnavailable,
                 "URL insegura deveria falhar fechado: {bad_url}"
+            );
+        }
+
+        // SafeEgressResolver falha fechado em resolução para IPs privados/metadata.
+        let resolver = arkhe_core::egress::SafeEgressResolver::new(true);
+        for private_addr in [
+            "10.0.0.1:443",
+            "100.64.0.1:443",
+            "[fc00::1]:443",
+            "[fd00:ec2::254]:80",
+        ] {
+            assert!(
+                resolver
+                    .validate_addrs(vec![private_addr.parse().unwrap()])
+                    .is_err(),
+                "SafeEgressResolver deve bloquear {private_addr}"
             );
         }
     }
@@ -1853,12 +1873,17 @@ mod tests {
             "URL com user:pass@ não pode abrir conexão TCP"
         );
 
-        // 2. Rejeita URLs remotas sem TLS, CRLF, RFC1918/CGNAT/ULA e IPs/hosts de metadados sem conectar.
+        // 2. Rejeita URLs remotas sem TLS, CRLF, RFC1918/CGNAT/ULA e IPs/hosts link-local / metadados sem conectar.
         for bad_url in [
             "http://rpc.example.com",
             "https://user:pass@rpc.example.com",
             "https://10.0.0.1:8545",
+            "https://10.0.0.1",
             "https://100.64.0.1:8545",
+            "https://100.64.0.1",
+            "https://[fc00::1]",
+            "https://[fd00:ec2::254]",
+            "https://metadata.google.internal",
             "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254",
             "http://[fe80::1]:8545",
@@ -1880,6 +1905,29 @@ mod tests {
                 "rejeição de URL insegura deve ocorrer antes de I/O de rede: {bad_url}"
             );
         }
+
+        // 2b. build_hardened_rpc_client aplica SafeEgressResolver (falha fechado em metadata).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let client =
+                build_hardened_rpc_client(std::time::Duration::from_secs(2), None).unwrap();
+            let started = std::time::Instant::now();
+            assert!(
+                client
+                    .get("http://metadata.google.internal/")
+                    .send()
+                    .await
+                    .is_err(),
+                "build_hardened_rpc_client deve bloquear metadata.google.internal via SafeEgressResolver"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "SafeEgressResolver deve rejeitar metadata imediatamente sem I/O"
+            );
+        });
 
         // 3. Rejeita redirect HTTP 302 sem seguir ou vazar Authorization/ApiKey.
         for auth in [

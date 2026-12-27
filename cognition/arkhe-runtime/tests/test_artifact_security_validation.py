@@ -474,3 +474,36 @@ def test_validate_artifact_file_end_to_end_dispatch(tmp_path: Path) -> None:
     mlmodel_path = tmp_path / "model.mlmodel"
     mlmodel_path.write_bytes(_build_valid_mlmodel_bytes())
     assert validate_artifact_file(mlmodel_path).status is ValidationStatus.VALID
+
+
+def test_artifact_security_validator_delegates_jinja_ssti_guard_and_blocks_dynamic_synthesis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Garante delegação de ArtifactSecurityValidator para jinja_ssti_guard bloqueando os 6 vetores PoC."""
+    from arkhe_runtime import jinja_ssti_guard
+
+    poc_payloads = (
+        "{{ ''[['__', 'class', '__']|join] }}",
+        "{{ ''['_' * 2 ~ 'class' ~ '_' * 2] }}",
+        "{{ ''['%sclass%s' % ('__', '__')] }}",
+        "{{ ''['XXclassXX'|replace('X', '_')] }}",
+        "{% set u = '_' %}{% set c = u ~ u ~ 'class' ~ u ~ u %}{{ ''[c] }}",
+        "{% set u = '_' %}{% set c = u ~ u ~ 'class' ~ u ~ u %}"
+        "{% set m = u ~ u ~ 'mro' ~ u ~ u %}{% set s = u ~ u ~ 'subclasses' ~ u ~ u %}"
+        "{{ ''[c][m][1][s]() }}",
+    )
+    for payload in poc_payloads:
+        with pytest.raises(TemplateSstiViolationError):
+            validate_jinja_template(payload, source="poc.jinja")
+
+    delegated_calls: list[str] = []
+    real_validate = jinja_ssti_guard.validate_jinja_template
+
+    def _spy_validate(content: str | bytes, **kwargs: Any) -> Any:
+        delegated_calls.append(str(kwargs.get("source_name", "")))
+        return real_validate(content, **kwargs)
+
+    monkeypatch.setattr(jinja_ssti_guard, "validate_jinja_template", _spy_validate)
+    res = validate_jinja_template("Olá {{ user_name | trim }}", source="delegated.jinja")
+    assert res.status is ValidationStatus.VALID
+    assert delegated_calls == ["delegated.jinja"]
