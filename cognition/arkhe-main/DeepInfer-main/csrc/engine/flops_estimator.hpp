@@ -153,8 +153,13 @@ private:
     }
 
     void init_attention(const py::object &metadata, bool truncate) {
+        TORCH_CHECK(!metadata.is_none(), "FAIL_CLOSED: FlopsEstimator requires non-None metadata");
         const int n_layer = metadata.attr("n_layer").cast<int>();
         const int n_prefill_layer = metadata.attr("n_prefill_layer").cast<int>();
+        TORCH_CHECK(n_layer >= 0, "FAIL_CLOSED: FlopsEstimator requires n_layer >= 0, got ", n_layer);
+        TORCH_CHECK(n_prefill_layer >= 0 && n_prefill_layer <= n_layer,
+            "FAIL_CLOSED: FlopsEstimator requires 0 <= n_prefill_layer <= n_layer, got n_prefill_layer=", n_prefill_layer,
+            ", n_layer=", n_layer);
         const int hidden = metadata.attr("n_embed").cast<int>();
         const int heads = metadata.attr("n_head").cast<int>();
         const int q_rank = metadata.attr("q_lora_rank").cast<int>();
@@ -166,6 +171,7 @@ private:
         window_size = metadata.attr("window_size").cast<int>();
 
         const py::object shared_metadata = metadata.attr("shared_layer_metadata");
+        TORCH_CHECK(!shared_metadata.is_none(), "FAIL_CLOSED: FlopsEstimator requires non-None shared_layer_metadata");
         const auto ratios = metadata.attr("kv_compress_ratio_list").cast<std::vector<int>>();
         const auto topks = metadata.attr("topk_tokens").cast<std::vector<int>>();
         const auto idx_heads = metadata.attr("index_attn_num_heads").cast<std::vector<int>>();
@@ -179,14 +185,37 @@ private:
         const auto index_sources = shared_metadata.attr("is_index_source_list").cast<std::vector<bool>>();
         const auto index_k_sources = shared_metadata.attr("is_index_k_source_list").cast<std::vector<bool>>();
 
+        const auto required_layers = static_cast<size_t>(n_layer);
+        auto check_layer_vec = [required_layers](const auto &vec, const char *name) {
+            TORCH_CHECK(vec.size() >= required_layers, "FAIL_CLOSED: FlopsEstimator metadata vector '", name, "' length ", vec.size(),
+                " < n_layer ", required_layers);
+        };
+        check_layer_vec(ratios, "kv_compress_ratio_list");
+        check_layer_vec(topks, "topk_tokens");
+        check_layer_vec(idx_heads, "index_attn_num_heads");
+        check_layer_vec(idx_dims, "index_attn_head_dim");
+        check_layer_vec(candidate_blocks, "index_candidate_blocks");
+        check_layer_vec(candidate_sizes, "index_candidate_block_size");
+        check_layer_vec(packed, "has_packed_kv_list");
+        check_layer_vec(swas, "use_swa_list");
+        check_layer_vec(kprojs, "indexer_use_kproj_list");
+        check_layer_vec(kv_sources, "is_kv_source_list");
+        check_layer_vec(index_sources, "is_index_source_list");
+        check_layer_vec(index_k_sources, "is_index_k_source_list");
+
         std::map<int, int64_t> kproj_coefs;
         std::map<std::tuple<int64_t, int, int64_t>, std::pair<int64_t, int64_t>> pair_coefs;
         auto add_pairs = [&](int64_t ratio, int cap, int64_t shift, int64_t coef, bool consumer) {
+            TORCH_CHECK(ratio > 0, "FAIL_CLOSED: FlopsEstimator add_pairs requires ratio > 0, got ", ratio);
             auto &[full_coef, consumer_coef] = pair_coefs[{ratio, cap, shift}];
             (consumer ? consumer_coef : full_coef) += coef;
         };
         for (int i = 0; i < n_layer; ++i) {
             const int ratio = packed[i] ? ratios[i] : 0;
+            if (packed[i]) {
+                TORCH_CHECK(ratio > 0, "FAIL_CLOSED: FlopsEstimator requires kv_compress_ratio_list[", i,
+                    "] > 0 when has_packed_kv_list[", i, "] is true, got ", ratio);
+            }
             const int topk = topks[i];
             const bool use_swa = swas[i] && window_size > 0;
             const bool consumer = truncate && i >= n_prefill_layer;
@@ -197,6 +226,14 @@ private:
             const int idx_h = local_index ? idx_heads[i] : 0;
             const int idx_d = local_index ? idx_dims[i] : 0;
             TORCH_CHECK(!local_index || kprojs[i], "FLOPs estimator requires KProject for index attention");
+            if (local_index) {
+                TORCH_CHECK(ratio > 0, "FAIL_CLOSED: FlopsEstimator requires ratio > 0 when local_index is enabled at layer ", i, ", got ",
+                    ratio);
+            }
+            if (candidate_blocks[i] > 0) {
+                TORCH_CHECK(candidate_sizes[i] > 0, "FAIL_CLOSED: FlopsEstimator requires index_candidate_block_size[", i,
+                    "] > 0 when index_candidate_blocks[", i, "] > 0, got ", candidate_sizes[i]);
+            }
 
             // Q A/B and optional SWA KV projection. Wv consumes the latent
             // attention output (q_head_dim), not the legacy v_head_dim config.
@@ -213,6 +250,7 @@ private:
             if (kv_source)
                 full_attn_per_row += flops_coef::BF16 * hidden * compressor_outputs * head_dim;
             if (local_index && index_k_sources[i]) {
+                TORCH_CHECK(ratio > 0, "FAIL_CLOSED: FlopsEstimator requires ratio > 0 for kproj_coefs at layer ", i, ", got ", ratio);
                 const int64_t coef = flops_coef::BF16 * head_dim * idx_d;
                 kproj_coefs[ratio] += coef;
                 decode_kproj_per_row += coef;
@@ -228,10 +266,12 @@ private:
             const int64_t local_index_coef = index_coef * idx_h * idx_d;
             if (local_index && candidate_blocks[i] > 0) {
                 const int block = candidate_sizes[i];
+                const int64_t eff_ratio = static_cast<int64_t>(ratio) * static_cast<int64_t>(block);
+                const int64_t shift = static_cast<int64_t>(ratio) * static_cast<int64_t>(block - 1);
                 // ceil(floor(t/r)/B) = floor((t+r*(B-1))/(r*B)). Fold all B
                 // slots of each selected block into the coefficient, including
                 // a partial final block. B=1 can share a core-attention count.
-                add_pairs(ratio * block, candidate_blocks[i], ratio * (block - 1), local_index_coef * block, compact_queries);
+                add_pairs(eff_ratio, candidate_blocks[i], shift, local_index_coef * block, compact_queries);
             } else if (local_index) {
                 add_pairs(ratio, 0, 0, local_index_coef, compact_queries);
             }
@@ -246,6 +286,7 @@ private:
     // Sum floor(t / ratio), t=1..n: compressed query-key pairs without a cap.
     // Used for dense core attention and full-context index attention.
     static int64_t floor_prefix(int64_t n, int64_t ratio) {
+        TORCH_CHECK_GT(ratio, 0);
         const int64_t blocks = n / ratio;
         return blocks * (n + 1) - ratio * blocks * (blocks + 1) / 2;
     }
@@ -304,6 +345,7 @@ private:
             return decode_kproj_per_row * full.rows();
         int64_t total = 0;
         for (const auto &[ratio, coef] : kproj_terms) {
+            TORCH_CHECK_GT(ratio, 0);
             // Prefill packs completed blocks, keeping one placeholder if none complete.
             const int rows = std::max(1, full.end / ratio - full.begin / ratio);
             total += coef * rows;
