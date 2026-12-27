@@ -30,6 +30,30 @@ Nos Pilares 3 e 4 da integração Arkhe–Juno, o ecossistema precisa detectar d
 - **Não integrar nem criar adaptadores para `cw-hooks`** no horizonte de curto prazo em `rafael-arkhe/arkhe-chain` ou `rafael-arkhe/quadratic-agi`, pois a **Juno Prop 380** neutralizou `cw-hooks` em **`gas=1, failure=1, max=1`**.
 - Registrar `[excluded_integrations.juno-cw-hooks]` em `architecture-registry.toml` e impor a política no validador `scripts/check_architecture_registry.py` (`architecture-registry-guard.yml`), bloqueando qualquer PR que introduza código ou dependências `cw-hooks` nos dois repositórios, enquanto permite referências normativas em documentação de ADR (`docs/adr/`, `docs/ARCHITECTURE.md`).
 
+## Alternativas Rejeitadas
+
+- **Integrar ou criar adaptadores para `cw-hooks` na Juno:** rejeitada porque a **Juno Prop 380** neutralizou o módulo em `gas=1, failure=1, max=1`, tornando qualquer uso em produção inviável e desperdiçando esforço de manutenção.
+- **Registrar o contrato `x/clock` v2 sem suporte a `SudoMsg::Unjail {}` ou sem portão pré-registro de gás:** rejeitada porque ultrapassar 100.000 gás no `EndBlocker` aprisiona o contrato permanentemente sem rota de recuperação operacional.
+- **Tratar ausência ou expiração de heartbeat no `SafetyPlane.sol` em modo *fail-open*:** rejeitada por permitir execução autônoma contínua sem supervisão de vivacidade da rede Juno.
+
+## Premissas & Incertezas
+
+- **Premissas verificadas:** `SudoMsg::ClockEndBlock` executa exatamente uma leitura e uma gravação `O(1)` (`<= 40k` gás frente ao teto de 100k), `verify_preregistration.sh` valida `Sudo(unjail)` antes do registro e `SafetyPlane.isActionAllowed` retorna `REJECTED_INDETERMINATE` preservando precedência de `SAFETY_VETO` e `REJECTED_CIRCUIT_BREAKER`.
+- **Incertezas declaradas:** a confiabilidade operacional contínua depende da disponibilidade do `heartbeatRelayer`, de endpoints RPC da Juno e da manutenção dos parâmetros atuais do módulo `x/clock` v2 pela governança on-chain da Juno.
+
+## Tensões / Paradoxos Aceitos
+
+- **Paralisação segura (*fail-closed*) vs. disponibilidade contínua sob falhas de relayer/L1:** aceitamos interromper ações autônomas com `REJECTED_INDETERMINATE` diante de atraso do relayer, janela de skew excedida ou prisão do contrato `x/clock`, priorizando contenção determinística sobre disponibilidade sem supervisão.
+
+## Critério de Falsificação / Gatilho de Revisão
+
+- **Critério de falsificação:** falha do `SafetyPlane.sol` em bloquear ações com heartbeat expirado/ausente, consumo de nonce ou chamada a `IChatModel.chat()` sob rejeição de vivacidade, ou mudança de governança da Juno que inviabilize `x/clock` v2 ou reative `cw-hooks` com orçamento sustentável.
+- **Gatilho de revisão:** nova proposta de governança na Juno alterando parâmetros de `x/clock` ou `cw-hooks`, incidente de prisão (*jail*) ou falha de relayer em produção, ou revisão semestral em `2027-06-30`.
+
+## Responsável pela Revisão
+
+- **Equipe responsável:** Integração On-Chain Juno/EVM & Segurança AGIEVM (`contracts/cosmwasm` e `contracts/agievm`), com revisão semestral.
+
 ## Consequências
 
 - Qualquer atraso de relayer, falta de heartbeat inicial, TTL zerado ou prisão silenciosa do contrato `x/clock` v2 na Juno interrompe a execução autônoma via `SafetyPlane.sol` (avaliado pelo `ActionGate.sol`) de forma determinística (`REJECTED_INDETERMINATE`), preservando a precedência de `SAFETY_VETO` e `REJECTED_CIRCUIT_BREAKER`, sem consumir nonces nem invocar modelos.

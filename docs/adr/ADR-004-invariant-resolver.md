@@ -120,6 +120,30 @@ válidos, pares únicos e comparações binárias; falhas de SQL/locks ainda pod
 causar panic. Limites de blocos, amostragem, API falível e benchmarks são trabalho
 futuro. Backends devem ter semântica estável enquanto o resolver os utiliza.
 
+## Alternativas Rejeitadas
+
+- **Mesclagem determinística apenas por igualdade exata de strings:** rejeitada por não capturar candidatos de refinamento ou duplicidade aproximada dentro da mesma ação (`CandidateRefines` / `ExistingRefines`).
+- **Expor o veredicto antes da confirmação de append no `ResolutionLog`:** rejeitada por permitir que chamadores apliquem decisões de resolução sem registro auditável persistido; `ComputedVerdict` opaco força a passagem pelo logger.
+- **Usar um banco de grafos dedicado nesta etapa:** rejeitada por introduzir infraestrutura pesada antes da validação empírica do modelo de resolução e da definição do grafo completo.
+
+## Premissas & Incertezas
+
+- **Premissas verificadas:** conflitos explícitos de modalidade (`Impermissible` vs. `Optional`/`Obligatory`) para mesma ação e condição ASCII são detectados deterministicamente antes do *cold start*; o early-return em zero pares impede scoring sem evidência.
+- **Incertezas declaradas:** dois atributos binários (`condition` e `modality`) oferecem apenas três graus de liberdade para cinco parâmetros de mistura EM, tornando os posteriors scores operacionais provisórios não calibrados; o custo `O(k²)` no blocking de uma mesma ação ainda não foi qualificado em escala de produção.
+
+## Tensões / Paradoxos Aceitos
+
+- **Rigor de registro *fail-closed* vs. limitações estatísticas do protótipo:** aceitamos publicar o contrato auditável com `ComputedVerdict` opaco e *cold start* conservador mesmo antes de resolver a não-identificabilidade do EM e a persistência durável do logger, deixando explícito que o resolver não altera o grafo automaticamente.
+
+## Critério de Falsificação / Gatilho de Revisão
+
+- **Critério de falsificação:** avaliação em corpus rotulado real demonstrando precisão/recall inaceitável dos posteriors EM, colisões semânticas não detectadas por comparação ASCII exata ou latência/memória `O(k²)` inviável em blocos reais.
+- **Gatilho de revisão:** conclusão da validação empírica com pares rotulados, substituição do `MockResolutionLog` por adaptador durável em produção, ou revisão semestral em `2027-06-30`.
+
+## Responsável pela Revisão
+
+- **Equipe responsável:** Governança & Motor de Invariantes (`governance/arkhe-governance`), com revisão semestral.
+
 ## Verificação
 
 Ver TEST-RESULTS.md para comandos e resultados efetivamente executados. A suíte
