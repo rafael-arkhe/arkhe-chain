@@ -13,6 +13,7 @@ pub const MIN_IMMEDIATE_DAYS: u32 = 92;
 ///
 /// Jamais depende de `wall-clock` para ordenação ou decisões de vacuum/reclaim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LogicalCommitPosition {
     pub protocol_epoch: u64,
     pub commit_seq: u64,
@@ -94,6 +95,7 @@ pub enum ReclaimDecision {
 /// Complementa [`RetentionPolicy`] garantindo que decisões de vacuum jamais dependam de
 /// `wall-clock` (evitando reclaim prematuro sob clock skew ou saltos NTP).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SafeReclaimWatermark {
     protocol_epoch: u64,
     commit_seq: u64,
@@ -376,5 +378,36 @@ mod tests {
         );
         assert!(wm.is_reclaimable(5, 42));
         assert!(wm.is_reclaimable(4, u64::MAX));
+    }
+
+    #[test]
+    fn safe_reclaim_watermark_rejects_unknown_json_fields() {
+        let valid_pos: LogicalCommitPosition =
+            serde_json::from_str(r#"{"protocol_epoch":2,"commit_seq":42}"#)
+                .expect("JSON válido de LogicalCommitPosition deve deserializar");
+        assert_eq!(valid_pos, LogicalCommitPosition::new(2, 42).unwrap());
+
+        let valid_wm: SafeReclaimWatermark =
+            serde_json::from_str(r#"{"protocol_epoch":2,"commit_seq":42}"#)
+                .expect("JSON válido de SafeReclaimWatermark deve deserializar");
+        assert_eq!(valid_wm.position(), valid_pos);
+
+        let pos_err = serde_json::from_str::<LogicalCommitPosition>(
+            r#"{"protocol_epoch":2,"commit_seq":42,"injected":true}"#,
+        )
+        .expect_err("LogicalCommitPosition deve rejeitar campo JSON desconhecido");
+        assert!(
+            pos_err.to_string().contains("unknown field"),
+            "erro inesperado para LogicalCommitPosition: {pos_err}"
+        );
+
+        let wm_err = serde_json::from_str::<SafeReclaimWatermark>(
+            r#"{"protocol_epoch":2,"commit_seq":42,"injected":true}"#,
+        )
+        .expect_err("SafeReclaimWatermark deve rejeitar campo JSON desconhecido");
+        assert!(
+            wm_err.to_string().contains("unknown field"),
+            "erro inesperado para SafeReclaimWatermark: {wm_err}"
+        );
     }
 }

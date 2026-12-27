@@ -56,6 +56,7 @@ pub fn is_external_effect_intent(intent_type: &WorkIntentType) -> bool {
 /// Outbound execution request sent to a configured external provider after
 /// `arkhe_exec_adapter::admit` succeeds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExternalProviderRequest {
     pub intent_digest: String,
     pub operation_id: String,
@@ -74,6 +75,7 @@ pub struct ExternalProviderRequest {
 
 /// Receipt returned by a configured external provider after executing an effect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExternalProviderReceipt {
     pub provider_id: String,
     pub receipt_id: String,
@@ -119,6 +121,7 @@ pub fn compute_provider_receipt_digest(
 /// Registro persistido no outbox durável de despacho direto, ancorado ao ciclo de vida
 /// canônico [`EffectLedgerState`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DispatchOutboxEntry {
     /// Chave de idempotência determinística derivada de `WorkIntent::operation_id().to_hex()`.
     pub idempotency_key: String,
@@ -588,7 +591,7 @@ pub const OUTBOX_ACTOR_CHANNEL_CAPACITY: usize = 1024;
 /// Registro append-only (uma linha JSON por transição validada) persistido no WAL
 /// NDJSON do [`FileDurableDispatchOutbox`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OutboxWalRecord {
     /// Persiste o estado completo e validado de uma entrada após transição monotônica.
     UpsertEntry {
@@ -2597,6 +2600,7 @@ pub const ERR_WAL_TAIL_SUPPRESSION: &str = "ERR_WAL_TAIL_SUPPRESSION";
 /// e o digest BLAKE3 encadeado de todos os registros até a cauda, permitindo detectar
 /// supressão silenciosa ou substituição de registros da cauda em modo fail-closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutboxWalTailAnchor {
     /// Quantidade mínima esperada de registros válidos no WAL.
     pub expected_wal_record_count: usize,
@@ -3044,5 +3048,149 @@ impl ChecksummedBloomFilter {
                 authoritative_value: authoritative_lookup(key),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn sample_provider_request(idempotency_key: &str) -> ExternalProviderRequest {
+        ExternalProviderRequest {
+            intent_digest: "a".repeat(64),
+            operation_id: idempotency_key.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+            requested_by: "test-actor".into(),
+            intent_type: "external_action".into(),
+            target: "provider://example".into(),
+            parameters_digest: "b".repeat(64),
+            analysis_digest: "c".repeat(64),
+            source_digest: "d".repeat(64),
+            output_digest: "e".repeat(64),
+            invariant_id: "inv-f01".into(),
+            module_id: "mod-f01".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_rejects_unknown_fields_in_wal_and_anchor_sidecar() {
+        let wal_path = env::temp_dir().join(format!(
+            "arkhe-outbox-deny-unknown-{}-{}.wal.ndjson",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let anchor_path = OutboxWalTailAnchor::sidecar_path(&wal_path);
+        let idempotency_key = "1".repeat(64);
+        let request = sample_provider_request(&idempotency_key);
+        let receipt = ExternalProviderReceipt {
+            provider_id: "provider-a".into(),
+            receipt_id: "rcpt-001".into(),
+            status: Some("ok".into()),
+            raw: json!({"accepted": true}),
+        };
+
+        {
+            let outbox = FileDurableDispatchOutbox::open(&wal_path)
+                .expect("abertura inicial do outbox deve suceder");
+            outbox
+                .begin_execute(&idempotency_key, &request)
+                .await
+                .expect("begin_execute deve suceder");
+            outbox
+                .mark_committed(&idempotency_key, &receipt)
+                .await
+                .expect("mark_committed deve suceder");
+        }
+
+        let valid_wal = fs::read_to_string(&wal_path).expect("leitura do WAL válido");
+        let valid_anchor = fs::read_to_string(&anchor_path).expect("leitura do sidecar válido");
+        let wal_lines: Vec<&str> = valid_wal.lines().collect();
+        assert_eq!(wal_lines.len(), 2, "esperadas 2 linhas válidas no WAL");
+
+        // 1. Campo extra no registro WAL de topo (OutboxWalRecord), em DispatchOutboxEntry,
+        //    em ExternalProviderRequest e em ExternalProviderReceipt deve falhar fechado.
+        for (label, mutate) in [
+            (
+                "OutboxWalRecord",
+                Box::new(|v: &mut Value| {
+                    v.as_object_mut()
+                        .unwrap()
+                        .insert("injected".into(), Value::Bool(true));
+                }) as Box<dyn Fn(&mut Value)>,
+            ),
+            (
+                "DispatchOutboxEntry",
+                Box::new(|v: &mut Value| {
+                    v["entry"]
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("injected".into(), Value::Bool(true));
+                }),
+            ),
+            (
+                "ExternalProviderRequest",
+                Box::new(|v: &mut Value| {
+                    v["entry"]["request"]
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("injected".into(), Value::Bool(true));
+                }),
+            ),
+            (
+                "ExternalProviderReceipt",
+                Box::new(|v: &mut Value| {
+                    v["entry"]["receipt"]
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("injected".into(), Value::Bool(true));
+                }),
+            ),
+        ] {
+            let mut tampered_commit: Value =
+                serde_json::from_str(wal_lines[1]).expect("parse da linha Commit válida");
+            mutate(&mut tampered_commit);
+            let tampered_wal = format!(
+                "{}\n{}\n",
+                wal_lines[0],
+                serde_json::to_string(&tampered_commit).unwrap()
+            );
+            fs::write(&wal_path, tampered_wal).unwrap();
+            fs::write(&anchor_path, &valid_anchor).unwrap();
+
+            let err = FileDurableDispatchOutbox::open(&wal_path)
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("FAIL_CLOSED esperado ao injetar campo desconhecido em {label} no WAL")
+                });
+            assert!(
+                matches!(err, DispatchOutboxError::Storage(ref msg) if msg.contains("unknown field") || msg.contains("injected")),
+                "erro inesperado para {label}: {err:?}"
+            );
+        }
+
+        // 2. Campo extra no sidecar .anchor.json (OutboxWalTailAnchor) com WAL íntegro deve falhar fechado.
+        fs::write(&wal_path, &valid_wal).unwrap();
+        let mut tampered_anchor: Value =
+            serde_json::from_str(&valid_anchor).expect("parse do sidecar válido");
+        tampered_anchor
+            .as_object_mut()
+            .unwrap()
+            .insert("injected".into(), Value::Bool(true));
+        fs::write(
+            &anchor_path,
+            serde_json::to_string(&tampered_anchor).unwrap(),
+        )
+        .unwrap();
+
+        let anchor_err = FileDurableDispatchOutbox::open(&wal_path)
+            .expect_err("FAIL_CLOSED esperado ao injetar campo desconhecido em .anchor.json");
+        assert!(
+            matches!(anchor_err, DispatchOutboxError::Storage(ref msg) if msg.contains("unknown field") || msg.contains("injected")),
+            "erro inesperado para .anchor.json: {anchor_err:?}"
+        );
+
+        let _ = fs::remove_file(&wal_path);
+        let _ = fs::remove_file(&anchor_path);
     }
 }
