@@ -4756,12 +4756,19 @@ def serialize_blind_replication_package(package: BlindReplicationPackage) -> byt
             "F6: esperado BlindReplicationPackage válido para serialização.",
             reason="invalid_blind_replication_package_type",
         )
-    rendered = json.dumps(
-        package.to_canonical_dict(),
-        sort_keys=True,
-        indent=2,
-        ensure_ascii=False,
-    )
+    try:
+        rendered = json.dumps(
+            package.to_canonical_dict(),
+            sort_keys=True,
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except ValueError as exc:
+        raise AssurancePreconditionError(
+            f"F6: valor numérico não finito rejeitado na serialização de BlindReplicationPackage: {exc}",
+            reason="non_finite_json_constant",
+        ) from exc
     return (rendered + "\n").encode("utf-8")
 
 
@@ -4769,7 +4776,11 @@ def deserialize_blind_replication_package(raw: bytes | str) -> BlindReplicationP
     """Desserializa `BlindReplicationPackage` a partir de JSON UTF-8 em modo fail-closed."""
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        parsed = json.loads(text)
+        parsed = json.loads(
+            text,
+            parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
         raise AssurancePreconditionError(
             f"F6: JSON inválido para BlindReplicationPackage: {exc}",

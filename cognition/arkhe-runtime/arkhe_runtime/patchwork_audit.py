@@ -476,6 +476,7 @@ def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, 
         parsed = json.loads(
             path.read_text(encoding="utf-8"),
             parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PatchworkAuditError(
@@ -1288,6 +1289,7 @@ def load_patchwork_evidence_manifest_file(path: Path) -> PatchworkEvidenceManife
         parsed = json.loads(
             path.read_text(encoding="utf-8"),
             parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PatchworkAuditError(
@@ -1728,6 +1730,7 @@ def load_aaca_bundles_file(
         parsed = json.loads(
             path.read_text(encoding="utf-8"),
             parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PatchworkAuditError(

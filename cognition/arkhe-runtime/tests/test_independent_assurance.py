@@ -9441,4 +9441,3 @@ def test_blind_replication_cli_and_package_reject_duplicate_keys_nfc_and_nan_f01
     for bad_float in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises((AssurancePreconditionError, ValueError)):
             serialize_blind_replication_package(_NonFinitePackage(bad_float))
-

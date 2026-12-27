@@ -149,7 +149,11 @@ def _reject_duplicate_or_nfc_colliding_keys(
 def _load_json_object(path: Path, *, label: str) -> dict[str, Any]:
     try:
         raw = path.read_text(encoding="utf-8")
-        parsed = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
+        parsed = json.loads(
+            raw,
+            parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
+        )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AssurancePreconditionError(
             f"F6: falha ao ler {label} em '{path}': {exc}",

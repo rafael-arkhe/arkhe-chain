@@ -3669,4 +3669,3 @@ def test_patchwork_loaders_reject_duplicate_keys_and_nfc_collisions_f01(tmp_path
             with pytest.raises(PatchworkAuditError) as exc_nf:
                 loader(nf_path)
             assert exc_nf.value.reason == "invalid_patchwork_manifest_payload"
-
