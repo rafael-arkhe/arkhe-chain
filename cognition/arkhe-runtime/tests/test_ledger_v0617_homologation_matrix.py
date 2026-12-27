@@ -28,18 +28,26 @@ from arkhe_runtime import ledger_v0616 as ledger_pkg
 from arkhe_runtime.ledger_v0616 import (
     ADVERSARIAL_CATALOG_IDS,
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
+    BENCHMARK_K1_K24_IDS,
     NCA_001_CONTROLLED_PROFILE,
+    PLATFORM_J1_J12_IDS,
     SUITE_I_IMPLEMENTED_IDS,
+    SUPPORTED_G9_REAL_FILESYSTEMS,
     AdversarialExecutionResult,
     AdversarialTestState,
     AuthorityTrustStore,
+    BenchmarkCaseMetric,
+    BenchmarkK1K24Report,
     IntegrityError,
     KernelFileLock,
     NCA001GateStatus,
     NCA001LedgerAdapter,
+    PlatformCheckJResult,
+    PlatformNativeProbeResult,
     PrincipalSigner,
     V0617ManifestVerificationResult,
     canonical_bytes,
+    collect_native_platform_j_evidence,
     evaluate_adversarial_coverage,
     evaluate_platform_lock_matrix,
     sha256_json,
@@ -870,3 +878,264 @@ def test_ledger_v0616_public_package_exports_homologation_and_adversarial_catalo
     for symbol in adv_mod.__all__:
         assert symbol in pkg_all, f"Símbolo ausente em ledger_v0616.__all__: {symbol}"
         assert getattr(ledger_pkg, symbol) is getattr(adv_mod, symbol)
+
+
+def _build_benchmark_k1_k24_report(
+    *,
+    failed_case_ids: set[str] = frozenset(),
+    quadratic_regression_detected: bool = False,
+) -> BenchmarkK1K24Report:
+    cases = [
+        BenchmarkCaseMetric(
+            case_id=cid,
+            category=(
+                "SEGMENT_ROTATION"
+                if idx < 8
+                else ("JSON_DOS_LIMITS" if idx < 16 else "HOMOLOGATION_SCALABILITY")
+            ),
+            passed=(cid not in failed_case_ids),
+            measured_value=4.1 if cid in failed_case_ids else 1.0,
+            threshold_value=2.8,
+            unit="ratio",
+            detail="Falha controlada para teste consumidor." if cid in failed_case_ids else "ok",
+        )
+        for idx, cid in enumerate(BENCHMARK_K1_K24_IDS)
+    ]
+    return BenchmarkK1K24Report.build(
+        cases=cases,
+        quadratic_regression_detected=quadratic_regression_detected,
+        commit_sha=_COMMIT_SHA,
+        verifier_id="verificador-k1-k24-ci",
+    )
+
+
+def test_homologation_matrix_blocks_g11_and_g12_on_k1_k24_failure_and_quadratic_regression() -> (
+    None
+):
+    """Guardrail #1: falha K1–K24 ou regressão quadrática reprova G11 e bloqueia G12/FROZEN."""
+    # 1. Falha de caso K10 (sem regressão quadrática) -> G11 = TESTED_FAIL e G12 bloqueado
+    k10_fail_report = _build_benchmark_k1_k24_report(failed_case_ids={"K10"})
+    fail_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        benchmark_report=k10_fail_report,
+    )
+    assert fail_matrix.gates[GateId.G11].state is ChecklistItemState.TESTED_FAIL
+    assert "G11_BENCHMARK_K1_K24_FAILED:K10" in fail_matrix.gates[GateId.G11].blocking_reasons
+    assert k10_fail_report.report_sha256 in fail_matrix.gates[GateId.G11].artifact_sha256s
+    assert fail_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert fail_matrix.g12_homologated is False
+    assert fail_matrix.frozen_allowed is False
+    assert fail_matrix.benchmark_k1_k24 is not None
+    assert fail_matrix.benchmark_k1_k24["all_passed"] is False
+    assert (
+        fail_matrix.to_dict()["benchmark_k1_k24"]["report_sha256"] == k10_fail_report.report_sha256
+    )
+    assert fail_matrix.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+    # 2. Regressão quadrática O(N²) em K19 -> G11 = TESTED_FAIL e G12 bloqueado
+    quad_report = _build_benchmark_k1_k24_report(
+        failed_case_ids={"K19"},
+        quadratic_regression_detected=True,
+    )
+    quad_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        benchmark_report=quad_report,
+    )
+    assert quad_matrix.gates[GateId.G11].state is ChecklistItemState.TESTED_FAIL
+    assert (
+        "G11_BENCHMARK_K1_K24_QUADRATIC_REGRESSION_DETECTED"
+        in quad_matrix.gates[GateId.G11].blocking_reasons
+    )
+    assert "G11_BENCHMARK_K1_K24_FAILED:K19" in quad_matrix.gates[GateId.G11].blocking_reasons
+    assert quad_report.report_sha256 in quad_matrix.gates[GateId.G11].artifact_sha256s
+    assert quad_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert quad_matrix.g12_homologated is False
+    assert quad_matrix.frozen_allowed is False
+    assert quad_matrix.benchmark_k1_k24 is not None
+    assert quad_matrix.benchmark_k1_k24["quadratic_regression_detected"] is True
+
+    # 3. Bateria K1–K24 integralmente aprovada -> preserva G11 = TESTED_PASS e homologa G12
+    passing_bench = _build_benchmark_k1_k24_report()
+    pass_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=False),
+        benchmark_report=passing_bench,
+    )
+    assert pass_matrix.gates[GateId.G11].state is ChecklistItemState.TESTED_PASS
+    assert passing_bench.report_sha256 in pass_matrix.gates[GateId.G11].artifact_sha256s
+    assert pass_matrix.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
+    assert pass_matrix.readiness_status is ReleaseReadinessStatus.HOMOLOGATED_WITH_SCOPE
+    assert pass_matrix.benchmark_k1_k24 is not None
+    assert pass_matrix.benchmark_k1_k24["all_passed"] is True
+
+    # 4. Bateria K1–K24 aprovada não infla G11 quando adversarial_report está parcial
+    partial_adv = evaluate_adversarial_coverage(
+        [
+            AdversarialExecutionResult(
+                test_id=tid,
+                state=AdversarialTestState.TESTED_PASS,
+                executed_real=True,
+                used_mocks=False,
+                evidence_sha256=_sha(f"adv-mix-{tid}"),
+            )
+            for tid in SUITE_I_IMPLEMENTED_IDS[:10]
+        ]
+    )
+    mixed_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        adversarial_report=partial_adv,
+        benchmark_report=passing_bench,
+    )
+    assert mixed_matrix.gates[GateId.G11].state is ChecklistItemState.PARTIAL
+    assert mixed_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert mixed_matrix.g12_homologated is False
+
+
+def test_homologation_matrix_ingests_platform_probes_in_g9_real_and_negative_fs(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1: platform_probes alimenta G9 diretamente nas 4 plataformas e bloqueia FS não suportado."""
+    real_probes: list[PlatformNativeProbeResult] = []
+    for real_fs in sorted(SUPPORTED_G9_REAL_FILESYSTEMS):
+
+        def _fs_detector(_p: str, _fs: str = real_fs) -> str:
+            return _fs
+
+        probe = collect_native_platform_j_evidence(
+            str(tmp_path / f"probe_{real_fs}"),
+            commit_sha=_COMMIT_SHA,
+            verifier_id=f"runner-{real_fs}",
+            fs_type_detector=_fs_detector,
+        )
+        assert probe.g9_promotable is True
+        real_probes.append(probe)
+
+    # 1. 4 sondas nativas reais fecham G9 sem precisar duplicar g9_platforms
+    full_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        platform_probes=real_probes,
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=False),
+    )
+    assert full_matrix.gates[GateId.G9].state is ChecklistItemState.TESTED_PASS
+    for req_plat in REQUIRED_G9_PLATFORMS:
+        assert full_matrix.g9_platform_matrix[req_plat] is ChecklistItemState.TESTED_PASS
+    for probe in real_probes:
+        assert probe.probe_sha256 in full_matrix.gates[GateId.G9].artifact_sha256s
+    assert full_matrix.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
+    assert full_matrix.g12_homologated is True
+    assert full_matrix.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+    # 2. Apenas 3 de 4 sondas -> G9 PARTIAL e G12 bloqueado
+    partial_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        platform_probes=real_probes[:3],
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+    )
+    assert partial_matrix.gates[GateId.G9].state is ChecklistItemState.PARTIAL
+    assert partial_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert partial_matrix.g12_homologated is False
+
+    # 3. Sonda em filesystem suportado (ext4) com falha em item J -> G9 TESTED_FAIL
+    failed_j_checks = tuple(
+        PlatformCheckJResult(
+            check_id=cid,
+            title=f"Item {cid}",
+            state=(
+                ChecklistItemState.TESTED_FAIL if cid == "J4" else ChecklistItemState.TESTED_PASS
+            ),
+            detail="Falha simulada de contenção LOCK_BUSY." if cid == "J4" else "ok",
+        )
+        for cid in PLATFORM_J1_J12_IDS
+    )
+    ext4_fail_probe = PlatformNativeProbeResult.build(
+        os_name="posix",
+        platform_info="Linux-ext4-fail",
+        detected_filesystem="ext4",
+        j1_j12_results=failed_j_checks,
+        commit_sha=_COMMIT_SHA,
+        verifier_id="runner-ext4-fail",
+        blocking_reasons=("J4_LOCK_CONTENTION_NOT_ENFORCED",),
+    )
+    j_fail_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        platform_probes=(ext4_fail_probe,),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+    )
+    assert j_fail_matrix.g9_platform_matrix["linux_ext4"] is ChecklistItemState.TESTED_FAIL
+    assert j_fail_matrix.gates[GateId.G9].state is ChecklistItemState.TESTED_FAIL
+    assert "J4_LOCK_CONTENTION_NOT_ENFORCED" in j_fail_matrix.gates[GateId.G9].blocking_reasons
+    assert j_fail_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert j_fail_matrix.g12_homologated is False
+
+
+@pytest.mark.parametrize("blocked_fs", ["overlay", "tmpfs", "nfs", "smb", "btrfs"])
+def test_homologation_matrix_blocks_g9_on_non_promotable_platform_probe(
+    tmp_path: Path,
+    blocked_fs: str,
+) -> None:
+    """Sonda nativa não promovível (overlay/tmpfs/nfs/smb/btrfs) bloqueia G9 e G12 fail-closed."""
+
+    def _blocked_fs_detector(_p: str) -> str:
+        return blocked_fs
+
+    probe = collect_native_platform_j_evidence(
+        str(tmp_path / f"probe_{blocked_fs}"),
+        commit_sha=_COMMIT_SHA,
+        verifier_id=f"runner-{blocked_fs}",
+        fs_type_detector=_blocked_fs_detector,
+    )
+    assert probe.g9_promotable is False
+
+    report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        platform_probes=(probe,),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+    )
+    assert report.gates[GateId.G9].state is ChecklistItemState.BLOCKED
+    assert probe.probe_sha256 in report.gates[GateId.G9].artifact_sha256s
+    assert any(
+        reason in report.gates[GateId.G9].blocking_reasons for reason in probe.blocking_reasons
+    )
+    assert report.network_fs_status["nfs"] == NETWORK_FS_SUPPORT_STATUS
+    assert report.network_fs_status["smb"] == NETWORK_FS_SUPPORT_STATUS
+    assert report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert report.g12_homologated is False
+    assert report.frozen_allowed is False
+
+
+def test_homologation_matrix_rejects_invalid_benchmark_or_platform_probe_types_and_has_no_cli() -> (
+    None
+):
+    """Tipos inválidos para benchmark_report/platform_probes falham fechado e homologation.py não expõe CLI."""
+    with pytest.raises(IntegrityError, match="INVALID_BENCHMARK_REPORT_TYPE"):
+        evaluate_homologation_matrix(
+            _all_prereq_passing_evidence(),
+            benchmark_report={"all_passed": True},  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(IntegrityError, match="INVALID_PLATFORM_PROBES_SEQUENCE"):
+        evaluate_homologation_matrix(
+            _all_prereq_passing_evidence(),
+            platform_probes="ext4",  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(IntegrityError, match="INVALID_PLATFORM_PROBE_TYPE"):
+        evaluate_homologation_matrix(
+            _all_prereq_passing_evidence(),
+            platform_probes=({"detected_filesystem": "ext4"},),  # type: ignore[arg-type]
+        )
+
+    source = inspect.getsource(hom_mod)
+    tree = ast.parse(source)
+    func_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    assert "main" not in func_names
+    assert "__main__" not in source

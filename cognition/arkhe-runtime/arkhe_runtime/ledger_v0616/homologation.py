@@ -1447,6 +1447,7 @@ def _aggregate_gate_evidence(
 def _evaluate_g9_platforms(
     g9_platforms: Sequence[PlatformDurabilityEvidence],
     g9_evidence: Sequence[EvidenceRecord],
+    platform_probes: Sequence[PlatformNativeProbeResult] = (),
 ) -> tuple[
     dict[str, ChecklistItemState],
     dict[str, str],
@@ -1455,7 +1456,7 @@ def _evaluate_g9_platforms(
     bool,
     list[str],
 ]:
-    """Avalia a matriz de 4 plataformas obrigatórias de ``G9`` e bloqueio NFS/SMB em O(P + E_G9)."""
+    """Avalia a matriz de 4 plataformas obrigatórias de ``G9`` e bloqueio NFS/SMB em O(P + E_G9 + S)."""
     platform_entries: dict[str, list[PlatformDurabilityEvidence]] = {}
     network_fs_status: dict[str, str] = {
         "nfs": NETWORK_FS_SUPPORT_STATUS,
@@ -1471,6 +1472,50 @@ def _evaluate_g9_platforms(
             raise IntegrityError(f"INVALID_PLATFORM_EVIDENCE_TYPE ({type(entry).__name__})")
         norm_plat = entry.platform_id.strip().lower()
         platform_entries.setdefault(norm_plat, []).append(entry)
+
+    # Ingere sondas nativas J1–J12 (PlatformNativeProbeResult) de forma fail-closed em O(S)
+    for probe in platform_probes:
+        if not isinstance(probe, PlatformNativeProbeResult):
+            raise IntegrityError(f"INVALID_PLATFORM_PROBE_TYPE ({type(probe).__name__})")
+        extra_shas.append(probe.probe_sha256)
+        norm_plat = (
+            probe.target_platform_id.strip().lower()
+            if probe.target_platform_id is not None
+            else probe.detected_filesystem.strip().lower()
+        )
+        probe_notes = (
+            probe.durability_evidence.notes
+            if probe.durability_evidence is not None
+            else (
+                f"Sonda nativa J1–J12 ({probe.detected_filesystem}): "
+                f"{', '.join(probe.blocking_reasons) or probe.effective_state.value}."
+            )
+        )
+        platform_entries.setdefault(norm_plat, []).append(
+            PlatformDurabilityEvidence(
+                platform_id=norm_plat,
+                state=probe.effective_state,
+                artifact_sha256=probe.probe_sha256,
+                commit_sha=probe.commit_sha,
+                verifier_id=probe.verifier_id,
+                notes=probe_notes,
+            )
+        )
+        if not probe.g9_promotable:
+            blocking_reasons.extend(probe.blocking_reasons)
+            if _is_blocked_network_fs(probe.detected_filesystem):
+                network_fs_status[probe.detected_filesystem] = NETWORK_FS_SUPPORT_STATUS
+                has_block = True
+                if not probe.blocking_reasons:
+                    blocking_reasons.append(
+                        f"G9_NETWORK_FS_BLOCKED_FAIL_CLOSED:{probe.detected_filesystem}"
+                    )
+            elif probe.target_platform_id is None:
+                has_block = True
+                if not probe.blocking_reasons:
+                    blocking_reasons.append(
+                        f"G9_PLATFORM_PROBE_NOT_PROMOTABLE:{probe.detected_filesystem}"
+                    )
 
     # Incorpora evidências de G9 que indiquem platform_id sem re-varrer outras listas
     for rec in g9_evidence:
@@ -1729,6 +1774,41 @@ def _evaluate_g11_adversarial_report(
     return state, reasons, details
 
 
+def _evaluate_g11_benchmark_report(
+    effective_state: ChecklistItemState,
+    benchmark_report: BenchmarkK1K24Report,
+) -> tuple[ChecklistItemState, list[str], list[str]]:
+    """Aplica regras contratuais fail-closed da bateria ``K1–K24`` sobre ``G11``.
+
+    Bloqueia/reprova ``G11`` em ``TESTED_FAIL`` quando qualquer caso ``K1–K24``
+    falhar ou quando ``quadratic_regression_detected`` for verdadeiro.
+    """
+    reasons: list[str] = []
+    details: list[str] = []
+    state = effective_state
+
+    failed_case_ids = tuple(item.case_id for item in benchmark_report.cases if not item.passed)
+
+    if benchmark_report.quadratic_regression_detected or not benchmark_report.all_passed:
+        state = ChecklistItemState.TESTED_FAIL
+        if benchmark_report.quadratic_regression_detected:
+            reasons.append("G11_BENCHMARK_K1_K24_QUADRATIC_REGRESSION_DETECTED")
+            details.append("Bateria K1–K24 reprovada em G11: regressão quadrática O(N²) detectada.")
+        if failed_case_ids:
+            reasons.append("G11_BENCHMARK_K1_K24_FAILED:" + ",".join(failed_case_ids))
+            details.append(
+                f"Bateria K1–K24 reprovada em G11: {len(failed_case_ids)}/24 caso(s) "
+                f"falharam ({', '.join(failed_case_ids)})."
+            )
+        elif not benchmark_report.quadratic_regression_detected:
+            reasons.append("G11_BENCHMARK_K1_K24_NOT_ALL_PASSED")
+            details.append("Bateria K1–K24 reprovada fail-closed em G11.")
+    else:
+        details.append("Bateria K1–K24 completa aprovada em G11 (24/24 sem regressão quadrática).")
+
+    return state, reasons, details
+
+
 # ---------------------------------------------------------------------------
 # API pública de avaliação determinística O(G + E) e inspeção do baseline
 # ---------------------------------------------------------------------------
@@ -1816,7 +1896,7 @@ def evaluate_homologation_matrix(
     all_blocking_reasons: list[str] = []
 
     g9_matrix, network_fs_status, g9_plat_reasons, g9_plat_fail, g9_plat_block, g9_plat_shas = (
-        _evaluate_g9_platforms(g9_platforms, evidence_by_gate[GateId.G9])
+        _evaluate_g9_platforms(g9_platforms, evidence_by_gate[GateId.G9], platform_probes)
     )
 
     for gid in PREREQUISITE_GATE_IDS:
@@ -1892,6 +1972,15 @@ def evaluate_homologation_matrix(
             reasons.extend(g11_adv_reasons)
             detail_parts.extend(g11_adv_details)
             art_shas = tuple(dict.fromkeys((*art_shas, adversarial_report.report_sha256)))
+
+        # Integração real de G11 com BenchmarkK1K24Report (K1–K24 / regressão quadrática)
+        if gid is GateId.G11 and benchmark_report is not None:
+            effective_state, g11_bm_reasons, g11_bm_details = _evaluate_g11_benchmark_report(
+                effective_state, benchmark_report
+            )
+            reasons.extend(g11_bm_reasons)
+            detail_parts.extend(g11_bm_details)
+            art_shas = tuple(dict.fromkeys((*art_shas, benchmark_report.report_sha256)))
 
         # Regra das 4 plataformas obrigatórias e bloqueio NFS/SMB em G9
         if gid is GateId.G9:
