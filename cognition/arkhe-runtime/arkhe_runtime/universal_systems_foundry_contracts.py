@@ -1,278 +1,155 @@
-"""Contratos canônicos, canonicalização USF-CANON-1 e JSON Schemas fechados da USF (MVP F5).
+"""Contratos, schemas fechados e interfaces canônicas da Universal Systems Foundry (USF) — Fase 1 (`F1`).
 
-Este módulo define a camada normativa da Universal Systems Foundry (USF) no
-`arkhe-runtime`:
-- Catálogo canônico estável dos 25 laboratórios (`LAB-01..LAB-25`);
-- Exceções tipadas fail-closed com `reason_code` determinístico;
-- Enums fechados e dataclasses imutáveis para UCC-D (`usf.lab.manifest.v1`),
-  PC (`usf.port.contract.v1`), EC (`usf.execution.contract.v1`),
-  AC (`usf.artifact.contract.v1`), EVC (`usf.evidence.contract.v1`) e
-  UCC-P (`usf.policy.decision.v1`);
-- Canonicalização determinística `USF-CANON-1` (validação estrita Unicode NFC
-  sem normalização silenciosa, rejeição de chaves duplicadas em JSON bruto,
-  proibição de ponto flutuante em campos sensíveis, inteiros no intervalo
-  seguro IEEE-754 `±(2^53 - 1)`, ordenação de chaves por unidades UTF-16BE
-  conforme RFC 8785 JCS, UTF-8 sem BOM e SHA-256);
-- Catálogo fechado de JSON Schemas Draft 2020-12 com `additionalProperties: false`
-  validado de forma fail-closed via `jsonschema.Draft202012Validator`.
+Este módulo define a superfície contratual normativa da Universal Systems Foundry (`v0.1`):
+- 9 JSON Schemas Draft 2020-12 estritamente fechados (`additionalProperties: false`
+  recursivo em todos os objetos), com resolução local via `referencing.Registry` offline;
+- Enums fechados (`LifecycleState`, `EpistemicClaim`, `TrustZone`, `Plane`,
+  `DependencyKind`, `Verdict`, `PortDirection`, `DeliverySemantics`, `PolicyOutcome`);
+- 9 dataclasses imutáveis (`UCC`, `PC`, `EC`, `AC`, `EVC`, `PolicyDecision`,
+  `LifecycleTransition`, `EventEnvelope`, `LabManifest`);
+- Códigos de erro canônicos (`ERR_BUILD_GRAPH_CYCLE`, `ERR_IDEMPOTENCY_CONFLICT`,
+  `ERR_OPEN_SCHEMA_FORBIDDEN`, `ERR_LEAST_PRIVILEGE_VIOLATION`, `ERR_PORT_INCOMPATIBLE`,
+  `ERR_LIFECYCLE_REVOKED_TERMINAL`, entre outros) e exceção `UsfContractError`;
+- Protocolos públicos para validação de schema, compatibilidade de portas (`USF-PC-COMPAT`)
+  e máquina de estados de ciclo de vida (`LC`).
 """
 
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
+import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
-from jsonschema import Draft202012Validator
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    jcs_canonical_bytes,
+    sha256_jcs_canonical,
+    strict_json_loads,
+)
 
 # =============================================================================
-# Constantes Canônicas USF v0.1 / MVP F5
+# Constantes Canônicas USF F1
 # =============================================================================
 
-USF_SPEC_VERSION: str = "0.1.0"
+USF_CONTRACTS_VERSION: str = "0.1.0"
 USF_CANON_PROFILE: str = "USF-CANON-1"
 JSON_SCHEMA_DRAFT_2020_12: str = "https://json-schema.org/draft/2020-12/schema"
+USF_SCHEMA_BASE_URI: str = "https://arkhe.io/schemas/usf/v0.1"
 
-USF_MANIFEST_SCHEMA_VERSION: str = "usf.lab.manifest.v1"
-USF_PORT_SCHEMA_VERSION: str = "usf.port.contract.v1"
-USF_EXECUTION_SCHEMA_VERSION: str = "usf.execution.contract.v1"
-USF_ARTIFACT_SCHEMA_VERSION: str = "usf.artifact.contract.v1"
-USF_EVIDENCE_SCHEMA_VERSION: str = "usf.evidence.contract.v1"
-USF_POLICY_SCHEMA_VERSION: str = "usf.policy.decision.v1"
+USF_MAX_SAFE_INT: int = (2**53) - 1
+USF_MIN_SAFE_INT: int = -USF_MAX_SAFE_INT
 
-USF_BYTECODE_PORT_TYPE: str = "usf.bytecode.v1"
-USF_VM_RESULT_PORT_TYPE: str = "usf.vm.result.v1"
-USF_FS_COMMIT_PORT_TYPE: str = "usf.fs.commit.v1"
-USF_SOURCE_CODE_PORT_TYPE: str = "usf.source.expr.v1"
-
-SAFE_JSON_INT_MIN: int = -(2**53 - 1)
-SAFE_JSON_INT_MAX: int = 2**53 - 1
 SHA256_HEX_PATTERN: str = r"^[a-f0-9]{64}$"
-SEMVER_PATTERN: str = r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$"
-UTC_RFC3339_PATTERN: str = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$"
+LAB_ID_PATTERN: str = r"^LAB-(0[1-9]|1[0-9]|2[0-5])$"
+SEMVER_PATTERN: str = r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+RFC3339_UTC_PATTERN: str = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$"
+IDENTIFIER_PATTERN: str = r"^[A-Za-z0-9._:/-]+$"
+
+USF_DEFAULT_DIGEST_EXCLUDED_FIELDS: tuple[str, ...] = (
+    "content_digest",
+    "signature",
+    "decision_digest",
+)
 
 
 # =============================================================================
-# Catálogo Canônico dos 25 Laboratórios (AC-01)
+# Códigos de Erro Canônicos e Exceção Fail-Closed
 # =============================================================================
 
 
-@dataclass(frozen=True)
-class CanonicalLabEntry:
-    """Entrada imutável do catálogo canônico dos 25 laboratórios da USF."""
+class UsfErrorCode(str, Enum):
+    """Códigos de erro canônicos da Universal Systems Foundry (fail-closed)."""
 
-    lab_id: str
-    name: str
-    category: str
-    plane: str
-    zone: str
-    default_execution_profile: str
-
-
-CANONICAL_LAB_CATALOG: dict[str, CanonicalLabEntry] = {
-    "LAB-01": CanonicalLabEntry(
-        "LAB-01", "Operating System", "Sistema", "P4", "Z4", "emulated-sandbox"
-    ),
-    "LAB-02": CanonicalLabEntry(
-        "LAB-02", "Database", "Persistência", "P4", "Z4", "isolated-process"
-    ),
-    "LAB-03": CanonicalLabEntry(
-        "LAB-03", "Virtual Machine", "Execução", "P5", "Z4", "deterministic-vm-sandbox"
-    ),
-    "LAB-04": CanonicalLabEntry("LAB-04", "Web Server", "Serviço", "P5", "Z4", "isolated-process"),
-    "LAB-05": CanonicalLabEntry("LAB-05", "Game Engine", "Engine", "P5", "Z4", "isolated-process"),
-    "LAB-06": CanonicalLabEntry(
-        "LAB-06", "Compiler", "Toolchain", "P3", "Z4", "deterministic-build-sandbox"
-    ),
-    "LAB-07": CanonicalLabEntry(
-        "LAB-07", "Programming Language", "Linguagem", "P3", "Z4", "deterministic-build-sandbox"
-    ),
-    "LAB-08": CanonicalLabEntry("LAB-08", "Browser", "Aplicação", "P7", "Z4", "isolated-process"),
-    "LAB-09": CanonicalLabEntry(
-        "LAB-09", "Blockchain", "Sistema distribuído", "P5", "Z4", "isolated-process"
-    ),
-    "LAB-10": CanonicalLabEntry(
-        "LAB-10",
-        "Encryption Algorithm",
-        "Criptografia experimental",
-        "P6",
-        "Z4",
-        "research-sandbox-only",
-    ),
-    "LAB-11": CanonicalLabEntry(
-        "LAB-11", "CPU Emulator", "Simulação", "P5", "Z4", "deterministic-vm-sandbox"
-    ),
-    "LAB-12": CanonicalLabEntry(
-        "LAB-12", "File System", "Persistência", "P4", "Z4", "confined-fs-sandbox"
-    ),
-    "LAB-13": CanonicalLabEntry(
-        "LAB-13", "Container Runtime", "Execução", "P5", "Z3", "isolated-worker"
-    ),
-    "LAB-14": CanonicalLabEntry(
-        "LAB-14", "Package Manager", "Toolchain", "P3", "Z4", "deterministic-build-sandbox"
-    ),
-    "LAB-15": CanonicalLabEntry(
-        "LAB-15", "Shell", "Interface de comando", "P7", "Z4", "isolated-process"
-    ),
-    "LAB-16": CanonicalLabEntry(
-        "LAB-16", "Window Manager", "Interface gráfica", "P7", "Z4", "isolated-process"
-    ),
-    "LAB-17": CanonicalLabEntry(
-        "LAB-17", "GUI Toolkit", "Interface gráfica", "P7", "Z4", "isolated-process"
-    ),
-    "LAB-18": CanonicalLabEntry(
-        "LAB-18", "Text Editor", "Aplicação", "P7", "Z4", "isolated-process"
-    ),
-    "LAB-19": CanonicalLabEntry(
-        "LAB-19", "IDE", "Ferramenta integrada", "P7", "Z4", "isolated-process"
-    ),
-    "LAB-20": CanonicalLabEntry(
-        "LAB-20", "Version Control System", "Gestão de fontes", "P3", "Z4", "isolated-process"
-    ),
-    "LAB-21": CanonicalLabEntry(
-        "LAB-21", "Network Protocol", "Comunicação", "P5", "Z4", "isolated-process"
-    ),
-    "LAB-22": CanonicalLabEntry(
-        "LAB-22", "OS Kernel in Assembly", "Sistema de baixo nível", "P4", "Z4", "emulated-sandbox"
-    ),
-    "LAB-23": CanonicalLabEntry(
-        "LAB-23", "Scheduler", "Gestão de execução", "P5", "Z4", "deterministic-vm-sandbox"
-    ),
-    "LAB-24": CanonicalLabEntry(
-        "LAB-24", "Memory Allocator", "Gestão de memória", "P4", "Z4", "deterministic-vm-sandbox"
-    ),
-    "LAB-25": CanonicalLabEntry(
-        "LAB-25", "Hypervisor", "Virtualização", "P5", "Z3", "emulated-sandbox"
-    ),
-}
+    ERR_SCHEMA_VALIDATION = "ERR_SCHEMA_VALIDATION"
+    ERR_OPEN_SCHEMA_FORBIDDEN = "ERR_OPEN_SCHEMA_FORBIDDEN"
+    ERR_UNKNOWN_SCHEMA = "ERR_UNKNOWN_SCHEMA"
+    ERR_OFFLINE_REF_BLOCKED = "ERR_OFFLINE_REF_BLOCKED"
+    ERR_CANONICALIZATION_FAILED = "ERR_CANONICALIZATION_FAILED"
+    ERR_NON_NFC_INPUT = "ERR_NON_NFC_INPUT"
+    ERR_DUPLICATE_KEY = "ERR_DUPLICATE_KEY"
+    ERR_UNSAFE_INTEGER = "ERR_UNSAFE_INTEGER"
+    ERR_DIGEST_MISMATCH = "ERR_DIGEST_MISMATCH"
+    ERR_LEAST_PRIVILEGE_VIOLATION = "ERR_LEAST_PRIVILEGE_VIOLATION"
+    ERR_PORT_INCOMPATIBLE = "ERR_PORT_INCOMPATIBLE"
+    ERR_PORT_DIRECTION_MISMATCH = "ERR_PORT_DIRECTION_MISMATCH"
+    ERR_PORT_TYPE_MISMATCH = "ERR_PORT_TYPE_MISMATCH"
+    ERR_PORT_SCHEMA_REF_MISMATCH = "ERR_PORT_SCHEMA_REF_MISMATCH"
+    ERR_PORT_SEMVER_DISJOINT = "ERR_PORT_SEMVER_DISJOINT"
+    ERR_PORT_POLICY_DENIED = "ERR_PORT_POLICY_DENIED"
+    ERR_PORT_DELIVERY_SEMANTICS_MISMATCH = "ERR_PORT_DELIVERY_SEMANTICS_MISMATCH"
+    ERR_PORT_PAYLOAD_LIMIT_EXCEEDED = "ERR_PORT_PAYLOAD_LIMIT_EXCEEDED"
+    ERR_SEMVER_INVALID = "ERR_SEMVER_INVALID"
+    ERR_LIFECYCLE_INVALID_TRANSITION = "ERR_LIFECYCLE_INVALID_TRANSITION"
+    ERR_LIFECYCLE_REVOKED_TERMINAL = "ERR_LIFECYCLE_REVOKED_TERMINAL"
+    ERR_LIFECYCLE_MISSING_EVIDENCE = "ERR_LIFECYCLE_MISSING_EVIDENCE"
+    ERR_BUILD_GRAPH_CYCLE = "ERR_BUILD_GRAPH_CYCLE"
+    ERR_IDEMPOTENCY_CONFLICT = "ERR_IDEMPOTENCY_CONFLICT"
+    ERR_REPLAY_DETECTED = "ERR_REPLAY_DETECTED"
+    ERR_POLICY_DENIED = "ERR_POLICY_DENIED"
+    ERR_POLICY_EXPIRED = "ERR_POLICY_EXPIRED"
+    ERR_POLICY_REVOKED = "ERR_POLICY_REVOKED"
 
 
-# =============================================================================
-# Exceções Tipadas Fail-Closed
-# =============================================================================
+ERR_SCHEMA_VALIDATION: str = UsfErrorCode.ERR_SCHEMA_VALIDATION.value
+ERR_OPEN_SCHEMA_FORBIDDEN: str = UsfErrorCode.ERR_OPEN_SCHEMA_FORBIDDEN.value
+ERR_UNKNOWN_SCHEMA: str = UsfErrorCode.ERR_UNKNOWN_SCHEMA.value
+ERR_OFFLINE_REF_BLOCKED: str = UsfErrorCode.ERR_OFFLINE_REF_BLOCKED.value
+ERR_CANONICALIZATION_FAILED: str = UsfErrorCode.ERR_CANONICALIZATION_FAILED.value
+ERR_NON_NFC_INPUT: str = UsfErrorCode.ERR_NON_NFC_INPUT.value
+ERR_DUPLICATE_KEY: str = UsfErrorCode.ERR_DUPLICATE_KEY.value
+ERR_UNSAFE_INTEGER: str = UsfErrorCode.ERR_UNSAFE_INTEGER.value
+ERR_DIGEST_MISMATCH: str = UsfErrorCode.ERR_DIGEST_MISMATCH.value
+ERR_LEAST_PRIVILEGE_VIOLATION: str = UsfErrorCode.ERR_LEAST_PRIVILEGE_VIOLATION.value
+ERR_PORT_INCOMPATIBLE: str = UsfErrorCode.ERR_PORT_INCOMPATIBLE.value
+ERR_PORT_DIRECTION_MISMATCH: str = UsfErrorCode.ERR_PORT_DIRECTION_MISMATCH.value
+ERR_PORT_TYPE_MISMATCH: str = UsfErrorCode.ERR_PORT_TYPE_MISMATCH.value
+ERR_PORT_SCHEMA_REF_MISMATCH: str = UsfErrorCode.ERR_PORT_SCHEMA_REF_MISMATCH.value
+ERR_PORT_SEMVER_DISJOINT: str = UsfErrorCode.ERR_PORT_SEMVER_DISJOINT.value
+ERR_PORT_POLICY_DENIED: str = UsfErrorCode.ERR_PORT_POLICY_DENIED.value
+ERR_PORT_DELIVERY_SEMANTICS_MISMATCH: str = UsfErrorCode.ERR_PORT_DELIVERY_SEMANTICS_MISMATCH.value
+ERR_PORT_PAYLOAD_LIMIT_EXCEEDED: str = UsfErrorCode.ERR_PORT_PAYLOAD_LIMIT_EXCEEDED.value
+ERR_SEMVER_INVALID: str = UsfErrorCode.ERR_SEMVER_INVALID.value
+ERR_LIFECYCLE_INVALID_TRANSITION: str = UsfErrorCode.ERR_LIFECYCLE_INVALID_TRANSITION.value
+ERR_LIFECYCLE_REVOKED_TERMINAL: str = UsfErrorCode.ERR_LIFECYCLE_REVOKED_TERMINAL.value
+ERR_LIFECYCLE_MISSING_EVIDENCE: str = UsfErrorCode.ERR_LIFECYCLE_MISSING_EVIDENCE.value
+ERR_BUILD_GRAPH_CYCLE: str = UsfErrorCode.ERR_BUILD_GRAPH_CYCLE.value
+ERR_IDEMPOTENCY_CONFLICT: str = UsfErrorCode.ERR_IDEMPOTENCY_CONFLICT.value
+ERR_REPLAY_DETECTED: str = UsfErrorCode.ERR_REPLAY_DETECTED.value
+ERR_POLICY_DENIED: str = UsfErrorCode.ERR_POLICY_DENIED.value
+ERR_POLICY_EXPIRED: str = UsfErrorCode.ERR_POLICY_EXPIRED.value
+ERR_POLICY_REVOKED: str = UsfErrorCode.ERR_POLICY_REVOKED.value
 
 
-class UsfError(ValueError):
-    """Erro determinístico fail-closed da Universal Systems Foundry."""
+class UsfContractError(ValueError):
+    """Exceção determinística fail-closed para violações de contratos USF."""
 
-    def __init__(self, message: str, *, reason_code: str = "USF_CONTRACT_VIOLATION") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = ERR_SCHEMA_VALIDATION,
+        invariant: str | None = None,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
-        self.reason_code = reason_code
-
-
-class UsfCanonicalizationError(UsfError):
-    """Violação do perfil de canonicalização USF-CANON-1."""
-
-    def __init__(self, message: str, *, reason_code: str = "USF_CANON_VIOLATION") -> None:
-        super().__init__(message, reason_code=reason_code)
-
-
-class UsfSchemaValidationError(UsfError):
-    """Violação de JSON Schema fechado (Draft 2020-12)."""
-
-    def __init__(self, message: str, *, reason_code: str = "USF_SCHEMA_INVALID") -> None:
-        super().__init__(message, reason_code=reason_code)
-
-
-class UsfPolicyDeniedError(UsfError):
-    """Operação negada pelo Policy Engine (fail-closed)."""
-
-    def __init__(self, message: str, *, reason_code: str = "POLICY_DENIED") -> None:
-        super().__init__(message, reason_code=reason_code)
-
-
-class UsfBrokerBypassError(UsfError):
-    """Tentativa de executar laboratório fora do Execution Broker (USF-I11)."""
-
-    def __init__(self, message: str, *, reason_code: str = "EXECUTION_BROKER_BYPASS") -> None:
-        super().__init__(message, reason_code=reason_code)
-
-
-class UsfPortCompatibilityError(UsfError):
-    """Violação de compatibilidade entre portas PC (`Compatible(A, B)`)."""
-
-    def __init__(self, message: str, *, reason_code: str = "PORT_INCOMPATIBLE") -> None:
-        super().__init__(message, reason_code=reason_code)
-
-
-class UsfDependencyCycleError(UsfError):
-    """Ciclo proibido em `G_build` ou ciclo não declarado em `G_runtime`."""
-
-    def __init__(self, message: str, *, reason_code: str = "DEPENDENCY_CYCLE_REJECTED") -> None:
-        super().__init__(message, reason_code=reason_code)
-
-
-class UsfIdempotencyConflictError(UsfError):
-    """Mesma chave de idempotência reutilizada com payload divergente."""
-
-    def __init__(self, message: str, *, reason_code: str = "IDEMPOTENCY_CONFLICT") -> None:
-        super().__init__(message, reason_code=reason_code)
-
-
-class UsfIntegrityError(UsfError):
-    """Falha de integridade por divergência de SHA-256 (mutação de artefato/evidência)."""
-
-    def __init__(self, message: str, *, reason_code: str = "INTEGRITY_FAILURE") -> None:
-        super().__init__(message, reason_code=reason_code)
-
-
-class UsfRevocationError(UsfError):
-    """Uso de credencial, política, artefato ou evidência revogada (USF-I18)."""
-
-    def __init__(self, message: str, *, reason_code: str = "REVOKED_ENTITY") -> None:
-        super().__init__(message, reason_code=reason_code)
-
-
-class UsfLifecycleError(UsfError):
-    """Transição de ciclo de vida inválida ou substituição incompatível (USF-I16)."""
-
-    def __init__(self, message: str, *, reason_code: str = "LIFECYCLE_VIOLATION") -> None:
-        super().__init__(message, reason_code=reason_code)
-
-
-class UsfResourceBudgetError(UsfError):
-    """Estouro de `timeout_ms` ou `resource_budget` (TH-08)."""
-
-    def __init__(self, message: str, *, reason_code: str = "RESOURCE_LIMIT_EXCEEDED") -> None:
-        super().__init__(message, reason_code=reason_code)
-
-
-class UsfReplayError(UsfError):
-    """Detecção de replay ou regressão de `sequence_no` (TH-13)."""
-
-    def __init__(self, message: str, *, reason_code: str = "REPLAY_DETECTED") -> None:
-        super().__init__(message, reason_code=reason_code)
-
-
-class UsfFilesystemSecurityError(UsfError):
-    """Violação de confinamento de sistema de arquivos (symlink ou path traversal)."""
-
-    def __init__(self, message: str, *, reason_code: str = "FILESYSTEM_ESCAPE_DENIED") -> None:
-        super().__init__(message, reason_code=reason_code)
+        self.error_code = error_code
+        self.invariant = invariant
+        self.details: dict[str, Any] = dict(details) if details is not None else {}
 
 
 # =============================================================================
-# Enums Fechados
+# Enums Fechados USF F1
 # =============================================================================
-
-
-class PortDirection(str, Enum):
-    INPUT = "INPUT"
-    OUTPUT = "OUTPUT"
-
-
-class DeliverySemantics(str, Enum):
-    AT_MOST_ONCE = "AT_MOST_ONCE"
-    AT_LEAST_ONCE = "AT_LEAST_ONCE"
-    EXACTLY_ONCE = "EXACTLY_ONCE"
 
 
 class LifecycleState(str, Enum):
+    """Estados canônicos da máquina de estados de ciclo de vida (`LC`)."""
+
     DRAFT = "DRAFT"
     SPECIFIED = "SPECIFIED"
     IMPLEMENTED = "IMPLEMENTED"
@@ -286,212 +163,432 @@ class LifecycleState(str, Enum):
     REVOKED = "REVOKED"
 
 
-class EvidenceVerdict(str, Enum):
+class EpistemicClaim(str, Enum):
+    """Nível epistêmico explícito de afirmações e capacidades (nunca intercambiáveis)."""
+
+    DECLARED = "DECLARED"
+    SPECIFIED = "SPECIFIED"
+    IMPLEMENTED = "IMPLEMENTED"
+    VERIFIED = "VERIFIED"
+    HOMOLOGATED = "HOMOLOGATED"
+
+
+class TrustZone(str, Enum):
+    """Zonas de confiança canônicas da Universal Systems Foundry (`Z0..Z6`)."""
+
+    Z0 = "Z0"  # Host físico e sistema operacional hospedeiro
+    Z1 = "Z1"  # Platform Control Plane (identidade, política, catálogo, orquestração)
+    Z2 = "Z2"  # Artifact Zone (armazenamento endereçado por conteúdo)
+    Z3 = "Z3"  # Worker Zone (execução isolada)
+    Z4 = "Z4"  # Project Zone (código-fonte e dados de projeto)
+    Z5 = "Z5"  # External Zone (rede e serviços externos)
+    Z6 = "Z6"  # Evidence Zone (evidências, proveniência e atestações)
+
+
+class Plane(str, Enum):
+    """Planos arquiteturais da Universal Systems Foundry (`P0..P7` + camada transversal `T`)."""
+
+    P0 = "P0"  # Host & Physical Substrate
+    P1 = "P1"  # Trust, Security & Evidence (nomenclatura alternativa de plano)
+    P2 = "P2"  # Computational Substrate
+    P3 = "P3"  # Language & Developer Toolchain
+    P4 = "P4"  # Systems & Services
+    P5 = "P5"  # Execution & Simulation
+    P6 = "P6"  # Orchestration & Artifact Lifecycle
+    P7 = "P7"  # Unified Workbench UI
+    T = "T"  # Trust, Security & Evidence (camada transversal)
+
+
+class DependencyKind(str, Enum):
+    """Classificação normativa de dependências entre laboratórios/componentes."""
+
+    HARD = "H"
+    SOFT = "S"
+    INTEROP = "I"
+    BASELINE_HOST = "B"
+
+
+class Verdict(str, Enum):
+    """Veredito tipado de evidência e avaliação de conformidade."""
+
     PASS = "PASS"
     FAIL = "FAIL"
     INCONCLUSIVE = "INCONCLUSIVE"
     NOT_RUN = "NOT_RUN"
-    BLOCKED = "BLOCKED"
-    INVALID = "INVALID"
-    EXPIRED = "EXPIRED"
+    INVALIDATED = "INVALIDATED"
     REVOKED = "REVOKED"
 
 
-class PolicyDecisionKind(str, Enum):
+class PortDirection(str, Enum):
+    """Direção de uma porta tipada (`PC`)."""
+
+    INPUT = "INPUT"
+    OUTPUT = "OUTPUT"
+
+
+class DeliverySemantics(str, Enum):
+    """Semântica de entrega declarada por uma porta (`PC`)."""
+
+    AT_MOST_ONCE = "AT_MOST_ONCE"
+    AT_LEAST_ONCE = "AT_LEAST_ONCE"
+    EXACTLY_ONCE = "EXACTLY_ONCE"
+
+
+class PolicyOutcome(str, Enum):
+    """Resultado explícito de uma decisão do Policy Engine."""
+
     ALLOW = "ALLOW"
     DENY = "DENY"
 
 
-class DeploymentEnvironment(str, Enum):
-    SANDBOX = "SANDBOX"
-    STAGING = "STAGING"
-    PRODUCTION = "PRODUCTION"
-
-
-class DependencyKind(str, Enum):
-    BUILD_HARD = "BUILD_HARD"
-    BUILD_SOFT = "BUILD_SOFT"
-    RUNTIME_DECLARED = "RUNTIME_DECLARED"
-    RUNTIME_UNDECLARED = "RUNTIME_UNDECLARED"
-
-
-class CompatibilityClass(str, Enum):
-    COMPATIBLE = "COMPATIBLE"
-    COMPATIBLE_WITH_CONDITIONS = "COMPATIBLE_WITH_CONDITIONS"
-    INCOMPATIBLE = "INCOMPATIBLE"
-    UNKNOWN = "UNKNOWN"
-    NOT_APPLICABLE = "NOT_APPLICABLE"
-
-
-class VmTrapCode(str, Enum):
-    DIV_BY_ZERO = "DIV_BY_ZERO"
-    STACK_UNDERFLOW = "STACK_UNDERFLOW"
-    BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
-    INVALID_OPCODE = "INVALID_OPCODE"
-    INVALID_BYTECODE = "INVALID_BYTECODE"
-    STACK_OVERFLOW = "STACK_OVERFLOW"
-
-
 # =============================================================================
-# Canonicalização Determinística USF-CANON-1 (NFC estrito + RFC 8785 JCS)
+# Dataclasses Imutáveis (9 Contratos + Tipos de Suporte)
 # =============================================================================
 
 
-def _reject_duplicate_keys_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise UsfCanonicalizationError(
-                f"Chave JSON duplicada rejeitada por USF-CANON-1: {key!r}",
-                reason_code="DUPLICATE_JSON_KEY",
-            )
-        result[key] = value
-    return result
+@dataclass(frozen=True)
+class DependencySpec:
+    """Referência tipada de dependência declarada por um componente."""
+
+    component_id: str
+    kind: DependencyKind
+    version_range: str
+    interface_ref: str
 
 
-def parse_json_strict(raw_json: str | bytes) -> Any:
-    """Faz parse de JSON bruto rejeitando chaves duplicadas e BOM UTF-8."""
-    if isinstance(raw_json, bytes):
-        if raw_json.startswith(b"\xef\xbb\xbf"):
-            raise UsfCanonicalizationError(
-                "BOM UTF-8 não é permitido em USF-CANON-1.",
-                reason_code="UTF8_BOM_FORBIDDEN",
-            )
-        text = raw_json.decode("utf-8")
-    else:
-        if raw_json.startswith("\ufeff"):
-            raise UsfCanonicalizationError(
-                "BOM UTF-8 não é permitido em USF-CANON-1.",
-                reason_code="UTF8_BOM_FORBIDDEN",
-            )
-        text = raw_json
+@dataclass(frozen=True)
+class CapabilityClaim:
+    """Capacidade declarada com fronteira epistêmica explícita (`DECLARED != VERIFIED`)."""
 
-    try:
-        return json.loads(text, object_pairs_hook=_reject_duplicate_keys_pairs_hook)
-    except UsfCanonicalizationError:
-        raise
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise UsfCanonicalizationError(
-            f"JSON inválido rejeitado por USF-CANON-1: {exc}",
-            reason_code="INVALID_JSON",
-        ) from exc
+    name: str
+    claim: EpistemicClaim
 
 
-def _validate_usf_canon_value(value: Any, *, path: str = "$") -> None:
-    """Valida recursivamente regras de entrada USF-CANON-1 sem normalizar silenciosamente."""
-    if value is None or isinstance(value, bool):
-        return
-    if isinstance(value, int):
-        if value < SAFE_JSON_INT_MIN or value > SAFE_JSON_INT_MAX:
-            raise UsfCanonicalizationError(
-                f"Inteiro fora do intervalo seguro JSON em {path}: {value}",
-                reason_code="INTEGER_OUT_OF_SAFE_RANGE",
-            )
-        return
-    if isinstance(value, float):
-        raise UsfCanonicalizationError(
-            f"Ponto flutuante proibido em campo sensível USF-CANON-1 em {path}: {value!r}",
-            reason_code="FLOAT_FORBIDDEN",
-        )
-    if isinstance(value, str):
-        if not unicodedata.is_normalized("NFC", value):
-            raise UsfCanonicalizationError(
-                f"String fora de Unicode NFC rejeitada sem normalização silenciosa em {path}.",
-                reason_code="NON_NFC_STRING",
-            )
-        return
-    if isinstance(value, (list, tuple)):
-        for idx, item in enumerate(value):
-            _validate_usf_canon_value(item, path=f"{path}[{idx}]")
-        return
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise UsfCanonicalizationError(
-                    f"Chave de objeto deve ser string em {path}: {key!r}",
-                    reason_code="NON_STRING_KEY",
-                )
-            if not unicodedata.is_normalized("NFC", key):
-                raise UsfCanonicalizationError(
-                    f"Chave fora de Unicode NFC rejeitada em {path}.{key!r}.",
-                    reason_code="NON_NFC_STRING",
-                )
-            _validate_usf_canon_value(item, path=f"{path}.{key}")
-        return
-    raise UsfCanonicalizationError(
-        f"Tipo não suportado em USF-CANON-1 em {path}: {type(value).__name__}",
-        reason_code="UNSUPPORTED_TYPE",
-    )
+@dataclass(frozen=True)
+class PC:
+    """Port Contract (`PC`) — contrato tipado de porta de entrada ou saída."""
+
+    port_id: str
+    direction: PortDirection
+    data_type: str
+    schema_ref: str
+    semver_range: str
+    transport: str
+    delivery_semantics: DeliverySemantics
+    authentication_required: bool
+    authorization_scope: str
+    maximum_payload_bytes: int
+    timeout_ms: int
+    failure_semantics: str
+    policy_tags: tuple[str, ...] = ()
 
 
-def _serialize_jcs(value: Any) -> str:
-    """Serializa valor já validado segundo RFC 8785 (JCS) com ordenação UTF-16BE."""
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    if isinstance(value, (list, tuple)):
-        return "[" + ",".join(_serialize_jcs(item) for item in value) + "]"
-    if isinstance(value, Mapping):
-        # RFC 8785 §3.2.3: ordenação por unidades de código UTF-16
-        ordered_keys = sorted(value.keys(), key=lambda k: k.encode("utf-16-be"))
-        parts = [
-            f"{json.dumps(k, ensure_ascii=False, separators=(',', ':'))}:{_serialize_jcs(value[k])}"
-            for k in ordered_keys
-        ]
-        return "{" + ",".join(parts) + "}"
-    raise UsfCanonicalizationError(
-        f"Tipo inesperado na serialização JCS: {type(value).__name__}",
-        reason_code="UNSUPPORTED_TYPE",
-    )
+@dataclass(frozen=True)
+class UCC:
+    """Universal Component Contract (`UCC`) — declaração canônica de componente."""
+
+    component_id: str
+    component_type: str
+    display_name: str
+    version: str
+    contract_version: str
+    plane: Plane
+    trust_zone: TrustZone
+    implementation_ref: str
+    source_digest: str
+    build_profile: str
+    inputs: tuple[PC, ...]
+    outputs: tuple[PC, ...]
+    dependencies: tuple[DependencySpec, ...]
+    capabilities: tuple[CapabilityClaim, ...]
+    requested_permissions: tuple[str, ...]
+    execution_model: str
+    resource_limits: Mapping[str, int]
+    health_contract: str
+    test_profile: str
+    evidence_refs: tuple[str, ...]
+    lifecycle_state: LifecycleState
+    content_digest: str | None = None
 
 
-def canonicalize_usf_canon_1(obj: Any, *, exclude_fields: frozenset[str] = frozenset()) -> bytes:
-    """Valida e serializa objeto segundo `USF-CANON-1` retornando bytes UTF-8 sem BOM."""
-    if exclude_fields and isinstance(obj, Mapping):
-        projected: Any = {k: v for k, v in obj.items() if k not in exclude_fields}
-    else:
-        projected = obj
-    _validate_usf_canon_value(projected)
-    serialized = _serialize_jcs(projected)
-    return serialized.encode("utf-8")
+@dataclass(frozen=True)
+class EC:
+    """Execution Contract (`EC`) — contrato obrigatório para execução via Execution Broker."""
+
+    execution_id: str
+    component_id: str
+    artifact_digest: str
+    runtime: str
+    target_arch: str
+    trust_zone: TrustZone
+    inputs: tuple[str, ...]
+    expected_outputs: tuple[str, ...]
+    requested_permissions: tuple[str, ...]
+    resource_limits: Mapping[str, int]
+    timeout_ms: int
+    termination_policy: str
+    network_policy: str
+    filesystem_policy: str
+    persistence_policy: str
+    observability_policy: str
 
 
-def sha256_bytes(data: bytes) -> str:
-    """Retorna digest SHA-256 hexadecimal minúsculo sobre bytes brutos."""
-    return hashlib.sha256(data).hexdigest()
+@dataclass(frozen=True)
+class AC:
+    """Artifact Contract (`AC`) — unidade identificável e endereçada por conteúdo."""
+
+    artifact_id: str
+    component_id: str
+    artifact_type: str
+    version: str
+    content_digest: str
+    source_ref: str
+    dependencies: tuple[str, ...]
+    build_process_ref: str
+    build_environment_digest: str
+    test_refs: tuple[str, ...]
+    verification_state: LifecycleState
+    retention_policy: str
+    signature: str | None = None
 
 
-def sha256_usf_canon_1(obj: Any, *, exclude_fields: frozenset[str] = frozenset()) -> str:
-    """Retorna SHA-256 sobre bytes canônicos `USF-CANON-1`."""
-    return sha256_bytes(canonicalize_usf_canon_1(obj, exclude_fields=exclude_fields))
+@dataclass(frozen=True)
+class EVC:
+    """Evidence Contract (`EVC`) — registro verificável vinculado a artefato e escopo."""
+
+    evidence_id: str
+    subject_ref: str
+    subject_digest: str
+    claim: EpistemicClaim
+    method: str
+    environment_digest: str
+    executor_identity: str
+    inputs_digest: str
+    outputs_digest: str
+    timestamp_utc: str
+    verdict: Verdict
+    limitations: tuple[str, ...]
+    independent_verifier: str | None = None
+    signature: str | None = None
+    parent_evidence_refs: tuple[str, ...] = ()
 
 
-def canonicalize_raw_json_usf_canon_1(raw_json: str | bytes) -> tuple[bytes, str]:
-    """Executa pipeline completo: parse com detecção de duplicadas -> USF-CANON-1 -> SHA-256."""
-    parsed = parse_json_strict(raw_json)
-    canonical = canonicalize_usf_canon_1(parsed)
-    return canonical, sha256_bytes(canonical)
+@dataclass(frozen=True)
+class PolicyDecision:
+    """Decisão explícita e auditável do Policy Engine (`USF-I02` / `USF-I14`)."""
+
+    decision_id: str
+    policy_id: str
+    principal_id: str
+    action: str
+    resource_ref: str
+    outcome: PolicyOutcome
+    approved_permissions: tuple[str, ...]
+    denied_permissions: tuple[str, ...]
+    issued_at_utc: str
+    expires_at_utc: str
+    revoked: bool
+    reason_code: str
+    decision_digest: str | None = None
+
+
+@dataclass(frozen=True)
+class LifecycleTransition:
+    """Evento imutável de transição validada da máquina de estados `LC`."""
+
+    transition_id: str
+    subject_ref: str
+    from_state: LifecycleState
+    to_state: LifecycleState
+    actor_id: str
+    policy_decision_id: str
+    content_digest: str
+    timestamp_utc: str
+    causal_seq: int
+    reason_code: str
+    previous_content_digest: str | None = None
+    evidence_refs: tuple[str, ...] = ()
+    automated_invalidation: bool = False
+
+
+@dataclass(frozen=True)
+class EventEnvelope:
+    """Envelope canônico de eventos de auditoria e idempotência da USF."""
+
+    event_id: str
+    event_type: str
+    event_schema_version: str
+    actor_id: str
+    subject_ref: str
+    operation_id: str
+    idempotency_key: str
+    timestamp_utc: str
+    correlation_id: str
+    payload_digest: str
+    causation_id: str | None = None
+    previous_event_digest: str | None = None
+    signature: str | None = None
+
+
+@dataclass(frozen=True)
+class LabManifest:
+    """Manifesto canônico de laboratório (`LAB-01..LAB-25`) vinculando `UCC` e `EC`."""
+
+    lab_id: str
+    name: str
+    family: str
+    plane: Plane
+    trust_zone: TrustZone
+    component_contract: UCC
+    execution_contract: EC
+    dependencies: tuple[DependencySpec, ...]
+    lifecycle_state: LifecycleState
+    manifest_version: str
+
+
+@dataclass(frozen=True)
+class PortCompatibilityResult:
+    """Resultado estruturado da verificação `USF-PC-COMPAT` entre duas portas."""
+
+    compatible: bool
+    error_codes: tuple[str, ...] = field(default_factory=tuple)
+    reasons: tuple[str, ...] = field(default_factory=tuple)
+    negotiated_semver_range: str | None = None
 
 
 # =============================================================================
-# JSON Schemas Fechados Draft 2020-12 (`additionalProperties: false`)
+# Protocolos Públicos (Interfaces Formais)
 # =============================================================================
 
-PORT_CONTRACT_SCHEMA: dict[str, Any] = {
+
+@runtime_checkable
+class UsfSchemaValidatorProtocol(Protocol):
+    """Protocolo para validação offline de documentos contra os 9 schemas fechados USF."""
+
+    def validate(self, schema_name: str, document: Mapping[str, Any]) -> None: ...
+
+
+@runtime_checkable
+class UsfPortCompatibilityProtocol(Protocol):
+    """Protocolo para verificação `USF-PC-COMPAT` entre duas portas tipadas."""
+
+    def check(
+        self,
+        a: PC,
+        b: PC,
+        *,
+        policy_decision: PolicyDecision | None = None,
+    ) -> PortCompatibilityResult: ...
+
+
+@runtime_checkable
+class UsfLifecycleStateMachineProtocol(Protocol):
+    """Protocolo para avaliação fail-closed de transições do Lifecycle Contract (`LC`)."""
+
+    def transition(
+        self,
+        *,
+        transition_id: str,
+        subject_ref: str,
+        current_state: LifecycleState,
+        target_state: LifecycleState,
+        actor_id: str,
+        policy_decision: PolicyDecision | None,
+        recorded_content_digest: str,
+        observed_content_digest: str,
+        timestamp_utc: str,
+        causal_seq: int,
+        evidences: Sequence[EVC] = (),
+    ) -> LifecycleTransition: ...
+
+
+# =============================================================================
+# 9 JSON Schemas Draft 2020-12 Fechados (`additionalProperties: false`)
+# =============================================================================
+
+_NON_EMPTY_STR: dict[str, Any] = {"type": "string", "minLength": 1}
+_SHA256_STR: dict[str, Any] = {"type": "string", "pattern": SHA256_HEX_PATTERN}
+_SEMVER_STR: dict[str, Any] = {"type": "string", "pattern": SEMVER_PATTERN}
+_RFC3339_UTC_STR: dict[str, Any] = {"type": "string", "pattern": RFC3339_UTC_PATTERN}
+_ID_STR: dict[str, Any] = {"type": "string", "minLength": 1, "pattern": IDENTIFIER_PATTERN}
+_SAFE_NON_NEG_INT: dict[str, Any] = {
+    "type": "integer",
+    "minimum": 0,
+    "maximum": USF_MAX_SAFE_INT,
+}
+_SAFE_POS_INT: dict[str, Any] = {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": USF_MAX_SAFE_INT,
+}
+
+_LIFECYCLE_STATE_ENUM: list[str] = [item.value for item in LifecycleState]
+_EPISTEMIC_CLAIM_ENUM: list[str] = [item.value for item in EpistemicClaim]
+_TRUST_ZONE_ENUM: list[str] = [item.value for item in TrustZone]
+_PLANE_ENUM: list[str] = [item.value for item in Plane]
+_DEPENDENCY_KIND_ENUM: list[str] = [item.value for item in DependencyKind]
+_VERDICT_ENUM: list[str] = [item.value for item in Verdict]
+_PORT_DIRECTION_ENUM: list[str] = [item.value for item in PortDirection]
+_DELIVERY_SEMANTICS_ENUM: list[str] = [item.value for item in DeliverySemantics]
+_POLICY_OUTCOME_ENUM: list[str] = [item.value for item in PolicyOutcome]
+
+_RESOURCE_LIMITS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["cpu_ms", "memory_mb", "disk_mb"],
+    "properties": {
+        "cpu_ms": copy.deepcopy(_SAFE_POS_INT),
+        "memory_mb": copy.deepcopy(_SAFE_POS_INT),
+        "disk_mb": copy.deepcopy(_SAFE_NON_NEG_INT),
+        "network_kbps": copy.deepcopy(_SAFE_NON_NEG_INT),
+        "max_open_files": copy.deepcopy(_SAFE_POS_INT),
+    },
+}
+
+_DEPENDENCY_SPEC_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["component_id", "kind", "version_range", "interface_ref"],
+    "properties": {
+        "component_id": copy.deepcopy(_ID_STR),
+        "kind": {"type": "string", "enum": _DEPENDENCY_KIND_ENUM},
+        "version_range": copy.deepcopy(_NON_EMPTY_STR),
+        "interface_ref": copy.deepcopy(_ID_STR),
+    },
+}
+
+_CAPABILITY_CLAIM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["name", "claim"],
+    "properties": {
+        "name": copy.deepcopy(_ID_STR),
+        "claim": {"type": "string", "enum": _EPISTEMIC_CLAIM_ENUM},
+    },
+}
+
+PC_SCHEMA_URI: str = f"{USF_SCHEMA_BASE_URI}/pc.schema.json"
+UCC_SCHEMA_URI: str = f"{USF_SCHEMA_BASE_URI}/ucc.schema.json"
+EC_SCHEMA_URI: str = f"{USF_SCHEMA_BASE_URI}/ec.schema.json"
+AC_SCHEMA_URI: str = f"{USF_SCHEMA_BASE_URI}/ac.schema.json"
+EVC_SCHEMA_URI: str = f"{USF_SCHEMA_BASE_URI}/evc.schema.json"
+POLICY_DECISION_SCHEMA_URI: str = f"{USF_SCHEMA_BASE_URI}/policy-decision.schema.json"
+LIFECYCLE_TRANSITION_SCHEMA_URI: str = f"{USF_SCHEMA_BASE_URI}/lifecycle-transition.schema.json"
+EVENT_ENVELOPE_SCHEMA_URI: str = f"{USF_SCHEMA_BASE_URI}/event-envelope.schema.json"
+LAB_MANIFEST_SCHEMA_URI: str = f"{USF_SCHEMA_BASE_URI}/lab-manifest.schema.json"
+
+PC_SCHEMA: dict[str, Any] = {
     "$schema": JSON_SCHEMA_DRAFT_2020_12,
+    "$id": PC_SCHEMA_URI,
+    "title": "USF Port Contract (PC)",
     "type": "object",
     "additionalProperties": False,
     "required": [
-        "schema_version",
         "port_id",
         "direction",
         "data_type",
-        "contract_version",
+        "schema_ref",
+        "semver_range",
         "transport",
         "delivery_semantics",
         "authentication_required",
@@ -501,136 +598,202 @@ PORT_CONTRACT_SCHEMA: dict[str, Any] = {
         "failure_semantics",
     ],
     "properties": {
-        "schema_version": {"const": USF_PORT_SCHEMA_VERSION},
-        "port_id": {"type": "string", "minLength": 1},
-        "direction": {"enum": ["INPUT", "OUTPUT"]},
-        "data_type": {"type": "string", "minLength": 1},
-        "contract_version": {"type": "string", "pattern": SEMVER_PATTERN},
-        "transport": {"enum": ["inproc-broker-channel", "ipc-pipe", "rpc-envelope"]},
-        "delivery_semantics": {"enum": ["AT_MOST_ONCE", "AT_LEAST_ONCE", "EXACTLY_ONCE"]},
+        "port_id": copy.deepcopy(_ID_STR),
+        "direction": {"type": "string", "enum": _PORT_DIRECTION_ENUM},
+        "data_type": copy.deepcopy(_ID_STR),
+        "schema_ref": copy.deepcopy(_NON_EMPTY_STR),
+        "semver_range": copy.deepcopy(_NON_EMPTY_STR),
+        "transport": copy.deepcopy(_ID_STR),
+        "delivery_semantics": {"type": "string", "enum": _DELIVERY_SEMANTICS_ENUM},
         "authentication_required": {"type": "boolean"},
-        "authorization_scope": {"type": "string", "minLength": 1},
-        "maximum_payload_bytes": {"type": "integer", "minimum": 1},
-        "timeout_ms": {"type": "integer", "minimum": 1},
-        "failure_semantics": {"enum": ["FAIL_CLOSED", "RETRY_IDEMPOTENT"]},
+        "authorization_scope": copy.deepcopy(_NON_EMPTY_STR),
+        "maximum_payload_bytes": copy.deepcopy(_SAFE_POS_INT),
+        "timeout_ms": copy.deepcopy(_SAFE_POS_INT),
+        "failure_semantics": copy.deepcopy(_NON_EMPTY_STR),
+        "policy_tags": {
+            "type": "array",
+            "items": copy.deepcopy(_ID_STR),
+            "uniqueItems": True,
+        },
     },
 }
 
-LAB_MANIFEST_SCHEMA: dict[str, Any] = {
+UCC_SCHEMA: dict[str, Any] = {
     "$schema": JSON_SCHEMA_DRAFT_2020_12,
+    "$id": UCC_SCHEMA_URI,
+    "title": "USF Universal Component Contract (UCC)",
     "type": "object",
     "additionalProperties": False,
     "required": [
-        "schema_version",
-        "lab_id",
-        "component_version",
+        "component_id",
+        "component_type",
+        "display_name",
+        "version",
+        "contract_version",
         "plane",
-        "zone",
-        "execution_profile",
-        "requested_permissions",
-        "ports",
-    ],
-    "properties": {
-        "schema_version": {"const": USF_MANIFEST_SCHEMA_VERSION},
-        "lab_id": {"type": "string", "enum": sorted(CANONICAL_LAB_CATALOG.keys())},
-        "component_version": {"type": "string", "pattern": SEMVER_PATTERN},
-        "plane": {"type": "string", "pattern": r"^P[0-7]$"},
-        "zone": {"type": "string", "pattern": r"^Z[0-6]$"},
-        "execution_profile": {"type": "string", "minLength": 1},
-        "requested_permissions": {
-            "type": "array",
-            "items": {"type": "string", "minLength": 1},
-            "uniqueItems": True,
-        },
-        "ports": {
-            "type": "array",
-            "minItems": 1,
-            "items": PORT_CONTRACT_SCHEMA,
-        },
-    },
-}
-
-EXECUTION_CONTRACT_SCHEMA: dict[str, Any] = {
-    "$schema": JSON_SCHEMA_DRAFT_2020_12,
-    "type": "object",
-    "additionalProperties": False,
-    "required": [
-        "schema_version",
-        "lab_id",
-        "runtime",
-        "target_arch",
-        "environment",
-        "permissions",
-        "max_instructions",
-        "max_memory_bytes",
-        "timeout_ms",
-        "network_policy",
-        "filesystem_policy",
-    ],
-    "properties": {
-        "schema_version": {"const": USF_EXECUTION_SCHEMA_VERSION},
-        "lab_id": {"type": "string", "enum": sorted(CANONICAL_LAB_CATALOG.keys())},
-        "runtime": {"type": "string", "minLength": 1},
-        "target_arch": {"type": "string", "minLength": 1},
-        "environment": {"enum": ["SANDBOX", "STAGING", "PRODUCTION"]},
-        "permissions": {
-            "type": "array",
-            "items": {"type": "string", "minLength": 1},
-            "uniqueItems": True,
-        },
-        "max_instructions": {"type": "integer", "minimum": 1},
-        "max_memory_bytes": {"type": "integer", "minimum": 1024},
-        "timeout_ms": {"type": "integer", "minimum": 1},
-        "network_policy": {"enum": ["DENY_ALL", "ALLOWLIST_ONLY"]},
-        "filesystem_policy": {"enum": ["NONE", "CONFINED_ROOT_ONLY"]},
-    },
-}
-
-ARTIFACT_CONTRACT_SCHEMA: dict[str, Any] = {
-    "$schema": JSON_SCHEMA_DRAFT_2020_12,
-    "type": "object",
-    "additionalProperties": False,
-    "required": [
-        "schema_version",
-        "artifact_id",
-        "artifact_type",
-        "producer_lab_id",
-        "sha256",
-        "size_bytes",
+        "trust_zone",
+        "implementation_ref",
         "source_digest",
+        "build_profile",
+        "inputs",
+        "outputs",
         "dependencies",
-        "build_environment",
+        "capabilities",
+        "requested_permissions",
+        "execution_model",
+        "resource_limits",
+        "health_contract",
+        "test_profile",
+        "evidence_refs",
+        "lifecycle_state",
     ],
     "properties": {
-        "schema_version": {"const": USF_ARTIFACT_SCHEMA_VERSION},
-        "artifact_id": {"type": "string", "minLength": 1},
-        "artifact_type": {"type": "string", "minLength": 1},
-        "producer_lab_id": {"type": "string", "enum": sorted(CANONICAL_LAB_CATALOG.keys())},
-        "sha256": {"type": "string", "pattern": SHA256_HEX_PATTERN},
-        "size_bytes": {"type": "integer", "minimum": 0},
-        "source_digest": {"type": "string", "pattern": SHA256_HEX_PATTERN},
+        "component_id": copy.deepcopy(_ID_STR),
+        "component_type": copy.deepcopy(_ID_STR),
+        "display_name": copy.deepcopy(_NON_EMPTY_STR),
+        "version": copy.deepcopy(_SEMVER_STR),
+        "contract_version": copy.deepcopy(_SEMVER_STR),
+        "plane": {"type": "string", "enum": _PLANE_ENUM},
+        "trust_zone": {"type": "string", "enum": _TRUST_ZONE_ENUM},
+        "implementation_ref": copy.deepcopy(_NON_EMPTY_STR),
+        "source_digest": copy.deepcopy(_SHA256_STR),
+        "build_profile": copy.deepcopy(_ID_STR),
+        "inputs": {"type": "array", "items": {"$ref": PC_SCHEMA_URI}},
+        "outputs": {"type": "array", "items": {"$ref": PC_SCHEMA_URI}},
         "dependencies": {
             "type": "array",
-            "items": {"type": "string", "pattern": SHA256_HEX_PATTERN},
+            "items": copy.deepcopy(_DEPENDENCY_SPEC_SCHEMA),
         },
-        "build_environment": {"type": "string", "minLength": 1},
+        "capabilities": {
+            "type": "array",
+            "items": copy.deepcopy(_CAPABILITY_CLAIM_SCHEMA),
+        },
+        "requested_permissions": {
+            "type": "array",
+            "items": copy.deepcopy(_NON_EMPTY_STR),
+            "uniqueItems": True,
+        },
+        "execution_model": copy.deepcopy(_ID_STR),
+        "resource_limits": copy.deepcopy(_RESOURCE_LIMITS_SCHEMA),
+        "health_contract": copy.deepcopy(_NON_EMPTY_STR),
+        "test_profile": copy.deepcopy(_ID_STR),
+        "evidence_refs": {
+            "type": "array",
+            "items": copy.deepcopy(_ID_STR),
+            "uniqueItems": True,
+        },
+        "lifecycle_state": {"type": "string", "enum": _LIFECYCLE_STATE_ENUM},
+        "content_digest": copy.deepcopy(_SHA256_STR),
     },
 }
 
-EVIDENCE_CONTRACT_SCHEMA: dict[str, Any] = {
+EC_SCHEMA: dict[str, Any] = {
     "$schema": JSON_SCHEMA_DRAFT_2020_12,
+    "$id": EC_SCHEMA_URI,
+    "title": "USF Execution Contract (EC)",
     "type": "object",
     "additionalProperties": False,
     "required": [
-        "schema_version",
+        "execution_id",
+        "component_id",
+        "artifact_digest",
+        "runtime",
+        "target_arch",
+        "trust_zone",
+        "inputs",
+        "expected_outputs",
+        "requested_permissions",
+        "resource_limits",
+        "timeout_ms",
+        "termination_policy",
+        "network_policy",
+        "filesystem_policy",
+        "persistence_policy",
+        "observability_policy",
+    ],
+    "properties": {
+        "execution_id": copy.deepcopy(_ID_STR),
+        "component_id": copy.deepcopy(_ID_STR),
+        "artifact_digest": copy.deepcopy(_SHA256_STR),
+        "runtime": copy.deepcopy(_ID_STR),
+        "target_arch": copy.deepcopy(_ID_STR),
+        "trust_zone": {"type": "string", "enum": _TRUST_ZONE_ENUM},
+        "inputs": {"type": "array", "items": copy.deepcopy(_NON_EMPTY_STR)},
+        "expected_outputs": {"type": "array", "items": copy.deepcopy(_NON_EMPTY_STR)},
+        "requested_permissions": {
+            "type": "array",
+            "items": copy.deepcopy(_NON_EMPTY_STR),
+            "uniqueItems": True,
+        },
+        "resource_limits": copy.deepcopy(_RESOURCE_LIMITS_SCHEMA),
+        "timeout_ms": copy.deepcopy(_SAFE_POS_INT),
+        "termination_policy": copy.deepcopy(_NON_EMPTY_STR),
+        "network_policy": copy.deepcopy(_NON_EMPTY_STR),
+        "filesystem_policy": copy.deepcopy(_NON_EMPTY_STR),
+        "persistence_policy": copy.deepcopy(_NON_EMPTY_STR),
+        "observability_policy": copy.deepcopy(_NON_EMPTY_STR),
+    },
+}
+
+AC_SCHEMA: dict[str, Any] = {
+    "$schema": JSON_SCHEMA_DRAFT_2020_12,
+    "$id": AC_SCHEMA_URI,
+    "title": "USF Artifact Contract (AC)",
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "artifact_id",
+        "component_id",
+        "artifact_type",
+        "version",
+        "content_digest",
+        "source_ref",
+        "dependencies",
+        "build_process_ref",
+        "build_environment_digest",
+        "test_refs",
+        "verification_state",
+        "retention_policy",
+    ],
+    "properties": {
+        "artifact_id": copy.deepcopy(_ID_STR),
+        "component_id": copy.deepcopy(_ID_STR),
+        "artifact_type": copy.deepcopy(_ID_STR),
+        "version": copy.deepcopy(_SEMVER_STR),
+        "content_digest": copy.deepcopy(_SHA256_STR),
+        "source_ref": copy.deepcopy(_NON_EMPTY_STR),
+        "dependencies": {
+            "type": "array",
+            "items": copy.deepcopy(_ID_STR),
+            "uniqueItems": True,
+        },
+        "build_process_ref": copy.deepcopy(_NON_EMPTY_STR),
+        "build_environment_digest": copy.deepcopy(_SHA256_STR),
+        "test_refs": {
+            "type": "array",
+            "items": copy.deepcopy(_ID_STR),
+            "uniqueItems": True,
+        },
+        "verification_state": {"type": "string", "enum": _LIFECYCLE_STATE_ENUM},
+        "retention_policy": copy.deepcopy(_NON_EMPTY_STR),
+        "signature": {"type": ["string", "null"], "minLength": 1},
+    },
+}
+
+EVC_SCHEMA: dict[str, Any] = {
+    "$schema": JSON_SCHEMA_DRAFT_2020_12,
+    "$id": EVC_SCHEMA_URI,
+    "title": "USF Evidence Contract (EVC)",
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
         "evidence_id",
         "subject_ref",
-        "artifact_digest",
+        "subject_digest",
         "claim",
         "method",
-        "environment",
+        "environment_digest",
         "executor_identity",
-        "independent_verifier",
         "inputs_digest",
         "outputs_digest",
         "timestamp_utc",
@@ -638,349 +801,1230 @@ EVIDENCE_CONTRACT_SCHEMA: dict[str, Any] = {
         "limitations",
     ],
     "properties": {
-        "schema_version": {"const": USF_EVIDENCE_SCHEMA_VERSION},
-        "evidence_id": {"type": "string", "minLength": 1},
-        "subject_ref": {"type": "string", "minLength": 1},
-        "artifact_digest": {"type": "string", "pattern": SHA256_HEX_PATTERN},
-        "claim": {"type": "string", "minLength": 1},
-        "method": {"type": "string", "minLength": 1},
-        "environment": {"type": "string", "minLength": 1},
-        "executor_identity": {"type": "string", "minLength": 1},
-        "independent_verifier": {"type": "string", "minLength": 1},
-        "inputs_digest": {"type": "string", "pattern": SHA256_HEX_PATTERN},
-        "outputs_digest": {"type": "string", "pattern": SHA256_HEX_PATTERN},
-        "timestamp_utc": {"type": "string", "pattern": UTC_RFC3339_PATTERN},
-        "verdict": {
-            "enum": [
-                "PASS",
-                "FAIL",
-                "INCONCLUSIVE",
-                "NOT_RUN",
-                "BLOCKED",
-                "INVALID",
-                "EXPIRED",
-                "REVOKED",
-            ]
-        },
-        "limitations": {
+        "evidence_id": copy.deepcopy(_ID_STR),
+        "subject_ref": copy.deepcopy(_ID_STR),
+        "subject_digest": copy.deepcopy(_SHA256_STR),
+        "claim": {"type": "string", "enum": _EPISTEMIC_CLAIM_ENUM},
+        "method": copy.deepcopy(_NON_EMPTY_STR),
+        "environment_digest": copy.deepcopy(_SHA256_STR),
+        "executor_identity": copy.deepcopy(_NON_EMPTY_STR),
+        "independent_verifier": {"type": ["string", "null"], "minLength": 1},
+        "inputs_digest": copy.deepcopy(_SHA256_STR),
+        "outputs_digest": copy.deepcopy(_SHA256_STR),
+        "timestamp_utc": copy.deepcopy(_RFC3339_UTC_STR),
+        "verdict": {"type": "string", "enum": _VERDICT_ENUM},
+        "limitations": {"type": "array", "items": copy.deepcopy(_NON_EMPTY_STR)},
+        "signature": {"type": ["string", "null"], "minLength": 1},
+        "parent_evidence_refs": {
             "type": "array",
-            "items": {"type": "string", "minLength": 1},
+            "items": copy.deepcopy(_ID_STR),
+            "uniqueItems": True,
         },
     },
 }
 
 POLICY_DECISION_SCHEMA: dict[str, Any] = {
     "$schema": JSON_SCHEMA_DRAFT_2020_12,
+    "$id": POLICY_DECISION_SCHEMA_URI,
+    "title": "USF Policy Decision",
     "type": "object",
     "additionalProperties": False,
     "required": [
-        "schema_version",
+        "decision_id",
         "policy_id",
         "principal_id",
-        "operation",
-        "decision",
+        "action",
+        "resource_ref",
+        "outcome",
+        "approved_permissions",
+        "denied_permissions",
+        "issued_at_utc",
+        "expires_at_utc",
+        "revoked",
         "reason_code",
-        "granted_permissions",
-        "environment",
     ],
     "properties": {
-        "schema_version": {"const": USF_POLICY_SCHEMA_VERSION},
-        "policy_id": {"type": "string", "minLength": 1},
-        "principal_id": {"type": "string", "minLength": 1},
-        "operation": {"type": "string", "minLength": 1},
-        "decision": {"enum": ["ALLOW", "DENY"]},
-        "reason_code": {"type": "string", "minLength": 1},
-        "granted_permissions": {
+        "decision_id": copy.deepcopy(_ID_STR),
+        "policy_id": copy.deepcopy(_ID_STR),
+        "principal_id": copy.deepcopy(_NON_EMPTY_STR),
+        "action": copy.deepcopy(_NON_EMPTY_STR),
+        "resource_ref": copy.deepcopy(_NON_EMPTY_STR),
+        "outcome": {"type": "string", "enum": _POLICY_OUTCOME_ENUM},
+        "approved_permissions": {
             "type": "array",
-            "items": {"type": "string", "minLength": 1},
+            "items": copy.deepcopy(_NON_EMPTY_STR),
             "uniqueItems": True,
         },
-        "environment": {"enum": ["SANDBOX", "STAGING", "PRODUCTION"]},
+        "denied_permissions": {
+            "type": "array",
+            "items": copy.deepcopy(_NON_EMPTY_STR),
+            "uniqueItems": True,
+        },
+        "issued_at_utc": copy.deepcopy(_RFC3339_UTC_STR),
+        "expires_at_utc": copy.deepcopy(_RFC3339_UTC_STR),
+        "revoked": {"type": "boolean"},
+        "reason_code": copy.deepcopy(_NON_EMPTY_STR),
+        "decision_digest": copy.deepcopy(_SHA256_STR),
     },
 }
 
-USF_SCHEMAS: dict[str, dict[str, Any]] = {
-    USF_PORT_SCHEMA_VERSION: PORT_CONTRACT_SCHEMA,
-    USF_MANIFEST_SCHEMA_VERSION: LAB_MANIFEST_SCHEMA,
-    USF_EXECUTION_SCHEMA_VERSION: EXECUTION_CONTRACT_SCHEMA,
-    USF_ARTIFACT_SCHEMA_VERSION: ARTIFACT_CONTRACT_SCHEMA,
-    USF_EVIDENCE_SCHEMA_VERSION: EVIDENCE_CONTRACT_SCHEMA,
-    USF_POLICY_SCHEMA_VERSION: POLICY_DECISION_SCHEMA,
+LIFECYCLE_TRANSITION_SCHEMA: dict[str, Any] = {
+    "$schema": JSON_SCHEMA_DRAFT_2020_12,
+    "$id": LIFECYCLE_TRANSITION_SCHEMA_URI,
+    "title": "USF Lifecycle Transition",
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "transition_id",
+        "subject_ref",
+        "from_state",
+        "to_state",
+        "actor_id",
+        "policy_decision_id",
+        "content_digest",
+        "timestamp_utc",
+        "causal_seq",
+        "reason_code",
+        "automated_invalidation",
+    ],
+    "properties": {
+        "transition_id": copy.deepcopy(_ID_STR),
+        "subject_ref": copy.deepcopy(_ID_STR),
+        "from_state": {"type": "string", "enum": _LIFECYCLE_STATE_ENUM},
+        "to_state": {"type": "string", "enum": _LIFECYCLE_STATE_ENUM},
+        "actor_id": copy.deepcopy(_NON_EMPTY_STR),
+        "policy_decision_id": copy.deepcopy(_ID_STR),
+        "content_digest": copy.deepcopy(_SHA256_STR),
+        "previous_content_digest": {"type": ["string", "null"], "pattern": SHA256_HEX_PATTERN},
+        "evidence_refs": {
+            "type": "array",
+            "items": copy.deepcopy(_ID_STR),
+            "uniqueItems": True,
+        },
+        "timestamp_utc": copy.deepcopy(_RFC3339_UTC_STR),
+        "causal_seq": copy.deepcopy(_SAFE_NON_NEG_INT),
+        "reason_code": copy.deepcopy(_NON_EMPTY_STR),
+        "automated_invalidation": {"type": "boolean"},
+    },
+}
+
+EVENT_ENVELOPE_SCHEMA: dict[str, Any] = {
+    "$schema": JSON_SCHEMA_DRAFT_2020_12,
+    "$id": EVENT_ENVELOPE_SCHEMA_URI,
+    "title": "USF Event Envelope",
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "event_id",
+        "event_type",
+        "event_schema_version",
+        "actor_id",
+        "subject_ref",
+        "operation_id",
+        "idempotency_key",
+        "timestamp_utc",
+        "correlation_id",
+        "payload_digest",
+    ],
+    "properties": {
+        "event_id": copy.deepcopy(_ID_STR),
+        "event_type": copy.deepcopy(_ID_STR),
+        "event_schema_version": copy.deepcopy(_SEMVER_STR),
+        "actor_id": copy.deepcopy(_NON_EMPTY_STR),
+        "subject_ref": copy.deepcopy(_ID_STR),
+        "operation_id": copy.deepcopy(_ID_STR),
+        "idempotency_key": copy.deepcopy(_NON_EMPTY_STR),
+        "timestamp_utc": copy.deepcopy(_RFC3339_UTC_STR),
+        "correlation_id": copy.deepcopy(_ID_STR),
+        "causation_id": {"type": ["string", "null"], "minLength": 1},
+        "payload_digest": copy.deepcopy(_SHA256_STR),
+        "previous_event_digest": {"type": ["string", "null"], "pattern": SHA256_HEX_PATTERN},
+        "signature": {"type": ["string", "null"], "minLength": 1},
+    },
+}
+
+LAB_MANIFEST_SCHEMA: dict[str, Any] = {
+    "$schema": JSON_SCHEMA_DRAFT_2020_12,
+    "$id": LAB_MANIFEST_SCHEMA_URI,
+    "title": "USF Lab Manifest",
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "lab_id",
+        "name",
+        "family",
+        "plane",
+        "trust_zone",
+        "component_contract",
+        "execution_contract",
+        "dependencies",
+        "lifecycle_state",
+        "manifest_version",
+    ],
+    "properties": {
+        "lab_id": {"type": "string", "pattern": LAB_ID_PATTERN},
+        "name": copy.deepcopy(_NON_EMPTY_STR),
+        "family": copy.deepcopy(_NON_EMPTY_STR),
+        "plane": {"type": "string", "enum": _PLANE_ENUM},
+        "trust_zone": {"type": "string", "enum": _TRUST_ZONE_ENUM},
+        "component_contract": {"$ref": UCC_SCHEMA_URI},
+        "execution_contract": {"$ref": EC_SCHEMA_URI},
+        "dependencies": {
+            "type": "array",
+            "items": copy.deepcopy(_DEPENDENCY_SPEC_SCHEMA),
+        },
+        "lifecycle_state": {"type": "string", "enum": _LIFECYCLE_STATE_ENUM},
+        "manifest_version": copy.deepcopy(_SEMVER_STR),
+    },
+}
+
+USF_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
+    "UCC": UCC_SCHEMA,
+    "PC": PC_SCHEMA,
+    "EC": EC_SCHEMA,
+    "AC": AC_SCHEMA,
+    "EVC": EVC_SCHEMA,
+    "PolicyDecision": POLICY_DECISION_SCHEMA,
+    "LifecycleTransition": LIFECYCLE_TRANSITION_SCHEMA,
+    "EventEnvelope": EVENT_ENVELOPE_SCHEMA,
+    "LabManifest": LAB_MANIFEST_SCHEMA,
+}
+
+USF_SCHEMA_URIS: Mapping[str, str] = {
+    name: str(schema["$id"]) for name, schema in USF_SCHEMAS.items()
 }
 
 
-def get_usf_schema(schema_version: str) -> dict[str, Any]:
-    """Retorna cópia imutável de um JSON Schema Draft 2020-12 fechado da USF."""
-    if schema_version not in USF_SCHEMAS:
-        raise UsfSchemaValidationError(
-            f"Schema desconhecido: {schema_version!r}",
-            reason_code="UNKNOWN_SCHEMA_VERSION",
+# =============================================================================
+# Acesso a Schemas e Registry Offline (`referencing.Registry`)
+# =============================================================================
+
+
+def list_usf_schema_names() -> tuple[str, ...]:
+    """Retorna os 9 nomes canônicos dos JSON Schemas USF em ordem determinística."""
+    return tuple(USF_SCHEMAS.keys())
+
+
+def get_usf_schema(schema_name: str) -> dict[str, Any]:
+    """Retorna cópia defensiva de um dos 9 JSON Schemas fechados da USF."""
+    if schema_name not in USF_SCHEMAS:
+        raise UsfContractError(
+            f"Schema USF desconhecido: {schema_name!r}.",
+            error_code=ERR_UNKNOWN_SCHEMA,
         )
-    return copy.deepcopy(USF_SCHEMAS[schema_version])
+    return copy.deepcopy(dict(USF_SCHEMAS[schema_name]))
 
 
-def validate_usf_schema(payload: Mapping[str, Any], schema_version: str) -> None:
-    """Valida um dicionário contra o schema fechado Draft 2020-12 da USF (fail-closed)."""
-    schema = get_usf_schema(schema_version)
-    validator = Draft202012Validator(schema)
-    errors = sorted(validator.iter_errors(dict(payload)), key=lambda err: list(err.absolute_path))
+def assert_schema_is_closed(schema: Mapping[str, Any], *, path: str = "$") -> None:
+    """Verifica recursivamente que todo objeto em um JSON Schema declara `additionalProperties: false`."""
+    schema_type = schema.get("type")
+    is_object_schema = schema_type == "object" or (
+        isinstance(schema_type, list) and "object" in schema_type
+    )
+    if is_object_schema or "properties" in schema:
+        if schema.get("additionalProperties") is not False:
+            raise UsfContractError(
+                f"Schema aberto proibido em {path}: `additionalProperties` deve ser explicitamente False.",
+                error_code=ERR_OPEN_SCHEMA_FORBIDDEN,
+                invariant="USF-I06",
+                details={"path": path},
+            )
+
+    properties = schema.get("properties")
+    if isinstance(properties, Mapping):
+        for prop_name, prop_schema in properties.items():
+            if isinstance(prop_schema, Mapping):
+                assert_schema_is_closed(prop_schema, path=f"{path}.properties.{prop_name}")
+
+    items = schema.get("items")
+    if isinstance(items, Mapping):
+        assert_schema_is_closed(items, path=f"{path}.items")
+
+    for keyword in ("$defs", "definitions"):
+        defs = schema.get(keyword)
+        if isinstance(defs, Mapping):
+            for def_name, def_schema in defs.items():
+                if isinstance(def_schema, Mapping):
+                    assert_schema_is_closed(def_schema, path=f"{path}.{keyword}.{def_name}")
+
+    for keyword in ("allOf", "anyOf", "oneOf"):
+        branches = schema.get(keyword)
+        if isinstance(branches, list):
+            for idx, branch in enumerate(branches):
+                if isinstance(branch, Mapping):
+                    assert_schema_is_closed(branch, path=f"{path}.{keyword}[{idx}]")
+
+
+def _offline_retrieve_blocker(uri: str) -> Any:
+    """Bloqueia qualquer resolução remota de `$ref` no `referencing.Registry` offline."""
+    raise UsfContractError(
+        f"Resolução remota bloqueada no registry offline da USF para URI: {uri!r}.",
+        error_code=ERR_OFFLINE_REF_BLOCKED,
+        invariant="USF-I06",
+        details={"uri": uri},
+    )
+
+
+def build_usf_schema_registry() -> Any:
+    """Constrói `referencing.Registry` estritamente offline com os 9 JSON Schemas Draft 2020-12."""
+    import referencing
+    import referencing.jsonschema
+
+    resources: list[tuple[str, Any]] = []
+    for schema_name in list_usf_schema_names():
+        doc = get_usf_schema(schema_name)
+        assert_schema_is_closed(doc, path=f"${schema_name}")
+        resources.append(
+            (
+                doc["$id"],
+                referencing.Resource.from_contents(
+                    doc,
+                    default_specification=referencing.jsonschema.DRAFT202012,
+                ),
+            )
+        )
+    return referencing.Registry(retrieve=_offline_retrieve_blocker).with_resources(resources)
+
+
+# =============================================================================
+# Canonicalização `USF-CANON-1` (Reuso de `experiment_contract`, zero duplicação)
+# =============================================================================
+
+
+def _assert_strict_nfc_and_safe_ints(value: Any, *, path: str = "$") -> None:
+    """Valida recursivamente strings em NFC estrito (sem normalização silenciosa) e inteiros seguros."""
+    if isinstance(value, str):
+        if not unicodedata.is_normalized("NFC", value):
+            raise UsfContractError(
+                f"String fora de Unicode NFC rejeitada em {path} (ADR-XCF-010).",
+                error_code=ERR_NON_NFC_INPUT,
+                invariant="USF-I05",
+                details={"path": path},
+            )
+    elif isinstance(value, bool) or value is None:
+        return
+    elif isinstance(value, int):
+        if value < USF_MIN_SAFE_INT or value > USF_MAX_SAFE_INT:
+            raise UsfContractError(
+                f"Inteiro fora do intervalo seguro JSON (±(2^53-1)) em {path}: {value}.",
+                error_code=ERR_UNSAFE_INTEGER,
+                invariant="USF-I05",
+                details={"path": path, "value": value},
+            )
+    elif isinstance(value, float):
+        raise UsfContractError(
+            f"Número em ponto flutuante não permitido em campo determinístico em {path}.",
+            error_code=ERR_CANONICALIZATION_FAILED,
+            invariant="USF-I05",
+            details={"path": path},
+        )
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise UsfContractError(
+                    f"Chave de objeto deve ser str em {path}, obtido {type(key).__name__}.",
+                    error_code=ERR_CANONICALIZATION_FAILED,
+                    invariant="USF-I05",
+                    details={"path": path},
+                )
+            if not unicodedata.is_normalized("NFC", key):
+                raise UsfContractError(
+                    f"Chave fora de Unicode NFC rejeitada em {path}.{key!r} (ADR-XCF-010).",
+                    error_code=ERR_NON_NFC_INPUT,
+                    invariant="USF-I05",
+                    details={"path": f"{path}.{key}"},
+                )
+            _assert_strict_nfc_and_safe_ints(item, path=f"{path}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _assert_strict_nfc_and_safe_ints(item, path=f"{path}[{idx}]")
+    else:
+        raise UsfContractError(
+            f"Tipo não suportado em payload canônico USF em {path}: {type(value).__name__}.",
+            error_code=ERR_CANONICALIZATION_FAILED,
+            invariant="USF-I05",
+            details={"path": path, "type": type(value).__name__},
+        )
+
+
+def _assert_raw_json_keys_nfc(raw: str) -> None:
+    """Garante que nenhuma chave JSON (inclusive via escapes `\\uXXXX`) esteja fora de NFC."""
+
+    def _check_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        for key, _ in pairs:
+            if not unicodedata.is_normalized("NFC", key):
+                raise UsfContractError(
+                    f"Chave JSON fora de Unicode NFC rejeitada: {key!r}.",
+                    error_code=ERR_NON_NFC_INPUT,
+                    invariant="USF-I05",
+                    details={"key": key},
+                )
+        return dict(pairs)
+
+    json.loads(raw, object_pairs_hook=_check_pairs)
+
+
+def parse_strict_usf_json(raw: str) -> Any:
+    """Desserializa JSON estritamente sob `USF-CANON-1`, reutilizando `strict_json_loads`."""
+    try:
+        parsed = strict_json_loads(raw)
+    except ExperimentContractError as exc:
+        if exc.reason in {"jcs_duplicate_key", "jcs_nfc_key_collision"}:
+            code = ERR_DUPLICATE_KEY
+        else:
+            code = ERR_CANONICALIZATION_FAILED
+        raise UsfContractError(
+            str(exc),
+            error_code=code,
+            invariant="USF-I05",
+            details={"upstream_reason": exc.reason},
+        ) from exc
+
+    if not unicodedata.is_normalized("NFC", raw):
+        raise UsfContractError(
+            "Entrada JSON contém sequência fora de Unicode NFC (normalização silenciosa proibida).",
+            error_code=ERR_NON_NFC_INPUT,
+            invariant="USF-I05",
+        )
+    _assert_raw_json_keys_nfc(raw)
+    _assert_strict_nfc_and_safe_ints(parsed)
+    return parsed
+
+
+def _project_semantic_payload(
+    payload: Mapping[str, Any],
+    *,
+    exclude_fields: Iterable[str],
+) -> dict[str, Any]:
+    """Constrói projeção semântica excluindo campos de digest/assinatura antes da serialização JCS."""
+    excluded = set(exclude_fields)
+    projected = {key: value for key, value in payload.items() if key not in excluded}
+    _assert_strict_nfc_and_safe_ints(projected)
+    return projected
+
+
+def canonicalize_usf_payload(
+    payload: Mapping[str, Any],
+    *,
+    exclude_fields: Iterable[str] = (),
+) -> bytes:
+    """Serializa payload USF em bytes UTF-8 JCS (RFC 8785) reutilizando `jcs_canonical_bytes`."""
+    projected = _project_semantic_payload(payload, exclude_fields=exclude_fields)
+    try:
+        return jcs_canonical_bytes(projected)
+    except ExperimentContractError as exc:
+        raise UsfContractError(
+            str(exc),
+            error_code=ERR_CANONICALIZATION_FAILED,
+            invariant="USF-I05",
+            details={"upstream_reason": exc.reason},
+        ) from exc
+
+
+def compute_usf_content_digest(
+    payload: Mapping[str, Any],
+    *,
+    exclude_fields: Iterable[str] = USF_DEFAULT_DIGEST_EXCLUDED_FIELDS,
+) -> str:
+    """Calcula digest SHA-256 canônico (64 hex) sobre `USF-CANON-1` reutilizando `sha256_jcs_canonical`."""
+    projected = _project_semantic_payload(payload, exclude_fields=exclude_fields)
+    try:
+        return sha256_jcs_canonical(projected)
+    except ExperimentContractError as exc:
+        raise UsfContractError(
+            str(exc),
+            error_code=ERR_CANONICALIZATION_FAILED,
+            invariant="USF-I05",
+            details={"upstream_reason": exc.reason},
+        ) from exc
+
+
+# =============================================================================
+# Validação Offline contra os 9 JSON Schemas Draft 2020-12 Fechados
+# =============================================================================
+
+
+def validate_usf_document(
+    schema_name: str,
+    document: Mapping[str, Any],
+    *,
+    registry: Any | None = None,
+) -> None:
+    """Valida documento contra um dos 9 schemas fechados USF usando `referencing.Registry` offline."""
+    import jsonschema
+
+    schema = get_usf_schema(schema_name)
+    assert_schema_is_closed(schema, path=f"${schema_name}")
+    active_registry = registry if registry is not None else build_usf_schema_registry()
+    validator = jsonschema.Draft202012Validator(schema, registry=active_registry)
+    errors = sorted(validator.iter_errors(document), key=lambda err: list(err.absolute_path))
     if errors:
         first = errors[0]
-        path = ".".join(str(p) for p in first.absolute_path) or "$"
-        raise UsfSchemaValidationError(
-            f"Falha na validação de schema {schema_version} em {path}: {first.message}",
-            reason_code="USF_SCHEMA_INVALID",
+        path_str = ".".join(str(p) for p in first.absolute_path) or "$"
+        raise UsfContractError(
+            f"Falha de validação no schema {schema_name} em {path_str}: {first.message}",
+            error_code=ERR_SCHEMA_VALIDATION,
+            invariant="USF-I06",
+            details={"schema_name": schema_name, "path": path_str, "validator": first.validator},
         )
 
 
+class OfflineUsfSchemaValidator:
+    """Implementação concreta offline de `UsfSchemaValidatorProtocol`."""
+
+    def __init__(self) -> None:
+        self._registry = build_usf_schema_registry()
+
+    def validate(self, schema_name: str, document: Mapping[str, Any]) -> None:
+        validate_usf_document(schema_name, document, registry=self._registry)
+
+
 # =============================================================================
-# Dataclasses Imutáveis dos Contratos USF
+# Enforcement de Menor Privilégio (`USF-I02`)
 # =============================================================================
+
+
+def enforce_least_privilege(
+    *,
+    requested_permissions: Sequence[str],
+    granted_permissions: Sequence[str],
+    policy_decision: PolicyDecision | None,
+) -> tuple[str, ...]:
+    """Garante `USF-I02` (`granted ⊆ approved ∩ requested`) em modo fail-closed (`USF-I14`)."""
+    if policy_decision is None:
+        raise UsfContractError(
+            "Decisão de política ausente: nenhuma permissão pode ser concedida sem Policy Engine.",
+            error_code=ERR_POLICY_DENIED,
+            invariant="USF-I14",
+        )
+    if policy_decision.revoked:
+        raise UsfContractError(
+            f"Decisão de política revogada: {policy_decision.decision_id}.",
+            error_code=ERR_POLICY_REVOKED,
+            invariant="USF-I18",
+            details={"decision_id": policy_decision.decision_id},
+        )
+    if policy_decision.outcome is not PolicyOutcome.ALLOW:
+        raise UsfContractError(
+            f"Política negou a concessão de permissões: {policy_decision.reason_code}.",
+            error_code=ERR_POLICY_DENIED,
+            invariant="USF-I14",
+            details={"decision_id": policy_decision.decision_id},
+        )
+
+    requested_set = set(requested_permissions)
+    approved_set = set(policy_decision.approved_permissions)
+    denied_set = set(policy_decision.denied_permissions)
+    granted_set = set(granted_permissions)
+
+    explicitly_denied = sorted(granted_set & denied_set)
+    if explicitly_denied:
+        raise UsfContractError(
+            f"Violação USF-I02: permissões explicitamente negadas pela política: {explicitly_denied}.",
+            error_code=ERR_LEAST_PRIVILEGE_VIOLATION,
+            invariant="USF-I02",
+            details={"explicitly_denied": explicitly_denied},
+        )
+
+    unapproved = sorted(granted_set - approved_set)
+    if unapproved:
+        raise UsfContractError(
+            f"Violação USF-I02: permissões concedidas fora do conjunto aprovado: {unapproved}.",
+            error_code=ERR_LEAST_PRIVILEGE_VIOLATION,
+            invariant="USF-I02",
+            details={"unapproved": unapproved},
+        )
+
+    unrequested = sorted(granted_set - requested_set)
+    if unrequested:
+        raise UsfContractError(
+            f"Violação USF-I02: permissões concedidas não declaradas em requested_permissions: {unrequested}.",
+            error_code=ERR_LEAST_PRIVILEGE_VIOLATION,
+            invariant="USF-I02",
+            details={"unrequested": unrequested},
+        )
+
+    return tuple(sorted(granted_set))
+
+
+# =============================================================================
+# Interseção SemVer 2.0.0 e Compatibilidade de Portas (`USF-PC-COMPAT`)
+# =============================================================================
+
+_SEMVER_CONSTRAINT_RE = re.compile(
+    r"^(>=|<=|==|>|<|=|\^|~)?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+)
+
+_DELIVERY_STRENGTH: Mapping[DeliverySemantics, int] = {
+    DeliverySemantics.AT_MOST_ONCE: 1,
+    DeliverySemantics.AT_LEAST_ONCE: 2,
+    DeliverySemantics.EXACTLY_ONCE: 3,
+}
+
+SemVerTuple = tuple[int, int, int]
 
 
 @dataclass(frozen=True)
-class PortContract:
-    """Port Contract (PC) tipado para comunicação exclusiva entre laboratórios."""
+class SemVerInterval:
+    """Intervalo matemático de versões SemVer 2.0.0 `(lower, upper)` com inclusão explícita."""
 
-    port_id: str
-    direction: PortDirection
-    data_type: str
-    contract_version: str
-    transport: str = "inproc-broker-channel"
-    delivery_semantics: DeliverySemantics = DeliverySemantics.EXACTLY_ONCE
-    authentication_required: bool = True
-    authorization_scope: str = "usf.port.transfer"
-    maximum_payload_bytes: int = 65536
-    timeout_ms: int = 5000
-    failure_semantics: str = "FAIL_CLOSED"
+    lower: SemVerTuple | None
+    lower_inclusive: bool
+    upper: SemVerTuple | None
+    upper_inclusive: bool
 
-    def to_dict(self) -> dict[str, Any]:
-        payload = {
-            "schema_version": USF_PORT_SCHEMA_VERSION,
-            "port_id": self.port_id,
-            "direction": self.direction.value,
-            "data_type": self.data_type,
-            "contract_version": self.contract_version,
-            "transport": self.transport,
-            "delivery_semantics": self.delivery_semantics.value,
-            "authentication_required": self.authentication_required,
-            "authorization_scope": self.authorization_scope,
-            "maximum_payload_bytes": self.maximum_payload_bytes,
-            "timeout_ms": self.timeout_ms,
-            "failure_semantics": self.failure_semantics,
+    def is_empty(self) -> bool:
+        if self.lower is None or self.upper is None:
+            return False
+        if self.lower > self.upper:
+            return True
+        if self.lower == self.upper and not (self.lower_inclusive and self.upper_inclusive):
+            return True
+        return False
+
+    def format_canonical(self) -> str:
+        def _fmt(v: SemVerTuple) -> str:
+            return f"{v[0]}.{v[1]}.{v[2]}"
+
+        if (
+            self.lower is not None
+            and self.upper is not None
+            and self.lower == self.upper
+            and self.lower_inclusive
+            and self.upper_inclusive
+        ):
+            return f"=={_fmt(self.lower)}"
+        parts: list[str] = []
+        if self.lower is not None:
+            op = ">=" if self.lower_inclusive else ">"
+            parts.append(f"{op}{_fmt(self.lower)}")
+        if self.upper is not None:
+            op = "<=" if self.upper_inclusive else "<"
+            parts.append(f"{op}{_fmt(self.upper)}")
+        return ",".join(parts)
+
+
+def _intersect_two_intervals(left: SemVerInterval, right: SemVerInterval) -> SemVerInterval | None:
+    if left.lower is None:
+        lower, lower_inc = right.lower, right.lower_inclusive
+    elif right.lower is None:
+        lower, lower_inc = left.lower, left.lower_inclusive
+    elif left.lower > right.lower:
+        lower, lower_inc = left.lower, left.lower_inclusive
+    elif right.lower > left.lower:
+        lower, lower_inc = right.lower, right.lower_inclusive
+    else:
+        lower, lower_inc = left.lower, (left.lower_inclusive and right.lower_inclusive)
+
+    if left.upper is None:
+        upper, upper_inc = right.upper, right.upper_inclusive
+    elif right.upper is None:
+        upper, upper_inc = left.upper, left.upper_inclusive
+    elif left.upper < right.upper:
+        upper, upper_inc = left.upper, left.upper_inclusive
+    elif right.upper < left.upper:
+        upper, upper_inc = right.upper, right.upper_inclusive
+    else:
+        upper, upper_inc = left.upper, (left.upper_inclusive and right.upper_inclusive)
+
+    candidate = SemVerInterval(
+        lower=lower,
+        lower_inclusive=lower_inc,
+        upper=upper,
+        upper_inclusive=upper_inc,
+    )
+    return None if candidate.is_empty() else candidate
+
+
+def parse_semver_range(expr: str) -> SemVerInterval:
+    """Faz parse determinístico de uma faixa SemVer 2.0.0 (`>=`, `>`, `<=`, `<`, `==`, `^`, `~`)."""
+    if not isinstance(expr, str) or not expr.strip():
+        raise UsfContractError(
+            f"Faixa SemVer vazia ou inválida: {expr!r}.",
+            error_code=ERR_SEMVER_INVALID,
+            invariant="USF-I07",
+        )
+    tokens = [token.strip() for token in expr.split(",")]
+    if any(not token for token in tokens):
+        raise UsfContractError(
+            f"Faixa SemVer malformada: {expr!r}.",
+            error_code=ERR_SEMVER_INVALID,
+            invariant="USF-I07",
+        )
+
+    current = SemVerInterval(
+        lower=(0, 0, 0), lower_inclusive=True, upper=None, upper_inclusive=False
+    )
+    for token in tokens:
+        match = _SEMVER_CONSTRAINT_RE.match(token)
+        if not match:
+            raise UsfContractError(
+                f"Restrição SemVer não suportada ou inválida: {token!r}.",
+                error_code=ERR_SEMVER_INVALID,
+                invariant="USF-I07",
+            )
+        op = match.group(1) or "=="
+        ver: SemVerTuple = (int(match.group(2)), int(match.group(3)), int(match.group(4)))
+
+        if op in {"=", "=="}:
+            clause = SemVerInterval(ver, True, ver, True)
+        elif op == ">=":
+            clause = SemVerInterval(ver, True, None, False)
+        elif op == ">":
+            clause = SemVerInterval(ver, False, None, False)
+        elif op == "<=":
+            clause = SemVerInterval((0, 0, 0), True, ver, True)
+        elif op == "<":
+            clause = SemVerInterval((0, 0, 0), True, ver, False)
+        elif op == "^":
+            major, minor, patch = ver
+            if major > 0:
+                upper = (major + 1, 0, 0)
+            elif minor > 0:
+                upper = (0, minor + 1, 0)
+            else:
+                upper = (0, 0, patch + 1)
+            clause = SemVerInterval(ver, True, upper, False)
+        elif op == "~":
+            major, minor, _ = ver
+            clause = SemVerInterval(ver, True, (major, minor + 1, 0), False)
+        else:  # pragma: no cover - protegido por regex
+            raise UsfContractError(
+                f"Operador SemVer desconhecido: {op!r}.",
+                error_code=ERR_SEMVER_INVALID,
+                invariant="USF-I07",
+            )
+
+        intersected = _intersect_two_intervals(current, clause)
+        if intersected is None:
+            raise UsfContractError(
+                f"Faixa SemVer internamente contraditória (interseção vazia): {expr!r}.",
+                error_code=ERR_SEMVER_INVALID,
+                invariant="USF-I07",
+            )
+        current = intersected
+
+    return current
+
+
+def intersect_semver_ranges(range_a: str, range_b: str) -> SemVerInterval | None:
+    """Calcula a interseção matemática entre duas faixas SemVer 2.0.0 (`None` se disjuntas)."""
+    interval_a = parse_semver_range(range_a)
+    interval_b = parse_semver_range(range_b)
+    return _intersect_two_intervals(interval_a, interval_b)
+
+
+def check_port_compatibility(
+    a: PC,
+    b: PC,
+    *,
+    policy_decision: PolicyDecision | None = None,
+) -> PortCompatibilityResult:
+    """Avalia `USF-PC-COMPAT`: direção + tipo + `schema_ref` + interseção SemVer + política."""
+    error_codes: list[str] = []
+    reasons: list[str] = []
+    negotiated: str | None = None
+
+    # 1. Direção complementar (OUTPUT <-> INPUT)
+    if a.direction is b.direction:
+        error_codes.append(ERR_PORT_DIRECTION_MISMATCH)
+        reasons.append(
+            f"Direções incompatíveis: {a.port_id} ({a.direction.value}) e "
+            f"{b.port_id} ({b.direction.value}) devem ser complementares (OUTPUT <-> INPUT)."
+        )
+        producer: PC | None = None
+        consumer: PC | None = None
+    elif a.direction is PortDirection.OUTPUT:
+        producer, consumer = a, b
+    else:
+        producer, consumer = b, a
+
+    # 2. Tipo de dado
+    if a.data_type != b.data_type:
+        error_codes.append(ERR_PORT_TYPE_MISMATCH)
+        reasons.append(f"Tipo de dado incompatível: {a.data_type!r} != {b.data_type!r}.")
+
+    # 3. Referência de schema
+    if a.schema_ref != b.schema_ref:
+        error_codes.append(ERR_PORT_SCHEMA_REF_MISMATCH)
+        reasons.append(f"Referência de schema incompatível: {a.schema_ref!r} != {b.schema_ref!r}.")
+
+    # 4. Interseção SemVer
+    try:
+        intersection = intersect_semver_ranges(a.semver_range, b.semver_range)
+    except UsfContractError as exc:
+        error_codes.append(exc.error_code)
+        reasons.append(str(exc))
+    else:
+        if intersection is None:
+            error_codes.append(ERR_PORT_SEMVER_DISJOINT)
+            reasons.append(
+                f"Faixas SemVer disjuntas entre {a.semver_range!r} e {b.semver_range!r}."
+            )
+        else:
+            negotiated = intersection.format_canonical()
+
+    # 5. Semântica de entrega e limite de payload (quando direção é complementar)
+    if producer is not None and consumer is not None:
+        if (
+            _DELIVERY_STRENGTH[producer.delivery_semantics]
+            < _DELIVERY_STRENGTH[consumer.delivery_semantics]
+        ):
+            error_codes.append(ERR_PORT_DELIVERY_SEMANTICS_MISMATCH)
+            reasons.append(
+                f"Semântica de entrega insuficiente: produtor {producer.delivery_semantics.value} "
+                f"não satisfaz consumidor {consumer.delivery_semantics.value}."
+            )
+        if producer.maximum_payload_bytes > consumer.maximum_payload_bytes:
+            error_codes.append(ERR_PORT_PAYLOAD_LIMIT_EXCEEDED)
+            reasons.append(
+                f"Payload máximo do produtor ({producer.maximum_payload_bytes} B) excede "
+                f"o limite do consumidor ({consumer.maximum_payload_bytes} B)."
+            )
+
+    # 6. Política explícita fail-closed (USF-I14 / USF-I18)
+    if policy_decision is None:
+        error_codes.append(ERR_PORT_POLICY_DENIED)
+        reasons.append("Decisão de política ausente para conexão entre portas (fail-closed).")
+    elif policy_decision.revoked:
+        error_codes.append(ERR_PORT_POLICY_DENIED)
+        reasons.append(f"Decisão de política revogada: {policy_decision.decision_id}.")
+    elif policy_decision.outcome is not PolicyOutcome.ALLOW:
+        error_codes.append(ERR_PORT_POLICY_DENIED)
+        reasons.append(f"Política negou a conexão entre portas: {policy_decision.reason_code}.")
+
+    return PortCompatibilityResult(
+        compatible=len(error_codes) == 0,
+        error_codes=tuple(error_codes),
+        reasons=tuple(reasons),
+        negotiated_semver_range=negotiated if not error_codes else None,
+    )
+
+
+def assert_port_compatibility(
+    a: PC,
+    b: PC,
+    *,
+    policy_decision: PolicyDecision | None = None,
+) -> PortCompatibilityResult:
+    """Exige compatibilidade `USF-PC-COMPAT` e lança `UsfContractError` em caso de incompatibilidade."""
+    result = check_port_compatibility(a, b, policy_decision=policy_decision)
+    if not result.compatible:
+        raise UsfContractError(
+            "Portas incompatíveis sob USF-PC-COMPAT: " + "; ".join(result.reasons),
+            error_code=result.error_codes[0] if result.error_codes else ERR_PORT_INCOMPATIBLE,
+            invariant="USF-I06",
+            details={
+                "error_codes": list(result.error_codes),
+                "reasons": list(result.reasons),
+            },
+        )
+    return result
+
+
+class UsfPortCompatibilityChecker:
+    """Implementação concreta de `UsfPortCompatibilityProtocol`."""
+
+    def check(
+        self,
+        a: PC,
+        b: PC,
+        *,
+        policy_decision: PolicyDecision | None = None,
+    ) -> PortCompatibilityResult:
+        return check_port_compatibility(a, b, policy_decision=policy_decision)
+
+
+# =============================================================================
+# Máquina de Estados de Ciclo de Vida (`LC`) — Fail-Closed
+# =============================================================================
+
+ALLOWED_LIFECYCLE_TRANSITIONS: Mapping[LifecycleState, frozenset[LifecycleState]] = {
+    LifecycleState.DRAFT: frozenset(
+        {
+            LifecycleState.SPECIFIED,
+            LifecycleState.BLOCKED,
+            LifecycleState.FAILED,
+            LifecycleState.QUARANTINED,
+            LifecycleState.REVOKED,
         }
-        validate_usf_schema(payload, USF_PORT_SCHEMA_VERSION)
-        return payload
-
-
-@dataclass(frozen=True)
-class LabManifest:
-    """Manifesto `usf.lab.manifest.v1` (UCC-D) de um laboratório da USF."""
-
-    lab_id: str
-    component_version: str
-    plane: str
-    zone: str
-    execution_profile: str
-    requested_permissions: tuple[str, ...]
-    ports: tuple[PortContract, ...]
-
-    def to_dict(self) -> dict[str, Any]:
-        payload = {
-            "schema_version": USF_MANIFEST_SCHEMA_VERSION,
-            "lab_id": self.lab_id,
-            "component_version": self.component_version,
-            "plane": self.plane,
-            "zone": self.zone,
-            "execution_profile": self.execution_profile,
-            "requested_permissions": list(self.requested_permissions),
-            "ports": [port.to_dict() for port in self.ports],
+    ),
+    LifecycleState.SPECIFIED: frozenset(
+        {
+            LifecycleState.IMPLEMENTED,
+            LifecycleState.BLOCKED,
+            LifecycleState.FAILED,
+            LifecycleState.QUARANTINED,
+            LifecycleState.REVOKED,
         }
-        validate_usf_schema(payload, USF_MANIFEST_SCHEMA_VERSION)
-        return payload
+    ),
+    LifecycleState.IMPLEMENTED: frozenset(
+        {
+            LifecycleState.VERIFICATION_PENDING,
+            LifecycleState.BLOCKED,
+            LifecycleState.FAILED,
+            LifecycleState.QUARANTINED,
+            LifecycleState.REVOKED,
+        }
+    ),
+    LifecycleState.VERIFICATION_PENDING: frozenset(
+        {
+            LifecycleState.VERIFIED,
+            LifecycleState.FAILED,
+            LifecycleState.BLOCKED,
+            LifecycleState.QUARANTINED,
+            LifecycleState.REVOKED,
+        }
+    ),
+    LifecycleState.VERIFIED: frozenset(
+        {
+            LifecycleState.HOMOLOGATED,
+            LifecycleState.DEPRECATED,
+            LifecycleState.QUARANTINED,
+            LifecycleState.REVOKED,
+        }
+    ),
+    LifecycleState.HOMOLOGATED: frozenset(
+        {
+            LifecycleState.DEPRECATED,
+            LifecycleState.QUARANTINED,
+            LifecycleState.REVOKED,
+        }
+    ),
+    LifecycleState.BLOCKED: frozenset(
+        {
+            LifecycleState.DRAFT,
+            LifecycleState.SPECIFIED,
+            LifecycleState.IMPLEMENTED,
+            LifecycleState.VERIFICATION_PENDING,
+            LifecycleState.QUARANTINED,
+            LifecycleState.REVOKED,
+        }
+    ),
+    LifecycleState.FAILED: frozenset(
+        {
+            LifecycleState.DRAFT,
+            LifecycleState.IMPLEMENTED,
+            LifecycleState.QUARANTINED,
+            LifecycleState.REVOKED,
+        }
+    ),
+    LifecycleState.QUARANTINED: frozenset(
+        {
+            LifecycleState.IMPLEMENTED,
+            LifecycleState.REVOKED,
+        }
+    ),
+    LifecycleState.DEPRECATED: frozenset(
+        {
+            LifecycleState.REVOKED,
+        }
+    ),
+    LifecycleState.REVOKED: frozenset(),
+}
 
-    def digest(self) -> str:
-        return sha256_usf_canon_1(self.to_dict())
+_SHA256_HEX_RE = re.compile(SHA256_HEX_PATTERN)
+_STATES_INVALIDATED_ON_DIGEST_MUTATION: frozenset[LifecycleState] = frozenset(
+    {LifecycleState.VERIFIED, LifecycleState.HOMOLOGATED}
+)
 
-    def get_port(self, port_id: str) -> PortContract:
-        for port in self.ports:
-            if port.port_id == port_id:
-                return port
-        raise UsfPortCompatibilityError(
-            f"Porta {port_id!r} não declarada no manifesto de {self.lab_id}.",
-            reason_code="PORT_NOT_FOUND",
+
+def _require_sha256_hex(digest: str, field_name: str) -> str:
+    if not isinstance(digest, str) or not _SHA256_HEX_RE.match(digest):
+        raise UsfContractError(
+            f"Digest SHA-256 inválido em {field_name}: esperado 64 caracteres hexadecimais minúsculos.",
+            error_code=ERR_DIGEST_MISMATCH,
+            invariant="USF-I05",
+            details={"field": field_name},
+        )
+    return digest
+
+
+class LifecycleStateMachine:
+    """Máquina de estados `LC` fail-closed com invalidação automática por mutação de digest e `REVOKED` terminal."""
+
+    def reconcile_content_digest(
+        self,
+        *,
+        transition_id: str,
+        subject_ref: str,
+        current_state: LifecycleState,
+        recorded_content_digest: str,
+        observed_content_digest: str,
+        actor_id: str,
+        timestamp_utc: str,
+        causal_seq: int,
+        policy_decision_id: str = "system:auto-digest-invalidation",
+    ) -> LifecycleTransition | None:
+        """Invalida automaticamente `VERIFIED`/`HOMOLOGATED -> IMPLEMENTED` se `content_digest` mudar 1 byte."""
+        recorded = _require_sha256_hex(recorded_content_digest, "recorded_content_digest")
+        observed = _require_sha256_hex(observed_content_digest, "observed_content_digest")
+
+        if current_state is LifecycleState.REVOKED:
+            raise UsfContractError(
+                f"Estado REVOKED é terminal para {subject_ref}: reconciliação ou reativação bloqueada.",
+                error_code=ERR_LIFECYCLE_REVOKED_TERMINAL,
+                invariant="USF-I16",
+                details={"subject_ref": subject_ref},
+            )
+
+        if current_state in _STATES_INVALIDATED_ON_DIGEST_MUTATION and observed != recorded:
+            return LifecycleTransition(
+                transition_id=transition_id,
+                subject_ref=subject_ref,
+                from_state=current_state,
+                to_state=LifecycleState.IMPLEMENTED,
+                actor_id=actor_id,
+                policy_decision_id=policy_decision_id,
+                content_digest=observed,
+                previous_content_digest=recorded,
+                evidence_refs=(),
+                timestamp_utc=timestamp_utc,
+                causal_seq=causal_seq,
+                reason_code=ERR_DIGEST_MISMATCH,
+                automated_invalidation=True,
+            )
+        return None
+
+    def transition(
+        self,
+        *,
+        transition_id: str,
+        subject_ref: str,
+        current_state: LifecycleState,
+        target_state: LifecycleState,
+        actor_id: str,
+        policy_decision: PolicyDecision | None,
+        recorded_content_digest: str,
+        observed_content_digest: str,
+        timestamp_utc: str,
+        causal_seq: int,
+        evidences: Sequence[EVC] = (),
+    ) -> LifecycleTransition:
+        """Avalia e emite transição validada de `LC` em modo estritamente fail-closed."""
+        recorded = _require_sha256_hex(recorded_content_digest, "recorded_content_digest")
+        observed = _require_sha256_hex(observed_content_digest, "observed_content_digest")
+
+        # 1. Bloqueio terminal absoluto de REVOKED
+        if current_state is LifecycleState.REVOKED:
+            raise UsfContractError(
+                f"Transição proibida a partir de estado terminal REVOKED "
+                f"({current_state.value} -> {target_state.value}) para {subject_ref}.",
+                error_code=ERR_LIFECYCLE_REVOKED_TERMINAL,
+                invariant="USF-I16",
+                details={
+                    "subject_ref": subject_ref,
+                    "from_state": current_state.value,
+                    "to_state": target_state.value,
+                },
+            )
+
+        # 2. Invalidação automática se content_digest mudou 1 byte em VERIFIED ou HOMOLOGATED
+        auto_invalidation = self.reconcile_content_digest(
+            transition_id=transition_id,
+            subject_ref=subject_ref,
+            current_state=current_state,
+            recorded_content_digest=recorded,
+            observed_content_digest=observed,
+            actor_id=actor_id,
+            timestamp_utc=timestamp_utc,
+            causal_seq=causal_seq,
+            policy_decision_id=(
+                policy_decision.decision_id
+                if policy_decision is not None
+                else "system:auto-digest-invalidation"
+            ),
+        )
+        if auto_invalidation is not None:
+            return auto_invalidation
+
+        # 3. Decisão de política obrigatória (USF-I14 / USF-I18)
+        if policy_decision is None:
+            raise UsfContractError(
+                "Transição de ciclo de vida exige PolicyDecision explícita (fail-closed).",
+                error_code=ERR_POLICY_DENIED,
+                invariant="USF-I14",
+            )
+        if policy_decision.revoked:
+            raise UsfContractError(
+                f"Transição bloqueada: PolicyDecision revogada ({policy_decision.decision_id}).",
+                error_code=ERR_POLICY_REVOKED,
+                invariant="USF-I18",
+            )
+        if policy_decision.outcome is not PolicyOutcome.ALLOW:
+            raise UsfContractError(
+                f"Transição negada pela política: {policy_decision.reason_code}.",
+                error_code=ERR_POLICY_DENIED,
+                invariant="USF-I14",
+            )
+
+        # 4. Tabela de transições permitidas (USF-I16)
+        allowed_targets = ALLOWED_LIFECYCLE_TRANSITIONS.get(current_state, frozenset())
+        if target_state not in allowed_targets:
+            raise UsfContractError(
+                f"Transição de ciclo de vida inválida: {current_state.value} -> {target_state.value}.",
+                error_code=ERR_LIFECYCLE_INVALID_TRANSITION,
+                invariant="USF-I16",
+                details={
+                    "from_state": current_state.value,
+                    "to_state": target_state.value,
+                },
+            )
+
+        # 5. Guardas de evidência para VERIFIED e HOMOLOGATED (USF-I09 / USF-I10)
+        matching_pass_evidences = [
+            ev
+            for ev in evidences
+            if ev.verdict is Verdict.PASS
+            and ev.subject_ref == subject_ref
+            and ev.subject_digest == observed
+        ]
+
+        if target_state is LifecycleState.VERIFIED and not matching_pass_evidences:
+            raise UsfContractError(
+                "Promoção para VERIFIED exige ao menos um EVC com veredito PASS vinculado ao content_digest.",
+                error_code=ERR_LIFECYCLE_MISSING_EVIDENCE,
+                invariant="USF-I09",
+                details={"subject_ref": subject_ref, "content_digest": observed},
+            )
+
+        if target_state is LifecycleState.HOMOLOGATED:
+            independent_evidences = [
+                ev
+                for ev in matching_pass_evidences
+                if ev.independent_verifier is not None
+                and ev.independent_verifier.strip() != ""
+                and ev.independent_verifier != ev.executor_identity
+            ]
+            if not independent_evidences:
+                raise UsfContractError(
+                    "Promoção para HOMOLOGATED exige EVC com veredito PASS e "
+                    "independent_verifier distinto de executor_identity.",
+                    error_code=ERR_LIFECYCLE_MISSING_EVIDENCE,
+                    invariant="USF-I10",
+                    details={"subject_ref": subject_ref, "content_digest": observed},
+                )
+
+        return LifecycleTransition(
+            transition_id=transition_id,
+            subject_ref=subject_ref,
+            from_state=current_state,
+            to_state=target_state,
+            actor_id=actor_id,
+            policy_decision_id=policy_decision.decision_id,
+            content_digest=observed,
+            previous_content_digest=recorded if observed != recorded else None,
+            evidence_refs=tuple(ev.evidence_id for ev in matching_pass_evidences),
+            timestamp_utc=timestamp_utc,
+            causal_seq=causal_seq,
+            reason_code=policy_decision.reason_code,
+            automated_invalidation=False,
         )
 
 
-@dataclass(frozen=True)
-class ExecutionContract:
-    """Execution Contract (EC) impondo limites de recursos e contenção."""
-
-    lab_id: str
-    runtime: str
-    target_arch: str
-    environment: DeploymentEnvironment
-    permissions: tuple[str, ...]
-    max_instructions: int
-    max_memory_bytes: int
-    timeout_ms: int
-    network_policy: str = "DENY_ALL"
-    filesystem_policy: str = "NONE"
-
-    def to_dict(self) -> dict[str, Any]:
-        payload = {
-            "schema_version": USF_EXECUTION_SCHEMA_VERSION,
-            "lab_id": self.lab_id,
-            "runtime": self.runtime,
-            "target_arch": self.target_arch,
-            "environment": self.environment.value,
-            "permissions": list(self.permissions),
-            "max_instructions": self.max_instructions,
-            "max_memory_bytes": self.max_memory_bytes,
-            "timeout_ms": self.timeout_ms,
-            "network_policy": self.network_policy,
-            "filesystem_policy": self.filesystem_policy,
-        }
-        validate_usf_schema(payload, USF_EXECUTION_SCHEMA_VERSION)
-        return payload
-
-
-@dataclass(frozen=True)
-class ArtifactContract:
-    """Artifact Contract (AC) endereçado por conteúdo via SHA-256."""
-
-    artifact_id: str
-    artifact_type: str
-    producer_lab_id: str
-    sha256: str
-    size_bytes: int
-    source_digest: str
-    dependencies: tuple[str, ...] = ()
-    build_environment: str = "usf-sandbox-deterministic-v1"
-
-    def to_dict(self) -> dict[str, Any]:
-        payload = {
-            "schema_version": USF_ARTIFACT_SCHEMA_VERSION,
-            "artifact_id": self.artifact_id,
-            "artifact_type": self.artifact_type,
-            "producer_lab_id": self.producer_lab_id,
-            "sha256": self.sha256,
-            "size_bytes": self.size_bytes,
-            "source_digest": self.source_digest,
-            "dependencies": list(self.dependencies),
-            "build_environment": self.build_environment,
-        }
-        validate_usf_schema(payload, USF_ARTIFACT_SCHEMA_VERSION)
-        return payload
-
-    def canonical_digest(self) -> str:
-        return sha256_usf_canon_1(self.to_dict())
-
-
-@dataclass(frozen=True)
-class EvidenceContract:
-    """Evidence Contract (EVC) vinculando veredito aos digests observados."""
-
-    evidence_id: str
-    subject_ref: str
-    artifact_digest: str
-    claim: str
-    method: str
-    environment: str
-    executor_identity: str
-    independent_verifier: str
-    inputs_digest: str
-    outputs_digest: str
-    timestamp_utc: str
-    verdict: EvidenceVerdict
-    limitations: tuple[str, ...] = ()
-
-    def to_dict(self) -> dict[str, Any]:
-        payload = {
-            "schema_version": USF_EVIDENCE_SCHEMA_VERSION,
-            "evidence_id": self.evidence_id,
-            "subject_ref": self.subject_ref,
-            "artifact_digest": self.artifact_digest,
-            "claim": self.claim,
-            "method": self.method,
-            "environment": self.environment,
-            "executor_identity": self.executor_identity,
-            "independent_verifier": self.independent_verifier,
-            "inputs_digest": self.inputs_digest,
-            "outputs_digest": self.outputs_digest,
-            "timestamp_utc": self.timestamp_utc,
-            "verdict": self.verdict.value,
-            "limitations": list(self.limitations),
-        }
-        validate_usf_schema(payload, USF_EVIDENCE_SCHEMA_VERSION)
-        return payload
-
-    def canonical_digest(self) -> str:
-        return sha256_usf_canon_1(self.to_dict())
-
-
-@dataclass(frozen=True)
-class PolicyDecision:
-    """Decisão imutável emitida pelo Policy Engine (UCC-P)."""
-
-    policy_id: str
-    principal_id: str
-    operation: str
-    decision: PolicyDecisionKind
-    reason_code: str
-    granted_permissions: tuple[str, ...]
-    environment: DeploymentEnvironment
-
-    def to_dict(self) -> dict[str, Any]:
-        payload = {
-            "schema_version": USF_POLICY_SCHEMA_VERSION,
-            "policy_id": self.policy_id,
-            "principal_id": self.principal_id,
-            "operation": self.operation,
-            "decision": self.decision.value,
-            "reason_code": self.reason_code,
-            "granted_permissions": list(self.granted_permissions),
-            "environment": self.environment.value,
-        }
-        validate_usf_schema(payload, USF_POLICY_SCHEMA_VERSION)
-        return payload
-
-
-@dataclass(frozen=True)
-class ExecutionCapabilityToken:
-    """Token de execução emitido exclusivamente pelo Execution Broker (USF-I11)."""
-
-    token_id: str
-    broker_instance_id: str
-    principal_id: str
-    credential_id: str
-    lab_id: str
-    granted_permissions: frozenset[str]
-    max_instructions: int
-    max_memory_bytes: int
-    timeout_ms: int
-    hmac_tag: str
-
-
-@dataclass(frozen=True)
-class DependencyEdge:
-    """Aresta dirigida no grafo de dependências `G_build` ou `G_runtime`."""
-
-    source: str
-    target: str
-    kind: DependencyKind
-    startup_protocol: str | None = None
-    shutdown_protocol: str | None = None
-
-
-@dataclass(frozen=True)
-class AuditEvent:
-    """Registro append-only de auditoria operacional (USF-I13)."""
-
-    event_seq: int
-    event_type: str
-    principal_id: str
-    lab_id: str
-    outcome: str
-    reason_code: str
-    details: Mapping[str, Any] = field(default_factory=dict)
+__all__ = [
+    "AC",
+    "AC_SCHEMA",
+    "AC_SCHEMA_URI",
+    "ALLOWED_LIFECYCLE_TRANSITIONS",
+    "EC",
+    "EC_SCHEMA",
+    "EC_SCHEMA_URI",
+    "ERR_BUILD_GRAPH_CYCLE",
+    "ERR_CANONICALIZATION_FAILED",
+    "ERR_DIGEST_MISMATCH",
+    "ERR_DUPLICATE_KEY",
+    "ERR_IDEMPOTENCY_CONFLICT",
+    "ERR_LEAST_PRIVILEGE_VIOLATION",
+    "ERR_LIFECYCLE_INVALID_TRANSITION",
+    "ERR_LIFECYCLE_MISSING_EVIDENCE",
+    "ERR_LIFECYCLE_REVOKED_TERMINAL",
+    "ERR_NON_NFC_INPUT",
+    "ERR_OFFLINE_REF_BLOCKED",
+    "ERR_OPEN_SCHEMA_FORBIDDEN",
+    "ERR_POLICY_DENIED",
+    "ERR_POLICY_EXPIRED",
+    "ERR_POLICY_REVOKED",
+    "ERR_PORT_DELIVERY_SEMANTICS_MISMATCH",
+    "ERR_PORT_DIRECTION_MISMATCH",
+    "ERR_PORT_INCOMPATIBLE",
+    "ERR_PORT_PAYLOAD_LIMIT_EXCEEDED",
+    "ERR_PORT_POLICY_DENIED",
+    "ERR_PORT_SCHEMA_REF_MISMATCH",
+    "ERR_PORT_SEMVER_DISJOINT",
+    "ERR_PORT_TYPE_MISMATCH",
+    "ERR_REPLAY_DETECTED",
+    "ERR_SCHEMA_VALIDATION",
+    "ERR_SEMVER_INVALID",
+    "ERR_UNKNOWN_SCHEMA",
+    "ERR_UNSAFE_INTEGER",
+    "EVC",
+    "EVC_SCHEMA",
+    "EVC_SCHEMA_URI",
+    "EVENT_ENVELOPE_SCHEMA",
+    "EVENT_ENVELOPE_SCHEMA_URI",
+    "IDENTIFIER_PATTERN",
+    "JSON_SCHEMA_DRAFT_2020_12",
+    "LAB_ID_PATTERN",
+    "LAB_MANIFEST_SCHEMA",
+    "LAB_MANIFEST_SCHEMA_URI",
+    "LIFECYCLE_TRANSITION_SCHEMA",
+    "LIFECYCLE_TRANSITION_SCHEMA_URI",
+    "PC",
+    "PC_SCHEMA",
+    "PC_SCHEMA_URI",
+    "POLICY_DECISION_SCHEMA",
+    "POLICY_DECISION_SCHEMA_URI",
+    "RFC3339_UTC_PATTERN",
+    "SEMVER_PATTERN",
+    "SHA256_HEX_PATTERN",
+    "UCC",
+    "UCC_SCHEMA",
+    "UCC_SCHEMA_URI",
+    "USF_CANON_PROFILE",
+    "USF_CONTRACTS_VERSION",
+    "USF_DEFAULT_DIGEST_EXCLUDED_FIELDS",
+    "USF_MAX_SAFE_INT",
+    "USF_MIN_SAFE_INT",
+    "USF_SCHEMAS",
+    "USF_SCHEMA_BASE_URI",
+    "USF_SCHEMA_URIS",
+    "CapabilityClaim",
+    "DeliverySemantics",
+    "DependencyKind",
+    "DependencySpec",
+    "EpistemicClaim",
+    "EventEnvelope",
+    "LabManifest",
+    "LifecycleState",
+    "LifecycleStateMachine",
+    "LifecycleTransition",
+    "OfflineUsfSchemaValidator",
+    "Plane",
+    "PolicyDecision",
+    "PolicyOutcome",
+    "PortCompatibilityResult",
+    "PortDirection",
+    "SemVerInterval",
+    "TrustZone",
+    "UsfContractError",
+    "UsfErrorCode",
+    "UsfLifecycleStateMachineProtocol",
+    "UsfPortCompatibilityChecker",
+    "UsfPortCompatibilityProtocol",
+    "UsfSchemaValidatorProtocol",
+    "Verdict",
+    "assert_port_compatibility",
+    "assert_schema_is_closed",
+    "build_usf_schema_registry",
+    "canonicalize_usf_payload",
+    "check_port_compatibility",
+    "compute_usf_content_digest",
+    "enforce_least_privilege",
+    "get_usf_schema",
+    "intersect_semver_ranges",
+    "list_usf_schema_names",
+    "parse_semver_range",
+    "parse_strict_usf_json",
+    "validate_usf_document",
+]

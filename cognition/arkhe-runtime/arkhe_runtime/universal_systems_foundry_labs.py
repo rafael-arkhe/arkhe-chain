@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from arkhe_runtime.universal_systems_foundry_contracts import (
+from arkhe_runtime.universal_systems_foundry_mvp_contracts import (
     USF_BYTECODE_PORT_TYPE,
     USF_FS_COMMIT_PORT_TYPE,
     USF_SOURCE_CODE_PORT_TYPE,

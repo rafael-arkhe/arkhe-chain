@@ -27,7 +27,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from arkhe_runtime.universal_systems_foundry_contracts import (
+from arkhe_runtime.universal_systems_foundry_mvp_contracts import (
     CANONICAL_LAB_CATALOG,
     ArtifactContract,
     AuditEvent,

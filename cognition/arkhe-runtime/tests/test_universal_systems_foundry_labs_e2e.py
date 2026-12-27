@@ -7,18 +7,6 @@ import json
 from pathlib import Path
 
 import pytest
-from arkhe_runtime.universal_systems_foundry_contracts import (
-    CANONICAL_LAB_CATALOG,
-    USF_BYTECODE_PORT_TYPE,
-    USF_MANIFEST_SCHEMA_VERSION,
-    DeploymentEnvironment,
-    EvidenceVerdict,
-    ExecutionContract,
-    UsfFilesystemSecurityError,
-    VmTrapCode,
-    canonicalize_raw_json_usf_canon_1,
-    sha256_bytes,
-)
 from arkhe_runtime.universal_systems_foundry_labs import (
     OP_ADD,
     OP_HALT,
@@ -31,6 +19,18 @@ from arkhe_runtime.universal_systems_foundry_labs import (
     VmTrapError,
     encode_usf_bytecode,
     run_mvp_f5_pipeline,
+)
+from arkhe_runtime.universal_systems_foundry_mvp_contracts import (
+    CANONICAL_LAB_CATALOG,
+    USF_BYTECODE_PORT_TYPE,
+    USF_MANIFEST_SCHEMA_VERSION,
+    DeploymentEnvironment,
+    EvidenceVerdict,
+    ExecutionContract,
+    UsfFilesystemSecurityError,
+    VmTrapCode,
+    canonicalize_raw_json_usf_canon_1,
+    sha256_bytes,
 )
 from arkhe_runtime.universal_systems_foundry_platform import (
     ArtifactRegistry,

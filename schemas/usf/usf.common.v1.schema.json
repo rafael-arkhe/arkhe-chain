@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:usf:schema:usf.common.v1",
+  "title": "USF Common Definitions v1",
+  "description": "Definições compartilhadas da Universal Systems Foundry (Fase 0 congelada) para resolução determinística offline via referencing.Registry.",
+  "type": "object",
+  "additionalProperties": false,
+  "$defs": {
+    "Sha256Digest": {
+      "description": "Digest SHA-256 canônico prefixado com 'sha256:', 64 dígitos hexadecimais minúsculos, proibindo o digest nulo.",
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "not": {
+        "const": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    "SemVer": {
+      "description": "Versão semântica explícita (MAJOR.MINOR.PATCH com pré-release opcional).",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
+    },
+    "Iso8601Utc": {
+      "description": "Timestamp UTC em formato ISO-8601 estrito com sufixo Z.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "OpaqueId": {
+      "description": "Identificador opaco, estável e não reutilizável (USF-I03).",
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$"
+    },
+    "LabId": {
+      "description": "Identificador canônico de um dos 25 laboratórios USF (LAB-01 a LAB-25).",
+      "type": "string",
+      "pattern": "^LAB-(0[1-9]|1[0-9]|2[0-5])$"
+    },
+    "PrincipalUri": {
+      "description": "URI canônica de identidade autenticável no formato usf://<trust-domain>/<principal-type>/<principal-id>.",
+      "type": "string",
+      "pattern": "^usf://[a-z0-9-]+/(HUMAN|COMPONENT|WORKER|SERVICE|VERIFIER|POLICY_ENGINE)/[A-Za-z0-9._:-]+$"
+    },
+    "EpistemicClaim": {
+      "description": "Classificação epistêmica obrigatória que separa declaração, implementação e verificação (USF-I02/USF-I10).",
+      "type": "string",
+      "enum": ["DECLARED", "IMPLEMENTED", "VERIFIED"]
+    },
+    "LifecycleState": {
+      "description": "Estados canônicos da máquina de estados do Lifecycle Contract (LC).",
+      "type": "string",
+      "enum": [
+        "DRAFT",
+        "SPECIFIED",
+        "IMPLEMENTED",
+        "VERIFICATION_PENDING",
+        "VERIFIED",
+        "HOMOLOGATED",
+        "BLOCKED",
+        "FAILED",
+        "QUARANTINED",
+        "DEPRECATED",
+        "REVOKED"
+      ]
+    },
+    "DependencyKind": {
+      "description": "Classificação canônica de dependências: H (Hard), S (Soft), I (Interoperability), B (Baseline Host).",
+      "type": "string",
+      "enum": ["H", "S", "I", "B"]
+    },
+    "ResourceBudget": {
+      "description": "Limites obrigatórios de recursos impostos pelo Execution Broker via P1 SandboxAdapter.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cpu_millicores",
+        "memory_mib",
+        "disk_mib",
+        "max_processes",
+        "network_egress_kib"
+      ],
+      "properties": {
+        "cpu_millicores": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64000
+        },
+        "memory_mib": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 262144
+        },
+        "disk_mib": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1048576
+        },
+        "max_processes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "network_egress_kib": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10485760
+        }
+      }
+    },
+    "SignatureEnvelope": {
+      "description": "Envelope criptográfico opcional/obrigatório conforme perfil de confiança.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "key_id", "signed_at", "signature_b64"],
+      "properties": {
+        "algorithm": {
+          "type": "string",
+          "enum": ["ED25519", "ML-DSA-65", "HYBRID-ED25519-ML-DSA-65"]
+        },
+        "key_id": {
+          "$ref": "#/$defs/OpaqueId"
+        },
+        "signed_at": {
+          "$ref": "#/$defs/Iso8601Utc"
+        },
+        "signature_b64": {
+          "type": "string",
+          "minLength": 16,
+          "pattern": "^[A-Za-z0-9+/=_-]+$"
+        }
+      }
+    }
+  }
+}

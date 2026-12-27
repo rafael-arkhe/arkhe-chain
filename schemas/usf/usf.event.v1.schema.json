@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:usf:schema:usf.event.v1",
+  "title": "USF Event Contract v1",
+  "description": "Contrato fechado de evento auditável e encadeado da Universal Systems Foundry com sequence_no monotônico anti-replay (USF-I13/AC-13).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "event_schema_version",
+    "event_id",
+    "stream_id",
+    "sequence_no",
+    "event_type",
+    "actor_id",
+    "subject_ref",
+    "operation_id",
+    "timestamp",
+    "correlation_id",
+    "payload_digest"
+  ],
+  "properties": {
+    "event_schema_version": {
+      "const": "usf.event.v1"
+    },
+    "event_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "stream_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "sequence_no": {
+      "description": "Número de sequência estritamente monotônico por stream_id (base 1); replay ou fora de ordem exige rejeição fail-closed.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "event_type": {
+      "type": "string",
+      "enum": [
+        "PROJECT_CREATED",
+        "COMPONENT_REGISTERED",
+        "COMPONENT_VERSION_CREATED",
+        "CONTRACT_VALIDATED",
+        "DEPENDENCY_RESOLVED",
+        "BUILD_REQUESTED",
+        "BUILD_STARTED",
+        "BUILD_COMPLETED",
+        "ARTIFACT_REGISTERED",
+        "EXECUTION_AUTHORIZED",
+        "EXECUTION_DENIED",
+        "EXECUTION_STARTED",
+        "EXECUTION_TERMINATED",
+        "TEST_STARTED",
+        "TEST_COMPLETED",
+        "EVIDENCE_CREATED",
+        "EVIDENCE_INVALIDATED",
+        "LIFECYCLE_TRANSITIONED",
+        "POLICY_CHANGED",
+        "CREDENTIAL_REVOKED",
+        "RELEASE_APPROVED",
+        "RELEASE_REVOKED"
+      ]
+    },
+    "actor_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/PrincipalUri"
+    },
+    "subject_ref": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "operation_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "timestamp": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/Iso8601Utc"
+    },
+    "correlation_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "causation_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "payload_digest": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/Sha256Digest"
+    },
+    "previous_event_digest": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/Sha256Digest"
+    },
+    "signature": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SignatureEnvelope"
+    }
+  },
+  "if": {
+    "required": ["sequence_no"],
+    "properties": {
+      "sequence_no": {
+        "minimum": 2
+      }
+    }
+  },
+  "then": {
+    "required": ["previous_event_digest"]
+  }
+}

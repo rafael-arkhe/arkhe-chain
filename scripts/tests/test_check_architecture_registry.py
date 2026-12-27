@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -2768,6 +2769,75 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
         )
         self.assertEqual(repo_ancestry_errors, [], msg=repo_ancestry_errors)
 
+    def test_domain_crate_arkhe_usf_registered_canonically(self) -> None:
+        """Garante o registro canônico de [domain_crates.arkhe-usf] e bloqueio fora de rafael-arkhe/arkhe-os."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        domain_crates = registry.get("domain_crates", {})
+        self.assertIn("arkhe-usf", domain_crates)
+
+        entry = domain_crates["arkhe-usf"]
+        self.assertEqual(entry.get("owner_repo"), "rafael-arkhe/arkhe-os")
+        self.assertEqual(entry.get("canonical_path"), "crates/arkhe-usf")
+        self.assertEqual(entry.get("min_rev"), "e7412fb72b04a40bf4a9fdb45e4d8d52f9045995")
+        self.assertEqual(entry.get("license"), "AGPL-3.0-only")
+        self.assertTrue(str(entry.get("description", "")).strip())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            crate_dir = root / "crates/arkhe-usf"
+            crate_dir.mkdir(parents=True, exist_ok=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-usf"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            errors = check_architecture_registry.validate_repository(
+                root, "rafael-arkhe/arkhe-solana", REGISTRY_PATH
+            )
+            self.assertTrue(
+                any(
+                    "'arkhe-usf'" in err
+                    and "rafael-arkhe/arkhe-solana" in err
+                    and "proprietário canônico: rafael-arkhe/arkhe-os" in err
+                    for err in errors
+                ),
+                msg=errors,
+            )
+
+    def test_reusable_architecture_guard_checks_out_canonical_registry_with_full_history(
+        self,
+    ) -> None:
+        """Garante fetch-depth: 0 no checkout de .architecture-registry-guard para merge-base --is-ancestor."""
+        workflow_path = ROOT / ".github/workflows/reusable-architecture-guard.yml"
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+
+        match = re.search(
+            r"^\s*-\s+name:\s*Checkout do registro e validador canônicos "
+            r"\(rafael-arkhe/arkhe-chain\)\s*\n(?P<body>.*?)(?=^\s*-\s+name:|\Z)",
+            workflow_text,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(
+            match,
+            msg="Step de checkout de .architecture-registry-guard ausente em reusable-architecture-guard.yml",
+        )
+        assert match is not None
+        step_body = match.group("body")
+        self.assertRegex(
+            step_body, r"(?m)^\s+repository:\s*rafael-arkhe/arkhe-chain\s*$", msg=step_body
+        )
+        self.assertRegex(
+            step_body, r"(?m)^\s+path:\s*\.architecture-registry-guard\s*$", msg=step_body
+        )
+        self.assertRegex(
+            step_body,
+            r"(?m)^\s+fetch-depth:\s*0\s*$",
+            msg=(
+                "Checkout de .architecture-registry-guard deve definir 'fetch-depth: 0' "
+                "para que _is_rev_at_least_min (git merge-base --is-ancestor) funcione "
+                "quando repositórios satélites pinarem SHA > min_guard_workflow_rev.\n" + step_body
+            ),
+        )
+
 
 def test_aaca_canonical_contracts_have_single_definition() -> None:
     """Wrapper de nível de módulo para invocação direta via pytest."""
@@ -2807,6 +2877,20 @@ def test_single_harness_canonical_paths_match_registry() -> None:
     CheckArchitectureRegistryTests(
         "test_single_harness_canonical_paths_match_registry"
     ).test_single_harness_canonical_paths_match_registry()
+
+
+def test_domain_crate_arkhe_usf_registered_canonically() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_domain_crate_arkhe_usf_registered_canonically"
+    ).test_domain_crate_arkhe_usf_registered_canonically()
+
+
+def test_reusable_architecture_guard_checks_out_canonical_registry_with_full_history() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_reusable_architecture_guard_checks_out_canonical_registry_with_full_history"
+    ).test_reusable_architecture_guard_checks_out_canonical_registry_with_full_history()
 
 
 if __name__ == "__main__":
