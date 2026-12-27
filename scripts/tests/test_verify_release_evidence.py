@@ -1846,6 +1846,109 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             ev.compute_canonical_payload_sha256({"non_json": {1, 2, 3}})
 
+    def test_pol_g2_rejects_contradictory_regime_kind(self) -> None:
+        """Fail-closed: POL-G2 deve recomputar regime_kind via contrato canônico e rejeitar divergências."""
+        # Contrato canônico deve exportar limiares, função pura e código de erro.
+        self.assertEqual(rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS, 2500)
+        self.assertEqual(rgc.POL_G2_CONCENTRATION_SHOCK_THRESHOLD, 0.65)
+        self.assertEqual(rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD, 0.25)
+        self.assertEqual(rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD, -0.05)
+        self.assertEqual(
+            rgc.POL_G2_REGIME_CLASSIFICATION_MISMATCH,
+            "POL_G2_REGIME_CLASSIFICATION_MISMATCH",
+        )
+
+        # Matriz cobrindo os 5 regimes: cada entrada testa (1) classificação válida aceita e
+        # (2) regime contraditório (mesmo na allowlist e com digest recalculado) rejeitado.
+        cases = (
+            (
+                "INDETERMINATE",
+                "DIFFUSION_AUGMENTATION",
+                {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.31},
+                rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
+            ),
+            (
+                "CONCENTRATION_SHOCK",
+                "BASELINE_STABLE",
+                {
+                    "adoption": 0.42,
+                    "employment": 0.03,
+                    "wages": 0.02,
+                    "concentration": rgc.POL_G2_CONCENTRATION_SHOCK_THRESHOLD,
+                },
+                350,
+            ),
+            (
+                "DISPLACEMENT_TRANSITION",
+                "DIFFUSION_AUGMENTATION",
+                {
+                    "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                    "employment": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                    "wages": 0.01,
+                    "concentration": 0.30,
+                },
+                350,
+            ),
+            (
+                "DIFFUSION_AUGMENTATION",
+                "BASELINE_STABLE",
+                {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.31},
+                350,
+            ),
+            (
+                "BASELINE_STABLE",
+                "CONCENTRATION_SHOCK",
+                {"adoption": 0.10, "employment": 0.01, "wages": 0.01, "concentration": 0.20},
+                350,
+            ),
+        )
+
+        for expected_regime, contradictory_regime, dims, uncertainty_bps in cases:
+            self.assertEqual(
+                rgc.classify_pol_g2_regime(dims, uncertainty_bps),
+                expected_regime,
+            )
+
+            instrument = {
+                "instrument_id": "ibge-pnad-ai-panel-v1",
+                "source_uri": "https://dados.gov.br/conjuntos-dados/pnad-continua-automacao-2026",
+                "methodology": "Painel longitudinal trimestral ponderado por setor CNAE e ocupação CBO.",
+                "cadence_days": 90,
+                "unit": "ratio_and_yoy_delta",
+                "uncertainty_bps": uncertainty_bps,
+                "collection_window_utc": "2026-09-01T00:00:00Z/2026-12-01T00:00:00Z",
+            }
+
+            with self.subTest(case="consistent", expected_regime=expected_regime):
+                valid_payload = _make_pol_g2_payload(
+                    regime_kind=expected_regime,
+                    dimensions=dict(dims),
+                    measurement_instrument=dict(instrument),
+                )
+                res_ok = ev.verify_evidence_bundle(
+                    _sign_bundle(valid_payload, signer_identity="auditor@independent-lab.org")
+                )
+                self.assertTrue(res_ok["ok"], res_ok["errors"])
+
+            with self.subTest(
+                case="contradictory",
+                expected_regime=expected_regime,
+                contradictory_regime=contradictory_regime,
+            ):
+                contradictory_payload = _make_pol_g2_payload(
+                    regime_kind=contradictory_regime,
+                    dimensions=dict(dims),
+                    measurement_instrument=dict(instrument),
+                )
+                res_bad = ev.verify_evidence_bundle(
+                    _sign_bundle(
+                        contradictory_payload,
+                        signer_identity="auditor@independent-lab.org",
+                    )
+                )
+                self.assertFalse(res_bad["ok"])
+                self.assertIn(rgc.POL_G2_REGIME_CLASSIFICATION_MISMATCH, res_bad["error_codes"])
+
 
 def _make_pol_g2_legacy_payload(**overrides: object) -> dict:
     """Constrói payload legado do PR #2088 (`arkhe-evidence-political-economy-regime/v1`) para teste negativo."""

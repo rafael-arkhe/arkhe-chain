@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -324,8 +326,13 @@ POL_G2_REQUIRED_DIMENSIONS: tuple[str, ...] = (
     "wages",
     "concentration",
 )
+POL_G2_INDETERMINATE_UNCERTAINTY_BPS = 2500
+POL_G2_CONCENTRATION_SHOCK_THRESHOLD = 0.65
+POL_G2_ADOPTION_ACTIVE_THRESHOLD = 0.25
+POL_G2_DISPLACEMENT_DELTA_THRESHOLD = -0.05
 EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES = "EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES"
 EVIDENCE_POL_G2_REGIME_INVALID = "EVIDENCE_POL_G2_REGIME_INVALID"
+POL_G2_REGIME_CLASSIFICATION_MISMATCH = "POL_G2_REGIME_CLASSIFICATION_MISMATCH"
 
 SCHEMA_POL_G3 = "arkhe-evidence-political-economy-pol-g3/v1"
 POL_G3_EVIDENCE_SCHEMA_REL = "schemas/release-evidence/political-economy-pol-g3.v1.schema.json"
@@ -659,6 +666,66 @@ def load_pol_g2_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G2 deve ser objeto JSON: {schema_path}")
     return data
+
+
+def classify_pol_g2_regime(
+    dimensions: Mapping[str, float | int],
+    uncertainty_bps: int,
+) -> str:
+    """Classifica deterministicamente o regime econômico observado POL-G2.
+
+    Fonte única de verdade compartilhada entre o observatório cognitivo
+    (`cognition/arkhe-runtime/arkhe_runtime/political_economy_observatory.py`)
+    e o verificador offline (`scripts/verify_release_evidence.py`).
+    """
+    if (
+        isinstance(uncertainty_bps, bool)
+        or not isinstance(uncertainty_bps, int)
+        or uncertainty_bps < 0
+        or uncertainty_bps > 10_000
+    ):
+        raise ValueError(
+            "uncertainty_bps deve ser um inteiro no intervalo [0, 10000] "
+            f"(recebido {uncertainty_bps!r})."
+        )
+    if not isinstance(dimensions, Mapping):
+        raise ValueError(
+            f"dimensions deve ser um mapeamento com as 4 dimensões POL-G2 {POL_G2_REQUIRED_DIMENSIONS}."
+        )
+
+    parsed: dict[str, float] = {}
+    for dim_name in POL_G2_REQUIRED_DIMENSIONS:
+        if dim_name not in dimensions:
+            raise ValueError(f"Dimensão obrigatória POL-G2 ausente: {dim_name!r}.")
+        raw_val = dimensions[dim_name]
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            raise ValueError(
+                f"Dimensão POL-G2 {dim_name!r} deve ser numérica finita "
+                f"(recebido {type(raw_val).__name__})."
+            )
+        val = float(raw_val)
+        if not math.isfinite(val):
+            raise ValueError(
+                f"Dimensão POL-G2 {dim_name!r} deve ser finita (recebido {raw_val!r})."
+            )
+        parsed[dim_name] = val
+
+    if uncertainty_bps >= POL_G2_INDETERMINATE_UNCERTAINTY_BPS:
+        return "INDETERMINATE"
+    if parsed["concentration"] >= POL_G2_CONCENTRATION_SHOCK_THRESHOLD:
+        return "CONCENTRATION_SHOCK"
+    if parsed["adoption"] >= POL_G2_ADOPTION_ACTIVE_THRESHOLD and (
+        parsed["employment"] <= POL_G2_DISPLACEMENT_DELTA_THRESHOLD
+        or parsed["wages"] <= POL_G2_DISPLACEMENT_DELTA_THRESHOLD
+    ):
+        return "DISPLACEMENT_TRANSITION"
+    if (
+        parsed["adoption"] >= POL_G2_ADOPTION_ACTIVE_THRESHOLD
+        and parsed["employment"] >= 0.0
+        and parsed["wages"] >= 0.0
+    ):
+        return "DIFFUSION_AUGMENTATION"
+    return "BASELINE_STABLE"
 
 
 def load_pol_g3_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
