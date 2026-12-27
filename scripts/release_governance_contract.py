@@ -309,6 +309,21 @@ POL_G2_OBSERVATION_SCHEMA = SCHEMA_POL_G2
 POL_G2_EVIDENCE_SCHEMA_REL = (
     "schemas/release-evidence/political-economy-regime-observation.v1.schema.json"
 )
+POL_G2_ALLOWED_REGIMES: frozenset[str] = frozenset(
+    {
+        "BASELINE_STABLE",
+        "DIFFUSION_AUGMENTATION",
+        "DISPLACEMENT_TRANSITION",
+        "CONCENTRATION_SHOCK",
+        "INDETERMINATE",
+    }
+)
+POL_G2_REQUIRED_DIMENSIONS: tuple[str, ...] = (
+    "adoption",
+    "employment",
+    "wages",
+    "concentration",
+)
 EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES = "EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES"
 EVIDENCE_POL_G2_REGIME_INVALID = "EVIDENCE_POL_G2_REGIME_INVALID"
 
