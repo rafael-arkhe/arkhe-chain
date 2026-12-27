@@ -7,7 +7,9 @@ pub use arkhe_ethercat_types::{actuators, barrier, cia402, ipc, sdo, telemetry};
 
 pub mod daemon;
 pub mod master;
+pub mod mcap_export;
 pub mod ring;
+pub mod ros2_bridge;
 pub mod safety_mcu;
 
 pub use actuators::{
@@ -32,6 +34,13 @@ pub use ipc::{
     PreemptionSummary, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
 pub use master::{EtherCatMaster, MasterError};
+pub use mcap_export::{
+    FoxgloveImuMessage, FoxgloveJointStatesMessage, FoxgloveQuaternion, FoxgloveTimestamp,
+    FoxgloveVector3, McapExportError, McapFinalizeSummary, ProprioceptiveImuSnapshot,
+    SafetyPlaneStateMessage, SafetyPlaneTelemetryState, TelemetryRecorder, TelemetrySampleBundle,
+    MCAP_MAGIC, SCHEMA_ARKHE_SAFETY_STATE, SCHEMA_FOXGLOVE_IMU, SCHEMA_FOXGLOVE_JOINT_STATES,
+    TOPIC_IMU, TOPIC_JOINT_STATES, TOPIC_SAFETY_STATE,
+};
 #[cfg(any(test, feature = "sim-test-only"))]
 pub use ring::InMemoryRedundantRing;
 pub use ring::{
@@ -43,6 +52,11 @@ pub use ring::{
     RingDomain, RingFaultEvent, RingHealth, StationAliasTable, TransportMode,
     DEFAULT_PDU_TIMEOUT_US, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
     LOWER_RING_WKC, UPPER_RING_WKC, WKC_PER_SLAVE,
+};
+pub use ros2_bridge::{
+    AuthorizedCommand, BridgeRejectReason, IncomingRos2Command, Ros2BridgeBoundary,
+    Ros2PublishedFrame, Ros2TelemetryPayload, Ros2TfTransform, Ros2Topic, MAX_ROS2_COMMAND_AGE_NS,
+    TOPIC_TF,
 };
 pub use safety_mcu::{
     safety_limits_from_actuator_map, SafetyMcuBusError, SafetyMcuCycleReport,
