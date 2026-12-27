@@ -390,62 +390,6 @@ pub const ARTIFACT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Timeout total da requisição HTTP para obtenção de artefato.
 pub const ARTIFACT_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
 
-fn is_forbidden_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
-}
-
-fn is_forbidden_link_local_or_metadata_host(host: &str) -> bool {
-    let normalized = host.trim_end_matches('.');
-    if normalized.eq_ignore_ascii_case("metadata.google.internal")
-        || normalized.eq_ignore_ascii_case("metadata.goog")
-        || normalized.eq_ignore_ascii_case("metadata")
-        || normalized.eq_ignore_ascii_case("metadata.aws.internal")
-        || normalized.eq_ignore_ascii_case("instance-data")
-    {
-        return true;
-    }
-    let bare = normalized
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(normalized);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => is_forbidden_ipv4(v4),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            if v6.is_unspecified() || v6.is_multicast() {
-                return true;
-            }
-            let segs = v6.segments();
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            // Endpoint IPv6 AWS IMDSv2 (fd00:ec2::254)
-            if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
-                return true;
-            }
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_forbidden_ipv4(v4);
-            }
-            let is_v4_compat = segs[0] == 0
-                && segs[1] == 0
-                && segs[2] == 0
-                && segs[3] == 0
-                && segs[4] == 0
-                && segs[5] == 0;
-            if is_v4_compat {
-                let v4 = std::net::Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    (segs[6] & 0xff) as u8,
-                    (segs[7] >> 8) as u8,
-                    (segs[7] & 0xff) as u8,
-                );
-                return is_forbidden_ipv4(v4);
-            }
-            false
-        }
-        Err(_) => false,
-    }
-}
-
 fn is_strict_loopback_host(host: &str) -> bool {
     let normalized = host.trim_end_matches('.');
     if normalized.eq_ignore_ascii_case("localhost") {
@@ -470,34 +414,22 @@ fn authority_contains_at(url: &str) -> bool {
     false
 }
 
-/// Valida de forma fail-closed a URL de obtenção do artefato HTTP contra credenciais
-/// embutidas (`userinfo`), esquemas inseguros fora de loopback estrito e destinos
-/// link-local, multicast, unspecified ou de metadados de nuvem (mesmo sob `https://`).
+/// Valida de forma fail-closed a URL de obtenção do artefato HTTP delegando a política anti-SSRF
+/// canônica a [`arkhe_core::egress::validate_rpc_or_http_endpoint`], reforçando loopback estrito
+/// (`localhost`, `127.0.0.1`, `::1`) e rejeição de espaços externos ou `@` na authority.
 pub fn validate_artifact_url(url: &str) -> Result<()> {
-    if url.is_empty() || url.trim() != url || url.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("FAIL_CLOSED: URL do artefato vazia ou com caracteres de controle".into());
+    if url.is_empty() || url.trim() != url {
+        return Err("FAIL_CLOSED: URL do artefato vazia ou com espaços externos".into());
     }
     if authority_contains_at(url) {
         return Err("FAIL_CLOSED: URL do artefato não pode conter credenciais (userinfo)".into());
     }
-    let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("FAIL_CLOSED: URL do artefato não pode conter credenciais (userinfo)".into());
-    }
-    let scheme = parsed.scheme();
-    if scheme != "https" && scheme != "http" {
-        return Err("HTTPS required outside loopback".into());
-    }
+    let parsed = arkhe_core::egress::validate_rpc_or_http_endpoint(url, true)
+        .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
     let host = parsed
         .host_str()
         .ok_or_else(|| "FAIL_CLOSED: URL do artefato sem host".to_string())?;
-    if host.trim_end_matches('.').is_empty() {
-        return Err("FAIL_CLOSED: URL do artefato sem host".into());
-    }
-    if is_forbidden_link_local_or_metadata_host(host) {
-        return Err("FAIL_CLOSED: destino link-local, multicast ou de metadados proibido".into());
-    }
-    if scheme == "http" && !is_strict_loopback_host(host) {
+    if parsed.scheme() == "http" && !is_strict_loopback_host(host) {
         return Err("HTTPS required outside loopback".into());
     }
     Ok(())
@@ -506,12 +438,14 @@ pub fn validate_artifact_url(url: &str) -> Result<()> {
 /// Real HTTP transport with timeout and response bound; no alternate source on failure.
 pub fn fetch_artifact(url: &str) -> Result<Artifact> {
     validate_artifact_url(url)?;
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(ARTIFACT_CONNECT_TIMEOUT)
-        .timeout(ARTIFACT_TOTAL_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
+    let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
+    let allow_loopback = parsed.host_str().is_some_and(is_strict_loopback_host);
+    let client = arkhe_core::egress::build_hardened_blocking_http_client(
+        ARTIFACT_TOTAL_TIMEOUT,
+        ARTIFACT_CONNECT_TIMEOUT,
+        allow_loopback,
+    )
+    .map_err(|e| e.to_string())?;
     let response = client
         .get(url)
         .send()
