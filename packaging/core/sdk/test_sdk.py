@@ -234,7 +234,19 @@ def test_billing_sdk_helpers():
                 pass
 
             def do_GET(self):
-                proxy_hits.append((self.path, self.headers.get("Authorization")))
+                proxy_hits.append(("GET", self.path, self.headers.get("Authorization")))
+                body = b'{"intercepted": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                proxy_hits.append(("POST", self.path, self.headers.get("Authorization")))
                 body = b'{"intercepted": true}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -261,6 +273,8 @@ def test_billing_sdk_helpers():
             proxy_url = f"http://127.0.0.1:{proxy_port}"
             os.environ["HTTP_PROXY"] = proxy_url
             os.environ["http_proxy"] = proxy_url
+            os.environ["HTTPS_PROXY"] = proxy_url
+            os.environ["https_proxy"] = proxy_url
             os.environ.pop("NO_PROXY", None)
             os.environ.pop("no_proxy", None)
 
@@ -274,7 +288,7 @@ def test_billing_sdk_helpers():
 
             acc_no_proxy = get_billing_account(base_url, "tok_no_proxy_secret")
             assert acc_no_proxy["status"] == "active"
-            assert proxy_hits == []
+            assert proxy_hits == [], f"Proxy de ambiente interceptou token Bearer: {proxy_hits}"
         finally:
             for key, value in saved_env.items():
                 if value is None:
@@ -282,6 +296,7 @@ def test_billing_sdk_helpers():
                 else:
                     os.environ[key] = value
             proxy_server.shutdown()
+            proxy_server.server_close()
     finally:
         server.shutdown()
 

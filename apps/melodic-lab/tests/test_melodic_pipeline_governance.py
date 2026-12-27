@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import sys
 import threading
@@ -429,15 +430,24 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
         assert oversize_resp["status"]["code"] != 0
 
         # 3b. Ignora HTTP_PROXY/HTTPS_PROXY em recognizer.py (não vaza Authorization: Bearer)
-        proxy_hits: list[tuple[str, str]] = []
+        proxy_hits: list[tuple[str, str, str | None]] = []
 
         class _ProxyTrapHandler(BaseHTTPRequestHandler):
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 if length:
                     self.rfile.read(length)
-                proxy_hits.append((self.path, self.headers.get("Authorization", "")))
-                body = b'{"status":{"code":0,"msg":"Intercepted"}}'
+                proxy_hits.append(("POST", self.path, self.headers.get("Authorization")))
+                body = b'{"status":{"code":0,"msg":"InterceptedByProxy"}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                proxy_hits.append(("GET", self.path, self.headers.get("Authorization")))
+                body = b'{"status":{"code":0,"msg":"InterceptedByProxy"}}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -445,7 +455,7 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
                 self.wfile.write(body)
 
             def do_CONNECT(self):
-                proxy_hits.append((self.path, self.headers.get("Authorization", "")))
+                proxy_hits.append(("CONNECT", self.path, self.headers.get("Authorization")))
                 self.send_response(403)
                 self.end_headers()
 
@@ -478,7 +488,8 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
                 recognizer.recognize_by_filebuffer(b"RIFF\x00\x00\x00\x00WAVE")
             )
             assert no_proxy_resp["status"]["code"] == 0
-            assert proxy_hits == []
+            assert no_proxy_resp["status"]["msg"] == "Success"
+            assert proxy_hits == [], f"Proxy de ambiente interceptou token Bearer: {proxy_hits}"
         finally:
             proxy_server.shutdown()
             proxy_server.server_close()
@@ -519,6 +530,7 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
 
     fake_response_holder = {"resp": _FakeResponse(302, [b'{"status":{"code":0}}'])}
     created_sessions: list[object] = []
+    fallback_proxy_leaks: list[dict] = []
 
     class _FakeSession:
         def __init__(self):
@@ -527,6 +539,13 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
             created_sessions.append(self)
 
         def post(self, url, **kwargs):
+            if self.trust_env and (os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY")):
+                fallback_proxy_leaks.append(
+                    {
+                        "url": url,
+                        "authorization": (kwargs.get("headers") or {}).get("Authorization"),
+                    }
+                )
             calls.append({"url": url, "kwargs": kwargs, "trust_env": self.trust_env})
             return fake_response_holder["resp"]
 
@@ -548,6 +567,8 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
             raise AssertionError("Chamada bare requests.post com trust_env=True é proibida")
 
     monkeypatch.setattr(pipeline, "requests", _FakeRequests)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
 
     # 4a. Host SSRF no fallback não pode disparar sessão HTTP
     monkeypatch.setitem(pipeline.CONFIG, "acrcloud_host", "http://169.254.169.254")
@@ -556,8 +577,6 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
     assert calls == []
 
     # 4b. Redirect 302 no fallback exige Session(trust_env=False), allow_redirects=False e falha fechado
-    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
     monkeypatch.setitem(pipeline.CONFIG, "acrcloud_host", "api.acrcloud.com")
     redirect_fb = pipeline.acrcloud_identify(sample_wav, cache=None)
     assert redirect_fb.status == "error"
@@ -567,6 +586,7 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
     assert calls[0]["kwargs"].get("stream") is True
     assert calls[0]["kwargs"].get("headers") == {"Authorization": "Bearer SECRET_TOKEN_TEST"}
     assert created_sessions[-1].closed is True
+    assert fallback_proxy_leaks == []
 
     # 4c. Resposta > 2 MiB no fallback falha fechado
     fake_response_holder["resp"] = _FakeResponse(
@@ -629,12 +649,16 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
         )
     }
 
+    deezer_proxy_leaks: list[str] = []
+
     class _FakeDeezerSession:
         def __init__(self):
             self.trust_env = True
             self.closed = False
 
         def get(self, url, **kwargs):
+            if self.trust_env and (os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY")):
+                deezer_proxy_leaks.append(url)
             deezer_calls.append({"url": url, "kwargs": kwargs, "trust_env": self.trust_env})
             return deezer_resp_holder["resp"]
 
@@ -676,6 +700,7 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
     assert deezer_calls[0]["trust_env"] is False
     assert deezer_calls[0]["kwargs"].get("allow_redirects") is False
     assert deezer_calls[0]["kwargs"].get("stream") is True
+    assert deezer_proxy_leaks == []
     assert deezer_resp_holder["resp"].closed is True
 
     # 5d. Corpo acima do teto de 1 MiB falha fechado
