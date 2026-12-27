@@ -1297,6 +1297,14 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
         "SB-100",
         "SB-101",
         "SB-102",
+        "SB-103",
+        "SB-104",
+        "SB-105",
+        "SB-106",
+        "SB-107",
+        "SB-108",
+        "SB-109",
+        "SB-110",
     ):
         assert expected_id in boundary_ids, (
             f"Manifesto deve conter a fronteira Ring 0–6 obrigatória `{expected_id}`."
@@ -1366,9 +1374,9 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
     declared_ids = {
         entry["id"] for entry in manifest.get("boundaries", []) if isinstance(entry, dict)
     }
-    expected_sb_ids = {f"SB-{num:03d}" for num in range(75, 103)}
+    expected_sb_ids = {f"SB-{num:03d}" for num in range(75, 111)}
     assert expected_sb_ids.issubset(declared_ids), (
-        f"Manifesto omitiu IDs obrigatórios SB-075..SB-102: {sorted(expected_sb_ids - declared_ids)}"
+        f"Manifesto omitiu IDs obrigatórios SB-075..SB-110: {sorted(expected_sb_ids - declared_ids)}"
     )
 
     local_anchors, external_anchors = stride.load_required_surface_anchors(ROOT)
@@ -1850,6 +1858,235 @@ def test_stride_auditor_rejects_unknown_keys_f01() -> None:
             f"Esperado {stride.STRIDE_UNKNOWN_FIELD} para chave desconhecida em threats[], obtido: {findings}"
         )
         assert stride.main(["--root", str(repo)]) == 1
+
+
+def test_security_boundaries_manifest_covers_sb103_to_sb110() -> None:
+    """Teste consumidor fail-closed: exige SB-103..SB-110 no manifesto, nos threat models STRIDE e na Matriz Zero-Trust."""
+    manifest_path = ROOT / stride.SECURITY_BOUNDARIES_MANIFEST_REL_PATH
+    manifest = strict_json_loads(manifest_path.read_bytes(), source=str(manifest_path))
+    boundaries_by_id = {
+        entry["id"]: entry
+        for entry in manifest.get("boundaries", [])
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+    }
+
+    expected_entries: dict[str, dict[str, str]] = {
+        "SB-103": {
+            "ring": "ring-6",
+            "repo": "arkhe-chain",
+            "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+            "zero_trust_boundary": "IPC/Unix Socket & MCP",
+            "path": "orchestration/arkhe-runtime/src/fleet_quarantine.rs",
+            "symbol": "QuarantineController",
+            "symbol_kind": "type",
+        },
+        "SB-104": {
+            "ring": "ring-5",
+            "repo": "arkhe-chain",
+            "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+            "zero_trust_boundary": "Evidence Plane & WormGraph",
+            "path": "orchestration/arkhe-runtime/src/exec_dispatch.rs",
+            "symbol": "load_outbox_file",
+            "symbol_kind": "function",
+        },
+        "SB-105": {
+            "ring": "ring-5",
+            "repo": "arkhe-chain",
+            "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+            "zero_trust_boundary": "Evidence Plane & WormGraph",
+            "path": "evidence/arkhe-wormgraph/src/roster.rs",
+            "symbol": "GovernanceRoster",
+            "symbol_kind": "type",
+        },
+        "SB-106": {
+            "ring": "ring-5",
+            "repo": "arkhe-chain",
+            "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+            "zero_trust_boundary": "P2P/Consensus & Signers",
+            "path": "kernel/arkhe-chain/src/anchor.rs",
+            "symbol": "PsbtSigner",
+            "symbol_kind": "type",
+        },
+        "SB-107": {
+            "ring": "ring-1",
+            "repo": "arkhe-chain",
+            "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+            "zero_trust_boundary": "P2P/Consensus & Signers",
+            "path": "p2p/services/hyperspace-node/src/handshake.rs",
+            "symbol": "IpConnectionLimiter",
+            "symbol_kind": "type",
+        },
+        "SB-108": {
+            "ring": "ring-5",
+            "repo": "arkhe-chain",
+            "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+            "zero_trust_boundary": "Evidence Plane & WormGraph",
+            "path": "cognition/arkhe-runtime/arkhe_runtime/rvf_rvqs_codec.py",
+            "symbol": "validate_rvf_container",
+            "symbol_kind": "function",
+        },
+        "SB-109": {
+            "ring": "ring-2",
+            "repo": "quadratic-agi",
+            "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+            "zero_trust_boundary": "IPC/Unix Socket & MCP",
+            "path": "arkhe-jules/crates/arkhe-jules-daemon/src/service.rs",
+            "symbol": "handle_reconcile_journal_hold",
+            "symbol_kind": "function",
+        },
+        "SB-110": {
+            "ring": "ring-2",
+            "repo": "quadratic-agi",
+            "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+            "zero_trust_boundary": "RAG & Cognition Boundary",
+            "path": "packages/agi-core/src/agi_core/langgraph_contract.py",
+            "symbol": "triage_nested_payload",
+            "symbol_kind": "function",
+        },
+    }
+
+    # 1. Contrato no manifesto declarativo (SB-103..SB-110)
+    for sb_id, expected in expected_entries.items():
+        actual = boundaries_by_id.get(sb_id)
+        assert actual is not None, (
+            f"Manifesto omitiu a fronteira obrigatória `{sb_id}` ({expected['path']}::{expected['symbol']})."
+        )
+        for field, expected_val in expected.items():
+            assert actual.get(field) == expected_val, (
+                f"{sb_id}.{field} divergente: esperado `{expected_val}`, obtido `{actual.get(field)}`."
+            )
+
+    local_anchors, external_anchors = stride.load_required_surface_anchors(ROOT)
+    expected_local_by_doc: dict[str, list[str]] = {doc: [] for doc in stride.REQUIRED_THREAT_MODELS}
+    expected_external_by_doc: dict[str, list[str]] = {
+        doc: [] for doc in stride.REQUIRED_THREAT_MODELS
+    }
+    for entry in expected_entries.values():
+        ref = f"{entry['path']}::{entry['symbol']}"
+        if entry["repo"] == "arkhe-chain":
+            expected_local_by_doc[entry["surface"]].append(ref)
+        else:
+            expected_external_by_doc[entry["surface"]].append(f"quadratic-agi/{ref}")
+
+    for rel_doc, anchors in expected_local_by_doc.items():
+        missing = set(anchors) - set(local_anchors.get(rel_doc, ()))
+        assert not missing, (
+            f"Manifesto[{rel_doc!r}] omitiu âncoras locais SB-103..SB-110: {sorted(missing)}"
+        )
+    for rel_doc, anchors in expected_external_by_doc.items():
+        missing = set(anchors) - set(external_anchors.get(rel_doc, ()))
+        assert not missing, (
+            f"Manifesto[{rel_doc!r}] omitiu âncoras cross-repo SB-103..SB-110: {sorted(missing)}"
+        )
+
+    # 2. Auditoria STRIDE e Matriz Zero-Trust passam no repositório real
+    assert stride.audit_stride_threat_models(ROOT) == []
+    assert soc.audit_security_boundaries_manifest(ROOT) == []
+    assert soc.audit_zero_trust_matrix(ROOT) == []
+
+    with tempfile.TemporaryDirectory() as tmp:
+        qagi_fixture = _materialize_real_quadratic_agi_fixture(Path(tmp) / "quadratic-agi")
+        assert stride.audit_stride_threat_models(ROOT, quadratic_agi_root=qagi_fixture) == []
+
+    matrix_text = (ROOT / soc.ZERO_TRUST_MATRIX_REL_PATH).read_text(encoding="utf-8")
+    boundary_rows = _extract_zero_trust_matrix_boundary_rows(matrix_text)
+    for sb_id, entry in expected_entries.items():
+        row = boundary_rows.get(entry["zero_trust_boundary"], "")
+        assert entry["symbol"] in row, (
+            f"ZERO-TRUST-PKI-PQC-MATRIX.md (linha `{entry['zero_trust_boundary']}`) "
+            f"deve referenciar `{entry['symbol']}` ({sb_id})."
+        )
+
+    # 3. Negativo fail-closed: remover qualquer âncora local SB-103..SB-108 do threat model falha STRIDE
+    for rel_doc, anchors in expected_local_by_doc.items():
+        for anchor in anchors:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _stage_real_repo_copy(Path(tmp))
+                target_doc = repo / rel_doc
+                text = target_doc.read_text(encoding="utf-8")
+                match = stride.STRIDE_FENCE_RE.search(text)
+                assert match is not None
+                payload = json.loads(match.group(1))
+                for threat in payload["threats"]:
+                    refs = threat.get("mitigation_ref")
+                    if isinstance(refs, list):
+                        remaining = [r for r in refs if r != anchor]
+                        threat["mitigation_ref"] = (
+                            remaining
+                            if remaining
+                            else ["ops/multicloud/scripts/check_stride_threat_models.py"]
+                        )
+                    elif refs == anchor:
+                        threat["mitigation_ref"] = [
+                            "ops/multicloud/scripts/check_stride_threat_models.py"
+                        ]
+                target_doc.write_text(
+                    text[: match.start(1)]
+                    + json.dumps(payload, ensure_ascii=False, indent=2)
+                    + text[match.end(1) :],
+                    encoding="utf-8",
+                )
+                findings = stride.audit_stride_threat_models(repo)
+                assert stride.STRIDE_REQUIRED_SURFACE_MISSING in {f.code for f in findings}, (
+                    f"Remover `{anchor}` de `{rel_doc}` deveria emitir "
+                    f"{stride.STRIDE_REQUIRED_SURFACE_MISSING}, obtido: {findings}"
+                )
+
+    # 4. Negativo fail-closed: remover qualquer âncora externa SB-109..SB-110 de external_refs falha STRIDE
+    for rel_doc, anchors in expected_external_by_doc.items():
+        for anchor in anchors:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _stage_real_repo_copy(Path(tmp))
+                target_doc = repo / rel_doc
+                text = target_doc.read_text(encoding="utf-8")
+                match = stride.STRIDE_FENCE_RE.search(text)
+                assert match is not None
+                payload = json.loads(match.group(1))
+                payload["external_refs"] = [
+                    r for r in payload.get("external_refs", []) if r != anchor
+                ]
+                target_doc.write_text(
+                    text[: match.start(1)]
+                    + json.dumps(payload, ensure_ascii=False, indent=2)
+                    + text[match.end(1) :],
+                    encoding="utf-8",
+                )
+                findings = stride.audit_stride_threat_models(repo)
+                assert stride.STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING in {
+                    f.code for f in findings
+                }, (
+                    f"Remover `{anchor}` de `external_refs` em `{rel_doc}` deveria emitir "
+                    f"{stride.STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING}, obtido: {findings}"
+                )
+
+    # 5. Negativo fail-closed: remover símbolo local ou externo no código/fixture emite STRIDE_SYMBOL_NOT_FOUND
+    for anchors in expected_local_by_doc.values():
+        for anchor in anchors:
+            file_part, symbol = anchor.split("::", 1)
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _stage_real_repo_with_mutated_file(Path(tmp), file_part, symbol)
+                findings = stride.audit_stride_threat_models(repo)
+                assert stride.STRIDE_SYMBOL_NOT_FOUND in {f.code for f in findings}, (
+                    f"Remover símbolo `{symbol}` de `{file_part}` deveria emitir "
+                    f"{stride.STRIDE_SYMBOL_NOT_FOUND}, obtido: {findings}"
+                )
+
+    for anchors in expected_external_by_doc.values():
+        for ext_anchor in anchors:
+            inner_ref = ext_anchor[len("quadratic-agi/") :]
+            file_part, symbol = inner_ref.split("::", 1)
+            with tempfile.TemporaryDirectory() as tmp:
+                qagi_fixture = _materialize_real_quadratic_agi_fixture(Path(tmp) / "quadratic-agi")
+                target_file = qagi_fixture / file_part
+                target_file.write_text(
+                    target_file.read_text(encoding="utf-8").replace(symbol, "removed_symbol"),
+                    encoding="utf-8",
+                )
+                findings = stride.audit_stride_threat_models(ROOT, quadratic_agi_root=qagi_fixture)
+                assert stride.STRIDE_SYMBOL_NOT_FOUND in {f.code for f in findings}, (
+                    f"Remover símbolo `{symbol}` de `{file_part}` deveria emitir "
+                    f"{stride.STRIDE_SYMBOL_NOT_FOUND}, obtido: {findings}"
+                )
 
 
 if __name__ == "__main__":
