@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+from pathlib import PureWindowsPath
 from typing import Any
 from unittest import mock
 
@@ -36,8 +37,10 @@ from .crypto_and_locks_v0616 import (
     AuthorityTrustStore,
     KernelFileLock,
     PrincipalSigner,
+    assert_safe_path_no_symlinks,
     canonical_bytes,
     canonical_json,
+    is_hex64,
     sha256_file,
     sha256_json,
     validate_identifier,
@@ -46,20 +49,70 @@ from .crypto_and_locks_v0616 import (
 from .ledger_v0616 import AnchorAuthorityService, LedgerV0616, register_new_ledger
 
 
+def _manifest_error(reason: V0617ManifestFailureReason, detail: str) -> IntegrityError:
+    return IntegrityError(f"V0617_MANIFEST_{reason.value} ({detail})")
+
+
+def _assert_safe_manifest_path(
+    target: str,
+    *,
+    allowed_root: str | None,
+    label: str,
+    detail: str,
+) -> str:
+    try:
+        return assert_safe_path_no_symlinks(target, allowed_root=allowed_root, label=label)
+    except IntegrityError as exc:
+        msg = str(exc)
+        if "SYMLINK" in msg:
+            raise _manifest_error(
+                V0617ManifestFailureReason.SYMLINK_REJECTED, f"{detail}: {msg}"
+            ) from exc
+        raise _manifest_error(
+            V0617ManifestFailureReason.PATH_TRAVERSAL, f"{detail}: {msg}"
+        ) from exc
+
+
+def _validate_manifest_relative_path(rel_path: str) -> list[str]:
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        raise _manifest_error(V0617ManifestFailureReason.PATH_TRAVERSAL, repr(rel_path))
+    if (
+        os.path.isabs(rel_path)
+        or rel_path.startswith(("/", "\\"))
+        or PureWindowsPath(rel_path).is_absolute()
+        or bool(PureWindowsPath(rel_path).drive)
+    ):
+        raise _manifest_error(V0617ManifestFailureReason.PATH_TRAVERSAL, repr(rel_path))
+    raw_parts = rel_path.replace("\\", "/").split("/")
+    if ".." in raw_parts:
+        raise _manifest_error(V0617ManifestFailureReason.PATH_TRAVERSAL, repr(rel_path))
+    clean_parts = [part for part in raw_parts if part and part != "."]
+    if not clean_parts:
+        raise _manifest_error(V0617ManifestFailureReason.PATH_TRAVERSAL, repr(rel_path))
+    return clean_parts
+
+
 def write_v0617_sha256_manifest(evidence_root: str) -> str:
-    """Gera `MANIFEST.sha256` determinístico para todos os artefatos sob `evidence_root`."""
+    """Gera `MANIFEST.sha256` determinístico para todos os arquivos regulares sob `evidence_root`."""
+    root_abs = _assert_safe_manifest_path(
+        os.path.abspath(evidence_root),
+        allowed_root=None,
+        label="evidence_root",
+        detail=repr(evidence_root),
+    )
     entries: list[str] = []
-    for root, _, files in os.walk(evidence_root):
-        if "__pycache__" in root:
-            continue
+    for root, dirs, files in os.walk(root_abs, followlinks=False):
+        dirs.sort()
         for fn in sorted(files):
-            if fn == "MANIFEST.sha256" or fn.endswith(".lock"):
-                continue
             full = os.path.join(root, fn)
-            rel = os.path.relpath(full, evidence_root).replace("\\", "/")
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            rel = os.path.relpath(full, root_abs).replace("\\", "/")
+            if rel == "MANIFEST.sha256":
+                continue
             entries.append(f"{sha256_file(full)}  {rel}")
     entries.sort(key=lambda line: line.split("  ", 1)[1])
-    mf_path = os.path.join(evidence_root, "MANIFEST.sha256")
+    mf_path = os.path.join(root_abs, "MANIFEST.sha256")
     write_atomic_replace(mf_path, ("\n".join(entries) + "\n").encode("utf-8"))
     return mf_path
 
@@ -80,25 +133,101 @@ def verify_v0617_sha256_manifest(evidence_root: str) -> dict[str, str]:
     e todos os digests são válidos; caso contrário, levanta `IntegrityError` contendo o código
     correspondente de `V0617ManifestFailureReason`.
     """
-    mf_path = os.path.join(evidence_root, "MANIFEST.sha256")
+    if not isinstance(evidence_root, str) or not evidence_root or "\x00" in evidence_root:
+        raise _manifest_error(V0617ManifestFailureReason.PATH_TRAVERSAL, repr(evidence_root))
+
+    root_abs = _assert_safe_manifest_path(
+        os.path.abspath(evidence_root),
+        allowed_root=None,
+        label="evidence_root",
+        detail=repr(evidence_root),
+    )
+    if not os.path.isdir(root_abs):
+        raise _manifest_error(
+            V0617ManifestFailureReason.MISSING_FILE, f"evidence_root={evidence_root!r}"
+        )
+
+    mf_path = _assert_safe_manifest_path(
+        os.path.join(root_abs, "MANIFEST.sha256"),
+        allowed_root=root_abs,
+        label="manifest_path",
+        detail="MANIFEST.sha256",
+    )
     if not os.path.isfile(mf_path):
-        raise IntegrityError("V0617_MANIFEST_MISSING")
-    verified: dict[str, str] = {}
+        raise _manifest_error(V0617ManifestFailureReason.MISSING_FILE, "MANIFEST.sha256")
+
     with open(mf_path, encoding="utf-8") as mf:
-        lines = [line.rstrip("\n") for line in mf if line.strip()]
+        lines = [line.rstrip("\r\n") for line in mf if line.strip()]
     if not lines:
         raise IntegrityError("V0617_MANIFEST_EMPTY")
+
+    verified: dict[str, str] = {}
     for line in lines:
         if "  " not in line:
             raise IntegrityError(f"V0617_MANIFEST_MALFORMED_LINE ({line!r})")
         expected_hex, rel_path = line.split("  ", 1)
-        full_path = os.path.join(evidence_root, rel_path)
-        if not os.path.isfile(full_path):
-            raise IntegrityError(f"V0617_MANIFEST_MISSING_FILE ({rel_path})")
-        actual_hex = sha256_file(full_path)
+        if not is_hex64(expected_hex):
+            raise _manifest_error(
+                V0617ManifestFailureReason.INVALID_SHA256_FORMAT,
+                f"digest={expected_hex!r}, path={rel_path!r}",
+            )
+
+        clean_parts = _validate_manifest_relative_path(rel_path)
+        target = os.path.join(root_abs, *clean_parts)
+        safe_target = _assert_safe_manifest_path(
+            target,
+            allowed_root=root_abs,
+            label=f"manifest_entry:{rel_path}",
+            detail=repr(rel_path),
+        )
+        norm_rel = os.path.relpath(safe_target, root_abs).replace("\\", "/")
+        if norm_rel == "MANIFEST.sha256":
+            raise _manifest_error(
+                V0617ManifestFailureReason.PATH_TRAVERSAL,
+                "manifest_self_reference=MANIFEST.sha256",
+            )
+        if norm_rel in verified:
+            raise _manifest_error(V0617ManifestFailureReason.DUPLICATE_ENTRY, repr(norm_rel))
+        if not os.path.lexists(safe_target):
+            raise _manifest_error(V0617ManifestFailureReason.MISSING_FILE, repr(norm_rel))
+        if os.path.islink(safe_target):
+            raise _manifest_error(V0617ManifestFailureReason.SYMLINK_REJECTED, repr(norm_rel))
+        if not os.path.isfile(safe_target):
+            raise _manifest_error(
+                V0617ManifestFailureReason.MISSING_FILE,
+                f"{norm_rel!r}: not a regular file",
+            )
+        actual_hex = sha256_file(safe_target)
         if actual_hex != expected_hex:
-            raise IntegrityError(f"V0617_MANIFEST_HASH_MISMATCH ({rel_path})")
-        verified[rel_path] = actual_hex
+            raise _manifest_error(V0617ManifestFailureReason.DIGEST_MISMATCH, repr(norm_rel))
+        verified[norm_rel] = actual_hex
+
+    # Correspondência bijetiva estrita contra todos os arquivos regulares sob `evidence_root`
+    # (excluindo apenas o próprio arquivo `MANIFEST.sha256` na raiz).
+    disk_files: set[str] = set()
+    for cur_root, dirs, files in os.walk(root_abs, followlinks=False):
+        for dname in dirs:
+            dpath = os.path.join(cur_root, dname)
+            if os.path.islink(dpath):
+                drel = os.path.relpath(dpath, root_abs).replace("\\", "/")
+                raise _manifest_error(V0617ManifestFailureReason.SYMLINK_REJECTED, repr(drel))
+        for fname in files:
+            fpath = os.path.join(cur_root, fname)
+            frel = os.path.relpath(fpath, root_abs).replace("\\", "/")
+            if os.path.islink(fpath):
+                raise _manifest_error(V0617ManifestFailureReason.SYMLINK_REJECTED, repr(frel))
+            if frel == "MANIFEST.sha256":
+                continue
+            if os.path.isfile(fpath):
+                disk_files.add(frel)
+
+    extra_files = sorted(disk_files - set(verified.keys()))
+    if extra_files:
+        raise _manifest_error(V0617ManifestFailureReason.UNMANIFESTED_EXTRA_FILE, repr(extra_files))
+    missing_files = sorted(set(verified.keys()) - disk_files)
+    if missing_files:
+        raise _manifest_error(V0617ManifestFailureReason.MISSING_FILE, repr(missing_files))
+
     return verified
 
 
