@@ -983,12 +983,16 @@ mod tests {
         assert_rejects_unknown_field(&metadata, "AgentExecutionMetadata");
         assert_rejects_unknown_field(&io_commitments, "AgentIoCommitments");
         assert_rejects_unknown_field(&afir_mmr, "AfirMmrBinding");
+        assert_rejects_unknown_field(&afir_mmr.afir_receipt, "AfirV2Receipt");
+        assert_rejects_unknown_field(&afir_mmr.mmr_inclusion_proof, "InclusionProof");
         assert_rejects_unknown_field(&snark, "SnarkProofEnvelope");
         assert_rejects_unknown_field(&package, "ZkAgentPackage");
         assert_rejects_unknown_field(&pinned_vk, "PinnedVerifyingKey");
         assert_rejects_unknown_field(&trust_policy, "ZkAgentTrustPolicy");
 
-        // Também valida rejeição fail-closed via decodificador binário `decode_zkagent_bytes`.
+        // Também valida rejeição fail-closed via decodificador binário `decode_zkagent_bytes`
+        // no envelope raiz e nos subobjetos aninhados `afir_mmr.afir_receipt` e
+        // `afir_mmr.mmr_inclusion_proof`.
         let mut pkg_json = serde_json::to_value(&package).expect("serializar ZkAgentPackage");
         pkg_json
             .as_object_mut()
@@ -998,6 +1002,34 @@ mod tests {
         wire.extend_from_slice(&serde_json::to_vec(&pkg_json).expect("json bytes"));
         assert!(matches!(
             decode_zkagent_bytes(&wire),
+            Err(ZkAgentError::MalformedEnvelope { .. })
+        ));
+
+        let mut nested_afir_json =
+            serde_json::to_value(&package).expect("serializar ZkAgentPackage");
+        nested_afir_json["afir_mmr"]["afir_receipt"]
+            .as_object_mut()
+            .expect("objeto afir_receipt")
+            .insert("campo_extra_afir_f01".to_string(), serde_json::json!(true));
+        let mut nested_afir_wire = ZKAGENT_MAGIC.to_vec();
+        nested_afir_wire
+            .extend_from_slice(&serde_json::to_vec(&nested_afir_json).expect("json bytes"));
+        assert!(matches!(
+            decode_zkagent_bytes(&nested_afir_wire),
+            Err(ZkAgentError::MalformedEnvelope { .. })
+        ));
+
+        let mut nested_mmr_json =
+            serde_json::to_value(&package).expect("serializar ZkAgentPackage");
+        nested_mmr_json["afir_mmr"]["mmr_inclusion_proof"]
+            .as_object_mut()
+            .expect("objeto mmr_inclusion_proof")
+            .insert("campo_extra_mmr_f01".to_string(), serde_json::json!(true));
+        let mut nested_mmr_wire = ZKAGENT_MAGIC.to_vec();
+        nested_mmr_wire
+            .extend_from_slice(&serde_json::to_vec(&nested_mmr_json).expect("json bytes"));
+        assert!(matches!(
+            decode_zkagent_bytes(&nested_mmr_wire),
             Err(ZkAgentError::MalformedEnvelope { .. })
         ));
     }

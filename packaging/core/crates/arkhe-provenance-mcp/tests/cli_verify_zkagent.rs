@@ -712,4 +712,62 @@ fn cli_verify_zkagent_rejects_mixed_schema_payloads_fail_closed() {
     );
     assert_eq!(verdict["overall"], "FAIL");
     assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
+
+    // 7. Campo extra desconhecido aninhado em `afir_mmr.afir_receipt` (F0.1).
+    let mut wire_extra_afir: Value =
+        serde_json::from_str(golden_json).expect("parse golden wire JSON");
+    wire_extra_afir["afir_mmr"]["afir_receipt"]
+        .as_object_mut()
+        .expect("objeto afir_receipt")
+        .insert("campo_extra_afir_f01".to_string(), Value::Bool(true));
+    let mut magic_wire_extra_afir = ZKAGENT_MAGIC.to_vec();
+    magic_wire_extra_afir
+        .extend_from_slice(&serde_json::to_vec(&wire_extra_afir).expect("serializar"));
+    let magic_wire_extra_afir_path = fx.dir.join("wire_with_extra_afir_field.zkagent");
+    std::fs::write(&magic_wire_extra_afir_path, &magic_wire_extra_afir)
+        .expect("gravar wire com campo extra em afir_receipt");
+
+    let (code, verdict, _) = run_verify_zkagent(&[
+        "--bundle",
+        path_str(&magic_wire_extra_afir_path),
+        "--trust",
+        path_str(&fx.trust_path),
+        "--expect-purpose",
+        GATE0_PURPOSE,
+    ]);
+    assert_eq!(
+        code, 1,
+        "wire com campo extra em afir_mmr.afir_receipt deve ser rejeitado por deny_unknown_fields: {verdict}"
+    );
+    assert_eq!(verdict["overall"], "FAIL");
+    assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
+
+    // 8. Campo extra desconhecido aninhado em `afir_mmr.mmr_inclusion_proof` (F0.1).
+    let mut wire_extra_mmr: Value =
+        serde_json::from_str(golden_json).expect("parse golden wire JSON");
+    wire_extra_mmr["afir_mmr"]["mmr_inclusion_proof"]
+        .as_object_mut()
+        .expect("objeto mmr_inclusion_proof")
+        .insert("campo_extra_mmr_f01".to_string(), Value::Bool(true));
+    let mut magic_wire_extra_mmr = ZKAGENT_MAGIC.to_vec();
+    magic_wire_extra_mmr
+        .extend_from_slice(&serde_json::to_vec(&wire_extra_mmr).expect("serializar"));
+    let magic_wire_extra_mmr_path = fx.dir.join("wire_with_extra_mmr_field.zkagent");
+    std::fs::write(&magic_wire_extra_mmr_path, &magic_wire_extra_mmr)
+        .expect("gravar wire com campo extra em mmr_inclusion_proof");
+
+    let (code, verdict, _) = run_verify_zkagent(&[
+        "--bundle",
+        path_str(&magic_wire_extra_mmr_path),
+        "--trust",
+        path_str(&fx.trust_path),
+        "--expect-purpose",
+        GATE0_PURPOSE,
+    ]);
+    assert_eq!(
+        code, 1,
+        "wire com campo extra em afir_mmr.mmr_inclusion_proof deve ser rejeitado por deny_unknown_fields: {verdict}"
+    );
+    assert_eq!(verdict["overall"], "FAIL");
+    assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
 }
