@@ -2698,3 +2698,351 @@ async fn test_evaluate_promotion_rejects_missing_or_out_of_band_phi_c_and_predat
         expected_constitution_sha
     );
 }
+
+#[tokio::test]
+async fn test_weight_chunk_store_enforces_quotas_and_rejects_content_addressed_and_duplicate_keys()
+{
+    use governance_sidecar::{compute_weights_hash, WeightChunkStore, WeightChunkStoreLimits};
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    // 1. Rejeição da variante removida `WeightPayload::ContentAddressed` na desserialização estrita.
+    let content_addressed_json = br#"{"kind":"content_addressed","path":"/etc/passwd","expected_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
+    assert!(
+        arkhe_core::from_strict_json_slice::<WeightPayload>(content_addressed_json).is_err(),
+        "WeightPayload::ContentAddressed deve ser rejeitado após remoção"
+    );
+
+    // 2. `#[serde(deny_unknown_fields)]` em TensorData, WeightPayload e ReferenceProbePayload.
+    assert!(
+        arkhe_core::from_strict_json_slice::<TensorData>(
+            br#"{"shape":[2],"data":[1.0,2.0],"unknown_field":true}"#
+        )
+        .is_err(),
+        "TensorData deve rejeitar campos desconhecidos"
+    );
+    assert!(
+        arkhe_core::from_strict_json_slice::<WeightPayload>(
+            br#"{"kind":"inline","tensors":{},"unknown_field":1}"#
+        )
+        .is_err(),
+        "WeightPayload::Inline deve rejeitar campos desconhecidos"
+    );
+    assert!(
+        arkhe_core::from_strict_json_slice::<WeightPayload>(
+            br#"{"kind":"chunked","upload_id":"u1","unknown_field":1}"#
+        )
+        .is_err(),
+        "WeightPayload::Chunked deve rejeitar campos desconhecidos"
+    );
+    assert!(
+        arkhe_core::from_strict_json_slice::<ReferenceProbePayload>(
+            br#"{"baseline_scores":[0.9],"candidate_scores":[0.9],"unknown_field":1}"#
+        )
+        .is_err(),
+        "ReferenceProbePayload deve rejeitar campos desconhecidos"
+    );
+
+    // 3. Cotas em WeightChunkStore: max_chunks_per_upload, max_bytes_per_upload,
+    //    max_concurrent_uploads e max_total_bytes.
+    let mut store = WeightChunkStore::with_limits(WeightChunkStoreLimits {
+        max_concurrent_uploads: 2,
+        max_chunks_per_upload: 2,
+        max_bytes_per_upload: 64,
+        max_total_bytes: 96,
+        upload_ttl: Duration::from_secs(60),
+    });
+    let sha_of = |raw: &[u8]| hex::encode(Sha256::digest(raw));
+
+    // 3a. Excesso de total_chunks (> 2) deve ser rejeitado sem registrar upload.
+    let small_payload = br#"{"w":{"shape":[1],"data":[1.0]}}"#;
+    let err_chunks = store.ingest_chunk(
+        "too-many-chunks",
+        0,
+        3,
+        &hex::encode(small_payload),
+        &sha_of(small_payload),
+    );
+    assert!(
+        err_chunks.is_err(),
+        "ingest_chunk deve rejeitar total_chunks acima de max_chunks_per_upload"
+    );
+    assert_eq!(store.active_uploads(), 0);
+    assert_eq!(store.total_buffered_bytes(), 0);
+
+    // 3b. Excesso de bytes por upload (> 64) deve ser rejeitado sem mutar contadores.
+    let oversized_chunk = vec![b'a'; 65];
+    let err_bytes = store.ingest_chunk(
+        "too-large-single",
+        0,
+        1,
+        &hex::encode(&oversized_chunk),
+        &sha_of(&oversized_chunk),
+    );
+    assert!(
+        err_bytes.is_err(),
+        "ingest_chunk deve rejeitar upload acima de max_bytes_per_upload"
+    );
+    assert_eq!(store.active_uploads(), 0);
+    assert_eq!(store.total_buffered_bytes(), 0);
+
+    // 3c. Excesso de bytes globais (> 96) somando múltiplos uploads.
+    let chunk_50 = vec![b'x'; 50];
+    assert!(store
+        .ingest_chunk(
+            "u-global-1",
+            0,
+            2,
+            &hex::encode(&chunk_50),
+            &sha_of(&chunk_50)
+        )
+        .is_ok());
+    assert_eq!(store.total_buffered_bytes(), 50);
+    let err_total = store.ingest_chunk(
+        "u-global-2",
+        0,
+        2,
+        &hex::encode(&chunk_50),
+        &sha_of(&chunk_50),
+    );
+    assert!(
+        err_total.is_err(),
+        "ingest_chunk deve rejeitar estouro de max_total_bytes"
+    );
+    assert_eq!(store.active_uploads(), 1);
+    assert_eq!(store.total_buffered_bytes(), 50);
+
+    // 3d. Excesso de uploads simultâneos (> 2).
+    let chunk_10 = vec![b'y'; 10];
+    assert!(store
+        .ingest_chunk(
+            "u-slot-2",
+            0,
+            2,
+            &hex::encode(&chunk_10),
+            &sha_of(&chunk_10)
+        )
+        .is_ok());
+    assert_eq!(store.active_uploads(), 2);
+    let err_concurrent = store.ingest_chunk(
+        "u-slot-3",
+        0,
+        1,
+        &hex::encode(&chunk_10),
+        &sha_of(&chunk_10),
+    );
+    assert!(
+        err_concurrent.is_err(),
+        "ingest_chunk deve rejeitar uploads acima de max_concurrent_uploads"
+    );
+    assert_eq!(store.active_uploads(), 2);
+
+    // 4. Expiração por TTL em assemble_tensors e liberação automática de slot em ingest_chunk.
+    let mut ttl_store = WeightChunkStore::with_limits(WeightChunkStoreLimits {
+        max_concurrent_uploads: 1,
+        max_chunks_per_upload: 4,
+        max_bytes_per_upload: 1024,
+        max_total_bytes: 1024,
+        upload_ttl: Duration::from_millis(30),
+    });
+    assert!(ttl_store
+        .ingest_chunk(
+            "u-expiring-assemble",
+            0,
+            1,
+            &hex::encode(small_payload),
+            &sha_of(small_payload),
+        )
+        .unwrap());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        ttl_store.assemble_tensors("u-expiring-assemble").is_err(),
+        "assemble_tensors deve rejeitar upload expirado pelo TTL"
+    );
+    assert_eq!(ttl_store.active_uploads(), 0);
+    assert_eq!(ttl_store.total_buffered_bytes(), 0);
+
+    assert!(ttl_store
+        .ingest_chunk(
+            "u-expiring-slot",
+            0,
+            2,
+            &hex::encode(small_payload),
+            &sha_of(small_payload),
+        )
+        .is_ok());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        ttl_store
+            .ingest_chunk(
+                "u-fresh-after-ttl",
+                0,
+                1,
+                &hex::encode(small_payload),
+                &sha_of(small_payload),
+            )
+            .unwrap(),
+        "upload expirado deve ser purgado automaticamente liberando slot em ingest_chunk"
+    );
+    let assembled_ok = ttl_store.assemble_tensors("u-fresh-after-ttl").unwrap();
+    assert_eq!(assembled_ok["w"].data, vec![1.0]);
+    assert_eq!(ttl_store.total_buffered_bytes(), 0);
+
+    // 5. Rejeição de chaves JSON duplicadas e campos desconhecidos em `assemble_tensors`
+    //    via `arkhe_core::from_strict_json_slice`.
+    let mut strict_store = WeightChunkStore::default();
+    let dup_key_json =
+        br#"{"w":{"shape":[2],"data":[1.0,2.0]},"w":{"shape":[2],"data":[9.0,9.0]}}"#;
+    assert!(strict_store
+        .ingest_chunk(
+            "u-dup-keys",
+            0,
+            1,
+            &hex::encode(dup_key_json),
+            &sha_of(dup_key_json),
+        )
+        .unwrap());
+    assert!(
+        strict_store.assemble_tensors("u-dup-keys").is_err(),
+        "assemble_tensors deve rejeitar chaves JSON duplicadas via from_strict_json_slice"
+    );
+
+    let unknown_field_json = br#"{"w":{"shape":[2],"data":[1.0,2.0],"injected":true}}"#;
+    assert!(strict_store
+        .ingest_chunk(
+            "u-unknown-field",
+            0,
+            1,
+            &hex::encode(unknown_field_json),
+            &sha_of(unknown_field_json),
+        )
+        .unwrap());
+    assert!(
+        strict_store.assemble_tensors("u-unknown-field").is_err(),
+        "assemble_tensors deve rejeitar campos desconhecidos em TensorData"
+    );
+
+    // 6. Validação ponta-a-ponta via IPC real (SidecarServer + UnixStream/SidecarIpcClient):
+    //    (a) quadro bruto com `content_addressed` é rejeitado;
+    //    (b) upload fragmentado com chave JSON duplicada falha fechado em EvaluatePromotion.
+    let (engine, _, _, _, _) = build_test_engine();
+    let sock_path = std::env::temp_dir().join(format!(
+        "arkhe_sidecar_chunk_quota_{}_{}.sock",
+        std::process::id(),
+        current_unix_timestamp()
+    ));
+    let server = SidecarServer::bind(&sock_path, engine).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        let _ = server.serve(shutdown_rx).await;
+    });
+
+    // 6a. Raw IPC request tentando usar `kind: "content_addressed"`.
+    let mut stream = UnixStream::connect(&sock_path).await.unwrap();
+    let raw_content_addressed_req = serde_json::json!({
+        "type": "evaluate_promotion",
+        "request": {
+            "runtime_id": "arkhe-runtime-ipc",
+            "proposal_id": "prop-content-addressed",
+            "target_scope": "lifelong_projector.encoder",
+            "model_hash_before": "0000000000000000000000000000000000000000000000000000000000000000",
+            "weights_before": {
+                "kind": "content_addressed",
+                "path": "/etc/passwd",
+                "expected_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "weights_after": {
+                "kind": "inline",
+                "tensors": { "w": { "shape": [2], "data": [1.0, 2.0] } }
+            },
+            "phi_c": 0.85,
+            "declared_effect": "run_tests"
+        }
+    });
+    let mut wire = serde_json::to_string(&raw_content_addressed_req).unwrap();
+    wire.push('\n');
+    stream.write_all(wire.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).await.unwrap();
+    let raw_resp: IpcResponse =
+        arkhe_core::from_strict_json_slice(resp_line.trim().as_bytes()).unwrap();
+    assert!(
+        matches!(raw_resp, IpcResponse::Error { .. }),
+        "IPC deve rejeitar payload content_addressed com IpcResponse::Error, obtido {raw_resp:?}"
+    );
+
+    // 6b. Upload fragmentado com chaves JSON duplicadas deve ser rejeitado em EvaluatePromotion.
+    let client = SidecarIpcClient::new(&sock_path);
+    let valid_bundle = make_valid_evidence_bundle();
+    let mut base_tensors = BTreeMap::new();
+    base_tensors.insert(
+        "w".to_string(),
+        TensorData {
+            shape: vec![2],
+            data: vec![1.0, 2.0],
+        },
+    );
+    let base_hash = compute_weights_hash(&base_tensors).unwrap();
+    let upload_resp = client
+        .send(&IpcRequest::UploadWeightChunk {
+            upload_id: "ipc-dup-after".to_string(),
+            chunk_index: 0,
+            total_chunks: 1,
+            chunk_hex: hex::encode(dup_key_json),
+            expected_sha256: sha_of(dup_key_json),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        upload_resp,
+        IpcResponse::WeightChunkAccepted { complete: true, .. }
+    ));
+
+    let dup_eval_resp = client
+        .send(&IpcRequest::EvaluatePromotion {
+            request: Box::new(PromotionRequest {
+                runtime_id: "arkhe-runtime-ipc".to_string(),
+                proposal_id: "prop-dup-chunk".to_string(),
+                target_scope: "lifelong_projector.encoder".to_string(),
+                model_hash_before: base_hash,
+                weights_before: WeightPayload::Inline {
+                    tensors: base_tensors,
+                },
+                weights_after: WeightPayload::Chunked {
+                    upload_id: "ipc-dup-after".to_string(),
+                },
+                declared_delta_norm: None,
+                evidence_bundle: Some(valid_bundle),
+                constitutional_update: None,
+                reference_probes: Some(ReferenceProbePayload {
+                    baseline_scores: vec![0.85],
+                    candidate_scores: vec![0.85],
+                }),
+                profile: None,
+                constraint_outcomes: None,
+                phi_c: Some(0.85),
+                declared_effect: Some("run_tests".to_string()),
+            }),
+        })
+        .await
+        .unwrap();
+    match dup_eval_resp {
+        IpcResponse::PromotionEvaluated { lease, .. } => {
+            assert!(
+                !lease.decision.allowed,
+                "EvaluatePromotion não pode autorizar upload chunked com chaves JSON duplicadas"
+            );
+            assert_eq!(lease.decision.action, GateAction::Rollback);
+        }
+        IpcResponse::Error { .. } => {}
+        other => panic!("Esperada rejeição fail-closed para chaves duplicadas, obtido {other:?}"),
+    }
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let _ = std::fs::remove_file(&sock_path);
+}
