@@ -136,6 +136,10 @@ ALLOWED_PASSPORT_IDENTITY_KEYS: frozenset[str] = frozenset(
         "is_open_weight",
         "allowed_interface",
         "expressivity_class",
+        "uses_external_tools",
+        "uses_external_memory",
+        "uses_explicit_state_scratchpad",
+        "external_capabilities",
     }
 )
 
@@ -356,6 +360,10 @@ class PassportIdentity:
     is_open_weight: bool
     allowed_interface: str
     expressivity_class: str
+    uses_external_tools: bool = False
+    uses_external_memory: bool = False
+    uses_explicit_state_scratchpad: bool = False
+    external_capabilities: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -753,6 +761,12 @@ def parse_model_passport_dict(data: Mapping[str, Any]) -> ModelPassport:
             "identity.parent_ids deve ser lista/tupla de strings.",
             reason="invalid_parent_ids",
         )
+    raw_ext_caps = raw_identity.get("external_capabilities", ())
+    if isinstance(raw_ext_caps, (str, bytes)) or not isinstance(raw_ext_caps, Sequence):
+        raise ModelPassportValidationError(
+            "identity.external_capabilities deve ser lista/tupla de strings.",
+            reason="invalid_external_capabilities",
+        )
     identity = PassportIdentity(
         model_id=raw_identity.get("model_id", ""),
         model_version=raw_identity.get("model_version", ""),
@@ -762,6 +776,10 @@ def parse_model_passport_dict(data: Mapping[str, Any]) -> ModelPassport:
         is_open_weight=raw_identity.get("is_open_weight", False),
         allowed_interface=raw_identity.get("allowed_interface", ""),
         expressivity_class=raw_identity.get("expressivity_class", ""),
+        uses_external_tools=raw_identity.get("uses_external_tools", False),
+        uses_external_memory=raw_identity.get("uses_external_memory", False),
+        uses_explicit_state_scratchpad=raw_identity.get("uses_explicit_state_scratchpad", False),
+        external_capabilities=tuple(raw_ext_caps),
     )
 
     raw_weights = data["weights"]
@@ -955,11 +973,17 @@ def model_passport_to_canonical_dict(passport: ModelPassport) -> dict[str, Any]:
             "expressivity_class": parse_expressivity_class(
                 validated.identity.expressivity_class, required=True
             ).value,
+            "external_capabilities": sorted(
+                {cap.strip().lower() for cap in validated.identity.external_capabilities}
+            ),
             "is_open_weight": validated.identity.is_open_weight,
             "model_id": validated.identity.model_id.strip(),
             "model_version": validated.identity.model_version.strip(),
             "parent_ids": [pid.strip() for pid in validated.identity.parent_ids],
             "scale_tier": validated.identity.scale_tier.strip(),
+            "uses_explicit_state_scratchpad": validated.identity.uses_explicit_state_scratchpad,
+            "uses_external_memory": validated.identity.uses_external_memory,
+            "uses_external_tools": validated.identity.uses_external_tools,
         },
         "lifecycle_stage": stage.value,
         "passport_id": validated.passport_id.strip(),
