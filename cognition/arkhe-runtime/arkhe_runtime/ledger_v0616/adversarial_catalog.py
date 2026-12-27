@@ -14,6 +14,12 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from .adversarial_catalog_specs import (
+    _DOMAIN_RANGES as _SPECS_DOMAIN_RANGES,
+)
+from .adversarial_catalog_specs import (
+    _EXPLICIT_CASE_SPECS as _SPECS_EXPLICIT_CASE_SPECS,
+)
 from .contracts import POLICY_VERSION, IntegrityError
 from .crypto_and_locks_v0616 import is_hex64, is_nonneg_int, sha256_json
 
@@ -302,7 +308,7 @@ class AdversarialCoverageReport:
 # Definição canônica do catálogo completo T-001..T-115 (estado inicial NOT_STARTED)
 # ---------------------------------------------------------------------------
 
-_DOMAIN_RANGES: tuple[tuple[int, int, str, str], ...] = (
+_DOMAIN_RANGES: tuple[tuple[int, int, str, str], ...] = _SPECS_DOMAIN_RANGES or (
     (1, 15, "CRYPTO_IDENTITY_TRUST_STORE", "Ed25519 por principal e imutabilidade do trust store"),
     (16, 30, "STRICT_JSON_SCHEMA_DOS", "JSON estrito F0.1, limites anti-DoS e schema fechado"),
     (31, 45, "PATH_PROVENANCE_KERNEL_LOCKS", "Anti-symlink, allowed_root e travas de kernel"),
@@ -317,7 +323,7 @@ _DOMAIN_RANGES: tuple[tuple[int, int, str, str], ...] = (
     ),
 )
 
-_EXPLICIT_CASE_SPECS: dict[str, tuple[str, str]] = {
+_EXPLICIT_CASE_SPECS: dict[str, tuple[str, str]] = _SPECS_EXPLICIT_CASE_SPECS or {
     "T-001": (
         "Rejeição fail-closed de assinatura Ed25519 forjada ou principal não registrado (rogue)",
         "I-5: verificação Ed25519 somente por chaves públicas registradas",
