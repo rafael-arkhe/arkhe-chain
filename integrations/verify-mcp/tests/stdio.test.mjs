@@ -29,5 +29,7 @@ test("real MCP stdio tool delegates to WASM and rejects malformed payloads", {ti
     const vp=unified.akg_mmr_v2.valid_proof;
     const valid=await client.callTool({name:"verify_mmr",arguments:{profile:vp.profile,leafHex:vp.leaf_hex,leafIndex:vp.leaf_index,totalLeaves:vp.total_leaves,expectedRootHex:unified.akg_mmr_v2.root_hex,hashes:vp.hashes_hex,directions:vp.directions}});
     const verified=JSON.parse(valid.content[0].text);assert.equal(verified.schema,"arkhe-mmr-inclusion-result/v2");assert.equal(verified.status,"PROOF_VALID");assert.equal(verified.checkpointAuthentication,"NOT_PERFORMED");
+    const sidecarRejected=await client.callTool({name:"verify_c2pa_claim_signature",arguments:{sidecarBinaryPath:"/bin/echo",assetBase64:"AAAA",assetMimeType:"image/png",trustAnchorsPem:"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----"}});
+    assert.equal(sidecarRejected.isError,true);
   } finally {await client.close();}
 });
