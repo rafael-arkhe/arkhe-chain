@@ -89,6 +89,7 @@ impl Error {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Receipt {
     pub policy_id: [u8; 16],
     pub source_fp: [u8; 32],

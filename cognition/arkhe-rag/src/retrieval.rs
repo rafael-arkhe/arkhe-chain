@@ -1007,28 +1007,37 @@ impl Reranker for CalibratedScoreReranker {
         if hits.is_empty() {
             return Ok(Vec::new());
         }
+        let mut hit_docs: Vec<&Document> = Vec::with_capacity(hits.len());
+        let mut max_rrf = 0.0_f64;
         for hit in &hits {
             if !hit.score.is_finite() {
                 return Err("reranker received non-finite score".into());
             }
-            if index.document(&hit.id).is_none() {
-                return Err("reranker received unknown document".into());
-            }
+            let document = index
+                .document(&hit.id)
+                .ok_or("reranker received unknown document")?;
+            hit_docs.push(document);
+            max_rrf = max_rrf.max(hit.score);
         }
 
         let query_tokens = tokenize(query);
+        let mut query_unique: Vec<&str> = query_tokens.iter().map(String::as_str).collect();
+        query_unique.sort_unstable();
+        query_unique.dedup();
+
         let doc_count = index.doc_count() as f64;
+        let term_idf = |term: &str| -> f64 {
+            let df = index.term_df(term) as f64;
+            (1.0 + (doc_count - df + 0.5).max(0.0) / (df + 0.5)).ln()
+        };
+
         let mut query_term_map: HashMap<&str, (usize, f64)> =
-            HashMap::with_capacity(query_tokens.len());
+            HashMap::with_capacity(query_unique.len());
         let mut total_query_idf = 0.0_f64;
-        for token in &query_tokens {
-            if !query_term_map.contains_key(token.as_str()) {
-                let idx = query_term_map.len();
-                let df = index.term_df(token.as_str()) as f64;
-                let idf = (1.0 + (doc_count - df + 0.5).max(0.0) / (df + 0.5)).ln();
-                query_term_map.insert(token.as_str(), (idx, idf));
-                total_query_idf += idf;
-            }
+        for (idx, &term) in query_unique.iter().enumerate() {
+            let idf = term_idf(term);
+            total_query_idf += idf;
+            query_term_map.insert(term, (idx, idf));
         }
 
         let mut query_bigram_map: HashMap<(usize, usize), usize> =
@@ -1044,21 +1053,16 @@ impl Reranker for CalibratedScoreReranker {
 
         let query_unique_len = query_term_map.len();
         let query_bigrams_len = query_bigram_map.len();
-        let max_rrf = hits.iter().map(|h| h.score).fold(0.0_f64, f64::max);
 
         let mut token_buf = String::with_capacity(64);
         let mut seen_q_terms = vec![0u32; query_unique_len];
+        let mut matched_terms: Vec<(usize, f64)> = Vec::with_capacity(query_unique_len);
         let mut seen_q_bigrams = vec![0u32; query_bigrams_len];
         let mut generation: u32 = 0;
 
         let mut scored: Vec<(Hit, f64)> = Vec::with_capacity(hits.len());
-        for hit in hits {
-            let document = index
-                .document(&hit.id)
-                .ok_or("reranker received unknown document")?;
-
-            let mut matched_idf_sum = 0.0_f64;
-            let mut matched_unique_terms: usize = 0;
+        for (hit, document) in hits.into_iter().zip(hit_docs) {
+            matched_terms.clear();
             let mut matched_bigrams: usize = 0;
             let mut total_tokens: usize = 0;
 
@@ -1098,8 +1102,7 @@ impl Reranker for CalibratedScoreReranker {
                     let cur_q_idx = if let Some(&(q_idx, idf)) = query_term_map.get(token) {
                         if seen_q_terms[q_idx] != generation {
                             seen_q_terms[q_idx] = generation;
-                            matched_idf_sum += idf;
-                            matched_unique_terms += 1;
+                            matched_terms.push((q_idx, idf));
                         }
                         if let Some(prev_idx) = prev_q_idx {
                             if let Some(&bi_idx) = query_bigram_map.get(&(prev_idx, q_idx)) {
@@ -1118,7 +1121,9 @@ impl Reranker for CalibratedScoreReranker {
             }
 
             let idf_coverage = if total_query_idf > 0.0 {
-                (matched_idf_sum / total_query_idf).clamp(0.0, 1.0)
+                matched_terms.sort_unstable_by_key(|&(idx, _)| idx);
+                let matched_idf: f64 = matched_terms.iter().map(|&(_, idf)| idf).sum();
+                (matched_idf / total_query_idf).clamp(0.0, 1.0)
             } else {
                 0.0
             };
@@ -1131,9 +1136,9 @@ impl Reranker for CalibratedScoreReranker {
 
             let doc_unique_len = index.doc_unique_term_count(&hit.id).unwrap_or(total_tokens);
             let lexical_density = if query_unique_len > 0 && doc_unique_len > 0 {
-                (matched_unique_terms as f64
-                    / ((query_unique_len as f64) * (doc_unique_len as f64)).sqrt())
-                .clamp(0.0, 1.0)
+                let overlap = matched_terms.len() as f64;
+                (overlap / ((query_unique_len as f64) * (doc_unique_len as f64)).sqrt())
+                    .clamp(0.0, 1.0)
             } else {
                 0.0
             };
