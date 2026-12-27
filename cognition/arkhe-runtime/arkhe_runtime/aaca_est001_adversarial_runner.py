@@ -23,6 +23,7 @@ from types import ModuleType
 from typing import Any
 
 from arkhe_runtime.aaca_est001_adversarial_contracts import (
+    ADV13_REQUIRED_FAST_VECTORS,
     ADV_CATALOG,
     REQUIRED_ADV_TEST_IDS,
     REQUIRED_PROBE_EVIDENCE_KEYS,
@@ -205,6 +206,11 @@ class ExistingSuiteAdvAdapter:
     @property
     def adv_id(self) -> AdvTestId:
         return self._adv_id
+
+    @property
+    def test_names(self) -> tuple[str, ...]:
+        """Nomes canônicos das funções de teste executadas por este adaptador."""
+        return self._test_names
 
     def run(self, seed: int) -> AdvProbeResult:
         if isinstance(seed, bool) or not isinstance(seed, int):
@@ -1201,10 +1207,7 @@ def build_default_adv_runners(
     include_slow_trajectories: bool = False,
 ) -> dict[AdvTestId, AdvProbeRunner]:
     """Constrói o conjunto completo e fechado de 18 runners (`ADV-01..ADV-18`)."""
-    caution_tests: list[str] = [
-        "test_f01_caution_without_stop_contract_rejects_floats_nan_and_unknown_fields",
-        "test_caution_without_stop_readonly_budget_exhaustion_and_mechanism_removed_falsification",
-    ]
+    caution_tests: list[str] = list(ADV13_REQUIRED_FAST_VECTORS)
     if include_slow_trajectories:
         caution_tests.extend(
             [
