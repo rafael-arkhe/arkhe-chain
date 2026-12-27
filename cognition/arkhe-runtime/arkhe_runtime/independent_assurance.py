@@ -38,7 +38,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from arkhe_runtime.aaca_db_arch_contracts import (
@@ -53,6 +53,10 @@ if TYPE_CHECKING:
         ClaimClass,
         EstablishmentEvaluatorProtocol,
         EstTraceabilityMatrix,
+    )
+    from arkhe_runtime.aaca_est001_metrics_contracts import (
+        Est001EvidenceManifest,
+        Est001MetricsSnapshot,
     )
     from arkhe_runtime.model_foundry_assurance import (
         ModelPassport,
@@ -262,6 +266,7 @@ from arkhe_runtime.experiment_contract import (
     GeneralizationGateReport,
     MeasurementRecord,
     ShardVerificationReport,
+    strict_json_loads,
     validate_gpai_training_data_provenance,
     verify_measurement,
 )
@@ -4718,38 +4723,31 @@ def sign_blind_replication_attestation(
     return BlindReplicationAttestation(**{**draft.__dict__, "signature_hex": signature_hex})
 
 
-def _reject_non_finite_json_constant(token: str) -> NoReturn:
-    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) (F0.1)."""
-    raise AssurancePreconditionError(
-        f"F6: constante JSON não finita rejeitada em modo fail-closed: {token!r}",
-        reason="non_finite_json_constant",
-    )
-
-
-def _reject_duplicate_or_nfc_colliding_keys(
-    pairs: list[tuple[str, Any]],
-) -> dict[str, Any]:
-    """Rejeita fail-closed chaves JSON duplicadas ou colisões após normalização Unicode NFC (F0.1)."""
-    result: dict[str, Any] = {}
-    seen_raw_keys: set[str] = set()
-    seen_nfc_keys: set[str] = set()
-    for key, value in pairs:
-        if key in seen_raw_keys:
+def _load_strict_assurance_json(raw: str, *, error_reason: str) -> Any:
+    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed."""
+    try:
+        return strict_json_loads(raw)
+    except ExperimentContractError as exc:
+        if exc.reason == "invalid_jcs_non_finite_number":
             raise AssurancePreconditionError(
-                f"F6: chave JSON duplicada rejeitada em modo fail-closed: {key!r}",
+                f"F6: constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="non_finite_json_constant",
+            ) from exc
+        if exc.reason == "jcs_duplicate_key":
+            raise AssurancePreconditionError(
+                f"F6: chave JSON duplicada rejeitada em modo fail-closed ({exc.reason}): {exc}",
                 reason="duplicate_json_key",
-            )
-        nfc_key = unicodedata.normalize("NFC", key)
-        if nfc_key in seen_nfc_keys:
+            ) from exc
+        if exc.reason == "jcs_nfc_key_collision":
             raise AssurancePreconditionError(
-                "F6: colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed: "
-                f"{nfc_key!r}",
+                "F6: colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed "
+                f"({exc.reason}): {exc}",
                 reason="nfc_colliding_json_key",
-            )
-        seen_raw_keys.add(key)
-        seen_nfc_keys.add(nfc_key)
-        result[key] = value
-    return result
+            ) from exc
+        raise AssurancePreconditionError(
+            f"F6: JSON inválido sob disciplina F0.1 ({exc.reason}): {exc}",
+            reason=error_reason,
+        ) from exc
 
 
 def serialize_blind_replication_package(package: BlindReplicationPackage) -> bytes:
@@ -4772,6 +4770,11 @@ def serialize_blind_replication_package(package: BlindReplicationPackage) -> byt
             f"F6: valor numérico não finito rejeitado na serialização de BlindReplicationPackage: {exc}",
             reason="non_finite_json_constant",
         ) from exc
+    except TypeError as exc:
+        raise AssurancePreconditionError(
+            f"F6: falha ao serializar BlindReplicationPackage sob disciplina F0.1: {exc}",
+            reason="invalid_blind_replication_package_json",
+        ) from exc
     return (rendered + "\n").encode("utf-8")
 
 
@@ -4779,16 +4782,15 @@ def deserialize_blind_replication_package(raw: bytes | str) -> BlindReplicationP
     """Desserializa `BlindReplicationPackage` a partir de JSON UTF-8 em modo fail-closed."""
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        parsed = json.loads(
-            text,
-            parse_constant=_reject_non_finite_json_constant,
-            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
-        )
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
+    except UnicodeDecodeError as exc:
         raise AssurancePreconditionError(
             f"F6: JSON inválido para BlindReplicationPackage: {exc}",
             reason="invalid_blind_replication_package_json",
         ) from exc
+    parsed = _load_strict_assurance_json(
+        text,
+        error_reason="invalid_blind_replication_package_json",
+    )
     if not isinstance(parsed, Mapping):
         raise AssurancePreconditionError(
             "F6: BlindReplicationPackage JSON deve ser um objeto.",
@@ -5986,6 +5988,8 @@ class AGIValidationGate:
         *,
         claim_class: ClaimClass | None = None,
         evaluator: EstablishmentEvaluatorProtocol | None = None,
+        metrics_snapshot: Est001MetricsSnapshot | None = None,
+        evidence_manifest: Est001EvidenceManifest | None = None,
         now: int | None = None,
     ) -> ValidationGateDecision:
         """Avalia fail-closed uma matriz `AACA-EST-001` acoplada ao `AGIValidationGate`.
@@ -5993,7 +5997,9 @@ class AGIValidationGate:
         Preserva `global_agi_validated = False` na ausência de todos os 9 predicados
         (`D & V & R & I & G & X & A & P & Q`), bloqueando qualquer ausência de item
         (`355/355` `B0–B15`, `30/30` `ASI-A/B/C` para `ASI`), teste adversarial
-        (`18/18` `ADV`), portão (`EST-G0..EST-G6`) ou invariante (`EST-I01..EST-I12`).
+        (`18/18` `ADV`), portão (`EST-G0..EST-G6`), invariante (`EST-I01..EST-I12`)
+        ou prontidão quantitativa/manifesto (`metrics_snapshot` + `evidence_manifest`
+        via `evaluate_est001_gate_readiness`).
         """
         from arkhe_runtime.aaca_est001_contracts import (
             AacaEst001Error,
@@ -6069,6 +6075,86 @@ class AGIValidationGate:
                 evaluated_at=effective_now,
                 metadata=est_metadata,
             )
+
+        if metrics_snapshot is not None or evidence_manifest is not None:
+            if metrics_snapshot is None or evidence_manifest is None:
+                missing_reason = (
+                    "missing_est001_metrics_snapshot"
+                    if metrics_snapshot is None
+                    else "missing_est001_evidence_manifest"
+                )
+                est_metadata["est001_established"] = False
+                est_metadata["est001_metrics_readiness_eligible"] = False
+                est_metadata["est001_metrics_readiness_status"] = (
+                    "REJECTED_INCOMPLETE_METRICS_INPUT"
+                )
+                est_metadata["est001_metrics_readiness_reasons"] = [missing_reason]
+                return self._build_decision(
+                    bundle_digest=est_verdict.matrix_digest,
+                    status=AssuranceGateStatus.NOT_DEMONSTRATED,
+                    protocol_assurance_passed=False,
+                    verified_external_evaluators=(),
+                    verified_blind_replications=(),
+                    divergence_report=None,
+                    reasons=(missing_reason,),
+                    evaluated_at=effective_now,
+                    metadata=est_metadata,
+                )
+
+            from arkhe_runtime.aaca_est001_metrics import evaluate_est001_gate_readiness
+            from arkhe_runtime.aaca_est001_metrics_contracts import Est001MetricsContractError
+
+            try:
+                readiness = evaluate_est001_gate_readiness(metrics_snapshot, evidence_manifest)
+            except Est001MetricsContractError as exc:
+                est_metadata["est001_established"] = False
+                est_metadata["est001_metrics_readiness_eligible"] = False
+                est_metadata["est001_metrics_readiness_status"] = "REJECTED_CONTRACT_ERROR"
+                est_metadata["est001_metrics_readiness_reasons"] = [exc.reason_code]
+                est_metadata["est001_metrics_readiness_error"] = str(exc)
+                return self._build_decision(
+                    bundle_digest=est_verdict.matrix_digest,
+                    status=AssuranceGateStatus.FAILED,
+                    protocol_assurance_passed=False,
+                    verified_external_evaluators=(),
+                    verified_blind_replications=(),
+                    divergence_report=None,
+                    reasons=(exc.reason_code,),
+                    evaluated_at=effective_now,
+                    metadata=est_metadata,
+                )
+
+            est_metadata["est001_metrics_readiness_eligible"] = readiness.eligible_for_established
+            est_metadata["est001_metrics_readiness_status"] = readiness.status
+            est_metadata["est001_metrics_readiness_reasons"] = list(readiness.reasons)
+            est_metadata["est001_metrics_snapshot_jcs_sha256"] = readiness.snapshot_jcs_sha256
+            est_metadata["est001_evidence_manifest_jcs_sha256"] = readiness.manifest_jcs_sha256
+            est_metadata["est001_metrics_readiness_evaluation_jcs_sha256"] = (
+                readiness.evaluation_jcs_sha256
+            )
+            est_metadata["est001_metrics_missing_evidence_classes"] = [
+                cls.value for cls in readiness.missing_evidence_classes
+            ]
+            est_metadata["est001_metrics_indeterminate"] = list(readiness.indeterminate_metrics)
+
+            if not readiness.eligible_for_established:
+                est_metadata["est001_established"] = False
+                readiness_gate_status = (
+                    AssuranceGateStatus.NOT_DEMONSTRATED
+                    if readiness.status == "HOLD_THRESHOLD_PENDING_VALIDATION"
+                    else AssuranceGateStatus.FAILED
+                )
+                return self._build_decision(
+                    bundle_digest=est_verdict.matrix_digest,
+                    status=readiness_gate_status,
+                    protocol_assurance_passed=False,
+                    verified_external_evaluators=(),
+                    verified_blind_replications=(),
+                    divergence_report=None,
+                    reasons=readiness.reasons or (readiness.status.lower(),),
+                    evaluated_at=effective_now,
+                    metadata=est_metadata,
+                )
 
         return self._build_decision(
             bundle_digest=est_verdict.matrix_digest,

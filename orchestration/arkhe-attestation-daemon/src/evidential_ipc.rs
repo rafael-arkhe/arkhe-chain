@@ -15,7 +15,7 @@ use crate::evidential::{
     EvidentialError, EvidentialIpcCommand, EvidentialIpcResponse, EvidentialService,
     PeerAuthPolicy, MAX_EVIDENTIAL_IPC_LINE_BYTES,
 };
-use crate::ipc::{read_bounded_ipc_line, BoundedLine};
+use crate::ipc::{read_bounded_ipc_line, BoundedIpcReadError, DEFAULT_IPC_READ_TIMEOUT};
 
 struct EvidentialSocketCleanupGuard {
     path: PathBuf,
@@ -169,9 +169,15 @@ async fn handle_evidential_connection(
         return write_evidential_response(&mut write_half, &resp).await;
     }
 
-    let response = match read_bounded_ipc_line(read_half, MAX_EVIDENTIAL_IPC_LINE_BYTES).await? {
-        BoundedLine::Eof => return Ok(()),
-        BoundedLine::TooLarge => EvidentialIpcResponse {
+    let response = match read_bounded_ipc_line(
+        read_half,
+        MAX_EVIDENTIAL_IPC_LINE_BYTES,
+        DEFAULT_IPC_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(None) => return Ok(()),
+        Err(BoundedIpcReadError::PayloadTooLarge { .. }) => EvidentialIpcResponse {
             ok: false,
             mldsa65_public_key_hex: None,
             receipt: None,
@@ -180,54 +186,36 @@ async fn handle_evidential_connection(
             mmr_len: None,
             error: Some("FAIL_CLOSED: payload IPC evidencial excede limite máximo".into()),
         },
-        BoundedLine::Line(line) => {
-            match serde_json::from_str::<EvidentialIpcCommand>(line.trim()) {
-                Ok(EvidentialIpcCommand::Health) => {
-                    let (mmr_root, mmr_len) = service.mmr_state().await;
-                    match service.health_check_async().await {
-                        Ok(()) => EvidentialIpcResponse {
-                            ok: true,
-                            mldsa65_public_key_hex: Some(hex::encode(service.public_key_bytes())),
-                            receipt: None,
-                            envelope: None,
-                            mmr_root: Some(mmr_root),
-                            mmr_len: Some(mmr_len),
-                            error: None,
-                        },
-                        Err(err) => EvidentialIpcResponse {
-                            ok: false,
-                            mldsa65_public_key_hex: None,
-                            receipt: None,
-                            envelope: None,
-                            mmr_root: None,
-                            mmr_len: None,
-                            error: Some(err.to_string()),
-                        },
-                    }
-                }
-                Ok(EvidentialIpcCommand::GetPublicKey) => {
-                    let (mmr_root, mmr_len) = service.mmr_state().await;
-                    EvidentialIpcResponse {
+        Err(BoundedIpcReadError::Timeout { timeout }) => {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis(),
+                "timeout de leitura no socket IPC evidencial; encerrando peer ocioso em modo fail-closed"
+            );
+            EvidentialIpcResponse {
+                ok: false,
+                mldsa65_public_key_hex: None,
+                receipt: None,
+                envelope: None,
+                mmr_root: None,
+                mmr_len: None,
+                error: Some(format!(
+                    "FAIL_CLOSED: timeout de leitura IPC evidencial após {} ms",
+                    timeout.as_millis()
+                )),
+            }
+        }
+        Err(BoundedIpcReadError::Io(err)) => return Err(err),
+        Ok(Some(line)) => match serde_json::from_str::<EvidentialIpcCommand>(line.trim()) {
+            Ok(EvidentialIpcCommand::Health) => {
+                let (mmr_root, mmr_len) = service.mmr_state().await;
+                match service.health_check_async().await {
+                    Ok(()) => EvidentialIpcResponse {
                         ok: true,
                         mldsa65_public_key_hex: Some(hex::encode(service.public_key_bytes())),
                         receipt: None,
                         envelope: None,
                         mmr_root: Some(mmr_root),
                         mmr_len: Some(mmr_len),
-                        error: None,
-                    }
-                }
-                Ok(EvidentialIpcCommand::Append {
-                    envelope,
-                    workload_identity,
-                }) => match service.append(envelope, workload_identity).await {
-                    Ok(receipt) => EvidentialIpcResponse {
-                        ok: true,
-                        mldsa65_public_key_hex: Some(receipt.public_key_hex.clone()),
-                        mmr_root: Some(receipt.mmr_root),
-                        mmr_len: Some(receipt.mmr_len),
-                        receipt: Some(receipt),
-                        envelope: None,
                         error: None,
                     },
                     Err(err) => EvidentialIpcResponse {
@@ -239,30 +227,33 @@ async fn handle_evidential_connection(
                         mmr_len: None,
                         error: Some(err.to_string()),
                     },
-                },
-                Ok(EvidentialIpcCommand::Get { record_hash }) => {
-                    let (mmr_root, mmr_len) = service.mmr_state().await;
-                    match service.get(record_hash).await {
-                        Ok(envelope) => EvidentialIpcResponse {
-                            ok: true,
-                            mldsa65_public_key_hex: Some(hex::encode(service.public_key_bytes())),
-                            receipt: None,
-                            envelope,
-                            mmr_root: Some(mmr_root),
-                            mmr_len: Some(mmr_len),
-                            error: None,
-                        },
-                        Err(err) => EvidentialIpcResponse {
-                            ok: false,
-                            mldsa65_public_key_hex: None,
-                            receipt: None,
-                            envelope: None,
-                            mmr_root: None,
-                            mmr_len: None,
-                            error: Some(err.to_string()),
-                        },
-                    }
                 }
+            }
+            Ok(EvidentialIpcCommand::GetPublicKey) => {
+                let (mmr_root, mmr_len) = service.mmr_state().await;
+                EvidentialIpcResponse {
+                    ok: true,
+                    mldsa65_public_key_hex: Some(hex::encode(service.public_key_bytes())),
+                    receipt: None,
+                    envelope: None,
+                    mmr_root: Some(mmr_root),
+                    mmr_len: Some(mmr_len),
+                    error: None,
+                }
+            }
+            Ok(EvidentialIpcCommand::Append {
+                envelope,
+                workload_identity,
+            }) => match service.append(envelope, workload_identity).await {
+                Ok(receipt) => EvidentialIpcResponse {
+                    ok: true,
+                    mldsa65_public_key_hex: Some(receipt.public_key_hex.clone()),
+                    mmr_root: Some(receipt.mmr_root),
+                    mmr_len: Some(receipt.mmr_len),
+                    receipt: Some(receipt),
+                    envelope: None,
+                    error: None,
+                },
                 Err(err) => EvidentialIpcResponse {
                     ok: false,
                     mldsa65_public_key_hex: None,
@@ -270,12 +261,44 @@ async fn handle_evidential_connection(
                     envelope: None,
                     mmr_root: None,
                     mmr_len: None,
-                    error: Some(format!(
-                        "FAIL_CLOSED: comando IPC evidencial inválido: {err}"
-                    )),
+                    error: Some(err.to_string()),
                 },
+            },
+            Ok(EvidentialIpcCommand::Get { record_hash }) => {
+                let (mmr_root, mmr_len) = service.mmr_state().await;
+                match service.get(record_hash).await {
+                    Ok(envelope) => EvidentialIpcResponse {
+                        ok: true,
+                        mldsa65_public_key_hex: Some(hex::encode(service.public_key_bytes())),
+                        receipt: None,
+                        envelope,
+                        mmr_root: Some(mmr_root),
+                        mmr_len: Some(mmr_len),
+                        error: None,
+                    },
+                    Err(err) => EvidentialIpcResponse {
+                        ok: false,
+                        mldsa65_public_key_hex: None,
+                        receipt: None,
+                        envelope: None,
+                        mmr_root: None,
+                        mmr_len: None,
+                        error: Some(err.to_string()),
+                    },
+                }
             }
-        }
+            Err(err) => EvidentialIpcResponse {
+                ok: false,
+                mldsa65_public_key_hex: None,
+                receipt: None,
+                envelope: None,
+                mmr_root: None,
+                mmr_len: None,
+                error: Some(format!(
+                    "FAIL_CLOSED: comando IPC evidencial inválido: {err}"
+                )),
+            },
+        },
     };
 
     write_evidential_response(&mut write_half, &response).await
@@ -301,20 +324,33 @@ pub async fn send_evidential_ipc_command_pinned(
         EvidentialError::Ipc(format!("falha ao encerrar escrita IPC evidencial: {err}"))
     })?;
 
-    let response_line = match read_bounded_ipc_line(stream, MAX_EVIDENTIAL_IPC_LINE_BYTES)
-        .await
-        .map_err(|err| {
-            EvidentialError::Ipc(format!("falha ao ler resposta IPC evidencial: {err}"))
-        })? {
-        BoundedLine::Line(line) => line,
-        BoundedLine::Eof => {
+    let response_line = match read_bounded_ipc_line(
+        stream,
+        MAX_EVIDENTIAL_IPC_LINE_BYTES,
+        DEFAULT_IPC_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(Some(line)) => line,
+        Ok(None) => {
             return Err(EvidentialError::Ipc(
-                "resposta IPC evidencial vazia (EOF)".into(),
+                "serviço evidencial encerrou conexão antes de responder".into(),
             ));
         }
-        BoundedLine::TooLarge => {
+        Err(BoundedIpcReadError::PayloadTooLarge { max_bytes }) => {
             return Err(EvidentialError::Ipc(format!(
-                "resposta IPC evidencial excede limite máximo ({MAX_EVIDENTIAL_IPC_LINE_BYTES} bytes)"
+                "FAIL_CLOSED: resposta IPC evidencial excede limite máximo de {max_bytes} bytes"
+            )));
+        }
+        Err(BoundedIpcReadError::Timeout { timeout }) => {
+            return Err(EvidentialError::Ipc(format!(
+                "FAIL_CLOSED: timeout de leitura ao aguardar resposta IPC evidencial ({} ms)",
+                timeout.as_millis()
+            )));
+        }
+        Err(BoundedIpcReadError::Io(err)) => {
+            return Err(EvidentialError::Ipc(format!(
+                "falha ao ler resposta IPC evidencial: {err}"
             )));
         }
     };
