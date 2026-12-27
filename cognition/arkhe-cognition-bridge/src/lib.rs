@@ -10,12 +10,12 @@ pub mod acal;
 pub mod invariant_gate;
 
 pub use acal::{
-    AcalAttestationRef, AcalBridgeAdapter, AcalBridgeIngestReport, AcalBroadcastEventIpc,
-    AcalCompetingSignalIpc, AcalLesionMode, AcalProcessObservationIpc, AcalProvenance,
-    AcalSchemaError, AcalSelfReportIpc, AcalTauLabel, AcalTelemetryIpc, ContextPolicy,
-    ACAL_IPC_SCHEMA_VERSION, ACAL_TAU_STATUS_HARDWARE_ATTESTED, ACAL_TAU_STATUS_IN_MEMORY,
-    ACAL_TAU_STATUS_RUNTIME_UNATTESTED, ACAL_TELEMETRY_FIPS204_CONTEXT,
-    ACAL_TELEMETRY_FIPS204_CONTEXT_STR,
+    validate_acal_telemetry_ipc_keys, AcalAttestationRef, AcalBridgeAdapter,
+    AcalBridgeIngestReport, AcalBroadcastEventIpc, AcalCompetingSignalIpc, AcalLesionMode,
+    AcalProcessObservationIpc, AcalProvenance, AcalSchemaError, AcalSelfReportIpc, AcalTauLabel,
+    AcalTelemetryIpc, ContextPolicy, ACAL_IPC_SCHEMA_VERSION, ACAL_TAU_STATUS_HARDWARE_ATTESTED,
+    ACAL_TAU_STATUS_IN_MEMORY, ACAL_TAU_STATUS_RUNTIME_UNATTESTED, ACAL_TELEMETRY_FIPS204_CONTEXT,
+    ACAL_TELEMETRY_FIPS204_CONTEXT_STR, ACAL_TELEMETRY_IPC_ALLOWED_KEYS,
 };
 pub use arkhe_agi_lean_bridge::{
     default_library_path, AgiBridgeError, AgiCausalInterventionMetrics,
@@ -150,6 +150,7 @@ impl Default for BridgeConfig {
 
 /// Telemetry snapshot passed from Rust orchestration into the Python cognitive engine.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TelemetryInput {
     pub cpu_usage: f64,
     pub network_latency: f64,
@@ -214,6 +215,7 @@ struct RestoreWorkerRequest<'a> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorkerResponse {
     anchor: String,
     action: String,
@@ -222,30 +224,76 @@ struct WorkerResponse {
     prediction_error: f64,
     horizon: u32,
     #[serde(default)]
+    #[allow(dead_code)]
+    l4_gate: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    backend: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    scenario_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    world_model_forecast: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    world_model_record: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    worker_record: Option<Value>,
+    #[serde(default)]
     acal_telemetry: Option<AcalTelemetryIpc>,
     #[serde(default)]
     env_keys_seen: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SnapshotWorkerResponse {
     layer_names: Vec<String>,
     layer_states: BTreeMap<String, Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    live_state_digest: Option<String>,
     #[serde(default)]
     env_keys_seen: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RestoreWorkerResponse {
     checkpoint_handle: String,
     restored_layer_names: Vec<String>,
     post_restore_layer_states: BTreeMap<String, Value>,
     #[serde(default)]
+    #[allow(dead_code)]
+    post_restore_digest: Option<String>,
+    #[serde(default)]
     env_keys_seen: Vec<String>,
+}
+
+/// Decodifica um payload JSON IPC sob disciplina estrita F0.1 (UTF-8 válido,
+/// sem chaves duplicadas nem colisões Unicode NFC em qualquer profundidade).
+pub fn decode_strict_f01_json_slice<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, BridgeError> {
+    let text = acal::scan_strict_f01_json_slice(bytes).map_err(BridgeError::InvalidResponse)?;
+    serde_json::from_str(text).map_err(|err| BridgeError::InvalidResponse(err.to_string()))
+}
+
+fn decode_strict_worker_response(bytes: &[u8]) -> Result<WorkerResponse, BridgeError> {
+    let text = acal::scan_strict_f01_json_slice(bytes).map_err(BridgeError::InvalidResponse)?;
+    let raw: Value =
+        serde_json::from_str(text).map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+    if let Some(Value::Object(acal_obj)) = raw.get("acal_telemetry") {
+        validate_acal_telemetry_ipc_keys(acal_obj)?;
+    }
+    serde_json::from_str(text).map_err(|err| BridgeError::InvalidResponse(err.to_string()))
 }
 
 /// Read-only opaque checkpoint handle token issued by Rust authority for Python IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckpointHandleToken {
     pub checkpoint_id: String,
     pub handle_token: String,
@@ -620,8 +668,7 @@ impl PythonCognitionBridge {
             None => self.invoke_worker(&payload)?,
         };
 
-        let parsed: WorkerResponse = serde_json::from_slice(&stdout_buf)
-            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        let parsed = decode_strict_worker_response(&stdout_buf)?;
 
         if !parsed.saturation.is_finite()
             || !(0.0..=1.0).contains(&parsed.saturation)
@@ -671,8 +718,7 @@ impl PythonCognitionBridge {
             .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
         let stdout_buf = self.invoke_worker(&payload)?;
 
-        let parsed: SnapshotWorkerResponse = serde_json::from_slice(&stdout_buf)
-            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        let parsed: SnapshotWorkerResponse = decode_strict_f01_json_slice(&stdout_buf)?;
         if parsed.layer_states.is_empty() {
             return Err(BridgeError::InvalidResponse(
                 "worker returned empty layer_states snapshot".into(),
@@ -713,8 +759,7 @@ impl PythonCognitionBridge {
             .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
         let stdout_buf = self.invoke_worker(&payload)?;
 
-        let parsed: RestoreWorkerResponse = serde_json::from_slice(&stdout_buf)
-            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        let parsed: RestoreWorkerResponse = decode_strict_f01_json_slice(&stdout_buf)?;
         if parsed.checkpoint_handle != handle.handle_token {
             return Err(BridgeError::InvalidResponse(format!(
                 "worker echoed unexpected checkpoint_handle: {}",
@@ -1111,5 +1156,76 @@ mod tests {
         assert!(fallback.fallback_used);
         assert_eq!(fallback.action, "MAINTAIN_STEADY_STATE");
         assert_eq!(fallback_rec.input_digest, intent.digest());
+    }
+
+    #[test]
+    fn strict_f01_ipc_decode_rejects_duplicate_keys_nfc_collision_and_unknown_fields() {
+        // 1. WorkerResponse: chave duplicada e campo extra desconhecido
+        let dup_worker = br#"{"anchor":"NOMINAL_ACTIVE","action":"MAINTAIN_STEADY_STATE","action":"HALT","saturation":0.2,"goal":"VIABILITY","prediction_error":0.1,"horizon":2}"#;
+        assert!(
+            decode_strict_worker_response(dup_worker).is_err(),
+            "WorkerResponse com chave duplicada deve falhar fechado"
+        );
+
+        let extra_worker = br#"{"anchor":"NOMINAL_ACTIVE","action":"MAINTAIN_STEADY_STATE","saturation":0.2,"goal":"VIABILITY","prediction_error":0.1,"horizon":2,"rogue_field":123}"#;
+        assert!(
+            decode_strict_worker_response(extra_worker).is_err(),
+            "WorkerResponse com campo extra desconhecido deve falhar fechado"
+        );
+
+        // 2. WorkerResponse com campo extra dentro de acal_telemetry (contorno de #[serde(flatten)])
+        let worker_extra_acal = br#"{"anchor":"NOMINAL_ACTIVE","action":"MAINTAIN_STEADY_STATE","saturation":0.2,"goal":"VIABILITY","prediction_error":0.1,"horizon":2,"acal_telemetry":{"schema_version":"acal-ipc/v2","provenance":"in_memory_simulation","tau_status":"DERIVADO","modeling_scope":"ProcessDynamics","observation":{"step_index":1,"competing_signals":[{"signal_id":"s1","label":"l1","salience_bps":5000,"noise_level":0.1}],"attended_focus_id":"s1","actual_focus_share_bps":7000,"actual_competition_bps":2000,"actual_transition":"Acquire","first_order_task_succeeded":true},"self_report":{"modeling_scope":"ProcessDynamics","reported_focus_id":"s1","reported_focus_share_bps":7000,"reported_competition_bps":2000,"reported_transition":"Acquire","process_confidence_bps":7500,"schema_active":true,"process_model_active":true,"reported_dwell_steps":1},"broadcast_event":{"broadcast_id":"b1","source_module":"m1","salience_bps":5000,"noise_level":0.1,"effective_noise":0.1,"calibrated_confidence_bps":7500,"broadcast_active":true,"metacognition_active":true},"focus_dwell_steps":1,"focus_transitions_tracked":1,"injected_acal_key":true}}"#;
+        assert!(
+            decode_strict_worker_response(worker_extra_acal).is_err(),
+            "WorkerResponse com campo desconhecido em acal_telemetry deve falhar fechado"
+        );
+
+        // 3. SnapshotWorkerResponse: chave duplicada, colisão NFC e campo extra desconhecido
+        let dup_snap = br#"{"layer_names":["a"],"layer_states":{"a":1,"a":2}}"#;
+        assert!(
+            decode_strict_f01_json_slice::<SnapshotWorkerResponse>(dup_snap).is_err(),
+            "SnapshotWorkerResponse com chave duplicada aninhada deve falhar fechado"
+        );
+
+        let nfc_snap = br#"{"layer_names":["a"],"layer_states":{"caf\u00e9":1,"cafe\u0301":2}}"#;
+        assert!(
+            decode_strict_f01_json_slice::<SnapshotWorkerResponse>(nfc_snap).is_err(),
+            "SnapshotWorkerResponse com colisão NFC deve falhar fechado"
+        );
+
+        let extra_snap = br#"{"layer_names":["a"],"layer_states":{"a":1},"unknown_snap_key":true}"#;
+        assert!(
+            decode_strict_f01_json_slice::<SnapshotWorkerResponse>(extra_snap).is_err(),
+            "SnapshotWorkerResponse com campo extra desconhecido deve falhar fechado"
+        );
+
+        // 4. RestoreWorkerResponse: chave duplicada e campo extra desconhecido
+        let dup_restore = br#"{"checkpoint_handle":"chk:1","checkpoint_handle":"chk:2","restored_layer_names":["a"],"post_restore_layer_states":{"a":1}}"#;
+        assert!(
+            decode_strict_f01_json_slice::<RestoreWorkerResponse>(dup_restore).is_err(),
+            "RestoreWorkerResponse com chave duplicada deve falhar fechado"
+        );
+
+        let extra_restore = br#"{"checkpoint_handle":"chk:1","restored_layer_names":["a"],"post_restore_layer_states":{"a":1},"unexpected":true}"#;
+        assert!(
+            decode_strict_f01_json_slice::<RestoreWorkerResponse>(extra_restore).is_err(),
+            "RestoreWorkerResponse com campo extra desconhecido deve falhar fechado"
+        );
+
+        // 5. TelemetryInput e CheckpointHandleToken com campo extra desconhecido
+        let extra_telemetry = br#"{"cpu_usage":10.0,"network_latency":5.0,"active_connections":1.0,"memory_usage":20.0,"rogue":1}"#;
+        assert!(
+            decode_strict_f01_json_slice::<TelemetryInput>(extra_telemetry).is_err(),
+            "TelemetryInput com campo extra desconhecido deve falhar fechado"
+        );
+
+        let extra_token = format!(
+            "{{\"checkpoint_id\":\"cp1\",\"handle_token\":\"chk:abc\",\"live_state_digest\":{},\"layer_names\":[],\"extra\":true}}",
+            serde_json::to_string(&Digest32::ZERO).expect("serializar Digest32")
+        );
+        assert!(
+            decode_strict_f01_json_slice::<CheckpointHandleToken>(extra_token.as_bytes()).is_err(),
+            "CheckpointHandleToken com campo extra desconhecido deve falhar fechado"
+        );
     }
 }

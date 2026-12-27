@@ -139,6 +139,12 @@ fn build_streaming_http_client(
     .map_err(|_| "falha ao inicializar cliente HTTP de streaming".to_string())
 }
 
+fn validate_streaming_endpoint(raw_url: &str) -> Result<reqwest::Url, String> {
+    let allow_loopback = is_explicit_loopback_endpoint(raw_url);
+    arkhe_core::egress::validate_rpc_or_http_endpoint(raw_url, allow_loopback)
+        .map_err(|e| format!("endpoint de streaming bloqueado por política de egresso: {e}"))
+}
+
 fn parse_openai_non_streaming_content(payload: &Value) -> Result<String, String> {
     let choice = payload
         .get("choices")
@@ -251,6 +257,7 @@ impl LlmProvider for OllamaLlmProvider {
 
         let cfg = self.client.config();
         let url = format!("{}/api/chat", cfg.base_url.trim_end_matches('/'));
+        let validated_url = validate_streaming_endpoint(&url)?;
         let request = json!({
             "model": cfg.model,
             "stream": true,
@@ -268,7 +275,7 @@ impl LlmProvider for OllamaLlmProvider {
             }
         });
 
-        let mut response = apply_w3c_headers(self.stream_client.post(&url).json(&request))
+        let mut response = apply_w3c_headers(self.stream_client.post(validated_url).json(&request))
             .send()
             .await
             .map_err(|_| "ollama: indisponível ou timeout durante streaming".to_string())?;
@@ -461,8 +468,10 @@ impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
             "response_format": { "type": "json_object" }
         });
 
+        let endpoint = cfg.endpoint_url("chat/completions");
+        let validated_url = validate_streaming_endpoint(&endpoint)?;
         let mut req_builder = client
-            .post(cfg.endpoint_url("chat/completions"))
+            .post(validated_url)
             .header("Authorization", format!("Bearer {}", cfg.api_key.expose()))
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream, application/json");
@@ -739,6 +748,30 @@ mod tests {
             .expect("resposta 302 deve retornar sem seguir redirecionamento");
         assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
         server.abort();
+
+        for blocked_url in [
+            "http://10.0.0.1/v1/chat/completions",
+            "https://10.0.0.1/v1/chat/completions",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+        ] {
+            assert!(
+                validate_streaming_endpoint(blocked_url).is_err(),
+                "validate_streaming_endpoint deve rejeitar IP privado/metadata: {blocked_url}"
+            );
+        }
+
+        let err = client
+            .get("http://metadata.google.internal/computeMetadata/v1/")
+            .send()
+            .await
+            .expect_err(
+                "cliente de streaming deve bloquear host de metadata via SafeEgressResolver",
+            );
+        assert!(
+            format!("{err:?}").contains("bloqueado na resolução DNS"),
+            "bloqueio de metadata deve partir de SafeEgressResolver (err={err:?})"
+        );
     }
 
     #[tokio::test]

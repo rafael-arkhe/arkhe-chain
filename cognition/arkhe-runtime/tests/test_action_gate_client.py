@@ -3117,6 +3117,14 @@ def test_json_rpc_rejects_duplicate_keys_and_nan_response_fail_closed() -> None:
     from arkhe_runtime.action_gate_client import _json_rpc
     from arkhe_runtime.http_egress import HttpEgressError
 
+    bodies: dict[str, bytes] = {
+        "/dup": b'{"jsonrpc":"2.0","id":1,"result":"0x1","result":"0x2"}',
+        "/nan": b'{"jsonrpc":"2.0","id":1,"result":NaN}',
+        "/inf": b'{"jsonrpc":"2.0","id":1,"result":Infinity}',
+        "/dup-and-nan": b'{"jsonrpc":"2.0","id":1,"result":"0x00","result":"0x01","gas":NaN}',
+        "/ok": b'{"jsonrpc":"2.0","id":1,"result":"0x2a"}',
+    }
+
     class _RpcHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             del format, args
@@ -3124,12 +3132,6 @@ def test_json_rpc_rejects_duplicate_keys_and_nan_response_fail_closed() -> None:
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
             _ = self.rfile.read(length)
-            bodies = {
-                "/dup": b'{"jsonrpc":"2.0","id":1,"result":"0x1","result":"0x2"}',
-                "/nan": b'{"jsonrpc":"2.0","id":1,"result":NaN}',
-                "/inf": b'{"jsonrpc":"2.0","id":1,"result":Infinity}',
-                "/ok": b'{"jsonrpc":"2.0","id":1,"result":"0x2a"}',
-            }
             body = bodies.get(self.path, b'{"jsonrpc":"2.0","id":1,"error":"not_found"}')
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -3144,7 +3146,7 @@ def test_json_rpc_rejects_duplicate_keys_and_nan_response_fail_closed() -> None:
     base_url = f"http://{host}:{port}"
     try:
         assert _json_rpc(f"{base_url}/ok", "eth_blockNumber", [], timeout_secs=2.0) == "0x2a"
-        for bad_path in ("/dup", "/nan", "/inf"):
+        for bad_path in ("/dup", "/nan", "/inf", "/dup-and-nan"):
             with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
                 _json_rpc(f"{base_url}{bad_path}", "eth_blockNumber", [], timeout_secs=2.0)
     finally:
