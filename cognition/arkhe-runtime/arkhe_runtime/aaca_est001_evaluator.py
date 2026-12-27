@@ -38,7 +38,7 @@ from arkhe_runtime.aaca_est001_contracts import (
     ASI_BLOCK_IDS,
     EST001_VERDICT_HASH_DOMAIN,
     EST_I12_UNAPPROVED_THRESHOLD_REASON,
-    INVALID_GOVERNANCE_JSON_F01_REASON,
+    INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON,
     PREDICATE_KEYS,
     REQUIRED_ADV_TEST_COUNT,
     REQUIRED_ADV_TEST_IDS,
@@ -852,14 +852,13 @@ def ingest_governance_establishment_snapshot(
 
 
 def _load_strict_governance_json(path: Path) -> Any:
-    """Desserializa um snapshot JSON sob disciplina estrita F0.1 em modo fail-closed."""
+    """Lê e desserializa JSON de snapshot de governança sob disciplina estrita F0.1 fail-closed."""
     try:
-        raw_text = path.read_text(encoding="utf-8")
-        return strict_json_loads(raw_text)
+        return strict_json_loads(path.read_text(encoding="utf-8"))
     except (ExperimentContractError, UnicodeDecodeError) as exc:
         raise AacaEst001Error(
-            f"JSON inválido sob disciplina F0.1 em {path.name}: {exc}",
-            reason_code=INVALID_GOVERNANCE_JSON_F01_REASON,
+            f"Snapshot JSON inválido sob disciplina F0.1 em {path.name}: {exc}",
+            reason_code=INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON,
         ) from exc
 
 
