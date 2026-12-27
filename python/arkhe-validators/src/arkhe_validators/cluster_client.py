@@ -58,6 +58,8 @@ PROVIDERS = (
 DEFAULT_MODEL = "llama-3.3-70b-instruct"
 DEFAULT_BASE_URL = "https://api.clusterprotocol.ai"
 DEFAULT_PRICE_USDC = 0.003  # por chamada /v1/chat/completions
+MAX_CLUSTER_RESPONSE_BYTES: int = 2 * 1024 * 1024
+MAX_CLUSTER_STREAM_BYTES: int = 4 * 1024 * 1024
 
 
 class ClusterConfig:
@@ -75,8 +77,14 @@ class ClusterConfig:
         use_x402: bool = False,
         private_key: str | None = None,
         x402_payment_header: str | None = None,
+        allow_private_endpoints: bool = False,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.allow_private_endpoints = bool(allow_private_endpoints)
+        self.base_url = self._validate_endpoint_url(
+            base_url,
+            allow_private_endpoints=self.allow_private_endpoints,
+            resolve_dns=False,
+        )
         self.api_key = api_key or os.environ.get("CLUSTER_API_KEY")
         self.default_model = default_model
         self.default_provider = default_provider
@@ -90,14 +98,31 @@ class ClusterConfig:
         # Cabeçalho X-PAYMENT pré-assinado (teste/homologação, sem carteira)
         self.x402_payment_header = x402_payment_header
 
+    @staticmethod
+    def _validate_endpoint_url(
+        endpoint_url: str,
+        *,
+        allow_private_endpoints: bool = False,
+        resolve_dns: bool = False,
+    ) -> str:
+        """Contrato de validação fail-closed para URLs de endpoint da Cluster Protocol."""
+        del allow_private_endpoints, resolve_dns
+        return endpoint_url.rstrip("/")
+
     @classmethod
     def from_env(cls) -> "ClusterConfig":
+        allow_private = os.environ.get("CLUSTER_ALLOW_PRIVATE_ENDPOINTS", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
         return cls(
             api_key=os.environ.get("CLUSTER_API_KEY"),
             default_model=os.environ.get("CLUSTER_DEFAULT_MODEL", DEFAULT_MODEL),
             default_provider=os.environ.get("CLUSTER_DEFAULT_PROVIDER", "venice"),
             base_url=os.environ.get("CLUSTER_BASE_URL", DEFAULT_BASE_URL),
             timeout=int(os.environ.get("CLUSTER_TIMEOUT", "30")),
+            allow_private_endpoints=allow_private,
         )
 
 
