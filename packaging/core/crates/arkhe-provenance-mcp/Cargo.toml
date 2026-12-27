@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-arkhe-core = { path = "../../../../kernel/arkhe-core" }
+arkhe-core = { path = "../../../../kernel/arkhe-core", features = ["egress"] }
 arkhe-l10n = { path = "../../../../kernel/arkhe-l10n" }
 arkhe-observability = { path = "../../../../probes/arkhe-observability" }
 arkhe-platform = { path = "../arkhe-platform", features = ["http"] }
