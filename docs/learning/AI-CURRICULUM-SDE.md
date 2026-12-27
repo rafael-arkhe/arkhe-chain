@@ -33,7 +33,7 @@ mecanismos complementares:
 2. **Protocolo de recordação ativa por `erro_nomeado`:**
    - Todo erro encontrado em revisão, mutação ou execução é catalogado sob um rótulo explícito de `erro_nomeado` (por exemplo: `limite trocado: <= virou <`, `linha removida: faltou um passo`, `retorno fixo: devolve sempre 0`, `negacao removida: caiu o not`).
    - Itens que geraram `falsos_aprovados` entram com prioridade máxima na fila de recordação ativa: antes de consultar a solução, o aprendiz deve nomear o `erro_nomeado`, escrever uma entrada mínima que exponha a falha e declarar sua confiança pré-veredito.
-   - **Limitação conhecida do motor atual:** este protocolo é documental; o motor executável `work/arkhe-learn-slice/attest_progress.py` (`run_session`) ainda sorteia itens uniformemente com `rng.choice(pool)` sem escalonador FSRS/SM-2 nem fila automática de `falsos_aprovados`.
+   - **Integração no motor executável:** `work/arkhe-learn-slice/attest_progress.py` (`run_session`, com `policy="spaced"`) já utiliza `SpacedRepetitionScheduler` (`work/arkhe-learn-slice/scheduler.py`), combinando agendamento determinístico SM-2/FSRS-lite, fila prioritária de recordação ativa para `falso_aprovado` e Feynman Gate executável (`verify_feynman_counterexample`); a sessão permanece simulada (`StudentModel`) até integração com aprendizes reais.
 
 3. **Schema obrigatório de checkpoint por módulo (4 cláusulas):**
    Ao concluir cada um dos 13 módulos (`### Módulo 01` a `### Módulo 13`), o checkpoint deve preencher explicitamente as quatro cláusulas abaixo:

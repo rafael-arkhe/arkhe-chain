@@ -6,7 +6,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \
     HF_HOME=/models/hf \
     ARKHE_MODELS_DIR=/models \
-    ARKHE_OUTPUT_DIR=/output
+    ARKHE_OUTPUT_DIR=/output \
+    TMPDIR=/tmp \
+    TRITON_CACHE_DIR=/tmp/triton-cache \
+    CUDA_CACHE_PATH=/tmp/nv-compute-cache \
+    XDG_CACHE_HOME=/tmp/xdg-cache \
+    XDG_CONFIG_HOME=/tmp/xdg-config
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

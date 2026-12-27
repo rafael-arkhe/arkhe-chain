@@ -652,7 +652,18 @@
           "quantization": {
             "anyOf": [
               {
-                "maxLength": 64,
+                "enum": [
+                  "fp16",
+                  "bf16",
+                  "fp8",
+                  "int8",
+                  "int4",
+                  "awq",
+                  "gptq",
+                  "q4_k_m",
+                  "q5_k_m",
+                  "q8_0"
+                ],
                 "type": "string"
               },
               {
