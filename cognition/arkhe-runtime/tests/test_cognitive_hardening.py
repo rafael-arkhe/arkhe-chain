@@ -21,7 +21,10 @@ from pathlib import Path
 
 import numpy as np
 from arkhe_runtime.broker_service import bind_service
-from arkhe_runtime.decision import CausalDecisionEngine
+from arkhe_runtime.decision import (
+    ALLOWED_SATURATION_CONFIG_KEYS,
+    CausalDecisionEngine,
+)
 from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner
@@ -180,6 +183,84 @@ class CognitiveHardeningTests(unittest.TestCase):
         high_prob = engine.estimate_probabilities(95.0, 450.0)["Saturação"]
         self.assertLess(low_prob, 0.2)
         self.assertGreater(high_prob, 0.8)
+
+    def test_causal_decision_engine_from_config_rejects_f01_violations_and_unknown_keys(self):
+        self.assertEqual(
+            ALLOWED_SATURATION_CONFIG_KEYS,
+            frozenset({"cpu_weight", "latency_weight", "bias", "temperature", "utilities"}),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+
+            # 1. Chave duplicada (`cpu_weight`) deve falhar fechado sob F0.1.
+            dup_path = base / "duplicate_key.json"
+            dup_path.write_text('{"cpu_weight": 0.05, "cpu_weight": 0.99}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                CausalDecisionEngine.from_config(dup_path)
+
+            # 2. Chave desconhecida na raiz deve falhar fechado pela allowlist fechada.
+            unknown_root = base / "unknown_root.json"
+            unknown_root.write_text(
+                '{"cpu_weight": 0.05, "unexpected_key": 123}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                CausalDecisionEngine.from_config(unknown_root)
+
+            # 3. Subchave desconhecida em `utilities` deve falhar fechado.
+            unknown_utility_bucket = base / "unknown_utility_bucket.json"
+            unknown_utility_bucket.write_text(
+                '{"utilities": {"saturated": {"AGRESSIVA": 90.0}, "rogue_bucket": {"SUAVE": 1.0}}}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                CausalDecisionEngine.from_config(unknown_utility_bucket)
+
+            # 4. Política desconhecida dentro de `utilities.saturated` deve falhar fechado.
+            unknown_policy = base / "unknown_policy.json"
+            unknown_policy.write_text(
+                '{"utilities": {"saturated": {"ROGUE_POLICY": 999.0}}}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                CausalDecisionEngine.from_config(unknown_policy)
+
+            # 5. Constante não finita `NaN` deve falhar fechado no parser estrito F0.1.
+            nan_path = base / "nan_value.json"
+            nan_path.write_text(
+                '{"cpu_weight": 0.05, "utilities": {"saturated": {"AGRESSIVA": NaN}}}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                CausalDecisionEngine.from_config(nan_path)
+
+            # 6. Raiz JSON que não é objeto deve falhar fechado.
+            non_object = base / "non_object.json"
+            non_object.write_text("[1, 2, 3]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                CausalDecisionEngine.from_config(non_object)
+
+            # 7. Configuração válida com todas as chaves permitidas deve carregar normalmente.
+            valid_path = base / "valid.json"
+            valid_path.write_text(
+                json.dumps(
+                    {
+                        "cpu_weight": 0.08,
+                        "latency_weight": 0.03,
+                        "bias": -5.0,
+                        "temperature": 1.5,
+                        "utilities": {
+                            "saturated": {"AGRESSIVA": 95.0},
+                            "stable": {"SUAVE": 110.0},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            valid_engine = CausalDecisionEngine.from_config(valid_path)
+            self.assertAlmostEqual(valid_engine.cpu_weight, 0.08, places=6)
+            self.assertAlmostEqual(valid_engine.utility_table["saturated"]["AGRESSIVA"], 95.0)
+            self.assertAlmostEqual(valid_engine.utility_table["stable"]["SUAVE"], 110.0)
 
     def test_advisory_endpoint_accepts_live_telemetry_and_is_read_only(self):
         cycle = AgenticCognitiveCycle(body=SimulatedBody())

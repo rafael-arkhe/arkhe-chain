@@ -10,7 +10,7 @@ default = []
 # fallback and issuer-only CheckpointTrust policies without external TSA/witness quorum.
 dev-insecure-anchors = []
 # Feature opcional para ancoragem EVM on-chain em WormGraphCheckpointAnchor.sol.
-evm-anchor = ["dep:reqwest", "dep:sha3"]
+evm-anchor = ["dep:reqwest", "dep:sha3", "arkhe-core/egress"]
 
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }

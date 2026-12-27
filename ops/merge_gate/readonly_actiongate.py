@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+import unicodedata
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -37,103 +39,248 @@ REQUIRED_GATES = tuple(f"AG-{i:02d}" for i in range(1, 11))
 VALID_AUTH_TYPES = ("MERGE_AUTHORIZED", "DELETE_AUTHORIZED", "ARCHIVE_AUTHORIZED")
 # Blocker 4: strict positive closed allowlist for branch deletion
 ELIGIBLE_DELETE_CATEGORIES = frozenset({"MERGED_AND_RETAINED", "STALE_NO_UNIQUE_COMMITS"})
+CANONICALIZATION_PROFILE = "AACA-F0.1-B27-NFC-JCS-SHA256"
 
 
-@lru_cache(maxsize=1)
-def _authorization_schema() -> dict[str, Any]:
-    schema_path = SCHEMA_DIR / SCHEMA_FILES["authorization"]
-    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"chave JSON duplicada rejeitada (fail-closed): {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"constante JSON nao finita rejeitada (fail-closed): {token!r}")
+
+
+def strict_json_loads(raw: str) -> Any:
+    """Carrega JSON em modo fail-closed rejeitando chaves duplicadas e NaN/Infinity."""
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_non_finite_constant,
+    )
+
+
+@lru_cache(maxsize=8)
+def _load_schema(schema_key: str) -> dict[str, Any]:
+    if schema_key not in SCHEMA_FILES:
+        raise KeyError(f"schema desconhecido: {schema_key!r}")
+    schema_path = SCHEMA_DIR / SCHEMA_FILES[schema_key]
+    schema = strict_json_loads(schema_path.read_text(encoding="utf-8"))
     if not isinstance(schema, dict):
-        raise ValueError("authorization-record schema must be a JSON object")
+        raise ValueError(f"schema {schema_key} deve ser um objeto JSON")
     return schema
 
 
-@lru_cache(maxsize=1)
-def _authorization_validator() -> Any:
+@lru_cache(maxsize=8)
+def _schema_validator(schema_key: str) -> Any:
     if Draft202012Validator is None or FormatChecker is None:
         return None
-    schema = _authorization_schema()
+    schema = _load_schema(schema_key)
     Draft202012Validator.check_schema(schema)
     return Draft202012Validator(schema, format_checker=FormatChecker())
 
 
-def _validate_authorization_record_stdlib(authorization: Any, schema: dict[str, Any]) -> list[str]:
-    """Validador stdlib fail-closed equivalente a authorization-record.schema.json."""
-    if not isinstance(authorization, dict):
-        return ["authorization-record:$:registro de autorizacao deve ser um objeto JSON"]
+def _same_json_scalar(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) is not isinstance(right, bool):
+        return False
+    return bool(left == right)
 
+
+def _matches_json_type(value: Any, expected_type: str) -> bool:
+    if expected_type == "object":
+        return isinstance(value, dict)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "string":
+        return isinstance(value, str)
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if expected_type == "null":
+        return value is None
+    return False
+
+
+def _validate_against_schema_stdlib(
+    instance: Any,
+    schema: dict[str, Any],
+    label: str,
+    path: str = "$",
+) -> list[str]:
+    """Validador recursivo stdlib fail-closed equivalente aos schemas Draft 2020-12 do protocolo."""
     errors: list[str] = []
-    properties = schema.get("properties")
-    required = schema.get("required")
-    if not isinstance(properties, dict) or not isinstance(required, list):
-        return ["authorization-record:$:schema authorization-record invalido"]
 
-    if schema.get("additionalProperties") is False:
-        extra_keys = sorted(set(authorization) - set(properties))
-        if extra_keys:
-            errors.append(f"authorization-record:$:propriedades adicionais nao permitidas: {extra_keys}")
+    if "const" in schema and not _same_json_scalar(instance, schema["const"]):
+        errors.append(f"{label}:{path}:valor deve ser {schema['const']!r}")
 
-    for req_key in required:
-        if req_key not in authorization:
-            errors.append(f"authorization-record:$:campo obrigatorio ausente: {req_key}")
+    if "enum" in schema:
+        enum_values = schema["enum"]
+        if not isinstance(enum_values, list) or not any(_same_json_scalar(instance, item) for item in enum_values):
+            errors.append(f"{label}:{path}:valor fora do enum permitido")
 
-    if authorization.get("authorization_type") == "MERGE_AUTHORIZED":
-        for cond_key in ("target_branch", "candidate_sha"):
-            if cond_key not in authorization:
-                errors.append(f"authorization-record:$:campo obrigatorio para MERGE_AUTHORIZED ausente: {cond_key}")
+    expected_type = schema.get("type")
+    if expected_type is not None:
+        allowed = expected_type if isinstance(expected_type, list) else [expected_type]
+        if not any(_matches_json_type(instance, t) for t in allowed if isinstance(t, str)):
+            errors.append(f"{label}:{path}:tipo invalido")
+            return errors
 
-    for key, value in authorization.items():
-        prop_spec = properties.get(key)
-        if not isinstance(prop_spec, dict):
-            continue
-        if "const" in prop_spec and value != prop_spec["const"]:
-            errors.append(f"authorization-record:$.{key}:valor deve ser {prop_spec['const']!r}")
-        if "enum" in prop_spec and value not in prop_spec["enum"]:
-            errors.append(f"authorization-record:$.{key}:valor fora do enum permitido")
-        expected_type = prop_spec.get("type")
-        if expected_type is not None:
-            allowed = expected_type if isinstance(expected_type, list) else [expected_type]
-            type_ok = False
-            for t in allowed:
-                if t == "string" and isinstance(value, str):
-                    type_ok = True
-                elif t == "boolean" and isinstance(value, bool):
-                    type_ok = True
-                elif t == "null" and value is None:
-                    type_ok = True
-            if not type_ok:
-                errors.append(f"authorization-record:$.{key}:tipo invalido")
+    if isinstance(instance, dict):
+        properties = schema.get("properties")
+        prop_map = properties if isinstance(properties, dict) else {}
+        if schema.get("additionalProperties") is False:
+            extra_keys = sorted(set(instance) - set(prop_map))
+            if extra_keys:
+                errors.append(f"{label}:{path}:propriedades adicionais nao permitidas: {extra_keys}")
+
+        required = schema.get("required")
+        if isinstance(required, list):
+            for req_key in required:
+                if req_key not in instance:
+                    errors.append(f"{label}:{path}:campo obrigatorio ausente: {req_key}")
+
+        for key, value in instance.items():
+            prop_spec = prop_map.get(key)
+            if isinstance(prop_spec, dict):
+                errors.extend(_validate_against_schema_stdlib(value, prop_spec, label, f"{path}.{key}"))
+
+    if isinstance(instance, list):
+        min_items = schema.get("minItems")
+        if isinstance(min_items, int) and len(instance) < min_items:
+            errors.append(f"{label}:{path}:quantidade minima de itens {min_items} violada")
+        items_spec = schema.get("items")
+        if isinstance(items_spec, dict):
+            for idx, item in enumerate(instance):
+                errors.extend(_validate_against_schema_stdlib(item, items_spec, label, f"{path}[{idx}]"))
+
+    if isinstance(instance, str):
+        min_length = schema.get("minLength")
+        if isinstance(min_length, int) and len(instance) < min_length:
+            errors.append(f"{label}:{path}:comprimento minimo {min_length} violado")
+        pattern = schema.get("pattern")
+        if isinstance(pattern, str) and re.search(pattern, instance) is None:
+            errors.append(f"{label}:{path}:padrao regex violado")
+        if schema.get("format") == "date-time" and _parse_iso_utc(instance) is None:
+            errors.append(f"{label}:{path}:formato date-time ISO-8601 invalido")
+
+    if isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        minimum = schema.get("minimum")
+        if isinstance(minimum, (int, float)) and instance < minimum:
+            errors.append(f"{label}:{path}:valor abaixo do minimo {minimum}")
+        maximum = schema.get("maximum")
+        if isinstance(maximum, (int, float)) and instance > maximum:
+            errors.append(f"{label}:{path}:valor acima do maximo {maximum}")
+
+    all_of = schema.get("allOf")
+    if isinstance(all_of, list):
+        for subschema in all_of:
+            if not isinstance(subschema, dict):
                 continue
-        if isinstance(value, str):
-            min_length = prop_spec.get("minLength")
-            if isinstance(min_length, int) and len(value) < min_length:
-                errors.append(f"authorization-record:$.{key}:comprimento minimo {min_length} violado")
-            pattern = prop_spec.get("pattern")
-            if isinstance(pattern, str) and re.search(pattern, value) is None:
-                errors.append(f"authorization-record:$.{key}:padrao regex violado")
-            if prop_spec.get("format") == "date-time" and _parse_iso_utc(value) is None:
-                errors.append(f"authorization-record:$.{key}:formato date-time ISO-8601 invalido")
+            if "if" in subschema and isinstance(subschema["if"], dict):
+                cond_errors = _validate_against_schema_stdlib(instance, subschema["if"], label, path)
+                if not cond_errors and isinstance(subschema.get("then"), dict):
+                    errors.extend(_validate_against_schema_stdlib(instance, subschema["then"], label, path))
+                elif cond_errors and isinstance(subschema.get("else"), dict):
+                    errors.extend(_validate_against_schema_stdlib(instance, subschema["else"], label, path))
+            else:
+                errors.extend(_validate_against_schema_stdlib(instance, subschema, label, path))
 
     return errors
 
 
-def validate_authorization_record(authorization: dict[str, Any]) -> list[str]:
-    """Valida registro de autorizacao contra schemas/merge-protocol/authorization-record.schema.json (fail-closed)."""
+def _validate_schema(schema_key: str, label: str, payload: Any) -> list[str]:
     try:
         if Draft202012Validator is not None and FormatChecker is not None:
-            validator = _authorization_validator()
+            validator = _schema_validator(schema_key)
             return [
-                f"authorization-record:{error.json_path}:{error.message}"
-                for error in validator.iter_errors(authorization)
+                f"{label}:{error.json_path}:{error.message}"
+                for error in validator.iter_errors(payload)
             ]
-        return _validate_authorization_record_stdlib(authorization, _authorization_schema())
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        return [f"erro ao carregar schema authorization-record: {type(exc).__name__}"]
+        return _validate_against_schema_stdlib(payload, _load_schema(schema_key), label)
+    except (OSError, json.JSONDecodeError, ValueError, KeyError) as exc:
+        return [f"erro ao carregar schema {label}: {type(exc).__name__}"]
+
+
+def validate_merge_readiness_manifest(manifest: dict[str, Any]) -> list[str]:
+    """Valida manifesto contra schemas/merge-protocol/merge-readiness-manifest.schema.json (fail-closed)."""
+    return _validate_schema("manifest", "merge-readiness-manifest", manifest)
+
+
+def validate_invariant_impact_matrix(invariant_matrix: dict[str, Any]) -> list[str]:
+    """Valida matriz de invariantes contra schemas/merge-protocol/invariant-impact-matrix.schema.json (fail-closed)."""
+    return _validate_schema("invariant_matrix", "invariant-impact-matrix", invariant_matrix)
+
+
+def validate_authorization_record(authorization: dict[str, Any]) -> list[str]:
+    """Valida registro de autorizacao contra schemas/merge-protocol/authorization-record.schema.json (fail-closed)."""
+    return _validate_schema("authorization", "authorization-record", authorization)
+
+
+def _normalize_nfc(value: Any) -> Any:
+    if value is None or isinstance(value, bool) or isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("valores float nao finitos nao sao permitidos em F0.1 B27 / JCS")
+        return 0 if value == 0.0 else value
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, (list, tuple)):
+        return [_normalize_nfc(item) for item in value]
+    if isinstance(value, dict):
+        normalized_dict: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError("chaves de objeto JSON devem ser strings")
+            norm_key = unicodedata.normalize("NFC", key)
+            if norm_key in normalized_dict:
+                raise ValueError(f"colisao de chave apos normalizacao NFC: {norm_key!r}")
+            normalized_dict[norm_key] = _normalize_nfc(item)
+        return normalized_dict
+    raise TypeError(f"tipo nao serializavel em F0.1 B27 / JCS: {type(value).__name__}")
+
+
+def _jcs_encode(value: Any) -> str:
+    """Serializa valor ja normalizado em NFC segundo RFC 8785 JCS (UTF-8 literal, chaves ordenadas em UTF-16)."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("valores float nao finitos nao sao permitidos em RFC 8785 JCS")
+        return "0" if value == 0.0 else json.dumps(value, allow_nan=False)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    if isinstance(value, list):
+        return "[" + ",".join(_jcs_encode(item) for item in value) + "]"
+    if isinstance(value, dict):
+        ordered_keys = sorted(value.keys(), key=lambda k: k.encode("utf-16-be"))
+        pairs = [
+            f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{_jcs_encode(value[k])}"
+            for k in ordered_keys
+        ]
+        return "{" + ",".join(pairs) + "}"
+    raise TypeError(f"tipo nao serializavel em RFC 8785 JCS: {type(value).__name__}")
 
 
 def canonical_sha256(obj: dict[str, Any], exclude_key: str) -> str:
-    stripped = {k: v for k, v in obj.items() if k != exclude_key}
-    raw = json.dumps(stripped, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    """Calcula SHA-256 canonico conforme F0.1 B27 (Unicode NFC -> RFC 8785 JCS -> SHA-256)."""
+    if not isinstance(obj, dict):
+        raise TypeError("canonical_sha256 exige um objeto JSON (dict)")
+    norm_exclude = unicodedata.normalize("NFC", exclude_key)
+    normalized = _normalize_nfc(obj)
+    stripped = {k: v for k, v in normalized.items() if k != norm_exclude}
+    raw = _jcs_encode(stripped).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -180,9 +327,19 @@ def evaluate_merge_gate(
             "capability_promotion": False,
         }
 
+    manifest_schema_errors = validate_merge_readiness_manifest(manifest)
+    if manifest_schema_errors:
+        reasons.extend(manifest_schema_errors)
+        failed_gates.append("AG-03")
+
     # Check manifest digest integrity
-    expected_m_sha = canonical_sha256(manifest, "manifest_digest")
-    if manifest.get("manifest_digest") != expected_m_sha:
+    try:
+        expected_m_sha = canonical_sha256(manifest, "manifest_digest")
+    except (TypeError, ValueError) as exc:
+        reasons.append(f"erro de canonizacao em manifest: {type(exc).__name__}")
+        failed_gates.append("AG-03")
+        expected_m_sha = None
+    if expected_m_sha is not None and manifest.get("manifest_digest") != expected_m_sha:
         reasons.append("hash divergente em manifest_digest")
         failed_gates.append("AG-03")
 
@@ -192,7 +349,8 @@ def evaluate_merge_gate(
         failed_gates.append("AG-10")
 
     # Blocker 5: explicit declaration-only provenance boundary
-    prov = manifest.get("provenance") or {}
+    raw_prov = manifest.get("provenance")
+    prov = raw_prov if isinstance(raw_prov, dict) else {}
     if prov.get("signature_valid") is not True:
         reasons.append("assinatura invalida ou ausente")
         failed_gates.append("AG-01")
@@ -205,8 +363,17 @@ def evaluate_merge_gate(
         reasons.append("Invariant Impact Matrix ausente")
         failed_gates.append("AG-04")
     else:
-        expected_im_sha = canonical_sha256(invariant_matrix, "matrix_digest")
-        if invariant_matrix.get("matrix_digest") != expected_im_sha:
+        matrix_schema_errors = validate_invariant_impact_matrix(invariant_matrix)
+        if matrix_schema_errors:
+            reasons.extend(matrix_schema_errors)
+            failed_gates.append("AG-04")
+        try:
+            expected_im_sha = canonical_sha256(invariant_matrix, "matrix_digest")
+        except (TypeError, ValueError) as exc:
+            reasons.append(f"erro de canonizacao em invariant_matrix: {type(exc).__name__}")
+            failed_gates.append("AG-04")
+            expected_im_sha = None
+        if expected_im_sha is not None and invariant_matrix.get("matrix_digest") != expected_im_sha:
             reasons.append("hash divergente em matrix_digest")
             failed_gates.append("AG-04")
         if manifest.get("invariant_matrix_digest") != invariant_matrix.get("matrix_digest"):
@@ -215,22 +382,27 @@ def evaluate_merge_gate(
         if invariant_matrix.get("candidate_sha") != candidate_sha:
             reasons.append("Invariant Impact Matrix refere-se a candidate_sha diferente do manifesto")
             failed_gates.append("AG-04")
-        for entry in invariant_matrix.get("entries", []):
-            app = entry.get("applicability")
-            inv_id = entry.get("invariant_id")
-            if app == "UNKNOWN" and entry.get("material_risk", True):
-                reasons.append(f"invariante {inv_id} em estado UNKNOWN")
-                inconclusive_gates.append("AG-04")
-            elif app == "AFFECTED":
-                if entry.get("review_status") != "VERIFIED":
-                    reasons.append(f"invariante AFFECTED {inv_id} exige review_status=VERIFIED")
-                    failed_gates.append("AG-04")
-                if not str(entry.get("evidence_reference") or "").strip():
-                    reasons.append(f"invariante AFFECTED {inv_id} exige evidence_reference valida")
-                    failed_gates.append("AG-04")
+        entries = invariant_matrix.get("entries", [])
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                app = entry.get("applicability")
+                inv_id = entry.get("invariant_id")
+                if app == "UNKNOWN" and entry.get("material_risk", True):
+                    reasons.append(f"invariante {inv_id} em estado UNKNOWN")
+                    inconclusive_gates.append("AG-04")
+                elif app == "AFFECTED":
+                    if entry.get("review_status") != "VERIFIED":
+                        reasons.append(f"invariante AFFECTED {inv_id} exige review_status=VERIFIED")
+                        failed_gates.append("AG-04")
+                    if not str(entry.get("evidence_reference") or "").strip():
+                        reasons.append(f"invariante AFFECTED {inv_id} exige evidence_reference valida")
+                        failed_gates.append("AG-04")
 
     # Rollback vs containment check for persistent effects
-    rec = manifest.get("recovery_plan") or {}
+    raw_rec = manifest.get("recovery_plan")
+    rec = raw_rec if isinstance(raw_rec, dict) else {}
     if rec.get("has_persistent_effects") is True:
         if rec.get("strategy") == "ROLLBACK" or not rec.get("containment_plan_ref"):
             reasons.append("efeitos persistentes exigem estrategia de contencao (nao apenas rollback simples)")

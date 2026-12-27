@@ -82,6 +82,25 @@ QUANTITATIVE_METRICS: tuple[str, ...] = (
     "Brier",
 )
 
+EXPECTED_SECTION_5_1_CONTRACT_FORMULAS: dict[str, tuple[str, str]] = {
+    "AR": ("AR = N_auto_ok / N_total", AutonomyOutcomeRecord.__name__),
+    "LR": (
+        "LR = (1 / |T_ret|) * sum_{t in T_ret} (score_post(t) / max(score_pre(t), eps))",
+        LongitudinalRetentionRecord.__name__,
+    ),
+    "GD": ("GD = SR_ID - SR_OOD", GeneralizationOodRecord.__name__),
+    "EI": (
+        "EI = (sum_d w_d * SR_d) / (E_measured / E_ref)",
+        EnergyEfficiencyRecord.__name__,
+    ),
+}
+
+OBSOLETE_METRIC_RECORD_TYPES: tuple[str, ...] = (
+    "AbstentionOutcomeRecord",
+    "LearningInterventionRecord",
+    "EfficiencyRecord",
+)
+
 THRESHOLD_PENDING_MARKER = "THRESHOLD_PENDING_VALIDATION"
 
 FORBIDDEN_PLACEHOLDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -340,6 +359,24 @@ def validate_aaca_est001_canonical_spec(spec_text: str) -> list[str]:
         if len(row) < 6 or THRESHOLD_PENDING_MARKER not in row[5]:
             violations.append(
                 f"métrica {row[0]} deve declarar fórmula formal e {THRESHOLD_PENDING_MARKER}"
+            )
+            continue
+        metric_id = row[0]
+        if metric_id in EXPECTED_SECTION_5_1_CONTRACT_FORMULAS:
+            expected_formula, expected_record_type = EXPECTED_SECTION_5_1_CONTRACT_FORMULAS[
+                metric_id
+            ]
+            formula_cell = row[2]
+            if expected_formula not in formula_cell or expected_record_type not in formula_cell:
+                violations.append(
+                    f"fórmula da Seção 5.1 para {metric_id} diverge do contrato de "
+                    f"aaca_est001_metrics.py (esperado {expected_formula!r} e "
+                    f"{expected_record_type!r}, encontrado {formula_cell!r})"
+                )
+    for obsolete_type in OBSOLETE_METRIC_RECORD_TYPES:
+        if re.search(rf"\b{re.escape(obsolete_type)}\b", spec_text):
+            violations.append(
+                f"tipo de registro inexistente/obsoleto proibido na spec: {obsolete_type}"
             )
     for target_block in [*[f"B{i}" for i in range(1, 14)], "ASI-A", "ASI-B", "ASI-C"]:
         if not re.search(
@@ -731,6 +768,39 @@ def test_aaca_est001_mutation_and_deletion_fail_closed() -> None:
     )
     assert reverted_b14_13 != spec_text
     assert validate_aaca_est001_canonical_spec(reverted_b14_13)
+
+    # 9. Divergência de qualquer fórmula AR/LR/GD/EI na Seção 5.1 contra aaca_est001_metrics.py falha fechado
+    divergent_formula_mutations = (
+        (
+            "AR",
+            "`AR = N_auto_ok / N_total` (`AutonomyOutcomeRecord`)",
+            "`AR = N_abst_cal / N_total` (`AbstentionOutcomeRecord`)",
+        ),
+        (
+            "LR",
+            "`LR = (1 / |T_ret|) * sum_{t in T_ret} (score_post(t) / max(score_pre(t), eps))` (`LongitudinalRetentionRecord`)",
+            "`LR = (score_post - score_pre) / intervention_steps` (`LearningInterventionRecord`)",
+        ),
+        (
+            "GD",
+            "`GD = SR_ID - SR_OOD` (`GeneralizationOodRecord`)",
+            "`GD = (id_score - ood_score) / id_score` (`GeneralizationOodRecord`)",
+        ),
+        (
+            "EI",
+            "`EI = (sum_d w_d * SR_d) / (E_measured / E_ref)` (`EnergyEfficiencyRecord`)",
+            "`EI = achieved_gain / sample_or_cost_budget` (`EfficiencyRecord`)",
+        ),
+    )
+    for metric_id, canonical_expr, divergent_expr in divergent_formula_mutations:
+        mutated_formula = spec_text.replace(canonical_expr, divergent_expr, 1)
+        assert mutated_formula != spec_text, (
+            f"Expressão canônica ausente na Seção 5.1 para {metric_id}: {canonical_expr!r}"
+        )
+        violations = validate_aaca_est001_canonical_spec(mutated_formula)
+        assert violations, (
+            f"Validador deveria falhar fechado quando {metric_id} na Seção 5.1 diverge de aaca_est001_metrics.py"
+        )
 
 
 def test_external_audit_handoff_manifest_and_matrix_in_sync() -> None:

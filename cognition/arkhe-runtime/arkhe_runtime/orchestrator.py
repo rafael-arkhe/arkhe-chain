@@ -1686,7 +1686,7 @@ class AgenticCognitiveCycle:
         receipt = issue_constitutional_receipt(
             phi_c=effective_phi_c,
             declared_effect=effective_effect,
-            target_scope=f"orchestrator:step:{self.step_index}",
+            target_scope=None,
         )
         return SelfReferenceEnvelope(
             recursion_depth=recursion_depth,
