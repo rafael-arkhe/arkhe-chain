@@ -1609,6 +1609,155 @@ def test_verify_softspace2_contract_registry_section_tamper_vs_unrelated_edit() 
         )
 
 
+def test_verify_softspace2_contract_requires_numpy_prerequisite_fail_closed() -> None:
+    """Teste consumidor/integração (`SS-I19` Rank 2): garante que `numpy` é documentado e
+    exigido em modo fail-closed por `scripts/verify_softspace2_contract.py`.
+    Falha imediatamente caso a verificação explícita de `numpy` seja removida.
+    """
+    import subprocess
+    from unittest import mock
+
+    script_path = ROOT / "scripts" / "verify_softspace2_contract.py"
+    vsc = _load_module("_test_verify_softspace2_contract_numpy_prereq", script_path)
+
+    # 1. Contrato explícito de documentação e schema para pré-requisito `numpy`.
+    assert hasattr(vsc, "REQUIRED_PYTHON_PREREQUISITES")
+    assert "numpy" in vsc.REQUIRED_PYTHON_PREREQUISITES
+    assert "cryptography" in vsc.REQUIRED_PYTHON_PREREQUISITES
+    assert vsc.__doc__ is not None and "numpy" in vsc.__doc__
+    suite_schema = vsc.CONTRACT_OUTPUT_SCHEMA["sections"]["test_suite"]
+    for field in ("required_prerequisites", "missing_prerequisites", "prerequisite_error"):
+        assert field in suite_schema, f"campo {field!r} ausente em CONTRACT_OUTPUT_SCHEMA"
+
+    # 2. Preserva o teste de continuidade/retração em test_softspace2_persistence_continuity.py.
+    continuity_test = (
+        ROOT / "cognition" / "arkhe-runtime" / "tests" / "test_softspace2_persistence_continuity.py"
+    ).read_text(encoding="utf-8")
+    assert (
+        "def test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mmr("
+        in continuity_test
+    )
+
+    # 3. Verificação unitária fail-closed quando `numpy` está ausente.
+    orig_find_spec = vsc.importlib.util.find_spec
+
+    def _find_spec_without_numpy(name: str, package: str | None = None):
+        if name == "numpy" or name.startswith("numpy."):
+            return None
+        return orig_find_spec(name, package)
+
+    with mock.patch.object(vsc.importlib.util, "find_spec", side_effect=_find_spec_without_numpy):
+        prereqs = vsc._check_python_prerequisites()
+        assert prereqs["satisfied"] is False
+        assert "numpy" in prereqs["missing"]
+        assert prereqs["error"] is not None and "numpy" in prereqs["error"]
+
+        suite_missing = vsc._collect_test_suite(ROOT)
+        assert suite_missing["passed"] is False
+        assert suite_missing["returncode"] == 2
+        assert "numpy" in suite_missing["required_prerequisites"]
+        assert "numpy" in suite_missing["missing_prerequisites"]
+        assert suite_missing["prerequisite_error"] is not None
+        assert "numpy" in suite_missing["prerequisite_error"]
+
+    # Mesmo que `passed` seja forjado como True, `missing_prerequisites` não vazio falha fechado.
+    vsc._ensure_repo_import_paths(ROOT)
+    contract_src = ROOT / "docs" / "contracts" / "SOFTSPACE2-CORE-CONTRACT.md"
+    valid_phase0 = vsc._collect_phase0(ROOT, contract_src)
+    valid_formal = vsc._collect_formal_artifacts(ROOT)
+    valid_arch = vsc._verify_architecture_registry_softspace2_sections(ROOT)
+    valid_sm = {
+        "command": "python3 scripts/source_manifest.py --scope softspace2 --emit-metadata",
+        "manifest_root": ".",
+        "manifest_path": "docs/contracts/SOFTSPACE2-MANIFEST.sha256",
+        "manifest_identity_verified": True,
+        "cli_returncode": 0,
+        "cli_error": None,
+        "metadata": {
+            "algorithm": "ed25519",
+            "claimed_pqc": False,
+            "manifest_digest_sha256": "aa" * 32,
+            "signature_label": "CLASSICAL_ED25519",
+        },
+        "signature_label_valid": True,
+        "is_pqc": False,
+        "label_reasons": [],
+        "architecture_registry": valid_arch,
+    }
+    forged_suite = {
+        "command": "pytest -q cognition/arkhe-runtime/tests/test_softspace2_*.py",
+        "files": ["cognition/arkhe-runtime/tests/test_softspace2_persistence_continuity.py"],
+        "returncode": 0,
+        "passed": True,
+        "passed_count": 35,
+        "failed_count": 0,
+        "skipped_count": 0,
+        "errors_count": 0,
+        "required_prerequisites": ["cryptography", "numpy"],
+        "missing_prerequisites": ["numpy"],
+        "prerequisite_error": "Pré-requisito Python obrigatório ausente para SS-I19: numpy.",
+    }
+    m7_blocked, _ = vsc._build_m7_governance(
+        phase0=valid_phase0,
+        source_manifest_section=valid_sm,
+        formal_artifacts=valid_formal,
+        test_suite=forged_suite,
+        independent_run_path=None,
+    )
+    assert m7_blocked["effective_state"] not in {"TESTED", "VERIFIED", "INDEPENDENTLY_REPRODUCED"}
+    forged_bundle = {
+        "phase0": valid_phase0,
+        "source_manifest": valid_sm,
+        "formal_artifacts": valid_formal,
+        "test_suite": forged_suite,
+        "m7_governance": m7_blocked,
+    }
+    assert vsc._evaluate_exit_code(forged_bundle, strict=True, independent_run_requested=False) == 1
+
+    # 4. Integração CLI em subprocesso: `--json --strict` sem `numpy` falha fechado (EXIT=1),
+    # emite JSON determinístico com `missing_prerequisites == ["numpy"]` e diagnóstico em stderr.
+    env = dict(os.environ)
+    runtime_dir = str(ROOT / "cognition" / "arkhe-runtime")
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else runtime_dir
+    )
+    blocker_code = (
+        "import importlib.util, runpy, sys\n"
+        "_orig_find_spec = importlib.util.find_spec\n"
+        "def _block_numpy(name, package=None):\n"
+        "    if name == 'numpy' or name.startswith('numpy.'):\n"
+        "        return None\n"
+        "    return _orig_find_spec(name, package)\n"
+        "importlib.util.find_spec = _block_numpy\n"
+        "target = sys.argv[1]\n"
+        "sys.argv = [target, '--json', '--strict']\n"
+        "runpy.run_path(target, run_name='__main__')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", blocker_code, str(script_path)],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, f"stderr={proc.stderr!r}\nstdout={proc.stdout!r}"
+    assert "numpy" in proc.stderr
+    bundle = json.loads(proc.stdout)
+    assert bundle["source_manifest"]["manifest_identity_verified"] is True
+    assert bundle["test_suite"]["passed"] is False
+    assert "numpy" in bundle["test_suite"]["required_prerequisites"]
+    assert "numpy" in bundle["test_suite"]["missing_prerequisites"]
+    assert bundle["test_suite"]["prerequisite_error"] is not None
+    assert "numpy" in bundle["test_suite"]["prerequisite_error"]
+    assert bundle["m7_governance"]["effective_state"] not in {
+        "TESTED",
+        "VERIFIED",
+        "INDEPENDENTLY_REPRODUCED",
+    }
+
+
 def test_precommit_config_protects_all_softspace2_scoped_files() -> None:
     """Teste consumidor obrigatório (`SS-I18` / `SS-I19`): verifica que `.pre-commit-config.yaml`
     declara o hook local `softspace2-manifest-sync` e que a regex `files:` cobre 100% dos 10
