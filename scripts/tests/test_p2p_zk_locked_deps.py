@@ -15,6 +15,7 @@ import check_workflow_permissions as cwp  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 P2P_ZK_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "p2p-zk-contracts.yml"
+VERIFY_ZKVM_GUEST_SCRIPT = REPO_ROOT / "p2p" / "scripts" / "verify_zkvm_guest_elf.sh"
 
 
 def _audit_mutated_yaml(
@@ -56,7 +57,45 @@ def test_p2p_zk_workflow_enforces_locked_dependency_installs() -> None:
         + "\n".join(v.format() for v in violations)
     )
 
+    assert VERIFY_ZKVM_GUEST_SCRIPT.is_file(), (
+        f"Script obrigatório ausente: {VERIFY_ZKVM_GUEST_SCRIPT}"
+    )
+    guest_script_text = VERIFY_ZKVM_GUEST_SCRIPT.read_text(encoding="utf-8")
+    assert 'if [[ ! -f "${GUEST_DIR}/Cargo.lock" ]]; then' in guest_script_text, (
+        "verify_zkvm_guest_elf.sh deve exigir ${GUEST_DIR}/Cargo.lock em modo fail-closed no preflight"
+    )
+    assert 'cp "${GUEST_DIR}/Cargo.lock" "${src_copy}/"' in guest_script_text, (
+        "verify_zkvm_guest_elf.sh deve copiar ${GUEST_DIR}/Cargo.lock incondicionalmente em build_once()"
+    )
+    assert (
+        "lock_flag=(" not in guest_script_text and '"${lock_flag[@]}"' not in guest_script_text
+    ), "verify_zkvm_guest_elf.sh não pode conter ramo condicional/fallback destravado lock_flag=()"
+
     real_text = P2P_ZK_WORKFLOW.read_text(encoding="utf-8")
+
+    # Mutação negativa 0: reintroduzir fallback condicional `"${lock_flag[@]}"` no script do guest.
+    mutated_guest_script = guest_script_text.replace(
+        "      --release \\\n      --locked >&2",
+        '      --release \\\n      "${lock_flag[@]}" >&2',
+        1,
+    )
+    assert mutated_guest_script != guest_script_text, (
+        "verify_zkvm_guest_elf.sh deve passar --locked explicitamente em cargo build"
+    )
+    with tempfile.TemporaryDirectory() as tmp_repo:
+        mutated_script_path = Path(tmp_repo) / "p2p" / "scripts" / "verify_zkvm_guest_elf.sh"
+        mutated_script_path.parent.mkdir(parents=True, exist_ok=True)
+        mutated_script_path.write_text(mutated_guest_script, encoding="utf-8")
+        guest_script_violations = _audit_mutated_yaml(real_text, repo_root=Path(tmp_repo))
+    assert any(
+        "verify_zkvm_guest_elf.sh" in v.message
+        and "cargo build" in v.message
+        and "--locked" in v.message
+        for v in guest_script_violations
+    ), (
+        "Esperava rejeição de verify_zkvm_guest_elf.sh com fallback destravado, "
+        f"obtido: {guest_script_violations}"
+    )
 
     # Mutação negativa 1: remover `--locked` de um comando `cargo test`.
     unlocked_cargo = real_text.replace(
