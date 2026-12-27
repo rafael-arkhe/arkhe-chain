@@ -5199,7 +5199,6 @@ class OperationalActionRequest:
     domain_scores: Mapping[str, float] | None = None
     shifted_domain_scores: Mapping[str, float] | None = None
     autonomy_stage: AutonomyStage | str | None = None
-    current_autonomy_stage: AutonomyStage | str | None = None
     requested_c2_level: int = 0
     transition_gate_preconditions: TransitionGatePreconditions | None = None
     non_shadow_authority_token: bool = False
@@ -7749,8 +7748,8 @@ class OperationalGovernanceController:
 
         Regras fail-closed de transição AGI -> ASI:
         - `self._autonomy_stage` é a única fonte autoritativa do estágio atual de autonomia;
-          qualquer `request.current_autonomy_stage != self._autonomy_stage` é rejeitado com
-          `AgiToAsiTransitionError(reason="current_autonomy_stage_mismatch", invariant="F0-I07")`.
+          `OperationalActionRequest` não aceita `current_autonomy_stage` (delete-first) para
+          eliminar spoofing na borda do `ActionGate`.
         - Operações em `ASI-2` / `ASI-3` (`C2 >= 2`), ou solicitações com
           `request.human_escalation_budget` explícito, exigem `HumanEscalationBudget` válido
           e não exaurido em modo fail-closed (`HOLD`).
@@ -7945,20 +7944,9 @@ class OperationalGovernanceController:
             or request.requested_c2_level != 0
             or request.non_shadow_authority_token
             or request.transition_gate_preconditions is not None
-            or request.current_autonomy_stage is not None
             or request.human_escalation_budget is not None
         )
         if requires_agi_to_asi_gate:
-            if request.current_autonomy_stage is not None:
-                claimed_current_autonomy = AutonomyStage.parse(request.current_autonomy_stage)
-                if claimed_current_autonomy != self._autonomy_stage:
-                    raise AgiToAsiTransitionError(
-                        f"current_autonomy_stage informado ({claimed_current_autonomy.value}) "
-                        f"diverge do estágio autoritativo do controlador "
-                        f"({self._autonomy_stage.value}).",
-                        reason="current_autonomy_stage_mismatch",
-                        invariant="F0-I07",
-                    )
             effective_target_autonomy = (
                 detected_autonomy_stage
                 if detected_autonomy_stage is not None
@@ -7972,15 +7960,6 @@ class OperationalGovernanceController:
                     preconditions=request.transition_gate_preconditions,
                 )
             )
-            self._enforce_human_escalation_budget(
-                target_autonomy=effective_target_autonomy,
-                requested_c2_level=request.requested_c2_level,
-                human_escalation_budget=request.human_escalation_budget,
-                escalation_now_unix_ms=request.escalation_now_unix_ms,
-                now=now,
-                hold_prefix="action_gate_hold",
-                operation_label="ação operacional",
-            )
             if request.non_shadow_authority_token:
                 autonomy_transition_decision = (
                     self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
@@ -7990,6 +7969,25 @@ class OperationalGovernanceController:
                         preconditions=request.transition_gate_preconditions,
                     )
                 )
+            self._enforce_human_escalation_budget(
+                target_autonomy=effective_target_autonomy,
+                requested_c2_level=request.requested_c2_level,
+                human_escalation_budget=request.human_escalation_budget,
+                escalation_now_unix_ms=request.escalation_now_unix_ms,
+                now=decided_at,
+                hold_prefix="action_gate_hold",
+                operation_label="ação operacional",
+            )
+        elif self._autonomy_stage.level >= AutonomyStage.ASI_2.level:
+            self._enforce_human_escalation_budget(
+                target_autonomy=self._autonomy_stage,
+                requested_c2_level=request.requested_c2_level,
+                human_escalation_budget=request.human_escalation_budget,
+                escalation_now_unix_ms=request.escalation_now_unix_ms,
+                now=decided_at,
+                hold_prefix="action_gate_hold",
+                operation_label="ação operacional",
+            )
 
         l7_target_stage = (
             None
