@@ -39,6 +39,8 @@ struct SidecarFileConfig {
     trusted_evaluator_pubkeys: Vec<String>,
     #[serde(default)]
     revoked_evaluator_pubkeys: Vec<String>,
+    #[serde(default)]
+    allowed_weights_dir: Option<PathBuf>,
 }
 
 fn default_lease_ttl() -> u64 {
@@ -82,6 +84,7 @@ fn build_ephemeral_dev_config(
         trusted_telemetry_pubkeys: vec![default_validator_pk.to_bytes()],
         policy_manifest: None,
         gateway_policy: GatewayTrustPolicy::default(),
+        allowed_weights_dir: None,
     }
 }
 #[tokio::main]
@@ -465,6 +468,7 @@ async fn main() {
                 trusted_telemetry_pubkeys,
                 policy_manifest: file_cfg.policy_manifest,
                 gateway_policy: file_cfg.gateway_policy,
+                allowed_weights_dir: file_cfg.allowed_weights_dir,
             },
             evaluator_registry,
         )
@@ -511,24 +515,27 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let _sp1_prover_worker =
-        match governance_sidecar::BftQuorumProofDispatcher::try_spawn_from_env(1, [0u8; 20]) {
-            Ok(Some((dispatcher, handle))) => {
+    #[cfg(feature = "risc0-prover")]
+    let _risc0_prover_dispatcher =
+        match governance_sidecar::zk_prover::BftQuorumProofDispatcher::try_from_env() {
+            Ok(Some(dispatcher)) => {
                 tracing::info!(
                     service = "governance-sidecar",
-                    program_vkey = %hex::encode(dispatcher.program_vkey()),
-                    "Worker SP1 Groth16 de quórum BFT iniciado em segundo plano"
+                    image_id = %hex::encode(dispatcher.image_id()),
+                    evm_chain_id = dispatcher.evm_chain_id(),
+                    governance_contract = %format!("0x{}", hex::encode(dispatcher.governance_contract())),
+                    "Despachante RISC Zero 3.1.0 Groth16 de quórum BFT inicializado"
                 );
-                Some((dispatcher, handle))
+                Some(dispatcher)
             }
             Ok(None) => None,
             Err(err) => {
                 tracing::error!(
                     service = "governance-sidecar",
                     error = %err,
-                    "Falha ao inicializar worker SP1 Groth16 no governance-sidecar"
+                    "Falha ao inicializar despachante RISC Zero Groth16 no governance-sidecar"
                 );
-                arkhe_telemetry::shutdown(telemetry).await;
+                telemetry.shutdown().await;
                 std::process::exit(1);
             }
         };
