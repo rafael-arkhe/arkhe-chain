@@ -1266,6 +1266,19 @@ def run_d02_thermodynamic_experiment(
     return manifest
 
 
+def _is_finite_real(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _is_positive_int(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value > 0
+
+
 @dataclass
 class Plan:
     """Plano de execução avaliado pelo `CostModel` sob contrato fail-closed.
@@ -1288,6 +1301,20 @@ class Plan:
             ValueError: Se `operations <= 0`, se `energy_cost` for não-finito ou
                 negativo, ou se `expected_mfu` for não-finito ou fora de `[0.0, 1.0]`.
         """
+        if not _is_positive_int(self.operations):
+            raise ValueError(
+                f"Plan.operations deve ser inteiro estritamente positivo (obtido: {self.operations!r})."
+            )
+        if not _is_finite_real(self.energy_cost) or float(self.energy_cost) < 0.0:
+            raise ValueError(
+                f"Plan.energy_cost deve ser finito e >= 0.0 (obtido: {self.energy_cost!r})."
+            )
+        if not _is_finite_real(self.expected_mfu) or not (0.0 <= float(self.expected_mfu) <= 1.0):
+            raise ValueError(
+                f"Plan.expected_mfu deve ser finito em [0.0, 1.0] (obtido: {self.expected_mfu!r})."
+            )
+        self.energy_cost = float(self.energy_cost)
+        self.expected_mfu = float(self.expected_mfu)
 
 
 class CostModel:
@@ -1308,8 +1335,16 @@ class CostModel:
             ValueError: Se `energy_budget_twh` não for finito ou `<= 0.0`, ou se
                 `min_mfu` não for finito ou estiver fora de `(0.0, 1.0]`.
         """
-        self.energy_budget_twh = energy_budget_twh
-        self.min_mfu = min_mfu
+        if not _is_finite_real(energy_budget_twh) or float(energy_budget_twh) <= 0.0:
+            raise ValueError(
+                f"CostModel.energy_budget_twh deve ser finito e > 0.0 (obtido: {energy_budget_twh!r})."
+            )
+        if not _is_finite_real(min_mfu) or not (0.0 < float(min_mfu) <= 1.0):
+            raise ValueError(
+                f"CostModel.min_mfu deve ser finito em (0.0, 1.0] (obtido: {min_mfu!r})."
+            )
+        self.energy_budget_twh = float(energy_budget_twh)
+        self.min_mfu = float(min_mfu)
 
         # Uso energético acumulado atual (TWh)
         self.current_energy_usage_twh = 0.0
@@ -1322,10 +1357,29 @@ class CostModel:
         `energy_cost < 0`, `expected_mfu` fora de `[0.0, 1.0]`), ficar abaixo de
         `min_mfu` ou exceder `energy_budget_twh`.
         """
-        if plan.expected_mfu < self.min_mfu:
+        if not isinstance(plan, Plan):
+            return False
+        if not _is_positive_int(plan.operations):
+            return False
+        if not _is_finite_real(plan.energy_cost) or float(plan.energy_cost) < 0.0:
+            return False
+        if not _is_finite_real(plan.expected_mfu) or not (0.0 <= float(plan.expected_mfu) <= 1.0):
+            return False
+        if not _is_finite_real(self.energy_budget_twh) or float(self.energy_budget_twh) <= 0.0:
+            return False
+        if not _is_finite_real(self.min_mfu) or not (0.0 < float(self.min_mfu) <= 1.0):
+            return False
+        if (
+            not _is_finite_real(self.current_energy_usage_twh)
+            or float(self.current_energy_usage_twh) < 0.0
+        ):
             return False
 
-        if self.current_energy_usage_twh + plan.energy_cost > self.energy_budget_twh:
+        if float(plan.expected_mfu) < float(self.min_mfu):
+            return False
+
+        projected_usage = float(self.current_energy_usage_twh) + float(plan.energy_cost)
+        if not math.isfinite(projected_usage) or projected_usage > float(self.energy_budget_twh):
             return False
 
         return True
@@ -1340,9 +1394,14 @@ class CostModel:
                 qualquer restrição de domínio/finitude.
         """
         if not self.evaluate_plan(plan):
+            plan_name = getattr(plan, "name", "<unknown>")
+            raise ValueError(f"Plan {plan_name} rejected by CostModel constraints.")
+
+        projected_usage = float(self.current_energy_usage_twh) + float(plan.energy_cost)
+        if not math.isfinite(projected_usage) or projected_usage > float(self.energy_budget_twh):
             raise ValueError(f"Plan {plan.name} rejected by CostModel constraints.")
 
-        self.current_energy_usage_twh += plan.energy_cost
+        self.current_energy_usage_twh = projected_usage
 
     def verify_d02_efficiency_evidence(
         self,
