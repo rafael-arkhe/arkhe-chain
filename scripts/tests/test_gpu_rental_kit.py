@@ -1,4 +1,5 @@
 """Testes unitarios fail-closed para o kit ops/gpu/ de validacao em GPU alugada."""
+
 from __future__ import annotations
 
 import hashlib
@@ -79,7 +80,14 @@ class TestGpuRentalKit(unittest.TestCase):
 
             fake_gpu = {
                 "available": True,
-                "gpus": [{"name": "NVIDIA A100", "driver_version": "550.54", "memory_total_mb": 40960, "compute_cap": "8.0"}],
+                "gpus": [
+                    {
+                        "name": "NVIDIA A100",
+                        "driver_version": "550.54",
+                        "memory_total_mb": 40960,
+                        "compute_cap": "8.0",
+                    }
+                ],
                 "reason": "ok",
             }
             with mock.patch.object(runner, "probe_gpu", return_value=fake_gpu):
@@ -105,7 +113,14 @@ class TestGpuRentalKit(unittest.TestCase):
 
             small_gpu = {
                 "available": True,
-                "gpus": [{"name": "NVIDIA T4", "driver_version": "550.54", "memory_total_mb": 15360, "compute_cap": "7.5"}],
+                "gpus": [
+                    {
+                        "name": "NVIDIA T4",
+                        "driver_version": "550.54",
+                        "memory_total_mb": 15360,
+                        "compute_cap": "7.5",
+                    }
+                ],
                 "reason": "ok",
             }
             with mock.patch.object(runner, "probe_gpu", return_value=small_gpu):
@@ -160,6 +175,91 @@ class TestGpuRentalKit(unittest.TestCase):
             with self.assertRaises(runner.ValidationError) as ctx:
                 runner.load_strict_manifest(p_dup_nested)
             self.assertIn("duplicada", str(ctx.exception))
+
+    def test_kernel_parity_schema_validation_fail_closed(self) -> None:
+        valid_config = {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 32,
+            "GROUP_SIZE_M": 8,
+            "num_stages": 4,
+            "num_warps": 4,
+        }
+        base_report = {
+            "schema": "arkhe-gpu-kernel-parity/v1",
+            "authority": False,
+            "capability_demonstrated": False,
+            "agi_established": False,
+            "kernel_name": "triton_matmul",
+            "backend": "triton",
+            "status": "PARITY_PASSED",
+            "dtype": "float16",
+            "atol": 1e-2,
+            "rtol": 1e-2,
+            "shapes": [
+                {
+                    "m": 128,
+                    "n": 128,
+                    "k": 64,
+                    "max_abs_err": 1e-4,
+                    "max_rel_err": 5e-4,
+                    "passed": True,
+                }
+            ],
+            "autotune_configs": [valid_config],
+            "reason": "paridade numerica validada",
+        }
+        validated = runner.validate_kernel_parity_report(base_report)
+        self.assertEqual(validated["schema"], "arkhe-gpu-kernel-parity/v1")
+
+        # Rejeita schema incorreto
+        bad_schema = dict(base_report, schema="arkhe-gpu-kernel-parity/v0")
+        with self.assertRaises(runner.ValidationError):
+            runner.validate_kernel_parity_report(bad_schema)
+
+        # Rejeita chaves desconhecidas
+        unknown_key = dict(base_report, extra_field=True)
+        with self.assertRaises(runner.ValidationError):
+            runner.validate_kernel_parity_report(unknown_key)
+
+        # Rejeita elevacao epistemica/autoridade
+        for flag in ("authority", "capability_demonstrated", "agi_established"):
+            bad_flag = dict(base_report, **{flag: True})
+            with self.assertRaises(runner.ValidationError):
+                runner.validate_kernel_parity_report(bad_flag)
+
+        # Rejeita tolerancias nao finitas ou negativas
+        for bad_val in (float("nan"), float("inf"), -1e-3, True):
+            bad_tol = dict(base_report, atol=bad_val)
+            with self.assertRaises(runner.ValidationError):
+                runner.validate_kernel_parity_report(bad_tol)
+
+        # Rejeita PARITY_PASSED sem formas ou com erro nulo
+        with self.assertRaises(runner.ValidationError):
+            runner.validate_kernel_parity_report(dict(base_report, shapes=[]))
+        null_err = json.loads(json.dumps(base_report))
+        null_err["shapes"][0]["max_abs_err"] = None
+        with self.assertRaises(runner.ValidationError):
+            runner.validate_kernel_parity_report(null_err)
+
+        # Rejeita SKIPPED_NO_TRITON com passed=True
+        bad_skip = json.loads(json.dumps(base_report))
+        bad_skip["status"] = "SKIPPED_NO_TRITON"
+        with self.assertRaises(runner.ValidationError):
+            runner.validate_kernel_parity_report(bad_skip)
+
+        # Aceita SKIPPED_NO_TRITON com passed=False e erros nulos
+        ok_skip = json.loads(json.dumps(base_report))
+        ok_skip["status"] = "SKIPPED_NO_TRITON"
+        ok_skip["shapes"][0]["passed"] = False
+        ok_skip["shapes"][0]["max_abs_err"] = None
+        ok_skip["shapes"][0]["max_rel_err"] = None
+        runner.validate_kernel_parity_report(ok_skip)
+
+        # Rejeita autotune_configs duplicadas
+        dup_cfg = dict(base_report, autotune_configs=[valid_config, dict(valid_config)])
+        with self.assertRaises(runner.ValidationError):
+            runner.validate_kernel_parity_report(dup_cfg)
 
 
 if __name__ == "__main__":

@@ -6,12 +6,14 @@ Modos:
   - run:     exige GPU NVIDIA disponivel, VRAM minima do manifesto e modelo com SHA-256 exato;
              emite pacote de evidencias com MANIFEST.sha256 e capability_demonstrated=false.
 """
+
 from __future__ import annotations
 
 import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -54,6 +56,50 @@ ALLOWED_EPISTEMIC_LIMITS_KEYS = frozenset(
     )
 )
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+KERNEL_PARITY_SCHEMA = "arkhe-gpu-kernel-parity/v1"
+KERNEL_PARITY_STATUSES = frozenset(
+    (
+        "PARITY_PASSED",
+        "PARITY_FAILED",
+        "SKIPPED_NO_CUDA",
+        "SKIPPED_NO_TRITON",
+    )
+)
+REQUIRED_KERNEL_PARITY_KEYS = (
+    "schema",
+    "authority",
+    "capability_demonstrated",
+    "agi_established",
+    "kernel_name",
+    "backend",
+    "status",
+    "dtype",
+    "atol",
+    "rtol",
+    "shapes",
+    "autotune_configs",
+    "reason",
+)
+ALLOWED_KERNEL_PARITY_KEYS = frozenset(
+    (
+        *REQUIRED_KERNEL_PARITY_KEYS,
+        "selected_config",
+        "device_name",
+        "triton_version",
+        "torch_version",
+    )
+)
+REQUIRED_KERNEL_SHAPE_KEYS = frozenset(("m", "n", "k", "max_abs_err", "max_rel_err", "passed"))
+REQUIRED_AUTOTUNE_CONFIG_KEYS = frozenset(
+    (
+        "BLOCK_SIZE_M",
+        "BLOCK_SIZE_N",
+        "BLOCK_SIZE_K",
+        "GROUP_SIZE_M",
+        "num_stages",
+        "num_warps",
+    )
+)
 
 
 class ValidationError(RuntimeError):
@@ -115,7 +161,11 @@ def load_strict_manifest(path: Path) -> dict[str, Any]:
     if data["authority"] is not False:
         raise ValidationError("manifesto deve declarar authority=false")
     expected_sha = data["expected_weights_sha256"]
-    if not isinstance(expected_sha, str) or not SHA256_RE.match(expected_sha) or expected_sha == "0" * 64:
+    if (
+        not isinstance(expected_sha, str)
+        or not SHA256_RE.match(expected_sha)
+        or expected_sha == "0" * 64
+    ):
         raise ValidationError("expected_weights_sha256 invalido ou nulo")
     min_vram = data["min_gpu_vram_mb"]
     if not isinstance(min_vram, int) or isinstance(min_vram, bool) or min_vram <= 0:
@@ -143,6 +193,100 @@ def load_strict_manifest(path: Path) -> dict[str, Any]:
     return data
 
 
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _is_non_negative_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0.0
+    )
+
+
+def validate_kernel_parity_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Valida de forma fail-closed um relatorio no contrato arkhe-gpu-kernel-parity/v1."""
+    if not isinstance(report, dict):
+        raise ValidationError("relatorio de paridade de kernel deve ser um objeto JSON")
+    unknown = sorted(set(report) - ALLOWED_KERNEL_PARITY_KEYS)
+    if unknown:
+        raise ValidationError(f"campos desconhecidos em kernel-parity: {unknown}")
+    missing = [k for k in REQUIRED_KERNEL_PARITY_KEYS if k not in report]
+    if missing:
+        raise ValidationError(f"campos obrigatorios ausentes em kernel-parity: {missing}")
+    if report["schema"] != KERNEL_PARITY_SCHEMA:
+        raise ValidationError(f"schema de paridade nao suportado: {report['schema']!r}")
+    for flag in ("authority", "capability_demonstrated", "agi_established"):
+        if report[flag] is not False:
+            raise ValidationError(f"kernel-parity.{flag} deve ser false")
+    for text_field in ("kernel_name", "backend", "dtype", "reason"):
+        val = report[text_field]
+        if not isinstance(val, str) or not val.strip():
+            raise ValidationError(f"kernel-parity.{text_field} deve ser string nao vazia")
+    status = report["status"]
+    if status not in KERNEL_PARITY_STATUSES:
+        raise ValidationError(f"status de paridade invalido: {status!r}")
+    if not _is_non_negative_finite_number(report["atol"]):
+        raise ValidationError("kernel-parity.atol deve ser numero finito nao negativo")
+    if not _is_non_negative_finite_number(report["rtol"]):
+        raise ValidationError("kernel-parity.rtol deve ser numero finito nao negativo")
+
+    autotune_configs = report["autotune_configs"]
+    if not isinstance(autotune_configs, list) or not autotune_configs:
+        raise ValidationError("kernel-parity.autotune_configs deve ser lista nao vazia")
+    seen_configs: set[tuple[int, ...]] = set()
+    for idx, cfg in enumerate(autotune_configs):
+        if not isinstance(cfg, dict):
+            raise ValidationError(f"autotune_configs[{idx}] deve ser objeto JSON")
+        if set(cfg) != REQUIRED_AUTOTUNE_CONFIG_KEYS:
+            raise ValidationError(f"chaves invalidas em autotune_configs[{idx}]: {sorted(cfg)}")
+        for key in REQUIRED_AUTOTUNE_CONFIG_KEYS:
+            if not _is_positive_int(cfg[key]):
+                raise ValidationError(f"autotune_configs[{idx}].{key} deve ser inteiro positivo")
+        sig = tuple(cfg[k] for k in sorted(REQUIRED_AUTOTUNE_CONFIG_KEYS))
+        if sig in seen_configs:
+            raise ValidationError(f"configuracao de autotune duplicada no indice {idx}")
+        seen_configs.add(sig)
+
+    shapes = report["shapes"]
+    if not isinstance(shapes, list):
+        raise ValidationError("kernel-parity.shapes deve ser uma lista")
+    for idx, entry in enumerate(shapes):
+        if not isinstance(entry, dict):
+            raise ValidationError(f"shapes[{idx}] deve ser objeto JSON")
+        if set(entry) != REQUIRED_KERNEL_SHAPE_KEYS:
+            raise ValidationError(f"chaves invalidas em shapes[{idx}]: {sorted(entry)}")
+        for dim in ("m", "n", "k"):
+            if not _is_positive_int(entry[dim]):
+                raise ValidationError(f"shapes[{idx}].{dim} deve ser inteiro positivo")
+        if not isinstance(entry["passed"], bool):
+            raise ValidationError(f"shapes[{idx}].passed deve ser booleano")
+        for err_key in ("max_abs_err", "max_rel_err"):
+            err_val = entry[err_key]
+            if err_val is not None and not _is_non_negative_finite_number(err_val):
+                raise ValidationError(
+                    f"shapes[{idx}].{err_key} deve ser finito nao negativo ou null"
+                )
+
+    if status == "PARITY_PASSED":
+        if not shapes:
+            raise ValidationError("PARITY_PASSED exige ao menos uma forma validada")
+        for idx, entry in enumerate(shapes):
+            if entry["passed"] is not True:
+                raise ValidationError(f"PARITY_PASSED inconsistente com shapes[{idx}].passed=false")
+            if entry["max_abs_err"] is None or entry["max_rel_err"] is None:
+                raise ValidationError(f"PARITY_PASSED exige erros numericos em shapes[{idx}]")
+    elif status == "PARITY_FAILED":
+        if not shapes or all(entry["passed"] is True for entry in shapes):
+            raise ValidationError("PARITY_FAILED exige ao menos uma forma com passed=false")
+    else:
+        if any(entry["passed"] is True for entry in shapes):
+            raise ValidationError(f"{status} nao pode reportar shapes com passed=true")
+    return report
+
+
 def probe_gpu() -> dict[str, Any]:
     smi = shutil.which("nvidia-smi")
     if not smi:
@@ -162,7 +306,11 @@ def probe_gpu() -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError) as exc:
         return {"available": False, "gpus": [], "reason": str(exc)}
     if proc.returncode != 0:
-        return {"available": False, "gpus": [], "reason": proc.stderr.strip() or f"exit={proc.returncode}"}
+        return {
+            "available": False,
+            "gpus": [],
+            "reason": proc.stderr.strip() or f"exit={proc.returncode}",
+        }
     gpus: list[dict[str, Any]] = []
     for line in proc.stdout.splitlines():
         parts = [p.strip() for p in line.split(",")]
@@ -180,11 +328,15 @@ def probe_gpu() -> dict[str, Any]:
                 "compute_cap": parts[3],
             }
         )
-    return {"available": bool(gpus), "gpus": gpus, "reason": "ok" if gpus else "nenhuma GPU listada"}
+    return {
+        "available": bool(gpus),
+        "gpus": gpus,
+        "reason": "ok" if gpus else "nenhuma GPU listada",
+    }
 
 
 def detect_python_packages() -> dict[str, bool]:
-    pkgs = ("torch", "jax", "llama_cpp", "transformers", "vllm")
+    pkgs = ("torch", "triton", "jax", "llama_cpp", "transformers", "vllm")
     return {name: importlib.util.find_spec(name) is not None for name in pkgs}
 
 
@@ -219,7 +371,9 @@ def verify_benchmark_files(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         target = REPO_ROOT / rel
         if not target.is_file():
             raise ValidationError(f"benchmark listado no manifesto nao encontrado: {rel}")
-        line_count = sum(1 for line in target.read_text(encoding="utf-8").splitlines() if line.strip())
+        line_count = sum(
+            1 for line in target.read_text(encoding="utf-8").splitlines() if line.strip()
+        )
         results.append(
             {
                 "path": rel,
@@ -240,7 +394,9 @@ def write_manifest_sha256(output_dir: Path, names: list[str]) -> Path:
     return manifest_file
 
 
-def execute(mode: str, output_dir: Path, manifest_path: Path | None, model_path: Path | None) -> int:
+def execute(
+    mode: str, output_dir: Path, manifest_path: Path | None, model_path: Path | None
+) -> int:
     if mode not in ALLOWED_MODES:
         raise ValidationError(f"modo invalido: {mode!r} (permitidos: {ALLOWED_MODES})")
     output_dir.mkdir(parents=True, exist_ok=True)
