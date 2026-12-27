@@ -30,6 +30,27 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _reject_non_finite_constant(value: str) -> Any:
+    raise ValueError(f"valor JSON nao finito: {value}")
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"chave JSON duplicada: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def parse_strict_json(raw: str) -> Any:
+    return json.loads(
+        raw,
+        parse_constant=_reject_non_finite_constant,
+        object_pairs_hook=_reject_duplicate_keys,
+    )
+
+
 def render_v2_source() -> str:
     oracle_bytes = ORACLE_PATH.read_bytes()
     fixtures_bytes = FIXTURES_PATH.read_bytes()
@@ -51,7 +72,22 @@ fixtures_sha = hashlib.sha256(fixtures_raw).hexdigest()
 oracle_ns = {{}}
 exec(oracle_src, oracle_ns)
 evaluate_copresence = oracle_ns["evaluate_copresence"]
-bundle = json.loads(fixtures_raw.decode("utf-8"))
+def _strict_loads(raw_text):
+    def _bad_const(val):
+        raise ValueError(f"valor JSON nao finito: {{val}}")
+
+    def _no_dups(pairs):
+        obj = {{}}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"chave JSON duplicada: {{k!r}}")
+            obj[k] = v
+        return obj
+
+    return json.loads(raw_text, parse_constant=_bad_const, object_pairs_hook=_no_dups)
+
+
+bundle = _strict_loads(fixtures_raw.decode("utf-8"))
 
 fp = fn = passed = 0
 for fx in bundle["fixtures"]:
@@ -253,7 +289,7 @@ def run_local(output_dir: Path | None = None) -> dict[str, Any]:
     src = render_v2_source()
     proc = subprocess.run([sys.executable, "-c", src], capture_output=True, text=True, timeout=180, check=True)
     raw = proc.stdout.split("ARKHE_BATTERY_V2_JSON_BEGIN", 1)[1].split("ARKHE_BATTERY_V2_JSON_END", 1)[0].strip()
-    data = json.loads(raw)
+    data = parse_strict_json(raw)
     expected_sha = data.pop("payload_sha256")
     canon = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     actual_sha = hashlib.sha256(canon).hexdigest()
@@ -282,7 +318,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.output_dir:
             args.output_dir.mkdir(parents=True, exist_ok=True)
             (args.output_dir / "command-v2.txt").write_text(cmd + "\n", encoding="utf-8")
-        print(json.dumps({"command_length": len(cmd), "limit": MAX_OCIOSO_CMD_LEN, "imagem": DEFAULT_IMAGE}, indent=2))
+        print(
+            json.dumps(
+                {"command_length": len(cmd), "limit": MAX_OCIOSO_CMD_LEN, "imagem": DEFAULT_IMAGE},
+                indent=2,
+                allow_nan=False,
+            )
+        )
         return 0
     data = run_local(args.output_dir)
     print(json.dumps(data, indent=2, allow_nan=False))

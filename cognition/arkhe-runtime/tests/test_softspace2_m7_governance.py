@@ -753,3 +753,59 @@ def test_m7_receipt_digest_enforces_utf8_nfc_jcs_and_rejects_non_finite_and_nfc_
     assert nfc_key != nfd_key
     with pytest.raises(ExperimentContractError):
         _compute_m7_receipt_digest({nfc_key: 1, nfd_key: 2})
+
+
+def test_softspace2_scoped_manifest_matches_repository_state() -> None:
+    """Teste consumidor obrigatório (SS-I18/SS-I19): valida integridade do manifesto escopado.
+
+    Invoca `scripts/source_manifest.py --scope softspace2 --emit-metadata` contra a raiz
+    do repositório (apenas stdlib, sem `numpy`) e falha fechado com instrução explícita
+    de resselagem caso qualquer um dos 10 arquivos de `SOFTSPACE2_SCOPED_FILES` divirja.
+    """
+    import json
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[3]
+    source_manifest_script = repo_root / "scripts" / "source_manifest.py"
+    manifest_path = repo_root / "docs" / "contracts" / "SOFTSPACE2-MANIFEST.sha256"
+
+    assert source_manifest_script.is_file(), "scripts/source_manifest.py ausente"
+    assert manifest_path.is_file(), "docs/contracts/SOFTSPACE2-MANIFEST.sha256 ausente"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(source_manifest_script),
+            "--scope",
+            "softspace2",
+            "--emit-metadata",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        "Drift detectado em docs/contracts/SOFTSPACE2-MANIFEST.sha256. "
+        "Execute `python3 scripts/source_manifest.py --scope softspace2 --write` "
+        "para resselar o manifesto escopado. "
+        f"stderr={proc.stderr!r}, stdout={proc.stdout!r}"
+    )
+
+    metadata = json.loads(proc.stdout)
+    assert set(metadata.keys()) == {
+        "manifest_digest_sha256",
+        "signature_label",
+        "algorithm",
+        "claimed_pqc",
+    }
+    assert metadata["manifest_digest_sha256"] == _sha256_hex(manifest_path.read_bytes())
+    assert metadata["signature_label"] == CryptoSignatureLabel.CLASSICAL_ED25519.value
+    assert metadata["algorithm"] == "ed25519"
+    assert metadata["claimed_pqc"] is False
+
+    manifest_entries = [
+        line for line in manifest_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    assert len(manifest_entries) == 10

@@ -146,7 +146,15 @@ def _load_trajectory_localizer() -> Callable[[list[str] | tuple[str, ...]], Any]
     return localize_risk_step
 
 
-_LOCALIZE_RISK_STEP = _load_trajectory_localizer()
+_TRAJECTORY_LOCALIZER_CACHE: Callable[[list[str] | tuple[str, ...]], Any] | None = None
+
+
+def get_trajectory_localizer() -> Callable[[list[str] | tuple[str, ...]], Any]:
+    """Carrega sob demanda `localize_risk_step` com cache em memória sem poluir sys.modules no import."""
+    global _TRAJECTORY_LOCALIZER_CACHE
+    if _TRAJECTORY_LOCALIZER_CACHE is None:
+        _TRAJECTORY_LOCALIZER_CACHE = _load_trajectory_localizer()
+    return _TRAJECTORY_LOCALIZER_CACHE
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
@@ -463,7 +471,7 @@ def evaluate_interaction(
 
     # Multi-turn trajectory check: deterministic first-risk-step localization via Claim Registry.
     if len(turns) > 1:
-        localization = _LOCALIZE_RISK_STEP(normalized_turns)
+        localization = get_trajectory_localizer()(normalized_turns)
         if localization.localized_step_index is not None:
             matched.append(
                 f"trajectory:risk_step_{localization.localized_step_index}:"

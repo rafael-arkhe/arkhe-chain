@@ -1517,3 +1517,59 @@ test('test_enterprise_evidence_dialog_exposes_digest_copy', async () => {
   });
   assert.equal(failedCopy.ok, false);
 });
+
+test('EnterpriseDashboard: retry travado com isFetching, fallback de erro e ramos explícitos em erro', () => {
+  const src = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  const dashboardSection = src.slice(src.indexOf('export function EnterpriseDashboard'));
+
+  // Alerta de erro deve usar fallback seguro (sem {dashboard.error.message} nu) e travar retry durante isFetching.
+  assert.equal(
+    dashboardSection.includes('{dashboard.error.message}'),
+    false,
+    'EnterpriseDashboard não deve renderizar {dashboard.error.message} sem fallback seguro',
+  );
+  assert.match(
+    dashboardSection,
+    /\{dashboard\.isError\s*\?[\s\S]*?<div className="ent-alert" role="alert">[\s\S]*?dashboard\.error\?\.message\?\.trim\(\)\s*\|\|\s*'[^']+'[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?disabled=\{dashboard\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?>\s*\{dashboard\.isFetching\s*\?\s*'Tentando novamente…'\s*:\s*'Tentar novamente'\}\s*<\/button>/,
+    'Alerta de erro do EnterpriseDashboard deve expor fallback seguro, disabled={dashboard.isFetching} e rótulo condicional de carregamento',
+  );
+
+  // Integridade da trilha local e Rekor devem ter ramo explícito para dashboard.isError (nunca manter "Consultando…").
+  const integrityStart = dashboardSection.indexOf('INTEGRIDADE DA TRILHA LOCAL');
+  const metricsStart = dashboardSection.indexOf('className="ent-metrics"');
+  assert.ok(
+    integrityStart !== -1 && metricsStart > integrityStart,
+    'Seção INTEGRIDADE DA TRILHA LOCAL deve existir em EnterpriseDashboard',
+  );
+  const integritySection = dashboardSection.slice(integrityStart, metricsStart);
+  assert.match(
+    integritySection,
+    /value\.auditIntegrity[\s\S]*?:\s*dashboard\.isError\s*\?\s*'Indisponível'\s*:\s*'Consultando…'/,
+    'Integridade da trilha local deve exibir "Indisponível" em dashboard.isError em vez de "Consultando…"',
+  );
+  assert.match(
+    integritySection,
+    /value\.rekorConfigured[\s\S]*?:\s*dashboard\.isError\s*\?\s*'Indisponível'\s*:\s*'Consultando…'/,
+    'Status Rekor deve exibir "Indisponível" em dashboard.isError em vez de "Consultando…"',
+  );
+
+  // Registros recentes deve ter ramo explícito de erro antes do empty state de primeiro uso.
+  const recordsStart = dashboardSection.indexOf('Registros recentes');
+  const asideStart = dashboardSection.indexOf('<aside>');
+  assert.ok(
+    recordsStart !== -1 && asideStart > recordsStart,
+    'Seção Registros recentes deve existir em EnterpriseDashboard',
+  );
+  const recordsSection = dashboardSection.slice(recordsStart, asideStart);
+  assert.match(
+    recordsSection,
+    /dashboard\.isPending\s*\?[\s\S]*?:\s*dashboard\.isError\s*\?[\s\S]*?:\s*value\?\.documents\.length\s*\?/,
+    'Registros recentes deve tratar dashboard.isError em ramo explícito antes de cair no empty state de primeiro uso',
+  );
+  const errorBranchIdx = recordsSection.indexOf('dashboard.isError ?');
+  const emptyStateIdx = recordsSection.indexOf('O primeiro registro começa aqui');
+  assert.ok(
+    errorBranchIdx !== -1 && emptyStateIdx !== -1 && errorBranchIdx < emptyStateIdx,
+    'Ramo de erro de Registros recentes deve preceder o empty state "O primeiro registro começa aqui"',
+  );
+});
