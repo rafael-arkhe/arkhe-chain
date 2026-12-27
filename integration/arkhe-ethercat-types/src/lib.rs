@@ -9,6 +9,7 @@ pub mod ipc;
 pub mod ring;
 pub mod sdo;
 pub mod telemetry;
+pub mod urdf;
 
 pub use actuators::{
     ActuatorGroup, ActuatorMap, JointCommand, JointFeedback, JointId, JointLimits, JointSpec,
@@ -42,4 +43,7 @@ pub use telemetry::{
     encode_transport_kind, BusTelemetrySnapshot, NonBlockingBusMailbox, RtTelemetryState,
     TelemetrySeqlock, EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES,
     NOMINAL_CYCLE_PERIOD_US,
+};
+pub use urdf::{
+    export_humanoid_33dof_actuator_map_json, export_humanoid_33dof_urdf, KinematicExportConfig,
 };
