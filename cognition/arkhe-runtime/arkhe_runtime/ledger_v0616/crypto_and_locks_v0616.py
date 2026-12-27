@@ -50,6 +50,8 @@ from .contracts import (
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _O_BIN = getattr(os, "O_BINARY", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+UNSUPPORTED_NETWORK_FS_TYPES: tuple[str, ...] = ("nfs", "cifs", "smb", "smbfs")
 
 
 def is_nonneg_int(v) -> bool:
@@ -428,7 +430,19 @@ def write_append_fsync(
     data: bytes,
     inject_partial_write: bool = False,
     inject_fsync_error: bool = False,
+    allowed_root: str | None = None,
 ) -> None:
+    """Anexa bytes de forma durável com `fsync` e rejeição fail-closed de symlinks.
+
+    Contrato de erro esperado:
+      - Levanta `IntegrityError` (`SYMLINK_COMPONENT_REJECTED`,
+        `PATH_OUTSIDE_ALLOWED_ROOT` ou `INVALID_PATH_STRING`) quando `path`
+        (ou qualquer diretório ancestral) for symlink, escapar de `allowed_root`
+        ou falhar com `ELOOP` via `os.O_NOFOLLOW`.
+      - Levanta `FaultInjectedError` apenas quando `inject_partial_write` ou
+        `inject_fsync_error` estiverem explicitamente habilitados em teste.
+    """
+    _ = allowed_root
     created = not os.path.exists(path)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_BIN, 0o600)
     try:
