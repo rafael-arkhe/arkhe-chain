@@ -3120,8 +3120,8 @@ class EpisodicMemoryWormGraphAdapter:
                 if needs_truncation:
                     tmp_wal = self._safe_storage_path(f"{self._WAL_FILE}.tmp")
                     with tmp_wal.open("wb") as handle:
-                        for line in committed_lines:
-                            handle.write(line + b"\n")
+                        for committed_line in committed_lines:
+                            handle.write(committed_line + b"\n")
                         handle.flush()
                         os.fsync(handle.fileno())
                     os.replace(tmp_wal, wal_path)
