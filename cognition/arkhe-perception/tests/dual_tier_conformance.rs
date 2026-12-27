@@ -805,6 +805,117 @@ while True:
 }
 
 #[test]
+fn tensorrt_worker_propaga_expected_engine_sha256_e_falha_fechado_em_divergencia() {
+    use arkhe_perception::{TensorRtYoloV8Config, VisionBackendError};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SHA_PROP_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique_id = SHA_PROP_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let test_dir = std::env::temp_dir().join(format!(
+        "arkhe-perception-trt-sha256-prop-{}-{unique_id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
+    let fake_engine = test_dir.join("sha256_prop.engine");
+    let fake_engine_bytes = b"arkhe-trt-engine-verified-bytes";
+    std::fs::write(&fake_engine, fake_engine_bytes).expect("gravar engine de teste");
+    let fake_engine_sha256 = arkhe_perception::sha256_hex(fake_engine_bytes);
+    let worker_script = test_dir.join("sha256_strict_worker.py");
+    std::fs::write(
+        &worker_script,
+        r#"#!/usr/bin/env python3
+import argparse, hashlib, hmac, pathlib, struct, sys
+
+REQ_FMT = struct.Struct("<4sIQ")
+RESP_HDR_FMT = struct.Struct("<4sIIIQ")
+OBS_FMT = struct.Struct("<Ifffff")
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--engine", required=True)
+parser.add_argument("--expected-engine-sha256", required=True)
+parser.add_argument("--shm-name", required=True)
+parser.add_argument("--shm-size", type=int, required=True)
+parser.add_argument("--slot-stride", type=int, required=True)
+parser.add_argument("--confidence-threshold", type=float, default=0.45)
+parser.add_argument("--max-disparity", type=int, default=64)
+args = parser.parse_args()
+
+actual = hashlib.sha256(pathlib.Path(args.engine).read_bytes()).hexdigest()
+if not hmac.compare_digest(actual, args.expected_engine_sha256.strip().lower()):
+    sys.stderr.write("FAIL_CLOSED: engine sha256 mismatch\n")
+    raise SystemExit(2)
+
+(pathlib.Path(__file__).resolve().parent / "received_sha256.txt").write_text(
+    args.expected_engine_sha256, encoding="utf-8"
+)
+sys.stdout.buffer.write(b"ARK0")
+sys.stdout.buffer.flush()
+while True:
+    req = sys.stdin.buffer.read(REQ_FMT.size)
+    if not req or len(req) < REQ_FMT.size:
+        break
+    sys.stdout.buffer.write(RESP_HDR_FMT.pack(b"ARKR", 0, 1, 1, 9_000_000))
+    sys.stdout.buffer.write(OBS_FMT.pack(1, 0.94, 2.0, 0.0, 0.5, 1.5))
+    sys.stdout.buffer.flush()
+"#,
+    )
+    .expect("gravar worker estrito com --expected-engine-sha256");
+
+    let clock = MonotonicClock::new();
+    let mut cam = StereoCameraCaptureAdapter::new(640, 480, 0.12, 520.0);
+    let frame = cam
+        .capture_synthetic(&clock, CameraFaultMode::Nominal)
+        .expect("captura estéreo");
+
+    // 1. Caminho nominal: worker recebe --expected-engine-sha256 exato e conclui inferência.
+    {
+        let cfg = TensorRtYoloV8Config {
+            engine_path: fake_engine.clone(),
+            expected_engine_sha256: Some(fake_engine_sha256.clone()),
+            worker_command: worker_script.clone(),
+            ipc_timeout_ms: 500,
+            shm_prefix: "vis_sha_ok".to_string(),
+            ..TensorRtYoloV8Config::default()
+        };
+        let pipeline = VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg)
+            .expect("inicializar backend com SHA-256 verificado");
+        let snap = pipeline
+            .process_frame_checked(&frame, &clock)
+            .expect("worker deve aceitar --expected-engine-sha256 compatível");
+        assert!(snap.camera_online);
+        assert_eq!(snap.obstacle_count, 1);
+        let received = std::fs::read_to_string(test_dir.join("received_sha256.txt"))
+            .expect("ler digest propagado ao worker");
+        assert_eq!(received.trim(), fake_engine_sha256);
+    }
+
+    // 2. Adulteração TOCTOU após ::new() antes do spawn: worker deve falhar fechado.
+    {
+        let cfg = TensorRtYoloV8Config {
+            engine_path: fake_engine.clone(),
+            expected_engine_sha256: Some(fake_engine_sha256),
+            worker_command: worker_script,
+            ipc_timeout_ms: 500,
+            shm_prefix: "vis_sha_tamper".to_string(),
+            ..TensorRtYoloV8Config::default()
+        };
+        let pipeline = VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg)
+            .expect("inicializar backend antes da adulteração");
+        std::fs::write(&fake_engine, b"tampered-trt-engine-bytes")
+            .expect("simular adulteração TOCTOU do .engine");
+        let err = pipeline
+            .process_frame_checked(&frame, &clock)
+            .expect_err("adulteração do .engine antes do boot do worker deve falhar fechado");
+        assert!(
+            matches!(err, VisionBackendError::HardwareUnavailable(_)),
+            "esperado HardwareUnavailable na divergência SHA-256 no boot, obtido: {err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
+
+#[test]
 fn spsc_ring_concorrente_sem_perda_ou_corrupcao() {
     use arkhe_perception::{FusedProprioceptiveState, McuStateRing, FUSED_STATE_WORDS};
     use std::sync::Arc;

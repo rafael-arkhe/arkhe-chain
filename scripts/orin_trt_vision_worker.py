@@ -14,10 +14,13 @@ com código de erro explícito.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import math
 import mmap
 import os
 import re
+import stat
 import struct
 import sys
 import time
@@ -55,7 +58,21 @@ def validate_shm_name(shm_name: str) -> str:
     - Aceita opcionalmente uma única barra inicial (`/`);
     - Rejeita vazio, `.`, `..`, barras internas (`/`, `\\`), byte NUL e caracteres fora de `SHM_NAME_RE`.
     """
-    return shm_name.lstrip("/")
+    if not isinstance(shm_name, str) or not shm_name:
+        raise ValueError("FAIL_CLOSED: nome de segmento shm vazio ou inválido")
+    if "\x00" in shm_name:
+        raise ValueError("FAIL_CLOSED: nome de segmento shm contém byte NUL")
+    trimmed = shm_name[1:] if shm_name.startswith("/") else shm_name
+    if (
+        not trimmed
+        or trimmed in {".", ".."}
+        or ".." in trimmed
+        or "/" in trimmed
+        or "\\" in trimmed
+        or not SHM_NAME_RE.fullmatch(trimmed)
+    ):
+        raise ValueError(f"FAIL_CLOSED: nome de segmento shm inválido: {shm_name!r}")
+    return trimmed
 
 
 def verify_engine_sha256(engine_path: Path, expected_sha256: str) -> str:
@@ -65,7 +82,40 @@ def verify_engine_sha256(engine_path: Path, expected_sha256: str) -> str:
     - `expected_sha256` deve conter 64 dígitos hexadecimais não nulos;
     - `engine_path` deve ser arquivo regular (sem symlink via `O_NOFOLLOW`) e casar em tempo constante.
     """
-    return expected_sha256.strip().lower()
+    if not isinstance(expected_sha256, str):
+        raise ValueError("FAIL_CLOSED: expected_engine_sha256 deve ser string hexadecimal")
+    normalized = expected_sha256.strip().lower()
+    if normalized.startswith("0x"):
+        normalized = normalized[2:]
+    if not SHA256_HEX_RE.fullmatch(normalized) or normalized == "0" * 64:
+        raise ValueError(
+            "FAIL_CLOSED: expected_engine_sha256 inválido "
+            f"(esperados 64 hex não nulos): {expected_sha256!r}"
+        )
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(engine_path), open_flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"FAIL_CLOSED: artefato TensorRT não é arquivo regular: {engine_path}")
+    except Exception:
+        os.close(fd)
+        raise
+
+    hasher = hashlib.sha256()
+    with os.fdopen(fd, "rb", buffering=0) as fp:
+        while True:
+            chunk = fp.read(ENGINE_HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    actual = hasher.hexdigest()
+    if not hmac.compare_digest(actual, normalized):
+        raise ValueError(
+            f"FAIL_CLOSED: divergência de SHA-256 no engine TensorRT '{engine_path}': "
+            f"esperado {normalized}, obtido {actual}"
+        )
+    return actual
 
 
 def _require_numpy() -> Any:
@@ -132,6 +182,11 @@ def unpack_shm_header(
     - `expected_len = width * height > 0`, `left_len >= expected_len`, `right_len >= expected_len`;
     - `stride >= SHM_HEADER_BYTES + 2 * expected_len`.
     """
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError(f"FAIL_CLOSED: offset de cabeçalho shm inválido: {offset!r}")
+    if offset + SHM_HEADER_BYTES > len(mm):
+        raise ValueError("FAIL_CLOSED: buffer shm insuficiente para cabeçalho ARKV")
+
     (
         magic,
         version,
@@ -153,16 +208,30 @@ def unpack_shm_header(
 
     if magic != SHM_MAGIC or version != SHM_PROTOCOL_VERSION:
         raise ValueError(f"Cabeçalho binário shm inválido (magic={magic!r}, version={version})")
+    if slot_count == 0 or header_slot >= slot_count:
+        raise ValueError(
+            "FAIL_CLOSED: slot_index/slot_count inválidos no cabeçalho shm "
+            f"(slot_index={header_slot}, slot_count={slot_count})"
+        )
+    focal_val = float(focal_px)
+    baseline_val = float(baseline_m)
+    if not math.isfinite(focal_val) or focal_val <= 0.0:
+        raise ValueError(f"FAIL_CLOSED: focal_px inválido no cabeçalho shm: {focal_val!r}")
+    if not math.isfinite(baseline_val) or baseline_val <= 0.0:
+        raise ValueError(f"FAIL_CLOSED: baseline_m inválido no cabeçalho shm: {baseline_val!r}")
     expected_len = int(width) * int(height)
     if expected_len == 0 or left_len < expected_len or right_len < expected_len:
         raise ValueError("Dimensões do quadro estéreo incompatíveis com cabeçalho shm")
+    min_stride = SHM_HEADER_BYTES + 2 * expected_len
+    if stride < min_stride:
+        raise ValueError(f"FAIL_CLOSED: stride shm insuficiente ({stride} < {min_stride})")
 
     return {
         "frame_id": frame_id,
         "width": int(width),
         "height": int(height),
-        "focal_px": float(focal_px),
-        "baseline_m": float(baseline_m),
+        "focal_px": focal_val,
+        "baseline_m": baseline_val,
         "slot_count": int(slot_count),
         "slot_stride": int(stride),
         "slot_index": int(header_slot),
@@ -170,6 +239,37 @@ def unpack_shm_header(
         "left_len": int(left_len),
         "right_len": int(right_len),
     }
+
+
+def _validate_slot_bounds(
+    total_len: int,
+    slot_index: int,
+    slot_stride: int,
+    meta: dict[str, Any],
+) -> tuple[int, int, int]:
+    """Valida limites O(1) do slot SHM contra cabeçalho e tamanho total mapeado."""
+    slot_count = meta["slot_count"]
+    if slot_index >= slot_count:
+        raise ValueError(f"FAIL_CLOSED: slot_index fora dos limites ({slot_index} >= {slot_count})")
+    if meta["slot_index"] != slot_index:
+        raise ValueError(
+            f"FAIL_CLOSED: slot_index divergente do cabeçalho ({slot_index} != {meta['slot_index']})"
+        )
+    if meta["slot_stride"] != slot_stride:
+        raise ValueError(
+            f"FAIL_CLOSED: slot_stride divergente do cabeçalho ({slot_stride} != {meta['slot_stride']})"
+        )
+    expected_len = meta["width"] * meta["height"]
+    if SHM_HEADER_BYTES + 2 * expected_len > slot_stride:
+        raise ValueError("FAIL_CLOSED: quadro estéreo excede slot_stride declarado")
+    offset = slot_index * slot_stride
+    if offset + slot_stride > total_len:
+        raise ValueError("FAIL_CLOSED: slot shm fora dos limites do segmento mapeado")
+    left_off = offset + SHM_HEADER_BYTES
+    right_off = left_off + expected_len
+    if right_off + expected_len > offset + slot_stride or right_off + expected_len > total_len:
+        raise ValueError("Buffer shm truncado para o quadro estéreo declarado")
+    return left_off, right_off, expected_len
 
 
 def read_shm_slot_bytes(
@@ -184,15 +284,24 @@ def read_shm_slot_bytes(
     - `slot_stride >= SHM_HEADER_BYTES + 2 * expected_len` e `slot_stride == meta["slot_stride"]`;
     - `slot_index * slot_stride + slot_stride <= len(mm)`.
     """
+    if isinstance(slot_index, bool) or not isinstance(slot_index, int) or slot_index < 0:
+        raise ValueError(f"FAIL_CLOSED: slot_index inválido: {slot_index!r}")
+    if (
+        isinstance(slot_stride, bool)
+        or not isinstance(slot_stride, int)
+        or slot_stride < SHM_HEADER_BYTES
+    ):
+        raise ValueError(f"FAIL_CLOSED: slot_stride inválido: {slot_stride!r}")
     offset = slot_index * slot_stride
-    meta = unpack_shm_header(mm, offset)
-    expected_len = meta["width"] * meta["height"]
-    left_off = offset + SHM_HEADER_BYTES
-    right_off = left_off + expected_len
     view = memoryview(mm)
     try:
-        if right_off + expected_len > len(view):
-            raise ValueError("Buffer shm truncado para o quadro estéreo declarado")
+        total_len = len(view)
+        if offset + slot_stride > total_len:
+            raise ValueError("FAIL_CLOSED: slot shm fora dos limites do segmento mapeado")
+        meta = unpack_shm_header(view, offset)
+        left_off, right_off, expected_len = _validate_slot_bounds(
+            total_len, slot_index, slot_stride, meta
+        )
         left_view = view[left_off : left_off + expected_len]
         right_view = view[right_off : right_off + expected_len]
     finally:
@@ -205,6 +314,7 @@ def _load_trt_and_cuda(
     expected_engine_sha256: str,
 ) -> tuple[Any, Any, Any]:
     """Carrega runtime TensorRT e contexto CUDA/PyCUDA no Jetson Orin após validar SHA-256 do `.engine`."""
+    verify_engine_sha256(engine_path, expected_engine_sha256)
     try:
         import pycuda.autoinit  # type: ignore[import-not-found]  # noqa: F401
         import pycuda.driver as cuda  # type: ignore[import-not-found]
@@ -213,9 +323,6 @@ def _load_trt_and_cuda(
         raise RuntimeError(
             f"Runtime TensorRT/PyCUDA indisponível neste host (exige Jetson Orin HIL): {exc}"
         ) from exc
-
-    if not engine_path.is_file():
-        raise FileNotFoundError(f"Engine TensorRT YOLOv8 não encontrado: {engine_path}")
 
     logger = trt.Logger(trt.Logger.WARNING)
     runtime = trt.Runtime(logger)
@@ -241,10 +348,20 @@ def open_shm_mapping(
     - `shm_size > 0`;
     - abertura com `O_RDONLY | O_NOFOLLOW` seguida de `fstat` exigindo `S_ISREG` e `st_size >= shm_size`.
     """
+    if isinstance(shm_size, bool) or not isinstance(shm_size, int) or shm_size <= 0:
+        raise ValueError(f"FAIL_CLOSED: shm_size inválido (deve ser > 0): {shm_size!r}")
     trimmed = validate_shm_name(shm_name)
     shm_path = shm_dir / trimmed
-    fd = os.open(str(shm_path), os.O_RDONLY)
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(shm_path), open_flags)
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"FAIL_CLOSED: segmento shm não é arquivo regular: {shm_path}")
+        if st.st_size < shm_size:
+            raise ValueError(
+                f"FAIL_CLOSED: segmento shm truncado (st_size={st.st_size} < shm_size={shm_size})"
+            )
         mm = mmap.mmap(fd, shm_size, mmap.MAP_SHARED, mmap.PROT_READ)
     except Exception:
         os.close(fd)
@@ -259,14 +376,24 @@ def read_shm_slot(
 ) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
     """Lê cabeçalho binário fixo (64 bytes) e cria visões NumPy zero-copy dos planos estéreo."""
     numpy_mod = _require_numpy()
+    if isinstance(slot_index, bool) or not isinstance(slot_index, int) or slot_index < 0:
+        raise ValueError(f"FAIL_CLOSED: slot_index inválido: {slot_index!r}")
+    if (
+        isinstance(slot_stride, bool)
+        or not isinstance(slot_stride, int)
+        or slot_stride < SHM_HEADER_BYTES
+    ):
+        raise ValueError(f"FAIL_CLOSED: slot_stride inválido: {slot_stride!r}")
+    total_len = len(mm)
     offset = slot_index * slot_stride
+    if offset + slot_stride > total_len:
+        raise ValueError("FAIL_CLOSED: slot shm fora dos limites do segmento mapeado")
     meta = unpack_shm_header(mm, offset)
+    left_off, right_off, expected_len = _validate_slot_bounds(
+        total_len, slot_index, slot_stride, meta
+    )
     width = meta["width"]
     height = meta["height"]
-    expected_len = width * height
-
-    left_off = offset + SHM_HEADER_BYTES
-    right_off = left_off + expected_len
     left = numpy_mod.frombuffer(
         mm, dtype=numpy_mod.uint8, count=expected_len, offset=left_off
     ).reshape((height, width))
