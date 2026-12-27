@@ -27,6 +27,7 @@ plus carried-over H-143, H-156, H-160, and frozen invariants I-1..I-5):
 import copy
 import os
 import uuid
+from dataclasses import dataclass
 
 from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
@@ -204,6 +205,88 @@ APPROVAL_KEYS = frozenset(
         "signature_ed25519",
     }
 )
+
+
+V0617_SEGMENT_CHAIN_MISMATCH = "V0617_SEGMENT_CHAIN_MISMATCH"
+V0617_SEGMENT_ROLLBACK = "V0617_SEGMENT_ROLLBACK"
+SEGMENT_CHECKPOINT_SCHEMA = "aaca-segment-checkpoint-v0.6.17"
+SEGMENT_CHECKPOINT_SIGN_DOMAIN = "AACA-SEGMENT-CHECKPOINT-v0.6.17"
+SEGMENT_CHECKPOINT_RECORD_KIND = "SEGMENT_CHECKPOINT"
+
+SEGMENT_CHECKPOINT_RECORD_KEYS = frozenset(
+    {
+        "record_kind",
+        "schema",
+        "policy_version",
+        "ledger_id",
+        "segment_id",
+        "prev_segment_head_digest",
+        "prev_segment_file_sha256",
+        "base_sequence",
+        "state_digest",
+        "anchor_epoch",
+        "projection_state",
+        "authority_principal_id",
+        "authority_role",
+        "signature_ed25519",
+    }
+)
+
+
+@dataclass(frozen=True)
+class SegmentCheckpoint:
+    """Cabeçalho imutável e assinado que encadeia segmentos sequenciais do LedgerV0616.
+
+    Preserva a continuidade causal entre o segmento anterior arquivado e o novo
+    segmento ativo, vinculando `segment_id`, `prev_segment_head_digest`,
+    `base_sequence`, `state_digest` e `anchor_epoch` sob assinatura Ed25519 da
+    autoridade de âncora.
+    """
+
+    segment_id: int
+    prev_segment_head_digest: str
+    base_sequence: int
+    state_digest: str
+    anchor_epoch: int
+    ledger_id: str
+    prev_segment_file_sha256: str
+    authority_principal_id: str
+    authority_role: str
+    signature_ed25519: str
+    schema: str = SEGMENT_CHECKPOINT_SCHEMA
+    policy_version: str = POLICY_VERSION
+    record_kind: str = SEGMENT_CHECKPOINT_RECORD_KIND
+
+    def to_signable_dict(self) -> dict[str, object]:
+        """Retorna o corpo canônico assinado pela autoridade de âncora."""
+        return {
+            "record_kind": self.record_kind,
+            "schema": self.schema,
+            "policy_version": self.policy_version,
+            "ledger_id": self.ledger_id,
+            "segment_id": self.segment_id,
+            "prev_segment_head_digest": self.prev_segment_head_digest,
+            "prev_segment_file_sha256": self.prev_segment_file_sha256,
+            "base_sequence": self.base_sequence,
+            "state_digest": self.state_digest,
+            "anchor_epoch": self.anchor_epoch,
+            "authority_principal_id": self.authority_principal_id,
+            "authority_role": self.authority_role,
+        }
+
+    def to_dict(self) -> dict[str, object]:
+        """Retorna a representação canônica completa do checkpoint (sem `projection_state`)."""
+        return {
+            **self.to_signable_dict(),
+            "signature_ed25519": self.signature_ed25519,
+        }
+
+
+def archived_segment_path(p: str, segment_id: int) -> str:
+    """Retorna o caminho determinístico de um segmento arquivado pelo seu `segment_id`."""
+    if not is_nonneg_int(segment_id):
+        raise IntegrityError(f"{V0617_SEGMENT_CHAIN_MISMATCH}: INVALID_SEGMENT_ID ({segment_id!r})")
+    return f"{p}.seg.{segment_id:06d}.jsonl"
 
 
 def pending_marker_path(p: str) -> str:
@@ -1060,6 +1143,24 @@ class AnchorAuthorityService:
 
         return self._mutate_under_lock(mutate)
 
+    def get_registry_epoch(self) -> int:
+        """Retorna o `registry_epoch` verificado atual do registro de âncoras."""
+        raise NotImplementedError("get_registry_epoch será implementado no commit de implementação")
+
+    def commit_segment_rotation(
+        self,
+        ledger_path: str,
+        expected_prev_head: str,
+        expected_prev_count: int,
+        expected_prev_file_sha: str,
+        checkpoint: SegmentCheckpoint,
+        new_file_sha256: str,
+    ) -> dict:
+        """Registra na âncora a rotação atômica de segmento com `SegmentCheckpoint` assinado."""
+        raise NotImplementedError(
+            "commit_segment_rotation será implementado no commit de implementação"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Ledger Lifecycle Initialization Helpers
@@ -1593,9 +1694,12 @@ class LedgerV0616:
         anchor_service: AnchorAuthorityService,
         lock_timeout_sec: float = 5.0,
         max_events_per_segment: int = MAX_EVENTS_PER_SEGMENT,
+        auto_rotate_segments: bool = False,
     ):
         if not is_pos_int(max_events_per_segment):
             raise IntegrityError(f"INVALID_MAX_EVENTS_PER_SEGMENT ({max_events_per_segment!r})")
+        if not isinstance(auto_rotate_segments, bool):
+            raise IntegrityError(f"INVALID_AUTO_ROTATE_SEGMENTS ({auto_rotate_segments!r})")
         self.anchor_service = anchor_service
         self.trust_store = anchor_service.trust_store
         self.allowed_root = anchor_service.allowed_root
@@ -1605,6 +1709,8 @@ class LedgerV0616:
         self.lock_path = self.persist_path + ".lock"
         self.lock_timeout_sec = lock_timeout_sec
         self.max_events_per_segment = max_events_per_segment
+        self.auto_rotate_segments = auto_rotate_segments
+        self._active_segment_event_index: dict[str, dict] = {}
 
     # -----------------------------------------------------------------------
     # Gate & Lineage Continuity Verification (I-1, I-2, I-3 / H-165, H-166, H-167)
@@ -1847,6 +1953,14 @@ class LedgerV0616:
     def verify_ledger_integrity(self) -> dict:
         """Fachada compatível delegando para `verify_writable_state()`."""
         return self.verify_writable_state()
+
+    def rotate_segment(self) -> SegmentCheckpoint:
+        """Executa rotação determinística do segmento ativo emitindo `SegmentCheckpoint` assinado."""
+        raise NotImplementedError("rotate_segment será implementado no commit de implementação")
+
+    def verify_chain(self) -> dict:
+        """Valida toda a cadeia de segmentos arquivados, checkpoints assinados e segmento ativo."""
+        raise NotImplementedError("verify_chain será implementado no commit de implementação")
 
     # -----------------------------------------------------------------------
     # Phased Resumable Recovery Approval (P1-03, H-165, H-168)
