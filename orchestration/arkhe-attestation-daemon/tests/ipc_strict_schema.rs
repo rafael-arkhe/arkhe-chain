@@ -335,3 +335,79 @@ async fn rejects_unknown_fields_in_attestation_ipc_command() {
         .expect("join servidor IPC")
         .expect("encerramento limpo");
 }
+
+#[tokio::test]
+async fn rejects_unbounded_ipc_stream_without_newline_immediately() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("bounded_stream.sqlite");
+    let socket_path = tmp.path().join("bounded_stream.sock");
+    let service = build_service(&db_path);
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let sock_srv = socket_path.clone();
+    let svc_srv = Arc::clone(&service);
+    let server = tokio::spawn(async move {
+        serve_unix_socket_with_shutdown(
+            &sock_srv,
+            svc_srv,
+            async move {
+                let _ = rx.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    wait_for_socket(&socket_path).await;
+
+    let stream = UnixStream::connect(&socket_path)
+        .await
+        .expect("conectar ao socket Unix IPC");
+    let (read_half, mut write_half) = stream.into_split();
+
+    // Mantém o lado de escrita aberto (sem EOF e sem '\n') após enviar MAX_IPC_LINE_BYTES + 4096 bytes.
+    let (release_writer_tx, release_writer_rx) = oneshot::channel::<()>();
+    let writer_task = tokio::spawn(async move {
+        let oversized = vec![b'a'; arkhe_attestation_daemon::ipc::MAX_IPC_LINE_BYTES + 4096];
+        let _ = write_half.write_all(&oversized).await;
+        let _ = release_writer_rx.await;
+        drop(write_half);
+    });
+
+    let mut reader = BufReader::new(read_half);
+    let mut response_line = String::new();
+    let read_res =
+        tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut response_line))
+            .await
+            .expect(
+                "servidor IPC deve responder PayloadTooLarge em <= 1s sem esperar EOF ou '\\n'",
+            );
+    let bytes = read_res.expect("ler resposta IPC");
+    assert!(bytes > 0, "resposta IPC não pode estar vazia");
+
+    let resp: AttestationIpcResponse =
+        serde_json::from_str(response_line.trim()).expect("desserializar AttestationIpcResponse");
+    assert!(
+        !resp.ok,
+        "payload acima do limite deve falhar fechado: {resp:?}"
+    );
+    assert_eq!(
+        resp.error_code,
+        Some(AttestationIpcErrorCode::PayloadTooLarge),
+        "error_code esperado PayloadTooLarge: {resp:?}"
+    );
+    let err_msg = resp.error.as_deref().expect("mensagem de erro ausente");
+    assert!(
+        err_msg.contains("FAIL_CLOSED"),
+        "erro deve indicar FAIL_CLOSED: {err_msg}"
+    );
+
+    let _ = release_writer_tx.send(());
+    let _ = writer_task.await;
+
+    let _ = tx.send(());
+    server
+        .await
+        .expect("join servidor IPC")
+        .expect("encerramento limpo");
+}

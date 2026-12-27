@@ -427,6 +427,11 @@ class IndependentV6VerifierProtocol(Protocol):
         report: RecoveryDeterminismReport,
     ) -> V6VerificationResult: ...
 
+    def verify_report(
+        self,
+        report: RecoveryDeterminismReport,
+    ) -> V6VerificationResult: ...
+
 
 # =============================================================================
 # JSON Schemas Draft 2020-12 (`additionalProperties: false`)
