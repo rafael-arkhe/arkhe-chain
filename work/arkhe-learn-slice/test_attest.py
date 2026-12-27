@@ -14,18 +14,303 @@ Cobre o que uma credencial de aluno precisa resistir:
 from __future__ import annotations
 
 import copy
+import hashlib
+import hmac
 import json
 import os
+import re
 import sys
+import types
 import unittest
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+REPO_ROOT = Path(HERE).resolve().parents[1]
+CURRICULUM_PATH = REPO_ROOT / "docs" / "learning" / "AI-CURRICULUM-SDE.md"
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 
-import attest_progress as A  # noqa: E402
-from arkhe_native import MmrV2, verify_mmr_v2_inclusion  # noqa: E402
+
+def _install_pure_python_test_doubles() -> bool:
+    """Injeta dubles deterministas apenas nos testes quando `arkhe_native` esta ausente."""
+    has_real_blake3 = False
+    try:
+        import arkhe_native  # noqa: F401
+
+        has_real_blake3 = True
+    except ModuleNotFoundError:
+        try:
+            import blake3
+
+            def _hash_hex(data: bytes) -> str:
+                return blake3.blake3(data).hexdigest()
+
+            has_real_blake3 = True
+        except ModuleNotFoundError:
+
+            def _hash_hex(data: bytes) -> str:
+                return hashlib.sha256(data).hexdigest()
+
+        class _StubMmrV2:
+            def __init__(self) -> None:
+                self._leaves: list[bytes] = []
+
+            def append(self, leaf: bytes) -> None:
+                self._leaves.append(bytes(leaf))
+
+            def root_hex(self) -> str:
+                return _hash_hex(b"|".join(self._leaves))
+
+            def inclusion_proof(self, idx: int) -> dict:
+                raise NotImplementedError("inclusion_proof requer arkhe_native compilado")
+
+        def _stub_verify_mmr_v2_inclusion(*_args, **_kwargs) -> bool:
+            raise NotImplementedError("verify_mmr_v2_inclusion requer arkhe_native compilado")
+
+        native_mod = types.ModuleType("arkhe_native")
+        native_mod.MmrV2 = _StubMmrV2
+        native_mod.blake3_hex = _hash_hex
+        native_mod.verify_mmr_v2_inclusion = _stub_verify_mmr_v2_inclusion
+        sys.modules["arkhe_native"] = native_mod
+
+    try:
+        import arkhe_attestation  # noqa: F401
+    except ModuleNotFoundError:
+        att_mod = types.ModuleType("arkhe_attestation")
+        att_mod.BUNDLE_VERSION = 1
+
+        class _StubAttestation:
+            def __init__(self, **kwargs) -> None:
+                self.name = kwargs.get("name", "")
+                self.item_count = kwargs.get("item_count", 0)
+                self.falsifier_count = kwargs.get("falsifier_count", 0)
+                self.status = kwargs.get("status", "")
+                self.artifact_hash = kwargs.get("artifact_hash", "")
+                self.tree_commit = kwargs.get("tree_commit", "")
+                self.counterexamples_executed = kwargs.get("counterexamples_executed", 0)
+                self.record_hash = kwargs.get("record_hash", "")
+
+            def compute_digest(self) -> str:
+                payload = json.dumps(
+                    {
+                        "name": self.name,
+                        "item_count": self.item_count,
+                        "falsifier_count": self.falsifier_count,
+                        "status": self.status,
+                        "artifact_hash": self.artifact_hash,
+                        "tree_commit": self.tree_commit,
+                        "counterexamples_executed": self.counterexamples_executed,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                return hashlib.sha256(payload).hexdigest()
+
+            def to_dict(self) -> dict:
+                return {
+                    "name": self.name,
+                    "item_count": self.item_count,
+                    "falsifier_count": self.falsifier_count,
+                    "status": self.status,
+                    "artifact_hash": self.artifact_hash,
+                    "tree_commit": self.tree_commit,
+                    "counterexamples_executed": self.counterexamples_executed,
+                    "record_hash": self.record_hash,
+                }
+
+        class _StubSignedAttestation:
+            def __init__(
+                self,
+                attestation: _StubAttestation,
+                public_key: bytes,
+                signature: bytes,
+            ) -> None:
+                self.attestation = attestation
+                self.public_key = public_key
+                self.signature = signature
+
+            @classmethod
+            def sign_ed25519(
+                cls,
+                att: _StubAttestation,
+                _sec_key: bytes,
+                pub_key: bytes,
+            ) -> _StubSignedAttestation:
+                sig = hashlib.sha256(pub_key + b"|" + att.compute_digest().encode("utf-8")).digest()
+                return cls(att, pub_key, sig)
+
+            def to_dict(self) -> dict:
+                return {
+                    "attestation": self.attestation.to_dict(),
+                    "public_key": self.public_key.hex(),
+                    "signature": self.signature.hex(),
+                }
+
+            @classmethod
+            def from_dict(cls, data: dict) -> _StubSignedAttestation:
+                if not isinstance(data, dict):
+                    raise ValueError("signed_attestation invalido")
+                att_data = data.get("attestation")
+                if not isinstance(att_data, dict):
+                    raise ValueError("attestation ausente")
+                try:
+                    pub = bytes.fromhex(data["public_key"])
+                    sig = bytes.fromhex(data["signature"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValueError("chave ou assinatura invalida") from exc
+                return cls(_StubAttestation(**att_data), pub, sig)
+
+        def _stub_evaluate_signed(env: _StubSignedAttestation, *, trusted_keys=None):
+            if not trusted_keys or env.public_key not in trusted_keys:
+                return types.SimpleNamespace(allowed=False)
+            expected_digest = env.attestation.compute_digest()
+            if not hmac.compare_digest(env.attestation.record_hash, expected_digest):
+                return types.SimpleNamespace(allowed=False)
+            expected_sig = hashlib.sha256(
+                env.public_key + b"|" + expected_digest.encode("utf-8")
+            ).digest()
+            return types.SimpleNamespace(allowed=hmac.compare_digest(env.signature, expected_sig))
+
+        _key_counter = [0]
+
+        def _stub_generate_ed25519_keypair():
+            _key_counter[0] += 1
+            sec = hashlib.sha256(f"stub-sec-{_key_counter[0]}".encode()).digest()
+            pub = hashlib.sha256(b"stub-pub-" + sec).digest()
+            return pub, sec
+
+        att_mod.Attestation = _StubAttestation
+        att_mod.SignedAttestation = _StubSignedAttestation
+        att_mod.evaluate_signed = _stub_evaluate_signed
+        att_mod.generate_ed25519_keypair = _stub_generate_ed25519_keypair
+        sys.modules["arkhe_attestation"] = att_mod
+
+    return has_real_blake3
+
+
+HAS_REAL_BLAKE3 = _install_pure_python_test_doubles()
+
+_ATTEST_IMPORT_ERROR: ImportError | None = None
+try:
+    import attest_progress as A  # noqa: E402
+    from arkhe_native import MmrV2, verify_mmr_v2_inclusion  # noqa: E402
+except ImportError as exc:  # pragma: no cover - exercitado apenas fora do ambiente nativo
+    A = None  # type: ignore[assignment]
+    MmrV2 = None  # type: ignore[assignment]
+    verify_mmr_v2_inclusion = None  # type: ignore[assignment]
+    _ATTEST_IMPORT_ERROR = exc
+
+REQUIRED_INTERVALS = ("D+1", "D+3", "D+7", "D+21")
+EXPECTED_MODULES = tuple(f"{i:02d}" for i in range(1, 14))
+MODULE_HEADING_RE = re.compile(r"^###\s+Módulo\s+(\d{2})\b.*$", re.MULTILINE)
+CLAUSE_PATTERNS = {
+    "cadencia_espacada": re.compile(
+        r"^-\s+\*\*Cadência de repetição espaçada\b[^*]*:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "recordacao_ativa_erro_nomeado": re.compile(
+        r"^-\s+\*\*Recordação ativa por `erro_nomeado`:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "checkpoint_feynman": re.compile(
+        r"^-\s+\*\*Checkpoint Feynman:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "tensoes_paradoxos": re.compile(
+        r"^-\s+\*\*Tensões e paradoxos arquiteturais:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+}
 
 _passed, _failed = [], []
+
+
+def validate_curriculum_rubric(text: str) -> list[str]:
+    """Valida a seção operacional e as 4 cláusulas obrigatórias nos 13 módulos."""
+    errors: list[str] = []
+
+    if "## Protocolo operacional:" not in text:
+        errors.append("seção operacional ausente em AI-CURRICULUM-SDE.md")
+
+    header = text.split("## Os 13 módulos", 1)[0]
+    for interval in REQUIRED_INTERVALS:
+        if interval not in header:
+            errors.append(f"intervalo {interval} ausente na seção operacional")
+    if "`erro_nomeado`" not in header:
+        errors.append("protocolo de recordação ativa por `erro_nomeado` ausente no cabeçalho")
+    if "Checkpoint Feynman" not in header:
+        errors.append("schema de Checkpoint Feynman ausente no cabeçalho")
+    if "Rubrica de tensões e paradoxos arquiteturais" not in header:
+        errors.append("rubrica de tensões e paradoxos arquiteturais ausente no cabeçalho")
+
+    matches = list(MODULE_HEADING_RE.finditer(text))
+    found_modules = [m.group(1) for m in matches]
+    missing_modules = [mod for mod in EXPECTED_MODULES if mod not in found_modules]
+    if missing_modules:
+        errors.append(f"módulos sem checkpoint: {', '.join(missing_modules)}")
+    if len(found_modules) != len(set(found_modules)):
+        errors.append("módulos duplicados na seção de checkpoints")
+
+    for idx, match in enumerate(matches):
+        mod_id = match.group(1)
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        body = text[start:end]
+
+        for clause_name, pattern in CLAUSE_PATTERNS.items():
+            clause_match = pattern.search(body)
+            if not clause_match or len(clause_match.group(1).strip()) < 20:
+                errors.append(f"Módulo {mod_id}: cláusula '{clause_name}' ausente ou vazia")
+                continue
+            clause_text = clause_match.group(1)
+            if clause_name == "cadencia_espacada":
+                for interval in REQUIRED_INTERVALS:
+                    if interval not in clause_text:
+                        errors.append(
+                            f"Módulo {mod_id}: intervalo {interval} ausente na cadência espaçada"
+                        )
+            elif clause_name == "checkpoint_feynman":
+                if "contraexemplo" not in clause_text.lower():
+                    errors.append(
+                        f"Módulo {mod_id}: Checkpoint Feynman deve exigir contraexemplo concreto"
+                    )
+
+    return errors
+
+
+def test_curriculum_rubric(curriculum_path: Path = CURRICULUM_PATH) -> None:
+    """Teste consumidor fail-closed para as 4 cláusulas dos 13 módulos do currículo."""
+    text = curriculum_path.read_text(encoding="utf-8")
+    errors = validate_curriculum_rubric(text)
+    assert not errors, "Rubrica do currículo inválida:\n- " + "\n- ".join(errors)
+
+    # Casos negativos (fail-closed): remover qualquer cláusula, marco ou módulo deve falhar.
+    without_feynman = re.sub(
+        r"^-\s+\*\*Checkpoint Feynman:\*\*.*$",
+        "",
+        text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    assert validate_curriculum_rubric(without_feynman), (
+        "validador deve falhar ao remover Checkpoint Feynman"
+    )
+
+    mod01_match = re.search(r"^###\s+Módulo\s+01\b", text, flags=re.MULTILINE)
+    assert mod01_match is not None
+    mod01_idx = mod01_match.start()
+    without_d21 = text[:mod01_idx] + re.sub(
+        r"(-\s+\*\*Cadência de repetição espaçada\b[^*]*:\*\*[^\n]*)",
+        lambda m: m.group(1).replace("D+21", "D+XX"),
+        text[mod01_idx:],
+        count=1,
+    )
+    assert validate_curriculum_rubric(without_d21), (
+        "validador deve falhar ao remover intervalo D+21"
+    )
+
+    without_mod13 = text.split("\n### Módulo 13", 1)[0]
+    assert validate_curriculum_rubric(without_mod13), "validador deve falhar ao remover o Módulo 13"
 
 
 def check(name, cond, detail=""):
@@ -34,6 +319,8 @@ def check(name, cond, detail=""):
 
 
 def build():
+    if _ATTEST_IMPORT_ERROR is not None:
+        raise _ATTEST_IMPORT_ERROR
     bank, fp = A.build_bank(os.path.join(HERE, "exercises", "exercises.json"))
     nodes, attempts, leaves = A.run_session(bank, fp, 48)
     tree = MmrV2()
@@ -73,6 +360,8 @@ def main():
     check("cadeia de pais intacta", r["parent_chain_ok"])
     check("compromissos de resposta conferem", r["answer_commitments_ok"])
     check("calibracao recomputada confere", r["calibration_ok"])
+    check("calibration_summary recomputado confere", r["calibration_recomputed_ok"])
+    check("bijecao attempts <-> wormgraph_nodes confere", r["attempts_bijection_ok"])
     check("assinatura confiavel vinculada confere", r["signature_ok"])
     check(
         "calibracao foi medida, nao zerada",
@@ -266,6 +555,13 @@ def main():
     print("     agent_identity tem de ser publicado num log de transparencia")
     print("     no fim da sessao, por quem nao e o aluno.")
 
+    print("\nrubrica do curriculo (AI-CURRICULUM-SDE.md)")
+    try:
+        test_curriculum_rubric()
+        check("rubrica dos 13 modulos e 4 clausulas valida", True)
+    except AssertionError as exc:
+        check("rubrica dos 13 modulos e 4 clausulas valida", False, str(exc))
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestAttestProgress)
     unit_result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not unit_result.wasSuccessful():
@@ -286,6 +582,16 @@ class TestAttestProgress(unittest.TestCase):
         ovb, _leaves, trusted_pub = build()
         return ovb, trusted_pub
 
+    def test_verify_accepts_intact_bundle(self):
+        ovb, trusted_pub = self._build_signed_ovb()
+        report = A.verify(ovb, trusted_keys=[trusted_pub])
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["calibration_ok"])
+        self.assertTrue(report["calibration_recomputed_ok"])
+        self.assertTrue(report["attempts_bijection_ok"])
+        self.assertTrue(report["attempts_match_nodes"])
+        self.assertTrue(report["signature_ok"])
+
     def test_verify_rejects_forged_calibration_summary(self):
         ovb, trusted_pub = self._build_signed_ovb()
         baseline = A.verify(ovb, trusted_keys=[trusted_pub])
@@ -300,18 +606,21 @@ class TestAttestProgress(unittest.TestCase):
         r = A.verify(forged, trusted_keys=[trusted_pub])
         self.assertFalse(r["ok"])
         self.assertFalse(r.get("calibration_ok", True))
+        self.assertFalse(r.get("calibration_recomputed_ok", True))
 
         missing = copy.deepcopy(ovb)
         del missing["calibration_summary"]
         r_missing = A.verify(missing, trusted_keys=[trusted_pub])
         self.assertFalse(r_missing["ok"])
         self.assertFalse(r_missing.get("calibration_ok", True))
+        self.assertFalse(r_missing.get("calibration_recomputed_ok", True))
 
         drift = copy.deepcopy(ovb)
         drift["calibration_summary"]["ece"] = round(drift["calibration_summary"]["ece"] + 2e-4, 6)
         r_drift = A.verify(drift, trusted_keys=[trusted_pub])
         self.assertFalse(r_drift["ok"])
         self.assertFalse(r_drift.get("calibration_ok", True))
+        self.assertFalse(r_drift.get("calibration_recomputed_ok", True))
 
     def test_verify_rejects_attempts_node_mismatch(self):
         ovb, trusted_pub = self._build_signed_ovb()
@@ -321,12 +630,14 @@ class TestAttestProgress(unittest.TestCase):
         r_empty = A.verify(empty_attempts, trusted_keys=[trusted_pub])
         self.assertFalse(r_empty["ok"])
         self.assertFalse(r_empty["attempts_match_nodes"])
+        self.assertFalse(r_empty["attempts_bijection_ok"])
 
         truncated = copy.deepcopy(ovb)
         truncated["attempts"] = truncated["attempts"][:-1]
         r_trunc = A.verify(truncated, trusted_keys=[trusted_pub])
         self.assertFalse(r_trunc["ok"])
         self.assertFalse(r_trunc["attempts_match_nodes"])
+        self.assertFalse(r_trunc["attempts_bijection_ok"])
 
         swapped = copy.deepcopy(ovb)
         swapped["attempts"][0], swapped["attempts"][1] = (
@@ -336,6 +647,32 @@ class TestAttestProgress(unittest.TestCase):
         r_swap = A.verify(swapped, trusted_keys=[trusted_pub])
         self.assertFalse(r_swap["ok"])
         self.assertFalse(r_swap["attempts_match_nodes"])
+        self.assertFalse(r_swap["attempts_bijection_ok"])
+
+        wrong_node_id = copy.deepcopy(ovb)
+        wrong_node_id["attempts"][0]["node_id"] = A.h("node-id-forjado")
+        r_node_id = A.verify(wrong_node_id, trusted_keys=[trusted_pub])
+        self.assertFalse(r_node_id["ok"])
+        self.assertFalse(r_node_id["attempts_bijection_ok"])
+
+        forged_verdict = copy.deepcopy(ovb)
+        target = next(i for i, a in enumerate(forged_verdict["attempts"]) if not a["acertou"])
+        forged_verdict["attempts"][target]["acertou"] = True
+        forged_verdict["attempts"][target]["verdict"] = "Allow"
+        forged_verdict["attempts"][target]["reject_reason"] = None
+        r_verdict = A.verify(forged_verdict, trusted_keys=[trusted_pub])
+        self.assertFalse(r_verdict["ok"])
+        self.assertFalse(r_verdict["attempts_bijection_ok"])
+
+        recomputed_attempt_only = copy.deepcopy(ovb)
+        att = recomputed_attempt_only["attempts"][0]
+        att["confianca"] = 0.5 if att["confianca"] != 0.5 else 1.0
+        att["answer_commit"] = A.h(
+            A.DOM_ATTEMPT, att["nonce"], att["resposta"], f"{att['confianca']:.2f}"
+        )
+        r_recomp = A.verify(recomputed_attempt_only, trusted_keys=[trusted_pub])
+        self.assertFalse(r_recomp["ok"])
+        self.assertFalse(r_recomp["attempts_bijection_ok"])
 
     def test_verify_fails_closed_without_trusted_bound_signature(self):
         ovb, trusted_pub = self._build_signed_ovb()
@@ -383,6 +720,34 @@ class TestAttestProgress(unittest.TestCase):
         self.assertFalse(r_mismatch["ok"])
         self.assertFalse(r_mismatch["signature_ok"])
 
+    def test_verify_preserves_ovb_json_without_signed_attestation(self):
+        ovb_path = os.path.join(HERE, "progress", "ovb.json")
+        with open(ovb_path, encoding="utf-8") as fh:
+            ovb = json.load(fh)
+        self.assertIsNone(ovb.get("signed_attestation"))
+        # Modo padrao (fail-closed) rejeita bundle sem signed_attestation.
+        report_default = A.verify(ovb)
+        self.assertFalse(report_default["ok"])
+        self.assertFalse(report_default["signature_ok"])
+        # Opt-out explicito (require_signature=False) preserva auditoria estrutural offline.
+        report_offline = A.verify(ovb, require_signature=False)
+        self.assertTrue(report_offline["signature_ok"])
+        if HAS_REAL_BLAKE3:
+            self.assertTrue(report_offline["calibration_ok"])
+            self.assertTrue(report_offline["calibration_recomputed_ok"])
+            self.assertTrue(report_offline["attempts_bijection_ok"])
+
+    def test_curriculum_rubric_passes(self):
+        test_curriculum_rubric()
+
 
 if __name__ == "__main__":
+    if "--only-curriculum" in sys.argv[1:]:
+        try:
+            test_curriculum_rubric()
+        except AssertionError as exc:
+            print(f"FAIL  test_curriculum_rubric  — {exc}", file=sys.stderr)
+            sys.exit(1)
+        print("PASS  test_curriculum_rubric  — 13 módulos e 4 cláusulas verificados")
+        sys.exit(0)
     sys.exit(main())

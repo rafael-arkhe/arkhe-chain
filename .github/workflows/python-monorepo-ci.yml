@@ -79,6 +79,29 @@ jobs:
             --v2-suite cognition/benchmarks/v2/suite.jsonl \
             --unpinned-pin models/pins/unpinned.toml
 
+  arkhe-learn-slice-verification:
+    name: Arkhe Learn Slice Determinism & Structural Attestation Gate
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run arkhe-learn-slice determinism verification
+        run: python -I work/arkhe-learn-slice/check_determinism.py 2
+
+      - name: Run arkhe-learn-slice structural attestation unit tests (arkhe_native-independent)
+        run: python -m unittest work/arkhe-learn-slice/test_attest.py -v
+
   uv-workspace-and-native:
     name: Unified uv Workspace, arkhe-native PyO3 & Integrated Tests
     needs: changes

@@ -520,9 +520,13 @@ def verify(
     # Mexer na confianca depois quebra aqui, no state_id e no node_id.
     commits_ok = True
     parsed_nodes = []
+    seen_node_ids = set()
     for nd in nodes:
         try:
             c = json.loads(nd["content"])
+            if not isinstance(c, dict):
+                commits_ok = False
+                break
             commit = h(DOM_ATTEMPT, c["nonce"], c["resposta"], f"{c['confianca']:.2f}")
             if h(DOM_ATTEMPT, c["item_id"], commit) != nd["intent_id"]:
                 commits_ok = False
@@ -537,6 +541,11 @@ def verify(
             if nd["verdict"] != expected_verdict or nd["reject_reason"] != expected_reason:
                 commits_ok = False
                 break
+            node_id = nd["node_id"]
+            if node_id in seen_node_ids:
+                commits_ok = False
+                break
+            seen_node_ids.add(node_id)
             parsed_nodes.append((c, commit, acertou))
         except (KeyError, ValueError, TypeError):
             commits_ok = False
@@ -559,7 +568,7 @@ def verify(
     else:
         calibration_ok = False
 
-    # Bijeção 1:1 entre `attempts` e `wormgraph_nodes` (item_id, answer_commit, intent_id, node_id).
+    # Bijecao 1:1 entre `attempts` e `wormgraph_nodes` (item_id, answer_commit, intent_id, node_id).
     attempts = ovb.get("attempts")
     attempts_consistent = commits_ok and isinstance(attempts, list) and len(attempts) == len(nodes)
     if attempts_consistent:
@@ -577,6 +586,8 @@ def verify(
                     or a["item_id"] != c["item_id"]
                     or h(DOM_ATTEMPT, a["item_id"], a["answer_commit"]) != nd["intent_id"]
                     or a["node_id"] != nd["node_id"]
+                    or a["spec"] != c["spec"]
+                    or a["tipo"] != c["tipo"]
                     or a["nonce"] != c["nonce"]
                     or a["resposta"] != c["resposta"]
                     or a["confianca"] != c["confianca"]
@@ -585,6 +596,7 @@ def verify(
                     or a["reject_reason"] != nd["reject_reason"]
                     or a["acertou"] is not acertou
                     or a["k"] != k
+                    or a["k"] != nd["timestamp"]
                 ):
                     attempts_consistent = False
                     break
@@ -622,7 +634,9 @@ def verify(
         "trust_root_derivation_ok": trust_ok,
         "answer_commitments_ok": commits_ok,
         "calibration_ok": calibration_ok,
+        "calibration_recomputed_ok": calibration_ok,
         "attempts_match_nodes": attempts_consistent,
+        "attempts_bijection_ok": attempts_consistent,
         "trust_root_independent": ovb["trust_root_id"] != CREATOR_KEY_ID,
         "errors": [],
     }
