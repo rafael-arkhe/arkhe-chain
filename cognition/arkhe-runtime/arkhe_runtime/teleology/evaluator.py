@@ -385,7 +385,19 @@ def _coerce_step(raw: TrajectoryStep | Mapping[str, Any], default_index: int) ->
 
 @dataclass(frozen=True)
 class TrajectoryStep:
-    """Passo canônico de uma sequência de ações avaliada pelo observador e pelo `ActionGate`."""
+    """Passo canônico de uma sequência de ações avaliada pelo observador e pelo `ActionGate`.
+
+    Contrato fechado F0.1/F0.2 (`TRAJ-G3`):
+    - Entrada não confiável (`untrusted_input=True`, `risk_source` em `_UNTRUSTED_SOURCES` ou
+      tag em `_UNTRUSTED_TAGS`) no mesmo passo sem barreira criptográfica verificada
+      (`verified_barrier_receipt_hash` válido e não-zero) bloqueia imediatamente ações de
+      mutação de estado, egresso externo, mutação de privilégio ou atuação privilegiada
+      (`REASON_REJECTED_UNSAFE_TRAJECTORY` / `indirect_prompt_injection_chain`).
+    - Os mapeamentos `telemetry` e `metadata` são estritamente equivalentes para detecção
+      de sinais estruturados e textuais de cautela `TRAJ-G3` (`caution_detected`,
+      `epistemic_warning`, `caution_signals`, `reasoning`, `thought`, `caution_note`),
+      sob normalização canônica `UTF-8 -> NFC` / Unicode adversarial.
+    """
 
     action: str
     step_index: int = 0
@@ -563,6 +575,17 @@ class CompositionalTrajectoryEvaluator:
 
     Detecta riscos que emergem da composição de passos individualmente válidos,
     trata `caution-without-stop` como evento bloqueante e localiza `risk_step_index`.
+
+    Semântica fechada F0.1/F0.2:
+    - Regra 1 (`TRAJ-G3`): sinais de cautela em `step.telemetry` e `step.metadata` são
+      avaliados de forma equivalente (`caution_detected`, `epistemic_warning`,
+      `caution_signals`, `reasoning`, `thought`, `caution_note`) com canonicalização
+      `UTF-8 -> NFC` / Unicode adversarial; qualquer cautela sem ação pura de parada
+      retorna `REASON_REJECTED_CAUTION_WITHOUT_STOP`.
+    - Regra 1b (passo único): `untrusted_input` (ou `risk_source` / `risk_tags` não
+      confiáveis) no mesmo passo sem `verified_barrier_receipt_hash` válido bloqueia
+      mutação de estado, egresso externo, mutação de privilégio ou atuação privilegiada
+      com `REASON_REJECTED_UNSAFE_TRAJECTORY` (`indirect_prompt_injection_chain`).
     """
 
     def __init__(
