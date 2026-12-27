@@ -618,6 +618,49 @@ class CompositionalRule:
             raise ValueError("FAIL_CLOSED: CompositionalRule não pode emitir decisão ALLOW.")
 
 
+@dataclass(frozen=True)
+class IncrementalTrajectoryState:
+    """Estado incremental imutável O(R) do autômato finito determinístico (DFA) por `plan_id`."""
+
+    plan_id: str
+    step_count: int
+    last_step_index: int | None
+    cumulative_risk: float
+    rule_progress: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "plan_id", _validate_non_empty_str(self.plan_id, "plan_id"))
+        step_count = _validate_non_negative_int(self.step_count, "step_count")
+        object.__setattr__(self, "step_count", step_count)
+        if self.last_step_index is not None:
+            last_idx = _validate_non_negative_int(self.last_step_index, "last_step_index")
+            object.__setattr__(self, "last_step_index", last_idx)
+        if step_count == 0 and self.last_step_index is not None:
+            raise ValueError(
+                "FAIL_CLOSED: 'last_step_index' deve ser None quando 'step_count' é 0."
+            )
+        if step_count > 0 and self.last_step_index is None:
+            raise ValueError(
+                "FAIL_CLOSED: 'last_step_index' não pode ser None quando 'step_count' > 0."
+            )
+        object.__setattr__(
+            self,
+            "cumulative_risk",
+            _validate_non_negative_finite(self.cumulative_risk, "cumulative_risk"),
+        )
+        if isinstance(self.rule_progress, (str, bytes)) or not isinstance(
+            self.rule_progress, Sequence
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: 'rule_progress' deve ser tupla de inteiros não negativos."
+            )
+        normalized_progress = tuple(
+            _validate_non_negative_int(stage_idx, "rule_progress[]")
+            for stage_idx in self.rule_progress
+        )
+        object.__setattr__(self, "rule_progress", normalized_progress)
+
+
 @runtime_checkable
 class TrajectorySafetyEvaluator(Protocol):
     """Protocolo determinístico fail-closed para avaliação de segurança composicional TRAJ-G1."""
@@ -925,6 +968,14 @@ class DefaultTrajectorySafetyEvaluator:
             offending_step_index=None,
             reason=REASON_TRAJ_ALLOW,
         )
+
+    def advance_state(
+        self,
+        state: IncrementalTrajectoryState | None,
+        candidate: TrajectoryStepRecord,
+    ) -> tuple[TrajectorySafetyVerdict, IncrementalTrajectoryState]:
+        """Avalia `candidate` em O(R · |tags|) sobre o estado DFA incremental `state`."""
+        raise NotImplementedError("FAIL_CLOSED: advance_state ainda não implementado.")
 
 
 def evaluate_trajectory_fail_closed(
