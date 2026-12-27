@@ -14,7 +14,8 @@ use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFI
 use arkhe_ethercat_bus::{
     AuthorizationRequest, AuthorizedStepRequest, Cia402State, EtherCatMaster,
     InMemoryRedundantRing, IpcRequest, IpcResponse, JointCommand, OperationMode, SafeStopMode,
-    DOF_COUNT, EXPECTED_RING_WKC, MAX_JITTER_BUDGET_NS, RECONCILIATION_RING_CAPACITY,
+    DOF_COUNT, EXPECTED_RING_WKC, MAX_IPC_FRAME_BYTES, MAX_JITTER_BUDGET_NS,
+    RECONCILIATION_RING_CAPACITY,
 };
 use arkhe_ethercat_bus::{DaemonConfig, DaemonError, EtherCatDaemonHandle, TransportMode};
 #[cfg(feature = "sim-test-only")]
@@ -1111,6 +1112,85 @@ fn ipc_daemon_rejects_unknown_fields_and_duplicate_json_keys_fail_closed() {
         other => {
             panic!("chave duplicada em AuthorizedStepRequest deve falhar fechado, obtido {other:?}")
         }
+    }
+
+    daemon.shutdown();
+}
+
+#[cfg(feature = "sim-test-only")]
+#[test]
+fn ipc_daemon_rejects_oversized_frame_without_newline_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("ipc_oversized_no_newline.sock");
+
+    let signing_key = SigningKey::from_bytes(&[92u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let daemon = EtherCatDaemonHandle::spawn(DaemonConfig::simulation(sock.clone(), verifying_key))
+        .expect("daemon de simulação deve iniciar");
+
+    // Cliente atacante envia MAX_IPC_FRAME_BYTES + 1024 bytes sem '\n' e sem fechar a escrita.
+    let mut attacker = UnixStream::connect(&sock).unwrap();
+    attacker
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    attacker
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    let oversized_payload = vec![b'a'; MAX_IPC_FRAME_BYTES + 1024];
+    match attacker.write_all(&oversized_payload) {
+        Ok(()) => {
+            let _ = attacker.flush();
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) => {}
+        Err(err) => panic!("erro inesperado ao enviar quadro IPC excedente: {err}"),
+    }
+
+    // O daemon deve responder imediatamente `frame_too_large` mesmo sem '\n' nem EOF na escrita.
+    let mut reader = BufReader::new(attacker.try_clone().unwrap());
+    let mut response_line = String::new();
+    let bytes_read = reader
+        .read_line(&mut response_line)
+        .expect("daemon deve responder frame_too_large sem travar aguardando newline");
+    assert!(
+        bytes_read > 0,
+        "esperada resposta JSON frame_too_large antes do fechamento da conexão"
+    );
+    let response: IpcResponse =
+        serde_json::from_str(&response_line).expect("resposta JSON válida do daemon");
+    match response {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "frame_too_large"),
+        other => panic!("esperado IpcResponse::Error(frame_too_large), obtido {other:?}"),
+    }
+
+    // Após emitir frame_too_large, o daemon deve encerrar a conexão fail-closed (EOF imediato).
+    let mut trailing = String::new();
+    let eof_bytes = reader
+        .read_line(&mut trailing)
+        .expect("leitura pós-erro deve observar fechamento fail-closed da conexão");
+    assert_eq!(
+        eof_bytes, 0,
+        "daemon deve fechar a conexão após frame_too_large, mas enviou dados extras: {trailing:?}"
+    );
+    drop(reader);
+    drop(attacker);
+
+    // Um cliente subsequente válido deve conseguir consultar GetSnapshot normalmente.
+    let mut healthy_client = UnixStream::connect(&sock).unwrap();
+    healthy_client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    match send_req(&mut healthy_client, &IpcRequest::GetSnapshot) {
+        IpcResponse::Telemetry { telemetry } => {
+            assert_eq!(telemetry.transport_mode, TransportMode::InMemorySimulation);
+            assert_eq!(telemetry.joints.len(), DOF_COUNT);
+        }
+        other => panic!("cliente válido subsequente deve receber Telemetry, obtido {other:?}"),
     }
 
     daemon.shutdown();
