@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from .benchmarks_and_platform_j import (
+    collect_native_platform_j_evidence,
+    detect_native_filesystem_type,
+    detect_quadratic_regression,
+    run_benchmarks_k1_k24,
+)
 from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE,
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
@@ -316,7 +322,10 @@ __all__ = [
     "canonical_json",
     "classify_g9_filesystem",
     "classify_quarantined_superseded_variant_v0617",
+    "collect_native_platform_j_evidence",
     "compute_m4_pass",
+    "detect_native_filesystem_type",
+    "detect_quadratic_regression",
     "emit_v0617_evidence_bundle_cli",
     "evaluate_platform_lock_matrix",
     "is_hex64",
@@ -329,6 +338,7 @@ __all__ = [
     "register_new_ledger",
     "replay_v0616",
     "reserve_new_ledger",
+    "run_benchmarks_k1_k24",
     "sha256_bytes",
     "sha256_file",
     "sha256_json",
