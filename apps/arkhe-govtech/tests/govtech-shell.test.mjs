@@ -39,6 +39,7 @@ import {
   createEmptyGovVerifyState,
   filterGovEvidenceEvents,
   filterGovExecutionReceipts,
+  formatGovCasesCsv,
   formatGovDraftSavedTime,
   formatGovEvidenceCsv,
   formatGovExecutionCsv,
@@ -59,6 +60,7 @@ import {
   readGovVerifyBundle,
   resolveCaseByCursor,
   resolveGovTechSelectedCaseState,
+  summarizeGovMetrics,
   triggerGovBlobDownload,
   writeGovCaseDraft,
 } from '../lib/govtech-tabs.ts';
@@ -3475,4 +3477,140 @@ test('test_govtech_queue_local_filters_and_linear_grouping', () => {
     /data\.cases\.filter\(|data\.cases\.some\(|data\.agencies\.find\(/,
     'GovQueue não deve usar data.cases.filter/some nem data.agencies.find inline',
   );
+});
+
+test('formatGovCasesCsv neutralizes formula injection and summarizeGovMetrics aggregates in single pass', () => {
+  const agenciesById = new Map([
+    ['semed', 'SEMED'],
+    ['sesau', { short: 'SESAU', name: 'Secretaria de Saúde' }],
+    ['inj', { short: '=HYPERLINK("https://evil.example","x")' }],
+  ]);
+  const kindsById = new Map([
+    ['purchase', { name: 'Compra direta', target: 'Simulador' }],
+    ['bidding', 'Licitação, "lote 1"'],
+    ['tabkind', { name: '\tModalidade tab' }],
+  ]);
+
+  const sampleCases = Object.freeze([
+    {
+      id: 'case-1',
+      reference: 'PROC-2026-001',
+      title: '=SUM(A1:A2)',
+      agency: 'semed',
+      kind: 'purchase',
+      status: 'review',
+      revision: 2,
+      createdAt: '2026-05-01T10:00:00Z',
+      items: [{ amount: 15000 }, { amount: 25000 }],
+    },
+    {
+      id: 'case-2',
+      reference: '+2026-002',
+      title: '-Ajuste, "orçamentário"',
+      agency: 'sesau',
+      kind: 'bidding',
+      status: 'authorized',
+      revision: 3,
+      createdAt: '2026-05-02T11:00:00Z',
+      items: [{ amount: 50000 }],
+    },
+    {
+      id: 'case-3',
+      reference: '@REF-003',
+      title: '\rInjeção CR',
+      agency: 'inj',
+      kind: 'tabkind',
+      status: 'revalidation_required',
+      revision: 1,
+      createdAt: '2026-05-03T12:00:00Z',
+      items: [],
+    },
+    {
+      id: 'case-4',
+      reference: 'PROC-004',
+      title: '  +Formula com espaco',
+      agency: 'orgao-desconhecido',
+      kind: 'modalidade-desconhecida',
+      status: 'executed',
+      revision: 4,
+      createdAt: '2026-05-04T13:00:00Z',
+      items: [{ amount: 1000 }, { amount: Number.NaN }],
+    },
+  ]);
+
+  assert.equal(
+    formatGovCasesCsv([], agenciesById, kindsById),
+    'id,reference,title,agency,kind,status,total,revision,createdAt',
+  );
+
+  const csv = formatGovCasesCsv(sampleCases, agenciesById, kindsById);
+  const lines = csv.split('\n');
+  assert.equal(lines.length, 5);
+  assert.equal(lines[0], 'id,reference,title,agency,kind,status,total,revision,createdAt');
+  assert.equal(
+    lines[1],
+    "case-1,PROC-2026-001,'=SUM(A1:A2),SEMED,Compra direta,review,40000,2,2026-05-01T10:00:00Z",
+  );
+  assert.equal(
+    lines[2],
+    `case-2,'+2026-002,"'-Ajuste, ""orçamentário""",SESAU,"Licitação, ""lote 1""",authorized,50000,3,2026-05-02T11:00:00Z`,
+  );
+  assert.equal(
+    lines[3],
+    `case-3,'@REF-003,"'\rInjeção CR","'=HYPERLINK(""https://evil.example"",""x"")",'\tModalidade tab,revalidation_required,0,1,2026-05-03T12:00:00Z`,
+  );
+  assert.equal(
+    lines[4],
+    "case-4,PROC-004,'  +Formula com espaco,orgao-desconhecido,modalidade-desconhecida,executed,1000,4,2026-05-04T13:00:00Z",
+  );
+
+  // summarizeGovMetrics em passagem única O(C + R)
+  assert.deepEqual(summarizeGovMetrics([], []), {
+    totalCases: 0,
+    draft: 0,
+    review: 0,
+    revalidationRequired: 0,
+    authorized: 0,
+    executed: 0,
+    rejected: 0,
+    receiptCount: 0,
+    receiptTotal: 0,
+    externalEffect: 0,
+  });
+
+  const summary = summarizeGovMetrics(
+    [
+      { status: 'draft' },
+      { status: 'review' },
+      { status: 'review' },
+      { status: 'revalidation_required' },
+      { status: 'authorized' },
+      { status: 'authorized' },
+      { status: 'authorized' },
+      { status: 'executed' },
+      { status: 'rejected' },
+      { status: '__proto__' },
+      { status: 'constructor' },
+      { status: 'desconhecido' },
+    ],
+    [
+      { total: 12000, externalEffect: false },
+      { total: 35000, externalEffect: true },
+      { total: Number.NaN, externalEffect: false },
+      { total: 3000, externalEffect: true },
+    ],
+  );
+
+  assert.deepEqual(summary, {
+    totalCases: 12,
+    draft: 1,
+    review: 2,
+    revalidationRequired: 1,
+    authorized: 3,
+    executed: 1,
+    rejected: 1,
+    receiptCount: 4,
+    receiptTotal: 50000,
+    externalEffect: 2,
+  });
 });
