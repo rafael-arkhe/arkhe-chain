@@ -10089,12 +10089,14 @@ def test_verify_patchwork_level4_accepts_receipts_manifest_and_aaca_bundles(tmp_
 
 
 def test_blind_replication_cli_rejects_non_finite_json_constants(tmp_path) -> None:
-    """Consumidor F0.1 fail-closed: _load_json_object() e CLI rejeitam NaN, Infinity e -Infinity."""
+    """Consumidor F0.1 fail-closed: _load_json_object(), _load_strict_assurance_json(), _load_seed_metrics_file() e CLI rejeitam NaN, Infinity, -Infinity e overflow IEEE-754 (1e309/-1e309)."""
     import importlib.util
     import json
     import subprocess
     import sys
     from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import _load_strict_assurance_json
 
     runtime_root = Path(__file__).resolve().parents[1]
     cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
@@ -10103,13 +10105,28 @@ def test_blind_replication_cli_rejects_non_finite_json_constants(tmp_path) -> No
     cli_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cli_mod)
 
-    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity", "1e309", "-1e309")):
+        raw_payload = f'{{"ood_score": {token}}}'
         bad_json_file = Path(tmp_path) / f"non_finite_{idx}.json"
-        bad_json_file.write_text(f'{{"ood_score": {token}}}', encoding="utf-8")
+        bad_json_file.write_text(raw_payload, encoding="utf-8")
+
+        with pytest.raises(AssurancePreconditionError) as exc_assurance:
+            _load_strict_assurance_json(raw_payload, error_reason="invalid_assurance_json")
+        assert exc_assurance.value.reason == "non_finite_json_constant"
 
         with pytest.raises(AssurancePreconditionError) as exc_info:
             cli_mod._load_json_object(bad_json_file, label="reference_metrics")
         assert exc_info.value.reason == "non_finite_json_constant"
+
+        with pytest.raises(AssurancePreconditionError) as exc_seed_flat:
+            cli_mod._load_seed_metrics_file(bad_json_file, label="reference_metrics")
+        assert exc_seed_flat.value.reason == "non_finite_json_constant"
+
+        nested_json_file = Path(tmp_path) / f"non_finite_nested_{idx}.json"
+        nested_json_file.write_text(f'{{"seed_1": {{"ood_score": {token}}}}}', encoding="utf-8")
+        with pytest.raises(AssurancePreconditionError) as exc_seed_nested:
+            cli_mod._load_seed_metrics_file(nested_json_file, label="reference_metrics")
+        assert exc_seed_nested.value.reason == "non_finite_json_constant"
 
         proc = subprocess.run(
             [
@@ -10129,6 +10146,22 @@ def test_blind_replication_cli_rejects_non_finite_json_constants(tmp_path) -> No
         assert payload["exported"] is False
         assert payload["global_agi_validated"] is False
         assert payload["reason"] == "non_finite_json_constant"
+
+    # Guarda defensiva math.isfinite em _load_seed_metrics_file() para floats não finitos já em memória
+    original_loader = cli_mod._load_json_object
+    try:
+        for bad_val in (float("inf"), float("-inf"), float("nan")):
+            cli_mod._load_json_object = lambda _path, *, label: {"ood_score": bad_val}  # noqa: ARG005
+            with pytest.raises(AssurancePreconditionError) as exc_def_flat:
+                cli_mod._load_seed_metrics_file(Path(tmp_path) / "unused.json", label="reference_metrics")
+            assert exc_def_flat.value.reason == "invalid_reference_metrics_metric"
+
+            cli_mod._load_json_object = lambda _path, *, label: {"seed_1": {"ood_score": bad_val}}  # noqa: ARG005
+            with pytest.raises(AssurancePreconditionError) as exc_def_nested:
+                cli_mod._load_seed_metrics_file(Path(tmp_path) / "unused.json", label="reference_metrics")
+            assert exc_def_nested.value.reason == "invalid_reference_metrics_metric"
+    finally:
+        cli_mod._load_json_object = original_loader
 
 
 def test_blind_replication_cli_rejects_conflicting_receipt_flags(tmp_path) -> None:

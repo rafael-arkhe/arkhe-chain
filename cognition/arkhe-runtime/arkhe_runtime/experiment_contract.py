@@ -808,6 +808,10 @@ def strict_json_loads(raw: str) -> Any:
     Rejeita com `ExperimentContractError` (`F0-I03`):
     - entradas que não sejam `str` ou contenham UTF-8 inválido / surrogates isolados;
     - constantes não finitas (`NaN`, `Infinity`, `-Infinity`) via `parse_constant`;
+    - literais numéricos de overflow IEEE-754 (`1e309`, `-1e309` -> `inf`/`-inf`) via
+      `parse_float` com `reason="invalid_jcs_non_finite_number"` (alinhado ao vetor
+      `TC-166` / `ERR_B22_P06_NON_FINITE` do verificador normativo F0.2 e a
+      `jcs_canonical_bytes()`);
     - chaves duplicadas exatas ou colisões de chave após normalização Unicode NFC
       via `object_pairs_hook`;
     - sintaxe JSON inválida (`json.JSONDecodeError`).
