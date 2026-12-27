@@ -86,3 +86,10 @@ export function trustAccountsV2(users) {
     ];
   });
 }
+export {
+  DEFAULT_ACCOUNT_DIRECTORY_FILTERS,
+  parseAccountDirectoryFilters,
+  serializeAccountDirectoryFilters,
+  filterDirectoryAccounts,
+  indexRecoveryRequestsByAccount,
+} from './account-directory-filters.mjs';

@@ -26,12 +26,19 @@ export function reportApi(directory: string, options: ReportApiOptions = {}) {
       if (!report || typeof report !== 'object' || Array.isArray(report) ||
           typeof report.generated_at !== 'string' || !Number.isFinite(Date.parse(report.generated_at)) ||
           ![report.target_a, report.target_b].every(target => target && typeof target.title === 'string' && target.title.length <= 500) ||
-          !report.similarity?.melodic || typeof report.similarity.melodic.similarity?.score !== 'number' || report.similarity.melodic.similarity.score < 0 || report.similarity.melodic.similarity.score > 1) {
+          !report.similarity?.melodic || typeof report.similarity.melodic.similarity?.score !== 'number' || !Number.isFinite(report.similarity.melodic.similarity.score) || report.similarity.melodic.similarity.score < 0 || report.similarity.melodic.similarity.score > 1) {
         res.status(400).json({ error: 'Relatório inválido.' }); return;
       }
       // This is a stored client analysis, never an attestation by this server.
       const body = { ...report, storage_provenance: 'client_analysis_unverified' };
-      const id = createHash('sha256').update(reportPreimage(body)).digest('hex');
+      let preimage: string;
+      try {
+        preimage = reportPreimage(body);
+      } catch {
+        res.status(400).json({ error: 'Relatório inválido (contrato F0.1/F0.2).' });
+        return;
+      }
+      const id = createHash('sha256').update(preimage).digest('hex');
       const saved = { ...body, report_hash: id };
       await mkdir(directory, { recursive: true });
       // Complete immutable contents are written before the entry is discoverable.
