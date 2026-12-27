@@ -30,6 +30,7 @@ import {
   resolveCredentialsTab,
   resolveGovernanceAccessState,
   resolveHomeDashboardState,
+  resolveSessionBootstrapState,
   resolveShellStatusBannerState,
   resolveTotpSectionState,
   shouldSubmitAssistantShortcut,
@@ -2833,8 +2834,13 @@ test('unauthenticated Shell preserves pathname and search in /login?next= redire
     'components/shell.tsx deve importar buildLoginRedirectHref de @/lib/client',
   );
 
-  const unauthBranchMatch = shellSrc.match(/if\s*\(!user\.data\)\s*return\s*\(([\s\S]*?)\);/);
-  assert.ok(unauthBranchMatch, 'components/shell.tsx deve conter o bloco de gate if (!user.data)');
+  const unauthBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\|\|\s*!user\.data\s*\)\s*return\s*\(([\s\S]*?)\);/,
+  );
+  assert.ok(
+    unauthBranchMatch,
+    'components/shell.tsx deve conter o bloco de gate explícito sessionState === "unauthenticated"',
+  );
   const unauthBranch = unauthBranchMatch[1];
 
   assert.equal(
@@ -5243,6 +5249,121 @@ test('Registro: CopyButton fail-closed para chave pública Ed25519 (Etapa 2) e p
     successBlock,
     /\{activeError\s*\?\s*<Notice error>\{activeError\}<\/Notice>\s*:\s*null\}/,
     'Etapa 3 (.registration-success) deve exibir <Notice error> fail-closed quando a cópia do protocolo falhar',
+  );
+});
+
+test('shell bootstrap state distinguishes 401 unauthenticated from 5xx session_error with retry', () => {
+  // 1. Contrato fechado de resolveSessionBootstrapState (O(1) tempo/espaço)
+  assert.equal(
+    resolveSessionBootstrapState({ isPending: true, isError: false, error: null, data: undefined }),
+    'loading',
+    'isPending sem data deve resolver loading',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(401, 'Não autenticado'),
+      data: undefined,
+    }),
+    'unauthenticated',
+    'ApiError(401) deve resolver unauthenticated',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: { status: 401 },
+      data: undefined,
+    }),
+    'unauthenticated',
+    'erro com status 401 deve resolver unauthenticated',
+  );
+  for (const operationalError of [
+    new ApiError(500, 'Erro interno do servidor'),
+    new ApiError(502, 'Bad Gateway'),
+    new ApiError(503, 'Serviço indisponível'),
+    new ApiError(429, 'Muitas requisições'),
+    new TypeError('Failed to fetch'),
+  ]) {
+    assert.equal(
+      resolveSessionBootstrapState({
+        isPending: false,
+        isError: true,
+        error: operationalError,
+        data: undefined,
+      }),
+      'session_error',
+      `erro operacional/rede (${operationalError.message}) deve resolver session_error`,
+    );
+  }
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(503, 'Indisponível'),
+      data: { id: 'cached-user', name: 'Ana', role: 'owner' },
+    }),
+    'session_error',
+    'erro operacional deve prevalecer fail-closed sobre cache anterior',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: { id: 'user-1', name: 'Ana', role: 'owner' },
+    }),
+    'ready',
+    'data presente sem erro deve resolver ready',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({ isPending: false, isError: false, error: null, data: undefined }),
+    'unauthenticated',
+    'fallback sem data e sem erro deve resolver unauthenticated',
+  );
+
+  // 2. Contrato de consumidor em apps/arkhe-intra/components/shell.tsx
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.match(
+    shellSrc,
+    /import\s*\{[^}]*\bresolveSessionBootstrapState\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/shell.tsx deve importar resolveSessionBootstrapState de @/lib/client',
+  );
+  assert.match(
+    shellSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/shell.tsx deve importar formatUiError de @/lib/client',
+  );
+  assert.equal(
+    /if\s*\(\s*!user\.data\s*\)/.test(shellSrc),
+    false,
+    'components/shell.tsx não deve manter o ramo implícito if (!user.data) que colapsa user.isError',
+  );
+  assert.match(
+    shellSrc,
+    /const\s+sessionState\s*=\s*resolveSessionBootstrapState\(\s*user\s*\)/,
+    'components/shell.tsx deve derivar sessionState via resolveSessionBootstrapState(user)',
+  );
+
+  const errorBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'session_error'\s*\)\s*(?:\{\s*)?return\s*\(([\s\S]*?)\);/,
+  );
+  assert.ok(
+    errorBranchMatch,
+    'components/shell.tsx deve tratar explicitamente sessionState === "session_error"',
+  );
+  const errorBranch = errorBranchMatch[1];
+  assert.match(errorBranch, /role="alert"/, 'painel session_error deve declarar role="alert"');
+  assert.match(
+    errorBranch,
+    /formatUiError\(\s*user\.error\s*,\s*'Não foi possível verificar sua sessão agora\.'\s*\)/,
+    'painel session_error deve formatar user.error com formatUiError',
+  );
+  assert.match(
+    errorBranch,
+    /<button[^>]*type="button"[^>]*disabled=\{user\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
+    'painel session_error deve expor botão Tentar novamente desabilitado durante user.isFetching chamando user.refetch()',
   );
 });
 
