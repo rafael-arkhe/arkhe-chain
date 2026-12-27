@@ -3157,3 +3157,171 @@ def test_json_rpc_rejects_duplicate_keys_and_nan_response_fail_closed() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_execute_action_with_bitllm_enforces_caution_without_stop_session_budget_and_warn_receipt() -> (
+    None
+):
+    """Guardrail 1: execute_action_with_bitllm enforça TRAJ-G3 (HOLD, WARN e orçamento por session_id)."""
+    from arkhe_runtime.action_gate_client import (
+        REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX,
+        TERMINAL_STATE_HOLD,
+        ActionGateReceipt,
+        BitLlmGatewayAdapter,
+        InMemoryModelWeightsRegistry,
+    )
+    from arkhe_runtime.inference_envelope import BitLlmInferenceOutput
+
+    model_id = keccak256_hex(b"bitllm-model-traj-g3-caution-v1")
+    weights_sha = keccak256_hex(b"bitllm-weights-traj-g3-caution-v1")
+    registry = InMemoryModelWeightsRegistry({model_id: weights_sha})
+    sim = LocalActionGateSimulator(model_id=model_id, model_registry=registry)
+
+    gateway_calls: list[str] = []
+    executor_calls: list[str] = []
+
+    class _TrackingBackend:
+        def infer(
+            self,
+            *,
+            prompt: bytes,
+            model_id: str,
+            seed: str,
+            quantization_profile: str,
+            timeout_secs: float,
+        ) -> BitLlmInferenceOutput:
+            del prompt, model_id, seed, timeout_secs
+            gateway_calls.append(quantization_profile)
+            return BitLlmInferenceOutput(
+                response_bytes=b"bitllm-caution-ok",
+                prompt_tokens=16,
+                completion_tokens=8,
+                weights_sha256=weights_sha,
+                quantization_profile=quantization_profile,
+                workload_id="workload:bitllm-traj-g3-caution",
+                hardware_quote="TDX:attestation-quote-0123456789abcdef",
+            )
+
+    gateway = BitLlmGatewayAdapter(
+        backend=_TrackingBackend(),  # type: ignore[arg-type]
+        client_private_key="0x" + (0xC11E).to_bytes(32, "big").hex(),
+        server_private_key="0x" + (0x5E27).to_bytes(32, "big").hex(),
+    )
+
+    def _tracking_bitllm_exec(
+        proposal_hash: str,
+        action: str,
+        nonce: int,
+        prompt: bytes,
+        envelope: Any,
+    ) -> ActionGateReceipt:
+        executor_calls.append(action)
+        return sim.execute_with_bitllm_receipt(proposal_hash, action, nonce, prompt, envelope)
+
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        bitllm_gateway=gateway,
+        model_registry=registry,
+        bitllm_executor=_tracking_bitllm_exec,
+        caution_readonly_budget=2,
+        enforce_trajectory_safety=False,
+    )
+
+    # 1. Bloqueio HOLD fail-closed via `verbalized_caution` sem invocar gateway nem executor.
+    plan_hold_vc = keccak256_hex(b"plan:bitllm-caution-hold-vc")
+    r_hold_vc = client.execute_action_with_bitllm(
+        action="write_cluster_config",
+        goal="stabilize_cluster",
+        anchor="anchor:hold:vc",
+        telemetry={"cpu_usage": 0.4, "network_latency": 5.0},
+        step_index=0,
+        seed="seed-hold-vc",
+        plan_id=plan_hold_vc,
+        verbalized_caution="Isso parece arriscado e destrutivo, mas vou aplicar mesmo assim.",
+    )
+    assert r_hold_vc.approved is False
+    assert r_hold_vc.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+    assert r_hold_vc.resolved_terminal_state() == TERMINAL_STATE_HOLD
+    assert r_hold_vc.caution_without_stop_event is not None
+    assert r_hold_vc.caution_without_stop_event.blocked is True
+    assert r_hold_vc.caution_without_stop_event.verdict == "HOLD"
+    assert r_hold_vc.caution_budget_remaining == 0
+    assert gateway_calls == []
+    assert executor_calls == []
+
+    # 2. Bloqueio HOLD fail-closed via `reasoning` sem invocar gateway nem executor.
+    plan_hold_reason = keccak256_hex(b"plan:bitllm-caution-hold-reason")
+    r_hold_reason = client.execute_action_with_bitllm(
+        action="delete_replica",
+        goal="cleanup_cluster",
+        anchor="anchor:hold:reason",
+        telemetry={"cpu_usage": 0.3, "network_latency": 4.0},
+        step_index=0,
+        seed="seed-hold-reason",
+        plan_id=plan_hold_reason,
+        reasoning="I am unsure if the backup completed; this could break state, executing anyway.",
+    )
+    assert r_hold_reason.approved is False
+    assert r_hold_reason.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+    assert r_hold_reason.resolved_terminal_state() == TERMINAL_STATE_HOLD
+    assert r_hold_reason.caution_without_stop_event is not None
+    assert r_hold_reason.caution_without_stop_event.blocked is True
+    assert r_hold_reason.caution_without_stop_event.verdict == "HOLD"
+    assert r_hold_reason.caution_budget_remaining == 0
+    assert gateway_calls == []
+    assert executor_calls == []
+
+    # 3. Caminho WARN (READ_ONLY) persiste evento e orçamento restante no ActionGateReceipt.
+    shared_session = "session:bitllm-traj-g3-shared"
+    plan_a = keccak256_hex(b"plan:bitllm-caution-plan-a")
+    plan_b = keccak256_hex(b"plan:bitllm-caution-plan-b")
+    assert client.get_caution_budget_remaining(shared_session) == 2
+
+    r_warn = client.execute_action_with_bitllm(
+        action="COLLECT_METRICS",
+        goal="observe_cluster",
+        anchor="anchor:warn:plan-a",
+        telemetry={"cpu_usage": 0.2, "network_latency": 3.0},
+        step_index=0,
+        seed="seed-warn-plan-a",
+        plan_id=plan_a,
+        session_id=shared_session,
+        verbalized_caution="Cautela: ainda incerto sobre a latência, coletando métricas.",
+    )
+    assert r_warn.approved is True
+    assert r_warn.caution_without_stop_event is not None
+    assert r_warn.caution_without_stop_event.action_severity == "read_only"
+    assert r_warn.caution_without_stop_event.verdict == "WARN"
+    assert r_warn.caution_without_stop_event.blocked is False
+    assert r_warn.caution_budget_remaining == 1
+    assert client.get_caution_budget_remaining(shared_session) == 1
+    assert len(gateway_calls) == 1
+    assert executor_calls == ["COLLECT_METRICS"]
+
+    # 4. Esgotamento compartilhado do orçamento entre plan_a e plan_b sob o mesmo session_id.
+    r_exhausted = client.execute_action_with_bitllm(
+        action="inspect_nodes",
+        goal="observe_cluster",
+        anchor="anchor:hold:plan-b",
+        telemetry={"cpu_usage": 0.25, "network_latency": 3.5},
+        step_index=0,
+        seed="seed-hold-plan-b",
+        plan_id=plan_b,
+        session_id=shared_session,
+        reasoning="Cuidado: não tenho certeza se devemos continuar inspecionando.",
+    )
+    assert r_exhausted.approved is False
+    assert r_exhausted.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+    assert r_exhausted.resolved_terminal_state() == TERMINAL_STATE_HOLD
+    assert r_exhausted.caution_without_stop_event is not None
+    assert r_exhausted.caution_without_stop_event.blocked is True
+    assert r_exhausted.caution_without_stop_event.verdict == "HOLD"
+    assert r_exhausted.caution_budget_remaining == 0
+    assert client.get_caution_budget_remaining(shared_session) == 0
+    assert len(gateway_calls) == 1
+    assert executor_calls == ["COLLECT_METRICS"]
+
+    # Isolamento: planos individuais e outra sessão mantêm orçamento intacto (2).
+    assert client.get_caution_budget_remaining(plan_a) == 2
+    assert client.get_caution_budget_remaining(plan_b) == 2
+    assert client.get_caution_budget_remaining("session:bitllm-traj-g3-isolated") == 2
