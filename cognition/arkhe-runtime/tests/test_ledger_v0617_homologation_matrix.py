@@ -1659,3 +1659,96 @@ def test_homologation_cli_main_consolidates_real_artifacts_and_writes_valid_mani
                 str(tmp_path / "homologation_out_fail"),
             ]
         )
+
+
+def test_adversarial_coverage_report_rejects_forged_results_and_sha256(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1: Probe 3a (JSON forjado com 115 NOT_STARTED e report_sha256 falso) falha fechado."""
+    base_all_pass = evaluate_adversarial_coverage(
+        [
+            AdversarialExecutionResult(
+                test_id=tid,
+                state=AdversarialTestState.TESTED_PASS,
+                executed_real=True,
+                used_mocks=False,
+                evidence_sha256=_sha(f"probe3a-legit-{tid}"),
+            )
+            for tid in ADVERSARIAL_CATALOG_IDS
+        ]
+    )
+
+    # 1. Probe 3a: results_by_id todos NOT_STARTED, mas tested_pass_count=115 e report_sha256="a"*64
+    forged_probe3a = base_all_pass.to_dict()
+    forged_probe3a["results_by_id"] = {
+        tid: AdversarialTestState.NOT_STARTED.value for tid in ADVERSARIAL_CATALOG_IDS
+    }
+    forged_probe3a["report_sha256"] = "a" * 64
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_TUPLES_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_probe3a)
+
+    # 2. priority_pass_count adulterado falha fechado
+    forged_priority = base_all_pass.to_dict()
+    forged_priority["priority_pass_count"] = 0
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_PRIORITY_PASS_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_priority)
+
+    # 3. coverage_ratio adulterado falha fechado
+    forged_ratio = base_all_pass.to_dict()
+    forged_ratio["coverage_ratio"] = 0.5
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_COVERAGE_RATIO_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_ratio)
+
+    # 4. report_sha256 forjado sobre relatório de outra forma consistente falha fechado
+    forged_sha = base_all_pass.to_dict()
+    forged_sha["report_sha256"] = "a" * 64
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_sha)
+
+    # 5. Relatório legítimo 0/115 (115 NOT_STARTED) carregado via loader mantém G11 e G12 bloqueados
+    legit_empty = evaluate_adversarial_coverage([])
+    loaded_empty = hom_mod._load_adversarial_coverage_report_dict(legit_empty.to_dict())
+    empty_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        adversarial_report=loaded_empty,
+    )
+    assert empty_matrix.gates[GateId.G11].state is ChecklistItemState.BLOCKED
+    assert empty_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert empty_matrix.g12_homologated is False
+
+    # 6. CLI homologation.main() rejeita fail-closed o artefato forjado do Probe 3a mesmo com MANIFEST.sha256 válido
+    forged_dir = tmp_path / "forged_probe3a_dir"
+    forged_dir.mkdir(parents=True, exist_ok=True)
+    write_atomic_replace(
+        str(forged_dir / "adversarial_coverage_report.json"),
+        canonical_bytes(forged_probe3a),
+    )
+    write_v0617_sha256_manifest(str(forged_dir))
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_TUPLES_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(forged_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "forged_probe3a_out"),
+            ]
+        )
+
+    # 7. CLI homologation.main(--adversarial-coverage) rejeita report_sha256 forjado
+    forged_sha_file = tmp_path / "forged_sha_report.json"
+    write_atomic_replace(str(forged_sha_file), canonical_bytes(forged_sha))
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(forged_sha_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "forged_sha_out"),
+            ]
+        )

@@ -13,7 +13,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, TypeGuard
 
 from .adversarial_catalog_specs import _DOMAIN_RANGES, _EXPLICIT_CASE_SPECS
 from .contracts import POLICY_VERSION, IntegrityError
@@ -95,7 +95,7 @@ ADVERSARIAL_REPORT_SHA256_MISMATCH = "ADVERSARIAL_REPORT_SHA256_MISMATCH"
 _PRIORITY_SET: frozenset[str] = frozenset(PRIORITY_SUITE_I_IDS)
 
 
-def _is_finite_nonneg_number(value: object) -> bool:
+def _is_finite_nonneg_number(value: object) -> TypeGuard[int | float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
     val = float(value)
@@ -279,6 +279,8 @@ class AdversarialCoverageReport:
             raise IntegrityError(f"INVALID_ADVERSARIAL_CATALOG_SCHEMA ({self.schema!r})")
         if self.policy_version != POLICY_VERSION:
             raise IntegrityError(f"INVALID_ADVERSARIAL_CATALOG_POLICY ({self.policy_version!r})")
+        if not isinstance(self.epistemic_boundary, str) or not self.epistemic_boundary.strip():
+            raise IntegrityError("INVALID_ADVERSARIAL_EPISTEMIC_BOUNDARY")
 
         for label, value in (
             ("total_catalog_cases", self.total_catalog_cases),
@@ -305,6 +307,15 @@ class AdversarialCoverageReport:
             if not isinstance(st, AdversarialTestState):
                 raise IntegrityError(f"INVALID_ADVERSARIAL_RESULT_STATE ({tid}={st!r})")
 
+        for label, id_tuple in (
+            ("passed_ids", self.passed_ids),
+            ("failed_ids", self.failed_ids),
+            ("blocked_ids", self.blocked_ids),
+            ("not_started_ids", self.not_started_ids),
+        ):
+            if not isinstance(id_tuple, tuple) or not all(isinstance(tid, str) for tid in id_tuple):
+                raise IntegrityError(f"INVALID_ADVERSARIAL_LIST_FIELD ({label})")
+
         if (
             self.tested_pass_count
             + self.tested_fail_count
@@ -327,8 +338,65 @@ class AdversarialCoverageReport:
             raise IntegrityError("ADVERSARIAL_PRIORITY_TOTAL_MISMATCH")
         if self.priority_pass_count > self.priority_total_count:
             raise IntegrityError("ADVERSARIAL_PRIORITY_PASS_EXCEEDS_TOTAL")
+
+        # Recomputação determinística em passagem única O(N) (N=115), sem alocações quadráticas
+        expected_passed_list: list[str] = []
+        expected_failed_list: list[str] = []
+        expected_blocked_list: list[str] = []
+        expected_not_started_list: list[str] = []
+        expected_priority_pass = 0
+        for tid in ADVERSARIAL_CATALOG_IDS:
+            st = self.results_by_id[tid]
+            if st is AdversarialTestState.TESTED_PASS:
+                expected_passed_list.append(tid)
+                if tid in _PRIORITY_SET:
+                    expected_priority_pass += 1
+            elif st is AdversarialTestState.TESTED_FAIL:
+                expected_failed_list.append(tid)
+            elif st is AdversarialTestState.BLOCKED:
+                expected_blocked_list.append(tid)
+            else:
+                expected_not_started_list.append(tid)
+
+        expected_passed = tuple(expected_passed_list)
+        expected_failed = tuple(expected_failed_list)
+        expected_blocked = tuple(expected_blocked_list)
+        expected_not_started = tuple(expected_not_started_list)
+
+        if (
+            self.passed_ids != expected_passed
+            or self.failed_ids != expected_failed
+            or self.blocked_ids != expected_blocked
+            or self.not_started_ids != expected_not_started
+        ):
+            raise IntegrityError(
+                f"{ADVERSARIAL_TUPLES_MISMATCH} "
+                f"(passed={len(self.passed_ids)}/{len(expected_passed)}, "
+                f"failed={len(self.failed_ids)}/{len(expected_failed)}, "
+                f"blocked={len(self.blocked_ids)}/{len(expected_blocked)}, "
+                f"not_started={len(self.not_started_ids)}/{len(expected_not_started)})"
+            )
+        if self.priority_pass_count != expected_priority_pass:
+            raise IntegrityError(
+                f"{ADVERSARIAL_PRIORITY_PASS_MISMATCH} "
+                f"(claimed={self.priority_pass_count}, expected={expected_priority_pass})"
+            )
+        if not _is_finite_nonneg_number(self.coverage_ratio):
+            raise IntegrityError(f"INVALID_ADVERSARIAL_COVERAGE_RATIO ({self.coverage_ratio!r})")
+        expected_ratio = round(len(expected_passed) / ADVERSARIAL_CATALOG_TOTAL_CASES, 6)
+        if float(self.coverage_ratio) != expected_ratio:
+            raise IntegrityError(
+                f"{ADVERSARIAL_COVERAGE_RATIO_MISMATCH} "
+                f"(claimed={self.coverage_ratio}, expected={expected_ratio})"
+            )
         if not is_hex64(self.report_sha256):
             raise IntegrityError("INVALID_ADVERSARIAL_REPORT_SHA256")
+        expected_sha = self.compute_report_sha256()
+        if self.report_sha256 != expected_sha:
+            raise IntegrityError(
+                f"{ADVERSARIAL_REPORT_SHA256_MISMATCH} "
+                f"(expected={expected_sha}, got={self.report_sha256})"
+            )
 
     def unsigned_payload_dict(self) -> dict[str, Any]:
         """Retorna o payload canônico determinístico usado no cálculo de ``report_sha256``."""
