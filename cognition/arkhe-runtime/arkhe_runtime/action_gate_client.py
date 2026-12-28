@@ -2963,6 +2963,7 @@ class ActionGateClient:
         capability_tags: Sequence[str] | None,
         risk_weight: float | None,
         use_htn_cap: bool = False,
+        telemetry: Mapping[str, Any] | None = None,
     ) -> tuple[
         ActionGateReceipt | None,
         TrajectoryStepRecord | None,
@@ -2979,7 +2980,7 @@ class ActionGateClient:
         if not requires_traj:
             return None, None, None, None
 
-        inferred_tags = infer_capability_tags(action, resolved_scope)
+        inferred_tags = infer_capability_tags(action, resolved_scope, telemetry=telemetry)
         try:
             if capability_tags is None:
                 effective_tags = inferred_tags
@@ -3116,6 +3117,7 @@ class ActionGateClient:
         capability_tags: Sequence[str] | None,
         risk_weight: float | None,
         use_htn_cap: bool = False,
+        telemetry: Mapping[str, Any] | None = None,
     ) -> tuple[
         ActionGateReceipt | None,
         TrajectoryStepRecord | None,
@@ -3135,6 +3137,7 @@ class ActionGateClient:
             capability_tags=capability_tags,
             risk_weight=risk_weight,
             use_htn_cap=use_htn_cap,
+            telemetry=telemetry,
         )
         return rejected, candidate, verdict
 
@@ -3260,6 +3263,7 @@ class ActionGateClient:
                 capability_tags=capability_tags,
                 risk_weight=risk_weight,
                 use_htn_cap=use_htn_cap,
+                telemetry=telemetry,
             )
         )
         if rejected_traj is not None:
@@ -5397,7 +5401,7 @@ class EvmActionGateAdapter:
                 resolved_tags = (
                     tuple(capability_tags)
                     if capability_tags is not None
-                    else infer_capability_tags(action, goal)
+                    else infer_capability_tags(action, goal, telemetry=telemetry)
                 )
                 resolved_risk = (
                     float(risk_weight) if risk_weight is not None else DEFAULT_STEP_RISK_WEIGHT

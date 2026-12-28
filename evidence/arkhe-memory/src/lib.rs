@@ -14,6 +14,7 @@ use tokio::sync::RwLock;
 pub use arkhe_core::belief_state::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Episode {
     pub episode_hash: Digest32,
     pub content_digest: Digest32,
@@ -37,6 +38,7 @@ impl Episode {
 
 /// Pacote de prova de inclusão `AKG-MMR-v2` verificável offline para um `Episode`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EpisodeProofBundle {
     pub profile_id: String,
     pub profile_digest_hex: String,

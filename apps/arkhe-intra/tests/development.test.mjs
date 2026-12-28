@@ -18,9 +18,15 @@ test('development boundaries: catalog, source isolation and strict proposals', a
   const architecture = JSON.parse(readFileSync(new URL('../../../config/architecture.json', import.meta.url), 'utf8'));
   assert.equal(architecture.rust_members, undefined);
   assert.deepEqual(catalog().map(row => row.path), deriveRustMembers());
-  assert.equal(catalog().filter(row => row.boundary === 'reference').length,7);
+  const skeletonMembers = new Set(architecture.skeleton_members || []);
+  const expectedReferencePaths = deriveRustMembers().filter(path => path.startsWith('cognition/') && !skeletonMembers.has(path));
+  assert.ok(expectedReferencePaths.length >= 7);
+  assert.deepEqual(catalog().filter(row => row.boundary === 'reference').map(row => row.path), expectedReferencePaths);
   assert.deepEqual(catalog().filter(row => row.boundary === 'skeleton').map(row => row.path), architecture.skeleton_members);
-  await assert.rejects(() => startRun(owner, {moduleId:'arkhe-barrier', objective:'nao evoluir o esqueleto'}), /esqueleto/);
+  const skeletonModule = catalog().find(row => row.boundary === 'skeleton');
+  if (skeletonModule) {
+    await assert.rejects(() => startRun(owner, { moduleId: skeletonModule.id, objective: 'nao evoluir o esqueleto' }), /esqueleto/);
+  }
   const bridge = catalog().find(row => row.path === 'integrations/arkhe-python-runtime/bridge');
   assert.equal(bridge.id, 'arkhe-python-bridge');
   assert.equal(bridge.test, 'cargo test --locked --offline -p arkhe-python-bridge');
@@ -54,25 +60,81 @@ test('development boundaries: catalog, source isolation and strict proposals', a
 });
 test('sandboxReady fails closed with HTTP 503 when pinned seccomp or gVisor runsc is missing', async () => {
   const { sandboxReady } = await import('../lib/development.mjs');
+  const {
+    resolveSandboxPolicyConfig,
+    PINNED_SECCOMP_PROFILE_RELPATH,
+    PINNED_SECCOMP_PROFILE_SHA256,
+    DEFAULT_SANDBOX_RUNTIME,
+  } = await import('../lib/sandbox-policy.mjs');
+
+  // Contrato puro resolveSandboxPolicyConfig: defaults fail-closed e overrides válidos
+  const defaultPolicy = resolveSandboxPolicyConfig({}, '/workspace');
+  assert.equal(defaultPolicy.seccompProfilePath, join('/workspace', PINNED_SECCOMP_PROFILE_RELPATH));
+  assert.equal(defaultPolicy.expectedSeccompSha256, PINNED_SECCOMP_PROFILE_SHA256);
+  assert.equal(defaultPolicy.runtime, DEFAULT_SANDBOX_RUNTIME);
+  assert.equal(defaultPolicy.runtime, 'runsc');
+
+  const customDigest = 'b'.repeat(64);
+  const customPolicy = resolveSandboxPolicyConfig(
+    {
+      ARKHE_SANDBOX_SECCOMP_PROFILE: '/etc/arkhe/seccomp.json',
+      ARKHE_SANDBOX_SECCOMP_DIGEST: customDigest,
+      ARKHE_SANDBOX_RUNTIME: 'crun',
+    },
+    '/workspace',
+  );
+  assert.equal(customPolicy.seccompProfilePath, '/etc/arkhe/seccomp.json');
+  assert.equal(customPolicy.expectedSeccompSha256, customDigest);
+  assert.equal(customPolicy.runtime, 'crun');
+
+  // Rejeição fail-closed (HTTP 503) para runtime não permitido, digest malformado e perfil unconfined
+  for (const badRuntime of ['runc', 'docker', 'sh -c id']) {
+    assert.throws(
+      () => resolveSandboxPolicyConfig({ ARKHE_SANDBOX_RUNTIME: badRuntime }, '/workspace'),
+      err => !(err instanceof ReferenceError) && err.status === 503,
+    );
+  }
+  for (const badDigest of ['not-hex', 'a'.repeat(63), 'A'.repeat(64), 'z'.repeat(64)]) {
+    assert.throws(
+      () => resolveSandboxPolicyConfig({ ARKHE_SANDBOX_SECCOMP_DIGEST: badDigest }, '/workspace'),
+      err => !(err instanceof ReferenceError) && err.status === 503,
+    );
+  }
+  for (const badProfile of ['unconfined', 'UNCONFINED', '   ']) {
+    assert.throws(
+      () => resolveSandboxPolicyConfig({ ARKHE_SANDBOX_SECCOMP_PROFILE: badProfile }, '/workspace'),
+      err => !(err instanceof ReferenceError) && err.status === 503,
+    );
+  }
+
   const prevImage = process.env.ARKHE_SANDBOX_IMAGE;
   const prevProfile = process.env.ARKHE_SANDBOX_SECCOMP_PROFILE;
   const prevDigest = process.env.ARKHE_SANDBOX_SECCOMP_DIGEST;
+  const prevRuntime = process.env.ARKHE_SANDBOX_RUNTIME;
   try {
     process.env.ARKHE_SANDBOX_IMAGE = 'sha256:' + 'a'.repeat(64);
     process.env.ARKHE_SANDBOX_SECCOMP_PROFILE = '/nonexistent/seccomp/profile.json';
-    await assert.rejects(() => sandboxReady(), err => err.status === 503);
+    await assert.rejects(() => sandboxReady(), err => !(err instanceof ReferenceError) && err.status === 503);
 
     delete process.env.ARKHE_SANDBOX_SECCOMP_PROFILE;
     process.env.ARKHE_SANDBOX_SECCOMP_DIGEST = '0'.repeat(64);
-    await assert.rejects(() => sandboxReady(), err => err.status === 503);
+    await assert.rejects(() => sandboxReady(), err => !(err instanceof ReferenceError) && err.status === 503);
+
+    process.env.ARKHE_SANDBOX_SECCOMP_DIGEST = 'malformed-digest';
+    await assert.rejects(() => sandboxReady(), err => !(err instanceof ReferenceError) && err.status === 503);
 
     delete process.env.ARKHE_SANDBOX_SECCOMP_DIGEST;
-    // Without podman/runsc in this environment, sandboxReady must fail closed with HTTP 503.
-    await assert.rejects(() => sandboxReady(), err => err.status === 503);
+    process.env.ARKHE_SANDBOX_RUNTIME = 'runc';
+    await assert.rejects(() => sandboxReady(), err => !(err instanceof ReferenceError) && err.status === 503);
+
+    delete process.env.ARKHE_SANDBOX_RUNTIME;
+    // Without podman/runsc in this environment, sandboxReady must fail closed with HTTP 503 (never ReferenceError).
+    await assert.rejects(() => sandboxReady(), err => !(err instanceof ReferenceError) && err.status === 503);
   } finally {
     if (prevImage === undefined) delete process.env.ARKHE_SANDBOX_IMAGE; else process.env.ARKHE_SANDBOX_IMAGE = prevImage;
     if (prevProfile === undefined) delete process.env.ARKHE_SANDBOX_SECCOMP_PROFILE; else process.env.ARKHE_SANDBOX_SECCOMP_PROFILE = prevProfile;
     if (prevDigest === undefined) delete process.env.ARKHE_SANDBOX_SECCOMP_DIGEST; else process.env.ARKHE_SANDBOX_SECCOMP_DIGEST = prevDigest;
+    if (prevRuntime === undefined) delete process.env.ARKHE_SANDBOX_RUNTIME; else process.env.ARKHE_SANDBOX_RUNTIME = prevRuntime;
   }
 });
 test('development decisions bind baseline, proposal and evidence; no implicit incorporation', () => {

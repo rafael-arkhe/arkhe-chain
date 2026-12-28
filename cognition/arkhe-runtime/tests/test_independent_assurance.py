@@ -4883,7 +4883,7 @@ def test_patchwork_aaca_level3_rejects_hypothesis_epistemic_state():
 
 
 def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_class_and_missing_negative_boundary_arch_g2():
-    """Teste consumidor obrigatório ARCH-G2: bloqueia falha S5 sem OUT_OF_CLASS, ausência/adulteração de benchmark negativo e valida o adaptador F2 depreciado."""
+    """Teste consumidor obrigatório ARCH-G2: bloqueia falha S5 sem OUT_OF_CLASS, ausência/adulteração de benchmark negativo e usa build_negative_boundary_report() canônico."""
     from arkhe_runtime.arch_expressivity_bench import (
         EXPRESSIVITY_CLASS_NC1,
         EXPRESSIVITY_CLASS_TC0,
@@ -4894,7 +4894,13 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
         REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
         ArchExpressivityBenchError,
-        adapt_f2_battery_verdict_to_arch_g2,
+        ArchG2CanonicalEvidence,
+        adapt_legacy_s5_verdict_to_report,
+        build_negative_boundary_report,
+        verify_negative_boundary_report,
+    )
+    from arkhe_runtime.arch_expressivity_bench import (
+        NegativeBoundaryCase as CanonicalNegativeBoundaryCase,
     )
     from arkhe_runtime.independent_assurance import S5PermutationStatus
 
@@ -4946,14 +4952,17 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
     assert s5_out_of_class.failed_cases > 0
     assert s5_out_of_class.out_of_class_declared is True
 
-    neg_boundary_cases = (
-        build_negative_boundary_case(
-            case_id="arch-g2-s5-tc0-boundary",
-            task_family="s5_permutation_composition",
-            failure_mode="OUT_OF_CLASS: colapso de profundidade constante TC0 em cadeias S5 de comprimento >= 4",
-            observed_accuracy=s5_out_of_class.exact_match_rate,
-            expected_upper_bound=0.20,
+    neg_report = build_negative_boundary_report(
+        (
+            CanonicalNegativeBoundaryCase(
+                problem_class="s5_permutation_composition:arch-g2-s5-tc0-boundary",
+                theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+                observed_accuracy=s5_out_of_class.exact_match_rate,
+                max_expected_accuracy=0.20,
+                confirmed_failure=True,
+            ),
         ),
+        require_confirmed_failure=True,
     )
 
     fx = _make_full_f1_to_f5_fixture()
@@ -4993,9 +5002,17 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         fx["f2_verdict"],
         s5_permutation_verdict=s5_passed,
         out_of_class_declared=False,
-        negative_boundary_cases=neg_boundary_cases,
     )
-    canonical_passed = adapt_f2_battery_verdict_to_arch_g2(f2_passed, emit_warning=False)
+    perm_report_passed = adapt_legacy_s5_verdict_to_report(
+        s5_passed,
+        out_of_class_declared=False,
+        emit_warning=False,
+    )
+    canonical_passed = ArchG2CanonicalEvidence.from_reports(
+        perm_report_passed,
+        neg_report,
+        require_confirmed_failure=True,
+    )
     assert canonical_passed.permutation_composition_status == PERMUTATION_STATUS_IN_CLASS
 
     base_bundle = PretrainingPromotionBundle(
@@ -5025,20 +5042,18 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         global_agi_validated=False,
     )
 
-    # 2. Falha S5 sem declaração OUT_OF_CLASS no adaptador F2 -> bloqueado fail-closed
-    f2_failed = replace(
-        f2_passed,
-        s5_permutation_verdict=s5_failed,
-        out_of_class_declared=False,
-    )
+    # 2. Falha S5 sem declaração OUT_OF_CLASS -> bloqueado fail-closed
     with pytest.raises(ArchExpressivityBenchError) as exc_s5_fail:
-        adapt_f2_battery_verdict_to_arch_g2(f2_failed, emit_warning=False)
+        adapt_legacy_s5_verdict_to_report(
+            s5_failed,
+            out_of_class_declared=False,
+            emit_warning=False,
+        )
     assert exc_s5_fail.value.reason == REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS
 
-    # 3. Ausência de benchmark negativo de fronteira -> bloqueado fail-closed no adaptador F2 e no gate
-    f2_no_boundary = replace(f2_passed, negative_boundary_cases=())
+    # 3. Ausência de benchmark negativo de fronteira -> bloqueado fail-closed no construtor canônico e no gate
     with pytest.raises(ArchExpressivityBenchError) as exc_no_boundary:
-        adapt_f2_battery_verdict_to_arch_g2(f2_no_boundary, emit_warning=False)
+        build_negative_boundary_report((), require_confirmed_failure=True)
     assert exc_no_boundary.value.reason == REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY
 
     dec_no_boundary = gate.evaluate(
@@ -5054,9 +5069,8 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
     assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in dec_no_boundary.reasons
 
     # 4. Ausência de s5_permutation_verdict / permutation_composition_digest -> bloqueado fail-closed
-    f2_no_s5 = replace(f2_passed, s5_permutation_verdict=None)
     with pytest.raises(ArchExpressivityBenchError) as exc_no_s5:
-        adapt_f2_battery_verdict_to_arch_g2(f2_no_s5, emit_warning=False)
+        adapt_legacy_s5_verdict_to_report(None, emit_warning=False)
     assert exc_no_s5.value.reason == REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE
 
     dec_no_s5 = gate.evaluate(
@@ -5071,27 +5085,22 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
     assert dec_no_s5.eligible is False
     assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in dec_no_s5.reasons
 
-    # 5. Adulteração de evidence_digest em S5 e em NegativeBoundaryCase -> bloqueado fail-closed
+    # 5. Adulteração de digest em S5 e em NegativeBoundaryBenchmarkReport -> bloqueado fail-closed
     tampered_s5 = replace(s5_passed, evidence_digest=_hex64("f"))
     with pytest.raises(ArchExpressivityBenchError) as exc_tampered_s5:
-        adapt_f2_battery_verdict_to_arch_g2(
-            replace(f2_passed, s5_permutation_verdict=tampered_s5),
-            emit_warning=False,
-        )
+        adapt_legacy_s5_verdict_to_report(tampered_s5, emit_warning=False)
     assert exc_tampered_s5.value.reason == REASON_ARCH_G2_DIGEST_MISMATCH
 
-    tampered_case = replace(neg_boundary_cases[0], evidence_digest=_hex64("e"))
+    tampered_neg_report = replace(neg_report, report_digest=_hex64("e"))
     with pytest.raises(ArchExpressivityBenchError) as exc_tampered_case:
-        adapt_f2_battery_verdict_to_arch_g2(
-            replace(f2_passed, negative_boundary_cases=(tampered_case,)),
-            emit_warning=False,
-        )
+        verify_negative_boundary_report(tampered_neg_report, require_confirmed_failure=True)
     assert exc_tampered_case.value.reason == REASON_ARCH_G2_DIGEST_MISMATCH
 
     # 6. Declaração out_of_class_declared inconsistente -> bloqueado fail-closed
     with pytest.raises(ArchExpressivityBenchError) as exc_inconsistent_ooc:
-        adapt_f2_battery_verdict_to_arch_g2(
-            replace(f2_passed, s5_permutation_verdict=s5_out_of_class, out_of_class_declared=False),
+        adapt_legacy_s5_verdict_to_report(
+            s5_out_of_class,
+            out_of_class_declared=False,
             emit_warning=False,
         )
     assert exc_inconsistent_ooc.value.reason == REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS
@@ -5116,7 +5125,16 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         s5_permutation_verdict=s5_out_of_class,
         out_of_class_declared=True,
     )
-    canonical_ooc = adapt_f2_battery_verdict_to_arch_g2(f2_ooc, emit_warning=False)
+    perm_report_ooc = adapt_legacy_s5_verdict_to_report(
+        s5_out_of_class,
+        out_of_class_declared=True,
+        emit_warning=False,
+    )
+    canonical_ooc = ArchG2CanonicalEvidence.from_reports(
+        perm_report_ooc,
+        neg_report,
+        require_confirmed_failure=True,
+    )
     assert canonical_ooc.permutation_composition_status == PERMUTATION_STATUS_OUT_OF_CLASS
     bundle_ooc = replace(
         base_bundle,
@@ -8643,7 +8661,7 @@ def test_foundry_p2_growth_certificate_and_contract_in_pretraining_promotion_gat
 
 
 def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
-    """Teste consumidor ARCH-G2: valida fonte única de verdade no bundle e adaptador explícito de depreciação para BatteryVerdict F2."""
+    """Teste consumidor ARCH-G2: valida fonte única de verdade no bundle e construção canônica via build_negative_boundary_report()."""
     import dataclasses
 
     from arkhe_runtime.arch_expressivity_bench import (
@@ -8658,7 +8676,7 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
         ArchExpressivityBenchError,
         ArchG2CanonicalEvidence,
         PermutationCompositionSuite,
-        adapt_f2_battery_verdict_to_arch_g2,
+        adapt_legacy_s5_verdict_to_report,
         build_negative_boundary_report,
         verify_single_arch_g2_bundle_contract,
     )
@@ -8693,10 +8711,14 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
     assert canonical_ev.negative_boundary_digest == neg_report.report_digest
     assert set(canonical_ev.bundle_fields().keys()) == set(ARCH_G2_CANONICAL_BUNDLE_FIELDS)
 
-    # 3. Adaptador explícito de depreciação para BatteryVerdict F2 emite DeprecationWarning e converte para contrato canônico
+    # 3. Adaptador explícito de depreciação para S5PermutationVerdict legado emite DeprecationWarning e compõe com NegativeBoundaryBenchmarkReport canônico
     fx = _make_full_f1_to_f5_fixture()
-    with pytest.warns(DeprecationWarning, match="depreciada"):
-        adapted_ooc = adapt_f2_battery_verdict_to_arch_g2(fx["f2_verdict"])
+    with pytest.warns(DeprecationWarning, match="depreciado"):
+        perm_report_ooc = adapt_legacy_s5_verdict_to_report(
+            fx["f2_verdict"].s5_permutation_verdict,
+            out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
+        )
+    adapted_ooc = ArchG2CanonicalEvidence.from_reports(perm_report_ooc, neg_report)
     assert adapted_ooc.permutation_composition_status == PERMUTATION_STATUS_OUT_OF_CLASS
     assert adapted_ooc.permutation_composition_report is not None
     assert adapted_ooc.negative_boundary_report is not None
@@ -8715,15 +8737,12 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
         cases_per_length=2,
         out_of_class_declared=False,
     )
-    f2_passed_for_adapter = replace(
-        fx["f2_verdict"],
-        s5_permutation_verdict=s5_passed_for_adapter,
+    perm_report_passed = adapt_legacy_s5_verdict_to_report(
+        s5_passed_for_adapter,
         out_of_class_declared=False,
-    )
-    adapted_passed = adapt_f2_battery_verdict_to_arch_g2(
-        f2_passed_for_adapter,
         emit_warning=False,
     )
+    adapted_passed = ArchG2CanonicalEvidence.from_reports(perm_report_passed, neg_report)
     assert adapted_passed.permutation_composition_status == PERMUTATION_STATUS_IN_CLASS
     assert adapted_passed.permutation_composition_report is not None
     assert adapted_passed.negative_boundary_report is not None
@@ -8736,7 +8755,7 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
         == adapted_passed.negative_boundary_report.report_digest
     )
 
-    # 4. Adaptador F2 falha fechado para falha S5 sem OUT_OF_CLASS, digest adulterado ou fronteira negativa vazia
+    # 4. Falha fechada para falha S5 sem OUT_OF_CLASS, digest adulterado ou fronteira negativa vazia
     s5_failed_no_ooc = evaluate_s5_permutation_composition(
         lambda _chain: (0, 1, 2, 3, 4),
         seed=42,
@@ -8744,68 +8763,71 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
         cases_per_length=2,
         out_of_class_declared=False,
     )
-    f2_failed_no_ooc = replace(
-        fx["f2_verdict"],
-        s5_permutation_verdict=s5_failed_no_ooc,
-        out_of_class_declared=False,
-    )
     with pytest.raises(ArchExpressivityBenchError) as exc_ooc:
-        adapt_f2_battery_verdict_to_arch_g2(f2_failed_no_ooc, emit_warning=False)
+        adapt_legacy_s5_verdict_to_report(
+            s5_failed_no_ooc,
+            out_of_class_declared=False,
+            emit_warning=False,
+        )
     assert exc_ooc.value.reason == REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS
 
     tampered_s5 = replace(fx["f2_verdict"].s5_permutation_verdict, evidence_digest=_hex64("f"))
-    f2_tampered = replace(fx["f2_verdict"], s5_permutation_verdict=tampered_s5)
     with pytest.raises(ArchExpressivityBenchError) as exc_tamper:
-        adapt_f2_battery_verdict_to_arch_g2(f2_tampered, emit_warning=False)
+        adapt_legacy_s5_verdict_to_report(tampered_s5, emit_warning=False)
     assert exc_tamper.value.reason == REASON_ARCH_G2_DIGEST_MISMATCH
 
-    f2_empty_neg = replace(fx["f2_verdict"], negative_boundary_cases=())
     with pytest.raises(ArchExpressivityBenchError) as exc_empty:
-        adapt_f2_battery_verdict_to_arch_g2(f2_empty_neg, emit_warning=False)
+        build_negative_boundary_report((), require_confirmed_failure=True)
     assert exc_empty.value.reason == REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY
 
 
-def test_adapt_f2_verdict_rejects_legacy_negative_case_exceeding_upper_bound() -> None:
-    """Teste consumidor obrigatório (ARCH-G2): adapt_f2_battery_verdict_to_arch_g2 e PretrainingPromotionGate rejeitam caso legado com observed_accuracy > expected_upper_bound."""
+def test_promotion_gate_requires_canonical_negative_boundary_report():
+    """Teste consumidor obrigatório (Guardrail #1): valida remoção dos adaptadores legados F2 e exigência fail-closed de NegativeBoundaryBenchmarkReport canônico no PretrainingPromotionGate."""
+    import arkhe_runtime.arch_expressivity_bench as arch_bench
     from arkhe_runtime.arch_expressivity_bench import (
         EXPRESSIVITY_CLASS_NC1,
-        EXPRESSIVITY_CLASS_TC0,
         REASON_ARCH_G2_INVALID_REPORT,
+        REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
         ArchExpressivityBenchError,
+        ArchG2CanonicalEvidence,
         NegativeBoundaryBenchmarkReport,
-        adapt_f2_battery_verdict_to_arch_g2,
+        PermutationCompositionSuite,
+        build_negative_boundary_report,
     )
     from arkhe_runtime.arch_expressivity_bench import (
         NegativeBoundaryCase as CanonicalNegativeBoundaryCase,
     )
 
+    # 1. Adaptadores legados F2 (bypass fail-open max(obs, exp_upper)) removidos do contrato público e do módulo
+    for removed_symbol in (
+        "adapt_legacy_negative_boundary_cases_to_report",
+        "adapt_f2_battery_verdict_to_arch_g2",
+    ):
+        assert removed_symbol not in arch_bench.__all__
+        assert not hasattr(arch_bench, removed_symbol)
+
+    # 2. Construtor canônico rejeita fail-closed observed_accuracy > max_expected_accuracy (sem reescrita max(obs, exp_upper))
+    violating_case = CanonicalNegativeBoundaryCase(
+        problem_class="s5_permutation_composition:exceeds-upper-bound",
+        theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+        observed_accuracy=0.60,
+        max_expected_accuracy=0.20,
+        confirmed_failure=True,
+    )
+    with pytest.raises(ArchExpressivityBenchError) as exc_exceeds:
+        build_negative_boundary_report((violating_case,), require_confirmed_failure=True)
+    assert exc_exceeds.value.reason == REASON_ARCH_G2_INVALID_REPORT
+
+    # 3. Monta fixture real do PretrainingPromotionGate com relatórios canônicos válidos
     fx = _make_full_f1_to_f5_fixture()
-    contradictory_legacy_case = build_negative_boundary_case(
-        case_id="neg-boundary-contradictory-v1",
-        task_family="s5_permutation_composition",
-        failure_mode="Caso legado contraditório: acurácia observada excede o limite superior",
-        observed_accuracy=0.99,
-        expected_upper_bound=0.10,
-    )
-    f2_contradictory = replace(
-        fx["f2_verdict"],
-        negative_boundary_cases=(contradictory_legacy_case,),
-    )
-
-    # 1. Adaptador F2 deve falhar fechado sem inflar max_expected_accuracy para observed_accuracy
-    with pytest.raises(ArchExpressivityBenchError) as exc_contradiction:
-        adapt_f2_battery_verdict_to_arch_g2(f2_contradictory, emit_warning=False)
-    assert exc_contradiction.value.reason == REASON_ARCH_G2_INVALID_REPORT
-
-    # 2. Consumidor PretrainingPromotionGate.evaluate() também rejeita relatório com obs > max_expected_accuracy
     atts, reps = _sign_convergent_external_set(fx)
     f6_decision = fx["instrument"].evaluate_independent_assurance(
-        gate_id="gate-f6-arch-g2-contradiction",
+        gate_id="gate-f6-canonical-neg-boundary",
         bundle=fx["bundle"],
         external_key_registry=fx["external_registry"],
         internal_key_registry=fx["internal_registry"],
         criteria=ExternalCriteriaSpec(
-            criteria_id="f6-arch-g2-contradiction-criteria-v1",
+            criteria_id="f6-canonical-neg-criteria-v1",
             min_independent_evaluators=2,
             min_blind_replications=1,
             max_metric_divergence=0.02,
@@ -8818,7 +8840,7 @@ def test_adapt_f2_verdict_rejects_legacy_negative_case_exceeding_upper_bound() -
     assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
 
     f4_forecast = ForecastRecord(
-        forecast_id="isoflop-fc-f4-arch-g2-contradiction",
+        forecast_id="isoflop-fc-f4-canonical-neg-001",
         experiment_id=fx["manifest"].experiment_id,
         dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
         predicted_metric="cross_entropy_loss",
@@ -8828,41 +8850,32 @@ def test_adapt_f2_verdict_rejects_legacy_negative_case_exceeding_upper_bound() -
         issued_at=NOW - 50,
     )
     weights_sha256 = _hex64("7")
-    valid_boundary_case = build_negative_boundary_case(
-        case_id="neg-boundary-valid-equal-v1",
-        task_family="s5_permutation_composition",
-        failure_mode="Fronteira negativa válida no teto esperado",
-        observed_accuracy=0.10,
-        expected_upper_bound=0.10,
-    )
-    f2_valid = replace(
-        fx["f2_verdict"],
-        negative_boundary_cases=(valid_boundary_case,),
-    )
-    canonical_valid = adapt_f2_battery_verdict_to_arch_g2(f2_valid, emit_warning=False)
-    assert canonical_valid.negative_boundary_report is not None
-    assert canonical_valid.negative_boundary_report.cases[0].max_expected_accuracy == 0.10
+    gate = PretrainingPromotionGate(min_external_replications=1)
 
-    contradictory_case = CanonicalNegativeBoundaryCase(
-        problem_class="s5_permutation_composition:neg-boundary-contradictory-v1",
-        theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
-        observed_accuracy=0.99,
-        max_expected_accuracy=0.10,
-        confirmed_failure=True,
+    suite = PermutationCompositionSuite(seed=20260401, instances_per_length=4)
+    perm_report = suite.evaluate(compose_s5_sequence)
+    canonical_neg_report = build_negative_boundary_report(
+        (
+            CanonicalNegativeBoundaryCase(
+                problem_class="s5_permutation_composition:tc0-negative-boundary",
+                theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+                observed_accuracy=0.05,
+                max_expected_accuracy=0.20,
+                confirmed_failure=True,
+            ),
+        ),
+        require_confirmed_failure=True,
     )
-    draft_contradictory_report = NegativeBoundaryBenchmarkReport(
-        cases=(contradictory_case,),
-        report_digest="0" * 64,
-    )
-    contradictory_report = NegativeBoundaryBenchmarkReport(
-        cases=(contradictory_case,),
-        report_digest=draft_contradictory_report.compute_digest(),
+    canonical_ev = ArchG2CanonicalEvidence.from_reports(
+        perm_report,
+        canonical_neg_report,
+        require_confirmed_failure=True,
     )
 
     bundle = PretrainingPromotionBundle(
         f1_experiment_hash=fx["manifest"].artifact_digest(),
         isoflop_forecast_id=f4_forecast.forecast_id,
-        f2_independent_eval_digest=f2_valid.measurement.digest(),
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
         f6_assurance_verdict=f6_decision.status,
         weights_sha256=weights_sha256,
         external_replication_count=len(f6_decision.verified_blind_replications),
@@ -8875,30 +8888,92 @@ def test_adapt_f2_verdict_rejects_legacy_negative_case_exceeding_upper_bound() -
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
-        expressivity_class=EXPRESSIVITY_CLASS_TC0,
-        permutation_composition_status=canonical_valid.permutation_composition_status,
-        permutation_composition_digest=canonical_valid.permutation_composition_digest,
-        negative_boundary_digest=contradictory_report.report_digest,
+        expressivity_class=EXPRESSIVITY_CLASS_NC1,
+        permutation_composition_status=canonical_ev.permutation_composition_status,
+        permutation_composition_digest=canonical_ev.permutation_composition_digest,
+        negative_boundary_digest=canonical_ev.negative_boundary_digest,
         generalization_hypothesis_digest=_hex64("a"),
         generalization_gate_passed=True,
         training_data_provenance_digest=_hex64("e"),
         versioned_data_card_digest=_hex64("f"),
         global_agi_validated=False,
     )
-    gate = PretrainingPromotionGate(min_external_replications=1)
-    decision = gate.evaluate(
+
+    # 4. Formato legado F2 (tupla de agi_eval_protocol.NegativeBoundaryCase) na fronteira do gate -> bloqueado fail-closed
+    legacy_cases = (
+        build_negative_boundary_case(
+            case_id="legacy-f2-case",
+            task_family="s5_permutation_composition",
+            failure_mode="OUT_OF_CLASS",
+            observed_accuracy=0.60,
+            expected_upper_bound=0.20,
+        ),
+    )
+    dec_legacy = gate.evaluate(
         bundle,
         expected_weights_sha256=weights_sha256,
         f1_manifest=fx["manifest"],
-        f2_verdict=f2_valid,
+        f2_verdict=fx["f2_verdict"],
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
-        permutation_composition_report=canonical_valid.permutation_composition_report,
-        negative_boundary_report=contradictory_report,
+        permutation_composition_report=perm_report,
+        negative_boundary_report=legacy_cases,  # type: ignore[arg-type]
         now=NOW,
     )
-    assert decision.eligible is False
-    assert REASON_ARCH_G2_INVALID_REPORT in decision.reasons
+    assert dec_legacy.eligible is False
+    assert REASON_ARCH_G2_INVALID_REPORT in dec_legacy.reasons
+
+    # 5. Relatório construído manualmente violando observed_accuracy > max_expected_accuracy -> bloqueado fail-closed no gate
+    draft_violating = NegativeBoundaryBenchmarkReport(
+        cases=(violating_case,),
+        report_digest="0" * 64,
+    )
+    forged_violating_report = NegativeBoundaryBenchmarkReport(
+        cases=(violating_case,),
+        report_digest=draft_violating.compute_digest(),
+    )
+    dec_violating = gate.evaluate(
+        replace(bundle, negative_boundary_digest=forged_violating_report.report_digest),
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=perm_report,
+        negative_boundary_report=forged_violating_report,
+        now=NOW,
+    )
+    assert dec_violating.eligible is False
+    assert REASON_ARCH_G2_INVALID_REPORT in dec_violating.reasons
+
+    # 6. Ausência de negative_boundary_digest no bundle -> bloqueado fail-closed
+    dec_missing = gate.evaluate(
+        replace(bundle, negative_boundary_digest=None),
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=perm_report,
+        now=NOW,
+    )
+    assert dec_missing.eligible is False
+    assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in dec_missing.reasons
+
+    # 7. Controle positivo: NegativeBoundaryBenchmarkReport canônico válido -> aprovado
+    dec_ok = gate.assert_eligible(
+        bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=perm_report,
+        negative_boundary_report=canonical_neg_report,
+        now=NOW,
+    )
+    assert dec_ok.eligible is True
+    assert dec_ok.global_agi_validated is False
 
 
 def test_finetuning_promotion_gate_enforces_gen_and_gpai_data_gates_fail_closed() -> None:
