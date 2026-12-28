@@ -1117,7 +1117,16 @@ class HumanEscalationDecision:
 
 
 class HumanEscalationWindowTracker:
-    """Rastreador determinístico fail-closed de `HumanEscalationBudget` por janela temporal e SLA."""
+    """Rastreador determinístico fail-closed de `HumanEscalationBudget` por janela temporal e SLA.
+
+    Contrato de complexidade (índices auxiliares incrementais sob `self._lock`):
+    - `_window_telemetry_counts_locked()` e `resolve_escalation()`: `O(1)` em tempo e espaço
+      via contadores incrementais indexados por janela e `(window_id, scope)`.
+    - `_evaluate_locked()`, `_build_resolution_hold_decision_locked()` e `pending_escalations()`:
+      `O(P)` em tempo, onde `P` é o número de escalações pendentes ativas (`P <= max_pending_reviews`),
+      evitando scan linear `O(R)` sobre o histórico completo `self._records`.
+    - `self._records` permanece íntegro e imutável após resolução (*write-once*) para auditoria forense.
+    """
 
     def __init__(self, budget: HumanEscalationBudget) -> None:
         if not isinstance(budget, HumanEscalationBudget):
@@ -1128,7 +1137,12 @@ class HumanEscalationWindowTracker:
         self.budget = budget
         self._lock = threading.Lock()
         self._records: dict[str, HumanEscalationRecord] = {}
+        self._pending_records: dict[str, HumanEscalationRecord] = {}
         self._window_counts: dict[int, int] = {}
+        self._window_rubber_stamp_counts: dict[int, int] = {}
+        self._window_rubber_stamp_by_scope: dict[tuple[int, str], int] = {}
+        self._window_high_load_counts: dict[int, int] = {}
+        self._window_high_load_by_scope: dict[tuple[int, str], int] = {}
         self._reviewer_window_counts: dict[tuple[int, str], int] = {}
         self._reviewer_cooldown_until_unix_ms: dict[str, int] = {}
         self._last_seen_unix_ms: int | None = None
@@ -1139,20 +1153,16 @@ class HumanEscalationWindowTracker:
         window_id: int,
         scope: str | None,
     ) -> tuple[int, int]:
-        rubber_stamp_count = 0
-        high_load_count = 0
-        for rec in self._records.values():
-            if not rec.is_resolved or rec.resolved_at_unix_ms is None:
-                continue
-            if scope is not None and rec.scope != scope:
-                continue
-            if (rec.resolved_at_unix_ms // self.budget.window_duration_ms) != window_id:
-                continue
-            if rec.suspected_rubber_stamp:
-                rubber_stamp_count += 1
-            if rec.reviewer_high_load:
-                high_load_count += 1
-        return rubber_stamp_count, high_load_count
+        if scope is None:
+            return (
+                self._window_rubber_stamp_counts.get(window_id, 0),
+                self._window_high_load_counts.get(window_id, 0),
+            )
+        scope_key = (window_id, scope)
+        return (
+            self._window_rubber_stamp_by_scope.get(scope_key, 0),
+            self._window_high_load_by_scope.get(scope_key, 0),
+        )
 
     def _build_decision(
         self,
@@ -1246,11 +1256,13 @@ class HumanEscalationWindowTracker:
                     reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
                 )
             self._last_seen_unix_ms = now_unix_ms
-            self._records[cleaned_id] = HumanEscalationRecord(
+            record = HumanEscalationRecord(
                 escalation_id=cleaned_id,
                 scope=cleaned_scope,
                 submitted_at_unix_ms=now_unix_ms,
             )
+            self._records[cleaned_id] = record
+            self._pending_records[cleaned_id] = record
             self._window_counts[window_id] = self._window_counts.get(window_id, 0) + 1
             return self._evaluate_locked(now_unix_ms=now_unix_ms, scope=None)
 
@@ -1263,12 +1275,11 @@ class HumanEscalationWindowTracker:
     ) -> HumanEscalationDecision:
         window_id = now_unix_ms // self.budget.window_duration_ms
         window_count = self._window_counts.get(window_id, 0)
-        pending_records = [rec for rec in self._records.values() if not rec.is_resolved]
-        pending_count = len(pending_records)
+        pending_count = len(self._pending_records)
         oldest_age = max(
             (
                 now_unix_ms - rec.submitted_at_unix_ms
-                for rec in pending_records
+                for rec in self._pending_records.values()
                 if now_unix_ms >= rec.submitted_at_unix_ms
             ),
             default=0,
@@ -1436,6 +1447,22 @@ class HumanEscalationWindowTracker:
                 reviewer_high_load=(reviewer_cap is not None and reviewer_count > reviewer_cap),
             )
             self._records[cleaned_id] = resolved
+            self._pending_records.pop(cleaned_id, None)
+            scope_key = (resolution_window_id, resolved.scope)
+            if resolved.suspected_rubber_stamp:
+                self._window_rubber_stamp_counts[resolution_window_id] = (
+                    self._window_rubber_stamp_counts.get(resolution_window_id, 0) + 1
+                )
+                self._window_rubber_stamp_by_scope[scope_key] = (
+                    self._window_rubber_stamp_by_scope.get(scope_key, 0) + 1
+                )
+            if resolved.reviewer_high_load:
+                self._window_high_load_counts[resolution_window_id] = (
+                    self._window_high_load_counts.get(resolution_window_id, 0) + 1
+                )
+                self._window_high_load_by_scope[scope_key] = (
+                    self._window_high_load_by_scope.get(scope_key, 0) + 1
+                )
             return resolved
 
     def _evaluate_locked(
@@ -1463,11 +1490,11 @@ class HumanEscalationWindowTracker:
             window_id=window_id,
             scope=scope,
         )
-        pending_records = [
-            rec
-            for rec in self._records.values()
-            if (not rec.is_resolved) and (scope is None or rec.scope == scope)
-        ]
+        pending_records = (
+            self._pending_records.values()
+            if scope is None
+            else [rec for rec in self._pending_records.values() if rec.scope == scope]
+        )
         pending_count = len(pending_records)
 
         if self._last_seen_unix_ms is not None and now_unix_ms < self._last_seen_unix_ms:
@@ -1584,7 +1611,7 @@ class HumanEscalationWindowTracker:
 
     def pending_escalations(self) -> tuple[HumanEscalationRecord, ...]:
         with self._lock:
-            return tuple(rec for rec in self._records.values() if not rec.is_resolved)
+            return tuple(self._pending_records.values())
 
     def resolved_escalations(self) -> tuple[HumanEscalationRecord, ...]:
         with self._lock:
@@ -1606,6 +1633,95 @@ def coerce_human_escalation_tracker(
         f"HumanEscalationWindowTracker, recebido {type(budget_or_tracker).__name__}.",
         reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
     )
+
+
+def _format_escalation_telemetry_summary(decision: Any) -> str:
+    """Formata resumo determinístico de telemetria HITL em `O(1)` para mensagens em `HOLD`."""
+    return (
+        f"window={getattr(decision, 'window_escalation_count', '?')}/"
+        f"{getattr(decision, 'max_escalations_per_window', '?')}, "
+        f"pending={getattr(decision, 'pending_review_count', '?')}/"
+        f"{getattr(decision, 'max_pending_reviews', '?')}, "
+        f"oldest_age_ms={getattr(decision, 'oldest_pending_age_ms', '?')}/"
+        f"{getattr(decision, 'review_sla_ms', '?')}, "
+        f"suspected_rubber_stamp_count={getattr(decision, 'suspected_rubber_stamp_count', None)}, "
+        f"reviewer_high_load_count={getattr(decision, 'reviewer_high_load_count', None)}"
+    )
+
+
+def assert_high_autonomy_escalation_decision_clean(
+    decision: Any,
+    *,
+    operation_label: str = "operação de alta autonomia",
+) -> None:
+    """Valida em `O(1)` tempo/espaço que uma decisão HITL de alta autonomia está limpa (`INV-ARKHE-02`).
+
+    Contrato fail-closed único para consumidores de alta autonomia (`ASI-2+` / `C2 >= 2`),
+    incluindo `OperationalGovernanceController._enforce_human_escalation_budget()`,
+    `OperationalGovernanceController.issue_authority_token()` e `AuthorityToken.sign()`:
+    - rejeita decisão ausente ou com `allowed` não-booleano (`HUMAN_ESCALATION_INVALID_BUDGET_CODE`);
+    - rejeita `allowed is False` preservando `decision.reason_code`;
+    - rejeita `suspected_rubber_stamp_count` ou `reviewer_high_load_count` não-inteiro estrito
+      (como `bool`, `float`, `None`) ou negativo (`HUMAN_ESCALATION_INVALID_BUDGET_CODE`);
+    - rejeita `suspected_rubber_stamp_count > 0` (`HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE`);
+    - rejeita `reviewer_high_load_count > 0` (`HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE`).
+    """
+    decision_obj = decision if isinstance(decision, HumanEscalationDecision) else None
+    if decision is None:
+        raise HumanEscalationBudgetError(
+            f"FAIL_CLOSED: {operation_label} bloqueada em HOLD por decisão HITL ausente.",
+            reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            decision=None,
+        )
+    telemetry_summary = _format_escalation_telemetry_summary(decision)
+    allowed = getattr(decision, "allowed", None)
+    if not isinstance(allowed, bool):
+        raise HumanEscalationBudgetError(
+            f"FAIL_CLOSED: {operation_label} bloqueada em HOLD por telemetria HITL inválida "
+            f"(allowed={allowed!r}; {telemetry_summary}).",
+            reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            decision=decision_obj,
+        )
+    if not allowed:
+        raw_reason = getattr(decision, "reason_code", None)
+        resolved_reason = (
+            raw_reason.strip()
+            if isinstance(raw_reason, str) and raw_reason.strip()
+            else HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE
+        )
+        raise HumanEscalationBudgetError(
+            f"{operation_label} bloqueada em HOLD ({telemetry_summary}).",
+            reason_code=resolved_reason,
+            decision=decision_obj,
+        )
+    rubber_stamp_count = getattr(decision, "suspected_rubber_stamp_count", None)
+    high_load_count = getattr(decision, "reviewer_high_load_count", None)
+    if (
+        not _is_strict_int(rubber_stamp_count)
+        or rubber_stamp_count < 0
+        or not _is_strict_int(high_load_count)
+        or high_load_count < 0
+    ):
+        raise HumanEscalationBudgetError(
+            f"{operation_label} bloqueada em HOLD por telemetria HITL inválida "
+            f"({telemetry_summary}).",
+            reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            decision=decision_obj,
+        )
+    if rubber_stamp_count > 0:
+        raise HumanEscalationBudgetError(
+            f"{operation_label} bloqueada em HOLD por rubber-stamping acumulado na janela "
+            f"({telemetry_summary}).",
+            reason_code=HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
+            decision=decision_obj,
+        )
+    if high_load_count > 0:
+        raise HumanEscalationBudgetError(
+            f"{operation_label} bloqueada em HOLD por sobrecarga acumulada de revisor "
+            f"({telemetry_summary}).",
+            reason_code=HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
+            decision=decision_obj,
+        )
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -2944,6 +3060,7 @@ __all__ = [
     "ShadowPromotionRequest",
     "VirtaxKvmExecutionEnvelope",
     "WalFleetEffectLedger",
+    "assert_high_autonomy_escalation_decision_clean",
     "coerce_human_escalation_tracker",
     "validate_eval_deployment_divergence",
     "validate_inner_probe_telemetry",
