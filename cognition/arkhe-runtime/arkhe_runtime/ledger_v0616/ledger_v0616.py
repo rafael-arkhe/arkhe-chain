@@ -502,10 +502,8 @@ def _parse_and_verify_segment_checkpoint(
     return cp, proj
 
 
-def _discover_archived_segments(
-    persist_path: str, allowed_root: str | None
-) -> list[tuple[int, str]]:
-    """Lista segmentos arquivados contíguos `0..M-1` de forma determinística e sem symlinks."""
+def _scan_archived_segment_candidates(persist_path: str) -> list[tuple[int, str]]:
+    """Varre o diretório pai uma única vez em O(D) e ordena candidatos em O(M log M)."""
     parent = os.path.dirname(os.path.abspath(persist_path))
     base = os.path.basename(persist_path)
     if not os.path.isdir(parent):
@@ -519,7 +517,25 @@ def _discover_archived_segments(
             seg_path = os.path.join(parent, name)
             found.append((seg_id, seg_path))
     found.sort(key=lambda item: item[0])
-    for expected_id, (seg_id, seg_path) in enumerate(found):
+    return found
+
+
+def _validate_archived_segments_contiguous(
+    found: list[tuple[int, str]],
+    allowed_root: str | None,
+    expected_start_id: int = 0,
+) -> list[tuple[int, str]]:
+    """Valida em O(M) contiguidade estrita `expected_start_id .. expected_start_id + M - 1`."""
+    if (
+        not isinstance(expected_start_id, int)
+        or isinstance(expected_start_id, bool)
+        or expected_start_id < 0
+    ):
+        raise IntegrityError(
+            f"{V0617_SEGMENT_CHAIN_MISMATCH}: INVALID_BASE_SEGMENT_ID ({expected_start_id!r})"
+        )
+    for idx, (seg_id, seg_path) in enumerate(found):
+        expected_id = expected_start_id + idx
         if seg_id != expected_id:
             raise IntegrityError(
                 f"{V0617_SEGMENT_CHAIN_MISMATCH}: ARCHIVED_SEGMENT_SEQUENCE_GAP "
@@ -527,6 +543,18 @@ def _discover_archived_segments(
             )
         assert_safe_path_no_symlinks(seg_path, allowed_root, "archived_segment_path")
     return found
+
+
+def _discover_archived_segments(
+    persist_path: str,
+    allowed_root: str | None,
+    expected_start_id: int = 0,
+) -> list[tuple[int, str]]:
+    """Lista segmentos arquivados contíguos `expected_start_id..expected_start_id+M-1` sem symlinks."""
+    found = _scan_archived_segment_candidates(persist_path)
+    return _validate_archived_segments_contiguous(
+        found, allowed_root, expected_start_id=expected_start_id
+    )
 
 
 def _replay_segment_file(
@@ -611,6 +639,8 @@ def _read_segment_checkpoint_header_only(
     path: str,
     trust_store: AuthorityTrustStore,
     expected_ledger_id: str | None = None,
+    *,
+    allow_reanchored_segment_0: bool = False,
 ) -> SegmentCheckpoint | None:
     """Lê e verifica apenas a primeira linha de checkpoint de um segmento arquivado em O(1)."""
     with open(path, "rb") as f:
@@ -623,7 +653,10 @@ def _read_segment_checkpoint_header_only(
     if not _is_checkpoint_header_candidate(first_obj):
         return None
     cp, _ = _parse_and_verify_segment_checkpoint(
-        first_obj, trust_store, expected_ledger_id=expected_ledger_id
+        first_obj,
+        trust_store,
+        expected_ledger_id=expected_ledger_id,
+        allow_reanchored_segment_0=allow_reanchored_segment_0,
     )
     return cp
 
@@ -2362,8 +2395,11 @@ class LedgerV0616:
         if not os.path.isfile(self.persist_path):
             raise IntegrityError("LEDGER_FILE_MISSING")
 
-        archived = _discover_archived_segments(self.persist_path, self.allowed_root)
-        expected_active_seg_id = len(archived)
+        base_segment_id, archived = self._resolve_base_segment_and_archived_unlocked(
+            anchor_entry, mf
+        )
+        expected_active_seg_id = base_segment_id + len(archived)
+        is_first_segment_active = len(archived) == 0
 
         if allow_cache and self._cached_projection is not None:
             with open(self.persist_path, "rb") as f:
@@ -2379,16 +2415,16 @@ class LedgerV0616:
             ):
                 return anchor_entry, self._cached_projection, disk_bytes, self._cached_checkpoint
 
-        allow_reanchored_0 = st in {"CLEAN_VERIFIED", "APPROVED"} and expected_active_seg_id == 0
+        allow_reanchored_0 = st in {"CLEAN_VERIFIED", "APPROVED"} and is_first_segment_active
         expected_cp_ledger_id = None if allow_reanchored_0 else anchor_entry["ledger_id"]
         proj, raw_bytes, checkpoint = _replay_segment_file(
             self.persist_path,
             self.trust_store,
             expected_ledger_id=expected_cp_ledger_id,
-            require_checkpoint=(expected_active_seg_id > 0),
+            require_checkpoint=(not is_first_segment_active or base_segment_id > 0),
             allow_reanchored_segment_0=allow_reanchored_0,
         )
-        if expected_active_seg_id == 0 and checkpoint is not None:
+        if is_first_segment_active and checkpoint is not None:
             if st not in {"CLEAN_VERIFIED", "APPROVED"} or mf is None:
                 raise IntegrityError(
                     f"{V0617_SEGMENT_CHAIN_MISMATCH}: UNEXPECTED_CHECKPOINT_WITHOUT_ARCHIVED_SEGMENTS"
@@ -2403,6 +2439,11 @@ class LedgerV0616:
                 raise IntegrityError(
                     f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_LEDGER_ID_MISMATCH "
                     f"({checkpoint.ledger_id} != {anchor_entry['ledger_id']})"
+                )
+            if checkpoint.segment_id != base_segment_id:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_CHAIN_MISMATCH}: SEGMENT_ID_MISMATCH "
+                    f"(checkpoint={checkpoint.segment_id} != expected={base_segment_id})"
                 )
             current_registry_epoch = self.anchor_service.get_registry_epoch()
             if checkpoint.anchor_epoch > current_registry_epoch:
@@ -2433,12 +2474,27 @@ class LedgerV0616:
                     f"{V0617_SEGMENT_CHAIN_MISMATCH}: PREV_SEGMENT_FILE_SHA256_MISMATCH"
                 )
             if prev_seg_id >= 1:
+                prev_is_inherited_base = (
+                    prev_seg_id == base_segment_id and base_segment_id > 0 and mf is not None
+                )
                 prev_cp = _read_segment_checkpoint_header_only(
-                    prev_seg_path, self.trust_store, expected_ledger_id=anchor_entry["ledger_id"]
+                    prev_seg_path,
+                    self.trust_store,
+                    expected_ledger_id=None
+                    if prev_is_inherited_base
+                    else anchor_entry["ledger_id"],
                 )
                 if prev_cp is None:
                     raise IntegrityError(
                         f"{V0617_SEGMENT_CHAIN_MISMATCH}: PREV_ARCHIVED_SEGMENT_MISSING_CHECKPOINT"
+                    )
+                if prev_is_inherited_base and prev_cp.ledger_id not in {
+                    anchor_entry["ledger_id"],
+                    mf["source_ledger_id"],
+                }:
+                    raise IntegrityError(
+                        f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_LEDGER_ID_MISMATCH "
+                        f"({prev_cp.ledger_id} != {anchor_entry['ledger_id']})"
                     )
                 if checkpoint.anchor_epoch <= prev_cp.anchor_epoch:
                     raise IntegrityError(
@@ -2468,9 +2524,9 @@ class LedgerV0616:
                 head_at_snap = "GENESIS" if snap_n == 0 else proj.events[snap_n - 1]["event_digest"]
                 if head_at_snap != anchor_entry["snapshot_head_digest"]:
                     raise IntegrityError("H-167: SNAPSHOT_HEAD_DIGEST_DIVERGED")
-            elif expected_active_seg_id == 0:
+            elif is_first_segment_active:
                 snap_in_seg = snap_n - checkpoint.base_sequence
-                if snap_in_seg < 0:
+                if snap_in_seg < 0 or len(proj.events) < snap_in_seg:
                     raise IntegrityError("H-167: LEDGER_TRUNCATED_BELOW_APPROVED_SNAPSHOT")
                 lines = raw_bytes.splitlines(keepends=True)
                 prefix_bytes = b"".join(lines[: 1 + snap_in_seg])
@@ -2510,6 +2566,65 @@ class LedgerV0616:
             archived_count=expected_active_seg_id,
         )
         return anchor_entry, proj, raw_bytes, checkpoint
+
+    def _resolve_base_segment_and_archived_unlocked(
+        self, anchor_entry: dict, mf: dict | None
+    ) -> tuple[int, list[tuple[int, str]]]:
+        """Resolve `base_segment_id` e valida segmentos arquivados contíguos em varredura única O(D)+O(M log M)."""
+        candidates = _scan_archived_segment_candidates(self.persist_path)
+        if mf is None or anchor_entry["status"] not in {"CLEAN_VERIFIED", "APPROVED", "PENDING"}:
+            archived = _validate_archived_segments_contiguous(
+                candidates, self.allowed_root, expected_start_id=0
+            )
+            return 0, archived
+
+        first_seg_path = candidates[0][1] if candidates else self.persist_path
+        assert_safe_path_no_symlinks(
+            first_seg_path,
+            self.allowed_root,
+            "archived_segment_path" if candidates else "persist_path",
+        )
+        first_cp = _read_segment_checkpoint_header_only(
+            first_seg_path,
+            self.trust_store,
+            expected_ledger_id=None,
+            allow_reanchored_segment_0=True,
+        )
+        if first_cp is None:
+            base_segment_id = 0
+        else:
+            if first_cp.segment_id == 0:
+                if first_cp.ledger_id != anchor_entry["ledger_id"]:
+                    raise IntegrityError(
+                        f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_LEDGER_ID_MISMATCH "
+                        f"({first_cp.ledger_id} != {anchor_entry['ledger_id']})"
+                    )
+            else:
+                if first_cp.ledger_id not in {anchor_entry["ledger_id"], mf["source_ledger_id"]}:
+                    raise IntegrityError(
+                        f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_LEDGER_ID_MISMATCH "
+                        f"({first_cp.ledger_id} != {anchor_entry['ledger_id']})"
+                    )
+                if (
+                    mf["source_ledger_id"] != anchor_entry["ledger_id"]
+                    and first_cp.ledger_id != mf["source_ledger_id"]
+                ):
+                    raise IntegrityError(
+                        f"{V0617_SEGMENT_CHAIN_MISMATCH}: ARCHIVED_SEGMENT_SEQUENCE_GAP "
+                        f"(expected_source_ledger_id={mf['source_ledger_id']}, got={first_cp.ledger_id})"
+                    )
+            if first_cp.base_sequence > anchor_entry["snapshot_event_count"]:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_CHAIN_MISMATCH}: ARCHIVED_SEGMENT_SEQUENCE_GAP "
+                    f"(snapshot_event_count={anchor_entry['snapshot_event_count']} < "
+                    f"first_segment_base_sequence={first_cp.base_sequence})"
+                )
+            base_segment_id = first_cp.segment_id
+
+        archived = _validate_archived_segments_contiguous(
+            candidates, self.allowed_root, expected_start_id=base_segment_id
+        )
+        return base_segment_id, archived
 
     def _load_and_check_manifest_against_anchor(
         self, mf_path: str, anchor_entry: dict
@@ -2859,9 +2974,12 @@ class LedgerV0616:
                 raise IntegrityError("LEDGER_FILE_MISSING")
 
             current_registry_epoch = self.anchor_service.get_registry_epoch()
-            archived = _discover_archived_segments(self.persist_path, self.allowed_root)
-            segment_paths = [seg_path for _, seg_path in archived] + [self.persist_path]
             is_recovered_ledger = st in {"CLEAN_VERIFIED", "APPROVED", "PENDING"}
+
+            base_segment_id, archived = self._resolve_base_segment_and_archived_unlocked(
+                anchor_entry, mf
+            )
+            segment_paths = [seg_path for _, seg_path in archived] + [self.persist_path]
 
             seen_event_ids: set[str] = set()
             verified_checkpoints: list[SegmentCheckpoint] = []
@@ -2876,12 +2994,13 @@ class LedgerV0616:
             last_cp: SegmentCheckpoint | None = None
 
             for seg_idx, seg_path in enumerate(segment_paths):
-                allow_seg0_cp = seg_idx == 0 and is_recovered_ledger
+                expected_seg_id = base_segment_id + seg_idx
+                allow_seg0_cp = seg_idx == 0 and is_recovered_ledger and mf is not None
                 proj, raw_bytes, cp = _replay_segment_file(
                     seg_path,
                     self.trust_store,
                     expected_ledger_id=None if allow_seg0_cp else anchor_entry["ledger_id"],
-                    require_checkpoint=(seg_idx > 0),
+                    require_checkpoint=(seg_idx > 0 or base_segment_id > 0),
                     allow_reanchored_segment_0=allow_seg0_cp,
                 )
                 if seg_idx == 0:
@@ -2904,6 +3023,16 @@ class LedgerV0616:
                                 f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_LEDGER_ID_MISMATCH "
                                 f"({cp.ledger_id} != {anchor_entry['ledger_id']})"
                             )
+                        if cp.segment_id < expected_seg_id:
+                            raise IntegrityError(
+                                f"{V0617_SEGMENT_ROLLBACK}: SEGMENT_ID_ROLLBACK "
+                                f"(checkpoint={cp.segment_id} < expected={expected_seg_id})"
+                            )
+                        if cp.segment_id != expected_seg_id:
+                            raise IntegrityError(
+                                f"{V0617_SEGMENT_CHAIN_MISMATCH}: SEGMENT_ID_MISMATCH "
+                                f"(checkpoint={cp.segment_id} != expected={expected_seg_id})"
+                            )
                         if cp.anchor_epoch > current_registry_epoch:
                             raise IntegrityError(
                                 f"{V0617_SEGMENT_ROLLBACK}: CHECKPOINT_ANCHOR_EPOCH_AHEAD_OF_REGISTRY "
@@ -2911,6 +3040,10 @@ class LedgerV0616:
                             )
                         verified_checkpoints.append(cp)
                         prev_anchor_epoch = cp.anchor_epoch
+                    elif base_segment_id > 0:
+                        raise IntegrityError(
+                            f"{V0617_SEGMENT_CHAIN_MISMATCH}: MISSING_SEGMENT_CHECKPOINT ({expected_seg_id})"
+                        )
                     if is_recovered_ledger:
                         snap_n = anchor_entry["snapshot_event_count"]
                         seg0_total = _segment_total_event_count(proj, cp)
@@ -2919,7 +3052,7 @@ class LedgerV0616:
                         lines = raw_bytes.splitlines(keepends=True)
                         if cp is not None:
                             snap_in_seg = snap_n - cp.base_sequence
-                            if snap_in_seg < 0:
+                            if snap_in_seg < 0 or len(proj.events) < snap_in_seg:
                                 raise IntegrityError(
                                     "H-167: LEDGER_TRUNCATED_BELOW_APPROVED_SNAPSHOT"
                                 )
@@ -2943,17 +3076,17 @@ class LedgerV0616:
                 else:
                     if cp is None:
                         raise IntegrityError(
-                            f"{V0617_SEGMENT_CHAIN_MISMATCH}: MISSING_SEGMENT_CHECKPOINT ({seg_idx})"
+                            f"{V0617_SEGMENT_CHAIN_MISMATCH}: MISSING_SEGMENT_CHECKPOINT ({expected_seg_id})"
                         )
-                    if cp.segment_id < seg_idx:
+                    if cp.segment_id < expected_seg_id:
                         raise IntegrityError(
                             f"{V0617_SEGMENT_ROLLBACK}: SEGMENT_ID_ROLLBACK "
-                            f"(checkpoint={cp.segment_id} < expected={seg_idx})"
+                            f"(checkpoint={cp.segment_id} < expected={expected_seg_id})"
                         )
-                    if cp.segment_id != seg_idx:
+                    if cp.segment_id != expected_seg_id:
                         raise IntegrityError(
                             f"{V0617_SEGMENT_CHAIN_MISMATCH}: SEGMENT_ID_MISMATCH "
-                            f"(checkpoint={cp.segment_id} != expected={seg_idx})"
+                            f"(checkpoint={cp.segment_id} != expected={expected_seg_id})"
                         )
                     if cp.anchor_epoch <= prev_anchor_epoch:
                         raise IntegrityError(
@@ -3023,6 +3156,7 @@ class LedgerV0616:
                     )
                 raise IntegrityError("H-167: UNAUTHORIZED_EXTERNAL_LEDGER_MUTATION_OR_ROLLBACK")
 
+            active_seg_id = base_segment_id + len(archived)
             if st in {"REGISTERED_CLEAN", "CLEAN_VERIFIED", "APPROVED"}:
                 self._update_active_segment_cache(
                     proj=last_proj,
@@ -3030,13 +3164,13 @@ class LedgerV0616:
                     file_sha256=actual_sha,
                     head_digest=prev_head,
                     event_count=prev_count,
-                    archived_count=len(archived),
+                    archived_count=active_seg_id,
                 )
             return {
                 "verified": True,
                 "ledger_id": anchor_entry["ledger_id"],
                 "segment_count": len(segment_paths),
-                "active_segment_id": len(archived),
+                "active_segment_id": active_seg_id,
                 "active_segment_event_count": len(last_proj.events),
                 "total_event_count": prev_count,
                 "head_digest": prev_head,
@@ -3395,15 +3529,32 @@ class LedgerV0616:
                         f"{V0617_SEGMENT_CHAIN_MISMATCH}: ROTATION_INTENT_ARCHIVE_PATH_MISMATCH"
                     )
 
+                rot_mf: dict | None = None
+                if anchor_entry["status"] in {"CLEAN_VERIFIED", "APPROVED"}:
+                    mf_p = manifest_sidecar_path(self.persist_path)
+                    if os.path.lexists(mf_p):
+                        rot_mf, _ = self._load_and_check_manifest_against_anchor(mf_p, anchor_entry)
+
                 try:
                     proj, raw_bytes, checkpoint = _replay_segment_file(
                         self.persist_path,
                         self.trust_store,
-                        expected_ledger_id=anchor_entry["ledger_id"],
+                        expected_ledger_id=None
+                        if rot_mf is not None
+                        else anchor_entry["ledger_id"],
                         allow_reanchored_segment_0=(
                             anchor_entry["status"] in {"CLEAN_VERIFIED", "APPROVED"}
                         ),
                     )
+                    if (
+                        rot_mf is not None
+                        and checkpoint is not None
+                        and checkpoint.ledger_id
+                        not in {anchor_entry["ledger_id"], rot_mf["source_ledger_id"]}
+                    ):
+                        raise IntegrityError(
+                            f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_LEDGER_ID_MISMATCH"
+                        )
                 except IntegrityError as exc:
                     raise IntegrityError(
                         f"ROTATION_CORRUPT_TAIL_REQUIRES_QUARANTINE_RECOVERY ({exc})"
@@ -3479,15 +3630,30 @@ class LedgerV0616:
             if anchor_entry is None:
                 raise IntegrityError("ANCHOR_ENTRY_MISSING_FOR_LEDGER")
 
+            tx_mf: dict | None = None
+            if anchor_entry["status"] in {"CLEAN_VERIFIED", "APPROVED"}:
+                mf_p = manifest_sidecar_path(self.persist_path)
+                if os.path.lexists(mf_p):
+                    tx_mf, _ = self._load_and_check_manifest_against_anchor(mf_p, anchor_entry)
+
             try:
                 proj, raw_bytes, checkpoint = _replay_segment_file(
                     self.persist_path,
                     self.trust_store,
-                    expected_ledger_id=anchor_entry["ledger_id"],
+                    expected_ledger_id=None if tx_mf is not None else anchor_entry["ledger_id"],
                     allow_reanchored_segment_0=(
                         anchor_entry["status"] in {"CLEAN_VERIFIED", "APPROVED"}
                     ),
                 )
+                if (
+                    tx_mf is not None
+                    and checkpoint is not None
+                    and checkpoint.ledger_id
+                    not in {anchor_entry["ledger_id"], tx_mf["source_ledger_id"]}
+                ):
+                    raise IntegrityError(
+                        f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_LEDGER_ID_MISMATCH"
+                    )
             except IntegrityError as exc:
                 raise IntegrityError(
                     f"TX_CORRUPT_TAIL_REQUIRES_QUARANTINE_RECOVERY ({exc})"
