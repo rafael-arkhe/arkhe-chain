@@ -12,6 +12,7 @@ import importlib
 import inspect
 import json
 import math
+import os
 import re
 import struct
 import time
@@ -301,6 +302,73 @@ def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
         parse_float=_parse_strict_finite_float,
     )
     return _reject_lone_surrogates(parsed)
+
+
+_LOOPBACK_WS_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _normalize_ws_origin(origin: str) -> str:
+    """Normaliza e valida uma origem WebSocket (`scheme://host[:port]`) em modo fail-closed."""
+    if not isinstance(origin, str):
+        raise ValueError("FAIL_CLOSED: origem WebSocket deve ser string.")
+    cleaned = origin.strip()
+    if not cleaned or cleaned.lower() == "null" or "*" in cleaned or any(ch.isspace() for ch in cleaned):
+        raise ValueError(f"FAIL_CLOSED: origem WebSocket inválida ({origin!r}).")
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"FAIL_CLOSED: esquema de origem WebSocket proibido ({origin!r}).")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"FAIL_CLOSED: credenciais embutidas proibidas na origem WebSocket ({origin!r}).")
+    if parsed.path or parsed.query or parsed.fragment:
+        raise ValueError(f"FAIL_CLOSED: origem WebSocket não deve conter path, query ou fragment ({origin!r}).")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError(f"FAIL_CLOSED: host ausente na origem WebSocket ({origin!r}).")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"FAIL_CLOSED: porta inválida na origem WebSocket ({origin!r}).") from exc
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    host_fmt = f"[{host}]" if ":" in host else host
+    if port is not None:
+        return f"{scheme}://{host_fmt}:{port}"
+    return f"{scheme}://{host_fmt}"
+
+
+def _default_allowed_ws_origins() -> tuple[str, ...]:
+    """Carrega allowlist opcional de origens WebSocket via `ARKHE_SERVING_ALLOWED_WS_ORIGINS`."""
+    raw = os.environ.get("ARKHE_SERVING_ALLOWED_WS_ORIGINS", "")
+    if not raw.strip():
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _is_loopback_ws_origin(normalized_origin: str) -> bool:
+    """Verifica se uma origem normalizada pertence ao loopback local (`http://127.0.0.1`, `localhost`, `[::1]`)."""
+    parsed = urlsplit(normalized_origin)
+    return parsed.scheme == "http" and (parsed.hostname or "") in _LOOPBACK_WS_ORIGIN_HOSTS
+
+
+class _WsPayloadError(ServingGatewayError):
+    """Erro fail-closed ao receber ou validar payload JSON em frame WebSocket."""
+
+    def __init__(
+        self,
+        *,
+        error_code: str,
+        detail: str,
+        http_status: int,
+        close_code: int,
+    ) -> None:
+        super().__init__(error_code=error_code, detail=detail, http_status=http_status)
+        self.close_code = close_code
+
+
+async def _receive_strict_ws_json(websocket: WebSocket, max_bytes: int) -> Any:
+    """Recebe frame WebSocket textual com limite de bytes e parsing JSON estrito (F0.1)."""
+    raise NotImplementedError("FAIL_CLOSED: _receive_strict_ws_json ainda não implementado.")
 
 
 def _compute_strong_etag(payload_bytes: bytes) -> str:
@@ -1236,6 +1304,8 @@ class GatewayConfig:
     upstream_max_keepalive_connections: int = 20
     upstream_keepalive_expiry_seconds: float = 30.0
     allow_private_upstreams: bool = False
+    allowed_ws_origins: tuple[str, ...] = field(default_factory=_default_allowed_ws_origins)
+    max_ws_message_bytes: int = 262_144
 
     def __post_init__(self) -> None:
         validate_upstream_url(
@@ -1272,6 +1342,14 @@ class GatewayConfig:
             )
         if self.max_stream_bytes < 1:
             raise ValueError("FAIL_CLOSED: max_stream_bytes deve ser >= 1.")
+        if self.max_ws_message_bytes < 1:
+            raise ValueError("FAIL_CLOSED: max_ws_message_bytes deve ser >= 1.")
+        if isinstance(self.allowed_ws_origins, str):
+            raise ValueError(
+                "FAIL_CLOSED: allowed_ws_origins deve ser uma tupla de origens, não string única."
+            )
+        normalized_ws_origins = tuple(_normalize_ws_origin(origin) for origin in self.allowed_ws_origins)
+        object.__setattr__(self, "allowed_ws_origins", normalized_ws_origins)
         if self.policy_epoch < 1 or self.safety_plane_epoch < 1:
             raise ValueError("FAIL_CLOSED: policy_epoch e safety_plane_epoch devem ser >= 1.")
         if self.tenant_token_budget_per_window < 1:
