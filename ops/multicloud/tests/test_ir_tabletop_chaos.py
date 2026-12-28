@@ -5665,6 +5665,7 @@ def test_pb_ir_08_serious_incident_notification_packet_sla_and_sanitization() ->
             output_dir=bundle_dir,
             detected_at="2026-12-28T10:00:00Z",
             contained_at="2026-12-28T10:00:45Z",
+            emit_serious_incident_notification=True,
         )
         assert verification.ok, f"Bundle PB-IR-08 válido falhou: {verification.findings}"
 
@@ -5680,10 +5681,9 @@ def test_pb_ir_08_serious_incident_notification_packet_sla_and_sanitization() ->
 
         # Garantir integração no manifesto SHA256SUMS.json
         assert ir.SERIOUS_INCIDENT_NOTIFICATION_FILENAME in sums_doc["bundle_files"]
-        assert (
-            sums_doc["bundle_files"][ir.SERIOUS_INCIDENT_NOTIFICATION_FILENAME]["sha256"]
-            == ir.compute_file_sha256(packet_path)
-        )
+        assert sums_doc["bundle_files"][ir.SERIOUS_INCIDENT_NOTIFICATION_FILENAME][
+            "sha256"
+        ] == ir.compute_file_sha256(packet_path)
 
         # Garantir campos obrigatórios, SLA <= 24h e disciplina epistêmica (τ)
         for key in required_contract_fields:
@@ -5785,7 +5785,9 @@ def test_pb_ir_08_serious_incident_notification_packet_sla_and_sanitization() ->
 
         # 5. Vazamento de PII (e-mail/CPF) -> SERIOUS_INCIDENT_PII_LEAK_DETECTED
         mutated = json.loads(orig_packet_raw)
-        mutated["triggered_criteria"] = [f"Incidente envolvendo {synthetic_email} e CPF {synthetic_cpf}"]
+        mutated["triggered_criteria"] = [
+            f"Incidente envolvendo {synthetic_email} e CPF {synthetic_cpf}"
+        ]
         _rewrite_packet_and_rehash(mutated)
         res = ir.verify_forensic_bundle(bundle_dir)
         assert not res.ok
@@ -5842,7 +5844,10 @@ def test_pb_ir_08_serious_incident_notification_packet_sla_and_sanitization() ->
             + "\n",
             encoding="utf-8",
         )
-        res = ir.verify_forensic_bundle(bundle_dir)
+        res = ir.verify_forensic_bundle(
+            bundle_dir,
+            require_serious_incident_notification=True,
+        )
         assert not res.ok
         assert ir.SERIOUS_INCIDENT_NOTIFICATION_MISSING_CODE in {f.code for f in res.findings}
         _restore()
