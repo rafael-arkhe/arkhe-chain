@@ -9327,6 +9327,14 @@ class OperationalGovernanceController:
         caso o `GlobalKillSwitch` esteja engajado ou inacessível, a autoridade entra em
         `AuthorityStatus.REVOKED` com downgrade determinístico para `AutonomyStage.ASI_0`.
 
+        Contrato pós-promoção (`F0-I07`, paridade com `prepare_action()`):
+        - Sempre que `self._autonomy_stage.level > AutonomyStage.ASI_0.level` (`ASI-1`, `ASI-2`
+          ou `ASI-3`), `authorize_stage_promotion()` aciona obrigatoriamente o pipeline completo
+          de `AgiToAsiTransitionGate`, verificação de `AuthorityToken` não-shadow e
+          `HumanEscalationBudget` (HITL em `ASI-2`/`ASI-3`), mesmo quando `target_stage` é um
+          estágio L7–L10 sem campos explícitos de autonomia (`autonomy_stage=None`,
+          `requested_c2_level=0`).
+
         Contrato de vinculação de época e digests de transição (`AuthorityToken` não-shadow):
         - Quando `self._kill_switch_provider is not None`, `self._last_kill_switch_epoch` é a
           época autoritativa: se `authority_expected_epoch_id is None`, impõe
@@ -9370,7 +9378,8 @@ class OperationalGovernanceController:
             actions=() if autonomy_stage is not None else capability_token.allowed_actions,
         )
         requires_agi_to_asi = (
-            detected_autonomy is not None
+            self._autonomy_stage.level > AutonomyStage.ASI_0.level
+            or detected_autonomy is not None
             or requested_c2_level != 0
             or validated_authority_token is not None
             or transition_gate_preconditions is not None
@@ -9486,6 +9495,13 @@ class OperationalGovernanceController:
           `self._last_kill_switch_epoch` é a época autoritativa e `epoch_id` deve ser inteiro
           estrito igual a `self._last_kill_switch_epoch`; qualquer divergência rejeita
           fail-closed com `AuthorityTokenError("authority_token_epoch_mismatch: ...")`.
+
+        Contrato de progressão monotônica degrau a degrau (`F0-I07`):
+        - Quando `shadow_only=False` e `self._agi_to_asi_transition_gate.require_stepwise_progression`
+          estiver ativo, exige progressão de no máximo 1 degrau a partir de `self._autonomy_stage`
+          (`effective_stage.level - self._autonomy_stage.level <= 1`), rejeitando saltos como
+          `ASI-0 -> ASI-2` ou `ASI-0 -> ASI-3` em modo fail-closed com
+          `AgiToAsiTransitionError(reason="autonomy_stage_jump_forbidden", invariant="F0-I07")`.
         """
         self.enforce_kill_switch(
             now=int(issued_at_unix_secs)
@@ -9528,6 +9544,20 @@ class OperationalGovernanceController:
                     f"authority_token_epoch_mismatch: epoch_id={epoch_id} é inferior à época "
                     f"autoritativa do GlobalKillSwitch ({self._last_kill_switch_epoch})."
                 )
+
+        if (
+            isinstance(shadow_only, bool)
+            and not shadow_only
+            and self._agi_to_asi_transition_gate.require_stepwise_progression
+            and (effective_stage.level - self._autonomy_stage.level) > 1
+        ):
+            raise AgiToAsiTransitionError(
+                f"Salto de estágio de autonomia proibido na emissão de AuthorityToken: "
+                f"{self._autonomy_stage.value} -> {effective_stage.value} "
+                "(progressão deve ser estritamente degrau a degrau).",
+                reason="autonomy_stage_jump_forbidden",
+                invariant="F0-I07",
+            )
 
         requires_strict_escalation_budget = (
             isinstance(shadow_only, bool)
