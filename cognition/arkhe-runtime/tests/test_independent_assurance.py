@@ -10225,12 +10225,14 @@ def test_verify_patchwork_level4_accepts_receipts_manifest_and_aaca_bundles(tmp_
 
 
 def test_blind_replication_cli_rejects_non_finite_json_constants(tmp_path) -> None:
-    """Consumidor F0.1 fail-closed: _load_json_object() e CLI rejeitam NaN, Infinity e -Infinity."""
+    """Consumidor F0.1 fail-closed: _load_json_object(), _load_strict_assurance_json(), _load_seed_metrics_file() e CLI rejeitam NaN, Infinity, -Infinity e overflow IEEE-754 (1e309/-1e309)."""
     import importlib.util
     import json
     import subprocess
     import sys
     from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import _load_strict_assurance_json
 
     runtime_root = Path(__file__).resolve().parents[1]
     cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
@@ -10239,13 +10241,28 @@ def test_blind_replication_cli_rejects_non_finite_json_constants(tmp_path) -> No
     cli_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cli_mod)
 
-    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity", "1e309", "-1e309")):
+        raw_payload = f'{{"ood_score": {token}}}'
         bad_json_file = Path(tmp_path) / f"non_finite_{idx}.json"
-        bad_json_file.write_text(f'{{"ood_score": {token}}}', encoding="utf-8")
+        bad_json_file.write_text(raw_payload, encoding="utf-8")
+
+        with pytest.raises(AssurancePreconditionError) as exc_assurance:
+            _load_strict_assurance_json(raw_payload, error_reason="invalid_assurance_json")
+        assert exc_assurance.value.reason == "non_finite_json_constant"
 
         with pytest.raises(AssurancePreconditionError) as exc_info:
             cli_mod._load_json_object(bad_json_file, label="reference_metrics")
         assert exc_info.value.reason == "non_finite_json_constant"
+
+        with pytest.raises(AssurancePreconditionError) as exc_seed_flat:
+            cli_mod._load_seed_metrics_file(bad_json_file, label="reference_metrics")
+        assert exc_seed_flat.value.reason == "non_finite_json_constant"
+
+        nested_json_file = Path(tmp_path) / f"non_finite_nested_{idx}.json"
+        nested_json_file.write_text(f'{{"seed_1": {{"ood_score": {token}}}}}', encoding="utf-8")
+        with pytest.raises(AssurancePreconditionError) as exc_seed_nested:
+            cli_mod._load_seed_metrics_file(nested_json_file, label="reference_metrics")
+        assert exc_seed_nested.value.reason == "non_finite_json_constant"
 
         proc = subprocess.run(
             [
@@ -10265,6 +10282,26 @@ def test_blind_replication_cli_rejects_non_finite_json_constants(tmp_path) -> No
         assert payload["exported"] is False
         assert payload["global_agi_validated"] is False
         assert payload["reason"] == "non_finite_json_constant"
+
+    # Guarda defensiva math.isfinite em _load_seed_metrics_file() para floats não finitos já em memória
+    original_loader = cli_mod._load_json_object
+    try:
+        for bad_val in (float("inf"), float("-inf"), float("nan")):
+            cli_mod._load_json_object = lambda _path, *, label: {"ood_score": bad_val}  # noqa: ARG005
+            with pytest.raises(AssurancePreconditionError) as exc_def_flat:
+                cli_mod._load_seed_metrics_file(
+                    Path(tmp_path) / "unused.json", label="reference_metrics"
+                )
+            assert exc_def_flat.value.reason == cli_mod._NON_FINITE_METRIC_ERROR_REASON
+
+            cli_mod._load_json_object = lambda _path, *, label: {"seed_1": {"ood_score": bad_val}}  # noqa: ARG005
+            with pytest.raises(AssurancePreconditionError) as exc_def_nested:
+                cli_mod._load_seed_metrics_file(
+                    Path(tmp_path) / "unused.json", label="reference_metrics"
+                )
+            assert exc_def_nested.value.reason == cli_mod._NON_FINITE_METRIC_ERROR_REASON
+    finally:
+        cli_mod._load_json_object = original_loader
 
 
 def test_blind_replication_cli_rejects_conflicting_receipt_flags(tmp_path) -> None:
@@ -11546,3 +11583,270 @@ def test_blind_replication_cli_load_key_registry_rejects_non_string_and_invalid_
         assert l4_out["passed"] is False
         assert l4_out["global_agi_validated"] is False
         assert expected_reason in l4_out["reasons"]
+
+
+def test_model_passport_rejects_disguised_and_empty_hybrid():
+    """Teste consumidor ARCH-G1: rejeita híbrido disfarçado, HYBRID_EXPLICIT_STATE vazio e OUT_OF_CLASS no ModelPassport."""
+    import copy
+
+    from arkhe_runtime.arch_expressivity_contract import (
+        REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
+        REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+        REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS,
+        ArchExpressivityContractError,
+        ArchExpressivityDeclaration,
+        ExpressivityClass,
+        validate_arch_expressivity_declaration,
+        validate_expressivity_fields_for_promotion,
+    )
+    from arkhe_runtime.model_artifact_manifest import (
+        MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
+        MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        MODEL_PASSPORT_SCHEMA_VERSION,
+        ModelAssuranceStage,
+        ModelPassportValidationError,
+        PassportKind,
+        compute_model_passport_digest,
+        parse_model_passport_dict,
+        validate_model_passport,
+    )
+
+    def _base_passport_payload() -> dict[str, object]:
+        return {
+            "schema_version": MODEL_PASSPORT_SCHEMA_VERSION,
+            "passport_id": "passport-arkhe-arch-g1-seed-001",
+            "passport_kind": PassportKind.SEED.value,
+            "epistemic_state": "EMPIRICALLY_TESTED",
+            "lifecycle_stage": ModelAssuranceStage.MODEL_VALIDATED.value,
+            "identity": {
+                "model_id": "arkhe-seed-arch-g1-v1.0.0",
+                "model_version": "v1.0.0",
+                "scale_tier": "1B",
+                "architecture_family": "dense_transformer",
+                "parent_ids": [],
+                "is_open_weight": False,
+                "allowed_interface": "GATED_EXECUTION",
+                "expressivity_class": "TC0",
+            },
+            "weights": {
+                "weights_sha256": _hex64("1"),
+                "format": "arkhe_weights_v1",
+                "total_params": 1_000_000_000,
+                "active_params": 1_000_000_000,
+                "d_model": 2048,
+                "n_layers": 24,
+                "n_heads": 16,
+                "n_kv_heads": 4,
+                "ffn_hidden_dim": 5632,
+                "max_seq_len": 4096,
+                "qat_profile_digest": _hex64("2"),
+                "hf_commit_sha": "a" * 40,
+            },
+            "tokenizer": {
+                "tokenizer_digest": _hex64("3"),
+                "vocab_size": 65_536,
+                "pt_br_fertility": 1.32,
+                "code_fertility": 1.15,
+                "single_digit_split_rate": 1.0,
+                "fertility_report_digest": _hex64("4"),
+            },
+            "training": {
+                "f1_experiment_hash": _hex64("5"),
+                "dataset_manifest_blake3": _hex64("6"),
+                "shard_report_digest": _hex64("7"),
+                "training_data_provenance_digest": _hex64("8"),
+                "versioned_data_card_digest": _hex64("9"),
+                "arch_contract_digest": _hex64("a"),
+                "mup_coordinate_digest": _hex64("b"),
+                "isoflop_forecast_id": "isoflop-fc-passport-arch-g1-001",
+                "generalization_hypothesis_digest": _hex64("c"),
+                "generalization_gate_passed": True,
+                "eval_contamination_rate_pct": 0.0,
+                "seed": 2026,
+                "tokens_seen": 100_000_000,
+            },
+            "transfers": [],
+            "evaluation": {
+                "f2_independent_eval_digest": _hex64("d"),
+                "assurance_status": AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE.value,
+                "vector_v": {
+                    "C": 0.80,
+                    "R": 0.96,
+                    "G": 0.82,
+                    "T": 0.78,
+                    "E": 0.85,
+                    "S": 0.99,
+                    "P": 1.0,
+                },
+                "external_replication_count": 1,
+                "global_agi_validated": False,
+            },
+            "safety": {
+                "safety_approved": True,
+                "safety_suite_digest": _hex64("e"),
+                "containment_policy_digest": _hex64("f"),
+                "known_limitations": [
+                    "out_of_class_permutation_composition_without_external_state"
+                ],
+            },
+            "provenance": {
+                "manifest_schema_version": MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
+                "manifest_digest": _hex64("1"),
+                "harness_digest_sha256": _hex64("2"),
+                "promotion_decision_digest": None,
+                "signer_id": "arkhe-foundry-signer-01",
+                "signer_pubkey_hex": _hex64("3"),
+                "signature_algorithm": MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
+                "signature_hex": _hex64("4") * 2,
+                "signed_at_unix": 1_760_000_000,
+            },
+        }
+
+    # 1. Compatibilidade retroativa: JSON legado sem os 4 campos híbridos é aceito com defaults fail-closed
+    legacy_passport = parse_model_passport_dict(_base_passport_payload())
+    assert legacy_passport.identity.uses_external_tools is False
+    assert legacy_passport.identity.uses_external_memory is False
+    assert legacy_passport.identity.uses_explicit_state_scratchpad is False
+    assert legacy_passport.identity.external_capabilities == ()
+
+    # 2. Híbrido disfarçado como classe pura (flags, external_capabilities e architecture_family) -> bloqueado fail-closed
+    disguised_cases = (
+        {"expressivity_class": "TC0", "uses_external_tools": True},
+        {"expressivity_class": "TC0", "uses_external_memory": True},
+        {"expressivity_class": "NC1", "uses_explicit_state_scratchpad": True},
+        {"expressivity_class": "TC0", "external_capabilities": ["python_repl"]},
+        {"expressivity_class": "TC0", "architecture_family": "hybrid_tool_transformer"},
+    )
+    for overrides in disguised_cases:
+        payload = copy.deepcopy(_base_passport_payload())
+        payload["identity"].update(overrides)  # type: ignore[union-attr]
+        with pytest.raises(ModelPassportValidationError) as exc_disguised:
+            parse_model_passport_dict(payload)
+        assert exc_disguised.value.reason == REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS
+
+    # 3. HYBRID_EXPLICIT_STATE vazio (sem ferramentas, memória, scratchpad, capacidades nem família híbrida) -> bloqueado fail-closed
+    empty_hybrid_payload = copy.deepcopy(_base_passport_payload())
+    empty_hybrid_payload["identity"]["expressivity_class"] = (  # type: ignore[index]
+        ExpressivityClass.HYBRID_EXPLICIT_STATE.value
+    )
+    with pytest.raises(ModelPassportValidationError) as exc_empty_passport:
+        parse_model_passport_dict(empty_hybrid_payload)
+    assert exc_empty_passport.value.reason == REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS
+
+    # Regra simétrica também enforçada diretamente no contrato ARCH-G1 e na validação de promoção
+    with pytest.raises(ArchExpressivityContractError) as exc_empty_decl:
+        validate_arch_expressivity_declaration(
+            ArchExpressivityDeclaration(
+                expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+                architecture_family="dense_transformer",
+            )
+        )
+    assert exc_empty_decl.value.reason == REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS
+
+    promo_reasons = validate_expressivity_fields_for_promotion(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="dense_transformer",
+    )
+    assert REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS in promo_reasons
+
+    # 4. OUT_OF_CLASS no ModelPassport -> bloqueado fail-closed
+    out_of_class_payload = copy.deepcopy(_base_passport_payload())
+    out_of_class_payload["identity"]["expressivity_class"] = ExpressivityClass.OUT_OF_CLASS.value  # type: ignore[index]
+    with pytest.raises(ModelPassportValidationError) as exc_ooc:
+        parse_model_passport_dict(out_of_class_payload)
+    assert exc_ooc.value.reason == REASON_ARCH_G1_OUT_OF_CLASS_REJECTED
+
+    # 5. Controle positivo: HYBRID_EXPLICIT_STATE com sinais explícitos é aceito e reflete no digest canônico
+    valid_hybrid_payload = copy.deepcopy(_base_passport_payload())
+    valid_hybrid_payload["identity"].update(  # type: ignore[union-attr]
+        {
+            "expressivity_class": ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+            "uses_external_tools": True,
+            "uses_external_memory": False,
+            "uses_explicit_state_scratchpad": True,
+            "external_capabilities": ["python_repl", "wormgraph_memory"],
+        }
+    )
+    valid_hybrid_passport = validate_model_passport(parse_model_passport_dict(valid_hybrid_payload))
+    assert valid_hybrid_passport.identity.uses_external_tools is True
+    assert valid_hybrid_passport.identity.uses_explicit_state_scratchpad is True
+    assert valid_hybrid_passport.identity.external_capabilities == (
+        "python_repl",
+        "wormgraph_memory",
+    )
+
+    mutated_caps_payload = copy.deepcopy(valid_hybrid_payload)
+    mutated_caps_payload["identity"]["external_capabilities"] = ["python_repl"]  # type: ignore[index]
+    mutated_hybrid_passport = parse_model_passport_dict(mutated_caps_payload)
+    assert compute_model_passport_digest(valid_hybrid_passport) != compute_model_passport_digest(
+        mutated_hybrid_passport
+    )
+
+
+def test_patchwork_assurance_local_isfinite_guard_rejects_ieee754_overflow(tmp_path) -> None:
+    """Consumidor F0.1 fail-closed: _load_seed_metrics_file() e _load_strict_assurance_json() rejeitam overflow IEEE-754 (1e309/-1e309)."""
+    import importlib.util
+    from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import (
+        _NON_FINITE_JSON_ERROR_REASON,
+        _load_strict_assurance_json,
+        deserialize_blind_replication_package,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_isfinite", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # Controle positivo: valores finitos permanecem aceitos em ambos os consumidores.
+    valid_flat_path = Path(tmp_path) / "valid_flat_metrics.json"
+    valid_flat_path.write_text('{"ood_score": 0.92, "latency_ms": 12.5}', encoding="utf-8")
+    assert cli_mod._load_seed_metrics_file(valid_flat_path, label="reference_metrics") == {
+        "default": {"ood_score": 0.92, "latency_ms": 12.5}
+    }
+    valid_nested_path = Path(tmp_path) / "valid_nested_metrics.json"
+    valid_nested_path.write_text('{"seed_1": {"ood_score": 0.88}}', encoding="utf-8")
+    assert cli_mod._load_seed_metrics_file(valid_nested_path, label="replicated_metrics") == {
+        "seed_1": {"ood_score": 0.88}
+    }
+    assert _load_strict_assurance_json(
+        '{"score": 0.95, "nested": [1.0, {"delta": -0.25}]}',
+        error_reason="invalid_blind_replication_package_json",
+    ) == {"score": 0.95, "nested": [1.0, {"delta": -0.25}]}
+
+    # 1. blind_replication_cli._load_seed_metrics_file(): formato plano e por seed com 1e309 / -1e309
+    for idx, token in enumerate(("1e309", "-1e309")):
+        flat_overflow = Path(tmp_path) / f"flat_overflow_{idx}.json"
+        flat_overflow.write_text(f'{{"ood_score": {token}}}', encoding="utf-8")
+        with pytest.raises(AssurancePreconditionError) as exc_flat:
+            cli_mod._load_seed_metrics_file(flat_overflow, label="reference_metrics")
+        assert exc_flat.value.reason == cli_mod._NON_FINITE_METRIC_ERROR_REASON
+
+        nested_overflow = Path(tmp_path) / f"nested_overflow_{idx}.json"
+        nested_overflow.write_text(f'{{"seed_1": {{"ood_score": {token}}}}}', encoding="utf-8")
+        with pytest.raises(AssurancePreconditionError) as exc_nested:
+            cli_mod._load_seed_metrics_file(nested_overflow, label="replicated_metrics")
+        assert exc_nested.value.reason == cli_mod._NON_FINITE_METRIC_ERROR_REASON
+
+    # 2. independent_assurance._load_strict_assurance_json() e consumidor deserialize_blind_replication_package()
+    for token in ("1e309", "-1e309"):
+        for raw_payload in (
+            token,
+            f'{{"metric": {token}}}',
+            f'{{"nested": [{{"items": [{token}]}}]}}',
+        ):
+            with pytest.raises(AssurancePreconditionError) as exc_assurance:
+                _load_strict_assurance_json(
+                    raw_payload,
+                    error_reason="invalid_blind_replication_package_json",
+                )
+            assert exc_assurance.value.reason == _NON_FINITE_JSON_ERROR_REASON
+
+        with pytest.raises(AssurancePreconditionError) as exc_pkg:
+            deserialize_blind_replication_package(f'{{"reference_metrics": {{"score": {token}}}}}')
+        assert exc_pkg.value.reason == _NON_FINITE_JSON_ERROR_REASON

@@ -5556,6 +5556,83 @@ test('Certificate normaliza query.error via formatUiError sem renderizar alerta 
   );
 });
 
+const RAW_UI_ERROR_PATTERN =
+  /\b(?:cause|err|error)\s+instanceof\s+Error\s*\?|\bString\(\s*(?:cause|err|error)\s*\)/;
+
+test('Componentes de arkhe-intra não expõem cause.message cru nem String(cause)', () => {
+  const fallback = 'Falha ao processar solicitação.';
+  assert.equal(formatUiError(new Error('   '), fallback), fallback);
+  assert.equal(formatUiError(new Error(''), fallback), fallback);
+  assert.equal(formatUiError('  Erro sanitizado  ', fallback), 'Erro sanitizado');
+  assert.equal(formatUiError(null, fallback), fallback);
+  assert.equal(formatUiError({ detail: 'raw' }, fallback), fallback);
+
+  // Varredura linear O(F × S) com regex compilado único sobre todos os .tsx de components/
+  const componentFiles = collectTsx(join(root, 'components'));
+  assert.ok(componentFiles.length > 0, 'apps/arkhe-intra/components deve conter arquivos .tsx');
+  for (const file of componentFiles) {
+    const src = readFileSync(file, 'utf8');
+    const match = RAW_UI_ERROR_PATTERN.exec(src);
+    assert.equal(
+      match,
+      null,
+      `Componente ${file} não deve expor cause.message cru nem String(cause) (encontrado: ${match?.[0]}); use formatUiError`,
+    );
+  }
+
+  // Contrato explícito dos 4 componentes consolidados sobre formatUiError
+  const uiSrc = readFileSync(join(root, 'components/ui.tsx'), 'utf8');
+  assert.match(
+    uiSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/ui.tsx deve importar formatUiError de lib/client',
+  );
+  assert.match(
+    uiSrc,
+    /const\s+resolvedMessage\s*=\s*formatUiError\(\s*error\s*,\s*errorMessage\s*\)\s*;/,
+    'QueryPanelState em components/ui.tsx deve resolver a mensagem via formatUiError(error, errorMessage)',
+  );
+  assert.equal(
+    uiSrc.includes('error instanceof Error && error.message.trim()'),
+    false,
+    'QueryPanelState não deve manter verificação manual error instanceof Error && error.message.trim()',
+  );
+
+  const swapSrc = readFileSync(join(root, 'components/solana-swap-verifier.tsx'), 'utf8');
+  assert.match(
+    swapSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/solana-swap-verifier.tsx deve importar formatUiError de lib/client',
+  );
+  assert.ok(
+    (swapSrc.match(/\bformatUiError\(\s*cause\s*,/g) || []).length >= 4,
+    'components/solana-swap-verifier.tsx deve formatar todos os 4 blocos catch (cause) via formatUiError',
+  );
+
+  const pixSrc = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
+  assert.match(
+    pixSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/pix-verifier.tsx deve importar formatUiError de lib/client',
+  );
+  assert.match(
+    pixSrc,
+    /setError\(\s*formatUiError\(\s*cause\s*,\s*'Falha ao verificar recibo Pix\.'\s*\)\s*\)/,
+    'components/pix-verifier.tsx deve formatar erros via formatUiError(cause, "Falha ao verificar recibo Pix.")',
+  );
+
+  const e02Src = readFileSync(join(root, 'components/e02-verifier.tsx'), 'utf8');
+  assert.match(
+    e02Src,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/e02-verifier.tsx deve importar formatUiError de lib/client',
+  );
+  assert.ok(
+    (e02Src.match(/\bformatUiError\(\s*cause\s*,/g) || []).length >= 3,
+    'components/e02-verifier.tsx deve formatar todos os 3 blocos catch (cause) via formatUiError',
+  );
+});
+
 test('Shell status-banner não afirma Rekor não configurado em loading ou error', () => {
   assert.equal(
     resolveShellStatusBannerState({ data: undefined, isError: false }).rekorText,

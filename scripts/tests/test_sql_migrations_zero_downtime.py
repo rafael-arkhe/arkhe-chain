@@ -884,26 +884,89 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
             f"SHA-256 de {drawdown_path.name} ausente ou divergente em config/migrations.lock.json",
         )
 
-    def test_broker_ap2_risk_drawdown_resets_covering_index_and_rls_lock_contract(self) -> None:
+    def test_broker_ap2_risk_drawdown_resets_composite_index_and_rls_lock_contract(self) -> None:
         storage_dir = ROOT / "storage" / "sql" / "migrations"
-        drawdown_state_rel = (
-            "storage/sql/migrations/20261227000039_broker_ap2_risk_drawdown_state.sql"
-        )
-        covering_idx_rel = (
-            "storage/sql/migrations/20261227000040_broker_ap2_risk_drawdown_resets_idx.sql"
-        )
-        drawdown_state_path = ROOT / drawdown_state_rel
-        covering_idx_path = ROOT / covering_idx_rel
+        state_rel = "storage/sql/migrations/20261227000039_broker_ap2_risk_drawdown_state.sql"
+        idx_rel = "storage/sql/migrations/20261227000040_broker_ap2_risk_drawdown_resets_idx.sql"
+        state_path = ROOT / state_rel
+        idx_path = ROOT / idx_rel
 
-        self.assertTrue(drawdown_state_path.is_file(), f"migração ausente: {drawdown_state_rel}")
-        self.assertTrue(covering_idx_path.is_file(), f"migração ausente: {covering_idx_rel}")
-        self.assertNotIn(covering_idx_rel, linter.HISTORICAL_MIGRATIONS_ALLOWLIST)
+        self.assertTrue(state_path.is_file(), f"migração ausente: {state_rel}")
+        self.assertTrue(idx_path.is_file(), f"migração ausente: {idx_rel}")
+        self.assertNotIn(idx_rel, linter.HISTORICAL_MIGRATIONS_ALLOWLIST)
 
-        covering_sql = covering_idx_path.read_text(encoding="utf-8")
-        lines = covering_sql.splitlines()
-        self.assertTrue(lines, f"{covering_idx_rel} está vazio")
+        idx_sql = idx_path.read_text(encoding="utf-8")
+        lines = idx_sql.splitlines()
+        self.assertTrue(lines, f"{idx_rel} está vazio")
         self.assertEqual(
             lines[0].strip().lower(),
+            "-- no-transaction",
+            f"{idx_rel} usa CONCURRENTLY e deve iniciar com '-- no-transaction'",
+        )
+        self.assertIn(
+            "-- zero-downtime-allow: MISSING_LOCK_TIMEOUT",
+            idx_sql,
+            f"{idx_rel} deve justificar MISSING_LOCK_TIMEOUT para migração -- no-transaction",
+        )
+        self.assertIn(
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS",
+            idx_sql,
+            f"{idx_rel} deve criar índice com CREATE INDEX CONCURRENTLY IF NOT EXISTS",
+        )
+        self.assertEqual(
+            linter.lint_sql_content(idx_rel, idx_sql),
+            [],
+            f"{idx_rel} não pode violar o linter zero-downtime",
+        )
+        self.assertRegex(
+            idx_sql,
+            re.compile(
+                r"CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+"
+                r"idx_broker_ap2_risk_drawdown_resets_channel_id\s+"
+                r"ON\s+broker_ap2_risk_drawdown_resets\s*"
+                r"\(\s*tenant_id\s*,\s*channel_id\s*,\s*currency\s*,\s*id\s*\)",
+                re.IGNORECASE | re.DOTALL,
+            ),
+            f"{idx_rel} deve definir o índice B-Tree composto (tenant_id, channel_id, currency, id) em broker_ap2_risk_drawdown_resets",
+        )
+
+        lock_path = ROOT / "config" / "migrations.lock.json"
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        storage_suite = lock_data["suites"]["storage-sql"]
+        for rls_table in ("broker_ap2_risk_channel_state", "broker_ap2_risk_drawdown_resets"):
+            self.assertIn(
+                rls_table,
+                storage_suite["rls_tables"],
+                f"config/migrations.lock.json deve registrar '{rls_table}' em suites.storage-sql.rls_tables",
+            )
+        for path in (state_path, idx_path):
+            expected_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertEqual(
+                storage_suite["migrations"].get(path.name),
+                expected_sha,
+                f"SHA-256 de {path.name} ausente ou divergente em config/migrations.lock.json",
+            )
+            self.assertEqual(path.parent, storage_dir)
+
+    def test_broker_ap2_risk_drawdown_resets_covering_index_and_rls_lock_contract(self) -> None:
+        storage_dir = ROOT / "storage" / "sql" / "migrations"
+        covering_idx_rel = (
+            "storage/sql/migrations/20261227000041_broker_ap2_risk_drawdown_resets_covering_idx.sql"
+        )
+        drop_legacy_rel = "storage/sql/migrations/20261227000042_drop_broker_ap2_risk_drawdown_resets_non_covering_idx.sql"
+        covering_idx_path = ROOT / covering_idx_rel
+        drop_legacy_path = ROOT / drop_legacy_rel
+
+        self.assertTrue(covering_idx_path.is_file(), f"migração ausente: {covering_idx_rel}")
+        self.assertTrue(drop_legacy_path.is_file(), f"migração ausente: {drop_legacy_rel}")
+        self.assertNotIn(covering_idx_rel, linter.HISTORICAL_MIGRATIONS_ALLOWLIST)
+        self.assertNotIn(drop_legacy_rel, linter.HISTORICAL_MIGRATIONS_ALLOWLIST)
+
+        covering_sql = covering_idx_path.read_text(encoding="utf-8")
+        covering_lines = covering_sql.splitlines()
+        self.assertTrue(covering_lines, f"{covering_idx_rel} está vazio")
+        self.assertEqual(
+            covering_lines[0].strip().lower(),
             "-- no-transaction",
             f"{covering_idx_rel} usa CONCURRENTLY e deve iniciar com '-- no-transaction'",
         )
@@ -926,7 +989,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
             covering_sql,
             re.compile(
                 r"CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+"
-                r"idx_broker_ap2_risk_drawdown_resets_channel_id\s+"
+                r"idx_broker_ap2_risk_drawdown_resets_channel_covering\s+"
                 r"ON\s+broker_ap2_risk_drawdown_resets\s*"
                 r"\(\s*tenant_id\s*,\s*channel_id\s*,\s*currency\s*,\s*id\s*\)\s+"
                 r"INCLUDE\s*\(\s*operator_id\s*,\s*reason\s*,\s*reset_at_unix\s*,\s*previous_drawdown_minor\s*\)",
@@ -935,16 +998,38 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
             f"{covering_idx_rel} deve definir o índice B-Tree covering de drawdown_reset_audits",
         )
 
+        drop_sql = drop_legacy_path.read_text(encoding="utf-8")
+        drop_lines = drop_sql.splitlines()
+        self.assertTrue(drop_lines, f"{drop_legacy_rel} está vazio")
+        self.assertEqual(
+            drop_lines[0].strip().lower(),
+            "-- no-transaction",
+            f"{drop_legacy_rel} usa CONCURRENTLY e deve iniciar com '-- no-transaction'",
+        )
+        self.assertIn(
+            "-- zero-downtime-allow: MISSING_LOCK_TIMEOUT",
+            drop_sql,
+            f"{drop_legacy_rel} deve justificar MISSING_LOCK_TIMEOUT para migração -- no-transaction",
+        )
+        self.assertEqual(
+            linter.lint_sql_content(drop_legacy_rel, drop_sql),
+            [],
+            f"{drop_legacy_rel} não pode violar o linter zero-downtime",
+        )
+        self.assertRegex(
+            drop_sql,
+            re.compile(
+                r"DROP\s+INDEX\s+CONCURRENTLY\s+IF\s+EXISTS\s+"
+                r"idx_broker_ap2_risk_drawdown_resets_channel_id\s*;",
+                re.IGNORECASE | re.DOTALL,
+            ),
+            f"{drop_legacy_rel} deve remover o índice não-covering anterior com DROP INDEX CONCURRENTLY IF EXISTS",
+        )
+
         lock_path = ROOT / "config" / "migrations.lock.json"
         lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
         storage_suite = lock_data["suites"]["storage-sql"]
-        for table_name in ("broker_ap2_risk_channel_state", "broker_ap2_risk_drawdown_resets"):
-            self.assertIn(
-                table_name,
-                storage_suite["rls_tables"],
-                f"config/migrations.lock.json deve registrar '{table_name}' em suites.storage-sql.rls_tables",
-            )
-        for path in (drawdown_state_path, covering_idx_path):
+        for path in (covering_idx_path, drop_legacy_path):
             expected_sha = hashlib.sha256(path.read_bytes()).hexdigest()
             self.assertEqual(
                 storage_suite["migrations"].get(path.name),

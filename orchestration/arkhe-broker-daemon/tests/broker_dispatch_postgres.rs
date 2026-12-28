@@ -551,8 +551,8 @@ async fn drawdown_reset_audits_uses_covering_index_without_seq_scan() {
             "drawdown_reset_audits escolheu Seq Scan em vez do índice covering:\n{plan}"
         );
         assert!(
-            plan.contains("idx_broker_ap2_risk_drawdown_resets_channel_id"),
-            "drawdown_reset_audits não utilizou idx_broker_ap2_risk_drawdown_resets_channel_id:\n{plan}"
+            plan.contains("idx_broker_ap2_risk_drawdown_resets_channel_covering"),
+            "drawdown_reset_audits não utilizou idx_broker_ap2_risk_drawdown_resets_channel_covering:\n{plan}"
         );
         assert!(
             plan.contains("Index Only Scan"),
