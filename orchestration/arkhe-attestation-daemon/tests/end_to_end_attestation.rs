@@ -1049,6 +1049,7 @@ fn f01_rejects_unknown_fields_in_attestation_ipc_response_and_persistence_proof(
         ok: true,
         verifying_key_hex: Some("aa".repeat(32)),
         policy_version_digest: Some(proof.policy_version_digest),
+        model_attestation_digest: None,
         attestation: None,
         persistence_proof: Some(proof),
         window_closing_alert: None,

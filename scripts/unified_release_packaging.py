@@ -18,6 +18,7 @@ import argparse
 import importlib.util
 import json
 import posixpath
+import re
 import shutil
 import subprocess
 import sys
@@ -47,35 +48,147 @@ from release_governance_contract import (  # noqa: E402
     ReleaseSmokeStatus,
     compute_file_sha256,
     compute_manifest_content_sha256,
+    loads_strict_json,
     validate_release_manifest_contract,
     verify_release_manifest_checksums,
 )
 
 REMEDIATION_COMMAND = "python3 scripts/unified_release_packaging.py --generate --check"
+_TOML_SECTION_HEADER_RE = re.compile(r"^\s*\[+([^\[\]]+)\]+\s*(?:#.*)?$")
+_MISMATCH_PATH_RE = re.compile(
+    rf"\[{re.escape(ERR_RELEASE_MANIFEST_SHA256_MISMATCH)}\]\s+"
+    r"Divergência de integridade em\s+([^\s:(]+)"
+)
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Constrói objeto JSON em O(N) tempo/espaço rejeitando chaves duplicadas."""
-    obj: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada detectada: {key!r}")
-        obj[key] = value
-    return obj
+def classify_cargo_toml_drift_sections(diff_text: str) -> tuple[str, tuple[str, ...]]:
+    """Classifica se o drift em um `Cargo.toml` afetou somente `[dev-dependencies]` ou seções de build."""
+    current_section = "<root>"
+    changed_sections: list[str] = []
+
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith(("diff --git ", "index ", "--- ", "+++ ", "@@ ")):
+            continue
+        if not raw_line:
+            continue
+        prefix = raw_line[0]
+        content = raw_line[1:] if prefix in (" ", "+", "-") else raw_line
+        header_match = _TOML_SECTION_HEADER_RE.match(content)
+        if header_match is not None:
+            current_section = header_match.group(1).strip()
+            if prefix in ("+", "-") and current_section not in changed_sections:
+                changed_sections.append(current_section)
+            continue
+        if prefix in ("+", "-") and current_section not in changed_sections:
+            changed_sections.append(current_section)
+
+    if not changed_sections:
+        return "desconhecida", ()
+
+    def _is_dev_section(section: str) -> bool:
+        return section == "dev-dependencies" or section.endswith(".dev-dependencies")
+
+    has_dev = any(_is_dev_section(sec) for sec in changed_sections)
+    has_build = any(not _is_dev_section(sec) for sec in changed_sections)
+    if has_dev and has_build:
+        scope = "build+dev-dependencies"
+    elif has_dev:
+        scope = "dev-dependencies"
+    else:
+        scope = "build"
+    return scope, tuple(changed_sections)
 
 
-def _reject_non_finite_json_constant(constant: str) -> Any:
-    """Rejeita constantes JSON não finitas (NaN, Infinity, -Infinity)."""
-    raise ValueError(f"FAIL_CLOSED: constante JSON não finita proibida: {constant!r}")
+def _run_git_readonly(args: list[str], *, root: Path) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+    return proc.returncode, proc.stdout
 
 
-def _loads_strict_json(raw_text: str) -> Any:
-    """Desserializa JSON em modo estrito fail-closed (sem chaves duplicadas ou NaN/Infinity)."""
-    return json.loads(
-        raw_text,
-        object_pairs_hook=_reject_duplicate_json_keys,
-        parse_constant=_reject_non_finite_json_constant,
-    )
+def _extract_mismatched_paths(errors: Iterable[str]) -> list[str]:
+    paths: list[str] = []
+    for err in errors:
+        match = _MISMATCH_PATH_RE.search(err)
+        if match is not None:
+            rel_path = match.group(1).strip()
+            if rel_path and rel_path not in paths:
+                paths.append(rel_path)
+    return paths
+
+
+def diagnose_manifest_drift(
+    mismatched_paths: Iterable[str],
+    *,
+    root: Path = DEFAULT_ROOT,
+) -> list[str]:
+    """Destaca commit/working-tree e seção Cargo.toml (`[dev-dependencies]` vs. build) para triagem."""
+    resolved_root = root.resolve()
+    seen: set[str] = set()
+    diagnostics: list[str] = []
+
+    for rel_path in mismatched_paths:
+        if not rel_path or rel_path in seen:
+            continue
+        seen.add(rel_path)
+
+        wt_rc, wt_diff = _run_git_readonly(
+            ["diff", "-U9999", "HEAD", "--", rel_path], root=resolved_root
+        )
+        log_rc, log_out = _run_git_readonly(
+            ["log", "-n", "1", "--format=%h %s", "--", rel_path], root=resolved_root
+        )
+        last_commit_line = (
+            log_out.strip().splitlines()[0] if log_rc == 0 and log_out.strip() else ""
+        )
+
+        diff_text = ""
+        if wt_rc == 0 and wt_diff.strip():
+            source = "working-tree (alteração não commitada)"
+            if last_commit_line:
+                source = f"{source}; último commit={last_commit_line}"
+            diff_text = wt_diff
+        elif last_commit_line:
+            commit_sha, _, commit_subject = last_commit_line.partition(" ")
+            source = (
+                f"commit {commit_sha} ({commit_subject})"
+                if commit_subject
+                else f"commit {commit_sha}"
+            )
+            show_rc, show_diff = _run_git_readonly(
+                ["show", "--format=", "-U9999", commit_sha, "--", rel_path],
+                root=resolved_root,
+            )
+            if show_rc == 0:
+                diff_text = show_diff
+        else:
+            source = "origem git indisponível"
+
+        if rel_path.endswith("Cargo.toml") and diff_text:
+            scope, sections = classify_cargo_toml_drift_sections(diff_text)
+            sections_display = (
+                ", ".join(f"[{sec}]" for sec in sections) if sections else "desconhecida"
+            )
+            diagnostics.append(
+                f"Diagnóstico de drift em {rel_path}: origem={source}; "
+                f"escopo={scope} (seções={sections_display}); "
+                "SHA-256 bruto permanece fail-closed."
+            )
+        else:
+            diagnostics.append(
+                f"Diagnóstico de drift em {rel_path}: origem={source}; "
+                "SHA-256 bruto permanece fail-closed."
+            )
+
+    return diagnostics
 
 
 class ReleaseManifestPathCheckResult(NamedTuple):
@@ -152,12 +265,13 @@ def check_manifest_paths(
 ) -> ReleaseManifestPathCheckResult:
     """Verifica em O(F) + O(k) se caminhos alterados tocam artefatos rastreados e valida seus SHA-256."""
     tracked_paths: set[str] = set()
-    artifacts_by_path: dict[str, list[dict[str, Any]]] = {}
+    artifacts_by_path: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     interfaces = manifest.get("interfaces", []) if isinstance(manifest, dict) else []
     if isinstance(interfaces, list):
         for iface in interfaces:
             if not isinstance(iface, dict):
                 continue
+            family = str(iface.get("family") or "desconhecida")
             for rel_build in iface.get("build_paths", []):
                 if isinstance(rel_build, str) and rel_build.strip():
                     normalized = posixpath.normpath(rel_build.strip().replace("\\", "/"))
@@ -171,7 +285,7 @@ def check_manifest_paths(
                     normalized = posixpath.normpath(rel_path.strip().replace("\\", "/"))
                     if normalized not in ("", "."):
                         tracked_paths.add(normalized)
-                        artifacts_by_path.setdefault(normalized, []).append(art)
+                        artifacts_by_path.setdefault(normalized, []).append((family, art))
 
     resolved_root = root.resolve()
     matched_set: set[str] = set()
@@ -248,7 +362,7 @@ def check_manifest_paths(
 
         actual_sha = compute_file_sha256(target)
         actual_size = target.stat().st_size
-        for art in artifact_entries:
+        for family, art in artifact_entries:
             checked_artifacts += 1
             expected_sha = art.get("sha256")
             expected_size = art.get("size_bytes")
@@ -257,8 +371,9 @@ def check_manifest_paths(
                     error_codes,
                     errors,
                     ERR_RELEASE_MANIFEST_SHA256_MISMATCH,
-                    f"Divergência de integridade em {rel_path}: esperado sha256={expected_sha} "
-                    f"({expected_size} B), obtido sha256={actual_sha} ({actual_size} B).",
+                    f"Divergência de integridade em {rel_path} (família={family}): "
+                    f"esperado sha256={expected_sha} ({expected_size} B), "
+                    f"obtido sha256={actual_sha} ({actual_size} B).",
                 )
 
     return ReleaseManifestPathCheckResult(
@@ -275,7 +390,7 @@ def _load_manifest_strict(manifest_path: Path) -> tuple[dict[str, Any] | None, s
     if not manifest_path.is_file():
         return None, f"FAIL_CLOSED: manifesto ausente: {manifest_path}"
     try:
-        loaded = _loads_strict_json(manifest_path.read_text(encoding="utf-8"))
+        loaded = loads_strict_json(manifest_path.read_text(encoding="utf-8"))
     except ValueError as exc:
         detail = str(exc)
         if not detail.startswith("FAIL_CLOSED:"):
@@ -608,7 +723,7 @@ def _smoke_api_http_grpc(root: Path) -> ReleaseSmokeStatus:
     )
     checked: list[str] = []
     for rel in openapi_specs:
-        payload = _loads_strict_json((root / rel).read_text(encoding="utf-8"))
+        payload = loads_strict_json((root / rel).read_text(encoding="utf-8"))
         version = str(payload.get("openapi", ""))
         paths = payload.get("paths")
         if not version.startswith("3.") or not isinstance(paths, dict) or not paths:
@@ -641,7 +756,7 @@ def _smoke_mcp_server(root: Path) -> ReleaseSmokeStatus:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Falha no smoke test do MCP Server: {proc.stderr or proc.stdout}")
-    verify_pkg = _loads_strict_json(
+    verify_pkg = loads_strict_json(
         (root / "integrations/verify-mcp/package.json").read_text("utf-8")
     )
     if not verify_pkg.get("name"):
@@ -681,7 +796,7 @@ def _smoke_sdks(root: Path) -> ReleaseSmokeStatus:
         tomllib.loads((root / rel).read_text(encoding="utf-8"))
         checked.append(rel)
 
-    pkg = _loads_strict_json((root / "packages/i18n-kit/package.json").read_text(encoding="utf-8"))
+    pkg = loads_strict_json((root / "packages/i18n-kit/package.json").read_text(encoding="utf-8"))
     if not pkg.get("name"):
         raise RuntimeError("packages/i18n-kit/package.json inválido.")
     checked.append("packages/i18n-kit/package.json")
@@ -869,6 +984,11 @@ def main(argv: list[str] | None = None) -> int:
         if not verification.ok:
             for err in verification.errors:
                 print(err, file=sys.stderr)
+            if ERR_RELEASE_MANIFEST_SHA256_MISMATCH in verification.error_codes:
+                for diag in diagnose_manifest_drift(
+                    _extract_mismatched_paths(verification.errors), root=repo_root
+                ):
+                    print(diag, file=sys.stderr)
             if (
                 ERR_RELEASE_MANIFEST_SHA256_MISMATCH in verification.error_codes
                 or ERR_RELEASE_MANIFEST_CONTENT_DIGEST_MISMATCH in verification.error_codes
@@ -893,6 +1013,11 @@ def main(argv: list[str] | None = None) -> int:
         if not path_check.ok:
             for err in path_check.errors:
                 print(err, file=sys.stderr)
+            if ERR_RELEASE_MANIFEST_SHA256_MISMATCH in path_check.error_codes:
+                for diag in diagnose_manifest_drift(
+                    _extract_mismatched_paths(path_check.errors), root=repo_root
+                ):
+                    print(diag, file=sys.stderr)
             if (
                 ERR_RELEASE_MANIFEST_SHA256_MISMATCH in path_check.error_codes
                 or ERR_RELEASE_MANIFEST_CONTENT_DIGEST_MISMATCH in path_check.error_codes

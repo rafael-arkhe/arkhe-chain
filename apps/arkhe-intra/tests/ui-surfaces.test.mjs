@@ -37,7 +37,75 @@ import {
   UI_ERROR_FALLBACK,
   validateRecoveryPasswordPair,
 } from '../lib/client.ts';
-import { resolveHomeViewState } from '../lib/home-view-state.mjs';
+import {
+  buildHomeMetricCards,
+  HOME_METRIC_ROUTES,
+  resolveHomeViewState,
+} from '../lib/home-view-state.mjs';
+import { canAccessRoute, ROUTE_ACCESS } from '../lib/types.ts';
+import {
+  advanceRpcIdempotencyStep,
+  buildConformanceReport,
+  buildUsfAuditArtifactBundle,
+  buildUsfViewHref,
+  buildXcfReviewSummaryJson,
+  detectDependencyCycles,
+  evaluateTemporaryCleanup,
+  filterUsfLabs,
+  filterUsfNegVectors,
+  filterXcfFindings,
+  hasActiveUsfListFilters,
+  reconcileQuarantineRecord,
+  resolveNextUsfTabIndex,
+  resolveUsfConnectivityTauState,
+  resolveUsfViewId,
+  USF_OFFLINE_HOLD_REASON_CODE,
+  simulateAtomicPublish,
+  simulateExecutionEscape,
+  simulateRpcCrashUnknown,
+  simulateRpcValidation,
+  simulateTrustAction,
+  CANONICAL_USF_AC_MATRIX,
+  CANONICAL_USF_LAB_CATALOG,
+  SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
+  TELEMETRY_FRESHNESS_LABELS_PT_BR,
+  USF_AC_MATRIX_AUTHORITY_NOTICE,
+  USF_AC_MATRIX_FREEZE_GATE_LABEL,
+  USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL,
+  USF_CONFINEMENT_DIMENSIONS,
+  USF_CONFORMANCE_PROFILES,
+  USF_FHS_MATRIX,
+  USF_FREEZE_GATE_STATUS,
+  USF_FS_TESTS,
+  USF_INITIAL_LEASES,
+  USF_INITIAL_QUARANTINE,
+  USF_INITIAL_SYSCALL_TRACE,
+  USF_LAB_BY_ID,
+  USF_LABS,
+  USF_LOGICAL_HIERARCHY,
+  USF_NEG_VECTORS,
+  USF_NO_SECURITY_AUTHORITY_LABEL,
+  USF_ORIGINAL_RC4_SOURCE_STATUS,
+  USF_P7_BRIDGE_SCHEMA_VERSION,
+  USF_POLICY_ENGINE_ID,
+  USF_PRINCIPALS,
+  USF_RPC_CRITERIA,
+  USF_RPC_ERROR_CODES,
+  USF_RPC_IDEM_STEPS,
+  USF_TRUST_CRITERIA,
+  USF_TRUST_DOMAINS,
+  USF_VIEW_BY_ID,
+  USF_VIEWS,
+  USF_XCF_BY_ID,
+  USF_XCF_FINDINGS,
+  validateInterfaceContractI5,
+} from '../lib/usf-studio.ts';
+import {
+  canonicalizeUsfJcs,
+  computeUsfAcMatrixJcsSha256,
+  evaluateUsfAcMatrixTelemetryJson,
+  usfRepositorySnapshot,
+} from '../lib/development.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -62,6 +130,162 @@ function collectTsx(dir) {
     else if (full.endsWith('.tsx')) files.push(full);
   }
   return files;
+}
+
+function collectIntraSourceFiles(dir) {
+  const files = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    if (statSync(full).isDirectory()) {
+      files.push(...collectIntraSourceFiles(full));
+    } else if (/\.(?:ts|tsx|mjs|js|mts)$/.test(full)) {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
+/**
+ * Extrai todos os elementos JSX `<CopyButton ... />` respeitando aninhamento de chaves `{...}`
+ * e literais de string para não interromper em `=>` dentro de callbacks.
+ *
+ * @param {string} source
+ * @returns {Array<{ tag: string, line: number }>}
+ */
+function extractCopyButtonTags(source) {
+  const tags = [];
+  const marker = '<CopyButton';
+  let cursor = 0;
+  while (cursor < source.length) {
+    const start = source.indexOf(marker, cursor);
+    if (start === -1) break;
+    const nextChar = source[start + marker.length];
+    if (nextChar && !/[\s/>]/.test(nextChar)) {
+      cursor = start + marker.length;
+      continue;
+    }
+    const line = source.slice(0, start).split('\n').length;
+    let i = start + marker.length;
+    let braceDepth = 0;
+    let quote = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        i += 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+        i += 1;
+        continue;
+      }
+      if (braceDepth === 0 && ch === '/' && source[i + 1] === '>') {
+        tags.push({ tag: source.slice(start, i + 2), line });
+        i += 2;
+        break;
+      }
+      i += 1;
+    }
+    cursor = i;
+  }
+  return tags;
+}
+
+/**
+ * Valida estaticamente os contratos transversais de superfície UI em `apps/arkhe-intra/`:
+ * 1. Toda chamada a `triggerBlobDownload(...)` e `downloadPrivateKey(...)` deve verificar o retorno booleano.
+ * 2. Nenhuma chamada inline a `URL.createObjectURL(` é permitida em `app/`, `components/` ou `lib/` (usar `@arkhe/offline-web-policy/blob-download`).
+ * 3. Todo `<CopyButton>` com `onCopySuccess` deve também declarar `onCopyError`.
+ * 4. Nenhum digest pode ser truncado manualmente com `.slice(...)...` (usar `<Digest compact>`).
+ *
+ * @param {string} source
+ * @param {string} label
+ * @returns {Array<{ rule: 'triggerBlobDownload' | 'downloadPrivateKey' | 'inlineCreateObjectUrl' | 'copyButtonError' | 'digestSlice', file: string, line: number, snippet: string }>}
+ */
+function auditIntraSurfaceContracts(source, label) {
+  const violations = [];
+  const lines = source.split('\n');
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const rawLine = lines[idx];
+    const lineNum = idx + 1;
+    const prevLine = idx > 0 ? lines[idx - 1].trim() : '';
+
+    for (const [fnName, rule] of [
+      ['triggerBlobDownload(', 'triggerBlobDownload'],
+      ['downloadPrivateKey(', 'downloadPrivateKey'],
+    ]) {
+      const callIdx = rawLine.indexOf(fnName);
+      if (callIdx !== -1) {
+        const prefix = rawLine.slice(0, callIdx);
+        const trimmedPrefix = prefix.trim();
+        if (!trimmedPrefix.startsWith('//') && !rawLine.trim().startsWith('*') && !/\bfunction\s+$/.test(prefix)) {
+          const consumesReturn =
+            /(?:=|return|\(|!|&&|\|\||\?|:)\s*$/.test(trimmedPrefix) ||
+            (trimmedPrefix === '' && /(?:=|return|\(|!|&&|\|\||\?|:)\s*$/.test(prevLine));
+          if (!consumesReturn) {
+            violations.push({
+              rule,
+              file: label,
+              line: lineNum,
+              snippet: rawLine.trim(),
+            });
+          }
+        }
+      }
+    }
+
+    const createObjectUrlIdx = rawLine.indexOf('URL.createObjectURL(');
+    if (createObjectUrlIdx !== -1) {
+      const prefix = rawLine.slice(0, createObjectUrlIdx).trim();
+      if (!prefix.startsWith('//') && !rawLine.trim().startsWith('*')) {
+        violations.push({
+          rule: 'inlineCreateObjectUrl',
+          file: label,
+          line: lineNum,
+          snippet: rawLine.trim(),
+        });
+      }
+    }
+
+    const digestSliceRe = /\b[A-Za-z0-9_.]*(?:digest|sha256)[A-Za-z0-9_.]*\s*\.\s*slice\s*\([^)]*\)\s*\}?\s*\.\.\./gi;
+    for (const match of rawLine.matchAll(digestSliceRe)) {
+      violations.push({
+        rule: 'digestSlice',
+        file: label,
+        line: lineNum,
+        snippet: match[0],
+      });
+    }
+  }
+
+  for (const { tag, line } of extractCopyButtonTags(source)) {
+    if (/\bonCopySuccess\s*=/.test(tag) && !/\bonCopyError\s*=/.test(tag)) {
+      violations.push({
+        rule: 'copyButtonError',
+        file: label,
+        line,
+        snippet: tag.split('\n')[0].trim(),
+      });
+    }
+  }
+
+  return violations;
 }
 
 test('UI surfaces: shared design system, isolated surfaces, redirects, and offline CSP', () => {
@@ -349,7 +573,9 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   for (const label of [
     'Comparador de revisões',
     'Revisão base',
+    'Inverter revisões',
     'Revisão alvo',
+    'Copiar diff',
     'Unificado',
     'Lado a lado',
     'Somente alterações',
@@ -359,6 +585,18 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   ]) {
     assert.ok(comparatorSrc.includes(label), `RevisionComparator missing pt-BR label: ${label}`);
   }
+
+  // CopyButton on BLAKE3 digests, Copiar diff via formatUnifiedDiffText, and O(1) Map indexing (no O(k^2) findIndex)
+  assert.ok(comparatorSrc.includes('CopyButton'), 'RevisionComparator must use CopyButton for BLAKE3 digests and unified diff');
+  assert.ok(comparatorSrc.includes('value={entry.digest}'), 'VerificationPill must pass full entry.digest to CopyButton');
+  assert.ok(comparatorSrc.includes('formatUnifiedDiffText'), 'RevisionComparator must serialize unified diff via formatUnifiedDiffText');
+  assert.ok(comparatorSrc.includes('new Map'), 'RevisionComparator must index revision entries with new Map');
+  assert.equal(
+    comparatorSrc.includes('.findIndex('),
+    false,
+    'RevisionComparator must not use O(k^2) filter(findIndex) deduplication',
+  );
+  assert.equal(comparatorSrc.includes('comparator-digest-short'), false, 'RevisionComparator must replace static digest <span> with CopyButton');
 
   // Accessible tablist, keyboard navigation, and explicit +/- markers alongside color styling
   assert.ok(comparatorSrc.includes('role="tablist"'), 'RevisionComparator must expose a role="tablist" for layout switching');
@@ -374,6 +612,11 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
     auditoriaCss,
     /\.comparator-select-field select:focus-visible,\s*\.comparator-layout-tabs button:focus-visible,\s*\.comparator-changed-only input:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
     'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for RevisionComparator controls',
+  );
+  assert.match(
+    auditoriaCss,
+    /\.comparator-swap-btn:focus-visible,\s*\.comparator-copy-diff-btn:focus-visible,\s*\.comparator-digest-copy:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
+    'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for swap, copy diff, and digest CopyButton controls',
   );
 
   const tokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
@@ -4692,7 +4935,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'PASS',
       summaryText: '42 eventos registrados',
       liveMessage: 'Integridade da trilha local: Aprovado · 42 eventos registrados',
-      rekorText: 'Rekor configurado',
+      rekorStatus: {
+        kind: 'configured',
+        label: 'Rekor configurado',
+      },
     },
     'dashboard.data com auditIntegrity=true deve resolver estado ready/PASS',
   );
@@ -4706,7 +4952,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'FAIL',
       summaryText: '7 eventos registrados',
       liveMessage: 'Integridade da trilha local: Reprovado · 7 eventos registrados',
-      rekorText: 'Rekor não configurado',
+      rekorStatus: {
+        kind: 'not_configured',
+        label: 'Rekor não configurado',
+      },
     },
     'dashboard.data com auditIntegrity=false deve resolver estado ready/FAIL',
   );
@@ -4720,7 +4969,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'INCONCLUSIVE',
       summaryText: 'Falha ao consultar trilha local',
       liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
-      rekorText: 'Rekor: indisponível',
+      rekorStatus: {
+        kind: 'error',
+        label: 'Rekor indisponível',
+      },
     },
     'dashboard.isError=true sem data deve resolver estado error/INCONCLUSIVE sem ficar preso em Consultando…',
   );
@@ -4734,7 +4986,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'INCONCLUSIVE',
       summaryText: 'Consultando…',
       liveMessage: 'Integridade da trilha local: Consultando…',
-      rekorText: 'Rekor: consultando…',
+      rekorStatus: {
+        kind: 'loading',
+        label: 'Rekor: consultando…',
+      },
     },
     'sem data e sem erro deve resolver estado loading/INCONCLUSIVE',
   );
@@ -5197,6 +5452,185 @@ test('resolveHomeViewState fail-closed under dashboard error', () => {
     /dashboard\.isPending\s*\?\s*\(\s*<p\s+className="thinking"/,
     'app/page.tsx não deve manter o ramo aberto dashboard.isPending para a seção de tarefas',
   );
+
+  // 7. Contrato HOME_METRIC_ROUTES congelado (O(1)) e consumo fail-closed em .metrics via buildHomeMetricCards
+  assert.equal(
+    Object.isFrozen(HOME_METRIC_ROUTES),
+    true,
+    'HOME_METRIC_ROUTES deve ser congelado via Object.freeze',
+  );
+  assert.deepEqual(
+    HOME_METRIC_ROUTES,
+    {
+      documents: '/documentos',
+      published: '/documentos?state=published',
+      pending: '#minhas-tarefas',
+    },
+    'HOME_METRIC_ROUTES deve mapear os 3 destinos canônicos da Home',
+  );
+  assert.deepEqual(
+    buildHomeMetricCards({
+      viewKind: 'ready',
+      documentsCount: 1,
+      publishedCount: 1,
+      tasksCount: 1,
+    }).map((card) => card.href),
+    [HOME_METRIC_ROUTES.documents, HOME_METRIC_ROUTES.published, HOME_METRIC_ROUTES.pending],
+    'buildHomeMetricCards deve derivar os 3 hrefs diretamente de HOME_METRIC_ROUTES',
+  );
+  assert.match(
+    homeSrc,
+    /<div\s+className="metrics">[\s\S]*?metricCards\.map\([\s\S]*?card\.interactive\s*\?\s*\(\s*<Link[\s\S]*?href=\{card\.href\}[\s\S]*?\)\s*:\s*\(\s*<div/,
+    'bloco .metrics em app/page.tsx deve renderizar <Link> apenas quando card.interactive (ready) e <div> estático fora de ready',
+  );
+  assert.match(
+    homeSrc,
+    /<section\s+className="panel"\s+id="minhas-tarefas">/,
+    'app/page.tsx deve declarar id="minhas-tarefas" na seção Minhas tarefas para o destino HOME_METRIC_ROUTES.pending',
+  );
+});
+
+test('buildHomeMetricCards fail-closed contract across loading, error and ready states', () => {
+  // 1. Estados não-prontos (loading, error, ausente/inválido) falham fechados com interactive=false e value="–"
+  for (const input of [
+    { viewKind: 'loading', documentsCount: 12, publishedCount: 5, tasksCount: 3 },
+    { viewKind: 'error', documentsCount: 12, publishedCount: 5, tasksCount: 3 },
+    { viewKind: undefined, documentsCount: 0, publishedCount: 0, tasksCount: 0 },
+    undefined,
+  ]) {
+    const cards = buildHomeMetricCards(input);
+    assert.equal(cards.length, 3, 'buildHomeMetricCards deve retornar exatamente 3 descriptors');
+    assert.deepEqual(
+      cards.map((card) => ({
+        id: card.id,
+        label: card.label,
+        value: card.value,
+        href: card.href,
+        interactive: card.interactive,
+      })),
+      [
+        { id: 'documents', label: 'DOCUMENTOS', value: '–', href: '/documentos', interactive: false },
+        {
+          id: 'published',
+          label: 'PUBLICADOS',
+          value: '–',
+          href: '/documentos?state=published',
+          interactive: false,
+        },
+        { id: 'tasks', label: 'PARA VOCÊ', value: '–', href: '#minhas-tarefas', interactive: false },
+      ],
+      'estados fora de ready devem retornar interactive=false e value="–" sem zeros forjados',
+    );
+    for (const card of cards) {
+      assert.equal(typeof card.ariaLabel, 'string');
+      assert.ok(card.ariaLabel.length > 0, 'ariaLabel deve ser não-vazio');
+    }
+  }
+
+  // 2. Estado ready retorna 3 cards interativos com valores formatados (incluindo 0 explícito)
+  assert.deepEqual(
+    buildHomeMetricCards({
+      viewKind: 'ready',
+      documentsCount: 14,
+      publishedCount: 6,
+      tasksCount: 0,
+    }),
+    [
+      {
+        id: 'documents',
+        label: 'DOCUMENTOS',
+        value: '14',
+        href: '/documentos',
+        ariaLabel: 'Documentos: 14. Abrir biblioteca de documentos',
+        interactive: true,
+      },
+      {
+        id: 'published',
+        label: 'PUBLICADOS',
+        value: '6',
+        href: '/documentos?state=published',
+        ariaLabel: 'Publicados: 6. Abrir documentos publicados',
+        interactive: true,
+      },
+      {
+        id: 'tasks',
+        label: 'PARA VOCÊ',
+        value: '0',
+        href: '#minhas-tarefas',
+        ariaLabel: 'Para você: 0 ações pendentes. Ir para Minhas tarefas',
+        interactive: true,
+      },
+    ],
+    'estado ready deve retornar descriptors interativos com hrefs canônicos e contagens válidas',
+  );
+
+  // 3. Contadores inválidos em ready não forjam zeros nem NaN
+  const degradedReady = buildHomeMetricCards({
+    viewKind: 'ready',
+    documentsCount: Number.NaN,
+    publishedCount: -2,
+    tasksCount: null,
+  });
+  assert.deepEqual(
+    degradedReady.map((card) => ({ id: card.id, value: card.value, interactive: card.interactive })),
+    [
+      { id: 'documents', value: '–', interactive: true },
+      { id: 'published', value: '–', interactive: true },
+      { id: 'tasks', value: '–', interactive: true },
+    ],
+    'contadores inválidos em ready devem falhar fechados para "–"',
+  );
+
+  // 4. Consumidor apps/arkhe-intra/app/page.tsx: importa e consome buildHomeMetricCards com <Link> condicional
+  const homeSrc = readFileSync(join(root, 'app/page.tsx'), 'utf8');
+  assert.match(
+    homeSrc,
+    /import\s*\{[^}]*\bbuildHomeMetricCards\b[^}]*\}\s*from\s*['"]@\/lib\/home-view-state\.mjs['"]/,
+    'app/page.tsx deve importar buildHomeMetricCards de @/lib/home-view-state.mjs',
+  );
+  assert.match(
+    homeSrc,
+    /const\s+metricCards\s*=\s*buildHomeMetricCards\(\s*\{[\s\S]*?viewKind:\s*viewState\.kind[\s\S]*?documentsCount:[\s\S]*?publishedCount[\s\S]*?tasksCount:[\s\S]*?\}\s*\)/,
+    'app/page.tsx deve derivar metricCards via buildHomeMetricCards({ viewKind: viewState.kind, ... })',
+  );
+  assert.match(
+    homeSrc,
+    /card\.interactive\s*\?\s*\(\s*<Link[\s\S]*?href=\{card\.href\}[\s\S]*?className="metric-card metric-card--interactive"[\s\S]*?aria-label=\{card\.ariaLabel\}/,
+    'app/page.tsx deve renderizar <Link> acionável com href e aria-label quando card.interactive for verdadeiro',
+  );
+  assert.match(
+    homeSrc,
+    /<div\s+key=\{card\.id\}\s+className="metric-card metric-card--static">/,
+    'app/page.tsx deve renderizar <div> estático não-interativo (sem aria-label proibido em generic) quando card.interactive for falso',
+  );
+  assert.doesNotMatch(
+    homeSrc,
+    /<span>DOCUMENTOS<\/span>/,
+    'app/page.tsx não deve manter os <div> estáticos inline legados em .metrics',
+  );
+  assert.match(
+    homeSrc,
+    /<section\s+className="panel"\s+id="minhas-tarefas">/,
+    'app/page.tsx deve expor id="minhas-tarefas" para o destino #minhas-tarefas do card PARA VOCÊ',
+  );
+
+  // 5. Estilos acessíveis em apps/arkhe-intra/app/base.css (:hover, :focus-visible e alvo >= 24px)
+  const intraBaseCss = readFileSync(join(root, 'app/base.css'), 'utf8');
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*a\.metric-card:hover\s*\{[^}]*border-color:\s*var\(--arkhe-primary\)/,
+    'app/base.css deve estilizar .metrics > a.metric-card:hover com token contratado de contraste',
+  );
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*a\.metric-card:focus-visible\s*\{[^}]*outline:\s*3px\s+solid\s+var\(--arkhe-focus-ring\)/,
+    'app/base.css deve declarar outline: 3px solid var(--arkhe-focus-ring) em .metrics > a.metric-card:focus-visible',
+  );
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*\.metric-card\s*\{[^}]*min-height:\s*(?:2[4-9]|[3-9]\d)px/,
+    'app/base.css deve garantir alvo mínimo >= 24px em .metrics > .metric-card',
+  );
 });
 
 test('home dashboard error suppresses false empty states and pending Rekor status', () => {
@@ -5556,44 +5990,1966 @@ test('Certificate normaliza query.error via formatUiError sem renderizar alerta 
   );
 });
 
-test('Shell status-banner não afirma Rekor não configurado em loading ou error', () => {
-  assert.equal(
-    resolveShellStatusBannerState({ data: undefined, isError: false }).rekorText,
-    'Rekor: consultando…',
-    'estado loading deve derivar rekorText explícito "Rekor: consultando…"',
+const RAW_UI_ERROR_PATTERN =
+  /\b(?:cause|err|error)\s+instanceof\s+Error\s*\?|\bString\(\s*(?:cause|err|error)\s*\)/;
+
+test('Componentes de arkhe-intra não expõem cause.message cru nem String(cause)', () => {
+  const fallback = 'Falha ao processar solicitação.';
+  assert.equal(formatUiError(new Error('   '), fallback), fallback);
+  assert.equal(formatUiError(new Error(''), fallback), fallback);
+  assert.equal(formatUiError('  Erro sanitizado  ', fallback), 'Erro sanitizado');
+  assert.equal(formatUiError(null, fallback), fallback);
+  assert.equal(formatUiError({ detail: 'raw' }, fallback), fallback);
+
+  // Varredura linear O(F × S) com regex compilado único sobre todos os .tsx de components/
+  const componentFiles = collectTsx(join(root, 'components'));
+  assert.ok(componentFiles.length > 0, 'apps/arkhe-intra/components deve conter arquivos .tsx');
+  for (const file of componentFiles) {
+    const src = readFileSync(file, 'utf8');
+    const match = RAW_UI_ERROR_PATTERN.exec(src);
+    assert.equal(
+      match,
+      null,
+      `Componente ${file} não deve expor cause.message cru nem String(cause) (encontrado: ${match?.[0]}); use formatUiError`,
+    );
+  }
+
+  // Contrato explícito dos 4 componentes consolidados sobre formatUiError
+  const uiSrc = readFileSync(join(root, 'components/ui.tsx'), 'utf8');
+  assert.match(
+    uiSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/ui.tsx deve importar formatUiError de lib/client',
+  );
+  assert.match(
+    uiSrc,
+    /const\s+resolvedMessage\s*=\s*formatUiError\(\s*error\s*,\s*errorMessage\s*\)\s*;/,
+    'QueryPanelState em components/ui.tsx deve resolver a mensagem via formatUiError(error, errorMessage)',
   );
   assert.equal(
-    resolveShellStatusBannerState({ data: undefined, isError: true }).rekorText,
-    'Rekor: indisponível',
-    'estado error deve derivar rekorText explícito "Rekor: indisponível"',
-  );
-  assert.equal(
-    resolveShellStatusBannerState({
-      data: { auditIntegrity: true, counts: { events: 1 }, rekorConfigured: true },
-      isError: false,
-    }).rekorText,
-    'Rekor configurado',
-    'estado ready com rekorConfigured=true deve derivar "Rekor configurado"',
-  );
-  assert.equal(
-    resolveShellStatusBannerState({
-      data: { auditIntegrity: true, counts: { events: 1 }, rekorConfigured: false },
-      isError: false,
-    }).rekorText,
-    'Rekor não configurado',
-    'estado ready com rekorConfigured=false deve derivar "Rekor não configurado"',
+    uiSrc.includes('error instanceof Error && error.message.trim()'),
+    false,
+    'QueryPanelState não deve manter verificação manual error instanceof Error && error.message.trim()',
   );
 
+  const swapSrc = readFileSync(join(root, 'components/solana-swap-verifier.tsx'), 'utf8');
+  assert.match(
+    swapSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/solana-swap-verifier.tsx deve importar formatUiError de lib/client',
+  );
+  assert.ok(
+    (swapSrc.match(/\bformatUiError\(\s*cause\s*,/g) || []).length >= 4,
+    'components/solana-swap-verifier.tsx deve formatar todos os 4 blocos catch (cause) via formatUiError',
+  );
+
+  const pixSrc = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
+  assert.match(
+    pixSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/pix-verifier.tsx deve importar formatUiError de lib/client',
+  );
+  assert.match(
+    pixSrc,
+    /setError\(\s*formatUiError\(\s*cause\s*,\s*'Falha ao verificar recibo Pix\.'\s*\)\s*\)/,
+    'components/pix-verifier.tsx deve formatar erros via formatUiError(cause, "Falha ao verificar recibo Pix.")',
+  );
+
+  const e02Src = readFileSync(join(root, 'components/e02-verifier.tsx'), 'utf8');
+  assert.match(
+    e02Src,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/e02-verifier.tsx deve importar formatUiError de lib/client',
+  );
+  assert.ok(
+    (e02Src.match(/\bformatUiError\(\s*cause\s*,/g) || []).length >= 3,
+    'components/e02-verifier.tsx deve formatar todos os 3 blocos catch (cause) via formatUiError',
+  );
+});
+
+test('Shell status-banner expõe estado estruturado de Rekor sem falso negativo', () => {
+  // 1. Contrato fechado de 4 estados em resolveShellStatusBannerState (O(1))
+  const loadingState = resolveShellStatusBannerState({
+    data: undefined,
+    isError: false,
+  });
+  assert.deepEqual(
+    loadingState.rekorStatus,
+    { kind: 'loading', label: 'Rekor: consultando…' },
+    'estado loading não deve emitir falso negativo "Rekor não configurado"',
+  );
+
+  const errorState = resolveShellStatusBannerState({
+    data: undefined,
+    isError: true,
+  });
+  assert.deepEqual(
+    errorState.rekorStatus,
+    { kind: 'error', label: 'Rekor indisponível' },
+    'estado error não deve emitir falso negativo "Rekor não configurado"',
+  );
+
+  const configuredState = resolveShellStatusBannerState({
+    data: { auditIntegrity: true, counts: { events: 18 }, rekorConfigured: true },
+    isError: false,
+  });
+  assert.deepEqual(
+    configuredState.rekorStatus,
+    { kind: 'configured', label: 'Rekor configurado' },
+    'estado ready com rekorConfigured=true deve resolver rekorStatus configured',
+  );
+
+  const notConfiguredState = resolveShellStatusBannerState({
+    data: { auditIntegrity: true, counts: { events: 18 }, rekorConfigured: false },
+    isError: false,
+  });
+  assert.deepEqual(
+    notConfiguredState.rekorStatus,
+    { kind: 'not_configured', label: 'Rekor não configurado' },
+    'estado ready com rekorConfigured=false deve resolver rekorStatus not_configured',
+  );
+
+  // 2. Contrato de tipos exportado em lib/client.ts
+  const clientSrc = readFileSync(join(root, 'lib/client.ts'), 'utf8');
+  assert.match(
+    clientSrc,
+    /export type ShellRekorBannerState\s*=[\s\S]*?kind:\s*'loading'[\s\S]*?kind:\s*'error'[\s\S]*?kind:\s*'configured'[\s\S]*?kind:\s*'not_configured'/,
+    'lib/client.ts deve exportar a união discriminada fechada ShellRekorBannerState com 4 estados',
+  );
+
+  // 3. Consumidor components/shell.tsx sem ternário legado e com aria-live restrito a error/ready
   const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
   assert.equal(
     shellSrc.includes('dashboard.data?.rekorConfigured ?'),
     false,
-    'components/shell.tsx não deve usar ternário booleano inseguro dashboard.data?.rekorConfigured ?',
+    'components/shell.tsx não deve manter o ternário legado dashboard.data?.rekorConfigured ?',
   );
-  assert.ok(
-    shellSrc.includes('{bannerState.rekorText}'),
-    'components/shell.tsx deve renderizar {bannerState.rekorText} derivado do contrato fechado',
+  assert.match(
+    shellSrc,
+    /<span\s+className="banner-secondary">[\s\S]*?<span[\s\S]*?className="banner-rekor-status"[\s\S]*?data-rekor-state=\{bannerState\.rekorStatus\.kind\}[\s\S]*?aria-live=\{bannerState\.kind === 'error' \|\| bannerState\.kind === 'ready' \? 'polite' : 'off'\}[\s\S]*?>[\s\S]*?\{bannerState\.rekorStatus\.label\}[\s\S]*?<\/span>[\s\S]*?Sem\s+atestação de tenant[\s\S]*?<\/span>/,
+    'components/shell.tsx deve renderizar bannerState.rekorStatus.label com indicador visual explícito e aria-live apenas na transição para error ou ready',
+  );
+
+  // 4. Reflow responsivo em 320px e estilos de estado no app/base.css
+  const baseCss = readFileSync(join(root, 'app/base.css'), 'utf8');
+  assert.match(
+    baseCss,
+    /\.status-banner\s*\{[^}]*flex-wrap:\s*wrap;/,
+    'app/base.css deve habilitar flex-wrap: wrap em .status-banner para reflow em 320px',
+  );
+  assert.match(
+    baseCss,
+    /\.banner-rekor-status\[data-rekor-state="loading"\][\s\S]*?\.banner-rekor-status\[data-rekor-state="error"\][\s\S]*?\.banner-rekor-status\[data-rekor-state="configured"\][\s\S]*?\.banner-rekor-status\[data-rekor-state="not_configured"\]/,
+    'app/base.css deve estilizar os 4 estados fechados de .banner-rekor-status',
+  );
+  for (const selector of ['.banner-secondary', '.banner-rekor-status']) {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const ruleMatch = baseCss.match(new RegExp(`${escaped}\\s*\\{([^}]+)\\}`));
+    assert.ok(ruleMatch, `app/base.css deve declarar o bloco ${selector}`);
+    for (const spacingDecl of ruleMatch[1].matchAll(
+      /\b(?:padding(?:-(?:top|right|bottom|left))?|gap)\s*:\s*([^;]+)/gi,
+    )) {
+      for (const pxMatch of spacingDecl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)) {
+        const px = Number(pxMatch[1]);
+        assert.equal(
+          px % 4,
+          0,
+          `${selector} em app/base.css não pode usar espaçamento fora de múltiplos de 4px (encontrado: ${spacingDecl[0].trim()})`,
+        );
+      }
+    }
+  }
+});
+
+test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos canônicos e contratos fail-closed', () => {
+  assert.ok('/usf' in ROUTE_ACCESS, 'ROUTE_ACCESS deve declarar a rota /usf');
+  assert.equal(canAccessRoute('/usf', 'owner'), true, 'owner deve acessar /usf');
+  assert.equal(canAccessRoute('/usf', 'author'), false, 'author não deve acessar /usf');
+  assert.equal(canAccessRoute('/usf', 'reviewer'), false, 'reviewer não deve acessar /usf');
+
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.ok(shellSrc.includes("'/usf'"), 'Shell deve incluir o link /usf');
+  assert.ok(shellSrc.includes('USF P7 Studio'), 'Shell deve exibir o label USF P7 Studio na seção Evolução');
+
+  // Cardinalidade dos catálogos canônicos
+  assert.equal(USF_VIEWS.length, 9, 'USF P7 deve declarar exatamente 9 visões');
+  assert.equal(USF_LABS.length, 25, 'Catálogo canônico deve conter 25 laboratórios (famílias A–F)');
+  assert.equal(USF_CONFINEMENT_DIMENSIONS.length, 13, 'Perfil de confinamento deve declarar 13 dimensões');
+  assert.equal(USF_LOGICAL_HIERARCHY.length, 6, 'Hierarquia /usf/ deve declarar 6 raízes lógicas');
+  assert.equal(USF_FHS_MATRIX.length, 15, 'Matriz FHS deve declarar 15 caminhos');
+  assert.equal(USF_FS_TESTS.length, 14, 'Suíte Filesystem deve declarar 14 testes obrigatórios');
+  assert.equal(USF_NEG_VECTORS.length, 35, 'Suíte UCC deve declarar 35 vetores negativos (NEG-001..035)');
+  assert.equal(USF_CONFORMANCE_PROFILES.length, 6, 'Perfis de conformidade devem cobrir C0..C5');
+  assert.equal(USF_XCF_FINDINGS.length, 9, 'Revisão cruzada deve declarar XCF-001..009');
+  assert.equal(
+    USF_XCF_FINDINGS.filter((f) => f.severity === 'BLOCKER').length,
+    4,
+    'Revisão cruzada deve conter exatamente 4 achados BLOCKER',
+  );
+  assert.equal(USF_PRINCIPALS.length, 8, 'Matriz de identidade deve declarar 8 principals');
+  assert.equal(USF_TRUST_DOMAINS.length, 4, 'Deve declarar 4 trust domains');
+  assert.equal(USF_TRUST_CRITERIA.length, 12, 'Deve declarar TRUST-001..012');
+  assert.equal(USF_RPC_ERROR_CODES.length, 14, 'Deve declarar 14 códigos de erro tipados');
+  assert.equal(USF_RPC_CRITERIA.length, 16, 'Deve declarar RPC-001..016');
+  assert.equal(USF_RPC_IDEM_STEPS.length, 8, 'Máquina de idempotência deve declarar 8 etapas');
+
+  // Filtros e DAG acíclico + detecção de ciclo (Invariante I5)
+  assert.equal(hasActiveUsfListFilters('ALL', ''), false, 'Sem filtro de categoria nem busca deve retornar false');
+  assert.equal(hasActiveUsfListFilters('ALL', '   '), false, 'Busca apenas com espaços não deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('D', ''), true, 'Filtro de categoria diferente de ALL deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('ALL', 'USF-SYS-002'), true, 'Termo de busca preenchido deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('BLOCKER', 'XCF-001'), true, 'Categoria e busca combinadas devem ativar filtros');
+  assert.equal(filterUsfLabs(USF_LABS, 'D', '').length, 5, 'Família D deve ter 5 laboratórios');
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'ALL', '').length,
+    35,
+    'filterUsfNegVectors sem filtros deve preservar os 35 vetores NEG',
+  );
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'TRUST_POLICY', '').length,
+    9,
+    'filterUsfNegVectors deve filtrar por bucket TRUST_POLICY (9 vetores)',
+  );
+  assert.deepEqual(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'ALL', '  neg-001  ').map((v) => v.id),
+    ['NEG-001'],
+    'filterUsfNegVectors deve normalizar espaços e maiúsculas no termo de busca',
+  );
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'RPC_ID', 'termo-inexistente-xyz').length,
+    0,
+    'filterUsfNegVectors deve retornar lista vazia quando nenhum vetor corresponde',
+  );
+  assert.equal(hasActiveUsfListFilters('BLOCKER', '  '), true, 'Categoria ativa com busca em branco deve ativar filtros');
+  assert.equal(detectDependencyCycles(USF_LABS).hasCycle, false, 'DAG canônico não pode conter ciclos');
+  assert.equal(validateInterfaceContractI5('USF-SYS-002', USF_LABS).verdict, 'PASS');
+  const cyclicLabs = USF_LABS.map((lab) =>
+    lab.id === 'USF-SYS-001' ? { ...lab, down: [...lab.down, 'USF-CORE-002'] } : lab,
+  );
+  assert.equal(detectDependencyCycles(cyclicLabs).hasCycle, true, 'Detector deve identificar ciclo sintético');
+  assert.equal(validateInterfaceContractI5('USF-SYS-001', cyclicLabs).verdict, 'REJECTED');
+
+  // Simulação de escape (FS-CONF-001) e limpeza fail-closed de leases (FS-TMP-002)
+  const escaped = simulateExecutionEscape(2, USF_INITIAL_SYSCALL_TRACE);
+  assert.equal(escaped.blockedCount, 3);
+  assert.match(escaped.trace[0].decision, /REJECTED/);
+
+  const activeLease = USF_INITIAL_LEASES.find((l) => l.state === 'ACTIVE');
+  const recLease = USF_INITIAL_LEASES.find((l) => l.state === 'RECONCILIATION_REQUIRED');
+  const quarLease = USF_INITIAL_LEASES.find((l) => l.state === 'QUARANTINED');
+  assert.equal(evaluateTemporaryCleanup(activeLease).allowed, true);
+  assert.equal(evaluateTemporaryCleanup(recLease).allowed, false);
+  assert.equal(evaluateTemporaryCleanup(quarLease).allowed, false);
+
+  // Publicação atômica (FS-ADR-004) e reconciliação WORM
+  const pubOk = simulateAtomicPublish({ name: 'img.bin', digest: 'sha256:aaa', mode: 'SUCCESS', nextQuarantineSeq: 405 });
+  assert.equal(pubOk.outcome, 'PUBLISHED');
+  const pubErr = simulateAtomicPublish({ name: 'img.bin', digest: 'sha256:bad', mode: 'FS-ART-002', nextQuarantineSeq: 405 });
+  assert.equal(pubErr.outcome, 'REJECTED');
+  const pubUnk = simulateAtomicPublish({ name: 'img.bin', digest: 'sha256:unk', mode: 'FS-ART-003', nextQuarantineSeq: 405 });
+  assert.equal(pubUnk.outcome, 'UNKNOWN');
+  assert.equal(pubUnk.quarantineRecord?.state, 'EFFECT_UNKNOWN_QUARANTINED');
+
+  const reconciled = reconcileQuarantineRecord(
+    USF_INITIAL_QUARANTINE,
+    'rec-q-402',
+    'EFFECT_CONFIRMED',
+    'rcpt:sha256:1234',
+  );
+  assert.equal(
+    reconciled.records.find((r) => r.id === 'rec-q-402')?.state,
+    'EFFECT_CONFIRMED',
+  );
+  assert.match(reconciled.wormOperation, /fs\.recovery\.reconcile/);
+
+  // ConformanceReport fail-closed + Sem autoridade de segurança
+  const reportInitial = buildConformanceReport('USF-C4-SECURITY', USF_FS_TESTS, USF_NEG_VECTORS);
+  assert.equal(reportInitial.verdict, 'NOT_CONFORMANT', 'NOT_RUN deve resultar em NOT_CONFORMANT');
+  assert.equal(reportInitial.freeze_gate, USF_FREEZE_GATE_STATUS);
+  assert.equal(reportInitial.authority_engine, USF_POLICY_ENGINE_ID);
+
+  const allFsPass = USF_FS_TESTS.map((t) => ({ ...t, verdict: 'PASS' }));
+  const reportC4MissingNeg = buildConformanceReport('USF-C4-SECURITY', allFsPass, USF_NEG_VECTORS);
+  assert.equal(reportC4MissingNeg.verdict, 'NOT_CONFORMANT', 'C4 exige os 35 vetores NEG em PASS');
+
+  const allNegPass = USF_NEG_VECTORS.map((v) => ({ ...v, verdict: 'PASS' }));
+  const reportC5Pass = buildConformanceReport('USF-C5-INDEPENDENT', allFsPass, allNegPass);
+  assert.equal(reportC5Pass.verdict, 'CONFORMANT');
+  assert.equal(reportC5Pass.freeze_gate, 'NOT_AUTHORIZED', 'UI nunca autoriza Freeze Gate');
+
+  // XCF, Trust e RPC
+  assert.equal(filterXcfFindings(USF_XCF_FINDINGS, 'BLOCKER', '').length, 4);
+  const summaryJson = JSON.parse(buildXcfReviewSummaryJson(USF_XCF_FINDINGS, new Set(['XCF-001'])));
+  assert.equal(summaryJson.ui_authority, USF_NO_SECURITY_AUTHORITY_LABEL);
+  assert.deepEqual(summaryJson.reviewed_ids, ['XCF-001']);
+  assert.match(simulateTrustAction('rotate'), /TRUST-009/);
+  assert.match(simulateTrustAction('revoke'), /REVOKED/);
+  assert.equal(advanceRpcIdempotencyStep(4).step, 5);
+  assert.equal(simulateRpcCrashUnknown().crashedUnknown, true);
+  assert.equal(simulateRpcValidation('ok').accepted, true);
+  assert.equal(simulateRpcValidation('size').code, 'RPC_RESOURCE_LIMIT');
+  assert.equal(simulateRpcValidation('replay').code, 'RPC_REPLAY_DETECTED');
+  assert.equal(simulateRpcValidation('conflict').code, 'RPC_IDEMPOTENCY_CONFLICT');
+
+  // Índices ReadonlyMap O(1) (USF_VIEW_BY_ID, USF_LAB_BY_ID, USF_XCF_BY_ID)
+  assert.equal(USF_VIEW_BY_ID.size, USF_VIEWS.length, 'USF_VIEW_BY_ID deve indexar todas as 9 visões');
+  assert.equal(USF_VIEW_BY_ID.get('workspace')?.id, 'workspace');
+  assert.equal(USF_VIEW_BY_ID.get('rpc')?.id, 'rpc');
+  assert.equal(USF_VIEW_BY_ID.get('inexistente'), undefined);
+
+  assert.equal(USF_LAB_BY_ID.size, USF_LABS.length, 'USF_LAB_BY_ID deve indexar todos os 25 labs');
+  assert.equal(USF_LAB_BY_ID.get('USF-SYS-002')?.id, 'USF-SYS-002');
+  assert.equal(USF_LAB_BY_ID.get('USF-INEXISTENTE'), undefined);
+
+  assert.equal(USF_XCF_BY_ID.size, USF_XCF_FINDINGS.length, 'USF_XCF_BY_ID deve indexar todos os 9 achados XCF');
+  assert.equal(USF_XCF_BY_ID.get('XCF-001')?.id, 'XCF-001');
+  assert.equal(USF_XCF_BY_ID.get('XCF-999'), undefined);
+
+  // Navegação por teclado WAI-ARIA O(1) fail-closed (resolveNextUsfTabIndex)
+  assert.equal(resolveNextUsfTabIndex(0, 'ArrowRight', 9), 1);
+  assert.equal(resolveNextUsfTabIndex(8, 'ArrowRight', 9), 0, 'ArrowRight na última aba deve fazer wrap-around para 0');
+  assert.equal(resolveNextUsfTabIndex(3, 'ArrowLeft', 9), 2);
+  assert.equal(resolveNextUsfTabIndex(0, 'ArrowLeft', 9), 8, 'ArrowLeft na primeira aba deve fazer wrap-around para total - 1');
+  assert.equal(resolveNextUsfTabIndex(4, 'Home', 9), 0);
+  assert.equal(resolveNextUsfTabIndex(4, 'End', 9), 8);
+  assert.equal(resolveNextUsfTabIndex(0, 'Enter', 9), null, 'Tecla não mapeada deve retornar null (fail-closed)');
+  assert.equal(resolveNextUsfTabIndex(0, 'Tab', 9), null);
+  assert.equal(resolveNextUsfTabIndex(0, 'ArrowRight', 0), null, 'total <= 0 deve retornar null');
+  assert.equal(resolveNextUsfTabIndex(0, 'ArrowRight', -3), null);
+  assert.equal(resolveNextUsfTabIndex(-1, 'ArrowRight', 9), null, 'índice negativo deve retornar null');
+  assert.equal(resolveNextUsfTabIndex(9, 'ArrowLeft', 9), null, 'índice fora do limite deve retornar null');
+  assert.equal(resolveNextUsfTabIndex(1.5, 'ArrowRight', 9), null, 'índice não-inteiro deve retornar null');
+  assert.equal(resolveNextUsfTabIndex(Number.NaN, 'Home', 9), null, 'NaN deve retornar null');
+
+  // Superfície app/usf/page.tsx: componentes acessíveis, sem XSS e todas as 9 visões/modais
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.equal(usfPageSrc.includes('dangerouslySetInnerHTML'), false, '/usf não pode usar dangerouslySetInnerHTML');
+  for (const requiredToken of [
+    'ConfirmDialog',
+    'SlideOverDialog',
+    'ArkheDrawer',
+    'CopyButton',
+    'Empty',
+    'SearchFilterField',
+    'LiveStatus',
+    'Notice',
+    'Badge',
+    'QueryPanelState',
+    'filterUsfNegVectors',
+    'hasActiveUsfListFilters',
+    'aria-live="polite"',
+    'Limpar filtros',
+    'USF_NO_SECURITY_AUTHORITY_LABEL',
+    'USF_POLICY_ENGINE_ID',
+    'USF_FREEZE_GATE_STATUS',
+    'Solicitar Execução Isolada',
+    'Contrato de Interface (Invariante I5)',
+    'Envelope Normativo IPC/RPC (12.1)',
+    'Simular tentativa de escape (FS-CONF-001)?',
+    'Solicitar Projeção / Intercâmbio (FS-ADR-002)',
+    'Publicação Atômica de Artefato (FS-ADR-004)',
+    'Reconciliar Registro',
+    'Critérios de Congelamento (Freeze Gate)',
+    'Prévia ConformanceReport (4.9)',
+    'Bloqueadores do Freeze (4)',
+    'Cobertura de Testes Derivados (XCF)',
+    'Delegation Grant Canônico (Seção 2.7)',
+    'Simular Rotação / Revogação',
+    'Erros & Critérios (RPC-001..016)',
+    'Simular Validação RPC',
+    'usf/snapshot',
+    'useRouter',
+    'buildUsfViewHref',
+    'resolveUsfViewId',
+    'resolveNextUsfTabIndex',
+    'tabIndex={activeView === view.id ? 0 : -1}',
+    'onKeyDown',
+    'USF_VIEW_BY_ID',
+    'USF_LAB_BY_ID',
+    'USF_XCF_BY_ID',
+    'buildUsfAuditArtifactBundle',
+    'ORIGINAL_RC4_SOURCE_127ED848',
+  ]) {
+    assert.ok(usfPageSrc.includes(requiredToken), `app/usf/page.tsx deve conter "${requiredToken}"`);
+  }
+  assert.equal(
+    usfPageSrc.includes('USF_VIEWS.find('),
+    false,
+    'app/usf/page.tsx não deve usar lookup linear USF_VIEWS.find(); usar USF_VIEW_BY_ID',
+  );
+  assert.equal(
+    usfPageSrc.includes('USF_LABS.find('),
+    false,
+    'app/usf/page.tsx não deve usar lookup linear USF_LABS.find(); usar USF_LAB_BY_ID',
+  );
+  assert.equal(
+    usfPageSrc.includes('USF_XCF_FINDINGS.find('),
+    false,
+    'app/usf/page.tsx não deve usar lookup linear USF_XCF_FINDINGS.find(); usar USF_XCF_BY_ID',
+  );
+  assert.doesNotMatch(
+    usfPageSrc,
+    /<input\b[^>]*usf-search/,
+    'app/usf/page.tsx não pode usar <input> cru com classe .usf-search',
+  );
+  assert.equal(
+    usfPageSrc.includes('className="usf-search"'),
+    false,
+    'app/usf/page.tsx deve remover className="usf-search" artesanal',
+  );
+  assert.equal(
+    (usfPageSrc.match(/<SearchFilterField\b/g) || []).length,
+    3,
+    'app/usf/page.tsx deve renderizar 3 SearchFilterField (Laboratórios, Vetores NEG e Achados XCF)',
+  );
+  assert.equal(
+    (usfPageSrc.match(/<Empty\b/g) || []).length,
+    3,
+    'app/usf/page.tsx deve renderizar 3 estados vazios <Empty> com recuperação em 1 clique',
+  );
+  assert.match(
+    usfPageSrc,
+    /@arkhe\/offline-web-policy\/blob-download/,
+    'app/usf/page.tsx deve importar triggerBlobDownload de @arkhe/offline-web-policy/blob-download',
+  );
+  assert.match(
+    usfPageSrc,
+    /const downloaded = triggerBlobDownload\(\s*xcfSummaryJson,\s*'application\/json;charset=utf-8',\s*'usf-xcf-review-summary\.json',?\s*\)/,
+    'app/usf/page.tsx deve delegar handleExportXcfJson para triggerBlobDownload',
+  );
+  assert.doesNotMatch(
+    usfPageSrc,
+    /URL\.createObjectURL\(|URL\.revokeObjectURL\(/,
+    'app/usf/page.tsx não deve criar ou revogar Object URLs inline',
+  );
+  assert.match(
+    usfPageSrc,
+    /if\s*\(\s*!downloaded\s*\)/,
+    'app/usf/page.tsx deve tratar downloaded === false com feedback de erro em pt-BR',
   );
 });
 
+test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, observabilidade e páginas conectadas', () => {
+  // Deep-link fail-closed e pacote de auditoria determinístico
+  assert.equal(resolveUsfViewId('conformance'), 'conformance');
+  assert.equal(resolveUsfViewId('ARTIFACTS'), 'artifacts');
+  assert.equal(resolveUsfViewId('invalida'), 'workspace');
+  assert.equal(resolveUsfViewId(null), 'workspace');
+  assert.equal(buildUsfViewHref('workspace'), '/usf');
+  assert.equal(buildUsfViewHref('trust'), '/usf?view=trust');
 
+  // Snapshot real de schemas/usf/, canon_v1_rc4 e architecture-registry.toml (acesso owner)
+  const payload = usfRepositorySnapshot({ role: 'owner', id: 'owner-1' }, repoRoot);
+  assert.equal(payload.schema_version, USF_P7_BRIDGE_SCHEMA_VERSION);
+  assert.equal(payload.ui_authority, USF_NO_SECURITY_AUTHORITY_LABEL);
+  assert.equal(payload.authority_engine, USF_POLICY_ENGINE_ID);
+  assert.equal(payload.freeze_gate, 'NOT_AUTHORIZED');
+  assert.equal(payload.original_rc4_source_127ed848, USF_ORIGINAL_RC4_SOURCE_STATUS);
+  assert.equal(payload.canonical_labs_count, null);
+  assert.equal(payload.ac_matrix_telemetry.status, 'FAIL_CLOSED_MISSING');
+  assert.equal(payload.ac_matrix_telemetry.snapshot, null);
+  assert.equal(payload.ac_matrix_telemetry.summary, null);
+  assert.equal(payload.schema_registry.all_digests_verified, true);
+  assert.equal(payload.schema_registry.total_schemas, 10);
+  assert.equal(payload.rc4_canon.message_count, 40);
+  assert.equal(payload.rc4_canon.enum_count, 19);
+  assert.equal(payload.rc4_canon.reconstructed_proto_matches_expected, true);
+  assert.equal(payload.rc4_canon.original_rc4_source_127ed848, 'NOT_RECOVERED');
+  assert.equal(payload.rc4_canon.freeze_gate, 'NOT_AUTHORIZED');
+  assert.ok(
+    payload.architecture_registry_crates.some((c) => c.crate_name === 'usf-contracts'),
+    'Snapshot deve incluir crate usf-contracts do architecture-registry.toml',
+  );
+  assert.match(payload.snapshot_digest, /^sha256:[0-9a-f]{64}$/);
+
+  // Fail-closed para papéis não-owner
+  assert.throws(
+    () => usfRepositorySnapshot({ role: 'author', id: 'author-1' }, repoRoot),
+    (err) => err?.status === 403,
+  );
+
+  // Pacote determinístico de auditoria preserva todos os portões normativos
+  const report = buildConformanceReport('USF-C4-SECURITY', USF_FS_TESTS, USF_NEG_VECTORS);
+  const bundle = buildUsfAuditArtifactBundle({
+    activeView: 'conformance',
+    conformanceReport: report,
+    repositorySnapshot: payload,
+  });
+  assert.equal(bundle.schema, 'usf.p7-audit-artifact.v1');
+  assert.equal(bundle.ui_authority, USF_NO_SECURITY_AUTHORITY_LABEL);
+  assert.equal(bundle.authority_engine, USF_POLICY_ENGINE_ID);
+  assert.equal(bundle.freeze_gate, 'NOT_AUTHORIZED');
+  assert.equal(bundle.original_rc4_source_127ed848, 'NOT_RECOVERED');
+  assert.equal(bundle.canonical_labs_count, null);
+  assert.equal(bundle.ac_matrix_telemetry_status, 'FAIL_CLOSED_MISSING');
+  assert.equal(bundle.repository_snapshot?.snapshot_digest, payload.snapshot_digest);
+
+  // Wiring de rota HTTP e telemetria
+  const httpSrc = readFileSync(join(root, 'lib/http.mjs'), 'utf8');
+  assert.ok(httpSrc.includes("path === 'usf/snapshot'"), 'http.mjs deve expor GET /api/usf/snapshot');
+  assert.ok(httpSrc.includes('usfRepositorySnapshot'), 'http.mjs deve delegar para usfRepositorySnapshot');
+  const obsSrc = readFileSync(join(root, 'lib/observability.mjs'), 'utf8');
+  assert.ok(obsSrc.includes("'usf/snapshot'"), 'observability.mjs deve monitorar endpoint usf/snapshot');
+
+  // Conexões cruzadas reais em páginas, componentes, sitemap e rodapé (sem alterar status-banner)
+  const checks = [
+    ['app/page.tsx', "buildUsfViewHref('conformance')"],
+    ['app/auditoria/page.tsx', "buildUsfViewHref('artifacts')"],
+    ['app/verificar/page.tsx', "buildUsfViewHref('conformance')"],
+    ['app/desenvolvimento/page.tsx', "buildUsfViewHref('graph')"],
+    ['app/avaliacoes/page.tsx', "buildUsfViewHref('conformance')"],
+    ['app/credenciais/page.tsx', "buildUsfViewHref('trust')"],
+    ['components/document-detail.tsx', "buildUsfViewHref('artifacts')"],
+    ['app/sitemap.ts', '${BASE_URL}/usf'],
+    ['components/shell.tsx', 'href="/usf"'],
+  ];
+  for (const [relPath, token] of checks) {
+    const src = readFileSync(join(root, relPath), 'utf8');
+    assert.ok(src.includes(token), `${relPath} deve conectar-se ao USF P7 Studio via ${token}`);
+  }
+
+  // Contratos tipados de erro (403/429/503), auditoria estruturada e cobertura axe-core WCAG 2.2 AA
+  const usfStudioSrc = readFileSync(join(root, 'lib/usf-studio.ts'), 'utf8');
+  for (const contractToken of [
+    'export type UsfApiErrorPayload',
+    'export type UsfAuditDeniedEvent',
+    'USF_API_ERROR_CODES',
+    'USF_AUDIT_DENIED_ACTION',
+    'USF_MODAL_EXPORT_A11Y_SPEC',
+    'USF_FORBIDDEN',
+    'USF_RATE_LIMITED',
+    'USF_SNAPSHOT_UNAVAILABLE',
+  ]) {
+    assert.ok(usfStudioSrc.includes(contractToken), `lib/usf-studio.ts deve exportar contrato "${contractToken}"`);
+  }
+  const auditLabelsSrc = readFileSync(join(root, 'lib/audit-labels.mjs'), 'utf8');
+  assert.ok(
+    auditLabelsSrc.includes('usf_snapshot_access_denied'),
+    'lib/audit-labels.mjs deve definir rótulo pt-BR para usf_snapshot_access_denied',
+  );
+  const usfA11ySpecSrc = readFileSync(join(root, 'e2e/usf-a11y.spec.mjs'), 'utf8');
+  for (const a11yToken of ['wcag22aa', 'AxeBuilder', 'Freeze Gate', 'Prévia ConformanceReport', 'Exportar JSON']) {
+    assert.ok(
+      usfA11ySpecSrc.includes(a11yToken),
+      `e2e/usf-a11y.spec.mjs deve cobrir "${a11yToken}" em WCAG 2.2 AA`,
+    );
+  }
+
+  // Sincronização de URL ao clicar nas abas do USF P7 Studio
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.ok(
+    usfPageSrc.includes('useRouter'),
+    'app/usf/page.tsx deve usar useRouter para sincronizar a URL das abas',
+  );
+  assert.ok(
+    usfPageSrc.includes('router.replace(buildUsfViewHref('),
+    'app/usf/page.tsx deve chamar router.replace(buildUsfViewHref(...) ao alternar abas',
+  );
+});
+
+test('USF P7 telemetria viva UsfAcMatrixTelemetryV1: RFC 8785 JCS, TTL fail-closed, disciplina USF-I02 e ausência de contadores estáticos', () => {
+  function makeValidSnapshot(overrides = {}) {
+    const base = {
+      schema_version: SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
+      measured_at_utc: '2026-12-28T03:00:00Z',
+      max_age_seconds: 900,
+      status: 'VERIFIED',
+      normative_gates: {
+        freeze_gate: USF_AC_MATRIX_FREEZE_GATE_LABEL,
+        authority_notice: USF_AC_MATRIX_AUTHORITY_NOTICE,
+        policy_authority_ref: USF_POLICY_ENGINE_ID,
+        original_rc4_source_127ed848: USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL,
+      },
+      ac_gates: CANONICAL_USF_AC_MATRIX.map((spec, idx) => ({
+        ac_id: spec.id,
+        criterion: spec.criterion,
+        expected_evidence: spec.expected_evidence,
+        test_symbol: spec.test_symbol,
+        verdict: 'PASS',
+        evidence_digest: `sha256:${String(idx + 1).padStart(64, '1')}`,
+        summary_pt_br: `Sonda ${spec.id} aprovada.`,
+      })),
+      labs: CANONICAL_USF_LAB_CATALOG.map(([labId, domain], idx) => {
+        const declaredOnly = labId === 'LAB-08' || labId === 'LAB-19';
+        return {
+          lab_id: labId,
+          domain,
+          implemented: !declaredOnly,
+          epistemic_claim: declaredOnly ? 'DECLARED' : 'VERIFIED',
+          verdict: declaredOnly ? 'NOT_RUN' : 'PASS',
+          probe_digest: `sha256:${String(idx + 1).padStart(64, '2')}`,
+          summary_pt_br: declaredOnly
+            ? `${labId} declarado sem execução.`
+            : `${labId} implementado e verificado.`,
+        };
+      }),
+      ...overrides,
+    };
+    return {
+      ...base,
+      jcs_sha256: computeUsfAcMatrixJcsSha256(base),
+    };
+  }
+
+  // 1. VERIFIED dentro do TTL
+  const validSnap = makeValidSnapshot();
+  const verifiedEval = evaluateUsfAcMatrixTelemetryJson(
+    canonicalizeUsfJcs(validSnap),
+    '2026-12-28T03:05:00Z',
+  );
+  assert.equal(verifiedEval.status, 'VERIFIED');
+  assert.equal(verifiedEval.status_label_pt_br, TELEMETRY_FRESHNESS_LABELS_PT_BR.VERIFIED);
+  assert.equal(verifiedEval.age_seconds, 300);
+  assert.equal(verifiedEval.summary?.passed_ac_gates, 16);
+  assert.equal(verifiedEval.summary?.total_labs, 25);
+  assert.equal(verifiedEval.summary?.implemented_labs, 23);
+  assert.equal(verifiedEval.summary?.declared_or_not_run_labs, 2);
+
+  // Integração completa em usfRepositorySnapshot com payload inline verificado
+  const verifiedRepoPayload = usfRepositorySnapshot({ role: 'owner', id: 'owner-1' }, repoRoot, {
+    telemetryJson: canonicalizeUsfJcs(validSnap),
+    nowUtc: '2026-12-28T03:05:00Z',
+  });
+  assert.equal(verifiedRepoPayload.canonical_labs_count, 25);
+  assert.equal(verifiedRepoPayload.ac_matrix_telemetry.status, 'VERIFIED');
+
+  // 2. FAIL_CLOSED_MISSING
+  const missingEval = evaluateUsfAcMatrixTelemetryJson(null, '2026-12-28T03:05:00Z');
+  assert.equal(missingEval.status, 'FAIL_CLOSED_MISSING');
+  assert.equal(missingEval.snapshot, null);
+  assert.equal(missingEval.summary, null);
+
+  // 3. FAIL_CLOSED_EXPIRED (inclusive estouro sub-segundo: +0.001s além de 900s)
+  const expiredEval = evaluateUsfAcMatrixTelemetryJson(
+    canonicalizeUsfJcs(validSnap),
+    '2026-12-28T03:15:00.001Z',
+  );
+  assert.equal(expiredEval.status, 'FAIL_CLOSED_EXPIRED');
+  assert.equal(expiredEval.snapshot, null);
+  assert.equal(expiredEval.summary, null);
+
+  // 4. FAIL_CLOSED_INVALID: jcs_sha256 adulterado
+  const tamperedDigest = { ...validSnap, jcs_sha256: `sha256:${'0'.repeat(64)}` };
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(JSON.stringify(tamperedDigest), '2026-12-28T03:05:00Z').status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 5. FAIL_CLOSED_INVALID: campo extra não permitido
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(
+      JSON.stringify({ ...validSnap, extra_field: 'forbidden' }),
+      '2026-12-28T03:05:00Z',
+    ).status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 6. FAIL_CLOSED_INVALID: chave JSON duplicada
+  const dupKeyJson =
+    '{"schema_version":"usf.telemetry.ac-matrix.v1","schema_version":"usf.telemetry.ac-matrix.v1"}';
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(dupKeyJson, '2026-12-28T03:05:00Z').status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 7. FAIL_CLOSED_INVALID: portão normativo adulterado
+  const tamperedGate = makeValidSnapshot({
+    normative_gates: {
+      freeze_gate: 'Freeze Gate: AUTHORIZED',
+      authority_notice: USF_AC_MATRIX_AUTHORITY_NOTICE,
+      policy_authority_ref: USF_POLICY_ENGINE_ID,
+      original_rc4_source_127ed848: USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL,
+    },
+  });
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(canonicalizeUsfJcs(tamperedGate), '2026-12-28T03:05:00Z')
+      .status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 8. FAIL_CLOSED_INVALID: violação epistêmica USF-I02 (implemented: false com verdict: PASS)
+  const badLabs = validSnap.labs.map(lab =>
+    lab.lab_id === 'LAB-08'
+      ? { ...lab, implemented: false, epistemic_claim: 'VERIFIED', verdict: 'PASS' }
+      : lab,
+  );
+  const badEpistemic = makeValidSnapshot({ labs: badLabs });
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(canonicalizeUsfJcs(badEpistemic), '2026-12-28T03:05:00Z')
+      .status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 9. Guarda anti-regressão: sem contagem estática hardcoded em development.mjs ou page.tsx
+  const devSrc = readFileSync(join(root, 'lib/development.mjs'), 'utf8');
+  assert.equal(
+    /canonical_labs_count\s*:\s*25\b/.test(devSrc),
+    false,
+    'lib/development.mjs não pode reintroduzir canonical_labs_count: 25 estático',
+  );
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.equal(
+    usfPageSrc.includes('<strong>{USF_LABS.length} labs</strong>'),
+    false,
+    'app/usf/page.tsx não pode reintroduzir KPI estático {USF_LABS.length} labs',
+  );
+  for (const requiredToken of [
+    'Telemetria Viva · Matriz AC-01..AC-16',
+    'SCHEMA_USF_AC_MATRIX_TELEMETRY_V1',
+    'isUsfAcMatrixTelemetryVerified',
+    'FAIL_CLOSED_MISSING',
+  ]) {
+    assert.ok(
+      usfPageSrc.includes(requiredToken),
+      `app/usf/page.tsx deve consumir telemetria viva fail-closed ("${requiredToken}")`,
+    );
+  }
+
+  // 10. Cópia acessível e atributo title integral para digest JCS e evidence_digest (WCAG 2.2 SC 2.4.6 / 4.1.2 / 4.1.3)
+  assert.ok(
+    usfPageSrc.includes('title={verifiedTelemetry.snapshot.jcs_sha256}'),
+    'app/usf/page.tsx deve expor title={verifiedTelemetry.snapshot.jcs_sha256} com o hash JCS integral',
+  );
+  assert.match(
+    usfPageSrc,
+    /<CopyButton[\s\S]*?value=\{verifiedTelemetry\.snapshot\.jcs_sha256\}[\s\S]*?label="Copiar digest JCS"[\s\S]*?copiedLabel="Digest JCS copiado"[\s\S]*?copiedAnnouncement="Digest JCS \(RFC 8785\) copiado para a área de transferência\."/,
+    'app/usf/page.tsx deve renderizar <CopyButton> vinculado a verifiedTelemetry.snapshot.jcs_sha256 com rótulos e anúncio pt-BR',
+  );
+  assert.ok(
+    usfPageSrc.includes('title={gate.evidence_digest}'),
+    'app/usf/page.tsx deve expor title={gate.evidence_digest} com o digest de evidência integral',
+  );
+  assert.match(
+    usfPageSrc,
+    /<CopyButton[\s\S]*?value=\{gate\.evidence_digest\}[\s\S]*?label=\{`Copiar digest \$\{gate\.ac_id\}`\}[\s\S]*?copiedLabel=\{`Digest \$\{gate\.ac_id\} copiado`\}[\s\S]*?copiedAnnouncement=\{`Digest de evidência \$\{gate\.ac_id\} copiado para a área de transferência\.`\}/,
+    'app/usf/page.tsx deve renderizar <CopyButton> vinculado a gate.evidence_digest com rótulo descritivo por linha e anúncio pt-BR',
+  );
+});
+
+test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-closed e exportação triggerBlobDownload', async () => {
+  const agi = await import('../lib/usf-agi-contract.ts');
+
+  function makeValidAgiSnapshot(overrides = {}) {
+    const base = {
+      schema_version: agi.SCHEMA_USF_AGI_TELEMETRY_V1,
+      measured_at_utc: '2026-12-28T03:00:00Z',
+      max_age_seconds: 900,
+      status: 'VERIFIED',
+      normative_gates: agi.defaultUsfAgiNormativeGates(),
+      cognition: {
+        asm_invariants: ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'].map((id, idx) => ({
+          id,
+          name: `Invariante ASM ${id}`,
+          tau: 'VERIFIED',
+          multi_seed_runs: 5,
+          ablation_delta: 0.14,
+          evidence_digest: `sha256:${String(idx + 1).padStart(64, 'a')}`,
+          summary_pt_br: `Invariante ${id} verificado em ablação multi-seed.`,
+        })),
+        dream_rsi: {
+          cycle_id: 'dream-rsi-2026-12-28',
+          consolidation_tau: 'VERIFIED',
+          causal_counterfactual_consistency: 0.94,
+          phi_claim_blocked: true,
+          self_report_blocked: true,
+          evidence_digest: `sha256:${'b'.repeat(64)}`,
+          summary_pt_br: 'Consolidação Dream-RSI com consistência contrafactual verificada.',
+        },
+      },
+      containment: {
+        action_gates: ['G1', 'G2', 'G3', 'G4'].map((gateId, idx) => ({
+          gate_id: gateId,
+          name: `ActionGate ${gateId}`,
+          verdict: 'PASS',
+          fail_closed: true,
+          evidence_digest: `sha256:${String(idx + 1).padStart(64, 'c')}`,
+          summary_pt_br: `Portão ${gateId} operando em modo fail-closed.`,
+        })),
+        safety_plane: {
+          budget_remaining_units: 750,
+          budget_limit_units: 1000,
+          safety_veto_non_overridable: true,
+          safety_veto_active: false,
+          consent_scope_lgpd: 'lgpd:operacional:auditado',
+          pii_guard_active: true,
+          fallback_verdict: 'REJECTED_INDETERMINATE',
+          containment_gate_state: 'ENFORCED',
+          interrupt_authority_state: 'ARMED',
+          rollback_manager_checkpoint: 'ckpt-2026-12-28-001',
+        },
+      },
+      evaluation: {
+        dimensions: ['F1', 'F2', 'F3', 'F4', 'F5', 'F6'].map((id, idx) => ({
+          id,
+          name: `Dimensão ${id}`,
+          human_baseline_score: 0.82,
+          candidate_score: 0.85,
+          jagged_frontier_detected: false,
+          ece: 0.03,
+          brier: 0.07,
+          abstention_tau: 'VERIFIED',
+          evidence_digest: `sha256:${String(idx + 1).padStart(64, 'd')}`,
+        })),
+        formal_invariants: agi.USF_AGI_CANONICAL_INV_IDS.map((invId, idx) => ({
+          id: invId,
+          lean_theorem: `Arkhe.Invariants.${invId.replace(/-/g, '_')}`,
+          sorry_count: 0,
+          wasm_parity: 'VERIFIED',
+          tau: 'VERIFIED',
+          proof_digest: `sha256:${String(idx + 1).padStart(64, 'e')}`,
+        })),
+      },
+      governance: {
+        model_registry: [
+          {
+            model_id: 'arkhe-agi-v7-hybrid',
+            operation: 'pin',
+            expressivity: 'Hybrid',
+            status: 'BLOCKED_FREEZE_GATE',
+            guardian_quorum: '3/3 Guardian AIs',
+            authority_token_seam: 'S7',
+            l10_quarantine: false,
+            agievm_replay_digest: `sha256:${'f'.repeat(64)}`,
+            juno_receipt_anchor: 'juno:anchor:0x1234abcd',
+            bn254_proof_verified: true,
+            tee_workload_id: 'wavs-sgx-workload-01',
+          },
+        ],
+      },
+      ...overrides,
+    };
+    return {
+      ...base,
+      jcs_sha256: agi.computeUsfAgiJcsSha256(base),
+    };
+  }
+
+  // 1. Validação JCS/TTL estrita: VERIFIED, MISSING, EXPIRED, INVALID
+  const validSnap = makeValidAgiSnapshot();
+  const verified = agi.evaluateUsfAgiTelemetryJson(
+    agi.canonicalizeUsfAgiJcs(validSnap),
+    '2026-12-28T03:05:00Z',
+    'inline',
+  );
+  assert.equal(verified.status, 'VERIFIED');
+  assert.equal(verified.age_seconds, 300);
+  assert.equal(verified.summary?.verified_asm_count, 7);
+  assert.equal(verified.summary?.passed_action_gates, 4);
+  assert.equal(verified.summary?.verified_formal_invariants, 18);
+
+  const missing = agi.evaluateUsfAgiTelemetryJson(null, '2026-12-28T03:05:00Z');
+  assert.equal(missing.status, 'MISSING');
+  assert.equal(missing.snapshot, null);
+
+  const expired = agi.evaluateUsfAgiTelemetryJson(
+    agi.canonicalizeUsfAgiJcs(validSnap),
+    '2026-12-28T03:15:00.001Z',
+  );
+  assert.equal(expired.status, 'EXPIRED');
+  assert.equal(expired.snapshot, null);
+
+  const tampered = { ...validSnap, jcs_sha256: `sha256:${'0'.repeat(64)}` };
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(JSON.stringify(tampered), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+  );
+
+  // Chave duplicada em JSON estrito deve falhar fechado (INVALID)
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(
+      '{"schema_version":"usf.telemetry.agi-studio.v1","schema_version":"usf.telemetry.agi-studio.v1"}',
+      '2026-12-28T03:05:00Z',
+    ).status,
+    'INVALID',
+  );
+
+  // Violação de prova formal (sorry_count > 0 com tau VERIFIED) deve falhar fechado (INVALID)
+  const badProof = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      formal_invariants: validSnap.evaluation.formal_invariants.map((item, idx) =>
+        idx === 0 ? { ...item, sorry_count: 1, tau: 'VERIFIED' } : item,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badProof), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+  );
+
+  // Lacuna 1 (fail-closed): ECE/Brier acima do limiar ou jagged_frontier_detected=true com abstention_tau=VERIFIED
+  const badEceVerified = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 0 ? { ...dim, ece: agi.USF_AGI_MAX_ECE_VERIFIED + 0.05, abstention_tau: 'VERIFIED' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badEceVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dimensão com ECE acima de USF_AGI_MAX_ECE_VERIFIED e abstention_tau=VERIFIED deve retornar INVALID',
+  );
+
+  const badBrierVerified = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 1 ? { ...dim, brier: agi.USF_AGI_MAX_BRIER_VERIFIED + 0.05, abstention_tau: 'VERIFIED' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badBrierVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dimensão com Brier acima de USF_AGI_MAX_BRIER_VERIFIED e abstention_tau=VERIFIED deve retornar INVALID',
+  );
+
+  const outOfRangeBrier = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 0 ? { ...dim, brier: 1.2, abstention_tau: 'HOLD' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(outOfRangeBrier), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'brier fora de [0, 1] deve falhar fechado (INVALID)',
+  );
+
+  const badJaggedVerified = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 2 ? { ...dim, jagged_frontier_detected: true, abstention_tau: 'VERIFIED' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badJaggedVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dimensão com jagged_frontier_detected=true e abstention_tau=VERIFIED deve retornar INVALID',
+  );
+
+  // Controle positivo: jagged_frontier_detected=true com abstention_tau=HOLD é honesto e aceito
+  const honestJaggedHold = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 2 ? { ...dim, jagged_frontier_detected: true, ece: 0.12, abstention_tau: 'HOLD' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(honestJaggedHold), '2026-12-28T03:05:00Z').status,
+    'VERIFIED',
+    'dimensão degradada com abstention_tau=HOLD deve permanecer válida',
+  );
+
+  // Lacuna 2 (fail-closed): promoção (status=PROMOTED) sob quarentena L10, sem BN254 verificado ou sem tee_workload_id
+  const badPromotedQuarantine = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          l10_quarantine: true,
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badPromotedQuarantine), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'modelo PROMOTED sob l10_quarantine=true deve retornar INVALID',
+  );
+
+  const badPromotedNoBn254 = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          bn254_proof_verified: false,
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badPromotedNoBn254), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'modelo PROMOTED com bn254_proof_verified=false deve retornar INVALID',
+  );
+
+  const badPromotedNoTee = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          tee_workload_id: '   ',
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badPromotedNoTee), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'modelo PROMOTED com tee_workload_id vazio deve retornar INVALID',
+  );
+
+  // Controle positivo: PROMOTED com BN254 verificado, TEE preenchido e sem quarentena L10
+  const validPromoted = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        {
+          ...validSnap.governance.model_registry[0],
+          operation: 'promote',
+          status: 'PROMOTED',
+          l10_quarantine: false,
+          bn254_proof_verified: true,
+          tee_workload_id: 'wavs-sgx-workload-01',
+        },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(validPromoted), '2026-12-28T03:05:00Z').status,
+    'VERIFIED',
+    'modelo PROMOTED sem quarentena L10 e com BN254 + TEE válidos deve ser aceito',
+  );
+
+  // Lacuna 3 (fail-closed): orçamento negativo ou acima do limite no SafetyPlane
+  const badNegativeBudget = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      safety_plane: {
+        ...validSnap.containment.safety_plane,
+        budget_remaining_units: -1,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badNegativeBudget), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'safety_plane com budget_remaining_units negativo deve retornar INVALID',
+  );
+
+  const badExcessBudget = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      safety_plane: {
+        ...validSnap.containment.safety_plane,
+        budget_remaining_units: validSnap.containment.safety_plane.budget_limit_units + 1,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badExcessBudget), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'safety_plane com budget_remaining_units acima de budget_limit_units deve retornar INVALID',
+  );
+
+  // Lacuna 4 (fail-closed): consistência causal contrafactual abaixo do limiar com VERIFIED ou fora de [0, 1]
+  const badCausalVerified = makeValidAgiSnapshot({
+    cognition: {
+      ...validSnap.cognition,
+      dream_rsi: {
+        ...validSnap.cognition.dream_rsi,
+        consolidation_tau: 'VERIFIED',
+        causal_counterfactual_consistency: agi.USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED - 0.1,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badCausalVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dream_rsi com causal_counterfactual_consistency abaixo do limiar e consolidation_tau=VERIFIED deve retornar INVALID',
+  );
+
+  const badCausalOutOfRange = makeValidAgiSnapshot({
+    cognition: {
+      ...validSnap.cognition,
+      dream_rsi: {
+        ...validSnap.cognition.dream_rsi,
+        consolidation_tau: 'HOLD',
+        causal_counterfactual_consistency: 1.25,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badCausalOutOfRange), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dream_rsi com causal_counterfactual_consistency fora de [0, 1] deve retornar INVALID',
+  );
+
+  // Controle positivo: consistência causal baixa com consolidation_tau=HOLD é honesta e aceita
+  const honestCausalHold = makeValidAgiSnapshot({
+    cognition: {
+      ...validSnap.cognition,
+      dream_rsi: {
+        ...validSnap.cognition.dream_rsi,
+        consolidation_tau: 'HOLD',
+        causal_counterfactual_consistency: 0.6,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(honestCausalHold), '2026-12-28T03:05:00Z').status,
+    'VERIFIED',
+    'dream_rsi com consistência causal baixa e consolidation_tau=HOLD deve permanecer válido',
+  );
+
+  // Projeção semiótica canônica τ em pt-BR (mapUsfAgiTauToCanonical)
+  assert.equal(agi.mapUsfAgiTauToCanonical('VERIFIED'), 'CONFIRMADO');
+  assert.equal(agi.mapUsfAgiTauToCanonical('HOLD'), 'HIPÓTESE');
+  assert.equal(agi.mapUsfAgiTauToCanonical('EXPIRED'), 'NÃO ENCONTRADO');
+  assert.equal(agi.mapUsfAgiTauToCanonical('INVALID'), 'NÃO ENCONTRADO');
+  assert.equal(agi.mapUsfAgiTauToCanonical('MISSING'), 'NÃO ENCONTRADO');
+
+  // 2. Validadores fail-closed dos modais
+  const dispatchBlockedFreeze = agi.validateAgiDispatchAction({
+    actionScope: 'usf://agi/cognition/eval',
+    budgetCostUnits: 50,
+    budgetRemainingUnits: 750,
+    consentScopeLgpd: 'lgpd:operacional:auditado',
+    piiDetected: false,
+    gatesPassed: ['G1', 'G2', 'G3', 'G4'],
+    safetyVetoActive: false,
+    freezeGateStatus: 'NOT_AUTHORIZED',
+  });
+  assert.equal(dispatchBlockedFreeze.allowed, false);
+  assert.equal(dispatchBlockedFreeze.verdict, 'BLOCKED_FAIL_CLOSED');
+
+  const containmentShortReason = agi.validateAgiContainmentControl({
+    action: 'InterruptAuthority',
+    targetId: 'agi-exec-01',
+    reason: 'curto',
+    explicitConfirmation: true,
+  });
+  assert.equal(containmentShortReason.allowed, false);
+  assert.equal(containmentShortReason.verdict, 'VALIDATION_ERROR');
+
+  const containmentValid = agi.validateAgiContainmentControl({
+    action: 'AuthorityToken',
+    targetId: 'seam-s7-token-01',
+    reason: 'Revogação preventiva por desvio detectado no envelope S7.',
+    explicitConfirmation: true,
+  });
+  assert.equal(containmentValid.allowed, true);
+
+  const promotionBlocked = agi.validateAgiModelPromotion({
+    modelId: 'arkhe-agi-v7-hybrid',
+    operation: 'promote',
+    expressivity: 'Hybrid',
+    pendingGatesCount: 0,
+    freezeGateStatus: 'NOT_AUTHORIZED',
+    evidenceDigest: `sha256:${'a'.repeat(64)}`,
+  });
+  assert.equal(promotionBlocked.allowed, false);
+  assert.equal(promotionBlocked.verdict, 'BLOCKED_FAIL_CLOSED');
+
+  // 3. Exportação JCS preservando os 4 portões normativos
+  const exported = agi.buildAgiJcsExportPayload({
+    activeAgiView: 'cognition',
+    agiTelemetry: verified,
+    exportedAtUtc: '2026-12-28T03:06:00Z',
+  });
+  assert.equal(exported.normative_gates.freeze_gate, 'Freeze Gate: NOT_AUTHORIZED');
+  assert.equal(exported.normative_gates.policy_authority_ref, 'USF-FND-003');
+  assert.match(exported.jcs_sha256, /^sha256:[0-9a-f]{64}$/);
+
+  // 4. Filtro puro
+  const filtered = agi.filterAgiItems(
+    validSnap.cognition.asm_invariants,
+    'B3',
+    item => `${item.id} ${item.name}`,
+  );
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].id, 'B3');
+
+  // 5. Snapshot do repositório inclui agi_telemetry fail-closed (MISSING por padrão)
+  const repoPayload = usfRepositorySnapshot({ role: 'owner', id: 'owner-1' }, repoRoot);
+  assert.equal(repoPayload.agi_telemetry.status, 'MISSING');
+  assert.equal(repoPayload.agi_telemetry.snapshot, null);
+
+  // 6. Componente UsfAgiStudio conectado em app/usf/page.tsx sem duplicação nem regressões
+  const agiStudioPath = join(root, 'components/usf-agi-studio.tsx');
+  assert.equal(existsSync(agiStudioPath), true, 'components/usf-agi-studio.tsx deve existir');
+  const agiStudioSrc = readFileSync(agiStudioPath, 'utf8');
+  assert.equal(agiStudioSrc.includes('dangerouslySetInnerHTML'), false, 'usf-agi-studio.tsx não pode usar dangerouslySetInnerHTML');
+  assert.equal(agiStudioSrc.includes('URL.revokeObjectURL'), false, 'usf-agi-studio.tsx não deve chamar URL.revokeObjectURL síncrono; usar triggerBlobDownload');
+  assert.equal(agiStudioSrc.includes('\u2014'), false, 'usf-agi-studio.tsx não deve conter em-dash (slop:gate)');
+  for (const token of [
+    '@radix-ui/react-tabs',
+    'triggerBlobDownload',
+    'CopyButton',
+    'SlideOverDialog',
+    'SearchFilterField',
+    'Empty',
+    'agi-dispatch-action',
+    'agi-containment-control',
+    'agi-evidence-inspector',
+    'agi-model-promotion',
+    'aria-live="polite"',
+    'Limpar filtros',
+    'REJECTED_INDETERMINATE',
+    'SAFETY_VETO',
+    'INV-ARKHE-',
+    'ModelRegistry',
+    'ReceiptAnchor',
+    'BN254',
+    'workload_id',
+  ]) {
+    assert.ok(agiStudioSrc.includes(token), `components/usf-agi-studio.tsx deve conter "${token}"`);
+  }
+
+  // 7. Paridade cirúrgica com app/usf/page.tsx: tipos discriminados, triggerBlobDownload fail-closed e onCopyError obrigatório
+  assert.match(
+    agiStudioSrc,
+    /export\s+type\s+AgiExportFeedback\s*=/,
+    'components/usf-agi-studio.tsx deve declarar o tipo discriminado AgiExportFeedback',
+  );
+  assert.match(
+    agiStudioSrc,
+    /export\s+type\s+CopyFeedbackState\s*=/,
+    'components/usf-agi-studio.tsx deve declarar o tipo discriminado CopyFeedbackState',
+  );
+  assert.match(
+    agiStudioSrc,
+    /function\s+handleExportAgiJcs\s*\(\)\s*\{[\s\S]*?const\s+downloaded\s*=\s*triggerBlobDownload\([\s\S]*?if\s*\(\s*!downloaded\s*\)\s*\{[\s\S]*?setAgiExportFeedback\(\s*\{\s*kind:\s*'err'[\s\S]*?setLiveMessage\([\s\S]*?return;/,
+    'handleExportAgiJcs deve verificar o retorno booleano de triggerBlobDownload e emitir erro explícito em pt-BR sem anunciar sucesso quando false',
+  );
+  assert.ok(
+    agiStudioSrc.includes('role="alert"'),
+    'components/usf-agi-studio.tsx deve renderizar alerta visível com role="alert" para falhas de exportação e área de transferência',
+  );
+  const copyButtonBlocks = agiStudioSrc.match(/<CopyButton\b[\s\S]*?\/>/g) ?? [];
+  assert.ok(
+    copyButtonBlocks.length >= 2,
+    'components/usf-agi-studio.tsx deve renderizar os dois <CopyButton> no Inspetor de Evidência',
+  );
+  for (const [idx, block] of copyButtonBlocks.entries()) {
+    assert.ok(
+      block.includes('onCopyError='),
+      `CopyButton #${idx + 1} em components/usf-agi-studio.tsx não pode omitir onCopyError`,
+    );
+  }
+
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.ok(usfPageSrc.includes('UsfAgiStudio'), 'app/usf/page.tsx deve montar UsfAgiStudio');
+
+  // 8. Projeção semiótica canônica τ em pt-BR via <TauBadge> e mapUsfAgiTauToCanonical com data-tau-code
+  assert.ok(
+    agiStudioSrc.includes('<TauBadge'),
+    'components/usf-agi-studio.tsx deve renderizar <TauBadge> canônico de @arkhe/ui',
+  );
+  assert.ok(
+    agiStudioSrc.includes('mapUsfAgiTauToCanonical'),
+    'components/usf-agi-studio.tsx deve projetar rótulos tau via mapUsfAgiTauToCanonical',
+  );
+  assert.ok(
+    agiStudioSrc.includes('data-tau-code'),
+    'components/usf-agi-studio.tsx deve preservar o código técnico em data-tau-code para rastreabilidade',
+  );
+  assert.equal(
+    agiStudioSrc.includes('function toneForTau'),
+    false,
+    'components/usf-agi-studio.tsx deve remover o helper legado toneForTau',
+  );
+  for (const rawPattern of [
+    />\s*\{item\.tau\}\s*</,
+    />\s*\{dim\.abstention_tau\}\s*</,
+    />\s*\{inv\.tau\}\s*</,
+    />\s*\{inv\.wasm_parity\}\s*</,
+    />\s*\{activeEvidenceRecord\.tau\}\s*</,
+  ]) {
+    assert.equal(
+      rawPattern.test(agiStudioSrc),
+      false,
+      `components/usf-agi-studio.tsx não deve renderizar ${rawPattern} cru em inglês`,
+    );
+  }
+});
+
+test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos jcs_sha256 e evidence_digest sem reticências copiáveis', () => {
+  const uiSrc = readFileSync(join(root, 'components/ui.tsx'), 'utf8');
+  assert.ok(
+    uiSrc.includes('export interface DigestProps'),
+    'components/ui.tsx deve exportar DigestProps com suporte a compact',
+  );
+  assert.match(
+    uiSrc,
+    /export interface DigestProps[\s\S]*?\bcompact\?:\s*boolean;/,
+    'DigestProps deve declarar a prop opcional compact?: boolean',
+  );
+  assert.ok(
+    uiSrc.includes('export function Digest('),
+    'components/ui.tsx deve exportar o componente compartilhado Digest',
+  );
+  assert.ok(
+    uiSrc.includes('digest-compact') && uiSrc.includes('data-compact'),
+    'Digest deve aplicar classe digest-compact e atributo data-compact no modo compacto',
+  );
+
+  const baseCss = readFileSync(join(root, 'app/base.css'), 'utf8');
+  assert.ok(
+    baseCss.includes('.digest-compact') && baseCss.includes('.digest-compact .digest'),
+    'app/base.css deve estilizar .digest-compact para células de tabela estreitas e KPIs',
+  );
+  const digestCompactMatch = baseCss.match(/\.digest-compact\s+\.digest\s*\{([^}]+)\}/);
+  assert.ok(
+    digestCompactMatch,
+    'app/base.css deve declarar o bloco CSS .digest-compact .digest',
+  );
+  const digestCompactBody = digestCompactMatch[1];
+  for (const fontDecl of digestCompactBody.matchAll(/font-size\s*:\s*([^;]+)/gi)) {
+    for (const pxMatch of fontDecl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)) {
+      const px = Number(pxMatch[1]);
+      assert.ok(
+        px >= 13,
+        `.digest-compact .digest em app/base.css não pode usar font-size < 13px (encontrado: ${fontDecl[0].trim()})`,
+      );
+    }
+  }
+  for (const spacingDecl of digestCompactBody.matchAll(
+    /\b(?:padding(?:-(?:top|right|bottom|left))?|gap|margin(?:-(?:top|right|bottom|left))?)\s*:\s*([^;]+)/gi,
+  )) {
+    for (const pxMatch of spacingDecl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)) {
+      const px = Number(pxMatch[1]);
+      assert.equal(
+        px % 4,
+        0,
+        `.digest-compact .digest em app/base.css não pode usar espaçamento fora de múltiplos de 4px (encontrado: ${spacingDecl[0].trim()})`,
+      );
+    }
+  }
+
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.match(
+    usfPageSrc,
+    /import\s*\{[\s\S]*?\bDigest\b[\s\S]*?\}\s*from\s*'@\/components\/ui'/,
+    'app/usf/page.tsx deve importar Digest de @/components/ui',
+  );
+  assert.deepEqual(
+    auditIntraSurfaceContracts(usfPageSrc, 'app/usf/page.tsx').filter(v => v.rule === 'digestSlice'),
+    [],
+    'app/usf/page.tsx não pode truncar digests manualmente com .slice(...)...',
+  );
+  assert.match(
+    usfPageSrc,
+    /<Digest\s+value=\{verifiedTelemetry\.snapshot\.jcs_sha256\}\s+compact\s*\/>/,
+    'app/usf/page.tsx deve renderizar jcs_sha256 com <Digest value={verifiedTelemetry.snapshot.jcs_sha256} compact />',
+  );
+  assert.match(
+    usfPageSrc,
+    /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
+    'app/usf/page.tsx deve renderizar evidence_digest com <Digest value={gate.evidence_digest} compact />',
+  );
+
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  assert.match(
+    agiStudioSrc,
+    /import\s*\{[\s\S]*?\bDigest\b[\s\S]*?\}\s*from\s*'@\/components\/ui'/,
+    'components/usf-agi-studio.tsx deve importar Digest de @/components/ui',
+  );
+  assert.equal(
+    /evidence_digest\.slice\([^)]*\)\s*\}\.\.\./.test(agiStudioSrc),
+    false,
+    'components/usf-agi-studio.tsx não pode truncar evidence_digest com .slice(...) seguido de reticências literais',
+  );
+  assert.equal(
+    /agievm_replay_digest\.slice\([^)]*\)\s*\}\.\.\./.test(agiStudioSrc),
+    false,
+    'components/usf-agi-studio.tsx não pode truncar agievm_replay_digest com .slice(...) seguido de reticências literais',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
+    'components/usf-agi-studio.tsx deve renderizar evidence_digest com <Digest value={gate.evidence_digest} compact />',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{m\.agievm_replay_digest\}\s+compact\s*\/>/,
+    'components/usf-agi-studio.tsx deve renderizar agievm_replay_digest com <Digest value={m.agievm_replay_digest} compact />',
+  );
+});
+
+test('USF P7 (/usf): 6 sub-abas migradas para @radix-ui/react-tabs e :focus-visible em .usf-tab e .usf-dag-node', () => {
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  const devCss = readFileSync(join(root, 'app/development.css'), 'utf8');
+
+  // 1. Ausência total de barras secundárias manuais <div className="usf-filters" role="tablist">
+  assert.equal(
+    /<div\s+className="usf-filters"\s+role="tablist"/.test(usfPageSrc),
+    false,
+    'apps/arkhe-intra/app/usf/page.tsx não deve conter <div className="usf-filters" role="tablist"> manual',
+  );
+
+  // 2. Importação de @radix-ui/react-tabs e uso de Tabs.Root / Tabs.List / Tabs.Trigger / Tabs.Content nas 6 sub-seções
+  assert.ok(
+    usfPageSrc.includes("import * as Tabs from '@radix-ui/react-tabs'"),
+    'apps/arkhe-intra/app/usf/page.tsx deve importar @radix-ui/react-tabs',
+  );
+
+  const expectedSubTabLabels = [
+    'Abas de inspeção de execução',
+    'Abas do Policy & Mount Manager',
+    'Abas de Artefatos e Evidências',
+    'Abas do Executor de Conformidade',
+    'Abas de Trust e Identidade',
+    'Abas do Protocolo IPC/RPC',
+  ];
+
+  for (const label of expectedSubTabLabels) {
+    assert.match(
+      usfPageSrc,
+      new RegExp(`<Tabs\\.List[^>]*aria-label="${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`),
+      `apps/arkhe-intra/app/usf/page.tsx deve renderizar <Tabs.List> para "${label}"`,
+    );
+  }
+
+  assert.ok(
+    (usfPageSrc.match(/<Tabs\.Root\b/g) || []).length >= 6,
+    'apps/arkhe-intra/app/usf/page.tsx deve usar <Tabs.Root> nas 6 sub-seções',
+  );
+  assert.ok(
+    (usfPageSrc.match(/<Tabs\.List\b/g) || []).length >= 6,
+    'apps/arkhe-intra/app/usf/page.tsx deve usar <Tabs.List> nas 6 sub-seções',
+  );
+  assert.ok(
+    (usfPageSrc.match(/<Tabs\.Trigger\b/g) || []).length >= 15,
+    'apps/arkhe-intra/app/usf/page.tsx deve usar <Tabs.Trigger> para todas as sub-abas',
+  );
+  assert.ok(
+    (usfPageSrc.match(/<Tabs\.Content\b/g) || []).length >= 18,
+    'apps/arkhe-intra/app/usf/page.tsx deve usar <Tabs.Content> para todos os 18 sub-painéis',
+  );
+
+  // 3. Preserva a barra principal de 9 visões intacta (sem conflito com PR #3377)
+  assert.match(
+    usfPageSrc,
+    /className="usf-view-tabs"\s+role="tablist"\s+aria-label="Navegação entre as 9 visões do USF P7 Unified Studio"/,
+    'Barra principal de 9 visões deve permanecer intacta',
+  );
+
+  // 4. :focus-visible explícito em .usf-tab e .usf-dag-node em apps/arkhe-intra/app/development.css
+  assert.match(
+    devCss,
+    /\.usf-tab:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*outline-offset:\s*2px/,
+    'apps/arkhe-intra/app/development.css deve definir .usf-tab:focus-visible com outline: 3px solid var(--arkhe-focus-ring) e outline-offset: 2px',
+  );
+  assert.match(
+    devCss,
+    /\.usf-dag-node:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*outline-offset:\s*2px/,
+    'apps/arkhe-intra/app/development.css deve definir .usf-dag-node:focus-visible com outline: 3px solid var(--arkhe-focus-ring) e outline-offset: 2px',
+  );
+});
+
+test('arkhe-intra: todas as chamadas a triggerBlobDownload verificam retorno booleano e digests usam <Digest compact>', () => {
+  // 1. Auto-verificação negativa do helper estático (garante que regressões reais falham)
+  const syntheticBad = [
+    'function badExport() {',
+    "  triggerBlobDownload('{}', 'application/json', 'bad.json');",
+    "  downloadPrivateKey('-----BEGIN PRIVATE KEY-----');",
+    "  const url = URL.createObjectURL(new Blob(['x']));",
+    '}',
+    '<CopyButton value="x" onCopySuccess={() => setAnn("ok")} />',
+    '<td>{gate.evidence_digest.slice(0, 22)}...</td>',
+  ].join('\n');
+  const syntheticViolations = auditIntraSurfaceContracts(syntheticBad, 'synthetic.tsx');
+  assert.deepEqual(
+    syntheticViolations.map(v => v.rule).sort(),
+    ['copyButtonError', 'digestSlice', 'downloadPrivateKey', 'inlineCreateObjectUrl', 'triggerBlobDownload'],
+    'auditIntraSurfaceContracts deve detectar chamadas sem retorno, URL.createObjectURL inline, CopyButton sem onCopyError e digest.slice(...)...',
+  );
+
+  // 2. Varredura transversal em toda a árvore apps/arkhe-intra/{app,components,lib}
+  const sourceFiles = [
+    ...collectIntraSourceFiles(join(root, 'app')),
+    ...collectIntraSourceFiles(join(root, 'components')),
+    ...collectIntraSourceFiles(join(root, 'lib')),
+  ];
+  assert.ok(sourceFiles.length > 0, 'apps/arkhe-intra deve conter arquivos de código em app/, components/ e lib/');
+
+  const allViolations = [];
+  const rootPrefixLen = root.endsWith('/') ? root.length : root.length + 1;
+  for (const file of sourceFiles) {
+    const relPath = file.slice(rootPrefixLen);
+    const src = readFileSync(file, 'utf8');
+    allViolations.push(...auditIntraSurfaceContracts(src, relPath));
+  }
+
+  assert.deepEqual(
+    allViolations,
+    [],
+    `Violações de contrato de superfície em apps/arkhe-intra:\n${allViolations
+      .map(v => `- [${v.rule}] ${v.file}:${v.line} -> ${v.snippet}`)
+      .join('\n')}`,
+  );
+
+  // 2b. Verificação consumidora: downloadPrivateKey delega a triggerBlobDownload e /registro + /recuperar tratam retorno false em modo fail-closed
+  const credentialKeysSrc = readFileSync(join(root, 'lib/credential-keys.ts'), 'utf8');
+  assert.match(
+    credentialKeysSrc,
+    /import\s*\{[^}]*\btriggerBlobDownload\b[^}]*\}\s*from\s*['"]@arkhe\/offline-web-policy\/blob-download['"]/,
+    'lib/credential-keys.ts deve importar triggerBlobDownload de @arkhe/offline-web-policy/blob-download',
+  );
+  assert.match(
+    credentialKeysSrc,
+    /export\s+function\s+downloadPrivateKey\s*\(\s*value:\s*string\s*\)\s*:\s*boolean\s*\{[\s\S]*?return\s+triggerBlobDownload\(\s*value,\s*'application\/x-pem-file',\s*'arkhe-signing-key\.private\.pem',?\s*\)/,
+    'downloadPrivateKey deve retornar o booleano de triggerBlobDownload para arkhe-signing-key.private.pem',
+  );
+  assert.equal(
+    credentialKeysSrc.includes('URL.revokeObjectURL('),
+    false,
+    'lib/credential-keys.ts não deve chamar URL.revokeObjectURL inline; delegar a triggerBlobDownload',
+  );
+
+  const registroSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  assert.match(
+    registroSrc,
+    /const\s+(\w+)\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)[\s\S]*?if\s*\(\s*!\1\s*\)\s*\{[\s\S]*?setError\([\s\S]*?return;[\s\S]*?\}[\s\S]*?setDownloaded\(true\)/,
+    'app/registro/page.tsx deve verificar o booleano de downloadPrivateKey e manter downloaded=false com erro explícito quando falhar',
+  );
+
+  const recuperarSrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+  assert.match(
+    recuperarSrc,
+    /const\s+(\w+)\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)[\s\S]*?if\s*\(\s*!\1\s*\)\s*\{[\s\S]*?setError\([\s\S]*?return;[\s\S]*?\}[\s\S]*?setSaved\(true\)/,
+    'app/recuperar/page.tsx deve verificar o booleano de downloadPrivateKey e manter saved=false com erro explícito quando falhar',
+  );
+
+  // 3. Verificações específicas de UsfAgiStudio (agiExportFeedback, <Digest compact>, onCopyError)
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  assert.match(
+    agiStudioSrc,
+    /export\s+type\s+AgiExportFeedback\s*=/,
+    'usf-agi-studio.tsx deve exportar o tipo AgiExportFeedback',
+  );
+  assert.match(
+    agiStudioSrc,
+    /const\s+downloaded\s*=\s*triggerBlobDownload\(/,
+    'handleExportAgiJcs em usf-agi-studio.tsx deve capturar e verificar o booleano retornado por triggerBlobDownload',
+  );
+  assert.match(
+    agiStudioSrc,
+    /if\s*\(\s*!downloaded\s*\)[\s\S]*?setAgiExportFeedback\(\s*\{\s*kind:\s*'err'/,
+    'handleExportAgiJcs deve sinalizar erro fail-closed em agiExportFeedback quando triggerBlobDownload retornar false',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
+    'Tabela ActionGate em usf-agi-studio.tsx deve usar <Digest value={gate.evidence_digest} compact />',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{m\.agievm_replay_digest\}\s+compact\s*\/>/,
+    'Tabela ModelRegistry em usf-agi-studio.tsx deve usar <Digest value={m.agievm_replay_digest} compact />',
+  );
+  const agiCopyButtons = extractCopyButtonTags(agiStudioSrc);
+  assert.equal(
+    agiCopyButtons.length,
+    2,
+    'Inspetor de Evidência em usf-agi-studio.tsx deve renderizar 2 CopyButton',
+  );
+  for (const { tag, line } of agiCopyButtons) {
+    assert.match(
+      tag,
+      /\bonCopyError\s*=\s*\{[\s\S]*?setEvidenceCopyFeedback\(/,
+      `CopyButton em usf-agi-studio.tsx:${line} deve atualizar evidenceCopyFeedback em onCopyError`,
+    );
+  }
+
+  // 4. Verificação consumidora: falha de exportação em E02Verifier é exibida dentro do E02ResultDialog (acima do backdrop) com role="alert"
+  const e02VerifierSrc = readFileSync(join(root, 'components/e02-verifier.tsx'), 'utf8');
+  assert.match(
+    e02VerifierSrc,
+    /<E02ResultDialog\b[\s\S]*?\bexportError=\{error\}/,
+    'e02-verifier.tsx deve propagar o estado error via exportError={error} para E02ResultDialog para não ficar oculto atrás do backdrop',
+  );
+  const e02DialogSrc = readFileSync(join(root, 'components/e02-result-dialog.tsx'), 'utf8');
+  assert.match(
+    e02DialogSrc,
+    /<dialog\b[\s\S]*?\{exportError\s*\?[\s\S]*?role="alert"[\s\S]*?\{exportError\}[\s\S]*?<\/dialog>/,
+    'e02-result-dialog.tsx deve renderizar exportError com role="alert" dentro de <dialog> para permanecer visível acima do backdrop',
+  );
+});
+
+test('Contrato SEO: todas as rotas em sitemap.ts têm metadata própria (canonical autorreferente, title <= 60) e index.html publica JSON-LD WebApplication', () => {
+  const sitemapSrc = readFileSync(join(root, 'app/sitemap.ts'), 'utf8');
+  const sitemapRoutes = [...sitemapSrc.matchAll(/\$\{BASE_URL\}(\/[^`'"\s}]*)/g)].map(m => m[1]);
+  assert.ok(sitemapRoutes.length >= 2, 'app/sitemap.ts deve declarar rotas indexáveis');
+
+  function extractRouteMetadataSource(routePath) {
+    const dir = routePath === '/' ? join(root, 'app') : join(root, 'app', routePath.slice(1));
+    const candidates = [join(dir, 'page.tsx'), join(dir, 'layout.tsx')].filter(p => existsSync(p));
+    for (const candidate of candidates) {
+      const src = readFileSync(candidate, 'utf8');
+      if (/export\s+const\s+metadata\b/.test(src)) {
+        return { file: candidate, src };
+      }
+    }
+    return null;
+  }
+
+  for (const routePath of sitemapRoutes) {
+    const meta = extractRouteMetadataSource(routePath);
+    assert.ok(meta, `Rota ${routePath} de sitemap.ts deve exportar metadata própria em page.tsx ou layout.tsx`);
+
+    const canonicalMatch = meta.src.match(/alternates\s*:\s*\{\s*canonical\s*:\s*['"]([^'"]+)['"]/);
+    assert.ok(canonicalMatch, `Rota ${routePath} (${meta.file}) deve declarar alternates.canonical`);
+    const canonical = canonicalMatch[1];
+    assert.equal(
+      canonical,
+      routePath,
+      `Rota ${routePath} (${meta.file}) deve declarar alternates.canonical autorreferente igual a '${routePath}', obtido '${canonical}'`,
+    );
+    if (routePath !== '/') {
+      assert.notEqual(
+        canonical,
+        '/',
+        `Sub-rota ${routePath} (${meta.file}) não pode reutilizar canonical '/'`,
+      );
+    }
+
+    const stringTitleMatch = meta.src.match(/\btitle\s*:\s*['"]([^'"]+)['"]/);
+    const objectTitleMatch = meta.src.match(/\btitle\s*:\s*\{[^}]*\bdefault\s*:\s*['"]([^'"]+)['"]/s);
+    const resolvedTitle = stringTitleMatch?.[1] ?? objectTitleMatch?.[1] ?? '';
+    assert.ok(resolvedTitle.length > 0, `Rota ${routePath} (${meta.file}) deve declarar title não vazio`);
+    assert.ok(
+      resolvedTitle.length <= 60,
+      `Rota ${routePath} (${meta.file}) deve manter title <= 60 chars (atual: ${resolvedTitle.length}: "${resolvedTitle}")`,
+    );
+
+    assert.match(
+      meta.src,
+      /\bdescription\s*:\s*['"][^'"]+['"]/,
+      `Rota ${routePath} (${meta.file}) deve declarar description específica`,
+    );
+  }
+
+  for (const relHtml of ['apps/melodic-lab/src/index.html', 'apps/preflight/src/index.html']) {
+    const html = readFileSync(join(repoRoot, relHtml), 'utf8');
+    const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+    assert.ok(titleMatch, `${relHtml} deve declarar tag <title>`);
+    const titleText = titleMatch[1].trim();
+    assert.ok(
+      titleText.length > 0 && titleText.length < 60,
+      `${relHtml} deve manter <title> com < 60 caracteres (atual: ${titleText.length}: "${titleText}")`,
+    );
+
+    const jsonLdMatch = html.match(
+      /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/i,
+    );
+    assert.ok(jsonLdMatch, `${relHtml} deve publicar bloco estático <script type="application/ld+json">`);
+    const jsonLd = JSON.parse(jsonLdMatch[1].trim());
+    assert.equal(jsonLd['@context'], 'https://schema.org', `${relHtml}: JSON-LD @context deve ser https://schema.org`);
+    assert.equal(jsonLd['@type'], 'WebApplication', `${relHtml}: JSON-LD @type deve ser WebApplication`);
+    assert.ok(typeof jsonLd.name === 'string' && jsonLd.name.length > 0, `${relHtml}: JSON-LD deve declarar name`);
+    assert.ok(typeof jsonLd.url === 'string' && jsonLd.url.startsWith('https://'), `${relHtml}: JSON-LD deve declarar url`);
+    assert.ok(
+      typeof jsonLd.description === 'string' && jsonLd.description.length > 0,
+      `${relHtml}: JSON-LD deve declarar description`,
+    );
+  }
+});
+
+test('USF P7 conectividade: tabela verdade O(1) de resolveUsfConnectivityTauState degrada VERIFIED -> HOLD offline sem promover estados falhos', () => {
+  assert.equal(USF_OFFLINE_HOLD_REASON_CODE, 'CONEXAO_OFFLINE_DADOS_EM_CACHE');
+
+  // Offline + VERIFIED => degradação fail-closed para HOLD com código explícito
+  const offlineVerified = resolveUsfConnectivityTauState(false, 'VERIFIED');
+  assert.equal(offlineVerified.status, 'HOLD');
+  assert.equal(offlineVerified.reasonCode, 'CONEXAO_OFFLINE_DADOS_EM_CACHE');
+  assert.equal(offlineVerified.isOnline, false);
+  assert.equal(offlineVerified.degradedToHold, true);
+
+  // Online + VERIFIED => mantém VERIFIED sem degradação
+  const onlineVerified = resolveUsfConnectivityTauState(true, 'VERIFIED');
+  assert.equal(onlineVerified.status, 'VERIFIED');
+  assert.equal(onlineVerified.reasonCode, null);
+  assert.equal(onlineVerified.isOnline, true);
+  assert.equal(onlineVerified.degradedToHold, false);
+
+  // Preserva estados não verificados tanto online quanto offline sem nunca promover para VERIFIED
+  const nonVerifiedStatuses = [
+    'EXPIRED',
+    'INVALID',
+    'UNAVAILABLE',
+    'FAIL_CLOSED_EXPIRED',
+    'FAIL_CLOSED_INVALID',
+    'FAIL_CLOSED_MISSING',
+    'HOLD',
+  ];
+  for (const status of nonVerifiedStatuses) {
+    for (const isOnline of [true, false]) {
+      const resolved = resolveUsfConnectivityTauState(isOnline, status);
+      assert.equal(
+        resolved.status,
+        status,
+        `resolveUsfConnectivityTauState(${isOnline}, '${status}') deve preservar '${status}'`,
+      );
+      assert.notEqual(
+        resolved.status,
+        'VERIFIED',
+        `resolveUsfConnectivityTauState(${isOnline}, '${status}') nunca pode promover para VERIFIED`,
+      );
+      assert.equal(resolved.reasonCode, null);
+      assert.equal(resolved.degradedToHold, false);
+      assert.equal(resolved.isOnline, isOnline);
+    }
+  }
+
+  // Valor desconhecido em runtime => fail-closed para UNAVAILABLE
+  const unknownOffline = resolveUsfConnectivityTauState(false, /** @type {any} */ ('UNKNOWN_STATUS'));
+  assert.equal(unknownOffline.status, 'UNAVAILABLE');
+  assert.equal(unknownOffline.reasonCode, null);
+  assert.equal(unknownOffline.degradedToHold, false);
+});
+
+test('PWA manifest (app/manifest.ts), ícones em public/icons/ e degradação offline VERIFIED -> HOLD em /usf', async () => {
+  const manifestPath = join(root, 'app/manifest.ts');
+  assert.equal(
+    existsSync(manifestPath),
+    true,
+    'apps/arkhe-intra/app/manifest.ts deve existir para publicar o manifesto PWA',
+  );
+
+  const manifestSrc = readFileSync(manifestPath, 'utf8');
+  assert.match(
+    manifestSrc,
+    /MetadataRoute\.Manifest/,
+    'apps/arkhe-intra/app/manifest.ts deve tipar o retorno como MetadataRoute.Manifest',
+  );
+
+  const manifestMod = await import(new URL('../app/manifest.ts', import.meta.url));
+  assert.equal(
+    typeof manifestMod.default,
+    'function',
+    'apps/arkhe-intra/app/manifest.ts deve exportar função default manifest()',
+  );
+  const manifestData = manifestMod.default();
+
+  assert.ok(typeof manifestData.name === 'string' && manifestData.name.length > 0, 'manifest.name obrigatório');
+  assert.ok(
+    typeof manifestData.short_name === 'string' && manifestData.short_name.length > 0,
+    'manifest.short_name obrigatório',
+  );
+  assert.equal(manifestData.start_url, '/', 'manifest.start_url deve ser "/"');
+  assert.equal(manifestData.display, 'standalone', 'manifest.display deve ser "standalone"');
+  assert.equal(manifestData.lang, 'pt-BR', 'manifest.lang deve ser "pt-BR"');
+  assert.equal(
+    manifestData.background_color,
+    '#fafafa',
+    'manifest.background_color deve alinhar ao token --surface light (#fafafa)',
+  );
+  assert.equal(
+    manifestData.theme_color,
+    '#004ac6',
+    'manifest.theme_color deve alinhar ao token --surface-core-accent (#004ac6)',
+  );
+
+  assert.ok(Array.isArray(manifestData.icons) && manifestData.icons.length >= 2, 'manifest.icons deve declarar ícones PWA');
+  const iconSizes = new Set(manifestData.icons.map((icon) => icon.sizes));
+  assert.ok(iconSizes.has('192x192'), 'manifest.icons deve incluir ícone 192x192');
+  assert.ok(iconSizes.has('512x512'), 'manifest.icons deve incluir ícone 512x512');
+
+  for (const icon of manifestData.icons) {
+    assert.ok(
+      typeof icon.src === 'string' && icon.src.startsWith('/icons/'),
+      `ícone PWA deve apontar para /icons/: recebido ${icon.src}`,
+    );
+    const diskPath = join(root, 'public', icon.src.replace(/^\/+/, ''));
+    assert.equal(existsSync(diskPath), true, `ícone referenciado no manifesto deve existir em public/: ${icon.src}`);
+    assert.ok(statSync(diskPath).size > 0, `ícone referenciado no manifesto não pode estar vazio: ${icon.src}`);
+  }
+
+  // Integração reativa online/offline e banner role="status" em app/usf/page.tsx
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.ok(
+    usfPageSrc.includes('resolveUsfConnectivityTauState'),
+    'apps/arkhe-intra/app/usf/page.tsx deve consumir resolveUsfConnectivityTauState',
+  );
+  assert.match(
+    usfPageSrc,
+    /addEventListener\(\s*['"]online['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve registrar listener de evento online',
+  );
+  assert.match(
+    usfPageSrc,
+    /addEventListener\(\s*['"]offline['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve registrar listener de evento offline',
+  );
+  assert.match(
+    usfPageSrc,
+    /removeEventListener\(\s*['"]online['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve limpar listener online no cleanup do useEffect',
+  );
+  assert.match(
+    usfPageSrc,
+    /removeEventListener\(\s*['"]offline['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve limpar listener offline no cleanup do useEffect',
+  );
+  assert.ok(
+    usfPageSrc.includes('role="status"'),
+    'apps/arkhe-intra/app/usf/page.tsx deve renderizar banner acessível role="status" para estado offline/HOLD',
+  );
+  assert.ok(
+    usfPageSrc.includes('CONEXAO_OFFLINE_DADOS_EM_CACHE') || usfPageSrc.includes('connectivityTauState.reasonCode'),
+    'apps/arkhe-intra/app/usf/page.tsx deve expor o código CONEXAO_OFFLINE_DADOS_EM_CACHE na degradação HOLD',
+  );
+});
+
+test('UsfAgiStudio: propaga isOnline de app/usf/page.tsx e degrada VERIFIED -> HOLD (CONEXAO_OFFLINE_DADOS_EM_CACHE) ao disparar evento offline sem promover EXPIRED/INVALID/MISSING', () => {
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+
+  // Contrato de interface: UsfAgiStudioProps aceita isOnline?: boolean com default true
+  assert.match(
+    agiStudioSrc,
+    /interface UsfAgiStudioProps[\s\S]*?readonly isOnline\?: boolean/,
+    'UsfAgiStudioProps deve declarar readonly isOnline?: boolean',
+  );
+  assert.match(
+    agiStudioSrc,
+    /isOnline\s*=\s*true/,
+    'UsfAgiStudio deve assumir default isOnline = true',
+  );
+
+  // Propagacao de isOnline do shell USF P7 para <UsfAgiStudio />
+  assert.match(
+    usfPageSrc,
+    /<UsfAgiStudio[\s\S]*?isOnline=\{isOnline\}/,
+    'apps/arkhe-intra/app/usf/page.tsx deve propagar isOnline={isOnline} para <UsfAgiStudio />',
+  );
+
+  // Degradacao deterministica O(1) no subpainel AGI
+  assert.ok(
+    agiStudioSrc.includes('resolveUsfConnectivityTauState'),
+    'components/usf-agi-studio.tsx deve importar e consumir resolveUsfConnectivityTauState',
+  );
+  assert.match(
+    agiStudioSrc,
+    /resolveUsfConnectivityTauState\(\s*isOnline\s*,\s*telemetryStatus\s*\)/,
+    'components/usf-agi-studio.tsx deve derivar agiConnectivityTau via resolveUsfConnectivityTauState(isOnline, telemetryStatus)',
+  );
+  assert.ok(
+    agiStudioSrc.includes('agiConnectivityTau.degradedToHold'),
+    'components/usf-agi-studio.tsx deve rebaixar badges/KPIs/exportacao quando agiConnectivityTau.degradedToHold === true',
+  );
+  assert.ok(
+    agiStudioSrc.includes('role="status"'),
+    'components/usf-agi-studio.tsx deve renderizar aviso acessivel role="status" quando offline',
+  );
+  assert.equal(
+    agiStudioSrc.includes('usf-badge--ok'),
+    false,
+    'components/usf-agi-studio.tsx nao deve emitir classe usf-badge--ok',
+  );
+
+  // Simulacao de window.dispatchEvent(new Event('offline')) sobre snapshot AGI VERIFIED e estados falhos
+  const fakeWindow = new EventTarget();
+  let observedOnline = true;
+  const onOffline = () => {
+    observedOnline = false;
+  };
+  const onOnline = () => {
+    observedOnline = true;
+  };
+  fakeWindow.addEventListener('offline', onOffline);
+  fakeWindow.addEventListener('online', onOnline);
+
+  const beforeOffline = resolveUsfConnectivityTauState(observedOnline, 'VERIFIED');
+  assert.equal(beforeOffline.status, 'VERIFIED');
+  assert.equal(beforeOffline.degradedToHold, false);
+
+  fakeWindow.dispatchEvent(new Event('offline'));
+  const afterOffline = resolveUsfConnectivityTauState(observedOnline, 'VERIFIED');
+  assert.equal(afterOffline.status, 'HOLD');
+  assert.equal(afterOffline.reasonCode, 'CONEXAO_OFFLINE_DADOS_EM_CACHE');
+  assert.equal(afterOffline.degradedToHold, true);
+
+  for (const nonVerified of ['EXPIRED', 'INVALID', 'MISSING', 'FAIL_CLOSED_MISSING']) {
+    const offlineState = resolveUsfConnectivityTauState(observedOnline, nonVerified);
+    assert.equal(offlineState.status, nonVerified);
+    assert.notEqual(offlineState.status, 'VERIFIED');
+    assert.equal(offlineState.degradedToHold, false);
+  }
+
+  fakeWindow.dispatchEvent(new Event('online'));
+  for (const nonVerified of ['EXPIRED', 'INVALID', 'MISSING', 'FAIL_CLOSED_MISSING']) {
+    const onlineState = resolveUsfConnectivityTauState(observedOnline, nonVerified);
+    assert.equal(onlineState.status, nonVerified);
+    assert.notEqual(onlineState.status, 'VERIFIED');
+    assert.equal(onlineState.degradedToHold, false);
+  }
+
+  fakeWindow.removeEventListener('offline', onOffline);
+  fakeWindow.removeEventListener('online', onOnline);
+});
+
+test('downloadPrivateKey delega para triggerBlobDownload retornando boolean e /registro + /recuperar são fail-closed', () => {
+  const credKeysSrc = readFileSync(join(root, 'lib/credential-keys.ts'), 'utf8');
+  assert.doesNotMatch(
+    credKeysSrc,
+    /URL\.createObjectURL\(/,
+    'apps/arkhe-intra/lib/credential-keys.ts não deve usar URL.createObjectURL inline',
+  );
+  assert.doesNotMatch(
+    credKeysSrc,
+    /URL\.revokeObjectURL\(/,
+    'apps/arkhe-intra/lib/credential-keys.ts não deve usar URL.revokeObjectURL inline',
+  );
+  assert.match(
+    credKeysSrc,
+    /import\s*\{\s*triggerBlobDownload\s*\}\s*from\s*['"]@arkhe\/offline-web-policy\/blob-download['"]/,
+    'apps/arkhe-intra/lib/credential-keys.ts deve importar triggerBlobDownload de @arkhe/offline-web-policy/blob-download',
+  );
+  assert.match(
+    credKeysSrc,
+    /export\s+function\s+downloadPrivateKey\s*\(\s*value:\s*string\s*\)\s*:\s*boolean\s*\{[\s\S]*?return\s+triggerBlobDownload\(\s*value\s*,\s*['"]application\/x-pem-file['"]\s*,\s*['"]arkhe-signing-key\.private\.pem['"]\s*\)\s*;/,
+    'downloadPrivateKey(value: string): boolean deve delegar diretamente para triggerBlobDownload',
+  );
+
+  // Garantir ausência de URL.createObjectURL( em toda a árvore apps/arkhe-intra/{lib,app}
+  const collectCodeFiles = (dir) => {
+    const out = [];
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry);
+      if (statSync(full).isDirectory()) out.push(...collectCodeFiles(full));
+      else if (/\.(?:ts|tsx|js|mjs)$/.test(full)) out.push(full);
+    }
+    return out;
+  };
+  for (const file of [...collectCodeFiles(join(root, 'lib')), ...collectCodeFiles(join(root, 'app'))]) {
+    const src = readFileSync(file, 'utf8');
+    assert.doesNotMatch(
+      src,
+      /URL\.createObjectURL\(/,
+      `${file.slice(root.length + 1)} não deve usar URL.createObjectURL( inline`,
+    );
+  }
+
+  // /registro: só chama setDownloaded(true) quando ok === true e chama setError(...) em pt-BR quando false
+  const registroSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  assert.match(
+    registroSrc,
+    /const\s+ok\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)\s*;\s*if\s*\(\s*!ok\s*\)\s*\{\s*setError\(\s*['"][^'"]*Não foi possível baixar[^'"]*['"]\s*\)\s*;\s*return\s*;\s*\}\s*setError\(\s*['"]['"]\s*\)\s*;\s*setDownloaded\(\s*true\s*\)\s*;/,
+    'apps/arkhe-intra/app/registro/page.tsx deve verificar ok = downloadPrivateKey(signingKey.privatePem), emitir erro pt-BR em setError quando false e só chamar setDownloaded(true) quando true',
+  );
+
+  // /recuperar: só chama setSaved(true) quando ok === true e chama setError(...) em pt-BR quando false
+  const recuperarSrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+  assert.match(
+    recuperarSrc,
+    /const\s+ok\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)\s*;\s*if\s*\(\s*!ok\s*\)\s*\{\s*setError\(\s*['"][^'"]*Não foi possível baixar[^'"]*['"]\s*\)\s*;\s*return\s*;\s*\}\s*setError\(\s*['"]['"]\s*\)\s*;\s*setSaved\(\s*true\s*\)\s*;/,
+    'apps/arkhe-intra/app/recuperar/page.tsx deve verificar ok = downloadPrivateKey(signingKey.privatePem), emitir erro pt-BR em setError quando false e só chamar setSaved(true) quando true',
+  );
+});

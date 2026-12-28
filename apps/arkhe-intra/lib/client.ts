@@ -1,4 +1,5 @@
 import type { ArkheRecoveryShortcut } from '@arkhe/ui';
+import type { CapabilityEvaluationReceipt, RoleplayChainVerificationResult } from './types';
 
 export class ApiError extends Error {
   status: number;
@@ -481,6 +482,96 @@ export function validateRecoveryPasswordPair(
   return { ok: true };
 }
 
+export const ROLEPLAY_CHAIN_ERROR_FALLBACK =
+  'Não foi possível verificar a integridade da cadeia pré-fila N1.';
+
+export const ROLEPLAY_QUEUE_CHAIN_ERROR_REASON =
+  'Falha ao verificar a integridade da cadeia append-only; tente novamente antes de liberar para a fila N1.';
+
+export type RoleplayChainStateStatus = 'loading' | 'error' | 'verified' | 'unverified';
+
+export type RoleplayChainStateInput = {
+  readonly isPending?: boolean;
+  readonly isError?: boolean;
+  readonly error?: unknown;
+  readonly data?: RoleplayChainVerificationResult | null;
+  readonly manualVerification?: RoleplayChainVerificationResult | null;
+};
+
+export type RoleplayChainState = {
+  readonly status: RoleplayChainStateStatus;
+  readonly activeChain: RoleplayChainVerificationResult | null;
+  readonly errorMessage: string | null;
+};
+
+export type RoleplayQueueChainStatus = boolean | null | 'error' | RoleplayChainState;
+
+export function resolveRoleplayChainState(
+  input: RoleplayChainStateInput = {},
+): RoleplayChainState {
+  const { isPending, isError, error, data, manualVerification } = input ?? {};
+  if (isError === true || Boolean(error)) {
+    return {
+      status: 'error',
+      activeChain: null,
+      errorMessage: formatUiError(error, ROLEPLAY_CHAIN_ERROR_FALLBACK),
+    };
+  }
+  const activeChain = manualVerification ?? data ?? null;
+  if (activeChain) {
+    return {
+      status: 'verified',
+      activeChain,
+      errorMessage: null,
+    };
+  }
+  if (isPending === true) {
+    return {
+      status: 'loading',
+      activeChain: null,
+      errorMessage: null,
+    };
+  }
+  return {
+    status: 'unverified',
+    activeChain: null,
+    errorMessage: null,
+  };
+}
+
+export function resolveQueueEligibilityReason(
+  receipt: Pick<CapabilityEvaluationReceipt, 'safetyVetoTriggered' | 'verdict' | 'queueEligible'>,
+  chainStatus: RoleplayQueueChainStatus,
+): string {
+  const normalizedStatus: boolean | null | 'error' =
+    chainStatus !== null && typeof chainStatus === 'object'
+      ? chainStatus.status === 'error'
+        ? 'error'
+        : chainStatus.status === 'verified' && chainStatus.activeChain
+          ? chainStatus.activeChain.valid
+          : null
+      : chainStatus;
+  if (normalizedStatus === 'error') {
+    return ROLEPLAY_QUEUE_CHAIN_ERROR_REASON;
+  }
+  if (normalizedStatus === null) {
+    return 'Aguardando verificação criptográfica completa da cadeia.';
+  }
+  if (!normalizedStatus) {
+    return 'Cadeia de recibos corrompida (bloqueio fail-closed).';
+  }
+  if (receipt.safetyVetoTriggered || receipt.verdict === 'BLOCKED') {
+    return 'Veto de segurança acionado durante a avaliação.';
+  }
+  if (receipt.verdict === 'INDETERMINATE') {
+    return 'Veredito indeterminado por padrão adversarial ou baixa substância.';
+  }
+  if (!receipt.queueEligible) {
+    return 'Pontuação abaixo do limiar mínimo exigido para a fila N1.';
+  }
+  return 'Recibo assinado, cadeia íntegra e pontuação aprovada sem veto.';
+}
+
 export type RoleplayVerificationFeedbackKind = 'receipt' | 'chain';
 
 export type RoleplayVerificationFeedback = {
@@ -802,34 +893,55 @@ export const INTRA_RECOVERY_SHORTCUTS: readonly ArkheRecoveryShortcut[] = [
 
 export type ShellStatusBannerVerdict = 'PASS' | 'FAIL' | 'INCONCLUSIVE';
 
+export type ShellRekorBannerState =
+  | {
+      readonly kind: 'loading';
+      readonly label: 'Rekor: consultando…';
+    }
+  | {
+      readonly kind: 'error';
+      readonly label: 'Rekor indisponível';
+    }
+  | {
+      readonly kind: 'configured';
+      readonly label: 'Rekor configurado';
+    }
+  | {
+      readonly kind: 'not_configured';
+      readonly label: 'Rekor não configurado';
+    };
+
 export type ShellStatusBannerState =
   | {
       readonly kind: 'ready';
       readonly verdict: 'PASS' | 'FAIL';
       readonly summaryText: string;
       readonly liveMessage: string;
-      readonly rekorText: 'Rekor configurado' | 'Rekor não configurado';
+      readonly rekorStatus: Extract<
+        ShellRekorBannerState,
+        { readonly kind: 'configured' | 'not_configured' }
+      >;
     }
   | {
       readonly kind: 'error';
       readonly verdict: 'INCONCLUSIVE';
       readonly summaryText: 'Falha ao consultar trilha local';
       readonly liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local';
-      readonly rekorText: 'Rekor: indisponível';
+      readonly rekorStatus: Extract<ShellRekorBannerState, { readonly kind: 'error' }>;
     }
   | {
       readonly kind: 'loading';
       readonly verdict: 'INCONCLUSIVE';
       readonly summaryText: 'Consultando…';
       readonly liveMessage: 'Integridade da trilha local: Consultando…';
-      readonly rekorText: 'Rekor: consultando…';
+      readonly rekorStatus: Extract<ShellRekorBannerState, { readonly kind: 'loading' }>;
     };
 
 export interface ShellStatusBannerInput {
   readonly data?: {
     readonly auditIntegrity: boolean;
     readonly counts: { readonly events: number };
-    readonly rekorConfigured?: boolean;
+    readonly rekorConfigured?: boolean | null;
   } | null;
   readonly isError: boolean;
 }
@@ -842,12 +954,16 @@ export function resolveShellStatusBannerState({
     const verdict = data.auditIntegrity ? 'PASS' : 'FAIL';
     const statusLabel = data.auditIntegrity ? 'Aprovado' : 'Reprovado';
     const summaryText = `${data.counts.events} eventos registrados`;
+    const rekorStatus =
+      data.rekorConfigured === true
+        ? ({ kind: 'configured', label: 'Rekor configurado' } as const)
+        : ({ kind: 'not_configured', label: 'Rekor não configurado' } as const);
     return {
       kind: 'ready',
       verdict,
       summaryText,
       liveMessage: `Integridade da trilha local: ${statusLabel} · ${summaryText}`,
-      rekorText: data.rekorConfigured ? 'Rekor configurado' : 'Rekor não configurado',
+      rekorStatus,
     };
   }
   if (isError) {
@@ -856,7 +972,10 @@ export function resolveShellStatusBannerState({
       verdict: 'INCONCLUSIVE',
       summaryText: 'Falha ao consultar trilha local',
       liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
-      rekorText: 'Rekor: indisponível',
+      rekorStatus: {
+        kind: 'error',
+        label: 'Rekor indisponível',
+      },
     };
   }
   return {
@@ -864,7 +983,10 @@ export function resolveShellStatusBannerState({
     verdict: 'INCONCLUSIVE',
     summaryText: 'Consultando…',
     liveMessage: 'Integridade da trilha local: Consultando…',
-    rekorText: 'Rekor: consultando…',
+    rekorStatus: {
+      kind: 'loading',
+      label: 'Rekor: consultando…',
+    },
   };
 }
 

@@ -827,12 +827,12 @@ class ModelRegistryLifecycleError(ValueError):
         *,
         reason: str = "model_registry_lifecycle_rejected",
         reasons: tuple[str, ...] | None = None,
-        invariant: str = MODEL_ARTIFACT_INVARIANT,
+        invariant: str | None = MODEL_ARTIFACT_INVARIANT,
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.reasons = reasons if reasons is not None else (reason,)
-        self.invariant = invariant
+        self.invariant = invariant or MODEL_ARTIFACT_INVARIANT
 
 
 def _reject_placeholder_str(value: str, field_name: str) -> str:

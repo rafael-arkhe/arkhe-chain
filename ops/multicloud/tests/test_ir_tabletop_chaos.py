@@ -2219,6 +2219,32 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
         """Schema fechado F0.1 rejeita chaves desconhecidas nos 4 JSONs forenses e v1_h5_integrity_check."""
         test_verify_forensic_bundle_rejects_unknown_keys_f01()
 
+    def test_verify_forensic_bundle_rejects_empty_or_invalid_tenant_containment_actions(
+        self,
+    ) -> None:
+        """Rejeita tenant_containment.actions vazio, incompleto ou com ações inválidas."""
+        test_verify_forensic_bundle_rejects_empty_or_invalid_tenant_containment_actions()
+
+    def test_verify_forensic_bundle_rejects_runtime_halt_target_instance_mismatch(self) -> None:
+        """Rejeita runtime_halt.target_instance divergente ou ausente em relação a target.instance."""
+        test_verify_forensic_bundle_rejects_runtime_halt_target_instance_mismatch()
+
+    def test_verify_forensic_bundle_rejects_runtime_halt_planned_only_in_runtime_mode(
+        self,
+    ) -> None:
+        """Rejeita runtime_halt.planned_only=True ou não booleano em mode='runtime'."""
+        test_verify_forensic_bundle_rejects_runtime_halt_planned_only_in_runtime_mode()
+
+    def test_host_isolation_generates_ccnp_preserving_control_plane_and_verifies_fail_closed(
+        self,
+    ) -> None:
+        """Gera host_isolation + CCNP host-quarantine-<node> e valida falha fechada no verificador."""
+        test_host_isolation_generates_ccnp_preserving_control_plane_and_verifies_fail_closed()
+
+    def test_pb_ir_08_serious_incident_notification_packet_sla_and_sanitization(self) -> None:
+        """PB-IR-08: gera e valida fail-closed o pacote serious_incident_notification.json (SLA <= 24h, PII/segredos e SHA-256)."""
+        test_pb_ir_08_serious_incident_notification_packet_sla_and_sanitization()
+
 
 def test_multi_alert_emits_quarantine_actions_for_all_firing_targets() -> None:
     """Falha se alertas firing secundários deixarem de gerar ações de contenção em quarantine-plan.json."""
@@ -4630,6 +4656,1201 @@ def test_verify_bundle_rejects_tampered_runtime_halt_session_revocation_action()
                     f.code for f in res.findings
                 }
                 _restore()
+
+
+def test_verify_forensic_bundle_rejects_empty_or_invalid_tenant_containment_actions() -> None:
+    """Rejeita tenant_containment.actions vazio, ausente, incompleto ou com ação inválida."""
+    assert ir.TENANT_CONTAINMENT_ACTIONS_INVALID_CODE == "TENANT_CONTAINMENT_ACTIONS_INVALID"
+    assert ir.REQUIRED_TENANT_CONTAINMENT_ACTIONS == frozenset(
+        {
+            "enforce_tenant_trace_throttle_l2",
+            "revoke_tenant_credentials_l3",
+        }
+    )
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    dos_rule = soc_rules["ArkheSocAiDenialOfServiceSaturation"]
+    cost_rule = soc_rules["ArkheSocAiCostHarvestingSpike"]
+
+    multi_tenant_webhook: dict[str, Any] = {
+        "receiver": "soc-webhook-critical",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": dos_rule["alertname"],
+                    "severity": dos_rule["severity"],
+                    "category": dos_rule["category"],
+                    "tenant_id": "tenant-containment-primary",
+                    "soc": "true",
+                    "siem": "arkhe-serving-gateway",
+                    "mitre_atlas": "AML.T0029",
+                },
+                "annotations": {"summary": "alvo primario tenant_containment.actions"},
+                "startsAt": "2026-12-27T18:20:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": cost_rule["alertname"],
+                    "severity": cost_rule["severity"],
+                    "category": cost_rule["category"],
+                    "tenant_id": "tenant-containment-secondary",
+                    "soc": "true",
+                    "siem": "arkhe-serving-gateway",
+                    "mitre_atlas": "AML.T0029",
+                },
+                "annotations": {"summary": "alvo secundario tenant_containment.actions"},
+                "startsAt": "2026-12-27T18:20:05Z",
+            },
+        ],
+    }
+
+    for mode in ("dry-run", "runtime"):
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-tc-actions-{mode}-") as tmp:
+            tmp_path = Path(tmp)
+            bundle_dir = tmp_path / "bundle"
+            state_dir = tmp_path / "tenant-state"
+            _, baseline = ir.execute_incident_response(
+                multi_tenant_webhook,
+                mode=mode,
+                output_dir=bundle_dir,
+                runtime_state_dir=state_dir if mode == "runtime" else None,
+                detected_at="2026-12-27T18:20:00Z",
+                contained_at="2026-12-27T18:20:20Z",
+            )
+            assert baseline.ok, f"Baseline ({mode}) falhou: {baseline.findings}"
+
+            orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+            orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+            def _restore() -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+            def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(
+                    json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                recomputed = ir.build_sha256sums_manifest(bundle_dir)
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                    json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+
+            invalid_mutators = (
+                ("vazio", lambda tc: tc.__setitem__("actions", [])),
+                ("ausente", lambda tc: tc.pop("actions", None)),
+                (
+                    "incompleto",
+                    lambda tc: tc.__setitem__("actions", ["enforce_tenant_trace_throttle_l2"]),
+                ),
+                ("acao_desconhecida", lambda tc: tc.__setitem__("actions", ["noop"])),
+                (
+                    "acao_extra_invalida",
+                    lambda tc: tc.__setitem__(
+                        "actions",
+                        [
+                            "enforce_tenant_trace_throttle_l2",
+                            "revoke_tenant_credentials_l3",
+                            "noop",
+                        ],
+                    ),
+                ),
+                (
+                    "tipo_string",
+                    lambda tc: tc.__setitem__("actions", "enforce_tenant_trace_throttle_l2"),
+                ),
+                ("tipo_invalido", lambda tc: tc.__setitem__("actions", [123])),
+            )
+
+            for label, mutator in invalid_mutators:
+                plan = json.loads(orig_plan)
+                mutator(plan["tenant_containment"])
+                _rewrite_plan_and_rehash(plan)
+                res = ir.verify_forensic_bundle(bundle_dir)
+                assert not res.ok, f"({mode}) tenant_containment.actions ({label}) deveria falhar."
+                assert ir.TENANT_CONTAINMENT_ACTIONS_INVALID_CODE in {f.code for f in res.findings}
+                _restore()
+
+            # Adulteração em additional_targets[0].tenant_containment.actions -> falha fail-closed
+            plan = json.loads(orig_plan)
+            plan["additional_targets"][0]["tenant_containment"]["actions"] = []
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, (
+                f"({mode}) additional_targets[0].tenant_containment.actions=[] deveria falhar."
+            )
+            assert ir.TENANT_CONTAINMENT_ACTIONS_INVALID_CODE in {f.code for f in res.findings}
+            _restore()
+
+
+def test_verify_forensic_bundle_rejects_runtime_halt_target_instance_mismatch() -> None:
+    """Rejeita runtime_halt.target_instance divergente ou ausente em relação a target.instance."""
+    assert ir.RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE == "RUNTIME_HALT_TARGET_INSTANCE_MISMATCH"
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    l10_rule = soc_rules["ArkheSocL10QuarantineActive"]
+    sidecar_rule = soc_rules["ArkheSocSafetySidecarUnhealthy"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    multi_instance_webhook: dict[str, Any] = {
+        "receiver": "soc-webhook-critical",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": l10_rule["alertname"],
+                    "severity": l10_rule["severity"],
+                    "category": l10_rule["category"],
+                    "instance": "127.0.0.1:9100",
+                    "soc": "true",
+                    "siem": "arkhe-jules",
+                },
+                "annotations": {"summary": "alvo primario runtime_instance"},
+                "startsAt": "2026-12-27T18:25:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": sidecar_rule["alertname"],
+                    "severity": sidecar_rule["severity"],
+                    "category": sidecar_rule["category"],
+                    "instance": "127.0.0.1:9101",
+                    "soc": "true",
+                    "siem": "arkhe-safety-sidecar",
+                },
+                "annotations": {"summary": "alvo secundario runtime_instance"},
+                "startsAt": "2026-12-27T18:25:05Z",
+            },
+        ],
+    }
+
+    for mode in ("dry-run", "runtime"):
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-rh-instance-{mode}-") as tmp:
+            tmp_path = Path(tmp)
+            bundle_dir = tmp_path / "bundle"
+            state_dir = tmp_path / "runtime-state"
+            _, baseline = ir.execute_incident_response(
+                multi_instance_webhook,
+                mode=mode,
+                output_dir=bundle_dir,
+                runtime_state_dir=state_dir if mode == "runtime" else None,
+                detected_at="2026-12-27T18:25:00Z",
+                contained_at="2026-12-27T18:25:20Z",
+            )
+            assert baseline.ok, f"Baseline ({mode}) falhou: {baseline.findings}"
+
+            orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+            orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+            def _restore() -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+            def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(
+                    json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                recomputed = ir.build_sha256sums_manifest(bundle_dir)
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                    json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+
+            # 1. target_instance divergente ou ausente no alvo primário -> falha fail-closed
+            for bad_mutator in (
+                lambda rh: rh.__setitem__("target_instance", "10.0.0.99:9100"),
+                lambda rh: rh.pop("target_instance", None),
+                lambda rh: rh.__setitem__("target_instance", ""),
+            ):
+                plan = json.loads(orig_plan)
+                bad_mutator(plan["runtime_halt"])
+                _rewrite_plan_and_rehash(plan)
+                res = ir.verify_forensic_bundle(bundle_dir)
+                assert not res.ok, (
+                    f"({mode}) runtime_halt.target_instance adulterado deveria falhar."
+                )
+                assert ir.RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE in {
+                    f.code for f in res.findings
+                }
+                _restore()
+
+            # 2. target_instance divergente em additional_targets[0] -> falha fail-closed
+            plan = json.loads(orig_plan)
+            plan["additional_targets"][0]["runtime_halt"]["target_instance"] = "10.0.0.99:9101"
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, (
+                f"({mode}) additional_targets[0].runtime_halt.target_instance divergente deveria falhar."
+            )
+            assert ir.RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE in {f.code for f in res.findings}
+            _restore()
+
+    # 3. Escopo kubernetes_pod em mode='runtime': injetar target_instance forjado -> falha fail-closed
+    pod_webhook = _build_alertmanager_webhook(
+        shell_rule,
+        namespace="arkhe-prod",
+        pod="arkhe-api-7d9f8c6b4-inst1",
+        starts_at="2026-12-27T18:26:00Z",
+    )
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-rh-pod-instance-") as tmp:
+        tmp_path = Path(tmp)
+        bundle_dir = tmp_path / "bundle"
+        state_dir = tmp_path / "runtime-state"
+        _, baseline = ir.execute_incident_response(
+            pod_webhook,
+            mode="runtime",
+            output_dir=bundle_dir,
+            runtime_state_dir=state_dir,
+            detected_at="2026-12-27T18:26:00Z",
+            contained_at="2026-12-27T18:26:20Z",
+        )
+        assert baseline.ok, f"Baseline pod runtime falhou: {baseline.findings}"
+
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        plan["runtime_halt"]["target_instance"] = "10.0.0.99:9100"
+        (bundle_dir / "quarantine-plan.json").write_text(
+            json.dumps(plan, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "target_instance forjado em pod runtime deveria falhar."
+        assert ir.RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE in {f.code for f in res.findings}
+
+
+def test_verify_forensic_bundle_rejects_runtime_halt_planned_only_in_runtime_mode() -> None:
+    """Rejeita runtime_halt.planned_only != False (True, ausente ou não booleano) em mode='runtime'."""
+    assert ir.RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE == "RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME"
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    l10_rule = soc_rules["ArkheSocL10QuarantineActive"]
+    sidecar_rule = soc_rules["ArkheSocSafetySidecarUnhealthy"]
+
+    multi_instance_webhook: dict[str, Any] = {
+        "receiver": "soc-webhook-critical",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": l10_rule["alertname"],
+                    "severity": l10_rule["severity"],
+                    "category": l10_rule["category"],
+                    "instance": "127.0.0.1:9100",
+                    "soc": "true",
+                    "siem": "arkhe-jules",
+                },
+                "annotations": {"summary": "alvo primario planned_only"},
+                "startsAt": "2026-12-27T18:30:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": sidecar_rule["alertname"],
+                    "severity": sidecar_rule["severity"],
+                    "category": sidecar_rule["category"],
+                    "instance": "127.0.0.1:9101",
+                    "soc": "true",
+                    "siem": "arkhe-safety-sidecar",
+                },
+                "annotations": {"summary": "alvo secundario planned_only"},
+                "startsAt": "2026-12-27T18:30:05Z",
+            },
+        ],
+    }
+
+    # 1. Em mode='dry-run', planned_only=True continua sendo aceito normalmente
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-rh-planned-dry-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, dry_res = ir.execute_incident_response(
+            multi_instance_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T18:30:00Z",
+            contained_at="2026-12-27T18:30:20Z",
+        )
+        assert dry_res.ok, f"dry-run com planned_only=True deveria passar: {dry_res.findings}"
+
+    # 2. Em mode='runtime', planned_only != False falha no primário e em additional_targets
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-rh-planned-runtime-") as tmp:
+        tmp_path = Path(tmp)
+        bundle_dir = tmp_path / "bundle"
+        state_dir = tmp_path / "runtime-state"
+        _, baseline = ir.execute_incident_response(
+            multi_instance_webhook,
+            mode="runtime",
+            output_dir=bundle_dir,
+            runtime_state_dir=state_dir,
+            detected_at="2026-12-27T18:30:00Z",
+            contained_at="2026-12-27T18:30:20Z",
+        )
+        assert baseline.ok, f"Baseline runtime falhou: {baseline.findings}"
+
+        orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+        orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+        def _restore() -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+        def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        for bad_mutator in (
+            lambda rh: rh.__setitem__("planned_only", True),
+            lambda rh: rh.__setitem__("planned_only", "true"),
+            lambda rh: rh.__setitem__("planned_only", "false"),
+            lambda rh: rh.__setitem__("planned_only", 1),
+            lambda rh: rh.__setitem__("planned_only", 0),
+            lambda rh: rh.pop("planned_only", None),
+        ):
+            plan = json.loads(orig_plan)
+            bad_mutator(plan["runtime_halt"])
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, (
+                "runtime_halt.planned_only inválido/ausente em mode='runtime' deveria falhar."
+            )
+            assert ir.RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE in {f.code for f in res.findings}
+            _restore()
+
+        plan = json.loads(orig_plan)
+        plan["additional_targets"][0]["runtime_halt"]["planned_only"] = True
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, (
+            "additional_targets[0].runtime_halt.planned_only=True em mode='runtime' deveria falhar."
+        )
+        assert ir.RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE in {f.code for f in res.findings}
+        _restore()
+
+
+def test_verify_forensic_bundle_rejects_downgraded_alert_severity_on_mandatory_l5() -> None:
+    """Rejeita alert.severity fora do domínio fechado ou rebaixado em alerta obrigatório TRACE L5."""
+    assert ir.MANDATORY_L5_SEVERITIES == frozenset({"critical", "high", "sev-1", "p0"})
+    assert "p0" in ir.SEVERITY_TO_SEV_LEVEL
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    indicator_rule = soc_rules["ArkheSocIndicatorRemovalDetected"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    multi_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": indicator_rule["alertname"],
+                    "severity": "critical",
+                    "category": indicator_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-l5-sev-primary-1",
+                    "tripwire": "TW5",
+                },
+                "annotations": {"summary": "alvo primario L5 severity"},
+                "startsAt": "2026-12-27T19:30:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "critical",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-l5-sev-secondary-2",
+                    "tripwire": "TW4",
+                },
+                "annotations": {"summary": "alvo secundario L5 severity"},
+                "startsAt": "2026-12-27T19:30:05Z",
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-l5-alert-severity-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            multi_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T19:30:00Z",
+            contained_at="2026-12-27T19:30:20Z",
+        )
+        assert baseline.ok, f"Baseline L5 falhou: {baseline.findings}"
+
+        orig_meta = (bundle_dir / "incident-metadata.json").read_text(encoding="utf-8")
+        orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+        def _restore() -> None:
+            (bundle_dir / "incident-metadata.json").write_text(orig_meta, encoding="utf-8")
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+        def _rewrite_meta_and_rehash(doc: dict[str, Any]) -> None:
+            (bundle_dir / "incident-metadata.json").write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        # 1. Rebaixamento de alert.severity para info/warning mantendo severity_level="SEV-1" -> L5_SEVERITY_FLOOR_VIOLATION
+        for downgraded_sev in ("info", "warning"):
+            meta = json.loads(orig_meta)
+            meta["alert"]["severity"] = downgraded_sev
+            assert meta["alert"]["severity_level"] == "SEV-1"
+            _rewrite_meta_and_rehash(meta)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, (
+                f"Rebaixamento de alert.severity={downgraded_sev!r} em alerta L5 deveria falhar."
+            )
+            assert ir.L5_SEVERITY_FLOOR_VIOLATION_CODE in {f.code for f in res.findings}
+            _restore()
+
+        # 2. Rebaixamento em additional_alerts[0].severity (TW4 obrigatório L5) -> L5_SEVERITY_FLOOR_VIOLATION
+        meta = json.loads(orig_meta)
+        meta["additional_alerts"][0]["severity"] = "warning"
+        _rewrite_meta_and_rehash(meta)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, (
+            "Rebaixamento de additional_alerts[0].severity='warning' em alerta L5 deveria falhar."
+        )
+        assert ir.L5_SEVERITY_FLOOR_VIOLATION_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 3. String arbitrária fora do domínio fechado SEVERITY_TO_SEV_LEVEL -> INCIDENT_METADATA_ALERT_MISSING
+        for arbitrary_sev in ("bogus-severity", "none", "sev-99"):
+            meta = json.loads(orig_meta)
+            meta["alert"]["severity"] = arbitrary_sev
+            _rewrite_meta_and_rehash(meta)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, (
+                f"alert.severity arbitrário ({arbitrary_sev!r}) deveria ser rejeitado."
+            )
+            assert ir.INCIDENT_METADATA_ALERT_MISSING_CODE in {f.code for f in res.findings}
+            _restore()
+
+        # 4. Severidade permitida L5 ('p0') continua aceita
+        meta = json.loads(orig_meta)
+        meta["alert"]["severity"] = "p0"
+        _rewrite_meta_and_rehash(meta)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert res.ok, f"alert.severity='p0' em alerta L5 deveria ser aceita: {res.findings}"
+        _restore()
+
+
+def test_verify_bundle_rejects_empty_network_policy_name() -> None:
+    """Rejeita network_policy.metadata.name vazio, ausente ou incompatível com DNS-1123."""
+    assert ir.QUARANTINE_NETPOL_NAME_INVALID_CODE == "QUARANTINE_NETPOL_NAME_INVALID"
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    rule = soc_rules["ArkheSocFalcoShellInContainer"]
+    webhook = _build_alertmanager_webhook(
+        rule,
+        namespace="arkhe-prod",
+        pod="arkhe-api-7d9f8c6b4-npnm1",
+        starts_at="2026-12-27T18:30:05Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-netpol-name-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T18:30:00Z",
+            contained_at="2026-12-27T18:30:20Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+        orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+        def _restore() -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+        def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        for bad_name in ("", "   ", "INVALID_UPPER", "-leading-dash", "quarantine-pod\n", "a" * 64):
+            plan = json.loads(orig_plan)
+            plan["network_policy"]["metadata"]["name"] = bad_name
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, f"network_policy.metadata.name={bad_name!r} deveria falhar."
+            assert ir.QUARANTINE_NETPOL_NAME_INVALID_CODE in {f.code for f in res.findings}
+            _restore()
+
+        # Ausência da chave metadata.name
+        plan = json.loads(orig_plan)
+        plan["network_policy"]["metadata"].pop("name", None)
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "network_policy.metadata.name ausente deveria falhar."
+        assert ir.QUARANTINE_NETPOL_NAME_INVALID_CODE in {f.code for f in res.findings}
+        _restore()
+
+
+def test_host_isolation_generates_ccnp_preserving_control_plane_and_verifies_fail_closed() -> None:
+    """Valida schema 1.2.0 (host_isolation + CCNP host-quarantine-<node>) e rejeições fail-closed."""
+    assert ir.QUARANTINE_PLAN_SCHEMA_VERSION == "1.2.0"
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    rule = soc_rules["ArkheSocFalcoPrivilegeEscalation"]
+    webhook = _build_alertmanager_webhook(
+        rule,
+        namespace="arkhe-prod",
+        pod="arkhe-api-7d9f8c6b4-host1",
+        starts_at="2026-12-28T10:00:05Z",
+    )
+    webhook["alerts"][0]["labels"]["k8s_node_name"] = "ip-10-0-12-45.ec2.internal"
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-host-isolation-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-28T10:00:00Z",
+            contained_at="2026-12-28T10:00:25Z",
+        )
+        assert baseline.ok, f"Baseline host isolation falhou: {baseline.findings}"
+
+        meta = json.loads((bundle_dir / "incident-metadata.json").read_text(encoding="utf-8"))
+        assert meta["alert"]["node"] == "ip-10-0-12-45.ec2.internal"
+
+        orig_plan_text = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+        orig_sums_text = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+        plan = json.loads(orig_plan_text)
+        assert plan["schema_version"] == "1.2.0"
+        assert plan["target"]["node"] == "ip-10-0-12-45.ec2.internal"
+
+        host_iso = plan.get("host_isolation")
+        assert isinstance(host_iso, dict), (
+            "host_isolation deve ser gerado para alerta de escape de host."
+        )
+        assert host_iso["required"] is True
+        assert host_iso["node"] == "ip-10-0-12-45.ec2.internal"
+        assert host_iso["cordon"] is True
+        assert host_iso["taint"] == ir.HOST_QUARANTINE_TAINT_SPEC
+        assert host_iso["preserve_control_plane"] is True
+        assert host_iso["preserve_forensic_collection"] is True
+        assert host_iso["fail_closed"] is True
+        assert ["kubectl", "cordon", "ip-10-0-12-45.ec2.internal"] in host_iso["commands"]
+
+        ccnp = plan.get("host_network_policy")
+        assert isinstance(ccnp, dict), "host_network_policy (CCNP) deve ser gerado."
+        assert ccnp["apiVersion"] == "cilium.io/v2"
+        assert ccnp["kind"] == "CiliumClusterwideNetworkPolicy"
+        assert ccnp["metadata"]["name"] == "host-quarantine-ip-10-0-12-45-ec2-internal"
+        assert host_iso["host_firewall_policy_name"] == ccnp["metadata"]["name"]
+        assert ccnp["spec"]["nodeSelector"] == {
+            "matchLabels": {"kubernetes.io/hostname": "ip-10-0-12-45.ec2.internal"}
+        }
+        assert ccnp["spec"]["ingress"] == []
+        egress = ccnp["spec"]["egress"]
+        assert isinstance(egress, list) and len(egress) >= 2
+        assert any(
+            "kube-apiserver" in (rule_item.get("toEntities") or [])
+            for rule_item in egress
+            if isinstance(rule_item, dict)
+        ), "CCNP de quarentena de host deve preservar explicitamente egress para kube-apiserver."
+
+        def _restore() -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(orig_plan_text, encoding="utf-8")
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums_text, encoding="utf-8")
+
+        def _rewrite(doc: dict[str, Any]) -> ir.VerificationResult:
+            (bundle_dir / "quarantine-plan.json").write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            return ir.verify_forensic_bundle(bundle_dir)
+
+        # Negativo 1: remover host_network_policy falha fechado
+        tampered = json.loads(orig_plan_text)
+        tampered["host_network_policy"] = None
+        res = _rewrite(tampered)
+        assert not res.ok
+        assert ir.HOST_NETPOL_MISSING_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # Negativo 2: abrir ingress na CCNP falha fechado
+        tampered = json.loads(orig_plan_text)
+        tampered["host_network_policy"]["spec"]["ingress"] = [{"fromEntities": ["all"]}]
+        res = _rewrite(tampered)
+        assert not res.ok
+        assert ir.HOST_NETPOL_INGRESS_NOT_DENY_ALL_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # Negativo 3: remover preservação do plano de controle (kube-apiserver) falha fechado
+        tampered = json.loads(orig_plan_text)
+        tampered["host_network_policy"]["spec"]["egress"] = [
+            item
+            for item in tampered["host_network_policy"]["spec"]["egress"]
+            if "kube-apiserver" not in (item.get("toEntities") or [])
+        ]
+        res = _rewrite(tampered)
+        assert not res.ok
+        assert ir.HOST_NETPOL_CONTROL_PLANE_MISSING_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # Negativo 4: egress irrestrito (world/all) falha fechado
+        tampered = json.loads(orig_plan_text)
+        tampered["host_network_policy"]["spec"]["egress"].append({"toEntities": ["world"]})
+        res = _rewrite(tampered)
+        assert not res.ok
+        assert ir.HOST_NETPOL_EGRESS_OVERPERMISSIVE_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # Negativo 5: nodeSelector divergente de target.node falha fechado
+        tampered = json.loads(orig_plan_text)
+        tampered["host_network_policy"]["spec"]["nodeSelector"]["matchLabels"][
+            "kubernetes.io/hostname"
+        ] = "other-node-99"
+        res = _rewrite(tampered)
+        assert not res.ok
+        assert ir.HOST_NETPOL_NODE_SELECTOR_INVALID_CODE in {f.code for f in res.findings}
+        _restore()
+
+
+def test_host_endpoint_isolation_for_privilege_escalation_and_binary_write() -> None:
+    """Exige kubectl cordon + taint em quarantine-plan.json e containment_actions para SEV-1 de host."""
+    assert ir.AlertTargetScope.HOST_ENDPOINT.value == "host_endpoint"
+    assert ir.QUARANTINE_PLAN_SCHEMA_VERSION == "1.2.0"
+    assert {"1.0.0", "1.1.0", "1.2.0"}.issubset(ir.SUPPORTED_QUARANTINE_PLAN_SCHEMA_VERSIONS)
+    assert {
+        "ArkheSocFalcoPrivilegeEscalation",
+        "ArkheSocFalcoSystemBinaryWrite",
+        "ArkheSocFalcoExporterDown",
+    }.issubset(ir.HOST_ISOLATION_ALERTNAMES)
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    expected_taint = f"{ir.HOST_QUARANTINE_TAINT_KEY}={ir.HOST_QUARANTINE_TAINT_VALUE}"
+    assert expected_taint == "arkhe.io/endpoint-quarantine=true:NoSchedule"
+
+    for alertname, node_name in (
+        ("ArkheSocFalcoPrivilegeEscalation", "ip-10-0-1-42.ec2.internal"),
+        ("ArkheSocFalcoSystemBinaryWrite", "aks-nodepool1-12345678-vmss000000"),
+    ):
+        rule = soc_rules[alertname]
+        webhook = _build_alertmanager_webhook(
+            rule,
+            namespace="arkhe-prod",
+            pod="arkhe-api-7d9f8c6b4-host1",
+            starts_at="2026-12-28T10:00:05Z",
+        )
+        webhook["alerts"][0]["labels"]["k8s_node_name"] = node_name
+
+        expected_cordon = ["kubectl", "cordon", node_name]
+        expected_taint_cmd = [
+            "kubectl",
+            "taint",
+            "nodes",
+            node_name,
+            expected_taint,
+            "--overwrite",
+        ]
+
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-host-{alertname}-") as tmp:
+            bundle_dir = Path(tmp) / "bundle"
+            _, verification = ir.execute_incident_response(
+                webhook,
+                mode="dry-run",
+                output_dir=bundle_dir,
+                detected_at="2026-12-28T10:00:00Z",
+                contained_at="2026-12-28T10:00:18Z",
+            )
+            assert verification.ok, f"Falha para {alertname}: {verification.findings}"
+
+            plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+            assert plan["schema_version"] == "1.2.0"
+            assert plan["target"]["node_name"] == node_name
+            host_iso = plan.get("host_isolation")
+            assert isinstance(host_iso, dict), f"host_isolation ausente para {alertname}"
+            assert host_iso["node_name"] == node_name
+            assert host_iso["cordon_command"] == expected_cordon
+            assert host_iso["taint_command"] == expected_taint_cmd
+            assert host_iso["taint"] == expected_taint
+            assert host_iso["preserve_forensics_before_drain"] is True
+            assert host_iso["applied"] is False
+            assert expected_cordon in plan["commands"]
+            assert expected_taint_cmd in plan["commands"]
+
+            actions = plan["containment_actions"]
+            assert any(
+                a.get("action") == "cordon_host_node"
+                and a.get("node_name") == node_name
+                and a.get("command") == expected_cordon
+                and a.get("preserve_forensics_before_drain") is True
+                for a in actions
+            ), f"Ação cordon_host_node ausente em containment_actions: {actions}"
+            assert any(
+                a.get("action") == "taint_host_node_quarantine"
+                and a.get("node_name") == node_name
+                and a.get("taint") == expected_taint
+                and a.get("command") == expected_taint_cmd
+                and a.get("preserve_forensics_before_drain") is True
+                for a in actions
+            ), f"Ação taint_host_node_quarantine ausente em containment_actions: {actions}"
+
+    # Escopo host_endpoint puro (ArkheSocFalcoExporterDown com k8s_node_name em --mode kubernetes)
+    exporter_rule = soc_rules["ArkheSocFalcoExporterDown"]
+    host_only_node = "worker-node-07.cluster.local"
+    host_only_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": exporter_rule["alertname"],
+                    "severity": exporter_rule["severity"],
+                    "category": exporter_rule["category"],
+                    "k8s_node_name": host_only_node,
+                    "soc": "true",
+                    "siem": "falco",
+                },
+                "annotations": {
+                    "summary": exporter_rule.get("summary", ""),
+                    "description": exporter_rule.get("description", ""),
+                },
+                "startsAt": "2026-12-28T10:10:05Z",
+            }
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-host-k8s-") as tmp:
+        tmp_path = Path(tmp)
+        bundle_dir = tmp_path / "bundle-k8s"
+        executed_cmds: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            executed_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        orig_which = ir.shutil.which
+        orig_run = ir.subprocess.run
+        try:
+            ir.shutil.which = lambda name: (
+                "/usr/bin/kubectl" if name == "kubectl" else orig_which(name)
+            )  # type: ignore[assignment]
+            ir.subprocess.run = _fake_run  # type: ignore[assignment]
+            _, verification = ir.execute_incident_response(
+                host_only_webhook,
+                mode="kubernetes",
+                output_dir=bundle_dir,
+                detected_at="2026-12-28T10:10:00Z",
+                contained_at="2026-12-28T10:10:15Z",
+            )
+        finally:
+            ir.shutil.which = orig_which
+            ir.subprocess.run = orig_run
+
+        assert verification.ok, (
+            f"Falha em modo kubernetes para host_endpoint: {verification.findings}"
+        )
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert plan["target_scope"] == ir.AlertTargetScope.HOST_ENDPOINT.value
+        assert plan["host_isolation"]["applied"] is True
+        assert plan["host_isolation"]["node_name"] == host_only_node
+        assert ["/usr/bin/kubectl", "cordon", host_only_node] in executed_cmds
+        assert [
+            "/usr/bin/kubectl",
+            "taint",
+            "nodes",
+            host_only_node,
+            expected_taint,
+            "--overwrite",
+        ] in executed_cmds
+
+    # Negativo fail-closed: nomes de nó inválidos (injeção / fora de RFC 1123) são rejeitados no parse
+    for bad_node in ("-bad-start", "UPPER_NODE", "node;rm -rf /", "node..double", "a" * 64):
+        bad_webhook = json.loads(json.dumps(host_only_webhook))
+        bad_webhook["alerts"][0]["labels"]["k8s_node_name"] = bad_node
+        try:
+            ir.parse_alert_payload(bad_webhook, mode="dry-run")
+        except ValueError as exc:
+            assert ir.HOST_NODE_NAME_INVALID in str(exc)
+        else:
+            raise AssertionError(
+                f"parse_alert_payload deveria rejeitar k8s_node_name inválido {bad_node!r}."
+            )
+
+
+def test_verify_bundle_fails_closed_when_host_isolation_missing_or_tampered() -> None:
+    """Prova rejeição fail-closed em verify_forensic_bundle() se host_isolation for omitido ou adulterado."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    rule = soc_rules["ArkheSocFalcoPrivilegeEscalation"]
+    node_name = "worker-node-01.arkhe.internal"
+    webhook = _build_alertmanager_webhook(
+        rule,
+        namespace="arkhe-prod",
+        pod="arkhe-api-7d9f8c6b4-priv1",
+        starts_at="2026-12-28T11:00:05Z",
+    )
+    webhook["alerts"][0]["labels"]["k8s_node_name"] = node_name
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-host-tamper-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-28T11:00:00Z",
+            contained_at="2026-12-28T11:00:20Z",
+        )
+        assert baseline.ok, f"Baseline host isolation falhou: {baseline.findings}"
+
+        orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+        orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+        def _restore() -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+        def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        # 1. Remover host_isolation -> HOST_ISOLATION_MISSING
+        plan = json.loads(orig_plan)
+        plan.pop("host_isolation", None)
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.HOST_ISOLATION_MISSING in {f.code for f in res.findings}
+        _restore()
+
+        # 2. Adulterar taint -> HOST_ISOLATION_INVALID
+        plan = json.loads(orig_plan)
+        plan["host_isolation"]["taint"] = "arkhe.io/weak=false:PreferNoSchedule"
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.HOST_ISOLATION_INVALID in {f.code for f in res.findings}
+        _restore()
+
+        # 3. Adulterar preserve_forensics_before_drain para False -> HOST_ISOLATION_INVALID
+        plan = json.loads(orig_plan)
+        plan["host_isolation"]["preserve_forensics_before_drain"] = False
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.HOST_ISOLATION_INVALID in {f.code for f in res.findings}
+        _restore()
+
+        # 4. Adulterar cordon_command -> HOST_ISOLATION_INVALID
+        plan = json.loads(orig_plan)
+        plan["host_isolation"]["cordon_command"] = ["kubectl", "uncordon", node_name]
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.HOST_ISOLATION_INVALID in {f.code for f in res.findings}
+        _restore()
+
+        # 5. Adulterar applied=True em mode='dry-run' -> HOST_ISOLATION_INVALID
+        plan = json.loads(orig_plan)
+        plan["host_isolation"]["applied"] = True
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.HOST_ISOLATION_INVALID in {f.code for f in res.findings}
+        _restore()
+
+        # 6. Nome de nó inválido em host_isolation -> HOST_NODE_NAME_INVALID
+        plan = json.loads(orig_plan)
+        plan["host_isolation"]["node_name"] = "INVALID_NODE;id"
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.HOST_NODE_NAME_INVALID in {f.code for f in res.findings}
+        _restore()
+
+        # 7. Chave desconhecida em host_isolation (F0.1 fechado) -> FORENSIC_UNKNOWN_FIELD
+        plan = json.loads(orig_plan)
+        plan["host_isolation"]["bypass_drain"] = True
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore()
+
+
+def test_pb_ir_08_serious_incident_notification_packet_sla_and_sanitization() -> None:
+    """Teste consumidor fail-closed para PB-IR-08 (serious_incident_notification.json, SLA <= 24h, PII/segredos e SHA-256)."""
+    # 0. Contrato fechado F0.1 e disciplina epistêmica (τ)
+    assert ir.NOTIFICATION_SLA_HOURS_MAX == 24
+    assert ir.SERIOUS_INCIDENT_LEGAL_CERTIFICATION_CLAIMED is False
+    assert ir.SERIOUS_INCIDENT_EPISTEMIC_STATUS == "TECHNICAL_EVIDENCE_ONLY"
+    required_contract_fields = {
+        "incident_id",
+        "detected_at_utc",
+        "notification_sla_hours",
+        "notification_deadline_utc",
+        "triggered_criteria",
+        "affected_digests",
+        "containment_actions",
+        "authority_targets",
+        "downstream_notice_targets",
+        "epistemic_status",
+        "legal_certification_claimed",
+    }
+    assert required_contract_fields.issubset(set(ir.SERIOUS_INCIDENT_NOTIFICATION_SCHEMA_FIELDS))
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    rule = soc_rules["ArkheSocAiEgressDlpExfiltrationDetected"]
+    webhook = _build_tenant_alertmanager_webhook(
+        rule,
+        tenant_id="tenant-pb-ir-08",
+        starts_at="2026-12-28T10:00:15Z",
+        siem="arkhe-dlp-gateway",
+        mitre_atlas="AML.T0024",
+        reason="egress_dlp_secret_and_pii_blocked",
+    )
+    # Injetar PII e segredo literal na descrição do alerta para validar sanitização no pacote PB-IR-08
+    synthetic_email = "titular.teste@exemplo.org.br"
+    synthetic_cpf = "123.456.789-00"
+    synthetic_secret = "ghp_PbIr08SyntheticTokenValue1234567890"
+    webhook["alerts"][0]["annotations"]["description"] = (
+        f"Exfiltração bloqueada contendo {synthetic_email}, CPF {synthetic_cpf} "
+        f"e token {synthetic_secret}."
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb-ir-08-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, verification = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-28T10:00:00Z",
+            contained_at="2026-12-28T10:00:45Z",
+            emit_serious_incident_notification=True,
+        )
+        assert verification.ok, f"Bundle PB-IR-08 válido falhou: {verification.findings}"
+
+        packet_path = bundle_dir / ir.SERIOUS_INCIDENT_NOTIFICATION_FILENAME
+        assert packet_path.is_file(), (
+            "execute_incident_response deve gerar serious_incident_notification.json para incidentes graves (PB-IR-08)."
+        )
+
+        orig_packet_raw = packet_path.read_text(encoding="utf-8")
+        orig_sums_raw = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+        packet = json.loads(orig_packet_raw)
+        sums_doc = json.loads(orig_sums_raw)
+
+        # Garantir integração no manifesto SHA256SUMS.json
+        assert ir.SERIOUS_INCIDENT_NOTIFICATION_FILENAME in sums_doc["bundle_files"]
+        assert sums_doc["bundle_files"][ir.SERIOUS_INCIDENT_NOTIFICATION_FILENAME][
+            "sha256"
+        ] == ir.compute_file_sha256(packet_path)
+
+        # Garantir campos obrigatórios, SLA <= 24h e disciplina epistêmica (τ)
+        for key in required_contract_fields:
+            assert key in packet, f"Campo obrigatório PB-IR-08 ausente: {key}"
+        assert packet["playbook_id"] == "PB-IR-08"
+        assert packet["legal_certification_claimed"] is False
+        assert packet["epistemic_status"] == "TECHNICAL_EVIDENCE_ONLY"
+        assert isinstance(packet["notification_sla_hours"], int)
+        assert not isinstance(packet["notification_sla_hours"], bool)
+        assert 1 <= packet["notification_sla_hours"] <= ir.NOTIFICATION_SLA_HOURS_MAX
+        assert packet["detected_at_utc"] == "2026-12-28T10:00:00Z"
+        assert packet["notification_deadline_utc"] == "2026-12-29T10:00:00Z"
+        assert packet["triggered_criteria"]
+        assert packet["affected_digests"]
+        assert packet["containment_actions"]
+        assert packet["authority_targets"]
+        assert packet["downstream_notice_targets"]
+
+        # Nenhum PII nem segredo literal pode persistir em serious_incident_notification.json
+        assert synthetic_email not in orig_packet_raw
+        assert synthetic_cpf not in orig_packet_raw
+        assert synthetic_secret not in orig_packet_raw
+
+        # Validação direta da função verify_serious_incident_notification_packet
+        direct_findings = ir.verify_serious_incident_notification_packet(
+            packet,
+            bundle_files=sums_doc["bundle_files"],
+            expected_incident_id=packet["incident_id"],
+            expected_detected_at_utc=packet["detected_at_utc"],
+        )
+        assert direct_findings == [], f"Pacote PB-IR-08 válido retornou achados: {direct_findings}"
+
+        def _rewrite_packet_and_rehash(mutated: dict[str, Any]) -> None:
+            packet_path.write_text(
+                json.dumps(mutated, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(
+                bundle_dir,
+                generated_at=sums_doc["generated_at"],
+            )
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        def _restore() -> None:
+            packet_path.write_text(orig_packet_raw, encoding="utf-8")
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums_raw, encoding="utf-8")
+
+        # 1. Omissão de cada campo obrigatório deve falhar fail-closed
+        for omitted_field in (
+            "incident_id",
+            "detected_at_utc",
+            "notification_deadline_utc",
+            "triggered_criteria",
+            "affected_digests",
+            "containment_actions",
+            "authority_targets",
+            "downstream_notice_targets",
+        ):
+            mutated = json.loads(orig_packet_raw)
+            mutated.pop(omitted_field, None)
+            _rewrite_packet_and_rehash(mutated)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, f"Verificador aceitou omissão de '{omitted_field}' em PB-IR-08."
+            assert ir.SERIOUS_INCIDENT_FIELD_MISSING_CODE in {f.code for f in res.findings}, (
+                f"Esperava {ir.SERIOUS_INCIDENT_FIELD_MISSING_CODE} para omissão de '{omitted_field}': {res.findings}"
+            )
+            _restore()
+
+        # 2. SLA excedendo 24h (notification_sla_hours=25 ou deadline além de 24h) -> SERIOUS_INCIDENT_SLA_EXCEEDED
+        mutated = json.loads(orig_packet_raw)
+        mutated["notification_sla_hours"] = 25
+        mutated["notification_deadline_utc"] = "2026-12-29T11:00:00Z"
+        _rewrite_packet_and_rehash(mutated)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.SERIOUS_INCIDENT_SLA_EXCEEDED_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 3. Deadline excedendo janela declarada (mesmo com notification_sla_hours=24) -> SERIOUS_INCIDENT_SLA_EXCEEDED
+        mutated = json.loads(orig_packet_raw)
+        mutated["notification_deadline_utc"] = "2026-12-29T10:00:01Z"
+        _rewrite_packet_and_rehash(mutated)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.SERIOUS_INCIDENT_SLA_EXCEEDED_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 4. Violação epistêmica (legal_certification_claimed=True) -> SERIOUS_INCIDENT_EPISTEMIC_VIOLATION
+        mutated = json.loads(orig_packet_raw)
+        mutated["legal_certification_claimed"] = True
+        _rewrite_packet_and_rehash(mutated)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.SERIOUS_INCIDENT_EPISTEMIC_VIOLATION_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 5. Vazamento de PII (e-mail/CPF) -> SERIOUS_INCIDENT_PII_LEAK_DETECTED
+        mutated = json.loads(orig_packet_raw)
+        mutated["triggered_criteria"] = [
+            f"Incidente envolvendo {synthetic_email} e CPF {synthetic_cpf}"
+        ]
+        _rewrite_packet_and_rehash(mutated)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.SERIOUS_INCIDENT_PII_LEAK_DETECTED_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 6. Vazamento de segredo literal -> SECRET_LEAK_DETECTED
+        mutated = json.loads(orig_packet_raw)
+        mutated["containment_actions"] = [f"revoked token {synthetic_secret}"]
+        _rewrite_packet_and_rehash(mutated)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert "SECRET_LEAK_DETECTED" in {f.code for f in res.findings}
+        _restore()
+
+        # 7. Divergência de affected_digests em relação ao manifesto SHA256SUMS.json -> SERIOUS_INCIDENT_DIGEST_MISMATCH
+        mutated = json.loads(orig_packet_raw)
+        mutated["affected_digests"][0]["sha256"] = "a" * 64
+        _rewrite_packet_and_rehash(mutated)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.SERIOUS_INCIDENT_DIGEST_MISMATCH_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 8. Adulteração direta de serious_incident_notification.json sem atualizar SHA256SUMS.json -> SHA256_MISMATCH
+        mutated = json.loads(orig_packet_raw)
+        mutated["triggered_criteria"].append("criterio-adulterado-sem-rehash")
+        packet_path.write_text(
+            json.dumps(mutated, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert "SHA256_MISMATCH" in {f.code for f in res.findings}
+        _restore()
+
+        # 9. Chave desconhecida (F0.1 fechado) -> FORENSIC_UNKNOWN_FIELD
+        mutated = json.loads(orig_packet_raw)
+        mutated["unexpected_extra_field"] = "forbidden"
+        _rewrite_packet_and_rehash(mutated)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 10. Remoção de serious_incident_notification.json em incidente SEV-1 -> SERIOUS_INCIDENT_NOTIFICATION_MISSING
+        packet_path.unlink()
+        recomputed_without_notif = ir.build_sha256sums_manifest(
+            bundle_dir,
+            generated_at=sums_doc["generated_at"],
+        )
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed_without_notif, indent=2, ensure_ascii=False, allow_nan=False)
+            + "\n",
+            encoding="utf-8",
+        )
+        res = ir.verify_forensic_bundle(
+            bundle_dir,
+            require_serious_incident_notification=True,
+        )
+        assert not res.ok
+        assert ir.SERIOUS_INCIDENT_NOTIFICATION_MISSING_CODE in {f.code for f in res.findings}
+        _restore()
 
 
 if __name__ == "__main__":

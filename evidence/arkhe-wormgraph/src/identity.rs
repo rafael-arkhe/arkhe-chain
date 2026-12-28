@@ -53,6 +53,7 @@ impl SocialProvider {
 /// `bidirectional_digest` covers the notation line on the key AND the
 /// platform line naming the fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SocialProof {
     pub provider: SocialProvider,
     /// e.g. "github:user", "dns:example.com", "farcaster:0xhash"
@@ -64,6 +65,7 @@ pub struct SocialProof {
 /// thurin.successor, thurin.canary, thurin.affiliation, thurin.releases...).
 /// Records are declarations by the claim owner; they carry no enforcement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThurinRecord {
     pub name: String,
     pub value_digest: Digest32,
@@ -74,6 +76,7 @@ pub struct ThurinRecord {
 /// Unsigned projection excludes `verifier_signature` (canonical.rs doctrine:
 /// hashes identify content, admission establishes provenance).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IdentityNode {
     /// v4 (40 hex) or v6 (64 hex) PGP fingerprint claimed on-chain.
     pub key_fingerprint: String,
@@ -993,6 +996,51 @@ mod tests {
                 .invariant_holds(&readout(), &checks(), &verifier().verifying_key(), NOW)
                 .is_err());
         }
+    }
+
+    fn assert_rejects_unknown_field<T>(label: &str, sample: &T)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let valid_val = serde_json::to_value(sample)
+            .unwrap_or_else(|e| panic!("{label}: falha ao serializar fixture válida: {e}"));
+        let roundtrip: T = serde_json::from_value(valid_val.clone())
+            .unwrap_or_else(|e| panic!("{label}: fixture válida deve desserializar: {e}"));
+        assert_eq!(
+            &roundtrip, sample,
+            "{label}: roundtrip deve preservar valor"
+        );
+
+        let mut tampered = valid_val;
+        tampered
+            .as_object_mut()
+            .unwrap_or_else(|| panic!("{label}: payload esperado como objeto JSON"))
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        let err = serde_json::from_value::<T>(tampered).expect_err(&format!(
+            "{label}: campo desconhecido deve ser rejeitado (fail-closed)"
+        ));
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{label}: erro esperado contendo 'unknown field', obtido: {err}"
+        );
+    }
+
+    #[test]
+    fn social_proof_rejects_unknown_fields() {
+        let node = admitted();
+        assert_rejects_unknown_field("SocialProof", &node.social_proofs[0]);
+    }
+
+    #[test]
+    fn thurin_record_rejects_unknown_fields() {
+        let node = admitted();
+        assert_rejects_unknown_field("ThurinRecord", &node.records[0]);
+    }
+
+    #[test]
+    fn identity_node_rejects_unknown_fields() {
+        let node = admitted();
+        assert_rejects_unknown_field("IdentityNode", &node);
     }
 }
 

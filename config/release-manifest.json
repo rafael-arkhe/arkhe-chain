@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "11661af6ca3699d72f6e32473fa2212217b32f419e885faf8ae3de871a6ed27f"
+    "manifest_content_sha256": "6337dfdf8c39f8cd9183d63a67f26ad714c8e261db7c171a0cccfc8b74c1d008"
   },
   "interfaces": [
     {
@@ -36,8 +36,8 @@
           "id": "arkhe-provenance-mcp-cli-manifest",
           "path": "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
           "kind": "cargo-manifest",
-          "sha256": "3ba6966e5c838bda63bceb057372562ca6723f764b66de1999a8dbac0106ed51",
-          "size_bytes": 1484
+          "sha256": "ca5171feab4855e44d7c94122eaa8d575a36e78d606999e2a2eaf4d490da3f76",
+          "size_bytes": 1569
         },
         {
           "id": "arkhe-pix-cli-manifest",
@@ -127,8 +127,8 @@
           "id": "linux-deb-appimage-recipe",
           "path": "packaging/linux/build.py",
           "kind": "packaging-script",
-          "sha256": "a1a673f04042fe1d97a934614efe66ae8afead344a38907d2740b744ef447eda",
-          "size_bytes": 17701
+          "sha256": "be5eb33128c725a22db1a716fa5459fe3d90610680d142dac24da146b3172745",
+          "size_bytes": 24428
         }
       ],
       "smoke_test": {
@@ -198,15 +198,15 @@
           "id": "core-onprem-dockerfile",
           "path": "packaging/core/deploy/Dockerfile",
           "kind": "dockerfile",
-          "sha256": "cb56d60c668eafbdbf53b00d9ee40978a5468253639b912dbbc6336ab01ef8fb",
-          "size_bytes": 314
+          "sha256": "3538beb2ca88a4dba8693693fd60ec271046138dc8b3105ee5ca997e3a144c66",
+          "size_bytes": 552
         },
         {
           "id": "federation-compose",
           "path": "deploy/federation/docker-compose.yml",
           "kind": "compose-recipe",
-          "sha256": "dcaf39ee2a9efd29f1726c2f8f19dacd0d524b4f1a96b56739f9182448493994",
-          "size_bytes": 8603
+          "sha256": "888b791bd643ebd9abe8b7f3666524dbe80d6e874451ab0b327698911989d732",
+          "size_bytes": 9167
         },
         {
           "id": "federation-runtime-dockerfile",
@@ -333,8 +333,8 @@
           "id": "provenance-mcp-crate",
           "path": "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
           "kind": "cargo-manifest",
-          "sha256": "3ba6966e5c838bda63bceb057372562ca6723f764b66de1999a8dbac0106ed51",
-          "size_bytes": 1484
+          "sha256": "ca5171feab4855e44d7c94122eaa8d575a36e78d606999e2a2eaf4d490da3f76",
+          "size_bytes": 1569
         }
       ],
       "smoke_test": {
@@ -368,8 +368,8 @@
           "id": "core-python-sdk",
           "path": "packaging/core/sdk/arkhe_sdk.py",
           "kind": "python-sdk",
-          "sha256": "f0b077314935f54ccd48b5794676f1a69107135a28ff935da05a612078455d7b",
-          "size_bytes": 10174
+          "sha256": "b756922fc8f9643900d08f350bbc68df6060b5184f602831646dc00fa61a4ee6",
+          "size_bytes": 12463
         },
         {
           "id": "cognition-rust-sdk",

@@ -72,6 +72,7 @@ export const TELEMETRY_EXPORT_ERROR_CODES = Object.freeze({
  *   readonly telemetryRelPath: string;
  *   readonly requiredTrustedTypesPolicies: readonly string[];
  *   readonly allowedStaticSvgBypassFiles?: readonly string[];
+ *   readonly allowedStaticJsonLdFiles?: readonly string[];
  * }} AppProfile
  */
 export const SUPPORTED_APP_PROFILES = Object.freeze({
@@ -81,13 +82,14 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
     telemetryBackend: 'intra-sqlite',
     defaultAppDir: path.join(REPO_APPS_ROOT, 'arkhe-intra'),
     trustedTypesPhase: 'enforce',
-    scanDirs: Object.freeze(['app', 'components', 'lib', 'public/offline', 'public/govtech']),
+    scanDirs: Object.freeze(['app', 'components', 'lib', 'public/offline', 'public/govtech', 'public/sw.js']),
     e2eSchema: 'arkhe-intra/trusted-types-e2e/v1',
     telemetrySchema: 'arkhe-intra/trusted-types-telemetry-7d/v1',
     reportFile: 'xss_audit_report.yaml',
     evidenceRelPath: path.join('test-results', 'trusted-types-evidence.json'),
     telemetryRelPath: path.join('test-results', 'trusted-types-telemetry-7d.json'),
     requiredTrustedTypesPolicies: Object.freeze(['nextjs', 'nextjs#bundler', 'app-html']),
+    allowedStaticJsonLdFiles: Object.freeze(['components/static-json-ld.tsx']),
   }),
   'arkhe-enterprise': Object.freeze({
     appScope: 'arkhe-enterprise',
@@ -102,6 +104,7 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
     evidenceRelPath: path.join('test-results', 'trusted-types-evidence.json'),
     telemetryRelPath: path.join('test-results', 'trusted-types-telemetry-7d.json'),
     requiredTrustedTypesPolicies: Object.freeze(['nextjs', 'nextjs#bundler']),
+    allowedStaticJsonLdFiles: Object.freeze(['components/static-json-ld.tsx']),
   }),
   'arkhe-govtech': Object.freeze({
     appScope: 'arkhe-govtech',
@@ -116,6 +119,7 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
     evidenceRelPath: path.join('test-results', 'trusted-types-evidence.json'),
     telemetryRelPath: path.join('test-results', 'trusted-types-telemetry-7d.json'),
     requiredTrustedTypesPolicies: Object.freeze(['nextjs', 'nextjs#bundler']),
+    allowedStaticJsonLdFiles: Object.freeze(['components/static-json-ld.tsx']),
   }),
   'melodic-lab': Object.freeze({
     appScope: 'melodic-lab',
@@ -744,6 +748,11 @@ const PROBE_RAW = `${DEFAULT_CANARY} ' < > & / enc-probe`;
 
 function walk(dir, exts, out = []) {
   if (!fs.existsSync(dir)) return out;
+  const stat = fs.statSync(dir);
+  if (stat.isFile()) {
+    if (exts.includes(path.extname(dir))) out.push(dir);
+    return out;
+  }
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === '.next' || entry.name === 'dist') continue;
     const full = path.join(dir, entry.name);
@@ -794,6 +803,47 @@ function isAllowlistedStaticSvgBypass(text) {
     return false;
   }
   if (/\$\{|<script\b|\bon[a-z]+\s*=|javascript:|<foreignobject\b/i.test(text)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Valida em modo fail-closed o componente Server-only `StaticJsonLd`.
+ * Permite exatamente um `dangerouslySetInnerHTML` em `<script type="application/ld+json">`
+ * alimentado exclusivamente por objeto JSON estático validado e escapado (nunca string de usuário).
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isAllowlistedStaticJsonLd(text) {
+  if (typeof text !== 'string' || text.trim().length === 0) return false;
+  if (/^\s*['"]use client['"]\s*;?/m.test(text)) return false;
+  if (!/typeof\s+window\s*!==\s*['"]undefined['"]/.test(text)) return false;
+
+  const escapeHatchCalls = [...text.matchAll(/\bdangerouslySetInnerHTML\b/g)];
+  if (escapeHatchCalls.length !== 1) return false;
+
+  const scriptTagMatch = text.match(
+    /<script\b[^>]*\btype\s*=\s*["']application\/ld\+json["'][^>]*\bdangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\}\}\s*\/>/s,
+  );
+  if (!scriptTagMatch) return false;
+
+  const serializedIdent = scriptTagMatch[1];
+  const assignedFromSerializer = new RegExp(
+    `\\bconst\\s+${serializedIdent}\\s*=\\s*serializeStaticJsonLd\\s*\\(`,
+  ).test(text);
+  if (!assignedFromSerializer) return false;
+
+  const hasSerializerFn = /\bexport\s+function\s+serializeStaticJsonLd\s*\(/.test(text);
+  const hasPlainObjectCheck = /\bObject\.getPrototypeOf\s*\(/.test(text);
+  const hasSchemaContextCheck = /\[['"]@context['"]\]\s*!==\s*['"]https:\/\/schema\.org['"]/.test(text);
+  const hasJsonStringify = /\bJSON\.stringify\s*\(/.test(text);
+  const hasLtEscape = /\.replace\(\s*\/<\/g\s*,\s*['"]\\\\u003c['"]\s*\)/.test(text);
+  if (!hasSerializerFn || !hasPlainObjectCheck || !hasSchemaContextCheck || !hasJsonStringify || !hasLtEscape) {
+    return false;
+  }
+
+  if (/\b(?:eval|Function)\s*\(|<foreignobject\b|javascript:|\bon[a-z]+\s*=/i.test(text)) {
     return false;
   }
   return true;
@@ -882,8 +932,12 @@ export function scanSourceText(text, file = '<synthetic>', options = {}) {
 
   // G5: framework escape hatches & dangerous URL schemes
   const staticSvgAllowed = Boolean(options.allowStaticSvgBypass) && isAllowlistedStaticSvgBypass(text);
+  const staticJsonLdAllowed = Boolean(options.allowStaticJsonLd) && isAllowlistedStaticJsonLd(text);
   for (const m of text.matchAll(/\b(?:dangerouslySetInnerHTML|bypassSecurityTrust\w*|unsafeHTML)\b/g)) {
     if (staticSvgAllowed && m[0] === 'bypassSecurityTrustHtml') {
+      continue;
+    }
+    if (staticJsonLdAllowed && m[0] === 'dangerouslySetInnerHTML') {
       continue;
     }
     escapeHatchHits++;
@@ -917,6 +971,54 @@ export function scanSourceText(text, file = '<synthetic>', options = {}) {
     exfilGadgetHits,
     dompurifyConfigHits,
   };
+}
+
+/**
+ * Audita o Service Worker raiz (`public/sw.js`) garantindo:
+ * - proibição de `importScripts`, `eval` e `new Function`;
+ * - política estrita network-only para `/api/*` (sem cache de respostas de API);
+ * - escopo de cache restrito a `/_next/static/*`.
+ * @param {string} swSrc
+ * @param {string} [file]
+ */
+export function auditRootServiceWorker(swSrc, file = 'public/sw.js') {
+  const violations = [];
+  if (/\b(?:importScripts|eval)\s*\(|\bnew\s+Function\s*\(/.test(swSrc)) {
+    violations.push({
+      gate: 'G2',
+      code: 'REJECTED_SW_UNSAFE_EXEC',
+      file,
+      match: 'importScripts/eval/new Function forbidden in root Service Worker',
+    });
+  }
+
+  const hasApiPrefixGuard =
+    /['"`]\/api\/['"`]/.test(swSrc) &&
+    /startsWith\s*\(\s*(?:API_PREFIX|['"`]\/api\/['"`])\s*\)/.test(swSrc) &&
+    /cache\s*:\s*['"]no-store['"]/.test(swSrc);
+  if (!hasApiPrefixGuard) {
+    violations.push({
+      gate: 'G4',
+      code: 'REJECTED_SW_API_NOT_NETWORK_ONLY',
+      file,
+      match: 'root Service Worker must enforce strict network-only (no-store) for /api/*',
+    });
+  }
+
+  const cachesData = /\bcache\.(?:put|add|addAll)\s*\(/.test(swSrc);
+  const restrictsToNextStatic =
+    /['"`]\/_next\/static\/['"`]/.test(swSrc) &&
+    /startsWith\s*\(\s*(?:NEXT_STATIC_PREFIX|['"`]\/_next\/static\/['"`])\s*\)/.test(swSrc);
+  if (cachesData && !restrictsToNextStatic) {
+    violations.push({
+      gate: 'G4',
+      code: 'REJECTED_SW_UNSCOPED_CACHE',
+      file,
+      match: 'root Service Worker cache writes must be restricted to /_next/static/*',
+    });
+  }
+
+  return { ok: violations.length === 0, violations };
 }
 
 /**
@@ -1275,11 +1377,13 @@ export function run(options = {}) {
   let dompurifyConfigHits = 0;
 
   const allowedSvgBypassSet = new Set(profile.allowedStaticSvgBypassFiles ?? []);
+  const allowedJsonLdSet = new Set(profile.allowedStaticJsonLdFiles ?? []);
   for (const file of srcFiles) {
     const text = fs.readFileSync(file, 'utf8');
     const r = rel(file, appRoot);
     const scan = scanSourceText(text, r, {
       allowStaticSvgBypass: allowedSvgBypassSet.has(r),
+      allowStaticJsonLd: allowedJsonLdSet.has(r),
     });
     violations.push(...scan.violations);
     sinksMapped += scan.sinksMapped;
@@ -1292,6 +1396,12 @@ export function run(options = {}) {
     regexCspHits += scan.regexCspHits;
     exfilGadgetHits += scan.exfilGadgetHits;
     dompurifyConfigHits += scan.dompurifyConfigHits;
+  }
+
+  const rootSwPath = path.join(appRoot, 'public', 'sw.js');
+  if (fs.existsSync(rootSwPath)) {
+    const swAudit = auditRootServiceWorker(fs.readFileSync(rootSwPath, 'utf8'), 'public/sw.js');
+    violations.push(...swAudit.violations);
   }
 
   // G3: sanitizer version check across package.json and pnpm-lock.yaml (DOMPurify >= 3.4.18 baseline)

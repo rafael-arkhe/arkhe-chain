@@ -294,6 +294,16 @@ def _validate_infracost_project_required_vars(proj: dict, tf_text: str) -> None:
             )
 
 
+def _read_ask_events_sources(src_dir: Path) -> str:
+    """Lê ordenadamente os módulos `events*.rs` de `src_dir` com falha fechada se ausentes."""
+    event_files = sorted(path for path in src_dir.glob("events*.rs") if path.is_file())
+    if not event_files:
+        raise FileNotFoundError(
+            f"Nenhum arquivo events*.rs encontrado em {src_dir} (falha fechada)"
+        )
+    return "\n".join(path.read_text(encoding="utf-8") for path in event_files)
+
+
 class InfraManifestTests(unittest.TestCase):
     def test_no_crlf_and_strict_systemd_ci_gate(self):
         crlf_targets = [
@@ -848,6 +858,168 @@ class InfraManifestTests(unittest.TestCase):
         self.assertIn("scripts/check_sql_migrations_zero_downtime.py", multicloud_wf)
         self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", multicloud_wf)
 
+    def test_read_ask_events_sources_deterministic_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            with self.assertRaises(FileNotFoundError):
+                _read_ask_events_sources(tmp_path)
+
+            (tmp_path / "events_z.rs").write_text("// z", encoding="utf-8")
+            (tmp_path / "events.rs").write_text("// root", encoding="utf-8")
+            (tmp_path / "events_a.rs").write_text("// a", encoding="utf-8")
+            (tmp_path / "other.rs").write_text("// ignored", encoding="utf-8")
+
+            combined = _read_ask_events_sources(tmp_path)
+            self.assertEqual(combined, "// root\n// a\n// z")
+
+    def _assert_cnpg_poolers_hardened(
+        self,
+        manifest_path: Path,
+        expected_namespace: str,
+        expected_cluster_name: str,
+    ) -> dict[str, dict]:
+        docs = [
+            doc
+            for doc in yaml.safe_load_all(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict)
+        ]
+        pooler_docs = [doc for doc in docs if doc.get("kind") == "Pooler"]
+        expected_poolers = (
+            ("arkhe-postgres-pooler-rw", "rw"),
+            ("arkhe-postgres-pooler-ro", "ro"),
+        )
+        self.assertEqual(
+            len(pooler_docs),
+            len(expected_poolers),
+            f"{manifest_path.relative_to(ROOT)} deve declarar exatamente 2 Poolers CNPG (rw e ro)",
+        )
+        poolers_by_name = {doc.get("metadata", {}).get("name"): doc for doc in pooler_docs}
+        self.assertEqual(
+            set(poolers_by_name.keys()),
+            {name for name, _ in expected_poolers},
+            f"{manifest_path.relative_to(ROOT)} deve declarar Poolers arkhe-postgres-pooler-rw e arkhe-postgres-pooler-ro",
+        )
+        for pooler_name, expected_type in expected_poolers:
+            pooler = poolers_by_name[pooler_name]
+            self.assertEqual(pooler.get("apiVersion"), "postgresql.cnpg.io/v1")
+            self.assertEqual(
+                pooler.get("metadata", {}).get("namespace"),
+                expected_namespace,
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve usar namespace {expected_namespace!r}",
+            )
+            pooler_spec = pooler.get("spec", {})
+            self.assertEqual(
+                pooler_spec.get("cluster", {}).get("name"),
+                expected_cluster_name,
+            )
+            self.assertGreaterEqual(pooler_spec.get("instances", 0), 2)
+            self.assertEqual(
+                pooler_spec.get("type"),
+                expected_type,
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve definir spec.type={expected_type!r}",
+            )
+            pgbouncer = pooler_spec.get("pgbouncer", {})
+            self.assertEqual(pgbouncer.get("poolMode"), "transaction")
+            pgb_params = pgbouncer.get("parameters", {})
+            self.assertIn("max_client_conn", pgb_params)
+            self.assertIn("default_pool_size", pgb_params)
+            self.assertEqual(str(pgb_params.get("reserve_pool_size", "")).strip(), "5")
+            ignore_params = {
+                item.strip()
+                for item in str(pgb_params.get("ignore_startup_parameters", "")).split(",")
+                if item.strip()
+            }
+            self.assertTrue(
+                {"extra_float_digits", "options"}.issubset(ignore_params),
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve ignorar extra_float_digits e options em ignore_startup_parameters (obtido: {ignore_params!r})",
+            )
+            pooler_pod_spec = pooler_spec.get("template", {}).get("spec", {})
+            zone_spread = [
+                c
+                for c in pooler_pod_spec.get("topologySpreadConstraints", [])
+                if isinstance(c, dict) and c.get("topologyKey") == "topology.kubernetes.io/zone"
+            ]
+            self.assertEqual(
+                len(zone_spread),
+                1,
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve declarar topologySpreadConstraints por zona",
+            )
+            self.assertEqual(zone_spread[0].get("maxSkew"), 1)
+            self.assertEqual(
+                zone_spread[0].get("whenUnsatisfiable"),
+                "DoNotSchedule",
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve exigir whenUnsatisfiable=DoNotSchedule",
+            )
+            self.assertEqual(
+                zone_spread[0].get("labelSelector", {}).get("matchLabels"),
+                {"cnpg.io/poolerName": pooler_name},
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve espalhar pods pelo label cnpg.io/poolerName={pooler_name!r}",
+            )
+            pooler_pod_seccomp = (
+                pooler_pod_spec.get("securityContext", {}).get("seccompProfile", {}).get("type")
+            )
+            pooler_containers = pooler_pod_spec.get("containers", [])
+            self.assertGreater(
+                len(pooler_containers),
+                0,
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve declarar spec.template.spec.containers com pgbouncer endurecido",
+            )
+            pgbouncer_containers = [
+                c for c in pooler_containers if isinstance(c, dict) and c.get("name") == "pgbouncer"
+            ]
+            self.assertEqual(
+                len(pgbouncer_containers),
+                1,
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve declarar container pgbouncer",
+            )
+            for container in pooler_containers:
+                sc = container.get("securityContext", {})
+                self.assertIs(
+                    sc.get("runAsNonRoot"),
+                    True,
+                    f"Pooler/{pooler_name} container {container.get('name')!r} deve definir securityContext.runAsNonRoot: true",
+                )
+                self.assertIs(
+                    sc.get("allowPrivilegeEscalation"),
+                    False,
+                    f"Pooler/{pooler_name} container {container.get('name')!r} deve definir securityContext.allowPrivilegeEscalation: false",
+                )
+                self.assertIs(
+                    sc.get("readOnlyRootFilesystem"),
+                    True,
+                    f"Pooler/{pooler_name} container {container.get('name')!r} deve definir securityContext.readOnlyRootFilesystem: true",
+                )
+                drops = [str(c).upper() for c in sc.get("capabilities", {}).get("drop", [])]
+                self.assertIn(
+                    "ALL",
+                    drops,
+                    f"Pooler/{pooler_name} container {container.get('name')!r} deve descartar todas as capabilities (capabilities.drop: [ALL])",
+                )
+                effective_seccomp = sc.get("seccompProfile", {}).get("type") or pooler_pod_seccomp
+                self.assertEqual(
+                    effective_seccomp,
+                    "RuntimeDefault",
+                    f"Pooler/{pooler_name} container {container.get('name')!r} deve definir seccompProfile.type: RuntimeDefault",
+                )
+        return poolers_by_name
+
+    def test_cnpg_rw_and_ro_poolers_hardened_contract(self):
+        cloud_pg_ha = ROOT / "packaging/core/deploy/cloud/postgres-ha.yaml"
+        for manifest_path, expected_ns in (
+            (CNPG_MANIFESTS, "arkhe-system"),
+            (cloud_pg_ha, "arkhe-verify-cloud"),
+        ):
+            self.assertTrue(
+                manifest_path.is_file(),
+                f"Manifesto CNPG ausente: {manifest_path.relative_to(ROOT)}",
+            )
+            self.assertNotIn(
+                b"\r\n",
+                manifest_path.read_bytes(),
+                f"Manifesto CNPG contém CRLF: {manifest_path.relative_to(ROOT)}",
+            )
+            self._assert_cnpg_poolers_hardened(manifest_path, expected_ns, "arkhe-postgres")
+
     def test_cnpg_cluster_pitr_and_pooler_contract(self):
         # 1. Manifestos CNPG presentes, sem CRLF e sintaticamente válidos
         for path in (
@@ -948,71 +1120,15 @@ class InfraManifestTests(unittest.TestCase):
             cluster.get("metadata", {}).get("name"),
         )
 
-        # 4. Pooler CNPG com PgBouncer em poolMode: transaction e securityContext endurecido
-        pooler = by_kind["Pooler"]
-        self.assertEqual(pooler.get("apiVersion"), "postgresql.cnpg.io/v1")
-        pooler_spec = pooler.get("spec", {})
-        self.assertEqual(
-            pooler_spec.get("cluster", {}).get("name"),
+        # 4. Poolers CNPG (rw e ro) com PgBouncer em poolMode: transaction e securityContext endurecido
+        poolers_by_name = self._assert_cnpg_poolers_hardened(
+            CNPG_MANIFESTS,
+            "arkhe-system",
             cluster.get("metadata", {}).get("name"),
         )
-        self.assertEqual(pooler_spec.get("type"), "rw")
-        pgbouncer = pooler_spec.get("pgbouncer", {})
-        self.assertEqual(pgbouncer.get("poolMode"), "transaction")
-        pgb_params = pgbouncer.get("parameters", {})
-        self.assertIn("max_client_conn", pgb_params)
-        self.assertIn("default_pool_size", pgb_params)
-        ignore_params = {
-            item.strip()
-            for item in str(pgb_params.get("ignore_startup_parameters", "")).split(",")
-            if item.strip()
-        }
-        self.assertTrue(
-            {"extra_float_digits", "options"}.issubset(ignore_params),
-            f"Pooler CNPG deve ignorar extra_float_digits e options em ignore_startup_parameters (obtido: {ignore_params!r})",
-        )
-        pooler_pod_spec = pooler_spec.get("template", {}).get("spec", {})
-        pooler_pod_seccomp = (
-            pooler_pod_spec.get("securityContext", {}).get("seccompProfile", {}).get("type")
-        )
-        pooler_containers = pooler_pod_spec.get("containers", [])
-        self.assertGreater(
-            len(pooler_containers),
-            0,
-            "Pooler CNPG deve declarar spec.template.spec.containers com pgbouncer endurecido",
-        )
-        for container in pooler_containers:
-            sc = container.get("securityContext", {})
-            self.assertIs(
-                sc.get("runAsNonRoot"),
-                True,
-                f"Pooler CNPG container {container.get('name')!r} deve definir securityContext.runAsNonRoot: true",
-            )
-            self.assertIs(
-                sc.get("allowPrivilegeEscalation"),
-                False,
-                f"Pooler CNPG container {container.get('name')!r} deve definir securityContext.allowPrivilegeEscalation: false",
-            )
-            self.assertIs(
-                sc.get("readOnlyRootFilesystem"),
-                True,
-                f"Pooler CNPG container {container.get('name')!r} deve definir securityContext.readOnlyRootFilesystem: true",
-            )
-            drops = [str(c).upper() for c in sc.get("capabilities", {}).get("drop", [])]
-            self.assertIn(
-                "ALL",
-                drops,
-                f"Pooler CNPG container {container.get('name')!r} deve descartar todas as capabilities (capabilities.drop: [ALL])",
-            )
-            effective_seccomp = sc.get("seccompProfile", {}).get("type") or pooler_pod_seccomp
-            self.assertEqual(
-                effective_seccomp,
-                "RuntimeDefault",
-                f"Pooler CNPG container {container.get('name')!r} deve definir seccompProfile.type: RuntimeDefault",
-            )
 
         # 4b. Manifesto cloud packaging/core/deploy/cloud/postgres-ha.yaml endurecido (digest @sha256:,
-        # podAntiAffinityType: required, topologySpreadConstraints zonal e securityContext no pgbouncer)
+        # podAntiAffinityType: required, topologySpreadConstraints zonal e securityContext nos poolers rw e ro)
         cloud_pg_ha = ROOT / "packaging/core/deploy/cloud/postgres-ha.yaml"
         self.assertTrue(
             cloud_pg_ha.is_file(), "packaging/core/deploy/cloud/postgres-ha.yaml ausente"
@@ -1038,87 +1154,10 @@ class InfraManifestTests(unittest.TestCase):
             "required",
             "postgres-ha.yaml Cluster deve definir affinity.podAntiAffinityType: required",
         )
-        cloud_pooler_pod = (
-            cloud_pg_by_kind["Pooler"].get("spec", {}).get("template", {}).get("spec", {})
-        )
-        cloud_spreads = cloud_pooler_pod.get("topologySpreadConstraints", [])
-        self.assertTrue(
-            any(
-                s.get("topologyKey") == "topology.kubernetes.io/zone"
-                and s.get("whenUnsatisfiable") == "DoNotSchedule"
-                and s.get("maxSkew") == 1
-                and s.get("labelSelector", {}).get("matchLabels", {}).get("cnpg.io/poolerName")
-                == "arkhe-postgres-pooler-rw"
-                for s in cloud_spreads
-            ),
-            "postgres-ha.yaml Pooler deve declarar topologySpreadConstraints zonal (maxSkew: 1, DoNotSchedule)",
-        )
-        cloud_pooler_pod_seccomp = (
-            cloud_pooler_pod.get("securityContext", {}).get("seccompProfile", {}).get("type")
-        )
-        cloud_pooler_containers = cloud_pooler_pod.get("containers", [])
-        self.assertGreater(len(cloud_pooler_containers), 0)
-        for container in cloud_pooler_containers:
-            sc = container.get("securityContext", {})
-            self.assertIs(
-                sc.get("runAsNonRoot"),
-                True,
-                f"postgres-ha.yaml Pooler container {container.get('name')!r} deve definir runAsNonRoot: true",
-            )
-            self.assertIs(
-                sc.get("allowPrivilegeEscalation"),
-                False,
-                f"postgres-ha.yaml Pooler container {container.get('name')!r} deve definir allowPrivilegeEscalation: false",
-            )
-            self.assertIs(
-                sc.get("readOnlyRootFilesystem"),
-                True,
-                f"postgres-ha.yaml Pooler container {container.get('name')!r} deve definir readOnlyRootFilesystem: true",
-            )
-            drops = [str(c).upper() for c in sc.get("capabilities", {}).get("drop", [])]
-            self.assertIn(
-                "ALL",
-                drops,
-                f"postgres-ha.yaml Pooler container {container.get('name')!r} deve descartar capabilities [ALL]",
-            )
-            effective_cloud_seccomp = (
-                sc.get("seccompProfile", {}).get("type") or cloud_pooler_pod_seccomp
-            )
-            self.assertEqual(
-                effective_cloud_seccomp,
-                "RuntimeDefault",
-                f"postgres-ha.yaml Pooler container {container.get('name')!r} deve definir seccompProfile.type: RuntimeDefault",
-            )
-
-        pooler_containers = pooler_spec.get("template", {}).get("spec", {}).get("containers", [])
-        pgbouncer_containers = [
-            c for c in pooler_containers if isinstance(c, dict) and c.get("name") == "pgbouncer"
-        ]
-        self.assertEqual(
-            len(pgbouncer_containers),
-            1,
-            "Pooler CNPG em cluster-and-pooler.yaml deve declarar container pgbouncer",
-        )
-        pgbouncer_sc = pgbouncer_containers[0].get("securityContext", {})
-        self.assertIs(
-            pgbouncer_sc.get("runAsNonRoot"),
-            True,
-            "Pooler pgbouncer em cluster-and-pooler.yaml deve exigir securityContext.runAsNonRoot=true",
-        )
-        self.assertIs(
-            pgbouncer_sc.get("allowPrivilegeEscalation"),
-            False,
-            "Pooler pgbouncer em cluster-and-pooler.yaml deve exigir securityContext.allowPrivilegeEscalation=false",
-        )
-        self.assertIs(
-            pgbouncer_sc.get("readOnlyRootFilesystem"),
-            True,
-            "Pooler pgbouncer em cluster-and-pooler.yaml deve exigir securityContext.readOnlyRootFilesystem=true",
-        )
-        self.assertIn(
-            "ALL",
-            [str(c).upper() for c in pgbouncer_sc.get("capabilities", {}).get("drop", [])],
-            "Pooler pgbouncer em cluster-and-pooler.yaml deve descartar capabilities.drop: [ALL]",
+        self._assert_cnpg_poolers_hardened(
+            cloud_pg_ha,
+            "arkhe-verify-cloud",
+            cloud_pg_by_kind["Cluster"].get("metadata", {}).get("name"),
         )
 
         # 5. Overlay Azure Blob PITR via azureCredentials
@@ -1256,10 +1295,21 @@ class InfraManifestTests(unittest.TestCase):
 
         # 9. Consumidores Rust/sqlx (arkhe-ask, arkhe-sql, arkhe-custody, arkhe-bugbounty) aplicam statement_cache_capacity(0)
         events_src = ASK_EVENTS_RS.read_text(encoding="utf-8")
+        events_sources = _read_ask_events_sources(ROOT / "apps/arkhe-ask/src")
         main_src = ASK_MAIN_RS.read_text(encoding="utf-8")
         pgvector_src = ASK_PGVECTOR_RS.read_text(encoding="utf-8")
-        self.assertIn("DEFAULT_PG_STATEMENT_CACHE_CAPACITY: usize = 0", events_src)
-        self.assertIn(".statement_cache_capacity(self.statement_cache_capacity)", events_src)
+        self.assertIn("DEFAULT_PG_STATEMENT_CACHE_CAPACITY: usize = 0", events_sources)
+        self.assertIn(".statement_cache_capacity(self.statement_cache_capacity)", events_sources)
+        self.assertRegex(
+            events_src,
+            r"pub\s+use\s+crate::events_pool_config::(?:\{[^}]*\bDEFAULT_PG_STATEMENT_CACHE_CAPACITY\b[^}]*\}|DEFAULT_PG_STATEMENT_CACHE_CAPACITY)\s*;",
+            "apps/arkhe-ask/src/events.rs deve re-exportar DEFAULT_PG_STATEMENT_CACHE_CAPACITY via pub use",
+        )
+        self.assertRegex(
+            events_src,
+            r"pub\s+use\s+crate::events_pool_config::(?:\{[^}]*\bDbPoolConfig\b[^}]*\}|DbPoolConfig)\s*;",
+            "apps/arkhe-ask/src/events.rs deve re-exportar DbPoolConfig via pub use",
+        )
         self.assertIn("http_pool_cfg\n            .connect(&database_url)", main_src)
         self.assertIn("DbPoolConfig::http_from_env()", pgvector_src)
 
@@ -1323,29 +1373,34 @@ class InfraManifestTests(unittest.TestCase):
             "Cluster CNPG em cluster-and-pooler.yaml deve exigir podAntiAffinityType=required",
         )
 
-        pooler_spread = (
-            pooler_spec.get("template", {}).get("spec", {}).get("topologySpreadConstraints", [])
-        )
-        pooler_zone_spread = [
-            c
-            for c in pooler_spread
-            if isinstance(c, dict) and c.get("topologyKey") == "topology.kubernetes.io/zone"
-        ]
-        self.assertEqual(
-            len(pooler_zone_spread),
-            1,
-            "Pooler CNPG em cluster-and-pooler.yaml deve declarar topologySpreadConstraints por zona",
-        )
-        self.assertEqual(pooler_zone_spread[0].get("maxSkew"), 1)
-        self.assertEqual(
-            pooler_zone_spread[0].get("whenUnsatisfiable"),
-            "DoNotSchedule",
-            "Pooler CNPG em cluster-and-pooler.yaml deve exigir whenUnsatisfiable=DoNotSchedule",
-        )
-        self.assertEqual(
-            pooler_zone_spread[0].get("labelSelector", {}).get("matchLabels"),
-            {"cnpg.io/poolerName": "arkhe-postgres-pooler-rw"},
-        )
+        for pooler_name in ("arkhe-postgres-pooler-rw", "arkhe-postgres-pooler-ro"):
+            pooler_spread = (
+                poolers_by_name[pooler_name]
+                .get("spec", {})
+                .get("template", {})
+                .get("spec", {})
+                .get("topologySpreadConstraints", [])
+            )
+            pooler_zone_spread = [
+                c
+                for c in pooler_spread
+                if isinstance(c, dict) and c.get("topologyKey") == "topology.kubernetes.io/zone"
+            ]
+            self.assertEqual(
+                len(pooler_zone_spread),
+                1,
+                f"Pooler/{pooler_name} CNPG em cluster-and-pooler.yaml deve declarar topologySpreadConstraints por zona",
+            )
+            self.assertEqual(pooler_zone_spread[0].get("maxSkew"), 1)
+            self.assertEqual(
+                pooler_zone_spread[0].get("whenUnsatisfiable"),
+                "DoNotSchedule",
+                f"Pooler/{pooler_name} CNPG em cluster-and-pooler.yaml deve exigir whenUnsatisfiable=DoNotSchedule",
+            )
+            self.assertEqual(
+                pooler_zone_spread[0].get("labelSelector", {}).get("matchLabels"),
+                {"cnpg.io/poolerName": pooler_name},
+            )
 
         # 11b. Endurecimento equivalente em packaging/core/deploy/cloud/postgres-ha.yaml
         cloud_pg_ha = ROOT / "packaging/core/deploy/cloud/postgres-ha.yaml"
@@ -1381,59 +1436,10 @@ class InfraManifestTests(unittest.TestCase):
             "required",
             "Cluster CNPG em postgres-ha.yaml deve exigir podAntiAffinityType=required",
         )
-        cloud_pooler_pod_spec = (
-            cloud_pg_by_kind["Pooler"].get("spec", {}).get("template", {}).get("spec", {})
-        )
-        cloud_pooler_zone_spread = [
-            c
-            for c in cloud_pooler_pod_spec.get("topologySpreadConstraints", [])
-            if isinstance(c, dict) and c.get("topologyKey") == "topology.kubernetes.io/zone"
-        ]
-        self.assertEqual(
-            len(cloud_pooler_zone_spread),
-            1,
-            "Pooler CNPG em postgres-ha.yaml deve declarar topologySpreadConstraints por zona",
-        )
-        self.assertEqual(cloud_pooler_zone_spread[0].get("maxSkew"), 1)
-        self.assertEqual(
-            cloud_pooler_zone_spread[0].get("whenUnsatisfiable"),
-            "DoNotSchedule",
-            "Pooler CNPG em postgres-ha.yaml deve exigir whenUnsatisfiable=DoNotSchedule",
-        )
-        self.assertEqual(
-            cloud_pooler_zone_spread[0].get("labelSelector", {}).get("matchLabels"),
-            {"cnpg.io/poolerName": "arkhe-postgres-pooler-rw"},
-        )
-        cloud_pgb_containers = [
-            c
-            for c in cloud_pooler_pod_spec.get("containers", [])
-            if isinstance(c, dict) and c.get("name") == "pgbouncer"
-        ]
-        self.assertEqual(
-            len(cloud_pgb_containers),
-            1,
-            "Pooler CNPG em postgres-ha.yaml deve declarar container pgbouncer",
-        )
-        cloud_pgb_sc = cloud_pgb_containers[0].get("securityContext", {})
-        self.assertIs(
-            cloud_pgb_sc.get("runAsNonRoot"),
-            True,
-            "Pooler pgbouncer em postgres-ha.yaml deve exigir securityContext.runAsNonRoot=true",
-        )
-        self.assertIs(
-            cloud_pgb_sc.get("allowPrivilegeEscalation"),
-            False,
-            "Pooler pgbouncer em postgres-ha.yaml deve exigir securityContext.allowPrivilegeEscalation=false",
-        )
-        self.assertIs(
-            cloud_pgb_sc.get("readOnlyRootFilesystem"),
-            True,
-            "Pooler pgbouncer em postgres-ha.yaml deve exigir securityContext.readOnlyRootFilesystem=true",
-        )
-        self.assertIn(
-            "ALL",
-            [str(c).upper() for c in cloud_pgb_sc.get("capabilities", {}).get("drop", [])],
-            "Pooler pgbouncer em postgres-ha.yaml deve descartar capabilities.drop: [ALL]",
+        self._assert_cnpg_poolers_hardened(
+            cloud_pg_ha,
+            "arkhe-verify-cloud",
+            cloud_pg_by_kind["Cluster"].get("metadata", {}).get("name"),
         )
 
         # 12. Chart arkhe-service: DoNotSchedule em AWS/Azure e ScheduleAnyway no default/dev
@@ -2692,6 +2698,11 @@ class InfraManifestTests(unittest.TestCase):
             "postgresql.cnpg.io/",
             "Cluster",
             "imageName",
+            "barmanObjectStore",
+            "destinationPath",
+            "s3://",
+            "AES256",
+            "aws:kms",
             "Pooler",
             "runAsNonRoot",
             "readOnlyRootFilesystem",
@@ -2703,6 +2714,12 @@ class InfraManifestTests(unittest.TestCase):
             "@sha256:",
             "emptyDir",
             "sizeLimit",
+            "terminationGracePeriodSeconds",
+            "lifecycle",
+            "preStop",
+            "HorizontalPodAutoscaler",
+            "scaleDown",
+            "stabilizationWindowSeconds",
         ):
             self.assertIn(
                 required_k8s_token,
@@ -2713,6 +2730,40 @@ class InfraManifestTests(unittest.TestCase):
             k8s_rego,
             r"deny\s+contains\s+\w+\s+if\s*\{[^}]*seccomp",
             "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para seccompProfile",
+        )
+        self.assertRegex(
+            k8s_rego,
+            r"deny\s+contains\s+\w+\s+if\s*\{[^}]*terminationGracePeriodSeconds",
+            "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para terminationGracePeriodSeconds",
+        )
+        self.assertRegex(
+            k8s_rego,
+            r"deny\s+contains\s+\w+\s+if\s*\{[^}]*preStop",
+            "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para lifecycle.preStop",
+        )
+        self.assertRegex(
+            k8s_rego,
+            re.compile(
+                r"deny\s+contains\s+\w+\s+if\s*\{.*?\n\tis_hpa\n\tnot\s+hpa_has_valid_scaledown_stabilization\(.*?\n\}",
+                re.DOTALL,
+            ),
+            "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para HorizontalPodAutoscaler sem stabilizationWindowSeconds >= 60",
+        )
+        self.assertRegex(
+            k8s_rego,
+            re.compile(
+                r"deny\s+contains\s+\w+\s+if\s*\{.*?\n\tnot\s+cnpg_s3_wal_encrypted\(barman\).*?wal\.encryption.*?\n\}",
+                re.DOTALL,
+            ),
+            "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para barmanObjectStore.wal.encryption em S3",
+        )
+        self.assertRegex(
+            k8s_rego,
+            re.compile(
+                r"deny\s+contains\s+\w+\s+if\s*\{.*?\n\tnot\s+cnpg_s3_data_encrypted\(barman\).*?data\.encryption.*?\n\}",
+                re.DOTALL,
+            ),
+            "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para barmanObjectStore.data.encryption em S3",
         )
 
         # 1b. Contrato emptyDir.sizeLimit no template workload.yaml e schema de arkhe-service
@@ -2757,6 +2808,47 @@ class InfraManifestTests(unittest.TestCase):
                     schema=arkhe_service_schema["properties"]["healthSidecar"]["properties"][
                         "sharedRunSizeLimit"
                     ],
+                )
+
+        # 1c. Contrato de drenagem graciosa (lifecycle.terminationGracePeriodSeconds + lifecycle.preStopSleepSeconds) em arkhe-service
+        self.assertIn(
+            "terminationGracePeriodSeconds:",
+            workload_tpl,
+            "arkhe-service/templates/workload.yaml deve configurar terminationGracePeriodSeconds",
+        )
+        self.assertIn(
+            "preStopSleepSeconds",
+            workload_tpl,
+            "arkhe-service/templates/workload.yaml deve configurar lifecycle.preStop.sleep no container de serviço",
+        )
+        self.assertIn("lifecycle", arkhe_service_values)
+        self.assertIn("lifecycle", arkhe_service_schema["properties"])
+        lifecycle_values = arkhe_service_values["lifecycle"]
+        lifecycle_schema = arkhe_service_schema["properties"]["lifecycle"]
+        self.assertIn("terminationGracePeriodSeconds", lifecycle_values)
+        self.assertIn("preStopSleepSeconds", lifecycle_values)
+        self.assertIn("terminationGracePeriodSeconds", lifecycle_schema["properties"])
+        self.assertIn("preStopSleepSeconds", lifecycle_schema["properties"])
+        jsonschema.validate(
+            instance=lifecycle_values,
+            schema=lifecycle_schema,
+        )
+        self.assertLess(
+            lifecycle_values["preStopSleepSeconds"],
+            lifecycle_values["terminationGracePeriodSeconds"],
+            "lifecycle.preStopSleepSeconds em values.yaml deve ser menor que lifecycle.terminationGracePeriodSeconds",
+        )
+        for bad_grace in (0, 14, -5, "30"):
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(
+                    instance=bad_grace,
+                    schema=lifecycle_schema["properties"]["terminationGracePeriodSeconds"],
+                )
+        for bad_prestop in (0, -1, "5"):
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(
+                    instance=bad_prestop,
+                    schema=lifecycle_schema["properties"]["preStopSleepSeconds"],
                 )
 
         # 2. Wiring fail-closed no workflow multicloud-validate.yml
@@ -2868,6 +2960,7 @@ class InfraManifestTests(unittest.TestCase):
                         "spec:",
                         "  template:",
                         "    spec:",
+                        "      terminationGracePeriodSeconds: 30",
                         "      securityContext:",
                         "        runAsNonRoot: true",
                         "        seccompProfile:",
@@ -2875,6 +2968,10 @@ class InfraManifestTests(unittest.TestCase):
                         "      containers:",
                         "        - name: service",
                         "          image: ghcr.io/rafael-arkhe/arkhe-ask@sha256:" + "a" * 64,
+                        "          lifecycle:",
+                        "            preStop:",
+                        "              sleep:",
+                        "                seconds: 5",
                         "          securityContext:",
                         "            allowPrivilegeEscalation: false",
                         "            readOnlyRootFilesystem: true",
@@ -2909,6 +3006,201 @@ class InfraManifestTests(unittest.TestCase):
                 k8s_ok.returncode,
                 0,
                 f"conftest test (kubernetes) rejeitou Deployment conforme:\n{k8s_ok.stdout}\n{k8s_ok.stderr}",
+            )
+
+            # Caso positivo Kubernetes (Rollout conforme com drenagem graciosa)
+            valid_rollout = tmp_path / "valid-rollout.yaml"
+            valid_rollout.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: argoproj.io/v1alpha1",
+                        "kind: Rollout",
+                        "metadata:",
+                        "  name: arkhe-ask-rollout",
+                        "spec:",
+                        "  template:",
+                        "    spec:",
+                        "      terminationGracePeriodSeconds: 30",
+                        "      securityContext:",
+                        "        runAsNonRoot: true",
+                        "        seccompProfile:",
+                        "          type: RuntimeDefault",
+                        "      containers:",
+                        "        - name: service",
+                        "          image: ghcr.io/rafael-arkhe/arkhe-ask@sha256:" + "a" * 64,
+                        "          lifecycle:",
+                        "            preStop:",
+                        "              sleep:",
+                        "                seconds: 5",
+                        "          securityContext:",
+                        "            allowPrivilegeEscalation: false",
+                        "            readOnlyRootFilesystem: true",
+                        "            capabilities:",
+                        "              drop:",
+                        "                - ALL",
+                        "      volumes:",
+                        "        - name: tmp",
+                        "          emptyDir:",
+                        "            sizeLimit: 128Mi",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            rollout_ok = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(valid_rollout),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                rollout_ok.returncode,
+                0,
+                f"conftest test (kubernetes) rejeitou Rollout conforme:\n{rollout_ok.stdout}\n{rollout_ok.stderr}",
+            )
+
+            # Caso negativo OPA (regra 8): Deployment sem terminationGracePeriodSeconds e sem lifecycle.preStop
+            bad_drain_deploy = tmp_path / "bad-drain-deployment.yaml"
+            bad_drain_deploy.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: apps/v1",
+                        "kind: Deployment",
+                        "metadata:",
+                        "  name: arkhe-no-drain",
+                        "spec:",
+                        "  template:",
+                        "    spec:",
+                        "      securityContext:",
+                        "        runAsNonRoot: true",
+                        "        seccompProfile:",
+                        "          type: RuntimeDefault",
+                        "      containers:",
+                        "        - name: service",
+                        "          image: ghcr.io/rafael-arkhe/arkhe-ask@sha256:" + "a" * 64,
+                        "          securityContext:",
+                        "            allowPrivilegeEscalation: false",
+                        "            readOnlyRootFilesystem: true",
+                        "            capabilities:",
+                        "              drop:",
+                        "                - ALL",
+                        "      volumes:",
+                        "        - name: tmp",
+                        "          emptyDir:",
+                        "            sizeLimit: 128Mi",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            k8s_bad_drain = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(bad_drain_deploy),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                k8s_bad_drain.returncode,
+                0,
+                "conftest test (kubernetes) deve rejeitar Deployment sem terminationGracePeriodSeconds e lifecycle.preStop",
+            )
+            bad_drain_out = k8s_bad_drain.stdout + k8s_bad_drain.stderr
+            self.assertIn(
+                "terminationGracePeriodSeconds",
+                bad_drain_out,
+                f"conftest deve reportar violação de terminationGracePeriodSeconds:\n{bad_drain_out}",
+            )
+            self.assertIn(
+                "preStop",
+                bad_drain_out,
+                f"conftest deve reportar violação de lifecycle.preStop:\n{bad_drain_out}",
+            )
+
+            # Caso negativo OPA (regra 8): Rollout com terminationGracePeriodSeconds < 15 e preStop vazio
+            bad_drain_rollout = tmp_path / "bad-drain-rollout.yaml"
+            bad_drain_rollout.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: argoproj.io/v1alpha1",
+                        "kind: Rollout",
+                        "metadata:",
+                        "  name: arkhe-rollout-bad-drain",
+                        "spec:",
+                        "  template:",
+                        "    spec:",
+                        "      terminationGracePeriodSeconds: 10",
+                        "      securityContext:",
+                        "        runAsNonRoot: true",
+                        "        seccompProfile:",
+                        "          type: RuntimeDefault",
+                        "      containers:",
+                        "        - name: service",
+                        "          image: ghcr.io/rafael-arkhe/arkhe-ask@sha256:" + "a" * 64,
+                        "          lifecycle:",
+                        "            preStop: {}",
+                        "          securityContext:",
+                        "            allowPrivilegeEscalation: false",
+                        "            readOnlyRootFilesystem: true",
+                        "            capabilities:",
+                        "              drop:",
+                        "                - ALL",
+                        "      volumes:",
+                        "        - name: tmp",
+                        "          emptyDir:",
+                        "            sizeLimit: 128Mi",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            rollout_bad_drain = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(bad_drain_rollout),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                rollout_bad_drain.returncode,
+                0,
+                "conftest test (kubernetes) deve rejeitar Rollout com terminationGracePeriodSeconds < 15 e preStop vazio",
+            )
+            rollout_bad_out = rollout_bad_drain.stdout + rollout_bad_drain.stderr
+            self.assertIn(
+                "terminationGracePeriodSeconds",
+                rollout_bad_out,
+                f"conftest deve reportar violação de terminationGracePeriodSeconds no Rollout:\n{rollout_bad_out}",
+            )
+            self.assertIn(
+                "preStop",
+                rollout_bad_out,
+                f"conftest deve reportar violação de lifecycle.preStop no Rollout:\n{rollout_bad_out}",
             )
 
             # Caso negativo Kubernetes: emptyDir sem sizeLimit
@@ -3268,6 +3560,7 @@ class InfraManifestTests(unittest.TestCase):
             cloud_targets = [
                 str(CNPG_MANIFESTS),
                 str(ROOT / "packaging/core/deploy/cloud/deployment.yaml"),
+                str(ROOT / "packaging/core/deploy/cloud/hpa-pdb.yaml"),
                 str(ROOT / "packaging/core/deploy/cloud/nats-jetstream.yaml"),
                 str(ROOT / "packaging/core/deploy/cloud/postgres-ha.yaml"),
             ]
@@ -3359,6 +3652,208 @@ class InfraManifestTests(unittest.TestCase):
                     expected_msg,
                     cnpg_bad_output,
                     f"conftest deve reportar violação {expected_msg!r} nos CRDs CNPG inseguros:\n{cnpg_bad_output}",
+                )
+
+            # Caso negativo CNPG S3: remoção de barmanObjectStore.wal.encryption deve falhar
+            bad_cnpg_s3_wal = tmp_path / "bad-cnpg-s3-wal.yaml"
+            bad_cnpg_s3_wal.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: postgresql.cnpg.io/v1",
+                        "kind: Cluster",
+                        "metadata:",
+                        "  name: arkhe-pg-s3-unencrypted-wal",
+                        "spec:",
+                        "  instances: 3",
+                        "  imageName: ghcr.io/cloudnative-pg/postgresql:16.4@sha256:" + "a" * 64,
+                        "  backup:",
+                        "    barmanObjectStore:",
+                        "      destinationPath: s3://arkhe-verify-pg-backups/prod",
+                        "      wal:",
+                        "        compression: gzip",
+                        "        maxParallel: 4",
+                        "      data:",
+                        "        compression: gzip",
+                        "        encryption: AES256",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            cnpg_s3_bad = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(bad_cnpg_s3_wal),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                cnpg_s3_bad.returncode,
+                0,
+                "conftest test (kubernetes) deve rejeitar Cluster CNPG S3 sem barmanObjectStore.wal.encryption",
+            )
+            cnpg_s3_bad_output = cnpg_s3_bad.stdout + cnpg_s3_bad.stderr
+            self.assertIn(
+                "wal.encryption",
+                cnpg_s3_bad_output,
+                f"conftest deve reportar violação de wal.encryption em Cluster CNPG S3:\n{cnpg_s3_bad_output}",
+            )
+
+            # Caso positivo CNPG Azure Blob: destino https://*.blob.core.windows.net/... preservado
+            valid_cnpg_azure = tmp_path / "valid-cnpg-azure.yaml"
+            valid_cnpg_azure.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: postgresql.cnpg.io/v1",
+                        "kind: Cluster",
+                        "metadata:",
+                        "  name: arkhe-pg-azure-ok",
+                        "spec:",
+                        "  instances: 3",
+                        "  imageName: ghcr.io/cloudnative-pg/postgresql:16.4@sha256:" + "a" * 64,
+                        "  backup:",
+                        "    barmanObjectStore:",
+                        "      destinationPath: https://arkhewalpitr.blob.core.windows.net/wal-pitr/azure",
+                        "      wal:",
+                        "        compression: gzip",
+                        "      data:",
+                        "        compression: gzip",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            cnpg_azure_ok = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(valid_cnpg_azure),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                cnpg_azure_ok.returncode,
+                0,
+                f"conftest test (kubernetes) não deve rejeitar overlay Azure Blob:\n{cnpg_azure_ok.stdout}\n{cnpg_azure_ok.stderr}",
+            )
+
+            # Caso positivo HPA: stabilizationWindowSeconds >= 60 aceito
+            valid_hpa = tmp_path / "valid-hpa.yaml"
+            valid_hpa.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: autoscaling/v2",
+                        "kind: HorizontalPodAutoscaler",
+                        "metadata:",
+                        "  name: arkhe-hpa-ok",
+                        "spec:",
+                        "  scaleTargetRef:",
+                        "    apiVersion: apps/v1",
+                        "    kind: Deployment",
+                        "    name: arkhe-verify-api",
+                        "  minReplicas: 3",
+                        "  maxReplicas: 20",
+                        "  behavior:",
+                        "    scaleDown:",
+                        "      stabilizationWindowSeconds: 300",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            hpa_ok = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(valid_hpa),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                hpa_ok.returncode,
+                0,
+                f"conftest test (kubernetes) rejeitou HPA conforme:\n{hpa_ok.stdout}\n{hpa_ok.stderr}",
+            )
+
+            # Casos negativos HPA: ausência de behavior.scaleDown.stabilizationWindowSeconds ou valor < 60
+            for case_name, extra_lines in (
+                ("missing-window", []),
+                (
+                    "low-window",
+                    [
+                        "  behavior:",
+                        "    scaleDown:",
+                        "      stabilizationWindowSeconds: 30",
+                    ],
+                ),
+            ):
+                bad_hpa = tmp_path / f"bad-hpa-{case_name}.yaml"
+                bad_hpa.write_text(
+                    "\n".join(
+                        [
+                            "apiVersion: autoscaling/v2",
+                            "kind: HorizontalPodAutoscaler",
+                            "metadata:",
+                            f"  name: arkhe-hpa-{case_name}",
+                            "spec:",
+                            "  scaleTargetRef:",
+                            "    apiVersion: apps/v1",
+                            "    kind: Deployment",
+                            "    name: arkhe-verify-api",
+                            "  minReplicas: 3",
+                            "  maxReplicas: 20",
+                            *extra_lines,
+                            "",
+                        ]
+                    ),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                hpa_bad = subprocess.run(
+                    [
+                        conftest_bin,
+                        "test",
+                        "-p",
+                        str(MULTICLOUD_POLICIES_DIR),
+                        "--namespace",
+                        "kubernetes",
+                        str(bad_hpa),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(
+                    hpa_bad.returncode,
+                    0,
+                    f"conftest test (kubernetes) deve rejeitar HPA inválido ({case_name})",
+                )
+                self.assertIn(
+                    "stabilizationWindowSeconds",
+                    hpa_bad.stdout + hpa_bad.stderr,
+                    f"conftest deve reportar violação de stabilizationWindowSeconds ({case_name})",
                 )
 
     def test_argocd_appproject_whitelists_all_arkhe_service_kinds(self):
@@ -3460,7 +3955,10 @@ class InfraManifestTests(unittest.TestCase):
                 for api_version, kind in resource_pair_re.findall(text):
                     emitted_pairs.add((_api_group(api_version), kind))
 
-        cluster_scoped_kinds = {("policy.sigstore.dev", "ClusterImagePolicy")}
+        cluster_scoped_kinds = {
+            ("policy.sigstore.dev", "ClusterImagePolicy"),
+            ("cilium.io", "CiliumClusterwideNetworkPolicy"),
+        }
         expected_cluster = emitted_pairs & cluster_scoped_kinds
         expected_namespaced = emitted_pairs - cluster_scoped_kinds
 
@@ -3562,7 +4060,7 @@ class InfraManifestTests(unittest.TestCase):
                 f"Arquivo contém terminadores CRLF: {path.relative_to(ROOT)}",
             )
 
-        # 1. CNPG Cluster + ScheduledBackup + Pooler em packaging/core/deploy/cloud/postgres-ha.yaml
+        # 1. CNPG Cluster + ScheduledBackup + Pooler + NetworkPolicies em packaging/core/deploy/cloud/postgres-ha.yaml
         docs = [
             doc
             for doc in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
@@ -3571,8 +4069,22 @@ class InfraManifestTests(unittest.TestCase):
         by_kind = {doc.get("kind"): doc for doc in docs}
         self.assertEqual(
             set(by_kind.keys()),
-            {"Cluster", "ScheduledBackup", "Pooler"},
-            "packaging/core/deploy/cloud/postgres-ha.yaml deve declarar Cluster, ScheduledBackup e Pooler",
+            {"Cluster", "ScheduledBackup", "Pooler", "NetworkPolicy"},
+            "packaging/core/deploy/cloud/postgres-ha.yaml deve declarar Cluster, ScheduledBackup, Pooler e NetworkPolicy",
+        )
+        pg_netpols_by_name = {
+            doc.get("metadata", {}).get("name"): doc
+            for doc in docs
+            if doc.get("kind") == "NetworkPolicy"
+        }
+        self.assertEqual(
+            set(pg_netpols_by_name.keys()),
+            {
+                "arkhe-postgres-pooler-netpol",
+                "arkhe-postgres-pooler-ro-netpol",
+                "arkhe-postgres-cluster-netpol",
+            },
+            "packaging/core/deploy/cloud/postgres-ha.yaml deve declarar NetworkPolicies arkhe-postgres-pooler-netpol, arkhe-postgres-pooler-ro-netpol e arkhe-postgres-cluster-netpol",
         )
 
         pitr_profile = yaml.safe_load(PITR_WAL_PROFILE.read_text(encoding="utf-8"))
@@ -3600,12 +4112,12 @@ class InfraManifestTests(unittest.TestCase):
         self.assertEqual(
             barman.get("wal", {}).get("encryption"),
             "AES256",
-            "postgres-ha.yaml deve configurar barmanObjectStore.wal.encryption: AES256",
+            "postgres-ha.yaml deve criptografar WAL com barmanObjectStore.wal.encryption=AES256",
         )
         self.assertEqual(
             barman.get("data", {}).get("encryption"),
             "AES256",
-            "postgres-ha.yaml deve configurar barmanObjectStore.data.encryption: AES256",
+            "postgres-ha.yaml deve criptografar backups com barmanObjectStore.data.encryption=AES256",
         )
 
         sched = by_kind["ScheduledBackup"]
@@ -3619,47 +4131,20 @@ class InfraManifestTests(unittest.TestCase):
             cluster.get("metadata", {}).get("name"),
         )
 
-        pooler = by_kind["Pooler"]
-        self.assertEqual(pooler.get("apiVersion"), "postgresql.cnpg.io/v1")
-        self.assertEqual(pooler.get("metadata", {}).get("name"), "arkhe-postgres-pooler-rw")
-        pooler_spec = pooler.get("spec", {})
-        self.assertEqual(pooler_spec.get("cluster", {}).get("name"), "arkhe-postgres")
-        self.assertEqual(pooler_spec.get("type"), "rw")
-        self.assertGreaterEqual(pooler_spec.get("instances", 0), 2)
-        pgbouncer = pooler_spec.get("pgbouncer", {})
-        self.assertEqual(pgbouncer.get("poolMode"), "transaction")
-        pgb_params = pgbouncer.get("parameters", {})
-        self.assertEqual(str(pgb_params.get("max_client_conn")), "1000")
-        self.assertEqual(str(pgb_params.get("default_pool_size")), "25")
-        ignore_params = {
-            item.strip()
-            for item in str(pgb_params.get("ignore_startup_parameters", "")).split(",")
-            if item.strip()
-        }
-        self.assertTrue(
-            {"extra_float_digits", "options"}.issubset(ignore_params),
-            f"Pooler deve ignorar extra_float_digits e options, obtido: {ignore_params}",
+        poolers_by_name = self._assert_cnpg_poolers_hardened(
+            pg_ha_path,
+            "arkhe-verify-cloud",
+            "arkhe-postgres",
         )
-        pooler_pod_spec = pooler_spec.get("template", {}).get("spec", {})
-        pooler_pod_seccomp = (
-            pooler_pod_spec.get("securityContext", {}).get("seccompProfile", {}).get("type")
-        )
-        pooler_containers = pooler_pod_spec.get("containers", [])
-        self.assertGreater(
-            len(pooler_containers),
-            0,
-            "postgres-ha.yaml Pooler deve declarar container pgbouncer endurecido",
-        )
-        for container in pooler_containers:
-            effective_seccomp = (
-                container.get("securityContext", {}).get("seccompProfile", {}).get("type")
-                or pooler_pod_seccomp
+        for pooler_name in ("arkhe-postgres-pooler-rw", "arkhe-postgres-pooler-ro"):
+            pgb_params = (
+                poolers_by_name[pooler_name]
+                .get("spec", {})
+                .get("pgbouncer", {})
+                .get("parameters", {})
             )
-            self.assertEqual(
-                effective_seccomp,
-                "RuntimeDefault",
-                f"postgres-ha.yaml Pooler container {container.get('name')!r} deve definir seccompProfile.type: RuntimeDefault",
-            )
+            self.assertEqual(str(pgb_params.get("max_client_conn")), "1000")
+            self.assertEqual(str(pgb_params.get("default_pool_size")), "25")
 
         # 2. deployment.yaml conecta ao Pooler na porta 6432 com ARKHE_PG_TRANSACTION_POOLING=true
         deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
@@ -3682,11 +4167,68 @@ class InfraManifestTests(unittest.TestCase):
             "true",
             "deployment.yaml deve manter ARKHE_PG_TRANSACTION_POOLING='true'",
         )
+        deploy_pod_spec = deploy["spec"]["template"]["spec"]
+        grace_period = deploy_pod_spec.get("terminationGracePeriodSeconds")
+        self.assertIsInstance(
+            grace_period,
+            int,
+            "deployment.yaml deve declarar spec.template.spec.terminationGracePeriodSeconds inteiro",
+        )
+        self.assertGreaterEqual(
+            grace_period,
+            15,
+            "deployment.yaml deve declarar terminationGracePeriodSeconds >= 15 para drenagem graciosa",
+        )
+        prestop_sleep_secs = (
+            verify_container.get("lifecycle", {}).get("preStop", {}).get("sleep", {}).get("seconds")
+        )
+        self.assertIsInstance(
+            prestop_sleep_secs,
+            int,
+            "deployment.yaml container 'verify' deve declarar lifecycle.preStop.sleep.seconds",
+        )
+        self.assertGreaterEqual(
+            prestop_sleep_secs,
+            1,
+            "deployment.yaml container 'verify' deve declarar lifecycle.preStop.sleep.seconds >= 1",
+        )
+        self.assertLess(
+            prestop_sleep_secs,
+            grace_period,
+            "deployment.yaml lifecycle.preStop.sleep.seconds deve ser menor que terminationGracePeriodSeconds",
+        )
 
-        # 3. networkpolicy.yaml restringe egress ao Pooler (TCP 6432) sem acesso direto à porta 5432
-        netpol = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
-        egress_rules = netpol.get("spec", {}).get("egress", [])
-        pooler_egress_ok = False
+        # 3. networkpolicy.yaml declara default-deny namespace-wide e restringe egress da API ao Pooler (TCP 6432) sem porta 5432
+        netpol_docs = [
+            doc
+            for doc in yaml.safe_load_all(netpol_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and doc.get("kind") == "NetworkPolicy"
+        ]
+        netpols_by_name = {doc.get("metadata", {}).get("name"): doc for doc in netpol_docs}
+        self.assertIn(
+            "arkhe-verify-cloud-default-deny",
+            netpols_by_name,
+            "networkpolicy.yaml deve declarar NetworkPolicy/arkhe-verify-cloud-default-deny",
+        )
+        self.assertIn(
+            "arkhe-verify-api-netpol",
+            netpols_by_name,
+            "networkpolicy.yaml deve declarar NetworkPolicy/arkhe-verify-api-netpol",
+        )
+        default_deny = netpols_by_name["arkhe-verify-cloud-default-deny"]
+        self.assertEqual(default_deny.get("metadata", {}).get("namespace"), "arkhe-verify-cloud")
+        self.assertEqual(default_deny.get("spec", {}).get("podSelector"), {})
+        self.assertEqual(
+            set(default_deny.get("spec", {}).get("policyTypes", [])),
+            {"Ingress", "Egress"},
+        )
+        self.assertEqual(default_deny.get("spec", {}).get("ingress"), [])
+        self.assertEqual(default_deny.get("spec", {}).get("egress"), [])
+
+        api_netpol = netpols_by_name["arkhe-verify-api-netpol"]
+        egress_rules = api_netpol.get("spec", {}).get("egress", [])
+        pooler_rw_egress_ok = False
+        pooler_ro_egress_ok = False
         for rule in egress_rules:
             ports = [p.get("port") for p in rule.get("ports", [])]
             self.assertNotIn(
@@ -3697,10 +4239,16 @@ class InfraManifestTests(unittest.TestCase):
             for peer in rule.get("to", []):
                 labels = peer.get("podSelector", {}).get("matchLabels", {})
                 if labels.get("cnpg.io/poolerName") == "arkhe-postgres-pooler-rw" and 6432 in ports:
-                    pooler_egress_ok = True
+                    pooler_rw_egress_ok = True
+                if labels.get("cnpg.io/poolerName") == "arkhe-postgres-pooler-ro" and 6432 in ports:
+                    pooler_ro_egress_ok = True
         self.assertTrue(
-            pooler_egress_ok,
-            "networkpolicy.yaml deve restringir egress de DB ao Pooler (cnpg.io/poolerName: arkhe-postgres-pooler-rw, TCP 6432)",
+            pooler_rw_egress_ok,
+            "networkpolicy.yaml deve restringir egress de DB ao Pooler rw (cnpg.io/poolerName: arkhe-postgres-pooler-rw, TCP 6432)",
+        )
+        self.assertTrue(
+            pooler_ro_egress_ok,
+            "networkpolicy.yaml deve permitir egress de DB ao Pooler ro (cnpg.io/poolerName: arkhe-postgres-pooler-ro, TCP 6432)",
         )
 
         # 4. NATS JetStream HA (3 réplicas, headless DNS, porta 6222, PDB minAvailable: 2,
@@ -3749,8 +4297,38 @@ class InfraManifestTests(unittest.TestCase):
         self.assertEqual(
             val_mod.check_postgres_ha_multi_az_parity(pg_ha_path),
             [],
-            "postgres-ha.yaml deve atender ao contrato HA multi-AZ e seccompProfile",
+            "postgres-ha.yaml deve atender ao contrato HA multi-AZ, seccompProfile e NetworkPolicies CNPG",
         )
+        # Cobertura explícita de Ingress/Egress para todos os workloads do namespace sob default-deny
+        nats_docs = [
+            d
+            for d in yaml.safe_load_all(nats_path.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and d.get("kind") == "NetworkPolicy"
+        ]
+        all_workload_netpols = {
+            d.get("metadata", {}).get("name"): d
+            for d in [*netpol_docs, *nats_docs, *pg_netpols_by_name.values()]
+        }
+        expected_workload_selectors = {
+            "arkhe-verify-api-netpol": {"app": "arkhe-verify-api"},
+            "arkhe-nats-netpol": {"app": "arkhe-nats"},
+            "arkhe-postgres-pooler-netpol": {"cnpg.io/poolerName": "arkhe-postgres-pooler-rw"},
+            "arkhe-postgres-pooler-ro-netpol": {"cnpg.io/poolerName": "arkhe-postgres-pooler-ro"},
+            "arkhe-postgres-cluster-netpol": {"cnpg.io/cluster": "arkhe-postgres"},
+        }
+        for np_name, expected_labels in expected_workload_selectors.items():
+            self.assertIn(np_name, all_workload_netpols)
+            np_spec = all_workload_netpols[np_name].get("spec", {})
+            self.assertEqual(
+                np_spec.get("podSelector", {}).get("matchLabels"),
+                expected_labels,
+                f"NetworkPolicy/{np_name} deve cobrir o seletor {expected_labels}",
+            )
+            self.assertEqual(set(np_spec.get("policyTypes", [])), {"Ingress", "Egress"})
+            self.assertTrue(
+                np_spec.get("ingress"), f"NetworkPolicy/{np_name} deve declarar ingress"
+            )
+            self.assertTrue(np_spec.get("egress"), f"NetworkPolicy/{np_name} deve declarar egress")
         self.assertEqual(
             val_mod.check_nats_jetstream_ha(nats_path),
             [],
@@ -3761,6 +4339,24 @@ class InfraManifestTests(unittest.TestCase):
             [],
             "deployment.yaml não deve conflitar com HorizontalPodAutoscaler em hpa-pdb.yaml",
         )
+        self.assertEqual(
+            val_mod.check_deployment_graceful_drain(deploy_path),
+            [],
+            "deployment.yaml deve atender ao contrato de drenagem graciosa (terminationGracePeriodSeconds + lifecycle.preStop)",
+        )
+        self.assertEqual(
+            val_mod.check_hpa_scale_down_stability(hpa_pdb_path),
+            [],
+            "hpa-pdb.yaml deve declarar spec.behavior.scaleDown.stabilizationWindowSeconds >= 60",
+        )
+        hpa_window = (
+            hpa.get("spec", {})
+            .get("behavior", {})
+            .get("scaleDown", {})
+            .get("stabilizationWindowSeconds")
+        )
+        self.assertIsInstance(hpa_window, int)
+        self.assertEqual(hpa_window, 300)
         self.assertEqual(
             val_mod.check_deployment_graceful_shutdown(deploy_path),
             [],
@@ -3860,6 +4456,65 @@ class InfraManifestTests(unittest.TestCase):
                     f"Esperado erro ao reintroduzir spec.replicas com HPA ativo, obtido: {errs}",
                 )
 
+            with self.subTest("hpa_missing_scaledown_stabilization_window_fails"):
+                mutated_hpa_docs = [
+                    d
+                    for d in yaml.safe_load_all(hpa_pdb_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_hpa_docs:
+                    if d.get("kind") == "HorizontalPodAutoscaler":
+                        d.get("spec", {}).pop("behavior", None)
+                errs = val_mod.check_hpa_scale_down_stability(
+                    _write_yaml_docs(tmp / "hpa-no-behavior.yaml", mutated_hpa_docs)
+                )
+                self.assertTrue(
+                    any("stabilizationWindowSeconds" in e for e in errs),
+                    f"Esperado erro ao omitir behavior.scaleDown.stabilizationWindowSeconds, obtido: {errs}",
+                )
+
+            with self.subTest("hpa_scaledown_stabilization_window_below_60_or_bool_fails"):
+                for invalid_val in (0, 30, 59, True, "300"):
+                    mutated_hpa_docs = [
+                        d
+                        for d in yaml.safe_load_all(hpa_pdb_path.read_text(encoding="utf-8"))
+                        if isinstance(d, dict)
+                    ]
+                    for d in mutated_hpa_docs:
+                        if d.get("kind") == "HorizontalPodAutoscaler":
+                            d["spec"]["behavior"] = {
+                                "scaleDown": {"stabilizationWindowSeconds": invalid_val}
+                            }
+                    errs = val_mod.check_hpa_scale_down_stability(
+                        _write_yaml_docs(
+                            tmp
+                            / f"hpa-invalid-window-{type(invalid_val).__name__}-{invalid_val}.yaml",
+                            mutated_hpa_docs,
+                        )
+                    )
+                    self.assertTrue(
+                        any("stabilizationWindowSeconds" in e for e in errs),
+                        f"Esperado erro para stabilizationWindowSeconds={invalid_val!r}, obtido: {errs}",
+                    )
+
+            with self.subTest("hpa_scaledown_stabilization_window_60_boundary_passes"):
+                mutated_hpa_docs = [
+                    d
+                    for d in yaml.safe_load_all(hpa_pdb_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_hpa_docs:
+                    if d.get("kind") == "HorizontalPodAutoscaler":
+                        d["spec"]["behavior"] = {"scaleDown": {"stabilizationWindowSeconds": 60}}
+                errs = val_mod.check_hpa_scale_down_stability(
+                    _write_yaml_docs(tmp / "hpa-boundary-60.yaml", mutated_hpa_docs)
+                )
+                self.assertEqual(
+                    errs,
+                    [],
+                    f"Esperado sucesso no limite stabilizationWindowSeconds=60, obtido: {errs}",
+                )
+
             with self.subTest("deployment_missing_termination_grace_period_fails"):
                 mutated_deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
                 mutated_deploy["spec"]["template"]["spec"].pop(
@@ -3929,7 +4584,70 @@ class InfraManifestTests(unittest.TestCase):
                     f"Esperado erro ao omitir seccompProfile do Pooler, obtido: {errs}",
                 )
 
-            with self.subTest("wal_missing_encryption_fails"):
+            with self.subTest("postgres_missing_ro_pooler_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                    and not (
+                        d.get("kind") == "Pooler"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-pooler-ro"
+                    )
+                ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-ro-pooler.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("arkhe-postgres-pooler-ro" in e for e in errs),
+                    f"Esperado erro ao remover Pooler/arkhe-postgres-pooler-ro, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_ro_pooler_wrong_type_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if (
+                        d.get("kind") == "Pooler"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-pooler-ro"
+                    ):
+                        d["spec"]["type"] = "rw"
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-ro-wrong-type.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("arkhe-postgres-pooler-ro" in e and "spec.type" in e for e in errs),
+                    f"Esperado erro ao alterar spec.type de arkhe-postgres-pooler-ro para rw, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_ro_pooler_wrong_spread_selector_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if (
+                        d.get("kind") == "Pooler"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-pooler-ro"
+                    ):
+                        d["spec"]["template"]["spec"]["topologySpreadConstraints"][0][
+                            "labelSelector"
+                        ]["matchLabels"]["cnpg.io/poolerName"] = "arkhe-postgres-pooler-rw"
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-ro-wrong-spread.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any(
+                        "arkhe-postgres-pooler-ro" in e and "topologySpreadConstraints" in e
+                        for e in errs
+                    ),
+                    f"Esperado erro ao apontar topologySpreadConstraints de ro para rw, obtido: {errs}",
+                )
+
+            with self.subTest("cluster_s3_missing_wal_encryption_fails"):
                 mutated_pg_docs = [
                     d
                     for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
@@ -3937,22 +4655,16 @@ class InfraManifestTests(unittest.TestCase):
                 ]
                 for d in mutated_pg_docs:
                     if d.get("kind") == "Cluster":
-                        (
-                            d.get("spec", {})
-                            .get("backup", {})
-                            .get("barmanObjectStore", {})
-                            .get("wal", {})
-                            .pop("encryption", None)
-                        )
+                        d["spec"]["backup"]["barmanObjectStore"]["wal"].pop("encryption", None)
                 errs = val_mod.check_postgres_ha_multi_az_parity(
                     _write_yaml_docs(tmp / "postgres-ha-no-wal-enc.yaml", mutated_pg_docs)
                 )
                 self.assertTrue(
                     any("wal.encryption" in e for e in errs),
-                    f"Esperado erro ao omitir barmanObjectStore.wal.encryption, obtido: {errs}",
+                    f"Esperado erro ao omitir barmanObjectStore.wal.encryption em destino S3, obtido: {errs}",
                 )
 
-            with self.subTest("data_missing_encryption_fails"):
+            with self.subTest("cluster_s3_missing_data_encryption_fails"):
                 mutated_pg_docs = [
                     d
                     for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
@@ -3960,19 +4672,218 @@ class InfraManifestTests(unittest.TestCase):
                 ]
                 for d in mutated_pg_docs:
                     if d.get("kind") == "Cluster":
-                        (
-                            d.get("spec", {})
-                            .get("backup", {})
-                            .get("barmanObjectStore", {})
-                            .get("data", {})
-                            .pop("encryption", None)
-                        )
+                        d["spec"]["backup"]["barmanObjectStore"]["data"].pop("encryption", None)
                 errs = val_mod.check_postgres_ha_multi_az_parity(
                     _write_yaml_docs(tmp / "postgres-ha-no-data-enc.yaml", mutated_pg_docs)
                 )
                 self.assertTrue(
                     any("data.encryption" in e for e in errs),
-                    f"Esperado erro ao omitir barmanObjectStore.data.encryption, obtido: {errs}",
+                    f"Esperado erro ao omitir barmanObjectStore.data.encryption em destino S3, obtido: {errs}",
+                )
+
+            with self.subTest("cluster_azure_blob_without_s3_encryption_passes"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if d.get("kind") == "Cluster":
+                        barman_cfg = d["spec"]["backup"]["barmanObjectStore"]
+                        barman_cfg["destinationPath"] = (
+                            "https://arkhewalpitr.blob.core.windows.net/wal-pitr/azure"
+                        )
+                        barman_cfg["wal"].pop("encryption", None)
+                        barman_cfg["data"].pop("encryption", None)
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-azure.yaml", mutated_pg_docs)
+                )
+                self.assertEqual(
+                    errs,
+                    [],
+                    f"Overlay Azure Blob sem encryption S3 deve ser preservado, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_missing_cluster_netpol_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                    and not (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-cluster-netpol"
+                    )
+                ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-cluster-netpol.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("arkhe-postgres-cluster-netpol" in e for e in errs),
+                    f"Esperado erro ao remover arkhe-postgres-cluster-netpol, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_missing_pooler_netpol_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                    and not (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-pooler-netpol"
+                    )
+                ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-pooler-netpol.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("arkhe-postgres-pooler-netpol" in e for e in errs),
+                    f"Esperado erro ao remover arkhe-postgres-pooler-netpol, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_missing_pooler_ro_netpol_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                    and not (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-pooler-ro-netpol"
+                    )
+                ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-pooler-ro-netpol.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("arkhe-postgres-pooler-ro-netpol" in e for e in errs),
+                    f"Esperado erro ao remover arkhe-postgres-pooler-ro-netpol, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_cluster_exposing_5432_to_verify_api_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-cluster-netpol"
+                    ):
+                        d["spec"]["ingress"].append(
+                            {
+                                "from": [
+                                    {"podSelector": {"matchLabels": {"app": "arkhe-verify-api"}}}
+                                ],
+                                "ports": [{"protocol": "TCP", "port": 5432}],
+                            }
+                        )
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-verify-5432.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("arkhe-verify-api" in e and "5432" in e for e in errs),
+                    f"Esperado erro ao expor TCP 5432 para app: arkhe-verify-api, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_cluster_barman_egress_missing_imds_except_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-cluster-netpol"
+                    ):
+                        for rule in d["spec"].get("egress", []):
+                            for peer in rule.get("to", []):
+                                ip_block = peer.get("ipBlock")
+                                if isinstance(ip_block, dict) and isinstance(
+                                    ip_block.get("except"), list
+                                ):
+                                    ip_block["except"] = [
+                                        c for c in ip_block["except"] if c != "169.254.0.0/16"
+                                    ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-imds-except.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("169.254.0.0/16" in e for e in errs),
+                    f"Esperado erro ao remover 169.254.0.0/16 de except no egress 443, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_cluster_barman_egress_missing_rfc1918_except_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-cluster-netpol"
+                    ):
+                        for rule in d["spec"].get("egress", []):
+                            for peer in rule.get("to", []):
+                                ip_block = peer.get("ipBlock")
+                                if isinstance(ip_block, dict) and isinstance(
+                                    ip_block.get("except"), list
+                                ):
+                                    ip_block["except"] = [
+                                        c for c in ip_block["except"] if c != "10.0.0.0/8"
+                                    ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-rfc1918-except.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("10.0.0.0/8" in e for e in errs),
+                    f"Esperado erro ao remover 10.0.0.0/8 de except no egress 443, obtido: {errs}",
+                )
+
+            with self.subTest("deployment_graceful_drain_missing_termination_grace_period_fails"):
+                mutated_deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+                mutated_deploy["spec"]["template"]["spec"].pop(
+                    "terminationGracePeriodSeconds", None
+                )
+                no_grace_path = tmp / "deployment-no-grace.yaml"
+                no_grace_path.write_text(
+                    yaml.safe_dump(mutated_deploy, sort_keys=False),
+                    encoding="utf-8",
+                )
+                errs = val_mod.check_deployment_graceful_drain(no_grace_path)
+                self.assertTrue(
+                    any("terminationGracePeriodSeconds" in e for e in errs),
+                    f"Esperado erro ao omitir terminationGracePeriodSeconds, obtido: {errs}",
+                )
+
+            with self.subTest("deployment_graceful_drain_low_termination_grace_period_fails"):
+                mutated_deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+                mutated_deploy["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] = 10
+                low_grace_path = tmp / "deployment-low-grace.yaml"
+                low_grace_path.write_text(
+                    yaml.safe_dump(mutated_deploy, sort_keys=False),
+                    encoding="utf-8",
+                )
+                errs = val_mod.check_deployment_graceful_drain(low_grace_path)
+                self.assertTrue(
+                    any("terminationGracePeriodSeconds" in e for e in errs),
+                    f"Esperado erro para terminationGracePeriodSeconds < 15, obtido: {errs}",
+                )
+
+            with self.subTest("deployment_graceful_drain_missing_prestop_fails"):
+                mutated_deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+                for container in mutated_deploy["spec"]["template"]["spec"].get("containers", []):
+                    container.pop("lifecycle", None)
+                no_prestop_path = tmp / "deployment-no-prestop.yaml"
+                no_prestop_path.write_text(
+                    yaml.safe_dump(mutated_deploy, sort_keys=False),
+                    encoding="utf-8",
+                )
+                errs = val_mod.check_deployment_graceful_drain(no_prestop_path)
+                self.assertTrue(
+                    any("preStop" in e for e in errs),
+                    f"Esperado erro ao omitir lifecycle.preStop, obtido: {errs}",
                 )
 
         # 5. validate_cloud_manifests.py executa sem falhas
@@ -4221,7 +5132,23 @@ class InfraManifestTests(unittest.TestCase):
             "ingress-tls-waf.yaml deve expor /readyz (Exact) e não expor /health",
         )
 
-        netpol_doc = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
+        netpol_docs = [
+            doc
+            for doc in yaml.safe_load_all(netpol_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and doc.get("kind") == "NetworkPolicy"
+        ]
+        netpols_by_name = {doc.get("metadata", {}).get("name"): doc for doc in netpol_docs}
+        self.assertIn(
+            "arkhe-verify-cloud-default-deny",
+            netpols_by_name,
+            "networkpolicy.yaml deve declarar NetworkPolicy/arkhe-verify-cloud-default-deny",
+        )
+        self.assertIn(
+            "arkhe-verify-api-netpol",
+            netpols_by_name,
+            "networkpolicy.yaml deve declarar NetworkPolicy/arkhe-verify-api-netpol",
+        )
+        netpol_doc = netpols_by_name["arkhe-verify-api-netpol"]
         egress_rules = netpol_doc.get("spec", {}).get("egress", [])
         self.assertTrue(egress_rules, "networkpolicy.yaml deve declarar spec.egress não-vazio")
         for idx, rule in enumerate(egress_rules):
@@ -4270,13 +5197,66 @@ class InfraManifestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
 
+            def _load_netpol_docs() -> list[dict]:
+                return [
+                    doc
+                    for doc in yaml.safe_load_all(netpol_path.read_text(encoding="utf-8"))
+                    if isinstance(doc, dict)
+                ]
+
+            with self.subTest("default_deny_removed_fails"):
+                mutated_docs = [
+                    doc
+                    for doc in _load_netpol_docs()
+                    if doc.get("metadata", {}).get("name") != "arkhe-verify-cloud-default-deny"
+                ]
+                mutated_path = tmp / "netpol-no-default-deny.yaml"
+                mutated_path.write_text(
+                    yaml.safe_dump_all(mutated_docs, sort_keys=False), encoding="utf-8"
+                )
+                errs = val_mod.check_networkpolicy_egress(mutated_path)
+                self.assertTrue(
+                    any("arkhe-verify-cloud-default-deny" in e for e in errs),
+                    f"Esperado erro ao remover arkhe-verify-cloud-default-deny, obtido: {errs}",
+                )
+
+            with self.subTest("api_egress_direct_5432_bypass_fails"):
+                mutated_docs = _load_netpol_docs()
+                for doc in mutated_docs:
+                    if doc.get("metadata", {}).get("name") == "arkhe-verify-api-netpol":
+                        doc["spec"]["egress"].append(
+                            {
+                                "to": [
+                                    {
+                                        "podSelector": {
+                                            "matchLabels": {"cnpg.io/cluster": "arkhe-postgres"}
+                                        }
+                                    }
+                                ],
+                                "ports": [{"protocol": "TCP", "port": 5432}],
+                            }
+                        )
+                mutated_path = tmp / "netpol-api-5432-bypass.yaml"
+                mutated_path.write_text(
+                    yaml.safe_dump_all(mutated_docs, sort_keys=False), encoding="utf-8"
+                )
+                errs = val_mod.check_networkpolicy_egress(mutated_path)
+                self.assertTrue(
+                    any("5432" in e for e in errs),
+                    f"Esperado erro ao adicionar egress direto :5432 na API, obtido: {errs}",
+                )
+
             with self.subTest("egress_rule_omitting_to_fails"):
-                mutated = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
-                for rule in mutated["spec"]["egress"]:
-                    if any(p.get("port") == 443 for p in rule.get("ports", [])):
-                        rule.pop("to", None)
+                mutated_docs = _load_netpol_docs()
+                for doc in mutated_docs:
+                    if doc.get("metadata", {}).get("name") == "arkhe-verify-api-netpol":
+                        for rule in doc["spec"]["egress"]:
+                            if any(p.get("port") == 443 for p in rule.get("ports", [])):
+                                rule.pop("to", None)
                 mutated_path = tmp / "netpol-no-to.yaml"
-                mutated_path.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
+                mutated_path.write_text(
+                    yaml.safe_dump_all(mutated_docs, sort_keys=False), encoding="utf-8"
+                )
                 errs = val_mod.check_networkpolicy_egress(mutated_path)
                 self.assertTrue(
                     any("'to'" in e for e in errs),
@@ -4285,19 +5265,21 @@ class InfraManifestTests(unittest.TestCase):
 
             for blocked_cidr in sorted(required_except):
                 with self.subTest(missing_except_cidr=blocked_cidr):
-                    mutated = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
-                    for rule in mutated["spec"]["egress"]:
-                        if any(p.get("port") == 443 for p in rule.get("ports", [])):
-                            for peer in rule.get("to", []):
-                                if "ipBlock" in peer:
-                                    peer["ipBlock"]["except"] = [
-                                        c
-                                        for c in peer["ipBlock"].get("except", [])
-                                        if c != blocked_cidr
-                                    ]
+                    mutated_docs = _load_netpol_docs()
+                    for doc in mutated_docs:
+                        if doc.get("metadata", {}).get("name") == "arkhe-verify-api-netpol":
+                            for rule in doc["spec"]["egress"]:
+                                if any(p.get("port") == 443 for p in rule.get("ports", [])):
+                                    for peer in rule.get("to", []):
+                                        if "ipBlock" in peer:
+                                            peer["ipBlock"]["except"] = [
+                                                c
+                                                for c in peer["ipBlock"].get("except", [])
+                                                if c != blocked_cidr
+                                            ]
                     mutated_path = tmp / f"netpol-missing-{blocked_cidr.replace('/', '_')}.yaml"
                     mutated_path.write_text(
-                        yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8"
+                        yaml.safe_dump_all(mutated_docs, sort_keys=False), encoding="utf-8"
                     )
                     errs = val_mod.check_networkpolicy_egress(mutated_path)
                     self.assertTrue(
@@ -4543,6 +5525,147 @@ class InfraManifestTests(unittest.TestCase):
             sys.modules.pop(val_spec.name, None)
 
         self.assertEqual(val_mod.check_deployment_graceful_shutdown(deploy_path), [])
+
+    def test_cloud_deployment_manifests_contract(self):
+        cloud_dir = ROOT / "packaging/core/deploy/cloud"
+        hpa_pdb_path = cloud_dir / "hpa-pdb.yaml"
+        validator_path = cloud_dir / "validate_cloud_manifests.py"
+
+        for path in (hpa_pdb_path, validator_path):
+            self.assertTrue(
+                path.is_file(), f"Arquivo obrigatório ausente: {path.relative_to(ROOT)}"
+            )
+            self.assertNotIn(
+                b"\r\n",
+                path.read_bytes(),
+                f"Arquivo contém terminadores CRLF: {path.relative_to(ROOT)}",
+            )
+
+        val_spec = importlib.util.spec_from_file_location(
+            "validate_cloud_manifests_hpa_stability", validator_path
+        )
+        self.assertIsNotNone(val_spec)
+        self.assertIsNotNone(val_spec.loader)
+        val_mod = importlib.util.module_from_spec(val_spec)
+        sys.modules[val_spec.name] = val_mod
+        try:
+            val_spec.loader.exec_module(val_mod)
+        finally:
+            sys.modules.pop(val_spec.name, None)
+
+        # 1. Contrato positivo no manifesto real hpa-pdb.yaml
+        self.assertEqual(
+            val_mod.check_hpa_scale_down_stability(hpa_pdb_path),
+            [],
+            "hpa-pdb.yaml deve declarar spec.behavior.scaleDown.stabilizationWindowSeconds em [60, 3600]",
+        )
+        hpa_docs = [
+            doc
+            for doc in yaml.safe_load_all(hpa_pdb_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict)
+        ]
+        hpa = next((d for d in hpa_docs if d.get("kind") == "HorizontalPodAutoscaler"), None)
+        self.assertIsNotNone(hpa, "hpa-pdb.yaml deve declarar HorizontalPodAutoscaler")
+        scale_down = hpa.get("spec", {}).get("behavior", {}).get("scaleDown", {})
+        window = scale_down.get("stabilizationWindowSeconds")
+        self.assertIsInstance(window, int)
+        self.assertNotIsInstance(window, bool)
+        self.assertGreaterEqual(window, 60)
+        self.assertLessEqual(window, 3600)
+        self.assertEqual(window, 300)
+
+        # 2. Testes negativos (fail-closed) para ausência ou valores fora de [60, 3600]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+
+            def _write_hpa_variant(filename: str, mutator) -> Path:
+                docs = [
+                    doc
+                    for doc in yaml.safe_load_all(hpa_pdb_path.read_text(encoding="utf-8"))
+                    if isinstance(doc, dict)
+                ]
+                for doc in docs:
+                    if doc.get("kind") == "HorizontalPodAutoscaler":
+                        mutator(doc)
+                target = tmp / filename
+                target.write_text(
+                    yaml.safe_dump_all(docs, sort_keys=False),
+                    encoding="utf-8",
+                )
+                return target
+
+            with self.subTest("hpa_missing_behavior_fails"):
+                path = _write_hpa_variant(
+                    "hpa-no-behavior.yaml",
+                    lambda d: d["spec"].pop("behavior", None),
+                )
+                errs = val_mod.check_hpa_scale_down_stability(path)
+                self.assertTrue(
+                    any("stabilizationWindowSeconds" in e for e in errs),
+                    f"Esperado erro ao omitir spec.behavior, obtido: {errs}",
+                )
+
+            with self.subTest("hpa_missing_scaledown_fails"):
+                path = _write_hpa_variant(
+                    "hpa-no-scaledown.yaml",
+                    lambda d: d["spec"].update({"behavior": {}}),
+                )
+                errs = val_mod.check_hpa_scale_down_stability(path)
+                self.assertTrue(
+                    any("stabilizationWindowSeconds" in e for e in errs),
+                    f"Esperado erro ao omitir behavior.scaleDown, obtido: {errs}",
+                )
+
+            for label, bad_value in (
+                ("zero", 0),
+                ("below_min_30", 30),
+                ("above_max_3601", 3601),
+                ("bool_true", True),
+                ("string_300", "300"),
+            ):
+                with self.subTest(f"hpa_invalid_window_{label}_fails"):
+                    path = _write_hpa_variant(
+                        f"hpa-bad-{label}.yaml",
+                        lambda d, v=bad_value: d["spec"].update(
+                            {"behavior": {"scaleDown": {"stabilizationWindowSeconds": v}}}
+                        ),
+                    )
+                    errs = val_mod.check_hpa_scale_down_stability(path)
+                    self.assertTrue(
+                        any("stabilizationWindowSeconds" in e for e in errs),
+                        f"Esperado erro para stabilizationWindowSeconds={bad_value!r}, obtido: {errs}",
+                    )
+
+            # 3. Fallback regex fail-closed quando PyYAML não está disponível
+            orig_yaml = sys.modules.get("yaml")
+            sys.modules["yaml"] = None  # type: ignore[assignment]
+            try:
+                self.assertEqual(
+                    val_mod.check_hpa_scale_down_stability(hpa_pdb_path),
+                    [],
+                    "Fallback regex deve aprovar hpa-pdb.yaml válido sem PyYAML",
+                )
+                no_behavior_path = tmp / "hpa-no-behavior.yaml"
+                self.assertTrue(
+                    any(
+                        "stabilizationWindowSeconds" in e
+                        for e in val_mod.check_hpa_scale_down_stability(no_behavior_path)
+                    ),
+                    "Fallback regex deve falhar fechado quando behavior.scaleDown estiver ausente",
+                )
+                low_window_path = tmp / "hpa-bad-below_min_30.yaml"
+                self.assertTrue(
+                    any(
+                        "stabilizationWindowSeconds" in e
+                        for e in val_mod.check_hpa_scale_down_stability(low_window_path)
+                    ),
+                    "Fallback regex deve falhar fechado quando stabilizationWindowSeconds < 60",
+                )
+            finally:
+                if orig_yaml is None:
+                    sys.modules.pop("yaml", None)
+                else:
+                    sys.modules["yaml"] = orig_yaml
 
 
 if __name__ == "__main__":

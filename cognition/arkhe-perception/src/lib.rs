@@ -26,7 +26,7 @@ pub use clock::{
 };
 pub use depth::{
     DepthCloudSummary, DepthFilterConfig, DepthFrame, DepthIntrinsics, Point3D, PointCloud3D,
-    DEPTH_CLOUD_SUMMARY_WORDS, MAX_INVALID_DEPTH_RATIO,
+    DEPTH_CLOUD_SUMMARY_WORDS, MAX_INVALID_DEPTH_RATIO, MIN_VOXEL_SIZE_M,
 };
 pub use encoder::{
     EncodingError, FeatureEncoder, FeatureVector, StatisticalFeatureEncoder,
@@ -37,7 +37,7 @@ pub use engine::DualTierPerceptionEngine;
 pub use engine::{
     default_realtime_pacer, DualTierConfig, EngineRunMetrics, FusedPerceptionSnapshot,
     HybridSpinPacer, PacerProfile, PosixRealTimePacer, RealTimePacer, SensoryAnomalySignal,
-    MCU_RING_CAPACITY,
+    MCU_RING_CAPACITY, PROPRIO_LATENCY_SAMPLE_CAPACITY, VISION_LATENCY_SAMPLE_CAPACITY,
 };
 pub use lockfree::{AtomicSnapshotBus, FixedWords, McuStateRing};
 pub use pc5::{
@@ -78,13 +78,17 @@ pub use vision::{
     camera_fault_worker_record, compute_file_sha256_hex, normalize_sha256_hex, sha256_hex,
     AiArtifactPin, CalibratedCpuReferenceBackend, CalibratedStereoDatasetReader,
     CameraCaptureError, CameraFaultMode, Obstacle, ShmFrameHeader, StereoCalibration,
-    StereoCameraCaptureAdapter, StereoDatasetFrameEntry, StereoDatasetManifest, StereoFrame,
-    StereoFrameSource, SyntheticStubBackend, TensorRtYoloV8Config, TensorRtYoloV8GpuStereoBackend,
-    VerificationMode, VisionBackend, VisionBackendError, VisionInferenceOutput, VisionPipeline,
-    VisionSnapshot, DEFAULT_IPC_TIMEOUT_MS, DEFAULT_VISION_STALE_THRESHOLD_NS, IPC_OBSTACLE_BYTES,
-    IPC_REQ_BYTES, IPC_REQ_MAGIC, IPC_RESP_HEADER_BYTES, IPC_RESP_MAGIC, MAX_OBSTACLES,
-    RING6_CANONICAL_ESCALATION_PATH, SHM_HEADER_BYTES, SHM_MAGIC, SHM_PROTOCOL_VERSION,
-    SHM_RING_SLOTS, VISION_SNAPSHOT_WORDS,
+    StereoCameraCaptureAdapter, StereoDatasetError, StereoDatasetFrameEntry, StereoDatasetManifest,
+    StereoFrame, StereoFrameSource, SyntheticStubBackend, TensorRtYoloV8Config,
+    TensorRtYoloV8GpuStereoBackend, VerificationMode, VisionBackend, VisionBackendError,
+    VisionInferenceOutput, VisionPipeline, VisionSnapshot, DEFAULT_IPC_TIMEOUT_MS,
+    DEFAULT_VISION_STALE_THRESHOLD_NS, IPC_OBSTACLE_BYTES, IPC_REQ_BYTES, IPC_REQ_MAGIC,
+    IPC_RESP_HEADER_BYTES, IPC_RESP_MAGIC, MAX_IPC_ERROR_BYTES, MAX_OBSTACLES,
+    MAX_ONNX_MODEL_BYTES, MAX_STEREO_DATASET_FRAMES, MAX_STEREO_FRAME_BYTES,
+    MAX_STEREO_IMAGE_HEIGHT, MAX_STEREO_IMAGE_WIDTH, MAX_STEREO_MANIFEST_BYTES,
+    MAX_STEREO_PGM_HEADER_BYTES, MAX_TENSORRT_ENGINE_BYTES, RING6_CANONICAL_ESCALATION_PATH,
+    SHA256_STREAM_CHUNK_BYTES, SHM_HEADER_BYTES, SHM_MAGIC, SHM_PROTOCOL_VERSION, SHM_RING_SLOTS,
+    VISION_SNAPSHOT_WORDS,
 };
 
 pub const MAX_OBSERVATION_BYTES: usize = 65_536;

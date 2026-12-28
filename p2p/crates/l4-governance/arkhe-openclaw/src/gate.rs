@@ -562,6 +562,7 @@ struct HumanAttestationSigningPayload<'a> {
 /// Atestado humano Ed25519 criptograficamente assinado e vinculado a cadeia, época,
 /// escopo, proposta, CID de pesos, descrição e resumo canônico de evidência de avaliação.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HumanQuorumAttestation {
     pub chain_id: String,
     pub epoch: u64,

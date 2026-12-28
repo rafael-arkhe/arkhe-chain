@@ -151,41 +151,50 @@ def test_lexicon_zero_denominator_returns_none(tmp_path):
     assert persisted["acentuacao"]["nao"]["mantem_acento_pct"] is None
 
 
-def test_score_blind_rejects_systematic_inversion_below_lower_bound():
+def test_score_blind_rejects_systematic_inversion_below_lower_bound(tmp_path, monkeypatch):
     """Acurácia abaixo do limite inferior (`acc < lo`) deve reportar inversão sistemática, não chute."""
     # Para n=60: half ~= 0.1265, logo lo ~= 0.3735 (37.3%) e hi ~= 0.6265 (62.7%).
     zero_acc = score_blind.classify_blind_accuracy(0, 60)
     assert zero_acc["acc"] < zero_acc["lo"]
+    assert zero_acc["acuracia"] == 0.0
+    assert zero_acc["acuracia"] < zero_acc["ic95_chute"][0]
     assert zero_acc["verdict"] == "inversao_sistematica"
+    assert zero_acc["veredito"] == "inversao_sistematica"
     assert zero_acc["indistinguishable"] is False
     assert "inversao sistematica" in " ".join(zero_acc["lines"]).lower()
 
     below_lo = score_blind.classify_blind_accuracy(22, 60)
     assert below_lo["acc"] < below_lo["lo"]
     assert below_lo["verdict"] == "inversao_sistematica"
+    assert below_lo["veredito"] == "inversao_sistematica"
     assert below_lo["indistinguishable"] is False
 
     within_lo = score_blind.classify_blind_accuracy(23, 60)
     assert within_lo["lo"] <= within_lo["acc"] <= within_lo["hi"]
     assert within_lo["verdict"] == "indistinguivel_do_chute"
+    assert within_lo["veredito"] == "indistinguivel_do_chute"
     assert within_lo["indistinguishable"] is True
 
     midpoint = score_blind.classify_blind_accuracy(30, 60)
     assert midpoint["verdict"] == "indistinguivel_do_chute"
+    assert midpoint["veredito"] == "indistinguivel_do_chute"
     assert midpoint["indistinguishable"] is True
 
     within_hi = score_blind.classify_blind_accuracy(37, 60)
     assert within_hi["lo"] <= within_hi["acc"] <= within_hi["hi"]
     assert within_hi["verdict"] == "indistinguivel_do_chute"
+    assert within_hi["veredito"] == "indistinguivel_do_chute"
     assert within_hi["indistinguishable"] is True
 
     above_hi = score_blind.classify_blind_accuracy(38, 60)
     assert above_hi["acc"] > above_hi["hi"]
     assert above_hi["verdict"] == "acima_do_chute"
+    assert above_hi["veredito"] == "acima_do_chute"
     assert above_hi["indistinguishable"] is False
 
     clear_sep = score_blind.classify_blind_accuracy(46, 60)
     assert clear_sep["verdict"] == "separacao_clara"
+    assert clear_sep["veredito"] == "separacao_clara"
     assert clear_sep["indistinguishable"] is False
 
     with pytest.raises(ValueError):
@@ -194,3 +203,21 @@ def test_score_blind_rejects_systematic_inversion_below_lower_bound():
         score_blind.classify_blind_accuracy(-1, 60)
     with pytest.raises(ValueError):
         score_blind.classify_blind_accuracy(61, 60)
+
+    # Verifica persistencia do campo `veredito` em `blind-result.json` via CLI `main()`
+    n = 60
+    key_blob = {
+        "n": n,
+        "key": {str(i + 1): {"label": "R" if i < 30 else "G"} for i in range(n)},
+    }
+    (tmp_path / "blind-key.json").write_text(json.dumps(key_blob), encoding="utf-8")
+    inverted_answers = "G" * 30 + "R" * 30  # 0/60 acertos -> inversao sistematica
+
+    monkeypatch.setattr(score_blind, "HERE", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["score_blind.py", inverted_answers])
+    score_blind.main()
+
+    result = json.loads((tmp_path / "blind-result.json").read_text(encoding="utf-8"))
+    assert result["acertos"] == 0
+    assert result["acuracia"] == 0.0
+    assert result["veredito"] == "inversao_sistematica"

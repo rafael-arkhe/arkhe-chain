@@ -754,7 +754,7 @@ mod unit_tests {
 
         let custom = cfg.with_statement_cache_capacity(32);
         let custom_opts = custom
-            .connect_options("postgres://arkhe:secret@127.0.0.1:5432/arkhe")
+            .connect_options("postgres://arkhe:secret@arkhe-postgres-pooler-rw:5432/arkhe")
             .expect("URL PostgreSQL válida com cache explícito deve gerar PgConnectOptions");
         assert!(
             format!("{custom_opts:?}").contains("statement_cache_capacity: 32"),

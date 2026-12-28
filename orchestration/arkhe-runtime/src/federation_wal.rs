@@ -20,6 +20,60 @@ use std::{
 use thiserror::Error;
 use uuid::Uuid;
 
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let dir = File::open(dir_path).map_err(|e| {
+            format!(
+                "falha ao abrir diretório pai ({}) para fsync: {e}",
+                dir_path.display()
+            )
+        })?;
+        dir.sync_all().map_err(|e| {
+            format!(
+                "falha ao sincronizar diretório pai ({}) após criação do WAL: {e}",
+                dir_path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn append_bytes_fsync_with_rollback(file: &mut File, payload: &[u8]) -> Result<(), String> {
+    append_bytes_fsync_with_rollback_inner(file, payload, |f, buf| {
+        f.write_all(buf)
+            .map_err(|e| format!("falha ao gravar no WAL: {e}"))?;
+        f.flush()
+            .map_err(|e| format!("falha ao executar flush no WAL: {e}"))?;
+        f.sync_data()
+            .map_err(|e| format!("falha ao executar sync_data no WAL: {e}"))?;
+        Ok(())
+    })
+}
+
+fn append_bytes_fsync_with_rollback_inner<F>(
+    file: &mut File,
+    payload: &[u8],
+    write_and_sync: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut File, &[u8]) -> Result<(), String>,
+{
+    let pre_append_len = file
+        .metadata()
+        .map_err(|e| format!("falha ao consultar tamanho atual do WAL: {e}"))?
+        .len();
+    if let Err(err) = write_and_sync(file, payload) {
+        let _ = file.set_len(pre_append_len).and_then(|()| file.sync_data());
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Identificador canônico do mecanismo de persistência baseado apenas em WAL com `fsync` local.
 pub const WAL_FSYNC_LOCAL_BACKEND: &str = "WAL_fsync_local";
 
@@ -58,7 +112,7 @@ pub enum DurabilityBackend {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DurabilityPolicyError {
     #[error(
-        "FAIL_CLOSED: perfil {profile:?} rejeita {WAL_FSYNC_LOCAL_BACKEND} isolado para classe de falha {failure_class:?} ({component})"
+        "FAIL_CLOSED: [ERR_LOCAL_WAL_PROHIBITED_IN_F3 / DB-ASI-I03] perfil {profile:?} rejeita {WAL_FSYNC_LOCAL_BACKEND} isolado para classe de falha {failure_class:?} ({component})"
     )]
     LocalWalRejectedForF3 {
         component: String,
@@ -221,9 +275,14 @@ pub enum SeamS7AuthorityStoreError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SeamS7AuthorityWalRecord {
-    Published {
-        authority: PublishedSeamS7Authority,
-    },
+    /// Registro Write-Ahead gravado com `fsync` **antes** do envio da transação on-chain
+    /// `registerAuthorityTokenWithEnvelope` (`tx_hash` vazio até confirmação).
+    Pending { authority: PublishedSeamS7Authority },
+    /// Confirmação durável de um `AuthorityToken` publicado on-chain (promove `Pending -> Published`
+    /// com `tx_hash` final).
+    Published { authority: PublishedSeamS7Authority },
+    /// Cancelamento durável de um registro `Pending` cuja publicação on-chain falhou.
+    Aborted { token_id: String, reason: String },
     Revoked {
         token_id: String,
         revoked_at_unix: i64,
@@ -234,7 +293,19 @@ pub enum SeamS7AuthorityWalRecord {
 /// Contrato durável para persistência e reidratação de tokens `AuthorityToken` publicados no
 /// `SeamS7AuthorityVerifier.sol`, garantindo revogação em cascata após reinícios do `arkhe-runtime`.
 pub trait SeamS7AuthorityStore: Send + Sync {
-    /// Persiste de forma durável um `AuthorityToken` publicado on-chain no Seam S7.
+    /// Persiste de forma durável um registro Write-Ahead (`Pending`) **antes** do envio da
+    /// transação on-chain `registerAuthorityTokenWithEnvelope`, fechando a janela de token órfão.
+    fn record_pending(
+        &self,
+        authority: PublishedSeamS7Authority,
+    ) -> Result<(), SeamS7AuthorityStoreError>;
+
+    /// Marca como abortado um registro `Pending` cuja publicação on-chain retornou erro, removendo-o
+    /// do conjunto ativo de autoridades.
+    fn abort_pending(&self, token_id: &str, reason: &str) -> Result<(), SeamS7AuthorityStoreError>;
+
+    /// Persiste de forma durável um `AuthorityToken` publicado on-chain no Seam S7, promovendo
+    /// eventual registro `Pending` para `Published` com o `tx_hash` final.
     fn record_published(
         &self,
         authority: PublishedSeamS7Authority,
@@ -248,7 +319,8 @@ pub trait SeamS7AuthorityStore: Send + Sync {
         tx_hash: &str,
     ) -> Result<(), SeamS7AuthorityStoreError>;
 
-    /// Retorna todos os tokens `AuthorityToken` ativos (publicados e ainda não revogados).
+    /// Retorna todos os tokens `AuthorityToken` ativos (`Pending` e `Published` não expirados e
+    /// ainda não revogados nem abortados).
     fn list_active(&self) -> Result<Vec<PublishedSeamS7Authority>, SeamS7AuthorityStoreError>;
 
     /// Remove do conjunto ativo os tokens cujo `expires_at <= now_unix`, preservando os não expirados.
@@ -364,6 +436,11 @@ pub struct WalQuarantineLedgerStore {
 impl WalQuarantineLedgerStore {
     /// Abre (ou cria) o WAL de quarentena L10 em `path` sob o perfil padrão [`DurabilityProfile::SingleNodeDev`]
     /// e reidrata todas as entradas persistidas em modo estritamente fail-closed.
+    ///
+    /// Restrito a `#[cfg(test)]`; consumidores de produção devem usar obrigatoriamente
+    /// [`Self::open_with_profile`] com um [`DurabilityProfile`] resolvido via
+    /// [`DurabilityProfile::from_env`].
+    #[cfg(test)]
     pub fn open(path: PathBuf) -> Result<Self, QuarantineLedgerError> {
         Self::open_with_profile(path, DurabilityProfile::SingleNodeDev)
     }
@@ -384,6 +461,10 @@ impl WalQuarantineLedgerStore {
 
     /// Abre um WAL temporário em disco (com `fsync`) para instâncias de teste sem
     /// `correlated_audit_path` explícito, removendo o arquivo ao destruir a instância.
+    ///
+    /// Restrito a `#[cfg(test)]`; consumidores de produção devem usar obrigatoriamente
+    /// [`Self::open_ephemeral_with_profile`].
+    #[cfg(test)]
     pub fn open_ephemeral() -> Result<Self, QuarantineLedgerError> {
         Self::open_ephemeral_with_profile(DurabilityProfile::SingleNodeDev)
     }
@@ -414,6 +495,7 @@ impl WalQuarantineLedgerStore {
                 })?;
             }
         }
+        let existed_before_open = path.exists();
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -424,6 +506,9 @@ impl WalQuarantineLedgerStore {
                     path.display()
                 ))
             })?;
+        if !existed_before_open {
+            sync_parent_dir(&path).map_err(QuarantineLedgerError::Persistence)?;
+        }
 
         let initial_entries = Self::replay_wal(&path)?;
         let published = Arc::new(RwLock::new(PublishedLedgerState::from_entries(
@@ -468,16 +553,6 @@ impl WalQuarantineLedgerStore {
             let result = Self::apply_batch_on_actor(&mut file, &mut state, &published, req.ops);
             req.reply.send(result);
         }
-    }
-
-    fn write_payload_fsync(file: &mut File, payload: &[u8]) -> Result<(), String> {
-        file.write_all(payload)
-            .map_err(|e| format!("falha ao gravar no WAL: {e}"))?;
-        file.flush()
-            .map_err(|e| format!("falha ao executar flush no WAL: {e}"))?;
-        file.sync_data()
-            .map_err(|e| format!("falha ao executar fsync no WAL: {e}"))?;
-        Ok(())
     }
 
     fn apply_batch_on_actor(
@@ -664,7 +739,8 @@ impl WalQuarantineLedgerStore {
             payload.push(b'\n');
         }
 
-        Self::write_payload_fsync(file, &payload).map_err(QuarantineLedgerError::Persistence)?;
+        append_bytes_fsync_with_rollback(file, &payload)
+            .map_err(QuarantineLedgerError::Persistence)?;
 
         {
             let mut guard = published
@@ -999,6 +1075,11 @@ pub struct WalSeamS7AuthorityStore {
 impl WalSeamS7AuthorityStore {
     /// Abre (ou cria) o WAL de autoridades Seam S7 em `path` sob [`DurabilityProfile::SingleNodeDev`]
     /// e reidrata todas as entradas persistidas em modo estritamente fail-closed.
+    ///
+    /// Restrito a `#[cfg(test)]`; consumidores de produção devem usar obrigatoriamente
+    /// [`Self::open_with_profile`] com um [`DurabilityProfile`] resolvido via
+    /// [`DurabilityProfile::from_env`].
+    #[cfg(test)]
     pub fn open(path: PathBuf) -> Result<Self, SeamS7AuthorityStoreError> {
         Self::open_with_profile(path, DurabilityProfile::SingleNodeDev)
     }
@@ -1019,6 +1100,10 @@ impl WalSeamS7AuthorityStore {
 
     /// Abre um WAL temporário em disco (com `fsync`) para instâncias de teste sem
     /// `correlated_audit_path` explícito, removendo o arquivo ao destruir a instância.
+    ///
+    /// Restrito a `#[cfg(test)]`; consumidores de produção devem usar obrigatoriamente
+    /// [`Self::open_ephemeral_with_profile`].
+    #[cfg(test)]
     pub fn open_ephemeral() -> Result<Self, SeamS7AuthorityStoreError> {
         Self::open_ephemeral_with_profile(DurabilityProfile::SingleNodeDev)
     }
@@ -1052,6 +1137,7 @@ impl WalSeamS7AuthorityStore {
                 })?;
             }
         }
+        let existed_before_open = path.exists();
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1062,6 +1148,9 @@ impl WalSeamS7AuthorityStore {
                     path.display()
                 ))
             })?;
+        if !existed_before_open {
+            sync_parent_dir(&path).map_err(SeamS7AuthorityStoreError::Persistence)?;
+        }
 
         let initial_active = Self::replay_wal(&path)?;
         Ok(Self {
@@ -1095,20 +1184,8 @@ impl WalSeamS7AuthorityStore {
             payload.extend_from_slice(line.as_bytes());
             payload.push(b'\n');
         }
-        file.write_all(&payload).map_err(|e| {
-            SeamS7AuthorityStoreError::Persistence(format!("falha ao gravar no WAL Seam S7: {e}"))
-        })?;
-        file.flush().map_err(|e| {
-            SeamS7AuthorityStoreError::Persistence(format!(
-                "falha ao executar flush no WAL Seam S7: {e}"
-            ))
-        })?;
-        file.sync_data().map_err(|e| {
-            SeamS7AuthorityStoreError::Persistence(format!(
-                "falha ao executar sync_data no WAL Seam S7: {e}"
-            ))
-        })?;
-        Ok(())
+        append_bytes_fsync_with_rollback(file, &payload)
+            .map_err(SeamS7AuthorityStoreError::Persistence)
     }
 
     fn replay_wal(
@@ -1139,6 +1216,14 @@ impl WalSeamS7AuthorityStore {
                 ))
             })?;
             match record {
+                SeamS7AuthorityWalRecord::Pending { authority } => {
+                    if authority.token_id.trim().is_empty() {
+                        return Err(SeamS7AuthorityStoreError::CorruptedWal(format!(
+                            "linha {line_no}: registro Pending com token_id vazio"
+                        )));
+                    }
+                    active.insert(authority.token_id.clone(), authority);
+                }
                 SeamS7AuthorityWalRecord::Published { authority } => {
                     if authority.token_id.trim().is_empty() {
                         return Err(SeamS7AuthorityStoreError::CorruptedWal(format!(
@@ -1146,6 +1231,14 @@ impl WalSeamS7AuthorityStore {
                         )));
                     }
                     active.insert(authority.token_id.clone(), authority);
+                }
+                SeamS7AuthorityWalRecord::Aborted { token_id, .. } => {
+                    if token_id.trim().is_empty() {
+                        return Err(SeamS7AuthorityStoreError::CorruptedWal(format!(
+                            "linha {line_no}: registro Aborted com token_id vazio"
+                        )));
+                    }
+                    active.remove(&token_id);
                 }
                 SeamS7AuthorityWalRecord::Revoked { token_id, .. } => {
                     if token_id.trim().is_empty() {
@@ -1171,6 +1264,56 @@ impl Drop for WalSeamS7AuthorityStore {
 }
 
 impl SeamS7AuthorityStore for WalSeamS7AuthorityStore {
+    fn record_pending(
+        &self,
+        authority: PublishedSeamS7Authority,
+    ) -> Result<(), SeamS7AuthorityStoreError> {
+        if authority.token_id.trim().is_empty() {
+            return Err(SeamS7AuthorityStoreError::InvalidField {
+                field: "token_id",
+                reason: "token_id do AuthorityToken Pending não pode ser vazio".into(),
+            });
+        }
+        let mut file = self
+            .writer
+            .lock()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        let record = SeamS7AuthorityWalRecord::Pending {
+            authority: authority.clone(),
+        };
+        Self::append_records_fsync(&mut file, &[record])?;
+        let mut guard = self
+            .active
+            .write()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        guard.insert(authority.token_id.clone(), authority);
+        Ok(())
+    }
+
+    fn abort_pending(&self, token_id: &str, reason: &str) -> Result<(), SeamS7AuthorityStoreError> {
+        if token_id.trim().is_empty() {
+            return Err(SeamS7AuthorityStoreError::InvalidField {
+                field: "token_id",
+                reason: "token_id para abort_pending não pode ser vazio".into(),
+            });
+        }
+        let mut file = self
+            .writer
+            .lock()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        let record = SeamS7AuthorityWalRecord::Aborted {
+            token_id: token_id.to_owned(),
+            reason: reason.to_owned(),
+        };
+        Self::append_records_fsync(&mut file, &[record])?;
+        let mut guard = self
+            .active
+            .write()
+            .map_err(|_| SeamS7AuthorityStoreError::LockPoisoned)?;
+        guard.remove(token_id);
+        Ok(())
+    }
+
     fn record_published(
         &self,
         authority: PublishedSeamS7Authority,
@@ -1376,6 +1519,81 @@ mod tests {
             let reopened = WalSeamS7AuthorityStore::open(wal_path.clone()).unwrap();
             assert_eq!(reopened.list_active().unwrap(), vec![valid]);
         }
+        let _ = std::fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn wal_seam_s7_authority_store_persists_pending_promotes_to_published_and_handles_abort_across_reopen(
+    ) {
+        let wal_path = env::temp_dir().join(format!(
+            "arkhe-seam-s7-pending-{}-{}.seam_s7.wal.ndjson",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let mut pending_confirm = sample_authority("tok-s7-pending-confirm", 10_000);
+        pending_confirm.tx_hash = String::new();
+        let mut confirmed = pending_confirm.clone();
+        confirmed.tx_hash = "0xconfirmed01".into();
+
+        let mut pending_abort = sample_authority("tok-s7-pending-abort", 10_000);
+        pending_abort.tx_hash = String::new();
+
+        {
+            let store = WalSeamS7AuthorityStore::open(wal_path.clone()).unwrap();
+            // Validação fail-closed de token_id vazio.
+            let mut empty_id = pending_confirm.clone();
+            empty_id.token_id = "   ".into();
+            assert!(matches!(
+                store.record_pending(empty_id),
+                Err(SeamS7AuthorityStoreError::InvalidField {
+                    field: "token_id",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                store.abort_pending(" ", "rpc_failed"),
+                Err(SeamS7AuthorityStoreError::InvalidField {
+                    field: "token_id",
+                    ..
+                })
+            ));
+
+            // 1. Grava ambos como Pending antes de publicar on-chain.
+            store.record_pending(pending_confirm.clone()).unwrap();
+            store.record_pending(pending_abort.clone()).unwrap();
+            assert_eq!(
+                store.list_active().unwrap(),
+                vec![pending_abort.clone(), pending_confirm.clone()]
+            );
+        }
+
+        // 2. Simula reinício/crash antes da confirmação: ambos os Pending permanecem visíveis.
+        {
+            let reopened = WalSeamS7AuthorityStore::open(wal_path.clone()).unwrap();
+            assert_eq!(
+                reopened.list_active().unwrap(),
+                vec![pending_abort.clone(), pending_confirm.clone()]
+            );
+            // Promove o primeiro para Published e aborta o segundo.
+            reopened.record_published(confirmed.clone()).unwrap();
+            reopened
+                .abort_pending(&pending_abort.token_id, "onchain_rpc_error")
+                .unwrap();
+            assert_eq!(reopened.list_active().unwrap(), vec![confirmed.clone()]);
+        }
+
+        // 3. Reidratação após promoção + abort preserva apenas o confirmado com tx_hash final.
+        {
+            let reopened_final = WalSeamS7AuthorityStore::open(wal_path.clone()).unwrap();
+            assert_eq!(reopened_final.list_active().unwrap(), vec![confirmed]);
+        }
+
+        // 4. Disciplina F0.1: deny_unknown_fields rejeita campos desconhecidos em Pending e Aborted.
+        assert!(serde_json::from_str::<SeamS7AuthorityWalRecord>(
+            r#"{"kind":"aborted","token_id":"tok-1","reason":"err","extra":true}"#
+        )
+        .is_err());
+
         let _ = std::fs::remove_file(&wal_path);
     }
 
@@ -1619,6 +1837,76 @@ mod tests {
             matches!(err, QuarantineLedgerError::CorruptedWal(_)),
             "esperado CorruptedWal, recebido: {err:?}"
         );
+        let _ = std::fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn append_failure_truncates_partial_tail_back_to_pre_append_len() {
+        let wal_path = env::temp_dir().join(format!(
+            "arkhe-quarantine-rollback-{}-{}.wal.ndjson",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let now = 1_760_000_000i64;
+        {
+            let store = WalQuarantineLedgerStore::open(wal_path.clone())
+                .expect("abertura inicial do WAL de quarentena deve suceder");
+            store
+                .prepare_for_instance(
+                    sample_order_snapshot("q-rollback-base", now, now + 300),
+                    vec!["plane:p2p".into()],
+                    Some("node-rollback".into()),
+                    now,
+                )
+                .expect("registro inicial no WAL deve suceder");
+        }
+
+        let pre_append_len = std::fs::metadata(&wal_path)
+            .expect("leitura de metadados pré-append")
+            .len();
+        assert!(
+            pre_append_len > 0,
+            "WAL deve conter registro inicial válido antes da falha simulada"
+        );
+
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .expect("abertura em modo append para simular falha parcial");
+        let err = append_bytes_fsync_with_rollback_inner(
+            &mut file,
+            b"{\"kind\":\"prepare\",\"partial_tail\":true",
+            |f, buf| {
+                f.write_all(&buf[..12])
+                    .expect("escrita parcial simulada deve gravar prefixo sujo");
+                f.flush()
+                    .expect("flush da escrita parcial simulada deve suceder");
+                Err("falha simulada de write/sync no WAL".into())
+            },
+        )
+        .expect_err("falha simulada de write/sync deve retornar Err");
+        assert!(
+            err.contains("falha simulada"),
+            "mensagem de erro inesperada: {err}"
+        );
+        drop(file);
+
+        let post_rollback_len = std::fs::metadata(&wal_path)
+            .expect("leitura de metadados pós-rollback")
+            .len();
+        assert_eq!(
+            post_rollback_len, pre_append_len,
+            "rollback deve truncar cauda parcial exatamente de volta para pre_append_len"
+        );
+
+        let reopened = WalQuarantineLedgerStore::open(wal_path.clone())
+            .expect("WAL deve reabrir intacto após rollback da cauda parcial");
+        let active = reopened
+            .active_entries_for_instance("node-rollback", now + 10)
+            .expect("consulta pós-rollback deve suceder");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].order_id, "q-rollback-base");
+
         let _ = std::fs::remove_file(&wal_path);
     }
 }

@@ -32,6 +32,7 @@ pub struct AuditNode {
 /// referenciando `target_record_hash` e preservando a integridade das provas de inclusão
 /// e consistência M-para-N.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetractionEvent {
     pub record_hash: [u8; 32],
     pub target_record_hash: [u8; 32],
@@ -645,6 +646,83 @@ mod tests {
         assert!(
             wg_invalid.is_empty(),
             "rejeições fail-closed não podem inserir folhas no MMR"
+        );
+    }
+
+    #[test]
+    fn retraction_event_rejects_unknown_fields() {
+        let mut wg = MmrWormGraph::new();
+        let wi = WorkloadIdentity::new(
+            "spiffe://arkhe.local/ns/mmr/sa/retract-serde",
+            Digest32::blake3(b"BIN", b"retract-serde"),
+            None,
+            WorkloadAttestationKind::Tee,
+            Digest32::blake3(b"QUOTE", b"retract-serde"),
+        )
+        .expect("workload identity válida");
+        let target_hash = wg
+            .append(wi.clone(), b"payload-original".to_vec(), 1_000)
+            .expect("append inicial válido");
+        let event = wg
+            .append_retraction(wi, target_hash, "retratação de teste serde", 2_000)
+            .expect("append_retraction válido");
+
+        let valid_val =
+            serde_json::to_value(&event).expect("RetractionEvent válido deve serializar");
+        let roundtrip: RetractionEvent = serde_json::from_value(valid_val.clone())
+            .expect("RetractionEvent válido deve desserializar");
+        assert_eq!(roundtrip, event);
+
+        let mut tampered = valid_val;
+        tampered
+            .as_object_mut()
+            .expect("RetractionEvent deve serializar como objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        let err = serde_json::from_value::<RetractionEvent>(tampered)
+            .expect_err("RetractionEvent deve rejeitar campo desconhecido (fail-closed)");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro esperado contendo 'unknown field', obtido: {err}"
+        );
+    }
+
+    #[test]
+    fn softspace2_scoped_manifest_tracks_akg_mmr_sha256() {
+        use sha2::{Digest, Sha256};
+
+        const TARGET_REL_PATH: &str = "evidence/arkhe-wormgraph/src/akg_mmr.rs";
+        const RESEAL_CMD: &str = "python3 scripts/source_manifest.py --scope softspace2 --write";
+
+        let source_path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/akg_mmr.rs");
+        let manifest_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/contracts/SOFTSPACE2-MANIFEST.sha256"
+        );
+
+        let source_bytes = std::fs::read(source_path)
+            .unwrap_or_else(|err| panic!("falha ao ler {source_path}: {err}"));
+        let actual_digest = hex::encode(Sha256::digest(&source_bytes));
+
+        let manifest_text = std::fs::read_to_string(manifest_path)
+            .unwrap_or_else(|err| panic!("falha ao ler {manifest_path}: {err}"));
+
+        let mut matching_digests = manifest_text.lines().filter_map(|line| {
+            let (digest, rel_path) = line.split_once("  ")?;
+            (rel_path == TARGET_REL_PATH).then_some(digest)
+        });
+
+        let sealed_digest = matching_digests.next().unwrap_or_else(|| {
+            panic!("entrada '{TARGET_REL_PATH}' ausente em {manifest_path}; execute `{RESEAL_CMD}`")
+        });
+        assert!(
+            matching_digests.next().is_none(),
+            "entrada duplicada '{TARGET_REL_PATH}' em {manifest_path}; execute `{RESEAL_CMD}`"
+        );
+
+        assert_eq!(
+            actual_digest, sealed_digest,
+            "SHA-256 de {TARGET_REL_PATH} divergiu de docs/contracts/SOFTSPACE2-MANIFEST.sha256; \
+             execute `{RESEAL_CMD}` antes do commit"
         );
     }
 }

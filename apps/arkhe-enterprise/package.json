@@ -7,6 +7,7 @@
     "dev": "next dev --hostname 127.0.0.1 --port 3004",
     "build": "node scripts/build.mjs",
     "start": "next start --hostname 127.0.0.1 --port 3004",
+    "lint": "eslint --max-warnings 0 .",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/enterprise-shell.test.mjs tests/onboarding-draft.test.mjs tests/recovery-boundaries.test.mjs tests/xss-csp-middleware.test.mjs",
     "test:a11y": "node --test tests/enterprise-axe.a11y.test.mjs",
@@ -31,9 +32,11 @@
     "@types/node": "24.10.0",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
+    "eslint": "^9.39.1",
     "playwright": "1.65.2",
     "postcss": "^8.5.6",
     "tailwindcss": "^4.1.12",
-    "typescript": "5.9.3"
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.47.0"
   }
 }

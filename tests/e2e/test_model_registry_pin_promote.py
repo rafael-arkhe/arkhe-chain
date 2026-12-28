@@ -18,6 +18,7 @@ import pytest
 from arkhe_runtime.aaca_algorithm_card import (
     REASON_UNTESTED_MECHANISM,
     AdversarialMechanismTest,
+    AlgorithmCardError,
     AlgorithmCardV1,
     build_canonical_competence_graph,
 )
@@ -112,6 +113,7 @@ from arkhe_runtime.pretraining_pipeline import (
     SCALE_TIER_BLUEPRINTS,
     PretrainingModelRegistry,
     PretrainingStageArtifact,
+    _normalize_digest_hex,
     run_pretraining_ladder_10m_to_1b,
 )
 
@@ -3238,6 +3240,82 @@ def test_promote_rejects_missing_algorithm_card_or_self_declared_epistemic_state
     assert promo.model_id == model_id
     assert promo.algorithm_card_digest == valid_card.canonical_digest()
     assert promo.derived_epistemic_state == AacaEpistemicState.EMPIRICALLY_TESTED.value
+
+
+def test_promote_normalizes_none_invariant_from_algorithm_card_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste fail-first (Guardrail #1): promote() normaliza invariant=None de AlgorithmCardError para 'AACA-I9'."""
+    from arkhe_runtime import pretraining_pipeline as pp
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-aaca-inv-none",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-aaca-01",
+        seed=20260420,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    model_id = artifact_1b.manifest.model_id
+    registry.pin(
+        artifact_1b.manifest,
+        actor_id="aaca-pinner-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW + 1,
+    )
+
+    valid_card, valid_gate_bundle, valid_state, valid_deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex, key_registry, algorithm_id="A21", now=FIXED_NOW + 20
+        )
+    )
+    valid_aibom = _make_valid_aibom_document(model_id, artifact_1b.weights_sha256)
+    valid_bundle = _make_valid_promotion_bundle(
+        artifact_1b.weights_sha256,
+        shard_report_digest=artifact_1b.manifest.shard_report_digest,
+        mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        algorithm_card=valid_card,
+        derived_epistemic_state=valid_state,
+        epistemic_derivation_digest=valid_deriv_digest,
+    )
+
+    def _raise_card_error_with_none_invariant(*_args: object, **_kwargs: object) -> None:
+        err = AlgorithmCardError(
+            "Violação de AlgorithmCard sem invariante explícita.",
+            reason="algorithm_card_violation",
+        )
+        err.invariant = None
+        raise err
+
+    monkeypatch.setattr(pp, "validate_algorithm_card", _raise_card_error_with_none_invariant)
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_info:
+        registry.promote(
+            model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="aaca-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 10,
+        )
+
+    assert exc_info.value.reason == "algorithm_card_violation"
+    assert isinstance(exc_info.value.invariant, str)
+    assert exc_info.value.invariant == "AACA-I9"
+    assert registry.active_model_id is None
 
 
 def test_promote_finetuned_adapter_rejects_non_neural_algorithm_card() -> None:
@@ -6804,3 +6882,142 @@ def test_arch_g2_gate_and_registry_reject_silent_overwrite_and_degenerate_chance
         )
     assert exc_solvable_promote.value.reason == REASON_INVALID_NEGATIVE_BENCHMARK_REPORT
     assert registry.active_model_id is None
+
+
+def test_arch_g1_rejects_empty_hybrid_explicit_state_and_passport_disguise() -> None:
+    """Teste consumidor E2E ARCH-G1 (Guardrail #1): rejeita HYBRID_EXPLICIT_STATE vazio e passaporte disfarçado/OUT_OF_CLASS."""
+    import copy
+
+    from arkhe_runtime.arch_expressivity_contract import (
+        REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
+        REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+        REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        ModelPassportValidationError,
+        parse_model_passport_dict,
+        validate_model_passport,
+    )
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys={pub_hex})
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-arch-g1-empty-hybrid",
+        model_version="v1.0.0-g1",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-foundry-signer-01",
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    gpai_summary = validate_gpai_training_data_provenance(
+        DEFAULT_TRAINING_DATA_PROVENANCE, DEFAULT_VERSIONED_DATA_CARD
+    )
+    valid_passport_dict = _make_valid_seed_passport_for_artifact(
+        artifact_1b,
+        f1_experiment_hash=F1_EXPERIMENT_HASH,
+        training_data_provenance_digest=gpai_summary["training_data_provenance_digest"],
+        versioned_data_card_digest=gpai_summary["data_card_digest"],
+    )
+
+    # 1. PretrainingPromotionGate.evaluate() bloqueia HYBRID_EXPLICIT_STATE sem sinais externos
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    empty_hybrid_bundle = replace(
+        _make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=SHARD_REPORT_DIGEST,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        ),
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="dense_transformer",
+        uses_external_tools=False,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=(),
+    )
+    dec_empty = gate.evaluate(
+        empty_hybrid_bundle,
+        expected_weights_sha256=artifact_1b.weights_sha256,
+        now=FIXED_NOW + 10,
+    )
+    assert dec_empty.eligible is False
+    assert dec_empty.status is AssuranceGateStatus.FAILED
+    assert REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS in dec_empty.reasons
+
+    # 2. validate_model_passport() e pin() rejeitam ssm_melhorado/rag_tool_agent com TC0, OUT_OF_CLASS e HYBRID vazio
+    registry = PretrainingModelRegistry(key_registry=key_registry)
+    for bad_family, bad_class, expected_reason in (
+        ("ssm_melhorado", "TC0", REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS),
+        ("rag_tool_agent", "TC0", REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS),
+        ("dense_transformer", "OUT_OF_CLASS", REASON_ARCH_G1_OUT_OF_CLASS_REJECTED),
+        (
+            "dense_transformer",
+            "HYBRID_EXPLICIT_STATE",
+            REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS,
+        ),
+    ):
+        bad_passport = copy.deepcopy(valid_passport_dict)
+        bad_passport["identity"]["architecture_family"] = bad_family
+        bad_passport["identity"]["expressivity_class"] = bad_class
+
+        with pytest.raises(ModelPassportValidationError) as exc_parse:
+            parse_model_passport_dict(bad_passport)
+        assert exc_parse.value.reason == expected_reason
+
+        with pytest.raises(ModelRegistryLifecycleError) as exc_pin:
+            registry.pin(
+                artifact_1b.manifest,
+                actor_id="arch-g1-pinner",
+                weights_bytes=artifact_1b.weights_bytes,
+                model_passport=bad_passport,
+                now=FIXED_NOW + 15,
+            )
+        assert exc_pin.value.reason == expected_reason
+
+    # 3. Controle positivo: HYBRID_EXPLICIT_STATE com família híbrida explícita é aceito no ModelPassport
+    valid_hybrid_dict = copy.deepcopy(valid_passport_dict)
+    valid_hybrid_dict["identity"]["architecture_family"] = "hybrid_tool_transformer"
+    valid_hybrid_dict["identity"]["expressivity_class"] = (
+        ExpressivityClass.HYBRID_EXPLICIT_STATE.value
+    )
+    parsed_hybrid = parse_model_passport_dict(valid_hybrid_dict)
+    assert validate_model_passport(parsed_hybrid) == parsed_hybrid
+
+
+def test_f01_normalize_digest_hex_rejects_internal_whitespace_bypass() -> None:
+    """Regra F0.1: _normalize_digest_hex deve rejeitar espaços/tabs/newlines internos (bypass bytes.fromhex)."""
+    malformed_digests: tuple[object, ...] = (
+        "aa" + (" " * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "aa" + ("\r" * 60) + "bb",
+        "0x" + ("0" * 64),
+        "0" * 64,
+        123,
+        None,
+    )
+    for bad_digest in malformed_digests:
+        assert _normalize_digest_hex(bad_digest) is None
+
+    # Controle positivo: 64 caracteres hexadecimais válidos (com ou sem prefixo 0x)
+    valid_hex = "a1" * 32
+    assert _normalize_digest_hex(valid_hex) == valid_hex
+    assert _normalize_digest_hex(f"0x{valid_hex}") == valid_hex
+
+
+def test_model_registry_lifecycle_error_normalizes_optional_invariant() -> None:
+    """Garante que ModelRegistryLifecycleError aceita invariant opcional e normaliza para INV-ARKHE-09."""
+    err_default = ModelRegistryLifecycleError("falha padrão")
+    assert err_default.invariant == "INV-ARKHE-09"
+
+    err_none = ModelRegistryLifecycleError("falha sem invariante", invariant=None)
+    assert err_none.invariant == "INV-ARKHE-09"
+
+    err_empty = ModelRegistryLifecycleError("falha com invariante vazio", invariant="")
+    assert err_empty.invariant == "INV-ARKHE-09"
+
+    err_explicit = ModelRegistryLifecycleError("falha AACA", invariant="AACA-I1")
+    assert err_explicit.invariant == "AACA-I1"

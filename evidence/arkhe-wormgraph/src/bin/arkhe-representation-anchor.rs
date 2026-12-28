@@ -1,6 +1,6 @@
 //! Local application evidence only: not a WER admission or an external timestamp.
 use arkhe_core::{
-    evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
+    evidence::{EvidenceCommitter, EvidenceReader},
     Digest32,
 };
 use arkhe_wormgraph::{regenerate::rebuild, WormGraph};
@@ -48,37 +48,35 @@ async fn run(input: Input) -> Result<serde_json::Value, String> {
     let mut hashes = Vec::new();
     for document in documents {
         let bytes = serde_json::to_vec(document).map_err(|_| "invalid document")?;
-        let record_hash =
+        let payload_digest =
             Digest32::blake3(b"arkhe-enterprise/representation-document/v1\0", &bytes);
-        let envelope = EvidenceEnvelope {
-            record_hash,
-            kind: "EnterpriseRepresentationDocumentHash".into(),
+        let envelope = WormGraph::build_canonical_envelope(
+            "EnterpriseRepresentationDocumentHash",
             subject,
-            payload_digest: record_hash,
-            policy_digest: None,
-            causal_parents: vec![],
-        };
+            payload_digest,
+            None,
+            vec![],
+        );
         graph.append_verified(envelope.clone()).await?;
+        hashes.push(envelope.record_hash);
         envelopes.push(envelope);
-        hashes.push(record_hash);
     }
     let declaration_digest = Digest32::blake3(
         b"arkhe-enterprise/representation-declaration/v1\0",
         input.statement.as_bytes(),
     );
-    let declaration = EvidenceEnvelope {
-        record_hash: declaration_digest,
-        kind: "EnterpriseRepresentationSelfDeclaration".into(),
+    let declaration = WormGraph::build_canonical_envelope(
+        "EnterpriseRepresentationSelfDeclaration",
         subject,
-        payload_digest: declaration_digest,
-        policy_digest: None,
-        causal_parents: hashes.clone(),
-    };
+        declaration_digest,
+        None,
+        hashes.clone(),
+    );
     graph.append_verified(declaration.clone()).await?;
-    if graph.get(declaration_digest).await? != Some(declaration.clone()) {
+    if graph.get(declaration.record_hash).await? != Some(declaration.clone()) {
         return Err("WormGraph readback mismatch".into());
     }
-    hashes.push(declaration_digest);
+    hashes.push(declaration.record_hash);
     envelopes.push(declaration);
     let snapshot = rebuild(&hashes).map_err(|_| "checkpoint rebuild failed")?;
     Ok(json!({
@@ -119,6 +117,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arkhe_core::evidence::EvidenceEnvelope;
     use ed25519_dalek::{Signer, SigningKey};
 
     fn fixture() -> Input {
@@ -138,7 +137,22 @@ mod tests {
         let second = run(fixture()).await.unwrap();
         assert_eq!(first, second);
         assert_eq!(first["leafCount"], 3);
-        assert_eq!(first["envelopes"].as_array().unwrap().len(), 3);
+        let envelopes: Vec<EvidenceEnvelope> =
+            serde_json::from_value(first["envelopes"].clone()).unwrap();
+        assert_eq!(envelopes.len(), 3);
+        let expected_record_hashes: Vec<String> = envelopes
+            .iter()
+            .map(|envelope| {
+                assert_eq!(
+                    envelope.record_hash,
+                    WormGraph::compute_record_hash(envelope)
+                );
+                envelope.record_hash.to_hex()
+            })
+            .collect();
+        let record_hashes: Vec<String> =
+            serde_json::from_value(first["recordHashes"].clone()).unwrap();
+        assert_eq!(record_hashes, expected_record_hashes);
         assert_eq!(first["root"].as_str().unwrap().len(), 64);
     }
 

@@ -1,4 +1,0 @@
-User-agent: *
-Allow: /
-
-Sitemap: https://arkhe.chain/sitemap.xml

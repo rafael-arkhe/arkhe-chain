@@ -25,8 +25,8 @@ use arkhe_core::{
 };
 use arkhe_ethercat_bus::InMemoryRedundantRing;
 use arkhe_ethercat_bus::{
-    EtherCatMaster, JointCommand, OperationMode, SafetyMcuBusError, SafetyMcuEtherCatBridge,
-    DOF_COUNT,
+    ActuatorGroup, EtherCatMaster, JointCommand, OperationMode, RingHealth, SafetyMcuBusError,
+    SafetyMcuEtherCatBridge, DOF_COUNT,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
@@ -36,8 +36,9 @@ use arkhe_kernel::{
 };
 use arkhe_mcu_audit_adapter::{verify_anchored_audit, McuContainmentAuditSink};
 use arkhe_safety_core::{
-    ContainmentEventKind, JointActuationCommand, SafetyLimits, SlidingNonceWindow, WatchdogStage,
-    REJECTED_AUTHORITY_VIOLATION, REJECTED_HARDWARE_ESTOP,
+    BrakeState, ContainmentEventKind, DualChannelTorqueSample, HardwareEStopState,
+    JointActuationCommand, SafetyLayerDecision, SafetyLayerViolation, SafetyLimits,
+    SlidingNonceWindow, WatchdogStage, REJECTED_AUTHORITY_VIOLATION, UPPER_DOF_COUNT,
 };
 use arkhe_safety_mcu::{
     CanFdCommandKind, CanFdIntentFrame, McuCommandError, ProceedToken, SafetyMcuController,
@@ -94,6 +95,16 @@ fn sample_intent(tag: u8) -> WorkIntent {
     }
 }
 
+fn valid_33dof_samples(now_us: u64) -> [DualChannelTorqueSample; DOF_COUNT] {
+    core::array::from_fn(|i| {
+        if i < UPPER_DOF_COUNT {
+            DualChannelTorqueSample::new_qdd(i as u8, 8.0, 800, 8.2, 820, now_us - 100)
+        } else {
+            DualChannelTorqueSample::new_sea(i as u8, 12.0, 1200, 11.8, 1180, now_us - 100)
+        }
+    })
+}
+
 #[test]
 fn hil_cg2_pre_pwm_clamps_bound_all_33_dofs_before_ethercat_pdo() {
     let mcu_key = SigningKey::from_bytes(&[0x11; 32]);
@@ -121,12 +132,23 @@ fn hil_cg2_pre_pwm_clamps_bound_all_33_dofs_before_ethercat_pdo() {
         proceed_token: Some(token),
     };
 
-    let report = bridge
-        .step_1khz_cycle(Some(&can_frame), &extreme_cmds)
+    let now_us = 25_000;
+    let samples = valid_33dof_samples(now_us);
+    let (report, admit) = bridge
+        .step_1khz_cycle_verified(
+            BrakeState::Released,
+            &samples,
+            now_us,
+            Some(&can_frame),
+            &extreme_cmds,
+        )
         .expect("MCU must clamp all 33 DOFs pre-PWM so EtherCAT master accepts bounded PDOs");
 
+    assert_eq!(admit.decision, SafetyLayerDecision::Admit);
+    assert_ne!(admit.receipt_hash, [0u8; 32]);
     assert_eq!(report.mcu_outcome.clamped_joints_count, DOF_COUNT);
     assert_eq!(report.mcu_outcome.stage, WatchdogStage::Nominal);
+    assert_eq!(bridge.master().watchdog_stage(), WatchdogStage::Nominal);
     assert!(report.mcu_outcome.contactor_energized);
     assert!(report.ring_report.health.all_slaves_reachable());
 
@@ -184,6 +206,96 @@ fn hil_cg4_cg7_host_soc_power_off_triggers_hardware_watchdog_10ms_500ms_2000ms_a
 }
 
 #[test]
+fn hil_verified_1khz_cycle_watchdog_escalation_and_double_link_loss() {
+    let mcu_key = SigningKey::from_bytes(&[0x14; 32]);
+    let gov_key = SigningKey::from_bytes(&[0x25; 32]);
+    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+    bridge.reset_after_operator_reconciliation();
+
+    // Injeta ruptura dupla no anel superior para disparar MasterError::DoubleLinkLoss.
+    bridge
+        .master_mut()
+        .transport_mut()
+        .inject_group_cable_break(ActuatorGroup::UpperBody, 4);
+    bridge
+        .master_mut()
+        .transport_mut()
+        .inject_group_cable_break(ActuatorGroup::UpperBody, 12);
+
+    let nominal_cmd = [JointCommand {
+        target_position_rad: 0.1,
+        target_velocity_rad_s: 1.0,
+        target_torque_nm: 10.0,
+        mode: OperationMode::CyclicSynchronousTorque,
+    }; DOF_COUNT];
+
+    let mut observed_stages = vec![bridge.mcu().stage()];
+    let mut last_stage = bridge.mcu().stage();
+    let mut now_us = 10_000u64;
+
+    for tick in 0..2_005u64 {
+        now_us += 1_000;
+        let samples = valid_33dof_samples(now_us);
+        let (report, admit) = bridge
+            .step_1khz_cycle_verified(BrakeState::Released, &samples, now_us, None, &nominal_cmd)
+            .expect(
+                "ciclo verificado deve reter DoubleLinkLoss para escalação hierárquica do watchdog",
+            );
+
+        assert_eq!(admit.decision, SafetyLayerDecision::Admit);
+        assert!(matches!(
+            report.ring_report.upper.health,
+            RingHealth::DoubleBreakFault { .. }
+        ));
+        assert_eq!(
+            bridge.master().watchdog_stage(),
+            report.mcu_outcome.stage,
+            "estágio do watchdog no mestre EtherCAT deve acompanhar o MCU no tick {tick}"
+        );
+
+        // Após o primeiro tick com falha dupla de enlace, heartbeats do cliente devem ser
+        // suprimidos pelo latch `double_link_fault_latched` para não mascarar a escalação.
+        if tick == 0 || tick == 9 || tick == 499 {
+            let hb_stage = bridge
+                .record_client_heartbeat()
+                .expect("heartbeat suprimido em falha dupla de enlace não deve falhar");
+            assert_eq!(hb_stage, report.mcu_outcome.stage);
+        }
+
+        if report.mcu_outcome.stage != last_stage {
+            last_stage = report.mcu_outcome.stage;
+            observed_stages.push(last_stage);
+        }
+    }
+
+    assert_eq!(
+        observed_stages,
+        vec![
+            WatchdogStage::Nominal,
+            WatchdogStage::ActiveStop,
+            WatchdogStage::GuidedFalling,
+            WatchdogStage::DeEnergized,
+        ]
+    );
+    assert_eq!(bridge.mcu().stage(), WatchdogStage::DeEnergized);
+    assert_eq!(bridge.master().watchdog_stage(), WatchdogStage::DeEnergized);
+    assert!(
+        !bridge.mcu().is_contactor_energized(),
+        "contator de segurança deve desenergizar em 2000 ms"
+    );
+    assert!(
+        bridge.master().all_drives_safe(),
+        "todos os 33 drives EtherCAT devem estar em Safe Torque Off"
+    );
+    assert_eq!(
+        bridge.master().reconciliation_log().len(),
+        1,
+        "latch deenergized_preempted deve disparar preempção única ao atingir DeEnergized"
+    );
+}
+
+#[test]
 fn hil_cg5_hardware_estop_overrides_valid_ed25519_proceed_token_immediately() {
     let mcu_key = SigningKey::from_bytes(&[0x13; 32]);
     let gov_key = SigningKey::from_bytes(&[0x24; 32]);
@@ -209,13 +321,24 @@ fn hil_cg5_hardware_estop_overrides_valid_ed25519_proceed_token_immediately() {
     };
     let req = [JointCommand::default(); DOF_COUNT];
 
+    let now_us = 30_000;
+    let samples = valid_33dof_samples(now_us);
     let err = bridge
-        .step_1khz_cycle(Some(&can_frame), &req)
+        .step_1khz_cycle_verified(
+            BrakeState::Released,
+            &samples,
+            now_us,
+            Some(&can_frame),
+            &req,
+        )
         .expect_err("hardware E-stop MUST override valid Ed25519 Proceed token");
     assert!(matches!(
         err,
-        SafetyMcuBusError::McuRejected(McuCommandError::HardwareEStopActive(
-            REJECTED_HARDWARE_ESTOP
+        SafetyMcuBusError::McuRejected(McuCommandError::DualChannelTorqueRejected(
+            SafetyLayerViolation::BrakeOrEStopBlocked {
+                estop: HardwareEStopState::Tripped,
+                brake: BrakeState::Released,
+            }
         ))
     ));
     assert!(!bridge.mcu().is_contactor_energized());
@@ -631,4 +754,148 @@ fn wire_format_parity_between_firmware_and_wormgraph_mcu_audit() {
         )
         .expect("firmware-signed frame must verify and anchor in arkhe-wormgraph::mcu_audit");
     assert!(verify_anchored_audit(&mcu_vk, &anchored).is_ok());
+}
+
+#[test]
+fn hil_verified_cycle_propagates_watchdog_stage_and_handles_double_link_loss() {
+    use arkhe_ethercat_bus::{ActuatorGroup, RingHealth};
+    use arkhe_safety_core::{BrakeState, DualChannelTorqueSample, UPPER_DOF_COUNT};
+
+    let mcu_key = SigningKey::from_bytes(&[0x71; 32]);
+    let gov_key = SigningKey::from_bytes(&[0x72; 32]);
+    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+    bridge.reset_after_operator_reconciliation();
+
+    let requested = [JointCommand {
+        target_position_rad: 0.1,
+        target_velocity_rad_s: 0.5,
+        target_torque_nm: 8.0,
+        mode: OperationMode::CyclicSynchronousTorque,
+    }; DOF_COUNT];
+
+    let now_us = 25_000;
+    let valid_samples: [DualChannelTorqueSample; DOF_COUNT] = core::array::from_fn(|i| {
+        if i < UPPER_DOF_COUNT {
+            DualChannelTorqueSample::new_qdd(i as u8, 8.0, 800, 8.2, 820, now_us - 100)
+        } else {
+            DualChannelTorqueSample::new_sea(i as u8, 12.0, 1200, 11.8, 1180, now_us - 100)
+        }
+    });
+
+    // 1. Propagação de watchdog_stage ao longo da escalação 10 ms / 500 ms / 2000 ms
+    //    sem quadros de intenção do host.
+    let mut last_stage = WatchdogStage::Nominal;
+    for ms in 1..=2_000u64 {
+        let (report, _admit) = bridge
+            .step_1khz_cycle_verified(
+                BrakeState::Released,
+                &valid_samples,
+                now_us,
+                None,
+                &requested,
+            )
+            .expect("ciclo verificado autônomo deve avançar o watchdog sem erro");
+        last_stage = report.mcu_outcome.stage;
+        assert_eq!(
+            bridge.master().watchdog_stage(),
+            report.mcu_outcome.stage,
+            "master.watchdog_stage() deve refletir o estágio do MCU no tick {ms} ms"
+        );
+        if ms == 10 {
+            assert_eq!(bridge.master().watchdog_stage(), WatchdogStage::ActiveStop);
+        } else if ms == 500 {
+            assert_eq!(
+                bridge.master().watchdog_stage(),
+                WatchdogStage::GuidedFalling
+            );
+        }
+    }
+    assert_eq!(last_stage, WatchdogStage::DeEnergized);
+    assert_eq!(bridge.master().watchdog_stage(), WatchdogStage::DeEnergized);
+
+    // 2. Idempotência de deenergized_preempted: trigger_barrier_preemption dispara apenas
+    //    uma vez por entrada em DeEnergized, mesmo sob ciclos consecutivos nesse estágio.
+    let preemptions_on_entry = bridge.master().reconciliation_log().len();
+    assert_eq!(
+        preemptions_on_entry, 1,
+        "entrada em DeEnergized deve registrar exatamente uma preempção"
+    );
+    assert_eq!(bridge.master().pending_reconciliations(), 1);
+
+    for _ in 0..5 {
+        let (report, _admit) = bridge
+            .step_1khz_cycle_verified(
+                BrakeState::Released,
+                &valid_samples,
+                now_us,
+                None,
+                &requested,
+            )
+            .expect("ciclos subsequentes em DeEnergized devem manter estado seguro");
+        assert_eq!(report.mcu_outcome.stage, WatchdogStage::DeEnergized);
+        assert_eq!(bridge.master().watchdog_stage(), WatchdogStage::DeEnergized);
+    }
+    assert_eq!(
+        bridge.master().reconciliation_log().len(),
+        preemptions_on_entry,
+        "trigger_barrier_preemption não pode disparar novamente enquanto permanecer em DeEnergized"
+    );
+    assert_eq!(bridge.master().pending_reconciliations(), 1);
+
+    // 3. Reconciliação de operador e injeção de perda dupla de enlace (DoubleLinkLoss):
+    //    deve reter o relatório do anel sem abortar o ciclo e travar double_link_fault_latched.
+    bridge.reset_after_operator_reconciliation();
+    bridge.master_mut().acknowledge_reconciliation();
+    assert_eq!(bridge.master().watchdog_stage(), WatchdogStage::Nominal);
+
+    bridge
+        .master_mut()
+        .transport_mut()
+        .inject_group_cable_break(ActuatorGroup::UpperBody, 4);
+    bridge
+        .master_mut()
+        .transport_mut()
+        .inject_group_cable_break(ActuatorGroup::UpperBody, 12);
+
+    let (fault_report, _admit) = bridge
+        .step_1khz_cycle_verified(
+            BrakeState::Released,
+            &valid_samples,
+            now_us,
+            None,
+            &requested,
+        )
+        .expect("DoubleLinkLoss no ciclo verificado deve ser retido pelo watchdog hierárquico");
+    assert!(matches!(
+        fault_report.ring_report.upper.health,
+        RingHealth::DoubleBreakFault { .. }
+    ));
+
+    // Avança 9 ms adicionais (total 10 ms) até ActiveStop e confirma que double_link_fault_latched
+    // suprime heartbeats do cliente (não permite retorno silencioso a Nominal).
+    for _ in 0..9 {
+        let _ = bridge
+            .step_1khz_cycle_verified(
+                BrakeState::Released,
+                &valid_samples,
+                now_us,
+                None,
+                &requested,
+            )
+            .expect("escalação sob DoubleLinkLoss deve prosseguir sem erro");
+    }
+    assert_eq!(bridge.mcu().stage(), WatchdogStage::ActiveStop);
+    assert_eq!(bridge.master().watchdog_stage(), WatchdogStage::ActiveStop);
+
+    let stage_after_heartbeat = bridge
+        .record_client_heartbeat()
+        .expect("heartbeat suprimido sob double_link_fault_latched retorna estágio atual");
+    assert_eq!(
+        stage_after_heartbeat,
+        WatchdogStage::ActiveStop,
+        "double_link_fault_latched deve impedir reset do watchdog por heartbeat de cliente"
+    );
+    assert_eq!(bridge.mcu().stage(), WatchdogStage::ActiveStop);
+    assert_eq!(bridge.master().watchdog_stage(), WatchdogStage::ActiveStop);
 }

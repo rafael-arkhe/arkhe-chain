@@ -6,7 +6,7 @@
  * Modes:
  *   default:   Ratchet mode — fails G0 if @arkhe/tokens tests fail, and fails
  *              any metric with a net-new regression (current > slop_baseline.json).
- *   --all-apps: Audits all 6 web apps against their per-app baselines in slop_baseline.json.
+ *   --all-apps: Audits all 6 web apps + packages/preflight-a11y against their per-target baselines in slop_baseline.json.
  *   --strict:  Release mode — enforces hard gates + absolute tell_score <= threshold.
  *   --report-only: Prints/writes slop_audit_report.yaml without exiting non-zero.
  *   --update-baseline: Lowers (never raises) slop_baseline.json when metrics improve.
@@ -25,13 +25,14 @@ const PKG_ROOT = path.resolve(__dirname, '..');
 const REPO_ROOT = path.resolve(PKG_ROOT, '..', '..');
 const DTCG_DIR = path.join(PKG_ROOT, 'src', 'dtcg');
 
-const ALL_WEB_APPS = [
+const ALL_APP_TARGETS = [
   'apps/arkhe-intra',
   'apps/arkhe-enterprise',
   'apps/arkhe-govtech',
   'apps/preflight',
   'apps/melodic-lab',
   'apps/chladni-dashboard',
+  'packages/preflight-a11y',
 ];
 
 const args = process.argv.slice(2);
@@ -75,7 +76,7 @@ const IGNORED_DIRS = new Set([
   'tests',
   '__tests__',
 ]);
-const TEST_FILE_RE = /\.(?:spec|test)\.tsx?$/i;
+const TEST_FILE_RE = /\.(?:spec|test)\.(?:tsx?|html)$/i;
 
 function walk(dir, exts, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -165,7 +166,7 @@ function auditTarget(targetSpec, shared) {
   }
 
   const cssFiles = walk(targetDir, ['.css']);
-  const tsxFiles = walk(targetDir, ['.tsx', '.ts']).filter(
+  const tsxFiles = walk(targetDir, ['.tsx', '.ts', '.html']).filter(
     f => !f.endsWith('.d.ts') && !TEST_FILE_RE.test(f),
   );
 
@@ -173,12 +174,16 @@ function auditTarget(targetSpec, shared) {
   let appBannedPaletteHits = 0;
   let hardcodedHex = 0;
   let microTextHits = 0;
+  let tailwindMicroTextHits = 0;
   let dimTextHits = 0;
   let gradientTextHits = 0;
   let offScaleSpacing = 0;
   const radiusByFile = {};
   let transitionAllHits = 0;
   let layoutAnimHits = 0;
+  let bannedAnimationsHits = 0;
+  let backdropBlurHits = 0;
+  let backdropBlurMdHits = 0;
   let reducedMotionOk = false;
   let interactiveDivHits = 0;
   let focusRemovedHits = 0;
@@ -207,6 +212,13 @@ function auditTarget(targetSpec, shared) {
     for (const m of text.matchAll(/font-size\s*:\s*(\d+(?:\.\d+)?)px/gi)) {
       const sz = Number(m[1]);
       if (sz > 0 && sz < MIN_UI_FONT_PX) microTextHits++;
+    }
+    for (const m of text.matchAll(/(?<![a-z0-9_-])font\s*:\s*(?:[a-z0-9-]+\s+)*(\d+(?:\.\d+)?)px\b/gi)) {
+      const sz = Number(m[1]);
+      if (sz > 0 && sz < MIN_UI_FONT_PX) {
+        microTextHits++;
+        notes.push(`D2 ${r}: shorthand font < ${MIN_UI_FONT_PX}px (${m[0].trim()})`);
+      }
     }
     if (/background-clip\s*:\s*text/i.test(text) && /gradient/i.test(text)) {
       gradientTextHits++;
@@ -249,6 +261,26 @@ function auditTarget(targetSpec, shared) {
         notes.push(`D2/D3 ${r}: banned class ${cls}`);
       }
     }
+    for (const _m of text.matchAll(/\btransition-all\b/g)) {
+      transitionAllHits++;
+      notes.push(`D5 ${r}: Tailwind transition-all banned`);
+    }
+    for (const m of text.matchAll(/\btext-\[(\d+(?:\.\d+)?)px\]/g)) {
+      const sz = Number(m[1]);
+      if (sz > 0 && sz < MIN_UI_FONT_PX) {
+        tailwindMicroTextHits++;
+      }
+    }
+    for (const m of text.matchAll(/\banimate-(?:pulse|bounce)\b/g)) {
+      layoutAnimHits++;
+      bannedAnimationsHits++;
+      notes.push(`D5 ${r}: SLOP-I17 ${m[0]} banned`);
+    }
+    for (const _m of text.matchAll(/\bbackdrop-blur-md\b/g)) {
+      backdropBlurHits++;
+      backdropBlurMdHits++;
+      notes.push(`D3 ${r}: backdrop-blur-md glassmorphism banned`);
+    }
     for (const _m of text.matchAll(/<(?:div|span)\b[^>]*\bonClick\s*=/g)) {
       interactiveDivHits++;
       notes.push(`D6 ${r}: interactive div/span with onClick`);
@@ -257,7 +289,7 @@ function auditTarget(targetSpec, shared) {
       sparkleHits++;
       notes.push(`D8 ${r}: Sparkles icon`);
     }
-    if (/—/.test(text)) emDashHits++;
+    if (!file.endsWith('.html') && /—/.test(text)) emDashHits++;
     if (/>\s*[^<{]{1,40}→\s*</.test(text)) arrowLabelHits++;
   }
 
@@ -288,12 +320,16 @@ function auditTarget(targetSpec, shared) {
     hardcoded: hardcodedHex,
     distinct_uncontracted_hex: uncontractedHex.size,
     micro_text: microTextHits,
+    tailwind_micro_text: tailwindMicroTextHits,
     dim_text: dimTextHits,
     gradient_text: gradientTextHits,
     radius_scales_max: maxRadiusFound,
     off_scale_spacing: offScaleSpacing,
     transition_all: transitionAllHits,
     layout_animations: layoutAnimHits,
+    banned_animations: bannedAnimationsHits,
+    backdrop_blur: backdropBlurHits,
+    backdrop_blur_md: backdropBlurMdHits,
     interactive_divs: interactiveDivHits,
     focus_removed: focusRemovedHits,
     competing_libs: competingLibs,
@@ -311,6 +347,7 @@ function auditTarget(targetSpec, shared) {
     gradient_text: current.gradient_text * 8,
     transition_all: current.transition_all * 8,
     layout_animations: current.layout_animations * 8,
+    backdrop_blur: current.backdrop_blur * 6,
     interactive_divs: current.interactive_divs * 10,
     focus_removed: current.focus_removed * 10,
     sparkles: current.sparkles * 4,
@@ -332,7 +369,10 @@ function auditTarget(targetSpec, shared) {
 
   if (baselineEntry) {
     for (const [k, v] of Object.entries(current)) {
-      const b = baselineEntry.metrics?.[k];
+      const rawBaseline = baselineEntry.metrics?.[k];
+      const b = typeof rawBaseline === 'number'
+        ? rawBaseline
+        : (k === 'backdrop_blur' ? 0 : undefined);
       if (typeof b === 'number') {
         if (v > b) regressions.push({ metric: k, baseline: b, current: v });
         else if (v < b) improvements.push({ metric: k, baseline: b, current: v });
@@ -367,8 +407,11 @@ function auditTarget(targetSpec, shared) {
       failures.push({ gate: 'G1', code: 'REJECTED_TOKEN_VIOLATION', detail: `dtcg_semantic=${current.dtcg_banned_semantic_refs}, app=${current.app_banned_palette_hits}` });
     }
     if (current.gradient_text > 0) failures.push({ gate: 'G2', code: 'REJECTED_READABILITY', detail: `gradientText=${current.gradient_text}` });
-    if (current.transition_all > 0 || current.layout_animations > 0) {
-      failures.push({ gate: 'G4', code: 'REJECTED_MOTION_VIOLATION', detail: `transitionAll=${current.transition_all}, layoutAnim=${current.layout_animations}` });
+    if (current.backdrop_blur > 0 || current.backdrop_blur_md > 0) {
+      failures.push({ gate: 'G3', code: 'REJECTED_STRUCTURE_SLOP', detail: `backdropBlur=${current.backdrop_blur}` });
+    }
+    if (current.transition_all > 0 || current.layout_animations > 0 || current.banned_animations > 0) {
+      failures.push({ gate: 'G4', code: 'REJECTED_MOTION_VIOLATION', detail: `transitionAll=${current.transition_all}, layoutAnim=${current.layout_animations}, bannedAnim=${current.banned_animations}` });
     }
     if (current.interactive_divs > 0 || current.focus_removed > 0) {
       failures.push({ gate: 'G5', code: 'REJECTED_A11Y_BLOCKER', detail: `interactiveDiv=${current.interactive_divs}, focusRemoved=${current.focus_removed}` });
@@ -407,10 +450,10 @@ function auditTarget(targetSpec, shared) {
     `  tell_score_breakdown: ${JSON.stringify(breakdown)}`,
     '  dimensions:',
     `    tokens: { contracted_hex_count: ${allowedHex.size}, dtcg_banned_palette_inventory: ${current.dtcg_banned_palette_inventory}, dtcg_banned_semantic_refs: ${current.dtcg_banned_semantic_refs}, app_banned_palette_hits: ${current.app_banned_palette_hits}, hardcoded: ${current.hardcoded}, distinct_uncontracted_hex: ${current.distinct_uncontracted_hex} }`,
-    `    typography: { micro_text: ${current.micro_text}, dim_text: ${current.dim_text}, gradient_text: ${current.gradient_text}, type_scale_ok: ${current.micro_text === 0} }`,
+    `    typography: { micro_text: ${current.micro_text}, tailwind_micro_text: ${current.tailwind_micro_text}, dim_text: ${current.dim_text}, gradient_text: ${current.gradient_text}, type_scale_ok: ${current.micro_text === 0} }`,
     `    color: { dtcg_default_palette: ${current.dtcg_banned_semantic_refs > 0}, app_default_palette: ${current.app_banned_palette_hits > 0}, contrast_failures: 0 }`,
-    `    layout: { radius_scales_max: ${current.radius_scales_max}, shape_lock_limit: ${MAX_RADIUS_SCALES}, off_scale_spacing: ${current.off_scale_spacing}, nested_cards: 0 }`,
-    `    motion: { transition_all: ${current.transition_all}, layout_animations: ${current.layout_animations}, reduced_motion_ok: ${reducedMotionOk} }`,
+    `    layout: { radius_scales_max: ${current.radius_scales_max}, shape_lock_limit: ${MAX_RADIUS_SCALES}, off_scale_spacing: ${current.off_scale_spacing}, nested_cards: 0, backdrop_blur: ${current.backdrop_blur}, backdrop_blur_md: ${current.backdrop_blur_md} }`,
+    `    motion: { transition_all: ${current.transition_all}, layout_animations: ${current.layout_animations}, reduced_motion_ok: ${reducedMotionOk}, banned_animations: ${current.banned_animations} }`,
     `    a11y: { p0_violations: ${current.interactive_divs + current.focus_removed}, interactive_divs: ${current.interactive_divs}, focus_removed: ${current.focus_removed} }`,
     `    ownership: { dtcg_registry_present: true, dtcg_inventory_hex: ${JSON.stringify(dtcgInventory)}, dtcg_semantic_refs: ${JSON.stringify(dtcgSemanticRefs)} }`,
     `    fragmentation: { competing_libs: ${current.competing_libs}, sparkles: ${current.sparkles}, em_dashes: ${current.em_dashes}, arrow_labels: ${current.arrow_labels} }`,
@@ -485,7 +528,7 @@ function run() {
   const targetList = targetArg
     ? [targetArg.slice('--target='.length)]
     : ALL_APPS
-      ? ALL_WEB_APPS
+      ? ALL_APP_TARGETS
       : ['apps/arkhe-intra'];
 
   const shared = {

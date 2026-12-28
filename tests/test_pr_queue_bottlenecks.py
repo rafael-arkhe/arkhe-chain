@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -1530,3 +1531,44 @@ def test_analyze_queue_snapshot_indexed_parity_and_linear_scaling(monkeypatch: o
     assert dup_calls == 0, f"Esperado 0 comparações de pares disjuntos, obtido {dup_calls}"
     assert overlap_calls == 0, f"Esperado 0 comparações de overlap disjunto, obtido {overlap_calls}"
     assert elapsed_s < 1.0, f"Escalabilidade linear violada para N={n_open}: {elapsed_s:.3f}s"
+
+
+_DORA_USES_RE = re.compile(
+    r"^[ \t]+uses:\s*rafael-arkhe/arkhe/\.github/workflows/reusable-dora-metrics\.yml@([0-9a-f]{40})\b",
+    re.MULTILINE,
+)
+_DORA_HUB_REF_RE = re.compile(
+    r"^[ \t]+hub_ref:\s*['\"]?([0-9a-f]{40})['\"]?\s*(?:#.*)?$",
+    re.MULTILINE,
+)
+DENYLIST_DORA_SHAS = frozenset(
+    {
+        "da5bb1e39158a8cec5cb6ea2aff2dd05344d6c49",
+        "aa95bcbe907f760b990cd5e2db96addb2f72449b",
+    }
+)
+
+
+def test_dora_workflow_pin_matches_hub_ref_and_excludes_buggy_revision() -> None:
+    """Garante paridade intra-workflow (uses@SHA == hub_ref) e exclusão de SHAs DORA com viés."""
+    workflow_path = ROOT / ".github" / "workflows" / "dora-metrics.yml"
+    assert workflow_path.is_file(), f"Workflow ausente: {workflow_path}"
+    content = workflow_path.read_text(encoding="utf-8")
+
+    uses_match = _DORA_USES_RE.search(content)
+    assert uses_match is not None, (
+        "dora-metrics.yml deve fixar reusable-dora-metrics.yml por SHA hexadecimal completo de 40 caracteres."
+    )
+    hub_ref_match = _DORA_HUB_REF_RE.search(content)
+    assert hub_ref_match is not None, (
+        "dora-metrics.yml deve declarar with.hub_ref com SHA hexadecimal completo de 40 caracteres."
+    )
+
+    uses_sha = uses_match.group(1)
+    hub_ref_sha = hub_ref_match.group(1)
+    assert uses_sha == hub_ref_sha, (
+        f"Drift detectado em dora-metrics.yml: uses@{uses_sha} != hub_ref={hub_ref_sha}"
+    )
+    assert uses_sha not in DENYLIST_DORA_SHAS, (
+        f"dora-metrics.yml referencia SHA DORA obsoleto com viés multi-workflow: {uses_sha}"
+    )

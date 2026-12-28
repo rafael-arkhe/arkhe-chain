@@ -277,6 +277,7 @@ fn sign_attestation(
         issued_at,
         expires_at,
         compute_receipt_digest: None,
+        model_attestation_digest: None,
     };
     SignedConstitutionalAttestation::sign(payload, &test_signing_key()).expect("sign attestation")
 }
@@ -1493,6 +1494,7 @@ async fn containment_gate_rejects_unsigned_or_forged_domain_evidence_and_preserv
             issued_at: 95,
             expires_at: 200,
             compute_receipt_digest: None,
+            model_attestation_digest: None,
         };
         let attestation = SignedConstitutionalAttestation::sign(payload, &test_signing_key())
             .expect("assinar atestação com sinal reprovado");
@@ -1629,6 +1631,7 @@ async fn inv_arkhe_17_enforces_phi_c_gap1_band_and_camada0_non_predatory_fail_cl
             phi_c: None,
             declared_effect: "prepare_release".into(),
             target_scope: None,
+            target_jurisdiction: None,
         }),
         VerificationOutcome::Inconclusive
     );
@@ -1637,6 +1640,7 @@ async fn inv_arkhe_17_enforces_phi_c_gap1_band_and_camada0_non_predatory_fail_cl
             phi_c: Some(0.75),
             declared_effect: "sign_constitution".into(),
             target_scope: None,
+            target_jurisdiction: None,
         }),
         VerificationOutcome::Fail
     );
@@ -1645,6 +1649,7 @@ async fn inv_arkhe_17_enforces_phi_c_gap1_band_and_camada0_non_predatory_fail_cl
             phi_c: Some(0.75),
             declared_effect: "prepare_release".into(),
             target_scope: None,
+            target_jurisdiction: None,
         }),
         VerificationOutcome::Pass
     );

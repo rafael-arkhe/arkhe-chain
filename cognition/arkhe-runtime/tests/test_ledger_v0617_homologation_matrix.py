@@ -18,6 +18,7 @@ Valida integralmente (sem mocks de autoridade, trava ou persistência):
 from __future__ import annotations
 
 import ast
+import errno
 import inspect
 import os
 from pathlib import Path
@@ -29,6 +30,11 @@ from arkhe_runtime.ledger_v0616 import (
     ADVERSARIAL_CATALOG_IDS,
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     BENCHMARK_K1_K24_IDS,
+    DEFAULT_MAX_JSON_BYTES,
+    HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA,
+    HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES,
+    HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED,
+    JSON_DOS_LIMIT_EXCEEDED,
     NCA_001_CONTROLLED_PROFILE,
     PLATFORM_J1_J12_IDS,
     SUITE_I_IMPLEMENTED_IDS,
@@ -67,6 +73,8 @@ from arkhe_runtime.ledger_v0616.homologation import (
     CHECKLIST_CATALOG,
     G12_APPROVAL_SIGN_DOMAIN,
     GATE_CATALOG,
+    HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING,
+    HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH,
     MANIFEST_CATALOG,
     MANIFEST_ITEM_IDS,
     NETWORK_FS_SUPPORT_STATUS,
@@ -1256,6 +1264,7 @@ def _make_benchmark_report(
     *,
     quadratic_regression_detected: bool = False,
     failing_case_id: str | None = None,
+    commit_sha: str = _COMMIT_SHA,
 ) -> BenchmarkK1K24Report:
     cases = tuple(
         BenchmarkCaseMetric(
@@ -1276,7 +1285,7 @@ def _make_benchmark_report(
     return BenchmarkK1K24Report.build(
         cases=cases,
         quadratic_regression_detected=quadratic_regression_detected,
-        commit_sha=_COMMIT_SHA,
+        commit_sha=commit_sha,
         verifier_id="verificador-bench-k1-k24",
     )
 
@@ -1602,7 +1611,7 @@ def test_homologation_cli_main_consolidates_real_artifacts_and_writes_valid_mani
         )
         for tid in ADVERSARIAL_CATALOG_IDS
     ]
-    adv_report = evaluate_adversarial_coverage(adv_results)
+    adv_report = evaluate_adversarial_coverage(adv_results, commit_sha=_COMMIT_SHA)
     write_atomic_replace(
         str(art_dir / "adversarial_coverage_report.json"),
         canonical_bytes(adv_report.to_dict()),
@@ -1661,14 +1670,361 @@ def test_homologation_cli_main_consolidates_real_artifacts_and_writes_valid_mani
         )
 
 
+def test_homologation_cli_main_rejects_cross_commit_benchmark_and_probe_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1: homologation.main() rejeita artefatos cross-commit antes de evaluate_homologation_matrix()."""
+    other_commit_sha = "1" * 40
+
+    bench_report = run_benchmarks_k1_k24(
+        str(tmp_path / "work_bench_other"),
+        commit_sha=other_commit_sha,
+        verifier_id="cli-cross-commit-bench",
+    )
+    bench_dir = tmp_path / "bench_artifacts"
+    bench_dir.mkdir(parents=True, exist_ok=True)
+    bench_file = bench_dir / "benchmarks_k1_k24_report.json"
+    write_atomic_replace(str(bench_file), canonical_bytes(bench_report.to_dict()))
+    write_v0617_sha256_manifest(str(bench_dir))
+
+    probe_overlay = collect_native_platform_j_evidence(
+        str(tmp_path / "work_probe_other"),
+        commit_sha=other_commit_sha,
+        verifier_id="cli-cross-commit-probe",
+        fs_type_detector=lambda _p: "overlay",
+    )
+    probe_dir = tmp_path / "probe_artifacts"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    probe_file = probe_dir / "platform_j1_j12_probe.json"
+    write_atomic_replace(str(probe_file), canonical_bytes(probe_overlay.to_dict()))
+    write_v0617_sha256_manifest(str(probe_dir))
+
+    def _forbid_matrix_eval(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError(
+            "evaluate_homologation_matrix não deve ser chamado quando há mismatch de commit_sha na CLI"
+        )
+
+    monkeypatch.setattr(hom_mod, "evaluate_homologation_matrix", _forbid_matrix_eval)
+
+    # 1. BenchmarkK1K24Report cross-commit via --artifacts-dir falha fechado
+    out_bench_dir = tmp_path / "out_bench_dir"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(bench_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_bench_dir),
+            ]
+        )
+    assert not (out_bench_dir / "homologation_matrix_report.json").exists()
+
+    # 2. BenchmarkK1K24Report cross-commit via --benchmarks-k1-k24 falha fechado
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(bench_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "out_bench_flag"),
+            ]
+        )
+
+    # 3. PlatformNativeProbeResult cross-commit via --artifacts-dir falha fechado
+    out_probe_dir = tmp_path / "out_probe_dir"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(probe_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_probe_dir),
+            ]
+        )
+    assert not (out_probe_dir / "homologation_matrix_report.json").exists()
+
+    # 4. PlatformNativeProbeResult cross-commit via --platform-j1-j12 falha fechado
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--platform-j1-j12",
+                str(probe_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "out_probe_flag"),
+            ]
+        )
+
+    # 5. Controle positivo: mesmo commit_sha em --commit-sha e nos artefatos passa (rc=0)
+    monkeypatch.undo()
+    out_ok = tmp_path / "out_matching_commit"
+    rc = hom_mod.main(
+        [
+            "--benchmarks-k1-k24",
+            str(bench_file),
+            "--platform-j1-j12",
+            str(probe_file),
+            "--commit-sha",
+            other_commit_sha,
+            "--output-dir",
+            str(out_ok),
+        ]
+    )
+    assert rc == 0
+    assert (out_ok / "homologation_matrix_report.json").is_file()
+
+
+def test_evaluate_homologation_matrix_blocks_cross_commit_evidence_and_benchmark() -> None:
+    """Guardrail #1: evidências e BenchmarkK1K24Report de outro commit falham fechado em G0–G11."""
+    foreign_commit_sha = "1" * 40
+    evidence: list[EvidenceRecord] = []
+    for gid in PREREQUISITE_GATE_IDS:
+        desc = GATE_CATALOG[gid]
+        if gid is GateId.G0:
+            evidence.append(
+                EvidenceRecord(
+                    evidence_id="ev-g0-cross-commit",
+                    gate_id=GateId.G0,
+                    claimed_state=ChecklistItemState.TESTED_PASS,
+                    artifact_sha256=_sha("g0-cross-commit"),
+                    artifact_path="artifacts/g0_cross_commit.json",
+                    commit_sha=foreign_commit_sha,
+                    verifier_id="verificador-independente-ci",
+                    command="pytest -v -k g0",
+                    summary="Evidência de outro commit em G0.",
+                    checklist_id=desc.checklist_id,
+                    manifest_ids=desc.manifest_ids,
+                )
+            )
+        elif gid is GateId.G1:
+            evidence.append(
+                EvidenceRecord(
+                    evidence_id="ev-g1-fail-cross-commit",
+                    gate_id=GateId.G1,
+                    claimed_state=ChecklistItemState.TESTED_FAIL,
+                    artifact_sha256=_sha("g1-fail-cross-commit"),
+                    artifact_path="artifacts/g1_fail_cross_commit.json",
+                    commit_sha=foreign_commit_sha,
+                    verifier_id="verificador-independente-ci",
+                    command="pytest -v -k g1",
+                    summary="Falha real de outro commit em G1.",
+                    checklist_id=desc.checklist_id,
+                    manifest_ids=desc.manifest_ids,
+                )
+            )
+        else:
+            evidence.append(_valid_evidence(gid))
+
+    cross_commit_bench = _make_benchmark_report(
+        quadratic_regression_detected=False,
+        commit_sha=foreign_commit_sha,
+    )
+
+    report = evaluate_homologation_matrix(
+        evidence,
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        trust_store=_DEFAULT_TRUST_STORE,
+        expected_commit_sha=_COMMIT_SHA,
+        benchmark_report=cross_commit_bench,
+    )
+
+    assert report.gates[GateId.G0].state is ChecklistItemState.BLOCKED
+    assert (
+        "EVIDENCE_COMMIT_SHA_MISMATCH:ev-g0-cross-commit"
+        in report.gates[GateId.G0].blocking_reasons
+    )
+    assert report.gates[GateId.G1].state is ChecklistItemState.TESTED_FAIL
+    assert (
+        "EVIDENCE_COMMIT_SHA_MISMATCH:ev-g1-fail-cross-commit"
+        in report.gates[GateId.G1].blocking_reasons
+    )
+    assert report.gates[GateId.G2].state is ChecklistItemState.TESTED_PASS
+    assert report.gates[GateId.G11].state is ChecklistItemState.BLOCKED
+    assert "G11_BENCHMARK_COMMIT_SHA_MISMATCH" in report.gates[GateId.G11].blocking_reasons
+    assert report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert report.g12_homologated is False
+    assert report.frozen_allowed is False
+    assert report.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+    # Preserva TESTED_FAIL em G11 quando benchmark estrangeiro também falha
+    failing_cross_bench = _make_benchmark_report(
+        quadratic_regression_detected=False,
+        failing_case_id="K1",
+        commit_sha=foreign_commit_sha,
+    )
+    fail_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        trust_store=_DEFAULT_TRUST_STORE,
+        expected_commit_sha=_COMMIT_SHA,
+        benchmark_report=failing_cross_bench,
+    )
+    assert fail_report.gates[GateId.G11].state is ChecklistItemState.TESTED_FAIL
+    assert "G11_BENCHMARK_K1_K24_FAILED" in fail_report.gates[GateId.G11].blocking_reasons
+    assert "G11_BENCHMARK_COMMIT_SHA_MISMATCH" in fail_report.gates[GateId.G11].blocking_reasons
+
+
+def test_homologation_cli_blocks_cross_commit_benchmark_artifact(tmp_path: Path) -> None:
+    """Guardrail #1: homologation.main() falha fechado na fronteira CLI ao receber benchmark de outro commit."""
+    foreign_commit_sha = "1" * 40
+    art_dir = tmp_path / "artifacts_cross_commit"
+    art_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = tmp_path / "homologation_out_cross_commit"
+
+    bench_report = run_benchmarks_k1_k24(
+        str(tmp_path / "work_bench_foreign"),
+        commit_sha=foreign_commit_sha,
+        verifier_id="cli-cross-commit-bench",
+    )
+    write_atomic_replace(
+        str(art_dir / "benchmarks_k1_k24_report.json"),
+        canonical_bytes(bench_report.to_dict()),
+    )
+
+    adv_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=AdversarialTestState.TESTED_PASS,
+            executed_real=True,
+            used_mocks=False,
+            evidence_sha256=_sha(f"cli-cross-adv-{tid}"),
+        )
+        for tid in ADVERSARIAL_CATALOG_IDS
+    ]
+    adv_report = evaluate_adversarial_coverage(adv_results, commit_sha=_COMMIT_SHA)
+    write_atomic_replace(
+        str(art_dir / "adversarial_coverage_report.json"),
+        canonical_bytes(adv_report.to_dict()),
+    )
+
+    write_v0617_sha256_manifest(str(art_dir))
+
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(art_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+
+    assert not (out_dir / "homologation_matrix_report.json").exists()
+
+
+def test_adversarial_coverage_report_rejects_forged_results_and_sha256(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1: Probe 3a (JSON forjado com 115 NOT_STARTED e report_sha256 falso) falha fechado."""
+    base_all_pass = evaluate_adversarial_coverage(
+        [
+            AdversarialExecutionResult(
+                test_id=tid,
+                state=AdversarialTestState.TESTED_PASS,
+                executed_real=True,
+                used_mocks=False,
+                evidence_sha256=_sha(f"probe3a-legit-{tid}"),
+            )
+            for tid in ADVERSARIAL_CATALOG_IDS
+        ]
+    )
+
+    # 1. Probe 3a: results_by_id todos NOT_STARTED, mas tested_pass_count=115 e report_sha256="a"*64
+    forged_probe3a = base_all_pass.to_dict()
+    forged_probe3a["results_by_id"] = {
+        tid: AdversarialTestState.NOT_STARTED.value for tid in ADVERSARIAL_CATALOG_IDS
+    }
+    forged_probe3a["report_sha256"] = "a" * 64
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_TUPLES_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_probe3a)
+
+    # 2. priority_pass_count adulterado falha fechado
+    forged_priority = base_all_pass.to_dict()
+    forged_priority["priority_pass_count"] = 0
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_PRIORITY_PASS_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_priority)
+
+    # 3. coverage_ratio adulterado falha fechado
+    forged_ratio = base_all_pass.to_dict()
+    forged_ratio["coverage_ratio"] = 0.5
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_COVERAGE_RATIO_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_ratio)
+
+    # 4. report_sha256 forjado sobre relatório de outra forma consistente falha fechado
+    forged_sha = base_all_pass.to_dict()
+    forged_sha["report_sha256"] = "a" * 64
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_sha)
+
+    # 5. Relatório legítimo 0/115 (115 NOT_STARTED) carregado via loader mantém G11 e G12 bloqueados
+    legit_empty = evaluate_adversarial_coverage([])
+    loaded_empty = hom_mod._load_adversarial_coverage_report_dict(legit_empty.to_dict())
+    empty_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        adversarial_report=loaded_empty,
+    )
+    assert empty_matrix.gates[GateId.G11].state is ChecklistItemState.BLOCKED
+    assert empty_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert empty_matrix.g12_homologated is False
+
+    # 6. CLI homologation.main() rejeita fail-closed o artefato forjado do Probe 3a mesmo com MANIFEST.sha256 válido
+    forged_dir = tmp_path / "forged_probe3a_dir"
+    forged_dir.mkdir(parents=True, exist_ok=True)
+    write_atomic_replace(
+        str(forged_dir / "adversarial_coverage_report.json"),
+        canonical_bytes(forged_probe3a),
+    )
+    write_v0617_sha256_manifest(str(forged_dir))
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_TUPLES_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(forged_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "forged_probe3a_out"),
+            ]
+        )
+
+    # 7. CLI homologation.main(--adversarial-coverage) rejeita report_sha256 forjado
+    forged_sha_file = tmp_path / "forged_sha_report.json"
+    write_atomic_replace(str(forged_sha_file), canonical_bytes(forged_sha))
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(forged_sha_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "forged_sha_out"),
+            ]
+        )
+
+
 def test_homologation_cli_rejects_forged_adversarial_coverage_report_probe_3a(
     tmp_path: Path,
 ) -> None:
     """Guardrail #1 (Probe 3a): JSON forjado de AdversarialCoverageReport falha fechado na CLI.
 
-    Se a validação de consistência/SHA-256 em ``_load_adversarial_coverage_report_dict()``
-    for removida ou enfraquecida, este teste consumidor falha imediatamente porque
-    ``homologation.main()`` aceitaria o JSON forjado e promoveria ``G11`` para ``TESTED_PASS``.
+    Se a validação de consistência/SHA-256 em ``AdversarialCoverageReport.__post_init__()`` ou
+    ``_load_adversarial_coverage_report_dict()`` for removida ou enfraquecida, este teste
+    consumidor falha imediatamente porque ``homologation.main()`` aceitaria o JSON forjado e
+    promoveria ``G11`` para ``TESTED_PASS``.
     """
     base_report = evaluate_adversarial_coverage([])
     base_doc = base_report.to_dict()
@@ -1699,7 +2055,7 @@ def test_homologation_cli_rejects_forged_adversarial_coverage_report_probe_3a(
     write_v0617_sha256_manifest(str(forged_dir))
 
     out_dir_artifacts = tmp_path / "probe_3a_out_dir"
-    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_COUNT_MISMATCH):
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_TUPLES_MISMATCH):
         hom_mod.main(
             [
                 "--artifacts-dir",
@@ -1713,7 +2069,7 @@ def test_homologation_cli_rejects_forged_adversarial_coverage_report_probe_3a(
     assert not (out_dir_artifacts / "homologation_matrix_report.json").exists()
 
     out_dir_flag = tmp_path / "probe_3a_out_flag"
-    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_COUNT_MISMATCH):
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_TUPLES_MISMATCH):
         hom_mod.main(
             [
                 "--adversarial-coverage",
@@ -1741,25 +2097,25 @@ def test_homologation_cli_rejects_forged_adversarial_coverage_report_probe_3a(
     forged_ids_doc = one_pass_report.to_dict()
     forged_ids_doc["passed_ids"] = ["T-002"]
     forged_ids_doc["not_started_ids"] = ["T-001", *ADVERSARIAL_CATALOG_IDS[2:]]
-    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_IDS_MISMATCH):
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_TUPLES_MISMATCH):
         hom_mod._load_adversarial_coverage_report_dict(forged_ids_doc)
 
     # 3. Tuplas e contagens principais batem, mas priority_pass_count foi inflado
     forged_prio_doc = one_pass_report.to_dict()
     forged_prio_doc["priority_pass_count"] = 12
-    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_PRIORITY_COUNT_MISMATCH):
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_PRIORITY_PASS_MISMATCH):
         hom_mod._load_adversarial_coverage_report_dict(forged_prio_doc)
 
     # 4. Tudo bate exceto coverage_ratio forjado
     forged_ratio_doc = one_pass_report.to_dict()
     forged_ratio_doc["coverage_ratio"] = 1.0
-    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_COVERAGE_RATIO_MISMATCH):
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_COVERAGE_RATIO_MISMATCH):
         hom_mod._load_adversarial_coverage_report_dict(forged_ratio_doc)
 
     # 5. Fronteira epistêmica vazia/inválida falha fechado
     forged_boundary_doc = one_pass_report.to_dict()
     forged_boundary_doc["epistemic_boundary"] = "   "
-    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_EPISTEMIC_BOUNDARY_INVALID):
+    with pytest.raises(IntegrityError, match="INVALID_ADVERSARIAL_EPISTEMIC_BOUNDARY"):
         hom_mod._load_adversarial_coverage_report_dict(forged_boundary_doc)
 
     # 6. Todos os campos consistentes com results_by_id, mas report_sha256 adulterado falha fechado na CLI
@@ -1767,7 +2123,7 @@ def test_homologation_cli_rejects_forged_adversarial_coverage_report_probe_3a(
     forged_sha_doc["report_sha256"] = "b" * 64
     forged_sha_file = tmp_path / "forged_sha_adversarial_report.json"
     write_atomic_replace(str(forged_sha_file), canonical_bytes(forged_sha_doc))
-    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
         hom_mod.main(
             [
                 "--adversarial-coverage",
@@ -1782,3 +2138,841 @@ def test_homologation_cli_rejects_forged_adversarial_coverage_report_probe_3a(
     # 7. Relatório autêntico gerado por evaluate_adversarial_coverage() continua sendo aceito
     valid_loaded = hom_mod._load_adversarial_coverage_report_dict(one_pass_report.to_dict())
     assert valid_loaded == one_pass_report
+
+
+def test_homologation_cli_rejects_symlink_artifacts(tmp_path: Path) -> None:
+    """Guardrail #1: CLI rejeita symlinks em arquivos, diretórios e ancestrais (CWE-59)."""
+    real_dir = tmp_path / "real_artifacts"
+    real_dir.mkdir(parents=True, exist_ok=True)
+    bench_report = _make_benchmark_report(quadratic_regression_detected=False)
+    real_bench_file = real_dir / "benchmarks_k1_k24_report.json"
+    write_atomic_replace(str(real_bench_file), canonical_bytes(bench_report.to_dict()))
+
+    # 1. Arquivo symlink dentro de --artifacts-dir falha fechado
+    art_with_symlink = tmp_path / "artifacts_with_symlink"
+    art_with_symlink.mkdir(parents=True, exist_ok=True)
+    symlink_file = art_with_symlink / "benchmarks_link.json"
+    os.symlink(real_bench_file, symlink_file)
+
+    out_dir_1 = tmp_path / "out_symlink_1"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(art_with_symlink),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dir_1),
+            ]
+        )
+    assert not (out_dir_1 / "homologation_matrix_report.json").exists()
+
+    # 2. Diretório symlink passado diretamente em --artifacts-dir falha fechado
+    symlink_dir = tmp_path / "symlink_artifacts_dir"
+    os.symlink(real_dir, symlink_dir)
+    out_dir_2 = tmp_path / "out_symlink_2"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(symlink_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dir_2),
+            ]
+        )
+    assert not (out_dir_2 / "homologation_matrix_report.json").exists()
+
+    # 3. Arquivo symlink passado em --benchmarks-k1-k24 falha fechado
+    out_dir_3 = tmp_path / "out_symlink_3"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(symlink_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dir_3),
+            ]
+        )
+    assert not (out_dir_3 / "homologation_matrix_report.json").exists()
+
+    # 4. Diretório contendo symlink passado em --benchmarks-k1-k24 (_resolve_artifact_file) falha fechado
+    out_dir_4 = tmp_path / "out_symlink_4"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(art_with_symlink),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dir_4),
+            ]
+        )
+    assert not (out_dir_4 / "homologation_matrix_report.json").exists()
+
+    # 5. Diretório ancestral symlink no caminho do artefato falha fechado
+    nested_real = real_dir / "nested"
+    nested_real.mkdir(parents=True, exist_ok=True)
+    nested_bench = nested_real / "bench.json"
+    write_atomic_replace(str(nested_bench), canonical_bytes(bench_report.to_dict()))
+    ancestor_via_symlink = symlink_dir / "nested" / "bench.json"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(ancestor_via_symlink),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "out_symlink_5"),
+            ]
+        )
+
+
+def test_homologation_cli_rejects_duplicate_schema_shadowing(tmp_path: Path) -> None:
+    """Guardrail #1: rejeita shadowing silencioso de schemas duplicados em diretórios e flags."""
+    pass_bench = _make_benchmark_report(quadratic_regression_detected=False)
+    fail_bench = _make_benchmark_report(quadratic_regression_detected=True)
+
+    # 1. Mesmo --artifacts-dir com a_pass_bench.json e z_fail_bench.json falha fechado
+    dup_bench_dir = tmp_path / "dup_bench_dir"
+    dup_bench_dir.mkdir(parents=True, exist_ok=True)
+    write_atomic_replace(
+        str(dup_bench_dir / "a_pass_bench.json"),
+        canonical_bytes(pass_bench.to_dict()),
+    )
+    write_atomic_replace(
+        str(dup_bench_dir / "z_fail_bench.json"),
+        canonical_bytes(fail_bench.to_dict()),
+    )
+
+    out_dup_1 = tmp_path / "out_dup_1"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(dup_bench_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dup_1),
+            ]
+        )
+    assert not (out_dup_1 / "homologation_matrix_report.json").exists()
+
+    # 2. _resolve_artifact_file via --benchmarks-k1-k24 <dir> também rejeita schema duplicado
+    out_dup_2 = tmp_path / "out_dup_2"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(dup_bench_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dup_2),
+            ]
+        )
+    assert not (out_dup_2 / "homologation_matrix_report.json").exists()
+
+    # 3. Duplicidade de ADVERSARIAL_CATALOG_SCHEMA entre múltiplos --artifacts-dir falha fechado
+    adv_pass = evaluate_adversarial_coverage(
+        [
+            AdversarialExecutionResult(
+                test_id=tid,
+                state=AdversarialTestState.TESTED_PASS,
+                executed_real=True,
+                used_mocks=False,
+                evidence_sha256=_sha(f"dup-adv-{tid}"),
+            )
+            for tid in ADVERSARIAL_CATALOG_IDS
+        ],
+        commit_sha=_COMMIT_SHA,
+    )
+    adv_empty = evaluate_adversarial_coverage([], commit_sha=_COMMIT_SHA)
+
+    dir_a = tmp_path / "artifacts_dir_a"
+    dir_b = tmp_path / "artifacts_dir_b"
+    dir_a.mkdir(parents=True, exist_ok=True)
+    dir_b.mkdir(parents=True, exist_ok=True)
+    write_atomic_replace(
+        str(dir_a / "a_adversarial_pass.json"),
+        canonical_bytes(adv_pass.to_dict()),
+    )
+    write_atomic_replace(
+        str(dir_b / "z_adversarial_empty.json"),
+        canonical_bytes(adv_empty.to_dict()),
+    )
+
+    out_dup_3 = tmp_path / "out_dup_3"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(dir_a),
+                "--artifacts-dir",
+                str(dir_b),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dup_3),
+            ]
+        )
+    assert not (out_dup_3 / "homologation_matrix_report.json").exists()
+
+
+def test_homologation_cli_rejects_oversized_artifact_before_full_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1: artefato acima de DEFAULT_MAX_JSON_BYTES falha via fstat antes de ler RAM."""
+    oversized_dir = tmp_path / "oversized_artifacts"
+    oversized_dir.mkdir(parents=True, exist_ok=True)
+    oversized_file = oversized_dir / "oversized_bench.json"
+    with open(oversized_file, "wb") as fh:
+        fh.truncate(DEFAULT_MAX_JSON_BYTES + 1)
+
+    read_calls: list[int] = []
+    real_os_read = os.read
+
+    def _spy_os_read(fd: int, n: int) -> bytes:
+        read_calls.append(n)
+        return real_os_read(fd, n)
+
+    monkeypatch.setattr(hom_mod.os, "read", _spy_os_read)
+
+    # 1. Flag direta --benchmarks-k1-k24 falha antes de qualquer os.read()
+    out_over_1 = tmp_path / "out_over_1"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(oversized_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_over_1),
+            ]
+        )
+    assert read_calls == []
+    assert not (out_over_1 / "homologation_matrix_report.json").exists()
+
+    # 2. Varredura --artifacts-dir falha antes de qualquer os.read()
+    out_over_2 = tmp_path / "out_over_2"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(oversized_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_over_2),
+            ]
+        )
+    assert read_calls == []
+    assert not (out_over_2 / "homologation_matrix_report.json").exists()
+
+    # 3. Proteção pós-fstat: mesmo que st_size reporte 0, leitura é limitada a max_bytes + 1
+    growing_file = tmp_path / "growing_payload.json"
+    growing_file.write_bytes(b'{"schema":"x","pad":"' + (b"a" * 200) + b'"}')
+
+    real_fstat = os.fstat
+
+    class _ZeroSizeStat:
+        def __init__(self, st: os.stat_result) -> None:
+            self.st_mode = st.st_mode
+            self.st_size = 0
+
+    monkeypatch.setattr(hom_mod.os, "fstat", lambda fd: _ZeroSizeStat(real_fstat(fd)))
+    read_calls.clear()
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES):
+        hom_mod._read_strict_json_object(str(growing_file), max_bytes=64)
+    assert sum(read_calls) <= 65
+
+
+def test_homologation_read_strict_json_rejects_symlink_non_regular_and_oversized_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1: _read_strict_json_object() e CLI falham fechados para symlink, não-regular e DoS.
+
+    Se ``assert_safe_path_no_symlinks()``, ``os.O_NOFOLLOW``, a checagem ``stat.S_ISREG`` ou o
+    limite prévio ``DEFAULT_MAX_JSON_BYTES`` forem removidos de ``_read_strict_json_object()``,
+    este teste consumidor falha imediatamente.
+    """
+    # 1. Arquivo regular válido no limite exato DEFAULT_MAX_JSON_BYTES é aceito
+    prefix = '{"schema":"ok","pad":"'
+    suffix = '"}'
+    pad_len = DEFAULT_MAX_JSON_BYTES - len(prefix) - len(suffix)
+    exact_file = tmp_path / "exact_limit.json"
+    exact_file.write_bytes((prefix + ("a" * pad_len) + suffix).encode("utf-8"))
+    assert exact_file.stat().st_size == DEFAULT_MAX_JSON_BYTES
+    loaded_exact = hom_mod._read_strict_json_object(str(exact_file))
+    assert loaded_exact["schema"] == "ok"
+    assert len(loaded_exact["pad"]) == pad_len
+
+    # 2. Arquivo acima de DEFAULT_MAX_JSON_BYTES (1 MiB + 1 byte) falha fechado antes da desserialização
+    oversized_file = tmp_path / "oversized_artifact.json"
+    oversized_file.write_bytes((prefix + ("a" * (pad_len + 1)) + suffix).encode("utf-8"))
+    assert oversized_file.stat().st_size == DEFAULT_MAX_JSON_BYTES + 1
+    with pytest.raises(
+        IntegrityError,
+        match=f"{JSON_DOS_LIMIT_EXCEEDED}: {hom_mod.HOMOLOGATION_ARTIFACT_TOO_LARGE}",
+    ):
+        hom_mod._read_strict_json_object(str(oversized_file))
+
+    # 2b. Consumidor CLI homologation.main(--benchmarks-k1-k24) também falha fechado para arquivo oversized
+    with pytest.raises(
+        IntegrityError,
+        match=f"{JSON_DOS_LIMIT_EXCEEDED}: {hom_mod.HOMOLOGATION_ARTIFACT_TOO_LARGE}",
+    ):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(oversized_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "out_oversized_cli"),
+            ]
+        )
+
+    # 3. Symlink direto para JSON válido falha fechado (direto e via CLI --benchmarks-k1-k24 / --artifacts-dir)
+    real_json = tmp_path / "real_target.json"
+    real_json.write_text('{"schema":"ok","value":1}', encoding="utf-8")
+    sym_file = tmp_path / "symlink_artifact.json"
+    os.symlink(real_json, sym_file)
+    with pytest.raises(IntegrityError, match=hom_mod.HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod._read_strict_json_object(str(sym_file))
+    with pytest.raises(IntegrityError, match=hom_mod.HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(sym_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "out_symlink_flag"),
+            ]
+        )
+
+    art_dir_with_symlink = tmp_path / "artifacts_with_symlink"
+    art_dir_with_symlink.mkdir(parents=True, exist_ok=True)
+    os.symlink(real_json, art_dir_with_symlink / "evil_link.json")
+    with pytest.raises(IntegrityError, match=hom_mod.HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(art_dir_with_symlink),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "out_symlink_dir"),
+            ]
+        )
+
+    # 4. Diretório ancestral symlink falha fechado
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir(parents=True, exist_ok=True)
+    nested_json = real_dir / "nested.json"
+    nested_json.write_text('{"schema":"ok"}', encoding="utf-8")
+    sym_dir = tmp_path / "sym_dir"
+    os.symlink(real_dir, sym_dir)
+    with pytest.raises(IntegrityError, match=hom_mod.HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod._read_strict_json_object(str(sym_dir / "nested.json"))
+
+    # 5. Arquivo não-regular (diretório e FIFO em POSIX) falha fechado via S_ISREG sem bloquear
+    with pytest.raises(IntegrityError, match=hom_mod.HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE):
+        hom_mod._read_strict_json_object(str(real_dir))
+
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "artifact.fifo.json"
+        os.mkfifo(fifo_path)
+        with pytest.raises(IntegrityError, match=hom_mod.HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE):
+            hom_mod._read_strict_json_object(str(fifo_path))
+
+    # 6. Flag O_NOFOLLOW passada a os.open() e ELOOP em corrida TOCTOU traduzido para IntegrityError
+    real_open = os.open
+    observed_flags: list[int] = []
+
+    def _recording_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        observed_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _recording_open)
+    assert hom_mod._read_strict_json_object(str(real_json)) == {"schema": "ok", "value": 1}
+    assert observed_flags
+    if hasattr(os, "O_NOFOLLOW"):
+        assert observed_flags[-1] & os.O_NOFOLLOW
+
+    def _eloop_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        raise OSError(errno.ELOOP, "Too many levels of symbolic links", str(path))
+
+    monkeypatch.setattr(os, "open", _eloop_open)
+    with pytest.raises(IntegrityError, match=hom_mod.HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED):
+        hom_mod._read_strict_json_object(str(real_json))
+    monkeypatch.setattr(os, "open", real_open)
+
+    # 7. Validações de caminho inválido e max_bytes inválido falham fechado
+    with pytest.raises(IntegrityError, match="INVALID_PATH_STRING"):
+        hom_mod._read_strict_json_object("")
+    with pytest.raises(IntegrityError, match="INVALID_PATH_STRING"):
+        hom_mod._read_strict_json_object(str(real_json) + "\x00bad")
+    with pytest.raises(IntegrityError, match="INVALID_JSON_MAX_BYTES"):
+        hom_mod._read_strict_json_object(str(real_json), max_bytes=0)
+    with pytest.raises(IntegrityError, match="INVALID_JSON_MAX_BYTES"):
+        hom_mod._read_strict_json_object(str(real_json), max_bytes=True)
+
+
+def test_g11_blocks_adversarial_coverage_report_missing_or_mismatched_commit_sha() -> None:
+    """Guardrail #1: G11 bloqueia AdversarialCoverageReport sem commit_sha ou de outro commit."""
+    foreign_commit_sha = "1" * 40
+    all_pass_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=AdversarialTestState.TESTED_PASS,
+            executed_real=True,
+            used_mocks=False,
+            evidence_sha256=_sha(f"adv-commit-bind-{tid}"),
+        )
+        for tid in ADVERSARIAL_CATALOG_IDS
+    ]
+    failing_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=(
+                AdversarialTestState.TESTED_FAIL
+                if tid == "T-115"
+                else AdversarialTestState.TESTED_PASS
+            ),
+            executed_real=True,
+            used_mocks=False,
+            evidence_sha256=_sha(f"adv-commit-fail-{tid}"),
+        )
+        for tid in ADVERSARIAL_CATALOG_IDS
+    ]
+
+    # 1. commit_sha vazio ou malformado falha fechado em evaluate_adversarial_coverage()
+    for bad_sha in ("", "   ", "abc123", "z" * 40, "a" * 65):
+        with pytest.raises(IntegrityError, match="INVALID_ADVERSARIAL_COMMIT_SHA"):
+            evaluate_adversarial_coverage([], commit_sha=bad_sha)
+
+    # 2. Relatório sem commit_sha bloqueia G11 com G11_ADVERSARIAL_COMMIT_SHA_MISSING
+    commitless_report = evaluate_adversarial_coverage(all_pass_results)
+    assert commitless_report.commit_sha is None
+    assert "commit_sha" not in commitless_report.to_dict()
+
+    missing_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        trust_store=_DEFAULT_TRUST_STORE,
+        expected_commit_sha=_COMMIT_SHA,
+        adversarial_report=commitless_report,
+    )
+    assert missing_matrix.gates[GateId.G11].state is ChecklistItemState.BLOCKED
+    assert (
+        hom_mod.G11_ADVERSARIAL_COMMIT_SHA_MISSING_CODE
+        in missing_matrix.gates[GateId.G11].blocking_reasons
+    )
+    assert missing_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert missing_matrix.g12_homologated is False
+    assert missing_matrix.frozen_allowed is False
+
+    # 3. Relatório de outro commit bloqueia G11 com G11_ADVERSARIAL_COMMIT_SHA_MISMATCH
+    foreign_report = evaluate_adversarial_coverage(all_pass_results, commit_sha=foreign_commit_sha)
+    assert foreign_report.commit_sha == foreign_commit_sha
+    assert foreign_report.to_dict()["commit_sha"] == foreign_commit_sha
+    assert foreign_report.report_sha256 != commitless_report.report_sha256
+
+    mismatch_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        trust_store=_DEFAULT_TRUST_STORE,
+        expected_commit_sha=_COMMIT_SHA,
+        adversarial_report=foreign_report,
+    )
+    assert mismatch_matrix.gates[GateId.G11].state is ChecklistItemState.BLOCKED
+    assert (
+        hom_mod.G11_ADVERSARIAL_COMMIT_SHA_MISMATCH_CODE
+        in mismatch_matrix.gates[GateId.G11].blocking_reasons
+    )
+    assert mismatch_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert mismatch_matrix.g12_homologated is False
+
+    # 4. Preserva TESTED_FAIL quando há falha adversarial além de commit_sha ausente ou divergente
+    fail_commitless = evaluate_adversarial_coverage(failing_results)
+    fail_missing_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        trust_store=_DEFAULT_TRUST_STORE,
+        expected_commit_sha=_COMMIT_SHA,
+        adversarial_report=fail_commitless,
+    )
+    assert fail_missing_matrix.gates[GateId.G11].state is ChecklistItemState.TESTED_FAIL
+    assert (
+        "G11_ADVERSARIAL_TESTED_FAIL:1/115"
+        in fail_missing_matrix.gates[GateId.G11].blocking_reasons
+    )
+    assert (
+        hom_mod.G11_ADVERSARIAL_COMMIT_SHA_MISSING_CODE
+        in fail_missing_matrix.gates[GateId.G11].blocking_reasons
+    )
+
+    fail_foreign = evaluate_adversarial_coverage(failing_results, commit_sha=foreign_commit_sha)
+    fail_mismatch_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        trust_store=_DEFAULT_TRUST_STORE,
+        expected_commit_sha=_COMMIT_SHA,
+        adversarial_report=fail_foreign,
+    )
+    assert fail_mismatch_matrix.gates[GateId.G11].state is ChecklistItemState.TESTED_FAIL
+    assert (
+        "G11_ADVERSARIAL_TESTED_FAIL:1/115"
+        in fail_mismatch_matrix.gates[GateId.G11].blocking_reasons
+    )
+    assert (
+        hom_mod.G11_ADVERSARIAL_COMMIT_SHA_MISMATCH_CODE
+        in fail_mismatch_matrix.gates[GateId.G11].blocking_reasons
+    )
+
+    # 5. Adulterar commit_sha no JSON invalida report_sha256 em _load_adversarial_coverage_report_dict()
+    tampered_doc = foreign_report.to_dict()
+    tampered_doc["commit_sha"] = _COMMIT_SHA
+    with pytest.raises(IntegrityError, match=adv_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(tampered_doc)
+
+    invalid_commit_doc = foreign_report.to_dict()
+    invalid_commit_doc["commit_sha"] = "not-a-valid-sha"
+    with pytest.raises(IntegrityError, match="INVALID_ADVERSARIAL_COMMIT_SHA"):
+        hom_mod._load_adversarial_coverage_report_dict(invalid_commit_doc)
+
+    # 6. Controle positivo: commit_sha coincidente aprova G11=TESTED_PASS e G12=HOMOLOGATED
+    matching_report = evaluate_adversarial_coverage(all_pass_results, commit_sha=_COMMIT_SHA)
+    reloaded = hom_mod._load_adversarial_coverage_report_dict(matching_report.to_dict())
+    assert reloaded.commit_sha == _COMMIT_SHA
+    assert reloaded.report_sha256 == matching_report.report_sha256
+
+    ok_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=False),
+        trust_store=_DEFAULT_TRUST_STORE,
+        expected_commit_sha=_COMMIT_SHA,
+        adversarial_report=reloaded,
+    )
+    assert ok_matrix.gates[GateId.G11].state is ChecklistItemState.TESTED_PASS
+    assert ok_matrix.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
+    assert ok_matrix.g12_homologated is True
+
+
+def test_homologation_cli_blocks_cross_commit_or_commitless_adversarial_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1: homologation.main() rejeita relatório adversarial sem commit_sha ou de outro commit."""
+    foreign_commit_sha = "1" * 40
+    all_pass_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=AdversarialTestState.TESTED_PASS,
+            executed_real=True,
+            used_mocks=False,
+            evidence_sha256=_sha(f"cli-adv-commit-{tid}"),
+        )
+        for tid in ADVERSARIAL_CATALOG_IDS
+    ]
+
+    commitless_report = evaluate_adversarial_coverage(all_pass_results)
+    foreign_report = evaluate_adversarial_coverage(all_pass_results, commit_sha=foreign_commit_sha)
+    matching_report = evaluate_adversarial_coverage(all_pass_results, commit_sha=_COMMIT_SHA)
+
+    commitless_dir = tmp_path / "adv_commitless_dir"
+    commitless_dir.mkdir(parents=True, exist_ok=True)
+    commitless_file = commitless_dir / "adversarial_coverage_report.json"
+    write_atomic_replace(str(commitless_file), canonical_bytes(commitless_report.to_dict()))
+    write_v0617_sha256_manifest(str(commitless_dir))
+
+    foreign_dir = tmp_path / "adv_foreign_dir"
+    foreign_dir.mkdir(parents=True, exist_ok=True)
+    foreign_file = foreign_dir / "adversarial_coverage_report.json"
+    write_atomic_replace(str(foreign_file), canonical_bytes(foreign_report.to_dict()))
+    write_v0617_sha256_manifest(str(foreign_dir))
+
+    matching_dir = tmp_path / "adv_matching_dir"
+    matching_dir.mkdir(parents=True, exist_ok=True)
+    matching_file = matching_dir / "adversarial_coverage_report.json"
+    write_atomic_replace(str(matching_file), canonical_bytes(matching_report.to_dict()))
+    write_v0617_sha256_manifest(str(matching_dir))
+
+    def _forbid_matrix_eval(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError(
+            "evaluate_homologation_matrix não deve ser chamado com relatório adversarial sem commit_sha ou cross-commit"
+        )
+
+    monkeypatch.setattr(hom_mod, "evaluate_homologation_matrix", _forbid_matrix_eval)
+
+    # 1. Relatório sem commit_sha via --artifacts-dir falha fechado
+    out_1 = tmp_path / "out_commitless_dir"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(commitless_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_1),
+            ]
+        )
+    assert not (out_1 / "homologation_matrix_report.json").exists()
+
+    # 2. Relatório sem commit_sha via --adversarial-coverage falha fechado
+    out_2 = tmp_path / "out_commitless_flag"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(commitless_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_2),
+            ]
+        )
+    assert not (out_2 / "homologation_matrix_report.json").exists()
+
+    # 3. Relatório cross-commit via --artifacts-dir falha fechado
+    out_3 = tmp_path / "out_foreign_dir"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(foreign_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_3),
+            ]
+        )
+    assert not (out_3 / "homologation_matrix_report.json").exists()
+
+    # 4. Relatório cross-commit via --adversarial-coverage falha fechado
+    out_4 = tmp_path / "out_foreign_flag"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(foreign_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_4),
+            ]
+        )
+    assert not (out_4 / "homologation_matrix_report.json").exists()
+
+    # 5. Controle positivo: relatório com commit_sha coincidente passa e aprova G11=TESTED_PASS
+    monkeypatch.undo()
+    out_ok = tmp_path / "out_matching"
+    rc = hom_mod.main(
+        [
+            "--artifacts-dir",
+            str(matching_dir),
+            "--commit-sha",
+            _COMMIT_SHA,
+            "--output-dir",
+            str(out_ok),
+        ]
+    )
+    assert rc == 0
+    consolidated = strict_json_loads(
+        (out_ok / "homologation_matrix_report.json").read_text(encoding="utf-8")
+    )
+    assert isinstance(consolidated, dict)
+    assert consolidated["gates"]["G11"]["state"] == ChecklistItemState.TESTED_PASS.value
+    assert consolidated["adversarial_coverage"]["commit_sha"] == _COMMIT_SHA
+
+
+def test_homologation_cli_rejects_commitless_or_mismatched_adversarial_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1: homologation.main() exige commit_sha válido e aderente no JSON adversarial."""
+    other_commit_sha = "1" * 40
+    all_pass_results = [
+        AdversarialExecutionResult(
+            test_id=tid,
+            state=AdversarialTestState.TESTED_PASS,
+            executed_real=True,
+            used_mocks=False,
+            evidence_sha256=_sha(f"cli-adv-commit-strict-{tid}"),
+        )
+        for tid in ADVERSARIAL_CATALOG_IDS
+    ]
+    commitless_report = evaluate_adversarial_coverage(all_pass_results)
+    base_doc = commitless_report.to_dict()
+    assert "commit_sha" not in base_doc
+
+    mismatched_report = evaluate_adversarial_coverage(all_pass_results, commit_sha=other_commit_sha)
+    matching_report = evaluate_adversarial_coverage(all_pass_results, commit_sha=_COMMIT_SHA)
+
+    # 1. JSON sem commit_sha
+    commitless_dir = tmp_path / "adv_commitless_dir"
+    commitless_dir.mkdir(parents=True, exist_ok=True)
+    commitless_file = commitless_dir / "adversarial_coverage_report.json"
+    write_atomic_replace(str(commitless_file), canonical_bytes(base_doc))
+    write_v0617_sha256_manifest(str(commitless_dir))
+
+    # 2. JSON com commit_sha inválido (não-hex / vazio)
+    invalid_sha_file = tmp_path / "adv_invalid_sha.json"
+    write_atomic_replace(
+        str(invalid_sha_file),
+        canonical_bytes({**base_doc, "commit_sha": "not-a-valid-sha"}),
+    )
+
+    # 3. JSON com commit_sha de outro commit
+    mismatched_dir = tmp_path / "adv_mismatched_dir"
+    mismatched_dir.mkdir(parents=True, exist_ok=True)
+    mismatched_file = mismatched_dir / "adversarial_coverage_report.json"
+    write_atomic_replace(
+        str(mismatched_file),
+        canonical_bytes(mismatched_report.to_dict()),
+    )
+    write_v0617_sha256_manifest(str(mismatched_dir))
+
+    # 4. JSON válido com commit_sha aderente ao --commit-sha da CLI
+    matching_dir = tmp_path / "adv_matching_dir"
+    matching_dir.mkdir(parents=True, exist_ok=True)
+    matching_file = matching_dir / "adversarial_coverage_report.json"
+    write_atomic_replace(
+        str(matching_file),
+        canonical_bytes(matching_report.to_dict()),
+    )
+    write_v0617_sha256_manifest(str(matching_dir))
+
+    def _forbid_g11_conversion(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError(
+            "_adversarial_report_to_g11_evidence não deve ser chamado quando commit_sha está ausente ou diverge"
+        )
+
+    def _forbid_matrix_eval(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError(
+            "evaluate_homologation_matrix não deve ser chamado quando commit_sha está ausente ou diverge"
+        )
+
+    monkeypatch.setattr(hom_mod, "_adversarial_report_to_g11_evidence", _forbid_g11_conversion)
+    monkeypatch.setattr(hom_mod, "evaluate_homologation_matrix", _forbid_matrix_eval)
+
+    # 1a. Sem commit_sha via --artifacts-dir falha fechado antes de _adversarial_report_to_g11_evidence()
+    out_commitless_dir = tmp_path / "out_commitless_dir"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(commitless_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_commitless_dir),
+            ]
+        )
+    assert not (out_commitless_dir / "homologation_matrix_report.json").exists()
+
+    # 1b. Sem commit_sha via --adversarial-coverage falha fechado
+    out_commitless_flag = tmp_path / "out_commitless_flag"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_ADVERSARIAL_COMMIT_SHA_MISSING):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(commitless_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_commitless_flag),
+            ]
+        )
+    assert not (out_commitless_flag / "homologation_matrix_report.json").exists()
+
+    # 2. commit_sha malformado via --adversarial-coverage falha fechado
+    out_invalid_flag = tmp_path / "out_invalid_flag"
+    with pytest.raises(IntegrityError, match="INVALID_ADVERSARIAL_COMMIT_SHA"):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(invalid_sha_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_invalid_flag),
+            ]
+        )
+    assert not (out_invalid_flag / "homologation_matrix_report.json").exists()
+
+    # 3a. commit_sha divergente via --artifacts-dir falha fechado
+    out_mismatch_dir = tmp_path / "out_mismatch_dir"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(mismatched_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_mismatch_dir),
+            ]
+        )
+    assert not (out_mismatch_dir / "homologation_matrix_report.json").exists()
+
+    # 3b. commit_sha divergente via --adversarial-coverage falha fechado
+    out_mismatch_flag = tmp_path / "out_mismatch_flag"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(mismatched_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_mismatch_flag),
+            ]
+        )
+    assert not (out_mismatch_flag / "homologation_matrix_report.json").exists()
+
+    # 4. Controle positivo: commit_sha aderente passa via --artifacts-dir e --adversarial-coverage
+    monkeypatch.undo()
+    out_ok_dir = tmp_path / "out_ok_dir"
+    rc_dir = hom_mod.main(
+        [
+            "--artifacts-dir",
+            str(matching_dir),
+            "--commit-sha",
+            _COMMIT_SHA,
+            "--output-dir",
+            str(out_ok_dir),
+        ]
+    )
+    assert rc_dir == 0
+    assert (out_ok_dir / "homologation_matrix_report.json").is_file()
+
+    out_ok_flag = tmp_path / "out_ok_flag"
+    rc_flag = hom_mod.main(
+        [
+            "--adversarial-coverage",
+            str(matching_file),
+            "--commit-sha",
+            _COMMIT_SHA,
+            "--output-dir",
+            str(out_ok_flag),
+        ]
+    )
+    assert rc_flag == 0
+    assert (out_ok_flag / "homologation_matrix_report.json").is_file()

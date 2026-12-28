@@ -4,10 +4,12 @@ import { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { isCompleteE02Report } from '@/lib/e02-report.mjs';
 import type { E02Result } from '@/lib/e02.mjs';
+import { Notice } from './ui';
 
-export function E02ResultDialog({ result, engine, isDemo, close, download, restoreFocus }: {
+export function E02ResultDialog({ result, engine, isDemo, close, download, restoreFocus, exportError }: {
   restoreFocus: HTMLElement | null;
   result: E02Result; engine: string; isDemo: boolean; close: () => void; download: () => void;
+  exportError?: string;
 }) {
   const verified = result.checks ? isCompleteE02Report(result) : result.outcome === 'VERIFIED';
   const dialog = useRef<HTMLDialogElement>(null);
@@ -48,6 +50,7 @@ export function E02ResultDialog({ result, engine, isDemo, close, download, resto
       <pre>{JSON.stringify(result.proof_details ?? { aviso: 'Detalhes indisponíveis neste motor.' }, null, 2)}</pre>
       <details><summary>Laudo JSON completo</summary><pre>{JSON.stringify({ engine, ...result }, null, 2)}</pre></details>
     </section>
+    {exportError ? <div role="alert"><Notice error>{exportError}</Notice></div> : null}
     <footer><button type="button" className="button secondary" onClick={download}>Baixar laudo JSON</button><button type="button" className="button" onClick={close}>Concluir</button></footer>
   </dialog>;
 }
