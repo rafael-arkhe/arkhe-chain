@@ -53,9 +53,17 @@ _FEATURE_MAX = np.pi / 2.0  # mapeia embeddings para (-π/2, π/2)
 
 
 def _wrap_transform(emb: np.ndarray, *, scale: float | None = None) -> np.ndarray:
-    """Leva coordenadas PCA para a faixa de fase dos feature maps."""
-    _ = scale
-    mx = np.max(np.abs(emb)) + 1e-9
+    """Leva coordenadas PCA para a faixa de fase dos feature maps.
+
+    Quando ``scale`` é fornecido (congelado no ``fit()``), aplica escala fixa
+    independente do lote de inferência.
+    """
+    if scale is None:
+        mx = float(np.max(np.abs(emb))) + 1e-9
+    else:
+        mx = float(scale)
+        if not np.isfinite(mx) or mx <= 0.0:
+            raise ValueError(f"scale deve ser finito e positivo, recebeu {scale!r}")
     return emb * (_FEATURE_MAX / mx)
 
 
@@ -71,7 +79,7 @@ class QuantumKernel:
     def __init__(self, n_qubits: int = 8, reps: int = 2, seed: int = 0):
         if not QISKIT_AVAILABLE:
             raise ImportError("qiskit necessário. `pip install 'arkhe-rf[quantum]'`")
-        np.random.seed(seed)
+        self.seed = int(seed)
         self.n_qubits = int(n_qubits)
         self.reps = int(reps)
         # API funcional Qiskit 2.x (a classe ZZFeatureMap é deprecada).
@@ -125,7 +133,6 @@ class QuantumSVMPipeline:
         seed: int = 0,
         svc_c: float = 1.0,
     ):
-        np.random.seed(seed)
         self.kernel_obj = QuantumKernel(n_qubits=n_qubits, reps=reps, seed=seed)
         self.embed_dim = int(n_qubits)
         self.scaler = StandardScaler()
@@ -135,22 +142,27 @@ class QuantumSVMPipeline:
         self.train_emb_: np.ndarray | None = None
 
     def _embed(self, X: np.ndarray) -> np.ndarray:
+        if self.embed_scale_ is None:
+            raise RuntimeError("chame .fit() antes de _embed()")
         z = self.scaler.transform(X)
         p = self.pca.transform(z)
-        return _wrap_transform(p)
+        return _wrap_transform(p, scale=self.embed_scale_)
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> QuantumSVMPipeline:
         X = np.atleast_2d(np.asarray(X, dtype=float))
         self.scaler.fit(X)
-        self.pca.fit(self.scaler.transform(X))
-        emb = self._embed(X)
+        z_train = self.scaler.transform(X)
+        self.pca.fit(z_train)
+        p_train = self.pca.transform(z_train)
+        self.embed_scale_ = float(np.max(np.abs(p_train))) + 1e-9
+        emb = _wrap_transform(p_train, scale=self.embed_scale_)
         self.train_emb_ = emb
         K = self.kernel_obj.kernel(emb)
         self.svc.fit(K, np.asarray(y))
         return self
 
     def predict(self, X: np.ndarray) -> np.ndarray:
-        if self.train_emb_ is None:
+        if self.train_emb_ is None or self.embed_scale_ is None:
             raise RuntimeError("chame .fit() antes de predict()")
         emb = self._embed(np.atleast_2d(X))
         K_test = np.array([self.kernel_obj.kernel_row(row, self.train_emb_) for row in emb])
@@ -188,13 +200,13 @@ class VQClassifier:
     def __init__(self, n_qubits: int = 4, reps: int = 1, seed: int = 0):
         if not QISKIT_AVAILABLE:
             raise ImportError("qiskit necessário. `pip install 'arkhe-rf[quantum]'`")
-        np.random.seed(seed)
+        self._rng = np.random.default_rng(seed)
         self.n_qubits = int(n_qubits)
         self.feature_map = zz_feature_map(feature_dimension=self.n_qubits, reps=1)
         self._data_params = list(self.feature_map.parameters)
         self.ansatz = real_amplitudes(self.n_qubits, reps=int(reps))
         self._theta_params = list(self.ansatz.parameters)
-        self.theta_ = np.random.uniform(-np.pi, np.pi, len(self._theta_params))
+        self.theta_ = self._rng.uniform(-np.pi, np.pi, len(self._theta_params))
         self.fitted_ = False
 
     def _state(self, x: np.ndarray, theta: np.ndarray) -> Statevector:
