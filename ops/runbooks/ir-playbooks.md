@@ -97,7 +97,7 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
   1. Identifique o caminho modificado (`fd.name` sob `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/usr/local/sbin`) e o processo autor (`proc.name`, `proc.cmdline`).
   2. Verifique se o container violou a política de `readOnlyRootFilesystem: true`.
 - **2. Contenção / Quarentena:**
-  1. Isole o pod imediatamente com NetworkPolicy *deny-all* e marque o nó com `cordon` caso haja suspeita de escape de container ou montagem `hostPath`.
+  1. Isole o pod imediatamente com NetworkPolicy *deny-all* e, caso haja suspeita de escape de container ou montagem `hostPath`, execute isolamento de host (*Endpoint Isolation*): aplique `kubectl cordon <node>`, taint `arkhe.io/host-quarantine=true:NoSchedule` e a `CiliumClusterwideNetworkPolicy` `host-quarantine-<node>` (`ingress: []`, egress restrito a `kube-apiserver` e coleta forense).
 - **3. Coleta Forense:**
   1. Preserve o diff do filesystem do container (camada overlay), o digest da imagem original e os eventos Falco completos.
   2. Calcule o hash SHA-256 do binário alterado para varredura em outros nós/containers.
@@ -142,7 +142,7 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
   1. Verifique no evento Falco se o disparo veio de binário privilegiado (`sudo`, `su`, `doas`, `nsenter`, `chroot`) ou syscall de elevação para UID `0` (`setuid`/`setgid`/`setresuid`/`setresgid`).
   2. Audite o `securityContext` do pod (`allowPrivilegeEscalation`, `privileged`, `capabilities`).
 - **2. Contenção / Quarentena:**
-  1. Isole o pod com NetworkPolicy *deny-all* e aplique `kubectl cordon` no nó hospedeiro imediatamente para prevenir movimentação lateral no host.
+  1. Isole o pod com NetworkPolicy *deny-all* e execute isolamento de host (*Endpoint Isolation*) no nó hospedeiro imediatamente: `kubectl cordon <node>`, taint `arkhe.io/host-quarantine=true:NoSchedule` e `CiliumClusterwideNetworkPolicy` `host-quarantine-<node>` (`ingress: []`, egress restrito ao plano de controle `kube-apiserver` e coleta forense) para prevenir movimentação lateral no host.
 - **3. Coleta Forense:**
   1. Capture logs do kernel (`dmesg` / `auditd` do nó), eventos Falco, árvore de processos do pod e manifesto completo do pod/nó antes de drenar.
 - **4. Erradicação / Rotação:**
@@ -164,7 +164,7 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
   2. Inspecione o status dos pods do DaemonSet `falco` e `falco-exporter`, bem como logs do Prometheus (`ops/prometheus/prometheus.yml`).
 - **2. Contenção / Quarentena:**
   1. Enquanto a detecção Falco estiver cega (`telemetry-blindspot`), suspenda promoções/deploys não emergenciais e monitore logs de auditoria da API Kubernetes e fluxo de rede diretamente.
-  2. Se houver indício de encerramento malicioso do agente Falco em um nó específico, aplique `cordon` no nó e acione investigação SEV-1 de comprometimento de host.
+  2. Se houver indício de encerramento malicioso do agente Falco em um nó específico, aplique `kubectl cordon <node>`, taint `arkhe.io/host-quarantine=true:NoSchedule` e a `CiliumClusterwideNetworkPolicy` `host-quarantine-<node>` preservando `kube-apiserver` e coleta forense, acionando investigação SEV-1 de comprometimento de host.
 - **3. Coleta Forense:**
   1. Capture eventos Kubernetes do DaemonSet `falco-exporter`, logs anteriores (`kubectl logs --previous`) e auditoria de mutações em DaemonSets/ConfigMaps/NetworkPolicies no namespace de segurança.
 - **4. Erradicação / Rotação:**

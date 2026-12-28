@@ -1586,6 +1586,32 @@ resource "azurerm_network_security_group" "unsafe" {
     def test_soc_manifest_audit_rejects_unknown_keys_and_duplicate_anchors(self) -> None:
         test_soc_manifest_audit_rejects_unknown_keys_and_duplicate_anchors()
 
+    def test_host_isolation_audit_detects_missing_ccnp_control_plane_preservation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="arkhe-soc-host-iso-") as tmp:
+            tmp_root = Path(tmp)
+            _copy_tree(
+                ROOT / "ops/multicloud/charts/arkhe-service",
+                tmp_root / "ops/multicloud/charts/arkhe-service",
+            )
+            _copy_tree(ROOT / "ops/multicloud/scripts", tmp_root / "ops/multicloud/scripts")
+            _copy_tree(ROOT / "ops/runbooks", tmp_root / "ops/runbooks")
+
+            self.assertEqual(soc.audit_host_isolation_contract(tmp_root, base=tmp_root), [])
+
+            cilium_tpl = (
+                tmp_root
+                / "ops/multicloud/charts/arkhe-service/templates/cilium-network-policy.yaml"
+            )
+            cilium_tpl.write_text(
+                cilium_tpl.read_text(encoding="utf-8").replace("kube-apiserver", "removed-cp"),
+                encoding="utf-8",
+            )
+            findings = soc.audit_host_isolation_contract(tmp_root, base=tmp_root)
+            self.assertTrue(
+                any(f.code == "HOST_ISOLATION_CCNP_TEMPLATE_INCOMPLETE" for f in findings),
+                f"Esperado HOST_ISOLATION_CCNP_TEMPLATE_INCOMPLETE ao remover kube-apiserver: {findings}",
+            )
+
 
 def test_soc_auditor_rejects_duplicate_yaml_keys_in_rules() -> None:
     """Auditor SOC falha em modo fail-closed ao detectar chave YAML duplicada em regras Falco/Prometheus."""

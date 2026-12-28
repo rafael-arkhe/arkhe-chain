@@ -3984,7 +3984,10 @@ class InfraManifestTests(unittest.TestCase):
                 for api_version, kind in resource_pair_re.findall(text):
                     emitted_pairs.add((_api_group(api_version), kind))
 
-        cluster_scoped_kinds = {("policy.sigstore.dev", "ClusterImagePolicy")}
+        cluster_scoped_kinds = {
+            ("policy.sigstore.dev", "ClusterImagePolicy"),
+            ("cilium.io", "CiliumClusterwideNetworkPolicy"),
+        }
         expected_cluster = emitted_pairs & cluster_scoped_kinds
         expected_namespaced = emitted_pairs - cluster_scoped_kinds
 
