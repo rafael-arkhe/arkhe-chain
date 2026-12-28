@@ -13,7 +13,8 @@ use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::fs;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -211,14 +212,117 @@ fn decode_mldsa65_pubkey_hex(
     Ok(MlDsa65PublicKey { key_bytes: bytes })
 }
 
+fn read_bootstrap_json_file(path: &Path) -> Result<String, BootstrapConfigError> {
+    #[cfg(not(unix))]
+    {
+        let sym_meta =
+            std::fs::symlink_metadata(path).map_err(|source| BootstrapConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(BootstrapConfigError::Io {
+                path: path.to_path_buf(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "manifesto de bootstrap '{}' não pode ser symlink (fail-closed)",
+                        path.display()
+                    ),
+                ),
+            });
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let file = opts.open(path).map_err(|source| {
+        #[cfg(unix)]
+        let source = if source.raw_os_error() == Some(libc::ELOOP) {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "manifesto de bootstrap '{}' é um link simbólico (symlink) rejeitado por O_NOFOLLOW",
+                    path.display()
+                ),
+            )
+        } else {
+            source
+        };
+        BootstrapConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+
+    let meta = file.metadata().map_err(|source| BootstrapConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(BootstrapConfigError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "manifesto de bootstrap '{}' deve ser um arquivo regular (fail-closed)",
+                    path.display()
+                ),
+            ),
+        });
+    }
+    if meta.len() > MAX_BOOTSTRAP_CONFIG_BYTES as u64 {
+        return Err(BootstrapConfigError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "manifesto de bootstrap '{}' excede o limite máximo de {MAX_BOOTSTRAP_CONFIG_BYTES} bytes",
+                    path.display()
+                ),
+            ),
+        });
+    }
+
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(MAX_BOOTSTRAP_CONFIG_BYTES);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(MAX_BOOTSTRAP_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| BootstrapConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() > MAX_BOOTSTRAP_CONFIG_BYTES {
+        return Err(BootstrapConfigError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "manifesto de bootstrap '{}' excede o limite máximo de {MAX_BOOTSTRAP_CONFIG_BYTES} bytes",
+                    path.display()
+                ),
+            ),
+        });
+    }
+
+    String::from_utf8(bytes).map_err(|err| BootstrapConfigError::Io {
+        path: path.to_path_buf(),
+        source: io::Error::new(io::ErrorKind::InvalidData, err),
+    })
+}
+
 impl HyperspaceBootstrapConfig {
     /// Lê e valida um manifesto de bootstrap JSON a partir de `path` (comportamento fail-closed).
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, BootstrapConfigError> {
-        let path_ref = path.as_ref();
-        let content = fs::read_to_string(path_ref).map_err(|source| BootstrapConfigError::Io {
-            path: path_ref.to_path_buf(),
-            source,
-        })?;
+        let content = read_bootstrap_json_file(path.as_ref())?;
         Self::from_json_str(&content)
     }
 
@@ -356,11 +460,7 @@ pub struct CommitteeManifest {
 impl CommitteeManifest {
     /// Lê e valida um manifesto JSON de comitê Mysticeti a partir de `path` (comportamento fail-closed).
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, BootstrapConfigError> {
-        let path_ref = path.as_ref();
-        let content = fs::read_to_string(path_ref).map_err(|source| BootstrapConfigError::Io {
-            path: path_ref.to_path_buf(),
-            source,
-        })?;
+        let content = read_bootstrap_json_file(path.as_ref())?;
         Self::from_json_str(&content)
     }
 

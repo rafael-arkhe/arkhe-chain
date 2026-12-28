@@ -6,7 +6,7 @@
 //! e `BoundedWorkerPool`.
 
 use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ use libp2p_swarm::{self as swarm, NetworkBehaviour, StreamProtocol, Swarm, Swarm
 use libp2p_tcp as tcp;
 use libp2p_yamux as yamux;
 use tokio::sync::{mpsc, oneshot};
+use zeroize::Zeroizing;
 
 use crate::health::OmniNodeHealthMonitor;
 use crate::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer, MAX_REQUEST_BYTES};
@@ -95,18 +96,55 @@ fn build_tcp_swarm<B: NetworkBehaviour>(
     Ok(Swarm::new(transport, behaviour, peer_id, config))
 }
 
-fn verify_keyfile_permissions(path: &Path) -> io::Result<()> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "arquivo de identidade '{}' não pode ser symlink (fail-closed)",
-                path.display()
-            ),
-        ));
+/// Carrega uma identidade `libp2p` persistente codificada em protobuf a partir de `path`.
+///
+/// # Contrato de Custódia (fail-closed)
+/// - Abre `path` em descritor único sem seguir *symlinks* (`O_NOFOLLOW | O_NONBLOCK` em Unix),
+///   mapeando `ELOOP` para `io::ErrorKind::InvalidInput`.
+/// - Valida via `fstat` (`file.metadata()`) que o descritor aberto é um arquivo regular
+///   (`io::ErrorKind::InvalidInput`) e, em sistemas Unix, que nenhum bit de grupo ou outros
+///   esteja ativo (`mode & 0o077 == 0`, típico `0600`; caso contrário `io::ErrorKind::PermissionDenied`).
+/// - Impõe o teto [`MAX_LIBP2P_KEYFILE_BYTES`] via `fstat` e leitura limitada com
+///   `file.take(MAX_LIBP2P_KEYFILE_BYTES + 1)` em buffer [`Zeroizing<Vec<u8>>`].
+pub fn load_persistent_keypair(path: &Path) -> io::Result<Keypair> {
+    #[cfg(not(unix))]
+    {
+        let sym_meta = std::fs::symlink_metadata(path)?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "arquivo de identidade '{}' não pode ser symlink (fail-closed)",
+                    path.display()
+                ),
+            ));
+        }
     }
-    if !meta.file_type().is_file() {
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let file = opts.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "arquivo de identidade '{}' não pode ser symlink (fail-closed, O_NOFOLLOW)",
+                    path.display()
+                ),
+            );
+        }
+        err
+    })?;
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -130,20 +168,32 @@ fn verify_keyfile_permissions(path: &Path) -> io::Result<()> {
             ));
         }
     }
-    Ok(())
-}
+    if meta.len() > MAX_LIBP2P_KEYFILE_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "arquivo de identidade '{}' excede o limite máximo de {MAX_LIBP2P_KEYFILE_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
 
-/// Carrega uma identidade `libp2p` persistente codificada em protobuf a partir de `path`.
-///
-/// # Contrato de Custódia (fail-closed)
-/// - Inspeciona `path` via `symlink_metadata` e rejeita *symlinks* ou entradas que não sejam
-///   arquivos regulares (`io::ErrorKind::InvalidInput`).
-/// - Em sistemas Unix, exige que nenhum bit de grupo ou outros esteja ativo
-///   (`mode & 0o077 == 0`, típico `0600`); caso contrário, falha fechado com
-///   `io::ErrorKind::PermissionDenied`.
-pub fn load_persistent_keypair(path: &Path) -> io::Result<Keypair> {
-    verify_keyfile_permissions(path)?;
-    let bytes = std::fs::read(path)?;
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(MAX_LIBP2P_KEYFILE_BYTES);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(cap));
+    file.take(MAX_LIBP2P_KEYFILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_LIBP2P_KEYFILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "arquivo de identidade '{}' excede o limite máximo de {MAX_LIBP2P_KEYFILE_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+
     Keypair::from_protobuf_encoding(&bytes)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
 }
@@ -171,9 +221,11 @@ pub fn load_or_create_persistent_keypair(path: &Path) -> io::Result<Keypair> {
         }
     }
     let keypair = Keypair::generate_ed25519();
-    let encoded = keypair
-        .to_protobuf_encoding()
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    let encoded = Zeroizing::new(
+        keypair
+            .to_protobuf_encoding()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?,
+    );
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);

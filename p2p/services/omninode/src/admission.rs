@@ -2,6 +2,8 @@
 //! (`arkhe-openclaw`) e [`ValidatorRegistry`] (`arkhe-consensus-core`).
 
 use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -90,6 +92,10 @@ pub enum AdmissionLoadError {
 
 /// Carrega e valida criptograficamente um snapshot anti-Sybil a partir de `path`.
 ///
+/// Abre o arquivo em descritor único sem seguir links simbólicos (`O_NOFOLLOW` + `O_NONBLOCK`
+/// em Unix), valida `is_file()` e o teto [`MAX_ADMISSION_SNAPSHOT_BYTES`] via `fstat` e lê de
+/// forma limitada com `Read::take(MAX_ADMISSION_SNAPSHOT_BYTES + 1)`.
+///
 /// Verifica a integridade interna do [`ReputationStateSnapshot`] e, quando informado,
 /// valida a pinagem de `reputation_state_root` contra `expected_root` e contra
 /// `AdmissionSnapshotFile::expected_reputation_state_root`.
@@ -97,20 +103,93 @@ pub fn load_admission_snapshot_from_path(
     path: &Path,
     expected_root: Option<Digest32>,
 ) -> Result<(StakeAdmissionConfig, ReputationStakeSnapshot), AdmissionLoadError> {
-    let metadata = std::fs::metadata(path).map_err(|source| AdmissionLoadError::Io {
+    #[cfg(not(unix))]
+    {
+        let sym_meta =
+            std::fs::symlink_metadata(path).map_err(|source| AdmissionLoadError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(AdmissionLoadError::Io {
+                path: path.to_path_buf(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "arquivo de snapshot '{}' não pode ser symlink (fail-closed)",
+                        path.display()
+                    ),
+                ),
+            });
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let file = opts.open(path).map_err(|source| {
+        #[cfg(unix)]
+        let source = if source.raw_os_error() == Some(libc::ELOOP) {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "arquivo de snapshot '{}' é um link simbólico (symlink) rejeitado por O_NOFOLLOW",
+                    path.display()
+                ),
+            )
+        } else {
+            source
+        };
+        AdmissionLoadError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+
+    let metadata = file.metadata().map_err(|source| AdmissionLoadError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    if metadata.len() as usize > MAX_ADMISSION_SNAPSHOT_BYTES {
+    if !metadata.is_file() {
+        return Err(AdmissionLoadError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "arquivo de snapshot '{}' deve ser um arquivo regular (fail-closed)",
+                    path.display()
+                ),
+            ),
+        });
+    }
+    if metadata.len() > MAX_ADMISSION_SNAPSHOT_BYTES as u64 {
         return Err(AdmissionLoadError::Decode(format!(
             "arquivo de snapshot '{}' excede o limite máximo de {MAX_ADMISSION_SNAPSHOT_BYTES} bytes",
             path.display()
         )));
     }
-    let bytes = std::fs::read(path).map_err(|source| AdmissionLoadError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+
+    let cap = usize::try_from(metadata.len())
+        .unwrap_or(0)
+        .min(MAX_ADMISSION_SNAPSHOT_BYTES);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(MAX_ADMISSION_SNAPSHOT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| AdmissionLoadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() > MAX_ADMISSION_SNAPSHOT_BYTES {
+        return Err(AdmissionLoadError::Decode(format!(
+            "arquivo de snapshot '{}' excede o limite máximo de {MAX_ADMISSION_SNAPSHOT_BYTES} bytes",
+            path.display()
+        )));
+    }
     let file = AdmissionSnapshotFile::from_bytes(&bytes)?;
 
     file.reputation_snapshot

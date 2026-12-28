@@ -6186,6 +6186,7 @@ dependencies = [
  "async-trait",
  "ed25519-dalek",
  "hex",
+ "libc",
  "opentelemetry",
  "rand 0.8.8",
  "rusqlite",
@@ -8064,6 +8065,7 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "hex",
+ "libc",
  "libp2p-connection-limits",
  "libp2p-core",
  "libp2p-identity",
@@ -8080,6 +8082,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
