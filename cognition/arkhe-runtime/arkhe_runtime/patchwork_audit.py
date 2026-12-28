@@ -1518,6 +1518,18 @@ def derive_required_test_ids_by_item() -> Mapping[str, tuple[str, ...]]:
     )
 
 
+_JUNIT_NONZERO_FORBIDDEN_ATTRS: tuple[str, ...] = (
+    "failures",
+    "errors",
+    "skipped",
+    "disabled",
+)
+_JUNIT_FAILURE_CHILD_TAGS: frozenset[str] = frozenset({"failure", "error", "skipped"})
+_JUNIT_ALLOWED_TESTCASE_STATUSES: frozenset[str] = frozenset(
+    {"passed", "pass", "ok", "run", "completed", "success"}
+)
+
+
 def _xml_local_tag(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
@@ -1538,6 +1550,30 @@ def _parse_non_negative_junit_int(raw: str | None, *, attr_name: str, suite_name
             reason="invalid_junit_xml",
         )
     return value
+
+
+def _validate_junit_tree_invariants(
+    root: ET.Element,
+    *,
+    junit_xml_path: Path,
+    suite_name: str,
+) -> tuple[tuple[str, str, str], ...]:
+    """Valida invariantes estruturais fail-closed da árvore JUnit XML em O(E) tempo e O(T) espaço.
+
+    Contrato:
+    1. Rejeita raiz diferente de `<testsuites>` ou `<testsuite>`.
+    2. Rejeita contadores positivos de `failures`, `errors`, `skipped` ou `disabled` em
+       `<testsuites>` e `<testsuite>`.
+    3. Rejeita qualquer elemento `<failure>`, `<error>` ou `<skipped>` em qualquer nível
+       da árvore (`<testsuites>`, `<testsuite>`, `<testcase>` ou descendentes).
+    4. Rejeita divergência de contagem/truncamento (`tests != len(testcases)` na subárvore)
+       e suítes vazias (`tests=0`, ausência de `<testsuite>` ou ausência de `<testcase>`).
+    5. Valida atributos `status` e `result` em `<testcase>` contra a allowlist estrita
+       `_JUNIT_ALLOWED_TESTCASE_STATUSES` e exige atributo `name` não vazio.
+    """
+    raise NotImplementedError(
+        "_validate_junit_tree_invariants ainda não implementado (contrato declarado no commit 1)"
+    )
 
 
 def _parse_junit_xml_passing_testcases(
