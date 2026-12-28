@@ -2,20 +2,22 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_afir::verifier::{
-    AfirReplayGuard, AfirReplaySnapshot, AfirVerifier, ReplayPolicy,
+    AfirReplayGuard, AfirReplayRecordDelta, AfirReplaySnapshot, AfirVerifier, ReplayPolicy,
     VerificationError as AfirVerificationError,
 };
 use arkhe_afir::AfirReceipt;
 use arkhe_core::Digest32;
 use arkhe_crypto::MlDsa65PublicKey;
 use arkhe_spice::{
-    InferenceChain, InferenceChainError, TeeQuote, TeeQuoteVerifier, TeeVerificationError,
-    TeeVerifierBackend, VerifiedTeeAttestation, ZkmlError, ZkmlProof, ZkmlVerifier,
+    InferenceChain, InferenceChainError, InferenceStepNode, TeeQuote, TeeQuoteVerifier,
+    TeeVerificationError, TeeVerifierBackend, VerifiedTeeAttestation, ZkmlError, ZkmlProof,
+    ZkmlVerifier,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProvenanceRoute {
     /// Default path: Post-quantum ML-DSA-65, TEE-free, ~0.785ms overhead
     AfirDefault,
@@ -29,6 +31,7 @@ pub enum ProvenanceRoute {
 
 /// Typed attestation proof submitted to [`SemanticInferenceRouter::route_inference`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum AttestationProof {
     Afir(AfirReceipt),
     Tee(TeeQuote),
@@ -41,6 +44,7 @@ pub enum AttestationProof {
 
 /// Verified proof artifact attached to [`RoutedInferenceEnvelope`] for downstream audit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum VerifiedProofArtifact {
     Afir(AfirReceipt),
     Tee(Box<VerifiedTeeAttestation>),
@@ -72,12 +76,17 @@ impl VerifiedProofArtifact {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoutedInferenceEnvelope {
     pub route: ProvenanceRoute,
     pub session_id: String,
     pub inference_root: Digest32,
     pub proof: VerifiedProofArtifact,
 }
+
+/// Limite padrão fail-closed de passos persistidos na `InferenceChain` enquanto o schema
+/// SQLite WAL reescreve o blob completo em `omninode_router_state` (`O(min(N, MAX) + S)`).
+pub const MAX_PERSISTED_CHAIN_STEPS: usize = 16_384;
 
 /// Fail-closed errors returned when proof verification or binding checks fail.
 #[derive(Debug, Error)]
@@ -107,13 +116,20 @@ pub enum RoutingError {
         actual_chain_len: usize,
     },
 
+    #[error("Capacidade máxima da InferenceChain persistida excedida (fail-closed): teto de {max_steps} passos")]
+    ChainCapacityExceeded { max_steps: usize },
+
     #[error("Estado persistido da InferenceChain corrompido ou adulterado: {0}")]
     CorruptedPersistedChain(#[from] InferenceChainError),
+
+    #[error("Falha fail-closed ao reverter delta em memória do roteador: {reason}")]
+    RollbackFailed { reason: String },
 }
 
 /// Estado persistível do [`SemanticInferenceRouter`] combinando os passos da `InferenceChain`
 /// e o instantâneo de nonces vistos do [`AfirReplayGuard`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouterPersistedState {
     pub chain: InferenceChain,
     pub replay_snapshot: AfirReplaySnapshot,
@@ -139,6 +155,29 @@ impl PreparedVerification {
     /// Retorna a raiz candidata `inference_root` calculada no momento da preparação.
     pub fn candidate_root(&self) -> Digest32 {
         self.candidate_root
+    }
+}
+
+/// Delta incremental capturado por [`SemanticInferenceRouter::commit_verified_delta`]
+/// para persistência append-only `O(1)` e rollback `O(log N)` em caso de falha de disco.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouterCommitDelta {
+    step: InferenceStepNode,
+    previous_frontier: Vec<Option<Digest32>>,
+    replay_delta: Option<AfirReplayRecordDelta>,
+}
+
+impl RouterCommitDelta {
+    /// Retorna o passo recém-inserido na `InferenceChain`.
+    pub fn step(&self) -> &InferenceStepNode {
+        &self.step
+    }
+
+    /// Retorna `(session_id, nonce)` registrado no `AfirReplayGuard`, quando aplicável.
+    pub fn replay_nonce(&self) -> Option<(&str, [u8; 16])> {
+        self.replay_delta
+            .as_ref()
+            .map(|d| (d.session_id.as_str(), d.nonce))
     }
 }
 
@@ -178,6 +217,7 @@ pub struct SemanticInferenceRouter {
     zkml_verifier: Arc<ZkmlVerifier>,
     trusted_afir_keys: Arc<[MlDsa65PublicKey]>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    max_chain_steps: usize,
     state: RwLock<RouterState>,
 }
 
@@ -214,6 +254,7 @@ impl SemanticInferenceRouter {
             zkml_verifier: Arc::new(ZkmlVerifier::new()),
             trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
+            max_chain_steps: MAX_PERSISTED_CHAIN_STEPS,
             state: Self::new_state(),
         }
     }
@@ -231,6 +272,7 @@ impl SemanticInferenceRouter {
             zkml_verifier: Arc::new(arkhe_spice_halo2::halo2_zkml_verifier(srs, registry)?),
             trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
+            max_chain_steps: MAX_PERSISTED_CHAIN_STEPS,
             state: Self::new_state(),
         })
     }
@@ -247,6 +289,7 @@ impl SemanticInferenceRouter {
             zkml_verifier: Arc::new(ZkmlVerifier::risc0_stark(allowed_image_ids)),
             trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
+            max_chain_steps: MAX_PERSISTED_CHAIN_STEPS,
             state: Self::new_state(),
         }
     }
@@ -269,6 +312,7 @@ impl SemanticInferenceRouter {
             )?),
             trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
+            max_chain_steps: MAX_PERSISTED_CHAIN_STEPS,
             state: Self::new_state(),
         })
     }
@@ -278,6 +322,7 @@ impl SemanticInferenceRouter {
             zkml_verifier: Arc::new(zkml_verifier),
             trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
+            max_chain_steps: MAX_PERSISTED_CHAIN_STEPS,
             state: Self::new_state(),
         }
     }
@@ -291,8 +336,20 @@ impl SemanticInferenceRouter {
             zkml_verifier: Arc::new(zkml_verifier),
             trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
+            max_chain_steps: MAX_PERSISTED_CHAIN_STEPS,
             state: Self::new_state(),
         }
+    }
+
+    /// Configura o teto explícito fail-closed de passos aceitos na `InferenceChain`.
+    pub fn with_max_chain_steps(mut self, max_steps: usize) -> Self {
+        self.max_chain_steps = max_steps;
+        self
+    }
+
+    /// Retorna o teto explícito fail-closed de passos configurados para a `InferenceChain`.
+    pub fn max_chain_steps(&self) -> usize {
+        self.max_chain_steps
     }
 
     pub fn with_trusted_afir_keys(mut self, trusted_afir_keys: Vec<MlDsa65PublicKey>) -> Self {
@@ -374,8 +431,28 @@ impl SemanticInferenceRouter {
         output_digest: Digest32,
         verified: VerifiedInference,
     ) -> Result<RoutedInferenceEnvelope, RoutingError> {
+        self.commit_verified_delta(expected_chain_len, input_digest, output_digest, verified)
+            .map(|(envelope, _)| envelope)
+    }
+
+    /// Confirma atomicamente uma inferência verificada retornando o envelope e um
+    /// [`RouterCommitDelta`] (`O(log N)` de fronteira + `O(1)` de passo/nonce) para
+    /// persistência incremental e rollback fail-closed.
+    pub fn commit_verified_delta(
+        &self,
+        expected_chain_len: usize,
+        input_digest: Digest32,
+        output_digest: Digest32,
+        verified: VerifiedInference,
+    ) -> Result<(RoutedInferenceEnvelope, RouterCommitDelta), RoutingError> {
         let is_root_bound = verified.proof.is_root_bound();
         let mut state = self.write_state();
+
+        if state.chain.len() >= self.max_chain_steps {
+            return Err(RoutingError::ChainCapacityExceeded {
+                max_steps: self.max_chain_steps,
+            });
+        }
 
         if is_root_bound && state.chain.len() != expected_chain_len {
             return Err(RoutingError::StaleChainHead {
@@ -384,21 +461,71 @@ impl SemanticInferenceRouter {
             });
         }
 
+        let mut replay_delta = None;
         if let VerifiedProofArtifact::Afir(ref receipt) = verified.proof {
             if let Some(ref mut guard) = state.replay_guard {
                 let now_secs = (self.clock)();
-                guard.check_and_record(receipt, now_secs)?;
+                replay_delta = Some(guard.check_and_record_with_delta(receipt, now_secs)?);
             }
         }
 
+        let previous_frontier = state.chain.frontier_snapshot();
         let committed_root = state.chain.append_step(input_digest, output_digest);
+        let step = state
+            .chain
+            .steps()
+            .last()
+            .cloned()
+            .expect("InferenceChain acabou de receber um passo");
 
-        Ok(RoutedInferenceEnvelope {
-            route: verified.route,
-            session_id: verified.session_id,
-            inference_root: committed_root,
-            proof: verified.proof,
-        })
+        Ok((
+            RoutedInferenceEnvelope {
+                route: verified.route,
+                session_id: verified.session_id,
+                inference_root: committed_root,
+                proof: verified.proof,
+            },
+            RouterCommitDelta {
+                step,
+                previous_frontier,
+                replay_delta,
+            },
+        ))
+    }
+
+    /// Reverte em `O(log N)` o último passo e o nonce AFiR capturados por
+    /// [`Self::commit_verified_delta`] em modo fail-closed.
+    pub fn rollback_commit_delta(&self, delta: RouterCommitDelta) -> Result<(), RoutingError> {
+        let mut state = self.write_state();
+
+        if state.chain.steps().last() != Some(&delta.step) {
+            return Err(RoutingError::RollbackFailed {
+                reason: format!(
+                    "cauda da InferenceChain diverge do passo {} esperado no delta de rollback",
+                    delta.step.step_index()
+                ),
+            });
+        }
+
+        state
+            .chain
+            .pop_last_step_with_frontier(delta.previous_frontier)?;
+
+        if let Some(replay_delta) = delta.replay_delta {
+            let Some(ref mut guard) = state.replay_guard else {
+                return Err(RoutingError::RollbackFailed {
+                    reason: "AfirReplayGuard ausente durante reversão de nonce".to_string(),
+                });
+            };
+            if !guard.rollback_recorded_delta(replay_delta) {
+                return Err(RoutingError::RollbackFailed {
+                    reason: "janela de nonces do AfirReplayGuard divergiu durante rollback"
+                        .to_string(),
+                });
+            }
+        }
+
+        Ok(())
     }
 
     fn commit_verified_step(
@@ -411,6 +538,12 @@ impl SemanticInferenceRouter {
         verified_artifact: &VerifiedProofArtifact,
     ) -> Result<Digest32, RoutingError> {
         let mut state = self.write_state();
+
+        if state.chain.len() >= self.max_chain_steps {
+            return Err(RoutingError::ChainCapacityExceeded {
+                max_steps: self.max_chain_steps,
+            });
+        }
 
         if is_root_bound && state.chain.len() != expected_chain_len {
             return Err(RoutingError::StaleChainHead {
@@ -561,17 +694,18 @@ impl SemanticInferenceRouter {
     }
 
     pub fn current_inference_root(&self) -> Digest32 {
-        self.read_state().chain.compute_root()
+        self.read_state().chain.cached_root()
     }
 
     pub fn chain_len(&self) -> usize {
         self.read_state().chain.len()
     }
 
-    /// Captura atomicamente `(inference_root, chain_len)` sob a mesma trava compartilhada de leitura.
+    /// Captura atomicamente `(inference_root, chain_len)` sob a mesma trava compartilhada de leitura
+    /// em `O(log N)` tempo e `O(1)` espaço via fronteira incremental (`cached_root`).
     pub fn chain_snapshot(&self) -> (Digest32, usize) {
         let state = self.read_state();
-        (state.chain.compute_root(), state.chain.len())
+        (state.chain.cached_root(), state.chain.len())
     }
 
     /// Exporta atomicamente a `InferenceChain` e o instantâneo de nonces do `AfirReplayGuard`
@@ -602,9 +736,19 @@ impl SemanticInferenceRouter {
     }
 
     /// Substitui atomicamente `InferenceChain` e `AfirReplayGuard` por `state` em modo
-    /// fail-closed (validando `verify_steps_integrity()` antes de mutar o estado em memória).
-    pub fn replace_persisted_state(&self, state: RouterPersistedState) -> Result<(), RoutingError> {
+    /// fail-closed (validando capacidade `max_chain_steps` e `verify_steps_integrity()` antes de
+    /// mutar o estado em memória e reconstruindo a fronteira incremental para leituras `O(log N)`).
+    pub fn replace_persisted_state(
+        &self,
+        mut state: RouterPersistedState,
+    ) -> Result<(), RoutingError> {
+        if state.chain.len() > self.max_chain_steps {
+            return Err(RoutingError::ChainCapacityExceeded {
+                max_steps: self.max_chain_steps,
+            });
+        }
         state.chain.verify_steps_integrity()?;
+        state.chain.rebuild_frontier();
 
         let mut locked = self.write_state();
         locked.chain = state.chain;
@@ -2866,5 +3010,367 @@ mod tests {
             err,
             RoutingError::CorruptedPersistedChain(InferenceChainError::StepHashMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn router_envelopes_and_persisted_state_reject_unknown_fields() {
+        let root = arkhe_core::hash_blake3(b"f01-root");
+        let quote = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"f01-mr"),
+            report_data: root,
+            raw_quote: vec![0xAB; 16],
+        };
+        let zkml = ZkmlProof {
+            proof_system: arkhe_spice::HALO2_PROOF_SYSTEM.into(),
+            model_commitment: arkhe_core::hash_blake3(b"f01-model"),
+            proof_bytes: vec![0xCD; 8],
+        };
+        let verified_tee = VerifiedTeeAttestation {
+            vendor: INTEL_TDX_VENDOR.to_string(),
+            quote_version: 4,
+            report_kind: arkhe_tee::TdReportKind::Td10,
+            mr_td: arkhe_tee::Digest48::from([0xaa; 48]),
+            rtmrs: [arkhe_tee::Digest48::from([0x11; 48]); 4],
+            report_data: arkhe_tee::ReportData64::from(arkhe_tee::derive_report_data(
+                root.as_bytes(),
+            )),
+            tcb_status: "UpToDate".into(),
+            advisory_ids: vec![],
+            collateral_source: arkhe_tee::CollateralSource::LocalCache {
+                path: "test-cache".into(),
+            },
+            collateral_validity: arkhe_tee::CollateralValidity::Fresh,
+            degraded: false,
+            verified_at_unix_us: 1_770_000_000_000_000,
+            quote_digest: arkhe_core::hash_blake3(&quote.raw_quote),
+        };
+
+        // 1. ProvenanceRoute rejeita variante desconhecida
+        let route_err = serde_json::from_str::<ProvenanceRoute>("\"UnknownRoute\"")
+            .expect_err("ProvenanceRoute deve rejeitar variante desconhecida");
+        assert!(route_err.to_string().contains("unknown variant"));
+
+        // 2. AttestationProof::DualTeeZkml rejeita campo desconhecido
+        let mut proof_val = serde_json::to_value(AttestationProof::DualTeeZkml {
+            tee_quote: quote,
+            zkml_proof: zkml.clone(),
+        })
+        .expect("serializar AttestationProof");
+        proof_val["DualTeeZkml"]
+            .as_object_mut()
+            .expect("objeto DualTeeZkml")
+            .insert("rogue_field".into(), serde_json::json!(true));
+        let proof_err = serde_json::from_value::<AttestationProof>(proof_val)
+            .expect_err("AttestationProof deve rejeitar campo desconhecido");
+        assert!(proof_err.to_string().contains("unknown field"));
+
+        // 3. VerifiedProofArtifact::DualTeeZkml rejeita campo desconhecido
+        let verified_artifact = VerifiedProofArtifact::DualTeeZkml {
+            tee: Box::new(verified_tee),
+            zkml,
+        };
+        let mut artifact_val =
+            serde_json::to_value(&verified_artifact).expect("serializar VerifiedProofArtifact");
+        artifact_val["DualTeeZkml"]
+            .as_object_mut()
+            .expect("objeto DualTeeZkml")
+            .insert("rogue_field".into(), serde_json::json!(1));
+        let artifact_err = serde_json::from_value::<VerifiedProofArtifact>(artifact_val)
+            .expect_err("VerifiedProofArtifact deve rejeitar campo desconhecido");
+        assert!(artifact_err.to_string().contains("unknown field"));
+
+        // 4. RoutedInferenceEnvelope rejeita campo desconhecido no topo e no artefato aninhado
+        let envelope = RoutedInferenceEnvelope {
+            route: ProvenanceRoute::DualTeeZkml,
+            session_id: "sess-f01".into(),
+            inference_root: root,
+            proof: verified_artifact,
+        };
+        let mut env_val =
+            serde_json::to_value(&envelope).expect("serializar RoutedInferenceEnvelope");
+        env_val
+            .as_object_mut()
+            .expect("objeto envelope")
+            .insert("extra_envelope_field".into(), serde_json::json!("x"));
+        let env_err = serde_json::from_value::<RoutedInferenceEnvelope>(env_val)
+            .expect_err("RoutedInferenceEnvelope deve rejeitar campo desconhecido");
+        assert!(env_err.to_string().contains("unknown field"));
+
+        // 5. RouterPersistedState rejeita campo desconhecido no topo e em replay_snapshot
+        let persisted = RouterPersistedState::default();
+        let mut persisted_val =
+            serde_json::to_value(&persisted).expect("serializar RouterPersistedState");
+        persisted_val
+            .as_object_mut()
+            .expect("objeto RouterPersistedState")
+            .insert("unexpected_state_field".into(), serde_json::json!(42));
+        let persisted_err = serde_json::from_value::<RouterPersistedState>(persisted_val)
+            .expect_err("RouterPersistedState deve rejeitar campo desconhecido");
+        assert!(persisted_err.to_string().contains("unknown field"));
+
+        let mut nested_persisted_val =
+            serde_json::to_value(&persisted).expect("serializar RouterPersistedState");
+        nested_persisted_val["replay_snapshot"]
+            .as_object_mut()
+            .expect("objeto replay_snapshot")
+            .insert("rogue_snapshot_field".into(), serde_json::json!(true));
+        let nested_err = serde_json::from_value::<RouterPersistedState>(nested_persisted_val)
+            .expect_err("RouterPersistedState deve rejeitar campo desconhecido em replay_snapshot");
+        assert!(nested_err.to_string().contains("unknown field"));
+    }
+
+    #[tokio::test]
+    async fn commit_verified_with_delta_rollback_and_max_chain_steps_cap() {
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()])
+            .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_TS)
+            .with_max_chain_steps(2);
+        assert_eq!(router.max_chain_steps(), 2);
+        assert_eq!(
+            SemanticInferenceRouter::new().max_chain_steps(),
+            MAX_PERSISTED_CHAIN_STEPS
+        );
+
+        let in0 = arkhe_core::hash_blake3(b"cap-in-0");
+        let out0 = arkhe_core::hash_blake3(b"cap-out-0");
+        let prep0 = router.prepare_verification(in0, out0);
+        let receipt0 = signer
+            .issue_receipt(
+                "sess-delta",
+                1,
+                TEST_TS,
+                [0x11; 16],
+                "bafk2-delta-model",
+                in0,
+                out0,
+                prep0.candidate_root(),
+            )
+            .expect("recibo 0");
+        let verified0 = verify_prepared_async(
+            prep0,
+            "sess-delta",
+            in0,
+            out0,
+            AttestationProof::Afir(receipt0.clone()),
+        )
+        .await
+        .expect("verificação 0");
+
+        let (env0, delta0) = router
+            .commit_verified_delta(0, in0, out0, verified0)
+            .expect("commit 0 com delta");
+        assert_eq!(router.chain_snapshot(), (env0.inference_root, 1));
+
+        // Rollback por delta deve reverter passo, raiz e nonce AFiR sem erro.
+        router.rollback_commit_delta(delta0).expect("rollback 0");
+        assert_eq!(router.chain_snapshot(), (Digest32::ZERO, 0));
+        assert!(router
+            .export_persisted_state()
+            .replay_snapshot
+            .sessions
+            .is_empty());
+
+        // Mesmo recibo/nonce pode ser reenviado após rollback e deve efetivar.
+        let env0_retry = router
+            .route_inference("sess-delta", in0, out0, AttestationProof::Afir(receipt0))
+            .expect("reenvio após rollback deve suceder");
+        assert_eq!(env0_retry.inference_root, env0.inference_root);
+        assert_eq!(router.chain_snapshot(), (env0.inference_root, 1));
+
+        // Segundo passo atinge exatamente o teto (2).
+        let in1 = arkhe_core::hash_blake3(b"cap-in-1");
+        let out1 = arkhe_core::hash_blake3(b"cap-out-1");
+        let root1 = router.preview_next_root(in1, out1);
+        let receipt1 = signer
+            .issue_receipt(
+                "sess-delta",
+                2,
+                TEST_TS,
+                [0x22; 16],
+                "bafk2-delta-model",
+                in1,
+                out1,
+                root1,
+            )
+            .expect("recibo 1");
+        let env1 = router
+            .route_inference("sess-delta", in1, out1, AttestationProof::Afir(receipt1))
+            .expect("passo 2 no teto deve suceder");
+        assert_eq!(router.chain_snapshot(), (env1.inference_root, 2));
+
+        // Terceiro passo excede max_chain_steps e deve falhar fechado sem mutar cadeia nem replay_guard.
+        let in2 = arkhe_core::hash_blake3(b"cap-in-2");
+        let out2 = arkhe_core::hash_blake3(b"cap-out-2");
+        let root2 = router.preview_next_root(in2, out2);
+        let receipt2 = signer
+            .issue_receipt(
+                "sess-delta",
+                3,
+                TEST_TS,
+                [0x33; 16],
+                "bafk2-delta-model",
+                in2,
+                out2,
+                root2,
+            )
+            .expect("recibo 2");
+        let err = router
+            .route_inference("sess-delta", in2, out2, AttestationProof::Afir(receipt2))
+            .expect_err("passo acima do teto deve falhar fechado");
+        assert!(matches!(
+            err,
+            RoutingError::ChainCapacityExceeded { max_steps: 2 }
+        ));
+        assert_eq!(router.chain_snapshot(), (env1.inference_root, 2));
+        assert_eq!(
+            router.export_persisted_state().replay_snapshot.sessions["sess-delta"].len(),
+            2
+        );
+
+        // replace_persisted_state também falha fechado se a cadeia exceder max_chain_steps.
+        let exported = router.export_persisted_state();
+        let stricter = SemanticInferenceRouter::new().with_max_chain_steps(1);
+        let restore_err = stricter
+            .replace_persisted_state(exported)
+            .expect_err("restauração acima do teto deve falhar fechado");
+        assert!(matches!(
+            restore_err,
+            RoutingError::ChainCapacityExceeded { max_steps: 1 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn cached_root_matches_compute_root_across_append_deserialize_and_rollback() {
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()])
+            .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_TS);
+
+        assert_eq!(router.current_inference_root(), Digest32::ZERO);
+
+        let mut last_delta = None;
+        let mut last_receipt = None;
+        let mut last_in = Digest32::ZERO;
+        let mut last_out = Digest32::ZERO;
+
+        for idx in 0..5u8 {
+            let in_d = arkhe_core::hash_blake3(&[b'i', idx]);
+            let out_d = arkhe_core::hash_blake3(&[b'o', idx]);
+            let prepared = router.prepare_verification(in_d, out_d);
+            let candidate_root = prepared.candidate_root();
+            let expected_len = prepared.expected_chain_len();
+            let receipt = signer
+                .issue_receipt(
+                    "sess-cached-root",
+                    u64::from(idx) + 1,
+                    TEST_TS,
+                    [idx + 1; 16],
+                    "bafk2-blake3-cached-root",
+                    in_d,
+                    out_d,
+                    candidate_root,
+                )
+                .expect("recibo válido");
+            let verified = verify_prepared_async(
+                prepared,
+                "sess-cached-root",
+                in_d,
+                out_d,
+                AttestationProof::Afir(receipt.clone()),
+            )
+            .await
+            .expect("verificação AFiR");
+
+            let (envelope, delta) = router
+                .commit_verified_delta(expected_len, in_d, out_d, verified)
+                .expect("commit delta");
+
+            let exported = router.export_persisted_state();
+            assert_eq!(router.current_inference_root(), envelope.inference_root);
+            assert_eq!(
+                router.current_inference_root(),
+                exported.chain.compute_root(),
+                "current_inference_root (cached_root) deve coincidir com compute_root em N={}",
+                idx + 1
+            );
+            assert_eq!(
+                router.chain_snapshot(),
+                (exported.chain.compute_root(), usize::from(idx) + 1)
+            );
+
+            last_delta = Some(delta);
+            last_receipt = Some(receipt);
+            last_in = in_d;
+            last_out = out_d;
+        }
+
+        // Roundtrip serialização/desserialização + restore_persisted_state
+        let exported_before_rollback = router.export_persisted_state();
+        let encoded = serde_json::to_vec(&exported_before_rollback).expect("serializar estado");
+        let decoded: RouterPersistedState =
+            serde_json::from_slice(&encoded).expect("desserializar estado");
+        let restored = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()])
+            .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_TS)
+            .restore_persisted_state(decoded)
+            .expect("restaurar estado persistido");
+        assert_eq!(
+            restored.current_inference_root(),
+            exported_before_rollback.chain.compute_root()
+        );
+        assert_eq!(restored.chain_len(), 5);
+
+        // Rollback O(log N) do 5º passo deve restaurar cadeia (N=4) e nonce no AfirReplayGuard
+        let delta_to_rollback = last_delta.expect("último delta");
+        router
+            .rollback_commit_delta(delta_to_rollback.clone())
+            .expect("rollback do último delta deve suceder");
+        assert_eq!(router.chain_len(), 4);
+        let exported_after_rollback = router.export_persisted_state();
+        assert_eq!(
+            router.current_inference_root(),
+            exported_after_rollback.chain.compute_root()
+        );
+        assert_eq!(
+            exported_after_rollback
+                .replay_snapshot
+                .sessions
+                .get("sess-cached-root")
+                .map(Vec::len),
+            Some(4),
+            "nonce revertido não deve permanecer no AfirReplayGuard"
+        );
+
+        // Tentar reverter novamente o mesmo delta falha fechado
+        assert!(matches!(
+            router.rollback_commit_delta(delta_to_rollback),
+            Err(RoutingError::RollbackFailed { .. })
+        ));
+
+        // Reenviar o 5º recibo revertido deve voltar a suceder e reconstruir a mesma raiz
+        let prepared_retry = router.prepare_verification(last_in, last_out);
+        let expected_len_retry = prepared_retry.expected_chain_len();
+        let verified_retry = verify_prepared_async(
+            prepared_retry,
+            "sess-cached-root",
+            last_in,
+            last_out,
+            AttestationProof::Afir(last_receipt.expect("último recibo")),
+        )
+        .await
+        .expect("re-verificação após rollback");
+        let (re_committed, _) = router
+            .commit_verified_delta(expected_len_retry, last_in, last_out, verified_retry)
+            .expect("re-commit após rollback deve suceder");
+        assert_eq!(
+            re_committed.inference_root,
+            exported_before_rollback.chain.compute_root()
+        );
+        assert_eq!(
+            router.current_inference_root(),
+            exported_before_rollback.chain.compute_root()
+        );
     }
 }

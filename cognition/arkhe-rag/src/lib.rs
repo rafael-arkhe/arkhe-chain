@@ -10,6 +10,8 @@ pub mod decoder;
 pub mod lgpd_retention;
 pub mod ncm_harness;
 #[cfg(feature = "cross-encoder-onnx")]
+mod onnx_features;
+#[cfg(feature = "cross-encoder-onnx")]
 pub mod onnx_reranker;
 pub mod retrieval;
 pub mod vq_tokenv;
@@ -178,7 +180,7 @@ impl CanaryRegistry {
 
 /// Indica caracteres invisíveis, formatadores `Cf`, seletores de variação, fillers (`U+2800`,
 /// `U+3164`, etc.) e controles ASCII não-whitespace usados para ofuscação de varredura DLP.
-fn is_invisible_or_filler(ch: char) -> bool {
+pub(crate) fn is_invisible_or_filler(ch: char) -> bool {
     matches!(
         ch,
         '\u{0000}'..='\u{0008}'
@@ -206,7 +208,7 @@ fn is_invisible_or_filler(ch: char) -> bool {
 }
 
 /// Folding determinístico UTS #39 para homóglifos cirílicos/gregos e pontuação confusável.
-fn fold_confusable_char(ch: char) -> char {
+pub(crate) fn fold_confusable_char(ch: char) -> char {
     match ch {
         // Cirílico maiúsculo -> Latino ASCII maiúsculo
         '\u{0410}' => 'A', // А
@@ -281,7 +283,7 @@ fn fold_confusable_char(ch: char) -> char {
 
 /// Indica marcas combinantes Unicode (`Mn` / combining diacritical marks) usadas para quebrar
 /// padrões DLP, canários, PII e esquemas de URL Markdown.
-fn is_combining_mark(ch: char) -> bool {
+pub(crate) fn is_combining_mark(ch: char) -> bool {
     unicode_normalization::char::is_combining_mark(ch)
         || matches!(
             ch,

@@ -17,108 +17,22 @@ pub const MAX_EVM_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_EVM_RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_EVM_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn is_loopback_host(host: &str) -> bool {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    if bare.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
-        Err(_) => false,
-    }
-}
-
-fn is_forbidden_evm_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
-}
-
-fn is_forbidden_evm_host(host: &str) -> bool {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
-    ) {
-        return true;
-    }
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => is_forbidden_evm_ipv4(v4),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_evm_ipv4(mapped);
-            }
-            let segs = v6.segments();
-            if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
-                return true;
-            }
-            let is_v4_compatible = segs[0] == 0
-                && segs[1] == 0
-                && segs[2] == 0
-                && segs[3] == 0
-                && segs[4] == 0
-                && segs[5] == 0;
-            if is_v4_compatible && (segs[6] != 0 || segs[7] > 1) {
-                let v4 = std::net::Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    (segs[6] & 0xff) as u8,
-                    (segs[7] >> 8) as u8,
-                    (segs[7] & 0xff) as u8,
-                );
-                return is_forbidden_evm_ipv4(v4);
-            }
-            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            v6.is_unspecified() || v6.is_multicast() || is_link_local
-        }
-        Err(_) => false,
-    }
-}
-
-/// Valida o endpoint JSON-RPC EVM contra SSRF: rejeita `userinfo`, endereços
-/// link-local (`169.254.0.0/16`, `fe80::/10`), endpoints de metadados
-/// (`metadata.google.internal`, `fd00:ec2::254`) e `http://` não-loopback.
+/// Valida o endpoint JSON-RPC EVM contra SSRF via [`arkhe_core::egress`]: rejeita `userinfo`,
+/// IPs privados (RFC1918, CGNAT, ULA), endereços link-local (`169.254.0.0/16`, `fe80::/10`),
+/// endpoints de metadados (`metadata.google.internal`, `fd00:ec2::254`) e `http://` não-loopback.
 pub fn validate_evm_rpc_endpoint(raw: &str) -> Result<String, AnchorError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(AnchorError("endpoint JSON-RPC EVM vazio".into()));
-    }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| AnchorError(format!("endpoint JSON-RPC EVM inválido: {e}")))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(AnchorError(
-            "endpoint JSON-RPC EVM não pode conter credenciais userinfo".into(),
-        ));
-    }
-    let scheme = parsed.scheme();
-    if scheme != "https" && scheme != "http" {
-        return Err(AnchorError(
-            "endpoint JSON-RPC EVM deve usar esquema https ou http (loopback)".into(),
-        ));
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| AnchorError("endpoint JSON-RPC EVM deve incluir host válido".into()))?;
-    if is_forbidden_evm_host(host) {
-        return Err(AnchorError(
-            "endpoint JSON-RPC EVM bloqueado por proteção anti-SSRF (host proibido)".into(),
-        ));
-    }
-    if scheme == "http" && !is_loopback_host(host) {
-        return Err(AnchorError(
-            "endpoint JSON-RPC EVM com http em texto claro só é permitido em loopback".into(),
-        ));
-    }
-    Ok(parsed.to_string())
+    arkhe_core::egress::validate_rpc_or_http_endpoint(raw, true)
+        .map(|parsed| parsed.to_string())
+        .map_err(|e| {
+            AnchorError(format!(
+                "endpoint JSON-RPC EVM bloqueado por proteção anti-SSRF: {e}"
+            ))
+        })
 }
 
 /// Configuração do cliente JSON-RPC para `WormGraphCheckpointAnchor.sol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvmAnchorConfig {
     pub rpc_url: String,
     pub contract_address: [u8; 20],
@@ -159,6 +73,7 @@ impl EvmAnchorConfig {
 
 /// Espelho Rust do `CheckpointRecord` armazenado em `WormGraphCheckpointAnchor.sol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OnChainCheckpointRecord {
     pub leaf_count: u64,
     pub mmr_size: u64,
@@ -172,6 +87,7 @@ pub struct OnChainCheckpointRecord {
 
 /// Resultado de uma submissão on-chain bem-sucedida em `WormGraphCheckpointAnchor.sol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvmAnchorSubmission {
     pub tx_hash: String,
     pub block_number: Option<u64>,
@@ -234,13 +150,12 @@ async fn read_evm_rpc_body_bounded(
 impl JsonRpcEvmTransport {
     pub fn new(mut config: EvmAnchorConfig) -> Result<Self, AnchorError> {
         config.rpc_url = validate_evm_rpc_endpoint(&config.rpc_url)?;
-        let connect_timeout = DEFAULT_EVM_RPC_CONNECT_TIMEOUT.min(DEFAULT_EVM_RPC_TIMEOUT);
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(connect_timeout)
-            .timeout(DEFAULT_EVM_RPC_TIMEOUT)
-            .build()
-            .map_err(|e| AnchorError(format!("failed to build EVM HTTP client: {e}")))?;
+        let http = arkhe_core::egress::build_hardened_http_client(
+            DEFAULT_EVM_RPC_TIMEOUT,
+            DEFAULT_EVM_RPC_CONNECT_TIMEOUT,
+            true,
+        )
+        .map_err(|e| AnchorError(format!("failed to build EVM HTTP client: {e}")))?;
         Ok(Self { config, http })
     }
 
@@ -251,13 +166,15 @@ impl JsonRpcEvmTransport {
             "method": method,
             "params": params,
         });
-        let resp = self
-            .http
-            .post(&self.config.rpc_url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AnchorError(format!("EVM JSON-RPC {method} request failed: {e}")))?;
+        let http_req = self.http.post(&self.config.rpc_url).json(&body);
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            http_req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|e| AnchorError(format!("EVM JSON-RPC {method} request failed: {e}")))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(AnchorError(format!(
@@ -620,6 +537,10 @@ mod tests {
             "not-a-url",
             "ftp://rpc.arkhe.test",
             "http://rpc.arkhe.test",
+            "https://10.0.0.1",
+            "https://100.64.0.1",
+            "https://[fc00::1]",
+            "https://[fd00:ec2::254]",
             "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254/rpc",
             "https://[::ffff:169.254.169.254]/rpc",
@@ -659,6 +580,44 @@ mod tests {
                 .unwrap_or_else(|e| panic!("rpc_url válido '{allowed}' deve ser aceito: {e:?}"));
             assert!(JsonRpcEvmTransport::new(cfg).is_ok());
         }
+
+        // SafeEgressResolver configurado no transporte falha fechado em IP privado/metadata.
+        let resolver = arkhe_core::egress::SafeEgressResolver::new(true);
+        for private_addr in [
+            "10.0.0.1:443",
+            "100.64.0.1:443",
+            "[fc00::1]:443",
+            "[fd00:ec2::254]:80",
+        ] {
+            assert!(
+                resolver
+                    .validate_addrs(vec![private_addr.parse().unwrap()])
+                    .is_err(),
+                "SafeEgressResolver deve rejeitar {private_addr}"
+            );
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = EvmAnchorConfig::new("https://rpc.arkhe.test/", SAMPLE_CONTRACT).unwrap();
+        let transport = JsonRpcEvmTransport::new(cfg).unwrap();
+        rt.block_on(async {
+            let started = std::time::Instant::now();
+            assert!(
+                transport
+                    .http
+                    .get("http://metadata.google.internal/")
+                    .send()
+                    .await
+                    .is_err(),
+                "cliente HTTP do JsonRpcEvmTransport deve bloquear metadata via SafeEgressResolver"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "SafeEgressResolver deve rejeitar metadata imediatamente sem I/O"
+            );
+        });
     }
 
     #[tokio::test]
@@ -793,5 +752,106 @@ mod tests {
             "erro esperado de limite de 2 MiB (chunked), obtido: {err_chunked:?}"
         );
         chunked_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn json_rpc_evm_transport_propagates_w3c_traceparent() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use tracing::Instrument;
+
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-wormgraph-evm-anchor-test", "info").await;
+            })
+            .await;
+
+        let captured: Arc<Mutex<Option<HashMap<String, String>>>> = Arc::new(Mutex::new(None));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cap_srv = Arc::clone(&captured);
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < 16 * 1024 {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let text = String::from_utf8_lossy(&raw);
+                let head = text.split("\r\n\r\n").next().unwrap_or("");
+                let mut headers = HashMap::new();
+                for line in head.lines().skip(1) {
+                    if let Some((name, value)) = line.split_once(':') {
+                        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+                    }
+                }
+                *cap_srv.lock().unwrap() = Some(headers);
+
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let expected_trace_id = "aa11bb22cc33dd44ee55ff6677889900";
+        let expected_tracestate = "arkhe=wormgraph-evm-anchor";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+        let span = tracing::info_span!("wormgraph.evm_anchor.w3c_rpc");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        let cfg = EvmAnchorConfig::new(format!("http://{addr}"), SAMPLE_CONTRACT)
+            .expect("config loopback válida");
+        let transport = JsonRpcEvmTransport::new(cfg).expect("transporte loopback válido");
+
+        let fetched = transport
+            .fetch_checkpoint("tenant-w3c", "stream-w3c", 1)
+            .instrument(span)
+            .await
+            .expect("fetch_checkpoint deve suceder");
+        assert!(fetched.is_none());
+
+        let _ = srv.await;
+
+        let headers = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("requisição EVM JSON-RPC não recebida");
+        let tp = headers.get("traceparent").unwrap_or_else(|| {
+            panic!("JsonRpcEvmTransport::rpc_call: cabeçalho traceparent ausente: {headers:?}")
+        });
+        let parts: Vec<&str> = tp.split('-').collect();
+        assert_eq!(
+            parts.len(),
+            4,
+            "traceparent deve seguir 00-<trace_id>-<span_id>-01, obtido: {tp}"
+        );
+        assert_eq!(parts[0], "00", "versão W3C inválida em {tp}");
+        assert_eq!(parts[1], expected_trace_id, "trace_id divergente em {tp}");
+        assert_eq!(parts[2].len(), 16, "span_id deve ter 16 hex em {tp}");
+        assert!(
+            parts[2].chars().all(|c| c.is_ascii_hexdigit()) && parts[2] != "0000000000000000",
+            "span_id inválido em {tp}"
+        );
+        assert_eq!(parts[3], "01", "trace-flags esperado 01 em {tp}");
+        assert_eq!(
+            headers.get("tracestate").map(String::as_str),
+            Some(expected_tracestate),
+            "tracestate divergente"
+        );
     }
 }

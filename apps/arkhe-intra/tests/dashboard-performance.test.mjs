@@ -227,3 +227,221 @@ test('GET /api/dashboard supports mode=status, bounded limit, and rejects invali
     assert.equal(res.status, 400, `expected 400 for ${invalid}`);
   }
 });
+
+test('documentCounts queries use covering index documents_state_author_id', () => {
+  const connection = db();
+  const indexes = connection
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='documents' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name")
+    .all()
+    .map(row => row.name);
+  assert.deepEqual(indexes, ['documents_author_id', 'documents_state_author_id']);
+
+  const queries = [
+    {
+      label: 'reviewer hiddenDrafts',
+      sql: `SELECT COUNT(*) AS count FROM documents WHERE json_extract(value, '$.state') = 'draft' AND COALESCE(json_extract(value, '$.authorId'), '') != ?`,
+      params: ['reviewer-1'],
+    },
+    {
+      label: 'author published',
+      sql: `SELECT COUNT(*) AS count FROM documents WHERE json_extract(value, '$.authorId') = ? AND json_extract(value, '$.state') = 'published'`,
+      params: ['author-a'],
+    },
+    {
+      label: 'published by state prefix',
+      sql: `SELECT COUNT(*) AS count FROM documents WHERE json_extract(value, '$.state') = 'published'`,
+      params: [],
+    },
+  ];
+
+  for (const { label, sql, params } of queries) {
+    const plan = connection
+      .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...params)
+      .map(row => row.detail)
+      .join('\n');
+    assert.ok(
+      plan.includes('USING COVERING INDEX documents_state_author_id'),
+      `expected ${label} to use covering index documents_state_author_id, got:\n${plan}`,
+    );
+  }
+});
+
+test('account_recovery_requests pending query uses partial index account_recovery_requests_pending', () => {
+  const connection = db();
+  const indexes = connection
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='account_recovery_requests' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name")
+    .all()
+    .map(row => row.name);
+  assert.ok(
+    indexes.includes('account_recovery_requests_pending'),
+    `expected account_recovery_requests_pending index, got: ${indexes.join(', ')}`,
+  );
+
+  const plan = connection
+    .prepare(
+      "EXPLAIN QUERY PLAN SELECT id, target_id AS targetId, revision, public_key AS publicKey, status FROM account_recovery_requests WHERE status='pending'",
+    )
+    .all()
+    .map(row => row.detail)
+    .join('\n');
+  assert.ok(
+    plan.includes('SEARCH account_recovery_requests USING INDEX account_recovery_requests_pending'),
+    `expected pending recovery query to use partial index account_recovery_requests_pending, got:\n${plan}`,
+  );
+  assert.equal(
+    /\bSCAN account_recovery_requests\b/.test(plan),
+    false,
+    `expected no full table SCAN on account_recovery_requests, got:\n${plan}`,
+  );
+});
+
+test('retention and recovery queries use B-tree indexes without SCAN or USE TEMP B-TREE', () => {
+  const connection = db();
+  const partialIndexContracts = [
+    {
+      name: 'account_recovery_grants_unconsumed_target',
+      table: 'account_recovery_grants',
+      predicate: /\bWHERE\s+consumed\s*=\s*0\b/i,
+    },
+    {
+      name: 'credential_requests_approved',
+      table: 'credential_requests',
+      predicate: /\bWHERE\s+status\s*=\s*'approved'/i,
+    },
+    {
+      name: 'account_recovery_requests_non_pending',
+      table: 'account_recovery_requests',
+      predicate: /\bWHERE\s+status\s*!=\s*'pending'/i,
+    },
+  ];
+
+  for (const { name, table, predicate } of partialIndexContracts) {
+    const row = connection
+      .prepare("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name=? AND name=?")
+      .get(table, name);
+    assert.ok(row?.sql, `expected partial index ${name} on ${table}`);
+    assert.match(
+      row.sql,
+      predicate,
+      `expected ${name} to be a partial index matching ${predicate}, got: ${row.sql}`,
+    );
+  }
+
+  const cases = [
+    {
+      label: 'auth_login_history retention purge',
+      indexName: 'auth_login_history_logged_in_at',
+      sql: 'DELETE FROM auth_login_history WHERE logged_in_at < ?',
+      params: ['2026-01-01T00:00:00.000Z'],
+    },
+    {
+      label: 'account_actions retention purge',
+      indexName: 'account_actions_expires',
+      sql: 'DELETE FROM account_actions WHERE expires <= ?',
+      params: [Date.now()],
+    },
+    {
+      label: 'account_recovery_grants retention purge',
+      indexName: 'account_recovery_grants_expires',
+      sql: 'DELETE FROM account_recovery_grants WHERE expires <= ?',
+      params: [Date.now()],
+    },
+    {
+      label: 'account_recovery_requests pending lookup',
+      indexName: 'account_recovery_requests_pending',
+      sql: "SELECT id, target_id AS targetId, revision, public_key AS publicKey, status FROM account_recovery_requests WHERE status = 'pending'",
+      params: [],
+    },
+    {
+      label: 'sessions revoke by user_id',
+      indexName: 'sessions_user',
+      sql: 'DELETE FROM sessions WHERE user_id=?',
+      params: ['author-a'],
+    },
+    {
+      label: 'account_recovery_grants invalidate unconsumed by target_id',
+      indexName: 'account_recovery_grants_unconsumed_target',
+      sql: 'UPDATE account_recovery_grants SET expires=0 WHERE target_id=? AND consumed=0',
+      params: ['author-a'],
+    },
+    {
+      label: 'auth enrolled accounts join approved credential_requests',
+      indexName: 'credential_requests_approved',
+      sql: "SELECT a.value,r.approval_statement,r.approval_signature,r.reviewed_at,r.reviewed_by FROM enrolled_accounts a JOIN credential_requests r ON r.id=a.id WHERE r.status='approved'",
+      params: [],
+    },
+    {
+      label: 'credential_requests LGPD retention purge with SARGable timestamp predicate',
+      indexName: 'credential_requests_status_ts',
+      sql: "DELETE FROM credential_requests WHERE status IN ('rejected','approved') AND (EXISTS (SELECT 1 FROM credential_invitations ci WHERE ci.id = credential_requests.invitation_id AND ci.expires_at <= ?) OR (reviewed_at <= ? OR (reviewed_at IS NULL AND created_at <= ?)))",
+      params: [Date.now(), '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'],
+    },
+    {
+      label: 'account_recovery_requests LGPD retention purge with SARGable status predicate',
+      indexName: 'account_recovery_requests_status',
+      sql: "DELETE FROM account_recovery_requests WHERE (status < 'pending' OR status > 'pending') AND (NOT EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id) OR EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id AND g.expires <= ?))",
+      params: [Date.now()],
+    },
+    {
+      label: 'account_recovery_requests non-pending retention purge',
+      indexName: 'account_recovery_requests_non_pending',
+      allowPartialCoveringIndexScan: true,
+      sql: "DELETE FROM account_recovery_requests WHERE status != 'pending' AND (NOT EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id) OR EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id AND g.expires <= ?))",
+      params: [Date.now()],
+    },
+  ];
+
+  for (const { label, indexName, sql, params, allowPartialCoveringIndexScan = false } of cases) {
+    const plan = connection
+      .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...params)
+      .map(row => row.detail)
+      .join('\n');
+    if (allowPartialCoveringIndexScan) {
+      const hasFullTableScan = plan
+        .split('\n')
+        .some(line => /\bSCAN\b/.test(line) && !/\bUSING\s+(?:COVERING\s+)?INDEX\b/.test(line));
+      assert.equal(
+        hasFullTableScan,
+        false,
+        `expected ${label} to avoid full table SCAN, got:\n${plan}`,
+      );
+      assert.ok(
+        plan.includes(`USING COVERING INDEX ${indexName}`),
+        `expected ${label} to use covering partial index ${indexName}, got:\n${plan}`,
+      );
+    } else {
+      assert.equal(
+        /\bSCAN\b/.test(plan),
+        false,
+        `expected ${label} to avoid table SCAN, got:\n${plan}`,
+      );
+    }
+    assert.equal(
+      plan.includes('USE TEMP B-TREE'),
+      false,
+      `expected ${label} to avoid USE TEMP B-TREE, got:\n${plan}`,
+    );
+    assert.ok(
+      plan.includes(indexName),
+      `expected ${label} to use index ${indexName}, got:\n${plan}`,
+    );
+  }
+
+  const retentionSource = readFileSync(fileURLToPath(new URL('../lib/lgpd-retention.mjs', import.meta.url)), 'utf8');
+  assert.equal(
+    retentionSource.includes('COALESCE(reviewed_at, created_at)'),
+    false,
+    'lgpd-retention.mjs must not wrap reviewed_at/created_at in non-SARGable COALESCE',
+  );
+  assert.ok(
+    retentionSource.includes('(reviewed_at <= ? OR (reviewed_at IS NULL AND created_at <= ?))'),
+    'lgpd-retention.mjs must use SARGable timestamp predicate for credential_requests_status_ts',
+  );
+  assert.ok(
+    retentionSource.includes("(status < 'pending' OR status > 'pending')"),
+    'lgpd-retention.mjs must use SARGable status predicate for account_recovery_requests_status',
+  );
+});
+

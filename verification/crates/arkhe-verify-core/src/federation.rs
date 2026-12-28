@@ -5,6 +5,12 @@
 //! recomputes canonical BLAKE3 digests across intent, `CognitiveProposal`,
 //! `FormalVerdict`, `EvidenceEnvelope`, and `ExecutionReceipt`, verifies Ed25519
 //! signatures against pinned layer keys, and checks every causal binding.
+//!
+//! ## Contrato de Esquema Fechado (F0.1)
+//!
+//! Todas as structs serializáveis de proveniência federada (`FederatedReceiptBundle` e os 12
+//! claims internos) adotam esquema JSON fechado (`#[serde(deny_unknown_fields)]`), rejeitando
+//! em modo fail-closed qualquer campo desconhecido na desserialização.
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -68,18 +74,21 @@ pub enum FederationVerifyError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VectorClockEntryClaim {
     pub node_id: String,
     pub counter: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LogicalClockClaim {
     pub lamport: u64,
     pub vector: Vec<VectorClockEntryClaim>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FederatedIntentClaim {
     pub protocol_version: String,
     pub requested_by: String,
@@ -95,9 +104,14 @@ pub struct FederatedIntentClaim {
     pub signature: Vec<u8>,
     #[serde(default)]
     pub logical_clock: Option<LogicalClockClaim>,
+    #[serde(default)]
+    pub phi_c: Option<f64>,
+    #[serde(default)]
+    pub declared_effect: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CognitiveProposalClaim {
     pub protocol_version: String,
     pub proposal_id: String,
@@ -119,6 +133,7 @@ pub struct CognitiveProposalClaim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrepareVoteClaim {
     pub protocol_version: String,
     pub round: u64,
@@ -137,6 +152,7 @@ pub struct PrepareVoteClaim {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkloadIdentityBindingClaim {
     pub workload_id: String,
     pub binary_sha256: Vec<u8>,
@@ -145,6 +161,7 @@ pub struct WorkloadIdentityBindingClaim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommitCertificateClaim {
     pub protocol_version: String,
     pub round: u64,
@@ -161,6 +178,7 @@ pub struct CommitCertificateClaim {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcalEpistemicAttestationClaim {
     pub tau_label: String,
     pub provenance: String,
@@ -171,6 +189,7 @@ pub struct AcalEpistemicAttestationClaim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorityTokenClaim {
     pub protocol_version: String,
     pub token_id: String,
@@ -190,6 +209,7 @@ pub struct AuthorityTokenClaim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FormalVerdictClaim {
     pub protocol_version: String,
     pub verdict_id: String,
@@ -209,6 +229,7 @@ pub struct FormalVerdictClaim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvidenceEnvelopeClaim {
     pub protocol_version: String,
     pub record_hash: Vec<u8>,
@@ -225,6 +246,7 @@ pub struct EvidenceEnvelopeClaim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionReceiptClaim {
     pub protocol_version: String,
     pub receipt_id: String,
@@ -249,7 +271,12 @@ pub struct ExecutionReceiptClaim {
     pub authority_token_digest: Vec<u8>,
 }
 
+/// Pacote consolidado de proveniência federada em 5 camadas (`arkhe.federation.v1`).
+///
+/// Contrato de esquema fechado (F0.1): tanto este pacote quanto todos os claims internos
+/// rejeitam campos desconhecidos em modo fail-closed (`#[serde(deny_unknown_fields)]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FederatedReceiptBundle {
     pub intent: FederatedIntentClaim,
     pub proposal: CognitiveProposalClaim,
@@ -304,6 +331,33 @@ fn push_u32(buf: &mut Vec<u8>, n: u32) {
 
 fn push_bool(buf: &mut Vec<u8>, b: bool) {
     buf.push(u8::from(b));
+}
+
+fn push_opt_f64(buf: &mut Vec<u8>, value: Option<f64>) {
+    match value {
+        Some(v) => {
+            buf.push(1);
+            let bits = if v == 0.0 {
+                0.0f64.to_bits()
+            } else if v.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                v.to_bits()
+            };
+            push_u64(buf, bits);
+        }
+        None => buf.push(0),
+    }
+}
+
+fn push_opt_str(buf: &mut Vec<u8>, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            buf.push(1);
+            push_str(buf, s);
+        }
+        None => buf.push(0),
+    }
 }
 
 fn push_logical_clock(buf: &mut Vec<u8>, clock: Option<&LogicalClockClaim>) {
@@ -407,6 +461,8 @@ pub fn verify_federated_execution_receipt(
     push_i64(&mut ibuf, bundle.intent.claimed_created_at);
     push_str(&mut ibuf, &bundle.intent.prompt);
     push_logical_clock(&mut ibuf, bundle.intent.logical_clock.as_ref());
+    push_opt_f64(&mut ibuf, bundle.intent.phi_c);
+    push_opt_str(&mut ibuf, bundle.intent.declared_effect.as_deref());
     let intent_digest = verify_layer(
         "WorkIntent",
         DOMAIN_WORK_INTENT,
@@ -900,4 +956,316 @@ pub fn verify_federated_execution_receipt(
         evidence_digest,
         receipt_digest,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn sample_logical_clock(lamport: u64) -> LogicalClockClaim {
+        LogicalClockClaim {
+            lamport,
+            vector: vec![VectorClockEntryClaim {
+                node_id: "node-a".into(),
+                counter: lamport,
+            }],
+        }
+    }
+
+    fn sample_federated_receipt_bundle() -> FederatedReceiptBundle {
+        let digest = vec![0xAAu8; 32];
+        let pk = vec![0xBBu8; 32];
+        let sig = vec![0xCCu8; 64];
+
+        FederatedReceiptBundle {
+            intent: FederatedIntentClaim {
+                protocol_version: FEDERATION_PROTOCOL_VERSION.into(),
+                requested_by: "alice".into(),
+                intent_type: "ReleaseSoftware".into(),
+                target_digest: digest.clone(),
+                parameters_digest: digest.clone(),
+                context_refs: vec![digest.clone()],
+                request_identity: vec![1, 2, 3, 4],
+                claimed_created_at: 1_700_000_000,
+                prompt: "verificar recibo federado".into(),
+                canonical_digest: digest.clone(),
+                signer_public_key: pk.clone(),
+                signature: sig.clone(),
+                logical_clock: Some(sample_logical_clock(1)),
+                phi_c: None,
+                declared_effect: None,
+            },
+            proposal: CognitiveProposalClaim {
+                protocol_version: FEDERATION_PROTOCOL_VERSION.into(),
+                proposal_id: "prop-1".into(),
+                intent_digest: digest.clone(),
+                plan_steps: vec!["etapa-1".into()],
+                proposed_output: "ok".into(),
+                output_digest: digest.clone(),
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 500_000,
+                confidence_bps: 9_500,
+                model_id: "arkhe-model-v1".into(),
+                created_at_unix: 1_700_000_001,
+                canonical_digest: digest.clone(),
+                signer_public_key: pk.clone(),
+                signature: sig.clone(),
+                logical_clock: Some(sample_logical_clock(2)),
+            },
+            verdict: FormalVerdictClaim {
+                protocol_version: FEDERATION_PROTOCOL_VERSION.into(),
+                verdict_id: "verdict-1".into(),
+                intent_digest: digest.clone(),
+                proposal_digest: digest.clone(),
+                verdict_code: 0,
+                approved: true,
+                kernel_scale: 1_000_000,
+                kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+                reason: "aprovado".into(),
+                evaluated_at_unix: 1_700_000_002,
+                canonical_digest: digest.clone(),
+                signer_public_key: pk.clone(),
+                signature: sig.clone(),
+                logical_clock: Some(sample_logical_clock(3)),
+            },
+            commit_certificate: CommitCertificateClaim {
+                protocol_version: FEDERATION_PROTOCOL_VERSION.into(),
+                round: 1,
+                intent_digest: digest.clone(),
+                proposal_digest: digest.clone(),
+                quorum_threshold: 1,
+                total_verifiers: 1,
+                commit_clock: Some(sample_logical_clock(4)),
+                votes: vec![PrepareVoteClaim {
+                    protocol_version: FEDERATION_PROTOCOL_VERSION.into(),
+                    round: 1,
+                    intent_digest: digest.clone(),
+                    proposal_digest: digest.clone(),
+                    verdict_code: 0,
+                    approved: true,
+                    kernel_scale: 1_000_000,
+                    kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+                    reason: "voto aprovado".into(),
+                    logical_clock: Some(sample_logical_clock(3)),
+                    canonical_digest: digest.clone(),
+                    signer_public_key: pk.clone(),
+                    signature: sig.clone(),
+                }],
+                canonical_digest: digest.clone(),
+                workload_identity: Some(WorkloadIdentityBindingClaim {
+                    workload_id: "spiffe://arkhe.local/ns/federation/sa/verifier".into(),
+                    binary_sha256: digest.clone(),
+                    trusted_base_manifest_digest: digest.clone(),
+                    compiler_version: "rustc 1.85.0".into(),
+                }),
+            },
+            authority_token: AuthorityTokenClaim {
+                protocol_version: FEDERATION_PROTOCOL_VERSION.into(),
+                token_id: "tok-1".into(),
+                intent_digest: digest.clone(),
+                proposal_digest: digest.clone(),
+                verdict_digest: digest.clone(),
+                commit_certificate_digest: digest.clone(),
+                policy_digest: digest.clone(),
+                kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+                issued_clock: Some(sample_logical_clock(5)),
+                canonical_digest: digest.clone(),
+                signer_public_key: pk.clone(),
+                signature: sig.clone(),
+                acal_attestation: Some(AcalEpistemicAttestationClaim {
+                    tau_label: "CONFIRMADO".into(),
+                    provenance: "hardware_attested".into(),
+                    ablation_integrity_ok: true,
+                    calibration_error_e6: 1_000,
+                    attestation_digest: digest.clone(),
+                }),
+            },
+            evidence: EvidenceEnvelopeClaim {
+                protocol_version: FEDERATION_PROTOCOL_VERSION.into(),
+                record_hash: digest.clone(),
+                kind: "ExecutionEvidence".into(),
+                subject_digest: digest.clone(),
+                payload_digest: digest.clone(),
+                policy_digest: digest.clone(),
+                causal_parents: vec![digest.clone()],
+                tenant_id: "tenant-default".into(),
+                anchored_checkpoint_hash: digest.clone(),
+                canonical_digest: digest.clone(),
+                signer_public_key: pk.clone(),
+                signature: sig.clone(),
+            },
+            receipt: ExecutionReceiptClaim {
+                protocol_version: FEDERATION_PROTOCOL_VERSION.into(),
+                receipt_id: "rcpt-1".into(),
+                intent_digest: digest.clone(),
+                proposal_digest: digest.clone(),
+                verdict_digest: digest.clone(),
+                evidence_record_hash: digest.clone(),
+                policy_digest: digest.clone(),
+                operation_id: digest.clone(),
+                execution_output_digest: digest.clone(),
+                evidence_anchor_digest: digest.clone(),
+                status: "EXECUTED".into(),
+                executed_at_unix: 1_700_000_006,
+                canonical_digest: digest.clone(),
+                signer_public_key: pk,
+                signature: sig,
+                logical_clock: Some(sample_logical_clock(6)),
+                commit_certificate_digest: digest.clone(),
+                authority_token_digest: digest,
+            },
+        }
+    }
+
+    fn assert_unknown_field_rejected(mut mutated: Value, label: &str) {
+        let err = serde_json::from_value::<FederatedReceiptBundle>(mutated.take()).expect_err(
+            &format!("F0.1 fail-closed: campo desconhecido em {label} deve ser rejeitado"),
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unknown field"),
+            "erro de desserialização para {label} deve citar 'unknown field', obtido: {msg}"
+        );
+    }
+
+    #[test]
+    fn f01_rejects_unknown_fields_in_federated_receipt_bundle_and_all_inner_claims() {
+        let base = serde_json::to_value(sample_federated_receipt_bundle())
+            .expect("serializar FederatedReceiptBundle de controle positivo");
+
+        // Controle positivo: pacote canônico sem campos desconhecidos desserializa normalmente.
+        let _roundtrip: FederatedReceiptBundle = serde_json::from_value(base.clone())
+            .expect("FederatedReceiptBundle válido deve desserializar");
+
+        // 1. Raiz FederatedReceiptBundle
+        {
+            let mut v = base.clone();
+            v.as_object_mut()
+                .unwrap()
+                .insert("injected_f01".into(), json!("bad"));
+            assert_unknown_field_rejected(v, "FederatedReceiptBundle");
+        }
+
+        // 2. FederatedIntentClaim
+        {
+            let mut v = base.clone();
+            v["intent"]
+                .as_object_mut()
+                .unwrap()
+                .insert("injected_f01".into(), json!("bad"));
+            assert_unknown_field_rejected(v, "FederatedIntentClaim");
+        }
+
+        // 3. LogicalClockClaim
+        {
+            let mut v = base.clone();
+            v["intent"]["logical_clock"]
+                .as_object_mut()
+                .unwrap()
+                .insert("injected_f01".into(), json!(42));
+            assert_unknown_field_rejected(v, "LogicalClockClaim");
+        }
+
+        // 4. VectorClockEntryClaim
+        {
+            let mut v = base.clone();
+            v["intent"]["logical_clock"]["vector"][0]
+                .as_object_mut()
+                .unwrap()
+                .insert("injected_f01".into(), json!(true));
+            assert_unknown_field_rejected(v, "VectorClockEntryClaim");
+        }
+
+        // 5. CognitiveProposalClaim
+        {
+            let mut v = base.clone();
+            v["proposal"]
+                .as_object_mut()
+                .unwrap()
+                .insert("injected_f01".into(), json!("bad"));
+            assert_unknown_field_rejected(v, "CognitiveProposalClaim");
+        }
+
+        // 6. FormalVerdictClaim
+        {
+            let mut v = base.clone();
+            v["verdict"]
+                .as_object_mut()
+                .unwrap()
+                .insert("injected_f01".into(), json!("bad"));
+            assert_unknown_field_rejected(v, "FormalVerdictClaim");
+        }
+
+        // 7. CommitCertificateClaim
+        {
+            let mut v = base.clone();
+            v["commit_certificate"]
+                .as_object_mut()
+                .unwrap()
+                .insert("injected_f01".into(), json!("bad"));
+            assert_unknown_field_rejected(v, "CommitCertificateClaim");
+        }
+
+        // 8. PrepareVoteClaim
+        {
+            let mut v = base.clone();
+            v["commit_certificate"]["votes"][0]
+                .as_object_mut()
+                .unwrap()
+                .insert("injected_f01".into(), json!("bad"));
+            assert_unknown_field_rejected(v, "PrepareVoteClaim");
+        }
+
+        // 9. WorkloadIdentityBindingClaim
+        {
+            let mut v = base.clone();
+            v["commit_certificate"]["workload_identity"]
+                .as_object_mut()
+                .unwrap()
+                .insert("injected_f01".into(), json!("bad"));
+            assert_unknown_field_rejected(v, "WorkloadIdentityBindingClaim");
+        }
+
+        // 10. AuthorityTokenClaim
+        {
+            let mut v = base.clone();
+            v["authority_token"]
+                .as_object_mut()
+                .unwrap()
+                .insert("injected_f01".into(), json!("bad"));
+            assert_unknown_field_rejected(v, "AuthorityTokenClaim");
+        }
+
+        // 11. AcalEpistemicAttestationClaim
+        {
+            let mut v = base.clone();
+            v["authority_token"]["acal_attestation"]
+                .as_object_mut()
+                .unwrap()
+                .insert("injected_f01".into(), json!("bad"));
+            assert_unknown_field_rejected(v, "AcalEpistemicAttestationClaim");
+        }
+
+        // 12. EvidenceEnvelopeClaim
+        {
+            let mut v = base.clone();
+            v["evidence"]
+                .as_object_mut()
+                .unwrap()
+                .insert("injected_f01".into(), json!("bad"));
+            assert_unknown_field_rejected(v, "EvidenceEnvelopeClaim");
+        }
+
+        // 13. ExecutionReceiptClaim
+        {
+            let mut v = base.clone();
+            v["receipt"]
+                .as_object_mut()
+                .unwrap()
+                .insert("injected_f01".into(), json!("bad"));
+            assert_unknown_field_rejected(v, "ExecutionReceiptClaim");
+        }
+    }
 }

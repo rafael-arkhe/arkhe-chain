@@ -805,6 +805,117 @@ while True:
 }
 
 #[test]
+fn tensorrt_worker_propaga_expected_engine_sha256_e_falha_fechado_em_divergencia() {
+    use arkhe_perception::{TensorRtYoloV8Config, VisionBackendError};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SHA_PROP_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique_id = SHA_PROP_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let test_dir = std::env::temp_dir().join(format!(
+        "arkhe-perception-trt-sha256-prop-{}-{unique_id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
+    let fake_engine = test_dir.join("sha256_prop.engine");
+    let fake_engine_bytes = b"arkhe-trt-engine-verified-bytes";
+    std::fs::write(&fake_engine, fake_engine_bytes).expect("gravar engine de teste");
+    let fake_engine_sha256 = arkhe_perception::sha256_hex(fake_engine_bytes);
+    let worker_script = test_dir.join("sha256_strict_worker.py");
+    std::fs::write(
+        &worker_script,
+        r#"#!/usr/bin/env python3
+import argparse, hashlib, hmac, pathlib, struct, sys
+
+REQ_FMT = struct.Struct("<4sIQ")
+RESP_HDR_FMT = struct.Struct("<4sIIIQ")
+OBS_FMT = struct.Struct("<Ifffff")
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--engine", required=True)
+parser.add_argument("--expected-engine-sha256", required=True)
+parser.add_argument("--shm-name", required=True)
+parser.add_argument("--shm-size", type=int, required=True)
+parser.add_argument("--slot-stride", type=int, required=True)
+parser.add_argument("--confidence-threshold", type=float, default=0.45)
+parser.add_argument("--max-disparity", type=int, default=64)
+args = parser.parse_args()
+
+actual = hashlib.sha256(pathlib.Path(args.engine).read_bytes()).hexdigest()
+if not hmac.compare_digest(actual, args.expected_engine_sha256.strip().lower()):
+    sys.stderr.write("FAIL_CLOSED: engine sha256 mismatch\n")
+    raise SystemExit(2)
+
+(pathlib.Path(__file__).resolve().parent / "received_sha256.txt").write_text(
+    args.expected_engine_sha256, encoding="utf-8"
+)
+sys.stdout.buffer.write(b"ARK0")
+sys.stdout.buffer.flush()
+while True:
+    req = sys.stdin.buffer.read(REQ_FMT.size)
+    if not req or len(req) < REQ_FMT.size:
+        break
+    sys.stdout.buffer.write(RESP_HDR_FMT.pack(b"ARKR", 0, 1, 1, 9_000_000))
+    sys.stdout.buffer.write(OBS_FMT.pack(1, 0.94, 2.0, 0.0, 0.5, 1.5))
+    sys.stdout.buffer.flush()
+"#,
+    )
+    .expect("gravar worker estrito com --expected-engine-sha256");
+
+    let clock = MonotonicClock::new();
+    let mut cam = StereoCameraCaptureAdapter::new(640, 480, 0.12, 520.0);
+    let frame = cam
+        .capture_synthetic(&clock, CameraFaultMode::Nominal)
+        .expect("captura estéreo");
+
+    // 1. Caminho nominal: worker recebe --expected-engine-sha256 exato e conclui inferência.
+    {
+        let cfg = TensorRtYoloV8Config {
+            engine_path: fake_engine.clone(),
+            expected_engine_sha256: Some(fake_engine_sha256.clone()),
+            worker_command: worker_script.clone(),
+            ipc_timeout_ms: 500,
+            shm_prefix: "vis_sha_ok".to_string(),
+            ..TensorRtYoloV8Config::default()
+        };
+        let pipeline = VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg)
+            .expect("inicializar backend com SHA-256 verificado");
+        let snap = pipeline
+            .process_frame_checked(&frame, &clock)
+            .expect("worker deve aceitar --expected-engine-sha256 compatível");
+        assert!(snap.camera_online);
+        assert_eq!(snap.obstacle_count, 1);
+        let received = std::fs::read_to_string(test_dir.join("received_sha256.txt"))
+            .expect("ler digest propagado ao worker");
+        assert_eq!(received.trim(), fake_engine_sha256);
+    }
+
+    // 2. Adulteração TOCTOU após ::new() antes do spawn: worker deve falhar fechado.
+    {
+        let cfg = TensorRtYoloV8Config {
+            engine_path: fake_engine.clone(),
+            expected_engine_sha256: Some(fake_engine_sha256),
+            worker_command: worker_script,
+            ipc_timeout_ms: 500,
+            shm_prefix: "vis_sha_tamper".to_string(),
+            ..TensorRtYoloV8Config::default()
+        };
+        let pipeline = VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg)
+            .expect("inicializar backend antes da adulteração");
+        std::fs::write(&fake_engine, b"tampered-trt-engine-bytes")
+            .expect("simular adulteração TOCTOU do .engine");
+        let err = pipeline
+            .process_frame_checked(&frame, &clock)
+            .expect_err("adulteração do .engine antes do boot do worker deve falhar fechado");
+        assert!(
+            matches!(err, VisionBackendError::HardwareUnavailable(_)),
+            "esperado HardwareUnavailable na divergência SHA-256 no boot, obtido: {err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
+
+#[test]
 fn spsc_ring_concorrente_sem_perda_ou_corrupcao() {
     use arkhe_perception::{FusedProprioceptiveState, McuStateRing, FUSED_STATE_WORDS};
     use std::sync::Arc;
@@ -1928,10 +2039,2124 @@ fn stereo_dataset_manifest_rejeita_campos_desconhecidos_e_chaves_duplicadas_fail
             "caso {case_name} deve falhar fechado ao carregar dataset_manifest.json"
         ));
         assert!(
-            err.contains(expected_err_fragment),
+            err.to_string().contains(expected_err_fragment),
             "caso {case_name} deve conter '{expected_err_fragment}', obtido: {err}"
         );
     }
 
     let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn consumidor_fusao_sensorial_deterministica_imu_encoder_depth_preserva_psd() {
+    use arkhe_perception::{
+        is_symmetric_psd, CaptureTiming, DepthCloudSample, DeterministicSensorFusionEkf, ImuSample,
+        JointEncoderSample, SensorFreshnessPolicy, SensorFusionFilter,
+    };
+
+    let policy = SensorFreshnessPolicy::default();
+    let mut ekf_a = DeterministicSensorFusionEkf::try_new(policy).expect("política padrão válida");
+    let mut ekf_b = DeterministicSensorFusionEkf::try_new(policy).expect("política padrão válida");
+
+    let initial = ekf_a.state();
+    assert!(is_symmetric_psd(&initial.covariance, 1e-12));
+
+    let imu_frames = [
+        ImuSample {
+            sequence: 1,
+            accel_mps2: [0.4, 0.0, 9.80665],
+            gyro_radps: [0.0, 0.0, 0.05],
+            timing: CaptureTiming {
+                captured_at_ns: 1_000_000_000,
+                stamped_at_ns: 1_000_001_000,
+                capture_to_timestamp_ns: 1_000,
+            },
+        },
+        ImuSample {
+            sequence: 2,
+            accel_mps2: [0.4, 0.0, 9.80665],
+            gyro_radps: [0.0, 0.0, 0.05],
+            timing: CaptureTiming {
+                captured_at_ns: 1_010_000_000,
+                stamped_at_ns: 1_010_001_000,
+                capture_to_timestamp_ns: 1_000,
+            },
+        },
+    ];
+
+    let encoder_frame = JointEncoderSample {
+        sequence: 1,
+        timing: CaptureTiming {
+            captured_at_ns: 1_012_000_000,
+            stamped_at_ns: 1_012_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        joint_positions_rad: vec![0.1, -0.2, 0.35, -0.15],
+        joint_velocities_radps: vec![0.5, 0.4, -0.3, 0.2],
+        odometry_velocity_mps: [1.2, 0.05, 0.0],
+        measurement_variance: 1e-3,
+    };
+
+    let depth_frame = DepthCloudSample {
+        sequence: 1,
+        timing: CaptureTiming {
+            captured_at_ns: 1_015_000_000,
+            stamped_at_ns: 1_015_002_000,
+            capture_to_timestamp_ns: 2_000,
+        },
+        points: vec![[1.5, 0.2, 0.4], [2.1, -0.5, 0.3], [3.0, 0.0, 0.8]],
+        pose_observation_m: [0.85, 0.02, 0.0],
+        yaw_observation_rad: Some(0.12),
+        position_variance_m2: 2e-3,
+        min_valid_points: 3,
+    };
+
+    let mut state_a = ekf_a
+        .ingest_imu(&imu_frames[0], 1_000_500_000)
+        .expect("primeiro IMU válido");
+    let mut state_b = ekf_b
+        .ingest_imu(&imu_frames[0], 1_000_500_000)
+        .expect("primeiro IMU válido");
+    assert_eq!(state_a, state_b);
+    assert!(is_symmetric_psd(&state_a.covariance, 1e-12));
+
+    state_a = ekf_a
+        .ingest_imu(&imu_frames[1], 1_010_500_000)
+        .expect("segundo IMU válido");
+    state_b = ekf_b
+        .ingest_imu(&imu_frames[1], 1_010_500_000)
+        .expect("segundo IMU válido");
+    assert_eq!(state_a, state_b);
+    let trace_before_encoder = state_a.covariance_trace;
+
+    state_a = ekf_a
+        .ingest_joint_encoder(&encoder_frame, 1_013_000_000)
+        .expect("encoder articular válido");
+    state_b = ekf_b
+        .ingest_joint_encoder(&encoder_frame, 1_013_000_000)
+        .expect("encoder articular válido");
+    assert_eq!(state_a, state_b);
+    assert!(
+        state_a.covariance_trace < trace_before_encoder,
+        "atualização de encoder articular deve reduzir incerteza da velocidade"
+    );
+    assert!(
+        state_a.velocity_mps[0] > 0.9,
+        "velocidade fundida deve convergir para a odometria articular (obtido {})",
+        state_a.velocity_mps[0]
+    );
+    let trace_before_depth = state_a.covariance_trace;
+
+    state_a = ekf_a
+        .ingest_depth_cloud(&depth_frame, 1_020_000_000)
+        .expect("nuvem Depth/LiDAR válida");
+    state_b = ekf_b
+        .ingest_depth_cloud(&depth_frame, 1_020_000_000)
+        .expect("nuvem Depth/LiDAR válida");
+
+    // Determinismo bit-a-bit entre duas instâncias independentes.
+    assert_eq!(state_a, state_b);
+    assert_eq!(state_a.state_digest, state_b.state_digest);
+    assert_eq!(state_a.imu_updates, 2);
+    assert_eq!(state_a.encoder_updates, 1);
+    assert_eq!(state_a.depth_updates, 1);
+    assert_eq!(state_a.rejected_frames, 0);
+    assert!(
+        state_a.covariance_trace < trace_before_depth,
+        "atualização de nuvem Depth/LiDAR deve reduzir incerteza de pose"
+    );
+    assert!(
+        (state_a.position_m[0] - 0.85).abs() < 0.05,
+        "posição X fundida deve convergir para observação Depth/LiDAR (obtido {})",
+        state_a.position_m[0]
+    );
+    assert!(
+        is_symmetric_psd(&state_a.covariance, 1e-12),
+        "covariância 9x9 deve permanecer estritamente simétrica positiva semidefinida"
+    );
+}
+
+#[test]
+fn consumidor_fusao_rejeita_fail_closed_regressivo_atrasado_corrompido_e_dimensao_invalida() {
+    use arkhe_perception::{
+        CaptureTiming, DepthCloudSample, DeterministicSensorFusionEkf, ImuSample,
+        JointEncoderSample, SensorFreshnessPolicy, SensorFusionError, SensorFusionFilter,
+        SensorModality,
+    };
+
+    // Política inválida deve falhar fechado na construção.
+    let bad_policy = SensorFreshnessPolicy {
+        imu_max_age_ns: 0,
+        ..SensorFreshnessPolicy::default()
+    };
+    assert!(matches!(
+        DeterministicSensorFusionEkf::try_new(bad_policy),
+        Err(SensorFusionError::InvalidPolicy(_))
+    ));
+
+    let mut ekf = DeterministicSensorFusionEkf::default();
+    let baseline_imu = ImuSample {
+        sequence: 1,
+        accel_mps2: [0.0, 0.0, 9.80665],
+        gyro_radps: [0.0, 0.0, 0.0],
+        timing: CaptureTiming {
+            captured_at_ns: 2_000_000_000,
+            stamped_at_ns: 2_000_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+    };
+    let clean_state = ekf
+        .ingest_imu(&baseline_imu, 2_000_500_000)
+        .expect("IMU inicial válida");
+
+    // 1. Timestamp regressivo / duplicado na IMU.
+    let regressive_imu = ImuSample {
+        sequence: 2,
+        timing: CaptureTiming {
+            captured_at_ns: 1_999_000_000,
+            stamped_at_ns: 1_999_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        ..baseline_imu
+    };
+    assert!(matches!(
+        ekf.ingest_imu(&regressive_imu, 2_001_000_000),
+        Err(SensorFusionError::RegressiveTimestamp {
+            modality: SensorModality::Imu,
+            ..
+        })
+    ));
+
+    // 2. Quadro IMU atrasado além da janela de frescor (5 ms).
+    let stale_imu = ImuSample {
+        sequence: 3,
+        timing: CaptureTiming {
+            captured_at_ns: 2_001_000_000,
+            stamped_at_ns: 2_001_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        ..baseline_imu
+    };
+    assert!(matches!(
+        ekf.ingest_imu(&stale_imu, 2_020_000_000),
+        Err(SensorFusionError::StaleFrame {
+            modality: SensorModality::Imu,
+            ..
+        })
+    ));
+
+    // 3. IMU corrompida com NaN / +Inf.
+    let nan_imu = ImuSample {
+        sequence: 4,
+        accel_mps2: [f64::NAN, 0.0, 9.80665],
+        timing: CaptureTiming {
+            captured_at_ns: 2_002_000_000,
+            stamped_at_ns: 2_002_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        ..baseline_imu
+    };
+    assert!(matches!(
+        ekf.ingest_imu(&nan_imu, 2_002_500_000),
+        Err(SensorFusionError::NonFiniteValue {
+            modality: SensorModality::Imu,
+            ..
+        })
+    ));
+
+    // 4. Encoder com dimensões divergentes (posições vs. velocidades).
+    let mismatched_encoder = JointEncoderSample {
+        sequence: 1,
+        timing: CaptureTiming {
+            captured_at_ns: 2_003_000_000,
+            stamped_at_ns: 2_003_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        joint_positions_rad: vec![0.1, 0.2],
+        joint_velocities_radps: vec![0.1],
+        odometry_velocity_mps: [0.5, 0.0, 0.0],
+        measurement_variance: 1e-3,
+    };
+    assert!(matches!(
+        ekf.ingest_joint_encoder(&mismatched_encoder, 2_003_500_000),
+        Err(SensorFusionError::InvalidDimensions {
+            modality: SensorModality::JointEncoder,
+            ..
+        })
+    ));
+
+    // 5. DepthCloud com ponto NaN e abaixo do mínimo de pontos.
+    let nan_depth = DepthCloudSample {
+        sequence: 1,
+        timing: CaptureTiming {
+            captured_at_ns: 2_004_000_000,
+            stamped_at_ns: 2_004_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        points: vec![[1.0, f64::INFINITY, 0.5]],
+        pose_observation_m: [1.0, 0.0, 0.0],
+        yaw_observation_rad: None,
+        position_variance_m2: 1e-2,
+        min_valid_points: 1,
+    };
+    assert!(matches!(
+        ekf.ingest_depth_cloud(&nan_depth, 2_004_500_000),
+        Err(SensorFusionError::NonFiniteValue {
+            modality: SensorModality::DepthCloud,
+            ..
+        })
+    ));
+
+    let sparse_depth = DepthCloudSample {
+        sequence: 2,
+        timing: CaptureTiming {
+            captured_at_ns: 2_005_000_000,
+            stamped_at_ns: 2_005_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        points: vec![[1.0, 0.2, 0.5]],
+        pose_observation_m: [1.0, 0.0, 0.0],
+        yaw_observation_rad: None,
+        position_variance_m2: 1e-2,
+        min_valid_points: 4,
+    };
+    assert!(matches!(
+        ekf.ingest_depth_cloud(&sparse_depth, 2_005_500_000),
+        Err(SensorFusionError::InvalidDimensions {
+            modality: SensorModality::DepthCloud,
+            ..
+        })
+    ));
+
+    // Invariante transacional fail-closed: o vetor de estado e a covariância NUNCA foram
+    // contaminados pelas 6 rejeições, e apenas rejected_frames avançou.
+    let after_rejections = ekf.state();
+    assert_eq!(after_rejections.position_m, clean_state.position_m);
+    assert_eq!(after_rejections.velocity_mps, clean_state.velocity_mps);
+    assert_eq!(
+        after_rejections.orientation_rad,
+        clean_state.orientation_rad
+    );
+    assert_eq!(after_rejections.covariance, clean_state.covariance);
+    assert_eq!(after_rejections.imu_updates, 1);
+    assert_eq!(after_rejections.encoder_updates, 0);
+    assert_eq!(after_rejections.depth_updates, 0);
+    assert_eq!(after_rejections.rejected_frames, 6);
+}
+
+#[test]
+fn consumidor_pc5_separa_validacao_cpu_de_hardware_orin_e_bloqueia_forjamento() {
+    use arkhe_perception::{
+        parse_json_str_strict, DefaultPc5ContractVerifier, Pc5AcceleratorContract,
+        Pc5ContractVerifier, Pc5ExecutionEnvironment, Pc5PrecisionProfile, Pc5RuntimeObservation,
+        Pc5TensorRtManifest, Pc5VerificationStatus, PC5_CONTRACT_VERSION,
+    };
+
+    let valid_sha = "a".repeat(64);
+    let contract = Pc5AcceleratorContract {
+        contract_version: PC5_CONTRACT_VERSION.into(),
+        manifest: Pc5TensorRtManifest {
+            engine_name: "yolov8n_640x480_fp16.engine".into(),
+            engine_sha256: valid_sha.clone(),
+            artifact_pin: None,
+            precision: Pc5PrecisionProfile::Fp16,
+            input_width: 640,
+            input_height: 480,
+            max_batch_size: 1,
+            expected_tensorrt_major: 10,
+            expected_cuda_major: 12,
+        },
+        latency_budget_p95_ms: 35.0,
+        latency_budget_p99_ms: 48.0,
+        min_fps: 30.0,
+        require_hardware_acceleration_for_pass: true,
+    };
+    let verifier = DefaultPc5ContractVerifier::new();
+
+    // 1. Validação em CPU: nunca forja HardwarePass; retorna ContractValidCpuOnly com hardware_verified=false.
+    let cpu_obs = Pc5RuntimeObservation {
+        environment: Pc5ExecutionEnvironment::CpuContractValidation,
+        hardware_accelerated: false,
+        device_name: None,
+        cuda_major: None,
+        tensorrt_major: None,
+        observed_engine_sha256: Some(valid_sha.clone()),
+        observed_precision: Some(Pc5PrecisionProfile::Fp16),
+        observed_p50_ms: None,
+        observed_p95_ms: None,
+        observed_p99_ms: None,
+        observed_frames: 0,
+    };
+    let cpu_res = verifier.verify_contract(&contract, &cpu_obs);
+    assert_eq!(cpu_res.status, Pc5VerificationStatus::ContractValidCpuOnly);
+    assert!(cpu_res.contract_valid);
+    assert!(
+        !cpu_res.hardware_verified,
+        "validação em CPU nunca pode marcar hardware_verified=true"
+    );
+    assert_eq!(cpu_res.epistemic_label, "NAO_VERIFICADO_EM_HARDWARE_CPU");
+    assert!(cpu_res.violations.is_empty());
+
+    // 2. Tentativa de forjar hardware_accelerated=true em CPU falha fechado (Failed).
+    let forged_cpu_obs = Pc5RuntimeObservation {
+        hardware_accelerated: true,
+        ..cpu_obs.clone()
+    };
+    let forged_res = verifier.verify_contract(&contract, &forged_cpu_obs);
+    assert_eq!(forged_res.status, Pc5VerificationStatus::Failed);
+    assert!(!forged_res.hardware_verified);
+    assert!(forged_res
+        .violations
+        .iter()
+        .any(|v| v.contains("CpuContractValidation")));
+
+    // 3. Execução real em Jetson Orin GPU dentro do orçamento e com SHA-256 correspondente -> HardwarePass.
+    let orin_obs = Pc5RuntimeObservation {
+        environment: Pc5ExecutionEnvironment::JetsonOrinGpu,
+        hardware_accelerated: true,
+        device_name: Some("NVIDIA Jetson AGX Orin 64GB".into()),
+        cuda_major: Some(12),
+        tensorrt_major: Some(10),
+        observed_engine_sha256: Some(valid_sha),
+        observed_precision: Some(Pc5PrecisionProfile::Fp16),
+        observed_p50_ms: Some(14.2),
+        observed_p95_ms: Some(22.8),
+        observed_p99_ms: Some(27.5),
+        observed_frames: 120,
+    };
+    let orin_res = verifier.verify_contract(&contract, &orin_obs);
+    assert_eq!(orin_res.status, Pc5VerificationStatus::HardwarePass);
+    assert!(orin_res.contract_valid);
+    assert!(orin_res.hardware_verified);
+    assert_eq!(orin_res.epistemic_label, "CONFIRMADO_HARDWARE_ORIN");
+    assert!(orin_res.violations.is_empty());
+    assert_eq!(orin_res.contract_digest, cpu_res.contract_digest);
+
+    // 4. Latência acima do orçamento PC-5 (p95 > 35 ms) em Orin -> Failed fail-closed.
+    let over_budget_obs = Pc5RuntimeObservation {
+        observed_p95_ms: Some(41.0),
+        ..orin_obs
+    };
+    let over_budget_res = verifier.verify_contract(&contract, &over_budget_obs);
+    assert_eq!(over_budget_res.status, Pc5VerificationStatus::Failed);
+    assert!(!over_budget_res.hardware_verified);
+    assert!(over_budget_res
+        .violations
+        .iter()
+        .any(|v| v.contains("excede orçamento PC-5")));
+
+    // 5. Compatibilidade com F0.1: contratos JSON rejeitam campos desconhecidos e chaves duplicadas.
+    let unknown_field_json = r#"{
+        "contract_version": "pc5-orin-trt/v1",
+        "manifest": {
+            "engine_name": "yolov8n.engine",
+            "engine_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "precision": "Fp16",
+            "input_width": 640,
+            "input_height": 480,
+            "max_batch_size": 1,
+            "expected_tensorrt_major": 10,
+            "expected_cuda_major": 12
+        },
+        "latency_budget_p95_ms": 35.0,
+        "latency_budget_p99_ms": 48.0,
+        "min_fps": 30.0,
+        "require_hardware_acceleration_for_pass": true,
+        "forged_bypass": true
+    }"#;
+    assert!(
+        parse_json_str_strict::<Pc5AcceleratorContract>(unknown_field_json).is_err(),
+        "Pc5AcceleratorContract deve rejeitar campo desconhecido (deny_unknown_fields)"
+    );
+}
+
+#[test]
+fn dual_tier_engine_fuses_33dof_encoders_and_rejects_stale_depth_without_blocking_1khz() {
+    use arkhe_perception::{
+        DepthFilterConfig, DepthFrame, DepthIntrinsics, JointEncoderVector33,
+        ProprioceptiveJointEncoderSample, SensorFusionError, JOINT_DOF_COUNT,
+    };
+
+    let config = DualTierConfig {
+        encoder_max_stale_ns: 20_000_000, // 20 ms para tolerar agendador de CI não-RT
+        depth_filter: DepthFilterConfig {
+            z_min_m: 0.25,
+            z_max_m: 8.0,
+            voxel_size_m: 0.10,
+            max_age_ns: 40_000_000, // 40 ms
+            max_skew_ns: 5_000_000,
+            max_invalid_ratio: 0.50,
+        },
+        ..DualTierConfig::default()
+    };
+
+    let camera = Box::new(StereoCameraCaptureAdapter::new(
+        config.frame_width,
+        config.frame_height,
+        0.12,
+        320.0,
+    ));
+    let engine = DualTierPerceptionEngine::start_with_pacer(
+        config,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        camera,
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+
+    let make_33dof = |ts_ns: u64, base_pos: f32| -> JointEncoderVector33 {
+        let joints = core::array::from_fn(|i| ProprioceptiveJointEncoderSample {
+            joint_index: i as u8,
+            position_rad: base_pos + (i as f32) * 0.015,
+            velocity_rad_s: 0.05 + (i as f32) * 0.002,
+            torque_nm: 1.2,
+            temperature_c: 33.5,
+            error_code: 0,
+        });
+        JointEncoderVector33::new(ts_ns, joints)
+    };
+
+    // 1. Publica 33 encoders articulares frescos periodicamente (lock-free) e verifica fusão no EKF 1 kHz.
+    for _ in 0..35 {
+        let enc = make_33dof(engine.now_ns(), 0.30);
+        engine.publish_joint_encoders(&enc);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let snap_with_encoders = engine
+        .latest_fused_snapshot()
+        .expect("snapshot fundido deve estar disponível sem bloqueio");
+    let all_33_mask = (1u64 << JOINT_DOF_COUNT) - 1;
+    assert!(
+        snap_with_encoders.proprioceptive.encoders_available(),
+        "33 encoders frescos devem estar fundidos no estado proprioceptivo"
+    );
+    assert!(
+        !snap_with_encoders.proprioceptive.encoders_stale(),
+        "encoders frescos não devem ser marcados como obsoletos"
+    );
+    assert_eq!(
+        snap_with_encoders.proprioceptive.joint_valid_mask, all_33_mask,
+        "todas as 33 juntas devem constar válidas na máscara"
+    );
+    assert!(
+        snap_with_encoders.joint_encoders.is_some(),
+        "FusedPerceptionSnapshot deve expor o slot lock-free de JointEncoderVector33"
+    );
+    assert!(
+        snap_with_encoders.proprioceptive.joint_positions_rad[0] > 0.15,
+        "posição estimada da junta 0 deve convergir para o encoder publicado (obtido {})",
+        snap_with_encoders.proprioceptive.joint_positions_rad[0]
+    );
+    assert!(
+        snap_with_encoders.proprioceptive.joint_positions_rad[32]
+            > snap_with_encoders.proprioceptive.joint_positions_rad[0],
+        "perfil monotonicamente crescente das 33 juntas deve ser preservado"
+    );
+
+    // 2. Ingere DepthFrame válido no tier assíncrono de 30 Hz e confirma publicação do DepthCloudSummary.
+    let intrinsics = DepthIntrinsics {
+        fx: 500.0,
+        fy: 500.0,
+        cx: 4.0,
+        cy: 4.0,
+    };
+    let valid_depth = DepthFrame {
+        frame_id: 7,
+        width: 8,
+        height: 8,
+        captured_at_ns: engine.now_ns(),
+        intrinsics,
+        depth_m: vec![2.0; 64],
+    };
+    let cloud = engine
+        .ingest_depth_frame(&valid_depth)
+        .expect("DepthFrame válido deve gerar PointCloud3D e DepthCloudSummary lock-free");
+    let summary = cloud.summary();
+    assert_eq!(summary.frame_id, 7);
+    assert!(summary.point_count > 0);
+    assert!(summary.nearest_point_m.is_finite() && summary.nearest_point_m > 0.0);
+
+    let snap_with_depth = engine
+        .latest_fused_snapshot()
+        .expect("snapshot após DepthFrame válido");
+    assert_eq!(snap_with_depth.depth_cloud, Some(summary));
+    assert!(!snap_with_depth.depth_stale);
+    assert_eq!(snap_with_depth.depth_rejections_total, 0);
+
+    // 3. Rejeita fail-closed DepthFrame obsoleto (> max_age_ns) e com NaN sem corromper o último resumo válido.
+    // Garante que o relógio monotônico do motor já ultrapassou max_age_ns (40 ms).
+    while engine.now_ns() < config.depth_filter.max_age_ns + 15_000_000 {
+        let enc = make_33dof(engine.now_ns(), 0.30);
+        engine.publish_joint_encoders(&enc);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let stale_depth = DepthFrame {
+        frame_id: 8,
+        width: 4,
+        height: 4,
+        captured_at_ns: engine
+            .now_ns()
+            .saturating_sub(config.depth_filter.max_age_ns + 10_000_000),
+        intrinsics,
+        depth_m: vec![1.5; 16],
+    };
+    let stale_err = engine
+        .ingest_depth_frame(&stale_depth)
+        .expect_err("DepthFrame obsoleto deve ser rejeitado fail-closed");
+    assert!(
+        matches!(stale_err, SensorFusionError::StaleDepthFrame { .. }),
+        "esperado StaleDepthFrame, obtido: {stale_err:?}"
+    );
+
+    let nan_depth = DepthFrame {
+        frame_id: 9,
+        width: 2,
+        height: 2,
+        captured_at_ns: engine.now_ns(),
+        intrinsics,
+        depth_m: vec![1.0, f32::NAN, 1.5, 2.0],
+    };
+    let nan_err = engine
+        .ingest_depth_frame(&nan_depth)
+        .expect_err("DepthFrame com NaN deve ser rejeitado fail-closed");
+    assert!(
+        matches!(nan_err, SensorFusionError::NonFiniteDepthPixel { index: 1 }),
+        "esperado NonFiniteDepthPixel {{ index: 1 }}, obtido: {nan_err:?}"
+    );
+
+    let snap_after_rejections = engine
+        .latest_fused_snapshot()
+        .expect("snapshot após rejeições de depth");
+    assert_eq!(
+        snap_after_rejections.depth_cloud,
+        Some(summary),
+        "rejeições fail-closed nunca podem sobrescrever o último DepthCloudSummary válido"
+    );
+    assert_eq!(snap_after_rejections.depth_rejections_total, 2);
+
+    // 4. Interrompe atualização dos encoders por > encoder_max_stale_ns e confirma degradação fail-closed
+    //    sem interromper a cadência de 1 kHz do EKF proprioceptivo.
+    std::thread::sleep(Duration::from_millis(45));
+    let snap_stale_enc = engine
+        .latest_fused_snapshot()
+        .expect("snapshot após expiração dos encoders");
+    assert!(
+        snap_stale_enc.proprioceptive.encoders_stale(),
+        "encoders expirados devem acionar FLAG_ENCODERS_STALE em modo fail-closed"
+    );
+    assert!(
+        !snap_stale_enc.proprioceptive.encoders_available(),
+        "encoders expirados não podem permanecer marcados como disponíveis"
+    );
+
+    let metrics = engine.stop();
+    let prop_p99_ms = percentile_ms(&metrics.proprioceptive_cycle_ns, 0.99);
+    assert!(
+        metrics.ekf_effective_hz >= 990.0,
+        "loop proprioceptivo de 1 kHz degradou sob fusão 33-DOF + rejeições Depth: {:.1} Hz",
+        metrics.ekf_effective_hz
+    );
+    assert!(
+        prop_p99_ms <= 1.0,
+        "latência p99 do tier proprioceptivo excedeu 1.0 ms: {prop_p99_ms:.4} ms"
+    );
+}
+
+#[test]
+fn dual_tier_propaga_flags_encoders_33dof_e_ingere_depth_pointcloud_fail_closed() {
+    use arkhe_perception::{
+        DepthFrame, DepthIntrinsics, EncoderFrameSource, JointEncoderVector33,
+        ProprioceptiveJointEncoderSample, SensorFusionError, FLAG_ENCODERS_AVAILABLE,
+        FLAG_ENCODERS_STALE,
+    };
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
+
+    const MODE_FRESH: u8 = 0;
+    const MODE_STALE: u8 = 1;
+    const MODE_ABSENT: u8 = 2;
+
+    struct SwitchableEncoderSource {
+        mode: Arc<AtomicU8>,
+    }
+
+    impl EncoderFrameSource for SwitchableEncoderSource {
+        fn next_encoders(&mut self, clock: &MonotonicClock) -> Option<JointEncoderVector33> {
+            let now_ns = clock.now_ns();
+            match self.mode.load(Ordering::Acquire) {
+                MODE_FRESH => {
+                    let joints = core::array::from_fn(|idx| {
+                        let mut fb = ProprioceptiveJointEncoderSample::initial(idx as u8);
+                        fb.position_rad = 0.15 + (idx as f32) * 0.01;
+                        fb.velocity_rad_s = 0.05 + (idx as f32) * 0.002;
+                        fb
+                    });
+                    Some(JointEncoderVector33::new(now_ns, joints))
+                }
+                MODE_STALE => {
+                    // Feedback 20 ms atrasado (> 5 ms DEFAULT_ENCODER_MAX_STALE_NS) com valores
+                    // discrepantes que NÃO podem contaminar o estado articular do EKF.
+                    let joints = core::array::from_fn(|idx| {
+                        let mut fb = ProprioceptiveJointEncoderSample::initial(idx as u8);
+                        fb.position_rad = 3.0;
+                        fb.velocity_rad_s = -4.0;
+                        fb
+                    });
+                    Some(JointEncoderVector33::new(
+                        now_ns.saturating_sub(20_000_000),
+                        joints,
+                    ))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let encoder_mode = Arc::new(AtomicU8::new(MODE_FRESH));
+    let config = DualTierConfig {
+        depth_filter: arkhe_perception::DepthFilterConfig {
+            max_age_ns: 10_000_000,
+            ..arkhe_perception::DepthFilterConfig::default()
+        },
+        ..DualTierConfig::default()
+    };
+    let camera = Box::new(StereoCameraCaptureAdapter::new(
+        config.frame_width,
+        config.frame_height,
+        0.12,
+        320.0,
+    ));
+    let engine = DualTierPerceptionEngine::start_with_encoders_and_pacer(
+        config,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        camera,
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(SwitchableEncoderSource {
+            mode: Arc::clone(&encoder_mode),
+        }),
+        Box::new(HybridSpinPacer),
+    );
+
+    // 1. Fase nominal: FLAG_ENCODERS_AVAILABLE propagada em snapshot e canal MCU com 33-DOF fundidos.
+    let deadline_fresh = std::time::Instant::now() + Duration::from_secs(2);
+    let fresh_snap = loop {
+        if let Some(snap) = engine.latest_fused_snapshot() {
+            if (snap.proprioceptive.flags & FLAG_ENCODERS_AVAILABLE) != 0
+                && snap.proprioceptive.joint_positions_rad[0] > 0.05
+            {
+                break snap;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline_fresh,
+            "DualTierPerceptionEngine deveria propagar FLAG_ENCODERS_AVAILABLE com encoders frescos"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(fresh_snap.proprioceptive.encoders_available());
+    assert!(!fresh_snap.proprioceptive.encoders_stale());
+    assert_eq!(fresh_snap.proprioceptive.flags & FLAG_ENCODERS_STALE, 0);
+    assert!(
+        fresh_snap.proprioceptive.joint_positions_rad[32]
+            > fresh_snap.proprioceptive.joint_positions_rad[0]
+    );
+    assert!(fresh_snap.proprioceptive.encoder_timestamp_ns > 0);
+    let fresh_pos_j0 = fresh_snap.proprioceptive.joint_positions_rad[0];
+
+    let mut mcu_saw_available = false;
+    while let Some(pkt) = engine.pop_mcu_state() {
+        if (pkt.flags & FLAG_ENCODERS_AVAILABLE) != 0 {
+            mcu_saw_available = true;
+        }
+    }
+    assert!(
+        mcu_saw_available,
+        "canal MCU deve receber pacotes com FLAG_ENCODERS_AVAILABLE"
+    );
+
+    // 2. Fase obsoleta (> 5 ms): transição fail-closed para FLAG_ENCODERS_STALE sem corromper juntas.
+    encoder_mode.store(MODE_STALE, Ordering::Release);
+    let deadline_stale = std::time::Instant::now() + Duration::from_secs(2);
+    let stale_snap = loop {
+        if let Some(snap) = engine.latest_fused_snapshot() {
+            if (snap.proprioceptive.flags & FLAG_ENCODERS_STALE) != 0 {
+                break snap;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline_stale,
+            "DualTierPerceptionEngine deveria propagar FLAG_ENCODERS_STALE para encoders obsoletos"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(stale_snap.proprioceptive.encoders_stale());
+    assert!(!stale_snap.proprioceptive.encoders_available());
+    assert_eq!(stale_snap.proprioceptive.flags & FLAG_ENCODERS_AVAILABLE, 0);
+    assert!(
+        stale_snap.proprioceptive.joint_positions_rad[0] < 1.0
+            && stale_snap.proprioceptive.joint_positions_rad[0] >= fresh_pos_j0 - 0.05,
+        "encoders obsoletos não podem sobrescrever o estado articular estimado (obtido: {})",
+        stale_snap.proprioceptive.joint_positions_rad[0]
+    );
+
+    // 3. Ausência de leitura (`None`): permanece em FLAG_ENCODERS_STALE mantendo loop 1 kHz ativo.
+    encoder_mode.store(MODE_ABSENT, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(15));
+    let absent_snap = engine
+        .latest_fused_snapshot()
+        .expect("snapshot deve permanecer disponível quando fonte retorna None");
+    assert!(absent_snap.proprioceptive.encoders_stale());
+    assert!(!absent_snap.proprioceptive.encoders_available());
+
+    // 4. DepthFrame -> PointCloud3D fail-closed no DualTierPerceptionEngine.
+    let intrinsics = DepthIntrinsics {
+        fx: 500.0,
+        fy: 500.0,
+        cx: 1.0,
+        cy: 1.0,
+    };
+    let nan_depth = DepthFrame {
+        frame_id: 1,
+        width: 2,
+        height: 2,
+        captured_at_ns: engine.clock_now_ns(),
+        intrinsics,
+        depth_m: vec![1.0, f32::NAN, 1.5, 2.0],
+    };
+    assert_eq!(
+        engine.ingest_depth_frame(&nan_depth),
+        Err(SensorFusionError::NonFiniteDepthPixel { index: 1 })
+    );
+    assert!(engine.latest_point_cloud().is_none());
+
+    let valid_depth = DepthFrame {
+        frame_id: 2,
+        width: 2,
+        height: 2,
+        captured_at_ns: engine.clock_now_ns(),
+        intrinsics,
+        depth_m: vec![1.0, 1.5, 2.0, 2.5],
+    };
+    let cloud = engine
+        .ingest_depth_frame(&valid_depth)
+        .expect("DepthFrame válido deve gerar PointCloud3D no DualTierPerceptionEngine");
+    assert_eq!(cloud.frame_id, 2);
+    assert_eq!(cloud.valid_pixels, 4);
+    assert!(!cloud.points.is_empty());
+    assert_eq!(engine.latest_point_cloud(), Some(cloud.clone()));
+
+    let snap_with_cloud = engine
+        .latest_fused_snapshot()
+        .expect("snapshot fundido deve expor PointCloud3D");
+    assert_eq!(snap_with_cloud.point_cloud, Some(cloud.clone()));
+
+    // Quadro de profundidade obsoleto deve falhar fechado sem sobrescrever a nuvem válida.
+    let stale_depth = DepthFrame {
+        frame_id: 3,
+        width: 2,
+        height: 2,
+        captured_at_ns: engine.clock_now_ns().saturating_sub(250_000_000),
+        intrinsics,
+        depth_m: vec![3.0, 3.0, 3.0, 3.0],
+    };
+    assert!(matches!(
+        engine.ingest_depth_frame(&stale_depth),
+        Err(SensorFusionError::StaleDepthFrame { .. })
+    ));
+    assert_eq!(engine.latest_point_cloud(), Some(cloud));
+
+    let metrics = engine.stop();
+    assert!(metrics.ekf_cycles >= 20);
+    assert_eq!(metrics.depth_frames_processed, 1);
+    assert_eq!(metrics.depth_frames_rejected, 2);
+}
+
+#[test]
+fn proprioceptive_ekf_rejeita_encoder_timestamp_zero_e_regressivo_nos_primeiros_5ms() {
+    use arkhe_perception::{
+        CaptureTiming, ImuSample, JointEncoderVector33, ProprioceptiveJointEncoderSample,
+        SensorFusionError, SensorModality, DEFAULT_ENCODER_MAX_STALE_NS,
+    };
+
+    let make_imu = |seq: u64, captured_at_ns: u64| ImuSample {
+        sequence: seq,
+        timing: CaptureTiming {
+            captured_at_ns,
+            stamped_at_ns: captured_at_ns.saturating_add(1_000),
+            capture_to_timestamp_ns: 1_000,
+        },
+        accel_mps2: [0.02, -0.01, 9.80665],
+        gyro_radps: [0.001, -0.002, 0.0005],
+    };
+    let make_encoders = |captured_at_ns: u64, base_pos: f32, base_vel: f32| {
+        let joints = core::array::from_fn(|idx| {
+            let mut fb = ProprioceptiveJointEncoderSample::initial(idx as u8);
+            fb.position_rad = base_pos + (idx as f32) * 0.01;
+            fb.velocity_rad_s = base_vel + (idx as f32) * 0.002;
+            fb
+        });
+        JointEncoderVector33::new(captured_at_ns, joints)
+    };
+
+    // 1. Estabelece estado articular válido ainda nos primeiros 5 ms do relógio monotônico.
+    let mut ekf = ProprioceptiveEkf::new();
+    let initial_now_ns = 2_000_000u64; // 2 ms (< 5 ms DEFAULT_ENCODER_MAX_STALE_NS)
+    let imu_nominal = make_imu(1, 1_900_000);
+    let encoders_nominal = make_encoders(1_800_000, 0.15, 0.05);
+    let baseline = ekf
+        .step_with_encoders(
+            &imu_nominal,
+            &encoders_nominal,
+            0.001,
+            initial_now_ns,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect("encoders nominais nos primeiros 5 ms devem ser fundidos");
+    assert_eq!(baseline.joint_feedback_timestamp_ns, 1_800_000);
+    assert!(baseline.joint_positions_rad[0] > 0.05);
+
+    // 2. Reproduz `now_ns.saturating_sub(20_000_000) == 0` com `reference_ns < 5_000_000`:
+    //    deve falhar fechado com `StaleEncoderFeedback` sem sobrescrever `joint_pos`/`joint_vel`.
+    let reference_under_5ms = 2_500_000u64; // 2,5 ms (< 5 ms)
+    let imu_step2 = make_imu(2, reference_under_5ms - 100_000);
+    let zero_ts_encoders = make_encoders(reference_under_5ms.saturating_sub(20_000_000), 3.0, -4.0);
+    assert_eq!(zero_ts_encoders.captured_at_ns, 0);
+
+    let validate_err = zero_ts_encoders
+        .validate_against_timestamp(reference_under_5ms, DEFAULT_ENCODER_MAX_STALE_NS)
+        .expect_err("captured_at_ns == 0 deve falhar fechado mesmo com reference_ns < 5 ms");
+    assert!(
+        matches!(validate_err, SensorFusionError::StaleEncoderFeedback { .. }),
+        "esperado StaleEncoderFeedback para captured_at_ns == 0, obtido: {validate_err:?}"
+    );
+
+    let zero_err = ekf
+        .step_with_encoders(
+            &imu_step2,
+            &zero_ts_encoders,
+            0.001,
+            reference_under_5ms,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect_err("step_with_encoders deve rejeitar captured_at_ns == 0 nos primeiros 5 ms");
+    assert!(
+        matches!(zero_err, SensorFusionError::StaleEncoderFeedback { .. }),
+        "esperado StaleEncoderFeedback, obtido: {zero_err:?}"
+    );
+    assert_eq!(
+        ekf.current_state(),
+        baseline,
+        "timestamp zero não pode mutar joint_positions_rad nem joint_velocities_rad_s"
+    );
+
+    // 3. Timestamp duplicado (`captured_at_ns == last_joint_timestamp_ns`) dentro da janela de 5 ms:
+    //    deve falhar fechado com `RegressiveTimestamp` sem sobrescrever o estado.
+    let duplicate_encoders = make_encoders(1_800_000, 3.0, -4.0);
+    let dup_err = ekf
+        .step_with_encoders(
+            &imu_step2,
+            &duplicate_encoders,
+            0.001,
+            reference_under_5ms,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect_err("timestamp duplicado deve violar monotonicidade estrita");
+    assert_eq!(
+        dup_err,
+        SensorFusionError::RegressiveTimestamp {
+            modality: SensorModality::JointEncoder,
+            previous_ns: 1_800_000,
+            received_ns: 1_800_000,
+        }
+    );
+    assert_eq!(
+        ekf.current_state(),
+        baseline,
+        "timestamp duplicado não pode sobrescrever o estado do EKF"
+    );
+
+    // 4. Timestamp regressivo não nulo (`captured_at_ns < last_joint_timestamp_ns`) ainda dentro de 5 ms:
+    //    deve falhar fechado com `RegressiveTimestamp` sem sobrescrever o estado.
+    let regressive_encoders = make_encoders(1_200_000, 3.0, -4.0);
+    let reg_err = ekf
+        .step_with_encoders(
+            &imu_step2,
+            &regressive_encoders,
+            0.001,
+            reference_under_5ms,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect_err("timestamp regressivo deve falhar fechado mesmo dentro da janela de 5 ms");
+    assert_eq!(
+        reg_err,
+        SensorFusionError::RegressiveTimestamp {
+            modality: SensorModality::JointEncoder,
+            previous_ns: 1_800_000,
+            received_ns: 1_200_000,
+        }
+    );
+    assert_eq!(
+        ekf.current_state(),
+        baseline,
+        "timestamp regressivo não pode sobrescrever o estado do EKF"
+    );
+
+    // 5. Após rejeições fail-closed, novo vetor estritamente monotônico deve fundir normalmente.
+    let next_now_ns = 3_000_000u64;
+    let imu_step3 = make_imu(3, 2_900_000);
+    let next_encoders = make_encoders(2_800_000, 0.20, 0.06);
+    let recovered = ekf
+        .step_with_encoders(
+            &imu_step3,
+            &next_encoders,
+            0.001,
+            next_now_ns,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect("timestamp estritamente crescente deve retomar fusão nominal");
+    assert_eq!(recovered.joint_feedback_timestamp_ns, 2_800_000);
+    assert!(recovered.joint_positions_rad[0] > baseline.joint_positions_rad[0]);
+    assert!(recovered.joint_positions_rad[0] < 1.0);
+}
+
+#[test]
+fn depth_cloud_summary_stays_finite_on_empty_cloud_and_rejects_voxel_key_overflow() {
+    use arkhe_perception::{
+        DepthCloudSummary, DepthFilterConfig, DepthFrame, DepthIntrinsics, SensorFusionError,
+        SensorModality, DEPTH_CLOUD_SUMMARY_WORDS, MIN_VOXEL_SIZE_M,
+    };
+
+    let now_ns = 1_000_000_000u64;
+    let intrinsics = DepthIntrinsics {
+        fx: 500.0,
+        fy: 500.0,
+        cx: 1.0,
+        cy: 1.0,
+    };
+
+    // 1. Nuvem vazia (todos os pixels finitos porém fora de [z_min_m, z_max_m], com max_invalid_ratio = 1.0):
+    //    `DepthCloudSummary::nearest_point_m` deve permanecer finito (`0.0`), preservando
+    //    `has_points() == false`, `nearest_point_m_checked() == None` e serialização lock-free
+    //    no `AtomicSnapshotBus` de 7 palavras `u64`.
+    let allow_empty_cfg = DepthFilterConfig {
+        z_min_m: 0.5,
+        z_max_m: 5.0,
+        voxel_size_m: 0.05,
+        max_age_ns: 100_000_000,
+        max_skew_ns: 5_000_000,
+        max_invalid_ratio: 1.0,
+    };
+    let empty_frame = DepthFrame {
+        frame_id: 700,
+        width: 2,
+        height: 2,
+        captured_at_ns: now_ns - 1_000_000,
+        intrinsics,
+        depth_m: vec![0.1, 0.2, 9.5, 12.0],
+    };
+    let empty_cloud = empty_frame
+        .to_point_cloud(now_ns, &allow_empty_cfg)
+        .expect("quadro com max_invalid_ratio=1.0 deve produzir nuvem vazia determinística");
+    assert!(empty_cloud.points.is_empty());
+    assert_eq!(empty_cloud.valid_pixels, 0);
+    assert_eq!(empty_cloud.invalid_pixels, 4);
+
+    let empty_summary = empty_cloud.summary();
+    assert_eq!(empty_summary.point_count, 0);
+    assert!(!empty_summary.has_points());
+    assert!(
+        empty_summary.nearest_point_m.is_finite(),
+        "nearest_point_m nunca pode ser infinito em nuvem vazia, obtido: {}",
+        empty_summary.nearest_point_m
+    );
+    assert_eq!(empty_summary.nearest_point_m, 0.0);
+    assert_eq!(empty_summary.nearest_point_m_checked(), None);
+    assert_eq!(empty_summary.centroid_m, [0.0; 3]);
+
+    let bus = AtomicSnapshotBus::<DEPTH_CLOUD_SUMMARY_WORDS>::new();
+    bus.publish(&empty_summary);
+    let (_seq, bus_summary) = bus
+        .latest::<DepthCloudSummary>()
+        .expect("barramento lock-free deve devolver DepthCloudSummary publicado");
+    assert_eq!(bus_summary, empty_summary);
+    assert!(bus_summary.nearest_point_m.is_finite());
+    assert!(!bus_summary.has_points());
+    assert_eq!(bus_summary.nearest_point_m_checked(), None);
+
+    // 2. Configuração com voxel_size_m < MIN_VOXEL_SIZE_M é rejeitada fail-closed.
+    let invalid_voxel_cfg = DepthFilterConfig {
+        voxel_size_m: MIN_VOXEL_SIZE_M * 0.25,
+        ..DepthFilterConfig::default()
+    };
+    let probe_frame = DepthFrame {
+        frame_id: 701,
+        width: 2,
+        height: 2,
+        captured_at_ns: now_ns - 1_000_000,
+        intrinsics,
+        depth_m: vec![1.0, 1.2, 1.4, 1.6],
+    };
+    assert!(matches!(
+        probe_frame.to_point_cloud(now_ns, &invalid_voxel_cfg),
+        Err(SensorFusionError::InvalidDepthConfig(_))
+    ));
+
+    // 3. Coordenadas voxelizadas acima de `i32::MAX` (mas dentro de `i64`) com
+    //    `voxel_size_m == MIN_VOXEL_SIZE_M`: permanecem em voxels distintos em `i64`
+    //    em vez de saturarem silenciosamente em `i32::MAX`.
+    let fine_voxel_cfg = DepthFilterConfig {
+        z_min_m: 0.20,
+        z_max_m: 10.0,
+        voxel_size_m: MIN_VOXEL_SIZE_M,
+        max_age_ns: 100_000_000,
+        max_skew_ns: 5_000_000,
+        max_invalid_ratio: 0.50,
+    };
+    let beyond_i32_frame = DepthFrame {
+        frame_id: 702,
+        width: 2,
+        height: 1,
+        captured_at_ns: now_ns - 1_000_000,
+        intrinsics: DepthIntrinsics {
+            fx: 1e-5,
+            fy: 500.0,
+            cx: -1.0,
+            cy: 0.0,
+        },
+        depth_m: vec![4.0, 5.0],
+    };
+    let beyond_i32_cloud = beyond_i32_frame
+        .to_point_cloud(now_ns, &fine_voxel_cfg)
+        .expect("voxelização em faixa i64 acima de i32::MAX deve suceder sem saturação");
+    assert_eq!(
+        beyond_i32_cloud.points.len(),
+        2,
+        "chaves de voxel > i32::MAX devem permanecer distintas em i64"
+    );
+
+    // 4. Consumidor DualTierPerceptionEngine rejeita fail-closed overflow positivo e negativo
+    //    de VoxelKey (`i64`) sem sobrescrever o último DepthCloudSummary válido publicado no barramento.
+    let engine_cfg = DualTierConfig {
+        depth_filter: fine_voxel_cfg,
+        ..DualTierConfig::default()
+    };
+    let camera = Box::new(StereoCameraCaptureAdapter::new(
+        engine_cfg.frame_width,
+        engine_cfg.frame_height,
+        0.12,
+        320.0,
+    ));
+    let engine = DualTierPerceptionEngine::start_with_pacer(
+        engine_cfg,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        camera,
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+
+    let valid_frame = DepthFrame {
+        frame_id: 703,
+        width: 2,
+        height: 2,
+        captured_at_ns: engine.now_ns(),
+        intrinsics,
+        depth_m: vec![2.0, 2.1, 2.2, 2.3],
+    };
+    let valid_cloud = engine
+        .ingest_depth_frame(&valid_frame)
+        .expect("DepthFrame nominal com voxel_size_m == MIN_VOXEL_SIZE_M deve ser aceito");
+    let valid_summary = valid_cloud.summary();
+    assert!(valid_summary.has_points());
+    assert!(valid_summary.nearest_point_m_checked().is_some());
+
+    // u=1, cx=0, z=5.0, fx=1e-20 => x = 5e20 m => x / 1e-4 = 5e24 > i64::MAX (overflow positivo).
+    let overflow_pos_frame = DepthFrame {
+        frame_id: 704,
+        width: 2,
+        height: 1,
+        captured_at_ns: engine.now_ns(),
+        intrinsics: DepthIntrinsics {
+            fx: 1e-20,
+            fy: 500.0,
+            cx: 0.0,
+            cy: 0.0,
+        },
+        depth_m: vec![1.0, 5.0],
+    };
+    let overflow_pos_err = engine
+        .ingest_depth_frame(&overflow_pos_frame)
+        .expect_err("overflow positivo de chave de voxel i64 deve falhar fechado no consumidor");
+    assert!(
+        matches!(
+            overflow_pos_err,
+            SensorFusionError::OutOfPhysicalBounds {
+                modality: SensorModality::DepthCloud,
+                ..
+            }
+        ),
+        "esperado OutOfPhysicalBounds para overflow positivo de VoxelKey, obtido: {overflow_pos_err:?}"
+    );
+
+    // u=0, cx=1, z=5.0, fx=1e-20 => x = -5e20 m => x / 1e-4 = -5e24 < i64::MIN (overflow negativo).
+    let overflow_neg_frame = DepthFrame {
+        frame_id: 705,
+        width: 2,
+        height: 1,
+        captured_at_ns: engine.now_ns(),
+        intrinsics: DepthIntrinsics {
+            fx: 1e-20,
+            fy: 500.0,
+            cx: 1.0,
+            cy: 0.0,
+        },
+        depth_m: vec![5.0, 1.0],
+    };
+    let overflow_neg_err = engine
+        .ingest_depth_frame(&overflow_neg_frame)
+        .expect_err("overflow negativo de chave de voxel i64 deve falhar fechado no consumidor");
+    assert!(
+        matches!(
+            overflow_neg_err,
+            SensorFusionError::OutOfPhysicalBounds {
+                modality: SensorModality::DepthCloud,
+                ..
+            }
+        ),
+        "esperado OutOfPhysicalBounds para overflow negativo de VoxelKey, obtido: {overflow_neg_err:?}"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let snap = loop {
+        if let Some(snap) = engine.latest_fused_snapshot() {
+            break snap;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "snapshot fundido deve permanecer disponível após rejeição"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(
+        snap.depth_cloud,
+        Some(valid_summary),
+        "overflow de chave de voxel não pode sobrescrever o último DepthCloudSummary válido"
+    );
+    assert_eq!(snap.depth_rejections_total, 2);
+
+    let metrics = engine.stop();
+    assert_eq!(metrics.depth_frames_processed, 1);
+    assert_eq!(metrics.depth_frames_rejected, 2);
+}
+
+#[test]
+fn calibrated_stereo_dataset_reader_emite_erro_tipado_em_traversal_oom_e_pgm_invalido() {
+    use arkhe_perception::{
+        CalibratedStereoDatasetReader, StereoCalibration, StereoDatasetError,
+        MAX_STEREO_DATASET_FRAMES, MAX_STEREO_MANIFEST_BYTES, MAX_STEREO_PGM_HEADER_BYTES,
+    };
+
+    let root_tmp = std::env::temp_dir().join(format!(
+        "arkhe-perception-stereo-dataset-security-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root_tmp);
+    let dataset_dir = root_tmp.join("dataset");
+    std::fs::create_dir_all(&dataset_dir).expect("criar diretório de dataset");
+
+    // Arquivo fora do dataset para testar escape via `../`, caminho absoluto e symlink.
+    let outside_secret = root_tmp.join("outside_secret.raw");
+    std::fs::write(&outside_secret, [0xAAu8; 4]).expect("gravar arquivo externo");
+
+    // Par estéreo válido em PGM P5 (2x2 = 4 bytes) com comentário para controle positivo.
+    let valid_pgm_left = b"P5\n# comentario valido\n2 2\n255\n\x10\x20\x30\x40";
+    let valid_pgm_right = b"P5\n2 2\n255\n\x11\x21\x31\x41";
+    std::fs::write(dataset_dir.join("left.pgm"), valid_pgm_left).expect("gravar left.pgm");
+    std::fs::write(dataset_dir.join("right.pgm"), valid_pgm_right).expect("gravar right.pgm");
+    std::fs::write(dataset_dir.join("right.raw"), [0x22u8; 4]).expect("gravar right.raw");
+
+    let write_manifest = |json: &str| {
+        std::fs::write(dataset_dir.join("dataset_manifest.json"), json)
+            .expect("gravar dataset_manifest.json");
+    };
+
+    // 0. Controle positivo: PGM P5 válido carrega sem erros.
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"left.pgm","right_path":"right.pgm"}]
+        }"#,
+    );
+    let ok_reader = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect("PGM P5 válido deve carregar normalmente");
+    assert_eq!(ok_reader.frame_count(), 1);
+
+    // 1. PathEscape: traversal relativo `../`.
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"../outside_secret.raw","right_path":"right.raw"}]
+        }"#,
+    );
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("traversal relativo ../ deve retornar PathEscape");
+    assert!(
+        matches!(err, StereoDatasetError::PathEscape { .. }),
+        "esperado StereoDatasetError::PathEscape para ../, obtido: {err:?}"
+    );
+
+    // 2. PathEscape: caminho absoluto.
+    let abs_manifest = format!(
+        r#"{{
+            "calibration": {{"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true}},
+            "frames": [{{"left_path":"{}","right_path":"right.raw"}}]
+        }}"#,
+        outside_secret.display()
+    );
+    write_manifest(&abs_manifest);
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("caminho absoluto deve retornar PathEscape");
+    assert!(
+        matches!(err, StereoDatasetError::PathEscape { .. }),
+        "esperado StereoDatasetError::PathEscape para caminho absoluto, obtido: {err:?}"
+    );
+
+    // 3. PathEscape: symlink dentro do dataset apontando para fora.
+    #[cfg(unix)]
+    {
+        let escape_link = dataset_dir.join("escape_link.raw");
+        let _ = std::fs::remove_file(&escape_link);
+        std::os::unix::fs::symlink(&outside_secret, &escape_link).expect("criar symlink de escape");
+        write_manifest(
+            r#"{
+                "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+                "frames": [{"left_path":"escape_link.raw","right_path":"right.raw"}]
+            }"#,
+        );
+        let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+            .expect_err("symlink apontando para fora deve retornar PathEscape");
+        assert!(
+            matches!(err, StereoDatasetError::PathEscape { .. }),
+            "esperado StereoDatasetError::PathEscape para symlink externo, obtido: {err:?}"
+        );
+        let _ = std::fs::remove_file(&escape_link);
+    }
+
+    // 4. NonRegularFile: entrada apontando para um subdiretório.
+    let subdir = dataset_dir.join("not_a_file");
+    std::fs::create_dir_all(&subdir).expect("criar subdiretório");
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"not_a_file","right_path":"right.raw"}]
+        }"#,
+    );
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("diretório no lugar de arquivo de luma deve retornar NonRegularFile");
+    assert!(
+        matches!(err, StereoDatasetError::NonRegularFile { .. }),
+        "esperado StereoDatasetError::NonRegularFile, obtido: {err:?}"
+    );
+
+    // 5. OversizedFile: arquivo de quadro acima de expected_len + MAX_STEREO_PGM_HEADER_BYTES.
+    let oversized_frame_len = 4 + MAX_STEREO_PGM_HEADER_BYTES + 1;
+    std::fs::write(
+        dataset_dir.join("oversized.raw"),
+        vec![0x55u8; oversized_frame_len],
+    )
+    .expect("gravar arquivo oversized");
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"oversized.raw","right_path":"right.raw"}]
+        }"#,
+    );
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("arquivo de quadro acima do limite deve retornar OversizedFile");
+    assert!(
+        matches!(err, StereoDatasetError::OversizedFile { .. }),
+        "esperado StereoDatasetError::OversizedFile para luma gigante, obtido: {err:?}"
+    );
+
+    // 6. OversizedFile: manifesto acima de MAX_STEREO_MANIFEST_BYTES.
+    let oversized_manifest = " ".repeat((MAX_STEREO_MANIFEST_BYTES as usize) + 1);
+    write_manifest(&oversized_manifest);
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("manifesto acima de 1 MiB deve retornar OversizedFile");
+    assert!(
+        matches!(err, StereoDatasetError::OversizedFile { .. }),
+        "esperado StereoDatasetError::OversizedFile para manifesto gigante, obtido: {err:?}"
+    );
+
+    // 7. InvalidCalibration: baseline_m <= 0 em disco e dimensões zero em memória.
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":-0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"left.pgm","right_path":"right.pgm"}]
+        }"#,
+    );
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("baseline_m negativo deve retornar InvalidCalibration");
+    assert!(
+        matches!(err, StereoDatasetError::InvalidCalibration { .. }),
+        "esperado StereoDatasetError::InvalidCalibration para baseline_m <= 0, obtido: {err:?}"
+    );
+
+    let zero_cal = StereoCalibration {
+        width: 0,
+        height: 2,
+        ..StereoCalibration::default()
+    };
+    let err = CalibratedStereoDatasetReader::from_in_memory(zero_cal, vec![(vec![], vec![])])
+        .expect_err("calibração com width=0 deve retornar InvalidCalibration");
+    assert!(
+        matches!(err, StereoDatasetError::InvalidCalibration { .. }),
+        "esperado StereoDatasetError::InvalidCalibration em from_in_memory, obtido: {err:?}"
+    );
+
+    // 8. InvalidPgmHeader: maxval=65535 (16-bit), dimensões divergentes e payload com bytes extras.
+    let pgm_cases: &[(&str, &[u8])] = &[
+        ("maxval-65535", b"P5\n2 2\n65535\n\x01\x02\x03\x04"),
+        ("dimensoes-divergentes", b"P5\n3 2\n255\n\x01\x02\x03\x04"),
+        ("payload-excedente", b"P5\n2 2\n255\n\x01\x02\x03\x04\x05"),
+        ("assinatura-invalida", b"P6\n2 2\n255\n\x01\x02\x03\x04"),
+    ];
+    for (case_name, bytes) in pgm_cases {
+        let pgm_name = format!("bad_{case_name}.pgm");
+        std::fs::write(dataset_dir.join(&pgm_name), bytes).expect("gravar PGM inválido");
+        let manifest = format!(
+            r#"{{
+                "calibration": {{"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true}},
+                "frames": [{{"left_path":"{pgm_name}","right_path":"right.pgm"}}]
+            }}"#
+        );
+        write_manifest(&manifest);
+        let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir).expect_err(&format!(
+            "caso PGM {case_name} deve retornar InvalidPgmHeader"
+        ));
+        assert!(
+            matches!(err, StereoDatasetError::InvalidPgmHeader { .. }),
+            "caso PGM {case_name}: esperado StereoDatasetError::InvalidPgmHeader, obtido: {err:?}"
+        );
+    }
+
+    // 9. FrameCountExceeded: mais quadros que MAX_STEREO_DATASET_FRAMES em memória.
+    let small_cal = StereoCalibration {
+        width: 2,
+        height: 2,
+        baseline_m: 0.12,
+        focal_px: 525.0,
+        cx_px: 1.0,
+        cy_px: 1.0,
+        rectified: true,
+    };
+    let too_many_frames = vec![(vec![0u8; 4], vec![0u8; 4]); MAX_STEREO_DATASET_FRAMES + 1];
+    let err = CalibratedStereoDatasetReader::from_in_memory(small_cal, too_many_frames)
+        .expect_err("excesso de quadros deve retornar FrameCountExceeded");
+    assert!(
+        matches!(
+            err,
+            StereoDatasetError::FrameCountExceeded {
+                count,
+                max
+            } if count == MAX_STEREO_DATASET_FRAMES + 1 && max == MAX_STEREO_DATASET_FRAMES
+        ),
+        "esperado StereoDatasetError::FrameCountExceeded, obtido: {err:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root_tmp);
+}
+
+#[test]
+fn dual_tier_vision_loop_respeita_teto_de_amostras_e_nao_panica_em_mutex_envenenado() {
+    use arkhe_perception::{
+        CameraCaptureError, DepthFrame, DepthIntrinsics, SensorFusionError, StereoFrame,
+        StereoFrameSource, PROPRIO_LATENCY_SAMPLE_CAPACITY, VISION_LATENCY_SAMPLE_CAPACITY,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    struct FastBurstStereoSource {
+        emitted: Arc<AtomicU64>,
+        width: u16,
+        height: u16,
+        luma_template: Vec<u8>,
+    }
+
+    impl FastBurstStereoSource {
+        fn new(emitted: Arc<AtomicU64>, width: u16, height: u16) -> Self {
+            let len = usize::from(width) * usize::from(height);
+            Self {
+                emitted,
+                width,
+                height,
+                luma_template: vec![128u8; len],
+            }
+        }
+    }
+
+    impl StereoFrameSource for FastBurstStereoSource {
+        fn next_frame(
+            &mut self,
+            clock: &MonotonicClock,
+            fault: CameraFaultMode,
+        ) -> Result<StereoFrame, CameraCaptureError> {
+            let frame_id = self.emitted.fetch_add(1, Ordering::AcqRel) + 1;
+            match fault {
+                CameraFaultMode::Offline => Err(CameraCaptureError::Offline {
+                    frame_attempt: frame_id,
+                }),
+                CameraFaultMode::Delayed { delay_ms } => {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    Ok(StereoFrame {
+                        frame_id,
+                        width: self.width,
+                        height: self.height,
+                        baseline_m: 0.12,
+                        focal_px: 320.0,
+                        left_luma: self.luma_template.clone(),
+                        right_luma: self.luma_template.clone(),
+                        timing: clock.stamp_capture(),
+                    })
+                }
+                CameraFaultMode::Nominal => Ok(StereoFrame {
+                    frame_id,
+                    width: self.width,
+                    height: self.height,
+                    baseline_m: 0.12,
+                    focal_px: 320.0,
+                    left_luma: self.luma_template.clone(),
+                    right_luma: self.luma_template.clone(),
+                    timing: clock.stamp_capture(),
+                }),
+            }
+        }
+    }
+
+    // 1. Teto explícito VISION_LATENCY_SAMPLE_CAPACITY (4.096) com > 4.500 quadros processados.
+    let target_frames: u64 = 4_500;
+    assert!(target_frames as usize > VISION_LATENCY_SAMPLE_CAPACITY);
+    let emitted = Arc::new(AtomicU64::new(0));
+    let burst_cfg = DualTierConfig {
+        vision_period_ms: 0,
+        frame_width: 8,
+        frame_height: 8,
+        ..DualTierConfig::default()
+    };
+    let burst_engine = DualTierPerceptionEngine::start_with_pacer(
+        burst_cfg,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        Box::new(FastBurstStereoSource::new(Arc::clone(&emitted), 8, 8)),
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+    let burst_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while emitted.load(Ordering::Acquire) < target_frames + 32 {
+        assert!(
+            std::time::Instant::now() < burst_deadline,
+            "fonte rápida de visão não atingiu {} quadros dentro de 10s (emitidos={})",
+            target_frames,
+            emitted.load(Ordering::Acquire)
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let burst_metrics = burst_engine.stop();
+    assert!(
+        burst_metrics.vision_frames_processed >= target_frames,
+        "esperado >= {target_frames} quadros de visão processados, obtido {}",
+        burst_metrics.vision_frames_processed
+    );
+    assert!(
+        burst_metrics.vision_pipeline_ns.len() <= VISION_LATENCY_SAMPLE_CAPACITY,
+        "buffer de latência de visão excedeu teto VISION_LATENCY_SAMPLE_CAPACITY ({}): obtido {}",
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        burst_metrics.vision_pipeline_ns.len()
+    );
+    assert_eq!(
+        burst_metrics.vision_pipeline_ns.len(),
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        "buffer de latência de visão deve preencher exatamente até o teto configurado"
+    );
+    assert!(
+        burst_metrics.capture_to_timestamp_ns.len()
+            <= PROPRIO_LATENCY_SAMPLE_CAPACITY + VISION_LATENCY_SAMPLE_CAPACITY,
+        "buffer combinado capture_to_timestamp_ns excedeu soma dos tetos proprioceptivo e de visão"
+    );
+
+    // 2. Degradação fail-closed sem pânico em Mutex envenenado (latest_point_cloud e vision_fault_records).
+    let fault_emitted = Arc::new(AtomicU64::new(0));
+    let poison_cfg = DualTierConfig {
+        vision_period_ms: 5,
+        frame_width: 8,
+        frame_height: 8,
+        ..DualTierConfig::default()
+    };
+    let poison_engine = DualTierPerceptionEngine::start_with_pacer(
+        poison_cfg,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        Box::new(FastBurstStereoSource::new(Arc::clone(&fault_emitted), 8, 8)),
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+
+    poison_engine.poison_latest_point_cloud_mutex_for_test();
+    poison_engine.poison_vision_fault_records_mutex_for_test();
+
+    // latest_point_cloud() deve degradar fail-closed retornando None sem pânico.
+    assert_eq!(
+        poison_engine.latest_point_cloud(),
+        None,
+        "latest_point_cloud() com mutex envenenado deve retornar None"
+    );
+
+    // ingest_depth_frame() deve rejeitar fail-closed com SensorFusionError::LockPoisoned sem pânico.
+    let valid_depth = DepthFrame {
+        frame_id: 900,
+        width: 2,
+        height: 2,
+        captured_at_ns: poison_engine.now_ns(),
+        intrinsics: DepthIntrinsics {
+            fx: 500.0,
+            fy: 500.0,
+            cx: 1.0,
+            cy: 1.0,
+        },
+        depth_m: vec![1.5, 1.6, 1.7, 1.8],
+    };
+    let ingest_err = poison_engine
+        .ingest_depth_frame(&valid_depth)
+        .expect_err("ingest_depth_frame() com mutex envenenado deve retornar Err(LockPoisoned)");
+    assert!(
+        matches!(ingest_err, SensorFusionError::LockPoisoned(_)),
+        "esperado SensorFusionError::LockPoisoned, obtido: {ingest_err:?}"
+    );
+
+    // vision_fault_records() deve emitir registro de degradação sem pânico.
+    let degraded_records = poison_engine.vision_fault_records();
+    assert!(
+        !degraded_records.is_empty(),
+        "vision_fault_records() com mutex envenenado deve retornar registro explícito de degradação"
+    );
+    assert!(
+        degraded_records[0]
+            .uncertainty_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("envenenado"),
+        "registro de degradação deve documentar envenenamento do mutex: {:?}",
+        degraded_records[0].uncertainty_note
+    );
+
+    // Falha de câmera na thread de visão com vision_fault_records envenenado não pode derrubar a thread.
+    poison_engine.set_camera_fault(CameraFaultMode::Offline);
+    let fault_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while poison_engine
+        .latest_fused_snapshot()
+        .is_none_or(|snap| snap.camera_fault_count == 0)
+    {
+        assert!(
+            std::time::Instant::now() < fault_deadline,
+            "falha de câmera não foi contabilizada durante envenenamento do mutex"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // stop() deve finalizar ambas as threads sem pânico e preservar o registro de degradação.
+    let poison_metrics = poison_engine.stop();
+    assert!(poison_metrics.camera_fault_count >= 1);
+    assert_eq!(poison_metrics.depth_frames_processed, 0);
+    assert!(poison_metrics.depth_frames_rejected >= 1);
+    assert!(!poison_metrics.vision_fault_records.is_empty());
+    assert!(poison_metrics.vision_fault_records[0]
+        .uncertainty_note
+        .as_deref()
+        .unwrap_or("")
+        .contains("envenenado"));
+}
+
+#[test]
+fn dual_tier_vision_loop_mantem_janela_deslizante_limitada_e_sobrevive_a_mutex_envenenado() {
+    use arkhe_perception::{
+        CameraCaptureError, CaptureTiming, DepthFrame, DepthIntrinsics, SensorFusionError,
+        StereoFrame, StereoFrameSource, VerificationMode, VisionBackend, VisionBackendError,
+        VisionInferenceOutput, VISION_LATENCY_SAMPLE_CAPACITY,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    const VISION_CAPTURE_TAG_NS: u64 = 10_000_000_000;
+    const TARGET_FRAMES: u64 = (VISION_LATENCY_SAMPLE_CAPACITY as u64) + 128;
+
+    struct SequentialTagFrameSource {
+        next_frame_id: u64,
+    }
+
+    impl StereoFrameSource for SequentialTagFrameSource {
+        fn next_frame(
+            &mut self,
+            clock: &MonotonicClock,
+            fault: CameraFaultMode,
+        ) -> Result<StereoFrame, CameraCaptureError> {
+            self.next_frame_id = self.next_frame_id.wrapping_add(1);
+            let frame_id = self.next_frame_id;
+            if matches!(fault, CameraFaultMode::Offline) {
+                return Err(CameraCaptureError::Offline {
+                    frame_attempt: frame_id,
+                });
+            }
+            let now_ns = clock.now_ns();
+            Ok(StereoFrame {
+                frame_id,
+                width: 4,
+                height: 4,
+                baseline_m: 0.12,
+                focal_px: 320.0,
+                left_luma: vec![0u8; 16],
+                right_luma: vec![0u8; 16],
+                timing: CaptureTiming {
+                    captured_at_ns: now_ns,
+                    stamped_at_ns: now_ns,
+                    capture_to_timestamp_ns: VISION_CAPTURE_TAG_NS + frame_id,
+                },
+            })
+        }
+    }
+
+    struct FastToggleVisionBackend {
+        fail_inference: Arc<AtomicBool>,
+    }
+
+    impl VisionBackend for FastToggleVisionBackend {
+        fn backend_name(&self) -> &'static str {
+            "fast-toggle-conformance-backend"
+        }
+
+        fn is_hardware_accelerated(&self) -> bool {
+            false
+        }
+
+        fn verification_mode(&self) -> VerificationMode {
+            VerificationMode::SyntheticStub
+        }
+
+        fn infer(&self, _frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError> {
+            if self.fail_inference.load(Ordering::Acquire) {
+                return Err(VisionBackendError::InferenceFailed(
+                    "falha sintética de inferência para teste de mutex envenenado".into(),
+                ));
+            }
+            Ok(VisionInferenceOutput {
+                obstacles: Vec::new(),
+                hardware_accelerated: false,
+            })
+        }
+    }
+
+    // Parte 1: Janela deslizante circular limitada a VISION_LATENCY_SAMPLE_CAPACITY (4_096)
+    // retendo exatamente as amostras mais recentes após > 4_096 quadros processados.
+    assert_eq!(VISION_LATENCY_SAMPLE_CAPACITY, 4_096);
+    let fail_inference = Arc::new(AtomicBool::new(false));
+    let config = DualTierConfig {
+        vision_period_ms: 0,
+        frame_width: 4,
+        frame_height: 4,
+        ..DualTierConfig::default()
+    };
+    let pipeline = VisionPipeline::with_backend(
+        Box::new(FastToggleVisionBackend {
+            fail_inference: Arc::clone(&fail_inference),
+        }),
+        0.5,
+        16,
+    );
+    let engine = DualTierPerceptionEngine::start_with_pacer(
+        config,
+        CameraFaultMode::Nominal,
+        pipeline,
+        Box::new(SequentialTagFrameSource { next_frame_id: 0 }),
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(fused) = engine.latest_fused_snapshot() {
+            if let Some(vision) = fused.vision {
+                if vision.frame_id >= TARGET_FRAMES {
+                    break;
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "run_vision_loop não processou {TARGET_FRAMES} quadros dentro de 5s"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let metrics = engine.stop();
+    assert!(
+        metrics.vision_frames_processed > VISION_LATENCY_SAMPLE_CAPACITY as u64,
+        "esperado > {} quadros processados, obtido {}",
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        metrics.vision_frames_processed
+    );
+    assert!(
+        metrics.vision_pipeline_ns.len() <= VISION_LATENCY_SAMPLE_CAPACITY,
+        "vision_pipeline_ns excedeu o teto de {}: {}",
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        metrics.vision_pipeline_ns.len()
+    );
+    assert_eq!(
+        metrics.vision_pipeline_ns.len(),
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        "janela deslizante deve permanecer cheia com exatamente {} amostras",
+        VISION_LATENCY_SAMPLE_CAPACITY
+    );
+
+    let vision_capture_samples: Vec<u64> = metrics
+        .capture_to_timestamp_ns
+        .iter()
+        .copied()
+        .filter(|&sample| sample > VISION_CAPTURE_TAG_NS)
+        .collect();
+    assert_eq!(
+        vision_capture_samples.len(),
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        "capture_to_timestamp_ns do tier de visão deve respeitar o teto de {}",
+        VISION_LATENCY_SAMPLE_CAPACITY
+    );
+    let expected_newest = VISION_CAPTURE_TAG_NS + metrics.vision_frames_processed;
+    let expected_oldest = expected_newest - (VISION_LATENCY_SAMPLE_CAPACITY as u64) + 1;
+    assert_eq!(
+        vision_capture_samples.first().copied(),
+        Some(expected_oldest),
+        "amostra mais antiga retida deve corresponder ao início da janela mais recente"
+    );
+    assert_eq!(
+        vision_capture_samples.last().copied(),
+        Some(expected_newest),
+        "amostra mais recente retida deve corresponder ao último quadro processado"
+    );
+    assert!(
+        vision_capture_samples
+            .windows(2)
+            .all(|pair| pair[1] == pair[0] + 1),
+        "amostras da janela deslizante devem preservar ordem FIFO contígua das mais recentes"
+    );
+
+    // Parte 2: Sobrevivência fail-closed sem panic! diante de Mutex envenenado (PoisonError)
+    // em todos os pontos de lock de DualTierPerceptionEngine e run_vision_loop.
+    let fail_inference_p2 = Arc::new(AtomicBool::new(true));
+    let pipeline_p2 = VisionPipeline::with_backend(
+        Box::new(FastToggleVisionBackend {
+            fail_inference: Arc::clone(&fail_inference_p2),
+        }),
+        0.5,
+        16,
+    );
+    let engine_poisoned = DualTierPerceptionEngine::start_with_pacer(
+        config,
+        CameraFaultMode::Nominal,
+        pipeline_p2,
+        Box::new(SequentialTagFrameSource { next_frame_id: 0 }),
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+    engine_poisoned.poison_mutexes_for_conformance_test();
+
+    // Leitura e escrita de nuvem de pontos 3D sob latest_point_cloud envenenado não podem dar panic!.
+    assert!(
+        engine_poisoned.latest_point_cloud().is_none(),
+        "latest_point_cloud deve retornar None em modo fail-closed sob PoisonError"
+    );
+    let depth_frame = DepthFrame {
+        frame_id: 1,
+        width: 2,
+        height: 2,
+        captured_at_ns: engine_poisoned.now_ns(),
+        intrinsics: DepthIntrinsics {
+            fx: 500.0,
+            fy: 500.0,
+            cx: 1.0,
+            cy: 1.0,
+        },
+        depth_m: vec![2.0, 2.1, 2.2, 2.3],
+    };
+    let ingest_err = engine_poisoned
+        .ingest_depth_frame(&depth_frame)
+        .expect_err("ingest_depth_frame deve falhar fechado com LockPoisoned sob PoisonError");
+    assert!(
+        matches!(ingest_err, SensorFusionError::LockPoisoned(_)),
+        "esperado SensorFusionError::LockPoisoned, obtido: {ingest_err:?}"
+    );
+    assert!(
+        engine_poisoned.latest_point_cloud().is_none(),
+        "mutex envenenado deve permanecer fail-closed retornando None"
+    );
+
+    // Leitura de registros de falha sob vision_fault_records envenenado não pode dar panic!
+    // e deve emitir registro explícito de degradação.
+    let degraded_records = engine_poisoned.vision_fault_records();
+    assert!(
+        !degraded_records.is_empty(),
+        "vision_fault_records deve emitir registro explícito de degradação sob PoisonError"
+    );
+    assert!(
+        degraded_records[0]
+            .uncertainty_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("envenenado"),
+        "registro de degradação deve documentar envenenamento do mutex: {:?}",
+        degraded_records[0].uncertainty_note
+    );
+
+    // Exercita os dois ramos de falha em run_vision_loop (erro de inferência e câmera offline)
+    // garantindo que a thread de visão não sofra panic! ao registrar falhas sob PoisonError.
+    let wait_faults = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(snap) = engine_poisoned.latest_fused_snapshot() {
+            if snap.camera_fault_count >= 2 {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < wait_faults,
+            "run_vision_loop deve continuar contabilizando falhas de inferência sob PoisonError"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let faults_before_offline = engine_poisoned
+        .latest_fused_snapshot()
+        .map(|s| s.camera_fault_count)
+        .unwrap_or(0);
+    engine_poisoned.set_camera_fault(CameraFaultMode::Offline);
+    let wait_offline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(snap) = engine_poisoned.latest_fused_snapshot() {
+            if snap.camera_fault_count > faults_before_offline {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < wait_offline,
+            "run_vision_loop deve continuar contabilizando falhas de câmera offline sob PoisonError"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let poisoned_metrics = engine_poisoned.stop();
+    assert!(
+        poisoned_metrics.camera_fault_count > faults_before_offline,
+        "stop() deve encerrar sem panic! preservando contadores atômicos de falha"
+    );
+    assert!(
+        !poisoned_metrics.vision_fault_records.is_empty(),
+        "stop() deve preservar registro explícito de degradação sob PoisonError"
+    );
+}
+
+#[test]
+fn calibrated_stereo_dataset_reader_rejeita_path_traversal_symlink_e_leitura_ilimitada() {
+    use arkhe_perception::{
+        CalibratedStereoDatasetReader, StereoCalibration, MAX_STEREO_DATASET_FRAMES,
+        MAX_STEREO_MANIFEST_BYTES, MAX_STEREO_PGM_HEADER_BYTES,
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "arkhe-perception-stereo-hardening-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let dataset_dir = root.join("dataset");
+    let outside_dir = root.join("outside");
+    std::fs::create_dir_all(&dataset_dir).expect("criar diretório de dataset");
+    std::fs::create_dir_all(&outside_dir).expect("criar diretório externo");
+
+    let write_manifest = |left_path: &str, right_path: &str, cal_json: &str| {
+        let json = format!(
+            r#"{{
+                "calibration": {cal_json},
+                "frames": [{{ "left_path": "{left_path}", "right_path": "{right_path}" }}]
+            }}"#
+        );
+        std::fs::write(dataset_dir.join("dataset_manifest.json"), json)
+            .expect("gravar dataset_manifest.json");
+    };
+
+    let valid_cal_json = r#"{"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true}"#;
+    let valid_pgm_left = b"P5\n# quadro esquerdo calibrado\n2 2\n255\n\x10\x20\x30\x40";
+    let valid_pgm_right = b"P5\n2 2\n255\n\x11\x21\x31\x41";
+    std::fs::write(dataset_dir.join("left.pgm"), valid_pgm_left).expect("gravar left.pgm");
+    std::fs::write(dataset_dir.join("right.pgm"), valid_pgm_right).expect("gravar right.pgm");
+    std::fs::write(outside_dir.join("fora.pgm"), valid_pgm_left).expect("gravar fora.pgm");
+
+    // Controle positivo: PGM P5 válido com comentário carrega exatamente os 4 bytes de payload.
+    write_manifest("left.pgm", "right.pgm", valid_cal_json);
+    let mut reader = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect("dataset PGM P5 válido e confinado deve carregar");
+    assert_eq!(reader.frame_count(), 1);
+    let clock = MonotonicClock::new();
+    let frame = arkhe_perception::StereoFrameSource::next_frame(
+        &mut reader,
+        &clock,
+        CameraFaultMode::Nominal,
+    )
+    .expect("leitura do quadro PGM P5 válido");
+    assert_eq!(frame.left_luma, vec![0x10, 0x20, 0x30, 0x40]);
+    assert_eq!(frame.right_luma, vec![0x11, 0x21, 0x31, 0x41]);
+
+    // (a) Path traversal (`../fora.pgm`) e caminho absoluto (`/etc/hosts`) devem falhar fechado.
+    write_manifest("../outside/fora.pgm", "right.pgm", valid_cal_json);
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("path traversal ../outside/fora.pgm deve falhar fechado");
+
+    write_manifest("/etc/hosts", "right.pgm", valid_cal_json);
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("caminho absoluto /etc/hosts deve falhar fechado");
+
+    // (b) Symlink apontando para fora de `dataset_dir` deve falhar fechado.
+    #[cfg(unix)]
+    {
+        let escaped_link = dataset_dir.join("escape_link.pgm");
+        std::os::unix::fs::symlink(outside_dir.join("fora.pgm"), &escaped_link)
+            .expect("criar symlink externo");
+        write_manifest("escape_link.pgm", "right.pgm", valid_cal_json);
+        CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+            .expect_err("symlink apontando para fora de dataset_dir deve falhar fechado");
+        let _ = std::fs::remove_file(&escaped_link);
+    }
+
+    // (c) Manifesto válido acima de MAX_STEREO_MANIFEST_BYTES deve falhar fechado.
+    let max_manifest_bytes = MAX_STEREO_MANIFEST_BYTES as usize;
+    let valid_manifest_body = format!(
+        r#"{{"calibration": {valid_cal_json}, "frames": [{{"left_path": "left.pgm", "right_path": "right.pgm"}}]}}"#
+    );
+    let mut oversized_manifest = String::with_capacity(max_manifest_bytes + 256);
+    oversized_manifest.push_str(&valid_manifest_body);
+    oversized_manifest.push_str(&" ".repeat(max_manifest_bytes + 16));
+    std::fs::write(
+        dataset_dir.join("dataset_manifest.json"),
+        &oversized_manifest,
+    )
+    .expect("gravar manifesto acima do teto");
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("manifesto acima de MAX_STEREO_MANIFEST_BYTES deve falhar fechado");
+
+    // (c.2) Quadro acima de expected_len + MAX_STEREO_PGM_HEADER_BYTES deve falhar fechado.
+    let mut oversized_frame = Vec::with_capacity(4 + MAX_STEREO_PGM_HEADER_BYTES + 64);
+    oversized_frame.extend_from_slice(b"P5\n2 2\n255\n");
+    oversized_frame.resize(4 + MAX_STEREO_PGM_HEADER_BYTES + 32, 0xAA);
+    std::fs::write(dataset_dir.join("oversized.pgm"), &oversized_frame)
+        .expect("gravar quadro acima do teto");
+    write_manifest("oversized.pgm", "right.pgm", valid_cal_json);
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir).expect_err(
+        "quadro acima de expected_len + MAX_STEREO_PGM_HEADER_BYTES deve falhar fechado",
+    );
+
+    // (d) StereoCalibration inválida deve falhar fechado em validate(), from_in_memory() e from_directory().
+    let invalid_calibrations = [
+        StereoCalibration {
+            width: 0,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            height: 0,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            baseline_m: 0.0,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            baseline_m: -0.05,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            focal_px: f32::NAN,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            focal_px: f32::INFINITY,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            cx_px: -1.0,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            cy_px: 999.0,
+            ..StereoCalibration::default()
+        },
+    ];
+    for cal in invalid_calibrations {
+        cal.validate()
+            .expect_err("calibração inválida deve falhar em StereoCalibration::validate");
+        let len = usize::from(cal.width) * usize::from(cal.height);
+        CalibratedStereoDatasetReader::from_in_memory(cal, vec![(vec![0u8; len], vec![0u8; len])])
+            .expect_err("from_in_memory deve rejeitar StereoCalibration inválida");
+    }
+
+    // Limite de quantidade de quadros em from_in_memory.
+    let tiny_cal = StereoCalibration {
+        width: 1,
+        height: 1,
+        baseline_m: 0.12,
+        focal_px: 100.0,
+        cx_px: 0.5,
+        cy_px: 0.5,
+        rectified: true,
+    };
+    let too_many_frames = vec![(vec![1u8], vec![1u8]); MAX_STEREO_DATASET_FRAMES + 1];
+    CalibratedStereoDatasetReader::from_in_memory(tiny_cal, too_many_frames)
+        .expect_err("from_in_memory deve rejeitar acima de MAX_STEREO_DATASET_FRAMES");
+
+    // Calibração inválida no manifesto em disco (`width == 0`, `baseline_m <= 0.0`).
+    write_manifest(
+        "left.pgm",
+        "right.pgm",
+        r#"{"width":0,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":0.0,"cy_px":1.0,"rectified":true}"#,
+    );
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("manifesto com width == 0 deve falhar fechado");
+
+    write_manifest(
+        "left.pgm",
+        "right.pgm",
+        r#"{"width":2,"height":2,"baseline_m":0.0,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true}"#,
+    );
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("manifesto com baseline_m <= 0.0 deve falhar fechado");
+
+    // (e) PGM P5 estrito: dimensões divergentes, maxval != 255 e bytes excedentes devem falhar fechado.
+    let bad_pgm_cases: &[(&str, &[u8])] = &[
+        (
+            "pgm-dimensoes-divergentes",
+            b"P5\n4 1\n255\n\x10\x20\x30\x40",
+        ),
+        ("pgm-maxval-divergente", b"P5\n2 2\n65535\n\x10\x20\x30\x40"),
+        (
+            "pgm-bytes-excedentes",
+            b"P5\n2 2\n255\n\x10\x20\x30\x40\x50\x60",
+        ),
+        ("pgm-payload-truncado", b"P5\n2 2\n255\n\x10\x20\x30"),
+    ];
+    for (name, bytes) in bad_pgm_cases {
+        let fname = format!("{name}.pgm");
+        std::fs::write(dataset_dir.join(&fname), bytes).expect("gravar PGM P5 inválido");
+        write_manifest(&fname, "right.pgm", valid_cal_json);
+        CalibratedStereoDatasetReader::from_directory(&dataset_dir).expect_err(&format!(
+            "caso {name} deve falhar fechado no parser PGM P5 estrito"
+        ));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
 }

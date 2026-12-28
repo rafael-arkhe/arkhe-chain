@@ -1,161 +1,56 @@
-use arkhe_core::WorkloadIdentity;
-use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
+mod cli_verify;
+
 use arkhe_provenance_mcp::{
-    connect_if_configured, fail_closed_parse_verdict, judge, parse_zkagent_input,
-    runtime_client_from_env, serve_stdio_async, try_router_with, verify_zkagent_bundle,
-    verify_zkagent_wire_package, AppState, TenantRosters, VerifyRequest, ZkAgentInput,
-    ZkAgentVerifyRequest, ZkAgentWireVerifyRequest,
+    connect_if_configured, runtime_client_from_env, serve_stdio_async, try_router_with, AppState,
+    TenantRosters,
 };
-use arkhe_verify_core::mmr::InclusionProof as AkgMmrV2InclusionProof;
 use clap::{Parser, Subcommand};
+use cli_verify::{run_verify, run_verify_zkagent, VerifyArgs, VerifyZkAgentArgs};
 use std::path::PathBuf;
+
+/// Tamanho máximo aceito para o arquivo JSON de configuração de boot de pricing
+/// (`ARKHE_PRICING_BOOT_CONFIG`, 1 MiB).
+const MAX_PRICING_BOOT_CONFIG_BYTES: usize = 1024 * 1024;
+
+fn load_pricing_boot_config(
+    path: &std::path::Path,
+) -> anyhow::Result<arkhe_platform::PricingBootConfig> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(|err| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: falha ao ler ARKHE_PRICING_BOOT_CONFIG '{}': {err}",
+            path.display()
+        )
+    })?;
+    let max_read = (MAX_PRICING_BOOT_CONFIG_BYTES as u64).saturating_add(1);
+    let mut raw = Vec::new();
+    file.take(max_read).read_to_end(&mut raw).map_err(|err| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: falha ao ler ARKHE_PRICING_BOOT_CONFIG '{}': {err}",
+            path.display()
+        )
+    })?;
+    if raw.len() > MAX_PRICING_BOOT_CONFIG_BYTES {
+        anyhow::bail!(
+            "FAIL_CLOSED: ARKHE_PRICING_BOOT_CONFIG '{}' excede o limite de {} bytes",
+            path.display(),
+            MAX_PRICING_BOOT_CONFIG_BYTES
+        );
+    }
+    serde_json::from_slice(&raw).map_err(|err| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: ARKHE_PRICING_BOOT_CONFIG JSON inválido '{}': {err}",
+            path.display()
+        )
+    })
+}
 
 #[derive(Parser)]
 #[command(name = "arkhe-provenance-mcp")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
-}
-
-#[derive(clap::Args)]
-struct VerifyArgs {
-    #[arg(long)]
-    receipt: PathBuf,
-    #[arg(long)]
-    trust: PathBuf,
-    #[arg(long)]
-    expect_purpose: String,
-    #[arg(long)]
-    subject: Option<PathBuf>,
-    #[arg(long)]
-    policy: Option<PathBuf>,
-    #[arg(long)]
-    admission: Option<PathBuf>,
-    #[arg(long)]
-    commit: Option<PathBuf>,
-    #[arg(long)]
-    artifact: Option<PathBuf>,
-    #[arg(long)]
-    model: Option<PathBuf>,
-    #[arg(long)]
-    data: Option<PathBuf>,
-    #[arg(long)]
-    pipeline: Option<PathBuf>,
-    #[arg(long)]
-    plan: Option<PathBuf>,
-    #[arg(long)]
-    output: Option<PathBuf>,
-    /// An agent-action receipt, for a verdict that claims to be about it.
-    #[arg(long)]
-    action: Option<PathBuf>,
-    /// A signed invariant verdict offered to discharge the axiom.
-    #[arg(long)]
-    invariant: Option<PathBuf>,
-    /// The invariant id you require. Without it nothing discharges.
-    #[arg(long)]
-    expect_invariant: Option<String>,
-    /// Optional exact invariant_version you require (R-02; exact string match).
-    #[arg(long)]
-    expect_invariant_version: Option<String>,
-    /// Auditor-configured transparency log checkpoint for anchor verification (P-02).
-    #[arg(long)]
-    anchor_checkpoint: Option<PathBuf>,
-    /// RFC 6962 inclusion proof for an anchor receipt (P-02).
-    #[arg(long)]
-    anchor_inclusion: Option<PathBuf>,
-    /// Identidade criptográfica canônica de workload (`WorkloadIdentity`) em JSON
-    /// (objeto JSON inline ou caminho para arquivo JSON).
-    #[arg(long, value_name = "JSON")]
-    workload_identity: Option<String>,
-}
-
-fn parse_workload_identity(raw: Option<String>) -> anyhow::Result<Option<WorkloadIdentity>> {
-    match raw {
-        Some(value) => {
-            let trimmed = value.trim();
-            let wi: WorkloadIdentity = if trimmed.starts_with('{') {
-                serde_json::from_str(trimmed)
-                    .map_err(|err| anyhow::anyhow!("workload_identity JSON inválido: {err}"))?
-            } else {
-                read_json(std::path::Path::new(trimmed))?
-            };
-            Ok(Some(wi))
-        }
-        None => Ok(None),
-    }
-}
-
-#[derive(clap::Args)]
-struct VerifyZkAgentArgs {
-    /// Caminho para o pacote `.zkagent` (wire canônico `arkhe-zkagent/v1` com prefixo
-    /// `ARKHE:ZKAGENT:v1` ou bundle JSON interno `arkhe-zkagent-bundle/v1`).
-    #[arg(long, alias = "zkagent")]
-    bundle: PathBuf,
-    /// Caminho para o catálogo público `trust.json`.
-    #[arg(long)]
-    trust: PathBuf,
-    /// Propósito esperado em `trust.json` (ex.: `gate0-lab`).
-    #[arg(long)]
-    expect_purpose: String,
-    /// Raiz MMR de 32 bytes em hexadecimal fixada externamente pelo auditor.
-    #[arg(long)]
-    expect_mmr_root: Option<String>,
-    /// Prova de inclusão `AKG-MMR-v2` externa fornecida pelo kit de auditoria.
-    #[arg(long)]
-    mmr_proof: Option<PathBuf>,
-    /// Checkpoint de âncora configurado pelo auditor (`arkhe-anchor-checkpoint/v1`).
-    #[arg(long)]
-    anchor_checkpoint: Option<PathBuf>,
-    #[arg(long)]
-    subject: Option<PathBuf>,
-    #[arg(long)]
-    policy: Option<PathBuf>,
-    #[arg(long)]
-    admission: Option<PathBuf>,
-    #[arg(long)]
-    commit: Option<PathBuf>,
-    #[arg(long)]
-    artifact: Option<PathBuf>,
-    #[arg(long)]
-    model: Option<PathBuf>,
-    #[arg(long)]
-    data: Option<PathBuf>,
-    #[arg(long)]
-    pipeline: Option<PathBuf>,
-    #[arg(long)]
-    plan: Option<PathBuf>,
-    #[arg(long)]
-    output: Option<PathBuf>,
-    /// Recibo de ação de agente para um veredito de invariante que o referencia.
-    #[arg(long)]
-    action: Option<PathBuf>,
-    /// Veredito assinado de invariante oferecido para descarregar o axioma.
-    #[arg(long)]
-    invariant: Option<PathBuf>,
-    /// Identificador de invariante exigido pelo auditor.
-    #[arg(long)]
-    expect_invariant: Option<String>,
-    /// Versão exata de invariante exigida pelo auditor.
-    #[arg(long)]
-    expect_invariant_version: Option<String>,
-    /// Identidade criptográfica canônica de workload (`WorkloadIdentity`) em JSON
-    /// (objeto JSON inline ou caminho para arquivo JSON).
-    #[arg(long, value_name = "JSON")]
-    workload_identity: Option<String>,
-}
-
-fn hash_of_file(path: Option<PathBuf>) -> anyhow::Result<Option<String>> {
-    match path {
-        Some(path) => Ok(Some(sha256_hex(&std::fs::read(path)?))),
-        None => Ok(None),
-    }
-}
-
-fn id_of_receipt(path: Option<PathBuf>) -> anyhow::Result<Option<String>> {
-    match path {
-        Some(path) => Ok(Some(read_json::<Receipt>(&path)?.id)),
-        None => Ok(None),
-    }
 }
 
 #[derive(Subcommand)]
@@ -186,164 +81,8 @@ enum Command {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
-        Command::Verify(args) => {
-            let VerifyArgs {
-                receipt,
-                trust,
-                expect_purpose,
-                subject,
-                policy,
-                admission,
-                commit,
-                artifact,
-                model,
-                data,
-                pipeline,
-                plan,
-                output,
-                action,
-                invariant,
-                expect_invariant,
-                expect_invariant_version,
-                anchor_checkpoint,
-                anchor_inclusion,
-                workload_identity,
-            } = *args;
-            let receipt: Receipt = read_json(&receipt)?;
-            let trust: Trust = read_json(&trust)?;
-            fn hash_of(path: Option<PathBuf>) -> anyhow::Result<Option<String>> {
-                match path {
-                    Some(path) => Ok(Some(sha256_hex(&std::fs::read(path)?))),
-                    None => Ok(None),
-                }
-            }
-            fn id_of(path: Option<PathBuf>) -> anyhow::Result<Option<String>> {
-                match path {
-                    Some(path) => Ok(Some(read_json::<Receipt>(&path)?.id)),
-                    None => Ok(None),
-                }
-            }
-            let invariant = match invariant {
-                Some(path) => Some(read_json::<Receipt>(&path)?),
-                None => None,
-            };
-            let anchor_checkpoint = match anchor_checkpoint {
-                Some(path) => Some(read_json::<AnchorCheckpoint>(&path)?),
-                None => None,
-            };
-            let anchor_inclusion = match anchor_inclusion {
-                Some(path) => Some(read_json::<AnchorInclusionProof>(&path)?),
-                None => None,
-            };
-            let workload_identity = parse_workload_identity(workload_identity)?;
-            let verdict = judge(&VerifyRequest {
-                receipt,
-                trust,
-                expect_purpose: Some(expect_purpose),
-                tenant: None,
-                subject_sha256: hash_of(subject)?,
-                policy_sha256: hash_of(policy)?,
-                admission_id: id_of(admission)?,
-                commit_id: id_of(commit)?,
-                artifact_sha256: hash_of(artifact)?,
-                model_sha256: hash_of(model)?,
-                data_sha256: hash_of(data)?,
-                pipeline_sha256: hash_of(pipeline)?,
-                plan_sha256: hash_of(plan)?,
-                output_sha256: hash_of(output)?,
-                action_id: id_of(action)?,
-                invariant,
-                expect_invariant,
-                expect_invariant_version,
-                anchor_checkpoint,
-                anchor_inclusion,
-                receipt_envelope: None,
-                receipt_envelope_mmr_proof: None,
-                workload_identity,
-            });
-            println!("{}", serde_json::to_string_pretty(&verdict)?);
-            std::process::exit(verdict.exit_code());
-        }
-        Command::VerifyZkAgent(args) => {
-            let VerifyZkAgentArgs {
-                bundle,
-                trust,
-                expect_purpose,
-                expect_mmr_root,
-                mmr_proof,
-                anchor_checkpoint,
-                subject,
-                policy,
-                admission,
-                commit,
-                artifact,
-                model,
-                data,
-                pipeline,
-                plan,
-                output,
-                action,
-                invariant,
-                expect_invariant,
-                expect_invariant_version,
-                workload_identity,
-            } = *args;
-            let raw_zkagent = std::fs::read(&bundle)?;
-            let trust: Trust = read_json(&trust)?;
-            let external_mmr_proof = match mmr_proof {
-                Some(path) => Some(read_json::<AkgMmrV2InclusionProof>(&path)?),
-                None => None,
-            };
-            let anchor_checkpoint = match anchor_checkpoint {
-                Some(path) => Some(read_json::<AnchorCheckpoint>(&path)?),
-                None => None,
-            };
-            let verdict = match parse_zkagent_input(&raw_zkagent) {
-                Ok(ZkAgentInput::CanonicalWire(package)) => {
-                    verify_zkagent_wire_package(&ZkAgentWireVerifyRequest {
-                        package: *package,
-                        trust,
-                        expect_purpose: Some(expect_purpose),
-                        expect_mmr_root,
-                        external_mmr_proof,
-                        anchor_checkpoint,
-                    })
-                }
-                Ok(ZkAgentInput::InternalBundle(bundle)) => {
-                    let invariant = match invariant {
-                        Some(path) => Some(read_json::<Receipt>(&path)?),
-                        None => None,
-                    };
-                    let workload_identity = parse_workload_identity(workload_identity)?;
-                    verify_zkagent_bundle(&ZkAgentVerifyRequest {
-                        bundle: *bundle,
-                        trust,
-                        expect_purpose: Some(expect_purpose),
-                        expect_mmr_root,
-                        external_mmr_proof,
-                        anchor_checkpoint,
-                        subject_sha256: hash_of_file(subject)?,
-                        policy_sha256: hash_of_file(policy)?,
-                        admission_id: id_of_receipt(admission)?,
-                        commit_id: id_of_receipt(commit)?,
-                        artifact_sha256: hash_of_file(artifact)?,
-                        model_sha256: hash_of_file(model)?,
-                        data_sha256: hash_of_file(data)?,
-                        pipeline_sha256: hash_of_file(pipeline)?,
-                        plan_sha256: hash_of_file(plan)?,
-                        output_sha256: hash_of_file(output)?,
-                        action_id: id_of_receipt(action)?,
-                        invariant,
-                        expect_invariant,
-                        expect_invariant_version,
-                        workload_identity,
-                    })
-                }
-                Err(reason) => fail_closed_parse_verdict(reason),
-            };
-            println!("{}", serde_json::to_string_pretty(&verdict)?);
-            std::process::exit(verdict.exit_code());
-        }
+        Command::Verify(args) => run_verify(*args)?,
+        Command::VerifyZkAgent(args) => run_verify_zkagent(*args)?,
         Command::Serve { bind } => {
             let telemetry = arkhe_platform::telemetry::init(
                 "arkhe-provenance-mcp",
@@ -906,20 +645,7 @@ async fn main() -> anyhow::Result<()> {
             );
             let pricing_boot_config = match std::env::var("ARKHE_PRICING_BOOT_CONFIG") {
                 Ok(path) if !path.trim().is_empty() => {
-                    let raw = std::fs::read(std::path::Path::new(path.trim())).map_err(|err| {
-                        anyhow::anyhow!(
-                            "FAIL_CLOSED: falha ao ler ARKHE_PRICING_BOOT_CONFIG '{}': {err}",
-                            path.trim()
-                        )
-                    })?;
-                    let parsed: arkhe_platform::PricingBootConfig = serde_json::from_slice(&raw)
-                        .map_err(|err| {
-                            anyhow::anyhow!(
-                                "FAIL_CLOSED: ARKHE_PRICING_BOOT_CONFIG JSON inválido '{}': {err}",
-                                path.trim()
-                            )
-                        })?;
-                    Some(parsed)
+                    Some(load_pricing_boot_config(std::path::Path::new(path.trim()))?)
                 }
                 _ => None,
             };
@@ -980,7 +706,8 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_core::{Digest32, WorkloadAttestationKind};
+    use crate::cli_verify::parse_workload_identity;
+    use arkhe_core::{Digest32, WorkloadAttestationKind, WorkloadIdentity};
 
     fn sample_workload_identity() -> WorkloadIdentity {
         WorkloadIdentity::new(
@@ -1104,5 +831,30 @@ mod tests {
             }
             _ => panic!("esperado subcomando Command::VerifyZkAgent"),
         }
+    }
+
+    #[test]
+    fn pricing_boot_config_rejects_oversized_file() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-pricing-boot-oversized-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let mut payload = b"{".to_vec();
+        payload.resize(MAX_PRICING_BOOT_CONFIG_BYTES + 1, b' ');
+        std::fs::write(&path, &payload).expect("gravar pricing boot config acima do limite");
+
+        let err = load_pricing_boot_config(&path).expect_err(
+            "ARKHE_PRICING_BOOT_CONFIG acima de MAX_PRICING_BOOT_CONFIG_BYTES deve falhar",
+        );
+        let _ = std::fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("excede o limite"),
+            "erro deve indicar rejeição fail-closed por excesso de tamanho, obteve: {msg}"
+        );
     }
 }

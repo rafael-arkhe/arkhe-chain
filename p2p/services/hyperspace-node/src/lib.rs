@@ -4,4 +4,5 @@ pub mod handshake;
 pub mod health;
 pub mod keystore;
 pub mod p2p;
-pub mod prover;
+#[cfg(feature = "risc0-prover")]
+pub mod zk_prover;

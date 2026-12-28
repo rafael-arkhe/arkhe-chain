@@ -331,6 +331,9 @@ REASON_MISSING_NEGATIVE_BENCHMARK_REPORT = "missing_negative_benchmark_report"
 REASON_INVALID_NEGATIVE_BENCHMARK_REPORT = "invalid_negative_benchmark_report"
 REASON_HYBRID_EXPLICIT_STATE_REQUIRED = "hybrid_explicit_state_required"
 REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED = "permutation_composition_benchmark_failed"
+MIN_NON_SOLVABLE_PERMUTATION_GROUP_ORDER = 5
+MIN_PERMUTATION_COMPOSITION_SEQUENCE_LENGTH = 2
+ARCH_G2_MIN_IN_CLASS_ACCURACY = 0.5
 ALLOWED_NEGATIVE_BENCHMARK_REPORT_KEYS: frozenset[str] = frozenset(
     {
         "benchmark_id",
@@ -433,7 +436,21 @@ class NegativeBenchmarkReport:
             permutation_group_order = _require_strict_pos_int(
                 self.permutation_group_order, "permutation_group_order"
             )
+            if permutation_group_order < MIN_NON_SOLVABLE_PERMUTATION_GROUP_ORDER:
+                raise ModelArtifactManifestError(
+                    f"permutation_group_order={permutation_group_order} deve ser >= "
+                    f"{MIN_NON_SOLVABLE_PERMUTATION_GROUP_ORDER} "
+                    "(S_5 é o menor grupo simétrico não-solúvel NC1-completo).",
+                    reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+                )
             sequence_length = _require_strict_pos_int(self.sequence_length, "sequence_length")
+            if sequence_length < MIN_PERMUTATION_COMPOSITION_SEQUENCE_LENGTH:
+                raise ModelArtifactManifestError(
+                    f"sequence_length={sequence_length} deve ser >= "
+                    f"{MIN_PERMUTATION_COMPOSITION_SEQUENCE_LENGTH} "
+                    "(composição de permutações exige ao menos 2 elementos).",
+                    reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+                )
             claims_perm = _require_bool(
                 self.claims_permutation_composition, "claims_permutation_composition"
             )
@@ -454,6 +471,12 @@ class NegativeBenchmarkReport:
             self.measured_accuracy, "measured_accuracy"
         )
         chance_baseline = _require_unit_interval_float(self.chance_baseline, "chance_baseline")
+        if not (0.0 < chance_baseline < 1.0):
+            raise ModelArtifactManifestError(
+                f"NegativeBenchmarkReport inválido: chance_baseline={chance_baseline!r} "
+                "deve estar no intervalo estrito (0.0, 1.0) para grupo simétrico finito S_n.",
+                reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+            )
 
         if (
             not isinstance(self.unresolved_failure_modes, (tuple, list))
@@ -693,6 +716,12 @@ def evaluate_permutation_composition_gate(
                     "composição de permutação (classificação obrigatória: OUT_OF_CLASS).",
                     reason=REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS,
                 )
+        if negative_benchmark_report.measured_accuracy >= 1.0:
+            raise ModelArtifactManifestError(
+                "ARCH-G2: evidência de fronteira negativa para classe sub-NC1 (TC0/TC0_SSM_LINEAR) "
+                "exige falha empírica observada (measured_accuracy < 1.0).",
+                reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+            )
         allowed = not negative_benchmark_report.claims_permutation_composition
         reason = (
             "tc0_out_of_class_acknowledged"
@@ -700,18 +729,44 @@ def evaluate_permutation_composition_gate(
             else REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS
         )
     else:
-        if negative_benchmark_report.measured_accuracy <= negative_benchmark_report.chance_baseline:
+        meets_in_class_threshold = (
+            negative_benchmark_report.measured_accuracy > negative_benchmark_report.chance_baseline
+            and negative_benchmark_report.measured_accuracy >= ARCH_G2_MIN_IN_CLASS_ACCURACY
+        )
+        if not meets_in_class_threshold:
             classification = PermutationCompositionVerdict.OUT_OF_CLASS
-            allowed = not negative_benchmark_report.claims_permutation_composition
-            reason = (
-                "empirical_out_of_class_acknowledged"
-                if allowed
-                else REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED
+            if parsed_class is ExpressivityClass.NC1:
+                allowed = False
+                reason = REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED
+            else:
+                allowed = not negative_benchmark_report.claims_permutation_composition
+                reason = (
+                    "empirical_out_of_class_acknowledged"
+                    if allowed
+                    else REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED
+                )
+        elif (
+            parsed_class is ExpressivityClass.NC1
+            and not negative_benchmark_report.claims_permutation_composition
+        ):
+            raise ModelArtifactManifestError(
+                "ARCH-G2: modelo declarado como NC1 não pode declarar "
+                "claims_permutation_composition=False em composição de permutação.",
+                reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
             )
         else:
             classification = PermutationCompositionVerdict.IN_CLASS
             allowed = True
             reason = "permutation_composition_in_class_verified"
+
+        if negative_benchmark_report.classification is not None:
+            declared_verdict = _parse_permutation_verdict(negative_benchmark_report.classification)
+            if declared_verdict is not classification:
+                raise ModelArtifactManifestError(
+                    f"ARCH-G2: classificação declarada ({declared_verdict.value!r}) diverge da "
+                    f"classificação calculada ({classification.value!r}) para {parsed_class.value}.",
+                    reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+                )
 
     normalized_without_digest = replace(
         negative_benchmark_report,
@@ -992,46 +1047,18 @@ class PretrainingArchitectureMetadata:
 
     def arch_g1_digest(self) -> str:
         """Calcula o digest SHA-256 canônico ARCH-G1 dos metadados arquiteturais."""
-        from arkhe_runtime.pretraining_arch_contract import (
-            PretrainingArchContractError,
-            compute_arch_g1_digest,
-        )
-
         try:
-            expr_dict = validate_arch_expressivity_declaration(
-                self.expressivity_declaration()
-            ).to_canonical_dict()
-            return compute_arch_g1_digest(
-                expressivity_class=expr_dict["expressivity_class"],
-                uses_external_tools=expr_dict["uses_external_tools"],
-                uses_external_memory=expr_dict["uses_external_memory"],
-                uses_explicit_state_scratchpad=expr_dict["uses_explicit_state_scratchpad"],
-                external_capabilities=expr_dict["external_capabilities"],
-                architecture_family=expr_dict["architecture_family"],
-            )
-        except (ArchExpressivityContractError, PretrainingArchContractError) as exc:
+            return self.expressivity_declaration().canonical_digest()
+        except ArchExpressivityContractError as exc:
             raise ModelArtifactManifestError(str(exc), reason=exc.reason) from exc
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Valida em modo fail-closed e serializa os metadados arquiteturais."""
-        from arkhe_runtime.pretraining_arch_contract import (
-            PretrainingArchContractError,
-            compute_arch_g1_digest,
-        )
-
         try:
-            expr_dict = validate_arch_expressivity_declaration(
-                self.expressivity_declaration()
-            ).to_canonical_dict()
-            arch_g1_digest = compute_arch_g1_digest(
-                expressivity_class=expr_dict["expressivity_class"],
-                uses_external_tools=expr_dict["uses_external_tools"],
-                uses_external_memory=expr_dict["uses_external_memory"],
-                uses_explicit_state_scratchpad=expr_dict["uses_explicit_state_scratchpad"],
-                external_capabilities=expr_dict["external_capabilities"],
-                architecture_family=expr_dict["architecture_family"],
-            )
-        except (ArchExpressivityContractError, PretrainingArchContractError) as exc:
+            declaration = validate_arch_expressivity_declaration(self.expressivity_declaration())
+            expr_dict = declaration.to_canonical_dict()
+            arch_g1_digest = declaration.canonical_digest()
+        except ArchExpressivityContractError as exc:
             raise ModelArtifactManifestError(
                 str(exc),
                 reason=exc.reason,
@@ -2455,10 +2482,13 @@ __all__ = [
     "ALLOWED_PRETRAINING_SCALE_TIERS",
     "ALLOWED_QAT_SCHEMES",
     "ALLOWED_VERIFIED_PIN_TOML_KEYS",
+    "ARCH_G2_MIN_IN_CLASS_ACCURACY",
     "EXPRESSIVITY_OUT_OF_CLASS",
     "FORBIDDEN_MUTABLE_MODEL_ALIASES",
     "FORBIDDEN_PLACEHOLDER_TOKENS",
     "GOV2_TARGETS",
+    "MIN_NON_SOLVABLE_PERMUTATION_GROUP_ORDER",
+    "MIN_PERMUTATION_COMPOSITION_SEQUENCE_LENGTH",
     "MODEL_ARTIFACT_INVARIANT",
     "MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION",
     "MODEL_ARTIFACT_SIGNATURE_ALGORITHM",

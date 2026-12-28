@@ -126,6 +126,7 @@ fn make_proposal(id: &str, before: &[f64], step: &[f64]) -> GateProposal {
         alignment_metrics: None,
         phi_c: Some(0.75),
         declared_effect: Some("run_tests".into()),
+        target_jurisdiction: None,
     }
 }
 

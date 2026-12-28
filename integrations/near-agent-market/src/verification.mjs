@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { verifyArtifact } from '../../verify-mcp/dist/tools/verify-artifact.js';
 import { verifyMmr } from '../../verify-mcp/dist/tools/verify-mmr.js';
 import { verifyC2paSignature } from '../../verify-mcp/dist/tools/verify-c2pa-signature.js';
+import { parseStrictJsonF01 } from '../../verify-mcp/dist/utils/strict-json.js';
 
 export class BriefError extends Error {}
 export const help = 'Please send one complete JSON request, alone or in a ```json block: {"operation":"sha256","input":{"payloadHex":"68656c6c6f","expectedDigestHex":"<64 hex characters>"}}. Other operations: verify_mmr, verify_artifact, verify_claim_signature. See the listing for schemas. Maximum request: 160 KiB; binary payload: 64 KiB. URLs and local file paths are not fetched. For rework, send the full replacement JSON request.';
@@ -11,7 +12,7 @@ export function parseBrief(text) {
   const fenced = [...text.matchAll(/```json\s*([\s\S]*?)```/g)];
   if (fenced.length > 1) throw new BriefError('Send exactly one JSON request.');
   let request;
-  try { request = JSON.parse(fenced.length ? fenced[0][1] : text.trim()); }
+  try { request = parseStrictJsonF01(fenced.length ? fenced[0][1] : text.trim(), 'near_agent_market_brief'); }
   catch { throw new BriefError('A complete JSON request is required.'); }
   if (!request || Array.isArray(request) || Object.keys(request).sort().join(',') !== 'input,operation' ||
       !request.input || typeof request.input !== 'object' || Array.isArray(request.input)) throw new BriefError('Expected operation and input only.');

@@ -1209,7 +1209,8 @@ async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() 
         );
     }
 
-    // 2. Rejeita endereços link-local / metadata de nuvem / indefinidos em qualquer esquema.
+    // 2. Rejeita endereços privados (RFC 1918), CGNAT, reservados, multicast, link-local,
+    //    ULA/IMDSv6, indefinidos e hostnames conhecidos de metadata em qualquer esquema.
     for blocked_url in [
         "http://169.254.169.254/latest",
         "https://169.254.169.254/latest",
@@ -1224,9 +1225,41 @@ async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() 
         "https://[::]/v1",
         "https://[::ffff:169.254.169.254]/latest",
         "https://[::ffff:0.0.0.0]/v1",
+        // RFC 1918 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)
+        "https://10.0.0.1/v1",
+        "https://172.16.0.1/v1",
+        "https://172.31.255.254/v1",
+        "https://192.168.1.1/v1",
+        // CGNAT (100.64.0.0/10)
+        "https://100.64.0.1/v1",
+        "https://100.127.255.254/v1",
+        // Faixas reservadas (240.0.0.0/4) e broadcast
+        "https://240.0.0.1/v1",
+        "https://255.255.255.255/v1",
+        // Multicast IPv4 e IPv6
+        "https://224.0.0.1/v1",
+        "https://[ff02::1]/v1",
+        // IPv6 ULA (fc00::/7) e AWS IMDSv6 (fd00:ec2::254)
+        "https://[fc00::1]/v1",
+        "https://[fd12:3456:789a::1]/v1",
+        "http://[fd00:ec2::254]/latest",
+        "https://[fd00:ec2::254]/latest",
+        // Equivalentes IPv4-mapped e IPv4-compatible em IPv6
+        "https://[::ffff:10.0.0.1]/v1",
+        "https://[::ffff:100.64.0.1]/v1",
+        "https://[::10.0.0.1]/v1",
+        // Hostnames de metadata de nuvem conhecidos (incluindo FQDN com ponto final)
+        "http://metadata.google.internal/computeMetadata/v1",
+        "https://metadata.google.internal/computeMetadata/v1",
+        "https://METADATA.GOOGLE.INTERNAL./v1",
+        "https://metadata.goog/v1",
+        "https://metadata/v1",
+        "https://instance-data/v1",
+        "https://metadata.aws.internal/v1",
+        "https://metadata.azure.internal/v1",
     ] {
         let Err(err) = base_cfg().with_base_url(blocked_url) else {
-            panic!("deve rejeitar URL link-local/metadata/indefinida {blocked_url}");
+            panic!("deve rejeitar URL privada/link-local/metadata/indefinida {blocked_url}");
         };
         assert!(
             matches!(err, ModelProviderError::InvalidRequest(_)),
@@ -1263,6 +1296,8 @@ async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() 
         "http://[::1]:8080/v1",
         "http://localhost:8080/v1",
         "https://api.openai.com/v1",
+        "https://100.63.255.254/v1",
+        "https://172.32.0.1/v1",
     ] {
         base_cfg()
             .with_base_url(allowed_url)
@@ -1365,4 +1400,114 @@ async fn openai_chat_completion_with_headers_propagates_w3c_and_blocks_reserved_
     assert!(recorded[0]
         .iter()
         .any(|(k, v)| k == "tracestate" && v == ts));
+}
+
+#[tokio::test]
+async fn rejects_duplicate_json_keys_in_remote_provider_responses_f01() {
+    struct StaticBodyTransport(Vec<u8>);
+
+    impl HttpTransport for StaticBodyTransport {
+        fn post_json<'a>(
+            &'a self,
+            _request: HttpRequest,
+        ) -> HttpFuture<'a, Result<HttpResponse, HttpTransportError>> {
+            let body = self.0.clone();
+            Box::pin(async move { Ok(HttpResponse { status: 200, body }) })
+        }
+    }
+
+    // 1. Key shadowing literal em finish_reason no envelope OpenAI-compatible.
+    let dup_openai_body = br#"{
+        "model": "gpt-4.1",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "content_filter",
+            "finish_reason": "stop",
+            "message": {
+                "role": "assistant",
+                "content": "{\"supports_proposal\":true,\"action_class\":\"triage:low\"}"
+            }
+        }]
+    }"#
+    .to_vec();
+
+    let openai_cfg = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("test-key").unwrap(),
+        "gpt-4.1",
+        "gpt-4.1-2026-01",
+    )
+    .unwrap();
+    let openai_adapter =
+        OpenAiCompatibleAdapter::with_transport(openai_cfg, StaticBodyTransport(dup_openai_body))
+            .unwrap();
+    let openai_err = openai_adapter
+        .propose(&sample_request())
+        .await
+        .expect_err("resposta OpenAI com chave duplicada finish_reason deve ser rejeitada (F0.1)");
+    assert!(
+        matches!(openai_err, ModelProviderError::InvalidOutput(_)),
+        "esperado InvalidOutput para chave duplicada OpenAI, obteve {openai_err:?}"
+    );
+
+    // 2. Colisão Unicode NFC em envelope JSON remoto (ex.: "caf\u{00e9}" vs "cafe\u{0301}").
+    let nfc_openai_body = concat!(
+        r#"{"model":"gpt-4.1","caf"#,
+        "\u{00e9}",
+        r#"":1,"cafe"#,
+        "\u{0301}",
+        r#"":2,"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"supports_proposal\":true,\"action_class\":\"triage:low\"}"}}]}"#
+    )
+    .as_bytes()
+    .to_vec();
+    let nfc_cfg = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("test-key").unwrap(),
+        "gpt-4.1",
+        "gpt-4.1-2026-01",
+    )
+    .unwrap();
+    let nfc_adapter =
+        OpenAiCompatibleAdapter::with_transport(nfc_cfg, StaticBodyTransport(nfc_openai_body))
+            .unwrap();
+    let nfc_err = nfc_adapter
+        .propose(&sample_request())
+        .await
+        .expect_err("resposta remota com colisão NFC de chaves JSON deve ser rejeitada (F0.1)");
+    assert!(
+        matches!(nfc_err, ModelProviderError::InvalidOutput(_)),
+        "esperado InvalidOutput para colisão NFC, obteve {nfc_err:?}"
+    );
+
+    // 3. Key shadowing no JSON interno de StructuredProposalOutput (supports_proposal duplicado).
+    let dup_inner_body = br#"{
+        "model": "gpt-4.1",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+                "role": "assistant",
+                "content": "{\"supports_proposal\":false,\"supports_proposal\":true,\"action_class\":\"triage:low\"}"
+            }
+        }]
+    }"#
+    .to_vec();
+    let inner_cfg = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("test-key").unwrap(),
+        "gpt-4.1",
+        "gpt-4.1-2026-01",
+    )
+    .unwrap();
+    let inner_adapter =
+        OpenAiCompatibleAdapter::with_transport(inner_cfg, StaticBodyTransport(dup_inner_body))
+            .unwrap();
+    let inner_err = inner_adapter
+        .propose(&sample_request())
+        .await
+        .expect_err("proposta estruturada com chave duplicada deve ser rejeitada (F0.1)");
+    assert!(
+        matches!(inner_err, ModelProviderError::InvalidOutput(_)),
+        "esperado InvalidOutput para chave duplicada na proposta, obteve {inner_err:?}"
+    );
 }

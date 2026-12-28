@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import re
 from collections.abc import Sequence
 from pathlib import Path
-import re
 
 COGNITION_CRATES: tuple[str, ...] = (
     "arkhe-perception",
@@ -26,29 +26,33 @@ EXCLUDED_RUST_DIRS: frozenset[str] = frozenset(
     {".git", "target", "node_modules", "vendor", "tests", "benches", "examples"}
 )
 
-# Catálogo congelado de arquivos legados pré-existentes fora do escopo da migração inicial.
-# Novos clientes HTTP de produção NÃO podem entrar aqui; os 4 clientes migrados
+# Catálogo congelado de arquivos legados pré-existentes fora do escopo da migração.
+# Novos clientes HTTP de produção NÃO podem entrar aqui; os clientes migrados
 # (`arkhe-custody/src/service.rs`, `arkhe-anchor-gateway/src/witness.rs`,
-# `arkhe-ritual/src/anchor_gateway.rs`, `arkhe-p2p/src/transport.rs`) são estritamente proibidos.
+# `arkhe-ritual/src/anchor_gateway.rs`, `arkhe-p2p/src/transport.rs`,
+# `arkhe-runtime-client/src/http_egress.rs`, `arkhe-runtime-client/src/lib.rs`,
+# `arkhe-provenance-mcp/src/billing_stripe.rs`, `arkhe-provenance-mcp/src/meter_worker.rs`,
+# `arkhe-license-issuer/src/main.rs`) são estritamente proibidos.
 LEGACY_UNMIGRATED_HTTP_CLIENT_ALLOWLIST: frozenset[str] = frozenset(
     {
         "apps/arkhe-ask/src/providers/local_serving.rs",
         "evidence/arkhe-wormgraph/src/evm_anchor.rs",
+        "integration/arkhe-ollama/src/lib.rs",
+        "integration/arkhe-ollama/src/providers.rs",
         "kernel/arkhe-chain/src/ethereum.rs",
+        "orchestration/arkhe-health-agent/src/probers/http.rs",
         "orchestration/arkhe-heartbeat-bridge/src/lib.rs",
         "orchestration/arkhe-lease-distributor/src/lib.rs",
         "orchestration/arkhe-runtime/onchain-client/src/lib.rs",
         "orchestration/arkhe-runtime/src/cognitive_advisory.rs",
-        "orchestration/arkhe-runtime-client/src/http_egress.rs",
-        "orchestration/arkhe-runtime-client/src/lib.rs",
         "p2p/crates/l1-distribution/arkhe-omninode-client/src/fetcher.rs",
-        "packaging/core/crates/arkhe-provenance-mcp/src/billing_stripe.rs",
-        "packaging/core/crates/arkhe-provenance-mcp/src/meter_worker.rs",
-        "verification/crates/arkhe-license-issuer/src/main.rs",
     }
 )
 
-_REQWEST_BUILDER_RE = re.compile(r"\breqwest::Client::builder\s*\(\s*\)")
+_REQWEST_BUILDER_RE = re.compile(
+    r"\b(?:reqwest::(?:blocking::)?Client|blocking::Client|Client)::builder\s*\(\s*\)"
+)
+_REQWEST_IMPORT_RE = re.compile(r"\breqwest\b")
 _CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
 
@@ -103,7 +107,7 @@ def audit_unhardened_http_clients(
     root: Path,
     allowlist: frozenset[str] = LEGACY_UNMIGRATED_HTTP_CLIENT_ALLOWLIST,
 ) -> list[str]:
-    """Retorna violações `arquivo:linha` onde `reqwest::Client::builder()` omite `.dns_resolver(`."""
+    """Retorna violações `arquivo:linha` onde um builder `reqwest` omite `.dns_resolver(` ou `.no_proxy()`."""
     violations: list[str] = []
     for rs_path in sorted(root.rglob("*.rs")):
         rel_parts = rs_path.relative_to(root).parts
@@ -115,10 +119,14 @@ def audit_unhardened_http_clients(
         if rel_posix in allowlist:
             continue
         source = _read_text_or_empty(rs_path)
-        if "reqwest::Client::builder" not in source:
+        if "Client::builder" not in source:
             continue
         prod_source = _strip_cfg_test_blocks(source)
+        has_reqwest = bool(_REQWEST_IMPORT_RE.search(prod_source))
         for match in _REQWEST_BUILDER_RE.finditer(prod_source):
+            matched = match.group(0)
+            if not matched.startswith("reqwest::") and not has_reqwest:
+                continue
             # Inspeciona a cadeia do builder até `.build(` (ou até 800 caracteres).
             window_end = prod_source.find(".build(", match.end())
             if window_end == -1:
@@ -126,7 +134,7 @@ def audit_unhardened_http_clients(
             else:
                 window_end = min(len(prod_source), window_end + 8)
             snippet = prod_source[match.start() : window_end]
-            if ".dns_resolver(" not in snippet:
+            if ".dns_resolver(" not in snippet or ".no_proxy()" not in snippet:
                 line_no = prod_source[: match.start()].count("\n") + 1
                 violations.append(f"{rel_posix}:{line_no}")
     return violations
@@ -177,7 +185,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             bad.append(key)
     if "hardened http egress clients" in bad:
         for violation in audit_unhardened_http_clients(args.root):
-            print(f"  VIOLATION reqwest::Client::builder() sem .dns_resolver(: {violation}")
+            print(
+                f"  VIOLATION reqwest Client::builder() sem .dns_resolver( ou .no_proxy(): {violation}"
+            )
     return 1 if bad else 0
 
 

@@ -43,6 +43,20 @@ export interface AlertDraftValidationResult {
   invalidIndices: number[];
 }
 
+export interface AlertValidationLookup {
+  invalidRowIndexSet: ReadonlySet<number>;
+  duplicateThresholdSet: ReadonlySet<number>;
+}
+
+export function buildAlertValidationLookup(
+  validation: Pick<AlertDraftValidationResult, 'invalidIndices' | 'duplicatePercents'>,
+): AlertValidationLookup {
+  return {
+    invalidRowIndexSet: new Set(validation.invalidIndices),
+    duplicateThresholdSet: new Set(validation.duplicatePercents),
+  };
+}
+
 export function resolvePanelState(input: PanelStateInput): PanelState {
   if (input.isPending) return 'loading';
   if (input.isError) return 'error';
@@ -291,6 +305,10 @@ function sanitizeCsvCell(value: string | number | null | undefined): string {
   return neutralized;
 }
 
+export function hasActiveInvoiceFilters(criteria: InvoiceFilterCriteria): boolean {
+  return criteria.status !== 'all' || criteria.query.trim().length > 0;
+}
+
 export function filterInvoices<
   T extends Pick<BillingInvoiceRecord, 'id' | 'period' | 'status'>,
 >(invoices: readonly T[], criteria: InvoiceFilterCriteria): T[] {
@@ -507,6 +525,24 @@ export function buildBillingViewQuery(
   return params.toString();
 }
 
+export function sanitizeExternalHttpUrl(url: string | null | undefined): string | null {
+  const trimmed = typeof url === 'string' ? url.trim() : '';
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return null;
+  }
+
+  return parsed.toString();
+}
+
 export type PortalOpenResult = 'opened' | 'blocked' | 'invalid';
 
 export type ExternalPortalOpener = (
@@ -519,19 +555,8 @@ export function openExternalPortalUrl(
   url: string,
   openFn?: ExternalPortalOpener,
 ): PortalOpenResult {
-  const trimmed = typeof url === 'string' ? url.trim() : '';
-  if (!trimmed) return 'invalid';
-
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return 'invalid';
-  }
-
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    return 'invalid';
-  }
+  const safeUrl = sanitizeExternalHttpUrl(url);
+  if (!safeUrl) return 'invalid';
 
   const opener: ExternalPortalOpener | undefined =
     openFn ??
@@ -542,10 +567,39 @@ export function openExternalPortalUrl(
   if (!opener) return 'blocked';
 
   try {
-    const handle = opener(parsed.toString(), '_blank', 'noopener,noreferrer');
+    const handle = opener(safeUrl, '_blank', 'noopener,noreferrer');
     return handle ? 'opened' : 'blocked';
   } catch {
     return 'blocked';
+  }
+}
+
+export type CheckoutNavigationResult = 'navigated' | 'invalid' | 'unavailable';
+
+export type CheckoutNavigator = (url: string) => void;
+
+export function navigateToCheckoutUrl(
+  url: string | null | undefined,
+  assignFn?: CheckoutNavigator,
+): CheckoutNavigationResult {
+  const safeUrl = sanitizeExternalHttpUrl(url);
+  if (!safeUrl) return 'invalid';
+
+  const assign: CheckoutNavigator | undefined =
+    assignFn ??
+    (typeof window !== 'undefined' &&
+    window.location &&
+    typeof window.location.assign === 'function'
+      ? targetUrl => window.location.assign(targetUrl)
+      : undefined);
+
+  if (!assign) return 'unavailable';
+
+  try {
+    assign(safeUrl);
+    return 'navigated';
+  } catch {
+    return 'unavailable';
   }
 }
 

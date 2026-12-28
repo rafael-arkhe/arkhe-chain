@@ -8,11 +8,15 @@ use async_trait::async_trait;
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 
+use crate::onnx_features::{
+    encode_token_pairs, extract_pair_features_prepared_with_scratch, FeatureScratch, PreparedQuery,
+};
+pub use crate::onnx_features::{extract_pair_features, CROSS_ENCODER_FEATURE_DIM};
 use crate::retrieval::{
-    normalize_sha256_hex, tokenize, AsyncReranker, Bm25Index, Hit, PinnedRerankerModel, Reranker,
+    normalize_sha256_hex, AsyncReranker, Bm25Index, Hit, PinnedRerankerModel, Reranker,
     RerankerError, DEFAULT_RERANKER_MAX_SEQ_LEN,
 };
 
@@ -30,8 +34,55 @@ fn shared_ort_environment() -> Result<Environment, RerankerError> {
     }
 }
 
-/// Dimensão do vetor de features estruturais/lexicais para o cross-encoder ONNX canônico.
-pub const CROSS_ENCODER_FEATURE_DIM: usize = 8;
+/// Tamanho padrão do pool bounded de sessões ONNX Runtime (compatibilidade de memória).
+pub const DEFAULT_SESSION_POOL_SIZE: usize = 1;
+
+/// Configuração de execução do [`OnnxCrossEncoderReranker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnnxRerankerConfig {
+    /// Comprimento máximo de sequência para grafos cross-encoder baseados em tokens.
+    pub max_seq_len: usize,
+    /// Quantidade de sessões `ort` pré-alocadas no pool bounded (`>= 1`).
+    pub session_pool_size: usize,
+}
+
+impl Default for OnnxRerankerConfig {
+    fn default() -> Self {
+        Self {
+            max_seq_len: DEFAULT_RERANKER_MAX_SEQ_LEN,
+            session_pool_size: DEFAULT_SESSION_POOL_SIZE,
+        }
+    }
+}
+
+impl OnnxRerankerConfig {
+    /// Define o comprimento máximo de sequência para grafos baseados em tokens.
+    pub fn with_max_seq_len(mut self, max_seq_len: usize) -> Self {
+        self.max_seq_len = max_seq_len;
+        self
+    }
+
+    /// Define o tamanho do pool bounded de sessões `ort`.
+    pub fn with_session_pool_size(mut self, session_pool_size: usize) -> Self {
+        self.session_pool_size = session_pool_size;
+        self
+    }
+
+    /// Valida a configuração em modo fail-closed.
+    pub fn validate(&self) -> Result<(), RerankerError> {
+        if self.max_seq_len == 0 {
+            return Err(RerankerError::Inference(
+                "max_seq_len deve ser maior que zero".into(),
+            ));
+        }
+        if self.session_pool_size == 0 {
+            return Err(RerankerError::Inference(
+                "session_pool_size deve ser maior que zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Modo de entrada detectado automaticamente a partir do grafo ONNX carregado no `ort`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,32 +93,114 @@ enum OnnxInputMode {
     TokenIds { has_token_type_ids: bool },
 }
 
+/// Pool bounded de sessões `ort` pré-alocadas na inicialização (sem alocação dinâmica em runtime).
+struct SessionPool {
+    slots: Box<[Mutex<Session>]>,
+    next_slot: AtomicUsize,
+}
+
+impl SessionPool {
+    fn from_bytes(bytes: &[u8], pool_size: usize) -> Result<Self, RerankerError> {
+        if pool_size == 0 {
+            return Err(RerankerError::Inference(
+                "session_pool_size deve ser maior que zero".into(),
+            ));
+        }
+        let env = shared_ort_environment()?;
+        let mut slots = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            let session = Session::builder(&env)
+                .map_err(|err| RerankerError::Inference(err.to_string()))?
+                .with_intra_threads(1)
+                .map_err(|err| RerankerError::Inference(err.to_string()))?
+                .commit_from_memory(bytes)
+                .map_err(|err| RerankerError::Inference(err.to_string()))?;
+            slots.push(Mutex::new(session));
+        }
+        Ok(Self {
+            slots: slots.into_boxed_slice(),
+            next_slot: AtomicUsize::new(0),
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn acquire(&self) -> Result<MutexGuard<'_, Session>, RerankerError> {
+        let len = self.slots.len();
+        let start = self.next_slot.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            match self.slots[idx].try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(RerankerError::Inference(
+                        "mutex da sessão ort envenenado".into(),
+                    ));
+                }
+            }
+        }
+        self.slots[start]
+            .lock()
+            .map_err(|_| RerankerError::Inference("mutex da sessão ort envenenado".into()))
+    }
+}
+
 /// Reranker cross-encoder local executado via ONNX Runtime (`ort`) sobre artefato pinado por SHA-256.
 pub struct OnnxCrossEncoderReranker {
-    session: Arc<Mutex<Session>>,
+    pool: Arc<SessionPool>,
     model_sha256: String,
     input_mode: OnnxInputMode,
     max_seq_len: usize,
 }
 
 impl OnnxCrossEncoderReranker {
-    /// Lê o modelo ONNX do disco, valida o digest SHA-256 em modo fail-closed e inicializa a sessão `ort`.
+    /// Lê o modelo ONNX do disco, valida o digest SHA-256 em modo fail-closed e inicializa a sessão `ort`
+    /// com `session_pool_size = 1` (default para compatibilidade de memória).
     pub fn from_pin(pin: &PinnedRerankerModel) -> Result<Self, RerankerError> {
-        let (bytes, digest) = pin.read_and_verify()?;
-        Self::from_verified_bytes(&bytes, digest, pin.max_seq_len())
+        Self::from_pin_with_pool_size(pin, DEFAULT_SESSION_POOL_SIZE)
     }
 
-    /// Valida o digest SHA-256 de `bytes` em memória e inicializa a sessão `ort`.
+    /// Lê o modelo ONNX do disco, valida o digest SHA-256 em modo fail-closed e inicializa o pool bounded
+    /// de sessões `ort` com `session_pool_size` sessões pré-alocadas.
+    pub fn from_pin_with_pool_size(
+        pin: &PinnedRerankerModel,
+        session_pool_size: usize,
+    ) -> Result<Self, RerankerError> {
+        let config = OnnxRerankerConfig {
+            max_seq_len: pin.max_seq_len(),
+            session_pool_size,
+        };
+        config.validate()?;
+        let (bytes, digest) = pin.read_and_verify()?;
+        Self::from_verified_bytes(&bytes, digest, config)
+    }
+
+    /// Valida o digest SHA-256 de `bytes` em memória e inicializa a sessão `ort` com `session_pool_size = 1`.
     pub fn from_bytes(
         bytes: &[u8],
         expected_sha256: &str,
         max_seq_len: usize,
     ) -> Result<Self, RerankerError> {
-        if max_seq_len == 0 {
-            return Err(RerankerError::Inference(
-                "max_seq_len deve ser maior que zero".into(),
-            ));
-        }
+        Self::from_bytes_with_config(
+            bytes,
+            expected_sha256,
+            OnnxRerankerConfig {
+                max_seq_len,
+                session_pool_size: DEFAULT_SESSION_POOL_SIZE,
+            },
+        )
+    }
+
+    /// Valida o digest SHA-256 de `bytes` em memória e inicializa o reranker conforme `config`.
+    pub fn from_bytes_with_config(
+        bytes: &[u8],
+        expected_sha256: &str,
+        config: OnnxRerankerConfig,
+    ) -> Result<Self, RerankerError> {
+        config.validate()?;
         let normalized = normalize_sha256_hex(expected_sha256)?;
         let actual = crate::citation::sha256_hex(bytes);
         if actual != normalized {
@@ -76,23 +209,19 @@ impl OnnxCrossEncoderReranker {
                 actual,
             });
         }
-        Self::from_verified_bytes(bytes, actual, max_seq_len)
+        Self::from_verified_bytes(bytes, actual, config)
     }
 
     fn from_verified_bytes(
         bytes: &[u8],
         verified_sha256: String,
-        max_seq_len: usize,
+        config: OnnxRerankerConfig,
     ) -> Result<Self, RerankerError> {
-        let env = shared_ort_environment()?;
-        let session = Session::builder(&env)
-            .map_err(|err| RerankerError::Inference(err.to_string()))?
-            .with_intra_threads(1)
-            .map_err(|err| RerankerError::Inference(err.to_string()))?
-            .commit_from_memory(bytes)
-            .map_err(|err| RerankerError::Inference(err.to_string()))?;
-
-        let input_names: Vec<String> = session
+        let mut pool = SessionPool::from_bytes(bytes, config.session_pool_size)?;
+        let first_session = pool.slots[0]
+            .get_mut()
+            .map_err(|_| RerankerError::Inference("mutex da sessão ort envenenado".into()))?;
+        let input_names: Vec<String> = first_session
             .inputs()
             .iter()
             .map(|inp| inp.name().to_string())
@@ -115,10 +244,10 @@ impl OnnxCrossEncoderReranker {
         };
 
         Ok(Self {
-            session: Arc::new(Mutex::new(session)),
+            pool: Arc::new(pool),
             model_sha256: verified_sha256,
             input_mode,
-            max_seq_len,
+            max_seq_len: config.max_seq_len,
         })
     }
 
@@ -127,10 +256,15 @@ impl OnnxCrossEncoderReranker {
         &self.model_sha256
     }
 
+    /// Retorna a quantidade de sessões `ort` configuradas no pool bounded.
+    pub fn session_pool_size(&self) -> usize {
+        self.pool.len()
+    }
+
     /// Pontua pares `(query, documento)` diretamente via inferência ONNX Runtime (`ort`).
     pub fn score_pairs(&self, query: &str, documents: &[&str]) -> Result<Vec<f64>, RerankerError> {
-        score_pairs_with_session(
-            &self.session,
+        score_pairs_with_pool(
+            &self.pool,
             &self.input_mode,
             self.max_seq_len,
             query,
@@ -160,8 +294,8 @@ impl OnnxCrossEncoderReranker {
     }
 }
 
-fn score_pairs_with_session(
-    session: &Mutex<Session>,
+fn score_pairs_with_pool(
+    pool: &SessionPool,
     input_mode: &OnnxInputMode,
     max_seq_len: usize,
     query: &str,
@@ -172,12 +306,18 @@ fn score_pairs_with_session(
     }
     let batch = documents.len();
 
+    // Pré-processamento e construção de tensores ocorrem fora de qualquer lock de sessão.
     let inputs = match input_mode {
         OnnxInputMode::FeatureVector { input_name } => {
             let prepared = PreparedQuery::new(query);
+            let mut scratch = FeatureScratch::default();
             let mut flat = Vec::with_capacity(batch * CROSS_ENCODER_FEATURE_DIM);
             for doc in documents {
-                flat.extend_from_slice(&extract_pair_features_prepared(&prepared, doc));
+                flat.extend_from_slice(&extract_pair_features_prepared_with_scratch(
+                    &prepared,
+                    doc,
+                    &mut scratch,
+                ));
             }
             let tensor = Tensor::from_array(([batch, CROSS_ENCODER_FEATURE_DIM], flat))
                 .map_err(|err| RerankerError::Inference(err.to_string()))?;
@@ -204,9 +344,7 @@ fn score_pairs_with_session(
     };
 
     let raw_scores: Vec<f32> = {
-        let mut session = session
-            .lock()
-            .map_err(|_| RerankerError::Inference("mutex da sessão ort envenenado".into()))?;
+        let mut session = pool.acquire()?;
         let outputs = session
             .run(inputs)
             .map_err(|err| RerankerError::Inference(err.to_string()))?;
@@ -285,20 +423,15 @@ impl AsyncReranker for OnnxCrossEncoderReranker {
             docs.push(document.text.clone());
         }
 
-        let session = Arc::clone(&self.session);
+        let pool = Arc::clone(&self.pool);
         let input_mode = self.input_mode.clone();
         let max_seq_len = self.max_seq_len;
         let query_owned = query.to_owned();
 
         tokio::task::spawn_blocking(move || {
             let doc_refs: Vec<&str> = docs.iter().map(String::as_str).collect();
-            let scores = score_pairs_with_session(
-                &session,
-                &input_mode,
-                max_seq_len,
-                &query_owned,
-                &doc_refs,
-            )?;
+            let scores =
+                score_pairs_with_pool(&pool, &input_mode, max_seq_len, &query_owned, &doc_refs)?;
             rank_hits_with_scores(hits, scores)
         })
         .await
@@ -348,295 +481,6 @@ fn extract_batch_scores(
         scores.push(data[i * stride + col]);
     }
     Ok(scores)
-}
-
-/// Trigramas de caracteres pré-computados sem alocações de `String` no heap.
-enum CharTrigrams {
-    Empty,
-    Short1(char),
-    Short2([char; 2]),
-    Grams(HashSet<[char; 3]>),
-}
-
-impl CharTrigrams {
-    fn from_normalized(s: &str) -> Self {
-        let mut chars = s.chars();
-        let Some(c0) = chars.next() else {
-            return Self::Empty;
-        };
-        let Some(c1) = chars.next() else {
-            return Self::Short1(c0);
-        };
-        let Some(c2) = chars.next() else {
-            return Self::Short2([c0, c1]);
-        };
-        let mut grams = HashSet::with_capacity(s.len().saturating_sub(2));
-        let mut window = [c0, c1, c2];
-        grams.insert(window);
-        for ch in chars {
-            window = [window[1], window[2], ch];
-            grams.insert(window);
-        }
-        Self::Grams(grams)
-    }
-}
-
-/// Representação pré-computada de uma `query` para reutilização em todo o lote de documentos.
-pub(crate) struct PreparedQuery {
-    token_count: usize,
-    unique_tokens: Vec<String>,
-    bigrams: HashSet<(String, String)>,
-    norm_query: String,
-    trigrams: CharTrigrams,
-}
-
-impl PreparedQuery {
-    /// Pré-computa tokens, conjuntos, bigramas e trigramas de uma `query` uma única vez por lote.
-    pub(crate) fn new(query: &str) -> Self {
-        let q_tokens = tokenize(query);
-        let token_count = q_tokens.len();
-        if token_count == 0 {
-            return Self {
-                token_count: 0,
-                unique_tokens: Vec::new(),
-                bigrams: HashSet::new(),
-                norm_query: String::new(),
-                trigrams: CharTrigrams::Empty,
-            };
-        }
-
-        let norm_query = q_tokens.join(" ");
-        let trigrams = CharTrigrams::from_normalized(&norm_query);
-
-        let mut bigrams = if token_count >= 2 {
-            HashSet::with_capacity(token_count - 1)
-        } else {
-            HashSet::new()
-        };
-        for w in q_tokens.windows(2) {
-            bigrams.insert((w[0].clone(), w[1].clone()));
-        }
-
-        let mut unique_tokens = q_tokens;
-        unique_tokens.sort_unstable();
-        unique_tokens.dedup();
-
-        Self {
-            token_count,
-            unique_tokens,
-            bigrams,
-            norm_query,
-            trigrams,
-        }
-    }
-}
-
-/// Extrai 8 features determinísticas para um par `(PreparedQuery, documento)` destinadas ao cross-encoder ONNX.
-pub(crate) fn extract_pair_features_prepared(
-    prepared: &PreparedQuery,
-    document: &str,
-) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
-    if prepared.token_count == 0 {
-        return [0.0; CROSS_ENCODER_FEATURE_DIM];
-    }
-    let d_tokens = tokenize(document);
-    if d_tokens.is_empty() {
-        return [0.0; CROSS_ENCODER_FEATURE_DIM];
-    }
-
-    let mut doc_tf: HashMap<&str, usize> = HashMap::with_capacity(d_tokens.len());
-    for tok in &d_tokens {
-        *doc_tf.entry(tok.as_str()).or_insert(0) += 1;
-    }
-
-    let q_unique_len = prepared.unique_tokens.len() as f32;
-    let mut intersection = 0usize;
-    let mut tf_sat_sum = 0.0f32;
-    for term in &prepared.unique_tokens {
-        if let Some(&count) = doc_tf.get(term.as_str()) {
-            intersection += 1;
-            let tf = count as f32;
-            tf_sat_sum += tf / (tf + 1.0);
-        }
-    }
-
-    let query_coverage = intersection as f32 / q_unique_len;
-    let doc_precision = intersection as f32 / doc_tf.len() as f32;
-    let tf_saturation = tf_sat_sum / q_unique_len;
-
-    let bigram_overlap = if !prepared.bigrams.is_empty() && d_tokens.len() >= 2 {
-        let mut d_bigrams: HashSet<(&str, &str)> = HashSet::with_capacity(d_tokens.len() - 1);
-        for w in d_tokens.windows(2) {
-            d_bigrams.insert((w[0].as_str(), w[1].as_str()));
-        }
-        let shared = prepared
-            .bigrams
-            .iter()
-            .filter(|(a, b)| d_bigrams.contains(&(a.as_str(), b.as_str())))
-            .count();
-        shared as f32 / prepared.bigrams.len() as f32
-    } else {
-        0.0
-    };
-
-    let norm_d = d_tokens.join(" ");
-    let exact_substring =
-        if !prepared.norm_query.is_empty() && norm_d.contains(&prepared.norm_query) {
-            1.0
-        } else {
-            0.0
-        };
-
-    let mut prefix_set: HashSet<&str> = HashSet::with_capacity(d_tokens.len().min(16));
-    for tok in d_tokens.iter().take(16) {
-        prefix_set.insert(tok.as_str());
-    }
-    let prefix_hits = prepared
-        .unique_tokens
-        .iter()
-        .filter(|term| prefix_set.contains(term.as_str()))
-        .count();
-    let prefix_hit = prefix_hits as f32 / q_unique_len;
-
-    let min_len = prepared.token_count.min(d_tokens.len()) as f32;
-    let max_len = prepared.token_count.max(d_tokens.len()) as f32;
-    let length_balance = min_len / max_len;
-
-    let char_trigram_jaccard = char_trigram_jaccard_prepared(&prepared.trigrams, &norm_d);
-
-    [
-        query_coverage,
-        doc_precision,
-        tf_saturation,
-        bigram_overlap,
-        exact_substring,
-        prefix_hit,
-        length_balance,
-        char_trigram_jaccard,
-    ]
-}
-
-/// Extrai 8 features determinísticas para um par `(query, documento)` destinadas ao cross-encoder ONNX.
-pub fn extract_pair_features(query: &str, document: &str) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
-    let prepared = PreparedQuery::new(query);
-    extract_pair_features_prepared(&prepared, document)
-}
-
-fn char_trigram_jaccard_prepared(q_trigrams: &CharTrigrams, doc_norm: &str) -> f32 {
-    let mut chars = doc_norm.chars();
-    let Some(c0) = chars.next() else {
-        return 0.0;
-    };
-    let Some(c1) = chars.next() else {
-        return match q_trigrams {
-            CharTrigrams::Short1(q0) if *q0 == c0 => 1.0,
-            _ => 0.0,
-        };
-    };
-    let Some(c2) = chars.next() else {
-        return match q_trigrams {
-            CharTrigrams::Short2([q0, q1]) if *q0 == c0 && *q1 == c1 => 1.0,
-            _ => 0.0,
-        };
-    };
-
-    let CharTrigrams::Grams(q_grams) = q_trigrams else {
-        return 0.0;
-    };
-
-    let mut d_grams: HashSet<[char; 3]> = HashSet::with_capacity(doc_norm.len().saturating_sub(2));
-    let mut inter = 0usize;
-    let mut window = [c0, c1, c2];
-    if d_grams.insert(window) && q_grams.contains(&window) {
-        inter += 1;
-    }
-    for ch in chars {
-        window = [window[1], window[2], ch];
-        if d_grams.insert(window) && q_grams.contains(&window) {
-            inter += 1;
-        }
-    }
-    let union = q_grams.len() + d_grams.len() - inter;
-    inter as f32 / union as f32
-}
-
-struct EncodedTokenBatch {
-    seq_len: usize,
-    input_ids: Vec<i64>,
-    attention_mask: Vec<i64>,
-    token_type_ids: Vec<i64>,
-}
-
-fn hash_token_id(token: &str) -> i64 {
-    // Mapeia determinística e positivamente para a faixa [1000, 30000) compatível com vocabulários BERT/MiniLM.
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in token.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    1000 + (hash % 29_000) as i64
-}
-
-fn encode_token_pairs(query: &str, documents: &[&str], max_seq_len: usize) -> EncodedTokenBatch {
-    let cap = max_seq_len.max(4);
-    let q_ids: Vec<i64> = tokenize(query)
-        .into_iter()
-        .take(cap / 2 - 1)
-        .map(|t| hash_token_id(&t))
-        .collect();
-
-    let mut sequences: Vec<(Vec<i64>, Vec<i64>)> = Vec::with_capacity(documents.len());
-    let mut max_len = 2usize;
-
-    for doc in documents {
-        let mut ids = Vec::with_capacity(cap);
-        let mut types = Vec::with_capacity(cap);
-        // [CLS] = 101, [SEP] = 102
-        ids.push(101);
-        types.push(0);
-        for &id in &q_ids {
-            if ids.len() + 2 >= cap {
-                break;
-            }
-            ids.push(id);
-            types.push(0);
-        }
-        ids.push(102);
-        types.push(0);
-
-        for tok in tokenize(doc) {
-            if ids.len() + 1 >= cap {
-                break;
-            }
-            ids.push(hash_token_id(&tok));
-            types.push(1);
-        }
-        ids.push(102);
-        types.push(1);
-        max_len = max_len.max(ids.len());
-        sequences.push((ids, types));
-    }
-
-    let batch = sequences.len();
-    let mut input_ids = vec![0i64; batch * max_len];
-    let mut attention_mask = vec![0i64; batch * max_len];
-    let mut token_type_ids = vec![0i64; batch * max_len];
-
-    for (row, (ids, types)) in sequences.into_iter().enumerate() {
-        let offset = row * max_len;
-        for (col, (&id, &ty)) in ids.iter().zip(types.iter()).enumerate() {
-            input_ids[offset + col] = id;
-            attention_mask[offset + col] = 1;
-            token_type_ids[offset + col] = ty;
-        }
-    }
-
-    EncodedTokenBatch {
-        seq_len: max_len,
-        input_ids,
-        attention_mask,
-        token_type_ids,
-    }
 }
 
 // ---- Codificador determinístico de ModelProto ONNX (IR v8, opset 17) para fixture canônica ----
@@ -787,178 +631,4 @@ pub fn build_canonical_cross_encoder_reranker() -> Result<OnnxCrossEncoderRerank
     let bytes = build_canonical_cross_encoder_onnx_bytes();
     let digest = crate::citation::sha256_hex(&bytes);
     OnnxCrossEncoderReranker::from_bytes(&bytes, &digest, DEFAULT_RERANKER_MAX_SEQ_LEN)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::{BTreeMap, BTreeSet};
-
-    fn reference_char_trigram_similarity(a: &str, b: &str) -> f32 {
-        let grams = |s: &str| -> BTreeSet<String> {
-            let chars: Vec<char> = s.chars().collect();
-            if chars.len() < 3 {
-                let mut single = BTreeSet::new();
-                if !s.is_empty() {
-                    single.insert(s.to_string());
-                }
-                return single;
-            }
-            chars
-                .windows(3)
-                .map(|w| w.iter().collect::<String>())
-                .collect()
-        };
-        let ga = grams(a);
-        let gb = grams(b);
-        if ga.is_empty() || gb.is_empty() {
-            return 0.0;
-        }
-        let inter = ga.intersection(&gb).count() as f32;
-        let union = ga.union(&gb).count() as f32;
-        inter / union
-    }
-
-    fn reference_extract_pair_features(
-        query: &str,
-        document: &str,
-    ) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
-        let q_tokens = tokenize(query);
-        let d_tokens = tokenize(document);
-        if q_tokens.is_empty() || d_tokens.is_empty() {
-            return [0.0; CROSS_ENCODER_FEATURE_DIM];
-        }
-
-        let q_set: BTreeSet<&str> = q_tokens.iter().map(String::as_str).collect();
-        let d_set: BTreeSet<&str> = d_tokens.iter().map(String::as_str).collect();
-        let intersection = q_set.intersection(&d_set).count();
-
-        let query_coverage = intersection as f32 / q_set.len() as f32;
-        let doc_precision = intersection as f32 / d_set.len() as f32;
-
-        let mut doc_tf: BTreeMap<&str, usize> = BTreeMap::new();
-        for tok in &d_tokens {
-            *doc_tf.entry(tok.as_str()).or_insert(0) += 1;
-        }
-        let tf_saturation = q_set
-            .iter()
-            .map(|term| {
-                let tf = *doc_tf.get(term).unwrap_or(&0) as f32;
-                tf / (tf + 1.0)
-            })
-            .sum::<f32>()
-            / q_set.len() as f32;
-
-        let bigram_overlap = if q_tokens.len() >= 2 && d_tokens.len() >= 2 {
-            let q_bigrams: BTreeSet<(&str, &str)> = q_tokens
-                .windows(2)
-                .map(|w| (w[0].as_str(), w[1].as_str()))
-                .collect();
-            let d_bigrams: BTreeSet<(&str, &str)> = d_tokens
-                .windows(2)
-                .map(|w| (w[0].as_str(), w[1].as_str()))
-                .collect();
-            q_bigrams.intersection(&d_bigrams).count() as f32 / q_bigrams.len() as f32
-        } else {
-            0.0
-        };
-
-        let norm_q = q_tokens.join(" ");
-        let norm_d = d_tokens.join(" ");
-        let exact_substring = if !norm_q.is_empty() && norm_d.contains(&norm_q) {
-            1.0
-        } else {
-            0.0
-        };
-
-        let prefix_set: BTreeSet<&str> = d_tokens.iter().take(16).map(String::as_str).collect();
-        let prefix_hit = q_set.intersection(&prefix_set).count() as f32 / q_set.len() as f32;
-
-        let min_len = q_tokens.len().min(d_tokens.len()) as f32;
-        let max_len = q_tokens.len().max(d_tokens.len()) as f32;
-        let length_balance = min_len / max_len;
-
-        let char_trigram_jaccard = reference_char_trigram_similarity(&norm_q, &norm_d);
-
-        [
-            query_coverage,
-            doc_precision,
-            tf_saturation,
-            bigram_overlap,
-            exact_substring,
-            prefix_hit,
-            length_balance,
-            char_trigram_jaccard,
-        ]
-    }
-
-    #[test]
-    fn test_prepared_query_features_parity_and_unicode() {
-        let long_query = "política de governança auditoria criptográfica consenso distribuição latência segurança conformidade LGPD aprovação pagamento verificação assinatura recibo evidência";
-        let long_doc = "Relatório completo de auditoria e política de governança criptográfica com consenso determinístico, latência controlada, segurança ponta a ponta, conformidade LGPD, aprovação de pagamento, verificação de assinatura, recibo imutável e evidência auditável em produção com termos extras repetidos pagamento pagamento governança.";
-
-        let cases: &[(&str, &str)] = &[
-            // Vazias e apenas pontuação
-            ("", ""),
-            ("", "documento com texto"),
-            ("consulta", ""),
-            ("!!! --- ...", "documento válido"),
-            ("consulta válida", "!!! ???"),
-            // Strings curtas (< 3 caracteres)
-            ("a", "a"),
-            ("a", "b"),
-            ("a", "ab"),
-            ("ab", "ab"),
-            ("ab", "cd"),
-            ("ai", "ai models e reranking"),
-            ("ai models", "ai"),
-            ("a b", "a b c"),
-            // Unicode acentuado em pt-BR e multi-byte
-            ("é", "É"),
-            ("çã", "ÇÃ"),
-            ("çã", "ça"),
-            (
-                "aprovação pagamento ação",
-                "Aprovação de pagamento e ação jurídica com revisão de aprovação.",
-            ),
-            (
-                "coração nação café",
-                "O café da nação aquece o coração e a atenção à legislação.",
-            ),
-            ("東京 テスト", "東京 テスト 検索 モデル"),
-            ("λ", "λ"),
-            ("αβ", "αβγ"),
-            // Tokens repetidos na query e no documento
-            ("pagar pagar recibo", "pagar recibo pagar recibo auditoria"),
-            // Consultas e documentos longos (> 16 tokens para exercitar prefix_hit)
-            (long_query, long_doc),
-            (long_query, "documento curto sem sobreposição relevante"),
-            (
-                "termo ausente no prefixo",
-                "um dois três quatro cinco seis sete oito nove dez onze doze treze quatorze quinze dezesseis termo ausente no prefixo",
-            ),
-        ];
-
-        for &(query, doc) in cases {
-            let expected = reference_extract_pair_features(query, doc);
-            let prepared = PreparedQuery::new(query);
-            let actual_prepared = extract_pair_features_prepared(&prepared, doc);
-            let actual_wrapper = extract_pair_features(query, doc);
-
-            for idx in 0..CROSS_ENCODER_FEATURE_DIM {
-                assert!(
-                    (expected[idx] - actual_prepared[idx]).abs() <= 1e-6,
-                    "divergência em feature[{idx}] para query={query:?}, doc={doc:?}: esperado={}, obtido={}",
-                    expected[idx],
-                    actual_prepared[idx]
-                );
-                assert!(
-                    (expected[idx] - actual_wrapper[idx]).abs() <= 1e-6,
-                    "divergência no wrapper em feature[{idx}] para query={query:?}, doc={doc:?}: esperado={}, obtido={}",
-                    expected[idx],
-                    actual_wrapper[idx]
-                );
-            }
-        }
-    }
 }

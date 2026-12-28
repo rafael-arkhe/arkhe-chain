@@ -8,14 +8,15 @@
 
 pub mod acal;
 pub mod invariant_gate;
+mod protocol;
 
 pub use acal::{
-    AcalAttestationRef, AcalBridgeAdapter, AcalBridgeIngestReport, AcalBroadcastEventIpc,
-    AcalCompetingSignalIpc, AcalLesionMode, AcalProcessObservationIpc, AcalProvenance,
-    AcalSchemaError, AcalSelfReportIpc, AcalTauLabel, AcalTelemetryIpc, ContextPolicy,
-    ACAL_IPC_SCHEMA_VERSION, ACAL_TAU_STATUS_HARDWARE_ATTESTED, ACAL_TAU_STATUS_IN_MEMORY,
-    ACAL_TAU_STATUS_RUNTIME_UNATTESTED, ACAL_TELEMETRY_FIPS204_CONTEXT,
-    ACAL_TELEMETRY_FIPS204_CONTEXT_STR,
+    validate_acal_telemetry_ipc_keys, AcalAttestationRef, AcalBridgeAdapter,
+    AcalBridgeIngestReport, AcalBroadcastEventIpc, AcalCompetingSignalIpc, AcalLesionMode,
+    AcalProcessObservationIpc, AcalProvenance, AcalSchemaError, AcalSelfReportIpc, AcalTauLabel,
+    AcalTelemetryIpc, ContextPolicy, ACAL_IPC_SCHEMA_VERSION, ACAL_TAU_STATUS_HARDWARE_ATTESTED,
+    ACAL_TAU_STATUS_IN_MEMORY, ACAL_TAU_STATUS_RUNTIME_UNATTESTED, ACAL_TELEMETRY_FIPS204_CONTEXT,
+    ACAL_TELEMETRY_FIPS204_CONTEXT_STR, ACAL_TELEMETRY_IPC_ALLOWED_KEYS,
 };
 pub use arkhe_agi_lean_bridge::{
     default_library_path, AgiBridgeError, AgiCausalInterventionMetrics,
@@ -25,6 +26,15 @@ pub use arkhe_agi_lean_bridge::{
     MAX_SAFE_FIXED,
 };
 pub use invariant_gate::{AgiInvariantGate, GateError, LeanFfiInvariantGate};
+pub use protocol::{
+    compute_layer_states_digest, decode_strict_f01_json_slice, issue_checkpoint_handle_token,
+    BridgeError, CheckpointHandleToken, CognitiveProposal, LayerSnapshot, RestoreOutcome,
+};
+
+use protocol::{
+    decode_strict_worker_response, RestoreWorkerRequest, RestoreWorkerResponse,
+    SnapshotWorkerRequest, SnapshotWorkerResponse, WorkerRequest,
+};
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -36,7 +46,6 @@ use std::time::{Duration, Instant};
 use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use thiserror::Error;
 use wait_timeout::ChildExt;
 
 /// Default wall-clock timeout for a single Python cognitive proposal call.
@@ -47,6 +56,64 @@ pub const DEFAULT_CPU_LIMIT_SECS: u64 = 2;
 pub const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
 /// Janela padrão de abertura do circuit breaker antes de tentar reconectar ao sidecar.
 pub const DEFAULT_CIRCUIT_OPEN_COOLDOWN: Duration = Duration::from_secs(10);
+/// Limite máximo em bytes aceito por resposta IPC do sidecar Unix ou `stdout` do worker Python.
+pub const MAX_COGNITION_IPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Limite máximo em bytes capturado do fluxo `stderr` do worker Python para diagnóstico.
+pub const MAX_WORKER_STDERR_BYTES: usize = 64 * 1024;
+
+/// Lê uma única linha delimitada por `\n` até `max_bytes` bytes em modo fail-closed.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    wall_timeout: Duration,
+) -> Result<String, BridgeError> {
+    let mut line = String::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = reader.take(limit).read_line(&mut line).map_err(|err| {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            BridgeError::Timeout(wall_timeout)
+        } else if err.kind() == std::io::ErrorKind::InvalidData {
+            BridgeError::InvalidResponse(format!("sidecar returned invalid UTF-8: {err}"))
+        } else {
+            BridgeError::SidecarTransport(err.to_string())
+        }
+    })?;
+    if n == 0 || line.trim().is_empty() {
+        return Err(BridgeError::InvalidResponse(
+            "sidecar returned empty response".into(),
+        ));
+    }
+    if n > max_bytes {
+        return Err(BridgeError::InvalidResponse(format!(
+            "sidecar response exceeded maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    if !line.ends_with('\n') {
+        return Err(BridgeError::InvalidResponse(
+            "sidecar response missing newline delimiter".into(),
+        ));
+    }
+    Ok(line)
+}
+
+/// Lê um fluxo de bytes limitado a `max_bytes`, sinalizando se houve truncamento (`exceeded`).
+fn read_bounded_stream<R: Read>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), std::io::Error> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+        Ok((buf, true))
+    } else {
+        Ok((buf, false))
+    }
+}
 
 /// Configuração do circuit breaker aplicado ao transporte persistente por socket Unix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +217,7 @@ impl Default for BridgeConfig {
 
 /// Telemetry snapshot passed from Rust orchestration into the Python cognitive engine.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TelemetryInput {
     pub cpu_usage: f64,
     pub network_latency: f64,
@@ -183,166 +251,6 @@ impl TelemetryInput {
             "NOMINAL_ACTIVE"
         }
     }
-}
-
-#[derive(Debug, Serialize)]
-struct WorkerRequest<'a> {
-    backend: &'static str,
-    telemetry: &'a TelemetryInput,
-    external_goal: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    acal_lesion: Option<AcalLesionMode>,
-}
-
-#[derive(Debug, Serialize)]
-struct SnapshotWorkerRequest<'a> {
-    op: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    telemetry: Option<&'a TelemetryInput>,
-    advance_step: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    external_goal: Option<&'a str>,
-}
-
-#[derive(Debug, Serialize)]
-struct RestoreWorkerRequest<'a> {
-    op: &'static str,
-    checkpoint_handle: &'a str,
-    target_layer_states: &'a BTreeMap<String, Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    simulate_corrupt_layer: Option<&'a str>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WorkerResponse {
-    anchor: String,
-    action: String,
-    saturation: f64,
-    goal: String,
-    prediction_error: f64,
-    horizon: u32,
-    #[serde(default)]
-    acal_telemetry: Option<AcalTelemetryIpc>,
-    #[serde(default)]
-    env_keys_seen: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SnapshotWorkerResponse {
-    layer_names: Vec<String>,
-    layer_states: BTreeMap<String, Value>,
-    #[serde(default)]
-    env_keys_seen: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RestoreWorkerResponse {
-    checkpoint_handle: String,
-    restored_layer_names: Vec<String>,
-    post_restore_layer_states: BTreeMap<String, Value>,
-    #[serde(default)]
-    env_keys_seen: Vec<String>,
-}
-
-/// Read-only opaque checkpoint handle token issued by Rust authority for Python IPC.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CheckpointHandleToken {
-    pub checkpoint_id: String,
-    pub handle_token: String,
-    pub live_state_digest: Digest32,
-    pub layer_names: Vec<String>,
-}
-
-/// Canonical layer snapshot captured from the isolated Python worker.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LayerSnapshot {
-    pub layer_names: Vec<String>,
-    pub layer_states: BTreeMap<String, Value>,
-    pub live_state_digest: Digest32,
-    pub env_keys_seen: Vec<String>,
-}
-
-/// Verified post-restore outcome returned by the isolated Python worker.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RestoreOutcome {
-    pub checkpoint_handle: String,
-    pub restored_layer_names: Vec<String>,
-    pub post_restore_layer_states: BTreeMap<String, Value>,
-    pub post_restore_digest: Digest32,
-    pub env_keys_seen: Vec<String>,
-}
-
-/// Computes the canonical BLAKE3 digest over a sorted layer-state map.
-pub fn compute_layer_states_digest(
-    layer_states: &BTreeMap<String, Value>,
-) -> Result<Digest32, BridgeError> {
-    let canonical = serde_json::to_vec(layer_states)
-        .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
-    Ok(Digest32::blake3(
-        b"AKG:COGNITIVE:LAYER-STATE:v1\0",
-        &canonical,
-    ))
-}
-
-/// Issues a read-only opaque `CheckpointHandleToken` bound to `checkpoint_id` and `live_state_digest`.
-pub fn issue_checkpoint_handle_token(
-    checkpoint_id: &str,
-    layer_states: &BTreeMap<String, Value>,
-) -> Result<CheckpointHandleToken, BridgeError> {
-    let live_state_digest = compute_layer_states_digest(layer_states)?;
-    let handle_payload = format!("{checkpoint_id}|{}", live_state_digest.to_hex());
-    let handle_digest = Digest32::blake3(
-        b"AKG:COGNITIVE:CHECKPOINT:HANDLE:v1\0",
-        handle_payload.as_bytes(),
-    );
-    Ok(CheckpointHandleToken {
-        checkpoint_id: checkpoint_id.to_string(),
-        handle_token: format!("chk:{}", handle_digest.to_hex()),
-        live_state_digest,
-        layer_names: layer_states.keys().cloned().collect(),
-    })
-}
-
-/// Proposal returned by the cognitive bridge. Proposals are never authorizations.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CognitiveProposal {
-    pub anchor: String,
-    pub action: String,
-    pub saturation: f64,
-    pub goal: String,
-    pub prediction_error: f64,
-    pub horizon: u32,
-    pub fallback_used: bool,
-    pub fallback_reason: Option<String>,
-    pub env_keys_seen: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acal_telemetry: Option<AcalTelemetryIpc>,
-    pub proposal_digest: Digest32,
-}
-
-#[derive(Debug, Error)]
-pub enum BridgeError {
-    #[error("failed to spawn python cognition worker: {0}")]
-    SpawnFailed(String),
-    #[error("python cognition worker exceeded wall-clock timeout ({0:?})")]
-    Timeout(Duration),
-    #[error("python cognition worker exited unsuccessfully: {0}")]
-    WorkerFailed(String),
-    #[error("python cognition worker returned invalid response: {0}")]
-    InvalidResponse(String),
-    #[error("telemetria IPC ACAL inválida (fail-closed): {0}")]
-    AcalSchema(#[from] AcalSchemaError),
-    #[error("sidecar Unix socket transport failed: {0}")]
-    SidecarTransport(String),
-    #[error("sidecar circuit breaker open (cooldown remaining: {remaining:?})")]
-    CircuitOpen { remaining: Duration },
-    #[error(
-        "post-restore live-state digest mismatch: expected {expected:?}, observed {observed:?}"
-    )]
-    DigestMismatch {
-        expected: Digest32,
-        observed: Digest32,
-    },
 }
 
 #[derive(Debug, Default)]
@@ -459,22 +367,11 @@ impl PythonCognitionBridge {
                 })?;
 
             let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).map_err(|err| {
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) {
-                    BridgeError::Timeout(self.config.wall_timeout)
-                } else {
-                    BridgeError::SidecarTransport(err.to_string())
-                }
-            })?;
-            if n == 0 || line.trim().is_empty() {
-                return Err(BridgeError::InvalidResponse(
-                    "sidecar returned empty response".into(),
-                ));
-            }
+            let line = read_bounded_line(
+                &mut reader,
+                MAX_COGNITION_IPC_RESPONSE_BYTES,
+                self.config.wall_timeout,
+            )?;
             if let Ok(val) = serde_json::from_str::<Value>(&line) {
                 if let Some(err_msg) = val.get("error").and_then(Value::as_str) {
                     return Err(BridgeError::WorkerFailed(err_msg.to_string()));
@@ -551,31 +448,72 @@ impl PythonCognitionBridge {
             }
         }
 
+        let stdout_handle = child.stdout.take().map(|stdout| {
+            std::thread::spawn(move || {
+                read_bounded_stream(stdout, MAX_COGNITION_IPC_RESPONSE_BYTES)
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            std::thread::spawn(move || read_bounded_stream(stderr, MAX_WORKER_STDERR_BYTES))
+        });
+
         let status = match child.wait_timeout(self.config.wall_timeout) {
             Ok(Some(status)) => status,
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return Err(BridgeError::Timeout(self.config.wall_timeout));
             }
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return Err(BridgeError::WorkerFailed(err.to_string()));
             }
         };
 
-        let mut stdout_buf = Vec::new();
-        if let Some(mut stdout) = child.stdout.take() {
-            let _ = stdout.read_to_end(&mut stdout_buf);
-        }
-        let mut stderr_buf = Vec::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let _ = stderr.read_to_end(&mut stderr_buf);
+        let (stdout_buf, stdout_exceeded) = match stdout_handle {
+            Some(handle) => handle
+                .join()
+                .map_err(|_| BridgeError::WorkerFailed("stdout reader thread panicked".into()))?
+                .map_err(|err| {
+                    BridgeError::WorkerFailed(format!("failed to read worker stdout: {err}"))
+                })?,
+            None => (Vec::new(), false),
+        };
+        let (stderr_buf, stderr_exceeded) = match stderr_handle {
+            Some(handle) => handle
+                .join()
+                .map_err(|_| BridgeError::WorkerFailed("stderr reader thread panicked".into()))?
+                .unwrap_or_else(|_| (Vec::new(), false)),
+            None => (Vec::new(), false),
+        };
+
+        if stdout_exceeded {
+            return Err(BridgeError::InvalidResponse(format!(
+                "python cognition worker stdout exceeded maximum allowed size ({MAX_COGNITION_IPC_RESPONSE_BYTES} bytes)"
+            )));
         }
 
         if !status.success() {
-            let stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+            let mut stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+            if stderr_exceeded {
+                if !stderr_text.is_empty() {
+                    stderr_text.push(' ');
+                }
+                stderr_text.push_str(&format!("[truncated at {MAX_WORKER_STDERR_BYTES} bytes]"));
+            }
             return Err(BridgeError::WorkerFailed(format!(
                 "status={status} stderr={stderr_text}"
             )));
@@ -620,8 +558,7 @@ impl PythonCognitionBridge {
             None => self.invoke_worker(&payload)?,
         };
 
-        let parsed: WorkerResponse = serde_json::from_slice(&stdout_buf)
-            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        let parsed = decode_strict_worker_response(&stdout_buf)?;
 
         if !parsed.saturation.is_finite()
             || !(0.0..=1.0).contains(&parsed.saturation)
@@ -671,8 +608,7 @@ impl PythonCognitionBridge {
             .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
         let stdout_buf = self.invoke_worker(&payload)?;
 
-        let parsed: SnapshotWorkerResponse = serde_json::from_slice(&stdout_buf)
-            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        let parsed: SnapshotWorkerResponse = decode_strict_f01_json_slice(&stdout_buf)?;
         if parsed.layer_states.is_empty() {
             return Err(BridgeError::InvalidResponse(
                 "worker returned empty layer_states snapshot".into(),
@@ -713,8 +649,7 @@ impl PythonCognitionBridge {
             .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
         let stdout_buf = self.invoke_worker(&payload)?;
 
-        let parsed: RestoreWorkerResponse = serde_json::from_slice(&stdout_buf)
-            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        let parsed: RestoreWorkerResponse = decode_strict_f01_json_slice(&stdout_buf)?;
         if parsed.checkpoint_handle != handle.handle_token {
             return Err(BridgeError::InvalidResponse(format!(
                 "worker echoed unexpected checkpoint_handle: {}",
@@ -1111,5 +1046,279 @@ mod tests {
         assert!(fallback.fallback_used);
         assert_eq!(fallback.action, "MAINTAIN_STEADY_STATE");
         assert_eq!(fallback_rec.input_digest, intent.digest());
+    }
+
+    #[test]
+    fn strict_f01_ipc_decode_rejects_duplicate_keys_nfc_collision_and_unknown_fields() {
+        // 1. WorkerResponse: chave duplicada e campo extra desconhecido
+        let dup_worker = br#"{"anchor":"NOMINAL_ACTIVE","action":"MAINTAIN_STEADY_STATE","action":"HALT","saturation":0.2,"goal":"VIABILITY","prediction_error":0.1,"horizon":2}"#;
+        assert!(
+            decode_strict_worker_response(dup_worker).is_err(),
+            "WorkerResponse com chave duplicada deve falhar fechado"
+        );
+
+        let extra_worker = br#"{"anchor":"NOMINAL_ACTIVE","action":"MAINTAIN_STEADY_STATE","saturation":0.2,"goal":"VIABILITY","prediction_error":0.1,"horizon":2,"rogue_field":123}"#;
+        assert!(
+            decode_strict_worker_response(extra_worker).is_err(),
+            "WorkerResponse com campo extra desconhecido deve falhar fechado"
+        );
+
+        // 2. WorkerResponse com campo extra dentro de acal_telemetry (contorno de #[serde(flatten)])
+        let worker_extra_acal = br#"{"anchor":"NOMINAL_ACTIVE","action":"MAINTAIN_STEADY_STATE","saturation":0.2,"goal":"VIABILITY","prediction_error":0.1,"horizon":2,"acal_telemetry":{"schema_version":"acal-ipc/v2","provenance":"in_memory_simulation","tau_status":"DERIVADO","modeling_scope":"ProcessDynamics","observation":{"step_index":1,"competing_signals":[{"signal_id":"s1","label":"l1","salience_bps":5000,"noise_level":0.1}],"attended_focus_id":"s1","actual_focus_share_bps":7000,"actual_competition_bps":2000,"actual_transition":"Acquire","first_order_task_succeeded":true},"self_report":{"modeling_scope":"ProcessDynamics","reported_focus_id":"s1","reported_focus_share_bps":7000,"reported_competition_bps":2000,"reported_transition":"Acquire","process_confidence_bps":7500,"schema_active":true,"process_model_active":true,"reported_dwell_steps":1},"broadcast_event":{"broadcast_id":"b1","source_module":"m1","salience_bps":5000,"noise_level":0.1,"effective_noise":0.1,"calibrated_confidence_bps":7500,"broadcast_active":true,"metacognition_active":true},"focus_dwell_steps":1,"focus_transitions_tracked":1,"injected_acal_key":true}}"#;
+        assert!(
+            decode_strict_worker_response(worker_extra_acal).is_err(),
+            "WorkerResponse com campo desconhecido em acal_telemetry deve falhar fechado"
+        );
+
+        // 3. SnapshotWorkerResponse: chave duplicada, colisão NFC e campo extra desconhecido
+        let dup_snap = br#"{"layer_names":["a"],"layer_states":{"a":1,"a":2}}"#;
+        assert!(
+            decode_strict_f01_json_slice::<SnapshotWorkerResponse>(dup_snap).is_err(),
+            "SnapshotWorkerResponse com chave duplicada aninhada deve falhar fechado"
+        );
+
+        let nfc_snap = br#"{"layer_names":["a"],"layer_states":{"caf\u00e9":1,"cafe\u0301":2}}"#;
+        assert!(
+            decode_strict_f01_json_slice::<SnapshotWorkerResponse>(nfc_snap).is_err(),
+            "SnapshotWorkerResponse com colisão NFC deve falhar fechado"
+        );
+
+        let extra_snap = br#"{"layer_names":["a"],"layer_states":{"a":1},"unknown_snap_key":true}"#;
+        assert!(
+            decode_strict_f01_json_slice::<SnapshotWorkerResponse>(extra_snap).is_err(),
+            "SnapshotWorkerResponse com campo extra desconhecido deve falhar fechado"
+        );
+
+        // 4. RestoreWorkerResponse: chave duplicada e campo extra desconhecido
+        let dup_restore = br#"{"checkpoint_handle":"chk:1","checkpoint_handle":"chk:2","restored_layer_names":["a"],"post_restore_layer_states":{"a":1}}"#;
+        assert!(
+            decode_strict_f01_json_slice::<RestoreWorkerResponse>(dup_restore).is_err(),
+            "RestoreWorkerResponse com chave duplicada deve falhar fechado"
+        );
+
+        let extra_restore = br#"{"checkpoint_handle":"chk:1","restored_layer_names":["a"],"post_restore_layer_states":{"a":1},"unexpected":true}"#;
+        assert!(
+            decode_strict_f01_json_slice::<RestoreWorkerResponse>(extra_restore).is_err(),
+            "RestoreWorkerResponse com campo extra desconhecido deve falhar fechado"
+        );
+
+        // 5. TelemetryInput e CheckpointHandleToken com campo extra desconhecido
+        let extra_telemetry = br#"{"cpu_usage":10.0,"network_latency":5.0,"active_connections":1.0,"memory_usage":20.0,"rogue":1}"#;
+        assert!(
+            decode_strict_f01_json_slice::<TelemetryInput>(extra_telemetry).is_err(),
+            "TelemetryInput com campo extra desconhecido deve falhar fechado"
+        );
+
+        let extra_token = format!(
+            "{{\"checkpoint_id\":\"cp1\",\"handle_token\":\"chk:abc\",\"live_state_digest\":{},\"layer_names\":[],\"extra\":true}}",
+            serde_json::to_string(&Digest32::ZERO).expect("serializar Digest32")
+        );
+        assert!(
+            decode_strict_f01_json_slice::<CheckpointHandleToken>(extra_token.as_bytes()).is_err(),
+            "CheckpointHandleToken com campo extra desconhecido deve falhar fechado"
+        );
+    }
+
+    #[test]
+    fn sidecar_and_worker_reject_oversized_responses_fail_closed() {
+        struct TempCleanup(PathBuf);
+        impl Drop for TempCleanup {
+            fn drop(&mut self) {
+                let _ = if self.0.is_dir() {
+                    std::fs::remove_dir_all(&self.0)
+                } else {
+                    std::fs::remove_file(&self.0)
+                };
+            }
+        }
+
+        let intent = sample_intent();
+        let telemetry = nominal_telemetry();
+        let valid_json_prefix = r#"{"anchor":"NOMINAL_ACTIVE","action":"MAINTAIN_STEADY_STATE","saturation":0.2,"goal":"VIABILITY","prediction_error":0.1,"horizon":2}"#;
+        let oversized_len = MAX_COGNITION_IPC_RESPONSE_BYTES + 4096;
+
+        // 1. Sidecar UnixListener emitindo > MAX_COGNITION_IPC_RESPONSE_BYTES sem '\n'.
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixListener;
+
+            let socket_path = std::env::temp_dir().join(format!(
+                "arkhe-cognition-bridge-oversized-{}-{:?}.sock",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_file(&socket_path);
+            let _sock_cleanup = TempCleanup(socket_path.clone());
+
+            let listener = UnixListener::bind(&socket_path).expect("bind local UnixListener");
+            let prefix_bytes = valid_json_prefix.as_bytes().to_vec();
+            let server_handle = std::thread::spawn(move || {
+                let chunk = vec![b' '; 8192];
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().expect("accept sidecar client");
+                    let mut req_reader = BufReader::new(&stream);
+                    let mut req_line = String::new();
+                    let _ = req_reader.read_line(&mut req_line);
+
+                    if stream.write_all(&prefix_bytes).is_err() {
+                        continue;
+                    }
+                    let mut remaining = oversized_len.saturating_sub(prefix_bytes.len());
+                    while remaining > 0 {
+                        let to_write = remaining.min(chunk.len());
+                        if stream.write_all(&chunk[..to_write]).is_err() {
+                            break;
+                        }
+                        remaining -= to_write;
+                    }
+                    let _ = stream.flush();
+                }
+            });
+
+            let sidecar_cfg = BridgeConfig {
+                sidecar_socket: Some(socket_path),
+                wall_timeout: Duration::from_secs(5),
+                circuit_breaker: CircuitBreakerConfig {
+                    failure_threshold: 2,
+                    open_cooldown: Duration::from_secs(30),
+                },
+                ..BridgeConfig::default()
+            };
+            let sidecar_bridge = PythonCognitionBridge::new(sidecar_cfg);
+
+            let err = sidecar_bridge.propose(&intent, &telemetry).expect_err(
+                "sidecar response above MAX_COGNITION_IPC_RESPONSE_BYTES must fail closed",
+            );
+            assert!(
+                matches!(err, BridgeError::InvalidResponse(_)),
+                "expected BridgeError::InvalidResponse from oversized sidecar, got: {err:?}"
+            );
+            assert_eq!(sidecar_bridge.consecutive_failures(), 1);
+
+            let (fallback, record) = sidecar_bridge.propose_or_fallback(&intent, &telemetry);
+            assert!(
+                fallback.fallback_used,
+                "propose_or_fallback must fall back deterministically on oversized sidecar response"
+            );
+            assert_eq!(fallback.action, "MAINTAIN_STEADY_STATE");
+            assert_eq!(record.input_digest, intent.digest());
+            assert!(
+                sidecar_bridge.circuit_is_open(),
+                "circuit breaker must open after consecutive oversized sidecar failures"
+            );
+
+            server_handle
+                .join()
+                .expect("sidecar server thread should finish cleanly");
+        }
+
+        // 2. Worker Python emitindo > MAX_COGNITION_IPC_RESPONSE_BYTES em stdout e
+        //    > MAX_WORKER_STDERR_BYTES em stderr.
+        let temp_runtime = std::env::temp_dir().join(format!(
+            "arkhe-cognition-bridge-worker-oversized-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_runtime);
+        std::fs::create_dir_all(&temp_runtime).expect("create temp worker runtime dir");
+        let _dir_cleanup = TempCleanup(temp_runtime.clone());
+
+        let stdout_worker_src = [
+            "import sys".to_string(),
+            format!("prefix = {valid_json_prefix:?}.encode('utf-8')"),
+            "chunk = b' ' * 8192".to_string(),
+            format!("remaining = {oversized_len} - len(prefix)"),
+            "try:".to_string(),
+            "    sys.stdout.buffer.write(prefix)".to_string(),
+            "    while remaining > 0:".to_string(),
+            "        n = min(remaining, len(chunk))".to_string(),
+            "        sys.stdout.buffer.write(chunk[:n])".to_string(),
+            "        remaining -= n".to_string(),
+            "    sys.stdout.buffer.flush()".to_string(),
+            "except BrokenPipeError:".to_string(),
+            "    pass".to_string(),
+        ]
+        .join("\n");
+        std::fs::write(
+            temp_runtime.join("oversized_stdout_worker.py"),
+            stdout_worker_src,
+        )
+        .expect("write oversized_stdout_worker.py");
+
+        let worker_cfg = BridgeConfig {
+            runtime_dir: temp_runtime.clone(),
+            worker_module: "oversized_stdout_worker".to_string(),
+            wall_timeout: Duration::from_secs(5),
+            sidecar_socket: None,
+            ..BridgeConfig::default()
+        };
+        let worker_bridge = PythonCognitionBridge::new(worker_cfg);
+
+        let err = worker_bridge
+            .propose(&intent, &telemetry)
+            .expect_err("worker stdout above MAX_COGNITION_IPC_RESPONSE_BYTES must fail closed");
+        assert!(
+            matches!(err, BridgeError::InvalidResponse(_)),
+            "expected BridgeError::InvalidResponse from oversized worker stdout, got: {err:?}"
+        );
+
+        let (fallback, record) = worker_bridge.propose_or_fallback(&intent, &telemetry);
+        assert!(
+            fallback.fallback_used,
+            "propose_or_fallback must fall back deterministically on oversized worker stdout"
+        );
+        assert_eq!(fallback.action, "MAINTAIN_STEADY_STATE");
+        assert_eq!(record.input_digest, intent.digest());
+
+        let stderr_oversized_len = MAX_WORKER_STDERR_BYTES + 4096;
+        let stderr_worker_src = [
+            "import sys".to_string(),
+            "chunk = b'E' * 4096".to_string(),
+            format!("remaining = {stderr_oversized_len}"),
+            "try:".to_string(),
+            "    while remaining > 0:".to_string(),
+            "        n = min(remaining, len(chunk))".to_string(),
+            "        sys.stderr.buffer.write(chunk[:n])".to_string(),
+            "        remaining -= n".to_string(),
+            "    sys.stderr.buffer.flush()".to_string(),
+            "except BrokenPipeError:".to_string(),
+            "    pass".to_string(),
+            "sys.exit(1)".to_string(),
+        ]
+        .join("\n");
+        std::fs::write(
+            temp_runtime.join("oversized_stderr_worker.py"),
+            stderr_worker_src,
+        )
+        .expect("write oversized_stderr_worker.py");
+
+        let stderr_cfg = BridgeConfig {
+            runtime_dir: temp_runtime,
+            worker_module: "oversized_stderr_worker".to_string(),
+            wall_timeout: Duration::from_secs(5),
+            sidecar_socket: None,
+            ..BridgeConfig::default()
+        };
+        let stderr_bridge = PythonCognitionBridge::new(stderr_cfg);
+
+        let stderr_err = stderr_bridge
+            .propose(&intent, &telemetry)
+            .expect_err("worker exiting non-zero with oversized stderr must fail");
+        match stderr_err {
+            BridgeError::WorkerFailed(msg) => {
+                assert!(
+                    msg.contains("truncated"),
+                    "oversized stderr error must include explicit truncation marker, got: {msg}"
+                );
+                assert!(
+                    msg.len() <= MAX_WORKER_STDERR_BYTES + 256,
+                    "oversized stderr error must stay bounded, got len={}",
+                    msg.len()
+                );
+            }
+            other => {
+                panic!("expected BridgeError::WorkerFailed with truncated stderr, got: {other:?}")
+            }
+        }
     }
 }

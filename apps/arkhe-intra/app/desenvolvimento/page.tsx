@@ -1,11 +1,19 @@
 'use client';
-import { Suspense, useEffect, useState, type ChangeEvent } from 'react';
+import Link from 'next/link';
+import { Suspense, useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, StopCircle } from 'lucide-react';
-import { api, readValidatedPemFile, signLocally, signHexLocally } from '@/lib/client';
+import {
+  api,
+  formatUiError,
+  readValidatedPemFile,
+  signLocally,
+  signHexLocally,
+} from '@/lib/client';
 import {
   developmentStateLabels as labels,
+  type DevelopmentCatalog as Catalog,
   type DevelopmentOverview as Overview,
   type DevelopmentPreview as Preview,
   type DevelopmentRun as Run,
@@ -14,8 +22,10 @@ import {
 import {
   PageTitle,
   Notice,
+  Empty,
   LoadingCards,
   QueryPanelState,
+  CopyButton,
   Digest,
   LiveStatus,
   SearchFilterField,
@@ -29,6 +39,17 @@ import {
   runScreen,
   unimplementedLayers,
 } from '@/lib/bench.mjs';
+import {
+  DEVELOPMENT_RUN_STATUS_FILTERS,
+  countDevelopmentRunsByState,
+  filterDevelopmentRuns,
+  formatPemLoadError,
+  resolveDevelopmentCatalogState,
+  resolveDevelopmentViewState,
+  sanitizeDevelopmentRunStatusFilter,
+  type DevelopmentRunStatusFilter,
+} from '@/lib/development-view-state.mjs';
+import { buildUsfViewHref, USF_LABS } from '@/lib/usf-studio';
 
 type NativeChallenge = {
   signing_payload_hex: string;
@@ -41,6 +62,17 @@ const boundaryLabel: Record<string, string> = {
   reference: 'Implementação de referência',
   skeleton: 'Esqueleto sem efeito',
   'implemented-baseline': 'Baseline existente · evolução pendente',
+};
+
+const runStatusFilterLabels: Record<DevelopmentRunStatusFilter, string> = {
+  all: 'Todas',
+  passed: labels.passed,
+  failed: labels.failed,
+  approved: labels.approved,
+  rejected: labels.rejected,
+  halted: labels.interrupted,
+  generating: labels.generating,
+  testing: labels.testing,
 };
 
 function buildDevelopmentUrl(runId: string, layerId: string): string {
@@ -75,12 +107,20 @@ function DevelopmentWorkbench() {
   const urlLayer = searchParams.get('layer') || '';
 
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
-  const owner = user.data?.role === 'owner';
+  const owner = !user.isPending && !user.error && user.data?.role === 'owner';
   const overview = useQuery({
     queryKey: ['development'],
     queryFn: () => api<Overview>('development'),
     enabled: owner,
     refetchInterval: 5000,
+  });
+  const catalog = useQuery({
+    queryKey: ['development-catalog'],
+    queryFn: () =>
+      api<Catalog>('development/catalog', undefined, 'GET', {}, { cache: 'no-cache' }),
+    enabled: owner,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
   });
 
   const [moduleId, setModule] = useState('arkhe-agent');
@@ -95,6 +135,8 @@ function DevelopmentWorkbench() {
   const [boundaryFilter, setBoundaryFilter] = useState<
     'all' | 'reference' | 'implemented-baseline' | 'skeleton'
   >('all');
+  const [runFilterQuery, setRunFilterQuery] = useState('');
+  const [runStatusFilter, setRunStatusFilter] = useState<DevelopmentRunStatusFilter>('all');
 
   useEffect(() => {
     if (urlRun && urlRun !== selected) {
@@ -109,6 +151,11 @@ function DevelopmentWorkbench() {
   }, [urlLayer]);
 
   const runs = overview.data?.runs ?? [];
+  const runStatusCounts = useMemo(() => countDevelopmentRunsByState(runs), [runs]);
+  const filteredRuns = useMemo(
+    () => filterDevelopmentRuns(runs, { query: runFilterQuery, status: runStatusFilter }),
+    [runs, runFilterQuery, runStatusFilter],
+  );
   const effectiveSelected =
     selected || (runs.length > 0 ? runs[0].id : '');
 
@@ -140,7 +187,7 @@ function DevelopmentWorkbench() {
   });
   const [nativeChallenge, setNativeChallenge] = useState<NativeChallenge | null>(null);
 
-  const modules = overview.data?.modules ?? [];
+  const modules = catalog.data?.modules ?? [];
   const module = modules.find(row => row.id === moduleId);
   const referenceModules = modules.filter(row => row.boundary === 'reference');
   const baselineModules = modules.filter(row => row.boundary === 'implemented-baseline');
@@ -151,9 +198,17 @@ function DevelopmentWorkbench() {
         .toLocaleLowerCase('pt-BR')
         .includes(catalogFilter.toLocaleLowerCase('pt-BR')),
   );
+  const catalogState = resolveDevelopmentCatalogState({
+    isPending: catalog.isPending,
+    isError: catalog.isError,
+    error: catalog.error,
+    catalog: catalog.data,
+    filteredCount: filteredCatalog.length,
+  });
+  const hasValidModule = catalogState.canSelectModule && Boolean(module);
 
-  const selectedSummary = runs.find(row => row.id === effectiveSelected) ?? null;
-  const activeRun = detail.data ?? selectedSummary;
+  const viewState = resolveDevelopmentViewState({ user, overview, detail, effectiveSelected });
+  const activeRun = viewState.useDetailData ? (detail.data ?? null) : null;
   const activeRunTau = activeRun
     ? resolveRunTau(activeRun, Boolean(overview.data?.policy.sandboxConfigured))
     : null;
@@ -169,7 +224,7 @@ function DevelopmentWorkbench() {
       await client.invalidateQueries({ queryKey: ['development-run'] });
       await client.invalidateQueries({ queryKey: ['native-preview'] });
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Operação indisponível.');
+      setError(formatUiError(e, 'Operação indisponível.'));
     } finally {
       setBusy(false);
     }
@@ -183,13 +238,9 @@ function DevelopmentWorkbench() {
       const pem = await readValidatedPemFile(event.target.files?.[0]);
       onLoaded(pem);
       setError('');
-    } catch (e) {
+    } catch (caughtError) {
       onLoaded('');
-      setError(
-        e instanceof Error && e.message
-          ? e.message
-          : 'Selecione uma chave PEM de até 2 KiB.',
-      );
+      setError(formatPemLoadError(caughtError));
     } finally {
       event.target.value = '';
     }
@@ -200,6 +251,8 @@ function DevelopmentWorkbench() {
   function submitRun() {
     if (
       runFormBusy ||
+      !catalogState.canSubmit ||
+      !hasValidModule ||
       !overview.data?.policy.sandboxConfigured ||
       objective.trim().length < 10
     ) {
@@ -216,7 +269,11 @@ function DevelopmentWorkbench() {
 
   return (
     <>
-      <PageTitle eyebrow="EVOLUÇÃO VERIFICÁVEL" title="Bancada de desenvolvimento" />
+      <PageTitle eyebrow="EVOLUÇÃO VERIFICÁVEL" title="Bancada de desenvolvimento">
+        <Link className="button secondary" href={buildUsfViewHref('graph')}>
+          Grafo DAG USF P7 ({USF_LABS.length} Labs)
+        </Link>
+      </PageTitle>
       <p className="page-description">
         Arkhe gera uma proposta para um módulo e executa testes sem rede em uma sandbox. A
         governança revisa a evidência, inspeciona as camadas ativas e assina a exportação para
@@ -227,18 +284,20 @@ function DevelopmentWorkbench() {
         executados. As alterações não são aplicadas ao aplicativo em execução.
       </Notice>
       {error && <Notice error>{error}</Notice>}
-      {user.isPending ? (
-        <LoadingCards />
-      ) : user.error ? (
+      {viewState.kind === 'loading-session' ? (
+        <div className="query-panel-loading" data-loading-state="loading" aria-busy="true">
+          <LoadingCards />
+        </div>
+      ) : viewState.kind === 'session-error' ? (
         <QueryPanelState
           isPending={false}
           isError
           error={user.error}
-          errorMessage="Não foi possível verificar sua sessão de governança."
+          errorMessage="Não foi possível verificar a sessão de governança."
           onRetry={() => void user.refetch()}
           retryDisabled={user.isFetching}
         />
-      ) : !owner ? (
+      ) : viewState.kind === 'forbidden' ? (
         <Notice>Esta bancada exige uma credencial de governança.</Notice>
       ) : (
         <QueryPanelState
@@ -266,24 +325,34 @@ function DevelopmentWorkbench() {
                 <label htmlFor="development-module">Módulo</label>
                 <select
                   id="development-module"
-                  disabled={runFormBusy}
-                  value={moduleId}
+                  disabled={runFormBusy || !catalogState.canSelectModule}
+                  value={hasValidModule ? moduleId : ''}
                   onChange={event => setModule(event.target.value)}
                 >
-                  <optgroup label="Módulos cognitivos (referência)">
-                    {referenceModules.map(row => (
-                      <option key={row.id} value={row.id}>
-                        {row.id}
-                      </option>
-                    ))}
-                  </optgroup>
-                  <optgroup label="Baselines implementados">
-                    {baselineModules.map(row => (
-                      <option key={row.id} value={row.id}>
-                        {row.id}
-                      </option>
-                    ))}
-                  </optgroup>
+                  {!catalogState.canSelectModule ? (
+                    <option value="">
+                      {catalogState.isError
+                        ? 'Catálogo de módulos indisponível'
+                        : 'Carregando catálogo de módulos…'}
+                    </option>
+                  ) : (
+                    <>
+                      <optgroup label="Módulos cognitivos (referência)">
+                        {referenceModules.map(row => (
+                          <option key={row.id} value={row.id}>
+                            {row.id}
+                          </option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="Baselines implementados">
+                        {baselineModules.map(row => (
+                          <option key={row.id} value={row.id}>
+                            {row.id}
+                          </option>
+                        ))}
+                      </optgroup>
+                    </>
+                  )}
                 </select>
                 <label htmlFor="development-objective">Objetivo verificável</label>
                 <textarea
@@ -309,16 +378,22 @@ function DevelopmentWorkbench() {
                     {trimmedLength} / 2000
                   </span>
                 </div>
-                <p>
-                  <strong>Critério de evolução</strong>
-                  <br />
-                  {module?.criterion}
-                </p>
-                <code>{module?.test}</code>
+                {hasValidModule && module ? (
+                  <>
+                    <p>
+                      <strong>Critério de evolução</strong>
+                      <br />
+                      {module.criterion}
+                    </p>
+                    <code>{module.test}</code>
+                  </>
+                ) : null}
                 <button
                   className="button"
                   disabled={
                     runFormBusy ||
+                    !catalogState.canSubmit ||
+                    !hasValidModule ||
                     !overview.data?.policy.sandboxConfigured ||
                     trimmedLength < 10
                   }
@@ -329,30 +404,78 @@ function DevelopmentWorkbench() {
             </section>
 
             <section className="panel development-panel">
-              <h2>Execuções e evidências</h2>
-              {!runs.length ? (
+              <h2>
+                {runs.length > 0
+                  ? `Execuções e evidências · ${filteredRuns.items.length} de ${runs.length}`
+                  : 'Execuções e evidências'}
+              </h2>
+              {filteredRuns.kind === 'empty' ? (
                 <p>
                   Nenhuma execução registrada. Comece por uma melhoria pequena com teste
                   reproduzível.
                 </p>
               ) : (
-                runs.map(run => (
-                  <button
-                    type="button"
-                    key={run.id}
-                    className="development-run"
-                    aria-pressed={effectiveSelected === run.id}
-                    onClick={() => selectRun(run.id)}
-                  >
-                    <div className="development-run-head">
-                      <strong>{run.moduleId}</strong>
-                      <span className="boundary-chip" data-state={run.state}>
-                        {labels[run.state] || run.state}
-                      </span>
-                    </div>
-                    <small>{run.objective}</small>
-                  </button>
-                ))
+                <>
+                  <SearchFilterField
+                    className="catalog-search"
+                    value={runFilterQuery}
+                    onChange={setRunFilterQuery}
+                    ariaLabel="Filtrar execuções por ID, módulo ou objetivo"
+                    placeholder="Filtrar por ID, módulo ou objetivo…"
+                    clearLabel="Limpar filtro de execuções"
+                    searchIconSize={17}
+                    clearIconSize={15}
+                  />
+                  <div className="catalog-filters" role="group" aria-label="Filtrar execuções por estado">
+                    {DEVELOPMENT_RUN_STATUS_FILTERS.map(statusKey => (
+                      <button
+                        key={statusKey}
+                        type="button"
+                        className="catalog-pill"
+                        aria-pressed={runStatusFilter === statusKey}
+                        onClick={() => setRunStatusFilter(sanitizeDevelopmentRunStatusFilter(statusKey))}
+                      >
+                        {runStatusFilterLabels[statusKey]} ({runStatusCounts[statusKey]})
+                      </button>
+                    ))}
+                  </div>
+                  {filteredRuns.kind === 'empty_filtered' ? (
+                    <Empty title="Nenhuma execução encontrada">
+                      <p>
+                        Ajuste o estado selecionado ou o termo de busca para visualizar as execuções
+                        registradas.
+                      </p>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        onClick={() => {
+                          setRunStatusFilter('all');
+                          setRunFilterQuery('');
+                        }}
+                      >
+                        Limpar filtros
+                      </button>
+                    </Empty>
+                  ) : (
+                    filteredRuns.items.map(run => (
+                      <button
+                        type="button"
+                        key={run.id}
+                        className="development-run"
+                        aria-pressed={effectiveSelected === run.id}
+                        onClick={() => selectRun(run.id)}
+                      >
+                        <div className="development-run-head">
+                          <strong>{run.moduleId}</strong>
+                          <span className="boundary-chip" data-state={run.state}>
+                            {labels[run.state] || run.state}
+                          </span>
+                        </div>
+                        <small>{run.objective}</small>
+                      </button>
+                    ))
+                  )}
+                </>
               )}
             </section>
           </div>
@@ -398,29 +521,17 @@ function DevelopmentWorkbench() {
           >
             <div className="development-workbench-grid">
               <div className="development-proposal-col">
-                {effectiveSelected && detail.isError && (
-                  <div className="query-panel-error">
-                    <Notice error>
-                      <span className="query-panel-error-text">
-                        {detail.error instanceof Error && detail.error.message.trim()
-                          ? detail.error.message
-                          : 'Não foi possível carregar os detalhes completos da execução.'}
-                      </span>
-                      <div className="query-panel-error-actions">
-                        <button
-                          type="button"
-                          className="billing-retry-btn"
-                          disabled={detail.isFetching}
-                          onClick={() => void detail.refetch()}
-                        >
-                          Tentar novamente
-                        </button>
-                      </div>
-                    </Notice>
-                  </div>
-                )}
-                {activeRun ? (
-                  <>
+                {effectiveSelected ? (
+                  <QueryPanelState
+                    isPending={viewState.isDetailPending}
+                    isError={viewState.isDetailError}
+                    error={detail.error}
+                    errorMessage="Não foi possível carregar os detalhes da execução selecionada."
+                    onRetry={() => void detail.refetch()}
+                    retryDisabled={detail.isFetching}
+                  >
+                    {activeRun ? (
+                      <>
                     <div className="development-proposal-head">
                       <h2>
                         {activeRun.moduleId} · {labels[activeRun.state] || activeRun.state}{' '}
@@ -432,7 +543,17 @@ function DevelopmentWorkbench() {
                           />
                         )}
                       </h2>
-                      <code className="development-run-id">ID: {activeRun.id}</code>
+                      <div className="bench-head-group">
+                        <code className="development-run-id">ID: {activeRun.id}</code>
+                        <CopyButton
+                          value={activeRun.id}
+                          label="Copiar ID"
+                          copiedLabel="ID copiado"
+                          ariaLabel={`Copiar ID da execução ${activeRun.id}`}
+                          copiedAnnouncement="ID da execução copiado para a área de transferência."
+                          failedAnnouncement="Não foi possível copiar o ID da execução."
+                        />
+                      </div>
                     </div>
                     <p>
                       {activeRun.proposal?.summary ||
@@ -466,6 +587,18 @@ function DevelopmentWorkbench() {
                     ))}
                     <details>
                       <summary>Saída dos testes</summary>
+                      {activeRun.log?.trim() ? (
+                        <div className="bench-artifact-footer">
+                          <CopyButton
+                            value={activeRun.log}
+                            label="Copiar log"
+                            copiedLabel="Log copiado"
+                            ariaLabel="Copiar saída dos testes da execução"
+                            copiedAnnouncement="Saída dos testes copiada para a área de transferência."
+                            failedAnnouncement="Não foi possível copiar a saída dos testes."
+                          />
+                        </div>
+                      ) : null}
                       <pre>{activeRun.log || 'Nenhuma saída de teste disponível.'}</pre>
                     </details>
                     {activeRun.state === 'passed' && (
@@ -540,7 +673,9 @@ function DevelopmentWorkbench() {
                         Exportar evidências
                       </a>
                     </div>
-                  </>
+                      </>
+                    ) : null}
+                  </QueryPanelState>
                 ) : (
                   <div className="development-empty-run">
                     <h2>Nenhuma execução selecionada</h2>
@@ -725,7 +860,9 @@ function DevelopmentWorkbench() {
           <section className="panel development-panel">
             <div className="catalog-toolbar">
               <h2>
-                Mapa dos módulos · {filteredCatalog.length} de {modules.length}
+                {catalogState.showCount
+                  ? `Mapa dos módulos · ${filteredCatalog.length} de ${modules.length}`
+                  : 'Mapa dos módulos'}
               </h2>
               <div className="catalog-filters" role="group" aria-label="Filtrar por fronteira">
                 {(
@@ -740,6 +877,7 @@ function DevelopmentWorkbench() {
                     key={id}
                     type="button"
                     className="catalog-pill"
+                    disabled={!catalogState.showCount}
                     aria-pressed={boundaryFilter === id}
                     onClick={() => setBoundaryFilter(id)}
                   >
@@ -748,30 +886,58 @@ function DevelopmentWorkbench() {
                 ))}
               </div>
             </div>
-            <SearchFilterField
-              className="catalog-search"
-              value={catalogFilter}
-              onChange={setCatalogFilter}
-              ariaLabel="Filtrar catálogo de módulos"
-              placeholder="Filtrar por crate, caminho ou critério…"
-              clearLabel="Limpar filtro de módulos"
-              searchIconSize={17}
-              clearIconSize={15}
-            />
-            <div className="development-catalog">
-              {filteredCatalog.map(row => (
-                <article key={row.id} data-boundary={row.boundary}>
-                  <div className="development-run-head">
-                    <strong>{row.id}</strong>
-                    <span className="boundary-chip" data-boundary={row.boundary}>
-                      {boundaryLabel[row.boundary] || row.boundary}
-                    </span>
-                  </div>
-                  <p>{row.criterion}</p>
-                  <code>{row.path}</code>
-                </article>
-              ))}
-            </div>
+            <QueryPanelState
+              isPending={catalogState.isPending}
+              isError={catalogState.isError}
+              error={catalog.error}
+              errorMessage="Não foi possível carregar o catálogo estático de módulos."
+              onRetry={() => void catalog.refetch()}
+              retryDisabled={catalog.isFetching}
+            >
+              <SearchFilterField
+                className="catalog-search"
+                value={catalogFilter}
+                onChange={setCatalogFilter}
+                ariaLabel="Filtrar catálogo de módulos"
+                placeholder="Filtrar por crate, caminho ou critério…"
+                clearLabel="Limpar filtro de módulos"
+                searchIconSize={17}
+                clearIconSize={15}
+              />
+              {catalogState.kind === 'empty_filtered' ? (
+                <Empty title="Nenhum módulo encontrado">
+                  <p>
+                    Ajuste a fronteira selecionada ou o termo de busca para visualizar os módulos
+                    disponíveis.
+                  </p>
+                  <button
+                    type="button"
+                    className="button secondary"
+                    onClick={() => {
+                      setBoundaryFilter('all');
+                      setCatalogFilter('');
+                    }}
+                  >
+                    Limpar filtros
+                  </button>
+                </Empty>
+              ) : (
+                <div className="development-catalog">
+                  {filteredCatalog.map(row => (
+                    <article key={row.id} data-boundary={row.boundary}>
+                      <div className="development-run-head">
+                        <strong>{row.id}</strong>
+                        <span className="boundary-chip" data-boundary={row.boundary}>
+                          {boundaryLabel[row.boundary] || row.boundary}
+                        </span>
+                      </div>
+                      <p>{row.criterion}</p>
+                      <code>{row.path}</code>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </QueryPanelState>
           </section>
         </QueryPanelState>
       )}

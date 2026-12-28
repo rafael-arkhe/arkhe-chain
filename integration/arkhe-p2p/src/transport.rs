@@ -11,6 +11,100 @@ use tokio::task::JoinSet;
 use tokio_util::io::StreamReader;
 use url::Url;
 
+const DEFAULT_BLOSSOM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_BLOSSOM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_TRACESTATE_LEN: usize = 512;
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_w3c_traceparent(value: &str) -> bool {
+    if value.len() != 55 {
+        return false;
+    }
+    let mut parts = value.split('-');
+    let (Some(version), Some(trace_id), Some(parent_id), Some(flags), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    version == "00"
+        && trace_id.len() == 32
+        && is_lower_hex(trace_id)
+        && trace_id.bytes().any(|b| b != b'0')
+        && parent_id.len() == 16
+        && is_lower_hex(parent_id)
+        && parent_id.bytes().any(|b| b != b'0')
+        && flags.len() == 2
+        && is_lower_hex(flags)
+}
+
+fn is_valid_w3c_tracestate(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_TRACESTATE_LEN
+        && !value.trim().is_empty()
+        && value
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+}
+
+/// Cabeçalhos W3C Trace Context (`traceparent` obrigatório e `tracestate` opcional)
+/// validados em construção (fail-closed) para propagação explícita sem acoplamento a
+/// `arkhe-telemetry` ou `opentelemetry`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceHeaders {
+    traceparent: String,
+    tracestate: Option<String>,
+}
+
+impl TraceHeaders {
+    /// Valida e cria um conjunto de cabeçalhos W3C contendo apenas `traceparent`.
+    pub fn new(traceparent: impl Into<String>) -> Result<Self, Error> {
+        let traceparent = traceparent.into();
+        if !is_valid_w3c_traceparent(&traceparent) {
+            return Err(Error::InvalidInput);
+        }
+        Ok(Self {
+            traceparent,
+            tracestate: None,
+        })
+    }
+
+    /// Anexa um cabeçalho `tracestate` validado ao `TraceHeaders`.
+    pub fn with_tracestate(mut self, tracestate: impl Into<String>) -> Result<Self, Error> {
+        let tracestate = tracestate.into();
+        if !is_valid_w3c_tracestate(&tracestate) {
+            return Err(Error::InvalidInput);
+        }
+        self.tracestate = Some(tracestate);
+        Ok(self)
+    }
+
+    /// Constrói `TraceHeaders` a partir de `traceparent` e `tracestate` opcional.
+    pub fn from_parts(traceparent: &str, tracestate: Option<&str>) -> Result<Self, Error> {
+        let headers = Self::new(traceparent)?;
+        match tracestate {
+            Some(ts) => headers.with_tracestate(ts),
+            None => Ok(headers),
+        }
+    }
+
+    /// Retorna o valor validado de `traceparent`.
+    pub fn traceparent(&self) -> &str {
+        &self.traceparent
+    }
+
+    /// Retorna o valor validado de `tracestate`, se presente.
+    pub fn tracestate(&self) -> Option<&str> {
+        self.tracestate.as_deref()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct OriginHealth {
     successes: u64,
@@ -52,8 +146,30 @@ impl OriginHealth {
     }
 }
 
-const DEFAULT_BLOSSOM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_BLOSSOM_TIMEOUT: Duration = Duration::from_secs(30);
+fn resolve_w3c_headers(trace: Option<&TraceHeaders>) -> Vec<(&'static str, String)> {
+    if let Some(headers) = trace {
+        let mut out = Vec::with_capacity(2);
+        out.push(("traceparent", headers.traceparent().to_owned()));
+        if let Some(tracestate) = headers.tracestate() {
+            out.push(("tracestate", tracestate.to_owned()));
+        }
+        out
+    } else {
+        arkhe_telemetry::current_w3c_headers()
+    }
+}
+
+fn build_traced_get(
+    client: &reqwest::Client,
+    url: Url,
+    w3c_headers: &[(&'static str, String)],
+) -> reqwest::RequestBuilder {
+    let mut req = client.get(url);
+    for (name, value) in w3c_headers {
+        req = req.header(*name, value.as_str());
+    }
+    req
+}
 
 pub struct BlossomTransport {
     client: reqwest::Client,
@@ -76,11 +192,26 @@ impl BlossomTransport {
         expected: ExpectedDigests,
         limits: Limits,
     ) -> Result<VerifiedBlob, Incomplete> {
+        self.acquire_with_headers(candidates, expected, limits, None)
+            .await
+    }
+
+    /// Variante explícita de [`Self::acquire`] que aceita cabeçalhos W3C [`TraceHeaders`].
+    pub async fn acquire_with_headers(
+        &self,
+        candidates: &[Candidate],
+        expected: ExpectedDigests,
+        limits: Limits,
+        trace: Option<&TraceHeaders>,
+    ) -> Result<VerifiedBlob, Incomplete> {
         let mut attempts = 0;
         let operation = async {
             for candidate in candidates.iter().take(32) {
                 attempts += 1;
-                if let Ok(blob) = self.fetch(candidate, expected, limits).await {
+                if let Ok(blob) = self
+                    .fetch_with_headers(candidate, expected, limits, trace)
+                    .await
+                {
                     return Ok(blob);
                 }
             }
@@ -102,7 +233,7 @@ impl BlossomTransport {
             return Err(Error::InvalidInput);
         }
         let client = arkhe_core::egress::build_hardened_http_client(
-            DEFAULT_BLOSSOM_TIMEOUT,
+            DEFAULT_BLOSSOM_REQUEST_TIMEOUT,
             DEFAULT_BLOSSOM_CONNECT_TIMEOUT,
             policy.allow_cleartext_loopback,
         )?;
@@ -155,6 +286,7 @@ impl BlossomTransport {
         hash: [u8; 32],
         max_bytes: usize,
         health: Arc<Mutex<HashMap<String, OriginHealth>>>,
+        w3c_headers: Arc<Vec<(&'static str, String)>>,
     ) -> Result<Vec<u8>, Error> {
         let started = Instant::now();
         let origin_key = origin.to_string();
@@ -162,7 +294,7 @@ impl BlossomTransport {
             .join(&hex::encode(hash))
             .map_err(|_| Error::InvalidInput)?;
         let outcome = async {
-            let mut response = client.get(url).send().await?;
+            let mut response = build_traced_get(&client, url, &w3c_headers).send().await?;
             if response.status() != reqwest::StatusCode::OK {
                 return Err(Error::HttpStatus(response.status().as_u16()));
             }
@@ -194,11 +326,23 @@ impl BlossomTransport {
     /// One Hashtree block, accepted only if SHA-256 of the stored bytes equals
     /// `hash`. Runs hedged multi-origin failover across health-ranked origins.
     pub async fn fetch_block(&self, hash: [u8; 32], limits: Limits) -> Result<Vec<u8>, Error> {
+        self.fetch_block_with_headers(hash, limits, None).await
+    }
+
+    /// Variante explícita de [`Self::fetch_block`] que propaga cabeçalhos W3C [`TraceHeaders`]
+    /// em todas as tentativas (origem primária, failover e requests hedged).
+    pub async fn fetch_block_with_headers(
+        &self,
+        hash: [u8; 32],
+        limits: Limits,
+        trace: Option<&TraceHeaders>,
+    ) -> Result<Vec<u8>, Error> {
         let limits = limits.validate()?;
         let ranked = self.ranked_origins();
         let hedge_delay = (limits.deadline / 4)
             .max(Duration::from_millis(20))
             .min(Duration::from_millis(200));
+        let w3c_headers = Arc::new(resolve_w3c_headers(trace));
 
         tokio::time::timeout(limits.deadline, async {
             let mut in_flight: JoinSet<Result<Vec<u8>, Error>> = JoinSet::new();
@@ -214,6 +358,7 @@ impl BlossomTransport {
                     hash,
                     limits.max_bytes,
                     Arc::clone(&self.health),
+                    Arc::clone(&w3c_headers),
                 ));
             }
 
@@ -235,6 +380,7 @@ impl BlossomTransport {
                                 hash,
                                 limits.max_bytes,
                                 Arc::clone(&self.health),
+                                Arc::clone(&w3c_headers),
                             ));
                         }
                         Ok(Some(Err(_))) => {
@@ -246,6 +392,7 @@ impl BlossomTransport {
                                 hash,
                                 limits.max_bytes,
                                 Arc::clone(&self.health),
+                                Arc::clone(&w3c_headers),
                             ));
                         }
                         Ok(None) | Err(_) => {
@@ -258,6 +405,7 @@ impl BlossomTransport {
                                 hash,
                                 limits.max_bytes,
                                 Arc::clone(&self.health),
+                                Arc::clone(&w3c_headers),
                             ));
                         }
                     }
@@ -286,6 +434,18 @@ impl BlossomTransport {
         expected: ExpectedDigests,
         limits: Limits,
     ) -> Result<VerifiedBlob, Error> {
+        self.fetch_with_headers(candidate, expected, limits, None)
+            .await
+    }
+
+    /// Variante explícita de [`Self::fetch`] que aceita cabeçalhos W3C [`TraceHeaders`].
+    pub async fn fetch_with_headers(
+        &self,
+        candidate: &Candidate,
+        expected: ExpectedDigests,
+        limits: Limits,
+        trace: Option<&TraceHeaders>,
+    ) -> Result<VerifiedBlob, Error> {
         let limits = limits.validate()?;
         let url = &candidate.url;
         let path = format!("/{}", hex::encode(expected.sha256));
@@ -304,8 +464,11 @@ impl BlossomTransport {
         {
             return Err(Error::InvalidInput);
         }
+        let w3c_headers = resolve_w3c_headers(trace);
         tokio::time::timeout(limits.deadline, async {
-            let response = self.client.get(url.clone()).send().await?;
+            let response = build_traced_get(&self.client, url.clone(), &w3c_headers)
+                .send()
+                .await?;
             if response.status() != reqwest::StatusCode::OK {
                 return Err(Error::HttpStatus(response.status().as_u16()));
             }

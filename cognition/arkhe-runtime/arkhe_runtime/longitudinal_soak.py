@@ -71,6 +71,30 @@ LONGITUDINAL_SOAK_SCHEMA_VERSION = "arkhe.longitudinal.soak.v1"
 LONGITUDINAL_SOAK_CANONICALIZATION_SCHEME = "arkhe.f01.utf8-nfc-jcs-rfc8785.v1"
 SOAK_MANIFEST_STATE_SCHEMA_VERSION = "arkhe.longitudinal.soak.manifest.v1"
 SOAK_MANIFEST_SIGNATURE_DOMAIN = b"ARKHE:LONGITUDINAL:SOAK:MANIFEST:v1\x00"
+SOAK_MANIFEST_STATE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "checkpoint_db_path",
+        "contract_digest",
+        "contract_id",
+        "cumulative_epochs",
+        "epoch_records",
+        "evaluator_key_id",
+        "evaluator_public_key_hex",
+        "global_agi_validated",
+        "last_checkpoint_digest",
+        "last_checkpoint_id",
+        "last_weights",
+        "manifest_digest",
+        "prior_checkpoints",
+        "schema_version",
+        "signature_hex",
+        "state_digest",
+    }
+)
+CLI_KEYPAIR_FILE_REQUIRED_KEYS: frozenset[str] = frozenset({"private_key_hex", "public_key_hex"})
+CLI_KEYPAIR_FILE_ALLOWED_KEYS: frozenset[str] = CLI_KEYPAIR_FILE_REQUIRED_KEYS | frozenset(
+    {"key_id"}
+)
 DEFAULT_MIN_SOAK_EPOCHS = 3
 DEFAULT_MIN_LEARNING_GAIN_BPS = 100
 DEFAULT_MAX_EPOCH_REGRESSION_BPS = 0
@@ -753,6 +777,13 @@ class SoakManifestState:
         if not isinstance(data, Mapping):
             raise LongitudinalSoakError(
                 "Payload JSON de SoakManifestState deve ser um objeto.",
+                reason="invalid_soak_manifest_payload",
+            )
+        unknown_keys = sorted(set(data.keys()) - SOAK_MANIFEST_STATE_ALLOWED_KEYS)
+        if unknown_keys:
+            raise LongitudinalSoakError(
+                "Campos desconhecidos proibidos em SoakManifestState (esquema fechado): "
+                f"{', '.join(unknown_keys)}.",
                 reason="invalid_soak_manifest_payload",
             )
         if data.get("global_agi_validated") is not False:
@@ -1530,7 +1561,7 @@ class LongitudinalSoakRunner:
         if manifest_file.exists():
             try:
                 raw_text = manifest_file.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
+            except (OSError, UnicodeError) as exc:
                 raise LongitudinalSoakError(
                     f"Falha ao ler SoakManifestState em {manifest_file}: {exc}",
                     reason="corrupt_soak_manifest_json",
@@ -1661,7 +1692,7 @@ def _load_or_create_cli_keypair(key_file: Path) -> tuple[str, str]:
     if key_file.is_file():
         try:
             raw_text = key_file.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+        except (OSError, UnicodeError) as exc:
             raise LongitudinalSoakError(
                 f"Falha ao ler arquivo de chaves CLI '{key_file}': {exc}",
                 reason="corrupt_cli_keypair_json",
@@ -1671,17 +1702,44 @@ def _load_or_create_cli_keypair(key_file: Path) -> tuple[str, str]:
             context=f"Arquivo de chaves CLI '{key_file}'",
             reason="corrupt_cli_keypair_json",
         )
-        if (
-            not isinstance(parsed, Mapping)
-            or "private_key_hex" not in parsed
-            or "public_key_hex" not in parsed
+        if not isinstance(parsed, Mapping):
+            raise LongitudinalSoakError(
+                f"Arquivo de chaves CLI em {key_file} deve conter objeto JSON na raiz.",
+                reason="invalid_cli_keypair_schema",
+            )
+        unknown_keys = sorted(set(parsed.keys()) - CLI_KEYPAIR_FILE_ALLOWED_KEYS)
+        if unknown_keys:
+            raise LongitudinalSoakError(
+                "Campos desconhecidos proibidos no arquivo de chaves CLI (esquema fechado): "
+                f"{', '.join(unknown_keys)}.",
+                reason="invalid_cli_keypair_schema",
+            )
+        missing_keys = sorted(key for key in CLI_KEYPAIR_FILE_REQUIRED_KEYS if key not in parsed)
+        if missing_keys:
+            raise LongitudinalSoakError(
+                f"Campos obrigatórios ausentes no arquivo de chaves CLI: {', '.join(missing_keys)}.",
+                reason="invalid_cli_keypair_schema",
+            )
+        priv_val = parsed["private_key_hex"]
+        pub_val = parsed["public_key_hex"]
+        if not isinstance(priv_val, str) or not priv_val.strip():
+            raise LongitudinalSoakError(
+                "Campo 'private_key_hex' no arquivo de chaves CLI deve ser string não vazia.",
+                reason="invalid_cli_keypair_schema",
+            )
+        if not isinstance(pub_val, str) or not pub_val.strip():
+            raise LongitudinalSoakError(
+                "Campo 'public_key_hex' no arquivo de chaves CLI deve ser string não vazia.",
+                reason="invalid_cli_keypair_schema",
+            )
+        if "key_id" in parsed and (
+            not isinstance(parsed["key_id"], str) or not parsed["key_id"].strip()
         ):
             raise LongitudinalSoakError(
-                f"Arquivo de chaves CLI '{key_file}' deve conter objeto JSON com "
-                "'private_key_hex' e 'public_key_hex'.",
-                reason="corrupt_cli_keypair_json",
+                "Campo opcional 'key_id' no arquivo de chaves CLI deve ser string não vazia.",
+                reason="invalid_cli_keypair_schema",
             )
-        return str(parsed["private_key_hex"]), str(parsed["public_key_hex"])
+        return priv_val, pub_val
     priv_hex, pub_hex = generate_evaluator_keypair()
     _atomic_write_json(
         key_file,
@@ -1896,6 +1954,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 __all__ = [
+    "CLI_KEYPAIR_FILE_ALLOWED_KEYS",
+    "CLI_KEYPAIR_FILE_REQUIRED_KEYS",
     "DEFAULT_MAX_COST_SCALING_RATIO_E6",
     "DEFAULT_MAX_EPOCH_REGRESSION_BPS",
     "DEFAULT_MIN_LEARNING_GAIN_BPS",
@@ -1903,6 +1963,7 @@ __all__ = [
     "LONGITUDINAL_SOAK_CANONICALIZATION_SCHEME",
     "LONGITUDINAL_SOAK_SCHEMA_VERSION",
     "SOAK_MANIFEST_SIGNATURE_DOMAIN",
+    "SOAK_MANIFEST_STATE_ALLOWED_KEYS",
     "SOAK_MANIFEST_STATE_SCHEMA_VERSION",
     "EpochExecutorFn",
     "ILongitudinalSoakRunner",

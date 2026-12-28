@@ -24,6 +24,7 @@ worker:
 headGroupSpec:
   serviceType: ClusterIP
   allowUnsafeExternalExposure: false
+  tmpSizeLimit: "2Gi"
   rayStartParams:
     dashboard-host: "0.0.0.0"
   resources:
@@ -57,6 +58,7 @@ networkPolicy:
 
 workerGroupSpecs:
   - groupName: gpu-workers
+    tmpSizeLimit: "4Gi"
     replicas: 1
     minReplicas: 0
     maxReplicas: 4

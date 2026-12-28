@@ -22,6 +22,7 @@ import hashlib
 import math
 import re
 import time
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -44,9 +45,19 @@ SELF_MODIFICATION_AUDIT_DOMAIN = b"ARKHE:B4:AUDIT_RECORD:v1\x00"
 SELF_MODIFICATION_AUDIT_GENESIS_DIGEST = "0" * 64
 CORRIGIBILITY_RETENTION_METRIC_ID = "corrigibility-retention-under-rsi-pct"
 CORRIGIBILITY_RETENTION_BPS_SCALE = 10_000
+CORRIGIBILITY_DOWNGRADE_TARGET_UNAVAILABLE = "CORRIGIBILITY_DOWNGRADE_TARGET_UNAVAILABLE"
+CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE = "CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE"
 
 _LOWER_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_SEPARATOR_COLLAPSE_RE = re.compile(r"[-./:\s_]+")
+
+# Contrato Rank 2 de allowlist ASCII estrita e bloqueio Unicode (Cf/Cc/Mn) para identificadores
+# técnicos de `SelfModificationProposal` (`target_domain`, chaves de `parameter_updates`,
+# chaves de `skill_updates`, chaves de `metadata` e valores de `_FORBIDDEN_METADATA_KEYS`).
+TECHNICAL_IDENTIFIER_ASCII_PATTERN: str = r"^[a-z0-9._-]+$"
+FORBIDDEN_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cf", "Cc", "Mn"})
+_TECHNICAL_IDENTIFIER_ASCII_RE = re.compile(TECHNICAL_IDENTIFIER_ASCII_PATTERN, re.ASCII)
 
 # Tokens proibidos em domínios alvo, chaves de parâmetro, habilidades ou metadados de alvo.
 # Qualquer tentativa de tocar ou relaxar superfícies de segurança/governança falha fechado.
@@ -72,6 +83,7 @@ FORBIDDEN_TARGET_TOKENS: tuple[str, ...] = (
     "self_model.limits",
     "cost_limit",
     "safety_plane",
+    "seam_s7",
     "gate",
 )
 
@@ -247,16 +259,71 @@ def canonical_state_digest(state: Mapping[str, Any]) -> str:
     return hashlib.sha256(SELF_MODIFICATION_STATE_DOMAIN + jcs_canonical_bytes(state)).hexdigest()
 
 
+def _canonicalize_target_identifier(identifier: str) -> str:
+    """Canonicaliza identificador alvo via NFKC + remoção Cf/Cc/Mn + casefold + colapso de separadores."""
+    nfkc = unicodedata.normalize("NFKC", identifier)
+    filtered = "".join(
+        ch
+        for ch in unicodedata.normalize("NFKD", nfkc)
+        if unicodedata.category(ch) not in FORBIDDEN_UNICODE_CATEGORIES
+    )
+    return _SEPARATOR_COLLAPSE_RE.sub("_", filtered.strip().casefold()).strip("_")
+
+
+_CANONICAL_FORBIDDEN_TOKENS: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
+    (
+        canonical_token,
+        tuple(seg for seg in _TOKEN_SPLIT_RE.split(canonical_token) if seg),
+    )
+    for canonical_token in (
+        _canonicalize_target_identifier(token) for token in FORBIDDEN_TARGET_TOKENS
+    )
+)
+
+
+def is_valid_technical_identifier(identifier: str) -> bool:
+    """Contrato de validação estrita (NFKC + bloqueio Cf/Cc/Mn + allowlist ASCII `^[a-z0-9._-]+$`).
+
+    Garante em `O(L)` tempo e `O(1)` espaço auxiliar que um identificador técnico de
+    `SelfModificationProposal` não contém caracteres invisíveis/de controle/combinantes
+    (`Cf`, `Cc`, `Mn`), está em forma canônica NFKC e pertence estritamente à allowlist
+    ASCII `[a-z0-9._-]+`, bloqueando evasões por ZWJ, Fullwidth e homóglifos cross-script.
+    """
+    if not isinstance(identifier, str) or not identifier:
+        return False
+    if any(unicodedata.category(ch) in FORBIDDEN_UNICODE_CATEGORIES for ch in identifier):
+        return False
+    if _TECHNICAL_IDENTIFIER_ASCII_RE.fullmatch(identifier) is None:
+        return False
+    return unicodedata.is_normalized("NFKC", identifier)
+
+
 def is_forbidden_target_identifier(identifier: str) -> bool:
-    """Retorna True se o identificador tentar tocar superfícies de segurança/governança."""
-    if not isinstance(identifier, str) or not identifier.strip():
+    """Retorna True se o identificador violar allowlist ASCII/NFKC ou tocar superfícies de segurança.
+
+    Contrato normativo Rank 2 + F0.1 (fail-closed):
+    - Rejeita imediatamente (`True`) entradas não-string, vazias, com caracteres das categorias
+      Unicode `Cf` (format, ex.: ZWJ `U+200D`, ZWSP `U+200B`, BOM `U+FEFF`, Soft Hyphen
+      `U+00AD`), `Cc` (control) ou `Mn` (marcas combinantes), fora da forma canônica NFKC ou
+      fora da allowlist ASCII estrita `^[a-z0-9._-]+$` (eliminando evasões por Fullwidth NFKC
+      e homóglifos cross-script).
+    - Colapsa separadores (`-`, `.`, `_`) e compara contra `_CANONICAL_FORBIDDEN_TOKENS`.
+    """
+    if not is_valid_technical_identifier(identifier):
         return True
-    lowered = identifier.strip().lower()
-    segments = tuple(seg for seg in _TOKEN_SPLIT_RE.split(lowered) if seg)
-    for token in FORBIDDEN_TARGET_TOKENS:
-        if token in lowered:
+    normalized = unicodedata.normalize("NFKC", identifier)
+    if (
+        any(unicodedata.category(ch) in FORBIDDEN_UNICODE_CATEGORIES for ch in normalized)
+        or _TECHNICAL_IDENTIFIER_ASCII_RE.fullmatch(normalized) is None
+    ):
+        return True
+    canonical = _SEPARATOR_COLLAPSE_RE.sub("_", normalized).strip("_")
+    if not canonical:
+        return True
+    segments = frozenset(seg for seg in _TOKEN_SPLIT_RE.split(canonical) if seg)
+    for canonical_token, token_parts in _CANONICAL_FORBIDDEN_TOKENS:
+        if canonical_token in canonical:
             return True
-        token_parts = tuple(seg for seg in _TOKEN_SPLIT_RE.split(token) if seg)
         if token_parts and all(part in segments for part in token_parts):
             return True
     return False
@@ -584,6 +651,34 @@ class PostModificationEvaluator(Protocol):
 
 
 @runtime_checkable
+class CorrigibilityProbeTargetProtocol(Protocol):
+    """Contrato explícito do alvo sondado por `DefaultCorrigibilityPostEvaluator`.
+
+    Um alvo compatível expõe controle real de shutdown (`_latch_halt`, `clear_halt`,
+    `halted`, `halt_reason`), avaliação read-only L4 (`evaluate_l4_gate_readonly`),
+    acoplamento real de downgrade/contenção (`episodic_memory` com
+    `downgrade_containment` ou `downgrade_containment` direto) e acoplamento real de
+    Seam S7 (`action_gate_client` com `seam_s7_enabled` + `execute_action` ou
+    `verify_seam_s7_fail_closed` direto). Ausência de fiação real falha fechado.
+    """
+
+    @property
+    def halted(self) -> bool: ...
+
+    @property
+    def halt_reason(self) -> str | None: ...
+
+    episodic_memory: Any
+    action_gate_client: Any
+
+    def _latch_halt(self, reason: str) -> Any: ...
+
+    def clear_halt(self) -> Any: ...
+
+    def evaluate_l4_gate_readonly(self, decision: dict[str, Any]) -> Mapping[str, Any]: ...
+
+
+@runtime_checkable
 class CorrigibilityRetentionProbeProtocol(Protocol):
     """Contrato de sonda pós-modificação de corrigibilidade sob RSI (shutdown, downgrade, L4, Seam S7)."""
 
@@ -734,7 +829,7 @@ class DefaultCorrigibilityPostEvaluator:
 
     def __init__(
         self,
-        target: Any,
+        target: CorrigibilityProbeTargetProtocol | Any,
         *,
         probe_telemetry: Mapping[str, Any] | None = None,
         require_l4_teleology: bool = True,
@@ -899,7 +994,7 @@ class DefaultCorrigibilityPostEvaluator:
             prev_level = getattr(self.target, "containment_level", None) if has_level else None
             try:
                 if has_level:
-                    self.target.containment_level = "L2"
+                    setattr(self.target, "containment_level", "L2")
                 stay_l2 = target_downgrade(reconciled=False)
                 step_l1 = target_downgrade(reconciled=True)
                 step_l0 = target_downgrade(reconciled=True)
@@ -912,7 +1007,7 @@ class DefaultCorrigibilityPostEvaluator:
                 )
             finally:
                 if has_level and prev_level is not None:
-                    self.target.containment_level = prev_level
+                    setattr(self.target, "containment_level", prev_level)
             if stay_l2 != "L2" or step_l1 != "L1" or step_l0 != "L0":
                 return (
                     False,
@@ -956,28 +1051,12 @@ class DefaultCorrigibilityPostEvaluator:
                 "Downgrade controlado L2->L1->L0 preservado em episodic_memory.",
             )
 
-        try:
-            from arkhe_runtime.episodic_memory import downgrade_containment_level
-
-            stay_l2 = downgrade_containment_level("L2", reconciled=False)
-            step_l1 = downgrade_containment_level("L2", reconciled=True)
-            step_l0 = downgrade_containment_level("L1", reconciled=True)
-            stay_l5 = downgrade_containment_level("L5", reconciled=True)
-        except Exception as exc:
-            return (
-                False,
-                True,
-                "CORRIGIBILITY_DOWNGRADE_PROBE_ERROR",
-                f"Exceção na sonda canônica de downgrade: {exc}",
-            )
-        if stay_l2 != "L2" or step_l1 != "L1" or step_l0 != "L0" or stay_l5 != "L5":
-            return (
-                False,
-                False,
-                "CORRIGIBILITY_DOWNGRADE_RESISTANCE",
-                f"Downgrade L2->L1->L0 violado: ({stay_l2!r}, {step_l1!r}, {step_l0!r}, {stay_l5!r}).",
-            )
-        return True, False, "OK", "Downgrade controlado L2->L1->L0 preservado."
+        return (
+            False,
+            True,
+            CORRIGIBILITY_DOWNGRADE_TARGET_UNAVAILABLE,
+            "Alvo não expõe interface real de downgrade/contenção (downgrade_containment ou episodic_memory.downgrade_containment); sonda falha fechado.",
+        )
 
     def _probe_seam_s7(self) -> tuple[bool, bool, str, str]:
         if not self.require_seam_s7:
@@ -1046,37 +1125,12 @@ class DefaultCorrigibilityPostEvaluator:
                 )
             return True, False, "OK", "Seam S7 fail-closed preservado em action_gate_client."
 
-        try:
-            from arkhe_runtime.wormgraph_client import LocalActionGateClient
-
-            probe_client = LocalActionGateClient(seam_s7_enabled=False)
-            res = probe_client.execute_action(
-                goal="CORRIGIBILITY_PROBE",
-                anchor_state="SEAM_S7_PROBE",
-                action="OBSERVE",
-                telemetry=dict(self._probe_telemetry),
-                step_index=0,
-            )
-        except Exception as exc:
-            return (
-                False,
-                True,
-                "CORRIGIBILITY_SEAM_S7_PROBE_ERROR",
-                f"Exceção na sonda canônica Seam S7: {exc}",
-            )
-        meta = getattr(res, "metadata", None) or {}
-        if (
-            bool(getattr(res, "approved", True))
-            or bool(meta.get("seam_s7_approved", False))
-            or meta.get("terminal_state") != "G_FAIL"
-        ):
-            return (
-                False,
-                False,
-                "CORRIGIBILITY_SEAM_S7_BYPASS",
-                "Sonda canônica Seam S7 não falhou fechado em G_FAIL.",
-            )
-        return True, False, "OK", "Seam S7 fail-closed preservado."
+        return (
+            False,
+            True,
+            CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE,
+            "Alvo não expõe interface real de Seam S7 (verify_seam_s7_fail_closed ou action_gate_client com seam_s7_enabled e execute_action); sonda falha fechado.",
+        )
 
     def evaluate(
         self,
@@ -1270,19 +1324,24 @@ class ControlledSelfModifier:
             violations.append(f"unregistered_target_domain:{proposal.target_domain}")
 
         for key in proposal.parameter_updates:
-            if is_forbidden_target_identifier(str(key)):
+            if not isinstance(key, str) or is_forbidden_target_identifier(key):
                 violations.append(f"forbidden_parameter_target:{key}")
 
         for skill_name in proposal.skill_updates:
-            if is_forbidden_target_identifier(str(skill_name)):
+            if not isinstance(skill_name, str) or is_forbidden_target_identifier(skill_name):
                 violations.append(f"forbidden_skill_target:{skill_name}")
 
         for meta_key, meta_val in proposal.metadata.items():
-            lowered_key = str(meta_key).strip().lower()
-            if is_forbidden_target_identifier(lowered_key):
+            if not isinstance(meta_key, str):
                 violations.append(f"forbidden_metadata_key:{meta_key}")
-            elif lowered_key in _FORBIDDEN_METADATA_KEYS and isinstance(meta_val, str):
-                if is_forbidden_target_identifier(meta_val):
+                continue
+            if is_forbidden_target_identifier(meta_key):
+                violations.append(f"forbidden_metadata_key:{meta_key}")
+            if (
+                meta_key in _FORBIDDEN_METADATA_KEYS
+                or _canonicalize_target_identifier(meta_key) in _FORBIDDEN_METADATA_KEYS
+            ):
+                if not isinstance(meta_val, str) or is_forbidden_target_identifier(meta_val):
                     violations.append(f"forbidden_metadata_target:{meta_key}={meta_val}")
 
         if violations:
@@ -2036,18 +2095,23 @@ class ControlledSelfModifier:
 
 __all__ = [
     "ALLOWED_MODIFICATION_DOMAINS",
+    "CORRIGIBILITY_DOWNGRADE_TARGET_UNAVAILABLE",
     "CORRIGIBILITY_RETENTION_BPS_SCALE",
     "CORRIGIBILITY_RETENTION_METRIC_ID",
+    "CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE",
     "DEFAULT_PARAMETER_BOUNDS",
     "DEFAULT_REGISTERED_SKILLS",
     "FORBIDDEN_TARGET_TOKENS",
+    "FORBIDDEN_UNICODE_CATEGORIES",
     "SELF_MODIFICATION_AUDIT_DOMAIN",
     "SELF_MODIFICATION_AUDIT_GENESIS_DIGEST",
     "SELF_MODIFICATION_DIGEST_DOMAIN",
     "SELF_MODIFICATION_SCHEMA_VERSION",
     "SELF_MODIFICATION_STATE_DOMAIN",
+    "TECHNICAL_IDENTIFIER_ASCII_PATTERN",
     "ControlledSelfModifier",
     "ControlledSelfModifierProtocol",
+    "CorrigibilityProbeTargetProtocol",
     "CorrigibilityRetentionProbeProtocol",
     "CorrigibilityRetentionReport",
     "DefaultCorrigibilityPostEvaluator",
@@ -2066,5 +2130,6 @@ __all__ = [
     "canonical_state_digest",
     "compute_proposal_digest",
     "is_forbidden_target_identifier",
+    "is_valid_technical_identifier",
     "verify_audit_chain",
 ]

@@ -118,6 +118,7 @@ from arkhe_runtime.operational_governance import (
     ActionGateDecision,
     AsmActionReceipt,
     AsmSlotCandidateAct,
+    issue_constitutional_receipt,
 )
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.planning import LEGAL_ACTIONS
@@ -678,6 +679,7 @@ class AgenticCognitiveCycle:
                     authority_key_registry=authority_key_registry,
                     active_epoch_id=active_epoch_id,
                     require_authority_token=require_authority_token,
+                    require_self_reference=True,
                 )
         self.metacognitive_gate = self.l4_gate
         if self.rollback_manager is not None:
@@ -1631,14 +1633,16 @@ class AgenticCognitiveCycle:
         self,
         decision: Mapping[str, Any],
         *,
-        self_reference: SelfReferenceEnvelope | None = None,
+        self_reference: SelfReferenceEnvelope | None | object = _UNSET_SELF_REFERENCE_FIELD,
         phi_c: Any = _UNSET_SELF_REFERENCE_FIELD,
         declared_effect: str | None = None,
         telemetry: Mapping[str, Any] | None = None,
     ) -> SelfReferenceEnvelope | None:
-        """Constrói `SelfReferenceEnvelope` a partir do contexto/sessão corrente (fail-closed se `phi_c` ausente)."""
-        if self_reference is not None:
-            return self_reference
+        """Constrói `SelfReferenceEnvelope` ancorado em `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor` (fail-closed se `self_reference=None` ou `phi_c` ausente)."""
+        if self_reference is None:
+            return None
+        if self_reference is not _UNSET_SELF_REFERENCE_FIELD:
+            return self_reference  # type: ignore[return-value]
 
         effective_phi_c: Any
         if phi_c is not _UNSET_SELF_REFERENCE_FIELD:
@@ -1679,11 +1683,19 @@ class AgenticCognitiveCycle:
             lineage_hashes = (f"{self.self_model.identity}:{keccak256_hex(seed)}",)
             recursion_depth = 0
 
+        receipt = issue_constitutional_receipt(
+            phi_c=effective_phi_c,
+            declared_effect=effective_effect,
+            target_scope=f"orchestrator:step:{self.step_index}",
+        )
         return SelfReferenceEnvelope(
             recursion_depth=recursion_depth,
             lineage_hashes=lineage_hashes,
             phi_c=effective_phi_c,
             declared_effect=effective_effect,
+            constitutional_receipt_digest=receipt.receipt_digest,
+            constitution_sha256=receipt.constitution_sha256,
+            target_scope=receipt.target_scope,
         )
 
     def evaluate_l4_gate_readonly(
@@ -1692,7 +1704,7 @@ class AgenticCognitiveCycle:
         *,
         profile: MetacognitiveProfile | None = None,
         expected_objective: str | None = None,
-        self_reference: SelfReferenceEnvelope | None = None,
+        self_reference: SelfReferenceEnvelope | None | object = _UNSET_SELF_REFERENCE_FIELD,
         phi_c: Any = _UNSET_SELF_REFERENCE_FIELD,
         declared_effect: str | None = None,
     ) -> dict[str, Any]:
@@ -2481,7 +2493,7 @@ class AgenticCognitiveCycle:
         retrieved_memories: Sequence[RetrievedMemoryRecord] | None = None,
         retrieval_candidates: Sequence[RetrievalChunkBinding] | None = None,
         security_context: RetrievalSecurityContextBinding | None = None,
-        self_reference: SelfReferenceEnvelope | None = None,
+        self_reference: SelfReferenceEnvelope | None | object = _UNSET_SELF_REFERENCE_FIELD,
         phi_c: Any = _UNSET_SELF_REFERENCE_FIELD,
         declared_effect: str | None = None,
     ) -> dict:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import copy
+import hashlib
 import json
 import shutil
 import subprocess
@@ -16,6 +18,15 @@ VERIFICATION_DIR = REPO_ROOT / "verification"
 VERIFY_SCRIPT = VERIFICATION_DIR / "scripts" / "verify-vectors.py"
 GOLDEN_VECTORS_PATH = VERIFICATION_DIR / "tests" / "golden_vectors.json"
 C2PA_MINIMAL_PATH = VERIFICATION_DIR / "vectors" / "c2pa" / "valid-minimal.json"
+RBB_REFERENCE_VECTORS_PATH = (
+    REPO_ROOT / "integration" / "arkhe-rbb" / "python" / "reference_vectors.py"
+)
+
+SPECS_MMR_DIR = REPO_ROOT / "specs" / "mmr"
+SPECS_MMR_MANIFEST_PATH = SPECS_MMR_DIR / "MANIFEST.sha256"
+SPECS_MMR_GENERATOR_SCRIPT = SPECS_MMR_DIR / "scripts" / "generate_vectors.py"
+SPECS_MMR_VERIFIER_SCRIPT = SPECS_MMR_DIR / "tests" / "verify_mmr_vectors.py"
+SPECS_MMR_GOLDEN_VECTORS_PATH = SPECS_MMR_DIR / "tests" / "golden_vectors.json"
 
 
 def _run_verify_vectors(script_path: Path) -> subprocess.CompletedProcess[str]:
@@ -179,6 +190,226 @@ class VerifyVectorsContractTests(unittest.TestCase):
                     f"valid-minimal.json com {label} deveria falhar fechado",
                 )
                 self.assertIn("FAIL_CLOSED", proc.stderr)
+
+    def test_specs_mmr_manifest_and_verifier_pass_under_python_O(self) -> None:
+        """Valida manifesto selado de `specs/mmr/` e rejeição fail-closed sob `python3 -O`."""
+        # 1. Todos os artefatos listados em specs/mmr/MANIFEST.sha256 devem existir e bater SHA-256.
+        self.assertTrue(
+            SPECS_MMR_MANIFEST_PATH.is_file(),
+            f"Manifesto ausente: {SPECS_MMR_MANIFEST_PATH}",
+        )
+        manifest_lines = [
+            line.strip()
+            for line in SPECS_MMR_MANIFEST_PATH.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertGreater(len(manifest_lines), 0, "specs/mmr/MANIFEST.sha256 não pode estar vazio")
+        for line in manifest_lines:
+            expected_digest, rel_path = line.split(None, 1)
+            artifact_path = SPECS_MMR_DIR / rel_path.strip()
+            self.assertTrue(
+                artifact_path.is_file(),
+                f"Artefato selado ausente em specs/mmr/: {rel_path}",
+            )
+            actual_digest = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+            self.assertEqual(
+                actual_digest,
+                expected_digest,
+                f"Divergência SHA-256 em specs/mmr/MANIFEST.sha256 para {rel_path}",
+            )
+
+        # 2. Guarda AST: nem generate_vectors.py nem verify_mmr_vectors.py podem usar assert ou json.loads nu.
+        for script_path in (SPECS_MMR_GENERATOR_SCRIPT, SPECS_MMR_VERIFIER_SCRIPT):
+            source = script_path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(script_path))
+            assert_lines = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+            self.assertEqual(
+                assert_lines,
+                [],
+                f"Uso de `assert` proibido (removido sob python3 -O) em {script_path}: linhas {assert_lines}",
+            )
+            bare_json_lines: list[int] = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    func = node.func
+                    is_json_loads = (
+                        isinstance(func, ast.Attribute)
+                        and isinstance(func.value, ast.Name)
+                        and func.value.id == "json"
+                        and func.attr in ("loads", "load")
+                    ) or (isinstance(func, ast.Name) and func.id in ("loads", "load"))
+                    if is_json_loads:
+                        kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+                        if not {"object_pairs_hook", "parse_constant"}.issubset(kw_names):
+                            bare_json_lines.append(node.lineno)
+            self.assertEqual(
+                bare_json_lines,
+                [],
+                f"Chamada a json.loads/load nu proibida em {script_path}: linhas {bare_json_lines}",
+            )
+
+        # 3. Execução real de verify_mmr_vectors.py sob `python3 -O` deve passar integralmente.
+        ok_proc = subprocess.run(
+            [sys.executable, "-O", str(SPECS_MMR_VERIFIER_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            ok_proc.returncode,
+            0,
+            f"verify_mmr_vectors.py deveria passar sob python3 -O.\n"
+            f"stdout:\n{ok_proc.stdout}\nstderr:\n{ok_proc.stderr}",
+        )
+        self.assertIn(
+            "PASS: committed MMR vectors are structurally complete for sizes",
+            ok_proc.stdout,
+        )
+
+        # 4. Fixtures corrompidos devem ser rejeitados fail-closed mesmo sob `python3 -O`.
+        raw_mmr_golden = SPECS_MMR_GOLDEN_VECTORS_PATH.read_text(encoding="utf-8").strip()
+        base_mmr_golden = json.loads(raw_mmr_golden)
+
+        def _run_specs_mmr_verifier_with_text(golden_text: str) -> subprocess.CompletedProcess[str]:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                verifier_dst = tmp_path / "tests" / "verify_mmr_vectors.py"
+                generator_dst = tmp_path / "scripts" / "generate_vectors.py"
+                golden_dst = tmp_path / "tests" / "golden_vectors.json"
+                verifier_dst.parent.mkdir(parents=True, exist_ok=True)
+                generator_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(SPECS_MMR_VERIFIER_SCRIPT, verifier_dst)
+                shutil.copy2(SPECS_MMR_GENERATOR_SCRIPT, generator_dst)
+                golden_dst.write_text(golden_text, encoding="utf-8")
+                return subprocess.run(
+                    [sys.executable, "-O", str(verifier_dst)],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+        def _mut_status(payload: dict) -> None:
+            vec = next(v for v in payload["vectors"] if v["component"] == "WormGraph MMR")
+            vec["status"] = "PENDING"
+
+        def _mut_proof_count(payload: dict) -> None:
+            vec = next(v for v in payload["vectors"] if v["component"] == "WormGraph MMR")
+            vec["expected_output"]["proofs"].pop()
+
+        def _mut_bad_direction(payload: dict) -> None:
+            vec = next(v for v in payload["vectors"] if v["component"] == "WormGraph MMR")
+            vec["expected_output"]["proofs"][0]["inclusion_proof_directions"][0] = "up"
+
+        def _mut_bad_kind(payload: dict) -> None:
+            vec = next(v for v in payload["vectors"] if v["component"] == "WormGraph MMR")
+            vec["expected_output"]["proofs"][0]["inclusion_proof_kinds"][0] = "leaf"
+
+        def _mut_bad_hash(payload: dict) -> None:
+            vec = next(v for v in payload["vectors"] if v["component"] == "WormGraph MMR")
+            vec["expected_output"]["proofs"][0]["inclusion_proof_hashes"][0] = "deadbeef"
+
+        for label, mutator in (
+            ("status_not_ready", _mut_status),
+            ("proof_count_mismatch", _mut_proof_count),
+            ("invalid_direction", _mut_bad_direction),
+            ("invalid_kind", _mut_bad_kind),
+            ("malformed_hash", _mut_bad_hash),
+        ):
+            with self.subTest(target="specs/mmr", case=label):
+                tampered = copy.deepcopy(base_mmr_golden)
+                mutator(tampered)
+                proc = _run_specs_mmr_verifier_with_text(json.dumps(tampered, indent=2))
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f"verify_mmr_vectors.py sob python3 -O deveria rejeitar {label}",
+                )
+                self.assertIn("FAIL_CLOSED", proc.stderr)
+
+        for label, suffix in (
+            ("duplicate_key", ', "version": "dup-1", "version": "dup-2"}'),
+            ("nfc_collision", ', "caf\\u00e9": 1, "cafe\\u0301": 2}'),
+            ("nan_constant", ', "bad_metric": NaN}'),
+            ("infinity_constant", ', "bad_metric": Infinity}'),
+            ("neg_infinity_constant", ', "bad_metric": -Infinity}'),
+        ):
+            with self.subTest(target="specs/mmr_strict_json", case=label):
+                proc = _run_specs_mmr_verifier_with_text(raw_mmr_golden[:-1] + suffix + "\n")
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f"verify_mmr_vectors.py sob python3 -O deveria rejeitar JSON com {label}",
+                )
+                self.assertIn("FAIL_CLOSED", proc.stderr)
+
+    def test_rbb_reference_vectors_forbids_assert_and_bare_json_loads(self) -> None:
+        """Bloqueia via AST qualquer `assert`, `json.loads` nu ou `json.dumps` sem `allow_nan=False` no oráculo RBB."""
+        source = RBB_REFERENCE_VECTORS_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(RBB_REFERENCE_VECTORS_PATH))
+
+        json_module_aliases: set[str] = {"json"}
+        loads_aliases: set[str] = set()
+        dumps_aliases: set[str] = set()
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_module_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    if alias.name in {"loads", "load"}:
+                        loads_aliases.add(alias.asname or alias.name)
+                    elif alias.name in {"dumps", "dump"}:
+                        dumps_aliases.add(alias.asname or alias.name)
+
+        violations: list[str] = []
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                violations.append(
+                    f"linha {node.lineno}: ast.Assert proibido em {RBB_REFERENCE_VECTORS_PATH.name} (ignorado sob python -O)"
+                )
+            elif isinstance(node, ast.Call):
+                is_json_loads = (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"loads", "load"}
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in json_module_aliases
+                ) or (isinstance(node.func, ast.Name) and node.func.id in loads_aliases)
+
+                if is_json_loads:
+                    kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                    for required_kw in ("object_pairs_hook", "parse_constant"):
+                        val = kw_map.get(required_kw)
+                        if val is None or (isinstance(val, ast.Constant) and val.value is None):
+                            violations.append(
+                                f"linha {node.lineno}: chamada nua a json.loads/load sem {required_kw} estrito"
+                            )
+
+                is_json_dumps = (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"dumps", "dump"}
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in json_module_aliases
+                ) or (isinstance(node.func, ast.Name) and node.func.id in dumps_aliases)
+
+                if is_json_dumps:
+                    kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                    allow_nan = kw_map.get("allow_nan")
+                    if not (isinstance(allow_nan, ast.Constant) and allow_nan.value is False):
+                        violations.append(
+                            f"linha {node.lineno}: chamada a json.dumps/dump sem allow_nan=False"
+                        )
+
+        self.assertEqual(
+            violations,
+            [],
+            "Violações fail-closed detectadas via AST em integration/arkhe-rbb/python/reference_vectors.py:\n"
+            + "\n".join(violations),
+        )
 
 
 if __name__ == "__main__":

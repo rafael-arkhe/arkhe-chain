@@ -183,11 +183,12 @@ class TestStaticAudit(unittest.TestCase):
             self.assertIn("FAIL hardened http egress clients", completed.stdout)
             self.assertIn("integration/demo/src/client.rs:2", completed.stdout)
 
-            # Ao adicionar `.dns_resolver(...)`, a auditoria deve passar.
+            # Ao adicionar `.dns_resolver(...)` e `.no_proxy()`, a auditoria deve passar.
             prod_file.write_text(
                 "pub fn good() {\n"
                 "    let _ = reqwest::Client::builder()\n"
                 "        .redirect(reqwest::redirect::Policy::none())\n"
+                "        .no_proxy()\n"
                 "        .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(false)))\n"
                 "        .build();\n"
                 "}\n",
@@ -236,8 +237,102 @@ class TestStaticAudit(unittest.TestCase):
             static_audit = importlib.import_module("static_audit")
             self.assertEqual(static_audit.audit_unhardened_http_clients(tmp_root, frozenset()), [])
 
+    def test_static_audit_flags_imported_client_builder_blocking_and_missing_no_proxy(
+        self,
+    ) -> None:
+        """Falha fechado para `Client::builder()` importado, `reqwest::blocking::Client::builder()` e ausência de `.no_proxy()`."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            _create_minimal_repo(
+                tmp_root,
+                status_content="# Status\n\n| Alegação de AGI | PENDENTE / NÃO DEMONSTRADA |\n",
+            )
+
+            imported_file = tmp_root / "integration/demo/src/imported.rs"
+            imported_file.parent.mkdir(parents=True, exist_ok=True)
+            imported_file.write_text(
+                "use reqwest::Client;\n"
+                "pub fn bad_imported() {\n"
+                "    let _ = Client::builder()\n"
+                "        .redirect(reqwest::redirect::Policy::none())\n"
+                "        .build();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            blocking_file = tmp_root / "integration/demo/src/blocking.rs"
+            blocking_file.write_text(
+                "pub fn bad_blocking() {\n"
+                "    let _ = reqwest::blocking::Client::builder()\n"
+                "        .redirect(reqwest::redirect::Policy::none())\n"
+                "        .build();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            missing_no_proxy_file = tmp_root / "integration/demo/src/missing_no_proxy.rs"
+            missing_no_proxy_file.write_text(
+                "pub fn bad_missing_no_proxy() {\n"
+                "    let _ = reqwest::Client::builder()\n"
+                "        .redirect(reqwest::redirect::Policy::none())\n"
+                "        .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(false)))\n"
+                "        .build();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            non_reqwest_file = tmp_root / "integration/demo/src/other.rs"
+            non_reqwest_file.write_text(
+                "pub fn ok_other_client() {\n    let _ = Client::builder().build();\n}\n",
+                encoding="utf-8",
+            )
+
+            if str(SCRIPTS_DIR) not in sys.path:
+                sys.path.insert(0, str(SCRIPTS_DIR))
+            static_audit = importlib.import_module("static_audit")
+            violations = static_audit.audit_unhardened_http_clients(tmp_root, frozenset())
+            self.assertEqual(
+                violations,
+                [
+                    "integration/demo/src/blocking.rs:2",
+                    "integration/demo/src/imported.rs:3",
+                    "integration/demo/src/missing_no_proxy.rs:2",
+                ],
+            )
+
+            # Ao endurecer com `.no_proxy()` e `.dns_resolver(...)`, todas as violações desaparecem.
+            imported_file.write_text(
+                "use reqwest::Client;\n"
+                "pub fn ok_imported() {\n"
+                "    let _ = Client::builder()\n"
+                "        .no_proxy()\n"
+                "        .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(false)))\n"
+                "        .build();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            blocking_file.write_text(
+                "pub fn ok_blocking() {\n"
+                "    let _ = reqwest::blocking::Client::builder()\n"
+                "        .no_proxy()\n"
+                "        .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(false)))\n"
+                "        .build();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            missing_no_proxy_file.write_text(
+                "pub fn ok_with_no_proxy() {\n"
+                "    let _ = reqwest::Client::builder()\n"
+                "        .no_proxy()\n"
+                "        .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(false)))\n"
+                "        .build();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(static_audit.audit_unhardened_http_clients(tmp_root, frozenset()), [])
+
     def test_static_audit_allowlist_forbids_migrated_production_crates(self) -> None:
-        """Os 4 clientes migrados e o construtor central nunca podem constar na allowlist legada."""
+        """Os clientes migrados e o construtor central nunca podem constar na allowlist legada."""
         if str(SCRIPTS_DIR) not in sys.path:
             sys.path.insert(0, str(SCRIPTS_DIR))
         static_audit = importlib.import_module("static_audit")
@@ -245,11 +340,51 @@ class TestStaticAudit(unittest.TestCase):
             "kernel/arkhe-core/src/egress.rs",
             "apps/arkhe-custody/src/service.rs",
             "integration/arkhe-anchor-gateway/src/witness.rs",
+            "integration/arkhe-bugbounty/src/mcp.rs",
             "integration/arkhe-ritual/src/anchor_gateway.rs",
             "integration/arkhe-p2p/src/transport.rs",
+            "integrations/superapp-pilot/src/lib.rs",
+            "orchestration/arkhe-runtime-client/src/http_egress.rs",
+            "orchestration/arkhe-runtime-client/src/lib.rs",
+            "orchestration/arkhe-runtime/src/evm_governance_hub.rs",
+            "orchestration/arkhe-runtime/src/solana_swap_upstream.rs",
+            "orchestration/arkhe-runtime/evm-governance-hub/src/lib.rs",
+            "packaging/core/crates/arkhe-provenance-mcp/src/billing_stripe.rs",
+            "packaging/core/crates/arkhe-provenance-mcp/src/meter_worker.rs",
+            "verification/crates/arkhe-license-issuer/src/main.rs",
         )
         for rel in forbidden_in_allowlist:
             self.assertNotIn(rel, static_audit.LEGACY_UNMIGRATED_HTTP_CLIENT_ALLOWLIST)
+
+    def test_static_audit_flags_meter_worker_without_no_proxy(self) -> None:
+        """Falha o gate estático se `meter_worker.rs` construir `reqwest::Client::builder()` sem `.no_proxy()`."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            _create_minimal_repo(
+                tmp_root,
+                status_content="# Status\n\n| Alegação de AGI | PENDENTE / NÃO DEMONSTRADA |\n",
+            )
+            meter_worker = (
+                tmp_root / "packaging/core/crates/arkhe-provenance-mcp/src/meter_worker.rs"
+            )
+            meter_worker.parent.mkdir(parents=True, exist_ok=True)
+            meter_worker.write_text(
+                "pub fn deliver_without_no_proxy() {\n"
+                "    let _ = reqwest::Client::builder()\n"
+                "        .redirect(reqwest::redirect::Policy::none())\n"
+                "        .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(false)))\n"
+                "        .build();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            if str(SCRIPTS_DIR) not in sys.path:
+                sys.path.insert(0, str(SCRIPTS_DIR))
+            static_audit = importlib.import_module("static_audit")
+            self.assertEqual(
+                static_audit.audit_unhardened_http_clients(tmp_root),
+                ["packaging/core/crates/arkhe-provenance-mcp/src/meter_worker.rs:2"],
+            )
 
 
 if __name__ == "__main__":

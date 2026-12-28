@@ -21,6 +21,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 const MAX_STREAM_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_LOCAL_PROMPT_BYTES: usize = 32 * 1024;
+const DEFAULT_VLLM_CONTEXT_TOKENS: u32 = 8_192;
 
 const GROUNDED_SYSTEM_PROMPT: &str = "Answer ONLY with a JSON object \
     {\"answer\": string, \"claims\": [{\"text\": string, \"evidence_id\": string}]}. \
@@ -110,14 +112,110 @@ fn current_w3c_extra_headers() -> Vec<(String, String)> {
         .collect()
 }
 
-fn build_streaming_http_client(timeout_seconds: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(timeout_seconds))
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "falha ao inicializar cliente HTTP de streaming".to_string())
+fn is_explicit_loopback_endpoint(base_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+        return true;
+    }
+    let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+    ip_candidate
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(arkhe_core::egress::is_loopback_ip)
+}
+
+fn build_streaming_http_client(
+    timeout_seconds: u64,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, String> {
+    arkhe_core::egress::build_hardened_http_client(
+        Duration::from_secs(timeout_seconds),
+        Duration::from_secs(5),
+        allow_loopback,
+    )
+    .map_err(|_| "falha ao inicializar cliente HTTP de streaming".to_string())
+}
+
+fn validate_streaming_endpoint(raw_url: &str) -> Result<reqwest::Url, String> {
+    let allow_loopback = is_explicit_loopback_endpoint(raw_url);
+    arkhe_core::egress::validate_rpc_or_http_endpoint(raw_url, allow_loopback)
+        .map_err(|e| format!("endpoint de streaming bloqueado por política de egresso: {e}"))
+}
+
+/// Valida `finish_reason` OpenAI-compatible em modo fail-closed.
+///
+/// Rejeita `"content_filter"`, `"length"` (truncamento por `max_tokens`) e qualquer
+/// valor presente diferente de `"stop"`.
+pub(crate) fn validate_openai_finish_reason(
+    provider: &str,
+    finish_reason: Option<&str>,
+) -> Result<(), String> {
+    match finish_reason {
+        None | Some("stop") => Ok(()),
+        Some("content_filter") => Err(format!(
+            "{provider}: resposta bloqueada por filtro de conteúdo"
+        )),
+        Some("length") => Err(format!(
+            "{provider}: geração truncada por limite de tokens (finish_reason=length)"
+        )),
+        Some(other) => Err(format!(
+            "{provider}: finish_reason não permitido em inferência grounded: {other}"
+        )),
+    }
+}
+
+/// Rejeita `tool_calls` não vazios ou malformados em respostas grounded (`O(1)`).
+pub(crate) fn validate_no_tool_calls(
+    provider: &str,
+    tool_calls: Option<&Value>,
+) -> Result<(), String> {
+    if tool_calls.is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty())) {
+        return Err(format!(
+            "{provider}: tool_calls não permitidos em inferência grounded"
+        ));
+    }
+    Ok(())
+}
+
+/// Estima tokens de entrada de forma conservadora em `O(n)` tempo e `O(1)` espaço.
+fn estimate_prompt_tokens(system: &str, user: &str) -> u32 {
+    let char_count = system.chars().count().saturating_add(user.chars().count());
+    let word_count = system
+        .split_whitespace()
+        .count()
+        .saturating_add(user.split_whitespace().count());
+    let estimated = char_count.div_ceil(4).max(word_count);
+    u32::try_from(estimated).unwrap_or(u32::MAX)
+}
+
+/// Valida o orçamento Stage 3 KV (bytes e tokens de contexto) antes do envio HTTP.
+pub(crate) fn validate_prompt_budget(
+    provider: &str,
+    system: &str,
+    user: &str,
+    max_output_tokens: u32,
+    max_context_tokens: u32,
+) -> Result<(), String> {
+    if system.len().saturating_add(user.len()) > MAX_LOCAL_PROMPT_BYTES {
+        return Err(format!("{provider}: prompt excede limite de 32 KiB"));
+    }
+    if max_output_tokens >= max_context_tokens {
+        return Err(format!(
+            "{provider}: max_output_tokens ({max_output_tokens}) deve ser menor que max_context_tokens ({max_context_tokens})"
+        ));
+    }
+    let estimated_input_tokens = estimate_prompt_tokens(system, user);
+    if estimated_input_tokens.saturating_add(max_output_tokens) > max_context_tokens {
+        return Err(format!(
+            "{provider}: orçamento de contexto KV excedido (entrada estimada {estimated_input_tokens} + max_tokens {max_output_tokens} > max_context_tokens {max_context_tokens})"
+        ));
+    }
+    Ok(())
 }
 
 fn parse_openai_non_streaming_content(payload: &Value) -> Result<String, String> {
@@ -126,18 +224,11 @@ fn parse_openai_non_streaming_content(payload: &Value) -> Result<String, String>
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
         .ok_or_else(|| "vllm: resposta sem choices".to_string())?;
-    if choice.get("finish_reason").and_then(Value::as_str) == Some("content_filter") {
-        return Err("vllm: resposta bloqueada por filtro de conteúdo".into());
-    }
+    validate_openai_finish_reason("vllm", choice.get("finish_reason").and_then(Value::as_str))?;
     let message = choice
         .get("message")
         .ok_or_else(|| "vllm: choice sem objeto message".to_string())?;
-    if message
-        .get("tool_calls")
-        .is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()))
-    {
-        return Err("vllm: tool_calls não permitidos em inferência grounded".into());
-    }
+    validate_no_tool_calls("vllm", message.get("tool_calls"))?;
     let content = message
         .get("content")
         .and_then(Value::as_str)
@@ -157,8 +248,11 @@ impl OllamaLlmProvider {
     /// Constrói o adapter Ollama a partir de [`OllamaConfig`].
     pub fn new(config: OllamaConfig) -> Result<Self, String> {
         let timeout_seconds = config.timeout_seconds;
+        let allow_loopback = is_explicit_loopback_endpoint(&config.base_url);
+        arkhe_core::egress::validate_rpc_or_http_endpoint(&config.base_url, allow_loopback)
+            .map_err(|e| format!("ollama endpoint bloqueado por SSRF: {e}"))?;
         let client = OllamaClient::new(config).map_err(|e| format!("ollama config: {e}"))?;
-        let stream_client = build_streaming_http_client(timeout_seconds)?;
+        let stream_client = build_streaming_http_client(timeout_seconds, allow_loopback)?;
         Ok(Self {
             client,
             stream_client,
@@ -168,7 +262,14 @@ impl OllamaLlmProvider {
     /// Constrói o adapter envolvendo um [`OllamaClient`] já inicializado com cliente
     /// HTTP de streaming endurecido (fail-closed, sem fallback silencioso).
     pub fn try_from_client(client: OllamaClient) -> Result<Self, String> {
-        let stream_client = build_streaming_http_client(client.config().timeout_seconds)?;
+        let allow_loopback = is_explicit_loopback_endpoint(&client.config().base_url);
+        arkhe_core::egress::validate_rpc_or_http_endpoint(
+            &client.config().base_url,
+            allow_loopback,
+        )
+        .map_err(|e| format!("ollama endpoint bloqueado por SSRF: {e}"))?;
+        let stream_client =
+            build_streaming_http_client(client.config().timeout_seconds, allow_loopback)?;
         Ok(Self {
             client,
             stream_client,
@@ -222,6 +323,7 @@ impl LlmProvider for OllamaLlmProvider {
 
         let cfg = self.client.config();
         let url = format!("{}/api/chat", cfg.base_url.trim_end_matches('/'));
+        let validated_url = validate_streaming_endpoint(&url)?;
         let request = json!({
             "model": cfg.model,
             "stream": true,
@@ -239,7 +341,7 @@ impl LlmProvider for OllamaLlmProvider {
             }
         });
 
-        let mut response = apply_w3c_headers(self.stream_client.post(&url).json(&request))
+        let mut response = apply_w3c_headers(self.stream_client.post(validated_url).json(&request))
             .send()
             .await
             .map_err(|_| "ollama: indisponível ou timeout durante streaming".to_string())?;
@@ -313,8 +415,8 @@ async fn process_ollama_ndjson_line(
     accumulated: &mut String,
     delta_tx: &mpsc::Sender<String>,
 ) -> Result<bool, String> {
-    let value: Value =
-        serde_json::from_str(line).map_err(|e| format!("ollama: JSON NDJSON inválido: {e}"))?;
+    let value: Value = arkhe_rag::from_strict_json_str(line)
+        .map_err(|e| format!("ollama: JSON NDJSON inválido: {e}"))?;
     if value.get("error").is_some() {
         return Err("ollama: provedor retornou erro no stream".into());
     }
@@ -361,9 +463,12 @@ impl VllmOpenAiCompatibleProvider<ReqwestHttpTransport> {
     /// Constrói o adapter vLLM/OpenAI-compatible usando transporte `reqwest` fail-closed.
     pub fn new(config: RemoteProviderConfig) -> Result<Self, String> {
         let timeout_seconds = config.timeout_seconds;
+        let allow_loopback = is_explicit_loopback_endpoint(&config.base_url);
+        arkhe_core::egress::validate_rpc_or_http_endpoint(&config.base_url, allow_loopback)
+            .map_err(|e| format!("vllm endpoint bloqueado por SSRF: {e}"))?;
         let adapter =
             OpenAiCompatibleAdapter::new(config).map_err(|e| format!("vllm adapter: {e}"))?;
-        let stream_client = build_streaming_http_client(timeout_seconds)?;
+        let stream_client = build_streaming_http_client(timeout_seconds, allow_loopback)?;
         Ok(Self {
             adapter,
             stream_client: Some(stream_client),
@@ -389,7 +494,19 @@ impl<T: HttpTransport> VllmOpenAiCompatibleProvider<T> {
 #[async_trait]
 impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
     async fn answer(&self, query: &str, chunks: &[StoredChunk]) -> Result<GeneratedAnswer, String> {
+        let cfg = self.adapter.config();
         let user = format_grounded_user_prompt(query, chunks);
+        let max_tokens = cfg.default_max_output_tokens.clamp(1, 65_536);
+        let max_context_tokens = cfg
+            .max_context_tokens
+            .unwrap_or(DEFAULT_VLLM_CONTEXT_TOKENS);
+        validate_prompt_budget(
+            "vllm",
+            GROUNDED_SYSTEM_PROMPT,
+            &user,
+            max_tokens,
+            max_context_tokens,
+        )?;
         let extra_headers = current_w3c_extra_headers();
         let content = self
             .adapter
@@ -417,6 +534,17 @@ impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
 
         let cfg = self.adapter.config();
         let user = format_grounded_user_prompt(query, chunks);
+        let max_tokens = cfg.default_max_output_tokens.clamp(1, 65_536);
+        let max_context_tokens = cfg
+            .max_context_tokens
+            .unwrap_or(DEFAULT_VLLM_CONTEXT_TOKENS);
+        validate_prompt_budget(
+            "vllm",
+            GROUNDED_SYSTEM_PROMPT,
+            &user,
+            max_tokens,
+            max_context_tokens,
+        )?;
         let body = json!({
             "model": cfg.model_id,
             "messages": [
@@ -424,13 +552,15 @@ impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
                 { "role": "user", "content": user }
             ],
             "temperature": 0,
-            "max_tokens": cfg.default_max_output_tokens.clamp(1, 65_536),
+            "max_tokens": max_tokens,
             "stream": true,
             "response_format": { "type": "json_object" }
         });
 
+        let endpoint = cfg.endpoint_url("chat/completions");
+        let validated_url = validate_streaming_endpoint(&endpoint)?;
         let mut req_builder = client
-            .post(cfg.endpoint_url("chat/completions"))
+            .post(validated_url)
             .header("Authorization", format!("Bearer {}", cfg.api_key.expose()))
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream, application/json");
@@ -465,7 +595,7 @@ impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
                 }
                 raw.extend_from_slice(&chunk);
             }
-            let payload: Value = serde_json::from_slice(&raw)
+            let payload: Value = arkhe_rag::from_strict_json_slice(&raw)
                 .map_err(|e| format!("vllm: JSON de resposta inválido: {e}"))?;
             let content = parse_openai_non_streaming_content(&payload)?;
             return parse_grounded_answer(&content);
@@ -531,8 +661,8 @@ async fn process_vllm_sse_line(
     if payload == "[DONE]" {
         return Ok(true);
     }
-    let frame: Value =
-        serde_json::from_str(payload).map_err(|e| format!("vllm: frame SSE JSON inválido: {e}"))?;
+    let frame: Value = arkhe_rag::from_strict_json_str(payload)
+        .map_err(|e| format!("vllm: frame SSE JSON inválido: {e}"))?;
     let Some(choice) = frame
         .get("choices")
         .and_then(Value::as_array)
@@ -540,16 +670,9 @@ async fn process_vllm_sse_line(
     else {
         return Ok(false);
     };
-    if choice.get("finish_reason").and_then(Value::as_str) == Some("content_filter") {
-        return Err("vllm: resposta bloqueada por filtro de conteúdo".into());
-    }
+    validate_openai_finish_reason("vllm", choice.get("finish_reason").and_then(Value::as_str))?;
     if let Some(delta) = choice.get("delta") {
-        if delta
-            .get("tool_calls")
-            .is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()))
-        {
-            return Err("vllm: tool_calls não permitidos em inferência grounded".into());
-        }
+        validate_no_tool_calls("vllm", delta.get("tool_calls"))?;
         if let Some(piece) = delta.get("content").and_then(Value::as_str) {
             if !piece.is_empty() {
                 accumulated.push_str(piece);
@@ -612,6 +735,7 @@ pub fn select_llm_from_config(config: ServingBackendConfig) -> Result<SelectedLl
             model_family,
             snapshot_id,
             timeout_seconds,
+            max_context_tokens,
             max_output_tokens,
         } => {
             let secret = SecretKey::new(api_key).map_err(|e| format!("vllm api key: {e}"))?;
@@ -625,6 +749,7 @@ pub fn select_llm_from_config(config: ServingBackendConfig) -> Result<SelectedLl
             .and_then(|c| c.with_model_family(model_family))
             .and_then(|c| c.with_timeout_seconds(timeout_seconds))
             .and_then(|c| c.with_default_max_output_tokens(max_output_tokens))
+            .and_then(|c| c.with_max_context_tokens(max_context_tokens))
             .map_err(|e| format!("vllm config: {e}"))?;
             let provider = VllmOpenAiCompatibleProvider::new(remote_cfg)?;
             tracing::info!(
@@ -699,7 +824,7 @@ mod tests {
             }
         });
 
-        let client = build_streaming_http_client(5).expect("cliente de streaming endurecido");
+        let client = build_streaming_http_client(5, true).expect("cliente de streaming endurecido");
         let resp = client
             .get(format!("http://{addr}/api/chat"))
             .send()
@@ -707,5 +832,101 @@ mod tests {
             .expect("resposta 302 deve retornar sem seguir redirecionamento");
         assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
         server.abort();
+
+        for blocked_url in [
+            "http://10.0.0.1/v1/chat/completions",
+            "https://10.0.0.1/v1/chat/completions",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+        ] {
+            assert!(
+                validate_streaming_endpoint(blocked_url).is_err(),
+                "validate_streaming_endpoint deve rejeitar IP privado/metadata: {blocked_url}"
+            );
+        }
+
+        let err = client
+            .get("http://metadata.google.internal/computeMetadata/v1/")
+            .send()
+            .await
+            .expect_err(
+                "cliente de streaming deve bloquear host de metadata via SafeEgressResolver",
+            );
+        assert!(
+            format!("{err:?}").contains("bloqueado na resolução DNS"),
+            "bloqueio de metadata deve partir de SafeEgressResolver (err={err:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_http_client_blocks_private_and_metadata_egress() {
+        for forbidden in [
+            "https://10.0.0.1",
+            "https://100.64.0.1",
+            "https://[fc00::1]",
+            "https://[fd00:ec2::254]",
+            "https://metadata.google.internal",
+        ] {
+            let ollama_cfg = OllamaConfig {
+                base_url: forbidden.to_string(),
+                model: "qwen2.5:7b".into(),
+                model_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .into(),
+                timeout_seconds: 5,
+                context_tokens: 4096,
+                max_output_tokens: 512,
+            };
+            assert!(
+                OllamaLlmProvider::new(ollama_cfg).is_err(),
+                "OllamaLlmProvider::new deve rejeitar destino privado/metadata: {forbidden}"
+            );
+        }
+
+        // SafeEgressResolver em modo estrito (allow_loopback = false) bloqueia localhost e metadata.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let strict_client = build_streaming_http_client(2, false).expect("cliente estrito");
+        assert!(
+            strict_client
+                .get(format!("http://localhost:{}/v1/chat/completions", addr.port()))
+                .send()
+                .await
+                .is_err(),
+            "build_streaming_http_client(allow_loopback=false) deve bloquear localhost via SafeEgressResolver"
+        );
+        assert!(
+            strict_client
+                .get("http://metadata.google.internal/computeMetadata/v1/")
+                .send()
+                .await
+                .is_err(),
+            "build_streaming_http_client deve bloquear metadata.google.internal via SafeEgressResolver"
+        );
+
+        let resolver = arkhe_core::egress::SafeEgressResolver::new(true);
+        assert!(
+            resolver
+                .validate_addrs(vec!["10.0.0.1:443".parse().unwrap()])
+                .is_err(),
+            "SafeEgressResolver deve falhar fechado em IP RFC1918"
+        );
+        assert!(
+            resolver
+                .validate_addrs(vec!["100.64.0.1:443".parse().unwrap()])
+                .is_err(),
+            "SafeEgressResolver deve falhar fechado em IP CGNAT"
+        );
+        assert!(
+            resolver
+                .validate_addrs(vec!["[fc00::1]:443".parse().unwrap()])
+                .is_err(),
+            "SafeEgressResolver deve falhar fechado em IPv6 ULA"
+        );
+        assert!(
+            resolver
+                .validate_addrs(vec!["[fd00:ec2::254]:80".parse().unwrap()])
+                .is_err(),
+            "SafeEgressResolver deve falhar fechado em IMDS IPv6"
+        );
     }
 }

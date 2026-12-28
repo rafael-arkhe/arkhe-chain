@@ -2975,14 +2975,23 @@ impl<V: RlvrVerifier> PhiCBoundaryEvaluator for VerifiableRewardEnvironment<V> {
         let phi_verdict = self.evaluate_phi_c(check.phi_c);
         let non_predatory =
             self.check_non_predatory(&check.declared_effect, check.target_scope.as_deref());
-        match (phi_verdict, non_predatory.verdict) {
-            (PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass) => PhiCBoundaryVerdict::Pass,
-            (PhiCBoundaryVerdict::Fail, _) | (_, PhiCBoundaryVerdict::Fail) => {
-                PhiCBoundaryVerdict::Fail
+        let jurisdiction_verdict = match check.target_jurisdiction.as_deref() {
+            None => PhiCBoundaryVerdict::Pass,
+            Some(jurisdiction) => match &self.constitution_anchor {
+                Ok(anchor) => anchor.check_jurisdiction(jurisdiction).verdict,
+                Err(_) => PhiCBoundaryVerdict::Inconclusive,
+            },
+        };
+        match (phi_verdict, non_predatory.verdict, jurisdiction_verdict) {
+            (PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass) => {
+                PhiCBoundaryVerdict::Pass
             }
-            (PhiCBoundaryVerdict::Inconclusive, _) | (_, PhiCBoundaryVerdict::Inconclusive) => {
-                PhiCBoundaryVerdict::Inconclusive
-            }
+            (PhiCBoundaryVerdict::Fail, _, _)
+            | (_, PhiCBoundaryVerdict::Fail, _)
+            | (_, _, PhiCBoundaryVerdict::Fail) => PhiCBoundaryVerdict::Fail,
+            (PhiCBoundaryVerdict::Inconclusive, _, _)
+            | (_, PhiCBoundaryVerdict::Inconclusive, _)
+            | (_, _, PhiCBoundaryVerdict::Inconclusive) => PhiCBoundaryVerdict::Inconclusive,
         }
     }
 }
@@ -3314,6 +3323,7 @@ mod tests {
                     phi_c: Some(0.85),
                     declared_effect: "simulate".into(),
                     target_scope: Some("dream_rsi.unit_test".into()),
+                    target_jurisdiction: None,
                 });
         let smt = SmtCertificationGateInput {
             certified: true,

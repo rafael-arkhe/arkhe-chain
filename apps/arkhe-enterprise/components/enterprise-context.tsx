@@ -10,7 +10,7 @@ import {
   type ArkheSurfaceId,
   type SurfaceUrlOverrides,
 } from '@arkhe/ui';
-import { api } from '@intra/lib/client';
+import { api, formatUiError, resolveSessionBootstrapState } from '@intra/lib/client';
 import type { EnterpriseState, Persona, Preferences } from '@intra/lib/enterprise-types';
 import type { User } from '@intra/lib/types';
 import {
@@ -18,6 +18,7 @@ import {
   filterEnterpriseProfiles,
   persistProfilePreference,
   PROFILE_PREFERENCE_STORAGE_KEY,
+  resolveEnterpriseCoreUrl,
   type ProfileSaveResult,
   type SearchableEnterpriseProfile,
 } from '@/lib/onboarding-draft';
@@ -151,7 +152,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
   const queryClient = useQueryClient();
   const path = usePathname();
   const urls = resolveSurfaceUrls();
-  const coreUrl = urls.core || 'http://127.0.0.1:3003';
+  const coreUrl = resolveEnterpriseCoreUrl(urls);
   const enterpriseUrl = urls.enterprise || 'http://127.0.0.1:3004';
   const { logoutBusy, logoutError, handleLogout } = useLogoutAction({
     onLogout: async () => {
@@ -166,11 +167,12 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
     queryKey: ['me'],
     queryFn: () => api<User>('me'),
   });
+  const sessionState = resolveSessionBootstrapState(userQuery);
 
   const enterpriseQuery = useQuery({
     queryKey: ['enterprise'],
     queryFn: () => api<EnterpriseState>('enterprise'),
-    enabled: Boolean(userQuery.data),
+    enabled: sessionState === 'ready' && Boolean(userQuery.data),
   });
 
   const mutation = useMutation({
@@ -186,10 +188,10 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
       const saved = await mutation.mutateAsync(value);
       return persistProfilePreference(saved);
     } catch (err) {
-      const message =
-        err instanceof Error && err.message.trim()
-          ? err.message.trim()
-          : 'Não foi possível salvar as preferências do perfil.';
+      const message = formatUiError(
+        err,
+        'Não foi possível salvar as preferências do perfil.',
+      );
       return {
         persisted: false,
         appliedInSession: false,
@@ -198,21 +200,44 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
     }
   };
 
-  if (userQuery.isPending) {
+  if (sessionState === 'loading') {
     return (
-      <main className="loading" role="status">
-        <span className="spinner" aria-hidden="true" />
-        <strong>Abrindo Arkhe Enterprise</strong>
-        <p>Consultando sua sessão e preparando o portal corporativo.</p>
+      <main className="loading">
+        <div role="status" aria-live="polite" aria-atomic="true">
+          <span className="spinner" aria-hidden="true" />
+          <strong>Abrindo Arkhe Enterprise</strong>
+          <p>Consultando sua sessão e preparando o portal corporativo.</p>
+        </div>
       </main>
     );
   }
 
-  if (!userQuery.data) {
+  if (sessionState === 'session_error') {
+    return (
+      <main className="loading">
+        <div role="alert" aria-live="assertive" aria-atomic="true">
+          <ShieldCheck size={40} aria-hidden="true" />
+          <h1>Não foi possível verificar sua sessão</h1>
+          <p>{formatUiError(userQuery.error, 'Não foi possível verificar sua sessão agora.')}</p>
+          <button
+            type="button"
+            className="ent-button secondary"
+            disabled={userQuery.isFetching}
+            aria-busy={userQuery.isFetching || undefined}
+            onClick={() => void userQuery.refetch()}
+          >
+            {userQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
+          </button>
+        </div>
+      </main>
+    );
+  }
+
+  if (sessionState === 'unauthenticated' || !userQuery.data) {
     const loginHref = `${coreUrl}/login?next=${encodeURIComponent(enterpriseUrl)}`;
     return (
       <main className="loading">
-        <ShieldCheck size={40} />
+        <ShieldCheck size={40} aria-hidden="true" />
         <h1>Arkhe Enterprise</h1>
         <p>Entre com sua conta Arkhe para acessar governança, personas e evidências.</p>
         <a className="ent-button" href={loginHref}>
@@ -224,27 +249,31 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
 
   if (enterpriseQuery.isPending) {
     return (
-      <div className="enterprise-loading" role="status">
-        <span className="spinner" />
-        Carregando o portal Enterprise…
-      </div>
+      <main>
+        <div className="enterprise-loading" role="status" aria-live="polite" aria-atomic="true">
+          <span className="spinner" aria-hidden="true" />
+          Carregando o portal Enterprise…
+        </div>
+      </main>
     );
   }
 
   if (enterpriseQuery.isError) {
     return (
-      <div className="enterprise-error" role="alert">
-        <h1>Não foi possível abrir o portal</h1>
-        <p>{enterpriseQuery.error.message}</p>
-        <button
-          type="button"
-          className="ent-button secondary"
-          disabled={enterpriseQuery.isFetching}
-          onClick={() => void enterpriseQuery.refetch()}
-        >
-          {enterpriseQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
-        </button>
-      </div>
+      <main>
+        <div className="enterprise-error" role="alert" aria-live="assertive" aria-atomic="true">
+          <h1>Não foi possível abrir o portal</h1>
+          <p>{formatUiError(enterpriseQuery.error, 'Não foi possível abrir o portal corporativo.')}</p>
+          <button
+            type="button"
+            className="ent-button secondary"
+            disabled={enterpriseQuery.isFetching}
+            onClick={() => void enterpriseQuery.refetch()}
+          >
+            {enterpriseQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
+          </button>
+        </div>
+      </main>
     );
   }
 
@@ -338,7 +367,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
           ) : null}
           {mutation.isError ? (
             <p className="ent-alert" role="alert">
-              {mutation.error.message}
+              {formatUiError(mutation.error, 'Não foi possível salvar as preferências do perfil.')}
             </p>
           ) : null}
           {children}

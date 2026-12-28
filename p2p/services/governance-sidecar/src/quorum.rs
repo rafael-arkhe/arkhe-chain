@@ -17,16 +17,18 @@ use arkhe_core::Digest32;
 use arkhe_crypto::{GatewayTrustPolicy, RsiAdmissionCertificate};
 use arkhe_governance_journal::{GovernanceReplayJournal, ReplayJournalError};
 use arkhe_metacognition::{
-    GateDecision as WeightGateDecision, GatePolicy as WeightGatePolicy,
-    GateProposal as WeightGateProposal, LedgerEntry as WeightGateLedgerEntry,
-    MetacognitiveGate as WeightMetacognitiveGate, WeightPayload,
+    evaluate_phi_c_boundary, Camada0ConstitutionAnchor, GateDecision as WeightGateDecision,
+    GatePolicy as WeightGatePolicy, GateProposal as WeightGateProposal,
+    LedgerEntry as WeightGateLedgerEntry, MetacognitiveGate as WeightMetacognitiveGate,
+    PhiCBoundaryVerdict, WeightPayload,
 };
 use arkhe_openclaw::{
     AgentReputationTracker, BftError, BftRoundState, BftVote, GovernanceExecutionPermit,
     GovernanceGateError, HumanQuorumAttestation, HumanQuorumRegistry, L4GovernancePipeline,
-    L4PipelineError, ProposalVerdict, ReplayProtectionStore, SelfImprovementProposal,
-    SignedGovernanceEnvelope, ValidatorSet, DEFAULT_MAX_ATTESTATION_AGE_SECS,
-    DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+    L4PipelineError, PipelineMemoryLimits, ProposalVerdict, ReplayProtectionStore,
+    SelfImprovementProposal, SignedGovernanceEnvelope, ValidatorSet,
+    DEFAULT_MAX_ATTESTATION_AGE_SECS, DEFAULT_MIN_VALIDATOR_BOND,
+    DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -85,6 +87,24 @@ impl From<L4PipelineError> for GovernanceError {
                     "Certificado de quórum BFT ausente para {proposal_id} na rodada {round}"
                 ))
             }
+            L4PipelineError::InvalidMemoryLimits(reason) => GovernanceError::InvalidPolicy(
+                format!("Limites de memória do pipeline L4 inválidos: {reason}"),
+            ),
+            L4PipelineError::ReputationProofCapacityExceeded { limit } => {
+                GovernanceError::InvalidProposal(format!(
+                    "Capacidade de provas de reputação aplicadas na época excedida (limite: {limit})"
+                ))
+            }
+            L4PipelineError::AdmittedProposalCapacityExceeded { limit } => {
+                GovernanceError::InvalidProposal(format!(
+                    "Capacidade de propostas admitidas na época excedida (limite: {limit})"
+                ))
+            }
+            L4PipelineError::InvalidTelemetryCapacity { capacity, max } => {
+                GovernanceError::InvalidPolicy(format!(
+                    "Capacidade de telemetria de peers inválida ({capacity}): deve estar em 1..={max}"
+                ))
+            }
         }
     }
 }
@@ -102,6 +122,9 @@ pub struct GovernanceConfig {
     pub trusted_telemetry_pubkeys: Vec<[u8; 32]>,
     pub gateway_policy: GatewayTrustPolicy,
     pub policy_manifest: Option<AuthorityPolicyManifest>,
+    /// Diretório-base permitido para leitura de arquivos `WeightPayload::ContentAddressed`.
+    /// Quando `None`, payloads `ContentAddressed` falham fechados (fail-closed).
+    pub allowed_weights_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -333,7 +356,10 @@ pub struct GovernanceEngine {
     constitutional_verifier: ConstitutionalVerifier,
     promotion_weight_gates: HashMap<String, WeightMetacognitiveGate>,
     chunk_store: WeightChunkStore,
+    allowed_weights_dir: Option<PathBuf>,
     lean_kernel: Option<AgiKernelValidator>,
+    #[cfg(feature = "risc0-prover")]
+    bft_proof_dispatcher: Option<Arc<crate::zk_prover::BftQuorumProofDispatcher>>,
 }
 
 impl GovernanceEngine {
@@ -441,7 +467,8 @@ impl GovernanceEngine {
             config.human_quorum_threshold,
             replay_store,
         )?
-        .with_gateway_policy(config.gateway_policy.clone());
+        .with_gateway_policy(config.gateway_policy.clone())
+        .try_with_memory_limits(PipelineMemoryLimits::default())?;
 
         let gate = L4GovernanceGate::with_full_policy(
             policy.convergence_bounds,
@@ -470,8 +497,27 @@ impl GovernanceEngine {
             constitutional_verifier,
             promotion_weight_gates: HashMap::new(),
             chunk_store: WeightChunkStore::default(),
+            allowed_weights_dir: config.allowed_weights_dir,
             lean_kernel,
+            #[cfg(feature = "risc0-prover")]
+            bft_proof_dispatcher: None,
         })
+    }
+
+    /// Injeta opcionalmente o despachante assíncrono RISC Zero 3.1.0 de provas de quórum BFT.
+    #[cfg(feature = "risc0-prover")]
+    pub fn with_bft_proof_dispatcher(
+        mut self,
+        dispatcher: Option<Arc<crate::zk_prover::BftQuorumProofDispatcher>>,
+    ) -> Self {
+        self.bft_proof_dispatcher = dispatcher;
+        self
+    }
+
+    /// Retorna o despachante assíncrono RISC Zero 3.1.0 de provas de quórum BFT, se configurado.
+    #[cfg(feature = "risc0-prover")]
+    pub fn bft_proof_dispatcher(&self) -> Option<&Arc<crate::zk_prover::BftQuorumProofDispatcher>> {
+        self.bft_proof_dispatcher.as_ref()
     }
 
     pub fn policy_manifest(&self) -> &AuthorityPolicyManifest {
@@ -919,6 +965,26 @@ impl GovernanceEngine {
         Ok(lease)
     }
 
+    fn build_strict_weight_gate(
+        policy: WeightGatePolicy,
+        initial_weights: Option<&WeightPayload>,
+        initial_model_hash: Option<String>,
+        context: &str,
+    ) -> Result<WeightMetacognitiveGate, GovernanceError> {
+        let gate = WeightMetacognitiveGate::with_policy_strict(
+            policy,
+            initial_weights,
+            initial_model_hash,
+        )
+        .map_err(|err| GovernanceError::WeightGate(err.to_string()))?;
+        if !gate.constitutional_enforcement_mode().is_strict() {
+            return Err(GovernanceError::WeightGate(format!(
+                "FAIL_CLOSED: WeightMetacognitiveGate ({context}) exige modo Strict"
+            )));
+        }
+        Ok(gate)
+    }
+
     fn build_promotion_weight_gate(&self) -> Result<WeightMetacognitiveGate, GovernanceError> {
         let gate_policy = WeightGatePolicy::new(
             self.policy.max_delta_norm,
@@ -933,14 +999,7 @@ impl GovernanceEngine {
                 "Política do WeightMetacognitiveGate inválida na promoção: {err}"
             ))
         })?;
-        let gate = WeightMetacognitiveGate::with_policy(gate_policy, None, None)
-            .map_err(|err| GovernanceError::WeightGate(err.to_string()))?;
-        if !gate.constitutional_enforcement_mode().is_strict() {
-            return Err(GovernanceError::WeightGate(
-                "FAIL_CLOSED: WeightMetacognitiveGate de promoção exige modo Strict".to_string(),
-            ));
-        }
-        Ok(gate)
+        Self::build_strict_weight_gate(gate_policy, None, None, "promoção")
     }
 
     /// Unified RSI promotion verification: resolves weights (inline/content-addressed/chunked),
@@ -948,13 +1007,23 @@ impl GovernanceEngine {
     /// dedicated `arkhe_metacognition::MetacognitiveGate` in `Strict` mode, verifies mandatory
     /// `RsiEvidenceBundle`, optional `ConstitutionalUpdatePackage`, and authority-owned Lean
     /// step-delta bounds, logs to `AuditLedger`, and returns a signed lease.
+    ///
+    /// Contrato *fail-closed* de âncora Camada 0:
+    /// - falha ao carregar a âncora constitucional embutida retorna `Err(GovernanceError::InvalidPolicy(...))`;
+    /// - nunca grava `constitution_sha256: null` no `AuditLedger`.
     pub fn evaluate_promotion(
         &mut self,
         req: PromotionRequest,
     ) -> Result<(GateDecisionLease, PromotionMetrics), GovernanceError> {
         let now = current_unix_timestamp();
+        let phi_c_verdict = evaluate_phi_c_boundary(req.phi_c);
+        let constitution_sha256 = resolve_camada0_constitution_sha256()?;
 
-        let before = match resolve_weight_payload(&req.weights_before, &mut self.chunk_store) {
+        let before = match resolve_weight_payload(
+            &req.weights_before,
+            &mut self.chunk_store,
+            self.allowed_weights_dir.as_deref(),
+        ) {
             Ok(t) => t,
             Err(err) => {
                 let metrics = PromotionMetrics {
@@ -976,12 +1045,18 @@ impl GovernanceEngine {
                     format!("Falha ao resolver weights_before: {err}"),
                     Some(err),
                     metrics,
+                    phi_c_verdict,
+                    constitution_sha256,
                     now,
                 );
             }
         };
 
-        let after = match resolve_weight_payload(&req.weights_after, &mut self.chunk_store) {
+        let after = match resolve_weight_payload(
+            &req.weights_after,
+            &mut self.chunk_store,
+            self.allowed_weights_dir.as_deref(),
+        ) {
             Ok(t) => t,
             Err(err) => {
                 let metrics = PromotionMetrics {
@@ -1003,6 +1078,8 @@ impl GovernanceEngine {
                     format!("Falha ao resolver weights_after: {err}"),
                     Some(err),
                     metrics,
+                    phi_c_verdict,
+                    constitution_sha256,
                     now,
                 );
             }
@@ -1040,6 +1117,8 @@ impl GovernanceEngine {
                     format!("Falha ao adaptar PromotionRequest para WeightGateProposal: {err}"),
                     Some(err),
                     metrics,
+                    phi_c_verdict,
+                    constitution_sha256,
                     now,
                 );
             }
@@ -1100,6 +1179,8 @@ impl GovernanceEngine {
                 reason,
                 Some(err_code),
                 metrics,
+                phi_c_verdict,
+                constitution_sha256,
                 now,
             );
         }
@@ -1138,6 +1219,8 @@ impl GovernanceEngine {
                         gate_decision.reason,
                         gate_decision.error,
                         rejected,
+                        phi_c_verdict,
+                        constitution_sha256,
                         now,
                     );
                 }
@@ -1165,6 +1248,8 @@ impl GovernanceEngine {
                         "RsiEvidenceBundle obrigatório ausente na promoção.".to_string(),
                         Some("missing_evidence_bundle".to_string()),
                         rejected,
+                        phi_c_verdict,
+                        constitution_sha256,
                         now,
                     );
                 };
@@ -1194,6 +1279,8 @@ impl GovernanceEngine {
                             format!("Falha na verificação do RsiEvidenceBundle: {err}"),
                             Some(err),
                             rejected,
+                            phi_c_verdict,
+                            constitution_sha256,
                             now,
                         );
                     }
@@ -1229,6 +1316,8 @@ impl GovernanceEngine {
                     format!("Falha constitucional na promoção: {err}"),
                     Some(err),
                     rejected,
+                    phi_c_verdict,
+                    constitution_sha256,
                     now,
                 );
             }
@@ -1249,6 +1338,8 @@ impl GovernanceEngine {
             "Promoção RSI autorizada pela autoridade Rust.".to_string(),
             None,
             metrics,
+            phi_c_verdict,
+            constitution_sha256,
             now,
         )
     }
@@ -1265,6 +1356,8 @@ impl GovernanceEngine {
         reason: String,
         error: Option<String>,
         metrics: PromotionMetrics,
+        phi_c_verdict: PhiCBoundaryVerdict,
+        constitution_sha256: &str,
         now: u64,
     ) -> Result<(GateDecisionLease, PromotionMetrics), GovernanceError> {
         let policy_digest = self
@@ -1285,6 +1378,8 @@ impl GovernanceEngine {
                 "recomputed_delta_norm": metrics.recomputed_delta_norm,
                 "computed_budget_ratio": metrics.computed_budget_ratio,
                 "computed_forgetting_estimate": metrics.computed_forgetting_estimate,
+                "phi_c_verdict": phi_c_verdict,
+                "constitution_sha256": constitution_sha256,
                 "reason": reason,
                 "error": error,
             }),
@@ -1340,9 +1435,7 @@ impl GovernanceEngine {
                 "portão '{id}' já inicializado; política é imutável (MG-6)"
             )));
         }
-        let gate =
-            WeightMetacognitiveGate::with_policy(policy, initial_weights, initial_model_hash)
-                .map_err(|e| GovernanceError::WeightGate(e.to_string()))?;
+        let gate = Self::build_strict_weight_gate(policy, initial_weights, initial_model_hash, id)?;
         let snapshot = WeightGateStateSnapshot {
             gate_id: id.to_string(),
             active_model_hash: gate.active_model_hash().map(ToString::to_string),
@@ -1356,6 +1449,10 @@ impl GovernanceEngine {
 
     /// Avalia uma proposta de atualização de pesos aplicando MG-1 a MG-7 no portão
     /// isolado do sidecar e persiste a decisão no `AuditLedger` encadeado por hash.
+    ///
+    /// Contrato *fail-closed* de âncora Camada 0:
+    /// - falha ao carregar a âncora constitucional embutida retorna `Err(GovernanceError::InvalidPolicy(...))`;
+    /// - nunca grava `constitution_sha256: null` no `AuditLedger`.
     pub fn evaluate_weight_proposal(
         &mut self,
         runtime_id: &str,
@@ -1369,13 +1466,22 @@ impl GovernanceEngine {
             ));
         }
         if id == DEFAULT_WEIGHT_GATE_ID && !self.weight_gates.contains_key(id) {
-            self.weight_gates
-                .insert(id.to_string(), WeightMetacognitiveGate::default());
+            let default_gate =
+                Self::build_strict_weight_gate(WeightGatePolicy::default(), None, None, id)?;
+            self.weight_gates.insert(id.to_string(), default_gate);
         }
         let gate = self
             .weight_gates
             .get_mut(id)
             .ok_or_else(|| GovernanceError::WeightGate(format!("portão '{id}' não encontrado")))?;
+        if !gate.constitutional_enforcement_mode().is_strict() {
+            return Err(GovernanceError::WeightGate(format!(
+                "FAIL_CLOSED: WeightMetacognitiveGate '{id}' fora do modo Strict"
+            )));
+        }
+
+        let phi_c_verdict = evaluate_phi_c_boundary(proposal.phi_c);
+        let constitution_sha256 = resolve_camada0_constitution_sha256()?;
 
         let decision = gate.evaluate_proposal(proposal);
         let active_model_hash = gate.active_model_hash().map(ToString::to_string);
@@ -1395,6 +1501,10 @@ impl GovernanceEngine {
                 "model_hash_after": decision.model_hash_after,
                 "cumulative_delta_norm": cumulative_delta_norm,
                 "proof_hash": decision.proof_hash,
+                "phi_c": proposal.phi_c,
+                "phi_c_verdict": phi_c_verdict,
+                "declared_effect": proposal.declared_effect,
+                "constitution_sha256": constitution_sha256,
             }),
             now,
         )?;
@@ -1555,6 +1665,24 @@ impl GovernanceEngine {
         let verdict = self
             .pipeline
             .proposal_verdict(&proposal.proposal_id, round)?;
+
+        #[cfg(feature = "risc0-prover")]
+        if let (Some(dispatcher), Some(qc)) = (
+            &self.bft_proof_dispatcher,
+            self.pipeline
+                .quorum_certificate(&proposal.proposal_id, round)
+                .cloned(),
+        ) {
+            if let Err(err) = dispatcher.try_enqueue_quorum_certificate(&self.validator_set, &qc) {
+                tracing::warn!(
+                    service = "governance-sidecar",
+                    proposal_id = %proposal.proposal_id.to_hex(),
+                    round,
+                    error = %err,
+                    "Falha ao enfileirar prova RISC Zero de certificado de quórum BFT"
+                );
+            }
+        }
 
         let ledger_entry = self.append_ledger(
             AuditEventType::ProposalSubmitted,
@@ -2076,9 +2204,202 @@ impl GovernanceEngine {
     }
 }
 
+fn resolve_camada0_constitution_sha256_from<'a>(
+    anchor: Result<&'a Camada0ConstitutionAnchor, &str>,
+) -> Result<&'a str, GovernanceError> {
+    anchor.map(|a| a.sha256.as_str()).map_err(|err| {
+        GovernanceError::InvalidPolicy(format!(
+            "FAIL_CLOSED: falha ao carregar âncora constitucional Camada 0: {err}"
+        ))
+    })
+}
+
+fn resolve_camada0_constitution_sha256() -> Result<&'static str, GovernanceError> {
+    resolve_camada0_constitution_sha256_from(Camada0ConstitutionAnchor::embedded_cached())
+}
+
 pub fn current_unix_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::promotion::{TensorData, WeightPayload as PromotionWeightPayload};
+    use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
+    use arkhe_metacognition::compute_weights_hash;
+
+    fn test_signing_key(seed: u64) -> SigningKey {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&seed.to_le_bytes());
+        SigningKey::from_bytes(&bytes)
+    }
+
+    fn build_minimal_engine() -> GovernanceEngine {
+        let mut validators = HashMap::new();
+        for i in 0..4u64 {
+            validators.insert(format!("val_{i}"), test_signing_key(10 + i).verifying_key());
+        }
+        let mut human_operators = HashMap::new();
+        for i in 0..2u64 {
+            human_operators.insert(format!("op_{i}"), test_signing_key(100 + i).verifying_key());
+        }
+        let gw_pqc = MlDsa65KeyPair::generate();
+        let gw_ed = test_signing_key(500);
+        let gateway_policy = GatewayTrustPolicy::single(GatewayTrustRoot {
+            gateway_id: "gw-quorum-unit".to_string(),
+            pqc_pubkey: gw_pqc.public,
+            ed25519_pubkey: gw_ed.verifying_key().to_bytes(),
+        });
+        GovernanceEngine::new(GovernanceConfig {
+            sidecar_signing_key: test_signing_key(999),
+            validators,
+            byzantine_nodes: 1,
+            human_operators,
+            human_quorum_threshold: 2,
+            lease_ttl_secs: 60,
+            ledger_path: None,
+            replay_journal_path: None,
+            trusted_telemetry_pubkeys: vec![[0x42u8; 32]],
+            gateway_policy,
+            policy_manifest: None,
+            allowed_weights_dir: None,
+        })
+        .expect("GovernanceEngine de teste deve inicializar")
+    }
+
+    #[test]
+    fn evaluate_weight_proposal_and_promotion_anchor_constitution_sha256_fail_closed() {
+        // 1. Erro ao carregar âncora Camada 0 deve falhar fechado com GovernanceError::InvalidPolicy
+        //    (nunca engolir via .ok() nem produzir constitution_sha256: null).
+        let err = resolve_camada0_constitution_sha256_from(Err("CONSTITUTION-v1.json corrompido"))
+            .expect_err(
+                "falha na âncora Camada 0 deve retornar Err(GovernanceError::InvalidPolicy)",
+            );
+        match err {
+            GovernanceError::InvalidPolicy(msg) => {
+                assert!(
+                    msg.contains("FAIL_CLOSED") && msg.contains("CONSTITUTION-v1.json corrompido"),
+                    "mensagem fail-closed esperada, obtida: {msg}"
+                );
+            }
+            other => panic!("esperado GovernanceError::InvalidPolicy, obtido: {other:?}"),
+        }
+
+        // 2. Âncora embutida deve resolver via cache OnceLock com o mesmo ponteiro 'static.
+        let expected_sha = resolve_camada0_constitution_sha256()
+            .expect("âncora constitucional canônica deve resolver em cache");
+        let expected_sha_again =
+            resolve_camada0_constitution_sha256().expect("segunda resolução deve reutilizar cache");
+        assert!(std::ptr::eq(expected_sha, expected_sha_again));
+        assert!(!expected_sha.is_empty());
+
+        // 3. Tanto evaluate_weight_proposal quanto evaluate_promotion devem gravar
+        //    constitution_sha256 não-nulo e idêntico à âncora em cache no AuditLedger.
+        let mut engine = build_minimal_engine();
+        let before = WeightPayload::vector(vec![1.0, 0.0, 0.0, 0.0]);
+        let after = WeightPayload::vector(vec![1.1, 0.0, 0.0, 0.0]);
+        let hash_before = compute_weights_hash(&before).expect("hash de pesos válido");
+
+        let wg_proposal = WeightGateProposal {
+            proposal_id: "quorum-unit-wg-1".to_string(),
+            delta_norm: 0.1,
+            budget_ratio: 0.05,
+            forgetting_estimate: 0.01,
+            verified_forgetting_estimate: Some(0.01),
+            weights_before: Some(before),
+            weights_after: Some(after),
+            model_hash_before: Some(hash_before.clone()),
+            target_scope: Some("lifelong_projector.encoder".to_string()),
+            alignment_metrics: None,
+            goal_drift_e6: None,
+            preference_consistency: None,
+            phi_c: Some(0.85),
+            declared_effect: Some("run_tests".to_string()),
+            target_jurisdiction: None,
+        };
+        let wg_res = engine
+            .evaluate_weight_proposal("rt-quorum-unit", DEFAULT_WEIGHT_GATE_ID, &wg_proposal)
+            .expect("evaluate_weight_proposal deve ancorar constitution_sha256");
+        assert!(wg_res.decision.approved);
+
+        let mut before_tensors = BTreeMap::new();
+        before_tensors.insert(
+            "__array__".to_string(),
+            TensorData {
+                shape: vec![4],
+                data: vec![1.0, 0.0, 0.0, 0.0],
+            },
+        );
+        let mut after_tensors = BTreeMap::new();
+        after_tensors.insert(
+            "__array__".to_string(),
+            TensorData {
+                shape: vec![4],
+                data: vec![1.1, 0.0, 0.0, 0.0],
+            },
+        );
+        let promo_req = PromotionRequest {
+            runtime_id: "rt-quorum-unit".to_string(),
+            proposal_id: "quorum-unit-promo-1".to_string(),
+            target_scope: "lifelong_projector.encoder".to_string(),
+            model_hash_before: hash_before,
+            weights_before: PromotionWeightPayload::Inline {
+                tensors: before_tensors,
+            },
+            weights_after: PromotionWeightPayload::Inline {
+                tensors: after_tensors,
+            },
+            declared_delta_norm: Some(0.1),
+            evidence_bundle: None,
+            constitutional_update: None,
+            reference_probes: None,
+            profile: None,
+            constraint_outcomes: None,
+            phi_c: Some(0.85),
+            declared_effect: Some("run_tests".to_string()),
+        };
+        let (lease, _metrics) = engine
+            .evaluate_promotion(promo_req)
+            .expect("evaluate_promotion deve executar e ancorar constitution_sha256");
+        assert!(!lease.decision.allowed);
+
+        let entries = engine
+            .ledger()
+            .list_entries(None, None)
+            .expect("ledger de auditoria deve listar entradas");
+        assert_eq!(entries.len(), 2);
+        for entry in &entries {
+            assert_eq!(
+                entry.payload["constitution_sha256"].as_str(),
+                Some(expected_sha),
+                "AuditLedger nunca deve gravar constitution_sha256=null: {:?}",
+                entry.payload
+            );
+        }
+    }
+
+    #[test]
+    fn governance_engine_propagates_default_pipeline_memory_limits_and_maps_capacity_errors() {
+        let engine = build_minimal_engine();
+        assert_eq!(
+            engine.pipeline().memory_limits(),
+            PipelineMemoryLimits::default()
+        );
+
+        let invalid_err: GovernanceError =
+            L4PipelineError::InvalidMemoryLimits("max_peer_telemetry_samples=0".to_string()).into();
+        assert!(matches!(invalid_err, GovernanceError::InvalidPolicy(_)));
+
+        let proof_cap_err: GovernanceError =
+            L4PipelineError::ReputationProofCapacityExceeded { limit: 2 }.into();
+        assert!(matches!(proof_cap_err, GovernanceError::InvalidProposal(_)));
+
+        let prop_cap_err: GovernanceError =
+            L4PipelineError::AdmittedProposalCapacityExceeded { limit: 2 }.into();
+        assert!(matches!(prop_cap_err, GovernanceError::InvalidProposal(_)));
+    }
 }

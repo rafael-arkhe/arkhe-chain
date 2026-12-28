@@ -4,6 +4,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ENTERPRISE_DASHBOARD_ERROR_FALLBACK,
   ENTERPRISE_ERROR_FALLBACK,
   MAX_REPRESENTATION_CERT_PEM_BYTES,
   ONBOARDING_DRAFT_STORAGE_KEY,
@@ -15,9 +16,11 @@ import {
   formatAttachmentSummary,
   formatEnterpriseError,
   formatRepresentationError,
+  indexById,
   isPreviewExpired,
   loadOnboardingDraft,
   readPemFileDraft,
+  resolveEnterpriseDashboardViewState,
   resolveRestoredStep,
   saveOnboardingDraft,
   validatePemChainDraft,
@@ -880,5 +883,177 @@ test('evaluateStep5CommitReadiness aceita readiness do servidor e enterprise-onb
     onboardingSource,
     /type="search"/,
     'passo 1 deve renderizar campo de busca <input type="search"> para os setores',
+  );
+});
+
+test('resolveEnterpriseDashboardViewState separa loading, error, empty e ready com fallback seguro de erro', () => {
+  // Carregamento inicial sem dados.
+  assert.equal(
+    resolveEnterpriseDashboardViewState({
+      isPending: true,
+      isError: false,
+      isFetching: true,
+      data: undefined,
+    }),
+    'loading',
+  );
+  assert.equal(
+    resolveEnterpriseDashboardViewState({
+      isPending: true,
+      isError: false,
+      isFetching: false,
+      data: null,
+    }),
+    'loading',
+  );
+
+  // Erro sem dados (inclusive durante refetch em curso): nunca cai em empty state.
+  assert.equal(
+    resolveEnterpriseDashboardViewState({
+      isPending: false,
+      isError: true,
+      isFetching: false,
+      data: undefined,
+    }),
+    'error',
+  );
+  assert.equal(
+    resolveEnterpriseDashboardViewState({
+      isPending: false,
+      isError: true,
+      isFetching: true,
+      data: undefined,
+    }),
+    'error',
+  );
+
+  // Erro com mensagem vazia ou ausente usa fallback seguro em pt-BR.
+  assert.equal(
+    ENTERPRISE_DASHBOARD_ERROR_FALLBACK,
+    'Não foi possível carregar o painel corporativo.',
+  );
+  assert.equal(
+    formatEnterpriseError(new Error(''), ENTERPRISE_DASHBOARD_ERROR_FALLBACK),
+    'Não foi possível carregar o painel corporativo.',
+  );
+  assert.equal(
+    formatEnterpriseError(new Error('   '), ENTERPRISE_DASHBOARD_ERROR_FALLBACK),
+    'Não foi possível carregar o painel corporativo.',
+  );
+  assert.equal(
+    formatEnterpriseError(undefined, ENTERPRISE_DASHBOARD_ERROR_FALLBACK),
+    'Não foi possível carregar o painel corporativo.',
+  );
+  assert.equal(
+    formatEnterpriseError(new Error('Serviço de auditoria indisponível'), ENTERPRISE_DASHBOARD_ERROR_FALLBACK),
+    'Serviço de auditoria indisponível',
+  );
+
+  // Dados presentes sem documentos -> empty state legítimo.
+  assert.equal(
+    resolveEnterpriseDashboardViewState({
+      isPending: false,
+      isError: false,
+      isFetching: false,
+      data: { documents: [] },
+    }),
+    'empty',
+  );
+
+  // Dados presentes com documentos -> ready (mesmo se refetch em background falhar).
+  assert.equal(
+    resolveEnterpriseDashboardViewState({
+      isPending: false,
+      isError: false,
+      isFetching: false,
+      data: { documents: [{ id: 'doc-1' }] },
+    }),
+    'ready',
+  );
+  assert.equal(
+    resolveEnterpriseDashboardViewState({
+      isPending: false,
+      isError: true,
+      isFetching: false,
+      data: { documents: [{ id: 'doc-1' }] },
+    }),
+    'ready',
+  );
+});
+
+test('indexOnboardingCatalogById resolve personas e integrações em O(1) sem perda de itens', () => {
+  const personas = [
+    { id: 'legal', name: 'Jurídico' },
+    { id: 'compliance', name: 'Compliance' },
+    { id: 'engineering', name: 'Engenharia' },
+    { id: 'legal', name: 'Jurídico duplicado' },
+  ];
+  const integrations = [
+    { id: 'sso', name: 'SSO / OIDC' },
+    { id: 'siem', name: 'SIEM Corporativo' },
+  ];
+
+  const personasById = indexById(personas);
+  const integrationsById = indexById(integrations);
+
+  assert.ok(personasById instanceof Map);
+  assert.ok(integrationsById instanceof Map);
+  assert.equal(personasById.size, 3);
+  assert.equal(integrationsById.size, 2);
+
+  // Preserva a primeira ocorrência (paridade semântica com Array.prototype.find).
+  assert.equal(personasById.get('legal')?.name, 'Jurídico');
+  assert.equal(personasById.get('compliance')?.name, 'Compliance');
+  assert.equal(personasById.get('engineering')?.name, 'Engenharia');
+  assert.equal(personasById.get('inexistente'), undefined);
+
+  assert.equal(integrationsById.get('sso')?.name, 'SSO / OIDC');
+  assert.equal(integrationsById.get('siem')?.name, 'SIEM Corporativo');
+  assert.equal(integrationsById.get('erp'), undefined);
+
+  // Entradas vazias/nulas retornam Map vazio sem lançar exceção.
+  assert.equal(indexById([]).size, 0);
+  assert.equal(indexById(null).size, 0);
+  assert.equal(indexById(undefined).size, 0);
+
+  // Contrato de consumidor em enterprise-onboarding.tsx: zero .find() aninhado em .map().
+  const onboardingSource = readFileSync(
+    join(root, 'components/enterprise-onboarding.tsx'),
+    'utf8',
+  );
+  assert.match(
+    onboardingSource,
+    /import\s*\{[\s\S]*\bindexById\b[\s\S]*\}\s*from\s*['"]@\/lib\/onboarding-draft['"]/,
+    'enterprise-onboarding.tsx deve importar indexById de @/lib/onboarding-draft',
+  );
+  assert.match(
+    onboardingSource,
+    /const\s+personasById\s*=\s*indexById\(\s*data\.personas\s*\)/,
+    'enterprise-onboarding.tsx deve pré-indexar data.personas via indexById',
+  );
+  assert.match(
+    onboardingSource,
+    /const\s+integrationsById\s*=\s*indexById\(\s*data\.integrations\s*\)/,
+    'enterprise-onboarding.tsx deve pré-indexar data.integrations via indexById',
+  );
+  assert.equal(
+    onboardingSource.includes('data.personas.find('),
+    false,
+    'enterprise-onboarding.tsx não pode manter varredura O(D*P) data.personas.find() dentro de .map()',
+  );
+  assert.equal(
+    onboardingSource.includes('data.integrations.find('),
+    false,
+    'enterprise-onboarding.tsx não pode manter varredura O(I*T) data.integrations.find() dentro de .map()',
+  );
+  assert.equal(
+    (onboardingSource.match(/personasById\.get\(/g) ?? []).length >= 2,
+    true,
+    'enterprise-onboarding.tsx deve consultar personasById.get() no perfil confirmado e na Etapa 5',
+  );
+  assert.equal(
+    (onboardingSource.match(/integrationsById\.get\(/g) ?? []).length >= 2,
+    true,
+    'enterprise-onboarding.tsx deve consultar integrationsById.get() no perfil confirmado e na Etapa 5',
   );
 });

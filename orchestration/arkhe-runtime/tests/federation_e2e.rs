@@ -255,6 +255,7 @@ fn test_gate() -> ContainmentGate<AllowAllPolicy> {
         }],
     };
     ContainmentGate::with_capability_gate(AllowAllPolicy, cap_gate, EStopState::Nominal)
+        .with_constitutional_enforcer(arkhe_kernel::strict_constitutional_enforcer())
         .with_safety_plane_client(plane.clone())
         .with_capability_checker(plane)
 }
@@ -606,6 +607,8 @@ fn signed_intent(gateway_key: &SigningKey, version: &str) -> WorkIntent {
                 counter: 1,
             }],
         }),
+        phi_c: Some(0.85),
+        declared_effect: Some("prepare_release".into()),
     };
     sign_work_intent(&mut intent, gateway_key);
     intent
@@ -623,19 +626,42 @@ fn core_intent_digest(intent: &WorkIntent) -> Digest32 {
     let intent_type = match intent.intent_type.as_str() {
         "Publish" => WorkIntentType::Publish,
         "Simulate" => WorkIntentType::Simulate,
+        "ReleaseSoftware" => WorkIntentType::ReleaseSoftware,
         other => panic!("unsupported test intent_type: {other}"),
     };
-    CoreWorkIntent {
+    let declared_effect = intent
+        .declared_effect
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let context_cap = usize::from(intent.phi_c.is_some()) + usize::from(declared_effect.is_some());
+    let mut core_intent = CoreWorkIntent {
         requested_by: intent.requested_by.clone(),
         intent_type,
         target: Digest32(target),
         parameters_digest: Digest32(parameters_digest),
-        context: vec![],
+        context: Vec::with_capacity(context_cap),
         context_refs,
         request_identity: RequestIdentity(Digest32(request_identity)),
         claimed_created_at: intent.claimed_created_at,
+    };
+    match (intent.phi_c, declared_effect) {
+        (Some(phi_c), Some(effect)) => {
+            arkhe_kernel::attach_constitutional_signals(&mut core_intent, phi_c, effect);
+        }
+        (Some(phi_c), None) => {
+            core_intent
+                .context
+                .push(arkhe_kernel::phi_c_signal_entry(phi_c));
+        }
+        (None, Some(effect)) => {
+            core_intent
+                .context
+                .push(arkhe_kernel::constitution_effect_signal_entry(effect));
+        }
+        (None, None) => {}
     }
-    .digest()
+    core_intent.digest()
 }
 
 fn test_telemetry_signing_key() -> SigningKey {
@@ -819,6 +845,7 @@ async fn spawn_mesh_with_options(
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: Some(local_workload.clone()),
         trusted_workloads: vec![local_workload],
+        durability_profile: None,
     };
     (cfg, gateway_key, cog_key, ver_keys, rt_key, cog_addr)
 }
@@ -1470,6 +1497,7 @@ async fn multiprocess_cross_repo_binaries_e2e() {
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: None,
         trusted_workloads: Vec::new(),
+        durability_profile: None,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -1824,6 +1852,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: None,
         trusted_workloads: Vec::new(),
+        durability_profile: None,
     };
     assert!(FederationCoordinator::try_new(bad_cfg.clone()).is_err());
     bad_cfg.quorum_k = 4;
@@ -1856,6 +1885,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: None,
         trusted_workloads: Vec::new(),
+        durability_profile: None,
     };
     let coordinator = Arc::new(FederationCoordinator::try_new(cfg).unwrap());
     let gate = test_gate();
@@ -2539,6 +2569,7 @@ async fn federated_work_hedges_slow_cognition_and_fans_out_quorum_over_warm_chan
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: None,
         trusted_workloads: Vec::new(),
+        durability_profile: None,
     };
     let coordinator = FederationCoordinator::try_new(cfg)
         .unwrap()
@@ -3440,6 +3471,7 @@ async fn federated_work_reaches_quorum_concurrently_despite_stalled_hub() {
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: None,
         trusted_workloads: Vec::new(),
+        durability_profile: None,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -3688,6 +3720,7 @@ async fn federated_work_reuses_mtls_channels_across_requests() {
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: None,
         trusted_workloads: Vec::new(),
+        durability_profile: None,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -4925,6 +4958,190 @@ async fn test_l9_commit_publishes_seam_s7_authority_and_cascades_revocation() {
     rpc_server.abort();
     let _ = std::fs::remove_file(&audit_path_ok);
     let _ = std::fs::remove_file(&audit_path_fail);
+}
+
+#[tokio::test]
+async fn test_seam_s7_not_published_when_containment_or_emergent_gate_rejects() {
+    use arkhe_lease_distributor::{keccak256_bytes, EvmJsonRpcSeamS7AuthorityPublisher};
+    use arkhe_runtime::{
+        emergent_aggregator::{EmergentPolicyBudget, FleetEmergentEffectAggregator},
+        federation::{EffectProfile, SeamS7EnvelopeConfig},
+    };
+    use axum::{extract::State, routing::post, Json, Router};
+
+    #[derive(Clone)]
+    struct MockSeamS7RpcState {
+        captured_calldata: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    async fn handle_rpc(
+        State(state): State<MockSeamS7RpcState>,
+        Json(req): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        let req_id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+        let data_hex = req["params"][0]["data"]
+            .as_str()
+            .expect("missing calldata in eth_sendTransaction");
+        let raw = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex))
+            .expect("valid hex calldata");
+        let idx = {
+            let mut guard = state.captured_calldata.lock().unwrap();
+            guard.push(raw);
+            guard.len()
+        };
+        Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": format!("0x{:064x}", idx)
+        }))
+    }
+
+    let rpc_state = MockSeamS7RpcState {
+        captured_calldata: Arc::new(Mutex::new(Vec::new())),
+    };
+    let rpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+    let rpc_router = Router::new()
+        .route("/", post(handle_rpc))
+        .with_state(rpc_state.clone());
+    let rpc_server = tokio::spawn(async move {
+        let _ = axum::serve(rpc_listener, rpc_router).await;
+    });
+    let rpc_url = format!("http://{rpc_addr}/");
+
+    let (cfg, gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+
+    let hw_profile = keccak256_bytes(b"arkhe-kvm-sgx-profile-l9-reject-v1");
+    let prereg_refutation_hash = keccak256_bytes(b"arkhe-prereg-refutation-l9-reject-v1");
+    let envelope_cfg = SeamS7EnvelopeConfig {
+        chain_id: 421_614,
+        max_latency_ms: 250,
+        hardware_profile_hash: hw_profile,
+        token_ttl_secs: 600,
+    };
+    let publisher = Arc::new(
+        EvmJsonRpcSeamS7AuthorityPublisher::new(
+            rpc_url,
+            "0x0000000000000000000000000000000000000057",
+            "0x00000000000000000000000000000000000000aa",
+        )
+        .expect("construir publicador SeamS7"),
+    );
+
+    // Orçamento emergente L10 menor que o perfil de risco da intenção para forçar rejeição em L10
+    // após a aprovação pelo ContainmentGate no segundo caso.
+    let tight_aggregator = Arc::new(FleetEmergentEffectAggregator::new(EmergentPolicyBudget {
+        max_risk_e6: 500_000,
+        max_resource_e6: 500_000,
+        max_blast_radius_bps: 2_000,
+        max_clock_skew: 64,
+    }));
+    let heavy_profile = EffectProfile {
+        risk_cost_e6: 900_000,
+        resource_delta_e6: 900_000,
+        blast_radius_bps: 3_500,
+    };
+
+    let coordinator = FederationCoordinator::try_new(cfg)
+        .unwrap()
+        .with_seam_s7_publisher(publisher)
+        .with_strict_seam_s7_publishing(true)
+        .with_seam_s7_envelope_config(envelope_cfg)
+        .with_seam_s7_prereg_refutation_hash(prereg_refutation_hash)
+        .with_emergent_aggregator(tight_aggregator)
+        .with_effect_profile(heavy_profile);
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+
+    // Caso (a): Intenção válida em L9 rejeitada pelo ContainmentGate (regressão de safety_e6).
+    let mut intent_containment = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_containment.request_identity = vec![0xE1; 32];
+    sign_work_intent(&mut intent_containment, &gateway_key);
+    let mut payload_containment = valid_telemetry_payload(&intent_containment);
+    payload_containment.next_safety_e6 = 700_000;
+    let telemetry_containment =
+        SignedHostTelemetryBundle::sign(payload_containment, &telemetry_sk).unwrap();
+
+    let containment_err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_containment,
+            &telemetry_containment,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("ContainmentGate deve rejeitar regressão de safety_e6");
+    assert!(
+        matches!(containment_err, FederationError::ContainmentRejected(_)),
+        "esperado ContainmentRejected, obtido: {containment_err:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        rpc_state.captured_calldata.lock().unwrap().is_empty(),
+        "Seam S7 NÃO pode publicar registerAuthorityTokenWithEnvelope quando ContainmentGate rejeita"
+    );
+    assert!(
+        coordinator
+            .active_seam_s7_authorities()
+            .expect("listar autoridades Seam S7 ativas")
+            .is_empty(),
+        "WalSeamS7AuthorityStore NÃO pode registrar autoridade ativa quando ContainmentGate rejeita"
+    );
+
+    // Caso (b): Intenção válida em L9 e ContainmentGate, mas rejeitada pelo EmergentEffectAggregator (estouro L10).
+    let mut intent_emergent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_emergent.request_identity = vec![0xE2; 32];
+    sign_work_intent(&mut intent_emergent, &gateway_key);
+    let telemetry_emergent = signed_host_telemetry(&intent_emergent, &telemetry_sk);
+
+    let emergent_err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_emergent,
+            &telemetry_emergent,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("EmergentEffectAggregator deve rejeitar estouro de orçamento emergente L10");
+    assert!(
+        matches!(
+            emergent_err,
+            FederationError::EmergentInvariantViolated { .. }
+        ),
+        "esperado EmergentInvariantViolated, obtido: {emergent_err:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        rpc_state.captured_calldata.lock().unwrap().is_empty(),
+        "Seam S7 NÃO pode publicar registerAuthorityTokenWithEnvelope quando EmergentEffectAggregator rejeita"
+    );
+    assert!(
+        coordinator
+            .active_seam_s7_authorities()
+            .expect("listar autoridades Seam S7 ativas")
+            .is_empty(),
+        "WalSeamS7AuthorityStore NÃO pode registrar autoridade ativa quando EmergentEffectAggregator rejeita"
+    );
+
+    rpc_server.abort();
 }
 
 #[tokio::test]
@@ -6783,10 +7000,10 @@ async fn cascade_revoke_seam_s7_fails_closed_when_authority_store_errors() {
 fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
     use arkhe_lease_distributor::{OnChainOperationalContext, OnChainOperationalEnvelope};
     use arkhe_runtime::federation::{
-        quarantine_operation_id_hex, EffectLedgerState, PublishedSeamS7Authority,
-        QuarantineLedgerEntry, QuarantineLedgerError, QuarantineOrderSnapshot,
-        SeamS7AuthorityStoreError, SeamS7AuthorityWalRecord, WalQuarantineLedgerStore,
-        WalSeamS7AuthorityStore,
+        quarantine_operation_id_hex, DurabilityProfile, EffectLedgerState,
+        PublishedSeamS7Authority, QuarantineLedgerEntry, QuarantineLedgerError,
+        QuarantineOrderSnapshot, SeamS7AuthorityStoreError, SeamS7AuthorityWalRecord,
+        WalQuarantineLedgerStore, WalSeamS7AuthorityStore,
     };
 
     let sample_authority = PublishedSeamS7Authority {
@@ -6825,9 +7042,12 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
         uuid::Uuid::new_v4()
     ));
     std::fs::write(&s7_path_1, format!("{s7_unknown_authority}\n")).unwrap();
-    let err_1 = WalSeamS7AuthorityStore::open(s7_path_1.clone())
-        .err()
-        .expect("campo desconhecido em authority deve falhar fechado no replay do WAL Seam S7");
+    let err_1 = WalSeamS7AuthorityStore::open_with_profile(
+        s7_path_1.clone(),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .err()
+    .expect("campo desconhecido em authority deve falhar fechado no replay do WAL Seam S7");
     assert!(
         matches!(err_1, SeamS7AuthorityStoreError::CorruptedWal(_)),
         "esperado CorruptedWal para authority com campo desconhecido, obtido: {err_1:?}"
@@ -6849,11 +7069,14 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
         uuid::Uuid::new_v4()
     ));
     std::fs::write(&s7_path_2, format!("{s7_unknown_envelope}\n")).unwrap();
-    let err_2 = WalSeamS7AuthorityStore::open(s7_path_2.clone())
-        .err()
-        .expect(
-            "campo desconhecido em authority.envelope deve falhar fechado no replay do WAL Seam S7",
-        );
+    let err_2 = WalSeamS7AuthorityStore::open_with_profile(
+        s7_path_2.clone(),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .err()
+    .expect(
+        "campo desconhecido em authority.envelope deve falhar fechado no replay do WAL Seam S7",
+    );
     assert!(
         matches!(err_2, SeamS7AuthorityStoreError::CorruptedWal(_)),
         "esperado CorruptedWal para authority.envelope com campo desconhecido, obtido: {err_2:?}"
@@ -6884,6 +7107,7 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
             signature_hex: "cc".repeat(64),
             ood_hold_state: 0,
         },
+        target_instance_id: None,
         receipt_digest: None,
         reason: None,
         updated_at_unix: 1_700_000_000,
@@ -6903,9 +7127,12 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
         uuid::Uuid::new_v4()
     ));
     std::fs::write(&q_path_1, format!("{q_unknown_entry}\n")).unwrap();
-    let q_err_1 = WalQuarantineLedgerStore::open(q_path_1.clone())
-        .err()
-        .expect("campo desconhecido em entry deve falhar fechado no replay do WAL de quarentena");
+    let q_err_1 = WalQuarantineLedgerStore::open_with_profile(
+        q_path_1.clone(),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .err()
+    .expect("campo desconhecido em entry deve falhar fechado no replay do WAL de quarentena");
     assert!(
         matches!(q_err_1, QuarantineLedgerError::CorruptedWal(_)),
         "esperado CorruptedWal para entry com campo desconhecido, obtido: {q_err_1:?}"
@@ -6927,11 +7154,12 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
         uuid::Uuid::new_v4()
     ));
     std::fs::write(&q_path_2, format!("{q_unknown_order}\n")).unwrap();
-    let q_err_2 = WalQuarantineLedgerStore::open(q_path_2.clone())
-        .err()
-        .expect(
-            "campo desconhecido em entry.order deve falhar fechado no replay do WAL de quarentena",
-        );
+    let q_err_2 = WalQuarantineLedgerStore::open_with_profile(
+        q_path_2.clone(),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .err()
+    .expect("campo desconhecido em entry.order deve falhar fechado no replay do WAL de quarentena");
     assert!(
         matches!(q_err_2, QuarantineLedgerError::CorruptedWal(_)),
         "esperado CorruptedWal para entry.order com campo desconhecido, obtido: {q_err_2:?}"
@@ -6954,4 +7182,783 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
         serde_json::from_value::<OnChainOperationalContext>(ctx_val).is_err(),
         "OnChainOperationalContext deve rejeitar campo desconhecido"
     );
+}
+
+#[tokio::test]
+async fn revoke_l9_authority_enforces_parallel_sla_budget_and_fails_closed_on_timeout() {
+    use arkhe_lease_distributor::{
+        DistributorError, OnChainAuthorityGrant, OnChainOperationalContext,
+        OnChainOperationalEnvelope, SeamS7AuthorityPublisher,
+    };
+    use arkhe_runtime::{
+        emergent_aggregator::NdjsonCorrelatedAuditSink,
+        federation::{
+            PublishedSeamS7Authority, DEFAULT_CASCADE_REVOCATION_SLA_MS,
+            PHYSICAL_CASCADE_REVOCATION_SLA_MS,
+        },
+    };
+    use std::time::Instant;
+
+    struct DelayedL9SeamS7Publisher {
+        default_delay: Duration,
+        slow_model_id: Option<[u8; 32]>,
+        slow_delay: Duration,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SeamS7AuthorityPublisher for DelayedL9SeamS7Publisher {
+        async fn register_authority_token_with_envelope(
+            &self,
+            _grant: &OnChainAuthorityGrant,
+            _envelope: &OnChainOperationalEnvelope,
+        ) -> Result<String, DistributorError> {
+            Ok("0xregister".into())
+        }
+
+        async fn enforce_seam_s7_with_envelope(
+            &self,
+            _proposal_hash: [u8; 32],
+            _model_id: [u8; 32],
+            _message_hash: [u8; 32],
+            _signer_key: [u8; 32],
+            _context: &OnChainOperationalContext,
+        ) -> Result<String, DistributorError> {
+            Ok("0xenforce".into())
+        }
+
+        async fn revoke_authority_token(
+            &self,
+            _proposal_hash: [u8; 32],
+            model_id: [u8; 32],
+            _message_hash: [u8; 32],
+            _signer_key: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let delay = if self.slow_model_id == Some(model_id) {
+                self.slow_delay
+            } else {
+                self.default_delay
+            };
+            tokio::time::sleep(delay).await;
+            Ok(format!("0x{:064x}", idx))
+        }
+    }
+
+    fn make_l9_published_authority(proposal_hash: [u8; 32], seed: u8) -> PublishedSeamS7Authority {
+        PublishedSeamS7Authority {
+            token_id: format!("tok-l9-sla-{}-{seed}", hex::encode(&proposal_hash[..4])),
+            proposal_hash,
+            model_id: [seed.wrapping_add(10); 32],
+            message_hash: [seed.wrapping_add(20); 32],
+            signer_key: [seed.wrapping_add(30); 32],
+            commit_certificate_digest: [seed.wrapping_add(40); 32],
+            expires_at: 1_900_000_000,
+            prereg_refutation_hash: [0xAB; 32],
+            envelope: OnChainOperationalEnvelope {
+                chain_id: 421_614,
+                max_latency_ms: 250,
+                hardware_profile_hash: [0xCD; 32],
+                model_id: [seed.wrapping_add(10); 32],
+            },
+            tx_hash: format!("0xpub{seed:02x}"),
+        }
+    }
+
+    let (base_cfg, _gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+
+    // 1. Fan-out paralelo para múltiplos tokens com o mesmo proposal_hash:
+    //    4 tokens com 80 ms cada devem concluir em < 150 ms (sequencial levaria >= 320 ms).
+    let target_proposal_ok = [0x77; 32];
+    let unrelated_proposal = [0x99; 32];
+    let audit_path_ok = std::env::temp_dir().join(format!(
+        "arkhe-l9-revoke-parallel-sla-ok-{}-{}.ndjson",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::remove_file(&audit_path_ok);
+
+    let mut cfg_ok = base_cfg.clone();
+    cfg_ok.correlated_audit_path = Some(audit_path_ok.clone());
+    assert_eq!(
+        cfg_ok.cascade_revocation_sla_ms,
+        DEFAULT_CASCADE_REVOCATION_SLA_MS
+    );
+
+    let parallel_calls = Arc::new(AtomicUsize::new(0));
+    let parallel_publisher = Arc::new(DelayedL9SeamS7Publisher {
+        default_delay: Duration::from_millis(80),
+        slow_model_id: None,
+        slow_delay: Duration::ZERO,
+        calls: parallel_calls.clone(),
+    });
+    let audit_sink_ok = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path_ok.clone()).unwrap());
+    let coord_ok = FederationCoordinator::try_new(cfg_ok)
+        .unwrap()
+        .with_audit_sink(audit_sink_ok)
+        .with_seam_s7_publisher(parallel_publisher)
+        .with_strict_seam_s7_publishing(true);
+
+    for seed in 1u8..=4 {
+        coord_ok
+            .seam_s7_authority_store()
+            .record_published(make_l9_published_authority(target_proposal_ok, seed))
+            .expect("persistir token L9 ativo no WAL");
+    }
+    coord_ok
+        .seam_s7_authority_store()
+        .record_published(make_l9_published_authority(unrelated_proposal, 99))
+        .expect("persistir token L9 de outra proposta no WAL");
+
+    let started = Instant::now();
+    let revoked_txs = coord_ok
+        .revoke_l9_authority(target_proposal_ok, "l9_parallel_sla_benchmark")
+        .await
+        .expect("4 revogações L9 concorrentes de 80 ms devem concluir dentro do SLA de 500 ms");
+    let wall_elapsed = started.elapsed();
+
+    assert_eq!(revoked_txs.len(), 4);
+    assert_eq!(parallel_calls.load(Ordering::SeqCst), 4);
+    assert!(
+        wall_elapsed < Duration::from_millis(150),
+        "esperado fan-out paralelo em < 150 ms (sequencial levaria >= 320 ms), levou {:?}",
+        wall_elapsed
+    );
+    assert_eq!(
+        coord_ok.cascade_revocation_latency_snapshot().sample_count,
+        1,
+        "revoke_l9_authority() deve registrar amostra de latência no snapshot de SLA"
+    );
+    let remaining_after_ok = coord_ok
+        .active_seam_s7_authorities()
+        .expect("listar autoridades Seam S7 ativas");
+    assert_eq!(remaining_after_ok.len(), 1);
+    assert_eq!(remaining_after_ok[0].proposal_hash, unrelated_proposal);
+
+    let audit_ok_contents = std::fs::read_to_string(&audit_path_ok).unwrap();
+    assert!(audit_ok_contents.contains("seam_s7_l9_revocation"));
+
+    // 2. Fail-closed em estouro de SLA físico (100 ms) para revoke_l9_authority():
+    //    um publisher lento (250 ms) estoura o orçamento de SLA, retorna
+    //    SeamS7RevocationSlaExceeded dentro do orçamento, preserva o token lento ativo no WAL
+    //    e registra auditoria correlacionada.
+    let target_proposal_timeout = [0x88; 32];
+    let audit_path_timeout = std::env::temp_dir().join(format!(
+        "arkhe-l9-revoke-parallel-sla-timeout-{}-{}.ndjson",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::remove_file(&audit_path_timeout);
+
+    let mut cfg_timeout = base_cfg;
+    cfg_timeout.correlated_audit_path = Some(audit_path_timeout.clone());
+    let timeout_calls = Arc::new(AtomicUsize::new(0));
+    let slow_model_id = [4u8.wrapping_add(10); 32];
+    let timeout_publisher = Arc::new(DelayedL9SeamS7Publisher {
+        default_delay: Duration::from_millis(20),
+        slow_model_id: Some(slow_model_id),
+        slow_delay: Duration::from_millis(250),
+        calls: timeout_calls.clone(),
+    });
+    let audit_sink_timeout =
+        Arc::new(NdjsonCorrelatedAuditSink::open(audit_path_timeout.clone()).unwrap());
+    let coord_timeout = FederationCoordinator::try_new(cfg_timeout)
+        .unwrap()
+        .with_audit_sink(audit_sink_timeout)
+        .with_seam_s7_publisher(timeout_publisher)
+        .with_strict_seam_s7_publishing(true)
+        .with_cascade_revocation_sla_ms(PHYSICAL_CASCADE_REVOCATION_SLA_MS);
+
+    for seed in 1u8..=4 {
+        coord_timeout
+            .seam_s7_authority_store()
+            .record_published(make_l9_published_authority(target_proposal_timeout, seed))
+            .expect("persistir token L9 ativo no WAL para teste de timeout");
+    }
+
+    let timeout_started = Instant::now();
+    let timeout_err = coord_timeout
+        .revoke_l9_authority(target_proposal_timeout, "l9_physical_sla_budget_exceeded")
+        .await
+        .expect_err("revoke_l9_authority() excedendo SLA físico de 100 ms deve falhar fechado");
+    let timeout_wall = timeout_started.elapsed();
+
+    assert!(
+        timeout_wall < Duration::from_millis(220),
+        "revoke_l9_authority() deve abortar dentro do orçamento de SLA (100 ms + margem), levou {:?}",
+        timeout_wall
+    );
+    match &timeout_err {
+        FederationError::SeamS7RevocationSlaExceeded {
+            sla_ms,
+            revoked_count,
+            total_tokens,
+            ..
+        } => {
+            assert_eq!(*sla_ms, PHYSICAL_CASCADE_REVOCATION_SLA_MS);
+            assert_eq!(*total_tokens, 4);
+            assert!(
+                *revoked_count < 4,
+                "token expirado por SLA não deve ser contabilizado como revogado"
+            );
+        }
+        other => panic!("esperado SeamS7RevocationSlaExceeded, obtido: {other:?}"),
+    }
+    assert_eq!(timeout_err.error_code(), "SEAM_S7_REVOCATION_SLA_EXCEEDED");
+
+    let remaining_active = coord_timeout
+        .active_seam_s7_authorities()
+        .expect("listar autoridades Seam S7 ativas");
+    assert!(
+        remaining_active.iter().any(|t| t.model_id == slow_model_id),
+        "token lento que estourou o SLA deve permanecer ativo no WAL para retentativa fail-closed"
+    );
+
+    let audit_timeout_contents = std::fs::read_to_string(&audit_path_timeout).unwrap();
+    assert!(audit_timeout_contents.contains("seam_s7_l9_revocation"));
+    assert!(audit_timeout_contents.contains("SEAM_S7_REVOCATION_SLA_EXCEEDED"));
+
+    let _ = std::fs::remove_file(&audit_path_ok);
+    let _ = std::fs::remove_file(
+        arkhe_runtime::federation::derive_seam_s7_authority_wal_path(&audit_path_ok),
+    );
+    let _ = std::fs::remove_file(&audit_path_timeout);
+    let _ = std::fs::remove_file(
+        arkhe_runtime::federation::derive_seam_s7_authority_wal_path(&audit_path_timeout),
+    );
+}
+
+#[tokio::test]
+async fn report_fleet_ood_shift_fails_closed_locally_when_policy_id_missing_or_zero() {
+    use arkhe_runtime::{
+        emergent_aggregator::NdjsonCorrelatedAuditSink,
+        evm_governance_hub::{EvmHubError, FleetOodDemotionReporter},
+    };
+
+    struct PermissiveFleetOodReporter {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl FleetOodDemotionReporter for PermissiveFleetOodReporter {
+        async fn report_fleet_ood_shift(
+            &self,
+            _policy_id: [u8; 32],
+            _instance_id: [u8; 32],
+            _ood_evidence_digest: [u8; 32],
+            _epoch: u64,
+        ) -> Result<String, EvmHubError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok("0xpermissive".into())
+        }
+
+        async fn get_policy_stage(&self, _policy_id: [u8; 32]) -> Result<u8, EvmHubError> {
+            Ok(0)
+        }
+    }
+
+    let (base_cfg, _gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+    let audit_path = std::env::temp_dir().join(format!(
+        "arkhe-fleet-ood-missing-policy-{}-{}.ndjson",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::remove_file(&audit_path);
+
+    let mut cfg = base_cfg;
+    cfg.correlated_audit_path = Some(audit_path.clone());
+    let audit_sink = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path.clone()).unwrap());
+
+    // 1. Sem with_fleet_ood_policy_id() (None) -> deve falhar fechado localmente sem chamar o reporter.
+    let calls_missing = Arc::new(AtomicUsize::new(0));
+    let coord_missing = FederationCoordinator::try_new(cfg.clone())
+        .unwrap()
+        .with_audit_sink(audit_sink.clone())
+        .with_fleet_ood_reporter(Arc::new(PermissiveFleetOodReporter {
+            calls: calls_missing.clone(),
+        }));
+
+    let err_missing = coord_missing
+        .report_fleet_ood_shift_if_configured("corr-ood-policy-missing", [0xAA; 32], 1)
+        .await
+        .expect_err("fleet_ood_policy_id ausente deve falhar fechado localmente");
+    match &err_missing {
+        FederationError::FleetOodReportFailed { reason } => {
+            assert!(
+                reason.contains("FAIL_CLOSED") && reason.contains("fleet_ood_policy_id"),
+                "motivo inesperado para policy_id ausente: {reason}"
+            );
+        }
+        other => panic!("esperado FleetOodReportFailed, obtido: {other:?}"),
+    }
+    assert_eq!(err_missing.error_code(), "FLEET_OOD_REPORT_FAILED");
+    assert_eq!(
+        calls_missing.load(Ordering::SeqCst),
+        0,
+        "reporter não pode ser invocado quando fleet_ood_policy_id é None"
+    );
+
+    // 2. Com with_fleet_ood_policy_id([0u8; 32]) -> deve falhar fechado localmente sem chamar o reporter.
+    let calls_zero = Arc::new(AtomicUsize::new(0));
+    let coord_zero = FederationCoordinator::try_new(cfg)
+        .unwrap()
+        .with_audit_sink(audit_sink)
+        .with_fleet_ood_reporter(Arc::new(PermissiveFleetOodReporter {
+            calls: calls_zero.clone(),
+        }))
+        .with_fleet_ood_policy_id([0u8; 32]);
+
+    let err_zero = coord_zero
+        .report_fleet_ood_shift_if_configured("corr-ood-policy-zero", [0xBB; 32], 2)
+        .await
+        .expect_err("fleet_ood_policy_id nulo ([0u8; 32]) deve falhar fechado localmente");
+    match &err_zero {
+        FederationError::FleetOodReportFailed { reason } => {
+            assert!(
+                reason.contains("FAIL_CLOSED") && reason.contains("fleet_ood_policy_id"),
+                "motivo inesperado para policy_id nulo: {reason}"
+            );
+        }
+        other => panic!("esperado FleetOodReportFailed, obtido: {other:?}"),
+    }
+    assert_eq!(err_zero.error_code(), "FLEET_OOD_REPORT_FAILED");
+    assert_eq!(
+        calls_zero.load(Ordering::SeqCst),
+        0,
+        "reporter não pode ser invocado quando fleet_ood_policy_id é [0u8; 32]"
+    );
+
+    let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(audit_contents.contains("fleet_ood_demotion_report"));
+    assert!(audit_contents.contains("corr-ood-policy-missing"));
+    assert!(audit_contents.contains("corr-ood-policy-zero"));
+    assert!(audit_contents.contains("FLEET_OOD_REPORT_FAILED"));
+
+    let _ = std::fs::remove_file(&audit_path);
+    let _ = std::fs::remove_file(
+        arkhe_runtime::federation::derive_seam_s7_authority_wal_path(&audit_path),
+    );
+    let _ = std::fs::remove_file(arkhe_runtime::federation::derive_quarantine_ledger_path(
+        &audit_path,
+    ));
+}
+
+#[tokio::test]
+async fn federation_release_software_enforces_strict_inv_arkhe_17_across_proto_boundary() {
+    let (cfg, gateway_key, _, _, _, _) = spawn_mesh(false, false).await;
+    let coordinator = FederationCoordinator::try_new(cfg).unwrap();
+
+    let plane = Arc::new(NominalSafetyPlane::new());
+    let cap_gate = arkhe_kernel::CapabilityGate {
+        capabilities: vec![arkhe_kernel::Capability {
+            principal: "operator@arkhe".into(),
+            action: "ReleaseSoftware".into(),
+            scope: "fed-policy-v1".into(),
+            expires_at: u64::MAX,
+        }],
+    };
+    let gate = ContainmentGate::with_capability_gate(AllowAllPolicy, cap_gate, EStopState::Nominal)
+        .with_constitutional_enforcer(arkhe_kernel::strict_constitutional_enforcer())
+        .with_safety_plane_client(plane.clone())
+        .with_capability_checker(plane);
+
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+
+    // 1. Intenção federada `ReleaseSoftware` SEM `phi_c`/`declared_effect` deve falhar fechado
+    //    em `INV-ARKHE-17: Inconclusive` sem despachar execução.
+    let mut missing_intent = WorkIntent {
+        protocol_version: PROTOCOL_VERSION.into(),
+        requested_by: "operator@arkhe".into(),
+        intent_type: "ReleaseSoftware".into(),
+        target_digest: vec![0x41; 32],
+        parameters_digest: vec![0x42; 32],
+        context_refs: vec![],
+        request_identity: vec![0x43; 32],
+        claimed_created_at: 1_735_000_100,
+        prompt: "Release software sem sinais constitucionais.".into(),
+        canonical_digest: vec![],
+        signer_public_key: vec![],
+        signature: vec![],
+        logical_clock: Some(LogicalClock {
+            lamport: 1,
+            vector: vec![VectorClockEntry {
+                node_id: "gateway".into(),
+                counter: 1,
+            }],
+        }),
+        phi_c: None,
+        declared_effect: None,
+    };
+    sign_work_intent(&mut missing_intent, &gateway_key);
+    let missing_telemetry = signed_host_telemetry(&missing_intent, &telemetry_sk);
+    let missing_err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            missing_intent,
+            &missing_telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("ReleaseSoftware sem sinais constitucionais deve falhar fechado");
+    match &missing_err {
+        FederationError::ContainmentRejected(reason) => {
+            assert!(
+                reason.contains("INV-ARKHE-17") && reason.contains("Inconclusive"),
+                "esperada rejeição INV-ARKHE-17: Inconclusive, obtido: {reason}"
+            );
+        }
+        other => panic!("esperado FederationError::ContainmentRejected, obtido: {other:?}"),
+    }
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Intenção federada `ReleaseSoftware` COM `phi_c=0.85` e `declared_effect="prepare_release"`
+    //    deve propagar os sinais pela fronteira protobuf e passar no gate constitucional estrito
+    //    (jamais rejeitado por `INV-ARKHE-17`; alcança a barreira ortogonal de evidência admitida
+    //    exigida pelo kernel para intenções protegidas).
+    let mut valid_intent = WorkIntent {
+        protocol_version: PROTOCOL_VERSION.into(),
+        requested_by: "operator@arkhe".into(),
+        intent_type: "ReleaseSoftware".into(),
+        target_digest: vec![0x41; 32],
+        parameters_digest: vec![0x42; 32],
+        context_refs: vec![],
+        request_identity: vec![0x44; 32],
+        claimed_created_at: 1_735_000_101,
+        prompt: "Release software com sinais constitucionais válidos.".into(),
+        canonical_digest: vec![],
+        signer_public_key: vec![],
+        signature: vec![],
+        logical_clock: Some(LogicalClock {
+            lamport: 2,
+            vector: vec![VectorClockEntry {
+                node_id: "gateway".into(),
+                counter: 2,
+            }],
+        }),
+        phi_c: Some(0.85),
+        declared_effect: Some("prepare_release".into()),
+    };
+    sign_work_intent(&mut valid_intent, &gateway_key);
+    let valid_telemetry = signed_host_telemetry(&valid_intent, &telemetry_sk);
+    let valid_res = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            valid_intent,
+            &valid_telemetry,
+            &telemetry_vk,
+        )
+        .await;
+    match valid_res {
+        Ok(outcome) => {
+            assert_eq!(outcome.bundle.receipt.status, "EXECUTED");
+            assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+        }
+        Err(FederationError::ContainmentRejected(reason)) => {
+            assert!(
+                !reason.contains("INV-ARKHE-17"),
+                "ReleaseSoftware com phi_c=0.85 e declared_effect=prepare_release não pode falhar em INV-ARKHE-17: {reason}"
+            );
+            assert!(
+                reason.contains("integration requires admitted evidence lookup"),
+                "após passar em INV-ARKHE-17, única rejeição esperada para intenção protegida é admitted evidence lookup, obtido: {reason}"
+            );
+        }
+        Err(other) => {
+            panic!("erro inesperado após aprovação constitucional em INV-ARKHE-17: {other:?}")
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_correlated_audit_and_emergent_effects_preserve_blake3_chain_and_resume_state() {
+    use arkhe_runtime::emergent_aggregator::verify_correlated_audit_log;
+    use std::collections::HashMap;
+    use tokio::task::JoinSet;
+
+    let (mut cfg, gateway_key, _cog_key, _ver_keys, rt_key, _) = spawn_mesh(false, false).await;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-concurrent-audit-chain-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let audit_path = tmp_dir.join("correlated-audit.ndjson");
+    cfg.correlated_audit_path = Some(audit_path.clone());
+
+    let coordinator = FederationCoordinator::try_new_production(cfg.clone(), None)
+        .expect("try_new_production inicial deve abrir NdjsonCorrelatedAuditSink");
+
+    let gate = Arc::new(test_gate());
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let policy = Arc::new(PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    });
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+
+    // Dispara 16 chamadas concorrentes misturando 8 `execute_federated_work` válidas (exercendo
+    // Layer 4.5 `emergent_aggregator` + `emit_correlated_audit`) e 8 `execute_federated_work`
+    // rejeitadas por versão de protocolo (exercendo `record_block` -> `emit_correlated_audit`)
+    // sobre o mesmo `Arc<FederationCoordinator>`.
+    let mut join_set: JoinSet<Result<(), String>> = JoinSet::new();
+    for idx in 0..16u8 {
+        let coord = Arc::clone(&coordinator);
+        let gate = Arc::clone(&gate);
+        let store = Arc::clone(&store);
+        let exec_calls = Arc::clone(&exec_calls);
+        let policy = Arc::clone(&policy);
+        if idx % 2 == 0 {
+            let mut intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+            intent.request_identity = vec![idx.wrapping_add(10); 32];
+            sign_work_intent(&mut intent, &gateway_key);
+            let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
+            join_set.spawn(async move {
+                let executor = CountingExecutor { calls: exec_calls };
+                coord
+                    .execute_federated_work(
+                        gate.as_ref(),
+                        store.as_ref(),
+                        &executor,
+                        policy.as_ref(),
+                        intent,
+                        &telemetry,
+                        &telemetry_vk,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("execute_federated_work[{idx}] falhou: {e}"))
+            });
+        } else {
+            let mut bad_intent = signed_intent(&gateway_key, "arkhe-fed/v0-invalid");
+            bad_intent.request_identity = vec![idx.wrapping_add(100); 32];
+            sign_work_intent(&mut bad_intent, &gateway_key);
+            let telemetry = signed_host_telemetry(&bad_intent, &telemetry_sk);
+            join_set.spawn(async move {
+                let executor = CountingExecutor { calls: exec_calls };
+                match coord
+                    .execute_federated_work(
+                        gate.as_ref(),
+                        store.as_ref(),
+                        &executor,
+                        policy.as_ref(),
+                        bad_intent,
+                        &telemetry,
+                        &telemetry_vk,
+                    )
+                    .await
+                {
+                    Err(FederationError::ProtocolVersionMismatch { .. }) => Ok(()),
+                    other => Err(format!(
+                        "esperado ProtocolVersionMismatch em blocked[{idx}], obtido: {other:?}"
+                    )),
+                }
+            });
+        }
+    }
+
+    let mut completed = 0usize;
+    while let Some(res) = join_set.join_next().await {
+        let outcome = res.expect("tarefa concorrente não deve dar panic");
+        outcome
+            .expect("todas as 16 chamadas concorrentes devem concluir sem falha de cadeia/clock");
+        completed += 1;
+    }
+    assert_eq!(completed, 16);
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 8);
+
+    // 1. Validação offline da cadeia BLAKE3 + assinaturas Ed25519 + monotonicidade estrita.
+    let mut trusted_keys = HashMap::new();
+    trusted_keys.insert(cfg.instance_id.clone(), rt_key.verifying_key());
+    let verified = verify_correlated_audit_log(&audit_path, &trusted_keys)
+        .expect("cadeia BLAKE3 no NDJSON deve permanecer íntegra sob 16 chamadas concorrentes");
+    assert_eq!(
+        verified.len(),
+        16,
+        "todas as 16 operações concorrentes devem emitir 1 registro de auditoria correlacionada"
+    );
+    for pair in verified.windows(2) {
+        assert!(
+            pair[1].logical_clock > pair[0].logical_clock,
+            "logical_clock no NDJSON deve ser estritamente monotônico: {} -> {}",
+            pair[0].logical_clock,
+            pair[1].logical_clock
+        );
+    }
+
+    // 2. Recriação via `try_new_production()` (`resume_chain_state`) após restart deve suceder
+    //    e continuar a cadeia a partir do último `(logical_clock, last_audit_hash)`.
+    drop(coordinator);
+    let resumed = FederationCoordinator::try_new_production(cfg.clone(), None)
+        .expect("try_new_production deve retomar estado da cadeia íntegra via resume_chain_state");
+    let mut post_restart_intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    post_restart_intent.request_identity = vec![0xEE; 32];
+    sign_work_intent(&mut post_restart_intent, &gateway_key);
+    let post_restart_telemetry = signed_host_telemetry(&post_restart_intent, &telemetry_sk);
+    let post_executor = CountingExecutor {
+        calls: Arc::clone(&exec_calls),
+    };
+    resumed
+        .execute_federated_work(
+            gate.as_ref(),
+            store.as_ref(),
+            &post_executor,
+            policy.as_ref(),
+            post_restart_intent,
+            &post_restart_telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect("emissão pós-restart deve suceder");
+    drop(resumed);
+
+    let verified_after_restart = verify_correlated_audit_log(&audit_path, &trusted_keys)
+        .expect("cadeia BLAKE3 deve permanecer íntegra após restart e nova emissão");
+    assert_eq!(verified_after_restart.len(), 17);
+    assert_eq!(
+        verified_after_restart.last().unwrap().logical_clock,
+        verified.last().unwrap().logical_clock + 1
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn correlated_audit_sink_io_failure_does_not_advance_clock_or_hash() {
+    use arkhe_runtime::emergent_aggregator::{
+        verify_correlated_audit_log, CorrelatedAuditSink, NdjsonCorrelatedAuditSink,
+    };
+    use std::collections::HashMap;
+
+    let (mut cfg, gateway_key, _cog_key, _ver_keys, rt_key, _) = spawn_mesh(false, false).await;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-audit-io-failure-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let audit_path = tmp_dir.join("correlated-audit.ndjson");
+    cfg.correlated_audit_path = Some(audit_path.clone());
+
+    let sink = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path.clone()).unwrap());
+    let coordinator = FederationCoordinator::try_new(cfg.clone())
+        .unwrap()
+        .with_audit_sink(Arc::clone(&sink) as Arc<dyn CorrelatedAuditSink>);
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+
+    // 1. Primeiro registro bem-sucedido (logical_clock = 1).
+    let mut intent1 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent1.request_identity = vec![0x11; 32];
+    sign_work_intent(&mut intent1, &gateway_key);
+    let tel1 = signed_host_telemetry(&intent1, &telemetry_sk);
+    coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent1,
+            &tel1,
+            &telemetry_vk,
+        )
+        .await
+        .expect("primeiro registro deve persistir com sucesso");
+
+    // 2. Injeta falha de I/O no sink; a tentativa seguinte deve falhar fechado sem avançar clock nem hash.
+    sink.set_unavailable(true);
+    let mut intent2 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent2.request_identity = vec![0x22; 32];
+    sign_work_intent(&mut intent2, &gateway_key);
+    let tel2 = signed_host_telemetry(&intent2, &telemetry_sk);
+    let io_err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent2,
+            &tel2,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("sink indisponível deve falhar fechado em AuditSinkFailed");
+    assert!(
+        matches!(io_err, FederationError::AuditSinkFailed(_)),
+        "esperado FederationError::AuditSinkFailed, obtido: {io_err:?}"
+    );
+
+    // 3. Restaura disponibilidade do sink; o próximo registro deve continuar em logical_clock = 2
+    //    com prev_hash igual ao canonical_digest do registro 1.
+    sink.set_unavailable(false);
+    let mut intent3 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent3.request_identity = vec![0x33; 32];
+    sign_work_intent(&mut intent3, &gateway_key);
+    let tel3 = signed_host_telemetry(&intent3, &telemetry_sk);
+    coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent3,
+            &tel3,
+            &telemetry_vk,
+        )
+        .await
+        .expect("registro após recuperação do sink deve persistir com sucesso");
+
+    drop(coordinator);
+    drop(sink);
+
+    let mut trusted_keys = HashMap::new();
+    trusted_keys.insert(cfg.instance_id.clone(), rt_key.verifying_key());
+    let verified = verify_correlated_audit_log(&audit_path, &trusted_keys)
+        .expect("cadeia BLAKE3 deve permanecer íntegra após falha transitória de I/O");
+    assert_eq!(verified.len(), 2);
+    assert_eq!(verified[0].logical_clock, 1);
+    assert_eq!(
+        verified[1].logical_clock, 2,
+        "falha de I/O no sink não pode avançar logical_clock (esperado 2, obtido {})",
+        verified[1].logical_clock
+    );
+    assert_eq!(verified[1].prev_hash, verified[0].canonical_digest);
+
+    // Restart via try_new_production também deve validar e retomar com sucesso.
+    let _resumed = FederationCoordinator::try_new_production(cfg, None)
+        .expect("resume_chain_state deve aceitar log após recuperação de falha de I/O");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

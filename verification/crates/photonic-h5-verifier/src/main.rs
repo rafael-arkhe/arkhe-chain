@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 const PHOTONIC_H5_BUNDLE_SCHEMA: &str = "arkhe-photonic-h5-bundle/v1";
@@ -32,13 +32,17 @@ const REJECTION_UNTRUSTED_SIGNER_PUBKEY: &str = "UNTRUSTED_SIGNER_PUBKEY";
 const REJECTION_FRESHNESS_EXPIRED: &str = "FRESHNESS_EXPIRED";
 const REJECTION_IETF_PROFILE_NOT_ALLOWED: &str = "IETF_PROFILE_NOT_ALLOWED";
 const REJECTION_TIMESTAMP_INCOHERENT: &str = "TIMESTAMP_INCOHERENT";
+const REJECTION_INPUT_TOO_LARGE: &str = "INPUT_TOO_LARGE";
+
+const MAX_H5_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TRUSTED_PUBKEY_FILE_BYTES: u64 = 4096;
 
 const RING6_PHOTONIC_ESCALATION_PATH: &str = "L4 -> RING 6 (R1-R9)";
 const V1_H5_RECONCILIATION_ROUTE: &str = "FS -> R6 -> H5 + L5 + V1";
 const V1_FINALITY_KIND: &str = "photonic.finality.v1_h5";
 
-const IETF_204_MIN_WAVELENGTH_NM: u64 = 1260;
-const IETF_204_MAX_WAVELENGTH_NM: u64 = 1625;
+const IETF_204_WAVELENGTH_MIN_NM: u64 = 1260;
+const IETF_204_WAVELENGTH_MAX_NM: u64 = 1625;
 const GNMI_MAX_CADENCE_MS: u64 = 100;
 const GNMI_MAX_AGE_NS: u64 = 100_000_000;
 const MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS: u64 = 5_000_000_000;
@@ -780,98 +784,267 @@ fn bundle_unsigned_cbor_bytes(root: &Map<String, Value>) -> Result<Vec<u8>, Stri
 }
 
 // ---------------------------------------------------------------------------
-// Pré-condições semânticas por perfil IETF e coerência temporal (contrato puro)
+// Contrato de validação fechada: perfis IETF-204/205 e coerência temporal
 // ---------------------------------------------------------------------------
 
+/// Conjunto fechado de timestamps em nanossegundos extraídos de um `PhotonicH5BundleV1`
+/// para validação de coerência temporal *fail-closed*.
+#[derive(Debug, Clone, Copy)]
+struct BundleTimestamps {
+    freshness_ns: Option<u64>,
+    sampled_at_ns: Option<u64>,
+    observed_at_now_ns: Option<u64>,
+    issued_at_ns: Option<u64>,
+    captured_at_ns: Option<u64>,
+}
+
+/// Valida de forma fechada as pré-condições de perfil IETF (`IETF-204`, `IETF-205` e
+/// `Optical-Lane-Activation`), em paridade estrita com `ContainmentGate`.
 fn validate_ietf_profile_preconditions(
     profile: &str,
     act_type: &str,
-    wavelength_nm: u64,
+    wavelength_nm: Option<u64>,
     lane_id: &str,
-) -> Result<(), String> {
+    rejection_codes: &mut Vec<String>,
+    errors: &mut Vec<String>,
+    checks_passed: &mut Vec<String>,
+) {
+    let Some(wl) = wavelength_nm.filter(|&v| v > 0 && v <= u32::MAX as u64) else {
+        errors.push("FAIL_CLOSED: descriptor.wavelength_nm deve ser inteiro positivo".to_string());
+        return;
+    };
+
     match profile {
         "IETF-204" => {
-            if !(IETF_204_MIN_WAVELENGTH_NM..=IETF_204_MAX_WAVELENGTH_NM).contains(&wavelength_nm)
-                || !matches!(
-                    act_type,
-                    "ACTIVATE_OPTICAL_LINK" | "RECONFIGURE_OPTICAL_ROUTE"
-                )
-            {
-                return Err(format!(
-                    "perfil IETF-204 exige wavelength_nm em {IETF_204_MIN_WAVELENGTH_NM}..={IETF_204_MAX_WAVELENGTH_NM} nm e ato ACTIVATE_OPTICAL_LINK/RECONFIGURE_OPTICAL_ROUTE (recebido {wavelength_nm} nm, '{act_type}')"
-                ));
+            let in_band = (IETF_204_WAVELENGTH_MIN_NM..=IETF_204_WAVELENGTH_MAX_NM).contains(&wl);
+            let valid_act = matches!(
+                act_type,
+                "ACTIVATE_OPTICAL_LINK" | "RECONFIGURE_OPTICAL_ROUTE"
+            );
+            if !in_band || !valid_act {
+                push_rejection(
+                    rejection_codes,
+                    errors,
+                    REJECTION_IETF_PROFILE_NOT_ALLOWED,
+                    &format!(
+                        "perfil IETF-204 exige wavelength_nm em {IETF_204_WAVELENGTH_MIN_NM}..={IETF_204_WAVELENGTH_MAX_NM} nm e ato de rota/link (recebido {wl} nm, {act_type})"
+                    ),
+                );
+                return;
             }
-            Ok(())
         }
         "IETF-205" => {
-            if wavelength_nm == 0 || wavelength_nm > u32::MAX as u64 {
-                return Err(format!(
-                    "perfil IETF-205 exige wavelength_nm positivo em 1..={} nm (recebido {wavelength_nm} nm)",
-                    u32::MAX
-                ));
-            }
             if !matches!(
                 act_type,
                 "ACTIVATE_OPTICAL_LINK" | "RECONFIGURE_OPTICAL_ROUTE"
             ) {
-                return Err(format!(
-                    "perfil IETF-205 exige ato ativo ACTIVATE_OPTICAL_LINK/RECONFIGURE_OPTICAL_ROUTE (recebido '{act_type}')"
-                ));
+                push_rejection(
+                    rejection_codes,
+                    errors,
+                    REJECTION_IETF_PROFILE_NOT_ALLOWED,
+                    &format!(
+                        "perfil IETF-205 exige ato ativo de egresso tensorial (recebido {act_type})"
+                    ),
+                );
+                return;
             }
-            Ok(())
         }
         "Optical-Lane-Activation" => {
-            if wavelength_nm == 0 || wavelength_nm > u32::MAX as u64 {
-                return Err(format!(
-                    "perfil Optical-Lane-Activation exige wavelength_nm positivo em 1..={} nm (recebido {wavelength_nm} nm)",
-                    u32::MAX
-                ));
-            }
             if lane_id.trim().is_empty() || act_type != "ACTIVATE_OPTICAL_LINK" {
-                return Err(format!(
-                    "perfil Optical-Lane-Activation exige lane_id válido e ato ACTIVATE_OPTICAL_LINK (recebido '{act_type}')"
-                ));
+                push_rejection(
+                    rejection_codes,
+                    errors,
+                    REJECTION_IETF_PROFILE_NOT_ALLOWED,
+                    &format!(
+                        "perfil Optical-Lane-Activation exige lane_id válido e ato ACTIVATE_OPTICAL_LINK (recebido {act_type})"
+                    ),
+                );
+                return;
             }
-            Ok(())
         }
-        _ => Err(format!(
-            "perfil IETF desconhecido ou não autorizado '{profile}'"
-        )),
+        other => {
+            push_rejection(
+                rejection_codes,
+                errors,
+                REJECTION_IETF_PROFILE_NOT_ALLOWED,
+                &format!("perfil IETF '{other}' fora da allowlist canônica"),
+            );
+            return;
+        }
     }
+
+    checks_passed.push("ietf_profile_preconditions".to_string());
 }
 
+/// Valida de forma fechada a coerência temporal entre `descriptor.freshness_ns`,
+/// `gnmi_evidence.sampled_at_ns`, `gnmi_evidence.observed_at_now_ns`,
+/// `finality_receipt.issued_at_ns` e `io_fingerprint.captured_at_ns`.
 fn validate_temporal_coherence(
-    freshness_ns: u64,
-    sampled_at_ns: u64,
-    observed_at_now_ns: u64,
-    issued_at_ns: u64,
-    captured_at_ns: u64,
+    timestamps: BundleTimestamps,
     max_freshness_window_ns: u64,
-) -> Result<(), String> {
-    let upper_bound_ns = observed_at_now_ns.saturating_add(GNMI_MAX_AGE_NS);
+    rejection_codes: &mut Vec<String>,
+    errors: &mut Vec<String>,
+    checks_passed: &mut Vec<String>,
+) {
+    let initial_errors = errors.len();
 
-    if issued_at_ns == 0
-        || issued_at_ns < freshness_ns
-        || issued_at_ns > upper_bound_ns
-        || issued_at_ns.abs_diff(observed_at_now_ns) > max_freshness_window_ns
-    {
-        return Err(format!(
-            "finality_receipt.issued_at_ns ({issued_at_ns}) incoerente com freshness_ns ({freshness_ns}), observed_at_now_ns ({observed_at_now_ns}), teto ({upper_bound_ns}) e janela ({max_freshness_window_ns})"
-        ));
+    let freshness_ns = match timestamps.freshness_ns {
+        Some(v) if v > 0 => Some(v),
+        _ => {
+            push_rejection(
+                rejection_codes,
+                errors,
+                REJECTION_TIMESTAMP_INCOHERENT,
+                "descriptor.freshness_ns deve ser inteiro positivo",
+            );
+            None
+        }
+    };
+    let issued_at_ns = match timestamps.issued_at_ns {
+        Some(v) if v > 0 => Some(v),
+        _ => {
+            push_rejection(
+                rejection_codes,
+                errors,
+                REJECTION_TIMESTAMP_INCOHERENT,
+                "finality_receipt.issued_at_ns deve ser inteiro positivo",
+            );
+            None
+        }
+    };
+    let captured_at_ns = match timestamps.captured_at_ns {
+        Some(v) if v > 0 => Some(v),
+        _ => {
+            push_rejection(
+                rejection_codes,
+                errors,
+                REJECTION_TIMESTAMP_INCOHERENT,
+                "io_fingerprint.captured_at_ns deve ser inteiro positivo",
+            );
+            None
+        }
+    };
+
+    let (sampled_at_ns, observed_at_now_ns) = match (
+        timestamps.sampled_at_ns,
+        timestamps.observed_at_now_ns,
+    ) {
+        (Some(s), Some(now)) if s > 0 && now > 0 => {
+            if s > now || (now - s) > GNMI_MAX_AGE_NS {
+                push_rejection(
+                    rejection_codes,
+                    errors,
+                    REJECTION_TIMESTAMP_INCOHERENT,
+                    "telemetria gNMI futura ou stale (>100 ms) em relação a gnmi_evidence.observed_at_now_ns",
+                );
+            }
+            (Some(s), Some(now))
+        }
+        _ => {
+            push_rejection(
+                rejection_codes,
+                errors,
+                REJECTION_TIMESTAMP_INCOHERENT,
+                "telemetria gNMI ausente ou com timestamp não positivo",
+            );
+            (None, None)
+        }
+    };
+
+    if let (Some(freshness), Some(now)) = (freshness_ns, observed_at_now_ns) {
+        if freshness > now {
+            push_rejection(
+                rejection_codes,
+                errors,
+                REJECTION_FRESHNESS_EXPIRED,
+                "descriptor.freshness_ns excede gnmi_evidence.observed_at_now_ns (descritor expirado/futuro)",
+            );
+        } else if (now - freshness) > max_freshness_window_ns {
+            push_rejection(
+                rejection_codes,
+                errors,
+                REJECTION_FRESHNESS_EXPIRED,
+                &format!(
+                    "descriptor.freshness_ns fora da janela de frescor permitida (0 <= observed_at_now_ns - freshness_ns <= {max_freshness_window_ns})"
+                ),
+            );
+        } else {
+            checks_passed.push("descriptor_freshness_valid".to_string());
+        }
     }
 
-    if captured_at_ns == 0
-        || captured_at_ns < freshness_ns
-        || captured_at_ns < sampled_at_ns
-        || captured_at_ns > upper_bound_ns
-        || captured_at_ns.abs_diff(observed_at_now_ns) > max_freshness_window_ns
-    {
-        return Err(format!(
-            "io_fingerprint.captured_at_ns ({captured_at_ns}) incoerente com freshness_ns ({freshness_ns}), sampled_at_ns ({sampled_at_ns}), observed_at_now_ns ({observed_at_now_ns}), teto ({upper_bound_ns}) e janela ({max_freshness_window_ns})"
-        ));
+    if let Some(issued) = issued_at_ns {
+        if let Some(freshness) = freshness_ns {
+            if issued < freshness {
+                push_rejection(
+                    rejection_codes,
+                    errors,
+                    REJECTION_TIMESTAMP_INCOHERENT,
+                    "finality_receipt.issued_at_ns precede descriptor.freshness_ns",
+                );
+            }
+        }
+        if let Some(sampled) = sampled_at_ns {
+            if issued < sampled {
+                push_rejection(
+                    rejection_codes,
+                    errors,
+                    REJECTION_TIMESTAMP_INCOHERENT,
+                    "finality_receipt.issued_at_ns precede gnmi_evidence.sampled_at_ns",
+                );
+            }
+        }
+        if let Some(now) = observed_at_now_ns {
+            if issued > now || issued.abs_diff(now) > max_freshness_window_ns {
+                push_rejection(
+                    rejection_codes,
+                    errors,
+                    REJECTION_TIMESTAMP_INCOHERENT,
+                    "finality_receipt.issued_at_ns excede gnmi_evidence.observed_at_now_ns ou janela de frescor",
+                );
+            }
+        }
     }
 
-    Ok(())
+    if let Some(captured) = captured_at_ns {
+        if let Some(freshness) = freshness_ns {
+            if captured < freshness {
+                push_rejection(
+                    rejection_codes,
+                    errors,
+                    REJECTION_TIMESTAMP_INCOHERENT,
+                    "io_fingerprint.captured_at_ns precede descriptor.freshness_ns",
+                );
+            }
+        }
+        if let Some(sampled) = sampled_at_ns {
+            if captured < sampled {
+                push_rejection(
+                    rejection_codes,
+                    errors,
+                    REJECTION_TIMESTAMP_INCOHERENT,
+                    "io_fingerprint.captured_at_ns precede gnmi_evidence.sampled_at_ns",
+                );
+            }
+        }
+        if let Some(now) = observed_at_now_ns {
+            if captured > now
+                || (now - captured) > GNMI_MAX_AGE_NS
+                || captured.abs_diff(now) > max_freshness_window_ns
+            {
+                push_rejection(
+                    rejection_codes,
+                    errors,
+                    REJECTION_TIMESTAMP_INCOHERENT,
+                    "io_fingerprint.captured_at_ns fora da janela coerente de 100 ms até gnmi_evidence.observed_at_now_ns",
+                );
+            }
+        }
+    }
+
+    if errors.len() == initial_errors {
+        checks_passed.push("temporal_coherence_valid".to_string());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1148,22 +1321,17 @@ pub fn verify_bundle_json_text_with_freshness_window(
     let desc_power_bound = get_u64(descriptor, "power_bound_mw", "descriptor", &mut errors);
     let desc_thermal_bound = get_i64(descriptor, "thermal_bound_c", "descriptor", &mut errors);
 
-    if let Some(wl) = desc_wavelength {
-        match validate_ietf_profile_preconditions(desc_profile, act_type, wl, desc_lane_id) {
-            Ok(()) => checks_passed.push("ietf_profile_preconditions".to_string()),
-            Err(msg) => push_rejection(
-                &mut rejection_codes,
-                &mut errors,
-                REJECTION_IETF_PROFILE_NOT_ALLOWED,
-                &msg,
-            ),
-        }
-    }
+    validate_ietf_profile_preconditions(
+        desc_profile,
+        act_type,
+        desc_wavelength,
+        desc_lane_id,
+        &mut rejection_codes,
+        &mut errors,
+        &mut checks_passed,
+    );
     if desc_policy_epoch.is_none_or(|v| v == 0) {
         errors.push("FAIL_CLOSED: descriptor.policy_epoch deve ser inteiro positivo".to_string());
-    }
-    if desc_freshness_ns.is_none_or(|v| v == 0) {
-        errors.push("FAIL_CLOSED: descriptor.freshness_ns deve ser inteiro positivo".to_string());
     }
     if desc_power_bound.is_none_or(|v| v == 0 || v > u32::MAX as u64) {
         errors.push("FAIL_CLOSED: descriptor.power_bound_mw deve ser inteiro positivo".to_string());
@@ -1322,34 +1490,6 @@ pub fn verify_bundle_json_text_with_freshness_window(
     }
     let sampled_at_ns = get_u64(gnmi, "sampled_at_ns", "gnmi_evidence", &mut errors);
     let observed_at_now_ns = get_u64(gnmi, "observed_at_now_ns", "gnmi_evidence", &mut errors);
-    match (sampled_at_ns, observed_at_now_ns) {
-        (Some(s), Some(now)) if s > 0 && now >= s && (now - s) <= GNMI_MAX_AGE_NS => {
-            if let Some(freshness_ns) = desc_freshness_ns {
-                if freshness_ns > now {
-                    push_rejection(
-                        &mut rejection_codes,
-                        &mut errors,
-                        REJECTION_FRESHNESS_EXPIRED,
-                        "descriptor.freshness_ns excede gnmi_evidence.observed_at_now_ns (descritor expirado/futuro)",
-                    );
-                } else if (now - freshness_ns) > max_freshness_window_ns {
-                    push_rejection(
-                        &mut rejection_codes,
-                        &mut errors,
-                        REJECTION_FRESHNESS_EXPIRED,
-                        &format!(
-                            "descriptor.freshness_ns fora da janela de frescor permitida (0 <= observed_at_now_ns - freshness_ns <= {max_freshness_window_ns})"
-                        ),
-                    );
-                } else {
-                    checks_passed.push("descriptor_freshness_valid".to_string());
-                }
-            }
-        }
-        _ => {
-            errors.push("FAIL_CLOSED: telemetria gNMI ausente ou stale (>100 ms)".to_string());
-        }
-    }
 
     let pre_fec_ber = get_u64(gnmi, "pre_fec_ber_e12", "gnmi_evidence", &mut errors);
     let baseline_ber = get_u64(gnmi, "baseline_ber_e12", "gnmi_evidence", &mut errors);
@@ -1444,40 +1584,19 @@ pub fn verify_bundle_json_text_with_freshness_window(
         errors.push("FAIL_CLOSED: io_fingerprint.tap_id ausente".to_string());
     }
     let captured_at_ns = get_u64(io_fp, "captured_at_ns", "io_fingerprint", &mut errors);
-    match (
-        desc_freshness_ns,
-        sampled_at_ns,
-        observed_at_now_ns,
-        rcpt_issued_at,
-        captured_at_ns,
-    ) {
-        (Some(f_ns), Some(s_ns), Some(now_ns), Some(issued_ns), Some(cap_ns)) => {
-            match validate_temporal_coherence(
-                f_ns,
-                s_ns,
-                now_ns,
-                issued_ns,
-                cap_ns,
-                max_freshness_window_ns,
-            ) {
-                Ok(()) => checks_passed.push("temporal_coherence".to_string()),
-                Err(msg) => push_rejection(
-                    &mut rejection_codes,
-                    &mut errors,
-                    REJECTION_TIMESTAMP_INCOHERENT,
-                    &msg,
-                ),
-            }
-        }
-        _ => {
-            push_rejection(
-                &mut rejection_codes,
-                &mut errors,
-                REJECTION_TIMESTAMP_INCOHERENT,
-                "timestamps obrigatórios ausentes para validação de coerência temporal",
-            );
-        }
-    }
+    validate_temporal_coherence(
+        BundleTimestamps {
+            freshness_ns: desc_freshness_ns,
+            sampled_at_ns,
+            observed_at_now_ns,
+            issued_at_ns: rcpt_issued_at,
+            captured_at_ns,
+        },
+        max_freshness_window_ns,
+        &mut rejection_codes,
+        &mut errors,
+        &mut checks_passed,
+    );
     let io_route = get_str(io_fp, "route", "io_fingerprint", &mut errors);
     let io_tenant = get_str(io_fp, "tenant", "io_fingerprint", &mut errors);
     let io_wavelength = get_str(io_fp, "wavelength_id", "io_fingerprint", &mut errors);
@@ -1789,6 +1908,34 @@ struct CliConfig {
 enum CliError {
     MissingTrustedPubkey(String),
     InvalidArgs(String),
+    InputTooLarge(String),
+}
+
+#[derive(Debug)]
+enum BoundedReadError {
+    TooLarge { max_bytes: u64 },
+    Io(io::Error),
+    InvalidUtf8(std::string::FromUtf8Error),
+}
+
+/// Lê no máximo `max_bytes` de um `Read` em tempo O(min(N, MAX)) e espaço O(min(N, MAX)),
+/// falhando fechado com `BoundedReadError::TooLarge` caso a entrada exceda o teto.
+fn read_bounded_utf8<R: Read>(reader: R, max_bytes: u64) -> Result<String, BoundedReadError> {
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(BoundedReadError::Io)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(BoundedReadError::TooLarge { max_bytes });
+    }
+    String::from_utf8(buf).map_err(BoundedReadError::InvalidUtf8)
+}
+
+fn read_bounded_file_utf8(path: &str, max_bytes: u64) -> Result<String, BoundedReadError> {
+    let file = fs::File::open(path).map_err(BoundedReadError::Io)?;
+    read_bounded_utf8(file, max_bytes)
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliConfig, CliError> {
@@ -1865,11 +2012,18 @@ fn parse_cli_args(args: &[String]) -> Result<CliConfig, CliError> {
 
     let pubkey = match (trusted_pubkey_hex, trusted_pubkey_file) {
         (Some(hex_str), None) => hex_str,
-        (None, Some(path)) => fs::read_to_string(&path).map_err(|e| {
-            CliError::MissingTrustedPubkey(format!(
-                "falha ao ler --trusted-pubkey-file '{path}': {e}"
-            ))
-        })?,
+        (None, Some(path)) => read_bounded_file_utf8(&path, MAX_TRUSTED_PUBKEY_FILE_BYTES)
+            .map_err(|err| match err {
+                BoundedReadError::TooLarge { max_bytes } => CliError::InputTooLarge(format!(
+                    "arquivo --trusted-pubkey-file '{path}' excede o limite máximo de {max_bytes} bytes"
+                )),
+                BoundedReadError::Io(e) => CliError::MissingTrustedPubkey(format!(
+                    "falha ao ler --trusted-pubkey-file '{path}': {e}"
+                )),
+                BoundedReadError::InvalidUtf8(e) => CliError::MissingTrustedPubkey(format!(
+                    "arquivo --trusted-pubkey-file '{path}' não é UTF-8 válido: {e}"
+                )),
+            })?,
         (Some(_), Some(_)) => {
             return Err(CliError::InvalidArgs(
                 "informe apenas --trusted-pubkey-hex OU --trusted-pubkey-file, não ambos"
@@ -1892,19 +2046,42 @@ fn parse_cli_args(args: &[String]) -> Result<CliConfig, CliError> {
     })
 }
 
-fn emit_verdict(verdict: &Value, out_path: Option<&str>) {
-    let serialized = serde_json::to_string(verdict).expect("JSON válido");
+fn write_atomic_file(path: &str, payload: &[u8]) -> Result<(), io::Error> {
+    let tmp_path = format!("{path}.tmp.{}", std::process::id());
+    let write_result = (|| -> Result<(), io::Error> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(payload)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn emit_verdict(verdict: &Value, out_path: Option<&str>) -> Result<(), String> {
+    let serialized = serde_json::to_string(verdict)
+        .map_err(|err| format!("FAIL_CLOSED: falha ao serializar veredito JSON: {err}"))?;
     if let Some(path) = out_path {
-        if let Err(err) = fs::write(path, format!("{serialized}\n")) {
-            eprintln!("FAIL_CLOSED: falha ao gravar --verdict-json em '{path}': {err}");
+        let payload = format!("{serialized}\n");
+        if let Err(err) = write_atomic_file(path, payload.as_bytes()) {
+            let msg = format!("FAIL_CLOSED: falha ao gravar --verdict-json em '{path}': {err}");
+            eprintln!("{msg}");
+            return Err(msg);
         }
     }
     println!("{serialized}");
+    Ok(())
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let cfg = match parse_cli_args(&args) {
+fn evaluate_cli<R: Read>(args: &[String], stdin: R) -> (Value, ExitCode) {
+    let cfg = match parse_cli_args(args) {
         Ok(parsed) => parsed,
         Err(CliError::MissingTrustedPubkey(err)) => {
             let verdict = fail_verdict(
@@ -1916,8 +2093,19 @@ fn main() -> ExitCode {
                 None,
                 vec![REJECTION_TRUSTED_PUBKEY_MISSING.to_string()],
             );
-            emit_verdict(&verdict, None);
-            return ExitCode::from(1);
+            let _ = emit_verdict(&verdict, None);
+            return (verdict, ExitCode::from(1));
+        }
+        Err(CliError::InputTooLarge(err)) => {
+            let verdict = fail_verdict(
+                vec![format!("FAIL_CLOSED [{REJECTION_INPUT_TOO_LARGE}]: {err}")],
+                Vec::new(),
+                None,
+                None,
+                vec![REJECTION_INPUT_TOO_LARGE.to_string()],
+            );
+            let _ = emit_verdict(&verdict, None);
+            return (verdict, ExitCode::from(1));
         }
         Err(CliError::InvalidArgs(err)) => {
             let verdict = fail_verdict(
@@ -1927,44 +2115,62 @@ fn main() -> ExitCode {
                 None,
                 Vec::new(),
             );
-            emit_verdict(&verdict, None);
-            return ExitCode::from(1);
+            let _ = emit_verdict(&verdict, None);
+            return (verdict, ExitCode::from(1));
         }
     };
 
-    let raw_bundle = if cfg.bundle_path == "-" {
-        let mut buf = String::new();
-        match io::stdin().read_to_string(&mut buf) {
-            Ok(_) => buf,
-            Err(err) => {
-                let verdict = fail_verdict(
-                    vec![format!("FAIL_CLOSED: falha ao ler bundle via stdin: {err}")],
-                    Vec::new(),
-                    None,
-                    None,
-                    Vec::new(),
-                );
-                emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
-                return ExitCode::from(1);
-            }
-        }
+    let read_result = if cfg.bundle_path == "-" {
+        read_bounded_utf8(stdin, MAX_H5_BUNDLE_BYTES)
     } else {
-        match fs::read_to_string(&cfg.bundle_path) {
-            Ok(content) => content,
-            Err(err) => {
-                let verdict = fail_verdict(
-                    vec![format!(
-                        "FAIL_CLOSED: falha ao ler arquivo de bundle '{}': {err}",
-                        cfg.bundle_path
-                    )],
-                    Vec::new(),
-                    None,
-                    None,
-                    Vec::new(),
-                );
-                emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
-                return ExitCode::from(1);
-            }
+        read_bounded_file_utf8(&cfg.bundle_path, MAX_H5_BUNDLE_BYTES)
+    };
+
+    let raw_bundle = match read_result {
+        Ok(content) => content,
+        Err(BoundedReadError::TooLarge { max_bytes }) => {
+            let source = if cfg.bundle_path == "-" {
+                "stdin".to_string()
+            } else {
+                format!("arquivo de bundle '{}'", cfg.bundle_path)
+            };
+            let verdict = fail_verdict(
+                vec![format!(
+                    "FAIL_CLOSED [{REJECTION_INPUT_TOO_LARGE}]: {source} excede o limite máximo de {max_bytes} bytes"
+                )],
+                Vec::new(),
+                None,
+                None,
+                vec![REJECTION_INPUT_TOO_LARGE.to_string()],
+            );
+            let _ = emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
+            return (verdict, ExitCode::from(1));
+        }
+        Err(BoundedReadError::Io(err)) => {
+            let msg = if cfg.bundle_path == "-" {
+                format!("FAIL_CLOSED: falha ao ler bundle via stdin: {err}")
+            } else {
+                format!(
+                    "FAIL_CLOSED: falha ao ler arquivo de bundle '{}': {err}",
+                    cfg.bundle_path
+                )
+            };
+            let verdict = fail_verdict(vec![msg], Vec::new(), None, None, Vec::new());
+            let _ = emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
+            return (verdict, ExitCode::from(1));
+        }
+        Err(BoundedReadError::InvalidUtf8(err)) => {
+            let msg = if cfg.bundle_path == "-" {
+                format!("FAIL_CLOSED: bundle via stdin não é UTF-8 válido: {err}")
+            } else {
+                format!(
+                    "FAIL_CLOSED: arquivo de bundle '{}' não é UTF-8 válido: {err}",
+                    cfg.bundle_path
+                )
+            };
+            let verdict = fail_verdict(vec![msg], Vec::new(), None, None, Vec::new());
+            let _ = emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
+            return (verdict, ExitCode::from(1));
         }
     };
 
@@ -1974,12 +2180,21 @@ fn main() -> ExitCode {
         cfg.max_freshness_window_ns,
     );
     let passed = verdict.get("status").and_then(Value::as_str) == Some("PASS");
-    emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
-    if passed {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
+    if let Err(err) = emit_verdict(&verdict, cfg.verdict_json_out.as_deref()) {
+        let fail = fail_verdict(vec![err], Vec::new(), None, None, Vec::new());
+        let _ = emit_verdict(&fail, None);
+        return (verdict, ExitCode::from(1));
     }
+    if passed {
+        (verdict, ExitCode::SUCCESS)
+    } else {
+        (verdict, ExitCode::from(1))
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    evaluate_cli(&args, io::stdin()).1
 }
 
 #[cfg(test)]
@@ -2353,6 +2568,235 @@ mod tests {
         );
     }
 
+    fn resign_bundle_with_mutations(
+        profile: &str,
+        seed: [u8; 32],
+        mutate: impl FnOnce(&mut Value),
+    ) -> (Value, String) {
+        let signing_key = SigningKey::from_bytes(&seed);
+        let (mut bundle, pubkey_hex) = build_valid_bundle(profile, seed);
+        mutate(&mut bundle);
+
+        let policy_epoch = bundle["descriptor"]["policy_epoch"].as_u64().unwrap();
+        let safety_plane_epoch = bundle["finality_receipt"]["safety_plane_epoch"]
+            .as_u64()
+            .unwrap();
+        let wavelength_id = bundle["finality_receipt"]["wavelength_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let switch_port = bundle["finality_receipt"]["switch_port"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let route = bundle["descriptor"]["route"].as_str().unwrap().to_string();
+        let tenant = bundle["descriptor"]["tenant"].as_str().unwrap().to_string();
+
+        let act_digest_hex =
+            blake3_domain_cbor_hex(DOMAIN_CANDIDATE_ACT, &bundle["descriptor"]).unwrap();
+        let route_commitment_hex = compute_route_commitment_hex(
+            &act_digest_hex,
+            bundle["descriptor"].as_object().unwrap(),
+            &wavelength_id,
+            &switch_port,
+        )
+        .unwrap();
+        bundle["finality_receipt"]["route_commitment_hex"] = Value::String(route_commitment_hex);
+        let receipt_digest_hex =
+            compute_receipt_digest_hex(bundle["finality_receipt"].as_object().unwrap()).unwrap();
+
+        let sample_digest_hex =
+            compute_gnmi_sample_digest_hex(bundle["gnmi_evidence"].as_object().unwrap()).unwrap();
+        bundle["gnmi_evidence"]["sample_digest_hex"] = Value::String(sample_digest_hex.clone());
+
+        let egress_digest_hex =
+            compute_egress_digest_hex(&route, &tenant, &wavelength_id, &switch_port).unwrap();
+        bundle["io_fingerprint"]["egress_digest_hex"] = Value::String(egress_digest_hex);
+        bundle["io_fingerprint"]["receipt_digest_hex"] = Value::String(receipt_digest_hex.clone());
+        let fingerprint_digest_hex =
+            compute_io_fingerprint_digest_hex(bundle["io_fingerprint"].as_object().unwrap())
+                .unwrap();
+        bundle["io_fingerprint"]["fingerprint_digest_hex"] =
+            Value::String(fingerprint_digest_hex.clone());
+
+        let ring6_digest_hex = compute_ring6_chain_digest_hex(
+            bundle["ring6_chain"].as_object().unwrap(),
+            &sample_digest_hex,
+            &fingerprint_digest_hex,
+            &receipt_digest_hex,
+        )
+        .unwrap();
+        bundle["ring6_chain"]["chain_digest_hex"] = Value::String(ring6_digest_hex);
+
+        let (payload_digest_hex, policy_digest_hex, record_hash_hex, causal_parents_hex) =
+            compute_v1_envelope_hashes(
+                V1_FINALITY_KIND,
+                &act_digest_hex,
+                policy_epoch,
+                safety_plane_epoch,
+                &wavelength_id,
+                &switch_port,
+                &sample_digest_hex,
+                &fingerprint_digest_hex,
+                &receipt_digest_hex,
+            )
+            .unwrap();
+        bundle["v1_envelope"]["subject_hex"] = Value::String(act_digest_hex.clone());
+        bundle["v1_envelope"]["payload_digest_hex"] = Value::String(payload_digest_hex);
+        bundle["v1_envelope"]["policy_digest_hex"] = Value::String(policy_digest_hex);
+        bundle["v1_envelope"]["record_hash_hex"] = Value::String(record_hash_hex.clone());
+        bundle["v1_envelope"]["causal_parents_hex"] = serde_json::json!(causal_parents_hex);
+
+        let mmr_leaf_index = bundle["mmr_leaf_index"].as_u64().unwrap();
+        let mmr_root_hex = bundle["mmr_root_hex"].as_str().unwrap().to_string();
+        let h5_root_hex = compute_h5_root_hex(
+            &record_hash_hex,
+            mmr_leaf_index,
+            &mmr_root_hex,
+            policy_epoch,
+            safety_plane_epoch,
+        )
+        .unwrap();
+        bundle["h5_root_hex"] = Value::String(h5_root_hex);
+        bundle["act_digest_hex"] = Value::String(act_digest_hex);
+        bundle["receipt_digest_hex"] = Value::String(receipt_digest_hex);
+
+        let unsigned_bytes = bundle_unsigned_cbor_bytes(bundle.as_object().unwrap()).unwrap();
+        let bundle_digest_hex = blake3_domain_hex(DOMAIN_H5_BUNDLE, &unsigned_bytes);
+        let sig_hex = encode_hex_lower(&signing_key.sign(&unsigned_bytes).to_bytes());
+        bundle["bundle_digest_hex"] = Value::String(bundle_digest_hex);
+        bundle["signature_hex"] = Value::String(sig_hex);
+        (bundle, pubkey_hex)
+    }
+
+    #[test]
+    fn enforces_ietf_profile_preconditions_on_signed_bundles() {
+        // Limites válidos de IETF-204 (1260 nm e 1625 nm) e IETF-205 com RECONFIGURE_OPTICAL_ROUTE.
+        for (profile, act_type, wavelength_nm) in [
+            ("IETF-204", "ACTIVATE_OPTICAL_LINK", 1260u64),
+            ("IETF-204", "RECONFIGURE_OPTICAL_ROUTE", 1625u64),
+            ("IETF-205", "RECONFIGURE_OPTICAL_ROUTE", 1550u64),
+            ("Optical-Lane-Activation", "ACTIVATE_OPTICAL_LINK", 1550u64),
+        ] {
+            let (bundle, pubkey) = resign_bundle_with_mutations(profile, [17u8; 32], |b| {
+                b["descriptor"]["act_type"] = Value::String(act_type.to_string());
+                b["descriptor"]["wavelength_nm"] = Value::from(wavelength_nm);
+            });
+            let verdict = verify_bundle_json_text(&bundle.to_string(), &pubkey);
+            assert_eq!(
+                verdict["status"], "PASS",
+                "caso válido ({profile}, {act_type}, {wavelength_nm} nm) deve passar: {verdict}"
+            );
+        }
+
+        // Vetores inválidos assinados com chave confiável: devem falhar fechado com IETF_PROFILE_NOT_ALLOWED.
+        for (profile, act_type, wavelength_nm) in [
+            ("IETF-204", "ACTIVATE_OPTICAL_LINK", 1259u64),
+            ("IETF-204", "RECONFIGURE_OPTICAL_ROUTE", 1626u64),
+            ("IETF-204", "DEACTIVATE_OPTICAL_LINK", 1550u64),
+            ("IETF-205", "DEACTIVATE_OPTICAL_LINK", 1550u64),
+            (
+                "Optical-Lane-Activation",
+                "RECONFIGURE_OPTICAL_ROUTE",
+                1550u64,
+            ),
+            (
+                "Optical-Lane-Activation",
+                "DEACTIVATE_OPTICAL_LINK",
+                1550u64,
+            ),
+        ] {
+            let (bundle, pubkey) = resign_bundle_with_mutations(profile, [19u8; 32], |b| {
+                b["descriptor"]["act_type"] = Value::String(act_type.to_string());
+                b["descriptor"]["wavelength_nm"] = Value::from(wavelength_nm);
+            });
+            let verdict = verify_bundle_json_text(&bundle.to_string(), &pubkey);
+            assert_eq!(
+                verdict["status"], "FAIL_CLOSED",
+                "caso inválido ({profile}, {act_type}, {wavelength_nm} nm) deve falhar fechado: {verdict}"
+            );
+            assert!(
+                verdict["rejection_codes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c == REJECTION_IETF_PROFILE_NOT_ALLOWED),
+                "esperado {REJECTION_IETF_PROFILE_NOT_ALLOWED} para ({profile}, {act_type}, {wavelength_nm}): {verdict}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_temporal_coherence_on_signed_bundles() {
+        let now_ns: u64 = 1_766_500_200_000_000_000;
+        let sampled_at_ns: u64 = now_ns - 25_000_000;
+        let freshness_ns: u64 = now_ns - 50_000_000;
+
+        let cases = [
+            (
+                "issued_at_ns precede freshness_ns",
+                "finality_receipt",
+                "issued_at_ns",
+                freshness_ns - 1,
+            ),
+            (
+                "issued_at_ns precede sampled_at_ns",
+                "finality_receipt",
+                "issued_at_ns",
+                sampled_at_ns - 1,
+            ),
+            (
+                "issued_at_ns futuro além de observed_at_now_ns",
+                "finality_receipt",
+                "issued_at_ns",
+                now_ns + 1,
+            ),
+            (
+                "captured_at_ns precede freshness_ns",
+                "io_fingerprint",
+                "captured_at_ns",
+                freshness_ns - 1,
+            ),
+            (
+                "captured_at_ns precede sampled_at_ns",
+                "io_fingerprint",
+                "captured_at_ns",
+                sampled_at_ns - 1,
+            ),
+            (
+                "captured_at_ns futuro além de observed_at_now_ns",
+                "io_fingerprint",
+                "captured_at_ns",
+                now_ns + 1,
+            ),
+            (
+                "sampled_at_ns futuro além de observed_at_now_ns",
+                "gnmi_evidence",
+                "sampled_at_ns",
+                now_ns + 1,
+            ),
+        ];
+
+        for (label, section, field, value) in cases {
+            let (bundle, pubkey) = resign_bundle_with_mutations("IETF-204", [23u8; 32], |b| {
+                b[section][field] = Value::from(value);
+            });
+            let verdict = verify_bundle_json_text(&bundle.to_string(), &pubkey);
+            assert_eq!(
+                verdict["status"], "FAIL_CLOSED",
+                "violação temporal '{label}' deve falhar fechado: {verdict}"
+            );
+            assert!(
+                verdict["rejection_codes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c == REJECTION_TIMESTAMP_INCOHERENT),
+                "esperado {REJECTION_TIMESTAMP_INCOHERENT} para '{label}': {verdict}"
+            );
+        }
+    }
+
     #[test]
     fn rejects_ietf_profile_precondition_mismatch_and_incoherent_receipt_or_tap_timestamps() {
         let seed = [17u8; 32];
@@ -2493,5 +2937,191 @@ mod tests {
                 .any(|c| c == REJECTION_TIMESTAMP_INCOHERENT),
             "issued_at_ns fora de max_freshness_window_ns deve emitir {REJECTION_TIMESTAMP_INCOHERENT}: {verdict_tight}"
         );
+    }
+
+    #[test]
+    fn rejects_oversized_bundle_and_pubkey_fail_closed() {
+        let pid = std::process::id();
+        let tmp_dir = env::temp_dir();
+
+        // 1. Limite exato aceito e limite + 1 rejeitado em read_bounded_utf8.
+        let exact_pubkey = "a".repeat(MAX_TRUSTED_PUBKEY_FILE_BYTES as usize);
+        assert_eq!(
+            read_bounded_utf8(
+                io::Cursor::new(exact_pubkey.as_bytes()),
+                MAX_TRUSTED_PUBKEY_FILE_BYTES,
+            )
+            .expect("tamanho exato deve ser aceito")
+            .len(),
+            MAX_TRUSTED_PUBKEY_FILE_BYTES as usize
+        );
+        let bounded_err = read_bounded_utf8(io::repeat(b'a'), MAX_H5_BUNDLE_BYTES);
+        assert!(matches!(
+            bounded_err,
+            Err(BoundedReadError::TooLarge {
+                max_bytes: MAX_H5_BUNDLE_BYTES
+            })
+        ));
+
+        // 2. CLI via stdin rejeita bundle acima do limite com FAIL_CLOSED + INPUT_TOO_LARGE e grava veredito.
+        let verdict_stdin_path = tmp_dir.join(format!("photonic-h5-verdict-stdin-{pid}.json"));
+        let args_stdin: Vec<String> = vec![
+            "--bundle".into(),
+            "-".into(),
+            "--trusted-pubkey-hex".into(),
+            "a".repeat(64),
+            "--verdict-json".into(),
+            verdict_stdin_path.to_string_lossy().into_owned(),
+        ];
+        let (verdict_bundle, exit_bundle) = evaluate_cli(&args_stdin, io::repeat(b'a'));
+        assert_eq!(exit_bundle, ExitCode::from(1));
+        assert_eq!(verdict_bundle["status"], "FAIL_CLOSED", "{verdict_bundle}");
+        assert!(
+            verdict_bundle["rejection_codes"]
+                .as_array()
+                .expect("rejection_codes deve ser array")
+                .iter()
+                .any(|c| c == REJECTION_INPUT_TOO_LARGE),
+            "bundle excedendo MAX_H5_BUNDLE_BYTES deve emitir {REJECTION_INPUT_TOO_LARGE}: {verdict_bundle}"
+        );
+        let stdin_verdict_raw =
+            fs::read_to_string(&verdict_stdin_path).expect("veredito JSON de stdin gravado");
+        let stdin_verdict: Value =
+            serde_json::from_str(&stdin_verdict_raw).expect("veredito JSON válido");
+        assert_eq!(stdin_verdict["status"], "FAIL_CLOSED");
+        let _ = fs::remove_file(&verdict_stdin_path);
+
+        // 3. CLI rejeita --trusted-pubkey-file com MAX_TRUSTED_PUBKEY_FILE_BYTES + 1 bytes.
+        let oversized_pk_path = tmp_dir.join(format!("photonic-h5-oversized-pubkey-{pid}.txt"));
+        let oversized_pk_bytes = vec![b'a'; (MAX_TRUSTED_PUBKEY_FILE_BYTES + 1) as usize];
+        fs::write(&oversized_pk_path, &oversized_pk_bytes)
+            .expect("gravação de arquivo temporário de pubkey");
+
+        let args_pk: Vec<String> = vec![
+            "--bundle".into(),
+            "-".into(),
+            "--trusted-pubkey-file".into(),
+            oversized_pk_path.to_string_lossy().into_owned(),
+        ];
+        assert!(matches!(
+            parse_cli_args(&args_pk),
+            Err(CliError::InputTooLarge(_))
+        ));
+        let (verdict_pk, exit_pk) = evaluate_cli(&args_pk, io::empty());
+        let _ = fs::remove_file(&oversized_pk_path);
+
+        assert_eq!(exit_pk, ExitCode::from(1));
+        assert_eq!(verdict_pk["status"], "FAIL_CLOSED", "{verdict_pk}");
+        assert!(
+            verdict_pk["rejection_codes"]
+                .as_array()
+                .expect("rejection_codes deve ser array")
+                .iter()
+                .any(|c| c == REJECTION_INPUT_TOO_LARGE),
+            "pubkey excedendo MAX_TRUSTED_PUBKEY_FILE_BYTES deve emitir {REJECTION_INPUT_TOO_LARGE}: {verdict_pk}"
+        );
+
+        // 4. --bundle <arquivo> acima de MAX_H5_BUNDLE_BYTES falha fechado e grava veredito INPUT_TOO_LARGE.
+        let oversized_bundle_path =
+            tmp_dir.join(format!("photonic-h5-oversized-bundle-{pid}.json"));
+        let verdict_file_path = tmp_dir.join(format!("photonic-h5-verdict-file-{pid}.json"));
+        let oversized_bundle = vec![b' '; (MAX_H5_BUNDLE_BYTES + 1) as usize];
+        fs::write(&oversized_bundle_path, &oversized_bundle)
+            .expect("gravar arquivo temporário de bundle");
+        let file_args: Vec<String> = vec![
+            "--bundle".into(),
+            oversized_bundle_path.to_string_lossy().into_owned(),
+            "--trusted-pubkey-hex".into(),
+            "a".repeat(64),
+            "--verdict-json".into(),
+            verdict_file_path.to_string_lossy().into_owned(),
+        ];
+        let (verdict_file, exit_file) = evaluate_cli(&file_args, io::empty());
+        assert_eq!(exit_file, ExitCode::from(1));
+        assert_eq!(verdict_file["status"], "FAIL_CLOSED", "{verdict_file}");
+        let file_verdict_raw =
+            fs::read_to_string(&verdict_file_path).expect("veredito JSON de arquivo gravado");
+        let file_verdict: Value =
+            serde_json::from_str(&file_verdict_raw).expect("veredito JSON válido");
+        assert_eq!(file_verdict["status"], "FAIL_CLOSED");
+        assert!(file_verdict["rejection_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == REJECTION_INPUT_TOO_LARGE));
+        let _ = fs::remove_file(&oversized_bundle_path);
+        let _ = fs::remove_file(&verdict_file_path);
+    }
+
+    #[test]
+    fn fails_closed_when_verdict_json_path_is_unwritable() {
+        let (bundle, pubkey) = build_valid_bundle("IETF-204", [42u8; 32]);
+        let bundle_raw = bundle.to_string();
+        let verdict = verify_bundle_json_text(&bundle_raw, &pubkey);
+        assert_eq!(verdict["status"], "PASS");
+
+        // 1. emit_verdict deve retornar Err com FAIL_CLOSED ao falhar na gravação de --verdict-json.
+        let unwritable_path = env::temp_dir()
+            .join(format!(
+                "photonic-h5-nonexistent-dir-{}",
+                std::process::id()
+            ))
+            .join("verdict.json");
+        let unwritable_str = unwritable_path.to_string_lossy().into_owned();
+        let emit_err = emit_verdict(&verdict, Some(&unwritable_str))
+            .expect_err("emit_verdict deve falhar fechado quando o caminho não é gravável");
+        assert!(
+            emit_err.contains("FAIL_CLOSED") && emit_err.contains("--verdict-json"),
+            "mensagem de erro inesperada: {emit_err}"
+        );
+
+        // 2. Caminho inexistente em --verdict-json deve retornar ExitCode != 0 mesmo para bundle PASS.
+        let args_unwritable: Vec<String> = vec![
+            "--bundle".into(),
+            "-".into(),
+            "--trusted-pubkey-hex".into(),
+            pubkey.clone(),
+            "--verdict-json".into(),
+            unwritable_str,
+        ];
+        let (verdict_unwritable, exit_unwritable) =
+            evaluate_cli(&args_unwritable, bundle_raw.as_bytes());
+        assert_eq!(
+            verdict_unwritable["status"], "PASS",
+            "bundle de entrada deve ser válido: {verdict_unwritable}"
+        );
+        assert_eq!(
+            exit_unwritable,
+            ExitCode::from(1),
+            "falha ao gravar --verdict-json deve retornar exit code != 0 (fail-closed)"
+        );
+        assert!(!unwritable_path.exists());
+
+        // 3. Caminho gravável deve persistir atomicamente sem deixar arquivo .tmp.<pid> órfão.
+        let writable_path = env::temp_dir().join(format!(
+            "photonic-h5-atomic-verdict-{}.json",
+            std::process::id()
+        ));
+        let writable_str = writable_path.to_string_lossy().into_owned();
+        let tmp_path = format!("{writable_str}.tmp.{}", std::process::id());
+        let args_writable: Vec<String> = vec![
+            "--bundle".into(),
+            "-".into(),
+            "--trusted-pubkey-hex".into(),
+            pubkey,
+            "--verdict-json".into(),
+            writable_str.clone(),
+        ];
+        let (verdict_ok, exit_ok) = evaluate_cli(&args_writable, bundle_raw.as_bytes());
+        assert_eq!(verdict_ok["status"], "PASS", "{verdict_ok}");
+        assert_eq!(exit_ok, ExitCode::SUCCESS);
+        assert!(writable_path.is_file());
+        assert!(!std::path::Path::new(&tmp_path).exists());
+
+        let persisted: Value =
+            serde_json::from_str(&fs::read_to_string(&writable_path).expect("leitura do veredito"))
+                .expect("JSON válido no arquivo de veredito");
+        assert_eq!(persisted["status"], "PASS");
+        let _ = fs::remove_file(&writable_path);
     }
 }

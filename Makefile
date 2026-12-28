@@ -1,5 +1,6 @@
-.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap verify-static check-contracts verify-kernel fmt cognition-conformance agi-preflight up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit release-smoke
+.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap verify-static check-contracts verify-kernel fmt cognition-conformance agi-preflight up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit release-smoke stage2-cuda-regression check-hub-drift verify-usf-p7
 BASE_REF ?= origin/main
+PYTEST ?= pytest
 RUNTIME_ARGS ?= --engine docker
 SCAFFOLD_ARGS ?=
 PR_QUEUE_ARGS ?=
@@ -142,3 +143,30 @@ wasm-check:
 	pnpm verify:wasm
 	pnpm build:adapters
 	pnpm test:adapters
+
+# Contrato de gate fail-closed (CPU-only, <30s) para as suítes de regressão Stage 2 GPU/CUDA/DeepInfer
+stage2-cuda-regression:
+	python3 -m unittest scripts/tests/test_gpu_rental_kit.py -v
+	PYTHONPATH=cognition/arkhe-main/DeepInfer-main $(PYTEST) cognition/arkhe-main/DeepInfer-main/tests/test_cuda_utils_*.py -v
+
+# Verificação local de drift de pins SHA-40 do Guardrail Hub (executa quando ARKHE_HUB_DIR estiver definido)
+check-hub-drift:
+	@if [ -z "$(ARKHE_HUB_DIR)" ]; then \
+		echo "Aviso: ARKHE_HUB_DIR não definido; pulando verificação local de drift do Guardrail Hub (defina ARKHE_HUB_DIR=/caminho/para/arkhe)." >&2; \
+	elif [ ! -f "$(ARKHE_HUB_DIR)/tools/scripts/check_guardrail_hub_drift.py" ]; then \
+		echo "FAIL_CLOSED: script check_guardrail_hub_drift.py não encontrado em $(ARKHE_HUB_DIR)/tools/scripts/check_guardrail_hub_drift.py." >&2; \
+		exit 1; \
+	else \
+		python3 "$(ARKHE_HUB_DIR)/tools/scripts/check_guardrail_hub_drift.py" \
+			--repo-root "$(ARKHE_HUB_DIR)" \
+			--workspace-root "$$(dirname "$$(pwd -P)")" \
+			--source local \
+			--repos rafael-arkhe/arkhe-chain; \
+	fi
+
+# Verificação fail-closed da superfície, núcleo e paridade cross-repo USF P7 (schemas/usf, canon_v1_rc4 e tríade F5)
+verify-usf-p7:
+	PYTHONPATH=python $(PYTEST) python/usf_mvp/tests -q
+	PYTHONPATH=python python3 -O -m pytest python/usf_mvp/tests -q
+	PYTHONPATH=python python3 -m usf_mvp.mvp_runner --verify-p7
+	PYTHONPATH=python python3 -m usf_mvp.mvp_runner --verify-cross-repo-parity

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// Política de proteção contra replay para verificação de recibos AFiR.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplayPolicy {
     /// Número máximo de nonces ativos mantidos por `session_id`.
     pub max_nonces_per_session: usize,
@@ -22,6 +23,7 @@ pub type AfirReplayPolicy = ReplayPolicy;
 
 /// Instantâneo serializável do estado do guarda de replay AFiR para sincronização em cluster.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AfirReplaySnapshot {
     pub sessions: HashMap<String, Vec<[u8; 16]>>,
 }
@@ -66,20 +68,33 @@ struct SessionNonceWindow {
     seen: HashSet<[u8; 16]>,
 }
 
+/// Delta de reversão `O(1)` para desfazer um registro recém-efetuado em [`AfirReplayGuard`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AfirReplayRecordDelta {
+    pub session_id: String,
+    pub nonce: [u8; 16],
+    created_session: bool,
+    evicted_nonce: Option<[u8; 16]>,
+    evicted_session: Option<(String, Vec<[u8; 16]>)>,
+}
+
 impl SessionNonceWindow {
     fn contains(&self, nonce: &[u8; 16]) -> bool {
         self.seen.contains(nonce)
     }
 
-    fn insert(&mut self, nonce: [u8; 16], max_entries: usize) {
+    fn insert(&mut self, nonce: [u8; 16], max_entries: usize) -> Option<[u8; 16]> {
+        let mut evicted = None;
         if self.seen.insert(nonce) {
             self.order.push_back(nonce);
             while self.order.len() > max_entries {
-                if let Some(evicted) = self.order.pop_front() {
-                    self.seen.remove(&evicted);
+                if let Some(removed) = self.order.pop_front() {
+                    self.seen.remove(&removed);
+                    evicted = Some(removed);
                 }
             }
         }
+        evicted
     }
 }
 
@@ -147,6 +162,16 @@ impl AfirReplayGuard {
         receipt: &AfirReceipt,
         now_unix_secs: u64,
     ) -> Result<(), VerificationError> {
+        self.check_and_record_with_delta(receipt, now_unix_secs)
+            .map(|_| ())
+    }
+
+    /// Verifica e registra o nonce retornando um [`AfirReplayRecordDelta`] para rollback `O(1)`.
+    pub fn check_and_record_with_delta(
+        &mut self,
+        receipt: &AfirReceipt,
+        now_unix_secs: u64,
+    ) -> Result<AfirReplayRecordDelta, VerificationError> {
         self.policy.validate()?;
         self.check_timestamp(receipt.timestamp, now_unix_secs)?;
 
@@ -158,10 +183,18 @@ impl AfirReplayGuard {
             }
         }
 
+        let mut created_session = false;
+        let mut evicted_session = None;
+
         if !self.sessions.contains_key(&receipt.session_id) {
             while self.sessions.len() >= self.policy.max_sessions {
-                if let Some(evicted_session) = self.session_order.pop_front() {
-                    self.sessions.remove(&evicted_session);
+                if let Some(evicted_id) = self.session_order.pop_front() {
+                    if let Some(removed_window) = self.sessions.remove(&evicted_id) {
+                        evicted_session = Some((
+                            evicted_id,
+                            removed_window.order.into_iter().collect::<Vec<_>>(),
+                        ));
+                    }
                 } else {
                     break;
                 }
@@ -169,13 +202,62 @@ impl AfirReplayGuard {
             self.session_order.push_back(receipt.session_id.clone());
             self.sessions
                 .insert(receipt.session_id.clone(), SessionNonceWindow::default());
+            created_session = true;
         }
 
-        if let Some(window) = self.sessions.get_mut(&receipt.session_id) {
-            window.insert(receipt.nonce, self.policy.max_nonces_per_session);
+        let evicted_nonce = self
+            .sessions
+            .get_mut(&receipt.session_id)
+            .and_then(|window| window.insert(receipt.nonce, self.policy.max_nonces_per_session));
+
+        Ok(AfirReplayRecordDelta {
+            session_id: receipt.session_id.clone(),
+            nonce: receipt.nonce,
+            created_session,
+            evicted_nonce,
+            evicted_session,
+        })
+    }
+
+    /// Desfaz em `O(1)` o último registro capturado por [`Self::check_and_record_with_delta`].
+    ///
+    /// Retorna `false` (fail-closed) se o estado atual da janela de nonces divergir do delta.
+    pub fn rollback_recorded_delta(&mut self, delta: AfirReplayRecordDelta) -> bool {
+        let Some(window) = self.sessions.get_mut(&delta.session_id) else {
+            return false;
+        };
+        if window.order.back() != Some(&delta.nonce) {
+            return false;
+        }
+        window.order.pop_back();
+        window.seen.remove(&delta.nonce);
+
+        if let Some(prev_nonce) = delta.evicted_nonce {
+            if window.seen.insert(prev_nonce) {
+                window.order.push_front(prev_nonce);
+            }
         }
 
-        Ok(())
+        if delta.created_session && window.order.is_empty() {
+            if self.session_order.back().map(String::as_str) != Some(delta.session_id.as_str()) {
+                return false;
+            }
+            self.session_order.pop_back();
+            self.sessions.remove(&delta.session_id);
+        }
+
+        if let Some((evicted_id, evicted_nonces)) = delta.evicted_session {
+            if !self.sessions.contains_key(&evicted_id) {
+                let mut restored = SessionNonceWindow::default();
+                for nonce in evicted_nonces {
+                    restored.insert(nonce, self.policy.max_nonces_per_session);
+                }
+                self.session_order.push_front(evicted_id.clone());
+                self.sessions.insert(evicted_id, restored);
+            }
+        }
+
+        true
     }
 
     /// Captura um instantâneo serializável dos nonces vistos por sessão.
@@ -712,5 +794,50 @@ mod tests {
             ),
             Err(VerificationError::InvalidReplayPolicy)
         ));
+    }
+
+    #[test]
+    fn afir_replay_policy_and_snapshot_reject_unknown_fields() {
+        // 1. ReplayPolicy rejeita campo desconhecido
+        let mut policy_val =
+            serde_json::to_value(ReplayPolicy::default()).expect("serializar ReplayPolicy");
+        policy_val
+            .as_object_mut()
+            .expect("objeto ReplayPolicy")
+            .insert("unexpected_policy_field".into(), serde_json::json!(true));
+        let policy_err = serde_json::from_value::<ReplayPolicy>(policy_val)
+            .expect_err("ReplayPolicy deve rejeitar campo desconhecido");
+        assert!(policy_err.to_string().contains("unknown field"));
+
+        // 2. AfirReplaySnapshot rejeita campo desconhecido
+        let mut snapshot_val = serde_json::to_value(AfirReplaySnapshot::default())
+            .expect("serializar AfirReplaySnapshot");
+        snapshot_val
+            .as_object_mut()
+            .expect("objeto AfirReplaySnapshot")
+            .insert("unexpected_snapshot_field".into(), serde_json::json!(123));
+        let snapshot_err = serde_json::from_value::<AfirReplaySnapshot>(snapshot_val)
+            .expect_err("AfirReplaySnapshot deve rejeitar campo desconhecido");
+        assert!(snapshot_err.to_string().contains("unknown field"));
+
+        // 3. afir_retrieval::Receipt rejeita campo desconhecido
+        let retrieval_receipt = crate::afir_retrieval::Receipt {
+            policy_id: [0x11; 16],
+            source_fp: [0x22; 32],
+            request_hash: [0x33; 32],
+            response_hash: [0x44; 32],
+            http_status: 200,
+            session_nonce: [0x55; 16],
+            timestamp: TEST_TIMESTAMP,
+        };
+        let mut receipt_val =
+            serde_json::to_value(retrieval_receipt).expect("serializar afir_retrieval::Receipt");
+        receipt_val
+            .as_object_mut()
+            .expect("objeto afir_retrieval::Receipt")
+            .insert("unexpected_receipt_field".into(), serde_json::json!("x"));
+        let receipt_err = serde_json::from_value::<crate::afir_retrieval::Receipt>(receipt_val)
+            .expect_err("afir_retrieval::Receipt deve rejeitar campo desconhecido");
+        assert!(receipt_err.to_string().contains("unknown field"));
     }
 }

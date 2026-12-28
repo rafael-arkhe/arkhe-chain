@@ -21,24 +21,31 @@ contract DeployArkheZkVerifier {
     /// @notice `image_id` determinístico do ELF `arkhe-zkvm-guest` compilado com RISC Zero 3.1.0
     ///         (pareado com `PINNED_GUEST_IMAGE_ID` em `arkhe-zkvm-prover`).
     bytes32 public constant DEFAULT_ARKHE_GUEST_VKEY =
-        0x3f52c1aa0f23ce1026da5a1b4a0d1e22b964c19ad3f6b8bc760f25c3332369c6;
+        0x8579fcc3e9dd37402f005d13e085882a6a67f0a9b626e036facf1481eb1b67d4;
 
     bytes32 public constant PROGRAM_SETTLEMENT = keccak256("ARKHE_SETTLEMENT");
     bytes32 public constant PROGRAM_BFT_GOVERNANCE = keccak256("ARKHE_BFT_GOVERNANCE");
     bytes32 public constant PROGRAM_INFERENCE = keccak256("ARKHE_INFERENCE");
 
+    function deploy(address governance, bytes32 guestVKey) public returns (ArkheZkVerifier verifier) {
+        verifier = _deploy(governance, guestVKey);
+    }
+
     function run() external returns (ArkheZkVerifier verifier) {
         address governance = vm.envAddress("ARKHE_ZK_GOVERNANCE");
         bytes32 guestVKey = vm.envOr("ARKHE_ZKVM_PROGRAM_VKEY", DEFAULT_ARKHE_GUEST_VKEY);
-        ArkheZkVerifier.VerifyingKey memory risc0Vk = Risc0Groth16VerifyingKey.verifyingKey();
 
         vm.startBroadcast();
-        verifier = new ArkheZkVerifier(governance, risc0Vk);
-        if (governance == msg.sender) {
+        verifier = _deploy(governance, guestVKey);
+        vm.stopBroadcast();
+    }
+
+    function _deploy(address governance, bytes32 guestVKey) internal returns (ArkheZkVerifier verifier) {
+        verifier = new ArkheZkVerifier(governance, Risc0Groth16VerifyingKey.verifyingKey());
+        if (governance == msg.sender || governance == address(this)) {
             verifier.rotateProgramVKey(PROGRAM_SETTLEMENT, guestVKey);
             verifier.rotateProgramVKey(PROGRAM_BFT_GOVERNANCE, guestVKey);
             verifier.rotateProgramVKey(PROGRAM_INFERENCE, guestVKey);
         }
-        vm.stopBroadcast();
     }
 }

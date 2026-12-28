@@ -24,13 +24,47 @@ import subprocess
 import sys
 import tempfile
 import time
-import unicodedata
 import urllib.parse
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
+
+try:
+    from f01_json import (
+        _normalize_utf8_nfc_str,
+        canonical,
+        dumps_strict_json,
+        is_strict_finite_number,
+        loads_strict_json,
+    )
+    from f01_json import (
+        is_strict_int as is_strict_int,
+    )
+    from f01_json import (
+        normalize_nfc_structure as normalize_nfc_structure,
+    )
+except ImportError:
+    _melodic_lab_dir = str(Path(__file__).resolve().parent)
+    if _melodic_lab_dir not in sys.path:
+        sys.path.insert(0, _melodic_lab_dir)
+    from f01_json import (
+        _normalize_utf8_nfc_str,
+        canonical,
+        dumps_strict_json,
+        is_strict_finite_number,
+        loads_strict_json,
+    )
+    from f01_json import (
+        is_strict_int as is_strict_int,
+    )
+    from f01_json import (
+        normalize_nfc_structure as normalize_nfc_structure,
+    )
+
+_dumps_strict_json = dumps_strict_json
+_loads_strict_json = loads_strict_json
 
 try:
     import requests
@@ -233,122 +267,6 @@ REQUIRED_CALIBRATION_LABELS = frozenset({"positive", "negative"})
 log = logging.getLogger("arkhe")
 
 
-def _normalize_utf8_nfc_str(value: str) -> str:
-    """Valida UTF-8 estrito (rejeita surrogates isolados) e normaliza em Unicode NFC."""
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"String inválida para UTF-8 estrito: {exc}") from exc
-    return unicodedata.normalize("NFC", value)
-
-
-def normalize_nfc_structure(obj: Any) -> Any:
-    """Normaliza recursivamente estruturas JSON segundo o contrato UTF-8 -> NFC -> JCS.
-
-    Contrato normativo (F0.1/F0.2):
-    - Validação UTF-8 estrita e normalização Unicode NFC em chaves e strings;
-    - Rejeição fail-closed de colisão de chaves após normalização NFC;
-    - Rejeição fail-closed de floats não finitos (NaN, +Inf, -Inf).
-    """
-    if obj is None or isinstance(obj, bool):
-        return obj
-    if isinstance(obj, int):
-        return obj
-    if isinstance(obj, float):
-        if not math.isfinite(obj):
-            raise ValueError(
-                f"Valor numérico não finito proibido em serialização canônica: {obj!r}"
-            )
-        return 0.0 if obj == 0.0 else obj
-    if isinstance(obj, str):
-        return _normalize_utf8_nfc_str(obj)
-    if isinstance(obj, (list, tuple)):
-        return [normalize_nfc_structure(item) for item in obj]
-    if isinstance(obj, dict):
-        normalized: dict[str, Any] = {}
-        for raw_key, raw_val in obj.items():
-            if not isinstance(raw_key, str):
-                raise ValueError(
-                    f"Chave JSON deve ser string UTF-8, recebido: {type(raw_key).__name__}"
-                )
-            norm_key = _normalize_utf8_nfc_str(raw_key)
-            if norm_key in normalized:
-                raise ValueError(f"Colisão de chave após normalização NFC: {norm_key!r}")
-            normalized[norm_key] = normalize_nfc_structure(raw_val)
-        return normalized
-    raise TypeError(f"Tipo não suportado em serialização canônica JSON: {type(obj).__name__}")
-
-
-def _reject_non_finite_json_constant(token: str) -> Any:
-    """Rejeita constantes JSON não finitas (NaN, Infinity, -Infinity) sob F0.1."""
-    raise ValueError(f"Constante JSON não finita proibida sob F0.1: {token!r}")
-
-
-def _strict_json_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Rejeita chaves duplicadas e colisões pós-NFC ao decodificar objetos JSON (F0.1)."""
-    result: dict[str, Any] = {}
-    for raw_key, raw_val in pairs:
-        norm_key = _normalize_utf8_nfc_str(raw_key)
-        if norm_key in result:
-            raise ValueError(
-                f"Chave JSON duplicada ou colisão pós-NFC proibida sob F0.1: {norm_key!r}"
-            )
-        result[norm_key] = raw_val
-    return result
-
-
-def _loads_strict_json(raw: str) -> Any:
-    """Decodifica JSON em modo fail-closed sob disciplina F0.1 (UTF-8 -> NFC -> JCS).
-
-    Rejeita com ValueError:
-    - entrada que não seja string UTF-8 estrita (incluindo surrogates isolados);
-    - constantes não finitas (NaN, Infinity, -Infinity) e overflow para infinito;
-    - chaves duplicadas e colisões de chaves após normalização Unicode NFC.
-    """
-    if not isinstance(raw, str):
-        raise ValueError(f"Entrada JSON deve ser string UTF-8, recebido: {type(raw).__name__}")
-    try:
-        raw.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"Entrada JSON inválida para UTF-8 estrito: {exc}") from exc
-    parsed = json.loads(
-        raw,
-        parse_constant=_reject_non_finite_json_constant,
-        object_pairs_hook=_strict_json_object_pairs_hook,
-    )
-    return normalize_nfc_structure(parsed)
-
-
-def _dumps_strict_json(
-    obj: Any,
-    *,
-    indent: int | None = None,
-    sort_keys: bool = True,
-    separators: tuple[str, str] | None = (",", ":"),
-) -> str:
-    """Serializa JSON em modo fail-closed sob disciplina F0.1 (UTF-8 -> NFC -> JCS, allow_nan=False)."""
-    normalized = normalize_nfc_structure(obj)
-    dump_kwargs: dict[str, Any] = {
-        "sort_keys": sort_keys,
-        "ensure_ascii": False,
-        "allow_nan": False,
-    }
-    if indent is not None:
-        dump_kwargs["indent"] = indent
-    elif separators is not None:
-        dump_kwargs["separators"] = separators
-    return json.dumps(normalized, **dump_kwargs)
-
-
-def canonical(obj: Any) -> str:
-    """Serialização canônica (UTF-8 -> NFC -> JCS / RFC 8785, allow_nan=False).
-
-    Rejeita valores não finitos (NaN/Infinity), strings UTF-8 inválidas e
-    colisões de chaves após normalização Unicode NFC.
-    """
-    return _dumps_strict_json(obj, sort_keys=True, separators=(",", ":"))
-
-
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -374,12 +292,7 @@ class ContentCache:
 
     def __init__(self, db_path: str, ttl_seconds: int | float | None = None):
         resolved_ttl = CONFIG["cache_ttl_seconds"] if ttl_seconds is None else ttl_seconds
-        if (
-            isinstance(resolved_ttl, bool)
-            or not isinstance(resolved_ttl, (int, float))
-            or not math.isfinite(resolved_ttl)
-            or resolved_ttl < 0
-        ):
+        if not is_strict_finite_number(resolved_ttl) or resolved_ttl < 0:
             raise ValueError("ttl_seconds deve ser um número finito e não negativo")
         self.db_path = db_path
         self.ttl_seconds = float(resolved_ttl)
@@ -624,6 +537,15 @@ def resolve_musicbrainz(
     return info
 
 
+def _build_no_proxy_session():
+    """Cria sessão `requests.Session` fail-closed sem herdar proxies/credenciais do ambiente."""
+    if requests is None:
+        raise RuntimeError("requests não instalado")
+    session = requests.Session()
+    session.trust_env = False
+    return session
+
+
 def lookup_deezer_isrc(isrc: str, cache: ContentCache | None = None) -> dict | None:
     """Consulta a API do Deezer por ISRC com validação anti-SSRF, ISO 3901 e teto de resposta."""
     if not isrc:
@@ -648,39 +570,40 @@ def lookup_deezer_isrc(isrc: str, cache: ContentCache | None = None) -> dict | N
 
     url = f"{base_url}/track/isrc:{normalized_isrc}"
     try:
-        resp = LIMITER.retry(
-            lambda: requests.get(
-                url,
-                timeout=CONFIG["http_timeout"],
-                allow_redirects=False,
-                stream=True,
-            ),
-            "deezer",
-        )
-        try:
-            status_code = getattr(resp, "status_code", 200)
-            if 300 <= status_code < 400:
-                raise ValueError(
-                    f"Redirecionamento HTTP {status_code} bloqueado por política anti-SSRF"
-                )
-            if status_code < 200 or status_code >= 400:
-                raise ValueError(f"Status HTTP inválido do Deezer: {status_code}")
-
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in resp.iter_content(chunk_size=65536):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > MAX_DEEZER_RESPONSE_BYTES:
+        with _build_no_proxy_session() as session:
+            resp = LIMITER.retry(
+                lambda: session.get(
+                    url,
+                    timeout=CONFIG["http_timeout"],
+                    allow_redirects=False,
+                    stream=True,
+                ),
+                "deezer",
+            )
+            try:
+                status_code = getattr(resp, "status_code", 200)
+                if 300 <= status_code < 400:
                     raise ValueError(
-                        f"Resposta Deezer excedeu o limite de {MAX_DEEZER_RESPONSE_BYTES} bytes"
+                        f"Redirecionamento HTTP {status_code} bloqueado por política anti-SSRF"
                     )
-                chunks.append(chunk)
-            data = _loads_strict_json(b"".join(chunks).decode("utf-8"))
-        finally:
-            if hasattr(resp, "close"):
-                resp.close()
+                if status_code < 200 or status_code >= 400:
+                    raise ValueError(f"Status HTTP inválido do Deezer: {status_code}")
+
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_DEEZER_RESPONSE_BYTES:
+                        raise ValueError(
+                            f"Resposta Deezer excedeu o limite de {MAX_DEEZER_RESPONSE_BYTES} bytes"
+                        )
+                    chunks.append(chunk)
+                data = _loads_strict_json(b"".join(chunks).decode("utf-8"))
+            finally:
+                if hasattr(resp, "close"):
+                    resp.close()
     except Exception as e:
         log.warning("Deezer falhou para %s: %s", normalized_isrc, e)
         return None
@@ -853,42 +776,43 @@ def acrcloud_identify(
         data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         base_url = _validate_acrcloud_host(CONFIG["acrcloud_host"])
-        resp = LIMITER.retry(
-            lambda: requests.post(
-                f"{base_url}/v1/identify",
-                headers=headers,
-                files=files,
-                data=data,
-                timeout=CONFIG["http_timeout"],
-                allow_redirects=False,
-                stream=True,
-            ),
-            "acrcloud",
-        )
-        try:
-            status_code = getattr(resp, "status_code", 200)
-            if 300 <= status_code < 400:
-                raise ValueError(
-                    f"Redirecionamento HTTP {status_code} bloqueado por política anti-SSRF"
-                )
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in resp.iter_content(chunk_size=65536):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > MAX_ACRCLOUD_RESPONSE_BYTES:
+        with _build_no_proxy_session() as session:
+            resp = LIMITER.retry(
+                lambda: session.post(
+                    f"{base_url}/v1/identify",
+                    headers=headers,
+                    files=files,
+                    data=data,
+                    timeout=CONFIG["http_timeout"],
+                    allow_redirects=False,
+                    stream=True,
+                ),
+                "acrcloud",
+            )
+            try:
+                status_code = getattr(resp, "status_code", 200)
+                if 300 <= status_code < 400:
                     raise ValueError(
-                        f"Resposta ACRCloud excedeu o limite de {MAX_ACRCLOUD_RESPONSE_BYTES} bytes"
+                        f"Redirecionamento HTTP {status_code} bloqueado por política anti-SSRF"
                     )
-                chunks.append(chunk)
-            parsed = _loads_strict_json(b"".join(chunks).decode("utf-8"))
-            if not isinstance(parsed, dict):
-                raise ValueError("Resposta ACRCloud inválida: esperado objeto JSON (dict)")
-            return parsed
-        finally:
-            if hasattr(resp, "close"):
-                resp.close()
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_ACRCLOUD_RESPONSE_BYTES:
+                        raise ValueError(
+                            f"Resposta ACRCloud excedeu o limite de {MAX_ACRCLOUD_RESPONSE_BYTES} bytes"
+                        )
+                    chunks.append(chunk)
+                parsed = _loads_strict_json(b"".join(chunks).decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ValueError("Resposta ACRCloud inválida: esperado objeto JSON (dict)")
+                return parsed
+            finally:
+                if hasattr(resp, "close"):
+                    resp.close()
 
     # Autenticação via OpenAPI Bearer Token (JWT) quando SDK não está disponível
     if CONFIG.get("acrcloud_token") and not CONFIG.get("acrcloud_access_key"):

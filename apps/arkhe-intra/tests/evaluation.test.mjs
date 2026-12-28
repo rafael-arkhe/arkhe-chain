@@ -1821,3 +1821,187 @@ test('evaluationOverview invoca resolveEvaluator no máximo uma vez por chamada 
   assert.ok(secondOverview.studies.length>=insertedIds.length);
   assert.equal(calls,2,'evaluationOverview deve recalcular a identidade a cada chamada sem cache global de processo');
 });
+
+test('contrato de imutabilidade por processo: evaluatorIdentity() congela registro e calcula apenas uma vez',async()=>{
+  const freshCore=await import(`../lib/evaluation-core.mjs?cold=${randomUUID()}`);
+  assert.equal(Object.isFrozen(freshCore.evaluatorIdentityContract),true);
+  assert.equal(freshCore.evaluatorIdentityContract.scope,'process-singleton');
+  assert.equal(freshCore.evaluatorIdentityContract.memoization,'lazy-frozen');
+  assert.equal(freshCore.evaluatorIdentityContract.immutable,true);
+  assert.equal(freshCore.evaluatorIdentityContract.deterministic,true);
+  assert.equal(freshCore.evaluatorIdentityContract.hashAlgorithm,'sha256');
+
+  const originalToString=Function.prototype.toString;
+  let toStringCalls=0;
+  let firstRecord;
+  let secondRecord;
+  let callsAfterWarmup=0;
+  let firstDigest;
+  const repeatedDigests=[];
+  Function.prototype.toString=function spiedToString(...args){
+    toStringCalls++;
+    return originalToString.apply(this,args);
+  };
+  try{
+    firstRecord=freshCore.evaluatorIdentityRecord();
+    firstDigest=freshCore.evaluatorIdentity();
+    const afterFirst=toStringCalls;
+    secondRecord=freshCore.evaluatorIdentityRecord();
+    for(let i=0;i<10;i++) repeatedDigests.push(freshCore.evaluatorIdentity());
+    callsAfterWarmup=toStringCalls-afterFirst;
+  }finally{
+    Function.prototype.toString=originalToString;
+  }
+
+  assert.equal(Object.isFrozen(firstRecord),true);
+  assert.strictEqual(firstRecord,secondRecord,'evaluatorIdentityRecord() deve retornar a mesma referência congelada por processo');
+  assert.throws(()=>{firstRecord.digest='0'.repeat(64);},TypeError);
+  assert.match(firstDigest,/^[0-9a-f]{64}$/);
+  assert.equal(firstRecord.digest,firstDigest);
+  assert.equal(toStringCalls,12,'evaluatorIdentity() deve serializar as 12 funções canônicas exatamente uma única vez por processo');
+  assert.equal(callsAfterWarmup,0,'chamadas subsequentes a evaluatorIdentity() não devem recomputar Function.prototype.toString()');
+  for(const digest of repeatedDigests) assert.equal(digest,firstDigest);
+});
+
+test('consumidor evaluationOverview() reutiliza objeto congelado de evaluator() sem recomputar N vezes em 30 estudos',async()=>{
+  const {evaluationOverview,evaluatorRecord}=await import('../lib/evaluations.mjs');
+  const {evaluatorIdentity}=await import('../lib/evaluation-core.mjs');
+  const {evaluateWorker}=await import('../lib/evaluation-worker.mjs');
+  evaluationTables();
+
+  const warmedRecord=evaluatorRecord();
+  assert.equal(Object.isFrozen(warmedRecord),true);
+  assert.throws(()=>{warmedRecord.digest='0'.repeat(64);},TypeError);
+  const expectedDigest=hash({core:evaluatorIdentity(),worker:evaluateWorker.toString()});
+  assert.equal(warmedRecord.digest,expectedDigest);
+
+  // Semeia 30 estudos (metade compatível com o avaliador atual, metade com avaliador obsoleto)
+  const seededCompatibleIds=new Set();
+  const seededIncompatibleIds=new Set();
+  for(let i=0;i<30;i++){
+    const id=randomUUID();
+    const isCompatible=i%2===0;
+    if(isCompatible) seededCompatibleIds.add(id);
+    else seededIncompatibleIds.add(id);
+    const study={
+      id,
+      name:`Estudo polling ${i+1}`,
+      state:'ready',
+      baseline:'a'.repeat(64),
+      head:'a'.repeat(64),
+      revision:0,
+      evaluator:isCompatible?expectedDigest:'f'.repeat(64),
+    };
+    db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(study.id,JSON.stringify(study));
+  }
+
+  const originalToString=Function.prototype.toString;
+  let toStringCalls=0;
+  let recordDuringPolling;
+  const overviews=[];
+  Function.prototype.toString=function spiedToString(...args){
+    toStringCalls++;
+    return originalToString.apply(this,args);
+  };
+  try{
+    for(let run=0;run<5;run++){
+      overviews.push(evaluationOverview({role:'owner'}));
+    }
+    recordDuringPolling=evaluatorRecord();
+  }finally{
+    Function.prototype.toString=originalToString;
+  }
+
+  assert.strictEqual(recordDuringPolling,warmedRecord,'evaluatorRecord() deve preservar identidade referencial congelada');
+  assert.equal(toStringCalls,0,'evaluationOverview() não deve recomputar Function.prototype.toString() após memoização');
+  const latestOverview=overviews.at(-1);
+  assert.equal(latestOverview.studies.length,30);
+  for(const study of latestOverview.studies){
+    if(seededCompatibleIds.has(study.id)) assert.equal(study.compatible,true);
+    if(seededIncompatibleIds.has(study.id)) assert.equal(study.compatible,false);
+  }
+});
+
+test('avaliacoes page uses resolveGovernanceAccessState for pending/session_error/forbidden/owner and formatUiError for operations', async () => {
+  const { resolveGovernanceAccessState, formatUiError } = await import('../lib/client.ts');
+  const { fileURLToPath } = await import('node:url');
+  const avaliacoesPath = fileURLToPath(new URL('../app/avaliacoes/page.tsx', import.meta.url));
+  const src = readFileSync(avaliacoesPath, 'utf8');
+
+  // Contrato executável do resolver compartilhado
+  assert.equal(resolveGovernanceAccessState({ isPending: true, error: null, data: undefined }), 'loading');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: new Error('503'), data: undefined }), 'session_error');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'author' } }), 'forbidden');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'owner' } }), 'ready');
+  assert.equal(formatUiError(new Error('Falha controlada'), 'Operação indisponível.'), 'Falha controlada');
+  assert.equal(formatUiError(null, 'Operação indisponível.'), 'Operação indisponível.');
+
+  // Integração fail-closed na página /avaliacoes
+  assert.match(
+    src,
+    /const\s+accessState\s*=\s*resolveGovernanceAccessState\(\s*user\s*\)/,
+    'app/avaliacoes/page.tsx deve derivar accessState via resolveGovernanceAccessState(user)',
+  );
+  assert.equal(
+    /\{\s*!owner\s*\?/.test(src),
+    false,
+    'app/avaliacoes/page.tsx não deve renderizar {!owner ? ...} diretamente sem checar loading e session_error',
+  );
+  assert.match(
+    src,
+    /accessState\s*===\s*'loading'\s*\?[\s\S]*?<LoadingCards\s*\/>[\s\S]*?accessState\s*===\s*'session_error'\s*\?[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError(?:\s|=\s*\{true\})[\s\S]*?error=\{user\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[\s\S]*?retryDisabled=\{user\.isFetching\}[\s\S]*?\/>[\s\S]*?accessState\s*===\s*'forbidden'\s*\?[\s\S]*?<Notice>Esta avaliação exige uma credencial de governança\.<\/Notice>/,
+    'app/avaliacoes/page.tsx deve separar loading (<LoadingCards />), session_error (<QueryPanelState ... onRetry={user.refetch} />) e forbidden (<Notice>)',
+  );
+
+  // Padronização de erros de operação com formatUiError
+  assert.equal(
+    /\b(?:err|error)\s+instanceof\s+Error\s*\?\s*(?:err|error)\.message\s*:\s*'Operação indisponível\.'/.test(src),
+    false,
+    'app/avaliacoes/page.tsx não deve formatar erros manualmente com instanceof Error ? message : Operação indisponível.',
+  );
+  assert.ok(
+    (src.match(/formatUiError\([^,]+,\s*'Operação indisponível\.'\)/g) || []).length >= 2,
+    'app/avaliacoes/page.tsx deve usar formatUiError(..., \'Operação indisponível.\') nas operações de avaliação e confirmação',
+  );
+});
+
+test('canonical() e hash() impõem pipeline fail-closed UTF-8 -> NFC -> JCS', () => {
+  const nfcTitle = 'Avaliação de café e proteção'.normalize('NFC');
+  const nfdTitle = 'Avaliação de café e proteção'.normalize('NFD');
+  assert.notEqual(nfcTitle, nfdTitle);
+
+  // (a) Paridade NFC/NFD para objetos e strings, Buffer direto e rejeição de surrogates isolados
+  assert.equal(hash({ title: nfcTitle }), hash({ title: nfdTitle }));
+  assert.equal(hash(nfcTitle), hash(nfdTitle));
+  assert.equal(canonical({ title: nfcTitle }), canonical({ title: nfdTitle }));
+  assert.equal(canonical(-0), '0');
+
+  const rawBytes = Buffer.from([0x00, 0xff, 0xfe, 0x41]);
+  assert.equal(hash(rawBytes), hash(Buffer.from([0x00, 0xff, 0xfe, 0x41])));
+  assert.throws(() => hash('\uD800'), TypeError);
+  assert.throws(() => hash('prefixo\uDC00sufixo'), TypeError);
+
+  // (b) Rejeição fail-closed de números não finitos (NaN, ±Infinity) com RangeError
+  assert.throws(() => canonical({ score: NaN }), RangeError);
+  assert.throws(() => canonical({ score: Infinity }), RangeError);
+  assert.throws(() => canonical({ score: -Infinity }), RangeError);
+
+  // (c) Rejeição fail-closed de undefined, tipos não-JSON, array esparso, ciclo e objeto não plano com TypeError
+  assert.throws(() => canonical({ a: 1, b: undefined }), TypeError);
+  assert.throws(() => canonical(undefined), TypeError);
+  assert.throws(() => canonical({ big: 1n }), TypeError);
+  assert.throws(() => canonical({ sym: Symbol('s') }), TypeError);
+  assert.throws(() => canonical({ fn: () => {} }), TypeError);
+  // eslint-disable-next-line no-sparse-arrays
+  assert.throws(() => canonical([1, , 3]), TypeError);
+  assert.throws(() => canonical(new Date('2026-12-27T00:00:00.000Z')), TypeError);
+  const cyclic = { self: null };
+  cyclic.self = cyclic;
+  assert.throws(() => canonical(cyclic), TypeError);
+
+  // (d) Rejeição fail-closed de colisão de chaves pós-NFC
+  assert.throws(
+    () => canonical({ ['caf\u00e9']: 1, ['cafe\u0301']: 2 }),
+    /colisão de chaves pós-NFC/i,
+  );
+});

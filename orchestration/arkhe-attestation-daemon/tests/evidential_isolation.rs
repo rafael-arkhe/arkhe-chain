@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use arkhe_attestation_daemon::{
     send_evidential_ipc_command_pinned, EvidentialError, EvidentialIpcCommand,
-    EvidentialSigningKey, SignedEvidentialReceipt, EVIDENTIAL_MLDSA65_PK_LEN,
-    EVIDENTIAL_MLDSA65_SIG_LEN,
+    EvidentialSigningKey, SignedEvidentialReceipt, DEFAULT_IPC_READ_TIMEOUT,
+    EVIDENTIAL_MLDSA65_PK_LEN, EVIDENTIAL_MLDSA65_SIG_LEN, MAX_EVIDENTIAL_IPC_LINE_BYTES,
 };
 use arkhe_core::{Digest32, WorkloadAttestationKind, WorkloadIdentity};
 use arkhe_wormgraph::WormGraph;
@@ -1336,5 +1336,485 @@ async fn evidential_io_envelope_and_synthetic_huge_mmr_preview() {
     assert!(
         elapsed < Duration::from_millis(50),
         "prévia incremental O(log N) para 2^30 folhas demorou demais: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn rejects_oversized_evidential_payload_without_newline_and_times_out_silent_client_out_of_process(
+) {
+    use arkhe_attestation_daemon::EvidentialIpcResponse;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{UnixListener, UnixStream};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let my_uid = current_uid(tmp.path());
+    let my_pid = current_pid();
+
+    let att_sock = tmp.path().join("att-bounded.sock");
+    let att_db = tmp.path().join("att-bounded.sqlite");
+    let att_key = tmp.path().join("att-bounded.key");
+    let ev_sock = tmp.path().join("ev-bounded.sock");
+    let ev_db = tmp.path().join("ev-bounded.sqlite");
+    let ev_key = tmp.path().join("ev-bounded.mldsa65");
+    let ev_anchor = tmp.path().join("ev-bounded.anchor");
+
+    let daemon = EvidentialDaemonGuard::spawn(
+        &att_sock,
+        &att_db,
+        &att_key,
+        &ev_sock,
+        &ev_db,
+        &ev_key,
+        &ev_anchor,
+        &[my_uid],
+        Some(&[my_pid]),
+    );
+    wait_for_socket(&ev_sock).await;
+
+    // 1. Payload acima de MAX_EVIDENTIAL_IPC_LINE_BYTES sem '\n' mantendo o socket aberto ->
+    //    rejeitado imediatamente em modo fail-closed antes de DEFAULT_IPC_READ_TIMEOUT.
+    {
+        let stream = UnixStream::connect(&ev_sock)
+            .await
+            .expect("conectar ao socket evidencial");
+        let (read_half, mut write_half) = stream.into_split();
+        let writer = tokio::spawn(async move {
+            let oversized = vec![b'B'; MAX_EVIDENTIAL_IPC_LINE_BYTES + 4096];
+            let _ = write_half.write_all(&oversized).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let started = std::time::Instant::now();
+        let mut reader = BufReader::new(read_half);
+        let mut response_line = String::new();
+        let n = tokio::time::timeout(
+            DEFAULT_IPC_READ_TIMEOUT,
+            reader.read_line(&mut response_line),
+        )
+        .await
+        .expect("daemon evidencial deve rejeitar payload oversized sem '\\n' antes do timeout")
+        .expect("ler resposta fail-closed evidencial");
+        let elapsed = started.elapsed();
+        writer.abort();
+
+        assert!(
+            n > 0,
+            "daemon evidencial deve retornar erro JSON fail-closed"
+        );
+        assert!(
+            elapsed < DEFAULT_IPC_READ_TIMEOUT,
+            "rejeição de payload oversized evidencial deve ocorrer antes do timeout (elapsed={elapsed:?})"
+        );
+        let resp: EvidentialIpcResponse = serde_json::from_str(response_line.trim())
+            .expect("desserializar EvidentialIpcResponse");
+        assert!(!resp.ok);
+        assert!(resp.receipt.is_none());
+        let err = resp.error.unwrap_or_default();
+        assert!(
+            err.contains("FAIL_CLOSED") && err.contains("excede limite máximo"),
+            "erro deve indicar payload acima do limite em modo fail-closed, obtido: {err}"
+        );
+    }
+
+    // 2. Cliente silencioso (slowloris) que abre o socket evidencial sem enviar '\n' ->
+    //    expira em DEFAULT_IPC_READ_TIMEOUT com resposta fail-closed e fecha conexão.
+    {
+        let stream = UnixStream::connect(&ev_sock)
+            .await
+            .expect("conectar cliente silencioso ao socket evidencial");
+        let (read_half, _write_half) = stream.into_split();
+
+        let started = std::time::Instant::now();
+        let mut reader = BufReader::new(read_half);
+        let mut response_line = String::new();
+        let n = tokio::time::timeout(
+            DEFAULT_IPC_READ_TIMEOUT + Duration::from_secs(3),
+            reader.read_line(&mut response_line),
+        )
+        .await
+        .expect("daemon evidencial não aplicou DEFAULT_IPC_READ_TIMEOUT para peer silencioso")
+        .expect("ler resposta de timeout evidencial");
+        let elapsed = started.elapsed();
+
+        assert!(
+            n > 0,
+            "daemon evidencial deve enviar resposta JSON fail-closed ao expirar timeout"
+        );
+        assert!(
+            elapsed >= DEFAULT_IPC_READ_TIMEOUT.saturating_sub(Duration::from_millis(150)),
+            "timeout evidencial não deve disparar prematuramente (elapsed={elapsed:?})"
+        );
+        let resp: EvidentialIpcResponse = serde_json::from_str(response_line.trim())
+            .expect("desserializar EvidentialIpcResponse");
+        assert!(!resp.ok);
+        assert!(resp.receipt.is_none());
+        let err = resp.error.unwrap_or_default();
+        assert!(
+            err.contains("FAIL_CLOSED") && err.contains("timeout"),
+            "erro deve indicar timeout de leitura fail-closed, obtido: {err}"
+        );
+
+        let mut trailing = String::new();
+        let eof = reader
+            .read_line(&mut trailing)
+            .await
+            .expect("verificar EOF");
+        assert_eq!(eof, 0, "conexão evidencial deve ser encerrada após timeout");
+    }
+
+    // 3. Controle positivo: daemon evidencial permanece responsivo após ambos os ataques.
+    let ok_resp = send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::Health, &[])
+        .await
+        .expect("Health evidencial deve responder após vetores de ataque");
+    assert!(ok_resp.ok);
+
+    // 4. Lado cliente (`send_evidential_ipc_command_pinned`): rejeita resposta oversized sem '\n'
+    //    antes de DEFAULT_IPC_READ_TIMEOUT.
+    {
+        let mock_sock = tmp.path().join("malicious_ev_server.sock");
+        let listener = UnixListener::bind(&mock_sock).expect("bind mock evidential socket");
+        let mock_server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept mock");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut req_reader = BufReader::new(read_half);
+            let mut req_line = String::new();
+            let _ = req_reader.read_line(&mut req_line).await;
+            let oversized = vec![b'Y'; MAX_EVIDENTIAL_IPC_LINE_BYTES + 4096];
+            let _ = write_half.write_all(&oversized).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let started = std::time::Instant::now();
+        let err =
+            send_evidential_ipc_command_pinned(&mock_sock, &EvidentialIpcCommand::Health, &[])
+                .await
+                .expect_err(
+                    "send_evidential_ipc_command_pinned deve rejeitar resposta oversized sem '\\n'",
+                );
+        let elapsed = started.elapsed();
+        mock_server.abort();
+
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("excede limite máximo"),
+            "erro do cliente evidencial deve indicar excesso de limite, obtido: {err_msg}"
+        );
+        assert!(
+            elapsed < DEFAULT_IPC_READ_TIMEOUT,
+            "rejeição no cliente evidencial deve ocorrer antes de DEFAULT_IPC_READ_TIMEOUT (elapsed={elapsed:?})"
+        );
+    }
+
+    daemon.stop();
+}
+
+#[test]
+fn f01_rejects_unknown_fields_in_evidential_receipt_response_and_key_file() {
+    use arkhe_attestation_daemon::EvidentialIpcResponse;
+    use serde_json::json;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let key_path = tmp.path().join("evidential.mldsa65");
+    let signing_key =
+        EvidentialSigningKey::load_or_create(&key_path).expect("criar arquivo de chave ML-DSA-65");
+
+    // 1. SignedEvidentialReceipt: controle positivo e rejeição fail-closed de campo desconhecido.
+    let receipt = SignedEvidentialReceipt {
+        record_hash: Digest32::blake3(b"EV:F01:REC", b"rec-1"),
+        mmr_root: Digest32::blake3(b"EV:F01:MMR", b"mmr-1"),
+        mmr_len: 1,
+        leaf_index: 0,
+        anchor_ref: "file:///tmp/ev.anchor#0".into(),
+        workload_identity: sample_workload_identity("f01"),
+        public_key_hex: hex::encode(signing_key.public_key_bytes()),
+        signature_hex: "00".repeat(EVIDENTIAL_MLDSA65_SIG_LEN),
+    };
+    let receipt_val = serde_json::to_value(&receipt).expect("serializar SignedEvidentialReceipt");
+    let _: SignedEvidentialReceipt = serde_json::from_value(receipt_val.clone())
+        .expect("SignedEvidentialReceipt válido deve desserializar");
+
+    let mut bad_receipt = receipt_val;
+    bad_receipt
+        .as_object_mut()
+        .unwrap()
+        .insert("injected_f01".into(), json!("bad"));
+    let err = serde_json::from_value::<SignedEvidentialReceipt>(bad_receipt)
+        .expect_err("F0.1 fail-closed: SignedEvidentialReceipt deve rejeitar campo desconhecido");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "erro em SignedEvidentialReceipt deve citar 'unknown field', obtido: {err}"
+    );
+
+    // 2. EvidentialIpcResponse: controle positivo e rejeição fail-closed de campo desconhecido.
+    let response = EvidentialIpcResponse {
+        ok: true,
+        mldsa65_public_key_hex: Some(hex::encode(signing_key.public_key_bytes())),
+        receipt: Some(receipt),
+        envelope: None,
+        mmr_root: Some(Digest32::blake3(b"EV:F01:MMR", b"mmr-1")),
+        mmr_len: Some(1),
+        error: None,
+    };
+    let response_val = serde_json::to_value(&response).expect("serializar EvidentialIpcResponse");
+    let _: EvidentialIpcResponse = serde_json::from_value(response_val.clone())
+        .expect("EvidentialIpcResponse válida deve desserializar");
+
+    let mut bad_response = response_val;
+    bad_response
+        .as_object_mut()
+        .unwrap()
+        .insert("injected_f01".into(), json!(true));
+    let err = serde_json::from_value::<EvidentialIpcResponse>(bad_response)
+        .expect_err("F0.1 fail-closed: EvidentialIpcResponse deve rejeitar campo desconhecido");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "erro em EvidentialIpcResponse deve citar 'unknown field', obtido: {err}"
+    );
+
+    // 3. PersistedMlDsa65KeyFile: arquivo de chave adulterado com campo desconhecido falha fechado
+    //    em EvidentialSigningKey::load_or_create.
+    let raw_key = std::fs::read_to_string(&key_path).expect("ler arquivo de chave ML-DSA-65");
+    let mut key_json: serde_json::Value =
+        serde_json::from_str(raw_key.trim()).expect("JSON válido no arquivo de chave");
+    key_json
+        .as_object_mut()
+        .unwrap()
+        .insert("injected_f01".into(), json!("bad"));
+    std::fs::write(
+        &key_path,
+        serde_json::to_string(&key_json).expect("serializar chave adulterada"),
+    )
+    .expect("gravar arquivo de chave adulterado");
+
+    let load_err = EvidentialSigningKey::load_or_create(&key_path)
+        .err()
+        .expect("F0.1 fail-closed: PersistedMlDsa65KeyFile deve rejeitar campo desconhecido");
+    let load_msg = load_err.to_string();
+    assert!(
+        matches!(load_err, EvidentialError::InvalidKeyMaterial(_))
+            && load_msg.contains("unknown field"),
+        "erro em PersistedMlDsa65KeyFile deve ser InvalidKeyMaterial com 'unknown field', obtido: {load_msg}"
+    );
+}
+
+#[tokio::test]
+async fn key_creation_enforces_atomic_0600_and_load_rejects_world_readable_or_oversized_key() {
+    use arkhe_attestation_daemon::{MAX_ED25519_KEY_FILE_BYTES, MAX_MLDSA65_KEY_FILE_BYTES};
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. ML-DSA-65: criação atômica 0o600 sem resíduos temporários e recarga consistente.
+    let mldsa_dir = tmp.path().join("mldsa");
+    let mldsa_key_path = mldsa_dir.join("evidential.mldsa65");
+    let created = EvidentialSigningKey::load_or_create(&mldsa_key_path)
+        .expect("criação inicial da chave ML-DSA-65 deve passar");
+    let mldsa_mode = std::fs::symlink_metadata(&mldsa_key_path)
+        .expect("metadata da chave ML-DSA-65")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mldsa_mode, 0o600,
+        "chave ML-DSA-65 deve ser criada com permissão 0o600"
+    );
+    let entries: Vec<String> = std::fs::read_dir(&mldsa_dir)
+        .expect("listar diretório ML-DSA-65")
+        .map(|e| {
+            e.expect("entrada")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["evidential.mldsa65".to_string()],
+        "criação atômica não pode deixar arquivos temporários residuais"
+    );
+    let reloaded = EvidentialSigningKey::load_or_create(&mldsa_key_path)
+        .expect("recarga de chave ML-DSA-65 0o600 válida deve passar");
+    assert_eq!(created.public_key_bytes(), reloaded.public_key_bytes());
+
+    // 2. ML-DSA-65: arquivo world-readable (0o644) e group-readable (0o640) devem falhar fechado.
+    std::fs::set_permissions(&mldsa_key_path, std::fs::Permissions::from_mode(0o644))
+        .expect("aplicar 0o644 para teste negativo");
+    let world_err = EvidentialSigningKey::load_or_create(&mldsa_key_path)
+        .err()
+        .expect("chave ML-DSA-65 world-readable (0o644) deve ser rejeitada fail-closed");
+    assert!(
+        matches!(world_err, EvidentialError::InvalidKeyMaterial(_)),
+        "esperado InvalidKeyMaterial para 0o644, obtido: {world_err}"
+    );
+
+    std::fs::set_permissions(&mldsa_key_path, std::fs::Permissions::from_mode(0o640))
+        .expect("aplicar 0o640 para teste negativo");
+    assert!(
+        EvidentialSigningKey::load_or_create(&mldsa_key_path).is_err(),
+        "chave ML-DSA-65 group-readable (0o640) deve ser rejeitada fail-closed"
+    );
+    std::fs::set_permissions(&mldsa_key_path, std::fs::Permissions::from_mode(0o600))
+        .expect("restaurar 0o600");
+
+    // 3. ML-DSA-65: symlink para chave 0o600 válida (e symlink quebrado) devem falhar fechado.
+    let mldsa_symlink = mldsa_dir.join("evidential-link.mldsa65");
+    symlink(&mldsa_key_path, &mldsa_symlink).expect("criar symlink ML-DSA-65");
+    assert!(
+        EvidentialSigningKey::load_or_create(&mldsa_symlink).is_err(),
+        "symlink de chave ML-DSA-65 deve ser rejeitado fail-closed"
+    );
+    let mldsa_dangling = mldsa_dir.join("evidential-dangling.mldsa65");
+    symlink(mldsa_dir.join("nao-existe.mldsa65"), &mldsa_dangling)
+        .expect("criar symlink quebrado ML-DSA-65");
+    assert!(
+        EvidentialSigningKey::load_or_create(&mldsa_dangling).is_err(),
+        "symlink quebrado de chave ML-DSA-65 deve ser rejeitado fail-closed"
+    );
+
+    // 4. ML-DSA-65: arquivo válido porém acima de MAX_MLDSA65_KEY_FILE_BYTES (com padding de espaços)
+    //    deve ser rejeitado fail-closed antes de desserializar.
+    let raw_mldsa = std::fs::read_to_string(&mldsa_key_path).expect("ler chave ML-DSA-65");
+    let oversized_mldsa_path = mldsa_dir.join("evidential-oversized.mldsa65");
+    let mut oversized_mldsa = raw_mldsa;
+    let pad_len = MAX_MLDSA65_KEY_FILE_BYTES
+        .saturating_sub(oversized_mldsa.len())
+        .saturating_add(64);
+    oversized_mldsa.push_str(&" ".repeat(pad_len));
+    std::fs::write(&oversized_mldsa_path, &oversized_mldsa).expect("gravar ML-DSA-65 oversized");
+    std::fs::set_permissions(
+        &oversized_mldsa_path,
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .expect("aplicar 0o600 no arquivo oversized");
+    assert!(
+        EvidentialSigningKey::load_or_create(&oversized_mldsa_path).is_err(),
+        "arquivo ML-DSA-65 acima de MAX_MLDSA65_KEY_FILE_BYTES deve ser rejeitado fail-closed"
+    );
+
+    // 5. Ed25519 (binário real arkhe-attestation-daemon): criação atômica 0o600 sem resíduos.
+    let my_uid = current_uid(tmp.path());
+    let my_pid = current_pid();
+    let ed_dir = tmp.path().join("ed25519");
+    std::fs::create_dir_all(&ed_dir).expect("criar dir ed25519");
+    let att_sock = ed_dir.join("att.sock");
+    let att_db = ed_dir.join("att.sqlite");
+    let att_key = ed_dir.join("att.key");
+    let ev_sock = ed_dir.join("ev.sock");
+    let ev_db = ed_dir.join("ev.sqlite");
+    let ev_key = ed_dir.join("ev.mldsa65");
+    let ev_anchor = ed_dir.join("ev.anchor");
+
+    let daemon = EvidentialDaemonGuard::spawn(
+        &att_sock,
+        &att_db,
+        &att_key,
+        &ev_sock,
+        &ev_db,
+        &ev_key,
+        &ev_anchor,
+        &[my_uid],
+        Some(&[my_pid]),
+    );
+    wait_for_socket(&ev_sock).await;
+
+    let ed_mode = std::fs::symlink_metadata(&att_key)
+        .expect("metadata da chave Ed25519")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        ed_mode, 0o600,
+        "chave Ed25519 deve ser criada com permissão 0o600"
+    );
+    let ev_mode = std::fs::symlink_metadata(&ev_key)
+        .expect("metadata da chave ML-DSA-65 do daemon")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        ev_mode, 0o600,
+        "chave ML-DSA-65 do daemon deve ser criada com permissão 0o600"
+    );
+    let leftover_tmp: Vec<String> = std::fs::read_dir(&ed_dir)
+        .expect("listar diretório do daemon")
+        .map(|e| {
+            e.expect("entrada")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.contains(".tmp."))
+        .collect();
+    assert!(
+        leftover_tmp.is_empty(),
+        "não pode haver arquivos temporários residuais após criação das chaves: {leftover_tmp:?}"
+    );
+    daemon.stop();
+
+    let bin = env!("CARGO_BIN_EXE_arkhe-attestation-daemon");
+
+    // 6. Ed25519: permissão world-readable (0o644) faz o daemon encerrar fail-closed.
+    std::fs::set_permissions(&att_key, std::fs::Permissions::from_mode(0o644))
+        .expect("aplicar 0o644 na chave Ed25519");
+    let world_out = Command::new(bin)
+        .args([
+            "--socket",
+            ed_dir.join("att-world.sock").to_str().expect("utf8"),
+            "--db-path",
+            ed_dir.join("att-world.sqlite").to_str().expect("utf8"),
+            "--key-path",
+            att_key.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("executar daemon com chave Ed25519 0o644");
+    assert!(
+        !world_out.status.success(),
+        "daemon deve rejeitar chave Ed25519 world-readable (0o644) em modo fail-closed"
+    );
+    std::fs::set_permissions(&att_key, std::fs::Permissions::from_mode(0o600))
+        .expect("restaurar 0o600 na chave Ed25519");
+
+    // 7. Ed25519: symlink faz o daemon encerrar fail-closed.
+    let att_symlink = ed_dir.join("att-link.key");
+    symlink(&att_key, &att_symlink).expect("criar symlink Ed25519");
+    let symlink_out = Command::new(bin)
+        .args([
+            "--socket",
+            ed_dir.join("att-sym.sock").to_str().expect("utf8"),
+            "--db-path",
+            ed_dir.join("att-sym.sqlite").to_str().expect("utf8"),
+            "--key-path",
+            att_symlink.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("executar daemon com symlink Ed25519");
+    assert!(
+        !symlink_out.status.success(),
+        "daemon deve rejeitar chave Ed25519 via symlink em modo fail-closed"
+    );
+
+    // 8. Ed25519: arquivo acima de MAX_ED25519_KEY_FILE_BYTES (hex válido + padding de espaços)
+    //    faz o daemon encerrar fail-closed.
+    let raw_ed = std::fs::read_to_string(&att_key).expect("ler chave Ed25519");
+    let oversized_ed_path = ed_dir.join("att-oversized.key");
+    let mut oversized_ed = raw_ed;
+    oversized_ed.push_str(&" ".repeat(MAX_ED25519_KEY_FILE_BYTES + 32));
+    std::fs::write(&oversized_ed_path, &oversized_ed).expect("gravar chave Ed25519 oversized");
+    std::fs::set_permissions(&oversized_ed_path, std::fs::Permissions::from_mode(0o600))
+        .expect("aplicar 0o600 na chave Ed25519 oversized");
+    let oversized_out = Command::new(bin)
+        .args([
+            "--socket",
+            ed_dir.join("att-over.sock").to_str().expect("utf8"),
+            "--db-path",
+            ed_dir.join("att-over.sqlite").to_str().expect("utf8"),
+            "--key-path",
+            oversized_ed_path.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("executar daemon com chave Ed25519 oversized");
+    assert!(
+        !oversized_out.status.success(),
+        "daemon deve rejeitar chave Ed25519 acima de MAX_ED25519_KEY_FILE_BYTES em modo fail-closed"
     );
 }

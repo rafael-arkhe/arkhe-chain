@@ -1,4 +1,5 @@
 import type { ArkheRecoveryShortcut } from '@arkhe/ui';
+import type { CapabilityEvaluationReceipt, RoleplayChainVerificationResult } from './types';
 
 export class ApiError extends Error {
   status: number;
@@ -15,6 +16,10 @@ export class ApiError extends Error {
     if (details?.code) this.code = details.code;
     if (details?.totpRequired) this.totpRequired = true;
   }
+}
+
+export function isApiNotFoundError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404;
 }
 
 export type ParsedApiBody =
@@ -124,6 +129,7 @@ export type ApiResponseLike = {
 
 export type ApiRequestOptions = {
   signal?: AbortSignal;
+  cache?: RequestCache;
 };
 
 export function isAbortError(error: unknown): boolean {
@@ -180,8 +186,9 @@ export async function api<T = any>(
   options: ApiRequestOptions = {},
 ): Promise<T> {
   const signal = options?.signal;
+  const cacheMode: RequestCache = options?.cache ?? 'no-store';
   const baseInit: RequestInit = data === undefined
-    ? (method === 'DELETE' ? { method: 'DELETE', cache: 'no-store' as const, headers } : { cache: 'no-store' as const })
+    ? (method === 'DELETE' ? { method: 'DELETE', cache: cacheMode, headers } : { cache: cacheMode, headers })
     : { method, headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(data) };
   const init: RequestInit = signal ? { ...baseInit, signal } : baseInit;
   const response = await fetch('/api/' + path, init);
@@ -473,6 +480,96 @@ export function validateRecoveryPasswordPair(
     return { ok: false, error: 'A confirmação da senha deve ser igual à nova senha informada.' };
   }
   return { ok: true };
+}
+
+export const ROLEPLAY_CHAIN_ERROR_FALLBACK =
+  'Não foi possível verificar a integridade da cadeia pré-fila N1.';
+
+export const ROLEPLAY_QUEUE_CHAIN_ERROR_REASON =
+  'Falha ao verificar a integridade da cadeia append-only; tente novamente antes de liberar para a fila N1.';
+
+export type RoleplayChainStateStatus = 'loading' | 'error' | 'verified' | 'unverified';
+
+export type RoleplayChainStateInput = {
+  readonly isPending?: boolean;
+  readonly isError?: boolean;
+  readonly error?: unknown;
+  readonly data?: RoleplayChainVerificationResult | null;
+  readonly manualVerification?: RoleplayChainVerificationResult | null;
+};
+
+export type RoleplayChainState = {
+  readonly status: RoleplayChainStateStatus;
+  readonly activeChain: RoleplayChainVerificationResult | null;
+  readonly errorMessage: string | null;
+};
+
+export type RoleplayQueueChainStatus = boolean | null | 'error' | RoleplayChainState;
+
+export function resolveRoleplayChainState(
+  input: RoleplayChainStateInput = {},
+): RoleplayChainState {
+  const { isPending, isError, error, data, manualVerification } = input ?? {};
+  if (isError === true || Boolean(error)) {
+    return {
+      status: 'error',
+      activeChain: null,
+      errorMessage: formatUiError(error, ROLEPLAY_CHAIN_ERROR_FALLBACK),
+    };
+  }
+  const activeChain = manualVerification ?? data ?? null;
+  if (activeChain) {
+    return {
+      status: 'verified',
+      activeChain,
+      errorMessage: null,
+    };
+  }
+  if (isPending === true) {
+    return {
+      status: 'loading',
+      activeChain: null,
+      errorMessage: null,
+    };
+  }
+  return {
+    status: 'unverified',
+    activeChain: null,
+    errorMessage: null,
+  };
+}
+
+export function resolveQueueEligibilityReason(
+  receipt: Pick<CapabilityEvaluationReceipt, 'safetyVetoTriggered' | 'verdict' | 'queueEligible'>,
+  chainStatus: RoleplayQueueChainStatus,
+): string {
+  const normalizedStatus: boolean | null | 'error' =
+    chainStatus !== null && typeof chainStatus === 'object'
+      ? chainStatus.status === 'error'
+        ? 'error'
+        : chainStatus.status === 'verified' && chainStatus.activeChain
+          ? chainStatus.activeChain.valid
+          : null
+      : chainStatus;
+  if (normalizedStatus === 'error') {
+    return ROLEPLAY_QUEUE_CHAIN_ERROR_REASON;
+  }
+  if (normalizedStatus === null) {
+    return 'Aguardando verificação criptográfica completa da cadeia.';
+  }
+  if (!normalizedStatus) {
+    return 'Cadeia de recibos corrompida (bloqueio fail-closed).';
+  }
+  if (receipt.safetyVetoTriggered || receipt.verdict === 'BLOCKED') {
+    return 'Veto de segurança acionado durante a avaliação.';
+  }
+  if (receipt.verdict === 'INDETERMINATE') {
+    return 'Veredito indeterminado por padrão adversarial ou baixa substância.';
+  }
+  if (!receipt.queueEligible) {
+    return 'Pontuação abaixo do limiar mínimo exigido para a fila N1.';
+  }
+  return 'Recibo assinado, cadeia íntegra e pontuação aprovada sem veto.';
 }
 
 export type RoleplayVerificationFeedbackKind = 'receipt' | 'chain';
@@ -802,24 +899,28 @@ export type ShellStatusBannerState =
       readonly verdict: 'PASS' | 'FAIL';
       readonly summaryText: string;
       readonly liveMessage: string;
+      readonly rekorText: 'Rekor configurado' | 'Rekor não configurado';
     }
   | {
       readonly kind: 'error';
       readonly verdict: 'INCONCLUSIVE';
       readonly summaryText: 'Falha ao consultar trilha local';
       readonly liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local';
+      readonly rekorText: 'Rekor: indisponível';
     }
   | {
       readonly kind: 'loading';
       readonly verdict: 'INCONCLUSIVE';
       readonly summaryText: 'Consultando…';
       readonly liveMessage: 'Integridade da trilha local: Consultando…';
+      readonly rekorText: 'Rekor: consultando…';
     };
 
 export interface ShellStatusBannerInput {
   readonly data?: {
     readonly auditIntegrity: boolean;
     readonly counts: { readonly events: number };
+    readonly rekorConfigured?: boolean;
   } | null;
   readonly isError: boolean;
 }
@@ -837,6 +938,7 @@ export function resolveShellStatusBannerState({
       verdict,
       summaryText,
       liveMessage: `Integridade da trilha local: ${statusLabel} · ${summaryText}`,
+      rekorText: data.rekorConfigured ? 'Rekor configurado' : 'Rekor não configurado',
     };
   }
   if (isError) {
@@ -845,6 +947,7 @@ export function resolveShellStatusBannerState({
       verdict: 'INCONCLUSIVE',
       summaryText: 'Falha ao consultar trilha local',
       liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
+      rekorText: 'Rekor: indisponível',
     };
   }
   return {
@@ -852,7 +955,270 @@ export function resolveShellStatusBannerState({
     verdict: 'INCONCLUSIVE',
     summaryText: 'Consultando…',
     liveMessage: 'Integridade da trilha local: Consultando…',
+    rekorText: 'Rekor: consultando…',
   };
+}
+
+export type GovernanceAccessState = 'loading' | 'session_error' | 'forbidden' | 'ready';
+
+export interface GovernanceAccessStateInput {
+  readonly isPending: boolean;
+  readonly isError?: boolean;
+  readonly error?: unknown;
+  readonly data?: { readonly role?: string | null } | null;
+}
+
+export function resolveGovernanceAccessState({
+  isPending,
+  isError,
+  error,
+  data,
+}: GovernanceAccessStateInput): GovernanceAccessState {
+  if (isPending) return 'loading';
+  if (Boolean(error) || isError === true) return 'session_error';
+  if (!data) return 'session_error';
+  return data.role === 'owner' ? 'ready' : 'forbidden';
+}
+
+export type SessionBootstrapState = 'loading' | 'unauthenticated' | 'session_error' | 'ready';
+
+export interface SessionBootstrapStateInput {
+  readonly isPending: boolean;
+  readonly isError?: boolean;
+  readonly error?: unknown;
+  readonly data?: unknown;
+}
+
+function isUnauthorizedSessionError(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    return error.status === 401;
+  }
+  if (error !== null && typeof error === 'object' && 'status' in error) {
+    return (error as { status?: unknown }).status === 401;
+  }
+  return false;
+}
+
+export function resolveSessionBootstrapState(
+  query: SessionBootstrapStateInput,
+): SessionBootstrapState {
+  if (query.isPending && !query.data) {
+    return 'loading';
+  }
+  if (query.isError || Boolean(query.error)) {
+    return isUnauthorizedSessionError(query.error) ? 'unauthenticated' : 'session_error';
+  }
+  if (query.data) {
+    return 'ready';
+  }
+  return 'unauthenticated';
+}
+
+export type HomeDashboardState = 'loading' | 'error' | 'ready';
+
+export interface HomeDashboardStateInput {
+  readonly isPending: boolean;
+  readonly isError: boolean;
+  readonly error?: unknown;
+  readonly data?: unknown;
+}
+
+export function resolveHomeDashboardState(query: HomeDashboardStateInput): HomeDashboardState {
+  if (query.isError || Boolean(query.error)) {
+    return 'error';
+  }
+  if (Boolean(query.data)) {
+    return 'ready';
+  }
+  return 'loading';
+}
+
+export const SECURITY_ALERT_SEVERITIES = Object.freeze(['high', 'medium', 'low'] as const);
+
+export type SecurityAlertSeverity = (typeof SECURITY_ALERT_SEVERITIES)[number];
+
+export type SecurityAlertSeverityFilter = 'all' | SecurityAlertSeverity;
+
+export interface SecurityAlertFilterable {
+  readonly id?: string | null;
+  readonly kind?: string | null;
+  readonly severity?: string | null;
+  readonly message?: string | null;
+  readonly detectedAt?: string | null;
+  readonly ip?: string | null;
+  readonly origin?: string | null;
+  readonly email?: string | null;
+  readonly userAgent?: string | null;
+}
+
+export interface SecurityAlertFilterInput {
+  readonly q?: string | null;
+  readonly severity?: string | null;
+}
+
+export interface SecurityAlertSeveritySummary {
+  readonly total: number;
+  readonly high: number;
+  readonly medium: number;
+  readonly low: number;
+}
+
+export const SECURITY_ALERT_KIND_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  consecutive_auth_failures: 'Falhas consecutivas de autenticação',
+  totp_replay_attempt: 'Tentativa de reutilização de código TOTP',
+  new_ip_or_user_agent: 'Novo endereço IP ou dispositivo',
+  anomalous_login_time: 'Login em horário anômalo',
+  anomalous_origin: 'Origem de autenticação não reconhecida',
+});
+
+const SECURITY_ALERT_SEVERITY_LABELS: Readonly<Record<SecurityAlertSeverity, string>> =
+  Object.freeze({
+    high: 'Alta',
+    medium: 'Média',
+    low: 'Baixa',
+  });
+
+const SECURITY_ALERT_SEVERITY_SET: ReadonlySet<string> = new Set(SECURITY_ALERT_SEVERITIES);
+
+function resolveClosedSecurityAlertSeverity(raw: unknown): SecurityAlertSeverityFilter {
+  if (typeof raw === 'string' && SECURITY_ALERT_SEVERITY_SET.has(raw)) {
+    return raw as SecurityAlertSeverity;
+  }
+  return 'all';
+}
+
+function matchesSecurityAlertQuery(alert: SecurityAlertFilterable, needle: string): boolean {
+  const kind = typeof alert.kind === 'string' ? alert.kind : '';
+  const kindLabel = kind ? SECURITY_ALERT_KIND_LABELS[kind] ?? '' : '';
+  const severity = typeof alert.severity === 'string' ? alert.severity : '';
+  const severityLabel = SECURITY_ALERT_SEVERITY_SET.has(severity)
+    ? SECURITY_ALERT_SEVERITY_LABELS[severity as SecurityAlertSeverity]
+    : '';
+  const fields = [
+    kind,
+    kindLabel,
+    severity,
+    severityLabel,
+    alert.message,
+    alert.ip,
+    alert.origin,
+    alert.email,
+    alert.userAgent,
+    alert.detectedAt,
+  ];
+  for (const field of fields) {
+    if (typeof field === 'string' && field.toLowerCase().includes(needle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Filtra alertas de segurança em passagem única O(N), aplicando busca textual
+ * case-insensitive e filtro fechado por severidade com fallback fail-closed para `'all'`.
+ */
+export function filterSecurityAlerts<T extends SecurityAlertFilterable>(
+  alerts: readonly T[] | null | undefined,
+  filters: SecurityAlertFilterInput = {},
+): T[] {
+  if (!Array.isArray(alerts) || alerts.length === 0) {
+    return [];
+  }
+  const severity = resolveClosedSecurityAlertSeverity(filters?.severity);
+  const query = typeof filters?.q === 'string' ? filters.q.trim().toLowerCase() : '';
+  const filtered: T[] = [];
+
+  for (const alert of alerts) {
+    if (!alert || typeof alert !== 'object') continue;
+    if (severity !== 'all' && alert.severity !== severity) continue;
+    if (query && !matchesSecurityAlertQuery(alert, query)) continue;
+    filtered.push(alert);
+  }
+
+  return filtered;
+}
+
+/**
+ * Resume a contagem de alertas por severidade em passagem única O(N).
+ */
+export function summarizeSecurityAlertsBySeverity(
+  alerts: readonly SecurityAlertFilterable[] | null | undefined,
+): SecurityAlertSeveritySummary {
+  let total = 0;
+  let high = 0;
+  let medium = 0;
+  let low = 0;
+
+  if (Array.isArray(alerts)) {
+    for (const alert of alerts) {
+      if (!alert || typeof alert !== 'object') continue;
+      total += 1;
+      if (alert.severity === 'high') {
+        high += 1;
+      } else if (alert.severity === 'medium') {
+        medium += 1;
+      } else if (alert.severity === 'low') {
+        low += 1;
+      }
+    }
+  }
+
+  return { total, high, medium, low };
+}
+
+const SECURITY_CSV_FORMULA_PREFIX_RE = /^(?:[\t\r]|[\s\t\r]*[=+\-@])/;
+
+function sanitizeSecurityAlertCsvCell(value: unknown): string {
+  const raw = value == null ? '' : String(value);
+  const safe = SECURITY_CSV_FORMULA_PREFIX_RE.test(raw) ? `'${raw}` : raw;
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replaceAll('"', '""')}"`;
+  }
+  return safe;
+}
+
+const SECURITY_ALERTS_CSV_HEADER = [
+  'id',
+  'detectedAt',
+  'kind',
+  'severity',
+  'message',
+  'ip',
+  'origin',
+  'email',
+  'userAgent',
+].join(',');
+
+/**
+ * Serializa alertas de segurança em CSV RFC 4180 em tempo O(N) e espaço O(N),
+ * neutralizando células iniciadas por `=`, `+`, `-`, `@`, `\t` ou `\r` contra formula injection.
+ */
+export function formatSecurityAlertsCsv(
+  alerts: readonly SecurityAlertFilterable[] | null | undefined,
+): string {
+  const lines: string[] = [SECURITY_ALERTS_CSV_HEADER];
+  if (Array.isArray(alerts)) {
+    for (const alert of alerts) {
+      if (!alert || typeof alert !== 'object') continue;
+      lines.push(
+        [
+          alert.id ?? '',
+          alert.detectedAt ?? '',
+          alert.kind ?? '',
+          alert.severity ?? '',
+          alert.message ?? '',
+          alert.ip ?? '',
+          alert.origin ?? '',
+          alert.email ?? '',
+          alert.userAgent ?? '',
+        ]
+          .map(sanitizeSecurityAlertCsvCell)
+          .join(','),
+      );
+    }
+  }
+  return lines.join('\n');
 }
 
 

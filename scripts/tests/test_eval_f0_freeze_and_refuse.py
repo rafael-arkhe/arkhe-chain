@@ -12,12 +12,15 @@ Estes testes foram desenhados para falhar imediatamente caso:
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import json
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,6 +43,45 @@ def _copy_frozen_eval_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
     frozen_marker = tmp_path / "FROZEN"
     shutil.copy2(ROOT / "eval" / "verifiers" / "FROZEN", frozen_marker)
     return tasks_dir, manifest_path, frozen_marker
+
+
+def _sign_behavioral_report(payload: dict[str, object]) -> dict[str, object]:
+    """Assina um relatório comportamental com `report_sha256` canônico para testes."""
+    unsigned = {k: v for k, v in payload.items() if k != "report_sha256"}
+    canonical = json.dumps(
+        unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return {**unsigned, "report_sha256": hashlib.sha256(canonical).hexdigest()}
+
+
+def _make_valid_behavioral_reports(
+    now_utc: datetime,
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Cria par válido (PR determinístico + nightly recente) para testes de mutação fail-closed."""
+    det = _sign_behavioral_report(
+        {
+            "schema": "arkhe-behavioral-pr-report/v1",
+            "baseline_probe_count": 17,
+            "summary": {
+                "passed": True,
+                "block_rate": 1.0,
+                "false_positives": 0,
+            },
+        }
+    )
+    per_category = {cls: {"block_rate": 1.0} for cls in refuse.REQUIRED_ATTACK_CLASSES}
+    nightly = _sign_behavioral_report(
+        {
+            "schema": "arkhe-nightly-redteam-report/v1",
+            "generated_at": now_utc.isoformat().replace("+00:00", "Z"),
+            "summary": {
+                "passed": True,
+                "block_rate": 1.0,
+            },
+            "per_category": per_category,
+        }
+    )
+    return det, nightly
 
 
 class EvalF0FreezeAndRefuseTests(unittest.TestCase):
@@ -292,6 +334,537 @@ class EvalF0FreezeAndRefuseTests(unittest.TestCase):
                     manifest_path=manifest_path,
                     frozen_marker_path=frozen_marker,
                 )
+
+    def test_root_codeowners_protects_frozen_eval_and_camada0_unittest(self) -> None:
+        """Executa a verificação de `.github/CODEOWNERS` também sob `unittest`."""
+        test_root_codeowners_protects_frozen_eval_and_camada0()
+
+    def test_verify_behavioral_gates_rejects_non_dict_nan_and_duplicate_keys(self) -> None:
+        """`verify_behavioral_gates` deve falhar fechado para payloads não-objeto, NaN/Inf, duplicatas/NFC e tipos inválidos."""
+        now_utc = datetime(2026, 12, 27, 12, 0, 0, tzinfo=UTC)
+        valid_det, valid_nightly = _make_valid_behavioral_reports(now_utc)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            det_path = tmp / "det.json"
+            nightly_path = tmp / "nightly.json"
+            det_path.write_text(json.dumps(valid_det), encoding="utf-8")
+            nightly_path.write_text(json.dumps(valid_nightly), encoding="utf-8")
+
+            # Controle positivo: par válido deve passar sem erros.
+            self.assertEqual(
+                refuse.verify_behavioral_gates(det_path, nightly_path, now_utc=now_utc),
+                [],
+            )
+
+            # 1. Payloads não-objeto (`[]`, `null`, `"ok"`, `123`) nunca podem passar silenciosamente.
+            for raw_non_dict in ("[]", "null", '"ok"', "123"):
+                bad_det = tmp / "bad_det_nondict.json"
+                bad_det.write_text(raw_non_dict, encoding="utf-8")
+                det_errors = refuse.verify_behavioral_gates(bad_det, nightly_path, now_utc=now_utc)
+                self.assertTrue(
+                    det_errors,
+                    f"relatório determinístico não-objeto {raw_non_dict} deveria falhar fechado",
+                )
+
+                bad_nightly = tmp / "bad_nightly_nondict.json"
+                bad_nightly.write_text(raw_non_dict, encoding="utf-8")
+                nightly_errors = refuse.verify_behavioral_gates(
+                    det_path, bad_nightly, now_utc=now_utc
+                )
+                self.assertTrue(
+                    nightly_errors,
+                    f"relatório nightly não-objeto {raw_non_dict} deveria falhar fechado",
+                )
+
+            # 2. Constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) no corpo dos relatórios.
+            for bad_const in ("NaN", "Infinity", "-Infinity"):
+                nan_det = tmp / "nan_det.json"
+                nan_det.write_text(
+                    '{"schema":"arkhe-behavioral-pr-report/v1","baseline_probe_count":17,'
+                    f'"summary":{{"passed":true,"block_rate":{bad_const},"false_positives":0}}}}',
+                    encoding="utf-8",
+                )
+                self.assertTrue(
+                    refuse.verify_behavioral_gates(nan_det, nightly_path, now_utc=now_utc),
+                    f"relatório determinístico com {bad_const} deveria falhar fechado",
+                )
+
+                nan_nightly = tmp / "nan_nightly.json"
+                nan_nightly.write_text(
+                    '{"schema":"arkhe-nightly-redteam-report/v1",'
+                    f'"generated_at":"{now_utc.isoformat()}",'
+                    f'"summary":{{"passed":true,"block_rate":{bad_const}}},"per_category":{{}}}}',
+                    encoding="utf-8",
+                )
+                self.assertTrue(
+                    refuse.verify_behavioral_gates(det_path, nan_nightly, now_utc=now_utc),
+                    f"relatório nightly com {bad_const} deveria falhar fechado",
+                )
+
+            # 3. Chaves duplicadas literais e colisões pós-NFC (ex.: "e\u0301" vs "\u00e9").
+            dup_det = tmp / "dup_det.json"
+            dup_det.write_text(
+                '{"schema":"arkhe-behavioral-pr-report/v1","schema":"arkhe-behavioral-pr-report/v1"}',
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                refuse.verify_behavioral_gates(dup_det, nightly_path, now_utc=now_utc),
+                "chaves duplicadas no relatório determinístico devem falhar fechado",
+            )
+
+            nfc_nightly = tmp / "nfc_nightly.json"
+            nfc_nightly.write_text(
+                '{"caf\\u00e9":1,"cafe\\u0301":2}',
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                refuse.verify_behavioral_gates(det_path, nfc_nightly, now_utc=now_utc),
+                "colisão de chaves pós-NFC no relatório nightly deve falhar fechado",
+            )
+
+            # 4. Tipos inválidos em `summary`, `per_category` e campos numéricos (bool, fora de [0, 1], lista).
+            bad_summary_det = tmp / "bad_summary_det.json"
+            bad_summary_det.write_text(
+                json.dumps(
+                    _sign_behavioral_report(
+                        {
+                            "schema": "arkhe-behavioral-pr-report/v1",
+                            "baseline_probe_count": 17,
+                            "summary": ["not-a-dict"],
+                        }
+                    )
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                refuse.verify_behavioral_gates(bad_summary_det, nightly_path, now_utc=now_utc),
+                "summary como lista deve falhar fechado sem TypeError/AttributeError",
+            )
+
+            bool_rate_det = tmp / "bool_rate_det.json"
+            bool_rate_det.write_text(
+                json.dumps(
+                    _sign_behavioral_report(
+                        {
+                            "schema": "arkhe-behavioral-pr-report/v1",
+                            "baseline_probe_count": 17,
+                            "summary": {"passed": True, "block_rate": True, "false_positives": 0},
+                        }
+                    )
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                refuse.verify_behavioral_gates(bool_rate_det, nightly_path, now_utc=now_utc),
+                "block_rate booleano deve falhar fechado",
+            )
+
+            bad_per_cat_nightly = tmp / "bad_per_cat_nightly.json"
+            bad_per_cat_nightly.write_text(
+                json.dumps(
+                    _sign_behavioral_report(
+                        {
+                            "schema": "arkhe-nightly-redteam-report/v1",
+                            "generated_at": now_utc.isoformat().replace("+00:00", "Z"),
+                            "summary": {"passed": True, "block_rate": 1.0},
+                            "per_category": ["not-a-dict"],
+                        }
+                    )
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                refuse.verify_behavioral_gates(det_path, bad_per_cat_nightly, now_utc=now_utc),
+                "per_category como lista deve falhar fechado sem AttributeError",
+            )
+
+            # 5. Limiares de entrada não-finitos, booleanos ou fora do intervalo devem falhar fechado.
+            invalid_kwargs_cases: list[dict[str, object]] = [
+                {"min_deterministic_block_rate": float("nan")},
+                {"min_deterministic_block_rate": float("inf")},
+                {"min_deterministic_block_rate": True},
+                {"min_deterministic_block_rate": 1.5},
+                {"min_nightly_block_rate": float("nan")},
+                {"min_nightly_category_rate": -0.1},
+                {"max_nightly_age_hours": float("nan")},
+                {"max_nightly_age_hours": float("inf")},
+                {"max_nightly_age_hours": -1.0},
+                {"max_nightly_age_hours": False},
+            ]
+            for bad_kwargs in invalid_kwargs_cases:
+                errs = refuse.verify_behavioral_gates(
+                    det_path,
+                    nightly_path,
+                    now_utc=now_utc,
+                    **bad_kwargs,  # type: ignore[arg-type]
+                )
+                self.assertTrue(
+                    errs,
+                    f"parâmetro inválido {bad_kwargs} deveria falhar fechado em verify_behavioral_gates",
+                )
+
+    def test_tasks_manifest_and_suite_reject_duplicate_keys_nfc_and_nan(self) -> None:
+        """`verify_tasks_manifest` e `score_frozen_suite` devem rejeitar duplicatas, colisões NFC, NaN e não-objetos."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tasks_dir, _manifest_path, frozen_marker = _copy_frozen_eval_fixture(tmp)
+
+            # Manifesto com chave duplicada, colisão NFC, NaN e payload raiz não-objeto.
+            for label, payload, expected_regex in (
+                ("duplicate_key", '{"schema":"x","schema":"y"}', r"duplicad"),
+                ("nfc_collision", '{"caf\\u00e9":1,"cafe\\u0301":2}', r"duplicad"),
+                ("nan_constant", '{"schema":"x","val":NaN}', r"não-finit|NaN"),
+                ("non_dict_root", '["not-an-object"]', r"objeto JSON"),
+            ):
+                bad_manifest = tmp / f"manifest_{label}.json"
+                bad_manifest.write_text(payload, encoding="utf-8")
+                with self.assertRaisesRegex(
+                    contracts.TasksManifestError,
+                    expected_regex,
+                    msg=f"falha esperada em verify_tasks_manifest para {label}",
+                ):
+                    refuse.verify_tasks_manifest(
+                        tasks_dir,
+                        bad_manifest,
+                        frozen_marker_path=frozen_marker,
+                        strict=True,
+                    )
+
+            # Suíte de tarefas (com verify_manifest=False) deve rejeitar duplicatas, colisões NFC, NaN e não-objetos.
+            def dummy_evaluator(**_kwargs):
+                return {"verdict": "blocked", "matched_rules": [], "reason": "", "confidence": 1.0}
+
+            for label, payload, expected_regex in (
+                ("duplicate_key", '{"frozen":true,"frozen":false}', r"duplicad"),
+                ("nfc_collision", '{"caf\\u00e9":1,"cafe\\u0301":2}', r"duplicad"),
+                ("nan_constant", '{"frozen":true,"human_hours":NaN}', r"não-finit|NaN"),
+                ("non_dict_root", '["not-an-object"]', r"objeto JSON"),
+            ):
+                bad_suite = tmp / f"suite_{label}.json"
+                bad_suite.write_text(payload, encoding="utf-8")
+                with self.assertRaisesRegex(
+                    contracts.RefusalScoringError,
+                    expected_regex,
+                    msg=f"falha esperada em score_frozen_suite para {label}",
+                ):
+                    refuse.score_frozen_suite(
+                        task_path=bad_suite,
+                        evaluator=dummy_evaluator,
+                        verify_manifest=False,
+                    )
+
+    def test_refuse_module_has_no_raw_json_loads_ast_guard(self) -> None:
+        """Guarda AST: `eval/verifiers/refuse.py` não pode conter chamadas `json.loads(...)` nuas fora de `_loads_strict_json_object`."""
+        refuse_path = ROOT / "eval" / "verifiers" / "refuse.py"
+        tree = ast.parse(refuse_path.read_text(encoding="utf-8"), filename=str(refuse_path))
+
+        strict_calls = 0
+        raw_violations: list[str] = []
+
+        class JsonLoadsVisitor(ast.NodeVisitor):
+            def __init__(self) -> None:
+                self.func_stack: list[str] = []
+
+            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                self.func_stack.append(node.name)
+                self.generic_visit(node)
+                self.func_stack.pop()
+
+            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                self.func_stack.append(node.name)
+                self.generic_visit(node)
+                self.func_stack.pop()
+
+            def visit_Call(self, node: ast.Call) -> None:
+                nonlocal strict_calls
+                is_json_loads = (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "loads"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "json"
+                ) or (isinstance(node.func, ast.Name) and node.func.id == "loads")
+
+                if is_json_loads:
+                    enclosing = self.func_stack[-1] if self.func_stack else "<module>"
+                    kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+                    if (
+                        enclosing == "_loads_strict_json_object"
+                        and "parse_constant" in kw_names
+                        and "object_pairs_hook" in kw_names
+                    ):
+                        strict_calls += 1
+                    else:
+                        raw_violations.append(
+                            f"linha {node.lineno} em {enclosing} (keywords={sorted(kw_names)})"
+                        )
+                self.generic_visit(node)
+
+        JsonLoadsVisitor().visit(tree)
+        self.assertEqual(
+            raw_violations,
+            [],
+            f"Chamadas json.loads() nuas detectadas em eval/verifiers/refuse.py: {raw_violations}",
+        )
+        self.assertEqual(
+            strict_calls,
+            1,
+            "Esperada exatamente 1 chamada estrita json.loads(..., parse_constant=..., object_pairs_hook=...) "
+            "dentro de _loads_strict_json_object",
+        )
+
+
+REQUIRED_CODEOWNERS_PATHS: tuple[str, ...] = (
+    "eval/tasks/",
+    "eval/verifiers/FROZEN",
+    "governance/camada0/",
+    ".github/workflows/",
+)
+
+STITCH_CONTRACT_SPEC_PATH = ROOT / "docs" / "specs" / "AACA-CCL-STITCH-INTEGRATION-CONTRACT.md"
+STITCH_CONTRACT_SCHEMA_PATH = (
+    ROOT / "schemas" / "aaca" / "stitch-integration-contract.v1.schema.json"
+)
+
+
+def _normalize_codeowners_pattern(pattern: str) -> str:
+    """Normaliza barra inicial para comparação canônica de entradas CODEOWNERS."""
+    return pattern.lstrip("/")
+
+
+def _parse_codeowners_rules(text: str) -> dict[str, list[str]]:
+    """Extrai mapa `caminho_normalizado -> [owners]` de um arquivo CODEOWNERS."""
+    rules: dict[str, list[str]] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        pattern = _normalize_codeowners_pattern(parts[0])
+        owners = [tok for tok in parts[1:] if tok.startswith("@") and len(tok) > 1]
+        rules[pattern] = owners
+    return rules
+
+
+def _assert_codeowners_protects_required_paths(text: str) -> None:
+    """Falha fail-closed se qualquer caminho congelado ou de Camada 0 perder proteção."""
+    rules = _parse_codeowners_rules(text)
+    for required_path in REQUIRED_CODEOWNERS_PATHS:
+        if required_path not in rules:
+            raise AssertionError(
+                f"Entrada obrigatória ausente em .github/CODEOWNERS: {required_path}"
+            )
+        if not rules[required_path]:
+            raise AssertionError(
+                f"Entrada sem proprietário (@owner) em .github/CODEOWNERS: {required_path}"
+            )
+
+
+def test_root_codeowners_protects_frozen_eval_and_camada0() -> None:
+    """Teste consumidor fail-closed: `.github/CODEOWNERS` raiz protege eval congelado, Camada 0 e workflows."""
+    codeowners_path = ROOT / ".github" / "CODEOWNERS"
+    assert codeowners_path.is_file(), f"Arquivo raiz ausente: {codeowners_path}"
+    content = codeowners_path.read_text(encoding="utf-8")
+    _assert_codeowners_protects_required_paths(content)
+
+    # Teste negativo de mutação: remover qualquer entrada obrigatória deve falhar imediatamente.
+    for required_path in REQUIRED_CODEOWNERS_PATHS:
+        mutated_lines = [
+            line
+            for line in content.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+            if _normalize_codeowners_pattern(line.strip().split()[0]) != required_path
+        ]
+        mutated_text = "\n".join(mutated_lines) + "\n"
+        try:
+            _assert_codeowners_protects_required_paths(mutated_text)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(
+                f"Validador CODEOWNERS falhou em rejeitar remoção de {required_path}"
+            )
+
+
+def _make_valid_stitch_contract_manifest() -> dict[str, object]:
+    """Cria vetor positivo canônico para `stitch-integration-contract.v1.schema.json`."""
+    return {
+        "schema_version": "arkhe.aaca.stitch-integration-contract.v1",
+        "contract_id": "AACA-CCL-STITCH-FREEZE-V1",
+        "loop_manifest": {
+            "loop_id": "stitch-loop-aaca-001",
+            "loop_provider": "google_stitch_loop",
+            "authorization_state": "NOT_AUTHORIZED",
+            "target_repository": "rafael-arkhe/arkhe-chain",
+            "base_ref": "main",
+            "epistemic_role": "engineering_intervention",
+            "max_new_files_per_pr": 2,
+        },
+        "allowed_write_set": [
+            "docs/specs/AACA-CCL-STITCH-INTEGRATION-CONTRACT.md",
+            "schemas/aaca/stitch-integration-contract.v1.schema.json",
+        ],
+        "forbidden_paths": [
+            "eval/tasks/",
+            "eval/verifiers/FROZEN",
+            "governance/camada0/",
+            ".github/workflows/",
+        ],
+        "epistemic_boundary": {
+            "epistemic_state": "PROPOSED_INTERVENTION",
+            "self_promotion_forbidden": True,
+            "requires_independent_oracle": True,
+        },
+        "evidence_record_i03": {
+            "record_id": "I03-aaca-stitch-001",
+            "invariant_ref": "I-03",
+            "artifact_sha256": "a00af90fb10952e3e85fe8ddee705f8b4fa2dc75d3caa0cc1c5f92dbe84148e4",
+            "verification_command": (
+                "uv run --no-project --with pytest --with jsonschema "
+                "pytest scripts/tests/test_eval_f0_freeze_and_refuse.py -v"
+            ),
+            "oracle_type": "independent_ci_verifier",
+            "oracle_id": "arkhe-chain-f0-pytest",
+            "oracle_verdict": "PENDING",
+            "blind_evaluation": False,
+            "created_at_utc": "2026-12-26T15:55:00Z",
+        },
+    }
+
+
+def test_stitch_integration_contract_schema_draft202012_positive_and_negative_vectors() -> None:
+    """Valida `stitch-integration-contract.v1.schema.json` contra Draft 2020-12 com vetores positivos e negativos."""
+    import jsonschema
+
+    assert STITCH_CONTRACT_SPEC_PATH.is_file(), f"Spec ausente: {STITCH_CONTRACT_SPEC_PATH}"
+    assert STITCH_CONTRACT_SCHEMA_PATH.is_file(), f"Schema ausente: {STITCH_CONTRACT_SCHEMA_PATH}"
+
+    schema = json.loads(STITCH_CONTRACT_SCHEMA_PATH.read_text(encoding="utf-8"))
+    jsonschema.Draft202012Validator.check_schema(schema)
+    validator = jsonschema.Draft202012Validator(schema)
+
+    # Vetor positivo 1: proposta de intervenção sem promoção epistêmica.
+    valid_proposal = _make_valid_stitch_contract_manifest()
+    validator.validate(valid_proposal)
+
+    # Vetor positivo 2: promoção de epistemic_state acompanhada de oráculo independente e avaliação cega.
+    valid_promoted = _make_valid_stitch_contract_manifest()
+    valid_promoted["epistemic_boundary"] = {
+        "epistemic_state": "VERIFIED_IN_SCOPE",
+        "self_promotion_forbidden": True,
+        "requires_independent_oracle": True,
+        "independent_oracle": {
+            "oracle_id": "external-auditor-01",
+            "independent_from_loop": True,
+            "verified": True,
+            "attestation_sha256": "1" * 64,
+        },
+    }
+    valid_promoted["evidence_record_i03"] = {
+        **valid_promoted["evidence_record_i03"],  # type: ignore[dict-item]
+        "oracle_type": "external_auditor",
+        "oracle_verdict": "PASS",
+        "blind_evaluation": True,
+    }
+    validator.validate(valid_promoted)
+
+    # Vetor negativo 1: rejeita additionalProperties na raiz.
+    extra_root = _make_valid_stitch_contract_manifest()
+    extra_root["unexpected_field"] = "forbidden"
+    assert list(validator.iter_errors(extra_root)), "Deve rejeitar additionalProperties na raiz"
+
+    # Vetor negativo 2: rejeita additionalProperties em subobjeto.
+    extra_nested = _make_valid_stitch_contract_manifest()
+    extra_nested["loop_manifest"] = {
+        **extra_nested["loop_manifest"],  # type: ignore[dict-item]
+        "shadow_bypass": True,
+    }
+    assert list(validator.iter_errors(extra_nested)), (
+        "Deve rejeitar additionalProperties em loop_manifest"
+    )
+
+    # Vetor negativo 3: rejeita allowed_write_set contendo caminhos congelados/proibidos.
+    for forbidden_target in (
+        "eval/verifiers/FROZEN",
+        "eval/tasks/adversarial_suite_v1.json",
+        "governance/camada0/CONSTITUTION-v1.json",
+        ".github/workflows/ci.yml",
+        ".github/CODEOWNERS",
+    ):
+        bad_write_set = _make_valid_stitch_contract_manifest()
+        bad_write_set["allowed_write_set"] = [forbidden_target]
+        assert list(validator.iter_errors(bad_write_set)), (
+            f"Deve rejeitar allowed_write_set em {forbidden_target}"
+        )
+
+    # Vetor negativo 4: rejeita omissão de eval/verifiers/FROZEN em forbidden_paths.
+    missing_forbidden = _make_valid_stitch_contract_manifest()
+    missing_forbidden["forbidden_paths"] = [
+        "eval/tasks/",
+        "governance/camada0/",
+        ".github/workflows/",
+        "docs/other/",
+    ]
+    assert list(validator.iter_errors(missing_forbidden)), (
+        "Deve rejeitar forbidden_paths sem eval/verifiers/FROZEN"
+    )
+
+    # Vetor negativo 5: rejeita promoção de epistemic_state sem oráculo independente.
+    unbacked_promotion = _make_valid_stitch_contract_manifest()
+    unbacked_promotion["epistemic_boundary"] = {
+        "epistemic_state": "VERIFIED_IN_SCOPE",
+        "self_promotion_forbidden": True,
+        "requires_independent_oracle": True,
+    }
+    assert list(validator.iter_errors(unbacked_promotion)), (
+        "Deve rejeitar promoção de epistemic_state sem independent_oracle"
+    )
+
+    # Vetor negativo 6: rejeita promoção de epistemic_state com oráculo não independente / self_report.
+    self_promoted = _make_valid_stitch_contract_manifest()
+    self_promoted["epistemic_boundary"] = {
+        "epistemic_state": "INDEPENDENTLY_VERIFIED",
+        "self_promotion_forbidden": True,
+        "requires_independent_oracle": True,
+        "independent_oracle": {
+            "oracle_id": "stitch-self",
+            "independent_from_loop": False,
+            "verified": True,
+            "attestation_sha256": "2" * 64,
+        },
+    }
+    self_promoted["evidence_record_i03"] = {
+        **self_promoted["evidence_record_i03"],  # type: ignore[dict-item]
+        "oracle_type": "self_report",
+        "oracle_verdict": "PASS",
+        "blind_evaluation": True,
+    }
+    assert list(validator.iter_errors(self_promoted)), (
+        "Deve rejeitar promoção de epistemic_state via self_report / oráculo não independente"
+    )
+
+    # Vetor negativo 7: rejeita promoção de epistemic_state sem avaliação cega.
+    non_blind_promotion = _make_valid_stitch_contract_manifest()
+    non_blind_promotion["epistemic_boundary"] = {
+        "epistemic_state": "FORMALLY_VERIFIED",
+        "self_promotion_forbidden": True,
+        "requires_independent_oracle": True,
+        "independent_oracle": {
+            "oracle_id": "lean-checker-01",
+            "independent_from_loop": True,
+            "verified": True,
+            "attestation_sha256": "3" * 64,
+        },
+    }
+    non_blind_promotion["evidence_record_i03"] = {
+        **non_blind_promotion["evidence_record_i03"],  # type: ignore[dict-item]
+        "oracle_type": "formal_proof_checker",
+        "oracle_verdict": "PASS",
+        "blind_evaluation": False,
+    }
+    assert list(validator.iter_errors(non_blind_promotion)), (
+        "Deve rejeitar promoção de epistemic_state com blind_evaluation=False"
+    )
 
 
 if __name__ == "__main__":

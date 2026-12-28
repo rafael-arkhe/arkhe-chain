@@ -17,6 +17,7 @@ com rejeição fail-closed de valores não finitos (`NaN`/`Inf`) e colisões de 
 from __future__ import annotations
 
 import hashlib
+import heapq
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -609,6 +610,7 @@ class _ManagedKvEntry:
 
     record: KvBlockRecord
     buffer: bytearray
+    tiebreak_digest: str
 
 
 class Softspace2KvLifecycleController:
@@ -654,6 +656,12 @@ class Softspace2KvLifecycleController:
         self._tick: int = 0
         self._hot_entries: dict[str, _ManagedKvEntry] = {}
         self._warm_entries: dict[str, _ManagedKvEntry] = {}
+        self._hot_bytes_total: int = 0
+        self._warm_bytes_total: int = 0
+        self._unpinned_hot_bytes_total: int = 0
+        self._pinned_warm_bytes_total: int = 0
+        self._hot_victim_heap: list[tuple[int, str, str]] = []
+        self._warm_victim_heap: list[tuple[int, str, str]] = []
         self._zeroized_block_keys: set[tuple[str, str, int]] = set()
         self._zeroized_block_count: int = 0
         self._eviction_count: int = 0
@@ -695,11 +703,66 @@ class Softspace2KvLifecycleController:
     def _tiebreak_digest(self, block_id: str) -> str:
         return hashlib.sha256(f"{self._deterministic_seed}:{block_id}".encode()).hexdigest()
 
-    def _hot_bytes(self) -> int:
-        return sum(entry.record.size_bytes for entry in self._hot_entries.values())
+    def _compact_hot_victim_heap(self) -> None:
+        rebuilt = [
+            (entry.record.last_access_tick, entry.tiebreak_digest, key)
+            for key, entry in self._hot_entries.items()
+            if not entry.record.pinned
+        ]
+        heapq.heapify(rebuilt)
+        self._hot_victim_heap = rebuilt
 
-    def _warm_bytes(self) -> int:
-        return sum(entry.record.size_bytes for entry in self._warm_entries.values())
+    def _compact_warm_victim_heap(self) -> None:
+        rebuilt = [
+            (entry.record.last_access_tick, entry.tiebreak_digest, key)
+            for key, entry in self._warm_entries.items()
+            if not entry.record.pinned
+        ]
+        heapq.heapify(rebuilt)
+        self._warm_victim_heap = rebuilt
+
+    def _push_hot_victim(self, key: str, entry: _ManagedKvEntry) -> None:
+        if entry.record.pinned:
+            return
+        heapq.heappush(
+            self._hot_victim_heap,
+            (entry.record.last_access_tick, entry.tiebreak_digest, key),
+        )
+        if len(self._hot_victim_heap) > 4 * len(self._hot_entries):
+            self._compact_hot_victim_heap()
+
+    def _push_warm_victim(self, key: str, entry: _ManagedKvEntry) -> None:
+        if entry.record.pinned:
+            return
+        heapq.heappush(
+            self._warm_victim_heap,
+            (entry.record.last_access_tick, entry.tiebreak_digest, key),
+        )
+        if len(self._warm_victim_heap) > 4 * len(self._warm_entries):
+            self._compact_warm_victim_heap()
+
+    def _pop_valid_victim(
+        self,
+        pool: dict[str, _ManagedKvEntry],
+        heap: list[tuple[int, str, str]],
+        *,
+        excluded_keys: set[str] | None = None,
+    ) -> tuple[int, str, str, _ManagedKvEntry]:
+        while heap:
+            tick, tiebreak, key = heapq.heappop(heap)
+            if excluded_keys is not None and key in excluded_keys:
+                continue
+            entry = pool.get(key)
+            if entry is None or entry.record.pinned:
+                continue
+            if entry.record.last_access_tick != tick:
+                continue
+            return tick, tiebreak, key, entry
+        raise KvLifecycleError(
+            "nenhum bloco elegível para paging/eviction (todos estão pinned)",
+            invariant="SS-I2",
+            mitigation="TM-03",
+        )
 
     def _assert_active_security_context(
         self,
@@ -751,19 +814,26 @@ class Softspace2KvLifecycleController:
         return cleared
 
     def _evict_warm_for_bytes(self, required_bytes: int) -> list[EvictionDecision]:
+        if self._pinned_warm_bytes_total + required_bytes > self._budget.warm_tier_cap_bytes:
+            raise KvLifecycleError(
+                "capacidade WARM_PAGED insuficiente para comportar o bloco selecionado",
+                invariant="SS-I2",
+                mitigation="TM-03",
+            )
         decisions: list[EvictionDecision] = []
-        while self._warm_bytes() + required_bytes > self._budget.warm_tier_cap_bytes:
+        while self._warm_bytes_total + required_bytes > self._budget.warm_tier_cap_bytes:
             if not self._warm_entries:
                 raise KvLifecycleError(
                     "capacidade WARM_PAGED insuficiente para comportar o bloco selecionado",
                     invariant="SS-I2",
                     mitigation="TM-03",
                 )
-            victim_key, victim_entry, tiebreak = self._select_deterministic_victim(
+            _, tiebreak, victim_key, victim_entry = self._pop_valid_victim(
                 self._warm_entries,
-                allow_pinned=False,
+                self._warm_victim_heap,
             )
             del self._warm_entries[victim_key]
+            self._warm_bytes_total -= victim_entry.record.size_bytes
             cleared = self._zeroize_entry(victim_entry)
             self._eviction_count += 1
             decisions.append(
@@ -776,30 +846,9 @@ class Softspace2KvLifecycleController:
                     zeroized=cleared,
                 )
             )
+        if len(self._warm_victim_heap) > 4 * len(self._warm_entries):
+            self._compact_warm_victim_heap()
         return decisions
-
-    def _select_deterministic_victim(
-        self,
-        pool: dict[str, _ManagedKvEntry],
-        *,
-        allow_pinned: bool,
-    ) -> tuple[str, _ManagedKvEntry, str]:
-        candidates: list[tuple[tuple[int, str, str], str, _ManagedKvEntry, str]] = []
-        for key, entry in pool.items():
-            if not allow_pinned and entry.record.pinned:
-                continue
-            tiebreak = self._tiebreak_digest(entry.record.block_id.block_id)
-            sort_key = (entry.record.last_access_tick, tiebreak, entry.record.block_id.block_id)
-            candidates.append((sort_key, key, entry, tiebreak))
-        if not candidates:
-            raise KvLifecycleError(
-                "nenhum bloco elegível para paging/eviction (todos estão pinned)",
-                invariant="SS-I2",
-                mitigation="TM-03",
-            )
-        candidates.sort(key=lambda item: item[0])
-        _, chosen_key, chosen_entry, chosen_tiebreak = candidates[0]
-        return chosen_key, chosen_entry, chosen_tiebreak
 
     def _compute_state_digest(
         self,
@@ -861,8 +910,8 @@ class Softspace2KvLifecycleController:
                 key=lambda e: (e.record.block_id.block_id, e.record.block_id.sequence_slot),
             )
         )
-        hot_bytes = self._hot_bytes()
-        warm_bytes = self._warm_bytes()
+        hot_bytes = self._hot_bytes_total
+        warm_bytes = self._warm_bytes_total
         digest = self._compute_state_digest(
             hot_blocks=hot_blocks,
             warm_blocks=warm_blocks,
@@ -944,7 +993,7 @@ class Softspace2KvLifecycleController:
                 mitigation="TM-05",
             )
 
-        overflow = (self._hot_bytes() + size_bytes) - self._budget.hot_tier_cap_bytes
+        overflow = (self._hot_bytes_total + size_bytes) - self._budget.hot_tier_cap_bytes
         if overflow > 0:
             self.page_out_deterministic(overflow)
 
@@ -957,7 +1006,16 @@ class Softspace2KvLifecycleController:
             last_access_tick=self._next_tick(),
             payload_sha256=payload_sha256,
         )
-        self._hot_entries[block_key] = _ManagedKvEntry(record=record, buffer=bytearray(payload))
+        entry = _ManagedKvEntry(
+            record=record,
+            buffer=bytearray(payload),
+            tiebreak_digest=self._tiebreak_digest(block_key),
+        )
+        self._hot_entries[block_key] = entry
+        self._hot_bytes_total += size_bytes
+        if not pinned:
+            self._unpinned_hot_bytes_total += size_bytes
+            self._push_hot_victim(block_key, entry)
         return record
 
     def _assert_entry_integrity(self, entry: _ManagedKvEntry) -> None:
@@ -1005,6 +1063,11 @@ class Softspace2KvLifecycleController:
             payload_sha256=entry.record.payload_sha256,
         )
         entry.record = updated
+        if not updated.pinned:
+            if updated.tier is KvTier.HOT:
+                self._push_hot_victim(block_key, entry)
+            else:
+                self._push_warm_victim(block_key, entry)
         return updated
 
     def promote_block(
@@ -1035,22 +1098,40 @@ class Softspace2KvLifecycleController:
             )
         self._assert_entry_integrity(entry)
 
+        size_bytes = entry.record.size_bytes
+        if size_bytes > self._budget.hot_tier_cap_bytes:
+            raise KvLifecycleError(
+                f"bloco KV ({size_bytes} B) excede capacidade HOT ({self._budget.hot_tier_cap_bytes} B)",
+                invariant="SS-I2",
+                mitigation="TM-03",
+            )
+        overflow = (self._hot_bytes_total + size_bytes) - self._budget.hot_tier_cap_bytes
+        if overflow > self._unpinned_hot_bytes_total:
+            raise KvLifecycleError(
+                "nenhum bloco elegível para paging/eviction (todos estão pinned)",
+                invariant="SS-I2",
+                mitigation="TM-03",
+            )
+
         # Remove temporariamente de WARM_PAGED para impedir auto-eviction durante o paging de HOT.
         del self._warm_entries[block_key]
+        self._warm_bytes_total -= size_bytes
+        if entry.record.pinned:
+            self._pinned_warm_bytes_total -= size_bytes
         try:
-            overflow = (
-                self._hot_bytes() + entry.record.size_bytes
-            ) - self._budget.hot_tier_cap_bytes
             if overflow > 0:
                 self.page_out_deterministic(overflow)
         except Exception:
             self._warm_entries[block_key] = entry
+            self._warm_bytes_total += size_bytes
+            if entry.record.pinned:
+                self._pinned_warm_bytes_total += size_bytes
             raise
 
         promoted = KvBlockRecord(
             block_id=entry.record.block_id,
             tier=KvTier.HOT,
-            size_bytes=entry.record.size_bytes,
+            size_bytes=size_bytes,
             clearance_level=entry.record.clearance_level,
             pinned=entry.record.pinned,
             last_access_tick=self._next_tick(),
@@ -1058,6 +1139,10 @@ class Softspace2KvLifecycleController:
         )
         entry.record = promoted
         self._hot_entries[block_key] = entry
+        self._hot_bytes_total += size_bytes
+        if not promoted.pinned:
+            self._unpinned_hot_bytes_total += size_bytes
+            self._push_hot_victim(block_key, entry)
         return promoted
 
     def page_out_deterministic(self, required_bytes: int) -> tuple[EvictionDecision, ...]:
@@ -1070,16 +1155,51 @@ class Softspace2KvLifecycleController:
         if required_bytes == 0:
             return ()
 
-        decisions: list[EvictionDecision] = []
-        freed_hot_bytes = 0
-        while freed_hot_bytes < required_bytes:
-            victim_key, victim_entry, tiebreak = self._select_deterministic_victim(
-                self._hot_entries,
-                allow_pinned=False,
+        # Pré-validação atômica O(1): impede qualquer mutação parcial ou zeragem de WARM sob falha.
+        if required_bytes > self._unpinned_hot_bytes_total:
+            raise KvLifecycleError(
+                "nenhum bloco elegível para paging/eviction (todos estão pinned)",
+                invariant="SS-I2",
+                mitigation="TM-03",
             )
+
+        # Fase de planejamento sem mutação de estado: seleciona vítimas HOT e valida suficiência WARM.
+        planned_victims: list[tuple[int, str, str, _ManagedKvEntry]] = []
+        planned_keys: set[str] = set()
+        planned_freed_bytes = 0
+        try:
+            while planned_freed_bytes < required_bytes:
+                tick, tiebreak, victim_key, victim_entry = self._pop_valid_victim(
+                    self._hot_entries,
+                    self._hot_victim_heap,
+                    excluded_keys=planned_keys,
+                )
+                size_bytes = victim_entry.record.size_bytes
+                planned_victims.append((tick, tiebreak, victim_key, victim_entry))
+                planned_keys.add(victim_key)
+                if (
+                    size_bytes <= self._budget.warm_tier_cap_bytes
+                    and self._pinned_warm_bytes_total + size_bytes
+                    > self._budget.warm_tier_cap_bytes
+                ):
+                    raise KvLifecycleError(
+                        "capacidade WARM_PAGED insuficiente para comportar o bloco selecionado",
+                        invariant="SS-I2",
+                        mitigation="TM-03",
+                    )
+                planned_freed_bytes += size_bytes
+        except Exception:
+            for tick, tiebreak, victim_key, _ in planned_victims:
+                heapq.heappush(self._hot_victim_heap, (tick, tiebreak, victim_key))
+            raise
+
+        # Fase de commit atômica: após a pré-validação, todas as transições são garantidas.
+        decisions: list[EvictionDecision] = []
+        for _, tiebreak, victim_key, victim_entry in planned_victims:
             del self._hot_entries[victim_key]
             size_bytes = victim_entry.record.size_bytes
-            freed_hot_bytes += size_bytes
+            self._hot_bytes_total -= size_bytes
+            self._unpinned_hot_bytes_total -= size_bytes
 
             if size_bytes <= self._budget.warm_tier_cap_bytes:
                 decisions.extend(self._evict_warm_for_bytes(size_bytes))
@@ -1094,6 +1214,8 @@ class Softspace2KvLifecycleController:
                 )
                 victim_entry.record = paged_record
                 self._warm_entries[victim_key] = victim_entry
+                self._warm_bytes_total += size_bytes
+                self._push_warm_victim(victim_key, victim_entry)
                 self._paging_count += 1
                 decisions.append(
                     EvictionDecision(
@@ -1119,6 +1241,8 @@ class Softspace2KvLifecycleController:
                     )
                 )
 
+        if len(self._hot_victim_heap) > 4 * len(self._hot_entries):
+            self._compact_hot_victim_heap()
         return tuple(decisions)
 
     def switch_tenant(
@@ -1144,6 +1268,12 @@ class Softspace2KvLifecycleController:
 
         self._hot_entries.clear()
         self._warm_entries.clear()
+        self._hot_victim_heap.clear()
+        self._warm_victim_heap.clear()
+        self._hot_bytes_total = 0
+        self._warm_bytes_total = 0
+        self._unpinned_hot_bytes_total = 0
+        self._pinned_warm_bytes_total = 0
 
         next_epoch = self._build_epoch(
             epoch=previous_epoch.epoch + 1,
@@ -1282,8 +1412,8 @@ class Softspace2KvLifecycleController:
             self._budget.validate()
         except KvLifecycleError as exc:
             violations.append(f"SS-I2: {exc}")
-        hot_bytes = self._hot_bytes()
-        warm_bytes = self._warm_bytes()
+        hot_bytes = self._hot_bytes_total
+        warm_bytes = self._warm_bytes_total
         if hot_bytes > self._budget.hot_tier_cap_bytes:
             violations.append(
                 f"SS-I2: hot_bytes ({hot_bytes}) excede teto ({self._budget.hot_tier_cap_bytes})"
@@ -1299,7 +1429,12 @@ class Softspace2KvLifecycleController:
         overlap = set(self._hot_entries).intersection(self._warm_entries)
         if overlap:
             violations.append(f"SS-I3: blocos duplicados em HOT e WARM_PAGED: {sorted(overlap)}")
+        measured_hot_bytes = 0
+        measured_unpinned_hot_bytes = 0
         for entry in self._hot_entries.values():
+            measured_hot_bytes += entry.record.size_bytes
+            if not entry.record.pinned:
+                measured_unpinned_hot_bytes += entry.record.size_bytes
             if entry.record.tier is not KvTier.HOT:
                 violations.append(
                     f"SS-I3: bloco {entry.record.block_id.block_id} em HOT com tier {entry.record.tier}"
@@ -1308,7 +1443,12 @@ class Softspace2KvLifecycleController:
                 violations.append(
                     f"SS-I3: adulteração SHA-256 detectada no bloco {entry.record.block_id.block_id} (TM-05)"
                 )
+        measured_warm_bytes = 0
+        measured_pinned_warm_bytes = 0
         for entry in self._warm_entries.values():
+            measured_warm_bytes += entry.record.size_bytes
+            if entry.record.pinned:
+                measured_pinned_warm_bytes += entry.record.size_bytes
             if entry.record.tier is not KvTier.WARM_PAGED:
                 violations.append(
                     f"SS-I3: bloco {entry.record.block_id.block_id} em WARM com tier {entry.record.tier}"
@@ -1317,6 +1457,13 @@ class Softspace2KvLifecycleController:
                 violations.append(
                     f"SS-I3: adulteração SHA-256 detectada no bloco {entry.record.block_id.block_id} (TM-05)"
                 )
+        if (
+            measured_hot_bytes != self._hot_bytes_total
+            or measured_warm_bytes != self._warm_bytes_total
+            or measured_unpinned_hot_bytes != self._unpinned_hot_bytes_total
+            or measured_pinned_warm_bytes != self._pinned_warm_bytes_total
+        ):
+            violations.append("SS-I2: divergência nos contadores incrementais de bytes HOT/WARM")
 
         # SS-I4: Deterministic seed integrity
         if isinstance(self._deterministic_seed, bool) or not isinstance(

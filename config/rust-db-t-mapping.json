@@ -1,29 +1,51 @@
 {
-  "schema_version": "1.1",
+  "schema_version": "1.3",
   "manifest_id": "arkhe-rust-db-t-mapping",
   "source_spec": "aaca-asi-db-arch-v1.2-draft",
-  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test. Os 13 protocolos DB-T02, DB-T03, DB-T08, DB-T11, DB-T12, DB-T13, DB-T14b, DB-T15, DB-T21, DB-T23, DB-T27, DB-T29 e DB-T30 estão mapeados; os demais 19 cenários permanecem em NOT_RUN para fases subsequentes.",
+  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 14 protocolos DB-T01, DB-T02, DB-T03, DB-T04, DB-T12, DB-T14b, DB-T15, DB-T20, DB-T21, DB-T23, DB-T26, DB-T27, DB-T29 e DB-T30 possuem testes Rust dedicados e semanticamente alinhados; os demais 18 cenários (incluindo DB-T08 e DB-T13) permanecem em NOT_RUN para fases subsequentes.",
   "total_protocols": 32,
   "protocols": [
     {
       "protocol_id": "DB-T01",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I01",
+        "DB-ASI-I03"
+      ],
+      "threat_id": "TM-DB-01",
+      "description": "Detecção fail-closed de adulteração bit-flip em committed_formal_state/state_digest BLAKE3 e rejeição determinística de inteiros fora de faixa (u64 > i64::MAX ou i64 < 0) no razão SQLite do verificador.",
+      "cargo_test": {
+        "package": "arkhe-attestation-daemon",
+        "test_kind": "integration",
+        "test_target": "wal_durability_recovery",
+        "source_file": "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
+        "test_functions": [
+          "ledger_latest_formal_state_rejects_bit_flip_tampering_fail_closed",
+          "ledger_rejects_out_of_range_u64_and_negative_sqlite_integers_fail_closed"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T02",
       "status": "MAPPED",
-      "phase": "phase-1-rust-reuse",
-      "description": "Rejeição fail-closed de commit_seq defasado com HTTP 409 ERR_STALE_COMMIT_SEQ na guarda da tupla (protocol_epoch, commit_seq) sobre HTTP e avanço monotônico de época.",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I02",
+        "DB-ASI-I03"
+      ],
+      "threat_id": "TM-DB-02",
+      "description": "Detecção fail-closed de truncamento silencioso ou supressão da cauda do WAL NDJSON do outbox com guarda de continuidade e digest encadeado (ERR_WAL_TAIL_SUPPRESSION).",
       "cargo_test": {
         "package": "arkhe-runtime",
         "test_kind": "integration",
         "test_target": "exec_dispatch_outbox_reconciliation",
         "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
         "test_functions": [
-          "fencing_epoch_guard_tuple_rejects_stale_commit_seq_with_err_stale_commit_seq_over_http"
+          "outbox_wal_tail_suppression_is_detected_fail_closed",
+          "outbox_reopen_detects_wal_tail_suppression_via_persisted_anchor"
         ],
         "requires_ignored": false,
         "external_dependencies": []
@@ -33,6 +55,10 @@
       "protocol_id": "DB-T03",
       "status": "MAPPED",
       "phase": "phase-1-rust-reuse",
+      "invariant_ids": [
+        "DB-ASI-I03"
+      ],
+      "threat_id": "TM-DB-03",
       "description": "Durabilidade SQLite WAL (journal_mode=WAL, synchronous=FULL, foreign_keys=ON), recuperação pós-queda abrupta sem checkpoint truncado, preservação do diário de replay (INV-ARKHE-07) e reconciliação do FileAnchorStore.",
       "cargo_test": {
         "package": "arkhe-attestation-daemon",
@@ -50,10 +76,25 @@
     },
     {
       "protocol_id": "DB-T04",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I01",
+        "DB-ASI-I03"
+      ],
+      "threat_id": "TM-DB-01",
+      "description": "Carregamento atômico de snapshot legado e rejeição fail-closed de WAL corrompido/frame parcial no replay do actor do outbox de despacho.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "exec_dispatch_wal_actor_loads_legacy_json_snapshot_upgrades_atomically_and_rejects_corrupt_wal"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T05",
@@ -78,21 +119,10 @@
     },
     {
       "protocol_id": "DB-T08",
-      "status": "MAPPED",
-      "phase": "phase-2-rust-reuse",
-      "description": "Isolamento SERIALIZABLE obrigatório em control_ctx do fencing no arkhe-wormgraph e rejeição fail-closed de operação vazia (PR #2331).",
-      "cargo_test": {
-        "package": "arkhe-wormgraph",
-        "test_kind": "lib",
-        "test_target": null,
-        "source_file": "evidence/arkhe-wormgraph/src/fencing.rs",
-        "test_functions": [
-          "fencing::tests::control_ctx_promote_enforces_serializable_isolation",
-          "fencing::tests::control_ctx_rejects_empty_operation_fail_closed"
-        ],
-        "requires_ignored": false,
-        "external_dependencies": []
-      }
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust dedicado para detecção determinística de ciclo de deadlock com aborto fail-closed)."
     },
     {
       "protocol_id": "DB-T09",
@@ -110,33 +140,28 @@
     },
     {
       "protocol_id": "DB-T11",
-      "status": "MAPPED",
-      "phase": "phase-2-rust-reuse",
-      "description": "Guarda de tupla (protocol_epoch, commit_seq) em http_auth rejeitando commit_seq regressivo com HTTP 409 ERR_STALE_COMMIT_SEQ e aceitando avanço de época (PR #2331).",
-      "cargo_test": {
-        "package": "arkhe-runtime",
-        "test_kind": "integration",
-        "test_target": "exec_dispatch_outbox_reconciliation",
-        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
-        "test_functions": [
-          "fencing_epoch_guard_tuple_rejects_stale_commit_seq_with_err_stale_commit_seq_over_http"
-        ],
-        "requires_ignored": false,
-        "external_dependencies": []
-      }
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado para isolamento multi-tenant/RLS)."
     },
     {
       "protocol_id": "DB-T12",
       "status": "MAPPED",
-      "phase": "phase-2-rust-reuse",
-      "description": "Rejeição fail-closed de commit_seq defasado na fronteira HTTP (409 ERR_STALE_COMMIT_SEQ) preservando monotonicidade da tupla (protocol_epoch, commit_seq) (PR #2331).",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I07",
+        "DB-ASI-I09"
+      ],
+      "threat_id": "TM-DB-09",
+      "description": "Bloqueio fail-closed de replay de token/nonce (jti) em rotas mutáveis e somente leitura e rejeição de fencing_epoch ausente ou regressivo na fronteira HTTP.",
       "cargo_test": {
         "package": "arkhe-runtime",
         "test_kind": "integration",
-        "test_target": "exec_dispatch_outbox_reconciliation",
-        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_target": "http_auth_fencing_replay",
+        "source_file": "orchestration/arkhe-runtime/tests/http_auth_fencing_replay.rs",
         "test_functions": [
-          "fencing_epoch_guard_tuple_rejects_stale_commit_seq_with_err_stale_commit_seq_over_http"
+          "rejects_stale_fencing_epoch_and_replayed_mutating_token"
         ],
         "requires_ignored": false,
         "external_dependencies": []
@@ -144,22 +169,10 @@
     },
     {
       "protocol_id": "DB-T13",
-      "status": "MAPPED",
-      "phase": "phase-1-rust-reuse",
-      "description": "Outbox durável Prepare -> Execute -> RECONCILIATION_REQUIRED sob timeout HTTP ou HTTP 500 ambíguo, bloqueio fail-closed de reenvio duplicado pós-restart e barreira /readyz 503 até reconciliação explícita.",
-      "cargo_test": {
-        "package": "arkhe-runtime",
-        "test_kind": "integration",
-        "test_target": "exec_dispatch_outbox_reconciliation",
-        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
-        "test_functions": [
-          "exec_dispatch_records_prepare_to_execute_before_http_and_marks_reconciliation_required_on_timeout",
-          "exec_dispatch_marks_reconciliation_required_on_ambiguous_http_500_and_blocks_duplicate_retry",
-          "from_env_rejects_in_memory_outbox_with_http_provider_and_readyz_blocks_on_pending_outbox"
-        ],
-        "requires_ignored": false,
-        "external_dependencies": []
-      }
+      "status": "NOT_RUN",
+      "phase": "subsequent",
+      "cargo_test": null,
+      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust dedicado para detecção de envenenamento de índice secundário via checagem autoritativa)."
     },
     {
       "protocol_id": "DB-T14",
@@ -171,15 +184,20 @@
     {
       "protocol_id": "DB-T14b",
       "status": "MAPPED",
-      "phase": "phase-1-rust-reuse",
-      "description": "Proibição fail-closed de WAL_fsync_local isolado em tier F3 sob ReplicatedControlPlane no outbox de despacho, nos WALs de federação e na inicialização via ambiente.",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I14"
+      ],
+      "threat_id": "TM-DB-11",
+      "description": "Detector de corrupção em filtro probabilístico (ChecksummedBloomFilter) emitindo ERR_DB_ASI_FILTER_CORRUPTION com fallback autoritativo obrigatório contra falso negativo silencioso.",
       "cargo_test": {
         "package": "arkhe-runtime",
         "test_kind": "integration",
         "test_target": "exec_dispatch_outbox_reconciliation",
         "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
         "test_functions": [
-          "durability_profile_replicated_control_plane_rejects_local_wal_for_f3_in_outbox_and_federation"
+          "probabilistic_filter_corruption_triggers_err_db_asi_filter_corruption_and_authoritative_fallback",
+          "outbox_lookup_uses_checksummed_bloom_filter_with_authoritative_fallback"
         ],
         "requires_ignored": false,
         "external_dependencies": []
@@ -189,15 +207,19 @@
       "protocol_id": "DB-T15",
       "status": "MAPPED",
       "phase": "phase-2-rust-reuse",
-      "description": "SafeReclaimWatermark monotônico por tupla lógica (protocol_epoch, commit_seq) com fronteira ancorada e imunidade a clock skew em evidence/arkhe-wormgraph/src/retention.rs (PR #2331).",
+      "invariant_ids": [
+        "DB-ASI-I02",
+        "DB-ASI-I15"
+      ],
+      "threat_id": "TM-DB-14",
+      "description": "SafeReclaimWatermark monotônico por tupla lógica (protocol_epoch, commit_seq) com fronteira ancorada preservando versões referenciadas em evidence/arkhe-wormgraph/src/retention.rs (PR #2331).",
       "cargo_test": {
         "package": "arkhe-wormgraph",
         "test_kind": "lib",
         "test_target": null,
         "source_file": "evidence/arkhe-wormgraph/src/retention.rs",
         "test_functions": [
-          "retention::tests::safe_reclaim_watermark_enforces_monotonic_tuple_and_anchored_ceiling",
-          "retention::tests::retention_policy_vacuum_reclaim_uses_only_logical_tuple_never_wall_clock"
+          "retention::tests::safe_reclaim_watermark_enforces_monotonic_tuple_and_anchored_ceiling"
         ],
         "requires_ignored": false,
         "external_dependencies": []
@@ -233,23 +255,42 @@
     },
     {
       "protocol_id": "DB-T20",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I07",
+        "DB-ASI-I09"
+      ],
+      "threat_id": "TM-DB-09",
+      "description": "Deduplicação determinística por chave de idempotência no outbox de despacho sob replay sem disparo HTTP duplicado.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "exec_dispatch_happy_path_commits_and_replays_idempotently_without_duplicate_http"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T21",
       "status": "MAPPED",
       "phase": "phase-2-rust-reuse",
-      "description": "Decisão determinística de vacuum/reclaim por SafeReclaimWatermark imune a clock skew e sem dependência de wall-clock em evidence/arkhe-wormgraph/src/retention.rs (PR #2331).",
+      "invariant_ids": [
+        "DB-ASI-I12",
+        "DB-ASI-I15"
+      ],
+      "threat_id": "TM-DB-12",
+      "description": "Decisão determinística de vacuum/reclaim por tupla lógica imune a clock skew e sem dependência de wall-clock em evidence/arkhe-wormgraph/src/retention.rs (PR #2331).",
       "cargo_test": {
         "package": "arkhe-wormgraph",
         "test_kind": "lib",
         "test_target": null,
         "source_file": "evidence/arkhe-wormgraph/src/retention.rs",
         "test_functions": [
-          "retention::tests::safe_reclaim_watermark_enforces_monotonic_tuple_and_anchored_ceiling",
           "retention::tests::retention_policy_vacuum_reclaim_uses_only_logical_tuple_never_wall_clock"
         ],
         "requires_ignored": false,
@@ -266,17 +307,21 @@
     {
       "protocol_id": "DB-T23",
       "status": "MAPPED",
-      "phase": "phase-1-rust-reuse",
-      "description": "Replay idempotente pós-restart sem chamadas HTTP duplicadas, compactação concorrente não bloqueante do WAL NDJSON do outbox, migração atômica de snapshot JSON legado e rejeição fail-closed de WAL corrompido.",
+      "phase": "phase-2-rust-reuse",
+      "invariant_ids": [
+        "DB-ASI-I13",
+        "DB-ASI-I15"
+      ],
+      "threat_id": "TM-DB-18",
+      "description": "Verificação criptográfica de binding exato e rejeição fail-closed de raiz/digest adulterado em SignedCheckpoint (evidence/arkhe-wormgraph/src/anchor.rs).",
       "cargo_test": {
-        "package": "arkhe-runtime",
-        "test_kind": "integration",
-        "test_target": "exec_dispatch_outbox_reconciliation",
-        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "package": "arkhe-wormgraph",
+        "test_kind": "lib",
+        "test_target": null,
+        "source_file": "evidence/arkhe-wormgraph/src/anchor.rs",
         "test_functions": [
-          "exec_dispatch_happy_path_commits_and_replays_idempotently_without_duplicate_http",
-          "exec_dispatch_wal_actor_concurrent_non_blocking_compaction_and_post_restart_replay",
-          "exec_dispatch_wal_actor_loads_legacy_json_snapshot_upgrades_atomically_and_rejects_corrupt_wal"
+          "anchor::tests::signed_checkpoint_accepts_exact_binding",
+          "anchor::tests::signed_checkpoint_rejects_tampered_root"
         ],
         "requires_ignored": false,
         "external_dependencies": []
@@ -298,23 +343,44 @@
     },
     {
       "protocol_id": "DB-T26",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
-    },
-    {
-      "protocol_id": "DB-T27",
       "status": "MAPPED",
       "phase": "phase-2-rust-reuse",
-      "description": "Perfil DurabilityProfile::ReplicatedControlPlane rejeita WAL_fsync_local isolado em tier F3 no outbox de despacho e nos WALs de federação (PR #2331).",
+      "invariant_ids": [
+        "DB-ASI-I11",
+        "DB-ASI-I12"
+      ],
+      "threat_id": "TM-DB-15",
+      "description": "Fencing token de época rejeita escrita de líder obsoleto na guarda da tupla (protocol_epoch, commit_seq) sobre HTTP com HTTP 409 ERR_STALE_COMMIT_SEQ e aceita avanço monotônico de época (PR #2331).",
       "cargo_test": {
         "package": "arkhe-runtime",
         "test_kind": "integration",
         "test_target": "exec_dispatch_outbox_reconciliation",
         "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
         "test_functions": [
-          "durability_profile_replicated_control_plane_rejects_local_wal_for_f3_in_outbox_and_federation"
+          "fencing_epoch_guard_tuple_rejects_stale_commit_seq_with_err_stale_commit_seq_over_http"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
+    },
+    {
+      "protocol_id": "DB-T27",
+      "status": "MAPPED",
+      "phase": "phase-2-rust-reuse",
+      "invariant_ids": [
+        "DB-ASI-I03",
+        "DB-ASI-I11"
+      ],
+      "threat_id": "TM-DB-16",
+      "description": "Perfil DurabilityProfile::ReplicatedControlPlane rejeita WAL_fsync_local isolado em tier F3 no outbox de despacho, nos WALs de federação e no consumidor FederationCoordinator (DB-ASI-I03 / ERR_LOCAL_WAL_PROHIBITED_IN_F3).",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "durability_profile_replicated_control_plane_rejects_local_wal_for_f3_in_outbox_and_federation",
+          "federation_coordinator_rejects_local_wal_in_replicated_control_plane_profile"
         ],
         "requires_ignored": false,
         "external_dependencies": []
@@ -330,27 +396,34 @@
     {
       "protocol_id": "DB-T29",
       "status": "MAPPED",
-      "phase": "phase-1-rust-reuse",
-      "description": "Recuperação de queda abrupta de processo (exit 73) entre enfileiramento no outbox Postgres e publicação no Kafka preservando contexto W3C traceparent e ancoragem durável.",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I13",
+        "DB-ASI-I07"
+      ],
+      "threat_id": "TM-DB-17",
+      "description": "Tratamento fail-closed de resposta ambígua (HTTP 500 / estado indeterminado) marcando reconciliação obrigatória no outbox e bloqueando retry duplicado.",
       "cargo_test": {
-        "package": "arkhe-ask",
+        "package": "arkhe-runtime",
         "test_kind": "integration",
-        "test_target": "crash_recovery",
-        "source_file": "apps/arkhe-ask/tests/crash_recovery.rs",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
         "test_functions": [
-          "crash_between_enqueue_and_publish_keeps_trace_context"
+          "exec_dispatch_marks_reconciliation_required_on_ambiguous_http_500_and_blocks_duplicate_retry"
         ],
-        "requires_ignored": true,
-        "external_dependencies": [
-          "postgres",
-          "kafka"
-        ]
+        "requires_ignored": false,
+        "external_dependencies": []
       }
     },
     {
       "protocol_id": "DB-T30",
       "status": "MAPPED",
       "phase": "phase-2-rust-reuse",
+      "invariant_ids": [
+        "DB-ASI-I03",
+        "DB-ASI-I15"
+      ],
+      "threat_id": "TM-DB-05",
       "description": "Crash determinístico durante compactação/recuperação do WAL do outbox mantendo /readyz bloqueado (503 passivo sem mutar WAL) até convergência explícita (PR #2330).",
       "cargo_test": {
         "package": "arkhe-runtime",

@@ -21,11 +21,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "ops" / "multicloud" / "scripts"))
 
 import export_ledger_bundle as exporter  # noqa: E402
+import strict_io  # noqa: E402
 import verify_release_evidence as ev  # noqa: E402
 
 COMMIT_SHA = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
@@ -416,6 +419,232 @@ class EvidenceHarnessesTests(unittest.TestCase):
                 out_bundle, trusted_pubkeys={"acme-ops-kms-01": pubkey_hex}
             )
             self.assertTrue(res["ok"], msg=res["errors"])
+
+    def test_onprem_rehearsal_harness_rejects_duplicate_keys_and_non_finite_json(self) -> None:
+        """Contrato AACA/F0.1: rejeita chaves duplicadas (literais/NFC) e NaN/Infinity em todas as fronteiras JSON."""
+        harness = _load_module(
+            "_test_onprem_harness_strict", ROOT / "packaging/core/deploy/run_onprem_rehearsals.py"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            valid_ci_pg = {
+                "passed": True,
+                "zero_skips": True,
+                "ci_run_id": "12345678",
+                "executed_at_utc": "2026-12-13T08:00:00Z",
+            }
+            valid_kms = {
+                "passed": True,
+                "receipt_overall": "PASS",
+                "zero_private_seeds": True,
+                "trust_root_purpose": "acme-prod-kms-v1",
+                "executed_at_utc": "2026-12-13T08:15:00Z",
+            }
+            valid_rot = {
+                "passed": True,
+                "postgres_password_rotated": True,
+                "caller_token_rotated": True,
+                "health_verified": True,
+                "executed_at_utc": "2026-12-13T08:30:00Z",
+            }
+            valid_prom = {
+                "passed": True,
+                "rules_loaded": True,
+                "test_alert_fired": True,
+                "executed_at_utc": "2026-12-13T08:45:00Z",
+            }
+            valid_pg = {
+                "schema": "arkhe-pg-restore-rehearsal/v1",
+                "executed_at_utc": "20261213T090000Z",
+                "project": "acme-prod",
+                "dump_bytes": 4096,
+                "source_rows": 512,
+                "restored_rows": 512,
+                "duration_seconds": 85,
+                "ok": True,
+            }
+            valid_rec = {"ok": True, "exit_code": 0, "executed_at_utc": "2026-12-13T09:15:00Z"}
+            valid_sig = {
+                "schema": ev.SIGNATURE_SCHEMA,
+                "signature_scheme": "ed25519-detached-v1",
+                "signer_identity": "ops-lead@acme.org",
+                "signed_at_utc": "2026-12-13T09:20:00Z",
+                "git_commit": COMMIT_SHA,
+                "workload_id": VALID_WORKLOAD_ID,
+                "trusted_base_manifest_sha256": VALID_TRUSTED_BASE_MANIFEST_SHA256,
+                "public_key_id": "acme-ops-kms-01",
+                "signature_hex": "cd" * 64,
+            }
+
+            def _write_base_files() -> dict[str, Path]:
+                files = {
+                    "ci_pg": root / "ci_pg.json",
+                    "kms": root / "kms.json",
+                    "rot": root / "rot.json",
+                    "prom": root / "prom.json",
+                    "pg": root / "pg_restore.json",
+                    "rec": root / "reconcile.json",
+                    "sig": root / "sig.json",
+                }
+                files["ci_pg"].write_text(json.dumps(valid_ci_pg), encoding="utf-8")
+                files["kms"].write_text(json.dumps(valid_kms), encoding="utf-8")
+                files["rot"].write_text(json.dumps(valid_rot), encoding="utf-8")
+                files["prom"].write_text(json.dumps(valid_prom), encoding="utf-8")
+                files["pg"].write_text(json.dumps(valid_pg), encoding="utf-8")
+                files["rec"].write_text(json.dumps(valid_rec), encoding="utf-8")
+                files["sig"].write_text(json.dumps(valid_sig), encoding="utf-8")
+                return files
+
+            def _base_argv(
+                files: dict[str, Path],
+                out_path: Path,
+                *,
+                use_reconcile_cmd: list[str] | None = None,
+            ) -> list[str]:
+                argv = [
+                    "--commit-sha",
+                    COMMIT_SHA,
+                    "--host-id",
+                    "acme-prod-host-01",
+                    "--operator",
+                    "ops-lead@acme.org",
+                    "--ci-postgres-json",
+                    str(files["ci_pg"]),
+                    "--kms-custody-json",
+                    str(files["kms"]),
+                    "--secret-rotation-json",
+                    str(files["rot"]),
+                    "--prometheus-alert-json",
+                    str(files["prom"]),
+                    "--pg-restore-json",
+                    str(files["pg"]),
+                    "--signature-json",
+                    str(files["sig"]),
+                    "--out",
+                    str(out_path),
+                ]
+                if use_reconcile_cmd is not None:
+                    argv.extend(["--run-reconcile-cmd", *use_reconcile_cmd])
+                else:
+                    argv.extend(["--reconcile-json", str(files["rec"])])
+                return argv
+
+            # 1. Evidência (_load_json_evidence): chave duplicada literal ("passed": false seguido de "passed": true)
+            files = _write_base_files()
+            files["ci_pg"].write_text(
+                '{"passed": false, "passed": true, "zero_skips": true, "ci_run_id": "12345678", '
+                '"executed_at_utc": "2026-12-13T08:00:00Z"}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx_dup:
+                harness.main(_base_argv(files, root / "out-dup.json"))
+            self.assertIsInstance(ctx_dup.exception.__cause__, strict_io.StrictDuplicateKeyError)
+
+            # 2. Evidência (_load_json_evidence): chave duplicada equivalente em Unicode NFC
+            files = _write_base_files()
+            files["ci_pg"].write_text(
+                '{"passed": true, "zero_skips": true, "caf\\u00e9": 1, "cafe\\u0301": 2, '
+                '"executed_at_utc": "2026-12-13T08:00:00Z"}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx_nfc:
+                harness.main(_base_argv(files, root / "out-nfc.json"))
+            self.assertIsInstance(ctx_nfc.exception.__cause__, strict_io.StrictDuplicateKeyError)
+
+            # 3. Evidência (_load_json_evidence): constantes não finitas (NaN / Infinity / -Infinity)
+            for constant in ("NaN", "Infinity", "-Infinity"):
+                files = _write_base_files()
+                files["ci_pg"].write_text(
+                    '{"passed": true, "zero_skips": true, "latency_ms": '
+                    + constant
+                    + ', "executed_at_utc": "2026-12-13T08:00:00Z"}',
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError) as ctx_nf:
+                    harness.main(_base_argv(files, root / f"out-nf-{constant}.json"))
+                self.assertIsInstance(
+                    ctx_nf.exception.__cause__, strict_io.StrictNonFiniteNumberError
+                )
+
+            # 4. Saída de comando (_run_command_capture_json): chave duplicada literal, NFC e NaN/Infinity
+            cmd_cases = [
+                (
+                    '{"ok": false, "ok": true, "exit_code": 0, "executed_at_utc": "2026-12-13T09:15:00Z"}',
+                    strict_io.StrictDuplicateKeyError,
+                ),
+                (
+                    '{"ok": true, "exit_code": 0, "caf\\u00e9": 1, "cafe\\u0301": 2, "executed_at_utc": "2026-12-13T09:15:00Z"}',
+                    strict_io.StrictDuplicateKeyError,
+                ),
+                (
+                    '{"ok": true, "exit_code": 0, "drift": NaN, "executed_at_utc": "2026-12-13T09:15:00Z"}',
+                    strict_io.StrictNonFiniteNumberError,
+                ),
+                (
+                    '{"ok": true, "exit_code": 0, "drift": Infinity, "executed_at_utc": "2026-12-13T09:15:00Z"}',
+                    strict_io.StrictNonFiniteNumberError,
+                ),
+            ]
+            for idx, (payload_json, expected_cause) in enumerate(cmd_cases):
+                files = _write_base_files()
+                emit_script = root / f"emit_reconcile_{idx}.py"
+                emit_script.write_text(f"print({payload_json!r})\n", encoding="utf-8")
+                cmd = [sys.executable, str(emit_script)]
+                with self.assertRaises(ValueError) as ctx_cmd:
+                    harness.main(
+                        _base_argv(files, root / f"out-cmd-{idx}.json", use_reconcile_cmd=cmd)
+                    )
+                self.assertIsInstance(ctx_cmd.exception.__cause__, expected_cause)
+
+            # 5. Leitura de --signature-json: chave duplicada literal, NFC e NaN/Infinity
+            sig_cases = [
+                (
+                    json.dumps(valid_sig).replace(
+                        '"public_key_id": "acme-ops-kms-01"',
+                        '"public_key_id": "spoofed-key", "public_key_id": "acme-ops-kms-01"',
+                        1,
+                    ),
+                    strict_io.StrictDuplicateKeyError,
+                ),
+                (
+                    json.dumps(valid_sig)[:-1] + ', "caf\\u00e9": 1, "cafe\\u0301": 2}',
+                    strict_io.StrictDuplicateKeyError,
+                ),
+                (
+                    json.dumps(valid_sig)[:-1] + ', "score": NaN}',
+                    strict_io.StrictNonFiniteNumberError,
+                ),
+                (
+                    json.dumps(valid_sig)[:-1] + ', "score": Infinity}',
+                    strict_io.StrictNonFiniteNumberError,
+                ),
+            ]
+            for idx, (sig_raw, expected_cause) in enumerate(sig_cases):
+                files = _write_base_files()
+                files["sig"].write_text(sig_raw, encoding="utf-8")
+                with self.assertRaises(ValueError) as ctx_sig:
+                    harness.main(_base_argv(files, root / f"out-sig-{idx}.json"))
+                self.assertIsInstance(ctx_sig.exception.__cause__, expected_cause)
+
+            # 6. Serialização canônica (compute_canonical_payload_sha256): rejeita NaN/Infinity (allow_nan=False)
+            for non_finite in (float("nan"), float("inf"), float("-inf")):
+                with self.assertRaises(ValueError):
+                    harness.compute_canonical_payload_sha256(
+                        {"schema": harness.SCHEMA_ONPREM, "metric": non_finite}
+                    )
+
+            # 7. Serialização final em main(): rejeita NaN no bundle (allow_nan=False em json.dumps)
+            files = _write_base_files()
+            nan_sig_bundle = {
+                "schema": harness.SCHEMA_ONPREM,
+                "authority": False,
+                "signature": {"score": float("nan")},
+            }
+            with mock.patch.object(
+                harness, "build_onprem_rehearsals_bundle", return_value=nan_sig_bundle
+            ):
+                with self.assertRaises(ValueError):
+                    harness.main(_base_argv(files, root / "out-nan-dump.json"))
 
     def test_export_ledger_bundle_for_salesforce_windows_and_podman(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1378,6 +1607,191 @@ def test_verify_softspace2_contract_registry_section_tamper_vs_unrelated_edit() 
             )
             == 1
         )
+
+
+def test_verify_softspace2_contract_enforces_minimal_tcb_prerequisites_fail_closed() -> None:
+    """Teste consumidor/integração (`SS-I19` Rank 2): garante que o verificador exige
+    estritamente o TCB mínimo (`cryptography`, sem `numpy`), falha fechado quando
+    `cryptography` está ausente e confirma que a suíte `test_softspace2_*.py` não
+    importa `numpy` nem `orchestrator`.
+    """
+    import ast
+    import subprocess
+    from unittest import mock
+
+    script_path = ROOT / "scripts" / "verify_softspace2_contract.py"
+    vsc = _load_module("_test_verify_softspace2_contract_minimal_tcb_prereq", script_path)
+
+    # 1. Contrato explícito de TCB mínimo (`cryptography`, sem `numpy`) e schema preservado.
+    assert hasattr(vsc, "REQUIRED_PYTHON_PREREQUISITES")
+    assert vsc.REQUIRED_PYTHON_PREREQUISITES == ("cryptography",)
+    assert "numpy" not in vsc.REQUIRED_PYTHON_PREREQUISITES
+    assert vsc.__doc__ is not None and "cryptography" in vsc.__doc__
+    suite_schema = vsc.CONTRACT_OUTPUT_SCHEMA["sections"]["test_suite"]
+    for field in ("required_prerequisites", "missing_prerequisites", "prerequisite_error"):
+        assert field in suite_schema, f"campo {field!r} ausente em CONTRACT_OUTPUT_SCHEMA"
+
+    # 2. Preserva o teste de continuidade/retração e confirma ausência de imports de
+    # `numpy` ou `orchestrator` em toda a suíte `test_softspace2_*.py`.
+    tests_dir = ROOT / "cognition" / "arkhe-runtime" / "tests"
+    softspace2_test_files = sorted(tests_dir.glob("test_softspace2_*.py"))
+    assert softspace2_test_files, f"nenhum test_softspace2_*.py encontrado em {tests_dir}"
+
+    continuity_test = (tests_dir / "test_softspace2_persistence_continuity.py").read_text(
+        encoding="utf-8"
+    )
+    assert (
+        "def test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mmr("
+        in continuity_test
+    )
+
+    forbidden_imports: list[str] = []
+    for test_file in softspace2_test_files:
+        tree = ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    parts = alias.name.split(".")
+                    if "numpy" in parts or "orchestrator" in parts:
+                        forbidden_imports.append(f"{test_file.name}:{node.lineno}:{alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                module_parts = (node.module or "").split(".")
+                imported_names = [alias.name for alias in node.names]
+                if (
+                    "numpy" in module_parts
+                    or "orchestrator" in module_parts
+                    or "numpy" in imported_names
+                    or "orchestrator" in imported_names
+                ):
+                    forbidden_imports.append(
+                        f"{test_file.name}:{node.lineno}:{node.module}:{','.join(imported_names)}"
+                    )
+    assert not forbidden_imports, (
+        f"suíte test_softspace2_*.py não deve importar numpy ou orchestrator: {forbidden_imports}"
+    )
+
+    # 3. Verificação unitária fail-closed quando `cryptography` está ausente.
+    orig_find_spec = vsc.importlib.util.find_spec
+
+    def _find_spec_without_cryptography(name: str, package: str | None = None):
+        if name == "cryptography" or name.startswith("cryptography."):
+            return None
+        return orig_find_spec(name, package)
+
+    with mock.patch.object(
+        vsc.importlib.util, "find_spec", side_effect=_find_spec_without_cryptography
+    ):
+        prereqs = vsc._check_python_prerequisites()
+        assert prereqs["satisfied"] is False
+        assert prereqs["missing"] == ["cryptography"]
+        assert prereqs["error"] is not None and "cryptography" in prereqs["error"]
+
+        suite_missing = vsc._collect_test_suite(ROOT)
+        assert suite_missing["passed"] is False
+        assert suite_missing["returncode"] == 2
+        assert suite_missing["required_prerequisites"] == ["cryptography"]
+        assert suite_missing["missing_prerequisites"] == ["cryptography"]
+        assert suite_missing["prerequisite_error"] is not None
+        assert "cryptography" in suite_missing["prerequisite_error"]
+
+    # Mesmo que `passed` seja forjado como True, `missing_prerequisites` não vazio falha fechado.
+    vsc._ensure_repo_import_paths(ROOT)
+    contract_src = ROOT / "docs" / "contracts" / "SOFTSPACE2-CORE-CONTRACT.md"
+    valid_phase0 = vsc._collect_phase0(ROOT, contract_src)
+    valid_formal = vsc._collect_formal_artifacts(ROOT)
+    valid_arch = vsc._verify_architecture_registry_softspace2_sections(ROOT)
+    valid_sm = {
+        "command": "python3 scripts/source_manifest.py --scope softspace2 --emit-metadata",
+        "manifest_root": ".",
+        "manifest_path": "docs/contracts/SOFTSPACE2-MANIFEST.sha256",
+        "manifest_identity_verified": True,
+        "cli_returncode": 0,
+        "cli_error": None,
+        "metadata": {
+            "algorithm": "ed25519",
+            "claimed_pqc": False,
+            "manifest_digest_sha256": "aa" * 32,
+            "signature_label": "CLASSICAL_ED25519",
+        },
+        "signature_label_valid": True,
+        "is_pqc": False,
+        "label_reasons": [],
+        "architecture_registry": valid_arch,
+    }
+    forged_suite = {
+        "command": "pytest -q cognition/arkhe-runtime/tests/test_softspace2_*.py",
+        "files": ["cognition/arkhe-runtime/tests/test_softspace2_persistence_continuity.py"],
+        "returncode": 0,
+        "passed": True,
+        "passed_count": 38,
+        "failed_count": 0,
+        "skipped_count": 0,
+        "errors_count": 0,
+        "required_prerequisites": ["cryptography"],
+        "missing_prerequisites": ["cryptography"],
+        "prerequisite_error": "Pré-requisito Python obrigatório ausente para SS-I19: cryptography.",
+    }
+    m7_blocked, _ = vsc._build_m7_governance(
+        phase0=valid_phase0,
+        source_manifest_section=valid_sm,
+        formal_artifacts=valid_formal,
+        test_suite=forged_suite,
+        independent_run_path=None,
+    )
+    assert m7_blocked["effective_state"] != "VERIFIED"
+    assert m7_blocked["effective_state"] not in {"TESTED", "VERIFIED", "INDEPENDENTLY_REPRODUCED"}
+    forged_bundle = {
+        "phase0": valid_phase0,
+        "source_manifest": valid_sm,
+        "formal_artifacts": valid_formal,
+        "test_suite": forged_suite,
+        "m7_governance": m7_blocked,
+    }
+    assert vsc._evaluate_exit_code(forged_bundle, strict=True, independent_run_requested=False) == 1
+
+    # 4. Integração CLI em subprocesso: `--json --strict` sem `cryptography` falha fechado (EXIT=1),
+    # emite JSON determinístico com `missing_prerequisites == ["cryptography"]` e diagnóstico em stderr.
+    env = dict(os.environ)
+    runtime_dir = str(ROOT / "cognition" / "arkhe-runtime")
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else runtime_dir
+    )
+    blocker_code = (
+        "import importlib.util, runpy, sys\n"
+        "_orig_find_spec = importlib.util.find_spec\n"
+        "def _block_cryptography(name, package=None):\n"
+        "    if name == 'cryptography' or name.startswith('cryptography.'):\n"
+        "        return None\n"
+        "    return _orig_find_spec(name, package)\n"
+        "importlib.util.find_spec = _block_cryptography\n"
+        "target = sys.argv[1]\n"
+        "sys.argv = [target, '--json', '--strict']\n"
+        "runpy.run_path(target, run_name='__main__')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", blocker_code, str(script_path)],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, f"stderr={proc.stderr!r}\nstdout={proc.stdout!r}"
+    assert "cryptography" in proc.stderr
+    bundle = json.loads(proc.stdout)
+    assert bundle["source_manifest"]["manifest_identity_verified"] is True
+    assert bundle["test_suite"]["passed"] is False
+    assert bundle["test_suite"]["required_prerequisites"] == ["cryptography"]
+    assert bundle["test_suite"]["missing_prerequisites"] == ["cryptography"]
+    assert bundle["test_suite"]["prerequisite_error"] is not None
+    assert "cryptography" in bundle["test_suite"]["prerequisite_error"]
+    assert bundle["m7_governance"]["effective_state"] != "VERIFIED"
+    assert bundle["m7_governance"]["effective_state"] not in {
+        "TESTED",
+        "VERIFIED",
+        "INDEPENDENTLY_REPRODUCED",
+    }
 
 
 def test_precommit_config_protects_all_softspace2_scoped_files() -> None:

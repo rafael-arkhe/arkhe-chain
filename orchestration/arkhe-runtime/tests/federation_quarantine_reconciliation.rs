@@ -31,8 +31,8 @@ use arkhe_runtime::{
     effect_ledger::{EffectLedgerState, QuarantineLedgerError, QuarantineLedgerStore},
     emergent_aggregator::EmergentPolicyBudget,
     federation::{
-        derive_quarantine_ledger_path, FederationConfig, FederationCoordinator, FederationError,
-        RegionalHubEndpoint, WalQuarantineLedgerStore,
+        derive_quarantine_ledger_path, DurabilityProfile, FederationConfig, FederationCoordinator,
+        FederationError, RegionalHubEndpoint, WalQuarantineLedgerStore,
     },
     readiness_barrier::{
         health_and_readyz_router, PostCrashReconciliationBarrier, PostCrashReconciliationSource,
@@ -145,6 +145,8 @@ fn signed_intent(gateway_key: &SigningKey) -> WorkIntent {
         signer_public_key: vec![],
         signature: vec![],
         logical_clock: None,
+        phi_c: None,
+        declared_effect: None,
     };
     sign_work_intent(&mut intent, gateway_key);
     intent
@@ -316,6 +318,7 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: Some(workload_b.clone()),
         trusted_workloads: vec![workload_b],
+        durability_profile: None,
     };
     let coord_b = FederationCoordinator::try_new_production(cfg_b, None)
         .expect("hub-b deve inicializar em modo produção");
@@ -371,6 +374,7 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: Some(workload_a.clone()),
         trusted_workloads: vec![workload_a],
+        durability_profile: None,
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), None)
         .expect("hub-a deve inicializar em modo produção");
@@ -567,6 +571,7 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: Some(workload_c.clone()),
         trusted_workloads: vec![workload_c],
+        durability_profile: None,
     };
     let coord_c = FederationCoordinator::try_new_production(cfg_c, None)
         .expect("hub-c deve inicializar para reconciliação");
@@ -620,7 +625,11 @@ fn test_wal_quarantine_ledger_enforces_canonical_transitions_and_rejects_corrupt
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let wal_path = tmp_dir.join("quarantine.wal.ndjson");
 
-    let store = WalQuarantineLedgerStore::open(wal_path.clone()).unwrap();
+    let store = WalQuarantineLedgerStore::open_with_profile(
+        wal_path.clone(),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .unwrap();
     let snapshot = QuarantineOrderSnapshot {
         protocol_version: PROTOCOL_VERSION.into(),
         order_id: "q-contract-1".into(),
@@ -691,7 +700,8 @@ fn test_wal_quarantine_ledger_enforces_canonical_transitions_and_rejects_corrupt
         .open(&wal_path)
         .and_then(|mut f| std::io::Write::write_all(&mut f, b"{corrupted-json\n"))
         .unwrap();
-    let reopen = WalQuarantineLedgerStore::open(wal_path);
+    let reopen =
+        WalQuarantineLedgerStore::open_with_profile(wal_path, DurabilityProfile::SingleNodeDev);
     assert!(matches!(
         reopen,
         Err(QuarantineLedgerError::CorruptedWal(_))
@@ -765,6 +775,7 @@ async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_dura
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: Some(workload_b_ct.clone()),
         trusted_workloads: vec![workload_b_ct],
+        durability_profile: None,
     };
     let coord_b = FederationCoordinator::try_new_production(cfg_b.clone(), None)
         .expect("hub-b deve inicializar em modo produção");
@@ -809,6 +820,7 @@ async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_dura
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: Some(workload_a_ct.clone()),
         trusted_workloads: vec![workload_a_ct],
+        durability_profile: None,
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), None)
         .expect("hub-a deve inicializar em modo produção");
@@ -964,7 +976,13 @@ async fn test_wal_quarantine_ledger_async_wrappers_persist_concurrently_without_
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let wal_path = tmp_dir.join("quarantine_async.wal.ndjson");
 
-    let store = Arc::new(WalQuarantineLedgerStore::open(wal_path.clone()).unwrap());
+    let store = Arc::new(
+        WalQuarantineLedgerStore::open_with_profile(
+            wal_path.clone(),
+            DurabilityProfile::SingleNodeDev,
+        )
+        .unwrap(),
+    );
 
     let make_snapshot = |order_id: &str| QuarantineOrderSnapshot {
         protocol_version: PROTOCOL_VERSION.into(),
@@ -1096,7 +1114,9 @@ async fn test_wal_quarantine_ledger_async_wrappers_persist_concurrently_without_
 
     // 3. Reabertura a partir do disco reidrata todas as 9 entradas com fences intactos.
     drop(store);
-    let reopened = WalQuarantineLedgerStore::open(wal_path).unwrap();
+    let reopened =
+        WalQuarantineLedgerStore::open_with_profile(wal_path, DurabilityProfile::SingleNodeDev)
+            .unwrap();
     let entries = reopened.list_entries().unwrap();
     assert_eq!(entries.len(), 9);
     let lifecycle = reopened.get("q-async-lifecycle").unwrap().unwrap();
@@ -1274,6 +1294,7 @@ async fn quarantine_fanout_reuses_persistent_mtls_pool_and_retries_transient_pee
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: Some(workload_a_retry.clone()),
         trusted_workloads: vec![workload_a_retry],
+        durability_profile: None,
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a, None)
         .expect("hub-a deve inicializar em modo produção");
@@ -1332,8 +1353,11 @@ async fn quarantine_fanout_reuses_persistent_mtls_pool_and_retries_transient_pee
     assert_eq!(coord_a.client_registry().handshake_count(), 1);
     assert_eq!(coord_a.client_registry().cached_channel_count(), 1);
 
-    let ledger_store =
-        WalQuarantineLedgerStore::open(derive_quarantine_ledger_path(&audit_path_a)).unwrap();
+    let ledger_store = WalQuarantineLedgerStore::open_with_profile(
+        derive_quarantine_ledger_path(&audit_path_a),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .unwrap();
     let entry1 = ledger_store
         .get(&ack1.order_id)
         .unwrap()

@@ -12,6 +12,9 @@ import {
   buildInviteRegistrationLink,
   buildLoginRedirectHref,
   buildRecoveryLink,
+  CLIPBOARD_UNAVAILABLE_ERROR,
+  CLIPBOARD_WRITE_ERROR,
+  copyTextToClipboard,
   extractInviteTokenFromHash,
   formatApiStatusFallbackMessage,
   formatUiError,
@@ -25,12 +28,66 @@ import {
   resetFormFileInput,
   resolveApiErrorMessage,
   resolveCredentialsTab,
+  resolveGovernanceAccessState,
+  resolveHomeDashboardState,
+  resolveSessionBootstrapState,
   resolveShellStatusBannerState,
   resolveTotpSectionState,
   shouldSubmitAssistantShortcut,
   UI_ERROR_FALLBACK,
   validateRecoveryPasswordPair,
 } from '../lib/client.ts';
+import {
+  buildHomeMetricCards,
+  HOME_METRIC_ROUTES,
+  resolveHomeViewState,
+} from '../lib/home-view-state.mjs';
+import { canAccessRoute, ROUTE_ACCESS } from '../lib/types.ts';
+import {
+  advanceRpcIdempotencyStep,
+  buildConformanceReport,
+  buildUsfAuditArtifactBundle,
+  buildUsfViewHref,
+  buildXcfReviewSummaryJson,
+  detectDependencyCycles,
+  evaluateTemporaryCleanup,
+  filterUsfLabs,
+  filterUsfNegVectors,
+  filterXcfFindings,
+  hasActiveUsfListFilters,
+  reconcileQuarantineRecord,
+  resolveUsfViewId,
+  simulateAtomicPublish,
+  simulateExecutionEscape,
+  simulateRpcCrashUnknown,
+  simulateRpcValidation,
+  simulateTrustAction,
+  USF_CONFINEMENT_DIMENSIONS,
+  USF_CONFORMANCE_PROFILES,
+  USF_FHS_MATRIX,
+  USF_FREEZE_GATE_STATUS,
+  USF_FS_TESTS,
+  USF_INITIAL_LEASES,
+  USF_INITIAL_QUARANTINE,
+  USF_INITIAL_SYSCALL_TRACE,
+  USF_LABS,
+  USF_LOGICAL_HIERARCHY,
+  USF_NEG_VECTORS,
+  USF_NO_SECURITY_AUTHORITY_LABEL,
+  USF_ORIGINAL_RC4_SOURCE_STATUS,
+  USF_P7_BRIDGE_SCHEMA_VERSION,
+  USF_POLICY_ENGINE_ID,
+  USF_PRINCIPALS,
+  USF_RPC_CRITERIA,
+  USF_RPC_ERROR_CODES,
+  USF_RPC_IDEM_STEPS,
+  USF_TRUST_CRITERIA,
+  USF_TRUST_DOMAINS,
+  USF_VIEWS,
+  USF_XCF_FINDINGS,
+  validateInterfaceContractI5,
+} from '../lib/usf-studio.ts';
+import { usfRepositorySnapshot } from '../lib/development.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -342,7 +399,9 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   for (const label of [
     'Comparador de revisões',
     'Revisão base',
+    'Inverter revisões',
     'Revisão alvo',
+    'Copiar diff',
     'Unificado',
     'Lado a lado',
     'Somente alterações',
@@ -352,6 +411,18 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   ]) {
     assert.ok(comparatorSrc.includes(label), `RevisionComparator missing pt-BR label: ${label}`);
   }
+
+  // CopyButton on BLAKE3 digests, Copiar diff via formatUnifiedDiffText, and O(1) Map indexing (no O(k^2) findIndex)
+  assert.ok(comparatorSrc.includes('CopyButton'), 'RevisionComparator must use CopyButton for BLAKE3 digests and unified diff');
+  assert.ok(comparatorSrc.includes('value={entry.digest}'), 'VerificationPill must pass full entry.digest to CopyButton');
+  assert.ok(comparatorSrc.includes('formatUnifiedDiffText'), 'RevisionComparator must serialize unified diff via formatUnifiedDiffText');
+  assert.ok(comparatorSrc.includes('new Map'), 'RevisionComparator must index revision entries with new Map');
+  assert.equal(
+    comparatorSrc.includes('.findIndex('),
+    false,
+    'RevisionComparator must not use O(k^2) filter(findIndex) deduplication',
+  );
+  assert.equal(comparatorSrc.includes('comparator-digest-short'), false, 'RevisionComparator must replace static digest <span> with CopyButton');
 
   // Accessible tablist, keyboard navigation, and explicit +/- markers alongside color styling
   assert.ok(comparatorSrc.includes('role="tablist"'), 'RevisionComparator must expose a role="tablist" for layout switching');
@@ -367,6 +438,11 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
     auditoriaCss,
     /\.comparator-select-field select:focus-visible,\s*\.comparator-layout-tabs button:focus-visible,\s*\.comparator-changed-only input:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
     'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for RevisionComparator controls',
+  );
+  assert.match(
+    auditoriaCss,
+    /\.comparator-swap-btn:focus-visible,\s*\.comparator-copy-diff-btn:focus-visible,\s*\.comparator-digest-copy:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
+    'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for swap, copy diff, and digest CopyButton controls',
   );
 
   const tokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
@@ -2646,7 +2722,9 @@ test('test_avaliacoes_and_desenvolvimento_disable_all_form_controls_while_busy',
     assert.ok(tagMatch, `app/desenvolvimento/page.tsx deve renderizar <${tag} id="${id}">`);
     assert.match(
       tagMatch[0],
-      /\bdisabled=\{(?:runFormBusy|busy\s*\|\|\s*(?:Boolean\()?overview\.data\?\.busy\)?)\}/,
+      id === 'development-module'
+        ? /\bdisabled=\{(?:runFormBusy(?:\s*\|\|[^}]*)?|busy\s*\|\|\s*(?:Boolean\()?overview\.data\?\.busy\)?)\}/
+        : /\bdisabled=\{(?:runFormBusy|busy\s*\|\|\s*(?:Boolean\()?overview\.data\?\.busy\)?)\}/,
       `app/desenvolvimento/page.tsx deve aplicar disabled={runFormBusy} em #${id}`,
     );
   }
@@ -2825,8 +2903,13 @@ test('unauthenticated Shell preserves pathname and search in /login?next= redire
     'components/shell.tsx deve importar buildLoginRedirectHref de @/lib/client',
   );
 
-  const unauthBranchMatch = shellSrc.match(/if\s*\(!user\.data\)\s*return\s*\(([\s\S]*?)\);/);
-  assert.ok(unauthBranchMatch, 'components/shell.tsx deve conter o bloco de gate if (!user.data)');
+  const unauthBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\|\|\s*!user\.data\s*\)\s*return\s*\(([\s\S]*?)\);/,
+  );
+  assert.ok(
+    unauthBranchMatch,
+    'components/shell.tsx deve conter o bloco de gate explícito sessionState === "unauthenticated"',
+  );
   const unauthBranch = unauthBranchMatch[1];
 
   assert.equal(
@@ -3821,8 +3904,8 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
   );
   assert.match(
     devSrc,
-    /user\.isPending\s*\?\s*\(\s*<LoadingCards\s*\/>\s*\)/,
-    'app/desenvolvimento/page.tsx deve renderizar <LoadingCards /> enquanto user.isPending estiver ativo',
+    /viewState\.kind\s*===\s*['"]loading-session['"][\s\S]{0,220}<LoadingCards\s*\/>/,
+    'app/desenvolvimento/page.tsx deve renderizar <LoadingCards /> no estado loading-session',
   );
   assert.match(
     devSrc,
@@ -3831,8 +3914,8 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
   );
   assert.match(
     devSrc,
-    /effectiveSelected\s*&&\s*detail\.isError[\s\S]{0,600}<Notice\s+error>[\s\S]{0,600}disabled=\{detail\.isFetching\}[\s\S]{0,220}onClick=\{\(\)\s*=>\s*void\s+detail\.refetch\(\)\}/,
-    'app/desenvolvimento/page.tsx deve oferecer retry inline via <Notice error> para detail.isError',
+    /<QueryPanelState[\s\S]*?isPending=\{viewState\.isDetailPending\}[\s\S]*?isError=\{viewState\.isDetailError\}[\s\S]*?error=\{detail\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+detail\.refetch\(\)\}[\s\S]*?retryDisabled=\{detail\.isFetching\}/,
+    'app/desenvolvimento/page.tsx deve conectar QueryPanelState a detail.refetch() e detail.isFetching',
   );
   assert.match(
     devSrc,
@@ -3854,8 +3937,8 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
   );
   assert.match(
     avalSrc,
-    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*\]\s*\)/,
-    'app/avaliacoes/page.tsx deve agregar overview, runs e roleplay via aggregateQueryPanelStates',
+    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*,\s*roleplayChain\s*\]\s*\)/,
+    'app/avaliacoes/page.tsx deve agregar overview, runs, roleplay e roleplayChain via aggregateQueryPanelStates',
   );
   assert.match(
     avalSrc,
@@ -4307,8 +4390,8 @@ test('test_avaliacoes_root_query_panel_state_aggregates_overview_runs_and_rolepl
   );
   assert.match(
     avalSrc,
-    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*\]\s*\)/,
-    'app/avaliacoes/page.tsx deve consolidar overview, runs e roleplay em rootQueryState',
+    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*,\s*roleplayChain\s*\]\s*\)/,
+    'app/avaliacoes/page.tsx deve consolidar overview, runs, roleplay e roleplayChain em rootQueryState',
   );
   assert.match(
     avalSrc,
@@ -4670,7 +4753,7 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
   // 1. Contrato executável do helper puro resolveShellStatusBannerState (3 estados mutuamente exclusivos)
   assert.deepEqual(
     resolveShellStatusBannerState({
-      data: { auditIntegrity: true, counts: { events: 42 } },
+      data: { auditIntegrity: true, counts: { events: 42 }, rekorConfigured: true },
       isError: false,
     }),
     {
@@ -4678,12 +4761,13 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'PASS',
       summaryText: '42 eventos registrados',
       liveMessage: 'Integridade da trilha local: Aprovado · 42 eventos registrados',
+      rekorText: 'Rekor configurado',
     },
     'dashboard.data com auditIntegrity=true deve resolver estado ready/PASS',
   );
   assert.deepEqual(
     resolveShellStatusBannerState({
-      data: { auditIntegrity: false, counts: { events: 7 } },
+      data: { auditIntegrity: false, counts: { events: 7 }, rekorConfigured: false },
       isError: false,
     }),
     {
@@ -4691,6 +4775,7 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'FAIL',
       summaryText: '7 eventos registrados',
       liveMessage: 'Integridade da trilha local: Reprovado · 7 eventos registrados',
+      rekorText: 'Rekor não configurado',
     },
     'dashboard.data com auditIntegrity=false deve resolver estado ready/FAIL',
   );
@@ -4704,6 +4789,7 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'INCONCLUSIVE',
       summaryText: 'Falha ao consultar trilha local',
       liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
+      rekorText: 'Rekor: indisponível',
     },
     'dashboard.isError=true sem data deve resolver estado error/INCONCLUSIVE sem ficar preso em Consultando…',
   );
@@ -4717,6 +4803,7 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'INCONCLUSIVE',
       summaryText: 'Consultando…',
       liveMessage: 'Integridade da trilha local: Consultando…',
+      rekorText: 'Rekor: consultando…',
     },
     'sem data e sem erro deve resolver estado loading/INCONCLUSIVE',
   );
@@ -4798,6 +4885,1320 @@ test('DocumentDetail: seção Registro da versão no kernel usa QueryPanelState 
     nativeSection,
     /<QueryPanelState[\s\S]*?isPending=\{native\.isPending\}[\s\S]*?isError=\{native\.isError\}[\s\S]*?error=\{native\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+native\.refetch\(\)\}[\s\S]*?retryDisabled=\{native\.isFetching\}[\s\S]*?>[\s\S]*?Registrar rascunho no kernel[\s\S]*?<\/QueryPanelState>/,
     'seção "Registro da versão no kernel" deve envolver o conteúdo nativo com QueryPanelState ligado a native.isPending, native.isError, native.error, native.refetch() e native.isFetching',
+  );
+});
+
+test('governance access state distinguishes pending, session_error, forbidden, and owner', () => {
+  // 1. Contrato puro e mutuamente exclusivo de resolveGovernanceAccessState
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: true, error: null, data: undefined }),
+    'loading',
+    'user.isPending=true deve resolver estado loading',
+  );
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: false, error: new Error('503'), data: undefined }),
+    'session_error',
+    'erro em /api/me deve resolver estado session_error (nunca forbidden)',
+  );
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: false, isError: true, error: null, data: undefined }),
+    'session_error',
+    'isError=true sem objeto error deve resolver estado session_error',
+  );
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: false, error: new Error('503'), data: { role: 'owner' } }),
+    'session_error',
+    'falha em /api/me deve prevalecer fail-closed sobre dados em cache',
+  );
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: false, error: null, data: undefined }),
+    'session_error',
+    'ausência de sessão resolvida sem pendência deve falhar fechado em session_error',
+  );
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'author' } }),
+    'forbidden',
+    'role=author resolvida deve resolver estado forbidden',
+  );
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'reviewer' } }),
+    'forbidden',
+    'role=reviewer resolvida deve resolver estado forbidden',
+  );
+  assert.equal(
+    resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'owner' } }),
+    'ready',
+    'role=owner resolvida deve resolver estado ready',
+  );
+
+  // 2. Contrato de integração nas 4 páginas de governança (/avaliacoes, /equipe, /faturamento, /auditoria)
+  const governancePages = [
+    {
+      route: '/avaliacoes',
+      file: 'app/avaliacoes/page.tsx',
+      forbiddenText: 'Esta avaliação exige uma credencial de governança.',
+    },
+    {
+      route: '/equipe',
+      file: 'app/equipe/page.tsx',
+      forbiddenText: 'Esta área é restrita à governança.',
+    },
+    {
+      route: '/faturamento',
+      file: 'app/faturamento/page.tsx',
+      forbiddenText: 'Acesso restrito à governança',
+    },
+    {
+      route: '/auditoria',
+      file: 'app/auditoria/page.tsx',
+      forbiddenText: 'A trilha de auditoria global é restrita à governança.',
+    },
+  ];
+
+  for (const { route, file, forbiddenText } of governancePages) {
+    const src = readFileSync(join(root, file), 'utf8');
+    assert.ok(
+      src.includes('resolveGovernanceAccessState'),
+      `${route} (${file}) deve importar e usar resolveGovernanceAccessState`,
+    );
+    assert.match(
+      src,
+      /resolveGovernanceAccessState\(\s*user\s*\)/,
+      `${route} (${file}) deve derivar o estado de acesso via resolveGovernanceAccessState(user)`,
+    );
+    assert.equal(
+      /\bif\s*\(\s*user\.isPending\s*\)/.test(src),
+      false,
+      `${route} (${file}) não deve manter checagem inline duplicada if (user.isPending)`,
+    );
+    assert.equal(
+      /\bif\s*\(\s*!isOwner\s*\)/.test(src),
+      false,
+      `${route} (${file}) não deve manter checagem inline duplicada if (!isOwner)`,
+    );
+    assert.equal(
+      /\{\s*!owner\s*\?/.test(src),
+      false,
+      `${route} (${file}) não deve manter ternário inline {!owner ? ...}`,
+    );
+    assert.match(
+      src,
+      /accessState\s*===\s*'loading'[\s\S]*?<LoadingCards\s*\/>/,
+      `${route} (${file}) deve renderizar <LoadingCards /> quando accessState === 'loading'`,
+    );
+    assert.match(
+      src,
+      /accessState\s*===\s*'session_error'[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError(?:\s|=\s*\{true\})[\s\S]*?error=\{user\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[\s\S]*?retryDisabled=\{user\.isFetching\}[\s\S]*?\/>/,
+      `${route} (${file}) deve renderizar <QueryPanelState /> com retry para user.refetch() quando accessState === 'session_error'`,
+    );
+    assert.match(
+      src,
+      /accessState\s*===\s*'forbidden'/,
+      `${route} (${file}) deve tratar explicitamente accessState === 'forbidden'`,
+    );
+    assert.ok(
+      src.includes(forbiddenText),
+      `${route} (${file}) deve preservar o aviso de acesso restrito à governança no estado forbidden`,
+    );
+  }
+});
+
+test('credenciais page gates owner governance section via resolveGovernanceAccessState with loading and session_error retry', () => {
+  const src = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+
+  // 1. Reutiliza resolveGovernanceAccessState(user) e elimina colapso silencioso de user.isPending/user.error em owner = false
+  assert.match(
+    src,
+    /import\s*\{[^}]*\bresolveGovernanceAccessState\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/credenciais/page.tsx deve importar resolveGovernanceAccessState de @/lib/client',
+  );
+  assert.equal(
+    /const\s+owner\s*=\s*user\.data\?\.role\s*===\s*'owner'/.test(src),
+    false,
+    'app/credenciais/page.tsx não deve manter o colapso legado const owner = user.data?.role === "owner"',
+  );
+  assert.match(
+    src,
+    /const\s+accessState\s*=\s*resolveGovernanceAccessState\(\s*user\s*\);/,
+    'app/credenciais/page.tsx deve derivar accessState via resolveGovernanceAccessState(user)',
+  );
+  assert.match(
+    src,
+    /const\s+owner\s*=\s*accessState\s*===\s*'ready';/,
+    'app/credenciais/page.tsx deve derivar owner a partir de accessState === "ready"',
+  );
+  assert.match(
+    src,
+    /const\s+overview\s*=\s*useQuery\(\{[\s\S]*?queryKey:\s*\['credentials'\][\s\S]*?enabled:\s*accessState\s*===\s*'ready'/,
+    'app/credenciais/page.tsx deve habilitar overview apenas quando accessState === "ready"',
+  );
+
+  // 2. Preserva carregamento independente de current e AccountSecurityPanel e omite Exportar confiança v2 fora de ready
+  assert.match(
+    src,
+    /\{owner\s*\?\s*\(\s*<a[^>]*href="\/api\/credentials\/trust"[^>]*>[\s\S]*?Exportar confiança v2[\s\S]*?<\/a>\s*\)\s*:\s*null\}/,
+    'botão Exportar confiança v2 deve permanecer restrito ao estado ready (owner)',
+  );
+  assert.match(
+    src,
+    /<QueryPanelState[\s\S]*?isPending=\{current\.isPending\}[\s\S]*?<AccountSecurityPanel\s*\/>/,
+    'app/credenciais/page.tsx deve preservar o carregamento independente de current e <AccountSecurityPanel />',
+  );
+
+  // 3. Elimina ternário ambíguo {owner ? (...) : (<section className="panel credential-help">...)} na seção de governança
+  assert.equal(
+    /\{owner\s*\?\s*\(\s*<>/.test(src),
+    false,
+    'app/credenciais/page.tsx não deve manter o ternário ambíguo {owner ? (<>...) : (...)} na seção de governança',
+  );
+
+  // 4. Despacho explícito de 4 estados: loading, session_error, forbidden e ready
+  const loadingBranchMatch = src.match(
+    /accessState\s*===\s*'loading'\s*\?\s*\(([\s\S]*?)\)\s*:\s*accessState\s*===\s*'session_error'/,
+  );
+  assert.ok(
+    loadingBranchMatch,
+    'app/credenciais/page.tsx deve tratar explicitamente accessState === "loading" antes de session_error',
+  );
+  assert.match(
+    loadingBranchMatch[1],
+    /<LoadingCards\s*\/>/,
+    'estado loading em /credenciais deve renderizar <LoadingCards />',
+  );
+
+  const sessionErrorBranchMatch = src.match(
+    /accessState\s*===\s*'session_error'\s*\?\s*\(([\s\S]*?)\)\s*:\s*accessState\s*===\s*'forbidden'/,
+  );
+  assert.ok(
+    sessionErrorBranchMatch,
+    'app/credenciais/page.tsx deve tratar explicitamente accessState === "session_error" antes de forbidden',
+  );
+  assert.match(
+    sessionErrorBranchMatch[1],
+    /<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError(?:\s|=\s*\{true\})[\s\S]*?error=\{user\.error\}[\s\S]*?errorMessage="Não foi possível verificar suas permissões de governança\."[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[\s\S]*?retryDisabled=\{user\.isFetching\}[\s\S]*?\/>/,
+    'estado session_error em /credenciais deve renderizar <QueryPanelState /> com erro de governança e retry via user.refetch()',
+  );
+  assert.equal(
+    sessionErrorBranchMatch[1].includes('credential-help'),
+    false,
+    'estado session_error não deve renderizar o cartão .credential-help de não-governança',
+  );
+
+  const forbiddenBranchMatch = src.match(
+    /accessState\s*===\s*'forbidden'\s*\?\s*\(([\s\S]*?)\)\s*:\s*(?:accessState\s*===\s*'ready'\s*\?\s*)?\(/,
+  );
+  assert.ok(
+    forbiddenBranchMatch,
+    'app/credenciais/page.tsx deve tratar explicitamente accessState === "forbidden" para o cartão .credential-help',
+  );
+  assert.match(
+    forbiddenBranchMatch[1],
+    /<section\s+className="panel credential-help">[\s\S]*?Seu papel acompanha sua identidade\./,
+    'estado forbidden em /credenciais deve renderizar exclusivamente o cartão .credential-help ("Seu papel acompanha sua identidade.")',
+  );
+  assert.equal(
+    forbiddenBranchMatch[1].includes('<AccountManagement'),
+    false,
+    'estado forbidden não deve montar AccountManagement',
+  );
+
+  // 5. Estado ready monta AccountManagement, convites e solicitações de ativação
+  assert.match(
+    src,
+    /accessState\s*===\s*'forbidden'[\s\S]*?<AccountManagement[\s\S]*?Convites emitidos[\s\S]*?Solicitações de ativação/,
+    'estado ready em /credenciais deve montar AccountManagement, convites emitidos e solicitações de ativação',
+  );
+});
+
+test('DocumentDetail exibe aviso de erro com retry inline quando query native-draft falha', () => {
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+
+  // 1. A query native-draft continua condicionada ao carregamento de doc.data com retry: false
+  assert.match(
+    docDetailSrc,
+    /const\s+native\s*=\s*useQuery\(\{[\s\S]*?queryKey:\s*\['native-draft',\s*id\][\s\S]*?enabled:\s*Boolean\(doc\.data\)[\s\S]*?retry:\s*false/,
+    'DocumentDetail deve manter query native-draft condicionada a Boolean(doc.data) com retry: false',
+  );
+
+  // 2. O ramo de erro usa QueryPanelState com mensagem em pt-BR e retry inline, preservando fallback null quando { configured: false }
+  assert.match(
+    docDetailSrc,
+    /\{native\.isError\s*\|\|\s*\(native\.data\?\.configured\s*&&\s*\(nativeRecord\s*\|\|\s*d\.state\s*===\s*'draft'\)\)\s*\?\s*\(\s*<section\s+className="panel">[\s\S]*?<h2>Registro da versão no kernel<\/h2>[\s\S]*?<QueryPanelState[\s\S]*?isError=\{native\.isError\}[\s\S]*?error=\{native\.error\}[\s\S]*?errorMessage="Não foi possível consultar o registro nativo desta versão no kernel\."[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+native\.refetch\(\)\}[\s\S]*?retryDisabled=\{native\.isFetching\}[\s\S]*?<\/QueryPanelState>[\s\S]*?<\/section>\s*\)\s*:\s*null\}/,
+    'DocumentDetail deve exibir estado de erro com retry inline via QueryPanelState quando native.isError for verdadeiro e preservar fallback null quando native.data?.configured for falso',
+  );
+});
+
+test('resolveHomeViewState fail-closed under dashboard error', () => {
+  // 1. Contrato fechado: loading nunca exibe estados vazios nem classifica Rekor como Pendente
+  assert.deepEqual(
+    resolveHomeViewState({
+      isPending: true,
+      isError: false,
+      error: null,
+      data: undefined,
+    }),
+    {
+      kind: 'loading',
+      rekorLabel: '–',
+      showEmptyDocs: false,
+      showEmptyTasks: false,
+    },
+    'estado loading deve retornar rekorLabel "–" e bloquear showEmptyDocs/showEmptyTasks',
+  );
+
+  // 2. Contrato fechado: erro (via isError ou error, mesmo com data obsoleto) é estritamente fail-closed
+  for (const errorInput of [
+    { isPending: false, isError: true, error: new Error('HTTP 503'), data: undefined },
+    { isPending: false, isError: false, error: new Error('Falha de rede'), data: undefined },
+    {
+      isPending: false,
+      isError: true,
+      error: new Error('Falha ao revalidar'),
+      data: { documents: [], tasks: [], rekorConfigured: true },
+    },
+    { isPending: true, isError: true, error: new Error('Erro prioritário'), data: undefined },
+  ]) {
+    assert.deepEqual(
+      resolveHomeViewState(errorInput),
+      {
+        kind: 'error',
+        rekorLabel: 'Indisponível',
+        showEmptyDocs: false,
+        showEmptyTasks: false,
+      },
+      'erro na consulta do dashboard deve retornar kind=error, rekorLabel="Indisponível" e showEmptyDocs=showEmptyTasks=false',
+    );
+  }
+
+  // 3. Ausência de data fora de loading também falha fechado (nunca forja estado vazio ou Pendente)
+  for (const missingDataInput of [
+    undefined,
+    {},
+    { isPending: false, isError: false, error: null, data: undefined },
+    { isPending: false, isError: false, error: null, data: null },
+  ]) {
+    assert.deepEqual(
+      resolveHomeViewState(missingDataInput),
+      {
+        kind: 'error',
+        rekorLabel: 'Indisponível',
+        showEmptyDocs: false,
+        showEmptyTasks: false,
+      },
+      'ausência de data sem isPending deve resolver fail-closed como error/Indisponível',
+    );
+  }
+
+  // 4. Ready com coleções vazias e rekorConfigured=false
+  assert.deepEqual(
+    resolveHomeViewState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: { documents: [], tasks: [], rekorConfigured: false },
+    }),
+    {
+      kind: 'ready',
+      rekorLabel: 'Pendente',
+      showEmptyDocs: true,
+      showEmptyTasks: true,
+    },
+    'ready com arrays vazios e rekorConfigured=false deve habilitar estados vazios e rotular Rekor como Pendente',
+  );
+
+  // 5. Ready com coleções populadas e rekorConfigured=true
+  assert.deepEqual(
+    resolveHomeViewState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: {
+        documents: [{ id: 'doc-1' }],
+        tasks: [{ id: 'task-1' }],
+        rekorConfigured: true,
+      },
+    }),
+    {
+      kind: 'ready',
+      rekorLabel: 'Configurada',
+      showEmptyDocs: false,
+      showEmptyTasks: false,
+    },
+    'ready com documentos/tarefas preenchidos e rekorConfigured=true deve desabilitar estados vazios e rotular Rekor como Configurada',
+  );
+
+  // 6. Consumidor apps/arkhe-intra/app/page.tsx: importa e consome viewState sem ramos abertos legados
+  const homeSrc = readFileSync(join(root, 'app/page.tsx'), 'utf8');
+  assert.match(
+    homeSrc,
+    /import\s*\{[^}]*\bresolveHomeViewState\b[^}]*\}\s*from\s*['"]@\/lib\/home-view-state\.mjs['"]/,
+    'app/page.tsx deve importar resolveHomeViewState de @/lib/home-view-state.mjs',
+  );
+  assert.match(
+    homeSrc,
+    /const\s+viewState\s*=\s*resolveHomeViewState\(\s*\{[\s\S]*?isPending:\s*dashboard\.isPending[\s\S]*?isError:\s*dashboard\.isError[\s\S]*?error:\s*dashboard\.error[\s\S]*?data:\s*dashboard\.data[\s\S]*?\}\s*\)/,
+    'app/page.tsx deve derivar viewState via resolveHomeViewState({ isPending, isError, error, data })',
+  );
+  assert.ok(
+    homeSrc.includes('viewState.showEmptyDocs'),
+    'app/page.tsx deve condicionar o estado vazio de documentos a viewState.showEmptyDocs',
+  );
+  assert.ok(
+    homeSrc.includes('viewState.showEmptyTasks'),
+    'app/page.tsx deve condicionar o estado vazio de tarefas a viewState.showEmptyTasks',
+  );
+  assert.ok(
+    homeSrc.includes('viewState.rekorLabel'),
+    'app/page.tsx deve renderizar o rótulo fiduciário da âncora Rekor via viewState.rekorLabel',
+  );
+  assert.equal(
+    homeSrc.includes("data?.rekorConfigured ? 'Configurada' : 'Pendente'"),
+    false,
+    'app/page.tsx não deve manter o ramo aberto data?.rekorConfigured ? Configurada : Pendente',
+  );
+  assert.doesNotMatch(
+    homeSrc,
+    /dashboard\.isPending\s*\?\s*\(\s*<LoadingCards\s*\/>/,
+    'app/page.tsx não deve manter o ramo aberto dashboard.isPending para a seção de documentos',
+  );
+  assert.doesNotMatch(
+    homeSrc,
+    /dashboard\.isPending\s*\?\s*\(\s*<p\s+className="thinking"/,
+    'app/page.tsx não deve manter o ramo aberto dashboard.isPending para a seção de tarefas',
+  );
+
+  // 7. Contrato HOME_METRIC_ROUTES congelado (O(1)) e consumo fail-closed em .metrics via buildHomeMetricCards
+  assert.equal(
+    Object.isFrozen(HOME_METRIC_ROUTES),
+    true,
+    'HOME_METRIC_ROUTES deve ser congelado via Object.freeze',
+  );
+  assert.deepEqual(
+    HOME_METRIC_ROUTES,
+    {
+      documents: '/documentos',
+      published: '/documentos?state=published',
+      pending: '#minhas-tarefas',
+    },
+    'HOME_METRIC_ROUTES deve mapear os 3 destinos canônicos da Home',
+  );
+  assert.deepEqual(
+    buildHomeMetricCards({
+      viewKind: 'ready',
+      documentsCount: 1,
+      publishedCount: 1,
+      tasksCount: 1,
+    }).map((card) => card.href),
+    [HOME_METRIC_ROUTES.documents, HOME_METRIC_ROUTES.published, HOME_METRIC_ROUTES.pending],
+    'buildHomeMetricCards deve derivar os 3 hrefs diretamente de HOME_METRIC_ROUTES',
+  );
+  assert.match(
+    homeSrc,
+    /<div\s+className="metrics">[\s\S]*?metricCards\.map\([\s\S]*?card\.interactive\s*\?\s*\(\s*<Link[\s\S]*?href=\{card\.href\}[\s\S]*?\)\s*:\s*\(\s*<div/,
+    'bloco .metrics em app/page.tsx deve renderizar <Link> apenas quando card.interactive (ready) e <div> estático fora de ready',
+  );
+  assert.match(
+    homeSrc,
+    /<section\s+className="panel"\s+id="minhas-tarefas">/,
+    'app/page.tsx deve declarar id="minhas-tarefas" na seção Minhas tarefas para o destino HOME_METRIC_ROUTES.pending',
+  );
+});
+
+test('buildHomeMetricCards fail-closed contract across loading, error and ready states', () => {
+  // 1. Estados não-prontos (loading, error, ausente/inválido) falham fechados com interactive=false e value="–"
+  for (const input of [
+    { viewKind: 'loading', documentsCount: 12, publishedCount: 5, tasksCount: 3 },
+    { viewKind: 'error', documentsCount: 12, publishedCount: 5, tasksCount: 3 },
+    { viewKind: undefined, documentsCount: 0, publishedCount: 0, tasksCount: 0 },
+    undefined,
+  ]) {
+    const cards = buildHomeMetricCards(input);
+    assert.equal(cards.length, 3, 'buildHomeMetricCards deve retornar exatamente 3 descriptors');
+    assert.deepEqual(
+      cards.map((card) => ({
+        id: card.id,
+        label: card.label,
+        value: card.value,
+        href: card.href,
+        interactive: card.interactive,
+      })),
+      [
+        { id: 'documents', label: 'DOCUMENTOS', value: '–', href: '/documentos', interactive: false },
+        {
+          id: 'published',
+          label: 'PUBLICADOS',
+          value: '–',
+          href: '/documentos?state=published',
+          interactive: false,
+        },
+        { id: 'tasks', label: 'PARA VOCÊ', value: '–', href: '#minhas-tarefas', interactive: false },
+      ],
+      'estados fora de ready devem retornar interactive=false e value="–" sem zeros forjados',
+    );
+    for (const card of cards) {
+      assert.equal(typeof card.ariaLabel, 'string');
+      assert.ok(card.ariaLabel.length > 0, 'ariaLabel deve ser não-vazio');
+    }
+  }
+
+  // 2. Estado ready retorna 3 cards interativos com valores formatados (incluindo 0 explícito)
+  assert.deepEqual(
+    buildHomeMetricCards({
+      viewKind: 'ready',
+      documentsCount: 14,
+      publishedCount: 6,
+      tasksCount: 0,
+    }),
+    [
+      {
+        id: 'documents',
+        label: 'DOCUMENTOS',
+        value: '14',
+        href: '/documentos',
+        ariaLabel: 'Documentos: 14. Abrir biblioteca de documentos',
+        interactive: true,
+      },
+      {
+        id: 'published',
+        label: 'PUBLICADOS',
+        value: '6',
+        href: '/documentos?state=published',
+        ariaLabel: 'Publicados: 6. Abrir documentos publicados',
+        interactive: true,
+      },
+      {
+        id: 'tasks',
+        label: 'PARA VOCÊ',
+        value: '0',
+        href: '#minhas-tarefas',
+        ariaLabel: 'Para você: 0 ações pendentes. Ir para Minhas tarefas',
+        interactive: true,
+      },
+    ],
+    'estado ready deve retornar descriptors interativos com hrefs canônicos e contagens válidas',
+  );
+
+  // 3. Contadores inválidos em ready não forjam zeros nem NaN
+  const degradedReady = buildHomeMetricCards({
+    viewKind: 'ready',
+    documentsCount: Number.NaN,
+    publishedCount: -2,
+    tasksCount: null,
+  });
+  assert.deepEqual(
+    degradedReady.map((card) => ({ id: card.id, value: card.value, interactive: card.interactive })),
+    [
+      { id: 'documents', value: '–', interactive: true },
+      { id: 'published', value: '–', interactive: true },
+      { id: 'tasks', value: '–', interactive: true },
+    ],
+    'contadores inválidos em ready devem falhar fechados para "–"',
+  );
+
+  // 4. Consumidor apps/arkhe-intra/app/page.tsx: importa e consome buildHomeMetricCards com <Link> condicional
+  const homeSrc = readFileSync(join(root, 'app/page.tsx'), 'utf8');
+  assert.match(
+    homeSrc,
+    /import\s*\{[^}]*\bbuildHomeMetricCards\b[^}]*\}\s*from\s*['"]@\/lib\/home-view-state\.mjs['"]/,
+    'app/page.tsx deve importar buildHomeMetricCards de @/lib/home-view-state.mjs',
+  );
+  assert.match(
+    homeSrc,
+    /const\s+metricCards\s*=\s*buildHomeMetricCards\(\s*\{[\s\S]*?viewKind:\s*viewState\.kind[\s\S]*?documentsCount:[\s\S]*?publishedCount[\s\S]*?tasksCount:[\s\S]*?\}\s*\)/,
+    'app/page.tsx deve derivar metricCards via buildHomeMetricCards({ viewKind: viewState.kind, ... })',
+  );
+  assert.match(
+    homeSrc,
+    /card\.interactive\s*\?\s*\(\s*<Link[\s\S]*?href=\{card\.href\}[\s\S]*?className="metric-card metric-card--interactive"[\s\S]*?aria-label=\{card\.ariaLabel\}/,
+    'app/page.tsx deve renderizar <Link> acionável com href e aria-label quando card.interactive for verdadeiro',
+  );
+  assert.match(
+    homeSrc,
+    /<div\s+key=\{card\.id\}\s+className="metric-card metric-card--static">/,
+    'app/page.tsx deve renderizar <div> estático não-interativo (sem aria-label proibido em generic) quando card.interactive for falso',
+  );
+  assert.doesNotMatch(
+    homeSrc,
+    /<span>DOCUMENTOS<\/span>/,
+    'app/page.tsx não deve manter os <div> estáticos inline legados em .metrics',
+  );
+  assert.match(
+    homeSrc,
+    /<section\s+className="panel"\s+id="minhas-tarefas">/,
+    'app/page.tsx deve expor id="minhas-tarefas" para o destino #minhas-tarefas do card PARA VOCÊ',
+  );
+
+  // 5. Estilos acessíveis em apps/arkhe-intra/app/base.css (:hover, :focus-visible e alvo >= 24px)
+  const intraBaseCss = readFileSync(join(root, 'app/base.css'), 'utf8');
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*a\.metric-card:hover\s*\{[^}]*border-color:\s*var\(--arkhe-primary\)/,
+    'app/base.css deve estilizar .metrics > a.metric-card:hover com token contratado de contraste',
+  );
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*a\.metric-card:focus-visible\s*\{[^}]*outline:\s*3px\s+solid\s+var\(--arkhe-focus-ring\)/,
+    'app/base.css deve declarar outline: 3px solid var(--arkhe-focus-ring) em .metrics > a.metric-card:focus-visible',
+  );
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*\.metric-card\s*\{[^}]*min-height:\s*(?:2[4-9]|[3-9]\d)px/,
+    'app/base.css deve garantir alvo mínimo >= 24px em .metrics > .metric-card',
+  );
+});
+
+test('home dashboard error suppresses false empty states and pending Rekor status', () => {
+  // 1. Contrato puro resolveHomeDashboardState: máquina fechada loading | error | ready
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: true,
+      isError: false,
+      error: null,
+      data: undefined,
+    }),
+    'loading',
+    'isPending=true sem data e sem erro deve resolver loading',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: true,
+      error: new Error('Falha 503'),
+      data: undefined,
+    }),
+    'error',
+    'isError=true deve resolver error',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: false,
+      error: new Error('Erro de rede'),
+      data: undefined,
+    }),
+    'error',
+    'Boolean(error) verdadeiro deve resolver error mesmo se isError for falso',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: true,
+      error: new Error('Falha ao atualizar'),
+      data: { documents: [], tasks: [], rekorConfigured: false },
+    }),
+    'error',
+    'erro em refetch com data anterior deve permanecer fail-closed em error',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: undefined,
+    }),
+    'loading',
+    'ausência de data sem erro não deve resolver ready',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: { documents: [], tasks: [], rekorConfigured: false },
+    }),
+    'ready',
+    'data validado sem erro deve resolver ready',
+  );
+
+  // 2. Consumidor apps/arkhe-intra/app/page.tsx: guarda explícita nos 3 painéis com QueryPanelState inline em erro
+  const homeSrc = readFileSync(join(root, 'app/page.tsx'), 'utf8');
+
+  // Sem o ternário aberto que exibe "Pendente" em loading/error
+  assert.equal(
+    homeSrc.includes("data?.rekorConfigured ? 'Configurada' : 'Pendente'"),
+    false,
+    'app/page.tsx não deve usar o ternário aberto data?.rekorConfigured ? Configurada : Pendente fora de viewState.kind === ready',
+  );
+
+  // Painel Documentos & diretrizes: loading -> LoadingCards, error -> QueryPanelState, ready -> documentos ou COMECE POR UMA MINUTA
+  assert.match(
+    homeSrc,
+    /Documentos &amp; diretrizes[\s\S]*?viewState\.kind === 'loading'\s*\?\s*[\s\S]*?<LoadingCards\s*\/>[\s\S]*?viewState\.kind === 'error'\s*\?\s*[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError[\s\S]*?error=\{dashboard\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?retryDisabled=\{dashboard\.isFetching\}[\s\S]*?\/>[\s\S]*?COMECE POR UMA MINUTA/,
+    'Documentos & diretrizes deve renderizar QueryPanelState no ramo viewState.kind === error e suprimir COMECE POR UMA MINUTA',
+  );
+
+  // Painel Minhas tarefas: loading -> status, error -> QueryPanelState, ready -> tarefas ou Você está em dia
+  assert.match(
+    homeSrc,
+    /Minhas tarefas[\s\S]*?viewState\.kind === 'loading'\s*\?\s*[\s\S]*?Consultando suas tarefas…[\s\S]*?viewState\.kind === 'error'\s*\?\s*[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError[\s\S]*?error=\{dashboard\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?retryDisabled=\{dashboard\.isFetching\}[\s\S]*?\/>[\s\S]*?Você está em dia/,
+    'Minhas tarefas deve renderizar QueryPanelState no ramo viewState.kind === error e suprimir Você está em dia',
+  );
+
+  // Camada fiduciária: Âncora Rekor renderiza viewState.rekorLabel fechado
+  assert.match(
+    homeSrc,
+    /<dt>Âncora Rekor<\/dt>\s*<dd>\{viewState\.rekorLabel\}<\/dd>/,
+    'Camada fiduciária deve renderizar viewState.rekorLabel fechado em <dt>Âncora Rekor</dt>',
+  );
+});
+
+test('Registro: CopyButton fail-closed para chave pública Ed25519 (Etapa 2) e protocolo (Etapa 3)', async () => {
+  // 1. Contrato fechado de cópia (CopyButtonProps em components/copy-button.tsx e copyTextToClipboard em lib/client.ts)
+  const copyButtonSrc = readFileSync(join(root, 'components/copy-button.tsx'), 'utf8');
+  assert.match(
+    copyButtonSrc,
+    /export\s+interface\s+CopyButtonProps\s*\{[\s\S]*?copiedAnnouncement\?:\s*string;[\s\S]*?failedAnnouncement\?:\s*string;[\s\S]*?onCopyError\?:\s*\(error:\s*unknown\)\s*=>\s*void;/,
+    'components/copy-button.tsx deve expor CopyButtonProps com copiedAnnouncement, failedAnnouncement e onCopyError',
+  );
+
+  const unavailableResult = await copyTextToClipboard('ed25519-pub', null);
+  assert.deepEqual(
+    unavailableResult,
+    { ok: false, error: CLIPBOARD_UNAVAILABLE_ERROR },
+    'copyTextToClipboard deve falhar de modo fail-closed quando navigator.clipboard estiver indisponível',
+  );
+  const writeFailedResult = await copyTextToClipboard('reg-proto-01', {
+    writeText: async () => {
+      throw new Error('NotAllowedError');
+    },
+  });
+  assert.deepEqual(
+    writeFailedResult,
+    { ok: false, error: CLIPBOARD_WRITE_ERROR },
+    'copyTextToClipboard deve falhar de modo fail-closed quando clipboard.writeText rejeitar',
+  );
+
+  let copiedValue = '';
+  const okResult = await copyTextToClipboard('reg-proto-01', {
+    writeText: async (text) => {
+      copiedValue = text;
+    },
+  });
+  assert.deepEqual(okResult, { ok: true }, 'copyTextToClipboard deve retornar { ok: true } quando clipboard.writeText concluir');
+  assert.equal(copiedValue, 'reg-proto-01');
+
+  // 2. Consumidor app/registro/page.tsx importa CopyButton de @/components/ui
+  const registroSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  assert.match(
+    registroSrc,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    'app/registro/page.tsx deve importar CopyButton de @/components/ui',
+  );
+
+  // 3. Etapa 2 (.key-ready): CopyButton fail-closed para signingKey.publicKey
+  const keyReadyMatch = registroSrc.match(/<div className="key-ready">([\s\S]*?)<\/fieldset>/);
+  assert.ok(keyReadyMatch, 'app/registro/page.tsx deve conter o bloco .key-ready da Etapa 2');
+  const keyReadyBlock = keyReadyMatch[1];
+  assert.match(
+    keyReadyBlock,
+    /<CopyButton[\s\S]*?value=\{signingKey\.publicKey\}[\s\S]*?label="Copiar chave pública"[\s\S]*?copiedLabel="Chave pública copiada"[\s\S]*?copiedAnnouncement="Chave pública copiada para a área de transferência\."[\s\S]*?failedAnnouncement="Não foi possível copiar a chave pública\. Confira a permissão do navegador\."[\s\S]*?disabled=\{busy \|\| signingKey\.busy\}[\s\S]*?onCopyError=\{[\s\S]*?setError\(\s*formatUiError\(/,
+    'Etapa 2 (.key-ready) deve renderizar CopyButton fail-closed para signingKey.publicKey com label, copiedLabel, copiedAnnouncement, failedAnnouncement, disabled={busy || signingKey.busy} e onCopyError atualizando setError(formatUiError(...))',
+  );
+
+  // 4. Etapa 3 (.identity-receipt e .registration-success): CopyButton fail-closed para receipt.id + <Notice error>
+  const successMatch = registroSrc.match(/<div className="registration-success">([\s\S]*?)<\/div>\s*:\s*<>/);
+  assert.ok(successMatch, 'app/registro/page.tsx deve conter o bloco .registration-success da Etapa 3');
+  const successBlock = successMatch[1];
+  assert.match(
+    successBlock,
+    /<div className="identity-receipt">[\s\S]*?<dd className="mono">\{receipt\.id\}<\/dd>[\s\S]*?<CopyButton[\s\S]*?value=\{receipt\.id\}[\s\S]*?label="Copiar protocolo"[\s\S]*?copiedLabel="Protocolo copiado"[\s\S]*?copiedAnnouncement="Protocolo da solicitação copiado para a área de transferência\."[\s\S]*?failedAnnouncement="Não foi possível copiar o protocolo\. Confira a permissão do navegador\."[\s\S]*?onCopyError=\{[\s\S]*?setError\(\s*formatUiError\(/,
+    'Etapa 3 (.identity-receipt) deve renderizar CopyButton fail-closed para receipt.id ao lado de <dd className="mono">{receipt.id}</dd> com label, copiedLabel, copiedAnnouncement, failedAnnouncement e onCopyError atualizando setError(formatUiError(...))',
+  );
+  assert.match(
+    successBlock,
+    /\{activeError\s*\?\s*<Notice error>\{activeError\}<\/Notice>\s*:\s*null\}/,
+    'Etapa 3 (.registration-success) deve exibir <Notice error> fail-closed quando a cópia do protocolo falhar',
+  );
+});
+
+test('shell bootstrap state distinguishes 401 unauthenticated from 5xx session_error with retry', () => {
+  // 1. Contrato fechado de resolveSessionBootstrapState (O(1) tempo/espaço)
+  assert.equal(
+    resolveSessionBootstrapState({ isPending: true, isError: false, error: null, data: undefined }),
+    'loading',
+    'isPending sem data deve resolver loading',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(401, 'Não autenticado'),
+      data: undefined,
+    }),
+    'unauthenticated',
+    'ApiError(401) deve resolver unauthenticated',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: { status: 401 },
+      data: undefined,
+    }),
+    'unauthenticated',
+    'erro com status 401 deve resolver unauthenticated',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(401, 'Expirada'),
+      data: { id: 'cached-user', name: 'Ana', role: 'owner' },
+    }),
+    'unauthenticated',
+    'ApiError(401) deve prevalecer sobre cache anterior',
+  );
+  for (const operationalError of [
+    new ApiError(500, 'Erro interno do servidor'),
+    new ApiError(502, 'Bad Gateway'),
+    new ApiError(503, 'Serviço indisponível'),
+    new ApiError(504, 'Gateway Timeout'),
+    new ApiError(429, 'Muitas requisições'),
+    new ApiError(403, 'Sem permissão'),
+    new TypeError('Failed to fetch'),
+    { status: '401', message: 'string status' },
+    null,
+  ]) {
+    const label =
+      operationalError && typeof operationalError === 'object' && 'message' in operationalError
+        ? String(operationalError.message)
+        : String(operationalError);
+    assert.equal(
+      resolveSessionBootstrapState({
+        isPending: false,
+        isError: true,
+        error: operationalError,
+        data: undefined,
+      }),
+      'session_error',
+      `erro operacional/rede (${label}) deve resolver session_error`,
+    );
+  }
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(503, 'Indisponível'),
+      data: { id: 'cached-user', name: 'Ana', role: 'owner' },
+    }),
+    'session_error',
+    'erro operacional deve prevalecer fail-closed sobre cache anterior',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: { id: 'user-1', name: 'Ana', role: 'owner' },
+    }),
+    'ready',
+    'data presente sem erro deve resolver ready',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({ isPending: false, isError: false, error: null, data: undefined }),
+    'unauthenticated',
+    'fallback sem data e sem erro deve resolver unauthenticated',
+  );
+
+  // 2. Contrato de consumidor em apps/arkhe-intra/components/shell.tsx
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.match(
+    shellSrc,
+    /import\s*\{[^}]*\bresolveSessionBootstrapState\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/shell.tsx deve importar resolveSessionBootstrapState de @/lib/client',
+  );
+  assert.match(
+    shellSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/shell.tsx deve importar formatUiError de @/lib/client',
+  );
+  assert.equal(
+    /if\s*\(\s*!user\.data\s*\)/.test(shellSrc),
+    false,
+    'components/shell.tsx não deve manter o ramo implícito if (!user.data) que colapsa user.isError',
+  );
+  assert.match(
+    shellSrc,
+    /const\s+sessionState\s*=\s*resolveSessionBootstrapState\(\s*user\s*\)/,
+    'components/shell.tsx deve derivar sessionState via resolveSessionBootstrapState(user)',
+  );
+
+  const errorBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'session_error'\s*\)\s*(?:\{\s*)?return\s*\(([\s\S]*?)\);/,
+  );
+  assert.ok(
+    errorBranchMatch,
+    'components/shell.tsx deve tratar explicitamente sessionState === "session_error"',
+  );
+  const errorBranch = errorBranchMatch[1];
+  assert.match(errorBranch, /role="alert"/, 'painel session_error deve declarar role="alert"');
+  assert.match(
+    errorBranch,
+    /formatUiError\(\s*user\.error\s*,\s*'Não foi possível verificar sua sessão agora\.'\s*\)/,
+    'painel session_error deve formatar user.error com formatUiError',
+  );
+  assert.match(
+    errorBranch,
+    /<button[^>]*type="button"[^>]*disabled=\{user\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
+    'painel session_error deve expor botão Tentar novamente desabilitado durante user.isFetching chamando user.refetch()',
+  );
+
+  // 3. Conformidade WCAG 2.2 SC 4.1.2 / 1.3.1 e W3C ARIA in HTML (#el-main):
+  // <main> não permite sobrescrita de role=; live regions devem ficar em filho interno e ícones decorativos com aria-hidden="true".
+  assert.doesNotMatch(
+    shellSrc,
+    /<main\b[^>]*\brole\s*=/i,
+    'components/shell.tsx não deve sobrescrever role= diretamente em <main> (W3C ARIA in HTML #el-main)',
+  );
+
+  const loadingBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'loading'\s*\)\s*(?:\{\s*)?return\s*\(([\s\S]*?)\);/,
+  );
+  assert.ok(loadingBranchMatch, 'components/shell.tsx deve tratar explicitamente sessionState === "loading"');
+  const loadingBranch = loadingBranchMatch[1];
+  assert.match(
+    loadingBranch,
+    /<main\s+className="loading">\s*<div\s+role="status"\s+aria-live="polite"\s+aria-atomic="true">/,
+    'ramo loading de shell.tsx deve manter <main className="loading"> com filho interno role="status" aria-live="polite" aria-atomic="true"',
+  );
+  assert.match(
+    errorBranch,
+    /<main\s+className="loading">\s*<div\s+role="alert"\s+aria-live="assertive"\s+aria-atomic="true">/,
+    'ramo session_error de shell.tsx deve manter <main className="loading"> com filho interno role="alert" aria-live="assertive" aria-atomic="true"',
+  );
+
+  const unauthBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\|\|\s*!user\.data\s*\)\s*(?:\{\s*)?return\s*\(([\s\S]*?)\);/,
+  );
+  assert.ok(unauthBranchMatch, 'components/shell.tsx deve tratar explicitamente sessionState === "unauthenticated"');
+  assert.match(
+    unauthBranchMatch[1],
+    /<ShieldCheck\s+size=\{40\}\s+aria-hidden="true"\s*\/>/,
+    'ramo unauthenticated de shell.tsx deve marcar <ShieldCheck size={40} /> decorativo com aria-hidden="true"',
+  );
+});
+
+test('Certificate normaliza query.error via formatUiError sem renderizar alerta vazio em Error("   ")', () => {
+  const fallback = 'Não foi possível emitir o laudo.';
+  assert.equal(formatUiError(new Error('   '), fallback), fallback);
+  assert.equal(formatUiError(new Error(''), fallback), fallback);
+  assert.equal(formatUiError(new Error('  Falha ao verificar documento  '), fallback), 'Falha ao verificar documento');
+  assert.equal(formatUiError(null, fallback), fallback);
+
+  const certSrc = readFileSync(join(root, 'components/certificate.tsx'), 'utf8');
+
+  assert.match(
+    certSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/certificate.tsx deve importar formatUiError de @/lib/client',
+  );
+  assert.equal(
+    certSrc.includes('query.error?.message'),
+    false,
+    'components/certificate.tsx não deve renderizar query.error?.message cru',
+  );
+  assert.match(
+    certSrc,
+    /formatUiError\(\s*query\.error\s*,\s*'Não foi possível emitir o laudo\.'\s*\)/,
+    'components/certificate.tsx deve normalizar query.error via formatUiError(query.error, fallback)',
+  );
+});
+
+const RAW_UI_ERROR_PATTERN =
+  /\b(?:cause|err|error)\s+instanceof\s+Error\s*\?|\bString\(\s*(?:cause|err|error)\s*\)/;
+
+test('Componentes de arkhe-intra não expõem cause.message cru nem String(cause)', () => {
+  const fallback = 'Falha ao processar solicitação.';
+  assert.equal(formatUiError(new Error('   '), fallback), fallback);
+  assert.equal(formatUiError(new Error(''), fallback), fallback);
+  assert.equal(formatUiError('  Erro sanitizado  ', fallback), 'Erro sanitizado');
+  assert.equal(formatUiError(null, fallback), fallback);
+  assert.equal(formatUiError({ detail: 'raw' }, fallback), fallback);
+
+  // Varredura linear O(F × S) com regex compilado único sobre todos os .tsx de components/
+  const componentFiles = collectTsx(join(root, 'components'));
+  assert.ok(componentFiles.length > 0, 'apps/arkhe-intra/components deve conter arquivos .tsx');
+  for (const file of componentFiles) {
+    const src = readFileSync(file, 'utf8');
+    const match = RAW_UI_ERROR_PATTERN.exec(src);
+    assert.equal(
+      match,
+      null,
+      `Componente ${file} não deve expor cause.message cru nem String(cause) (encontrado: ${match?.[0]}); use formatUiError`,
+    );
+  }
+
+  // Contrato explícito dos 4 componentes consolidados sobre formatUiError
+  const uiSrc = readFileSync(join(root, 'components/ui.tsx'), 'utf8');
+  assert.match(
+    uiSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/ui.tsx deve importar formatUiError de lib/client',
+  );
+  assert.match(
+    uiSrc,
+    /const\s+resolvedMessage\s*=\s*formatUiError\(\s*error\s*,\s*errorMessage\s*\)\s*;/,
+    'QueryPanelState em components/ui.tsx deve resolver a mensagem via formatUiError(error, errorMessage)',
+  );
+  assert.equal(
+    uiSrc.includes('error instanceof Error && error.message.trim()'),
+    false,
+    'QueryPanelState não deve manter verificação manual error instanceof Error && error.message.trim()',
+  );
+
+  const swapSrc = readFileSync(join(root, 'components/solana-swap-verifier.tsx'), 'utf8');
+  assert.match(
+    swapSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/solana-swap-verifier.tsx deve importar formatUiError de lib/client',
+  );
+  assert.ok(
+    (swapSrc.match(/\bformatUiError\(\s*cause\s*,/g) || []).length >= 4,
+    'components/solana-swap-verifier.tsx deve formatar todos os 4 blocos catch (cause) via formatUiError',
+  );
+
+  const pixSrc = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
+  assert.match(
+    pixSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/pix-verifier.tsx deve importar formatUiError de lib/client',
+  );
+  assert.match(
+    pixSrc,
+    /setError\(\s*formatUiError\(\s*cause\s*,\s*'Falha ao verificar recibo Pix\.'\s*\)\s*\)/,
+    'components/pix-verifier.tsx deve formatar erros via formatUiError(cause, "Falha ao verificar recibo Pix.")',
+  );
+
+  const e02Src = readFileSync(join(root, 'components/e02-verifier.tsx'), 'utf8');
+  assert.match(
+    e02Src,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/e02-verifier.tsx deve importar formatUiError de lib/client',
+  );
+  assert.ok(
+    (e02Src.match(/\bformatUiError\(\s*cause\s*,/g) || []).length >= 3,
+    'components/e02-verifier.tsx deve formatar todos os 3 blocos catch (cause) via formatUiError',
+  );
+});
+
+test('Shell status-banner não afirma Rekor não configurado em loading ou error', () => {
+  assert.equal(
+    resolveShellStatusBannerState({ data: undefined, isError: false }).rekorText,
+    'Rekor: consultando…',
+    'estado loading deve derivar rekorText explícito "Rekor: consultando…"',
+  );
+  assert.equal(
+    resolveShellStatusBannerState({ data: undefined, isError: true }).rekorText,
+    'Rekor: indisponível',
+    'estado error deve derivar rekorText explícito "Rekor: indisponível"',
+  );
+  assert.equal(
+    resolveShellStatusBannerState({
+      data: { auditIntegrity: true, counts: { events: 1 }, rekorConfigured: true },
+      isError: false,
+    }).rekorText,
+    'Rekor configurado',
+    'estado ready com rekorConfigured=true deve derivar "Rekor configurado"',
+  );
+  assert.equal(
+    resolveShellStatusBannerState({
+      data: { auditIntegrity: true, counts: { events: 1 }, rekorConfigured: false },
+      isError: false,
+    }).rekorText,
+    'Rekor não configurado',
+    'estado ready com rekorConfigured=false deve derivar "Rekor não configurado"',
+  );
+
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.equal(
+    shellSrc.includes('dashboard.data?.rekorConfigured ?'),
+    false,
+    'components/shell.tsx não deve usar ternário booleano inseguro dashboard.data?.rekorConfigured ?',
+  );
+  assert.ok(
+    shellSrc.includes('{bannerState.rekorText}'),
+    'components/shell.tsx deve renderizar {bannerState.rekorText} derivado do contrato fechado',
+  );
+});
+
+test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos canônicos e contratos fail-closed', () => {
+  assert.ok('/usf' in ROUTE_ACCESS, 'ROUTE_ACCESS deve declarar a rota /usf');
+  assert.equal(canAccessRoute('/usf', 'owner'), true, 'owner deve acessar /usf');
+  assert.equal(canAccessRoute('/usf', 'author'), false, 'author não deve acessar /usf');
+  assert.equal(canAccessRoute('/usf', 'reviewer'), false, 'reviewer não deve acessar /usf');
+
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.ok(shellSrc.includes("'/usf'"), 'Shell deve incluir o link /usf');
+  assert.ok(shellSrc.includes('USF P7 Studio'), 'Shell deve exibir o label USF P7 Studio na seção Evolução');
+
+  // Cardinalidade dos catálogos canônicos
+  assert.equal(USF_VIEWS.length, 9, 'USF P7 deve declarar exatamente 9 visões');
+  assert.equal(USF_LABS.length, 25, 'Catálogo canônico deve conter 25 laboratórios (famílias A–F)');
+  assert.equal(USF_CONFINEMENT_DIMENSIONS.length, 13, 'Perfil de confinamento deve declarar 13 dimensões');
+  assert.equal(USF_LOGICAL_HIERARCHY.length, 6, 'Hierarquia /usf/ deve declarar 6 raízes lógicas');
+  assert.equal(USF_FHS_MATRIX.length, 15, 'Matriz FHS deve declarar 15 caminhos');
+  assert.equal(USF_FS_TESTS.length, 14, 'Suíte Filesystem deve declarar 14 testes obrigatórios');
+  assert.equal(USF_NEG_VECTORS.length, 35, 'Suíte UCC deve declarar 35 vetores negativos (NEG-001..035)');
+  assert.equal(USF_CONFORMANCE_PROFILES.length, 6, 'Perfis de conformidade devem cobrir C0..C5');
+  assert.equal(USF_XCF_FINDINGS.length, 9, 'Revisão cruzada deve declarar XCF-001..009');
+  assert.equal(
+    USF_XCF_FINDINGS.filter((f) => f.severity === 'BLOCKER').length,
+    4,
+    'Revisão cruzada deve conter exatamente 4 achados BLOCKER',
+  );
+  assert.equal(USF_PRINCIPALS.length, 8, 'Matriz de identidade deve declarar 8 principals');
+  assert.equal(USF_TRUST_DOMAINS.length, 4, 'Deve declarar 4 trust domains');
+  assert.equal(USF_TRUST_CRITERIA.length, 12, 'Deve declarar TRUST-001..012');
+  assert.equal(USF_RPC_ERROR_CODES.length, 14, 'Deve declarar 14 códigos de erro tipados');
+  assert.equal(USF_RPC_CRITERIA.length, 16, 'Deve declarar RPC-001..016');
+  assert.equal(USF_RPC_IDEM_STEPS.length, 8, 'Máquina de idempotência deve declarar 8 etapas');
+
+  // Filtros e DAG acíclico + detecção de ciclo (Invariante I5)
+  assert.equal(hasActiveUsfListFilters('ALL', ''), false, 'Sem filtro de categoria nem busca deve retornar false');
+  assert.equal(hasActiveUsfListFilters('ALL', '   '), false, 'Busca apenas com espaços não deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('D', ''), true, 'Filtro de categoria diferente de ALL deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('ALL', 'USF-SYS-002'), true, 'Termo de busca preenchido deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('BLOCKER', 'XCF-001'), true, 'Categoria e busca combinadas devem ativar filtros');
+  assert.equal(filterUsfLabs(USF_LABS, 'D', '').length, 5, 'Família D deve ter 5 laboratórios');
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'ALL', '').length,
+    35,
+    'filterUsfNegVectors sem filtros deve preservar os 35 vetores NEG',
+  );
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'TRUST_POLICY', '').length,
+    9,
+    'filterUsfNegVectors deve filtrar por bucket TRUST_POLICY (9 vetores)',
+  );
+  assert.deepEqual(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'ALL', '  neg-001  ').map((v) => v.id),
+    ['NEG-001'],
+    'filterUsfNegVectors deve normalizar espaços e maiúsculas no termo de busca',
+  );
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'RPC_ID', 'termo-inexistente-xyz').length,
+    0,
+    'filterUsfNegVectors deve retornar lista vazia quando nenhum vetor corresponde',
+  );
+  assert.equal(hasActiveUsfListFilters('BLOCKER', '  '), true, 'Categoria ativa com busca em branco deve ativar filtros');
+  assert.equal(detectDependencyCycles(USF_LABS).hasCycle, false, 'DAG canônico não pode conter ciclos');
+  assert.equal(validateInterfaceContractI5('USF-SYS-002', USF_LABS).verdict, 'PASS');
+  const cyclicLabs = USF_LABS.map((lab) =>
+    lab.id === 'USF-SYS-001' ? { ...lab, down: [...lab.down, 'USF-CORE-002'] } : lab,
+  );
+  assert.equal(detectDependencyCycles(cyclicLabs).hasCycle, true, 'Detector deve identificar ciclo sintético');
+  assert.equal(validateInterfaceContractI5('USF-SYS-001', cyclicLabs).verdict, 'REJECTED');
+
+  // Simulação de escape (FS-CONF-001) e limpeza fail-closed de leases (FS-TMP-002)
+  const escaped = simulateExecutionEscape(2, USF_INITIAL_SYSCALL_TRACE);
+  assert.equal(escaped.blockedCount, 3);
+  assert.match(escaped.trace[0].decision, /REJECTED/);
+
+  const activeLease = USF_INITIAL_LEASES.find((l) => l.state === 'ACTIVE');
+  const recLease = USF_INITIAL_LEASES.find((l) => l.state === 'RECONCILIATION_REQUIRED');
+  const quarLease = USF_INITIAL_LEASES.find((l) => l.state === 'QUARANTINED');
+  assert.equal(evaluateTemporaryCleanup(activeLease).allowed, true);
+  assert.equal(evaluateTemporaryCleanup(recLease).allowed, false);
+  assert.equal(evaluateTemporaryCleanup(quarLease).allowed, false);
+
+  // Publicação atômica (FS-ADR-004) e reconciliação WORM
+  const pubOk = simulateAtomicPublish({ name: 'img.bin', digest: 'sha256:aaa', mode: 'SUCCESS', nextQuarantineSeq: 405 });
+  assert.equal(pubOk.outcome, 'PUBLISHED');
+  const pubErr = simulateAtomicPublish({ name: 'img.bin', digest: 'sha256:bad', mode: 'FS-ART-002', nextQuarantineSeq: 405 });
+  assert.equal(pubErr.outcome, 'REJECTED');
+  const pubUnk = simulateAtomicPublish({ name: 'img.bin', digest: 'sha256:unk', mode: 'FS-ART-003', nextQuarantineSeq: 405 });
+  assert.equal(pubUnk.outcome, 'UNKNOWN');
+  assert.equal(pubUnk.quarantineRecord?.state, 'EFFECT_UNKNOWN_QUARANTINED');
+
+  const reconciled = reconcileQuarantineRecord(
+    USF_INITIAL_QUARANTINE,
+    'rec-q-402',
+    'EFFECT_CONFIRMED',
+    'rcpt:sha256:1234',
+  );
+  assert.equal(
+    reconciled.records.find((r) => r.id === 'rec-q-402')?.state,
+    'EFFECT_CONFIRMED',
+  );
+  assert.match(reconciled.wormOperation, /fs\.recovery\.reconcile/);
+
+  // ConformanceReport fail-closed + Sem autoridade de segurança
+  const reportInitial = buildConformanceReport('USF-C4-SECURITY', USF_FS_TESTS, USF_NEG_VECTORS);
+  assert.equal(reportInitial.verdict, 'NOT_CONFORMANT', 'NOT_RUN deve resultar em NOT_CONFORMANT');
+  assert.equal(reportInitial.freeze_gate, USF_FREEZE_GATE_STATUS);
+  assert.equal(reportInitial.authority_engine, USF_POLICY_ENGINE_ID);
+
+  const allFsPass = USF_FS_TESTS.map((t) => ({ ...t, verdict: 'PASS' }));
+  const reportC4MissingNeg = buildConformanceReport('USF-C4-SECURITY', allFsPass, USF_NEG_VECTORS);
+  assert.equal(reportC4MissingNeg.verdict, 'NOT_CONFORMANT', 'C4 exige os 35 vetores NEG em PASS');
+
+  const allNegPass = USF_NEG_VECTORS.map((v) => ({ ...v, verdict: 'PASS' }));
+  const reportC5Pass = buildConformanceReport('USF-C5-INDEPENDENT', allFsPass, allNegPass);
+  assert.equal(reportC5Pass.verdict, 'CONFORMANT');
+  assert.equal(reportC5Pass.freeze_gate, 'NOT_AUTHORIZED', 'UI nunca autoriza Freeze Gate');
+
+  // XCF, Trust e RPC
+  assert.equal(filterXcfFindings(USF_XCF_FINDINGS, 'BLOCKER', '').length, 4);
+  const summaryJson = JSON.parse(buildXcfReviewSummaryJson(USF_XCF_FINDINGS, new Set(['XCF-001'])));
+  assert.equal(summaryJson.ui_authority, USF_NO_SECURITY_AUTHORITY_LABEL);
+  assert.deepEqual(summaryJson.reviewed_ids, ['XCF-001']);
+  assert.match(simulateTrustAction('rotate'), /TRUST-009/);
+  assert.match(simulateTrustAction('revoke'), /REVOKED/);
+  assert.equal(advanceRpcIdempotencyStep(4).step, 5);
+  assert.equal(simulateRpcCrashUnknown().crashedUnknown, true);
+  assert.equal(simulateRpcValidation('ok').accepted, true);
+  assert.equal(simulateRpcValidation('size').code, 'RPC_RESOURCE_LIMIT');
+  assert.equal(simulateRpcValidation('replay').code, 'RPC_REPLAY_DETECTED');
+  assert.equal(simulateRpcValidation('conflict').code, 'RPC_IDEMPOTENCY_CONFLICT');
+
+  // Superfície app/usf/page.tsx: componentes acessíveis, sem XSS e todas as 9 visões/modais
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.equal(usfPageSrc.includes('dangerouslySetInnerHTML'), false, '/usf não pode usar dangerouslySetInnerHTML');
+  for (const requiredToken of [
+    'ConfirmDialog',
+    'SlideOverDialog',
+    'ArkheDrawer',
+    'CopyButton',
+    'Empty',
+    'SearchFilterField',
+    'LiveStatus',
+    'Notice',
+    'Badge',
+    'QueryPanelState',
+    'filterUsfNegVectors',
+    'hasActiveUsfListFilters',
+    'aria-live="polite"',
+    'Limpar filtros',
+    'USF_NO_SECURITY_AUTHORITY_LABEL',
+    'USF_POLICY_ENGINE_ID',
+    'USF_FREEZE_GATE_STATUS',
+    'Solicitar Execução Isolada',
+    'Contrato de Interface (Invariante I5)',
+    'Envelope Normativo IPC/RPC (12.1)',
+    'Simular tentativa de escape (FS-CONF-001)?',
+    'Solicitar Projeção / Intercâmbio (FS-ADR-002)',
+    'Publicação Atômica de Artefato (FS-ADR-004)',
+    'Reconciliar Registro',
+    'Critérios de Congelamento (Freeze Gate)',
+    'Prévia ConformanceReport (4.9)',
+    'Bloqueadores do Freeze (4)',
+    'Cobertura de Testes Derivados (XCF)',
+    'Delegation Grant Canônico (Seção 2.7)',
+    'Simular Rotação / Revogação',
+    'Erros & Critérios (RPC-001..016)',
+    'Simular Validação RPC',
+    'usf/snapshot',
+    'resolveUsfViewId',
+    'buildUsfAuditArtifactBundle',
+    'ORIGINAL_RC4_SOURCE_127ED848',
+  ]) {
+    assert.ok(usfPageSrc.includes(requiredToken), `app/usf/page.tsx deve conter "${requiredToken}"`);
+  }
+  assert.doesNotMatch(
+    usfPageSrc,
+    /<input\b[^>]*usf-search/,
+    'app/usf/page.tsx não pode usar <input> cru com classe .usf-search',
+  );
+  assert.equal(
+    usfPageSrc.includes('className="usf-search"'),
+    false,
+    'app/usf/page.tsx deve remover className="usf-search" artesanal',
+  );
+  assert.equal(
+    (usfPageSrc.match(/<SearchFilterField\b/g) || []).length,
+    3,
+    'app/usf/page.tsx deve renderizar 3 SearchFilterField (Laboratórios, Vetores NEG e Achados XCF)',
+  );
+  assert.equal(
+    (usfPageSrc.match(/<Empty\b/g) || []).length,
+    3,
+    'app/usf/page.tsx deve renderizar 3 estados vazios <Empty> com recuperação em 1 clique',
+  );
+});
+
+test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, observabilidade e páginas conectadas', () => {
+  // Deep-link fail-closed e pacote de auditoria determinístico
+  assert.equal(resolveUsfViewId('conformance'), 'conformance');
+  assert.equal(resolveUsfViewId('ARTIFACTS'), 'artifacts');
+  assert.equal(resolveUsfViewId('invalida'), 'workspace');
+  assert.equal(resolveUsfViewId(null), 'workspace');
+  assert.equal(buildUsfViewHref('workspace'), '/usf');
+  assert.equal(buildUsfViewHref('trust'), '/usf?view=trust');
+
+  // Snapshot real de schemas/usf/, canon_v1_rc4 e architecture-registry.toml (acesso owner)
+  const payload = usfRepositorySnapshot({ role: 'owner', id: 'owner-1' }, repoRoot);
+  assert.equal(payload.schema_version, USF_P7_BRIDGE_SCHEMA_VERSION);
+  assert.equal(payload.ui_authority, USF_NO_SECURITY_AUTHORITY_LABEL);
+  assert.equal(payload.authority_engine, USF_POLICY_ENGINE_ID);
+  assert.equal(payload.freeze_gate, 'NOT_AUTHORIZED');
+  assert.equal(payload.original_rc4_source_127ed848, USF_ORIGINAL_RC4_SOURCE_STATUS);
+  assert.equal(payload.canonical_labs_count, 25);
+  assert.equal(payload.schema_registry.all_digests_verified, true);
+  assert.equal(payload.schema_registry.total_schemas, 10);
+  assert.equal(payload.rc4_canon.message_count, 40);
+  assert.equal(payload.rc4_canon.enum_count, 19);
+  assert.equal(payload.rc4_canon.reconstructed_proto_matches_expected, true);
+  assert.equal(payload.rc4_canon.original_rc4_source_127ed848, 'NOT_RECOVERED');
+  assert.equal(payload.rc4_canon.freeze_gate, 'NOT_AUTHORIZED');
+  assert.ok(
+    payload.architecture_registry_crates.some((c) => c.crate_name === 'usf-contracts'),
+    'Snapshot deve incluir crate usf-contracts do architecture-registry.toml',
+  );
+  assert.match(payload.snapshot_digest, /^sha256:[0-9a-f]{64}$/);
+
+  // Fail-closed para papéis não-owner
+  assert.throws(
+    () => usfRepositorySnapshot({ role: 'author', id: 'author-1' }, repoRoot),
+    (err) => err?.status === 403,
+  );
+
+  // Pacote determinístico de auditoria preserva todos os portões normativos
+  const report = buildConformanceReport('USF-C4-SECURITY', USF_FS_TESTS, USF_NEG_VECTORS);
+  const bundle = buildUsfAuditArtifactBundle({
+    activeView: 'conformance',
+    conformanceReport: report,
+    repositorySnapshot: payload,
+  });
+  assert.equal(bundle.schema, 'usf.p7-audit-artifact.v1');
+  assert.equal(bundle.ui_authority, USF_NO_SECURITY_AUTHORITY_LABEL);
+  assert.equal(bundle.authority_engine, USF_POLICY_ENGINE_ID);
+  assert.equal(bundle.freeze_gate, 'NOT_AUTHORIZED');
+  assert.equal(bundle.original_rc4_source_127ed848, 'NOT_RECOVERED');
+  assert.equal(bundle.repository_snapshot?.snapshot_digest, payload.snapshot_digest);
+
+  // Wiring de rota HTTP e telemetria
+  const httpSrc = readFileSync(join(root, 'lib/http.mjs'), 'utf8');
+  assert.ok(httpSrc.includes("path === 'usf/snapshot'"), 'http.mjs deve expor GET /api/usf/snapshot');
+  assert.ok(httpSrc.includes('usfRepositorySnapshot'), 'http.mjs deve delegar para usfRepositorySnapshot');
+  const obsSrc = readFileSync(join(root, 'lib/observability.mjs'), 'utf8');
+  assert.ok(obsSrc.includes("'usf/snapshot'"), 'observability.mjs deve monitorar endpoint usf/snapshot');
+
+  // Conexões cruzadas reais em páginas, componentes, sitemap e rodapé (sem alterar status-banner)
+  const checks = [
+    ['app/page.tsx', "buildUsfViewHref('conformance')"],
+    ['app/auditoria/page.tsx', "buildUsfViewHref('artifacts')"],
+    ['app/verificar/page.tsx', "buildUsfViewHref('conformance')"],
+    ['app/desenvolvimento/page.tsx', "buildUsfViewHref('graph')"],
+    ['app/avaliacoes/page.tsx', "buildUsfViewHref('conformance')"],
+    ['app/credenciais/page.tsx', "buildUsfViewHref('trust')"],
+    ['components/document-detail.tsx', "buildUsfViewHref('artifacts')"],
+    ['app/sitemap.ts', '${BASE_URL}/usf'],
+    ['components/shell.tsx', 'href="/usf"'],
+  ];
+  for (const [relPath, token] of checks) {
+    const src = readFileSync(join(root, relPath), 'utf8');
+    assert.ok(src.includes(token), `${relPath} deve conectar-se ao USF P7 Studio via ${token}`);
+  }
+
+  // Sincronização de URL ao clicar nas abas do USF P7 Studio
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.ok(
+    usfPageSrc.includes('useRouter'),
+    'app/usf/page.tsx deve usar useRouter para sincronizar a URL das abas',
+  );
+  assert.ok(
+    usfPageSrc.includes('router.replace(buildUsfViewHref('),
+    'app/usf/page.tsx deve chamar router.replace(buildUsfViewHref(...) ao alternar abas',
   );
 });
 

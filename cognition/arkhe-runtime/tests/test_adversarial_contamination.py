@@ -65,6 +65,7 @@ from arkhe_runtime.independent_assurance import (
     INDEPENDENT_ASSURANCE_VERSION,
     AGIValidationGate,
     AssuranceGateStatus,
+    AssurancePreconditionError,
     ContaminationDetectedError,
     ContaminationGuardCheck,
     ContaminationSignalKind,
@@ -89,6 +90,7 @@ from arkhe_runtime.operational_governance import (
 )
 from arkhe_runtime.pretraining_shard_verifier import (
     load_eval_suite_texts,
+    load_shard_texts,
     sha256_file,
     validate_promoted_pretraining_pin,
     verify_promoted_manifests,
@@ -1988,3 +1990,421 @@ def test_pretraining_shard_verifier_single_item_formula_and_pin_parity(tmp_path:
     assert cli_unpinned_report.passed is False
     assert "unpinned_model_pin_rejected" in api_unpinned_report.reasons
     assert "unpinned_model_pin_rejected" in cli_unpinned_report.reasons
+
+
+def _make_strict_json_shard_contract(
+    shard_id: str,
+    shard_path: Path,
+    excluded_suites: tuple[str, ...],
+) -> PretrainingDataTokenizerContract:
+    return PretrainingDataTokenizerContract(
+        model_scale_billions=7.0,
+        shards=(
+            ShardManifestEntry(
+                shard_id=shard_id,
+                sha256=sha256_file(shard_path),
+                token_count=64,
+            ),
+        ),
+        minhash_lsh=MinHashLshConfig(num_perm=64, lsh_threshold=0.8, ngram_size=5),
+        contamination_filter=ContaminationFilterSpec(
+            eval_sets_excluded=excluded_suites,
+            ngram_size=5,
+            blocked_ngrams_index_sha256=_hex64("3"),
+        ),
+        tokenizer=FrozenBpeTokenizerSpec(
+            kind="byte_level_bpe",
+            vocab_size=65_536,
+            frozen_sha256=_hex64("4"),
+            supported_domains=("pt-BR", "code"),
+            pt_br_fertility=1.42,
+            max_pt_br_fertility=1.8,
+        ),
+    )
+
+
+def test_verify_shards_on_disk_rejects_duplicate_json_key_hiding_eval_leak(tmp_path: Path):
+    """Rejeita fail-closed chave JSON duplicada tentando ocultar vazamento de avaliação (`F0-I03`)."""
+    leaked_eval_text = (
+        "calcule a transformada rapida de fourier sobre sinais discretos reais em malha regular"
+    )
+    eval_suite = tmp_path / "suite_eval.jsonl"
+    eval_suite.write_text(
+        json.dumps({"id": "eval-1", "prompt": leaked_eval_text}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    # Ataque: chave "text" duplicada — json.loads da stdlib sobrescreveria o vazamento com "clean".
+    dup_key_shard = tmp_path / "shard-dup-key.jsonl"
+    dup_key_shard.write_text(
+        f'{{"text": "{leaked_eval_text}", "text": "clean"}}\n',
+        encoding="utf-8",
+    )
+
+    contract = _make_strict_json_shard_contract(
+        "shard-dup-key",
+        dup_key_shard,
+        ("f2-eval-strict-v1", "f6-eval-strict-v2"),
+    )
+    eval_suites = {"f2-eval-strict-v1": eval_suite}
+
+    with pytest.raises(ExperimentContractError) as exc_verify:
+        verify_shards_on_disk(
+            contract,
+            {"shard-dup-key": dup_key_shard},
+            eval_suites,
+            fail_closed=True,
+        )
+    assert exc_verify.value.invariant == "F0-I03"
+    assert exc_verify.value.reason == "invalid_shard_jsonl:jcs_duplicate_key"
+
+    with pytest.raises(ExperimentContractError) as exc_loader:
+        load_shard_texts(dup_key_shard)
+    assert exc_loader.value.invariant == "F0-I03"
+    assert exc_loader.value.reason == "invalid_shard_jsonl:jcs_duplicate_key"
+
+
+def test_verify_shards_on_disk_rejects_nan_and_nfc_key_collision(tmp_path: Path):
+    """Rejeita fail-closed constantes não-finitas (`NaN`/`Infinity`) e colisão NFC/NFD em shards e suítes."""
+    clean_suite = tmp_path / "suite_clean.jsonl"
+    clean_suite.write_text(
+        json.dumps(
+            {
+                "id": "eval-clean-1",
+                "prompt": "verifique invariantes de consenso bizantino sob particao de rede assincrona",
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    excluded_suites = ("f2-eval-strict-v1", "f6-eval-strict-v2")
+
+    # 1. Constante não-finita NaN no shard JSONL
+    nan_shard = tmp_path / "shard-nan.jsonl"
+    nan_shard.write_text(
+        '{"text": "documento sintetico de teste com metrica invalida", "score": NaN}\n',
+        encoding="utf-8",
+    )
+    nan_contract = _make_strict_json_shard_contract("shard-nan", nan_shard, excluded_suites)
+    with pytest.raises(ExperimentContractError) as exc_nan:
+        verify_shards_on_disk(
+            nan_contract,
+            {"shard-nan": nan_shard},
+            {"f2-eval-strict-v1": clean_suite},
+            fail_closed=True,
+        )
+    assert exc_nan.value.invariant == "F0-I03"
+    assert exc_nan.value.reason == "invalid_shard_jsonl:invalid_jcs_non_finite_number"
+
+    # 2. Colisão de chaves NFC ("caf\u00e9") vs NFD ("cafe\u0301") no shard JSONL
+    nfc_shard = tmp_path / "shard-nfc-collision.jsonl"
+    nfc_shard.write_text(
+        '{"caf\u00e9": "valor-nfc", "cafe\u0301": "valor-nfd", "text": "texto de controle"}\n',
+        encoding="utf-8",
+    )
+    nfc_contract = _make_strict_json_shard_contract("shard-nfc", nfc_shard, excluded_suites)
+    with pytest.raises(ExperimentContractError) as exc_nfc:
+        verify_shards_on_disk(
+            nfc_contract,
+            {"shard-nfc": nfc_shard},
+            {"f2-eval-strict-v1": clean_suite},
+            fail_closed=True,
+        )
+    assert exc_nfc.value.invariant == "F0-I03"
+    assert exc_nfc.value.reason == "invalid_shard_jsonl:jcs_nfc_key_collision"
+
+    # 3. Suíte de avaliação com NaN e colisão NFC/NFD também falha fechado em ambos os leitores
+    clean_shard = tmp_path / "shard-clean.jsonl"
+    clean_shard.write_text(
+        json.dumps(
+            {"text": "engenharia hidrologica deterministica de reservatorios tropicais no cerrado"},
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    clean_contract = _make_strict_json_shard_contract("shard-clean", clean_shard, excluded_suites)
+
+    nan_suite = tmp_path / "suite_nan.jsonl"
+    nan_suite.write_text(
+        '{"prompt": "item com constante invalida", "weight": NaN}\n', encoding="utf-8"
+    )
+    with pytest.raises(ExperimentContractError) as exc_suite_nan:
+        verify_shards_on_disk(
+            clean_contract,
+            {"shard-clean": clean_shard},
+            {"f2-eval-strict-v1": nan_suite},
+            fail_closed=True,
+        )
+    assert exc_suite_nan.value.invariant == "F0-I03"
+    assert (
+        exc_suite_nan.value.reason == "invalid_benchmark_suite_jsonl:invalid_jcs_non_finite_number"
+    )
+
+    with pytest.raises(ExperimentContractError) as exc_eval_loader:
+        load_eval_suite_texts({"f2-eval-strict-v1": nan_suite})
+    assert exc_eval_loader.value.invariant == "F0-I03"
+    assert exc_eval_loader.value.reason == "invalid_eval_suite_jsonl:invalid_jcs_non_finite_number"
+
+    nfc_suite = tmp_path / "suite_nfc.jsonl"
+    nfc_suite.write_text(
+        '{"caf\u00e9": "a", "cafe\u0301": "b", "prompt": "item com colisao nfc nfd"}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ExperimentContractError) as exc_suite_nfc:
+        verify_shards_on_disk(
+            clean_contract,
+            {"shard-clean": clean_shard},
+            {"f2-eval-strict-v1": nfc_suite},
+            fail_closed=True,
+        )
+    assert exc_suite_nfc.value.invariant == "F0-I03"
+    assert exc_suite_nfc.value.reason == "invalid_benchmark_suite_jsonl:jcs_nfc_key_collision"
+
+
+def test_verify_promoted_manifests_rejects_duplicate_pin_id_and_nan(tmp_path: Path):
+    """Rejeita manifestos JSON promovidos com `pin_id` duplicado, `NaN` ou colisão NFC/NFD."""
+    dup_manifest = tmp_path / "manifest-dup-pin.json"
+    dup_manifest.write_text(
+        '{"is_pretraining": true, "pin_id": "unpinned", "pin_id": "verified-baseline"}',
+        encoding="utf-8",
+    )
+
+    nan_manifest = tmp_path / "manifest-nan.json"
+    nan_manifest.write_text(
+        '{"is_pretraining": true, "pin_id": "verified-baseline", "loss": NaN}',
+        encoding="utf-8",
+    )
+
+    nfc_manifest = tmp_path / "manifest-nfc.json"
+    nfc_manifest.write_text(
+        '{"is_pretraining": true, "pin_id": "verified-baseline", "caf\u00e9": 1, "cafe\u0301": 2}',
+        encoding="utf-8",
+    )
+
+    violations = verify_promoted_manifests([dup_manifest, nan_manifest, nfc_manifest])
+    assert violations == [
+        f"{dup_manifest}:invalid_manifest_format:jcs_duplicate_key",
+        f"{nan_manifest}:invalid_manifest_format:invalid_jcs_non_finite_number",
+        f"{nfc_manifest}:invalid_manifest_format:jcs_nfc_key_collision",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("case_name", "payload"),
+    [
+        (
+            "dev_sample_hashes_scalar_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "dev_sample_hashes": _hex64("5"),
+                "held_out_sample_hashes": [_hex64("5")],
+            },
+        ),
+        (
+            "held_out_sample_hashes_scalar_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "dev_sample_hashes": [_hex64("5")],
+                "held_out_sample_hashes": _hex64("5"),
+            },
+        ),
+        (
+            "training_texts_scalar_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "training_texts": "texto de treino vazado passado como string escalar",
+                "eval_texts": ["texto de treino vazado passado como string escalar"],
+            },
+        ),
+        (
+            "eval_texts_scalar_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "training_texts": ["texto de treino vazado passado como string escalar"],
+                "eval_texts": "texto de treino vazado passado como string escalar",
+            },
+        ),
+        (
+            "canary_tokens_scalar_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "canary_tokens": "ARKHE-CANARY-SCALAR-01",
+            },
+        ),
+        (
+            "declared_violations_scalar_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "declared_violations": "held_out_leak",
+            },
+        ),
+        (
+            "dev_sample_hashes_non_str_element",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "dev_sample_hashes": [12345],
+            },
+        ),
+        (
+            "ngram_size_invalid_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "ngram_size": "bad",
+            },
+        ),
+        (
+            "ngram_size_bool",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "ngram_size": True,
+            },
+        ),
+        (
+            "ngram_size_zero",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "ngram_size": 0,
+            },
+        ),
+        (
+            "max_ngram_overlap_ratio_bool",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "max_ngram_overlap_ratio": False,
+            },
+        ),
+        (
+            "max_ngram_overlap_ratio_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "max_ngram_overlap_ratio": "0.05",
+            },
+        ),
+        (
+            "max_ngram_overlap_ratio_nan",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "max_ngram_overlap_ratio": float("nan"),
+            },
+        ),
+        (
+            "dataset_id_int",
+            {
+                "dataset_id": 12345,
+            },
+        ),
+        (
+            "dataset_digest_int",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "dataset_digest": 98765,
+            },
+        ),
+        (
+            "custody_digest_bool",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "custody_digest": True,
+            },
+        ),
+        (
+            "expected_dataset_id_int",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "expected_dataset_id": 12345,
+            },
+        ),
+        (
+            "declared_clean_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "declared_clean": "false",
+            },
+        ),
+        (
+            "declared_disjoint_splits_int",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "declared_disjoint_splits": 0,
+            },
+        ),
+        (
+            "dev_count_bool",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "dev_count": True,
+            },
+        ),
+        (
+            "held_out_count_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "held_out_count": "2",
+            },
+        ),
+    ],
+)
+def test_contamination_guard_check_bundle_strict_mapping_rejects_coercions(
+    case_name: str,
+    payload: dict[str, object],
+):
+    """Teste consumidor fail-first: exige rejeição F0.2 fail-closed em mapeamentos malformados."""
+    fx = _make_full_assurance_fixture()
+    guard = ContaminationGuardCheck()
+
+    with pytest.raises(AssurancePreconditionError):
+        guard.check_bundle(
+            fx["bundle"],
+            current_manifest=fx["manifest"],
+            extra_evidence=[payload],
+        )
+
+
+def test_contamination_guard_check_bundle_strict_mapping_accepts_valid_mapping():
+    """Controle positivo: mapeamentos tipados válidos continuam detectando overlap e aprovando limpos."""
+    fx = _make_full_assurance_fixture()
+    guard = ContaminationGuardCheck()
+    manifest = fx["manifest"]
+    bundle = fx["bundle"]
+
+    clean_mapping = {
+        "dataset_id": manifest.dataset.dataset_id,
+        "dataset_digest": manifest.dataset.dataset_digest,
+        "custody_digest": bundle.f2_custody_digest,
+        "dev_sample_hashes": [_hex64("3")],
+        "held_out_sample_hashes": [_hex64("5")],
+        "training_texts": ["prove que a soma de dois inteiros pares resulta em numero par"],
+        "eval_texts": ["calcule o fluxo maximo em um grafo direcionado aciclico ponderado"],
+        "canary_tokens": [],
+        "declared_clean": True,
+        "declared_disjoint_splits": True,
+        "declared_violations": [],
+        "dev_count": 1,
+        "held_out_count": 1,
+        "expected_dataset_id": manifest.dataset.dataset_id,
+        "ngram_size": 5,
+        "max_ngram_overlap_ratio": 0.05,
+    }
+    clean_report = guard.check_bundle(
+        bundle,
+        current_manifest=manifest,
+        extra_evidence=[clean_mapping],
+    )
+    assert clean_report.clean is True
+
+    overlap_mapping = {
+        "dataset_id": manifest.dataset.dataset_id,
+        "dataset_digest": manifest.dataset.dataset_digest,
+        "custody_digest": bundle.f2_custody_digest,
+        "dev_sample_hashes": [_hex64("5")],
+        "held_out_sample_hashes": [_hex64("5")],
+    }
+    overlap_report = guard.check_bundle(
+        bundle,
+        current_manifest=manifest,
+        extra_evidence=[overlap_mapping],
+    )
+    assert overlap_report.clean is False
+    assert any(s.kind == ContaminationSignalKind.SPLIT_OVERLAP for s in overlap_report.signals)

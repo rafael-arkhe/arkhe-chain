@@ -784,22 +784,25 @@ class VerifyFederationContractTest(unittest.TestCase):
             self.assertIn(contract.CANONICAL_CHAIN_REPO_URL, stderr)
 
     def test_resolves_workspace_inherited_federation_proto_pin_fail_closed(self) -> None:
-        """Valida resolução fail-closed de `workspace = true` via `[workspace.dependencies]` ancestral."""
+        """Valida resolução fail-closed de `workspace = true` em `quadratic-agi` e `arkhe`."""
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
             chain_dir = workspace / "arkhe-chain"
             shas = _init_chain_fixture(chain_dir, with_git_history=True)
+            repo_url = contract.CANONICAL_CHAIN_REPO_URL
+
             arkhe_dir = workspace / "arkhe"
             quadratic_dir = workspace / "quadratic-agi"
 
+            # Crates consumidores herdam `arkhe-federation-proto` via `workspace = true`
+            # (tanto tabela inline quanto sintaxe pontuada `.workspace = true`).
             _write_file(
                 arkhe_dir,
                 "safe-core-monorepo/crates/arkhe-federation-services/Cargo.toml",
                 (
                     '[package]\nname = "arkhe-federation-services"\nversion = "0.1.0"\n\n'
                     "[dependencies]\n"
-                    f'arkhe-federation-proto = {{ git = "{contract.CANONICAL_CHAIN_REPO_URL}", '
-                    f'rev = "{shas["canonical"]}", default-features = false, features = ["ring"] }}\n'
+                    "arkhe-federation-proto = { workspace = true }\n"
                 ),
             )
             _write_file(
@@ -821,60 +824,81 @@ class VerifyFederationContractTest(unittest.TestCase):
                 ),
             )
 
-            # (a) Herança workspace = true válida com [workspace.dependencies] no Cargo.toml ancestral.
-            ws_cargo = _write_file(
-                quadratic_dir,
-                "Cargo.toml",
-                (
-                    '[workspace]\nresolver = "2"\n\n'
-                    "[workspace.dependencies]\n"
-                    f'arkhe-federation-proto = {{ git = "{contract.CANONICAL_CHAIN_REPO_URL}", '
-                    f'rev = "{shas["canonical"]}", default-features = false, features = ["ring"] }}\n'
-                ),
-            )
+            def _write_ws(root: Path, relpath: str, rev: str, url: str = repo_url) -> Path:
+                return _write_file(
+                    root,
+                    relpath,
+                    (
+                        '[workspace]\nresolver = "2"\n\n'
+                        "[workspace.dependencies]\n"
+                        f'arkhe-federation-proto = {{ git = "{url}", rev = "{rev}", '
+                        'default-features = false, features = ["ring"] }\n'
+                    ),
+                )
+
+            # 1. Convergência com workspace em `arkhe/safe-core-monorepo/Cargo.toml` e `quadratic-agi/Cargo.toml`.
+            arkhe_sub_ws = _write_ws(arkhe_dir, "safe-core-monorepo/Cargo.toml", shas["descendant"])
+            quad_ws = _write_ws(quadratic_dir, "Cargo.toml", shas["descendant"])
+
             rc, stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
             self.assertEqual(rc, 0, msg=stderr)
             payload = json.loads(stdout)
             self.assertEqual(payload["status"], "ok")
             self.assertEqual(len(payload["pinned_proto_revs"]), 3)
-            self.assertEqual(set(payload["pinned_proto_revs"].values()), {shas["canonical"]})
+            self.assertEqual(set(payload["pinned_proto_revs"].values()), {shas["descendant"]})
 
-            # (b.1) Falha fail-closed quando [workspace.dependencies].arkhe-federation-proto está ausente.
-            ws_cargo.write_text(
-                '[workspace]\nresolver = "2"\n\n[workspace.dependencies]\n',
-                encoding="utf-8",
+            # 2. Divergência de SHA entre `[workspace.dependencies]` de `arkhe/safe-core-monorepo` e `quadratic-agi` falha.
+            _write_ws(arkhe_dir, "safe-core-monorepo/Cargo.toml", shas["canonical"])
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("divergent arkhe-federation-proto pins across consumers", stderr)
+
+            # 3. Também resolve quando o workspace consolidado vive na raiz `arkhe/Cargo.toml`.
+            arkhe_sub_ws.unlink()
+            arkhe_root_ws = _write_ws(arkhe_dir, "Cargo.toml", shas["descendant"])
+            rc, stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 0, msg=stderr)
+            self.assertEqual(
+                set(json.loads(stdout)["pinned_proto_revs"].values()),
+                {shas["descendant"]},
+            )
+
+            # 4. SHA obsoleto em `[workspace.dependencies]` falha fail-closed.
+            _write_ws(arkhe_dir, "Cargo.toml", shas["old"])
+            _write_ws(quadratic_dir, "Cargo.toml", shas["old"])
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("obsolete arkhe-federation-proto rev", stderr)
+            self.assertIn("[workspace.dependencies]", stderr)
+
+            # 5. Ausência de `arkhe-federation-proto` em `[workspace.dependencies]` falha fail-closed.
+            _write_ws(arkhe_dir, "Cargo.toml", shas["descendant"])
+            quad_ws.write_text(
+                '[workspace]\nresolver = "2"\n\n[workspace.dependencies]\n', encoding="utf-8"
             )
             rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
             self.assertEqual(rc, 1)
             self.assertIn("workspace inheritance failed", stderr)
-            self.assertIn("[workspace.dependencies].arkhe-federation-proto", stderr)
+            self.assertIn("missing from quadratic-agi/Cargo.toml[workspace.dependencies]", stderr)
 
-            # (b.2) Falha fail-closed quando não existe Cargo.toml de workspace ancestral até repo_root.
-            ws_cargo.unlink()
-            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
-            self.assertEqual(rc, 1)
-            self.assertIn("workspace inheritance failed", stderr)
-            self.assertIn("no ancestor Cargo.toml", stderr)
-
-            # (b.3) Falha fail-closed quando [workspace.dependencies].arkhe-federation-proto omite `git`.
-            ws_cargo.write_text(
+            # 6. Omissão de `git` ou `rev` em `[workspace.dependencies].arkhe-federation-proto` falha fail-closed.
+            quad_ws.write_text(
                 (
                     '[workspace]\nresolver = "2"\n\n'
                     "[workspace.dependencies]\n"
-                    f'arkhe-federation-proto = {{ rev = "{shas["canonical"]}" }}\n'
+                    f'arkhe-federation-proto = {{ rev = "{shas["descendant"]}" }}\n'
                 ),
                 encoding="utf-8",
             )
             rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
             self.assertEqual(rc, 1)
-            self.assertIn(f"must point to {contract.CANONICAL_CHAIN_REPO_URL}", stderr)
+            self.assertIn(f"must point to {repo_url}", stderr)
 
-            # (b.4) Falha fail-closed quando [workspace.dependencies].arkhe-federation-proto omite `rev`.
-            ws_cargo.write_text(
+            quad_ws.write_text(
                 (
                     '[workspace]\nresolver = "2"\n\n'
                     "[workspace.dependencies]\n"
-                    f'arkhe-federation-proto = {{ git = "{contract.CANONICAL_CHAIN_REPO_URL}" }}\n'
+                    f'arkhe-federation-proto = {{ git = "{repo_url}" }}\n'
                 ),
                 encoding="utf-8",
             )
@@ -882,19 +906,41 @@ class VerifyFederationContractTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("must pin an explicit git commit SHA", stderr)
 
-            # (c) Falha fail-closed quando o SHA resolvido via workspace diverge de outro consumidor.
-            ws_cargo.write_text(
+            # 7. Ausência de `Cargo.toml` com `[workspace]` ancestral dentro do repo falha fail-closed.
+            _write_ws(quadratic_dir, "Cargo.toml", shas["descendant"])
+            arkhe_root_ws.unlink()
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("workspace inheritance failed", stderr)
+            self.assertIn("no enclosing workspace Cargo.toml with [workspace]", stderr)
+
+            # 8. `workspace = false` ou combinação conflitante `workspace = true` + `rev` falha fail-closed.
+            _write_ws(arkhe_dir, "Cargo.toml", shas["descendant"])
+            _write_file(
+                arkhe_dir,
+                "safe-core-monorepo/crates/arkhe-federation-services/Cargo.toml",
                 (
-                    '[workspace]\nresolver = "2"\n\n'
-                    "[workspace.dependencies]\n"
-                    f'arkhe-federation-proto = {{ git = "{contract.CANONICAL_CHAIN_REPO_URL}", '
-                    f'rev = "{shas["descendant"]}", default-features = false, features = ["ring"] }}\n'
+                    '[package]\nname = "arkhe-federation-services"\nversion = "0.1.0"\n\n'
+                    "[dependencies]\n"
+                    "arkhe-federation-proto = { workspace = false }\n"
                 ),
-                encoding="utf-8",
             )
             rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
             self.assertEqual(rc, 1)
-            self.assertIn("divergent arkhe-federation-proto pins across consumers", stderr)
+            self.assertIn("invalid workspace inheritance", stderr)
+
+            _write_file(
+                arkhe_dir,
+                "safe-core-monorepo/crates/arkhe-federation-services/Cargo.toml",
+                (
+                    '[package]\nname = "arkhe-federation-services"\nversion = "0.1.0"\n\n'
+                    "[dependencies]\n"
+                    f'arkhe-federation-proto = {{ workspace = true, rev = "{shas["descendant"]}" }}\n'
+                ),
+            )
+            rc, _stdout, stderr = _run_main([str(arkhe_dir), str(chain_dir), str(quadratic_dir)])
+            self.assertEqual(rc, 1)
+            self.assertIn("cannot combine workspace = true with explicit keys", stderr)
 
     def test_workload_identity_binding_required_in_l9_proofs(self) -> None:
         """Valida rejeição fail-closed quando WorkloadIdentityBinding ou seu vínculo nas provas L9 é omitido."""
@@ -1043,11 +1089,54 @@ def _find_bare_json_loads_calls(source: str, filename: str) -> list[str]:
     return violations
 
 
+def _find_permissive_json_dumps_calls(source: str, filename: str) -> list[str]:
+    """Inspeciona AST Python e retorna violações de `json.dumps`/`json.dump` sem `allow_nan=False`."""
+    tree = ast.parse(source, filename=filename)
+    json_module_aliases: set[str] = set()
+    json_dump_fn_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    json_module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                if alias.name in ("dumps", "dump"):
+                    json_dump_fn_aliases.add(alias.asname or alias.name)
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        is_json_dump_call = False
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("dumps", "dump")
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+        ):
+            is_json_dump_call = True
+        elif isinstance(node.func, ast.Name) and node.func.id in json_dump_fn_aliases:
+            is_json_dump_call = True
+        if not is_json_dump_call:
+            continue
+
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+        has_allow_nan_false = (
+            "allow_nan" in kw_map
+            and isinstance(kw_map["allow_nan"], ast.Constant)
+            and kw_map["allow_nan"].value is False
+        )
+        if not has_allow_nan_false:
+            violations.append(f"{filename}:{node.lineno}")
+    return violations
+
+
 class VerifyFederationContractTests(unittest.TestCase):
     """Guarda AST F0.1, contrato JSON estrito/NFC-JCS e cobertura dos 5 espelhos federados."""
 
     def test_verify_scripts_ast_forbids_bare_json_loads(self) -> None:
-        """Guarda estrutural (AST): proíbe `json.loads`/`json.load` nu em `verify-vectors.py` e `scripts/verify_*.py`."""
+        """Guarda estrutural (AST): proíbe `json.loads`/`json.load` nu em verificadores."""
         # Anti-vacuidade: o próprio detector deve sinalizar `json.loads` / `json.load` nu ou incompleto.
         self.assertEqual(
             _find_bare_json_loads_calls("import json\nx = json.loads(raw)\n", "<synthetic>"),
@@ -1081,10 +1170,19 @@ class VerifyFederationContractTests(unittest.TestCase):
 
         verifier_files = sorted(SCRIPTS_DIR.glob("verify_*.py"))
         verify_vectors_path = REPO_ROOT / "verification" / "scripts" / "verify-vectors.py"
+        http_egress_guard_path = REPO_ROOT / "verification" / "http_egress_guard.py"
+        arkhe_preflight_path = REPO_ROOT / "verification" / "preflight" / "arkhe_preflight.py"
         self.assertTrue(verifier_files, "Nenhum script `scripts/verify_*.py` encontrado")
         self.assertTrue(verify_vectors_path.is_file(), f"Ausente: {verify_vectors_path}")
+        self.assertTrue(http_egress_guard_path.is_file(), f"Ausente: {http_egress_guard_path}")
+        self.assertTrue(arkhe_preflight_path.is_file(), f"Ausente: {arkhe_preflight_path}")
 
-        audit_targets = [*verifier_files, verify_vectors_path]
+        audit_targets = [
+            *verifier_files,
+            verify_vectors_path,
+            http_egress_guard_path,
+            arkhe_preflight_path,
+        ]
         violations: list[str] = []
         for path in audit_targets:
             rel = path.relative_to(REPO_ROOT).as_posix()
@@ -1095,7 +1193,91 @@ class VerifyFederationContractTests(unittest.TestCase):
             [],
             "Chamadas diretas a `json.loads`/`json.load` sem `object_pairs_hook` e `parse_constant` "
             "detectadas em verificadores (use `loads_strict_json` / `loads_strict_json_object` de "
-            f"`verify_federation_contract`): {violations}",
+            "`verify_federation_contract` ou `strict_json_loads` de `http_egress_guard`): "
+            f"{violations}",
+        )
+
+    def test_verify_scripts_ast_forbids_permissive_json_dumps(self) -> None:
+        """Guarda estrutural (AST): proíbe `json.dumps`/`json.dump` sem `allow_nan=False` em verificadores."""
+        # Anti-vacuidade: o próprio detector deve sinalizar `json.dumps` / `json.dump` sem `allow_nan=False`.
+        self.assertEqual(
+            _find_permissive_json_dumps_calls("import json\nx = json.dumps(obj)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls("import json\njson.dump(obj, fp)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "from json import dumps as jd\nx = jd(obj, sort_keys=True)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "from json import dump as jdump\njdump(obj, fp, allow_nan=True)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "import json\nx = json.dumps(obj, allow_nan=flag)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "import json\nx = json.dumps(obj, allow_nan=0)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "import json\n"
+                "x = json.dumps(obj, allow_nan=False)\n"
+                "json.dump(obj, fp, allow_nan=False)\n",
+                "<synthetic>",
+            ),
+            [],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "from json import dumps as jd, dump as jdump\n"
+                "x = jd(obj, allow_nan=False)\n"
+                "jdump(obj, fp, allow_nan=False)\n",
+                "<synthetic>",
+            ),
+            [],
+        )
+
+        verifier_files = sorted(SCRIPTS_DIR.glob("verify_*.py"))
+        verify_vectors_path = REPO_ROOT / "verification" / "scripts" / "verify-vectors.py"
+        http_egress_guard_path = REPO_ROOT / "verification" / "http_egress_guard.py"
+        arkhe_preflight_path = REPO_ROOT / "verification" / "preflight" / "arkhe_preflight.py"
+        self.assertTrue(verifier_files, "Nenhum script `scripts/verify_*.py` encontrado")
+        self.assertTrue(verify_vectors_path.is_file(), f"Ausente: {verify_vectors_path}")
+        self.assertTrue(http_egress_guard_path.is_file(), f"Ausente: {http_egress_guard_path}")
+        self.assertTrue(arkhe_preflight_path.is_file(), f"Ausente: {arkhe_preflight_path}")
+
+        audit_targets = [
+            *verifier_files,
+            verify_vectors_path,
+            http_egress_guard_path,
+            arkhe_preflight_path,
+        ]
+        violations: list[str] = []
+        for path in audit_targets:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(
+                _find_permissive_json_dumps_calls(path.read_text(encoding="utf-8"), rel)
+            )
+
+        self.assertEqual(
+            violations,
+            [],
+            "Chamadas a `json.dumps`/`json.dump` sem `allow_nan=False` detectadas em "
+            f"verificadores (AACA/F0.1 exige serialização JSON estrita): {violations}",
         )
 
     def test_photonic_receipt_wrapper_enforces_strict_json_f01(self) -> None:
@@ -1218,6 +1400,52 @@ class VerifyFederationContractTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
             contract.sha256_nfc_jcs_json({"x": float("nan")})
+
+    def test_strict_json_f01_rejects_float_overflow_and_decoded_surrogates(self) -> None:
+        """Teste fail-first (AACA/F0.1): rejeita overflow IEEE-754 (`1e309`), surrogates decodificados e valida contrato `StrictJsonF01Error`."""
+        self.assertTrue(issubclass(contract.StrictJsonF01Error, ValueError))
+
+        # 1. Literais numéricos com overflow IEEE-754 -> rejeitados com motivo determinístico
+        for literal in ("1e309", "-1e309", "1e1000"):
+            with self.subTest(overflow_literal=literal):
+                with self.assertRaises(contract.StrictJsonF01Error) as ctx:
+                    contract.loads_strict_json_object(f'{{"value": {literal}}}')
+                self.assertEqual(ctx.exception.reason, contract.STRICT_JSON_REASON_NON_FINITE)
+                self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        # 2. Surrogates isolados via escape JSON (`\\ud800`, `\\udfff`) em valor, lista e chave
+        for label, payload in (
+            ("dict_value_high", '{"msg": "\\ud800"}'),
+            ("dict_value_low", '{"msg": "\\udfff"}'),
+            ("nested_list", '{"items": [{"nested": ["ok", "\\udc00"]}]}'),
+            ("dict_key", '{"\\ud800": 1}'),
+            ("root_string", '"\\ud800"'),
+        ):
+            with self.subTest(surrogate_case=label):
+                with self.assertRaises(contract.StrictJsonF01Error) as ctx:
+                    contract.loads_strict_json(payload)
+                self.assertEqual(ctx.exception.reason, contract.STRICT_JSON_REASON_INVALID_UTF8)
+                self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        # 3. Par substituto válido (`\\ud83d\\ude00` -> 😀) deve ser aceito
+        parsed_emoji = contract.loads_strict_json_object('{"emoji": "\\ud83d\\ude00"}')
+        self.assertEqual(parsed_emoji, {"emoji": "\U0001f600"})
+
+        # 4. Distinção determinística entre chave duplicada exata e colisão NFC
+        with self.assertRaises(contract.StrictJsonF01Error) as dup_ctx:
+            contract.loads_strict_json_object('{"k": 1, "k": 2}')
+        self.assertEqual(dup_ctx.exception.reason, contract.STRICT_JSON_REASON_DUPLICATE_KEY)
+
+        with self.assertRaises(contract.StrictJsonF01Error) as nfc_ctx:
+            contract.loads_strict_json_object('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+        self.assertEqual(nfc_ctx.exception.reason, contract.STRICT_JSON_REASON_NFC_KEY_COLLISION)
+
+        # 5. Validação iterativa O(N) em payload aninhado sem RecursionError
+        depth = 400
+        nested_payload = "[" * depth + '"\\ud800"' + "]" * depth
+        with self.assertRaises(contract.StrictJsonF01Error) as deep_ctx:
+            contract.loads_strict_json(nested_payload)
+        self.assertEqual(deep_ctx.exception.reason, contract.STRICT_JSON_REASON_INVALID_UTF8)
 
     def test_federated_vector_mirrors_covers_all_five_catalogs(self) -> None:
         """Valida que `FEDERATED_VECTOR_MIRRORS` cobre os 5 espelhos canônicos e falha fechado em divergência."""

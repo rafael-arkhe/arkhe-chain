@@ -10,7 +10,8 @@ use arkhe_attestation_daemon::{
     send_ipc_command, serve_unix_socket_with_shutdown, AttestationIdentity, AttestationIpcCommand,
     AttestationIpcErrorCode, AttestationIpcResponse, AttestationLedger, AttestationRequest,
     AuthorIdentity, IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus,
-    PersistedFormalState, ThirdPartyAttestationHeader, DEFAULT_WINDOW_SECS,
+    PersistedFormalState, ThirdPartyAttestationHeader, DEFAULT_IPC_READ_TIMEOUT,
+    DEFAULT_WINDOW_SECS, MAX_IPC_LINE_BYTES,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -101,6 +102,8 @@ fn build_valid_request(
                 kind: ContextKind::AnalysisRecord,
                 hash: worker_hash,
             },
+            arkhe_kernel::phi_c_signal_entry(0.85),
+            arkhe_kernel::constitution_effect_signal_entry("prepare_release"),
         ],
         context_refs: vec![],
         request_identity: RequestIdentity::new(req_id),
@@ -328,6 +331,172 @@ async fn rejects_unknown_fields_in_attestation_ipc_command() {
     assert!(ok_attest.ok, "attest válido deve suceder: {ok_attest:?}");
     assert!(ok_attest.attestation.is_some());
     assert!(ok_attest.persistence_proof.is_some());
+
+    let _ = tx.send(());
+    server
+        .await
+        .expect("join servidor IPC")
+        .expect("encerramento limpo");
+}
+
+#[tokio::test]
+async fn rejects_oversized_payload_without_newline_and_times_out_silent_client() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("bounded_ipc.sqlite");
+    let socket_path = tmp.path().join("bounded_ipc.sock");
+    let service = build_service(&db_path);
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let sock_srv = socket_path.clone();
+    let svc_srv = Arc::clone(&service);
+    let server = tokio::spawn(async move {
+        serve_unix_socket_with_shutdown(
+            &sock_srv,
+            svc_srv,
+            async move {
+                let _ = rx.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    wait_for_socket(&socket_path).await;
+
+    // 1. Payload acima de MAX_IPC_LINE_BYTES sem '\n' mantendo o socket aberto ->
+    //    rejeitado imediatamente em modo fail-closed antes de DEFAULT_IPC_READ_TIMEOUT.
+    {
+        let stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("conectar ao socket Unix IPC");
+        let (read_half, mut write_half) = stream.into_split();
+        let writer = tokio::spawn(async move {
+            let oversized = vec![b'A'; MAX_IPC_LINE_BYTES + 4096];
+            let _ = write_half.write_all(&oversized).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let started = std::time::Instant::now();
+        let mut reader = BufReader::new(read_half);
+        let mut response_line = String::new();
+        let n = tokio::time::timeout(
+            DEFAULT_IPC_READ_TIMEOUT,
+            reader.read_line(&mut response_line),
+        )
+        .await
+        .expect("servidor deve rejeitar payload oversized sem '\\n' antes do timeout")
+        .expect("ler resposta fail-closed");
+        let elapsed = started.elapsed();
+        writer.abort();
+
+        assert!(
+            n > 0,
+            "servidor deve responder erro estruturado PayloadTooLarge"
+        );
+        assert!(
+            elapsed < DEFAULT_IPC_READ_TIMEOUT,
+            "rejeição de payload oversized deve ocorrer antes de DEFAULT_IPC_READ_TIMEOUT (elapsed={elapsed:?})"
+        );
+        let resp: AttestationIpcResponse = serde_json::from_str(response_line.trim())
+            .expect("desserializar AttestationIpcResponse");
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.error_code,
+            Some(AttestationIpcErrorCode::PayloadTooLarge)
+        );
+        assert!(resp.attestation.is_none());
+    }
+
+    // 2. Cliente silencioso (slowloris) que abre o socket sem enviar '\n' nem encerrar ->
+    //    expira em DEFAULT_IPC_READ_TIMEOUT com resposta fail-closed ReadTimeout e fecha conexão.
+    {
+        let stream = UnixStream::connect(&socket_path)
+            .await
+            .expect("conectar cliente silencioso ao socket Unix IPC");
+        let (read_half, mut write_half) = stream.into_split();
+        // Envia prefixo parcial sem '\n' e mantém escrita aberta.
+        write_half
+            .write_all(b"{\"command\":\"hea")
+            .await
+            .expect("enviar prefixo parcial");
+
+        let started = std::time::Instant::now();
+        let mut reader = BufReader::new(read_half);
+        let mut response_line = String::new();
+        let n = tokio::time::timeout(
+            DEFAULT_IPC_READ_TIMEOUT + Duration::from_secs(3),
+            reader.read_line(&mut response_line),
+        )
+        .await
+        .expect("servidor IPC não aplicou DEFAULT_IPC_READ_TIMEOUT para peer silencioso")
+        .expect("ler resposta de timeout");
+        let elapsed = started.elapsed();
+
+        assert!(
+            n > 0,
+            "servidor deve enviar resposta estruturada ReadTimeout antes de encerrar"
+        );
+        assert!(
+            elapsed >= DEFAULT_IPC_READ_TIMEOUT.saturating_sub(Duration::from_millis(150)),
+            "timeout não deve disparar prematuramente (elapsed={elapsed:?})"
+        );
+        let resp: AttestationIpcResponse = serde_json::from_str(response_line.trim())
+            .expect("desserializar AttestationIpcResponse");
+        assert!(!resp.ok);
+        assert_eq!(resp.error_code, Some(AttestationIpcErrorCode::ReadTimeout));
+        assert!(resp
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("FAIL_CLOSED"));
+
+        // Conexão deve ser encerrada (EOF) após o timeout.
+        let mut trailing = String::new();
+        let eof = reader
+            .read_line(&mut trailing)
+            .await
+            .expect("verificar EOF");
+        assert_eq!(eof, 0, "conexão deve estar encerrada após ReadTimeout");
+        drop(write_half);
+    }
+
+    // 3. Controle positivo: daemon permanece saudável e responsivo após ambos os ataques.
+    let ok_health = send_ipc_command(&socket_path, &AttestationIpcCommand::Health)
+        .await
+        .expect("Health deve responder após vetores de ataque");
+    assert!(ok_health.ok);
+
+    // 4. Lado cliente (`send_ipc_command`): rejeita resposta oversized sem '\n' antes do timeout.
+    {
+        let mock_sock = tmp.path().join("malicious_att_server.sock");
+        let listener = tokio::net::UnixListener::bind(&mock_sock).expect("bind mock socket");
+        let mock_server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept mock");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut req_reader = BufReader::new(read_half);
+            let mut req_line = String::new();
+            let _ = req_reader.read_line(&mut req_line).await;
+            let oversized = vec![b'X'; MAX_IPC_LINE_BYTES + 4096];
+            let _ = write_half.write_all(&oversized).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let started = std::time::Instant::now();
+        let err = send_ipc_command(&mock_sock, &AttestationIpcCommand::Health)
+            .await
+            .expect_err("send_ipc_command deve rejeitar resposta oversized sem '\\n'");
+        let elapsed = started.elapsed();
+        mock_server.abort();
+
+        assert!(
+            err.contains("excede limite máximo"),
+            "erro do cliente deve indicar excesso de limite, obtido: {err}"
+        );
+        assert!(
+            elapsed < DEFAULT_IPC_READ_TIMEOUT,
+            "rejeição no cliente deve ocorrer antes de DEFAULT_IPC_READ_TIMEOUT (elapsed={elapsed:?})"
+        );
+    }
 
     let _ = tx.send(());
     server

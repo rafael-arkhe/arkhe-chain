@@ -45,6 +45,11 @@ repos:
         entry: python3 scripts/check_architecture.py
         language: system
         pass_filenames: false
+      - id: check-adr-epistemic
+        name: Verificador de completude epistêmica de ADRs
+        entry: python3 scripts/check_adr_epistemic.py
+        language: system
+        pass_filenames: false
       - id: check-telemetry-deps
         name: Verificador de contrato de dependência arkhe-telemetry
         entry: python3 scripts/check_telemetry_deps.py
@@ -105,7 +110,7 @@ repos:
         name: Verificador de paridade da tabela de modos de falha dos contratos
         entry: python3 -m unittest scripts/tests/test_failure_modes_table_parity.py -v
         language: system
-        files: '^(docs/ops/MODOS-DE-FALHA-CONTRATOS\.md|scripts/tests/test_failure_modes_table_parity\.py|contracts/agievm/src/(ActionGate|AgiN1GateFacade|SafetyPlane|AegisPolicyRegistry|WormGraphReceiptAnchor|ReasonCodes)\.sol|contracts/agi-n1/WormGraphN1Anchor\.sol|contracts/cosmwasm/receipt-anchor/src/error\.rs|Makefile|\.pre-commit-config\.yaml|\.github/workflows/agievm-contracts\.yml)$'
+        files: '^(docs/ops/MODOS-DE-FALHA-CONTRATOS\.md|scripts/tests/test_failure_modes_table_parity\.py|contracts/agievm/src/(ActionGate|AgiN1GateFacade|SafetyPlane|AegisPolicyRegistry|WormGraphReceiptAnchor|ReasonCodes|HtnStepVerifier)\.sol|contracts/agi-n1/WormGraphN1Anchor\.sol|contracts/cosmwasm/receipt-anchor/src/error\.rs|Makefile|\.pre-commit-config\.yaml|\.github/workflows/agievm-contracts\.yml)$'
         pass_filenames: false
       - id: docs-i18n-parity
         name: Verificador de paridade i18n da documentação
@@ -151,7 +156,7 @@ repos:
         name: Verificador fail-closed do manifesto único de release e checksums SHA-256
         entry: python3 scripts/unified_release_packaging.py --check
         language: system
-        files: '^(config/release-manifest\.json|scripts/unified_release_packaging\.py|verification/crates/arkhe-verify-cli/Cargo\.toml|packaging/core/crates/arkhe-provenance-mcp/Cargo\.toml|integration/arkhe-pix/crates/arkhe-pix-cli/Cargo\.toml|packaging/e01/cli\.mjs|packaging/windows/(build\.py|Arkhe\.Launcher\.csproj|verify-artifacts\.py)|packaging/linux/build\.py|docker-compose\.yml|ops/(runtime|mcp|health-agent)/Dockerfile|packaging/core/deploy/(compose\.yaml|Dockerfile)|deploy/federation/(docker-compose\.yml|Dockerfile\.arkhe-runtime)|orchestration/arkhe-runtime/openapi\.json|apps/(arkhe-ask|arkhe-custody)/openapi\.json|integrations/arkhe-python-runtime/openapi\.json|integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation\.proto|integrations/mcp-server/(package\.json|src/index\.js)|integrations/verify-mcp/package\.json|packaging/core/sdk/arkhe_sdk\.py|cognition/arkhe-cognition-sdk/Cargo\.toml|orchestration/arkhe-runtime-client/Cargo\.toml|python/(arkhe-attestation|arkhe-native)/pyproject\.toml|packages/i18n-kit/package\.json)$'
+        files: '^(Cargo\.toml|config/release-manifest\.json|scripts/(unified_release_packaging|release_governance_contract)\.py|verification/crates/arkhe-verify-cli/Cargo\.toml|packaging/core/crates/arkhe-provenance-mcp/Cargo\.toml|integration/arkhe-pix/crates/arkhe-pix-cli/Cargo\.toml|packaging/e01/cli\.mjs|packaging/windows/(build\.py|Arkhe\.Launcher\.csproj|verify-artifacts\.py)|packaging/linux/build\.py|docker-compose\.yml|ops/(runtime|mcp|health-agent)/Dockerfile|packaging/core/deploy/(compose\.yaml|Dockerfile)|deploy/federation/(docker-compose\.yml|Dockerfile\.arkhe-runtime)|orchestration/arkhe-runtime/openapi\.json|apps/(arkhe-ask|arkhe-custody)/openapi\.json|integrations/arkhe-python-runtime/openapi\.json|integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation\.proto|integrations/mcp-server/(package\.json|src/index\.js)|integrations/verify-mcp/package\.json|packaging/core/sdk/arkhe_sdk\.py|cognition/arkhe-cognition-sdk/Cargo\.toml|orchestration/arkhe-runtime-client/Cargo\.toml|python/(arkhe-attestation|arkhe-native)/pyproject\.toml|packages/i18n-kit/package\.json)$'
         pass_filenames: false
       - id: softspace2-manifest-sync
         name: Verificador fail-closed de sincronização do manifesto Softspace² (SS-I18/SS-I19)

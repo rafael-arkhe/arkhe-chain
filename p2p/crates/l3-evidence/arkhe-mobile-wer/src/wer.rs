@@ -18,6 +18,7 @@ pub enum WerError {
 /// Work Evidence Record (MobileWER)
 /// Canonically anchored into the local Merkle Mountain Range (MMR).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MobileWER {
     pub version: u8,
     /// H(attestation_blob || first_wer_nonce || app_measurement)

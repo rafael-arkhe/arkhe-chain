@@ -87,12 +87,60 @@ SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 PROTO_BREAKING_SCHEMA_VERSION = "arkhe-proto-breaking-v1"
 BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
 
+STRICT_JSON_REASON_INVALID_INPUT = "invalid_strict_json_input"
+STRICT_JSON_REASON_INVALID_UTF8 = "invalid_jcs_utf8_string"
+STRICT_JSON_REASON_NON_FINITE = "invalid_jcs_non_finite_number"
+STRICT_JSON_REASON_DUPLICATE_KEY = "jcs_duplicate_key"
+STRICT_JSON_REASON_NFC_KEY_COLLISION = "jcs_nfc_key_collision"
+STRICT_JSON_REASON_NON_OBJECT_ROOT = "non_object_json_root"
+
+
+class StrictJsonF01Error(ValueError):
+    """Erro determinístico fail-closed para violações do parser JSON estrito AACA/F0.1."""
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
 
 def _reject_non_finite_json_constant(token: str) -> NoReturn:
     """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
-    raise ValueError(
-        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token}"
+    raise StrictJsonF01Error(
+        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token}",
+        reason=STRICT_JSON_REASON_NON_FINITE,
     )
+
+
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal numérico JSON em `float` O(1), rejeitando overflow IEEE-754 para não-finito."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise StrictJsonF01Error(
+            "FAIL_CLOSED: literal numérico JSON não-finito (overflow IEEE-754) "
+            f"proibido pela disciplina AACA/F0.1: {token!r}",
+            reason=STRICT_JSON_REASON_NON_FINITE,
+        )
+    return value
+
+
+def _validate_decoded_json_utf8_iterative(root: Any) -> None:
+    """Valida iterativamente em O(N) que todas as strings decodificadas são UTF-8 válidas (sem surrogates)."""
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise StrictJsonF01Error(
+                    "FAIL_CLOSED: string JSON decodificada com surrogate/UTF-8 inválido "
+                    "proibida pela disciplina AACA/F0.1",
+                    reason=STRICT_JSON_REASON_INVALID_UTF8,
+                ) from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -103,13 +151,21 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         try:
             key.encode("utf-8", errors="strict")
         except UnicodeEncodeError as exc:
-            raise ValueError(
-                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            raise StrictJsonF01Error(
+                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1",
+                reason=STRICT_JSON_REASON_INVALID_UTF8,
             ) from exc
         nfc_key = unicodedata.normalize("NFC", key)
-        if key in result or nfc_key in seen_nfc:
-            raise ValueError(
-                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+        if key in result:
+            raise StrictJsonF01Error(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}",
+                reason=STRICT_JSON_REASON_DUPLICATE_KEY,
+            )
+        if nfc_key in seen_nfc:
+            raise StrictJsonF01Error(
+                "FAIL_CLOSED: colisão de chaves JSON após normalização NFC "
+                f"proibida pela disciplina AACA/F0.1: {nfc_key!r}",
+                reason=STRICT_JSON_REASON_NFC_KEY_COLLISION,
             )
         seen_nfc.add(nfc_key)
         result[key] = value
@@ -123,25 +179,55 @@ def loads_strict_json(
 ) -> Any:
     """Desserializa JSON em modo estrito fail-closed (AACA/F0.1).
 
-    Rejeita UTF-8 inválido, constantes não-finitas (`NaN`, `Infinity`, `-Infinity`)
-    e chaves duplicadas em objetos JSON (incluindo colisões após normalização NFC).
+    Rejeita UTF-8 inválido, surrogates isolados decodificados (validação iterativa O(N)),
+    constantes não-finitas (`NaN`, `Infinity`, `-Infinity`), overflow numérico IEEE-754
+    (`parse_float` finito O(1)) e chaves duplicadas em objetos JSON (incluindo colisões
+    após normalização NFC).
     """
     if not isinstance(raw_text, str):
-        raise ValueError(
-            f"FAIL_CLOSED: entrada JSON estrita AACA/F0.1 deve ser str, obtido {type(raw_text).__name__}"
+        raise StrictJsonF01Error(
+            f"FAIL_CLOSED: entrada JSON estrita AACA/F0.1 deve ser str, obtido {type(raw_text).__name__}",
+            reason=STRICT_JSON_REASON_INVALID_INPUT,
         )
     try:
         raw_text.encode("utf-8", errors="strict")
     except UnicodeEncodeError as exc:
-        raise ValueError(
-            "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+        raise StrictJsonF01Error(
+            "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1",
+            reason=STRICT_JSON_REASON_INVALID_UTF8,
         ) from exc
-    return json.loads(
+
+    if parse_float is None:
+        effective_parse_float: Callable[[str], Any] = _parse_strict_finite_float
+    else:
+
+        def _checked_custom_parse_float(token: str) -> Any:
+            value = parse_float(token)
+            is_finite_fn = getattr(value, "is_finite", None)
+            if isinstance(value, float) and not math.isfinite(value):
+                raise StrictJsonF01Error(
+                    "FAIL_CLOSED: literal numérico JSON não-finito proibido pela disciplina AACA/F0.1: "
+                    f"{token!r}",
+                    reason=STRICT_JSON_REASON_NON_FINITE,
+                )
+            if callable(is_finite_fn) and not is_finite_fn():
+                raise StrictJsonF01Error(
+                    "FAIL_CLOSED: literal numérico JSON não-finito proibido pela disciplina AACA/F0.1: "
+                    f"{token!r}",
+                    reason=STRICT_JSON_REASON_NON_FINITE,
+                )
+            return value
+
+        effective_parse_float = _checked_custom_parse_float
+
+    parsed = json.loads(
         raw_text,
         parse_constant=_reject_non_finite_json_constant,
         object_pairs_hook=_reject_duplicate_json_keys,
-        parse_float=parse_float,
+        parse_float=effective_parse_float,
     )
+    _validate_decoded_json_utf8_iterative(parsed)
+    return parsed
 
 
 def loads_strict_json_object(
@@ -152,12 +238,16 @@ def loads_strict_json_object(
 ) -> dict[str, Any]:
     """Desserializa um objeto JSON em modo estrito fail-closed (AACA/F0.1).
 
-    Rejeita UTF-8 inválido, `NaN`/`Infinity`, chaves duplicadas (inclusive colisões
-    pós-NFC) e payloads cuja raiz não seja um objeto JSON (`dict`).
+    Rejeita UTF-8 inválido, surrogates isolados decodificados, `NaN`/`Infinity`,
+    overflow numérico IEEE-754, chaves duplicadas (inclusive colisões pós-NFC)
+    e payloads cuja raiz não seja um objeto JSON (`dict`).
     """
     parsed = loads_strict_json(raw_text, parse_float=parse_float)
     if not isinstance(parsed, dict):
-        raise ValueError(f"FAIL_CLOSED: {context} deve conter um objeto JSON")
+        raise StrictJsonF01Error(
+            f"FAIL_CLOSED: {context} deve conter um objeto JSON",
+            reason=STRICT_JSON_REASON_NON_OBJECT_ROOT,
+        )
     return parsed
 
 
@@ -186,7 +276,7 @@ def canonicalize_nfc_jcs(value: Any) -> str:
             raise ValueError(
                 "FAIL_CLOSED: string com UTF-8 inválido proibida em JSON canônico AACA/F0.1"
             ) from exc
-        return json.dumps(unicodedata.normalize("NFC", value), ensure_ascii=False)
+        return json.dumps(unicodedata.normalize("NFC", value), ensure_ascii=False, allow_nan=False)
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(canonicalize_nfc_jcs(item) for item in value) + "]"
     if isinstance(value, Mapping):
@@ -206,7 +296,7 @@ def canonicalize_nfc_jcs(value: Any) -> str:
             normalized[nk] = v
         sorted_keys = sorted(normalized, key=lambda key: key.encode("utf-16-be"))
         members = [
-            f"{json.dumps(k, ensure_ascii=False)}:{canonicalize_nfc_jcs(normalized[k])}"
+            f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{canonicalize_nfc_jcs(normalized[k])}"
             for k in sorted_keys
         ]
         return "{" + ",".join(members) + "}"
@@ -1559,46 +1649,110 @@ def extract_federation_proto_deps(cargo_toml: Path) -> list[tuple[str, object]]:
     return found
 
 
-def _resolve_workspace_federation_proto_dep(
-    manifest_path: Path,
-    repo_root: Path,
-) -> tuple[dict[str, object] | None, str | None]:
-    """Resolve `arkhe-federation-proto` from the nearest enclosing `[workspace.dependencies]` up to `repo_root`."""
-    manifest_resolved = manifest_path.resolve()
-    root_resolved = repo_root.resolve()
-    current = manifest_resolved.parent
+_WORKSPACE_CONFLICTING_DEP_KEYS: tuple[str, ...] = (
+    "git",
+    "rev",
+    "branch",
+    "tag",
+    "path",
+    "version",
+)
 
-    while current == root_resolved or root_resolved in current.parents:
-        candidate = current / "Cargo.toml"
+
+def _resolve_workspace_federation_proto_dep(
+    *,
+    manifest_path: Path,
+    repo_name: str,
+    repo_root: Path,
+    section: str,
+    spec: dict[str, Any],
+    dep_id: str,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Resolve `arkhe-federation-proto = { workspace = true }` em modo fail-closed.
+
+    Sobe a partir do diretório do manifesto até a raiz do repositório (`repo_root`) em busca
+    do `Cargo.toml` mais próximo que declare `[workspace]`, extrai `[workspace.dependencies]`
+    e rejeita herança inválida, ausente, aninhada ou conflitante.
+    """
+    workspace_flag = spec.get("workspace")
+    if workspace_flag is not True:
+        return (
+            None,
+            None,
+            f"arkhe-federation-proto has invalid workspace inheritance in {dep_id}: {spec!r}",
+        )
+
+    if section == "workspace.dependencies":
+        return (
+            None,
+            None,
+            f"arkhe-federation-proto cannot inherit workspace = true inside [workspace.dependencies] in {dep_id}",
+        )
+
+    conflicting_keys = [key for key in _WORKSPACE_CONFLICTING_DEP_KEYS if key in spec]
+    if conflicting_keys:
+        return (
+            None,
+            None,
+            f"arkhe-federation-proto cannot combine workspace = true with explicit keys "
+            f"{conflicting_keys} in {dep_id}: {spec!r}",
+        )
+
+    resolved_repo_root = repo_root.resolve()
+    resolved_manifest = manifest_path.resolve()
+    try:
+        resolved_manifest.relative_to(resolved_repo_root)
+    except ValueError:
+        return (
+            None,
+            None,
+            f"manifest {manifest_path} escapes repository root {repo_root} while resolving {dep_id}",
+        )
+
+    current_dir = resolved_manifest.parent
+    while True:
+        candidate = current_dir / "Cargo.toml"
         if candidate.is_file():
             try:
                 parsed = tomllib.loads(candidate.read_text(encoding="utf-8"))
             except Exception as exc:
-                return None, f"invalid workspace Cargo.toml ({candidate}): {exc}"
+                return (
+                    None,
+                    None,
+                    f"invalid TOML in enclosing workspace manifest {candidate} while resolving {dep_id}: {exc}",
+                )
 
-            workspace = parsed.get("workspace")
-            if isinstance(workspace, dict):
-                ws_deps = workspace.get("dependencies")
+            workspace_table = parsed.get("workspace")
+            if isinstance(workspace_table, dict):
+                rel_ws = candidate.relative_to(resolved_repo_root).as_posix()
+                ws_label = f"{repo_name}/{rel_ws}[workspace.dependencies]"
+                ws_deps = workspace_table.get("dependencies")
                 if not isinstance(ws_deps, dict) or "arkhe-federation-proto" not in ws_deps:
                     return (
                         None,
-                        f"workspace Cargo.toml ({candidate}) missing [workspace.dependencies].arkhe-federation-proto",
+                        None,
+                        f"arkhe-federation-proto workspace inheritance failed in {dep_id}: "
+                        f"missing from {ws_label} ([workspace.dependencies].arkhe-federation-proto)",
                     )
                 ws_spec = ws_deps["arkhe-federation-proto"]
-                if not isinstance(ws_spec, dict) or ws_spec.get("workspace") is True:
+                if not isinstance(ws_spec, dict) or "workspace" in ws_spec:
                     return (
                         None,
-                        f"invalid [workspace.dependencies].arkhe-federation-proto in {candidate}: {ws_spec!r}",
+                        None,
+                        f"arkhe-federation-proto in {ws_label} (inherited by {dep_id}) "
+                        f"must be an explicit git dependency table: {ws_spec!r}",
                     )
-                return ws_spec, None
+                return ws_spec, ws_label, None
 
-        if current == root_resolved or current.parent == current:
+        if current_dir == resolved_repo_root or current_dir.parent == current_dir:
             break
-        current = current.parent
+        current_dir = current_dir.parent
 
     return (
         None,
-        f"no ancestor Cargo.toml with [workspace.dependencies].arkhe-federation-proto found up to {root_resolved}",
+        None,
+        f"arkhe-federation-proto workspace inheritance failed in {dep_id}: "
+        f"no enclosing workspace Cargo.toml with [workspace] was found under {repo_root}",
     )
 
 
@@ -1648,33 +1802,37 @@ def validate_federation_proto_pins(
                 )
                 continue
 
-            effective_spec = spec
-            if spec.get("workspace") is True:
-                if section == "workspace.dependencies":
-                    errors.append(
-                        f"arkhe-federation-proto cannot inherit workspace = true inside [workspace.dependencies] in {dep_id}: {spec!r}"
-                    )
-                    continue
-                resolved_ws_spec, ws_err = _resolve_workspace_federation_proto_dep(
-                    manifest_path, repo_root
+            resolved_spec: dict[str, Any] = spec
+            spec_origin = dep_id
+            if "workspace" in spec:
+                ws_spec, ws_label, ws_error = _resolve_workspace_federation_proto_dep(
+                    manifest_path=manifest_path,
+                    repo_name=consumer.repo,
+                    repo_root=repo_root,
+                    section=section,
+                    spec=spec,
+                    dep_id=dep_id,
                 )
-                if ws_err is not None or resolved_ws_spec is None:
+                if ws_error is not None or ws_spec is None:
                     errors.append(
-                        f"arkhe-federation-proto workspace inheritance failed in {dep_id}: {ws_err}"
+                        ws_error
+                        or f"failed to resolve workspace inheritance for arkhe-federation-proto in {dep_id}"
                     )
                     continue
-                effective_spec = resolved_ws_spec
+                resolved_spec = ws_spec
+                if ws_label is not None:
+                    spec_origin = f"{dep_id} (via {ws_label})"
 
-            git_url = effective_spec.get("git")
+            git_url = resolved_spec.get("git")
             if not isinstance(git_url, str) or _normalize_repo_url(git_url) != expected_url:
                 errors.append(
-                    f"arkhe-federation-proto must point to {policy.expected_repo_url} in {dep_id}: {effective_spec!r}"
+                    f"arkhe-federation-proto must point to {policy.expected_repo_url} in {spec_origin}: {resolved_spec!r}"
                 )
 
-            raw_rev = effective_spec.get("rev")
+            raw_rev = resolved_spec.get("rev")
             if not isinstance(raw_rev, str) or not HEX_SHA_RE.match(raw_rev.strip()):
                 errors.append(
-                    f"arkhe-federation-proto must pin an explicit git commit SHA in {dep_id}: {effective_spec!r}"
+                    f"arkhe-federation-proto must pin an explicit git commit SHA in {spec_origin}: {resolved_spec!r}"
                 )
                 continue
 
@@ -1684,19 +1842,19 @@ def validate_federation_proto_pins(
                 resolved_commit = _git_rev_parse_commit(chain_dir, pin_rev)
                 if resolved_commit is None:
                     errors.append(
-                        f"arkhe-federation-proto rev '{pin_rev}' in {dep_id} does not exist in {chain_dir}"
+                        f"arkhe-federation-proto rev '{pin_rev}' in {spec_origin} does not exist in {chain_dir}"
                     )
                     continue
                 resolved_pin = resolved_commit
                 if not _git_is_ancestor(chain_dir, canonical_full_sha, resolved_pin):
                     errors.append(
-                        f"obsolete arkhe-federation-proto rev '{resolved_pin}' in {dep_id}: "
+                        f"obsolete arkhe-federation-proto rev '{resolved_pin}' in {spec_origin}: "
                         f"must include canonical proto commit '{canonical_full_sha}'"
                     )
             else:
                 if not _shas_equivalent_without_git(pin_rev, canonical_sha):
                     errors.append(
-                        f"obsolete or mismatched arkhe-federation-proto rev '{pin_rev}' in {dep_id}: "
+                        f"obsolete or mismatched arkhe-federation-proto rev '{pin_rev}' in {spec_origin}: "
                         f"expected canonical proto commit '{canonical_sha}'"
                     )
 
@@ -1897,7 +2055,7 @@ def main(argv: list[str] | None = None) -> int:
                 quadratic_dir=quadratic_dir,
                 federated_manifest_path=federated_manifest_path,
             )
-            print(json.dumps(harness_report, indent=2, sort_keys=True))
+            print(json.dumps(harness_report, indent=2, sort_keys=True, allow_nan=False))
             if harness_errors:
                 for err in harness_errors:
                     print(f"FAIL: {err}", file=sys.stderr)
@@ -1909,7 +2067,7 @@ def main(argv: list[str] | None = None) -> int:
             args.check_breaking,
             allow_breaking=args.allow_breaking,
         )
-        print(json.dumps(report, indent=2, sort_keys=True))
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
         if rc != 0:
             print(
                 f"FAIL: quebra retroativa detectada em {CANONICAL_PROTO_RELPATH} contra {args.check_breaking} "

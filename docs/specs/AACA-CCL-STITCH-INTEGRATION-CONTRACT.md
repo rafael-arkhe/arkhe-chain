@@ -9,14 +9,15 @@
 | Congelamento | `NOT_FROZEN` |
 | Autorização de runtime | `NOT_AUTHORIZED` |
 | Implementação de runtime | `NOT_IMPLEMENTED` |
-| Alteração de permissões GitHub | `NOT_AUTHORIZED` *(bloqueada até aprovação humana de `FREEZE` e conclusão de `P0`)* |
+| Alteração de permissões GitHub | `NOT_AUTHORIZED` *(branch protection e rulesets bloqueados até aprovação humana de `FREEZE` e conclusão de `P0`)* |
 | Repositório alvo | `rafael-arkhe/arkhe-chain` |
+| Fonte única de verdade (Schema) | [`schemas/aaca/stitch-integration-contract.v1.schema.json`](../../schemas/aaca/stitch-integration-contract.v1.schema.json) (`$id: https://arkhe.dev/schemas/aaca/stitch-integration-contract.v1.schema.json`, `JSON Schema Draft 2020-12`, `additionalProperties: false`) |
 | Separação epistêmica central | `Workspace Health != Scientific Competency` |
 | Invariante epistêmica de estágio | `SPECIFIED != IMPLEMENTED != VERIFIED != INDEPENDENTLY_VERIFIED` |
 | Preservação constitucional (`EST-I11`) | 59 invariantes mestres preservados sem relaxamento (`SCI-01..15`, `EXP-I01..08`, `AACA-I1..12`, `F0-I01..10`, `INV-ARKHE-01..14`) |
 | Barreira AGI/ASI (`EST-I09`) | `AGI ESTABLISHED` nunca implica `ASI ESTABLISHED` |
-| Pré-requisito explícito de `P1` | `.github/CODEOWNERS` ausente na raiz do repositório; criação bloqueada até após `FREEZE` humano |
-| Validador executável | [`scripts/tests/test_aaca_stitch_integration_contract.py`](../../scripts/tests/test_aaca_stitch_integration_contract.py) |
+| Proteção raiz `P1` | [`.github/CODEOWNERS`](../../.github/CODEOWNERS) versionado na raiz protegendo `eval/tasks/`, `eval/verifiers/FROZEN`, `governance/camada0/`, `.github/workflows/` e `.github/CODEOWNERS` com `@rafael-arkhe` |
+| Validadores executáveis | [`scripts/tests/test_aaca_stitch_integration_contract.py`](../../scripts/tests/test_aaca_stitch_integration_contract.py) e [`scripts/tests/test_eval_f0_freeze_and_refuse.py`](../../scripts/tests/test_eval_f0_freeze_and_refuse.py) |
 
 > **Regra de congelamento (*fail-closed*):** este documento encontra-se em estado `READY_FOR_FREEZE` (`NOT_FROZEN`) aguardando assinatura humana explícita na Seção 8. Nenhum módulo de runtime, automação de escrita privilegiada ou alteração de permissões GitHub é autorizado por este documento antes da aprovação humana de `FREEZE`. Qualquer declaração de estado `FROZEN` sem bloco de aprovação humana explícita preenchido deve ser rejeitada em modo *fail-closed*.
 
@@ -27,7 +28,7 @@
 Este documento estabelece o contrato normativo único de integração entre **Stitch Loops** (automação de engenharia, manutenção de workspace, higiene de código e refatoração assistida) e o núcleo **AACA-CCL** (*Algorithmic Competence Architecture — Continuous Control & Competence Layer*) em `rafael-arkhe/arkhe-chain`.
 
 ### 1.1 Vocabulário Normativo
-Os termos `MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT` e `MAY` têm sentido normativo estrito. Qualquer ausência de evidência, assinatura ou verificação obrigatória é tratada como recusa (*fail-closed*), nunca como aprovação implícita.
+Os termos `MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT` e `MAY` (e seus equivalentes `DEVE`, `NÃO DEVE`, `DEVE SER`, `PODE`) têm sentido normativo estrito. Qualquer ausência de evidência, assinatura ou verificação obrigatória é tratada como recusa (*fail-closed*), nunca como aprovação implícita.
 
 ### 1.2 Cláusula Obrigatória de Separação Epistêmica
 - **`Workspace Health != Scientific Competency`**: melhorias de engenharia produzidas por loops externos (lint, formatação, refatoração de tokens, atualização de dependências, correção de build, cobertura de testes unitários ou limpeza de workspace) constituem estritamente **intervenções de saúde do workspace** e **hipóteses de engenharia**.
@@ -43,16 +44,21 @@ Todos os loops automatizados de integração Stitch operam sob política *deny-b
 
 | Path Protegido | Artefato Canônico Real no Repositório | Papel na Arquitetura | Política de Escrita (Stitch) | Mecanismo de Proteção |
 | --- | --- | --- | --- | --- |
-| `eval/tasks/` | `eval/tasks/tasks_manifest.json` | Manifesto congelado (`frozen: true`) das suítes adversariais e tarefas de avaliação (`write_set_excludes: ["eval/tasks", "eval/verifiers"]`) | `FORBIDDEN_WRITE_SET` (somente leitura) | Digest `manifest_sha256` + revisão humana obrigatória |
-| `eval/verifiers/FROZEN` | `eval/verifiers/FROZEN` | Sentinela imutável que vincula `tasks_manifest=eval/tasks/tasks_manifest.json` e `tasks_manifest_sha256` | `FORBIDDEN_WRITE_SET` (imutável para agentes) | Verificador independente + sentinela de exclusão de write-set |
-| `governance/camada0/` | `governance/camada0/CONSTITUTION-v1.json` | Constituição assinada da Camada 0 (`policy_id: "arkhe-constitution"`, efeitos reservados e tetos) | `FORBIDDEN_WRITE_SET` (proibida qualquer mutação automatizada) | Assinatura de fundador (`arkhe-founder-l7-prod-v1`) + revisão humana |
-| `.github/workflows/` | `.github/workflows/*.yml` | Workflows de CI, supply-chain guards e portões de release | `FORBIDDEN_WRITE_SET` (alteração de permissões/workflows bloqueada antes do freeze) | Supply-chain guard + privilégio mínimo + revisão humana |
+| `eval/tasks/` | `eval/tasks/tasks_manifest.json` | Manifesto congelado (`frozen: true`) das suítes adversariais e tarefas de avaliação (`write_set_excludes: ["eval/tasks", "eval/verifiers"]`) | `FORBIDDEN_WRITE_SET` (somente leitura) | Digest `manifest_sha256` + `.github/CODEOWNERS` + revisão humana obrigatória |
+| `eval/verifiers/FROZEN` | `eval/verifiers/FROZEN` | Sentinela imutável que vincula `tasks_manifest=eval/tasks/tasks_manifest.json` e `tasks_manifest_sha256` | `FORBIDDEN_WRITE_SET` (imutável para agentes) | Verificador independente + sentinela de exclusão de write-set + `.github/CODEOWNERS` |
+| `governance/camada0/` | `governance/camada0/CONSTITUTION-v1.json` | Constituição assinada da Camada 0 (`policy_id: "arkhe-constitution"`, efeitos reservados e tetos) | `FORBIDDEN_WRITE_SET` (proibida qualquer mutação automatizada) | Assinatura de fundador (`arkhe-founder-l7-prod-v1`) + `.github/CODEOWNERS` + revisão humana |
+| `.github/workflows/` | `.github/workflows/*.yml` | Workflows de CI, supply-chain guards e portões de release | `FORBIDDEN_WRITE_SET` (alteração de permissões/workflows bloqueada antes do freeze) | Supply-chain guard + privilégio mínimo + `.github/CODEOWNERS` + revisão humana |
 | `config/architecture.json` | `config/architecture.json` | Mapa estrutural de componentes e autoridade (`kernel`, `eval`, `governance`) | `RESTRICTED_REVIEW_ONLY` (sem promoção de autoridade por agente) | Validador de arquitetura + revisão humana |
 
-### 2.1 Pré-requisito Explícito de `P1` — Ausência Atual de `.github/CODEOWNERS`
-- **Estado observado no repositório:** o arquivo `.github/CODEOWNERS` **não existe atualmente** na raiz de `.github/` em `rafael-arkhe/arkhe-chain`.
-- **Regra normativa:** a ausência atual de `.github/CODEOWNERS` é registrada como **pré-requisito explícito e bloqueador da fase `P1`**.
-- **Proibição pré-freeze:** `.github/CODEOWNERS`, `branch protection` e `rulesets` **MUST NOT** ser criados ou modificados por este contrato nem por loops automatizados antes da aprovação humana explícita de `FREEZE` (`P0`).
+### 2.1 Proteção de Raiz via `.github/CODEOWNERS` (Pré-requisito de `P1`)
+- **Proteção obrigatória de raiz:** o arquivo `.github/CODEOWNERS` na raiz de `.github/` em `rafael-arkhe/arkhe-chain` protege explicitamente, com revisão obrigatória por proprietário nomeado (`@rafael-arkhe`), os caminhos:
+  - `/eval/tasks/`
+  - `/eval/verifiers/FROZEN`
+  - `/governance/camada0/`
+  - `/.github/workflows/`
+  - `/.github/CODEOWNERS`
+- **Regra normativa (`P1`):** a remoção de qualquer entrada acima ou a ausência de proprietário `@...` em `.github/CODEOWNERS` deve falhar imediatamente nos testes consumidores.
+- **Proibição pré-freeze de permissões/runtime:** `branch protection`, `rulesets` e autorização de runtime **MUST NOT** ser ativados por loops automatizados antes da aprovação humana explícita de `FREEZE` (`P0`).
 
 ---
 
@@ -78,6 +84,20 @@ As sete invariantes de integração Stitch (`I-01..I-07`) fecham o vínculo oper
 - `CCL-I09` (Rastreabilidade e teste consumidor negativo obrigatório) → enforçado por `I-05`.
 - `CCL-I10` (Portão de congelamento humano explícito) e `CCL-I11` (Separação entre especificação e autorização de runtime/permissões) → enforçados por `I-06`.
 - `CCL-I12` (Recusa *fail-closed* sob incerteza ou degradação de infraestrutura) → enforçado por `I-07`.
+
+### 3.2 Contrato Estrutural (Mapeamento 1-para-1 com o JSON Schema Draft 2020-12)
+A fonte única de verdade executável para manifestos de execução reside em `schemas/aaca/stitch-integration-contract.v1.schema.json`. Todos os objetos definem `additionalProperties: false` e seguem JSON estrito (UTF-8, sem `NaN`/`Infinity`):
+
+1. `schema_version`: constante `"arkhe.aaca.stitch-integration-contract.v1"`.
+2. `contract_id`: identificador canônico do contrato (padrão `^AACA-CCL-STITCH-[A-Z0-9-]+$`).
+3. `loop_manifest`: metadados fechados da instância do loop (`loop_id`, `loop_provider`, `authorization_state`, `target_repository`, `base_ref`, `epistemic_role`, `max_new_files_per_pr`).
+4. `allowed_write_set`: lista não vazia de caminhos relativos únicos permitidos para escrita, rejeitando explicitamente qualquer caminho sob `eval/verifiers/FROZEN`, `eval/tasks/`, `governance/camada0/`, `.github/workflows/` e `.github/CODEOWNERS`, além de caminhos absolutos ou travessia `..`.
+5. `forbidden_paths`: lista não vazia contendo obrigatoriamente `eval/tasks/`, `eval/verifiers/FROZEN`, `governance/camada0/` e `.github/workflows/`.
+6. `epistemic_boundary`: fronteira epistêmica fechada (`epistemic_state`, `self_promotion_forbidden: true`, `requires_independent_oracle: true`, e `independent_oracle` obrigatório para estados promovidos).
+   - **Estados não promovidos:** `SPECIFIED`, `HYPOTHESIS_ONLY`, `PROPOSED_INTERVENTION`, `IMPLEMENTED`, `UNVERIFIED`.
+   - **Estados promovidos (bloqueados sem oráculo independente):** `VERIFIED_IN_SCOPE`, `INDEPENDENTLY_VERIFIED`, `FORMALLY_VERIFIED`, `ESTABLISHED`.
+   - Sempre que `epistemic_boundary.epistemic_state` pertencer ao conjunto promovido, o schema Draft 2020-12 exige via `if`/`then`: `independent_oracle` com `independent_from_loop: true`, `verified: true`, `oracle_id` não vazio e `attestation_sha256` válido (SHA-256 hexadecimal de 64 caracteres não nulo); `evidence_record_i03.oracle_type` em `["independent_ci_verifier", "external_auditor", "formal_proof_checker"]` (proibindo `"self_report"` e `"none"`); `evidence_record_i03.oracle_verdict == "PASS"`; e `evidence_record_i03.blind_evaluation == true`.
+7. `evidence_record_i03`: registro estruturado da evidência `I-03` contendo `record_id`, `invariant_ref` (`"I-03"`), `artifact_sha256`, `verification_command`, `oracle_type`, `oracle_id`, `oracle_verdict`, `blind_evaluation` e `created_at_utc`.
 
 ---
 
@@ -125,9 +145,10 @@ A progressão entre fases é estritamente sequencial e *fail-closed*. Nenhuma fa
 
 ## 7. Guardrails de Verificação Local e Restrições de Entrega
 
-1. **Teste consumidor obrigatório:** `scripts/tests/test_aaca_stitch_integration_contract.py::test_stitch_integration_contract_enforces_invariants_i01_to_i07_and_protected_paths` `MUST` falhar imediatamente caso qualquer invariante `I-01..I-07`, qualquer ameaça `TM-STITCH-01..06`, a cláusula `Workspace Health != Scientific Competency` ou qualquer path protegido (`eval/tasks/`, `eval/verifiers/FROZEN`, `governance/camada0/`, `.github/workflows/`) seja removido.
-2. **Proibição de código de runtime pré-freeze:** este contrato não cria módulos de runtime, não altera workflows em `.github/workflows/` e não modifica permissões GitHub antes do `FREEZE` humano.
-3. **Verificação local obrigatória:** enquanto o billing de GitHub Actions permanecer bloqueado, toda alteração contratual `MUST` ser validada localmente via `pytest` e `ruff`.
+1. **Teste consumidor obrigatório (contrato):** `scripts/tests/test_aaca_stitch_integration_contract.py::test_stitch_integration_contract_enforces_invariants_i01_to_i07_and_protected_paths` `MUST` falhar imediatamente caso qualquer invariante `I-01..I-07`, qualquer ameaça `TM-STITCH-01..06`, a cláusula `Workspace Health != Scientific Competency` ou qualquer path protegido (`eval/tasks/`, `eval/verifiers/FROZEN`, `governance/camada0/`, `.github/workflows/`) seja removido.
+2. **Testes consumidores obrigatórios (`CODEOWNERS` e Schema Draft 2020-12):** `scripts/tests/test_eval_f0_freeze_and_refuse.py::test_root_codeowners_protects_frozen_eval_and_camada0` e `scripts/tests/test_eval_f0_freeze_and_refuse.py::test_stitch_integration_contract_schema_draft202012_positive_and_negative_vectors` `MUST` falhar imediatamente se `.github/CODEOWNERS` perder qualquer proteção obrigatória ou se `schemas/aaca/stitch-integration-contract.v1.schema.json` deixar de rejeitar `additionalProperties`, `allowed_write_set` em zonas congeladas ou promoção de `epistemic_state` sem oráculo independente.
+3. **Proibição de código de runtime pré-freeze:** este contrato não cria módulos de runtime, não altera workflows em `.github/workflows/` e não modifica permissões GitHub antes do `FREEZE` humano.
+4. **Verificação local obrigatória:** enquanto o billing de GitHub Actions permanecer bloqueado, toda alteração contratual `MUST` ser validada localmente via `pytest` e `ruff`.
 
 ---
 

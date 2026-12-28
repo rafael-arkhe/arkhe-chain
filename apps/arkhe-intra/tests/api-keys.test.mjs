@@ -29,12 +29,18 @@ const {
   revokeApiKey,
 } = await import('../lib/api-keys.mjs');
 const {
+  API_KEY_FILTERS_STORAGE_KEY,
   clearResettableTimer,
   DEFAULT_API_KEY_FILTERS,
+  formatApiKeyPrefixDisplay,
   inferApiKeyEnvironment,
   hasActiveApiKeyFilters,
   filterApiKeys,
+  loadApiKeyFilters,
+  parseApiKeyFilters,
   parseApiKeyFiltersFromSearchParams,
+  resolveCopyableApiKeyPrefix,
+  saveApiKeyFilters,
   scheduleResettableTimer,
   serializeApiKeyFiltersToSearchParams,
 } = await import('../lib/api-keys-client.mjs');
@@ -430,6 +436,102 @@ test('filterApiKeys filters by text query, environment, status, and hideRevoked'
   assert.deepEqual(filterApiKeys(null, DEFAULT_API_KEY_FILTERS), []);
 });
 
+test('test_api_keys_filter_storage_roundtrip', () => {
+  const backing = new Map();
+  const mockSessionStorage = {
+    getItem(key) {
+      return backing.has(key) ? backing.get(key) : null;
+    },
+    setItem(key, value) {
+      backing.set(key, String(value));
+    },
+    removeItem(key) {
+      backing.delete(key);
+    },
+  };
+
+  // Estado vazio retorna filtros padrão sem mutar DEFAULT_API_KEY_FILTERS
+  assert.deepEqual(loadApiKeyFilters(mockSessionStorage), DEFAULT_API_KEY_FILTERS);
+
+  // Roundtrip completo: salva filtros ativos e recarrega exatamente o mesmo estado
+  const activeFilters = {
+    query: 'prod-core',
+    environment: 'live',
+    status: 'rotating',
+    hideRevoked: true,
+  };
+  assert.equal(saveApiKeyFilters(activeFilters, mockSessionStorage), true);
+  assert.equal(backing.has(API_KEY_FILTERS_STORAGE_KEY), true);
+  assert.deepEqual(loadApiKeyFilters(mockSessionStorage), activeFilters);
+
+  // Voltar aos filtros padrão remove a chave do sessionStorage
+  assert.equal(saveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS }, mockSessionStorage), true);
+  assert.equal(backing.has(API_KEY_FILTERS_STORAGE_KEY), false);
+  assert.deepEqual(loadApiKeyFilters(mockSessionStorage), DEFAULT_API_KEY_FILTERS);
+
+  // Sanitização de payloads corrompidos, tipos inválidos e conflito status=revoked + hideRevoked=true
+  backing.set(API_KEY_FILTERS_STORAGE_KEY, '{json-invalido');
+  assert.deepEqual(loadApiKeyFilters(mockSessionStorage), DEFAULT_API_KEY_FILTERS);
+
+  assert.deepEqual(
+    parseApiKeyFilters({
+      query: 123,
+      environment: 'staging',
+      status: 'revoked',
+      hideRevoked: true,
+    }),
+    {
+      query: '',
+      environment: 'all',
+      status: 'revoked',
+      hideRevoked: false,
+    },
+  );
+  assert.deepEqual(parseApiKeyFilters('["array"]'), DEFAULT_API_KEY_FILTERS);
+  assert.deepEqual(parseApiKeyFilters(null), DEFAULT_API_KEY_FILTERS);
+
+  // Falha resiliente quando sessionStorage não está disponível ou lança erro (modo privado/cota)
+  assert.deepEqual(loadApiKeyFilters(null), DEFAULT_API_KEY_FILTERS);
+  assert.equal(saveApiKeyFilters(activeFilters, null), false);
+
+  const throwingStorage = {
+    getItem() {
+      throw new Error('SecurityError');
+    },
+    setItem() {
+      throw new Error('QuotaExceededError');
+    },
+    removeItem() {
+      throw new Error('SecurityError');
+    },
+  };
+  assert.deepEqual(loadApiKeyFilters(throwingStorage), DEFAULT_API_KEY_FILTERS);
+  assert.equal(saveApiKeyFilters(activeFilters, throwingStorage), false);
+
+  // Contrato no consumidor components/api-keys-tab.tsx: substitui inicialização fixa e persiste via sessionStorage
+  const tabSource = readFileSync(join(cwd, 'components/api-keys-tab.tsx'), 'utf8');
+  assert.match(
+    tabSource,
+    /import\s*\{[^}]*\bloadApiKeyFilters\b[^}]*\bsaveApiKeyFilters\b[^}]*\}\s*from\s*['"]@\/lib\/api-keys-client\.mjs['"]/,
+    'api-keys-tab.tsx deve importar loadApiKeyFilters e saveApiKeyFilters de @/lib/api-keys-client.mjs',
+  );
+  assert.match(
+    tabSource,
+    /useState<ApiKeyFilterState>\(\(\)\s*=>\s*\{[\s\S]*?\bloadApiKeyFilters\(\)[\s\S]*?\}\)/,
+    'api-keys-tab.tsx deve inicializar filters com fallback via loadApiKeyFilters()',
+  );
+  assert.doesNotMatch(
+    tabSource,
+    /useState<ApiKeyFilterState>\(\{\s*\.\.\.DEFAULT_API_KEY_FILTERS\s*\}\)/,
+    'api-keys-tab.tsx não deve manter inicialização fixa com DEFAULT_API_KEY_FILTERS',
+  );
+  assert.match(
+    tabSource,
+    /useEffect\(\(\)\s*=>\s*\{\s*saveApiKeyFilters\(filters\);\s*\},\s*\[filters\]\)/,
+    'api-keys-tab.tsx deve persistir alterações de filters via saveApiKeyFilters(filters)',
+  );
+});
+
 test('scheduleResettableTimer cancels prior pending timers on re-click and clears on unmount', () => {
   let nextHandle = 0;
   const scheduled = new Map();
@@ -610,6 +712,54 @@ test('api_keys_tab_clears_error_on_copy_success_and_cleans_up_copy_timers', asyn
     curlHandlerMatch[0],
     /await\s+curlCopy\.copy\(buildVerifyCurlSnippet\(reveal\.secret,\s*reveal\.seat\)\);/,
     'handleCopyCurl deve delegar para curlCopy.copy(buildVerifyCurlSnippet(...))',
+  );
+
+  // 3. Contrato fail-closed do prefixo copiável (O(1), nunca aceita segredo completo)
+  assert.equal(resolveCopyableApiKeyPrefix('ark_live_a1b2'), 'ark_live_a1b2');
+  assert.equal(resolveCopyableApiKeyPrefix('  ark_test_c3d4  '), 'ark_test_c3d4');
+  assert.equal(formatApiKeyPrefixDisplay('ark_live_a1b2'), 'ark_live_a1b2...');
+  assert.equal(
+    resolveCopyableApiKeyPrefix(`ark_live_${'a'.repeat(48)}`),
+    null,
+    'resolveCopyableApiKeyPrefix deve rejeitar segredo completo em modo fail-closed',
+  );
+  assert.equal(
+    formatApiKeyPrefixDisplay(`ark_live_${'a'.repeat(48)}`),
+    '—',
+    'formatApiKeyPrefixDisplay nunca deve exibir segredo completo',
+  );
+  assert.equal(resolveCopyableApiKeyPrefix(''), null);
+  assert.equal(resolveCopyableApiKeyPrefix('   '), null);
+  assert.equal(resolveCopyableApiKeyPrefix('ark live invalid'), null);
+  assert.equal(resolveCopyableApiKeyPrefix(null), null);
+  assert.equal(resolveCopyableApiKeyPrefix(undefined), null);
+  assert.equal(formatApiKeyPrefixDisplay(null), '—');
+
+  // 4. Célula de prefixo na tabela usa CopyButton acessível (aria-live="polite") exclusivamente com prefixo validado
+  assert.match(
+    tabSource,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    'api-keys-tab.tsx deve importar CopyButton de @/components/ui',
+  );
+  assert.match(
+    tabSource,
+    /import\s*\{[^}]*\bformatApiKeyPrefixDisplay\b[^}]*\bresolveCopyableApiKeyPrefix\b[^}]*\}\s*from\s*['"]@\/lib\/api-keys-client\.mjs['"]/,
+    'api-keys-tab.tsx deve importar formatApiKeyPrefixDisplay e resolveCopyableApiKeyPrefix de @/lib/api-keys-client.mjs',
+  );
+  assert.doesNotMatch(
+    tabSource,
+    /<td className="api-key-col-mono">\{item\.keyPrefix\}\.\.\.<\/td>/,
+    'api-keys-tab.tsx deve remover a célula estática de item.keyPrefix sem CopyButton',
+  );
+  assert.match(
+    tabSource,
+    /const\s+copyablePrefix\s*=\s*resolveCopyableApiKeyPrefix\(item\.keyPrefix\);/,
+    'api-keys-tab.tsx deve validar item.keyPrefix via resolveCopyableApiKeyPrefix antes de montar CopyButton',
+  );
+  assert.match(
+    tabSource,
+    /<CopyButton[\s\S]*?value=\{copyablePrefix\}[\s\S]*?ariaLabel=\{`Copiar prefixo \$\{copyablePrefix\}`\}[\s\S]*?copiedAnnouncement=\{`Prefixo \$\{copyablePrefix\} copiado para a área de transferência\.`\}[\s\S]*?failedAnnouncement="Não foi possível copiar o prefixo da chave de API\."[\s\S]*?onCopySuccess=\{\(\)\s*=>\s*setError\(''\)\}[\s\S]*?onCopyError=\{[\s\S]*?setError\(/,
+    'api-keys-tab.tsx deve montar CopyButton para copyablePrefix com feedback acessível e propagação fail-closed de erro',
   );
 });
 
@@ -1118,6 +1268,36 @@ test('test_api_keys_tab_syncs_filters_with_url_search_params', () => {
     tabSource,
     /useState<ApiKeyFilterState>\(\{\s*\.\.\.DEFAULT_API_KEY_FILTERS\s*\}\)/,
     'api-keys-tab.tsx deve remover a inicialização isolada sem URL search params',
+  );
+
+  // 3b. Botão inline "Limpar filtros" dentro de .api-keys-toolbar condicionado a hasActiveApiKeyFilters(filters)
+  assert.equal(hasActiveApiKeyFilters(DEFAULT_API_KEY_FILTERS), false);
+  assert.equal(hasActiveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS, query: '   ' }), false);
+  assert.equal(hasActiveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS, query: 'prod' }), true);
+  assert.equal(hasActiveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS, environment: 'live' }), true);
+  assert.equal(hasActiveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS, status: 'active' }), true);
+  assert.equal(hasActiveApiKeyFilters({ ...DEFAULT_API_KEY_FILTERS, hideRevoked: true }), true);
+
+  const toolbarMatch = tabSource.match(
+    /<div className="api-keys-toolbar"[\s\S]*?<span className="api-keys-count"/,
+  );
+  assert.ok(toolbarMatch, '.api-keys-toolbar deve existir em components/api-keys-tab.tsx');
+  assert.match(
+    toolbarMatch[0],
+    /hasActiveApiKeyFilters\(filters\)\s*\?[\s\S]*?<button[\s\S]*?onClick=\{clearFilters\}[\s\S]*?>\s*Limpar filtros\s*<\/button>/,
+    '.api-keys-toolbar deve renderizar botão inline "Limpar filtros" condicionado a hasActiveApiKeyFilters(filters) usando clearFilters',
+  );
+  assert.match(
+    tabSource,
+    /<Empty title="Nenhuma chave corresponde aos filtros">[\s\S]*?onClick=\{clearFilters\}[\s\S]*?Limpar filtros[\s\S]*?<\/Empty>/,
+    'api-keys-tab.tsx deve reutilizar o handler unificado clearFilters no estado <Empty> sem duplicação inline',
+  );
+  const clearFilterButtonMatches =
+    tabSource.match(/<button\b[^>]*\bonClick=\{clearFilters\}[^>]*>\s*Limpar filtros\s*<\/button>/g) ?? [];
+  assert.equal(
+    clearFilterButtonMatches.length,
+    2,
+    'api-keys-tab.tsx deve unificar o handler clearFilters no botão inline da toolbar e no estado vazio <Empty>',
   );
 
   // 4. Limpeza de parâmetros na troca de aba em app/credenciais/page.tsx

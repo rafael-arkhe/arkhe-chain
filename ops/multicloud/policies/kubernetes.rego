@@ -4,7 +4,7 @@ import rego.v1
 
 # Políticas declarativas OPA/Rego (Conftest) para manifestos Kubernetes e templates Helm renderizados.
 # Cobrem execução não-root (runAsNonRoot), filesystem raiz somente leitura (readOnlyRootFilesystem),
-# redução de privilégios e pinagem imutável de imagens por digest @sha256:.
+# redução de privilégios, perfil seccomp (seccompProfile) e pinagem imutável de imagens por digest @sha256:.
 
 workload_kinds := {
 	"Deployment",
@@ -155,6 +155,20 @@ deny contains msg if {
 
 # --- 5. Endurecimento de CRDs CloudNativePG (Cluster e Pooler) ---
 
+allowed_cnpg_s3_encryptions := {"AES256", "aws:kms"}
+
+cnpg_s3_wal_encrypted(barman) if {
+	wal := object.get(barman, "wal", {})
+	is_object(wal)
+	object.get(wal, "encryption", "") in allowed_cnpg_s3_encryptions
+}
+
+cnpg_s3_data_encrypted(barman) if {
+	data_cfg := object.get(barman, "data", {})
+	is_object(data_cfg)
+	object.get(data_cfg, "encryption", "") in allowed_cnpg_s3_encryptions
+}
+
 deny contains msg if {
 	is_cnpg_cluster
 	img := object.get(object.get(input, "spec", {}), "imageName", "")
@@ -163,8 +177,99 @@ deny contains msg if {
 }
 
 deny contains msg if {
+	is_cnpg_cluster
+	barman := object.get(object.get(object.get(input, "spec", {}), "backup", {}), "barmanObjectStore", {})
+	is_object(barman)
+	dest := object.get(barman, "destinationPath", "")
+	is_string(dest)
+	startswith(dest, "s3://")
+	not cnpg_s3_wal_encrypted(barman)
+	msg := sprintf("Cluster/%s com destino S3 (%q) deve definir spec.backup.barmanObjectStore.wal.encryption em AES256 ou aws:kms", [input.metadata.name, dest])
+}
+
+deny contains msg if {
+	is_cnpg_cluster
+	barman := object.get(object.get(object.get(input, "spec", {}), "backup", {}), "barmanObjectStore", {})
+	is_object(barman)
+	dest := object.get(barman, "destinationPath", "")
+	is_string(dest)
+	startswith(dest, "s3://")
+	not cnpg_s3_data_encrypted(barman)
+	msg := sprintf("Cluster/%s com destino S3 (%q) deve definir spec.backup.barmanObjectStore.data.encryption em AES256 ou aws:kms", [input.metadata.name, dest])
+}
+
+deny contains msg if {
 	is_cnpg_pooler
 	containers := object.get(object.get(object.get(object.get(input, "spec", {}), "template", {}), "spec", {}), "containers", [])
 	count(containers) == 0
 	msg := sprintf("Pooler/%s deve declarar spec.template.spec.containers com securityContext endurecido", [input.metadata.name])
+}
+
+# --- 6. Limite explícito de tamanho em volumes emptyDir (emptyDir.sizeLimit) ---
+
+valid_k8s_size_limit(limit) if {
+	is_string(limit)
+	regex.match("^[1-9][0-9]*(Ki|Mi|Gi|Ti|k|M|G|T)?$", limit)
+}
+
+empty_dir_has_valid_size_limit(empty_dir) if {
+	is_object(empty_dir)
+	limit := object.get(empty_dir, "sizeLimit", "")
+	valid_k8s_size_limit(limit)
+}
+
+deny contains msg if {
+	is_workload
+	some spec in pod_specs
+	some vol in object.get(spec, "volumes", [])
+	"emptyDir" in object.keys(vol)
+	not empty_dir_has_valid_size_limit(vol.emptyDir)
+	msg := sprintf("%s/%s volume %q com emptyDir deve definir emptyDir.sizeLimit válido (ex.: 128Mi)", [input.kind, input.metadata.name, object.get(vol, "name", "<sem-nome>")])
+}
+
+# --- 7. Perfil Seccomp obrigatório (seccompProfile: RuntimeDefault ou Localhost) ---
+
+allowed_seccomp_types := {"RuntimeDefault", "Localhost"}
+
+container_has_valid_seccomp_profile(container, spec) if {
+	container_type := object.get(object.get(object.get(container, "securityContext", {}), "seccompProfile", {}), "type", "")
+	container_type in allowed_seccomp_types
+}
+
+container_has_valid_seccomp_profile(container, spec) if {
+	pod_type := object.get(object.get(object.get(spec, "securityContext", {}), "seccompProfile", {}), "type", "")
+	pod_type in allowed_seccomp_types
+	container_type := object.get(object.get(object.get(container, "securityContext", {}), "seccompProfile", {}), "type", "")
+	container_type == ""
+}
+
+deny contains msg if {
+	is_workload
+	some entry in container_with_pod_spec
+	not container_has_valid_seccomp_profile(entry.container, entry.pod_spec)
+	msg := sprintf("%s/%s container %q deve definir securityContext.seccompProfile.type como RuntimeDefault ou Localhost", [input.kind, input.metadata.name, entry.container.name])
+}
+
+# --- 8. Janela de estabilização de scaleDown em HorizontalPodAutoscaler ---
+
+is_hpa if {
+	input.kind == "HorizontalPodAutoscaler"
+}
+
+hpa_has_valid_scaledown_stabilization(spec) if {
+	is_object(spec)
+	behavior := object.get(spec, "behavior", {})
+	is_object(behavior)
+	scale_down := object.get(behavior, "scaleDown", {})
+	is_object(scale_down)
+	window := object.get(scale_down, "stabilizationWindowSeconds", -1)
+	is_number(window)
+	window >= 60
+	floor(window) == window
+}
+
+deny contains msg if {
+	is_hpa
+	not hpa_has_valid_scaledown_stabilization(object.get(input, "spec", {}))
+	msg := sprintf("HorizontalPodAutoscaler/%s deve definir spec.behavior.scaleDown.stabilizationWindowSeconds >= 60 para evitar flapping de scale-down", [object.get(object.get(input, "metadata", {}), "name", "<sem-nome>")])
 }

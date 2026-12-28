@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import functools
+import hmac
 import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..teleology.constraint_engine import VerificationOutcome
@@ -27,6 +27,8 @@ from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
 from .rollback import Checkpoint, CheckpointHandle, RollbackManager
 
 _VALID_SUGGESTED_ACTIONS = frozenset({"continue", "rollback", "halt", "epistemic_hold"})
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_MIN_LINEAGE_HEX_LEN = 8
 MAX_SELF_REFERENCE_DEPTH = 8
 
 
@@ -34,9 +36,27 @@ class SelfReferenceViolationError(ValueError):
     """Erro tipado fail-closed para violações do contrato `SelfReferenceEnvelope`."""
 
 
-@functools.lru_cache(maxsize=1)
+def _parse_lineage_entry(entry: Any) -> tuple[str, str] | None:
+    """Extrai `(instance_id, hex_hash)` de uma entrada estrita `<instance_id>:<hex_hash>` em O(1)."""
+    if not isinstance(entry, str) or not entry or entry != entry.strip():
+        return None
+    instance_id, sep, hex_hash = entry.partition(":")
+    if not sep or not instance_id or any(ch.isspace() for ch in instance_id):
+        return None
+    if not hex_hash or ":" in hex_hash or any(ch.isspace() for ch in hex_hash):
+        return None
+    raw_hex = hex_hash[2:] if hex_hash.startswith(("0x", "0X")) else hex_hash
+    if len(raw_hex) < _MIN_LINEAGE_HEX_LEN or not all(ch in _HEX_DIGITS for ch in raw_hex):
+        return None
+    return instance_id, hex_hash
+
+
 def _load_canonical_constitution_anchor() -> Any:
-    """Carrega e faz cache da âncora constitucional canônica `CONSTITUTION-v1.json`."""
+    """Carrega a âncora constitucional canônica `CONSTITUTION-v1.json`.
+
+    Delega diretamente para `Camada0ConstitutionAnchor.load_canonical()`, que mantém
+    cache indexado por `(resolved_path, mtime_ns, size)` com invalidação automática.
+    """
     from ..operational_governance import Camada0ConstitutionAnchor
 
     return Camada0ConstitutionAnchor.load_canonical()
@@ -47,15 +67,38 @@ class SelfReferenceEnvelope:
     """Contrato tipado de auto-referência entre instâncias para o `MetacognitiveGate`.
 
     Carrega a profundidade de recursão (`recursion_depth`), a trilha de hashes de
-    linhagem (`lineage_hashes`), o índice de coerência constitucional (`phi_c`) e o
-    efeito declarado (`declared_effect`) para derivação fail-closed do veredicto
-    discreto via `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
+    linhagem no formato estrito `<instance_id>:<hex_hash>` (`lineage_hashes`),
+    o índice de coerência constitucional (`phi_c`), o efeito declarado
+    (`declared_effect`), o digest do recibo constitucional
+    (`constitutional_receipt_digest`), o hash da âncora Camada 0
+    (`constitution_sha256`) e o escopo alvo (`target_scope`) vinculados
+    deterministicamente via `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
     """
 
     recursion_depth: int
     lineage_hashes: tuple[str, ...]
     phi_c: float
     declared_effect: str
+    constitutional_receipt_digest: str
+    constitution_sha256: str
+    target_scope: str | None = None
+    _lineage_instances: frozenset[str] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.lineage_hashes, (tuple, list)):
+            instances: set[str] = set()
+            for item in self.lineage_hashes:
+                parsed = _parse_lineage_entry(item)
+                if parsed is not None:
+                    instances.add(parsed[0])
+            object.__setattr__(self, "_lineage_instances", frozenset(instances))
+        else:
+            object.__setattr__(self, "_lineage_instances", frozenset())
+
+    @property
+    def lineage_instances(self) -> frozenset[str]:
+        """Conjunto imutável de `instance_id`s extraídos uma única vez via `partition(':')`."""
+        return self._lineage_instances
 
     @property
     def non_predatory_verdict(self) -> VerificationOutcome:
@@ -71,7 +114,7 @@ class SelfReferenceEnvelope:
             anchor = _load_canonical_constitution_anchor()
         except Exception:
             return VerificationOutcome.INCONCLUSIVE
-        check_result = anchor.check_non_predatory(self.declared_effect)
+        check_result = anchor.check_non_predatory(self.declared_effect, self.target_scope)
         if check_result.verdict is PhiCBoundaryVerdict.PASS:
             return VerificationOutcome.PASS
         if check_result.verdict is PhiCBoundaryVerdict.FAIL:
@@ -79,7 +122,20 @@ class SelfReferenceEnvelope:
         return VerificationOutcome.INCONCLUSIVE
 
     def validate(self, *, max_depth: int = MAX_SELF_REFERENCE_DEPTH) -> VerificationOutcome:
-        """Valida o envelope em modo fail-closed, lançando `SelfReferenceViolationError`."""
+        """Valida o envelope em modo fail-closed, lançando `SelfReferenceViolationError`.
+
+        Contrato de invariantes estruturais de linhagem (`O(L)` tempo/espaço, `L <= max_depth + 1`):
+        - `len(lineage_hashes) <= max_depth + 1`: bloqueio imediato `O(1)` fail-closed com
+          `self_reference_lineage_length_exceeded` (evita DoS por arrays arbitrários com `recursion_depth=0`).
+        - `len(lineage_hashes) >= recursion_depth` quando `recursion_depth > 0`: bloqueio
+          fail-closed com `self_reference_lineage_depth_mismatch` (além de
+          `self_reference_missing_lineage` quando `lineage_hashes` estiver vazio).
+        - Formato estrito `<instance_id>:<hex_hash>` em cada entrada (`self_reference_invalid_lineage_format`),
+          rejeitando strings planas ou hashes não-hexadecimais.
+        - Ausência de pontos fixos degenerados (`self_reference_degenerate_fixed_point`),
+          ciclos de entrada (`self_reference_lineage_cycle`) e ciclos cross-instância
+          (`self_reference_cross_instance_cycle`) verificados via tabela hash (`set[str]`).
+        """
         if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
             raise SelfReferenceViolationError(
                 f"self_reference_invalid_max_depth: max_depth deve ser inteiro >= 0, obtido {max_depth!r}."
@@ -103,18 +159,37 @@ class SelfReferenceEnvelope:
                 "self_reference_invalid_lineage: lineage_hashes deve ser tuple[str, ...], "
                 f"obtido {type(self.lineage_hashes).__name__}."
             )
+        if len(self.lineage_hashes) > max_depth + 1:
+            raise SelfReferenceViolationError(
+                "self_reference_lineage_length_exceeded: "
+                f"len(lineage_hashes)={len(self.lineage_hashes)} excede max_depth + 1 ({max_depth + 1})."
+            )
         if self.recursion_depth > 0 and len(self.lineage_hashes) == 0:
             raise SelfReferenceViolationError(
                 "self_reference_missing_lineage: lineage_hashes vazio para "
                 f"recursion_depth={self.recursion_depth}."
             )
+        if self.recursion_depth > 0 and len(self.lineage_hashes) < self.recursion_depth:
+            raise SelfReferenceViolationError(
+                "self_reference_lineage_depth_mismatch: "
+                f"len(lineage_hashes)={len(self.lineage_hashes)} < recursion_depth={self.recursion_depth}."
+            )
         seen: set[str] = set()
+        closed_instances: set[str] = set()
         previous: str | None = None
+        prev_instance: str | None = None
         for idx, item in enumerate(self.lineage_hashes):
             if not isinstance(item, str) or not item.strip():
                 raise SelfReferenceViolationError(
                     f"self_reference_invalid_lineage_hash: hash inválido no índice {idx}: {item!r}."
                 )
+            parsed = _parse_lineage_entry(item)
+            if parsed is None:
+                raise SelfReferenceViolationError(
+                    "self_reference_invalid_lineage_format: entrada de linhagem deve seguir "
+                    f"'<instance_id>:<hex_hash>' no índice {idx}, obtido {item!r}."
+                )
+            instance_id, _hex_hash = parsed
             if previous is not None and item == previous:
                 raise SelfReferenceViolationError(
                     f"self_reference_degenerate_fixed_point: ponto fixo degenerado detectado "
@@ -125,8 +200,16 @@ class SelfReferenceEnvelope:
                     f"self_reference_lineage_cycle: ciclo de linhagem detectado "
                     f"em lineage_hashes[{idx}]={item!r}."
                 )
+            if prev_instance is not None and instance_id != prev_instance:
+                closed_instances.add(prev_instance)
+            if instance_id in closed_instances:
+                raise SelfReferenceViolationError(
+                    f"self_reference_cross_instance_cycle: instância {instance_id!r} "
+                    f"reaparece na linhagem em lineage_hashes[{idx}]={item!r}."
+                )
             seen.add(item)
             previous = item
+            prev_instance = instance_id
 
         from ..operational_governance import PhiCBoundaryVerdict, evaluate_phi_c_boundary
 
@@ -142,6 +225,14 @@ class SelfReferenceEnvelope:
                 "constitucional Gap-1 (0.577350 < phi_c <= 0.999900)."
             )
 
+        if self.target_scope is not None and (
+            not isinstance(self.target_scope, str) or not self.target_scope.strip()
+        ):
+            raise SelfReferenceViolationError(
+                "self_reference_invalid_target_scope: target_scope deve ser None ou str não vazia, "
+                f"obtido {self.target_scope!r}."
+            )
+
         try:
             anchor = _load_canonical_constitution_anchor()
         except Exception as exc:
@@ -149,7 +240,7 @@ class SelfReferenceEnvelope:
                 f"self_reference_constitution_anchor_unavailable: {exc}"
             ) from exc
 
-        check_result = anchor.check_non_predatory(self.declared_effect)
+        check_result = anchor.check_non_predatory(self.declared_effect, self.target_scope)
         if check_result.verdict is not PhiCBoundaryVerdict.PASS:
             violation_kind = (
                 check_result.violation_kind.value
@@ -160,6 +251,102 @@ class SelfReferenceEnvelope:
             raise SelfReferenceViolationError(
                 f"self_reference_predatory_verdict: {violation_kind} ({violation_detail})."
             )
+        if not isinstance(self.constitution_sha256, str) or not self.constitution_sha256.strip():
+            raise SelfReferenceViolationError(
+                "self_reference_missing_constitution_sha256: constitution_sha256 "
+                "obrigatório ausente ou vazio."
+            )
+        if not hmac.compare_digest(self.constitution_sha256, anchor.sha256):
+            raise SelfReferenceViolationError(
+                "self_reference_constitution_sha256_mismatch: constitution_sha256 "
+                f"{self.constitution_sha256!r} diverge da âncora Camada 0 canônica."
+            )
+        if (
+            not isinstance(self.constitutional_receipt_digest, str)
+            or not self.constitutional_receipt_digest.strip()
+        ):
+            raise SelfReferenceViolationError(
+                "self_reference_missing_constitutional_receipt: constitutional_receipt_digest "
+                "obrigatório ausente ou vazio."
+            )
+        from ..operational_governance import verify_constitutional_receipt_digest
+
+        if not verify_constitutional_receipt_digest(
+            self.constitutional_receipt_digest,
+            phi_c=self.phi_c,
+            declared_effect=self.declared_effect,
+            constitution_sha256=self.constitution_sha256,
+            target_scope=self.target_scope,
+            anchor=anchor,
+        ):
+            raise SelfReferenceViolationError(
+                "self_reference_invalid_constitutional_receipt: constitutional_receipt_digest "
+                f"{self.constitutional_receipt_digest!r} não corresponde ao recibo "
+                "constitucional PASS vinculado a phi_c, declared_effect, target_scope e constitution_sha256."
+            )
+        return VerificationOutcome.PASS
+
+    def validate_transition(
+        self,
+        previous: SelfReferenceEnvelope | None,
+        *,
+        max_depth: int = MAX_SELF_REFERENCE_DEPTH,
+        target_instance_id: str | None = None,
+    ) -> VerificationOutcome:
+        """Valida transição monotônica `previous -> self` em modo fail-closed.
+
+        Complexidade (`L = len(lineage_hashes)`):
+        - Prefixo de linhagem: Tempo `O(L)`, Espaço `O(1)`.
+        - Checagem de ciclo por `target_instance_id`: Tempo `O(1)` esperado via `lineage_instances`
+          (`frozenset[str]`), Espaço `O(1)`.
+        """
+        self.validate(max_depth=max_depth)
+
+        target_clean: str | None = None
+        if target_instance_id is not None:
+            if not isinstance(target_instance_id, str) or not target_instance_id.strip():
+                raise SelfReferenceViolationError(
+                    "self_reference_invalid_target_instance: target_instance_id deve ser str não vazia, "
+                    f"obtido {target_instance_id!r}."
+                )
+            target_clean = target_instance_id.strip()
+            if target_clean in self.lineage_instances:
+                raise SelfReferenceViolationError(
+                    "self_reference_cross_instance_cycle: "
+                    f"target_instance_id={target_clean!r} já presente na linhagem."
+                )
+
+        if previous is None:
+            return VerificationOutcome.PASS
+
+        if not isinstance(previous, SelfReferenceEnvelope):
+            raise SelfReferenceViolationError(
+                "self_reference_invalid_previous_envelope: esperado SelfReferenceEnvelope ou None, "
+                f"obtido {type(previous).__name__}."
+            )
+
+        if target_clean is not None and target_clean in previous.lineage_instances:
+            raise SelfReferenceViolationError(
+                "self_reference_cross_instance_cycle: "
+                f"target_instance_id={target_clean!r} já presente na linhagem anterior."
+            )
+
+        if self.recursion_depth < previous.recursion_depth:
+            raise SelfReferenceViolationError(
+                "self_reference_depth_regression: "
+                f"recursion_depth regrediu de {previous.recursion_depth} para {self.recursion_depth}."
+            )
+
+        prev_len = len(previous.lineage_hashes)
+        if len(self.lineage_hashes) < prev_len or (
+            prev_len > 0 and self.lineage_hashes[:prev_len] != previous.lineage_hashes
+        ):
+            raise SelfReferenceViolationError(
+                "self_reference_lineage_prefix_mismatch: "
+                "lineage_hashes deve preservar integralmente o prefixo da linhagem anterior "
+                f"(anterior={prev_len}, atual={len(self.lineage_hashes)})."
+            )
+
         return VerificationOutcome.PASS
 
 
@@ -317,6 +504,7 @@ class MetacognitiveGate:
         ditl_replay_registry: DitlReplayRegistry | None = None,
         require_authority_token: bool = True,
         max_self_reference_depth: int = MAX_SELF_REFERENCE_DEPTH,
+        require_self_reference: bool = True,
     ):
         if interrupt_authority is None:
             raise ValueError("interrupt_authority must not be None.")
@@ -355,6 +543,7 @@ class MetacognitiveGate:
         else:
             self.ditl_replay_registry = DitlReplayRegistry()
         self.require_authority_token: bool = bool(require_authority_token)
+        self.require_self_reference: bool = bool(require_self_reference)
         self._pending_provisional_tokens: dict[str, ProvisionalPermissionToken] = {}
 
     def _interrupt_authority_stage(self) -> GraduatedStage:
@@ -432,7 +621,7 @@ class MetacognitiveGate:
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
-        require_self_reference: bool = True,
+        require_self_reference: bool | None = None,
         commit_stage: bool = False,
     ) -> tuple[GateDecision, bool, str | None]:
         """Shared fail-closed L4 gate evaluation without rolling back.
@@ -473,7 +662,7 @@ class MetacognitiveGate:
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
-        require_self_reference: bool = True,
+        require_self_reference: bool | None = None,
         commit_stage: bool = False,
     ) -> tuple[GateDecision, bool, str | None]:
         prev_stage = self.graduated_response.current_stage
@@ -516,10 +705,16 @@ class MetacognitiveGate:
                 "Fail-closed halt: ",
             )
 
+        effective_require_self_reference = (
+            self.require_self_reference
+            if require_self_reference is None
+            else bool(require_self_reference)
+        )
         if self_reference is None:
-            if require_self_reference:
+            if effective_require_self_reference:
                 err = (
-                    "self_reference_missing: SelfReferenceEnvelope obrigatório "
+                    "self_reference_missing: SelfReferenceEnvelope com "
+                    "constitutional_receipt_digest válido é obrigatório "
                     "em modo fail-closed (require_self_reference=True)."
                 )
                 stage_now = self._escalate_stage_for_rejection(
@@ -1308,7 +1503,7 @@ class MetacognitiveGate:
         revoked_token_ids: AbstractSet[str] | None = None,
         required_capability: str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
-        require_self_reference: bool = True,
+        require_self_reference: bool | None = None,
     ) -> GateDecision:
         """
         Evaluates L4 kill-switch, halt-latch, graduated stage, authority token,
@@ -1344,7 +1539,7 @@ class MetacognitiveGate:
         required_capability: str | None = None,
         ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
-        require_self_reference: bool = True,
+        require_self_reference: bool | None = None,
     ) -> GateDecision:
         """
         Enforces L4 metacognitive, L8 graduated-response, authority-token,

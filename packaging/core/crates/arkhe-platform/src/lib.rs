@@ -9,7 +9,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -47,8 +47,9 @@ pub use charge_skeleton::{
     Ring6PolicyContext, Ring6Verdict, SimulatedPixAutomaticoMed2Sink, SimulatedStripeSink,
     SingleUseChargeToken, SingleUseReplayGuard, CHARGE_CANDIDATE_ACT_SCHEMA,
     CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA, CHARGE_RECEIPT_EXTERNAL_VERIFIER_SPEC_SCHEMA,
-    CHARGE_RECEIPT_V1_H5_SCHEMA, CHARGE_SINGLE_USE_SCHEMA, RING6_CANONICAL_ESCALATION_PATH,
-    V1_H5_RECONCILIATION_ROUTE, WALKING_SKELETON_AMOUNT_MINOR, WALKING_SKELETON_CURRENCY,
+    CHARGE_RECEIPT_V1_H5_SCHEMA, CHARGE_SINGLE_USE_SCHEMA, DEFAULT_MAX_SINGLE_USE_NONCES,
+    DEFAULT_MAX_V1_JOURNAL_ENTRIES, RING6_CANONICAL_ESCALATION_PATH, V1_H5_RECONCILIATION_ROUTE,
+    WALKING_SKELETON_AMOUNT_MINOR, WALKING_SKELETON_CURRENCY,
 };
 pub use cloud_auth::{
     b64url_decode, b64url_encode, sign_oidc_jwt, verify_oidc_jwt, JwkEd25519, KmsKeyRing,
@@ -93,6 +94,8 @@ pub const INVOICE_DRAFT_SCHEMA: &str = "arkhe-invoice-draft/v1";
 pub const INVOICE_ISSUED_SCHEMA: &str = "arkhe-invoice/v1";
 pub const SIGNED_SLA_WINDOW_SCHEMA: &str = "arkhe-sla-window/v1";
 pub const SIGNED_SLA_WINDOW_DOMAIN: &[u8] = b"ARKHE-SLA-WINDOW-V1\n";
+/// Limite máximo de bytes por linha em `events.jsonl` para evitar alocação ilimitada.
+pub const MAX_METER_LINE_BYTES: usize = 64 * 1024;
 
 /// Operator public key used to verify signed caller identity tokens (P-03).
 /// Separate from `X-Arkhe-Seat` (which remains strictly a metering unit).
@@ -768,6 +771,16 @@ impl MeterIndex {
         Ok(())
     }
 
+    /// Carrega entradas incrementais de `events.jsonl` a partir de `start_offset`.
+    ///
+    /// Contrato de robustez e recuperação:
+    /// - Cada linha é limitada a [`MAX_METER_LINE_BYTES`] bytes; linhas acima do limite falham
+    ///   em modo fail-closed antes de alocar ilimitadamente.
+    /// - Se a linha final em EOF não terminar com `\n` e contiver JSON incompleto/inválido
+    ///   (queda durante `writeln!`), o arquivo é truncado para o último offset íntegro com
+    ///   `set_len(valid_offset)` + `sync_data()` e um aviso estruturado é registrado.
+    /// - Corrupção em linha terminada por `\n` (intermediária ou completa) falha em modo
+    ///   fail-closed sem truncar o arquivo.
     fn load_from_offset(
         &mut self,
         path: &Path,
@@ -780,27 +793,63 @@ impl MeterIndex {
         }
         let mut reader = io::BufReader::new(file);
         let mut parsed = Vec::new();
-        let mut line = String::new();
-        let mut bytes_read: u64 = 0;
+        let mut buf = Vec::new();
+        let mut valid_offset = start_offset;
+        let mut effective_identity = identity;
         loop {
-            line.clear();
-            let n = reader.read_line(&mut line)?;
+            buf.clear();
+            let n = (&mut reader)
+                .take((MAX_METER_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut buf)?;
             if n == 0 {
                 break;
             }
-            bytes_read += n as u64;
-            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if n > MAX_METER_LINE_BYTES {
+                anyhow::bail!(
+                    "linha de events.jsonl excede o limite de {MAX_METER_LINE_BYTES} bytes (MAX_METER_LINE_BYTES)"
+                );
+            }
+            let has_newline = buf.ends_with(b"\n");
+            let mut end = buf.len();
+            while end > 0 && matches!(buf[end - 1], b'\r' | b'\n') {
+                end -= 1;
+            }
+            let trimmed = &buf[..end];
             if trimmed.is_empty() {
+                valid_offset += n as u64;
                 continue;
             }
-            let ev: MeterEvent = serde_json::from_str(trimmed)?;
-            parsed.push((ev.idempotency_key, (ev.seat, ev.receipt_id)));
+            let parse_result: anyhow::Result<MeterEvent> = std::str::from_utf8(trimmed)
+                .map_err(anyhow::Error::from)
+                .and_then(|s| serde_json::from_str::<MeterEvent>(s).map_err(anyhow::Error::from));
+            match parse_result {
+                Ok(ev) => {
+                    parsed.push((ev.idempotency_key, (ev.seat, ev.receipt_id)));
+                    valid_offset += n as u64;
+                }
+                Err(err) if !has_newline => {
+                    drop(reader);
+                    let write_file = OpenOptions::new().write(true).open(path)?;
+                    write_file.set_len(valid_offset)?;
+                    write_file.sync_data()?;
+                    effective_identity = FileIdentity::from_metadata(&write_file.metadata()?);
+                    tracing::warn!(
+                        path = %path.display(),
+                        truncated_to_offset = valid_offset,
+                        discarded_bytes = n,
+                        error = %err,
+                        "tail truncado detectado em events.jsonl; arquivo truncado para o último offset íntegro"
+                    );
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
         }
         for (k, v) in parsed {
             self.keys.entry(k).or_insert(v);
         }
-        self.offset = start_offset + bytes_read;
-        self.identity = Some(identity);
+        self.offset = valid_offset;
+        self.identity = Some(effective_identity);
         Ok(())
     }
 }
@@ -821,6 +870,8 @@ fn meter_index_for_dir(dir: &Path) -> Arc<Mutex<MeterIndex>> {
         .clone()
 }
 
+/// Registra um evento de medição em `events.jsonl` com idempotência e persistência durável
+/// (`flush()` + `sync_data()`).
 pub fn record(dir: &Path, event: &MeterEvent) -> anyhow::Result<MeterOutcome> {
     if event.schema != "arkhe-meter/v1" || event.units != 1 {
         anyhow::bail!("meter event must be one unit of arkhe-meter/v1");
@@ -847,6 +898,7 @@ pub fn record(dir: &Path, event: &MeterEvent) -> anyhow::Result<MeterOutcome> {
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
     writeln!(file, "{serialized}")?;
     file.flush()?;
+    file.sync_data()?;
     let post_meta = file.metadata()?;
     index.offset = post_meta.len();
     index.identity = Some(FileIdentity::from_metadata(&post_meta));
@@ -1858,5 +1910,84 @@ mod tests {
             "expected constant per-write latency; first_{window}={first_window:?}, last_{window}={last_window:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meter_index_recovers_truncated_tail_rejects_midfile_corruption_and_oversized_line() {
+        // 1. Recuperação de tail truncado sem '\n' (simulação de queda durante writeln!).
+        let dir = unique_temp_dir("truncated-tail");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+
+        let ev1 = event("k-tail-ok-1");
+        let valid_line = format!("{}\n", serde_json::to_string(&ev1).unwrap());
+        let partial_tail = r#"{"schema":"arkhe-meter/v1","idempotency_key":"k-crashed"#;
+        fs::write(&path, format!("{valid_line}{partial_tail}")).unwrap();
+
+        let ev2 = MeterEvent {
+            idempotency_key: "k-tail-ok-2".into(),
+            receipt_id: "99".repeat(32),
+            ..event("k-tail-ok-2")
+        };
+        assert_eq!(record(&dir, &ev2).unwrap(), MeterOutcome::Appended);
+        // Evento íntegro anterior continua indexado para replay.
+        assert_eq!(record(&dir, &ev1).unwrap(), MeterOutcome::Replay);
+
+        let all = read_events(&path).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].idempotency_key, ev1.idempotency_key);
+        assert_eq!(all[1].idempotency_key, ev2.idempotency_key);
+
+        let raw_content = fs::read_to_string(&path).unwrap();
+        assert!(!raw_content.contains("k-crashed"));
+        assert_eq!(raw_content.lines().count(), 2);
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Corrupção em linha intermediária terminada por '\n' deve falhar (fail-closed)
+        //    sem truncar o arquivo.
+        let mid_dir = unique_temp_dir("midfile-corrupt");
+        fs::create_dir_all(&mid_dir).unwrap();
+        let mid_path = mid_dir.join("events.jsonl");
+        let corrupted_content = format!(
+            "{valid_line}{{\"schema\":\"arkhe-meter/v1\",CORRUPT}}\n{}\n",
+            serde_json::to_string(&ev2).unwrap()
+        );
+        fs::write(&mid_path, &corrupted_content).unwrap();
+
+        let ev3 = MeterEvent {
+            idempotency_key: "k-mid-3".into(),
+            receipt_id: "aa".repeat(32),
+            ..event("k-mid-3")
+        };
+        assert!(record(&mid_dir, &ev3).is_err());
+        assert_eq!(fs::read_to_string(&mid_path).unwrap(), corrupted_content);
+        let _ = fs::remove_dir_all(&mid_dir);
+
+        // 3. Linha acima de MAX_METER_LINE_BYTES deve falhar em modo fail-closed
+        //    (tanto terminada por '\n' quanto em EOF sem '\n').
+        for (label, suffix) in [("oversized-nl", "\n"), ("oversized-eof", "")] {
+            let over_dir = unique_temp_dir(label);
+            fs::create_dir_all(&over_dir).unwrap();
+            let over_path = over_dir.join("events.jsonl");
+            let oversized = format!(
+                "{valid_line}{{\"pad\":\"{}\"}}{suffix}",
+                "x".repeat(MAX_METER_LINE_BYTES + 128)
+            );
+            fs::write(&over_path, &oversized).unwrap();
+
+            let err = record(&over_dir, &ev3).unwrap_err();
+            assert!(
+                err.to_string().contains("MAX_METER_LINE_BYTES")
+                    || err.to_string().contains("limite")
+                    || err.to_string().contains("exceeds"),
+                "esperava erro explícito de limite de linha para {label}, obtido: {err}"
+            );
+            // Arquivo não deve ser truncado silenciosamente quando a linha excede o limite.
+            assert_eq!(
+                fs::metadata(&over_path).unwrap().len(),
+                oversized.len() as u64
+            );
+            let _ = fs::remove_dir_all(&over_dir);
+        }
     }
 }

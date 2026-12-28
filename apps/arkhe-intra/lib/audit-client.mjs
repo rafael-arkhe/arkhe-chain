@@ -196,6 +196,29 @@ export function buildAuditQueryParams(state = {}) {
   return params;
 }
 
+function hasNonEmptyAuditFilterValue(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/**
+ * Indica em O(1) tempo e O(1) espaço se há ao menos um filtro ativo na trilha de auditoria.
+ * Considera busca imediata (`searchInput` / `search` / `q`), busca estabilizada (`debouncedSearch`),
+ * responsável (`actor`), ação (`action`) e limites de data (`from` / `to`).
+ */
+export function hasActiveAuditFilters(state = {}) {
+  if (!state || typeof state !== 'object') return false;
+  return (
+    hasNonEmptyAuditFilterValue(state.searchInput) ||
+    hasNonEmptyAuditFilterValue(state.search) ||
+    hasNonEmptyAuditFilterValue(state.q) ||
+    hasNonEmptyAuditFilterValue(state.debouncedSearch) ||
+    hasNonEmptyAuditFilterValue(state.actor) ||
+    hasNonEmptyAuditFilterValue(state.action) ||
+    hasNonEmptyAuditFilterValue(state.from) ||
+    hasNonEmptyAuditFilterValue(state.to)
+  );
+}
+
 function formatUtcIsoDate(date) {
   const year = date.getUTCFullYear();
   const month = String(date.getUTCMonth() + 1).padStart(2, '0');
@@ -239,30 +262,130 @@ export function getAuditActionTone(action) {
   return 'neutral';
 }
 
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+
+function sanitizeResourceToken(raw) {
+  if (typeof raw !== 'string') return null;
+  if (CONTROL_CHAR_RE.test(raw)) return null;
+  const token = raw.trim();
+  if (token.length === 0) return null;
+  if (token.includes('/') || token.includes('\\') || token.includes('..')) return null;
+  return token;
+}
+
+function formatShortToken(value) {
+  const token = typeof value === 'string' ? value.trim() : '';
+  if (!token) return '';
+  return token.length > 8 ? `${token.slice(0, 8)}…` : token;
+}
+
+const AUDIT_RESOURCE_FORMATTERS = new Map([
+  [
+    'development',
+    (suffix, raw) => {
+      const safeRunId = sanitizeResourceToken(suffix);
+      const preview = formatShortToken(safeRunId);
+      return {
+        href: safeRunId ? `/desenvolvimento?run=${encodeURIComponent(safeRunId)}` : '/desenvolvimento',
+        label: preview ? `Execução ${preview}` : 'Execução',
+        title: raw,
+      };
+    },
+  ],
+  [
+    'api-key',
+    (suffix, raw) => {
+      const safeKeyId = sanitizeResourceToken(suffix);
+      const preview = formatShortToken(safeKeyId);
+      return {
+        href: '/credenciais?tab=api-keys',
+        label: preview ? `Chave API ${preview}` : 'Chave API',
+        title: raw,
+      };
+    },
+  ],
+  [
+    'credential',
+    (suffix, raw) => {
+      const safeCredId = sanitizeResourceToken(suffix);
+      const preview = formatShortToken(safeCredId);
+      return {
+        href: '/credenciais',
+        label: preview ? `Credencial ${preview}` : 'Credencial',
+        title: raw,
+      };
+    },
+  ],
+  [
+    'account',
+    (suffix, raw) => {
+      const safeAccountId = sanitizeResourceToken(suffix);
+      const preview = formatShortToken(safeAccountId);
+      return {
+        href: safeAccountId ? `/equipe?tab=members&q=${encodeURIComponent(safeAccountId)}` : '/equipe?tab=members',
+        label: preview ? `Conta ${preview}` : 'Conta',
+        title: raw,
+      };
+    },
+  ],
+  [
+    'evaluation',
+    (suffix, raw) => {
+      const safeEvalId = sanitizeResourceToken(suffix);
+      const preview = formatShortToken(safeEvalId);
+      return {
+        href: '/avaliacoes',
+        label: preview ? `Avaliação ${preview}` : 'Avaliação',
+        title: raw,
+      };
+    },
+  ],
+  [
+    'audit-export',
+    (suffix, raw) => {
+      const safeExportId = sanitizeResourceToken(suffix);
+      const preview = formatShortToken(safeExportId);
+      return {
+        href: null,
+        label: preview ? `Exportação ${preview}` : 'Exportação',
+        title: raw,
+      };
+    },
+  ],
+]);
+
 export function isDocumentResourceId(documentId) {
-  return typeof documentId === 'string' && documentId.length > 0 && !documentId.includes(':');
+  return sanitizeResourceToken(documentId) !== null && !documentId.includes(':');
 }
 
 export function formatAuditResource(documentId) {
   if (typeof documentId !== 'string' || documentId.trim().length === 0) {
     return { href: null, label: '—', title: 'Sem recurso associado' };
   }
-  if (documentId.startsWith('evaluation:')) {
-    return { href: '/avaliacoes', label: `Abrir ${documentId.slice(0, 8)}…`, title: documentId };
+  const colonIdx = documentId.indexOf(':');
+  if (colonIdx !== -1) {
+    const prefix = documentId.slice(0, colonIdx);
+    const suffix = documentId.slice(colonIdx + 1);
+    const formatter = AUDIT_RESOURCE_FORMATTERS.get(prefix);
+    if (formatter) {
+      return formatter(suffix, documentId);
+    }
+    const safeRaw = sanitizeResourceToken(documentId);
+    return {
+      href: null,
+      label: safeRaw ? formatShortToken(safeRaw) : 'Recurso inválido',
+      title: documentId,
+    };
   }
-  if (documentId.startsWith('development:')) {
-    return { href: '/desenvolvimento', label: `Abrir ${documentId.slice(0, 8)}…`, title: documentId };
+  const safeId = sanitizeResourceToken(documentId);
+  if (!safeId) {
+    return { href: null, label: 'Recurso inválido', title: 'Recurso inválido' };
   }
-  if (documentId.startsWith('credential:')) {
-    return { href: '/credenciais', label: `Credencial ${documentId.slice(11, 19)}…`, title: documentId };
-  }
-  if (documentId.startsWith('account:')) {
-    return { href: '/equipe', label: `Conta ${documentId.slice(8, 16)}…`, title: documentId };
-  }
-  if (documentId.startsWith('api-key:')) {
-    return { href: '/credenciais', label: `Chave API ${documentId.slice(8, 16)}…`, title: documentId };
-  }
-  return { href: `/documentos/${documentId}`, label: `Abrir ${documentId.slice(0, 8)}…`, title: documentId };
+  return {
+    href: `/documentos/${encodeURIComponent(safeId)}`,
+    label: `Abrir ${formatShortToken(safeId)}`,
+    title: safeId,
+  };
 }
 
 export function deriveAuditFilterOptions(rows = []) {

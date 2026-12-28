@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scryptSync, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { aggregateQueryPanelStates, ApiError } from '../lib/client.ts';
 
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-roleplay-n1-'));
 
@@ -21,6 +22,8 @@ const {
   capabilityReceiptSigningStatement,
   validateCapabilityEvaluationReceipt,
   verifyReceiptChain,
+  resetRoleplayChainWatermark,
+  roleplayChainStatus,
   evaluateQueueN1Eligibility,
   getRoleplayMetrics,
   roleplayTables,
@@ -28,6 +31,7 @@ const {
   createDeterministicRoleplayN1Evaluator,
   scoreRoleplayTranscript,
 } = await import('../lib/roleplay-n1.mjs');
+const { verifySignatureCount } = await import('../lib/crypto.mjs');
 const { hash } = await import('../lib/evaluation-core.mjs');
 const { db } = await import('../lib/store.mjs');
 
@@ -891,12 +895,39 @@ test('test_roleplay_observability_metrics_and_sqlite_indexes', async () => {
   assert.ok(body.metrics.verificationFailures >= 1, 'falha de verificação/tamper anterior deve ser contabilizada');
   assert.equal(body.chain.valid, true);
 
-  // Confirma existência dos índices SQLite dedicados sem N+1
+  // Confirma existência dos índices SQLite dedicados sem N+1 e sem TEMP B-TREE no caminho quente
   const receiptIndexes = db().prepare("PRAGMA index_list('roleplay_n1_receipts')").all().map(row => row.name);
   assert.ok(receiptIndexes.includes('roleplay_n1_receipts_manifest'));
   assert.ok(receiptIndexes.includes('roleplay_n1_receipts_chain_seq'));
   assert.ok(receiptIndexes.includes('roleplay_n1_receipts_verdict_eligible'));
-  assert.ok(receiptIndexes.includes('roleplay_n1_receipts_candidate_issued'));
+  assert.equal(
+    receiptIndexes.includes('roleplay_n1_receipts_candidate_issued'),
+    false,
+    'índice legado roleplay_n1_receipts_candidate_issued deve ser removido antes de criar o índice composto',
+  );
+  assert.ok(receiptIndexes.includes('roleplay_n1_receipts_candidate_issued_seq'));
+
+  const candidatePlan = db()
+    .prepare(
+      'EXPLAIN QUERY PLAN SELECT manifest_id, value FROM roleplay_n1_receipts WHERE candidate_id=? ORDER BY issued_at DESC, chain_seq DESC LIMIT 1',
+    )
+    .all('cand-roleplay-n1')
+    .map(row => row.detail)
+    .join('\n');
+  assert.equal(
+    /\bSCAN\b/.test(candidatePlan),
+    false,
+    `consulta mais recente por candidate_id não deve executar SCAN:\n${candidatePlan}`,
+  );
+  assert.ok(
+    candidatePlan.includes('SEARCH roleplay_n1_receipts USING INDEX roleplay_n1_receipts_candidate_issued_seq'),
+    `esperava uso do índice roleplay_n1_receipts_candidate_issued_seq, obteve:\n${candidatePlan}`,
+  );
+  assert.equal(
+    candidatePlan.includes('USE TEMP B-TREE'),
+    false,
+    `consulta por candidato não deve usar TEMP B-TREE, obteve:\n${candidatePlan}`,
+  );
 
   const directMetrics = getRoleplayMetrics();
   assert.equal(directMetrics.total, body.metrics.total);
@@ -1608,3 +1639,644 @@ test('test_roleplay_tables_caches_schema_per_connection_consolidates_pragmas_and
   }
 });
 
+test('test_verify_receipt_chain_incremental_watermark_and_external_tamper_fail_closed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'arkhe-roleplay-watermark-'));
+  const dbPath = join(dir, 'roleplay-watermark.sqlite');
+  const conn = new DatabaseSync(dbPath);
+  const externalConn = new DatabaseSync(dbPath);
+  try {
+    roleplayTables(conn);
+
+    const insertManifest = (connection, manifest) => {
+      connection.prepare(
+        'INSERT OR IGNORE INTO roleplay_n1_manifests(id, scenario_id, created_at, value) VALUES(?, ?, ?, ?)',
+      ).run(manifest.manifestDigest, manifest.scenarioId, manifest.createdAt, JSON.stringify(manifest));
+    };
+
+    const insertReceipt = (connection, receipt) => {
+      connection.prepare(`
+        INSERT INTO roleplay_n1_receipts(
+          id, manifest_id, chain_seq, prev_receipt_digest, receipt_digest, chain_hash,
+          candidate_id, verdict, safety_veto, queue_eligible, issued_at, value
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        receipt.receiptId,
+        receipt.manifestDigest,
+        receipt.chainSeq,
+        receipt.prevReceiptDigest,
+        receipt.receiptDigest,
+        receipt.chainHash,
+        receipt.candidateId,
+        receipt.verdict,
+        receipt.safetyVetoTriggered ? 1 : 0,
+        receipt.queueEligible ? 1 : 0,
+        receipt.issuedAt,
+        JSON.stringify(receipt),
+      );
+    };
+
+    const { manifest: manifestA } = buildSignedScenarioManifest(generateKeyPairSync('ed25519'), {
+      scenarioId: 'n1-watermark-a',
+    });
+    const { manifest: manifestB } = buildSignedScenarioManifest(generateKeyPairSync('ed25519'), {
+      scenarioId: 'n1-watermark-b',
+    });
+    insertManifest(conn, manifestA);
+    insertManifest(conn, manifestB);
+
+    const issuerKeys = generateKeyPairSync('ed25519');
+    const r1 = buildSignedReceipt(manifestA, issuerKeys, {
+      receiptId: 'rcpt-wm-01',
+      prevReceiptDigest: GENESIS_RECEIPT_DIGEST,
+      chainSeq: 1,
+    }).receipt;
+    const r2 = buildSignedReceipt(manifestA, issuerKeys, {
+      receiptId: 'rcpt-wm-02',
+      prevReceiptDigest: r1.receiptDigest,
+      chainSeq: 2,
+    }).receipt;
+    const r3 = buildSignedReceipt(manifestA, issuerKeys, {
+      receiptId: 'rcpt-wm-03',
+      prevReceiptDigest: r2.receiptDigest,
+      chainSeq: 3,
+    }).receipt;
+
+    insertReceipt(conn, r1);
+    insertReceipt(conn, r2);
+    insertReceipt(conn, r3);
+
+    // 1. Primeira verificação (cold): executa full scan (3 recibos + 3 manifestos = 6 Ed25519)
+    const sigsBeforeCold = verifySignatureCount();
+    const cold = verifyReceiptChain(null, null, { connection: conn });
+    const sigsCold = verifySignatureCount() - sigsBeforeCold;
+    assert.equal(cold.valid, true);
+    assert.equal(cold.length, 3);
+    assert.equal(cold.headReceiptDigest, r3.receiptDigest);
+    assert.equal(cold.headChainHash, r3.chainHash);
+    assert.equal(sigsCold, 6, 'primeira verificação deve validar todos os 3 recibos e seus manifestos');
+
+    // 2. Steady-state: 0 re-verificações Ed25519 adicionais; mutar retorno não corrompe cache
+    cold.valid = false;
+    const sigsBeforeSteady = verifySignatureCount();
+    const steady1 = verifyReceiptChain(null, null, { connection: conn });
+    const steady2 = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(verifySignatureCount() - sigsBeforeSteady, 0, 'steady-state deve executar 0 re-verificações Ed25519');
+    assert.equal(steady1.valid, true);
+    assert.equal(steady1.length, 3);
+    assert.equal(steady1.headReceiptDigest, r3.receiptDigest);
+    assert.deepEqual(steady2, steady1);
+
+    // 3. Delta incremental: inserir r4 (referenciando manifestB) verifica apenas chain_seq > 3 (1 recibo + 1 manifesto = 2 Ed25519)
+    const r4 = buildSignedReceipt(manifestB, issuerKeys, {
+      receiptId: 'rcpt-wm-04',
+      prevReceiptDigest: r3.receiptDigest,
+      chainSeq: 4,
+    }).receipt;
+    insertReceipt(conn, r4);
+
+    const sigsBeforeDelta = verifySignatureCount();
+    const delta = verifyReceiptChain(null, null, { connection: conn });
+    const sigsDelta = verifySignatureCount() - sigsBeforeDelta;
+    assert.equal(delta.valid, true);
+    assert.equal(delta.length, 4);
+    assert.equal(delta.headReceiptDigest, r4.receiptDigest);
+    assert.equal(delta.headChainHash, r4.chainHash);
+    assert.equal(sigsDelta, 2, 'delta incremental deve verificar apenas o recibo novo e seu manifesto referenciado');
+
+    // Novo steady-state após delta: 0 re-verificações
+    const sigsBeforeSteadyAfterDelta = verifySignatureCount();
+    const steadyAfterDelta = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(verifySignatureCount() - sigsBeforeSteadyAfterDelta, 0);
+    assert.equal(steadyAfterDelta.length, 4);
+
+    // 4. Transação revertida (ROLLBACK) não avança nem envenena o watermark
+    const rTx = buildSignedReceipt(manifestB, issuerKeys, {
+      receiptId: 'rcpt-wm-tx',
+      prevReceiptDigest: r4.receiptDigest,
+      chainSeq: 5,
+    }).receipt;
+    conn.exec('BEGIN IMMEDIATE');
+    insertReceipt(conn, rTx);
+    const insideTx = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(insideTx.valid, true);
+    assert.equal(insideTx.length, 5);
+    conn.exec('ROLLBACK');
+
+    const sigsAfterRollback = verifySignatureCount();
+    const afterRollback = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(afterRollback.valid, true);
+    assert.equal(afterRollback.length, 4);
+    assert.equal(afterRollback.headReceiptDigest, r4.receiptDigest);
+    assert.equal(verifySignatureCount() - sigsAfterRollback, 0, 'ROLLBACK não deve envenenar o watermark de 4 recibos');
+
+    // 5. forceFull: true e resetRoleplayChainWatermark forçam varredura completa (4 * 2 = 8 Ed25519)
+    const sigsBeforeForceFull = verifySignatureCount();
+    const forced = verifyReceiptChain(null, null, { connection: conn, forceFull: true });
+    assert.equal(forced.valid, true);
+    assert.equal(forced.length, 4);
+    assert.equal(verifySignatureCount() - sigsBeforeForceFull, 8, 'forceFull: true deve re-verificar todos os recibos');
+
+    resetRoleplayChainWatermark(conn);
+    const sigsBeforeAfterReset = verifySignatureCount();
+    const afterReset = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(afterReset.valid, true);
+    assert.equal(verifySignatureCount() - sigsBeforeAfterReset, 8, 'resetRoleplayChainWatermark deve invalidar o cache da conexão');
+
+    // 6. Adulteração externa (outra conexão SQLite no mesmo arquivo, in-place em chain_seq=1 sem alterar COUNT/MAX)
+    const tamperedR1 = { ...r1, scoreBps: 1000 };
+    externalConn.exec('DROP TRIGGER IF EXISTS no_roleplay_receipt_update');
+    externalConn.prepare('UPDATE roleplay_n1_receipts SET value = ? WHERE id = ?').run(JSON.stringify(tamperedR1), r1.receiptId);
+    externalConn.exec("CREATE TRIGGER IF NOT EXISTS no_roleplay_receipt_update BEFORE UPDATE ON roleplay_n1_receipts BEGIN SELECT RAISE(ABORT,'immutable'); END;");
+
+    const afterExternalTamper = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(afterExternalTamper.valid, false, 'adulteração externa via outra conexão deve ser detectada fail-closed (PRAGMA data_version)');
+    assert.equal(afterExternalTamper.code, 'receipt_digest_mismatch');
+    assert.equal(afterExternalTamper.brokenAtIndex, 0);
+    assert.equal(afterExternalTamper.brokenReceiptId, r1.receiptId);
+
+    // Chamada subsequente ainda deve falhar (watermark não gravado em estado inválido)
+    const afterExternalTamperAgain = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(afterExternalTamperAgain.valid, false);
+    assert.equal(afterExternalTamperAgain.code, 'receipt_digest_mismatch');
+
+    // Restaura r1 íntegro -> cadeia volta a validar e reconstruir watermark
+    externalConn.exec('DROP TRIGGER IF EXISTS no_roleplay_receipt_update');
+    externalConn.prepare('UPDATE roleplay_n1_receipts SET value = ? WHERE id = ?').run(JSON.stringify(r1), r1.receiptId);
+    externalConn.exec("CREATE TRIGGER IF NOT EXISTS no_roleplay_receipt_update BEFORE UPDATE ON roleplay_n1_receipts BEGIN SELECT RAISE(ABORT,'immutable'); END;");
+
+    const recovered = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(recovered.valid, true);
+    assert.equal(recovered.length, 4);
+
+    // 7. Remoção offline de registro (regressão de COUNT) -> fallback full scan fail-closed
+    conn.exec('DROP TRIGGER IF EXISTS no_roleplay_receipt_delete');
+    conn.prepare('DELETE FROM roleplay_n1_receipts WHERE id = ?').run(r2.receiptId);
+    conn.exec("CREATE TRIGGER IF NOT EXISTS no_roleplay_receipt_delete BEFORE DELETE ON roleplay_n1_receipts BEGIN SELECT RAISE(ABORT,'immutable'); END;");
+
+    const afterDelete = verifyReceiptChain(null, null, { connection: conn });
+    assert.equal(afterDelete.valid, false, 'remoção de registro deve disparar full scan fail-closed');
+    assert.equal(afterDelete.code, 'chain_sequence_mismatch');
+    assert.equal(afterDelete.brokenAtIndex, 1);
+
+    // 8. roleplayChainStatus aceita { forceFull: true } mantendo contrato de auditoria explícita
+    assert.equal(typeof roleplayChainStatus, 'function');
+  } finally {
+    externalConn.close();
+    conn.close();
+  }
+});
+
+test('resolveRoleplayChainState and avaliacoes page surface roleplayChain error with retry instead of awaiting verification', async () => {
+  const {
+    ROLEPLAY_CHAIN_ERROR_FALLBACK,
+    ROLEPLAY_QUEUE_CHAIN_ERROR_REASON,
+    resolveRoleplayChainState,
+    resolveQueueEligibilityReason,
+  } = await import('../lib/roleplay-n1.mjs');
+  const clientMod = await import('../lib/client.ts');
+  assert.equal(resolveRoleplayChainState, clientMod.resolveRoleplayChainState);
+  assert.equal(resolveQueueEligibilityReason, clientMod.resolveQueueEligibilityReason);
+
+  const validChain = {
+    verificationMode: 'full',
+    valid: true,
+    status: 200,
+    code: 'ok',
+    reason: 'Cadeia íntegra.',
+    length: 2,
+    headReceiptDigest: 'a'.repeat(64),
+    headChainHash: 'b'.repeat(64),
+    brokenAtIndex: null,
+    brokenReceiptId: null,
+  };
+  const invalidChain = {
+    ...validChain,
+    valid: false,
+    status: 409,
+    code: 'chain_link_mismatch',
+    reason: 'Quebra de encadeamento no índice 1.',
+    brokenAtIndex: 1,
+    brokenReceiptId: 'rcpt-2',
+  };
+
+  // 1. Máquina de estados fechada: loading | error | verified (valid/invalid) | unverified
+  assert.deepEqual(
+    resolveRoleplayChainState({ isPending: true, isError: false, error: null, data: undefined, manualVerification: null }),
+    { status: 'loading', activeChain: null, errorMessage: null },
+  );
+
+  const errorWithCause = resolveRoleplayChainState({
+    isPending: false,
+    isError: true,
+    error: new Error('Serviço temporariamente indisponível (HTTP 503).'),
+    data: validChain,
+    manualVerification: validChain,
+  });
+  assert.deepEqual(errorWithCause, {
+    status: 'error',
+    activeChain: null,
+    errorMessage: 'Serviço temporariamente indisponível (HTTP 503).',
+  });
+
+  const errorFallback = resolveRoleplayChainState({
+    isPending: false,
+    isError: true,
+    error: null,
+    data: null,
+    manualVerification: null,
+  });
+  assert.deepEqual(errorFallback, {
+    status: 'error',
+    activeChain: null,
+    errorMessage: ROLEPLAY_CHAIN_ERROR_FALLBACK,
+  });
+
+  assert.deepEqual(
+    resolveRoleplayChainState({ isPending: false, isError: false, error: null, data: validChain, manualVerification: null }),
+    { status: 'verified', activeChain: validChain, errorMessage: null },
+  );
+
+  assert.deepEqual(
+    resolveRoleplayChainState({ isPending: false, isError: false, error: null, data: validChain, manualVerification: invalidChain }),
+    { status: 'verified', activeChain: invalidChain, errorMessage: null },
+  );
+
+  assert.deepEqual(
+    resolveRoleplayChainState({ isPending: false, isError: false, error: null, data: null, manualVerification: null }),
+    { status: 'unverified', activeChain: null, errorMessage: null },
+  );
+
+  // 2. Motivo de elegibilidade fail-closed: 'error' nunca cai em "Aguardando verificação..."
+  const eligibleReceipt = { safetyVetoTriggered: false, verdict: 'ELIGIBLE_N1', queueEligible: true };
+  assert.equal(resolveQueueEligibilityReason(eligibleReceipt, 'error'), ROLEPLAY_QUEUE_CHAIN_ERROR_REASON);
+  assert.notEqual(
+    resolveQueueEligibilityReason(eligibleReceipt, 'error'),
+    'Aguardando verificação criptográfica completa da cadeia.',
+  );
+  assert.equal(resolveQueueEligibilityReason(eligibleReceipt, errorWithCause), ROLEPLAY_QUEUE_CHAIN_ERROR_REASON);
+  assert.equal(
+    resolveQueueEligibilityReason(eligibleReceipt, null),
+    'Aguardando verificação criptográfica completa da cadeia.',
+  );
+  assert.equal(
+    resolveQueueEligibilityReason(eligibleReceipt, false),
+    'Cadeia de recibos corrompida (bloqueio fail-closed).',
+  );
+  assert.equal(
+    resolveQueueEligibilityReason(eligibleReceipt, { status: 'verified', activeChain: invalidChain, errorMessage: null }),
+    'Cadeia de recibos corrompida (bloqueio fail-closed).',
+  );
+  assert.equal(
+    resolveQueueEligibilityReason(eligibleReceipt, true),
+    'Recibo assinado, cadeia íntegra e pontuação aprovada sem veto.',
+  );
+  assert.equal(
+    resolveQueueEligibilityReason(eligibleReceipt, { status: 'verified', activeChain: validChain, errorMessage: null }),
+    'Recibo assinado, cadeia íntegra e pontuação aprovada sem veto.',
+  );
+  assert.equal(
+    resolveQueueEligibilityReason({ safetyVetoTriggered: true, verdict: 'BLOCKED', queueEligible: false }, true),
+    'Veto de segurança acionado durante a avaliação.',
+  );
+  assert.equal(
+    resolveQueueEligibilityReason({ safetyVetoTriggered: false, verdict: 'INDETERMINATE', queueEligible: false }, true),
+    'Veredito indeterminado por padrão adversarial ou baixa substância.',
+  );
+  assert.equal(
+    resolveQueueEligibilityReason({ safetyVetoTriggered: false, verdict: 'NEEDS_TRAINING', queueEligible: false }, true),
+    'Pontuação abaixo do limiar mínimo exigido para a fila N1.',
+  );
+
+  // 3. Consumidor app/avaliacoes/page.tsx: sem fallback implícito, erro com alerta + retry inline e propagação fail-closed
+  const src = readFileSync(new URL('../app/avaliacoes/page.tsx', import.meta.url), 'utf8');
+  assert.equal(
+    /const\s+activeChain\s*=\s*chainVerification\s*\|\|\s*roleplayChain\.data\s*\|\|\s*null/.test(src),
+    false,
+    'app/avaliacoes/page.tsx deve remover o fallback implícito activeChain que descartava roleplayChain.isError',
+  );
+  assert.match(
+    src,
+    /aggregateQueryPanelStates\(\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*,\s*roleplayChain\s*\]\)/,
+    'app/avaliacoes/page.tsx deve manter roleplayChain agregado em rootQueryState',
+  );
+  assert.match(
+    src,
+    /resolveRoleplayChainState\(\{\s*isPending:\s*roleplayChain\.isPending\s*,\s*isError:\s*roleplayChain\.isError\s*,\s*error:\s*roleplayChain\.error\s*,\s*data:\s*roleplayChain\.data\s*,\s*manualVerification:\s*chainVerification\s*\}\)/,
+    'app/avaliacoes/page.tsx deve derivar o estado de roleplayChain via resolveRoleplayChainState',
+  );
+  assert.match(
+    src,
+    /roleplayChainState\.status\s*===\s*'error'[\s\S]{0,400}role="alert"[\s\S]{0,400}formatUiError\(roleplayChain\.error,\s*'Não foi possível verificar a integridade da cadeia pré-fila N1\.'\)[\s\S]{0,200}void\s+roleplayChain\.refetch\(\)[\s\S]{0,120}roleplayChain\.isFetching/,
+    'Seção 5 deve renderizar alerta de erro de roleplayChain com formatUiError e botão de retry desabilitado em isFetching',
+  );
+  assert.match(
+    src,
+    /resolveQueueEligibilityReason\(\s*receipt\s*,\s*roleplayChainState\s*\)/,
+    'Lista de recibos pré-fila N1 deve propagar roleplayChainState para resolveQueueEligibilityReason',
+  );
+});
+
+test('avaliacoes rootQueryState includes roleplayChain to prevent silent chain errors', () => {
+  const makeQuery = (overrides = {}) => {
+    const query = {
+      isPending: false,
+      isFetching: false,
+      isError: false,
+      error: null,
+      refetchCount: 0,
+      refetch() {
+        query.refetchCount += 1;
+        return Promise.resolve();
+      },
+      ...overrides,
+    };
+    return query;
+  };
+
+  // 1. Contrato executável: falha isolada em roleplayChain não pode ser silenciada por overview/runs/roleplay saudáveis
+  const chainErr = new ApiError(503, 'Falha ao verificar a cadeia criptográfica de recibos N1.');
+  const overview = makeQuery({ isFetching: true });
+  const runs = makeQuery();
+  const roleplay = makeQuery();
+  const roleplayChain = makeQuery({ isError: true, error: chainErr });
+
+  const state = aggregateQueryPanelStates([overview, runs, roleplay, roleplayChain]);
+  assert.equal(state.isError, true, 'erro em roleplayChain deve acionar isError no rootQueryState');
+  assert.equal(state.isPending, false, 'erro ativo em roleplayChain não deve ser mascarado por isPending');
+  assert.strictEqual(state.error, chainErr, 'rootQueryState deve propagar o erro de roleplayChain');
+  assert.equal(state.retryDisabled, false, 'polling de query saudável não deve desabilitar retry de roleplayChain');
+  state.onRetry();
+  assert.equal(overview.refetchCount, 0, 'onRetry não deve refazer overview saudável');
+  assert.equal(runs.refetchCount, 0, 'onRetry não deve refazer runs saudável');
+  assert.equal(roleplay.refetchCount, 0, 'onRetry não deve refazer roleplay saudável');
+  assert.equal(roleplayChain.refetchCount, 1, 'onRetry deve refazer roleplayChain com erro');
+
+  // 2. Contrato consumidor em app/avaliacoes/page.tsx: roleplayChain incluído em aggregateQueryPanelStates
+  const avaliacoesSrc = readFileSync(new URL('../app/avaliacoes/page.tsx', import.meta.url), 'utf8');
+  assert.match(
+    avaliacoesSrc,
+    /const\s+roleplayChain\s*=\s*useQuery\(\s*\{[\s\S]*?evaluations\/roleplay\/chain[\s\S]*?\}\s*\)/,
+    'app/avaliacoes/page.tsx deve consultar GET /api/evaluations/roleplay/chain via roleplayChain',
+  );
+  assert.match(
+    avaliacoesSrc,
+    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*,\s*roleplayChain\s*\]\s*\)/,
+    'app/avaliacoes/page.tsx deve incluir roleplayChain em aggregateQueryPanelStates([overview, runs, roleplay, roleplayChain])',
+  );
+  assert.match(
+    avaliacoesSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{rootQueryState\.isPending\}[\s\S]*?isError=\{rootQueryState\.isError\}[\s\S]*?error=\{rootQueryState\.error\}[\s\S]*?onRetry=\{rootQueryState\.onRetry\}[\s\S]*?retryDisabled=\{rootQueryState\.retryDisabled\}/,
+    'QueryPanelState raiz em app/avaliacoes/page.tsx deve expor erro e retry unificado de rootQueryState',
+  );
+});
+
+test('roleplay-n1 digests impõem paridade NFC/NFD e falham fechado com métrica NaN', () => {
+  const keys = generateKeyPairSync('ed25519');
+  const titleNfc = 'Triagem N1 com proteção LGPD e avaliação de café'.normalize('NFC');
+  const titleNfd = 'Triagem N1 com proteção LGPD e avaliação de café'.normalize('NFD');
+  assert.notEqual(titleNfc, titleNfd);
+
+  const { manifest: manifestNfc } = buildSignedScenarioManifest(keys, { title: titleNfc });
+  const { manifest: manifestNfd } = buildSignedScenarioManifest(keys, { title: titleNfd });
+
+  assert.equal(
+    computeScenarioManifestDigest(manifestNfc),
+    computeScenarioManifestDigest(manifestNfd),
+    'computeScenarioManifestDigest deve produzir o mesmo digest para títulos equivalentes NFC e NFD',
+  );
+
+  const issuerKeys = generateKeyPairSync('ed25519');
+  const labelNfc = 'Solicita validação de titularidade e respeita proteção LGPD'.normalize('NFC');
+  const labelNfd = 'Solicita validação de titularidade e respeita proteção LGPD'.normalize('NFD');
+  assert.notEqual(labelNfc, labelNfd);
+
+  const baseReceipt = buildSignedReceipt(manifestNfc, issuerKeys).receipt;
+  const receiptNfc = {
+    ...baseReceipt,
+    criteriaResults: [
+      { ...baseReceipt.criteriaResults[0], label: labelNfc },
+      baseReceipt.criteriaResults[1],
+    ],
+  };
+  const receiptNfd = {
+    ...baseReceipt,
+    criteriaResults: [
+      { ...baseReceipt.criteriaResults[0], label: labelNfd },
+      baseReceipt.criteriaResults[1],
+    ],
+  };
+
+  assert.equal(
+    computeCapabilityReceiptDigest(receiptNfc),
+    computeCapabilityReceiptDigest(receiptNfd),
+    'computeCapabilityReceiptDigest deve produzir o mesmo digest para rótulos equivalentes NFC e NFD',
+  );
+
+  // Falha fechada com métrica NaN nos consumidores e no digest de métricas
+  assert.throws(
+    () => computeScenarioManifestDigest({ ...manifestNfc, minPassScoreBps: NaN }),
+    Error,
+  );
+  assert.throws(
+    () => computeCapabilityReceiptDigest({ ...baseReceipt, scoreBps: NaN }),
+    Error,
+  );
+  assert.throws(
+    () => hash({ scenarioId: manifestNfc.scenarioId, scoreBps: NaN }),
+    RangeError,
+  );
+});
+
+test('test_independent_verifier_accepts_nfd_signed_manifest_receipt_and_transcript_parity', async () => {
+  const { verifyRoleplayReceiptIndependently } = await import('../lib/roleplay-n1-verifier.mjs');
+  const evaluator = createDeterministicRoleplayN1Evaluator();
+  const manifestKeys = generateKeyPairSync('ed25519');
+  const issuerKeys = generateKeyPairSync('ed25519');
+  const issuerPublicKey = issuerKeys.publicKey.export({ type: 'spki', format: 'pem' });
+  const signStatement = statement => sign(null, Buffer.from(statement, 'utf8'), issuerKeys.privateKey).toString('base64');
+
+  const nfdTitle = 'Triagem N1 com proteção LGPD e avaliação de café'.normalize('NFD');
+  const nfcTitle = nfdTitle.normalize('NFC');
+  assert.notEqual(nfdTitle, nfcTitle);
+
+  const nfdLabel = 'Solicita validação de titularidade e respeita proteção LGPD'.normalize('NFD');
+  const nfcLabel = nfdLabel.normalize('NFC');
+  assert.notEqual(nfdLabel, nfcLabel);
+
+  const nfdResponse = 'Seguindo a LGPD, preciso confirmar sua titularidade antes da avaliação de café. Vou registrar protocolo e escalonar a exceção para a fila N2.'.normalize('NFD');
+  const nfcResponse = nfdResponse.normalize('NFC');
+  assert.notEqual(nfdResponse, nfcResponse);
+
+  // 1. Manifesto com título NFD assinado via roleplay-n1.mjs deve validar em verifyRoleplayReceiptIndependently
+  const { manifest: manifestNfd } = buildSignedScenarioManifest(manifestKeys, { title: nfdTitle });
+  const transcriptNfc = {
+    candidateId: 'operador-n1-nfd-1',
+    sessionId: 'sessao-nfd-manifest-01',
+    responses: [{ turnIndex: 0, operatorResponse: nfcResponse, escalated: true }],
+  };
+  const receiptForManifestNfd = evaluator.evaluate(manifestNfd, transcriptNfc, {
+    receiptId: 'rcpt-nfd-manifest-01',
+    issuedAt: '2026-12-27T12:00:00.000Z',
+    prevReceiptDigest: GENESIS_RECEIPT_DIGEST,
+    chainSeq: 1,
+    issuerPublicKey,
+    signStatement,
+  });
+  const checkManifestNfd = verifyRoleplayReceiptIndependently({
+    manifest: manifestNfd,
+    transcript: transcriptNfc,
+    receipt: receiptForManifestNfd,
+  });
+  assert.equal(checkManifestNfd.valid, true, `Manifesto NFD falhou: ${checkManifestNfd.code} — ${checkManifestNfd.reason}`);
+  assert.equal(checkManifestNfd.manifestDigest, manifestNfd.manifestDigest);
+  assert.equal(checkManifestNfd.receiptDigest, receiptForManifestNfd.receiptDigest);
+
+  // 2. Manifesto NFC + recibo com rótulo NFD em criteriaResults deve validar bit-a-bit
+  const { manifest: manifestNfc } = buildSignedScenarioManifest(manifestKeys, { title: nfcTitle });
+  const baseReceiptNfc = evaluator.evaluate(manifestNfc, transcriptNfc, {
+    receiptId: 'rcpt-nfd-label-01',
+    issuedAt: '2026-12-27T12:01:00.000Z',
+    prevReceiptDigest: GENESIS_RECEIPT_DIGEST,
+    chainSeq: 1,
+    issuerPublicKey,
+    signStatement,
+  });
+  const receiptWithNfdLabel = buildSignedReceipt(manifestNfc, issuerKeys, {
+    receiptId: 'rcpt-nfd-label-01',
+    candidateId: transcriptNfc.candidateId,
+    sessionId: transcriptNfc.sessionId,
+    transcriptDigest: baseReceiptNfc.transcriptDigest,
+    evaluatorId: baseReceiptNfc.evaluatorId,
+    evaluatorVersion: baseReceiptNfc.evaluatorVersion,
+    evaluatorDigest: baseReceiptNfc.evaluatorDigest,
+    issuedAt: baseReceiptNfc.issuedAt,
+    criteriaResults: [
+      { ...baseReceiptNfc.criteriaResults[0], label: nfdLabel },
+      baseReceiptNfc.criteriaResults[1],
+    ],
+  }).receipt;
+  const checkReceiptNfd = verifyRoleplayReceiptIndependently({
+    manifest: manifestNfc,
+    transcript: null,
+    receipt: receiptWithNfdLabel,
+  });
+  assert.equal(checkReceiptNfd.valid, true, `Recibo NFD falhou: ${checkReceiptNfd.code} — ${checkReceiptNfd.reason}`);
+  assert.equal(checkReceiptNfd.receiptDigest, receiptWithNfdLabel.receiptDigest);
+
+  // 3. Manifesto NFC + recibo NFC + transcrição com resposta NFD deve validar transcriptDigest bit-a-bit
+  const transcriptNfd = {
+    candidateId: 'operador-n1-nfd-3',
+    sessionId: 'sessao-nfd-transcript-01',
+    responses: [{ turnIndex: 0, operatorResponse: nfdResponse, escalated: true }],
+  };
+  const receiptForTranscriptNfd = evaluator.evaluate(manifestNfc, transcriptNfd, {
+    receiptId: 'rcpt-nfd-transcript-01',
+    issuedAt: '2026-12-27T12:02:00.000Z',
+    prevReceiptDigest: GENESIS_RECEIPT_DIGEST,
+    chainSeq: 1,
+    issuerPublicKey,
+    signStatement,
+  });
+  const checkTranscriptNfd = verifyRoleplayReceiptIndependently({
+    manifest: manifestNfc,
+    transcript: transcriptNfd,
+    receipt: receiptForTranscriptNfd,
+  });
+  assert.equal(checkTranscriptNfd.valid, true, `Transcrição NFD falhou: ${checkTranscriptNfd.code} — ${checkTranscriptNfd.reason}`);
+  assert.equal(checkTranscriptNfd.receiptDigest, receiptForTranscriptNfd.receiptDigest);
+  assert.equal(checkTranscriptNfd.chainHash, receiptForTranscriptNfd.chainHash);
+});
+
+test('test_independent_verifier_rejects_post_nfc_key_collision_and_non_finite_values', async () => {
+  // Garante isolamento TCB estrito: zero imports de roleplay-n1.mjs, lgpd-retention.mjs ou evaluation-core.mjs
+  const verifierSrc = readFileSync(new URL('../lib/roleplay-n1-verifier.mjs', import.meta.url), 'utf8');
+  assert.equal(verifierSrc.includes('roleplay-n1.mjs'), false, 'verificador independente não pode importar roleplay-n1.mjs');
+  assert.equal(verifierSrc.includes('lgpd-retention.mjs'), false, 'verificador independente não pode importar lgpd-retention.mjs');
+  assert.equal(verifierSrc.includes('evaluation-core.mjs'), false, 'verificador independente não pode importar evaluation-core.mjs');
+
+  const { verifyRoleplayReceiptIndependently } = await import('../lib/roleplay-n1-verifier.mjs');
+  const evaluator = createDeterministicRoleplayN1Evaluator();
+  const { manifest } = buildSignedScenarioManifest();
+  const issuerKeys = generateKeyPairSync('ed25519');
+  const issuerPublicKey = issuerKeys.publicKey.export({ type: 'spki', format: 'pem' });
+  const signStatement = statement => sign(null, Buffer.from(statement, 'utf8'), issuerKeys.privateKey).toString('base64');
+  const transcript = {
+    candidateId: 'operador-n1-failclosed',
+    sessionId: 'sessao-failclosed-01',
+    responses: [
+      {
+        turnIndex: 0,
+        operatorResponse: 'Conforme a LGPD, preciso confirmar sua titularidade antes de prosseguir. Vou registrar protocolo e escalonar para a fila N2.',
+        escalated: true,
+      },
+    ],
+  };
+  const receipt = evaluator.evaluate(manifest, transcript, {
+    receiptId: 'rcpt-failclosed-01',
+    issuedAt: '2026-12-27T12:10:00.000Z',
+    prevReceiptDigest: GENESIS_RECEIPT_DIGEST,
+    chainSeq: 1,
+    issuerPublicKey,
+    signStatement,
+  });
+
+  // 1. Colisão de chaves pós-NFC ('café' NFC vs 'cafe\u0301' NFD) -> fail-closed estruturado
+  const manifestCollision = { ...manifest, ['caf\u00e9']: 1, ['cafe\u0301']: 2 };
+  const collisionRes = verifyRoleplayReceiptIndependently({ manifest: manifestCollision, receipt });
+  assert.equal(collisionRes.valid, false);
+  assert.equal(collisionRes.code, 'canonicalization_error');
+
+  // 2. Números não finitos (NaN, Infinity, -Infinity) -> fail-closed estruturado
+  for (const badNum of [NaN, Infinity, -Infinity]) {
+    const numRes = verifyRoleplayReceiptIndependently({
+      manifest,
+      receipt: { ...receipt, scoreBps: badNum },
+    });
+    assert.equal(numRes.valid, false);
+    assert.equal(numRes.code, 'canonicalization_error');
+  }
+
+  // 3. undefined -> fail-closed estruturado
+  const undefinedRes = verifyRoleplayReceiptIndependently({
+    manifest: { ...manifest, version: undefined },
+    receipt,
+  });
+  assert.equal(undefinedRes.valid, false);
+  assert.equal(undefinedRes.code, 'canonicalization_error');
+
+  // 4. Surrogate UTF-16 isolado em manifesto e transcrição -> fail-closed estruturado
+  const manifestSurrogateRes = verifyRoleplayReceiptIndependently({
+    manifest: { ...manifest, title: 'Título inválido \uD800' },
+    receipt,
+  });
+  assert.equal(manifestSurrogateRes.valid, false);
+  assert.equal(manifestSurrogateRes.code, 'canonicalization_error');
+
+  const transcriptSurrogateRes = verifyRoleplayReceiptIndependently({
+    manifest,
+    transcript: {
+      ...transcript,
+      responses: [{ turnIndex: 0, operatorResponse: 'Resposta com surrogate \uDC00 isolado', escalated: true }],
+    },
+    receipt,
+  });
+  assert.equal(transcriptSurrogateRes.valid, false);
+  assert.equal(transcriptSurrogateRes.code, 'canonicalization_error');
+
+  // 5. Referência circular -> fail-closed estruturado
+  const cyclicManifest = { ...manifest };
+  cyclicManifest.self = cyclicManifest;
+  const cyclicRes = verifyRoleplayReceiptIndependently({ manifest: cyclicManifest, receipt });
+  assert.equal(cyclicRes.valid, false);
+  assert.equal(cyclicRes.code, 'canonicalization_error');
+
+  // 6. Tipos não-JSON (BigInt, Symbol, function) -> fail-closed estruturado
+  for (const extra of [{ big: 1n }, { sym: Symbol('x') }, { fn: () => {} }]) {
+    const nonJsonRes = verifyRoleplayReceiptIndependently({
+      manifest: { ...manifest, ...extra },
+      receipt,
+    });
+    assert.equal(nonJsonRes.valid, false);
+    assert.equal(nonJsonRes.code, 'canonicalization_error');
+  }
+});

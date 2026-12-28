@@ -5,7 +5,6 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { Suspense, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Search,
   ArrowDownUp,
   Fingerprint,
   Download,
@@ -23,13 +22,15 @@ import {
 import {
   AUDIT_DATE_PRESETS,
   buildAuditQueryParams,
+  formatAuditResource,
+  hasActiveAuditFilters,
   parseAuditQueryParams,
   resolveAuditDatePreset,
   validateAuditGovernancePemFile,
   type AuditDatePreset,
   type AuditOrder,
 } from '@/lib/audit-client';
-import { api, signLocally } from '@/lib/client';
+import { api, formatUiError, resolveGovernanceAccessState, signLocally } from '@/lib/client';
 import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 import {
   canAccessRoute,
@@ -40,6 +41,7 @@ import {
   type Dashboard,
   type User,
 } from '@/lib/types';
+import { buildUsfViewHref, USF_FREEZE_GATE_STATUS } from '@/lib/usf-studio';
 import {
   ArkheDrawer,
   Badge,
@@ -51,6 +53,7 @@ import {
   Notice,
   PageTitle,
   QueryPanelState,
+  SearchFilterField,
 } from '@/components/ui';
 import { useAnnounce } from '@/components/providers';
 
@@ -116,17 +119,6 @@ function actionTone(action: string): string {
   return 'auditoria-pill auditoria-pill-neutral';
 }
 
-function resourceLink(documentId: string | null): { href: string | null; label: string } {
-  if (!documentId) return { href: null, label: 'Sistema' };
-  if (documentId.startsWith('evaluation:')) return { href: '/avaliacoes', label: 'Avaliação ' + documentId.slice(11, 19) };
-  if (documentId.startsWith('development:')) return { href: '/desenvolvimento', label: 'Execução ' + documentId.slice(12, 20) };
-  if (documentId.startsWith('credential:')) return { href: '/credenciais', label: 'Credencial ' + documentId.slice(11, 19) };
-  if (documentId.startsWith('account:')) return { href: '/equipe', label: 'Conta ' + documentId.slice(8, 16) };
-  if (documentId.startsWith('api-key:')) return { href: '/credenciais', label: 'Chave API ' + documentId.slice(8, 16) };
-  if (documentId.startsWith('audit-export:')) return { href: null, label: 'Exportação ' + documentId.slice(13, 21) };
-  return { href: '/documentos/' + documentId, label: 'Doc ' + documentId.slice(0, 8) + '…' };
-}
-
 function formatDateBr(isoOrDate: string): string {
   if (!isoOrDate) return '';
   if (/^\d{4}-\d{2}-\d{2}$/.test(isoOrDate)) {
@@ -188,7 +180,8 @@ function AuditTrail() {
     queryKey: ['me'],
     queryFn: () => api<User>('me'),
   });
-  const isOwner = canAccessRoute('/auditoria', user.data?.role);
+  const accessState = resolveGovernanceAccessState(user);
+  const isOwner = accessState === 'ready' && canAccessRoute('/auditoria', user.data?.role);
 
   useEffect(() => {
     const trimmed = searchInput.trim();
@@ -284,9 +277,10 @@ function AuditTrail() {
           } catch (error) {
             pendingSignRef.current.delete(job.id);
             setExportError(
-              error instanceof Error
-                ? `Pacote gerado, mas a assinatura Ed25519 falhou: ${error.message}`
-                : 'Pacote gerado, mas não foi possível assinar o manifesto.',
+              `Pacote gerado, mas a assinatura Ed25519 falhou: ${formatUiError(
+                error,
+                'não foi possível assinar o manifesto.',
+              )}`,
             );
           } finally {
             signingIdsRef.current.delete(job.id);
@@ -300,7 +294,14 @@ function AuditTrail() {
   const events: AuditEvent[] = data?.events ?? [];
   const integrity = data?.auditIntegrity ?? dashboard.data?.auditIntegrity;
   const verdict = integrity === undefined ? 'INCONCLUSIVE' : integrity ? 'PASS' : 'FAIL';
-  const hasFilters = Boolean(debouncedSearch || actorFilter || actionFilter || fromDate || toDate);
+  const hasFilters = hasActiveAuditFilters({
+    searchInput,
+    debouncedSearch,
+    actor: actorFilter,
+    action: actionFilter,
+    from: fromDate,
+    to: toDate,
+  });
 
   const actorOptions = useMemo(() => {
     const set = new Set<string>(data?.facets.actors ?? []);
@@ -364,6 +365,14 @@ function AuditTrail() {
     if (actorFilter) return `${countLabel} · ${actorFilter}`;
     return `${countLabel} · todo o período`;
   }, [data?.total, fromDate, toDate, actionFilter, actorFilter]);
+
+  function handleSearchChange(nextValue: string) {
+    setSearchInput(nextValue);
+    if (nextValue.trim() === '') {
+      setDebouncedSearch('');
+      setPage(1);
+    }
+  }
 
   function clearFilters() {
     setSearchInput('');
@@ -434,7 +443,7 @@ function AuditTrail() {
         queryClient.invalidateQueries({ queryKey: ['dashboard'] }),
       ]);
     } catch (error) {
-      setExportError(error instanceof Error ? error.message : 'Não foi possível criar a exportação.');
+      setExportError(formatUiError(error, 'Não foi possível criar a exportação.'));
     } finally {
       setExportBusy(false);
     }
@@ -453,7 +462,7 @@ function AuditTrail() {
         queryClient.invalidateQueries({ queryKey: ['audit'] }),
       ]);
     } catch (error) {
-      setExportError(error instanceof Error ? error.message : 'Não foi possível reexecutar a exportação.');
+      setExportError(formatUiError(error, 'Não foi possível reexecutar a exportação.'));
     } finally {
       setRetryingJobId(null);
     }
@@ -485,9 +494,10 @@ function AuditTrail() {
       await queryClient.invalidateQueries({ queryKey: ['audit-exports'] });
     } catch (error) {
       setExportError(
-        error instanceof Error
-          ? `Não foi possível assinar o manifesto: ${error.message}`
-          : 'Não foi possível assinar o manifesto.',
+        `Não foi possível assinar o manifesto: ${formatUiError(
+          error,
+          'verifique a chave Ed25519 selecionada.',
+        )}`,
       );
     } finally {
       setSigningJobId(null);
@@ -498,7 +508,7 @@ function AuditTrail() {
   const activeJobCount = jobs.filter(job => job.status === 'queued' || job.status === 'running').length;
   const drawerBusy = exportBusy || signingJobId !== null || retryingJobId !== null;
 
-  if (user.isPending) {
+  if (accessState === 'loading') {
     return (
       <>
         <PageTitle eyebrow="TRANSPARÊNCIA / EVIDÊNCIAS" title="Trilha de auditoria" />
@@ -507,7 +517,23 @@ function AuditTrail() {
     );
   }
 
-  if (!isOwner) {
+  if (accessState === 'session_error') {
+    return (
+      <>
+        <PageTitle eyebrow="TRANSPARÊNCIA / EVIDÊNCIAS" title="Trilha de auditoria" />
+        <QueryPanelState
+          isPending={false}
+          isError
+          error={user.error}
+          errorMessage="Não foi possível validar sua sessão de governança."
+          onRetry={() => void user.refetch()}
+          retryDisabled={user.isFetching}
+        />
+      </>
+    );
+  }
+
+  if (accessState === 'forbidden') {
     return (
       <>
         <PageTitle eyebrow="TRANSPARÊNCIA / EVIDÊNCIAS" title="Trilha de auditoria" />
@@ -525,6 +551,9 @@ function AuditTrail() {
       <PageTitle eyebrow="TRANSPARÊNCIA / EVIDÊNCIAS" title="Trilha de auditoria">
         <div className="auditoria-header-actions">
           <Badge verdict={verdict}>Cadeia local</Badge>
+          <Link className="button secondary" href={buildUsfViewHref('artifacts')}>
+            WORM &amp; Artefatos USF P7 ({USF_FREEZE_GATE_STATUS})
+          </Link>
           <button
             ref={exportTriggerRef}
             type="button"
@@ -573,15 +602,16 @@ function AuditTrail() {
       <div className={drawerOpen ? 'auditoria-split has-drawer' : 'auditoria-split'}>
         <div className="auditoria-primary">
           <section aria-label="Filtros da trilha de auditoria" className="panel auditoria-filter-bar">
-            <div className="auditoria-search">
-              <Search size={16} className="auditoria-search-icon" aria-hidden="true" />
-              <input
-                aria-label="Buscar evento, recurso ou digest"
-                placeholder="Buscar evento, recurso ou digest..."
-                value={searchInput}
-                onChange={event => setSearchInput(event.target.value)}
-              />
-            </div>
+            <SearchFilterField
+              className="auditoria-search"
+              value={searchInput}
+              onChange={handleSearchChange}
+              ariaLabel="Buscar evento, recurso ou digest"
+              placeholder="Buscar evento, recurso ou digest..."
+              clearLabel="Limpar busca da auditoria"
+              searchIconSize={16}
+              clearIconSize={15}
+            />
 
             <label className="auditoria-filter-field">
               <span>Responsável:</span>
@@ -731,7 +761,7 @@ function AuditTrail() {
                   </thead>
                   <tbody>
                     {events.map(row => {
-                      const resource = resourceLink(row.event.documentId);
+                      const resource = formatAuditResource(row.event.documentId);
                       return (
                         <tr key={row.seq}>
                           <td className="auditoria-event-id">{formatEventSeq(row.seq)}</td>
@@ -744,11 +774,11 @@ function AuditTrail() {
                           </td>
                           <td>
                             {resource.href ? (
-                              <Link href={resource.href} title={row.event.documentId ?? ''}>
+                              <Link href={resource.href} title={resource.title}>
                                 {resource.label}
                               </Link>
                             ) : (
-                              <span title={row.event.documentId ?? ''}>{resource.label}</span>
+                              <span title={resource.title}>{resource.label}</span>
                             )}
                           </td>
                           <td>

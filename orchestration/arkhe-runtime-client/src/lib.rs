@@ -43,16 +43,6 @@ pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// Alias de compatibilidade para o limite máximo (em bytes) aceito ao ler corpos de resposta HTTP do `arkhe-runtime` (2 MiB).
 pub const MAX_RUNTIME_RESPONSE_BYTES: usize = DEFAULT_MAX_RESPONSE_BYTES;
 
-const BLOCKED_METADATA_HOSTS: [&str; 5] = [
-    "169.254.169.254",
-    "metadata.google.internal",
-    "metadata.goog",
-    "metadata.azure.internal",
-    "instance-data",
-];
-
-const AWS_EC2_IPV6_METADATA: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
-
 /// Política configurável de egress HTTP aplicada pelo `ArkheRuntimeClient` e por
 /// `RuntimeCredentialProvider::TokenExchange`.
 ///
@@ -160,15 +150,16 @@ impl RuntimeEgressPolicy {
             ));
         }
 
-        if BLOCKED_METADATA_HOSTS.contains(&normalized_host.as_str()) {
+        if arkhe_core::egress::is_metadata_hostname(&normalized_host) {
             return Err(RuntimeClientError::EgressPolicyViolation(format!(
                 "host de metadata bloqueado pela política de egress: {normalized_host}"
             )));
         }
 
         let is_loopback = if let Ok(ip) = normalized_host.parse::<IpAddr>() {
-            validate_ip_egress(ip)?;
-            is_ip_loopback(ip)
+            arkhe_core::egress::validate_outbound_ip(ip, true)
+                .map_err(RuntimeClientError::EgressPolicyViolation)?;
+            arkhe_core::egress::is_loopback_ip(ip)
         } else {
             normalized_host == "localhost"
         };
@@ -190,44 +181,23 @@ impl RuntimeEgressPolicy {
     }
 }
 
-fn validate_ipv4_egress(ip: Ipv4Addr) -> Result<(), RuntimeClientError> {
-    if ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
-        return Err(RuntimeClientError::EgressPolicyViolation(format!(
-            "endereço IPv4 bloqueado pela política de egress: {ip}"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_ip_egress(ip: IpAddr) -> Result<(), RuntimeClientError> {
-    match ip {
-        IpAddr::V4(v4) => validate_ipv4_egress(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return validate_ipv4_egress(mapped);
+fn is_loopback_endpoint(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .is_some_and(|raw_host| {
+            let normalized = raw_host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if normalized == "localhost" {
+                return true;
             }
-            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
-            if v6 == AWS_EC2_IPV6_METADATA
-                || is_link_local
-                || v6.is_unspecified()
-                || v6.is_multicast()
-            {
-                return Err(RuntimeClientError::EgressPolicyViolation(format!(
-                    "endereço IPv6 bloqueado pela política de egress: {v6}"
-                )));
-            }
-            Ok(())
-        }
-    }
-}
-
-fn is_ip_loopback(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map_or_else(|| v6.is_loopback(), |v4| v4.is_loopback()),
-    }
+            normalized
+                .parse::<IpAddr>()
+                .is_ok_and(arkhe_core::egress::is_loopback_ip)
+        })
 }
 
 /// Validade padrão (em segundos) para tokens delegados HMAC-SHA256.
@@ -597,7 +567,8 @@ impl RuntimeCredentialProvider {
             ));
         }
         let exchange_url = policy.validate_url(&raw_url)?;
-        let http = build_http_client(DEFAULT_CLIENT_TIMEOUT)?;
+        let allow_loopback = is_loopback_endpoint(&exchange_url);
+        let http = build_http_client(DEFAULT_CLIENT_TIMEOUT, allow_loopback)?;
         Ok(Self::TokenExchange {
             exchange_url,
             scope: scope.into(),
@@ -945,6 +916,10 @@ pub struct SimpleWorkRequest {
     pub review_decision: Option<ReviewDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_review: Option<HumanReviewEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phi_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_effect: Option<String>,
 }
 
 /// Subestrutura observacional de monitoramento ACAL aninhada em `acal_summary.acal_monitoring`.
@@ -1455,8 +1430,11 @@ impl ArkheRuntimeClient {
         bearer_token: Option<String>,
         timeout: Duration,
     ) -> Result<Self, RuntimeClientError> {
-        let http = build_http_client(timeout)?;
-        Self::with_client(base_url, bearer_token, http)
+        let base_url = base_url.into();
+        let policy = RuntimeEgressPolicy::default();
+        let normalized_url = policy.validate_url(&base_url)?;
+        let http = build_http_client(timeout, is_loopback_endpoint(&normalized_url))?;
+        Self::with_client(normalized_url, bearer_token, http)
     }
 
     /// Cria um cliente reutilizando uma instância `reqwest::Client`.
@@ -1510,8 +1488,15 @@ impl ArkheRuntimeClient {
         timeout: Duration,
         policy: RuntimeEgressPolicy,
     ) -> Result<Self, RuntimeClientError> {
-        let http = build_http_client(timeout)?;
-        Self::with_credentials_client_and_policy(base_url, credentials, default_actor, http, policy)
+        let normalized_url = policy.validate_url(&base_url.into())?;
+        let http = build_http_client(timeout, is_loopback_endpoint(&normalized_url))?;
+        Self::with_credentials_client_and_policy(
+            normalized_url,
+            credentials,
+            default_actor,
+            http,
+            policy,
+        )
     }
 
     /// Cria um cliente autenticado por `RuntimeCredentialProvider` reutilizando `reqwest::Client`.
@@ -1895,16 +1880,19 @@ pub fn apply_w3c_trace_headers(req: reqwest::RequestBuilder) -> reqwest::Request
     req
 }
 
-fn build_http_client(timeout: Duration) -> Result<reqwest::Client, RuntimeClientError> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(timeout.min(Duration::from_secs(5)))
-        .timeout(timeout)
-        .build()
-        .map_err(|source| RuntimeClientError::Transport {
-            url: "client-builder".into(),
-            source,
-        })
+fn build_http_client(
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, RuntimeClientError> {
+    arkhe_core::egress::build_hardened_http_client(
+        timeout,
+        timeout.min(Duration::from_secs(5)),
+        allow_loopback,
+    )
+    .map_err(|source| RuntimeClientError::Transport {
+        url: "client-builder".into(),
+        source,
+    })
 }
 
 async fn read_bounded_bytes(
@@ -2856,6 +2844,8 @@ mod tests {
                 worker_record: None,
                 review_decision: None,
                 human_review: None,
+                phi_c: None,
+                declared_effect: None,
             })
             .await
             .unwrap();
@@ -2872,6 +2862,8 @@ mod tests {
                 worker_record: None,
                 review_decision: None,
                 human_review: None,
+                phi_c: None,
+                declared_effect: None,
             })
             .await
             .expect_err("HTTP 302 com auth delegada deve ser bloqueado");
@@ -2902,6 +2894,8 @@ mod tests {
                 worker_record: None,
                 review_decision: None,
                 human_review: None,
+                phi_c: None,
+                declared_effect: None,
             })
             .await
             .expect_err("resposta > 2 MiB deve ser rejeitada");
@@ -3056,6 +3050,8 @@ mod tests {
                 worker_record: None,
                 review_decision: None,
                 human_review: None,
+                phi_c: None,
+                declared_effect: None,
             })
             .await
             .unwrap();
@@ -3184,7 +3180,14 @@ mod tests {
             "http://10.0.0.1:8080",
             "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1:8443",
+            "https://172.16.0.1:8443",
+            "https://192.168.1.1:8443",
+            "https://100.64.0.1:8443",
+            "https://[fc00::1]/",
+            "https://[::ffff:10.0.0.1]/",
             "https://metadata.google.internal/computeMetadata/v1",
+            "https://metadata.aws.internal/latest/meta-data",
             "https://[fd00:ec2::254]/latest/meta-data",
             "https://[fe80::1]/",
             "https://0.0.0.0:8080",
@@ -3342,6 +3345,8 @@ mod tests {
                 worker_record: None,
                 review_decision: None,
                 human_review: None,
+                phi_c: None,
+                declared_effect: None,
             })
             .await
             .expect_err("redirecionamento 302 com Authorization deve ser bloqueado");
@@ -3434,6 +3439,8 @@ mod tests {
                 worker_record: None,
                 review_decision: None,
                 human_review: None,
+                phi_c: None,
+                declared_effect: None,
             })
             .await
             .expect_err("resposta JSON acima do teto deve falhar fechado");

@@ -1819,3 +1819,298 @@ fn test_mtace_rejects_untrimmed_cluster_and_threat_summary() {
         );
     }
 }
+
+#[test]
+fn test_collateral_cache_rejects_path_traversal_and_oversized_file() {
+    let scratch = Scratch::new("harden-traversal-oversized");
+    let cache_dir = scratch.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // Cria um arquivo fora do diretório de cache que seria alcançável por path traversal.
+    let outside = scratch.path().join("collateral-escape.json");
+    let valid_entry = CachedCollateral::new(
+        collateral_with_tcb_info(TCB_INFO_JSON),
+        1_700_000_000_000_000,
+        CollateralSource::Pccs {
+            url: "https://pccs.phala.network".into(),
+        },
+    );
+    std::fs::write(
+        &outside,
+        serde_json::to_string_pretty(&valid_entry).unwrap(),
+    )
+    .unwrap();
+
+    // 1. validate_cache_key e load_by_key devem rejeitar path traversal e chaves inválidas.
+    let too_long = "a".repeat(65);
+    for invalid_key in [
+        "",
+        "../collateral-escape",
+        "../escape",
+        "sub/key",
+        "sub\\key",
+        "..",
+        ".",
+        "FMSPC-00906EA10000",
+        "key with space",
+        too_long.as_str(),
+    ] {
+        assert!(
+            matches!(
+                collateral_cache::validate_cache_key(invalid_key),
+                Err(TeeError::CacheCorrupt { .. })
+            ),
+            "validate_cache_key deveria rejeitar {invalid_key:?}"
+        );
+        assert!(
+            matches!(
+                collateral_cache::load_by_key(&cache_dir, invalid_key),
+                Err(TeeError::CacheCorrupt { .. })
+            ),
+            "load_by_key deveria rejeitar {invalid_key:?} com CacheCorrupt"
+        );
+    }
+
+    // 2. fmspc malicioso ou inválido em tcb_info deve cair no fallback determinístico tcbinfo-<blake3[..16]>.
+    for bad_fmspc in ["../../escape", "00906EA1", "ZZZZZZZZZZZZ", "00906ea10000/x"] {
+        let bad_tcb = format!(
+            r#"{{
+                "id": "TDX",
+                "version": 3,
+                "issueDate": "2024-01-01T00:00:00Z",
+                "nextUpdate": "2030-01-01T00:00:00Z",
+                "fmspc": "{bad_fmspc}",
+                "pceId": "0000",
+                "tcbType": 0,
+                "tcbEvaluationDataNumber": 17,
+                "tcbLevels": []
+            }}"#
+        );
+        let entry = CachedCollateral::new(
+            collateral_with_tcb_info(&bad_tcb),
+            1_700_000_000_000_000,
+            CollateralSource::Pccs {
+                url: "https://pccs.phala.network".into(),
+            },
+        );
+        let key = entry.cache_key();
+        assert!(
+            key.starts_with("tcbinfo-") && key.len() == "tcbinfo-".len() + 16,
+            "fmspc inválido {bad_fmspc:?} deveria usar fallback tcbinfo-<blake3[..16]>, obtido {key:?}"
+        );
+        assert!(
+            collateral_cache::validate_cache_key(&key).is_ok(),
+            "chave de fallback {key:?} deve ser válida"
+        );
+        let saved = entry.save(&cache_dir).expect("save com fallback seguro");
+        assert_eq!(saved.parent(), Some(cache_dir.as_path()));
+    }
+
+    // Garante que a escrita atômica não deixou arquivos temporários órfãos.
+    for entry in std::fs::read_dir(&cache_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".tmp."),
+            "arquivo temporário residual encontrado no diretório de cache: {name}"
+        );
+    }
+
+    // 3. Arquivo excedendo MAX_COLLATERAL_FILE_BYTES deve falhar fechado com CacheCorrupt.
+    let oversized_dir = scratch.path().join("oversized");
+    std::fs::create_dir_all(&oversized_dir).unwrap();
+    let oversized_path = oversized_dir.join("collateral-oversized-entry.json");
+    let oversized_payload = vec![b' '; collateral_cache::MAX_COLLATERAL_FILE_BYTES + 1];
+    std::fs::write(&oversized_path, oversized_payload).unwrap();
+
+    match collateral_cache::load_by_key(&oversized_dir, "oversized-entry") {
+        Err(TeeError::CacheCorrupt { reason, .. }) => {
+            assert!(
+                reason.contains("exceeds")
+                    || reason.contains("maximum")
+                    || reason.contains("limite"),
+                "motivo inesperado para arquivo acima do limite: {reason}"
+            );
+        }
+        other => {
+            panic!("esperava CacheCorrupt para arquivo oversized em load_by_key, obtido {other:?}")
+        }
+    }
+
+    match collateral_cache::load_newest(&oversized_dir) {
+        Err(TeeError::CacheCorrupt { reason, .. }) => {
+            assert!(
+                reason.contains("exceeds")
+                    || reason.contains("maximum")
+                    || reason.contains("limite"),
+                "motivo inesperado para arquivo acima do limite em load_newest: {reason}"
+            );
+        }
+        other => {
+            panic!("esperava CacheCorrupt para arquivo oversized em load_newest, obtido {other:?}")
+        }
+    }
+}
+
+#[test]
+fn test_cached_collateral_and_provenance_binding_reject_unknown_fields() {
+    // 1. CachedCollateral deve rejeitar campos desconhecidos via #[serde(deny_unknown_fields)].
+    let entry = CachedCollateral::new(
+        collateral_with_tcb_info(TCB_INFO_JSON),
+        1_700_000_000_123_456,
+        CollateralSource::Pccs {
+            url: "https://pccs.phala.network".into(),
+        },
+    );
+    let mut entry_json = serde_json::to_value(&entry).expect("serializa CachedCollateral");
+    assert!(
+        serde_json::from_value::<CachedCollateral>(entry_json.clone()).is_ok(),
+        "CachedCollateral válido deve desserializar normalmente"
+    );
+    entry_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("injected_field".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<CachedCollateral>(entry_json).is_err(),
+        "CachedCollateral deve rejeitar campos desconhecidos"
+    );
+
+    // 2. ProvenanceBinding deve rejeitar campos desconhecidos via #[serde(deny_unknown_fields)].
+    let binding = ProvenanceBinding::new(
+        "gdid:arkhe:f01-strict-schema",
+        ProvenanceBinding::hash_binary(b"agent-binary-v1"),
+        4,
+        Digest48::from([0xaa; 48]),
+        [
+            Digest48::from([0x01; 48]),
+            Digest48::from([0x02; 48]),
+            Digest48::from([0x03; 48]),
+            Digest48::from([0x04; 48]),
+        ],
+        ReportData64::from([0x55; 64]),
+        1_700_000_000_000_000,
+    )
+    .expect("constroi ProvenanceBinding");
+    let mut binding_json = serde_json::to_value(&binding).expect("serializa ProvenanceBinding");
+    assert!(
+        serde_json::from_value::<ProvenanceBinding>(binding_json.clone()).is_ok(),
+        "ProvenanceBinding válido deve desserializar normalmente"
+    );
+    binding_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("bypass_binding".to_string(), serde_json::Value::Bool(true));
+    let injected_str = serde_json::to_string(&binding_json).expect("serializa JSON adulterado");
+    assert!(
+        ProvenanceBinding::from_json(&injected_str).is_err(),
+        "ProvenanceBinding::from_json deve rejeitar campos desconhecidos"
+    );
+}
+
+#[test]
+fn tdx_metadata_rtmr_and_verification_types_reject_unknown_fields() {
+    use arkhe_tee::quote_meta::TdxQuoteMetadata;
+    use arkhe_tee::rtmr::{RtmrBackend, RtmrExtension};
+    use arkhe_tee::verifier::{CollateralDecision, QuoteVerification};
+
+    // 1. TdxQuoteMetadata deve aceitar JSON válido e rejeitar campos desconhecidos.
+    let quote_meta = parse_tdx_quote(&td10_quote(
+        [[0x01u8; 48], [0x02u8; 48], [0x03u8; 48], [0x04u8; 48]],
+        [0xaau8; 48],
+        derive_report_data(b"strict-serde-meta"),
+    ))
+    .expect("parse_tdx_quote");
+    let mut meta_json = serde_json::to_value(&quote_meta).expect("serializa TdxQuoteMetadata");
+    assert!(
+        serde_json::from_value::<TdxQuoteMetadata>(meta_json.clone()).is_ok(),
+        "TdxQuoteMetadata válido deve desserializar normalmente"
+    );
+    meta_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("injected_field".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<TdxQuoteMetadata>(meta_json).is_err(),
+        "TdxQuoteMetadata deve rejeitar campos desconhecidos"
+    );
+
+    // 2. RtmrExtension deve aceitar JSON válido e rejeitar campos desconhecidos.
+    let rtmr_ext = RtmrExtension {
+        index: 2,
+        backend: RtmrBackend::SysfsTsm,
+        submitted: Digest48::from([0x11u8; 48]),
+        expected: Some(Digest48::from([0x22u8; 48])),
+        observed: Some(Digest48::from([0x22u8; 48])),
+        matches_expected: Some(true),
+    };
+    let mut rtmr_json = serde_json::to_value(&rtmr_ext).expect("serializa RtmrExtension");
+    assert!(
+        serde_json::from_value::<RtmrExtension>(rtmr_json.clone()).is_ok(),
+        "RtmrExtension válido deve desserializar normalmente"
+    );
+    rtmr_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("injected_field".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<RtmrExtension>(rtmr_json).is_err(),
+        "RtmrExtension deve rejeitar campos desconhecidos"
+    );
+
+    // 3. CollateralDecision deve aceitar JSON válido e rejeitar campos desconhecidos.
+    let now = 1_700_000_000_000_000u64;
+    let cached = CachedCollateral::new(
+        collateral_with_tcb_info(TCB_INFO_JSON),
+        now,
+        CollateralSource::Pccs {
+            url: "https://pccs.phala.network".into(),
+        },
+    );
+    let decision = select_collateral(Ok(cached), None, TTL, now).expect("select_collateral");
+    let mut decision_json = serde_json::to_value(&decision).expect("serializa CollateralDecision");
+    assert!(
+        serde_json::from_value::<CollateralDecision>(decision_json.clone()).is_ok(),
+        "CollateralDecision válido deve desserializar normalmente"
+    );
+    decision_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("injected_field".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<CollateralDecision>(decision_json).is_err(),
+        "CollateralDecision deve rejeitar campos desconhecidos"
+    );
+
+    // 4. QuoteVerification deve aceitar JSON válido e rejeitar campos desconhecidos.
+    let verification = QuoteVerification {
+        valid: true,
+        report_data: ReportData64::from(derive_report_data(b"strict-serde-verify")),
+        tcb_status: "UpToDate".to_string(),
+        advisory_ids: vec!["INTEL-SA-00001".to_string()],
+        qe_status: "UpToDate".to_string(),
+        platform_status: "UpToDate".to_string(),
+        quote_version: 4,
+        report_kind: TdReportKind::Td10,
+        collateral_source: CollateralSource::Pccs {
+            url: "https://pccs.phala.network".into(),
+        },
+        collateral_age: Duration::from_secs(5),
+        collateral_validity: CollateralValidity::Fresh,
+        degraded: false,
+        verified_at_unix_us: now,
+    };
+    let mut verification_json =
+        serde_json::to_value(&verification).expect("serializa QuoteVerification");
+    assert!(
+        serde_json::from_value::<QuoteVerification>(verification_json.clone()).is_ok(),
+        "QuoteVerification válido deve desserializar normalmente"
+    );
+    verification_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("injected_field".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<QuoteVerification>(verification_json).is_err(),
+        "QuoteVerification deve rejeitar campos desconhecidos"
+    );
+}

@@ -247,11 +247,14 @@ impl LockFreePhotonicSnapshotBuffer {
     }
 
     /// Publica uma nova amostra imutável no próximo slot inativo e promove-a atomicamente.
+    ///
+    /// Caso `write_guard` esteja envenenado (`PoisonError`), falha fechado via
+    /// [`Self::record_source_error`] sem publicar a amostra nem reativar `healthy`.
     pub fn publish(&self, sample: PhotonicCollectorSample) {
         let encoded = encode_sample_words(&sample);
-        let mut cursor = match self.write_guard.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+        let Ok(mut cursor) = self.write_guard.lock() else {
+            self.record_source_error("write_guard mutex envenenado (fail-closed)");
+            return;
         };
         let slot_idx = *cursor % SNAPSHOT_BUFFER_SLOTS;
         *cursor = cursor.wrapping_add(1);
@@ -440,16 +443,81 @@ pub trait PhotonicTelemetrySource: Send + Sync {
     async fn sample(&self) -> Result<PhotonicCollectorSample, String>;
 }
 
-/// Configuração do coletor assíncrono desacoplado de telemetria fotônica.
+/// Configuração endurecida (fail-closed) do coletor assíncrono desacoplado de telemetria fotônica.
+///
+/// Rejeita qualquer cadência nula ou superior ao teto canônico de `100 ms`
+/// ([`GNMI_TELEMETRY_CADENCE_MS`]) e não expõe modo fail-open em caso de erro da fonte gNMI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhotonicTelemetryCollectorConfig {
-    /// Intervalo entre ciclos de coleta gNMI (padrão `100 ms`; limitado de forma fail-closed ao
-    /// intervalo `[1 ms, GNMI_TELEMETRY_CADENCE_MS]` em [`PhotonicTelemetryCollector::start`]).
-    pub poll_interval: Duration,
+    /// Intervalo entre ciclos de coleta gNMI (`1 ns..=100 ms`, padrão `100 ms`).
+    poll_interval: Duration,
     /// Identificador do stream gNMI propagado em [`GnmiTelemetrySample::stream_id`].
-    pub stream_id: String,
+    stream_id: String,
     /// Identificador do network tap óptico propagado em [`OpticalIoFingerprint::tap_id`].
-    pub tap_id: String,
+    tap_id: String,
+}
+
+impl PhotonicTelemetryCollectorConfig {
+    /// Constrói e valida uma configuração de coletor fotônico fail-closed.
+    ///
+    /// Rejeita `poll_interval == 0`, `poll_interval > Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS)`
+    /// e identificadores vazios de stream gNMI ou network tap.
+    pub fn try_new(
+        poll_interval: Duration,
+        stream_id: impl Into<String>,
+        tap_id: impl Into<String>,
+    ) -> Result<Self, PhotonicFinalityError> {
+        let config = Self {
+            poll_interval,
+            stream_id: stream_id.into(),
+            tap_id: tap_id.into(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Valida de forma fail-closed os invariantes de cadência (`0 < poll_interval <= 100 ms`)
+    /// e os identificadores de stream gNMI e network tap.
+    pub fn validate(&self) -> Result<(), PhotonicFinalityError> {
+        let max_interval = Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS);
+        if self.poll_interval.is_zero() || self.poll_interval > max_interval {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedTelemetryMissing,
+                format!(
+                    "cadência do coletor gNMI inválida ({:?}); intervalo permitido é (0, {} ms] (fail-closed)",
+                    self.poll_interval, GNMI_TELEMETRY_CADENCE_MS
+                ),
+            ));
+        }
+        if self.stream_id.trim().is_empty() {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedTelemetryMissing,
+                "stream_id do coletor gNMI ausente (fail-closed)",
+            ));
+        }
+        if self.tap_id.trim().is_empty() {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedTelemetryMissing,
+                "tap_id do coletor óptico ausente (fail-closed)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Retorna o intervalo validado entre ciclos de coleta gNMI (`<= 100 ms`).
+    pub const fn poll_interval(&self) -> Duration {
+        self.poll_interval
+    }
+
+    /// Retorna o identificador do stream gNMI configurado.
+    pub fn stream_id(&self) -> &str {
+        &self.stream_id
+    }
+
+    /// Retorna o identificador do network tap óptico configurado.
+    pub fn tap_id(&self) -> &str {
+        &self.tap_id
+    }
 }
 
 impl Default for PhotonicTelemetryCollectorConfig {
@@ -463,7 +531,7 @@ impl Default for PhotonicTelemetryCollectorConfig {
 }
 
 /// Coletor assíncrono desacoplado que consulta periodicamente a fonte gNMI/network tap
-/// (`100 ms` por padrão) e publica amostras imutáveis no [`LockFreePhotonicSnapshotBuffer`].
+/// (`<= 100 ms`) e publica amostras imutáveis no [`LockFreePhotonicSnapshotBuffer`].
 pub struct PhotonicTelemetryCollector {
     buffer: Arc<LockFreePhotonicSnapshotBuffer>,
     shutdown: Arc<AtomicBool>,
@@ -472,11 +540,13 @@ pub struct PhotonicTelemetryCollector {
 }
 
 impl PhotonicTelemetryCollector {
-    /// Inicia a tarefa assíncrona de coleta periódica em background no runtime `tokio` atual.
-    pub fn start(
+    /// Valida a configuração (`0 < poll_interval <= 100 ms`) e inicia a tarefa assíncrona de
+    /// coleta periódica em background no runtime `tokio` atual, sempre em modo fail-closed.
+    pub fn try_start(
         source: Arc<dyn PhotonicTelemetrySource>,
         config: PhotonicTelemetryCollectorConfig,
-    ) -> Self {
+    ) -> Result<Self, PhotonicFinalityError> {
+        config.validate()?;
         let buffer = Arc::new(LockFreePhotonicSnapshotBuffer::with_ids(
             config.stream_id,
             config.tap_id,
@@ -487,10 +557,7 @@ impl PhotonicTelemetryCollector {
         let worker_buffer = Arc::clone(&buffer);
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_notify = Arc::clone(&shutdown_notify);
-        let poll_interval = config.poll_interval.clamp(
-            Duration::from_millis(1),
-            Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS),
-        );
+        let poll_interval = config.poll_interval;
 
         let worker = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(poll_interval);
@@ -511,7 +578,16 @@ impl PhotonicTelemetryCollector {
                             .fetch_add(1, Ordering::Relaxed);
                         match source.sample().await {
                             Ok(sample) => {
-                                worker_buffer.publish(sample);
+                                if sample.cadence_ms == 0
+                                    || sample.cadence_ms > GNMI_TELEMETRY_CADENCE_MS
+                                {
+                                    worker_buffer.record_source_error(format!(
+                                        "amostra gNMI com cadência inválida ({} ms > {} ms); rejeitada fail-closed",
+                                        sample.cadence_ms, GNMI_TELEMETRY_CADENCE_MS
+                                    ));
+                                } else {
+                                    worker_buffer.publish(sample);
+                                }
                             }
                             Err(err) => {
                                 worker_buffer.record_source_error(err);
@@ -522,12 +598,12 @@ impl PhotonicTelemetryCollector {
             }
         });
 
-        Self {
+        Ok(Self {
             buffer,
             shutdown,
             shutdown_notify,
             worker: Some(worker),
-        }
+        })
     }
 
     /// Retorna um leitor lock-free clonável que implementa [`PhotonicEvidenceProvider`] para
@@ -563,5 +639,81 @@ impl Drop for PhotonicTelemetryCollector {
         if let Some(handle) = self.worker.take() {
             handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_collector_snapshot(sequence: u64) -> PhotonicCollectorSample {
+        PhotonicCollectorSample {
+            sequence,
+            cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+            sampled_at_ns: 9_990_000_000 + sequence,
+            pre_fec_ber_e12: 12,
+            baseline_ber_e12: 10,
+            observation_window_secs: 86_400,
+            tfln_bias_drift_mv: 2,
+            measured_power_mw: 220,
+            measured_temp_c: 62,
+            hardware_fingerprint: Digest32::blake3(b"test:photonic:hw", b"pkg-01"),
+            observed_egress_digest: Digest32::blake3(b"test:photonic:egress", b"route-01"),
+        }
+    }
+
+    #[test]
+    fn publish_fails_closed_on_poisoned_write_guard() {
+        let buffer = Arc::new(LockFreePhotonicSnapshotBuffer::new());
+        let first = sample_collector_snapshot(1);
+        buffer.publish(first);
+        assert!(buffer.is_healthy());
+        assert_eq!(
+            buffer
+                .telemetry()
+                .published_snapshots
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(buffer.read_latest().expect("leitura nominal"), Some(first));
+
+        let poison_target = Arc::clone(&buffer);
+        let join = std::thread::spawn(move || {
+            let _guard = poison_target
+                .write_guard
+                .lock()
+                .expect("adquirir write_guard antes do pânico simulado");
+            panic!("envenenamento intencional do write_guard para validar fail-closed");
+        });
+        assert!(join.join().is_err());
+
+        buffer.publish(sample_collector_snapshot(2));
+
+        assert!(
+            !buffer.is_healthy(),
+            "publish deve marcar o buffer como não saudável (fail-closed) sob write_guard envenenado"
+        );
+        assert_eq!(
+            buffer
+                .telemetry()
+                .published_snapshots
+                .load(Ordering::Relaxed),
+            1,
+            "nenhum snapshot pós-envenenamento deve ser publicado quando write_guard está envenenado"
+        );
+        assert!(
+            buffer.telemetry().source_errors.load(Ordering::Relaxed) >= 1,
+            "erro de fonte deve ser contabilizado quando write_guard está envenenado"
+        );
+        let err = buffer
+            .read_latest()
+            .expect_err("leitura após write_guard envenenado deve falhar fechado");
+        assert_eq!(err.code, PhotonicRejectionCode::RejectedTelemetryMissing);
+        assert!(
+            err.detail
+                .contains("write_guard mutex envenenado (fail-closed)"),
+            "detalhe esperado de envenenamento ausente: {}",
+            err.detail
+        );
     }
 }

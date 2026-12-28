@@ -27,6 +27,7 @@ use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple,
 };
 
+mod catedral_v152;
 mod co_attestation;
 
 // ---------------------------------------------------------------------------
@@ -1309,6 +1310,7 @@ impl PyMetacognitiveGate {
             preference_consistency: None,
             phi_c,
             declared_effect,
+            target_jurisdiction: None,
         };
         let inner = match proposal.declared_effect.as_deref() {
             Some(effect) => self
@@ -1660,6 +1662,9 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // arkhe-tee co-attestation
     co_attestation::register(py, m)?;
+
+    // arkhe-catedral-v152 (I157-I160, I167)
+    catedral_v152::register(m)?;
 
     Ok(())
 }

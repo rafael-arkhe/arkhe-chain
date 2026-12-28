@@ -1134,6 +1134,7 @@ fn valid_constitutional_check() -> arkhe_learning::ConstitutionalTransitionCheck
         phi_c: Some(0.85),
         declared_effect: "simulate".into(),
         target_scope: Some("dream_rsi.policy_update".into()),
+        target_jurisdiction: None,
     }
 }
 
@@ -1194,6 +1195,7 @@ fn test_verifiable_reward_env_enforces_phi_c_gap1_boundary_and_camada0_non_preda
             phi_c: Some(out_of_band_phi_c),
             declared_effect: "simulate".into(),
             target_scope: Some("dream_rsi.policy_update".into()),
+            target_jurisdiction: None,
         };
         assert_eq!(
             env.evaluate_phi_c(Some(out_of_band_phi_c)),
@@ -1243,6 +1245,7 @@ fn test_verifiable_reward_env_enforces_phi_c_gap1_boundary_and_camada0_non_preda
             phi_c: non_finite,
             declared_effect: "simulate".into(),
             target_scope: Some("dream_rsi.policy_update".into()),
+            target_jurisdiction: None,
         };
         assert_eq!(
             env.evaluate_phi_c(non_finite),
@@ -1285,6 +1288,7 @@ fn test_verifiable_reward_env_enforces_phi_c_gap1_boundary_and_camada0_non_preda
             phi_c: Some(0.85),
             declared_effect: effect.into(),
             target_scope: scope.map(str::to_string),
+            target_jurisdiction: None,
         };
         assert_eq!(env.evaluate_transition(&check), PhiCBoundaryVerdict::Fail);
 
@@ -1329,6 +1333,7 @@ fn test_verifiable_reward_env_enforces_phi_c_gap1_boundary_and_camada0_non_preda
         phi_c: Some(GAP1_UPPER),
         declared_effect: "simulate".into(),
         target_scope: Some("dream_rsi.policy_update".into()),
+        target_jurisdiction: None,
     };
     assert_eq!(
         env.evaluate_transition(&upper_edge_check),

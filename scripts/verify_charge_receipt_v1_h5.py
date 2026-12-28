@@ -23,6 +23,7 @@ from typing import Any
 CHARGE_RECEIPT_V1_H5_SCHEMA = "arkhe-charge-receipt-v1-h5/v1"
 PRICING_GATE_DECISION_SCHEMA = "arkhe-pricing-gate-decision/v1"
 EXTERNAL_VERDICT_SCHEMA = "arkhe-charge-receipt-verification-verdict/v1"
+MAX_RECEIPT_BYTES = 1_048_576
 
 RING6_CANONICAL_ESCALATION_PATH = "L4 -> RING 6 (R1-R9) [R5->R3/R4, V1/H5->R8, GOV1->R9, R3/R4->G0]"
 V1_H5_RECONCILIATION_ROUTE = "FS -> R6 -> H5 + L5 + V1"
@@ -123,8 +124,42 @@ def _looks_like_signup_date_predicate(cohort_id: str) -> bool:
     return any(marker in lower for marker in SIGNUP_DATE_PREDICATE_MARKERS)
 
 
+def _has_lone_surrogate(text: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
+
+def _assert_no_lone_surrogates(value: Any) -> None:
+    """Rejeita surrogates UTF-16 isolados (U+D800..U+DFFF) em travessia iterativa O(N)."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _has_lone_surrogate(current):
+                raise ValueError("surrogate UTF-16 isolado (U+D800..U+DFFF) rejeitado")
+        elif isinstance(current, dict):
+            for key, item in current.items():
+                if isinstance(key, str):
+                    if _has_lone_surrogate(key):
+                        raise ValueError("surrogate UTF-16 isolado (U+D800..U+DFFF) rejeitado")
+                elif isinstance(key, (dict, list, tuple)):
+                    stack.append(key)
+                if isinstance(item, str):
+                    if _has_lone_surrogate(item):
+                        raise ValueError("surrogate UTF-16 isolado (U+D800..U+DFFF) rejeitado")
+                elif isinstance(item, (dict, list, tuple)):
+                    stack.append(item)
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                if isinstance(item, str):
+                    if _has_lone_surrogate(item):
+                        raise ValueError("surrogate UTF-16 isolado (U+D800..U+DFFF) rejeitado")
+                elif isinstance(item, (dict, list, tuple)):
+                    stack.append(item)
+
+
 def canonical_json_bytes(payload: Any) -> bytes:
     """Serializa JSON canônico UTF-8 compacto com chaves ordenadas lexicograficamente."""
+    _assert_no_lone_surrogates(payload)
     return json.dumps(
         payload,
         sort_keys=True,
@@ -217,6 +252,14 @@ def verify_receipt_dict(receipt: Any) -> dict[str, Any]:
     """Verifica de forma independente e fail-closed um recibo V1/H5 deserializado."""
     checks_passed: list[str] = []
     errors: list[str] = []
+
+    try:
+        _assert_no_lone_surrogates(receipt)
+    except ValueError as exc:
+        return _fail_verdict(
+            [f"FAIL_CLOSED: JSON inválido na entrada do recibo: {exc}"],
+            [],
+        )
 
     if not isinstance(receipt, dict):
         return _fail_verdict(["FAIL_CLOSED: raiz do recibo deve ser um objeto JSON"], [])
@@ -518,14 +561,21 @@ def _reject_non_finite_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant rejected: {token}")
 
 
+def _loads_strict_json(raw_json: str) -> Any:
+    """Decodifica JSON em modo estrito, rejeitando chaves duplicadas e constantes não-finitas."""
+    return json.loads(
+        raw_json,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_non_finite_constant,
+    )
+
+
 def verify_receipt_json_text(raw_json: str) -> dict[str, Any]:
-    """Analisa JSON bruto (rejeitando chaves duplicadas e constantes não-finitas) e verifica o recibo V1/H5 em modo fail-closed."""
+    """Analisa JSON bruto (rejeitando chaves duplicadas, constantes não-finitas e surrogates isolados) e verifica o recibo V1/H5 em modo fail-closed."""
     try:
-        parsed = json.loads(
-            raw_json,
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_non_finite_constant,
-        )
+        _assert_no_lone_surrogates(raw_json)
+        parsed = _loads_strict_json(raw_json)
+        _assert_no_lone_surrogates(parsed)
     except (json.JSONDecodeError, ValueError) as exc:
         detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
         return _fail_verdict(
@@ -656,14 +706,14 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
         bad_json = verify_receipt_json_text("{json_malformado")
         self.assertEqual(bad_json["status"], "FAIL_CLOSED")
 
-        valid_json = json.dumps(_build_valid_test_receipt("stripe"))
+        valid_json = json.dumps(_build_valid_test_receipt("stripe"), allow_nan=False)
         dup_key_json = '{"amount_minor": 999,' + valid_json[1:]
         verdict_dup = verify_receipt_json_text(dup_key_json)
         self.assertEqual(verdict_dup["status"], "FAIL_CLOSED")
         self.assertTrue(any("duplicada" in err for err in verdict_dup["errors"]), verdict_dup)
 
     def test_rejects_non_finite_json_constants_and_canonical_nan(self) -> None:
-        valid_json = json.dumps(_build_valid_test_receipt("stripe"))
+        valid_json = json.dumps(_build_valid_test_receipt("stripe"), allow_nan=False)
         for token in ("NaN", "Infinity", "-Infinity"):
             poisoned_json = valid_json.replace('"amount_minor": 100', f'"amount_minor": {token}', 1)
             self.assertNotEqual(poisoned_json, valid_json)
@@ -675,13 +725,246 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
                 f"constante não-finita {token} deve falhar na fronteira sintática antes da verificação",
             )
             self.assertTrue(
-                any(f"non-finite JSON constant rejected: {token}" in err for err in verdict["errors"]),
+                any(
+                    f"non-finite JSON constant rejected: {token}" in err
+                    for err in verdict["errors"]
+                ),
                 f"token={token}: {verdict}",
             )
 
         for non_finite in (float("nan"), float("inf"), float("-inf")):
             with self.assertRaises(ValueError):
                 canonical_json_bytes({"x": non_finite})
+
+    def test_loads_strict_json_contract(self) -> None:
+        self.assertEqual(
+            _loads_strict_json('{"a": 1, "b": [true, "ok"]}'), {"a": 1, "b": [True, "ok"]}
+        )
+
+        with self.assertRaises(ValueError) as dup_ctx:
+            _loads_strict_json('{"a": 1, "a": 2}')
+        self.assertIn("duplicada", str(dup_ctx.exception))
+
+        with self.assertRaises(ValueError) as nested_dup_ctx:
+            _loads_strict_json('{"outer": {"k": 1, "k": 2}}')
+        self.assertIn("duplicada", str(nested_dup_ctx.exception))
+
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.assertRaises(ValueError) as nf_ctx:
+                _loads_strict_json(f'{{"x": {token}}}')
+            self.assertIn(f"non-finite JSON constant rejected: {token}", str(nf_ctx.exception))
+
+    def test_rejects_lone_utf16_surrogates_fail_closed(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        base_receipt = _build_valid_test_receipt("stripe")
+        valid_json = json.dumps(base_receipt, allow_nan=False)
+        provider_tx_id = base_receipt["settlement"]["provider_tx_id"]
+
+        # 1. verify_receipt_json_text deve rejeitar escapes \ud800 / \udfff na fronteira sintática.
+        for escape in (r"\ud800", r"\udfff"):
+            poisoned_json = valid_json.replace(
+                f'"provider_tx_id": "{provider_tx_id}"',
+                f'"provider_tx_id": "{provider_tx_id}{escape}"',
+                1,
+            )
+            self.assertNotEqual(poisoned_json, valid_json)
+            verdict = verify_receipt_json_text(poisoned_json)
+            self.assertEqual(verdict["schema"], EXTERNAL_VERDICT_SCHEMA)
+            self.assertEqual(verdict["status"], "FAIL_CLOSED", f"escape={escape}: {verdict}")
+            self.assertEqual(
+                verdict["checks_passed"],
+                [],
+                f"surrogate isolado {escape} deve falhar na fronteira sintática antes da verificação",
+            )
+            self.assertTrue(
+                any("surrogate" in err.lower() for err in verdict["errors"]),
+                f"escape={escape}: {verdict}",
+            )
+
+        # Surrogate isolado direto na string de entrada ou em chave JSON também deve falhar fechado.
+        direct_surrogate_verdict = verify_receipt_json_text(
+            valid_json.replace(provider_tx_id, f"{provider_tx_id}\ud800", 1)
+        )
+        self.assertEqual(direct_surrogate_verdict["status"], "FAIL_CLOSED")
+        self.assertEqual(direct_surrogate_verdict["checks_passed"], [])
+        self.assertTrue(
+            any("surrogate" in err.lower() for err in direct_surrogate_verdict["errors"]),
+            direct_surrogate_verdict,
+        )
+
+        key_surrogate_json = '{"bad\\ud800key": 1, ' + valid_json[1:]
+        key_verdict = verify_receipt_json_text(key_surrogate_json)
+        self.assertEqual(key_verdict["status"], "FAIL_CLOSED")
+        self.assertEqual(key_verdict["checks_passed"], [])
+        self.assertTrue(
+            any("surrogate" in err.lower() for err in key_verdict["errors"]),
+            key_verdict,
+        )
+
+        # 2. verify_receipt_dict deve retornar FAIL_CLOSED sem lançar UnicodeEncodeError.
+        dict_with_surrogate = _build_valid_test_receipt("stripe")
+        dict_with_surrogate["settlement"]["provider_tx_id"] = f"{provider_tx_id}\ud800"
+        dict_verdict = verify_receipt_dict(dict_with_surrogate)
+        self.assertEqual(dict_verdict["schema"], EXTERNAL_VERDICT_SCHEMA)
+        self.assertEqual(dict_verdict["status"], "FAIL_CLOSED")
+        self.assertEqual(dict_verdict["checks_passed"], [])
+        self.assertTrue(
+            any("surrogate" in err.lower() for err in dict_verdict["errors"]),
+            dict_verdict,
+        )
+
+        # Travessia iterativa não deve sofrer RecursionError em aninhamento profundo (>1000 níveis).
+        deep: Any = "ok\ud800"
+        for _ in range(1500):
+            deep = [deep]
+        deep_verdict = verify_receipt_dict({"nested": deep})
+        self.assertEqual(deep_verdict["status"], "FAIL_CLOSED")
+        self.assertEqual(deep_verdict["checks_passed"], [])
+        self.assertTrue(
+            any("surrogate" in err.lower() for err in deep_verdict["errors"]),
+            deep_verdict,
+        )
+
+        # 3. canonical_json_bytes deve falhar com ValueError explícito (não UnicodeEncodeError).
+        for bad_payload in ({"x": "\ud800"}, {"\udfff": "ok"}, ["a", ["\udc00"]]):
+            with self.assertRaises(ValueError) as ctx:
+                canonical_json_bytes(bad_payload)
+            self.assertNotIsInstance(ctx.exception, UnicodeEncodeError)
+            self.assertIn("surrogate", str(ctx.exception).lower())
+
+        # Controle positivo: caractere suplementar válido (par surrogate decodificado) é aceito.
+        decoded_pair = _loads_strict_json(r'{"emoji": "\ud83d\ude00"}')
+        self.assertEqual(canonical_json_bytes(decoded_pair), '{"emoji":"😀"}'.encode())
+
+        # 4. CLI main() deve emitir veredito JSON FAIL_CLOSED estruturado e retornar código 1.
+        cli_payload = valid_json.replace(
+            f'"provider_tx_id": "{provider_tx_id}"',
+            f'"provider_tx_id": "{provider_tx_id}\\ud800"',
+            1,
+        )
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(sys, "stdin", io.StringIO(cli_payload)),
+            contextlib.redirect_stdout(stdout_buf),
+        ):
+            rc = main(["-"])
+        self.assertEqual(rc, 1)
+        cli_verdict = _loads_strict_json(stdout_buf.getvalue())
+        self.assertEqual(cli_verdict["schema"], EXTERNAL_VERDICT_SCHEMA)
+        self.assertEqual(cli_verdict["status"], "FAIL_CLOSED")
+        self.assertEqual(cli_verdict["checks_passed"], [])
+        self.assertTrue(
+            any("surrogate" in err.lower() for err in cli_verdict["errors"]),
+            cli_verdict,
+        )
+
+    def test_rejects_oversized_stdin_and_file_fail_closed(self) -> None:
+        import contextlib
+        import io
+        import tempfile
+        from unittest import mock
+
+        oversized_payload = '{"pad":"' + ("a" * MAX_RECEIPT_BYTES) + '"}'
+        self.assertGreater(len(oversized_payload.encode("utf-8")), MAX_RECEIPT_BYTES)
+
+        # 1. stdin via TextIOWrapper com buffer binário (caminho real de subprocesso)
+        stdout_bin = io.StringIO()
+        wrapped_stdin = io.TextIOWrapper(
+            io.BytesIO(oversized_payload.encode("utf-8")), encoding="utf-8"
+        )
+        with (
+            mock.patch.object(sys, "stdin", wrapped_stdin),
+            contextlib.redirect_stdout(stdout_bin),
+        ):
+            rc_bin = main(["-"])
+        self.assertEqual(rc_bin, 1)
+        verdict_bin = _loads_strict_json(stdout_bin.getvalue())
+        self.assertEqual(verdict_bin["schema"], EXTERNAL_VERDICT_SCHEMA)
+        self.assertEqual(verdict_bin["status"], "FAIL_CLOSED")
+        self.assertEqual(verdict_bin["checks_passed"], [])
+        self.assertTrue(
+            any(
+                err.startswith("FAIL_CLOSED:") and str(MAX_RECEIPT_BYTES) in err
+                for err in verdict_bin["errors"]
+            ),
+            verdict_bin,
+        )
+
+        # 2. stdin via StringIO (caminho textual sem .buffer)
+        stdout_str = io.StringIO()
+        with (
+            mock.patch.object(sys, "stdin", io.StringIO(oversized_payload)),
+            contextlib.redirect_stdout(stdout_str),
+        ):
+            rc_str = main(["-"])
+        self.assertEqual(rc_str, 1)
+        verdict_str = _loads_strict_json(stdout_str.getvalue())
+        self.assertEqual(verdict_str["schema"], EXTERNAL_VERDICT_SCHEMA)
+        self.assertEqual(verdict_str["status"], "FAIL_CLOSED")
+        self.assertEqual(verdict_str["checks_passed"], [])
+        self.assertTrue(
+            any(
+                err.startswith("FAIL_CLOSED:") and str(MAX_RECEIPT_BYTES) in err
+                for err in verdict_str["errors"]
+            ),
+            verdict_str,
+        )
+
+        # 3. Arquivo regular acima de MAX_RECEIPT_BYTES
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir) / "oversized_receipt.json"
+            tmp_path.write_bytes(oversized_payload.encode("utf-8"))
+            stdout_file = io.StringIO()
+            with contextlib.redirect_stdout(stdout_file):
+                rc_file = main([str(tmp_path)])
+        self.assertEqual(rc_file, 1)
+        verdict_file = _loads_strict_json(stdout_file.getvalue())
+        self.assertEqual(verdict_file["schema"], EXTERNAL_VERDICT_SCHEMA)
+        self.assertEqual(verdict_file["status"], "FAIL_CLOSED")
+        self.assertEqual(verdict_file["checks_passed"], [])
+        self.assertTrue(
+            any(
+                err.startswith("FAIL_CLOSED:") and str(MAX_RECEIPT_BYTES) in err
+                for err in verdict_file["errors"]
+            ),
+            verdict_file,
+        )
+
+
+def _read_bounded_utf8_stream(stream: Any, max_bytes: int = MAX_RECEIPT_BYTES) -> str:
+    """Lê UTF-8 de um stream com teto rígido de bytes (fail-closed ao exceder max_bytes)."""
+    if max_bytes <= 0:
+        raise ValueError(f"limite máximo de bytes inválido: {max_bytes}")
+    buffer = getattr(stream, "buffer", None)
+    if buffer is not None:
+        raw_bytes = buffer.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"payload excede o limite máximo de {max_bytes} bytes")
+        return raw_bytes.decode("utf-8")
+
+    chunk = stream.read(max_bytes + 1)
+    if isinstance(chunk, bytes):
+        if len(chunk) > max_bytes:
+            raise ValueError(f"payload excede o limite máximo de {max_bytes} bytes")
+        return chunk.decode("utf-8")
+
+    if len(chunk) > max_bytes or len(chunk.encode("utf-8", errors="surrogatepass")) > max_bytes:
+        raise ValueError(f"payload excede o limite máximo de {max_bytes} bytes")
+    return chunk
+
+
+def _read_bounded_utf8_file(path: Path, max_bytes: int = MAX_RECEIPT_BYTES) -> str:
+    """Lê UTF-8 de um arquivo regular com teto rígido de bytes (fail-closed ao exceder max_bytes)."""
+    if max_bytes <= 0:
+        raise ValueError(f"limite máximo de bytes inválido: {max_bytes}")
+    with path.open("rb") as handle:
+        raw_bytes = handle.read(max_bytes + 1)
+    if len(raw_bytes) > max_bytes:
+        raise ValueError(f"payload excede o limite máximo de {max_bytes} bytes")
+    return raw_bytes.decode("utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -698,7 +981,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.receipt_path == "-":
-            raw = sys.stdin.read()
+            raw = _read_bounded_utf8_stream(sys.stdin, MAX_RECEIPT_BYTES)
         else:
             path = Path(args.receipt_path)
             if not path.is_file():
@@ -706,19 +989,19 @@ def main(argv: list[str] | None = None) -> int:
                     [f"FAIL_CLOSED: arquivo de recibo não encontrado: {path}"],
                     [],
                 )
-                print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+                print(json.dumps(verdict, ensure_ascii=False, sort_keys=True, allow_nan=False))
                 return 1
-            raw = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+            raw = _read_bounded_utf8_file(path, MAX_RECEIPT_BYTES)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         verdict = _fail_verdict(
             [f"FAIL_CLOSED: falha ao ler entrada '{args.receipt_path}': {exc}"],
             [],
         )
-        print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+        print(json.dumps(verdict, ensure_ascii=False, sort_keys=True, allow_nan=False))
         return 1
 
     verdict = verify_receipt_json_text(raw)
-    print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+    print(json.dumps(verdict, ensure_ascii=False, sort_keys=True, allow_nan=False))
     return 0 if verdict["status"] == "PASS" else 1
 
 

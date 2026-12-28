@@ -5,7 +5,8 @@
 //! `connection_limits::Behaviour`, `PeerAdmissionPolicy`, `TokenBucketRateLimiter<PeerId>`
 //! e `BoundedWorkerPool`.
 
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -91,18 +92,42 @@ fn build_tcp_swarm<B: NetworkBehaviour>(
     Ok(Swarm::new(transport, behaviour, peer_id, config))
 }
 
+/// Tamanho máximo aceito para arquivo de chave privada persistente `libp2p` (16 KiB).
+pub const MAX_LIBP2P_KEYFILE_BYTES: usize = 16 * 1024;
+
 /// Carrega uma identidade `libp2p` persistente codificada em protobuf a partir de `path`.
+///
+/// # Contrato de Custódia (fail-closed)
+/// - Abre `path` atomicamente em descritor único com `O_NOFOLLOW | O_NONBLOCK` (via
+///   [`arkhe_core::read_regular_file_bounded`]), rejeitando *symlinks* e entradas não regulares
+///   com `io::ErrorKind::InvalidInput` sem janela TOCTOU.
+/// - Em sistemas Unix, valida no descritor aberto (`fstat`) que nenhum bit de grupo ou outros
+///   esteja ativo (`mode & 0o077 == 0`, típico `0600`); caso contrário, falha fechado com
+///   `io::ErrorKind::PermissionDenied`.
+/// - Limita estritamente a leitura a [`MAX_LIBP2P_KEYFILE_BYTES`] e mantém o material da chave
+///   privada em [`arkhe_core::Zeroizing`], zerando a memória ao sair do escopo.
 pub fn load_persistent_keypair(path: &Path) -> io::Result<Keypair> {
-    let bytes = std::fs::read(path)?;
+    let bytes = arkhe_core::read_regular_file_bounded(path, MAX_LIBP2P_KEYFILE_BYTES, true)?;
     Keypair::from_protobuf_encoding(&bytes)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
 }
 
-/// Carrega uma identidade `libp2p` persistente de `path`, criando e persistindo uma nova
-/// chave Ed25519 (com permissão `0600` em sistemas Unix) caso o arquivo ainda não exista.
+/// Carrega uma identidade `libp2p` persistente de `path`, criando e persistindo atomicamente
+/// uma nova chave Ed25519 caso o arquivo ainda não exista.
+///
+/// # Contrato de Custódia (fail-closed)
+/// - Se `path` já existir (incluindo *symlinks* válidos ou quebrados), delega para
+///   [`load_persistent_keypair`], rejeitando *symlinks* (`io::ErrorKind::InvalidInput`) e
+///   permissões permissivas (`mode & 0o077 != 0` -> `io::ErrorKind::PermissionDenied`).
+/// - Quando inexistente, cria o arquivo atomicamente com `create_new(true)` e modo `0600`
+///   em Unix (eliminando janela TOCTOU `0644 -> 0600`), grava os bytes codificados, garante
+///   durabilidade com `sync_all()`, reforça `0600` no descritor e executa `fsync` no
+///   diretório pai em Unix.
 pub fn load_or_create_persistent_keypair(path: &Path) -> io::Result<Keypair> {
-    if path.exists() {
-        return load_persistent_keypair(path);
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return load_persistent_keypair(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -110,14 +135,34 @@ pub fn load_or_create_persistent_keypair(path: &Path) -> io::Result<Keypair> {
         }
     }
     let keypair = Keypair::generate_ed25519();
-    let encoded = keypair
-        .to_protobuf_encoding()
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-    std::fs::write(path, &encoded)?;
+    let encoded = arkhe_core::Zeroizing::new(
+        keypair
+            .to_protobuf_encoding()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?,
+    );
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(&encoded)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        let parent_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent_dir)?.sync_all()?;
     }
     Ok(keypair)
 }
@@ -450,4 +495,149 @@ pub async fn send_request(
                 "tempo limite excedido aguardando resposta do OmniNode",
             )
         })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-omninode-libp2p-key-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_or_create_creates_0600_keyfile_and_reloads_same_peer_id() {
+        let dir = unique_test_dir("create-reload");
+        let key_path = dir.join("identity.key");
+
+        let created = load_or_create_persistent_keypair(&key_path)
+            .expect("criar chave de identidade atomicamente em 0600");
+        let sym_meta = std::fs::symlink_metadata(&key_path).expect("ler metadados");
+        assert!(!sym_meta.file_type().is_symlink());
+        assert!(sym_meta.file_type().is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(sym_meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        let reloaded =
+            load_or_create_persistent_keypair(&key_path).expect("recarregar chave 0600 existente");
+        assert_eq!(
+            created.public().to_peer_id(),
+            reloaded.public().to_peer_id()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_permissive_modes_and_symlinks_fail_closed() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = unique_test_dir("reject-permissive-symlink");
+        let key_path = dir.join("identity.key");
+        let _ = load_or_create_persistent_keypair(&key_path).expect("criar chave 0600");
+
+        for bad_mode in [0o644u32, 0o640, 0o604, 0o666] {
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(bad_mode))
+                .expect("definir permissão permissiva");
+            let err_load = load_persistent_keypair(&key_path)
+                .expect_err("load_persistent_keypair deve rejeitar permissão permissiva");
+            assert_eq!(err_load.kind(), io::ErrorKind::PermissionDenied);
+
+            let err_or_create = load_or_create_persistent_keypair(&key_path)
+                .expect_err("load_or_create_persistent_keypair deve rejeitar permissão permissiva");
+            assert_eq!(err_or_create.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+            .expect("restaurar 0600");
+
+        let valid_symlink = dir.join("valid-symlink.key");
+        symlink(&key_path, &valid_symlink).expect("criar symlink válido");
+        assert_eq!(
+            load_persistent_keypair(&valid_symlink)
+                .expect_err("load_persistent_keypair deve rejeitar symlink válido")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            load_or_create_persistent_keypair(&valid_symlink)
+                .expect_err("load_or_create_persistent_keypair deve rejeitar symlink válido")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let dangling_symlink = dir.join("dangling-symlink.key");
+        symlink(dir.join("nonexistent-target.key"), &dangling_symlink)
+            .expect("criar symlink quebrado");
+        assert_eq!(
+            load_or_create_persistent_keypair(&dangling_symlink)
+                .expect_err("load_or_create_persistent_keypair deve rejeitar symlink quebrado")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_persistent_keypair_rejects_oversized_and_symlink_atomically() {
+        let dir = unique_test_dir("oversized-symlink-atomic");
+        let valid_key_path = dir.join("valid.key");
+        let _ = load_or_create_persistent_keypair(&valid_key_path).expect("criar chave 0600");
+
+        // 1. Diretório (não-regular) deve falhar fechado com InvalidInput.
+        let dir_err = load_persistent_keypair(&dir)
+            .expect_err("diretório não pode ser aceito como arquivo de chave");
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+
+        // 2. Arquivo de chave acima de MAX_LIBP2P_KEYFILE_BYTES deve falhar fechado mesmo em 0600.
+        let oversized_path = dir.join("oversized.key");
+        let oversized_file = std::fs::File::create(&oversized_path).unwrap();
+        oversized_file
+            .set_len((MAX_LIBP2P_KEYFILE_BYTES as u64) + 1)
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&oversized_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let oversized_err = load_persistent_keypair(&oversized_path)
+            .expect_err("arquivo de chave acima do limite deve ser rejeitado");
+        assert_eq!(oversized_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            oversized_err
+                .to_string()
+                .contains(&MAX_LIBP2P_KEYFILE_BYTES.to_string()),
+            "mensagem de erro deve mencionar o limite MAX_LIBP2P_KEYFILE_BYTES, obtido: {oversized_err}"
+        );
+
+        // 3. Symlink para chave válida deve falhar fechado atomicamente via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_path = dir.join("atomic-symlink.key");
+            symlink(&valid_key_path, &sym_path).unwrap();
+            let sym_err = load_persistent_keypair(&sym_path)
+                .expect_err("symlink de chave deve ser rejeitado atomicamente");
+            assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

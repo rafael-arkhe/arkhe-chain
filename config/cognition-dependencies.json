@@ -108,7 +108,7 @@
     "version": "0.1.0"
   },
   "arkhe-agi-lean-bridge": {
-    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=87a797ab8e59ee154ad3166c1c81bb6ead721e76#87a797ab8e59ee154ad3166c1c81bb6ead721e76",
+    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3",
     "version": "0.1.0"
   },
   "arkhe-cognition-bridge": {
@@ -142,7 +142,7 @@
     "version": "0.1.0"
   },
   "arkhe-mmr": {
-    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc",
+    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3",
     "version": "0.3.0"
   },
   "arkhe-perception": {
@@ -155,16 +155,10 @@
     "source": null,
     "version": "0.1.0"
   },
-  "arkhe-pqc-core": [
-    {
-      "source": "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb",
-      "version": "0.1.0"
-    },
-    {
-      "source": "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192",
-      "version": "0.2.0"
-    }
-  ],
+  "arkhe-pqc-core": {
+    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3",
+    "version": "0.2.0"
+  },
   "arkhe-rag": {
     "manifest": "cognition/arkhe-rag/Cargo.toml",
     "source": null,
@@ -186,8 +180,8 @@
     "version": "0.1.0"
   },
   "arkhe-verify-primitives": {
-    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb",
-    "version": "0.1.0"
+    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3",
+    "version": "0.2.0"
   },
   "arkhe-world-model": {
     "manifest": "cognition/arkhe-world-model/Cargo.toml",
@@ -2326,6 +2320,14 @@
       "version": "0.9.0"
     }
   ],
+  "ureq": {
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "3.6.0"
+  },
+  "ureq-proto": {
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "0.7.2"
+  },
   "url": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "2.5.9"
@@ -2333,6 +2335,10 @@
   "urlencoding": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "2.1.3"
+  },
+  "utf8-zero": {
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "0.8.1"
   },
   "utf8_iter": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",

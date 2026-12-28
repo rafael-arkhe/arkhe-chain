@@ -11,11 +11,14 @@ void pybind_engine_output(pybind11::module &engine) {
 // raw-pointer fast path on the Python side.
 #define DEF_OUTPUT_FIELD(name)                                                                                                             \
     def_readonly(#name, &RequestOutput::name)                                                                                              \
-        .def_static("get_" #name, [](uint64_t ptr) { return reinterpret_cast<RequestOutput *>(ptr)->name; }, py::arg("ptr"))
+        .def_static(                                                                                                                       \
+            "get_" #name, [](uint64_t ptr) { return RequestOutputPool::validate_live_ptr_any_pool(ptr)->name; }, py::arg("ptr"))
 
     py::class_<RequestOutput>(engine, "RequestOutput")
         .def_static(
-            "clone", [](uint64_t ptr) { return std::make_unique<RequestOutput>(*reinterpret_cast<RequestOutput *>(ptr)); }, py::arg("ptr"))
+            "clone",
+            [](uint64_t ptr) { return std::make_unique<RequestOutput>(*RequestOutputPool::validate_live_ptr_any_pool(ptr)); },
+            py::arg("ptr"))
         .DEF_OUTPUT_FIELD(request_id)
         .DEF_OUTPUT_FIELD(prompt_len)
         .DEF_OUTPUT_FIELD(token_id)

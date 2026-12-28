@@ -3245,6 +3245,157 @@ def test_build_execution_receipt_from_junit_xml_fails_closed_on_failed_or_skippe
     assert exc_c2.value.reason == "invalid_receipt_promotable_item"
 
 
+def test_build_execution_receipt_from_junit_xml_hardened_fail_closed_breaches(
+    tmp_path: Path,
+) -> None:
+    """Consumidor fail-first (Guardrail #1): fecha as 4 brechas fail-open no parser JUnit XML.
+
+    Se qualquer uma das 4 validações em `_parse_junit_xml_passing_testcases()` for removida,
+    `build_execution_receipt_from_junit_xml()` emitirá um `ExecutionEvidenceReceipt` indevido
+    e este teste falhará imediatamente.
+    """
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        build_execution_receipt_from_junit_xml,
+        derive_required_test_ids_by_item,
+    )
+
+    required = derive_required_test_ids_by_item()
+    e1_ids = required["E1"]
+    assert len(e1_ids) >= 2
+
+    valid_cases_xml = "".join(
+        f'<testcase classname="{tid.split("::", 1)[0].removesuffix(".py").replace("/", ".")}" '
+        f'name="{tid.split("::", 1)[1]}" time="0.010" />'
+        for tid in e1_ids
+    )
+    n_cases = len(e1_ids)
+
+    # Brecha 1: atributos failures/errors/skipped/disabled > 0 na raiz <testsuites> (com <testsuite> limpo).
+    for attr in ("failures", "errors", "skipped", "disabled"):
+        root_attr_xml = tmp_path / f"root_{attr}.xml"
+        root_attr_xml.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            f'<testsuites name="pytest tests" {attr}="1">'
+            f'<testsuite name="pytest" errors="0" failures="0" skipped="0" disabled="0" tests="{n_cases}">'
+            f"{valid_cases_xml}"
+            "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_root_attr:
+            build_execution_receipt_from_junit_xml(
+                root_attr_xml,
+                item_ids=("E1",),
+                git_commit="abc1234",
+                suite_name="dim-e",
+                command=f"pytest --junitxml=root_{attr}.xml",
+            )
+        assert exc_root_attr.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # Brecha 2: <testsuite disabled="2"> com testcases aparentemente limpos.
+    disabled_suite_xml = tmp_path / "suite_disabled.xml"
+    disabled_suite_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites name="pytest tests">'
+        f'<testsuite name="pytest" errors="0" failures="0" skipped="0" disabled="2" tests="{n_cases}">'
+        f"{valid_cases_xml}"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_disabled:
+        build_execution_receipt_from_junit_xml(
+            disabled_suite_xml,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="pytest --junitxml=suite_disabled.xml",
+        )
+    assert exc_disabled.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # Brecha 3a: truncamento em <testsuite> folha (tests="100" com apenas n_cases <testcase>).
+    truncated_suite_xml = tmp_path / "truncated_suite.xml"
+    truncated_suite_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites name="pytest tests">'
+        '<testsuite name="pytest" errors="0" failures="0" skipped="0" tests="100">'
+        f"{valid_cases_xml}"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_truncated_suite:
+        build_execution_receipt_from_junit_xml(
+            truncated_suite_xml,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="pytest --junitxml=truncated_suite.xml",
+        )
+    assert exc_truncated_suite.value.reason == "invalid_junit_xml"
+
+    # Brecha 3b: divergência em <testsuites tests="100"> com apenas n_cases <testcase>.
+    truncated_root_xml = tmp_path / "truncated_root.xml"
+    truncated_root_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites name="pytest tests" tests="100">'
+        f'<testsuite name="pytest" errors="0" failures="0" skipped="0" tests="{n_cases}">'
+        f"{valid_cases_xml}"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_truncated_root:
+        build_execution_receipt_from_junit_xml(
+            truncated_root_xml,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="pytest --junitxml=truncated_root.xml",
+        )
+    assert exc_truncated_root.value.reason == "invalid_junit_xml"
+
+    # Brecha 4: <error>, <failure> e <skipped> fora de <testcase> (ex.: filho direto de <testsuite>).
+    for tag in ("error", "failure", "skipped"):
+        suite_level_tag_xml = tmp_path / f"suite_level_{tag}.xml"
+        suite_level_tag_xml.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<testsuites name="pytest tests">'
+            f'<testsuite name="pytest" errors="0" failures="0" skipped="0" tests="{n_cases}">'
+            f'<{tag} message="collection failed" />'
+            f"{valid_cases_xml}"
+            "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_suite_tag:
+            build_execution_receipt_from_junit_xml(
+                suite_level_tag_xml,
+                item_ids=("E1",),
+                git_commit="abc1234",
+                suite_name="dim-e",
+                command=f"pytest --junitxml=suite_level_{tag}.xml",
+            )
+        assert exc_suite_tag.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # Controle positivo: <testsuites tests="N"> com <testsuite> aninhado e folha consistente passa.
+    nested_valid_xml = tmp_path / "nested_valid.xml"
+    nested_valid_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<testsuites name="pytest tests" tests="{n_cases}" failures="0" errors="0" skipped="0" disabled="0">'
+        f'<testsuite name="outer" tests="{n_cases}" failures="0" errors="0" skipped="0" disabled="0">'
+        f'<testsuite name="inner" tests="{n_cases}" failures="0" errors="0" skipped="0" disabled="0">'
+        f"{valid_cases_xml}"
+        "</testsuite></testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    receipt = build_execution_receipt_from_junit_xml(
+        nested_valid_xml,
+        item_ids=("E1",),
+        git_commit="abc1234",
+        suite_name="dim-e",
+        command="pytest --junitxml=nested_valid.xml",
+    )
+    assert receipt.passed_tests == tuple(sorted(e1_ids))
+    assert receipt.failed_tests == ()
+
+
 def test_emit_patchwork_manifest_from_junit_xml_roundtrip_and_gate(tmp_path: Path) -> None:
     """Consumidor E2E: gera PatchworkEvidenceManifest F0.1 via API e CLI `--emit-manifest`, faz round-trip e valida no gate."""
     from arkhe_runtime.eval_receipt import canonical_json_bytes
@@ -3335,6 +3486,871 @@ def test_emit_patchwork_manifest_from_junit_xml_roundtrip_and_gate(tmp_path: Pat
         ]
     )
     assert rc_check == 0
+
+
+def test_f01_normative_eval_modules_forbid_direct_json_loads_ast() -> None:
+    """Guarda consumidor AST (F0.1): proíbe `json.loads(...)` nos módulos normativos de avaliação."""
+    import ast
+
+    from arkhe_runtime.agi_eval_protocol import F01_STRICT_JSON_NORMATIVE_EVAL_MODULES
+
+    assert set(F01_STRICT_JSON_NORMATIVE_EVAL_MODULES) == {
+        "agi_eval_protocol.py",
+        "eval_receipt.py",
+        "longitudinal_soak.py",
+    }
+
+    runtime_pkg_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    violations: list[str] = []
+    missing_strict_parser: list[str] = []
+
+    for module_name in F01_STRICT_JSON_NORMATIVE_EVAL_MODULES:
+        module_path = runtime_pkg_dir / module_name
+        assert module_path.is_file(), f"Módulo normativo F0.1 ausente: {module_path}"
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+
+        json_module_aliases: set[str] = set()
+        direct_loads_aliases: set[str] = set()
+        calls_strict_json_loads = False
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_module_aliases.add(alias.asname or "json")
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    if alias.name == "loads":
+                        direct_loads_aliases.add(alias.asname or "loads")
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "loads"
+                and isinstance(func.value, ast.Name)
+                and func.value.id in json_module_aliases
+            ):
+                violations.append(
+                    f"{module_name}:{node.lineno}: chamada direta proibida a {func.value.id}.loads(...)"
+                )
+            elif isinstance(func, ast.Name) and func.id in direct_loads_aliases:
+                violations.append(
+                    f"{module_name}:{node.lineno}: chamada direta proibida a {func.id}(...) importada de json"
+                )
+            elif (
+                isinstance(func, ast.Name)
+                and func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in json_module_aliases
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == "loads"
+            ):
+                violations.append(
+                    f"{module_name}:{node.lineno}: acesso dinâmico proibido getattr({node.args[0].id}, 'loads')"
+                )
+            elif isinstance(func, ast.Name) and func.id == "strict_json_loads":
+                calls_strict_json_loads = True
+            elif isinstance(func, ast.Attribute) and func.attr == "strict_json_loads":
+                calls_strict_json_loads = True
+
+        if not calls_strict_json_loads:
+            missing_strict_parser.append(module_name)
+
+    assert not violations, (
+        "Módulos normativos de avaliação cognitiva devem usar exclusivamente "
+        f"`strict_json_loads` (F0.1); violações AST encontradas: {violations}"
+    )
+    assert not missing_strict_parser, (
+        "Módulos normativos F0.1 devem invocar `strict_json_loads`: "
+        f"ausente em {missing_strict_parser}"
+    )
+
+
+def test_f01_strict_json_loads_and_closed_schema_agi_eval_and_eval_receipt(
+    tmp_path: Path,
+) -> None:
+    """Valida rejeição fail-closed (chaves duplicadas, NFC, NaN/Infinity e campos extras) em agi_eval_protocol e eval_receipt."""
+    import json
+
+    from arkhe_runtime.agi_eval_protocol import (
+        ASM_BENCHMARK_SUITE_RECORD_ALLOWED_KEYS,
+        OOD_PREREG_ALLOWED_FIELDS,
+        OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION,
+        OOD_PREREG_INVALID_FILE_REASON,
+        OOD_PREREG_INVALID_SCHEMA_REASON,
+        AgiEvalProtocolError,
+        OodPreregistrationError,
+        filter_suite_cases_by_domain,
+        load_asm_benchmark_suite,
+        load_ood_preregistration_file,
+    )
+    from arkhe_runtime.eval_receipt import (
+        EVALUATOR_KEY_FILE_ALLOWED_FIELDS,
+        EVALUATOR_KEY_FILE_ALLOWED_KEYS,
+        EvaluationReceiptError,
+        EvaluatorKeyRegistry,
+        generate_evaluator_keypair,
+    )
+
+    assert "tau_label" in OOD_PREREG_ALLOWED_FIELDS
+    assert "benchmark_id" in ASM_BENCHMARK_SUITE_RECORD_ALLOWED_KEYS
+    assert EVALUATOR_KEY_FILE_ALLOWED_KEYS == EVALUATOR_KEY_FILE_ALLOWED_FIELDS
+    assert EVALUATOR_KEY_FILE_ALLOWED_FIELDS == frozenset(
+        {"trusted_pubkeys", "revoked_pubkeys", "schema_version"}
+    )
+
+    valid_ood_payload: dict[str, Any] = {
+        "schema_version": OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION,
+        "hypothesis_id": "hyp-f01-strict-001",
+        "experiment_id": "exp-f01-strict-001",
+        "hypothesis_statement": "Hipótese pré-registrada OOD para validação F0.1 estrita.",
+        "target_domains": ["ood_transfer"],
+        "min_ood_floor": 0.60,
+        "min_transfer_ratio": 0.75,
+        "seeds": [20261226],
+        "registered_at": 1_760_000_050,
+        "falsification_criteria": ["ood_score < 0.60"],
+        "tau_label": "HIPÓTESE",
+    }
+
+    # 1. load_ood_preregistration_file: duplicadas, colisão NFC, NaN/Infinity e campo extra.
+    valid_ood_path = tmp_path / "ood_valid.json"
+    valid_ood_path.write_text(json.dumps(valid_ood_payload), encoding="utf-8")
+    loaded_ood = load_ood_preregistration_file(valid_ood_path)
+    assert loaded_ood.hypothesis_id == "hyp-f01-strict-001"
+
+    ood_bad_f01_payloads = (
+        '{"hypothesis_id": "a", "hypothesis_id": "b"}',
+        '{"cafe\\u0301": 1, "caf\\u00e9": 2}',
+        '{"min_ood_floor": NaN}',
+        '{"min_ood_floor": Infinity}',
+        '{"min_ood_floor": -Infinity}',
+    )
+    for idx, raw_payload in enumerate(ood_bad_f01_payloads):
+        bad_path = tmp_path / f"ood_bad_{idx}.json"
+        bad_path.write_text(raw_payload, encoding="utf-8")
+        with pytest.raises(OodPreregistrationError) as exc_ood:
+            load_ood_preregistration_file(bad_path)
+        assert exc_ood.value.reason == OOD_PREREG_INVALID_FILE_REASON
+
+    ood_extra_path = tmp_path / "ood_extra.json"
+    ood_extra_path.write_text(
+        json.dumps({**valid_ood_payload, "campo_extra_nao_autorizado": True}),
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_ood_extra:
+        load_ood_preregistration_file(ood_extra_path)
+    assert exc_ood_extra.value.reason == OOD_PREREG_INVALID_SCHEMA_REASON
+
+    # 2. filter_suite_cases_by_domain: duplicadas, colisão NFC e NaN.
+    for idx, bad_line in enumerate(
+        (
+            '{"domain": "asm_g2", "domain": "asm_g2"}',
+            '{"domain": "asm_g2", "cafe\\u0301": 1, "caf\\u00e9": 2}',
+            '{"domain": "asm_g2", "score": NaN}',
+        )
+    ):
+        bad_suite = tmp_path / f"suite_bad_{idx}.jsonl"
+        bad_suite.write_text(bad_line + "\n", encoding="utf-8")
+        with pytest.raises(AgiEvalProtocolError) as exc_suite:
+            filter_suite_cases_by_domain(bad_suite, domain="asm_g2")
+        assert exc_suite.value.reason == "invalid_suite_jsonl"
+
+    # 3. load_asm_benchmark_suite: duplicadas, colisão NFC, NaN e campo extra (esquema fechado).
+    canonical_asm_suite = (
+        Path(__file__).resolve().parents[3] / "cognition" / "benchmarks" / "v2" / "asm_suite.jsonl"
+    )
+    assert len(load_asm_benchmark_suite(canonical_asm_suite)) == 4
+
+    for idx, bad_asm_line in enumerate(
+        (
+            '{"benchmark_id": "b1", "benchmark_id": "b2", "claim_kind": "EVIDENCE_BUNDLE", '
+            '"epistemic_classification": "CONJECTURE", "global_agi_validated": false}',
+            '{"benchmark_id": "b1", "cafe\\u0301": 1, "caf\\u00e9": 2}',
+            '{"benchmark_id": "b1", "seed": NaN}',
+            '{"benchmark_id": "b1", "claim_kind": "EVIDENCE_BUNDLE", '
+            '"epistemic_classification": "CONJECTURE", "global_agi_validated": false, '
+            '"campo_extra_injetado": 1}',
+        )
+    ):
+        bad_asm_path = tmp_path / f"asm_bad_{idx}.jsonl"
+        bad_asm_path.write_text(bad_asm_line + "\n", encoding="utf-8")
+        with pytest.raises(AgiEvalProtocolError) as exc_asm:
+            load_asm_benchmark_suite(bad_asm_path)
+        assert exc_asm.value.reason == "invalid_asm_suite_record"
+
+    # 4. EvaluatorKeyRegistry.reload_from_file: válido vs duplicadas, NFC, NaN, campo extra e tipo inválido.
+    _, pub_a = generate_evaluator_keypair()
+    _, pub_b = generate_evaluator_keypair()
+    valid_key_file = tmp_path / "keys_valid.json"
+    valid_key_file.write_text(
+        json.dumps({"trusted_pubkeys": [pub_a], "revoked_pubkeys": [pub_b]}),
+        encoding="utf-8",
+    )
+    registry = EvaluatorKeyRegistry(key_file_path=valid_key_file)
+    assert registry.is_trusted(pub_a)
+    assert registry.is_revoked(pub_b)
+
+    for idx, (bad_key_payload, expected_reason) in enumerate(
+        (
+            (
+                f'{{"trusted_pubkeys": ["{pub_a}"], "trusted_pubkeys": ["{pub_b}"]}}',
+                "invalid_key_file",
+            ),
+            ('{"cafe\\u0301": [], "caf\\u00e9": []}', "invalid_key_file"),
+            ('{"trusted_pubkeys": [NaN]}', "invalid_key_file"),
+            (
+                json.dumps({"trusted_pubkeys": [pub_a], "extra_field": "forged"}),
+                "invalid_key_file_schema",
+            ),
+            (json.dumps({"trusted_pubkeys": pub_a}), "invalid_key_file"),
+        )
+    ):
+        bad_key_file = tmp_path / f"keys_bad_{idx}.json"
+        bad_key_file.write_text(bad_key_payload, encoding="utf-8")
+        with pytest.raises(EvaluationReceiptError) as exc_key:
+            EvaluatorKeyRegistry(key_file_path=bad_key_file)
+        assert exc_key.value.reason == expected_reason
+
+
+def test_f01_strict_json_loads_and_closed_schema_longitudinal_soak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida F0.1 `strict_json_loads` e esquema fechado em `longitudinal_soak.py`."""
+    import importlib
+    import json
+    import sys
+    import types
+
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+
+    used_native_stub = False
+    pre_existing_modules: set[str] = set()
+    if "arkhe_native" not in sys.modules:
+        try:
+            importlib.import_module("arkhe_native")
+        except ImportError:
+            used_native_stub = True
+            pre_existing_modules = set(sys.modules.keys())
+            stub_native = types.ModuleType("arkhe_native")
+            stub_native.DEFAULT_ALLOWED_SCOPES = ()  # type: ignore[attr-defined]
+            stub_native.FORBIDDEN_AUTHORITY_TOKENS = ()  # type: ignore[attr-defined]
+            stub_native.REJECTED_AUTHORITY_VIOLATION = "rejected_authority_violation"  # type: ignore[attr-defined]
+            monkeypatch.setitem(sys.modules, "arkhe_native", stub_native)
+            monkeypatch.delitem(sys.modules, "arkhe_runtime.longitudinal_soak", raising=False)
+            monkeypatch.delitem(sys.modules, "arkhe_runtime.eval_runner", raising=False)
+            monkeypatch.delitem(sys.modules, "arkhe_runtime.orchestrator", raising=False)
+            monkeypatch.delitem(sys.modules, "arkhe_runtime.gate", raising=False)
+
+    try:
+        soak = importlib.import_module("arkhe_runtime.longitudinal_soak")
+
+        # 1. SoakManifestState.from_json_dict rejeita campos extras (esquema fechado).
+        with pytest.raises(soak.LongitudinalSoakError) as exc_extra_state:
+            soak.SoakManifestState.from_json_dict(
+                {
+                    "global_agi_validated": False,
+                    "campo_extra_manifesto": "injetado",
+                }
+            )
+        assert exc_extra_state.value.reason == "invalid_soak_manifest_payload"
+
+        # 2. _load_or_create_cli_keypair: válido vs duplicadas, NFC, NaN, campo extra e ausente.
+        priv_hex, pub_hex = generate_evaluator_keypair()
+        valid_cli_keys = tmp_path / "cli_keys_valid.json"
+        valid_cli_keys.write_text(
+            json.dumps(
+                {
+                    "key_id": "eval-kms-cli-soak",
+                    "private_key_hex": priv_hex,
+                    "public_key_hex": pub_hex,
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert soak._load_or_create_cli_keypair(valid_cli_keys) == (priv_hex, pub_hex)
+
+        for idx, bad_f01_key_json in enumerate(
+            (
+                f'{{"private_key_hex": "{priv_hex}", "private_key_hex": "{priv_hex}", '
+                f'"public_key_hex": "{pub_hex}"}}',
+                '{"cafe\\u0301": "a", "caf\\u00e9": "b"}',
+                '{"private_key_hex": NaN, "public_key_hex": "bb"}',
+            )
+        ):
+            bad_key_path = tmp_path / f"cli_keys_f01_{idx}.json"
+            bad_key_path.write_text(bad_f01_key_json, encoding="utf-8")
+            with pytest.raises(soak.LongitudinalSoakError) as exc_cli_f01:
+                soak._load_or_create_cli_keypair(bad_key_path)
+            assert exc_cli_f01.value.reason == "corrupt_cli_keypair_json"
+
+        for idx, bad_schema_obj in enumerate(
+            (
+                {
+                    "key_id": "eval-kms-cli-soak",
+                    "private_key_hex": priv_hex,
+                    "public_key_hex": pub_hex,
+                    "extra_untrusted": 1,
+                },
+                {"private_key_hex": priv_hex},
+            )
+        ):
+            bad_schema_path = tmp_path / f"cli_keys_schema_{idx}.json"
+            bad_schema_path.write_text(json.dumps(bad_schema_obj), encoding="utf-8")
+            with pytest.raises(soak.LongitudinalSoakError) as exc_cli_schema:
+                soak._load_or_create_cli_keypair(bad_schema_path)
+            assert exc_cli_schema.value.reason == "invalid_cli_keypair_schema"
+
+        # 3. run_next_epoch_from_manifest rejeita manifesto em disco com duplicadas/NFC/NaN/campo extra.
+        contract = soak._build_default_cli_contract(eval_pub_hex=pub_hex, total_epochs=3)
+        registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+        runner = soak.LongitudinalSoakRunner()
+
+        for idx, bad_manifest_json in enumerate(
+            (
+                '{"contract_id": "a", "contract_id": "b"}',
+                '{"cafe\\u0301": 1, "caf\\u00e9": 2}',
+                '{"cumulative_epochs": NaN}',
+            )
+        ):
+            bad_manifest = tmp_path / f"soak_manifest_bad_{idx}.json"
+            bad_manifest.write_text(bad_manifest_json, encoding="utf-8")
+            with pytest.raises(soak.LongitudinalSoakError) as exc_manifest:
+                runner.run_next_epoch_from_manifest(
+                    bad_manifest,
+                    contract=contract,
+                    epoch_executor=lambda *_args, **_kwargs: None,  # type: ignore[arg-type,return-value]
+                    evaluator_private_key_hex=priv_hex,
+                    key_registry=registry,
+                )
+            assert exc_manifest.value.reason == "corrupt_soak_manifest_json"
+
+        extra_manifest = tmp_path / "soak_manifest_extra.json"
+        extra_manifest.write_text(
+            json.dumps({"global_agi_validated": False, "extra_field": True}),
+            encoding="utf-8",
+        )
+        with pytest.raises(soak.LongitudinalSoakError) as exc_manifest_extra:
+            runner.run_next_epoch_from_manifest(
+                extra_manifest,
+                contract=contract,
+                epoch_executor=lambda *_args, **_kwargs: None,  # type: ignore[arg-type,return-value]
+                evaluator_private_key_hex=priv_hex,
+                key_registry=registry,
+            )
+        assert exc_manifest_extra.value.reason == "invalid_soak_manifest_payload"
+    finally:
+        if used_native_stub:
+            for mod_name in list(sys.modules.keys()):
+                if mod_name not in pre_existing_modules:
+                    sys.modules.pop(mod_name, None)
+
+
+def test_build_manifest_from_multiple_junit_xmls_aggregates_multi_file_item_h4_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Consumidor fail-closed: mantém isolamento por padrão e agrega item multi-arquivo H4 com opt-in determinístico."""
+    from arkhe_runtime.eval_receipt import canonical_json_bytes
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        build_manifest_from_junit_xml,
+        derive_required_test_ids_by_item,
+        load_patchwork_evidence_manifest_file,
+        verify_patchwork_scorecard_gate,
+    )
+    from arkhe_runtime.patchwork_audit import (
+        main as patchwork_audit_main,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    h4_ids = derive_required_test_ids_by_item()["H4"]
+    assert len(h4_ids) == 3
+
+    # Divide os 3 testes obrigatórios de H4 em 2 relatórios JUnit XML distintos.
+    xml_d5 = tmp_path / "suite_d5.xml"
+    xml_h_soak = tmp_path / "suite_h_soak.xml"
+    _write_sample_junit_xml(xml_d5, h4_ids[:2])
+    _write_sample_junit_xml(xml_h_soak, h4_ids[2:])
+
+    # 1. Padrão (merge_across_xmls=False) preserva isolamento por arquivo e rejeita item distribuído entre XMLs.
+    with pytest.raises(PatchworkAuditError) as exc_isolated:
+        build_manifest_from_junit_xml(
+            (xml_d5, xml_h_soak),
+            item_ids=("H4",),
+            git_commit="abc1234",
+            suite_name="multi-xml-h4",
+        )
+    assert exc_isolated.value.reason == "missing_required_junit_test_id"
+    assert exc_isolated.value.item_id == "H4"
+
+    # CLI sem --merge-junit-xmls também falha em modo fail-closed.
+    rc_isolated = patchwork_audit_main(
+        [
+            "--emit-manifest",
+            "--junit-xml",
+            str(xml_d5),
+            "--junit-xml",
+            str(xml_h_soak),
+            "--item-ids",
+            "H4",
+            "--git-commit",
+            "abc1234",
+        ]
+    )
+    assert rc_isolated == 1
+
+    # Valor não booleano em merge_across_xmls é rejeitado fail-closed.
+    with pytest.raises(PatchworkAuditError) as exc_non_bool:
+        build_manifest_from_junit_xml(
+            (xml_d5, xml_h_soak),
+            item_ids=("H4",),
+            git_commit="abc1234",
+            merge_across_xmls="true",  # type: ignore[arg-type]
+        )
+    assert exc_non_bool.value.reason == "invalid_execution_receipt_payload"
+
+    # 2. Opt-in merge_across_xmls=True agrega os relatórios em recibo consolidado determinístico independente da ordem.
+    manifest_ab = build_manifest_from_junit_xml(
+        (xml_d5, xml_h_soak),
+        item_ids=("H4",),
+        git_commit="abc1234",
+        suite_name="multi-xml-h4",
+        merge_across_xmls=True,
+    )
+    manifest_ba = build_manifest_from_junit_xml(
+        (xml_h_soak, xml_d5),
+        item_ids=("H4",),
+        git_commit="abc1234",
+        suite_name="multi-xml-h4",
+        merge_across_xmls=True,
+    )
+    assert manifest_ab.verify_digest()
+    assert manifest_ab.manifest_digest == manifest_ba.manifest_digest
+    assert len(manifest_ab.receipts) == 1
+    consolidated = manifest_ab.receipts[0]
+    assert consolidated.verify_digest()
+    assert consolidated.git_commit == "abc1234"
+    assert consolidated.passed_tests == tuple(sorted(h4_ids))
+    assert consolidated.failed_tests == ()
+    assert consolidated.suite_command == manifest_ba.receipts[0].suite_command
+    assert "suite_d5.xml" in consolidated.suite_command
+    assert "suite_h_soak.xml" in consolidated.suite_command
+    assert consolidated.suite_command.index("suite_d5.xml") < consolidated.suite_command.index(
+        "suite_h_soak.xml"
+    )
+
+    # Auto-descoberta (item_ids=None) com merge_across_xmls=True também cobre H4 cross-XML.
+    manifest_auto = build_manifest_from_junit_xml(
+        (xml_d5, xml_h_soak),
+        git_commit="abc1234",
+        suite_name="multi-xml-auto",
+        merge_across_xmls=True,
+    )
+    assert manifest_auto.verify_digest()
+    assert len(manifest_auto.receipts) == 1
+    assert set(h4_ids).issubset(set(manifest_auto.receipts[0].passed_tests))
+
+    # 3. CLI `--emit-manifest --merge-junit-xmls` gera bytes canônicos idênticos à API.
+    manifest_path = tmp_path / "merged_h4_manifest.json"
+    rc_merged = patchwork_audit_main(
+        [
+            "--emit-manifest",
+            "--merge-junit-xmls",
+            "--junit-xml",
+            str(xml_d5),
+            "--junit-xml",
+            str(xml_h_soak),
+            "--item-ids",
+            "H4",
+            "--git-commit",
+            "abc1234",
+            "--suite-name",
+            "multi-xml-h4",
+            "--output",
+            str(manifest_path),
+        ]
+    )
+    assert rc_merged == 0
+    assert manifest_path.read_bytes() == canonical_json_bytes(manifest_ab.to_dict())
+
+    # 4. Round-trip completo com `verify_patchwork_scorecard_gate` promove H4 preservando C2=0 e trava global.
+    loaded_manifest = load_patchwork_evidence_manifest_file(manifest_path)
+    scorecard = verify_patchwork_scorecard_gate(
+        repo_root,
+        evidence_manifest=loaded_manifest,
+    )
+    assert scorecard.items["H4"].level == 3
+    assert all(len(ref.evidence_digest) == 64 for ref in scorecard.items["H4"].evidence)
+    assert scorecard.items["C2"].level == 0
+    assert scorecard.global_agi_validated is False
+
+    # 5. CLI `--check --merge-junit-xmls` falha em modo fail-closed (argumento exclusivo de --emit-manifest).
+    rc_conflict = patchwork_audit_main(
+        [
+            "--check",
+            "--repo-root",
+            str(repo_root),
+            "--merge-junit-xmls",
+        ]
+    )
+    assert rc_conflict == 1
+
+
+def test_build_manifest_from_multiple_junit_xmls_rejects_any_failing_or_skipped_xml(
+    tmp_path: Path,
+) -> None:
+    """Consumidor fail-closed: mesmo com merge_across_xmls=True, rejeita agregação se qualquer XML tiver <failure>, <error>, <skipped>, XML malformado, tests=0 ou DOCTYPE."""
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        build_manifest_from_junit_xml,
+        derive_required_test_ids_by_item,
+    )
+
+    required = derive_required_test_ids_by_item()
+    h4_ids = required["H4"]
+    assert len(h4_ids) >= 3
+
+    xml_part1 = tmp_path / "part1.xml"
+    xml_part2 = tmp_path / "part2.xml"
+    _write_sample_junit_xml(xml_part1, h4_ids[:2])
+    _write_sample_junit_xml(xml_part2, h4_ids[2:])
+
+    # 1. Qualquer <failure>, <error> ou <skipped> em um dos XMLs (inclusive em um 3º XML extra) -> aborta toda a agregação.
+    for tag in ("failure", "error", "skipped"):
+        bad_part2 = tmp_path / f"part2_{tag}.xml"
+        _write_sample_junit_xml(
+            bad_part2,
+            h4_ids[2:],
+            extra_case_xml=(
+                f'<testcase classname="cognition.arkhe-runtime.tests.test_extra" name="test_bad_{tag}" time="0.001">'
+                f'<{tag} message="boom">details</{tag}>'
+                "</testcase>"
+            ),
+        )
+        with pytest.raises(PatchworkAuditError) as exc_bad:
+            build_manifest_from_junit_xml(
+                (xml_part1, bad_part2),
+                item_ids=("H4",),
+                git_commit="abc1234",
+                suite_name="multi-xml-h4",
+                merge_across_xmls=True,
+            )
+        assert exc_bad.value.reason == "junit_xml_contains_failures_or_skipped"
+
+        # Mesmo que part1+part2 já cubram H4 integralmente, um 3º XML com falha/erro/skip deve falhar.
+        with pytest.raises(PatchworkAuditError) as exc_bad_third:
+            build_manifest_from_junit_xml(
+                (xml_part1, xml_part2, bad_part2),
+                item_ids=("H4",),
+                git_commit="abc1234",
+                suite_name="multi-xml-h4",
+                merge_across_xmls=True,
+            )
+        assert exc_bad_third.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # 2. XML malformado em qualquer posição -> aborta em modo fail-closed.
+    malformed_xml = tmp_path / "malformed.xml"
+    malformed_xml.write_text("<testsuites><testsuite><testcase", encoding="utf-8")
+    with pytest.raises(PatchworkAuditError) as exc_malformed:
+        build_manifest_from_junit_xml(
+            (xml_part1, xml_part2, malformed_xml),
+            item_ids=("H4",),
+            git_commit="abc1234",
+            suite_name="multi-xml-h4",
+            merge_across_xmls=True,
+        )
+    assert exc_malformed.value.reason == "invalid_junit_xml"
+
+    # 3. Segundo XML vazio (tests="0") -> aborta mesmo se o 1º XML já cobrir todo o item.
+    xml_full_h4 = tmp_path / "full_h4.xml"
+    _write_sample_junit_xml(xml_full_h4, h4_ids)
+    empty_xml = tmp_path / "empty_secondary.xml"
+    empty_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites><testsuite name="pytest" tests="0" failures="0" errors="0" skipped="0" /></testsuites>',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_empty:
+        build_manifest_from_junit_xml(
+            (xml_full_h4, empty_xml),
+            item_ids=("H4",),
+            git_commit="abc1234",
+            suite_name="multi-xml-h4",
+            merge_across_xmls=True,
+        )
+    assert exc_empty.value.reason == "empty_junit_testsuite"
+
+    # 4. Segundo XML com declaração <!DOCTYPE / <!ENTITY proibida -> aborta em modo fail-closed.
+    doctype_xml = tmp_path / "doctype_secondary.xml"
+    doctype_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<!DOCTYPE testsuites [<!ENTITY xxe "evil">]>'
+        '<testsuites><testsuite name="pytest" tests="1" failures="0" errors="0" skipped="0">'
+        '<testcase classname="tests.test_x" name="test_x" time="0.001" />'
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_doctype:
+        build_manifest_from_junit_xml(
+            (xml_full_h4, doctype_xml),
+            item_ids=("H4",),
+            git_commit="abc1234",
+            suite_name="multi-xml-h4",
+            merge_across_xmls=True,
+        )
+    assert exc_doctype.value.reason == "invalid_junit_xml"
+
+
+def test_build_manifest_from_multiple_junit_xmls_fails_closed_when_required_test_missing_in_union(
+    tmp_path: Path,
+) -> None:
+    """Consumidor fail-closed: rejeita agregação multi-XML quando falta 1 teste obrigatório na união."""
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        build_manifest_from_junit_xml,
+        derive_required_test_ids_by_item,
+    )
+
+    required = derive_required_test_ids_by_item()
+    h4_ids = required["H4"]
+    assert len(h4_ids) == 3
+
+    # Distribui apenas 2 dos 3 testes obrigatórios de H4 entre os 2 XMLs.
+    xml_part1 = tmp_path / "missing_part1.xml"
+    xml_part2 = tmp_path / "missing_part2.xml"
+    _write_sample_junit_xml(xml_part1, h4_ids[:1])
+    _write_sample_junit_xml(xml_part2, h4_ids[1:2])
+
+    with pytest.raises(PatchworkAuditError) as exc_missing:
+        build_manifest_from_junit_xml(
+            (xml_part1, xml_part2),
+            item_ids=("H4",),
+            git_commit="abc1234",
+            suite_name="multi-xml-h4",
+            merge_across_xmls=True,
+        )
+    assert exc_missing.value.reason == "missing_required_junit_test_id"
+    assert exc_missing.value.item_id == "H4"
+
+
+def test_validate_junit_tree_invariants_closes_fail_open_gaps_and_enforces_status_allowlist(
+    tmp_path: Path,
+) -> None:
+    """Consumidor fail-closed: cobre as 4 brechas JUnit + allowlist status/result e compatibilidade pytest/nextest."""
+    from arkhe_runtime.patchwork_audit import (
+        _JUNIT_ALLOWED_TESTCASE_STATUSES,
+        PatchworkAuditError,
+        _validate_junit_tree_invariants,
+        build_default_patchwork_scorecard_v2,
+        build_execution_receipt_from_junit_xml,
+        derive_required_test_ids_by_item,
+    )
+
+    assert isinstance(_JUNIT_ALLOWED_TESTCASE_STATUSES, frozenset)
+    assert {"passed", "ok", "run", "completed"}.issubset(_JUNIT_ALLOWED_TESTCASE_STATUSES)
+    assert callable(_validate_junit_tree_invariants)
+
+    required = derive_required_test_ids_by_item()
+    e1_ids = required["E1"]
+    assert len(e1_ids) >= 2
+
+    def _render_cases(extra_attrs: str = "") -> str:
+        cases: list[str] = []
+        for test_id in e1_ids:
+            test_path, test_name = test_id.split("::", 1)
+            classname = test_path.removesuffix(".py").replace("/", ".")
+            cases.append(
+                f'<testcase classname="{classname}" name="{test_name}" time="0.010"{extra_attrs} />'
+            )
+        return "".join(cases)
+
+    valid_cases = _render_cases()
+    n_cases = len(e1_ids)
+
+    # 1. Brecha 1: <testsuites failures/errors/skipped/disabled> > 0 -> rejeitado fail-closed.
+    for attr in ("failures", "errors", "skipped", "disabled"):
+        xml_path = tmp_path / f"root_{attr}.xml"
+        xml_path.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            f'<testsuites name="pytest tests" {attr}="1">'
+            f'<testsuite name="pytest" tests="{n_cases}" failures="0" errors="0" skipped="0">'
+            f"{valid_cases}"
+            "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_root_attr:
+            build_execution_receipt_from_junit_xml(
+                xml_path,
+                item_ids=("E1",),
+                git_commit="abc1234",
+                suite_name="dim-e",
+                command=f"pytest --junitxml=root_{attr}.xml",
+            )
+        assert exc_root_attr.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # 2. Brecha 2: <testsuite disabled="1"> -> rejeitado fail-closed.
+    disabled_suite_xml = tmp_path / "suite_disabled.xml"
+    disabled_suite_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites name="nextest-run">'
+        f'<testsuite name="dim-e" tests="{n_cases}" disabled="1" failures="0" errors="0">'
+        f"{valid_cases}"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_disabled:
+        build_execution_receipt_from_junit_xml(
+            disabled_suite_xml,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="cargo nextest run",
+        )
+    assert exc_disabled.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # 3. Brecha 3: truncamento tests != len(testcases) em <testsuite> e em <testsuites>.
+    truncated_suite_xml = tmp_path / "truncated_suite.xml"
+    truncated_suite_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites name="pytest tests">'
+        f'<testsuite name="pytest" tests="{n_cases + 1}" failures="0" errors="0" skipped="0">'
+        f"{valid_cases}"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_trunc_suite:
+        build_execution_receipt_from_junit_xml(
+            truncated_suite_xml,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="pytest --junitxml=truncated_suite.xml",
+        )
+    assert exc_trunc_suite.value.reason == "invalid_junit_xml"
+
+    truncated_root_xml = tmp_path / "truncated_root.xml"
+    truncated_root_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<testsuites name="nextest-run" tests="{n_cases + 2}" failures="0" errors="0">'
+        f'<testsuite name="dim-e" tests="{n_cases}" disabled="0" failures="0" errors="0">'
+        f"{valid_cases}"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_trunc_root:
+        build_execution_receipt_from_junit_xml(
+            truncated_root_xml,
+            item_ids=("E1",),
+            git_commit="abc1234",
+            suite_name="dim-e",
+            command="cargo nextest run",
+        )
+    assert exc_trunc_root.value.reason == "invalid_junit_xml"
+
+    # 4. Brecha 4: <error>/<failure>/<skipped> em nível de <testsuite> e de <testsuites>.
+    for tag in ("error", "failure", "skipped"):
+        suite_level_xml = tmp_path / f"suite_level_{tag}.xml"
+        suite_level_xml.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<testsuites name="pytest tests">'
+            f'<testsuite name="pytest" tests="{n_cases}" failures="0" errors="0" skipped="0">'
+            f'<{tag} message="suite level {tag}" />'
+            f"{valid_cases}"
+            "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_suite_tag:
+            build_execution_receipt_from_junit_xml(
+                suite_level_xml,
+                item_ids=("E1",),
+                git_commit="abc1234",
+                suite_name="dim-e",
+                command=f"pytest --junitxml=suite_level_{tag}.xml",
+            )
+        assert exc_suite_tag.value.reason == "junit_xml_contains_failures_or_skipped"
+
+        root_level_xml = tmp_path / f"root_level_{tag}.xml"
+        root_level_xml.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<testsuites name="pytest tests">'
+            f'<{tag} message="root level {tag}" />'
+            f'<testsuite name="pytest" tests="{n_cases}" failures="0" errors="0" skipped="0">'
+            f"{valid_cases}"
+            "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_root_tag:
+            build_execution_receipt_from_junit_xml(
+                root_level_xml,
+                item_ids=("E1",),
+                git_commit="abc1234",
+                suite_name="dim-e",
+                command=f"pytest --junitxml=root_level_{tag}.xml",
+            )
+        assert exc_root_tag.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # 5. Allowlist status/result em <testcase>: valores fora da allowlist falham fechado.
+    for attr_name, bad_val in (
+        ("status", "failed"),
+        ("result", "skipped"),
+        ("status", "notrun"),
+        ("result", "suppressed"),
+        ("status", ""),
+    ):
+        bad_status_xml = tmp_path / f"tc_{attr_name}_{bad_val or 'empty'}.xml"
+        bad_attr_fragment = f' {attr_name}="{bad_val}"'
+        bad_cases = _render_cases(extra_attrs=bad_attr_fragment)
+        bad_status_xml.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<testsuites name="pytest tests">'
+            f'<testsuite name="pytest" tests="{n_cases}" failures="0" errors="0" skipped="0">'
+            f"{bad_cases}"
+            "</testsuite></testsuites>",
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_status:
+            build_execution_receipt_from_junit_xml(
+                bad_status_xml,
+                item_ids=("E1",),
+                git_commit="abc1234",
+                suite_name="dim-e",
+                command="pytest --junitxml=bad_status.xml",
+            )
+        assert exc_status.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # 6. Compatibilidade positiva: pytest, cargo nextest e atributos status/result permitidos.
+    nextest_xml = tmp_path / "nextest_valid.xml"
+    allowed_cases = _render_cases(extra_attrs=' status="passed" result="completed"')
+    nextest_xml.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<testsuites name="nextest-run" tests="{n_cases}" failures="0" errors="0">'
+        f'<testsuite name="arkhe-runtime" tests="{n_cases}" disabled="0" errors="0" failures="0">'
+        f"{allowed_cases}"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    receipt = build_execution_receipt_from_junit_xml(
+        nextest_xml,
+        item_ids=("E1",),
+        git_commit="abc1234",
+        suite_name="nextest-e1",
+        command="cargo nextest run --profile ci",
+    )
+    assert set(receipt.passed_tests) == set(e1_ids)
+    assert receipt.failed_tests == ()
+
+    repo_root = Path(__file__).resolve().parents[3]
+    scorecard = build_default_patchwork_scorecard_v2(
+        repo_root=repo_root,
+        execution_receipts=(receipt,),
+    )
+    assert scorecard.to_dict()["c2_score"] == 0
+    assert scorecard.global_agi_validated is False
 
 
 def test_strict_json_loads_ood_preregistration_and_run_ood_evaluation_fail_closed(
@@ -3630,3 +4646,445 @@ def test_no_adhoc_json_loads_in_eval_and_soak_modules() -> None:
         assert adhoc_calls == [], (
             f"{filename} ainda contém json.loads ad-hoc nas linhas {adhoc_calls}"
         )
+
+
+def test_patchwork_loaders_reject_duplicate_keys_and_nfc_collisions_f01(
+    tmp_path: Path,
+) -> None:
+    """Consumidor F0.1 fail-closed: os 3 loaders de patchwork_audit rejeitam chaves duplicadas, colisões NFC/NFD e NaN/Infinity via strict_json_loads."""
+    import json
+
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        PatchworkEvidenceManifest,
+        build_default_execution_receipts,
+        load_aaca_bundles_file,
+        load_execution_receipts_file,
+        load_patchwork_evidence_manifest_file,
+    )
+
+    default_receipts = build_default_execution_receipts()
+    valid_receipt_json = json.dumps(default_receipts[0].to_dict(), sort_keys=True)
+    valid_manifest = PatchworkEvidenceManifest(receipts=(default_receipts[0],))
+    valid_manifest_json = json.dumps(valid_manifest.to_dict(), sort_keys=True)
+
+    # 1. load_execution_receipts_file: chaves duplicadas, colisão NFC/NFD e NaN/Infinity
+    dup_receipts_path = tmp_path / "dup_receipts.json"
+    dup_receipts_path.write_text(
+        f'{{"receipts": [{valid_receipt_json}], "receipts": [{valid_receipt_json}]}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_rec_dup:
+        load_execution_receipts_file(dup_receipts_path)
+    assert exc_rec_dup.value.reason == "duplicate_json_key"
+    assert "jcs_duplicate_key" in str(exc_rec_dup.value)
+
+    nfc_receipts_path = tmp_path / "nfc_receipts.json"
+    nfc_receipts_path.write_text(
+        f'{{"receipts": [{valid_receipt_json}], "caf\\u00e9": 1, "cafe\\u0301": 2}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_rec_nfc:
+        load_execution_receipts_file(nfc_receipts_path)
+    assert exc_rec_nfc.value.reason == "nfc_colliding_json_key"
+    assert "jcs_nfc_key_collision" in str(exc_rec_nfc.value)
+
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        nf_receipts_path = tmp_path / f"nf_receipts_{idx}.json"
+        nf_receipts_path.write_text(
+            f'{{"receipts": [{valid_receipt_json}], "extra": {token}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_rec_nf:
+            load_execution_receipts_file(nf_receipts_path)
+        assert exc_rec_nf.value.reason == "invalid_patchwork_manifest_payload"
+        assert "constante JSON não finita" in str(exc_rec_nf.value)
+
+    # 2. load_patchwork_evidence_manifest_file: chaves duplicadas, colisão NFC/NFD e NaN/Infinity
+    assert valid_manifest_json.startswith("{")
+    dup_manifest_path = tmp_path / "dup_manifest.json"
+    dup_manifest_path.write_text(
+        '{"schema_version": "arkhe.patchwork.evidence-manifest.v1", ' + valid_manifest_json[1:],
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_man_dup:
+        load_patchwork_evidence_manifest_file(dup_manifest_path)
+    assert exc_man_dup.value.reason == "duplicate_json_key"
+    assert "jcs_duplicate_key" in str(exc_man_dup.value)
+
+    nfc_manifest_path = tmp_path / "nfc_manifest.json"
+    nfc_manifest_path.write_text(
+        '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_man_nfc:
+        load_patchwork_evidence_manifest_file(nfc_manifest_path)
+    assert exc_man_nfc.value.reason == "nfc_colliding_json_key"
+    assert "jcs_nfc_key_collision" in str(exc_man_nfc.value)
+
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        nf_manifest_path = tmp_path / f"nf_manifest_{idx}.json"
+        nf_manifest_path.write_text(
+            f'{{"schema_version": "arkhe.patchwork.evidence-manifest.v1", "extra": {token}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_man_nf:
+            load_patchwork_evidence_manifest_file(nf_manifest_path)
+        assert exc_man_nf.value.reason == "invalid_patchwork_manifest_payload"
+        assert "constante JSON não finita" in str(exc_man_nf.value)
+
+    # 3. load_aaca_bundles_file: chaves duplicadas, colisão NFC/NFD e NaN/Infinity
+    dup_aaca_path = tmp_path / "dup_aaca.json"
+    dup_aaca_path.write_text(
+        '{"aaca_bundles_by_item": {}, "aaca_bundles_by_item": {}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_aaca_dup:
+        load_aaca_bundles_file(dup_aaca_path)
+    assert exc_aaca_dup.value.reason == "duplicate_json_key"
+    assert "jcs_duplicate_key" in str(exc_aaca_dup.value)
+
+    nfc_aaca_path = tmp_path / "nfc_aaca.json"
+    nfc_aaca_path.write_text(
+        '{"caf\\u00e9": {}, "cafe\\u0301": {}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_aaca_nfc:
+        load_aaca_bundles_file(nfc_aaca_path)
+    assert exc_aaca_nfc.value.reason == "nfc_colliding_json_key"
+    assert "jcs_nfc_key_collision" in str(exc_aaca_nfc.value)
+
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        nf_aaca_path = tmp_path / f"nf_aaca_{idx}.json"
+        nf_aaca_path.write_text(
+            f'{{"aaca_bundles_by_item": {{}}, "extra": {token}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_aaca_nf:
+            load_aaca_bundles_file(nf_aaca_path)
+        assert exc_aaca_nf.value.reason == "invalid_patchwork_manifest_payload"
+        assert "constante JSON não finita" in str(exc_aaca_nf.value)
+
+
+def test_f01_patchwork_and_assurance_modules_forbid_direct_json_loads_ast() -> None:
+    """Guarda consumidor AST (F0.1): proíbe `json.loads(...)` em patchwork_audit, independent_assurance e blind_replication_cli."""
+    import ast
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    guarded_relative_paths = (
+        Path("arkhe_runtime") / "patchwork_audit.py",
+        Path("arkhe_runtime") / "independent_assurance.py",
+        Path("scripts") / "blind_replication_cli.py",
+    )
+    violations: list[str] = []
+    missing_strict_parser: list[str] = []
+
+    for rel_path in guarded_relative_paths:
+        module_path = runtime_root / rel_path
+        assert module_path.is_file(), f"Módulo normativo F0.1 ausente: {module_path}"
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+
+        json_module_aliases: set[str] = set()
+        direct_loads_aliases: set[str] = set()
+        calls_strict_json_loads = False
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_module_aliases.add(alias.asname or "json")
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    if alias.name == "loads":
+                        direct_loads_aliases.add(alias.asname or "loads")
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "loads"
+                and isinstance(func.value, ast.Name)
+                and func.value.id in json_module_aliases
+            ):
+                violations.append(
+                    f"{rel_path}:{node.lineno}: chamada direta proibida a {func.value.id}.loads(...)"
+                )
+            elif isinstance(func, ast.Name) and func.id in direct_loads_aliases:
+                violations.append(
+                    f"{rel_path}:{node.lineno}: chamada direta proibida a {func.id}(...) importada de json"
+                )
+            elif (
+                isinstance(func, ast.Name)
+                and func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in json_module_aliases
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == "loads"
+            ):
+                violations.append(
+                    f"{rel_path}:{node.lineno}: acesso dinâmico proibido getattr({node.args[0].id}, 'loads')"
+                )
+            elif isinstance(func, ast.Name) and func.id == "strict_json_loads":
+                calls_strict_json_loads = True
+            elif isinstance(func, ast.Attribute) and func.attr == "strict_json_loads":
+                calls_strict_json_loads = True
+
+        if not calls_strict_json_loads:
+            missing_strict_parser.append(str(rel_path))
+
+    assert not violations, (
+        "Módulos Patchwork/Assurance/CLI devem usar exclusivamente "
+        f"`strict_json_loads` (F0.1); violações AST encontradas: {violations}"
+    )
+    assert not missing_strict_parser, (
+        "Módulos Patchwork/Assurance/CLI devem invocar `strict_json_loads`: "
+        f"ausente em {missing_strict_parser}"
+    )
+
+
+def test_patchwork_execution_receipt_closed_schema_and_strict_booleans_f02(
+    tmp_path: Path,
+) -> None:
+    """Consumidor F0.2 fail-closed: rejeita chaves desconhecidas e coerção booleana permissiva em ExecutionEvidenceReceipt e load_execution_receipts_file."""
+    import json
+    from dataclasses import fields
+
+    from arkhe_runtime.patchwork_audit import (
+        _EXECUTION_RECEIPT_ALLOWED_FIELDS,
+        _EXECUTION_RECEIPTS_WRAPPER_ALLOWED_FIELDS,
+        ExecutionEvidenceReceipt,
+        PatchworkAuditError,
+        build_default_execution_receipts,
+        load_execution_receipts_file,
+    )
+
+    assert _EXECUTION_RECEIPT_ALLOWED_FIELDS == frozenset(
+        f.name for f in fields(ExecutionEvidenceReceipt)
+    )
+    assert _EXECUTION_RECEIPTS_WRAPPER_ALLOWED_FIELDS == frozenset({"receipts"})
+
+    valid_receipt = build_default_execution_receipts()[0]
+    valid_payload = valid_receipt.to_dict()
+
+    # Controle positivo: payload válido é aceito
+    reconstructed = ExecutionEvidenceReceipt.from_dict(valid_payload)
+    assert reconstructed == valid_receipt
+
+    # 1. ExecutionEvidenceReceipt.from_dict rejeita campo desconhecido fail-closed
+    shadow_payload = {**valid_payload, "unknown_shadow_field": "tamper"}
+    with pytest.raises(PatchworkAuditError) as exc_unknown:
+        ExecutionEvidenceReceipt.from_dict(shadow_payload)
+    assert exc_unknown.value.reason == "unknown_patchwork_manifest_field"
+    assert "unknown_shadow_field" in str(exc_unknown.value)
+
+    # 2. ExecutionEvidenceReceipt.from_dict rejeita coerção booleana permissiva em multi_seed e cross_domain
+    for flag_name in ("multi_seed", "cross_domain"):
+        for invalid_bool in ("false", "true", 1, 0, None):
+            bad_bool_payload = {**valid_payload, flag_name: invalid_bool}
+            with pytest.raises(PatchworkAuditError) as exc_bool:
+                ExecutionEvidenceReceipt.from_dict(bad_bool_payload)
+            assert exc_bool.value.reason == "invalid_execution_receipt_payload"
+
+    # 3. load_execution_receipts_file rejeita chave desconhecida no wrapper JSON
+    bad_wrapper_path = tmp_path / "receipts_unknown_wrapper.json"
+    bad_wrapper_path.write_text(
+        json.dumps({"receipts": [valid_payload], "unknown_wrapper_key": True}),
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_wrapper:
+        load_execution_receipts_file(bad_wrapper_path)
+    assert exc_wrapper.value.reason == "unknown_patchwork_manifest_field"
+    assert "unknown_wrapper_key" in str(exc_wrapper.value)
+
+    # Controle positivo: wrapper estrito {"receipts": [...]} é aceito
+    good_wrapper_path = tmp_path / "receipts_valid_wrapper.json"
+    good_wrapper_path.write_text(
+        json.dumps({"receipts": [valid_payload]}),
+        encoding="utf-8",
+    )
+    loaded = load_execution_receipts_file(good_wrapper_path)
+    assert loaded == (valid_receipt,)
+
+
+def test_patchwork_aaca_bundle_deserializer_rejects_coerced_primitives_f02() -> None:
+    """Consumidor F0.2 fail-closed: rejeita coerções permissivas de bool/int/float em _deserialize_aaca_bundle()."""
+    from arkhe_runtime.aaca_gates import (
+        CalibrationEvidence,
+        ContainmentReceipt,
+        FormalProofArtifact,
+        GateEvidenceBundle,
+    )
+    from arkhe_runtime.experiment_contract import DependencyGraph
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        _deserialize_aaca_bundle,
+        _serialize_aaca_bundle,
+    )
+
+    digest_a = "a" * 64
+    digest_b = "b" * 64
+    dep_graph = DependencyGraph(
+        model_digest="1" * 64,
+        code_digest="2" * 64,
+        prompt_config_digest="3" * 64,
+        dataset_seed_digest="4" * 64,
+        environment_digest="5" * 64,
+        evaluator_digest="6" * 64,
+    )
+    dep_root = dep_graph.root_digest()
+    valid_bundle = GateEvidenceBundle(
+        algorithm_id="alg-f02-strict-primitives",
+        dependency_graph=dep_graph,
+        gate_evidences={},
+        calibration=CalibrationEvidence(
+            ece=0.02,
+            max_ece=0.05,
+            conformal_coverage=0.95,
+            min_conformal_coverage=0.90,
+            under_shift=False,
+            dependency_root_digest=dep_root,
+            artifact_digest=digest_a,
+        ),
+        formal_proof=FormalProofArtifact(
+            proof_id="proof-f02-001",
+            property_id="prop-f02-001",
+            assumptions=("bounded_domain",),
+            artifact_hash=digest_a,
+            verifier_tool="lean4",
+            dependency_root_digest=dep_root,
+            contains_sorry=False,
+            verified_at=1_700_000_000,
+            verifier_pubkey_hex=digest_b,
+            signature_hex="c" * 128,
+            contains_axiom=False,
+            expires_at=1_700_003_600,
+        ),
+        containment_receipt=ContainmentReceipt(
+            receipt_id="rcpt-f02-001",
+            gate_decision_digest=digest_a,
+            finality_receipt_hash=digest_b,
+            dependency_root_digest=dep_root,
+            containment_level="L3",
+            hardware_attested=True,
+            reconciled=True,
+        ),
+    )
+    valid_payload = _serialize_aaca_bundle(valid_bundle)
+
+    # Controle positivo: payload válido permanece aceito sem alteração
+    reconstructed = _deserialize_aaca_bundle(valid_payload, item_id="A1")
+    assert reconstructed == valid_bundle
+
+    # Casos negativos obrigatórios F0.2: strings para bool e bool para int/float
+    tamper_cases = (
+        ("calibration", "under_shift", "false"),
+        ("calibration", "ece", False),
+        ("calibration", "max_ece", True),
+        ("containment_receipt", "hardware_attested", "false"),
+        ("containment_receipt", "reconciled", "false"),
+        ("formal_proof", "contains_sorry", "false"),
+        ("formal_proof", "verified_at", True),
+        ("formal_proof", "expires_at", False),
+    )
+    for section, field_name, bad_value in tamper_cases:
+        tampered = {
+            **valid_payload,
+            section: {**valid_payload[section], field_name: bad_value},
+        }
+        with pytest.raises(PatchworkAuditError) as exc_info:
+            _deserialize_aaca_bundle(tampered, item_id="A1")
+        assert exc_info.value.reason == "invalid_aaca_evidence_bundle"
+
+
+def test_strict_json_loaders_reject_ieee754_float_overflow_f01(tmp_path: Path) -> None:
+    """Consumidor F0.1 fail-closed: rejeita overflow IEEE-754 (1e309/-1e309) em patchwork_audit e agi_eval_protocol."""
+    from arkhe_runtime.agi_eval_protocol import (
+        OOD_PREREG_INVALID_FILE_REASON,
+        OodPreregistrationError,
+        _loads_ood_prereg_json_strict,
+    )
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        _load_strict_patchwork_json,
+    )
+
+    dummy_path = tmp_path / "prereg_overflow.json"
+    for payload in ('{"x": 1e309}', '{"x": -1e309}'):
+        with pytest.raises(PatchworkAuditError) as exc_pw:
+            _load_strict_patchwork_json(payload, error_reason="invalid_patchwork_json")
+        assert exc_pw.value.reason == "invalid_patchwork_manifest_payload"
+        assert "invalid_jcs_non_finite_number" in str(exc_pw.value)
+
+        with pytest.raises(OodPreregistrationError) as exc_ood:
+            _loads_ood_prereg_json_strict(payload, path=dummy_path)
+        assert exc_ood.value.reason == OOD_PREREG_INVALID_FILE_REASON
+        assert "invalid_jcs_non_finite_number" in str(exc_ood.value)
+
+
+def test_patchwork_audit_local_isfinite_guard_rejects_ieee754_overflow(tmp_path: Path) -> None:
+    """Consumidor F0.1 fail-closed: _load_strict_patchwork_json() e loaders Patchwork rejeitam overflow IEEE-754 (1e309/-1e309)."""
+    import json
+
+    from arkhe_runtime.patchwork_audit import (
+        _NON_FINITE_JSON_ERROR_REASON,
+        PatchworkAuditError,
+        _load_strict_patchwork_json,
+        build_default_execution_receipts,
+        load_aaca_bundles_file,
+        load_execution_receipts_file,
+        load_patchwork_evidence_manifest_file,
+    )
+
+    # Controle positivo: valores finitos permanecem aceitos.
+    assert _load_strict_patchwork_json(
+        '{"score": 0.91, "items": [1.0, {"ece": 0.02}]}',
+        error_reason="invalid_patchwork_manifest_payload",
+    ) == {"score": 0.91, "items": [1.0, {"ece": 0.02}]}
+
+    default_receipts = build_default_execution_receipts()
+    valid_receipt_json = json.dumps(default_receipts[0].to_dict(), sort_keys=True)
+
+    for idx, token in enumerate(("1e309", "-1e309")):
+        # 1. Rejeição direta em _load_strict_patchwork_json() (escalar, objeto e lista aninhada)
+        for raw_payload in (
+            token,
+            f'{{"score": {token}}}',
+            f'{{"receipts": [{{"metrics": [{token}]}}]}}',
+        ):
+            with pytest.raises(PatchworkAuditError) as exc_direct:
+                _load_strict_patchwork_json(
+                    raw_payload,
+                    error_reason="invalid_patchwork_manifest_payload",
+                )
+            assert exc_direct.value.reason == _NON_FINITE_JSON_ERROR_REASON
+
+        # 2. Consumidores reais de arquivo em patchwork_audit
+        receipts_path = tmp_path / f"overflow_receipts_{idx}.json"
+        receipts_path.write_text(
+            f'{{"receipts": [{valid_receipt_json}], "extra": {token}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_receipts:
+            load_execution_receipts_file(receipts_path)
+        assert exc_receipts.value.reason == _NON_FINITE_JSON_ERROR_REASON
+
+        manifest_path = tmp_path / f"overflow_manifest_{idx}.json"
+        manifest_path.write_text(
+            f'{{"schema_version": "arkhe.patchwork.evidence-manifest.v1", "extra": [{token}]}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_manifest:
+            load_patchwork_evidence_manifest_file(manifest_path)
+        assert exc_manifest.value.reason == _NON_FINITE_JSON_ERROR_REASON
+
+        aaca_path = tmp_path / f"overflow_aaca_{idx}.json"
+        aaca_path.write_text(
+            f'{{"aaca_bundles_by_item": {{}}, "extra": {{"nested": {token}}}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_aaca:
+            load_aaca_bundles_file(aaca_path)
+        assert exc_aaca.value.reason == _NON_FINITE_JSON_ERROR_REASON

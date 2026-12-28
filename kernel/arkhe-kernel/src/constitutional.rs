@@ -9,14 +9,14 @@
 //! - `AntiExpansionVerifier`: `INV-ARKHE-18`
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arkhe_core::{
     enforcement::{
         AuthorityOrigin, ConstitutionalContext, ConstitutionalEnforcer, ConstitutionalVerifier,
         EpistemicClass, OperationClass,
     },
-    work::ContextKind,
+    work::{ContextEntry, ContextKind, WorkIntent},
     ArkheInvariant, Digest32, VerificationOutcome,
 };
 use arkhe_governance::mandate::Constitution;
@@ -32,6 +32,57 @@ pub const PHI_C_SIGNAL_PREFIX: &str = "arkhe:constitutional:phi_c:";
 
 /// Prefixo de sinal em `ContextKind::Named` para efeito constitucional declarado na Camada 0.
 pub const CONSTITUTION_EFFECT_SIGNAL_PREFIX: &str = "arkhe:constitutional:effect:";
+
+/// Constrói uma entrada de contexto `ContextKind::Named` com o sinal explícito de coerência
+/// constitucional `Φ_C` (`arkhe:constitutional:phi_c:<valor>`) para avaliação em `INV-ARKHE-17`.
+#[must_use]
+pub fn phi_c_signal_entry(phi_c: f64) -> ContextEntry {
+    let raw = format!("{PHI_C_SIGNAL_PREFIX}{phi_c}");
+    let hash = Digest32::blake3(b"ARKHE:CONSTITUTIONAL:PHI_C", raw.as_bytes());
+    ContextEntry {
+        kind: ContextKind::Named(raw),
+        hash,
+    }
+}
+
+/// Constrói uma entrada de contexto `ContextKind::Named` com o efeito constitucional declarado
+/// na Camada 0 (`arkhe:constitutional:effect:<efeito>`) para avaliação em `INV-ARKHE-17`.
+#[must_use]
+pub fn constitution_effect_signal_entry(declared_effect: &str) -> ContextEntry {
+    let raw = format!("{CONSTITUTION_EFFECT_SIGNAL_PREFIX}{declared_effect}");
+    let hash = Digest32::blake3(b"ARKHE:CONSTITUTIONAL:EFFECT", raw.as_bytes());
+    ContextEntry {
+        kind: ContextKind::Named(raw),
+        hash,
+    }
+}
+
+/// Constrói o par canônico de entradas de contexto exigidas em modo `Strict` por `INV-ARKHE-17`:
+/// coerência `Φ_C` na banda Gap-1 (`0.577350 < Φ_C <= 0.999900`) e efeito constitucional
+/// não-predatório ancorado em `governance/camada0/CONSTITUTION-v1.json`.
+#[must_use]
+pub fn constitutional_signal_entries(phi_c: f64, declared_effect: &str) -> [ContextEntry; 2] {
+    [
+        phi_c_signal_entry(phi_c),
+        constitution_effect_signal_entry(declared_effect),
+    ]
+}
+
+/// Anexa ao [`WorkIntent`] os sinais canônicos de `INV-ARKHE-17` (`Φ_C` e efeito Camada 0),
+/// substituindo eventuais entradas anteriores com os mesmos prefixos.
+pub fn attach_constitutional_signals(intent: &mut WorkIntent, phi_c: f64, declared_effect: &str) {
+    intent.context.retain(|entry| {
+        !matches!(
+            entry.kind,
+            ContextKind::Named(ref name)
+                if name.starts_with(PHI_C_SIGNAL_PREFIX)
+                    || name.starts_with(CONSTITUTION_EFFECT_SIGNAL_PREFIX)
+        )
+    });
+    intent
+        .context
+        .extend(constitutional_signal_entries(phi_c, declared_effect));
+}
 
 /// Modo de imposição constitucional em `GovernanceGateVerifier` (`INV-ARKHE-17`).
 ///
@@ -79,16 +130,23 @@ struct Camada0Payload {
     statements: Constitution,
 }
 
-fn load_validated_camada0_anchor() -> Result<Camada0ConstitutionAnchor, String> {
-    let anchor = Camada0ConstitutionAnchor::embedded()?;
-    let envelope: Camada0Envelope = serde_json::from_str(CAMADA0_CONSTITUTION_V1_JSON)
-        .map_err(|err| format!("falha ao validar Constitution Camada 0: {err}"))?;
-    envelope
-        .payload
-        .statements
-        .validate()
-        .map_err(|err| format!("Constitution Camada 0 inválida: {err:?}"))?;
-    Ok(anchor)
+static CACHED_ANCHOR: OnceLock<Result<Camada0ConstitutionAnchor, String>> = OnceLock::new();
+
+fn load_validated_camada0_anchor() -> Result<&'static Camada0ConstitutionAnchor, &'static str> {
+    CACHED_ANCHOR
+        .get_or_init(|| {
+            let anchor = Camada0ConstitutionAnchor::embedded()?;
+            let envelope: Camada0Envelope = serde_json::from_str(CAMADA0_CONSTITUTION_V1_JSON)
+                .map_err(|err| format!("falha ao validar Constitution Camada 0: {err}"))?;
+            envelope
+                .payload
+                .statements
+                .validate()
+                .map_err(|err| format!("Constitution Camada 0 inválida: {err:?}"))?;
+            Ok(anchor)
+        })
+        .as_ref()
+        .map_err(String::as_str)
 }
 
 fn parse_phi_c_signal(raw: &str) -> Option<f64> {
@@ -457,6 +515,8 @@ impl GovernanceGateVerifier {
     /// verificando integridade estrutural via [`arkhe_governance::Constitution::validate`].
     pub fn constitution_anchor() -> Result<Camada0ConstitutionAnchor, String> {
         load_validated_camada0_anchor()
+            .cloned()
+            .map_err(str::to_string)
     }
 
     /// Avalia uma transição constitucional explícita (banda `Φ_C` Gap-1 + restrição ética
@@ -486,7 +546,9 @@ impl PhiCBoundaryEvaluator for GovernanceGateVerifier {
                 verdict: PhiCBoundaryVerdict::Inconclusive,
                 constitution_policy_id: CAMADA0_CONSTITUTION_POLICY_ID.to_string(),
                 constitution_sha256: String::new(),
-                violation: Some(NonPredatoryViolation::InvalidConstitutionAnchor(err)),
+                violation: Some(NonPredatoryViolation::InvalidConstitutionAnchor(
+                    err.to_string(),
+                )),
             },
         }
     }
@@ -496,14 +558,23 @@ impl PhiCBoundaryEvaluator for GovernanceGateVerifier {
         let ethical_verdict = self
             .check_non_predatory(&check.declared_effect, check.target_scope.as_deref())
             .verdict;
-        match (phi_verdict, ethical_verdict) {
-            (PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass) => PhiCBoundaryVerdict::Pass,
-            (PhiCBoundaryVerdict::Fail, _) | (_, PhiCBoundaryVerdict::Fail) => {
-                PhiCBoundaryVerdict::Fail
+        let jurisdiction_verdict = match check.target_jurisdiction.as_deref() {
+            None => PhiCBoundaryVerdict::Pass,
+            Some(jurisdiction) => match load_validated_camada0_anchor() {
+                Ok(anchor) => anchor.check_jurisdiction(jurisdiction).verdict,
+                Err(_) => PhiCBoundaryVerdict::Inconclusive,
+            },
+        };
+        match (phi_verdict, ethical_verdict, jurisdiction_verdict) {
+            (PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass) => {
+                PhiCBoundaryVerdict::Pass
             }
-            (PhiCBoundaryVerdict::Inconclusive, _) | (_, PhiCBoundaryVerdict::Inconclusive) => {
-                PhiCBoundaryVerdict::Inconclusive
-            }
+            (PhiCBoundaryVerdict::Fail, _, _)
+            | (_, PhiCBoundaryVerdict::Fail, _)
+            | (_, _, PhiCBoundaryVerdict::Fail) => PhiCBoundaryVerdict::Fail,
+            (PhiCBoundaryVerdict::Inconclusive, _, _)
+            | (_, PhiCBoundaryVerdict::Inconclusive, _)
+            | (_, _, PhiCBoundaryVerdict::Inconclusive) => PhiCBoundaryVerdict::Inconclusive,
         }
     }
 }
@@ -638,4 +709,39 @@ pub fn default_constitutional_enforcer() -> ConstitutionalEnforcer {
     enforcer.register(Arc::new(GovernanceGateVerifier::default()));
     enforcer.register(Arc::new(AntiExpansionVerifier));
     enforcer
+}
+
+/// Constrói o [`ConstitutionalEnforcer`] canônico em modo estrito (`GovernanceGateVerifier::strict()`),
+/// impondo `INV-ARKHE-17` (*fail-closed* para sinais `Φ_C` e efeito Camada 0) de forma idêntica
+/// em builds de produção e sob `#[cfg(test)]`, sem qualquer fallback para `TestOnlyPermissive`.
+pub fn strict_constitutional_enforcer() -> ConstitutionalEnforcer {
+    let mut enforcer = ConstitutionalEnforcer::new();
+    enforcer.register(Arc::new(TcbEpistemicVerifier));
+    enforcer.register(Arc::new(
+        ConfinementVerifier::with_strict_journal_and_window(DEFAULT_MAX_EPOCH_WINDOW_SECS),
+    ));
+    enforcer.register(Arc::new(EpistemicEconomicVerifier));
+    enforcer.register(Arc::new(GovernanceGateVerifier::strict()));
+    enforcer.register(Arc::new(AntiExpansionVerifier));
+    enforcer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inv_arkhe_17_reuses_cached_camada0_anchor_pointer() {
+        let first: &'static Camada0ConstitutionAnchor = load_validated_camada0_anchor()
+            .expect("âncora constitucional Camada 0 embutida deve validar");
+        let second: &'static Camada0ConstitutionAnchor = load_validated_camada0_anchor()
+            .expect("âncora constitucional Camada 0 embutida deve continuar válida");
+
+        assert!(
+            std::ptr::eq(first, second),
+            "load_validated_camada0_anchor deve reutilizar a mesma referência estática em OnceLock"
+        );
+        assert_eq!(first.policy_id, CAMADA0_CONSTITUTION_POLICY_ID);
+        assert_eq!(first.schema, CAMADA0_CONSTITUTION_SCHEMA);
+    }
 }

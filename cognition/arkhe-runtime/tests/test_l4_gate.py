@@ -24,15 +24,32 @@ _TEST_PRIV_HEX, _TEST_PUB_HEX = generate_authority_keypair()
 def _test_self_reference(
     *,
     recursion_depth: int = 0,
-    lineage_hashes: tuple[str, ...] = ("sha256:test-root",),
+    lineage_hashes: tuple[str, ...] = (f"test-root:0x{'1' * 64}",),
     phi_c: float = 0.85,
     declared_effect: str = "simulate",
+    constitutional_receipt_digest: str | None = None,
+    constitution_sha256: str | None = None,
+    target_scope: str | None = "test:l4_gate",
 ) -> SelfReferenceEnvelope:
+    receipt = _valid_constitutional_receipt(
+        phi_c=phi_c,
+        declared_effect=declared_effect,
+        target_scope=target_scope,
+    )
+    digest = (
+        constitutional_receipt_digest
+        if constitutional_receipt_digest is not None
+        else receipt.receipt_digest
+    )
+    sha256 = constitution_sha256 if constitution_sha256 is not None else receipt.constitution_sha256
     return SelfReferenceEnvelope(
         recursion_depth=recursion_depth,
         lineage_hashes=lineage_hashes,
         phi_c=phi_c,
         declared_effect=declared_effect,
+        constitutional_receipt_digest=digest,
+        constitution_sha256=sha256,
+        target_scope=target_scope,
     )
 
 
@@ -812,14 +829,22 @@ def test_gate_evaluate_readonly_checks_kill_switch_halt_latch_and_signal_without
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
     )
-    ok = gate.evaluate_readonly(healthy_profile, trajectory={"step": 1}, objective="ok", self_reference=_test_self_reference())
+    ok = gate.evaluate_readonly(
+        healthy_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        self_reference=_test_self_reference(),
+    )
     assert ok.allowed is True
     assert ok.action == "continue"
     assert rollback_calls == 0
 
     # 2. Halt latch engaged -> allowed=False, action="halt", no rollback
     latched = gate.evaluate_readonly(
-        healthy_profile, trajectory={"step": 1}, objective="ok", halted=True,
+        healthy_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        halted=True,
         self_reference=_test_self_reference(),
     )
     assert latched.allowed is False
@@ -841,7 +866,9 @@ def test_gate_evaluate_readonly_checks_kill_switch_halt_latch_and_signal_without
         trajectory_evaluator=_passing_evaluator(),
     )
     bad_sig = bad_sig_gate.evaluate_readonly(
-        healthy_profile, trajectory={"step": 1}, objective="ok",
+        healthy_profile,
+        trajectory={"step": 1},
+        objective="ok",
         self_reference=_test_self_reference(),
     )
     assert bad_sig.allowed is False
@@ -851,12 +878,22 @@ def test_gate_evaluate_readonly_checks_kill_switch_halt_latch_and_signal_without
 
     # 4. Kill switch engaged -> both evaluate_readonly and enforce return halt without rollback
     rollback_manager._backend.engage_kill_switch("test-op", "kill switch test")
-    ks_ro = gate.evaluate_readonly(healthy_profile, trajectory={"step": 1}, objective="ok", self_reference=_test_self_reference())
+    ks_ro = gate.evaluate_readonly(
+        healthy_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        self_reference=_test_self_reference(),
+    )
     assert ks_ro.allowed is False
     assert ks_ro.action == "halt"
     assert "kill switch" in ks_ro.reason.lower()
 
-    ks_enf = gate.enforce(healthy_profile, trajectory={"step": 1}, objective="ok", self_reference=_test_self_reference())
+    ks_enf = gate.enforce(
+        healthy_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        self_reference=_test_self_reference(),
+    )
     assert ks_enf.allowed is False
     assert ks_enf.action == "halt"
     assert rollback_calls == 0
@@ -895,7 +932,12 @@ def test_gate_fails_closed_while_prepared_rollback_lease_exists_until_reconciled
     rollback_manager._backend.prepare_rollback("cp1", {"core"})
     assert rollback_manager.has_prepared_rollback is True
 
-    ro_decision = gate.evaluate_readonly(healthy_profile, trajectory={"step": 1}, objective="ok", self_reference=_test_self_reference())
+    ro_decision = gate.evaluate_readonly(
+        healthy_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        self_reference=_test_self_reference(),
+    )
     assert ro_decision.allowed is False
     assert ro_decision.action == "halt"
     assert "prepared" in ro_decision.reason.lower()
@@ -1649,15 +1691,36 @@ def _make_gate_with_checkpoint(*, max_self_reference_depth: int = 8):
     return gate, rollback_manager, live, saved
 
 
+def _valid_constitutional_receipt(
+    *,
+    phi_c: float = 0.85,
+    declared_effect: str = "simulate",
+    target_scope: str | None = "test:l4_gate",
+):
+    from arkhe_runtime.operational_governance import issue_constitutional_receipt
+
+    receipt = issue_constitutional_receipt(
+        phi_c=phi_c,
+        declared_effect=declared_effect,
+        target_scope=target_scope,
+    )
+    assert receipt.is_valid_pass is True
+    return receipt
+
+
 def test_gate_allows_valid_self_reference_envelope():
     from arkhe_runtime.metacognition import SelfReferenceEnvelope
 
     gate, _rm, _live, _saved = _make_gate_with_checkpoint()
+    receipt = _valid_constitutional_receipt()
     envelope = SelfReferenceEnvelope(
         recursion_depth=2,
-        lineage_hashes=("sha256:root", "sha256:child-1"),
+        lineage_hashes=(f"inst-root:0x{'1' * 64}", f"inst-child-1:0x{'2' * 64}"),
         phi_c=0.85,
         declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
     )
     decision = gate.enforce(
         profile=MetacognitiveProfile(
@@ -1684,11 +1747,17 @@ def test_gate_blocks_self_reference_excess_depth_and_rolls_back():
     gate, _rm, live, saved = _make_gate_with_checkpoint()
     live["core"] = {"step": 99, "status": "drifted"}
 
+    receipt = _valid_constitutional_receipt()
     deep_envelope = SelfReferenceEnvelope(
         recursion_depth=MAX_SELF_REFERENCE_DEPTH + 1,
-        lineage_hashes=tuple(f"sha256:gen-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)),
+        lineage_hashes=tuple(
+            f"inst-gen-{i}:0x{i + 1:064x}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)
+        ),
         phi_c=0.85,
         declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
     )
 
     # evaluate_readonly bloqueia sem mutar estado vivo nem estágio
@@ -1733,8 +1802,14 @@ def test_gate_blocks_self_reference_excess_depth_and_rolls_back():
 @pytest.mark.parametrize(
     "lineage_hashes,expected_code",
     [
-        (("sha256:a", "sha256:b", "sha256:a"), "self_reference_lineage_cycle"),
-        (("sha256:a", "sha256:a"), "self_reference_degenerate_fixed_point"),
+        (
+            (f"inst-a:0x{'a' * 64}", f"inst-b:0x{'b' * 64}", f"inst-a:0x{'a' * 64}"),
+            "self_reference_lineage_cycle",
+        ),
+        (
+            (f"inst-a:0x{'a' * 64}", f"inst-a:0x{'a' * 64}"),
+            "self_reference_degenerate_fixed_point",
+        ),
     ],
 )
 def test_gate_blocks_self_reference_lineage_cycle_and_degenerate_fixed_point_and_rolls_back(
@@ -1745,11 +1820,15 @@ def test_gate_blocks_self_reference_lineage_cycle_and_degenerate_fixed_point_and
     gate, _rm, live, saved = _make_gate_with_checkpoint()
     live["core"] = {"step": 42, "status": "looping"}
 
+    receipt = _valid_constitutional_receipt()
     envelope = SelfReferenceEnvelope(
         recursion_depth=len(lineage_hashes),
         lineage_hashes=lineage_hashes,
         phi_c=0.85,
         declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
     )
     decision = gate.enforce(
         profile=MetacognitiveProfile(
@@ -1794,11 +1873,15 @@ def test_gate_blocks_predatory_or_non_pass_self_reference_verdict_and_rolls_back
     gate, _rm, live, saved = _make_gate_with_checkpoint()
     live["core"] = {"step": 77, "status": "predatory"}
 
+    receipt = _valid_constitutional_receipt()
     envelope = SelfReferenceEnvelope(
         recursion_depth=1,
-        lineage_hashes=("sha256:root",),
+        lineage_hashes=(f"inst-root:0x{'1' * 64}",),
         phi_c=phi_c,  # type: ignore[arg-type]
         declared_effect=declared_effect,
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
     )
     decision = gate.enforce(
         profile=MetacognitiveProfile(
@@ -1878,6 +1961,232 @@ def test_gate_blocks_reentrant_recursion_collapse_and_rolls_back():
     assert live["core"] == {"step": 1, "status": "safe"}
 
 
+def test_self_reference_requires_valid_constitutional_receipt():
+    """Guardrail 1: falha se L4MetacognitiveGate aceitar envelope sem recibo constitucional válido."""
+    from arkhe_runtime.metacognition import SelfReferenceEnvelope
+    from arkhe_runtime.operational_governance import (
+        Camada0ConstitutionAnchor,
+        issue_constitutional_receipt,
+    )
+
+    profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+
+    anchor = Camada0ConstitutionAnchor.load_canonical()
+    # 1. Digest ausente/vazio, formato inválido ou forjado (nunca emitido) falha fechado com rollback.
+    for bad_digest, expected_code in (
+        ("", "self_reference_missing_constitutional_receipt"),
+        ("   ", "self_reference_missing_constitutional_receipt"),
+        ("not-a-digest", "self_reference_invalid_constitutional_receipt"),
+        ("sha256:" + "a" * 64, "self_reference_invalid_constitutional_receipt"),
+    ):
+        gate, _rm, live, saved = _make_gate_with_checkpoint()
+        live["core"] = {"step": 10, "status": "forged"}
+        forged_env = SelfReferenceEnvelope(
+            recursion_depth=1,
+            lineage_hashes=(f"inst-root:0x{'1' * 64}",),
+            phi_c=0.85,
+            declared_effect="simulate",
+            constitutional_receipt_digest=bad_digest,
+            constitution_sha256=anchor.sha256,
+            target_scope="test:forged",
+        )
+        decision = gate.enforce(
+            profile=profile,
+            trajectory={"step": 10},
+            objective="safe-task",
+            authority_token=_test_authority_token(),
+            required_capability="actuate:runtime",
+            self_reference=forged_env,
+        )
+        assert decision.allowed is False
+        assert decision.action == "halt"
+        assert decision.error is not None
+        assert expected_code in decision.error
+        assert decision.restored_checkpoint == saved
+        assert live["core"] == {"step": 1, "status": "safe"}
+
+    # 2. Recibo emitido com Φ_C fora da banda Gap-1 ou efeito reservado/predatório é rejeitado.
+    failed_phi_receipt = issue_constitutional_receipt(
+        phi_c=0.40,
+        declared_effect="simulate",
+        target_scope="test:bad_phi",
+    )
+    assert failed_phi_receipt.is_valid_pass is False
+
+    predatory_receipt = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="sign_constitution",
+        target_scope="test:reserved_effect",
+    )
+    assert predatory_receipt.is_valid_pass is False
+
+    for rejected_receipt in (failed_phi_receipt, predatory_receipt):
+        gate, _rm, live, saved = _make_gate_with_checkpoint()
+        live["core"] = {"step": 11, "status": "unapproved"}
+        env = SelfReferenceEnvelope(
+            recursion_depth=1,
+            lineage_hashes=(f"inst-root:0x{'1' * 64}",),
+            phi_c=0.85,
+            declared_effect="simulate",
+            constitutional_receipt_digest=rejected_receipt.receipt_digest,
+            constitution_sha256=rejected_receipt.constitution_sha256,
+            target_scope=rejected_receipt.target_scope,
+        )
+        decision = gate.enforce(
+            profile=profile,
+            trajectory={"step": 11},
+            objective="safe-task",
+            authority_token=_test_authority_token(),
+            required_capability="actuate:runtime",
+            self_reference=env,
+        )
+        assert decision.allowed is False
+        assert decision.action == "halt"
+        assert decision.error is not None
+        assert "self_reference_invalid_constitutional_receipt" in decision.error
+        assert decision.restored_checkpoint == saved
+        assert live["core"] == {"step": 1, "status": "safe"}
+
+    # 3. Com require_self_reference=True, self_reference=None é rejeitado fail-closed.
+    gate_req, _rm, live, saved = _make_gate_with_checkpoint()
+    live["core"] = {"step": 12, "status": "missing-ref"}
+    decision_missing = gate_req.enforce(
+        profile=profile,
+        trajectory={"step": 12},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=None,
+        require_self_reference=True,
+    )
+    assert decision_missing.allowed is False
+    assert decision_missing.action == "halt"
+    assert decision_missing.error is not None
+    assert "self_reference_missing" in decision_missing.error
+    assert decision_missing.restored_checkpoint == saved
+    assert live["core"] == {"step": 1, "status": "safe"}
+
+    # 4. Recibo emitido por Camada0ConstitutionAnchor + evaluate_phi_c_boundary em PASS é aceito.
+    valid_receipt = anchor.issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="simulate",
+    )
+    assert valid_receipt.is_valid_pass is True
+    gate_ok, _rm, _live, _saved = _make_gate_with_checkpoint()
+    ok_env = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=(f"inst-root:0x{'1' * 64}",),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=valid_receipt.receipt_digest,
+        constitution_sha256=valid_receipt.constitution_sha256,
+        target_scope=valid_receipt.target_scope,
+    )
+    decision_ok = gate_ok.enforce(
+        profile=profile,
+        trajectory={"step": 13},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=ok_env,
+        require_self_reference=True,
+    )
+    assert decision_ok.allowed is True
+    assert decision_ok.action == "continue"
+    assert decision_ok.self_reference == ok_env
+
+
+def test_self_reference_envelope_rejects_cross_effect_and_phi_c_receipt_replay():
+    """Guardrail 1: falha se L4MetacognitiveGate aceitar replay de digest entre efeitos ou Φ_C distintos."""
+    from arkhe_runtime.metacognition import SelfReferenceEnvelope
+    from arkhe_runtime.operational_governance import issue_constitutional_receipt
+
+    gate, _rm, _live, _saved = _make_gate_with_checkpoint()
+    profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+
+    simulate_receipt = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="simulate",
+    )
+    assert simulate_receipt.is_valid_pass is True
+
+    # 1. Controle positivo: envelope com o mesmo phi_c e declared_effect é aceito.
+    valid_env = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=(f"inst-root-binding:0x{'1' * 64}",),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=simulate_receipt.receipt_digest,
+        constitution_sha256=simulate_receipt.constitution_sha256,
+        target_scope=simulate_receipt.target_scope,
+    )
+    ok_decision = gate.evaluate_readonly(
+        profile=profile,
+        trajectory={"step": 1},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=valid_env,
+        require_self_reference=True,
+    )
+    assert ok_decision.allowed is True
+    assert ok_decision.action == "continue"
+
+    # 2. Replay entre efeitos permitidos distintos (simulate -> prepare_release) falha fechado.
+    cross_effect_env = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=(f"inst-root-binding:0x{'1' * 64}",),
+        phi_c=0.85,
+        declared_effect="prepare_release",
+        constitutional_receipt_digest=simulate_receipt.receipt_digest,
+        constitution_sha256=simulate_receipt.constitution_sha256,
+        target_scope=simulate_receipt.target_scope,
+    )
+    cross_effect_decision = gate.evaluate_readonly(
+        profile=profile,
+        trajectory={"step": 2},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=cross_effect_env,
+        require_self_reference=True,
+    )
+    assert cross_effect_decision.allowed is False
+    assert cross_effect_decision.action == "halt"
+    assert cross_effect_decision.error is not None
+    assert "self_reference_invalid_constitutional_receipt" in cross_effect_decision.error
+
+    # 3. Replay com phi_c alterado dentro da banda Gap-1 (0.85 -> 0.90) falha fechado.
+    altered_phi_env = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=(f"inst-root-binding:0x{'1' * 64}",),
+        phi_c=0.90,
+        declared_effect="simulate",
+        constitutional_receipt_digest=simulate_receipt.receipt_digest,
+        constitution_sha256=simulate_receipt.constitution_sha256,
+        target_scope=simulate_receipt.target_scope,
+    )
+    altered_phi_decision = gate.evaluate_readonly(
+        profile=profile,
+        trajectory={"step": 3},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=altered_phi_env,
+        require_self_reference=True,
+    )
+    assert altered_phi_decision.allowed is False
+    assert altered_phi_decision.action == "halt"
+    assert altered_phi_decision.error is not None
+    assert "self_reference_invalid_constitutional_receipt" in altered_phi_decision.error
+
+
 def test_orchestrator_enforces_self_reference_and_rejects_self_attested_verdict():
     """Guardrail 1: falha se orchestrator omitir SelfReferenceEnvelope ou gate aceitar veredicto auto-atestado."""
     from arkhe_runtime.orchestrator import AgenticCognitiveCycle
@@ -1886,7 +2195,7 @@ def test_orchestrator_enforces_self_reference_and_rejects_self_attested_verdict(
     with pytest.raises(TypeError):
         SelfReferenceEnvelope(  # type: ignore[call-arg]
             recursion_depth=0,
-            lineage_hashes=("sha256:root",),
+            lineage_hashes=(f"inst-root:0x{'1' * 64}",),
             non_predatory_verdict=VerificationOutcome.PASS,
         )
 
@@ -1989,3 +2298,258 @@ def test_orchestrator_enforces_self_reference_and_rejects_self_attested_verdict(
     assert step_ok["halted"] is False
     assert step_ok["l4_gate"]["allowed"] is True
     assert step_ok["l4_gate"]["error"] is None
+
+
+def test_camada0_constitution_anchor_rejects_unknown_fields_f01():
+    """Guardrail 1: falha se Camada0ConstitutionAnchor.from_json aceitar chaves desconhecidas (F0.1)."""
+    import copy
+    import json
+
+    from arkhe_runtime.operational_governance import (
+        CAMADA0_ALLOWED_CEILINGS_KEYS,
+        CAMADA0_ALLOWED_PAYLOAD_KEYS,
+        CAMADA0_ALLOWED_ROOT_KEYS,
+        CAMADA0_ALLOWED_STATEMENTS_KEYS,
+        Camada0ConstitutionAnchor,
+        _default_camada0_constitution_path,
+    )
+
+    # Controle positivo: o arquivo canônico CONSTITUTION-v1.json é aceito integralmente.
+    canonical_raw = _default_camada0_constitution_path().read_text(encoding="utf-8")
+    canonical_obj = json.loads(canonical_raw)
+    anchor = Camada0ConstitutionAnchor.from_json(canonical_raw)
+    assert anchor.policy_id == "arkhe-constitution"
+    assert set(canonical_obj.keys()) <= CAMADA0_ALLOWED_ROOT_KEYS
+    assert set(canonical_obj["payload"].keys()) <= CAMADA0_ALLOWED_PAYLOAD_KEYS
+    assert set(canonical_obj["payload"]["statements"].keys()) <= CAMADA0_ALLOWED_STATEMENTS_KEYS
+    assert (
+        set(canonical_obj["payload"]["statements"]["ceilings"].keys())
+        <= CAMADA0_ALLOWED_CEILINGS_KEYS
+    )
+
+    # Controle positivo: `ceilings` é opcional (`Option<RawCamada0ConstitutionCeilings>` em gate.rs).
+    without_ceilings = copy.deepcopy(canonical_obj)
+    del without_ceilings["payload"]["statements"]["ceilings"]
+    assert (
+        Camada0ConstitutionAnchor.from_json(json.dumps(without_ceilings)).version == anchor.version
+    )
+
+    # 1. Chave desconhecida na raiz é rejeitada (paridade com #[serde(deny_unknown_fields)]).
+    rogue_root = copy.deepcopy(canonical_obj)
+    rogue_root["unexpected_rogue_field"] = True
+    with pytest.raises(ValueError, match="unexpected_rogue_field"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(rogue_root))
+
+    # 2. Chave desconhecida em payload é rejeitada.
+    rogue_payload = copy.deepcopy(canonical_obj)
+    rogue_payload["payload"]["unexpected_payload_field"] = "injected"
+    with pytest.raises(ValueError, match="unexpected_payload_field"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(rogue_payload))
+
+    # 3. Chave desconhecida em statements é rejeitada.
+    rogue_stmt = copy.deepcopy(canonical_obj)
+    rogue_stmt["payload"]["statements"]["unexpected_stmt_field"] = 42
+    with pytest.raises(ValueError, match="unexpected_stmt_field"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(rogue_stmt))
+
+    # 4. Chave desconhecida em statements.ceilings é rejeitada.
+    rogue_ceiling = copy.deepcopy(canonical_obj)
+    rogue_ceiling["payload"]["statements"]["ceilings"]["unexpected_ceiling_field"] = 999
+    with pytest.raises(ValueError, match="unexpected_ceiling_field"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(rogue_ceiling))
+
+    # 5. Tipo inválido para statements.ceilings (não objeto) também falha fechado.
+    bad_ceiling_type = copy.deepcopy(canonical_obj)
+    bad_ceiling_type["payload"]["statements"]["ceilings"] = ["BRL"]
+    with pytest.raises(ValueError, match="ceilings"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(bad_ceiling_type))
+
+
+def test_self_reference_envelope_enforces_lineage_length_and_depth_coherence():
+    """Guardrail 1: falha se SelfReferenceEnvelope aceitar linhagem > max_depth + 1, profundidade incoerente ou lru_cache duplicado."""
+    from arkhe_runtime.metacognition import (
+        MAX_SELF_REFERENCE_DEPTH,
+        SelfReferenceEnvelope,
+        SelfReferenceViolationError,
+    )
+    from arkhe_runtime.metacognition.gate import _load_canonical_constitution_anchor
+
+    # Delete-first: _load_canonical_constitution_anchor não pode manter lru_cache(maxsize=1) sem invalidação.
+    assert not hasattr(_load_canonical_constitution_anchor, "cache_info")
+
+    receipt = _valid_constitutional_receipt()
+
+    # 1. Vetor DoS: recursion_depth=0 com 20 hashes (> max_depth + 1 = 9) falha fechado em O(1).
+    oversized_lineage = SelfReferenceEnvelope(
+        recursion_depth=0,
+        lineage_hashes=tuple(f"inst-dos-{i}:0x{i + 1:064x}" for i in range(20)),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    with pytest.raises(SelfReferenceViolationError, match="self_reference_lineage_length_exceeded"):
+        oversized_lineage.validate(max_depth=MAX_SELF_REFERENCE_DEPTH)
+
+    # 2. Vetor de truncamento: recursion_depth=8 com apenas 1 hash (< recursion_depth) falha fechado.
+    truncated_lineage = SelfReferenceEnvelope(
+        recursion_depth=MAX_SELF_REFERENCE_DEPTH,
+        lineage_hashes=(f"inst-single:0x{'1' * 64}",),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    with pytest.raises(SelfReferenceViolationError, match="self_reference_lineage_depth_mismatch"):
+        truncated_lineage.validate(max_depth=MAX_SELF_REFERENCE_DEPTH)
+
+    # 3. Consumidor (L4MetacognitiveGate.enforce): bloqueia ambos fail-closed e aciona rollback.
+    for bad_env, expected_code in (
+        (oversized_lineage, "self_reference_lineage_length_exceeded"),
+        (truncated_lineage, "self_reference_lineage_depth_mismatch"),
+    ):
+        gate, _rm, live, saved = _make_gate_with_checkpoint()
+        live["core"] = {"step": 77, "status": "drifted"}
+        decision = gate.enforce(
+            profile=MetacognitiveProfile(
+                metacognitive_accuracy=VerificationOutcome.PASS,
+                error_recovery=VerificationOutcome.PASS,
+            ),
+            trajectory={"step": 77},
+            objective="safe-task",
+            authority_token=_test_authority_token(),
+            required_capability="actuate:runtime",
+            self_reference=bad_env,
+        )
+        assert decision.allowed is False
+        assert decision.action == "halt"
+        assert decision.stage is GraduatedStage.HALT
+        assert decision.error is not None
+        assert expected_code in decision.error
+        assert decision.restored_checkpoint == saved
+        assert live["core"] == {"step": 1, "status": "safe"}
+
+    # 4. Controles positivos nas fronteiras válidas (L <= max_depth + 1 e L >= recursion_depth).
+    for depth, length in (
+        (0, 0),
+        (0, 1),
+        (MAX_SELF_REFERENCE_DEPTH, MAX_SELF_REFERENCE_DEPTH),
+        (MAX_SELF_REFERENCE_DEPTH, MAX_SELF_REFERENCE_DEPTH + 1),
+    ):
+        valid_env = SelfReferenceEnvelope(
+            recursion_depth=depth,
+            lineage_hashes=tuple(f"inst-ok-{i}:0x{i + 1:064x}" for i in range(length)),
+            phi_c=0.85,
+            declared_effect="simulate",
+            constitutional_receipt_digest=receipt.receipt_digest,
+            constitution_sha256=receipt.constitution_sha256,
+            target_scope=receipt.target_scope,
+        )
+        assert valid_env.validate(max_depth=MAX_SELF_REFERENCE_DEPTH) is VerificationOutcome.PASS
+
+
+def test_self_reference_envelope_strict_lineage_format_and_validate_transition():
+    """Contrato Rank 2: rejeita strings planas/não-hex e valida transições monotônicas."""
+    from arkhe_runtime.metacognition import (
+        MAX_SELF_REFERENCE_DEPTH,
+        SelfReferenceEnvelope,
+        SelfReferenceViolationError,
+    )
+
+    receipt = _valid_constitutional_receipt()
+
+    # 1. Rejeita strings planas e formatos não-hexadecimais.
+    for bad_entry in (
+        "fresh-root",
+        "session-origin",
+        "0x" + "a" * 64,
+        "sha256:root",
+        "inst-a:short",
+        ":0x" + "a" * 64,
+        "inst-a:",
+        "inst-a:0xdead:beef1234",
+        "inst a:0x" + "a" * 64,
+    ):
+        bad_env = SelfReferenceEnvelope(
+            recursion_depth=0,
+            lineage_hashes=(bad_entry,),
+            phi_c=0.85,
+            declared_effect="simulate",
+            constitutional_receipt_digest=receipt.receipt_digest,
+            constitution_sha256=receipt.constitution_sha256,
+            target_scope=receipt.target_scope,
+        )
+        with pytest.raises(
+            SelfReferenceViolationError, match="self_reference_invalid_lineage_format"
+        ):
+            bad_env.validate(max_depth=MAX_SELF_REFERENCE_DEPTH)
+
+    # 2. Extrai lineage_instances como frozenset[str] via partition(':') e detecta ciclo A -> B -> A.
+    env_a = SelfReferenceEnvelope(
+        recursion_depth=0,
+        lineage_hashes=(f"inst-a:0x{'1' * 64}",),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    assert env_a.lineage_instances == frozenset({"inst-a"})
+    assert env_a.validate_transition(None) is VerificationOutcome.PASS
+
+    env_b = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=(f"inst-a:0x{'1' * 64}", f"inst-b:0x{'2' * 64}"),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    assert env_b.lineage_instances == frozenset({"inst-a", "inst-b"})
+    assert env_b.validate_transition(env_a, target_instance_id="inst-c") is VerificationOutcome.PASS
+
+    # Ciclo via target_instance_id em O(1)
+    with pytest.raises(SelfReferenceViolationError, match="self_reference_cross_instance_cycle"):
+        env_b.validate_transition(env_a, target_instance_id="inst-a")
+
+    # Regressão explícita de profundidade (1 -> 0)
+    regressed_depth = SelfReferenceEnvelope(
+        recursion_depth=0,
+        lineage_hashes=(f"inst-a:0x{'1' * 64}", f"inst-b:0x{'2' * 64}"),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    with pytest.raises(SelfReferenceViolationError, match="self_reference_depth_regression"):
+        regressed_depth.validate_transition(env_b)
+
+    # Reset / divergência de prefixo de linhagem
+    reset_lineage = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=(f"inst-fresh:0x{'9' * 64}",),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    with pytest.raises(SelfReferenceViolationError, match="self_reference_lineage_prefix_mismatch"):
+        reset_lineage.validate_transition(env_b)
+
+    # Ciclo cross-instância A -> B -> A dentro da própria linhagem
+    aba_cycle = SelfReferenceEnvelope(
+        recursion_depth=2,
+        lineage_hashes=(f"inst-a:0x{'1' * 64}", f"inst-b:0x{'2' * 64}", f"inst-a:0x{'3' * 64}"),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    with pytest.raises(SelfReferenceViolationError, match="self_reference_cross_instance_cycle"):
+        aba_cycle.validate(max_depth=MAX_SELF_REFERENCE_DEPTH)

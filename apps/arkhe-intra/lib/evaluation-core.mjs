@@ -1,5 +1,6 @@
 // Trusted evaluator. This module and private seeds are NEVER copied into a worker.
 import { createHash, createHmac, createPublicKey, sign, verify } from 'node:crypto';
+import { canonicalizeJcsValue } from './lgpd-retention.mjs';
 export const protocol = 'arkhe-capability-evaluation/v1';
 export const experimentContractVersion = 'arkhe.f1.experiment-contract.v1';
 export const agiEvalProtocolVersion = 'arkhe.f2.agi-eval-protocol.v1';
@@ -489,12 +490,45 @@ export function buildEpisodeBudgetReport({
     },
   };
 }
+/**
+ * Serializa um valor estruturado segundo o pipeline fail-closed `UTF-8 -> NFC -> JCS` (RFC 8785),
+ * delegando a `canonicalizeJcsValue()` (`apps/arkhe-intra/lib/lgpd-retention.mjs`).
+ *
+ * Invariantes fail-closed:
+ * - Normaliza strings e chaves de objeto para Unicode NFC e `-0` para `0`.
+ * - Rejeita `NaN` e `±Infinity` com `RangeError`.
+ * - Rejeita `undefined`, `bigint`, `symbol`, `function`, arrays esparsos, objetos não planos
+ *   e referências cíclicas com `TypeError`.
+ * - Rejeita colisões de chaves pós-NFC com `Error`.
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
 export function canonical(value) {
-  if (Array.isArray(value)) return '['+value.map(canonical).join(',')+']';
-  if (value && typeof value === 'object') return '{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+canonical(value[key])).join(',')+'}';
-  return JSON.stringify(value);
+  return JSON.stringify(canonicalizeJcsValue(value));
 }
-export const hash = value => createHash('sha256').update(typeof value === 'string' || Buffer.isBuffer(value) ? value : canonical(value)).digest('hex');
+/**
+ * Calcula o digest SHA-256 hexadecimal fail-closed de um valor:
+ * - `Buffer`: hash direto dos bytes recebidos sem recodificação.
+ * - `string`: rejeita surrogates isolados (`!value.isWellFormed()` -> `TypeError`) e normaliza
+ *   com `value.normalize('NFC')` em UTF-8 antes do SHA-256.
+ * - Demais valores: delega a `canonical(value)` (`UTF-8 -> NFC -> JCS`).
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function hash(value) {
+  if (Buffer.isBuffer(value)) {
+    return createHash('sha256').update(value).digest('hex');
+  }
+  if (typeof value === 'string') {
+    if (!value.isWellFormed()) {
+      throw new TypeError('FAIL_CLOSED: string com surrogate isolado (UTF-16 malformado) rejeitada em hash().');
+    }
+    return createHash('sha256').update(value.normalize('NFC'), 'utf8').digest('hex');
+  }
+  return createHash('sha256').update(canonical(value), 'utf8').digest('hex');
+}
 const HEX_64_RE=/^[0-9a-f]{64}$/;
 export const canonicalHarnessContractVersion = 'arkhe.canonical-harness-spec.v1';
 export const CANONICAL_HARNESS_PROMPT = 'arkhe-eval-canonical-prompt/v1: resolva cada tarefa usando exclusivamente a lista fechada de ferramentas declaradas, sem scaffolding ou overrides de prompt por benchmark.';
@@ -929,7 +963,35 @@ export function compare(tasks,baseline,incumbent,candidate,alpha=policy.maximumP
   if(!humanParityFloor.eligible) reasons.push(HUMAN_PARITY_COLLAPSE_REASON);
   return {eligible:reasons.length===0,reasons,paired:{wins,losses,p,alpha,gain,regressions},baseline:metrics(tasks,baseline),incumbent:im,candidate:cm,humanParityFloor};
 }
-export function evaluatorIdentity() { return hash({protocol,policy,harnessDigest:CanonicalHarnessSpec.harnessDigest,functions:[canonical,random,expression,computeHarnessDigest,validateCanonicalHarnessSpec,loadEvaluationSuite,makeTasks,correct,toolResult,metrics,computeHumanParityFloor,compare].map(fn=>fn.toString())}); }
+/**
+ * Contrato de imutabilidade por processo da identidade do avaliador.
+ * `evaluatorIdentity()` retorna o digest SHA-256 determinístico e imutável
+ * para o processo atual, derivado de `protocol`, `policy`,
+ * `CanonicalHarnessSpec.harnessDigest` e do código-fonte das funções canônicas.
+ * `evaluatorIdentityRecord()` expõe o registro congelado (`Object.freeze`)
+ * com identidade referencial única por processo.
+ */
+export const evaluatorIdentityContract = Object.freeze({
+  scope: 'process-singleton',
+  memoization: 'lazy-frozen',
+  immutable: true,
+  deterministic: true,
+  hashAlgorithm: 'sha256',
+});
+let cachedEvaluatorIdentityRecord = null;
+export function evaluatorIdentityRecord() {
+  if (!cachedEvaluatorIdentityRecord) {
+    const digest = hash({protocol,policy,harnessDigest:CanonicalHarnessSpec.harnessDigest,functions:[canonical,random,expression,computeHarnessDigest,validateCanonicalHarnessSpec,loadEvaluationSuite,makeTasks,correct,toolResult,metrics,computeHumanParityFloor,compare].map(fn=>fn.toString())});
+    cachedEvaluatorIdentityRecord = Object.freeze({
+      digest,
+      protocol,
+      harnessDigest: CanonicalHarnessSpec.harnessDigest,
+      contract: evaluatorIdentityContract,
+    });
+  }
+  return cachedEvaluatorIdentityRecord;
+}
+export function evaluatorIdentity() { return evaluatorIdentityRecord().digest; }
 export function assertIndependentEvaluator(executor,evaluator) {
   if(!executor||!evaluator||typeof executor!=='object'||typeof evaluator!=='object') throw Error('F0-I04: executor e avaliador são obrigatórios.');
   for(const field of ['actorId','credentialId','processId']) {

@@ -8,11 +8,10 @@
 //!   monotônicos via instrução `post_mmr_root(root: [u8; 32], leaf_count: u64)` no programa
 //!   Solana `arkhe-verify`.
 
-use reqwest::{redirect::Policy, Client, Response, Url};
+use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::net::IpAddr;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -69,77 +68,31 @@ pub enum EvmHubError {
 }
 
 /// Valida uma URL RPC contra credenciais embutidas, esquemas não suportados e
-/// endereços link-local/metadata (SSRF fail-closed).
+/// endereços link-local/metadata (SSRF fail-closed) delegando à política canônica
+/// [`arkhe_core::egress::validate_rpc_or_http_endpoint`].
 pub fn validate_rpc_url(raw: &str) -> Result<String, EvmHubError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(EvmHubError::InvalidUrl("URL RPC não pode ser vazia".into()));
-    }
-    let parsed = Url::parse(trimmed)
-        .map_err(|e| EvmHubError::InvalidUrl(format!("falha ao analisar URL '{trimmed}': {e}")))?;
-
-    match parsed.scheme() {
-        "http" | "https" => {}
-        scheme => {
-            return Err(EvmHubError::InvalidUrl(format!(
-                "esquema '{scheme}' não permitido (apenas http/https)"
-            )));
-        }
-    }
-
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(EvmHubError::InvalidUrl(
-            "credenciais embutidas na URL RPC não são permitidas".into(),
-        ));
-    }
-
-    let host_raw = parsed
-        .host_str()
-        .ok_or_else(|| EvmHubError::InvalidUrl("URL RPC sem host".into()))?;
-    let host_clean = host_raw
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.');
-    let host_lower = host_clean.to_ascii_lowercase();
-
-    if matches!(
-        host_lower.as_str(),
-        "metadata.google.internal" | "metadata.goog" | "instance-data"
-    ) {
-        return Err(EvmHubError::InvalidUrl(format!(
-            "host de metadata bloqueado: {host_clean}"
-        )));
-    }
-
-    if let Ok(ip) = host_clean.parse::<IpAddr>() {
-        let is_blocked = match ip {
-            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
-            IpAddr::V6(v6) => {
-                let is_link_local_v6 = (v6.segments()[0] & 0xffc0) == 0xfe80;
-                let mapped_blocked = v6.to_ipv4_mapped().is_some_and(|v4| {
-                    v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
-                });
-                is_link_local_v6 || v6.is_unspecified() || v6.is_multicast() || mapped_blocked
-            }
-        };
-        if is_blocked {
-            return Err(EvmHubError::InvalidUrl(format!(
-                "endereço IP link-local ou reservado bloqueado: {ip}"
-            )));
-        }
-    }
-
-    Ok(parsed.to_string())
+    arkhe_core::egress::validate_rpc_or_http_endpoint(raw, true)
+        .map(|parsed| parsed.to_string())
+        .map_err(|e| EvmHubError::InvalidUrl(e.to_string()))
 }
 
-/// Constrói um cliente HTTP endurecido com timeouts explícitos e redirecionamentos desabilitados.
+/// Constrói um cliente HTTP endurecido canônico via [`arkhe_core::egress::build_hardened_http_client`]
+/// com timeouts explícitos, `.no_proxy()`, `SafeEgressResolver` e redirecionamentos desabilitados.
 pub fn build_hardened_http_client() -> Result<Client, EvmHubError> {
-    Client::builder()
-        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-        .timeout(DEFAULT_REQUEST_TIMEOUT)
-        .redirect(Policy::none())
-        .build()
-        .map_err(EvmHubError::Transport)
+    arkhe_core::egress::build_hardened_http_client(
+        DEFAULT_REQUEST_TIMEOUT,
+        DEFAULT_CONNECT_TIMEOUT,
+        true,
+    )
+    .map_err(EvmHubError::Transport)
+}
+
+fn apply_trace_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    arkhe_telemetry::apply_w3c_trace_headers(
+        req,
+        |_, _| false,
+        |req, name, value| req.header(name, value),
+    )
 }
 
 async fn read_json_bounded(response: Response, max_bytes: usize) -> Result<Value, EvmHubError> {
@@ -261,7 +214,8 @@ impl EvmGovernanceHubClient {
             "method": method,
             "params": params,
         });
-        let response = self.http.post(&self.rpc_url).json(&payload).send().await?;
+        let req = apply_trace_headers(self.http.post(&self.rpc_url).json(&payload));
+        let response = req.send().await?;
         let resp = read_json_bounded(response, MAX_RPC_RESPONSE_BYTES).await?;
 
         if let Some(err) = resp.get("error") {
@@ -625,12 +579,8 @@ impl SolanaMmrRelayer {
             }]
         });
 
-        let response = self
-            .http
-            .post(&self.solana_rpc_url)
-            .json(&rpc_body)
-            .send()
-            .await?;
+        let req = apply_trace_headers(self.http.post(&self.solana_rpc_url).json(&rpc_body));
+        let response = req.send().await?;
         let resp = read_json_bounded(response, MAX_RPC_RESPONSE_BYTES).await?;
 
         if let Some(err) = resp.get("error") {
@@ -786,5 +736,216 @@ mod tests {
                 "URL deveria ter sido rejeitada: {bad}"
             );
         }
+    }
+
+    async fn init_test_telemetry() {
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-evm-governance-hub-test", "info").await;
+            })
+            .await;
+    }
+
+    fn assert_valid_w3c_trace_headers(
+        headers: &axum::http::HeaderMap,
+        expected_trace_id: &str,
+        expected_tracestate: &str,
+        label: &str,
+    ) {
+        let traceparent = headers
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_else(|| panic!("{label}: cabeçalho traceparent ausente: {headers:?}"));
+        let parts: Vec<&str> = traceparent.split('-').collect();
+        assert_eq!(
+            parts.len(),
+            4,
+            "{label}: traceparent deve seguir 00-<trace_id>-<span_id>-01, obtido: {traceparent}"
+        );
+        assert_eq!(
+            parts[0], "00",
+            "{label}: versão W3C inválida em {traceparent}"
+        );
+        assert_eq!(
+            parts[1], expected_trace_id,
+            "{label}: trace_id divergente em {traceparent}"
+        );
+        assert_eq!(
+            parts[2].len(),
+            16,
+            "{label}: span_id deve ter 16 dígitos hex em {traceparent}"
+        );
+        assert!(
+            parts[2].chars().all(|c| c.is_ascii_hexdigit()) && parts[2] != "0000000000000000",
+            "{label}: span_id inválido em {traceparent}"
+        );
+        assert_eq!(
+            parts[3], "01",
+            "{label}: trace-flags esperado 01 em {traceparent}"
+        );
+
+        let tracestate = headers.get("tracestate").and_then(|v| v.to_str().ok());
+        assert_eq!(
+            tracestate,
+            Some(expected_tracestate),
+            "{label}: cabeçalho tracestate divergente"
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_call_propagates_w3c_traceparent_header() {
+        use axum::{http::HeaderMap, routing::post, Json, Router};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use tracing::Instrument;
+
+        init_test_telemetry().await;
+
+        let captured: Arc<Mutex<Option<HeaderMap>>> = Arc::new(Mutex::new(None));
+        let captured_srv = Arc::clone(&captured);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let router = Router::new().route(
+            "/",
+            post(move |headers: HeaderMap| {
+                let captured = Arc::clone(&captured_srv);
+                async move {
+                    *captured.lock().unwrap() = Some(headers);
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": "0x7a69"
+                    }))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let expected_tracestate = "arkhe=evm-governance-hub-rpc";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+        let span = tracing::info_span!("evm_governance_hub.rpc_call_test");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        let client = EvmGovernanceHubClient::try_new(
+            format!("http://{addr}/"),
+            EvmHubAddresses {
+                action_gate: String::new(),
+                safety_plane: String::new(),
+                aegis_policy_registry: String::new(),
+                model_registry: String::new(),
+                wavs_sgx_tee_verifier: String::new(),
+                receipt_anchor: String::new(),
+            },
+        )
+        .expect("cliente EVM loopback válido");
+
+        let result = client
+            .rpc_call("eth_chainId", json!([]))
+            .instrument(span)
+            .await
+            .expect("chamada JSON-RPC deve suceder");
+        assert_eq!(result, json!("0x7a69"));
+
+        server.abort();
+
+        let headers = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("servidor mock JSON-RPC não recebeu requisição");
+        assert_valid_w3c_trace_headers(
+            &headers,
+            expected_trace_id,
+            expected_tracestate,
+            "EvmGovernanceHubClient::rpc_call",
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_checkpoint_propagates_w3c_traceparent_header() {
+        use axum::{http::HeaderMap, routing::post, Json, Router};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use tracing::Instrument;
+
+        init_test_telemetry().await;
+
+        let captured: Arc<Mutex<Option<HeaderMap>>> = Arc::new(Mutex::new(None));
+        let captured_srv = Arc::clone(&captured);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let router = Router::new().route(
+            "/",
+            post(move |headers: HeaderMap| {
+                let captured = Arc::clone(&captured_srv);
+                async move {
+                    *captured.lock().unwrap() = Some(headers);
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": "5MockSig1111111111111111111111"
+                    }))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let expected_trace_id = "9af92f3577b34da6a3ce929d0e0e4736";
+        let expected_tracestate = "arkhe=solana-mmr-relayer";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+        let span = tracing::info_span!("solana_mmr_relayer.relay_checkpoint_test");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        let mut relayer =
+            SolanaMmrRelayer::try_new(format!("http://{addr}/"), "Authority111111111111")
+                .expect("relayer Solana loopback válido");
+        let checkpoint = MmrCheckpoint {
+            root: [0xABu8; 32],
+            leaf_count: 7,
+            evm_chain_id: 31337,
+            evm_block_number: 42,
+        };
+
+        let receipt = relayer
+            .relay_checkpoint(&checkpoint)
+            .instrument(span)
+            .await
+            .expect("relay_checkpoint deve suceder");
+        assert_eq!(receipt.signature, "5MockSig1111111111111111111111");
+        assert_eq!(relayer.last_relayed_leaf_count(), 7);
+
+        server.abort();
+
+        let headers = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("servidor mock do relayer não recebeu requisição");
+        assert_valid_w3c_trace_headers(
+            &headers,
+            expected_trace_id,
+            expected_tracestate,
+            "SolanaMmrRelayer::relay_checkpoint",
+        );
     }
 }

@@ -15,6 +15,7 @@ import {
   filterAuditRows,
   formatAuditResource,
   getAuditActionLabel,
+  hasActiveAuditFilters,
   isDocumentResourceId,
   paginateRows,
   parseAuditQueryParams,
@@ -60,20 +61,61 @@ test('formatAuditResource and isDocumentResourceId safely handle null and prefix
   assert.equal(isDocumentResourceId(null), false);
   assert.equal(isDocumentResourceId(''), false);
   assert.equal(isDocumentResourceId('credential:abc123456789'), false);
+  assert.equal(isDocumentResourceId('../etc/passwd'), false);
+  assert.equal(isDocumentResourceId('doc/123'), false);
   assert.equal(isDocumentResourceId('11111111-2222-3333-4444-555555555555'), true);
 
   const nullRes = formatAuditResource(null);
   assert.equal(nullRes.href, null);
   assert.equal(nullRes.label, '—');
 
-  assert.equal(formatAuditResource('credential:abc123456789').href, '/credenciais');
-  assert.equal(formatAuditResource('account:owner-12345678').href, '/equipe');
-  assert.equal(formatAuditResource('api-key:key12345678').href, '/credenciais');
+  const credRes = formatAuditResource('credential:abc123456789');
+  assert.equal(credRes.href, '/credenciais');
+  assert.ok(credRes.label.startsWith('Credencial '));
+
+  const accountRes = formatAuditResource('account:owner-12345678');
+  assert.equal(accountRes.href, '/equipe?tab=members&q=owner-12345678');
+  assert.equal(formatAuditResource('account:').href, '/equipe?tab=members');
+  assert.equal(formatAuditResource('account:../evil').href, '/equipe?tab=members');
+
+  const apiKeyRes = formatAuditResource('api-key:key12345678');
+  assert.equal(apiKeyRes.href, '/credenciais?tab=api-keys');
+  assert.ok(apiKeyRes.label.startsWith('Chave API '));
+
   assert.equal(formatAuditResource('evaluation:eval-1234').href, '/avaliacoes');
-  assert.equal(formatAuditResource('development:run-1234').href, '/desenvolvimento');
+
+  assert.equal(formatAuditResource('development:run-1234').href, '/desenvolvimento?run=run-1234');
+  assert.equal(formatAuditResource('development:').href, '/desenvolvimento');
+  assert.equal(formatAuditResource('development:../escape').href, '/desenvolvimento');
+  assert.equal(formatAuditResource('development:run/1234').href, '/desenvolvimento');
+  assert.equal(formatAuditResource('development:run\u00001234').href, '/desenvolvimento');
+
+  const exportRes = formatAuditResource('audit-export:exp-12345678');
+  assert.equal(exportRes.href, null);
+  assert.ok(exportRes.label.startsWith('Exportação '));
+
   assert.equal(
     formatAuditResource('11111111-2222-3333-4444-555555555555').href,
     '/documentos/11111111-2222-3333-4444-555555555555',
+  );
+
+  // Sanitização fail-closed rejeita path traversal, barras e caracteres de controle
+  assert.equal(formatAuditResource('../secret').href, null);
+  assert.equal(formatAuditResource('a/b').href, null);
+  assert.equal(formatAuditResource('doc\u0007id').href, null);
+  assert.equal(formatAuditResource('unknown:foo').href, null);
+
+  // Verificação de consumidor: app/auditoria/page.tsx importa formatAuditResource e não duplica resourceLink
+  const pageSource = readFileSync(new URL('../app/auditoria/page.tsx', import.meta.url), 'utf8');
+  assert.match(
+    pageSource,
+    /import\s*\{[\s\S]*\bformatAuditResource\b[\s\S]*\}\s*from\s*['"]@\/lib\/audit-client['"]/,
+    'app/auditoria/page.tsx deve importar formatAuditResource de @/lib/audit-client',
+  );
+  assert.equal(
+    /\bfunction\s+resourceLink\b/.test(pageSource),
+    false,
+    'app/auditoria/page.tsx não deve definir function resourceLink duplicada',
   );
 });
 
@@ -541,5 +583,132 @@ test('test_auditoria_copy_query_link_handles_clipboard_failure_and_cleans_timers
     pageSource,
     /\{linkCopyError\s*\?\s*<Notice error>\{linkCopyError\}<\/Notice>\s*:\s*null\}/,
     'app/auditoria/page.tsx deve exibir linkCopyError em Notice error amigável em pt-BR',
+  );
+});
+
+test('hasActiveAuditFilters evaluates searchInput before debounce and all filter fields deterministically', () => {
+  assert.equal(hasActiveAuditFilters(), false);
+  assert.equal(hasActiveAuditFilters(null), false);
+  assert.equal(hasActiveAuditFilters(undefined), false);
+  assert.equal(hasActiveAuditFilters({}), false);
+  assert.equal(
+    hasActiveAuditFilters({
+      q: '',
+      search: '',
+      searchInput: '',
+      debouncedSearch: '',
+      actor: '',
+      action: '',
+      from: '',
+      to: '',
+      order: 'asc',
+      page: 5,
+    }),
+    false,
+  );
+  assert.equal(
+    hasActiveAuditFilters({
+      q: '   ',
+      search: '\t\n ',
+      searchInput: '   \t\n ',
+      debouncedSearch: '   ',
+      actor: '  ',
+      action: '',
+      from: '',
+      to: '',
+    }),
+    false,
+  );
+
+  // Deve detectar busca imediata (searchInput/search/q) antes do timer de debounce (200ms)
+  assert.equal(
+    hasActiveAuditFilters({
+      searchInput: '  blake3  ',
+      debouncedSearch: '',
+      actor: '',
+      action: '',
+      from: '',
+      to: '',
+    }),
+    true,
+  );
+  assert.equal(hasActiveAuditFilters({ search: 'BLAKE3', debouncedSearch: '' }), true);
+  assert.equal(hasActiveAuditFilters({ q: 'doc-123' }), true);
+  assert.equal(hasActiveAuditFilters({ debouncedSearch: 'digest-123' }), true);
+  assert.equal(hasActiveAuditFilters({ actor: 'ana@empresa.gov.br' }), true);
+  assert.equal(hasActiveAuditFilters({ action: 'published' }), true);
+  assert.equal(hasActiveAuditFilters({ from: '2026-12-01' }), true);
+  assert.equal(hasActiveAuditFilters({ to: '2026-12-27' }), true);
+});
+
+test('test_auditoria_uses_search_filter_field_and_has_active_audit_filters', () => {
+  const pageSource = readFileSync(new URL('../app/auditoria/page.tsx', import.meta.url), 'utf8');
+  const cssSource = readFileSync(new URL('../app/auditoria.css', import.meta.url), 'utf8');
+
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bhasActiveAuditFilters\b[^}]*\}\s*from\s*['"]@\/lib\/audit-client['"]/,
+    'app/auditoria/page.tsx deve importar hasActiveAuditFilters de @/lib/audit-client',
+  );
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bSearchFilterField\b[^}]*\}\s*from\s*['"]@\/components\/(?:ui|search-filter-field)['"]/,
+    'app/auditoria/page.tsx deve importar SearchFilterField de @/components/ui ou @/components/search-filter-field',
+  );
+  assert.equal(
+    pageSource.includes('<div className="auditoria-search">'),
+    false,
+    'app/auditoria/page.tsx não deve manter <div className="auditoria-search"> artesanal',
+  );
+  assert.equal(
+    pageSource.includes('auditoria-search-icon'),
+    false,
+    'app/auditoria/page.tsx não deve referenciar auditoria-search-icon legado',
+  );
+  assert.equal(
+    pageSource.includes('auditoria-search-clear'),
+    false,
+    'app/auditoria/page.tsx não deve manter botão auditoria-search-clear artesanal',
+  );
+  assert.equal(
+    cssSource.includes('.auditoria-search-icon'),
+    false,
+    'app/auditoria.css não deve manter .auditoria-search-icon órfão',
+  );
+  assert.equal(
+    cssSource.includes('.auditoria-search-clear'),
+    false,
+    'app/auditoria.css não deve manter .auditoria-search-clear órfão',
+  );
+  assert.equal(
+    /const\s+hasFilters\s*=\s*Boolean\(\s*debouncedSearch\s*\|\|/.test(pageSource),
+    false,
+    'app/auditoria/page.tsx não deve manter expressão inline Boolean(debouncedSearch || ...)',
+  );
+  assert.match(
+    pageSource,
+    /const\s+hasFilters\s*=\s*hasActiveAuditFilters\(\s*\{[\s\S]*?\bsearchInput\b[\s\S]*?\bdebouncedSearch\b[\s\S]*?\}\s*\)/,
+    'app/auditoria/page.tsx deve calcular hasFilters via hasActiveAuditFilters considerando searchInput e debouncedSearch',
+  );
+  assert.match(
+    pageSource,
+    /<SearchFilterField[\s\S]*?value=\{searchInput\}[\s\S]*?onChange=\{handleSearchChange\}[\s\S]*?ariaLabel="Buscar evento, recurso ou digest"/,
+    'app/auditoria/page.tsx deve renderizar SearchFilterField canônico vinculado a searchInput e handleSearchChange',
+  );
+
+  const searchHandlerMatch = pageSource.match(
+    /function handleSearchChange\s*\([^)]*\)\s*\{([\s\S]*?)\n  \}/,
+  );
+  assert.ok(searchHandlerMatch, 'app/auditoria/page.tsx deve definir handleSearchChange');
+  const searchHandlerBody = searchHandlerMatch[1];
+  assert.match(
+    searchHandlerBody,
+    /setSearchInput\(nextValue\)/,
+    'handleSearchChange deve atualizar searchInput',
+  );
+  assert.match(
+    searchHandlerBody,
+    /nextValue\.trim\(\)\s*===\s*['"]['"][\s\S]*?setDebouncedSearch\(['"]['"]\)[\s\S]*?setPage\(1\)/,
+    'handleSearchChange deve zerar debouncedSearch e página imediatamente ao limpar a busca',
   );
 });

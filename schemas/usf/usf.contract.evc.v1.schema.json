@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:usf:schema:usf.contract.evc.v1",
+  "title": "USF Evidence Contract (EVC) v1",
+  "description": "Contrato fechado de evidência vinculada a artefato, entradas, ambiente e verificador na Universal Systems Foundry (USF-I09/USF-I10).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_kind",
+    "contract_version",
+    "evidence_id",
+    "subject_ref",
+    "subject_digest",
+    "claim",
+    "method",
+    "environment",
+    "executor_identity",
+    "inputs_digest",
+    "outputs_digest",
+    "timestamp",
+    "result",
+    "termination_reason",
+    "limitations"
+  ],
+  "properties": {
+    "contract_kind": {
+      "const": "usf.contract.evc.v1"
+    },
+    "contract_version": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+    },
+    "evidence_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "subject_ref": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "subject_digest": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/Sha256Digest"
+    },
+    "execution_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "claim": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "method": {
+      "type": "string",
+      "enum": [
+        "SCHEMA_VALIDATION",
+        "UNIT_TEST",
+        "INTEGRATION_TEST",
+        "ADVERSARIAL_TEST",
+        "EXECUTION_BROKER_OBSERVATION",
+        "INDEPENDENT_REPRODUCTION",
+        "FORMAL_CHECK"
+      ]
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["os", "arch", "sandbox_plane", "runtime_version"],
+      "properties": {
+        "os": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "arch": {
+          "type": "string",
+          "enum": ["x86_64", "aarch64", "riscv64", "wasm32"]
+        },
+        "sandbox_plane": {
+          "const": "P1"
+        },
+        "runtime_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      }
+    },
+    "executor_identity": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/PrincipalUri"
+    },
+    "independent_verifier": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/PrincipalUri"
+    },
+    "inputs_digest": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/Sha256Digest"
+    },
+    "outputs_digest": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/Sha256Digest"
+    },
+    "timestamp": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/Iso8601Utc"
+    },
+    "result": {
+      "type": "string",
+      "enum": ["PASS", "FAIL", "INCONCLUSIVE", "NOT_RUN", "INVALIDATED", "REVOKED"]
+    },
+    "termination_reason": {
+      "type": "string",
+      "enum": [
+        "NONE",
+        "TIMEOUT_EXCEEDED",
+        "RESOURCE_BUDGET_EXCEEDED",
+        "SANDBOX_VIOLATION",
+        "PROCESS_CRASH"
+      ]
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      }
+    },
+    "signature": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SignatureEnvelope"
+    },
+    "parent_evidence": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+      },
+      "uniqueItems": true
+    }
+  },
+  "if": {
+    "required": ["termination_reason"],
+    "properties": {
+      "termination_reason": {
+        "enum": [
+          "TIMEOUT_EXCEEDED",
+          "RESOURCE_BUDGET_EXCEEDED",
+          "SANDBOX_VIOLATION",
+          "PROCESS_CRASH"
+        ]
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "result": {
+        "const": "FAIL"
+      }
+    }
+  }
+}

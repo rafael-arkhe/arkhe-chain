@@ -1846,6 +1846,596 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             ev.compute_canonical_payload_sha256({"non_json": {1, 2, 3}})
 
+    def test_pol_g3_rejects_forged_pass_under_atrophy(self) -> None:
+        """Rejeita em modo fail-closed verdict='PASS' forjado sob atrofia, delta_bps divergente e IC inválido."""
+        # 1. Atrofia real (upper_bps < 0 e delta_bps <= -max_allowed_regression_bps) com verdict='PASS' forjado.
+        forged_pass = TestVerifyReleaseEvidence._make_pol_g3_payload()
+        forged_pass["human_skill_atrophy"]["baseline_unassisted_score"] = 0.820
+        forged_pass["human_skill_atrophy"]["post_exposure_unassisted_score"] = 0.780
+        forged_pass["human_skill_atrophy"]["delta_bps"] = -400
+        forged_pass["human_skill_atrophy"]["confidence_interval_bps"] = {
+            "lower_bps": -520,
+            "upper_bps": -280,
+            "confidence_level": 0.95,
+        }
+        forged_pass["human_skill_atrophy"]["max_allowed_regression_bps"] = 250
+        forged_pass["human_skill_atrophy"]["verdict"] = "PASS"
+        forged_pass["human_skill_atrophy"]["reason_code"] = "OK"
+        forged_pass["human_skill_atrophy"]["audit_digest"] = (
+            rgc.compute_pol_g3_atrophy_audit_digest(forged_pass["human_skill_atrophy"])
+        )
+
+        signed_forged, pk = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(forged_pass)
+        res_forged = ev.verify_evidence_bundle(
+            signed_forged, trusted_pubkeys={"acme-kms-key-01": pk}
+        )
+        self.assertFalse(res_forged["ok"])
+        self.assertIn(rgc.POL_G3_VERDICT_MISMATCH, res_forged["error_codes"])
+
+        # 2. delta_bps declarado divergente de round((post - baseline) * 10_000).
+        tampered_delta = TestVerifyReleaseEvidence._make_pol_g3_payload()
+        tampered_delta["human_skill_atrophy"]["baseline_unassisted_score"] = 0.820
+        tampered_delta["human_skill_atrophy"]["post_exposure_unassisted_score"] = 0.780
+        tampered_delta["human_skill_atrophy"]["delta_bps"] = -50
+        tampered_delta["human_skill_atrophy"]["confidence_interval_bps"] = {
+            "lower_bps": -160,
+            "upper_bps": 60,
+            "confidence_level": 0.95,
+        }
+        tampered_delta["human_skill_atrophy"]["audit_digest"] = (
+            rgc.compute_pol_g3_atrophy_audit_digest(tampered_delta["human_skill_atrophy"])
+        )
+        signed_delta, pk = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(tampered_delta)
+        res_delta = ev.verify_evidence_bundle(signed_delta, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_delta["ok"])
+        self.assertIn(rgc.POL_G3_DELTA_MISMATCH, res_delta["error_codes"])
+
+        # 3. delta_bps fora do intervalo [lower_bps, upper_bps].
+        out_of_ci = TestVerifyReleaseEvidence._make_pol_g3_payload()
+        out_of_ci["human_skill_atrophy"]["confidence_interval_bps"] = {
+            "lower_bps": -20,
+            "upper_bps": 60,
+            "confidence_level": 0.95,
+        }
+        out_of_ci["human_skill_atrophy"]["audit_digest"] = rgc.compute_pol_g3_atrophy_audit_digest(
+            out_of_ci["human_skill_atrophy"]
+        )
+        signed_ci, pk = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(out_of_ci)
+        res_ci = ev.verify_evidence_bundle(signed_ci, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_ci["ok"])
+        self.assertIn(rgc.POL_G3_CI_BOUNDS_INVALID, res_ci["error_codes"])
+        self.assertIn(rgc.POL_G3_VERDICT_MISMATCH, res_ci["error_codes"])
+
+    def test_pol_g3_rejects_duplicate_residual_claim_holder_id(self) -> None:
+        """Rejeita holder_id duplicado na mesma classe de ativo em residual_claims (incluindo equivalência NFC/trim)."""
+        for asset_class in rgc.POL_G3_REQUIRED_ASSET_CLASSES:
+            with self.subTest(duplicate_asset=asset_class):
+                payload = TestVerifyReleaseEvidence._make_pol_g3_payload()
+                payload["residual_claims"][asset_class] = [
+                    {
+                        "holder_id": "arkhe-foundation",
+                        "jurisdiction": "BR",
+                        "legal_basis": "estatuto-social-art-4",
+                        "control_share_bps": 6000,
+                    },
+                    {
+                        "holder_id": " arkhe-foundation ",
+                        "jurisdiction": "EU",
+                        "legal_basis": "public-mandate-2026",
+                        "control_share_bps": 4000,
+                    },
+                ]
+                payload["residual_claims"]["audit_digest"] = (
+                    rgc.compute_pol_g3_residual_claims_audit_digest(payload["residual_claims"])
+                )
+                signed, pk = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.POL_G3_DUPLICATE_HOLDER_ID, res["error_codes"])
+
+        # Equivalência Unicode NFD vs NFC também deve ser detectada como duplicata.
+        nfc_payload = TestVerifyReleaseEvidence._make_pol_g3_payload()
+        nfc_payload["residual_claims"]["model"] = [
+            {
+                "holder_id": "funda\u00e7\u00e3o-arkhe",
+                "jurisdiction": "BR",
+                "legal_basis": "estatuto-social-art-4",
+                "control_share_bps": 5000,
+            },
+            {
+                "holder_id": "fundac\u0327a\u0303o-arkhe",
+                "jurisdiction": "BR",
+                "legal_basis": "estatuto-social-art-5",
+                "control_share_bps": 5000,
+            },
+        ]
+        nfc_payload["residual_claims"]["audit_digest"] = (
+            rgc.compute_pol_g3_residual_claims_audit_digest(nfc_payload["residual_claims"])
+        )
+        signed_nfc, pk = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(nfc_payload)
+        res_nfc = ev.verify_evidence_bundle(signed_nfc, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_nfc["ok"])
+        self.assertIn(rgc.POL_G3_DUPLICATE_HOLDER_ID, res_nfc["error_codes"])
+
+        # Mesmo holder_id em classes de ativo distintas continua permitido (paridade com compliance_card.rs).
+        cross_class = TestVerifyReleaseEvidence._make_pol_g3_payload()
+        cross_class["residual_claims"]["compute"][0]["holder_id"] = "arkhe-foundation"
+        cross_class["residual_claims"]["audit_digest"] = (
+            rgc.compute_pol_g3_residual_claims_audit_digest(cross_class["residual_claims"])
+        )
+        signed_cross, pk = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(cross_class)
+        res_cross = ev.verify_evidence_bundle(signed_cross, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertTrue(res_cross["ok"], msg=res_cross["errors"])
+
+    def test_pol_g1_rejects_forged_hhi_bps(self) -> None:
+        """Falha fechado quando hhi_bps diverge das participações reais ou dimensions diverge das participações."""
+        import copy
+
+        # 1. HHI declarado menor que o HHI real recomputado de participant_shares_bps (bypass de limiar)
+        # deve emitir tanto POL_G1_HHI_MISMATCH quanto EVIDENCE_POL_G1_THRESHOLD_EXCEEDED.
+        forged_low = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+        forged_low["segments"][0]["dimensions"]["market_share_bps"] = 2000
+        forged_low["segments"][0]["participant_shares_bps"]["market_share_bps"] = [
+            2000,
+            8000,
+        ]
+        # HHI real de [2000, 8000] = (4_000_000 + 64_000_000) / 10_000 = 6800 bps, mas declara 2000.
+        forged_low["segments"][0]["hhi_bps"] = 2000
+        signed_low, pubkey_low = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(forged_low)
+        res_low = ev.verify_evidence_bundle(
+            signed_low, trusted_pubkeys={"acme-kms-key-01": pubkey_low}
+        )
+        self.assertFalse(res_low["ok"])
+        self.assertIn(rgc.POL_G1_HHI_MISMATCH, res_low["error_codes"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_THRESHOLD_EXCEEDED, res_low["error_codes"])
+
+        # 2. HHI declarado divergente (mesmo abaixo de max_hhi_bps) deve falhar fechado.
+        forged_drift = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+        forged_drift["segments"][0]["hhi_bps"] = 1999
+        signed_drift, pubkey_drift = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(forged_drift)
+        res_drift = ev.verify_evidence_bundle(
+            signed_drift, trusted_pubkeys={"acme-kms-key-01": pubkey_drift}
+        )
+        self.assertFalse(res_drift["ok"])
+        self.assertIn(rgc.POL_G1_HHI_MISMATCH, res_drift["error_codes"])
+
+        # 3. Valor em dimensions inconsistente com participant_shares_bps da mesma dimensão.
+        inconsistent_dim = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+        inconsistent_dim["segments"][0]["dimensions"]["compute_control_bps"] = 1777
+        signed_dim, pubkey_dim = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(inconsistent_dim)
+        res_dim = ev.verify_evidence_bundle(
+            signed_dim, trusted_pubkeys={"acme-kms-key-01": pubkey_dim}
+        )
+        self.assertFalse(res_dim["ok"])
+        self.assertIn(rgc.POL_G1_HHI_MISMATCH, res_dim["error_codes"])
+
+    def test_pol_g1_rejects_incomplete_participant_shares_sum(self) -> None:
+        """Falha fechado quando sum(participant_shares_bps[dim]) != 10_000 (paridade com political_economy.rs)."""
+        import copy
+
+        for dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
+            with self.subTest(dimension=dim, case="incomplete_sum"):
+                payload = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+                declared_val = payload["segments"][0]["dimensions"][dim]
+                payload["segments"][0]["participant_shares_bps"][dim] = [declared_val, 2000, 2000]
+                signed, pubkey_hex = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.POL_G1_SHARES_SUM_INVALID, res["error_codes"])
+
+        # Soma > 10_000 também deve sinalizar POL_G1_SHARES_SUM_INVALID.
+        over_payload = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+        over_payload["segments"][0]["participant_shares_bps"]["market_share_bps"] = [6000, 4001]
+        over_signed, pubkey_over = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(over_payload)
+        res_over = ev.verify_evidence_bundle(
+            over_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_over}
+        )
+        self.assertFalse(res_over["ok"])
+        self.assertIn(rgc.POL_G1_SHARES_SUM_INVALID, res_over["error_codes"])
+
+    def test_pol_g1_rejects_unlisted_region_and_sector_codes(self) -> None:
+        """Falha fechado para códigos de região/setor que casam com regex mas estão fora das allowlists canônicas."""
+        import copy
+
+        for unlisted_region in ("ZZ", "BR-RJ", "999"):
+            with self.subTest(unlisted_region=unlisted_region):
+                self.assertNotIn(unlisted_region, rgc.POL_G1_ALLOWED_REGIONS)
+                payload = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+                payload["segments"][0]["region_code"] = unlisted_region
+                signed, pubkey_hex = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.POL_G1_REGION_NOT_ALLOWED, res["error_codes"])
+
+        for unlisted_sector in ("CNAE-9999", "ISIC-A01", "ISIC-G47"):
+            with self.subTest(unlisted_sector=unlisted_sector):
+                self.assertNotIn(unlisted_sector, rgc.POL_G1_ALLOWED_SECTORS)
+                payload = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+                payload["segments"][0]["sector_code"] = unlisted_sector
+                signed, pubkey_hex = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.POL_G1_SECTOR_NOT_ALLOWED, res["error_codes"])
+
+    def test_pol_g2_rejects_contradictory_regime_kind(self) -> None:
+        """Fail-closed: rejeita bundle POL-G2 cujo regime_kind contradiz dimensions/uncertainty_bps."""
+        # 1. Coerência da função pura canônica nos 5 regimes e limiares de fronteira.
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.31},
+                rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
+            ),
+            "INDETERMINATE",
+        )
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {
+                    "adoption": 0.42,
+                    "employment": 0.03,
+                    "wages": 0.02,
+                    "concentration": rgc.POL_G2_CONCENTRATION_SHOCK_THRESHOLD,
+                },
+                350,
+            ),
+            "CONCENTRATION_SHOCK",
+        )
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {
+                    "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                    "employment": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                    "wages": 0.01,
+                    "concentration": 0.30,
+                },
+                350,
+            ),
+            "DISPLACEMENT_TRANSITION",
+        )
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {
+                    "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                    "employment": 0.0,
+                    "wages": 0.0,
+                    "concentration": 0.30,
+                },
+                350,
+            ),
+            "DIFFUSION_AUGMENTATION",
+        )
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {"adoption": 0.10, "employment": 0.01, "wages": 0.01, "concentration": 0.20},
+                350,
+            ),
+            "BASELINE_STABLE",
+        )
+
+        # 2. Bundles com regime_kind contraditório às métricas (mesmo com digest/assinatura válidos) falham fechado.
+        contradictory_cases = (
+            (
+                "indeterminate_claimed_as_baseline",
+                {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.31},
+                rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
+                "BASELINE_STABLE",
+                "INDETERMINATE",
+            ),
+            (
+                "concentration_shock_claimed_as_diffusion",
+                {
+                    "adoption": 0.42,
+                    "employment": 0.03,
+                    "wages": 0.02,
+                    "concentration": rgc.POL_G2_CONCENTRATION_SHOCK_THRESHOLD,
+                },
+                350,
+                "DIFFUSION_AUGMENTATION",
+                "CONCENTRATION_SHOCK",
+            ),
+            (
+                "displacement_employment_claimed_as_diffusion",
+                {
+                    "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                    "employment": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                    "wages": 0.02,
+                    "concentration": 0.31,
+                },
+                350,
+                "DIFFUSION_AUGMENTATION",
+                "DISPLACEMENT_TRANSITION",
+            ),
+            (
+                "displacement_wages_claimed_as_baseline",
+                {
+                    "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                    "employment": 0.01,
+                    "wages": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                    "concentration": 0.31,
+                },
+                350,
+                "BASELINE_STABLE",
+                "DISPLACEMENT_TRANSITION",
+            ),
+            (
+                "diffusion_claimed_as_baseline",
+                {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.31},
+                350,
+                "BASELINE_STABLE",
+                "DIFFUSION_AUGMENTATION",
+            ),
+            (
+                "baseline_claimed_as_concentration_shock",
+                {"adoption": 0.10, "employment": 0.01, "wages": 0.01, "concentration": 0.20},
+                350,
+                "CONCENTRATION_SHOCK",
+                "BASELINE_STABLE",
+            ),
+        )
+
+        for label, dims, uncertainty_bps, claimed_regime, expected_regime in contradictory_cases:
+            with self.subTest(case=label):
+                base_payload = _make_pol_g2_payload()
+                instrument = dict(base_payload["measurement_instrument"])
+                instrument["uncertainty_bps"] = uncertainty_bps
+
+                contradictory_payload = _make_pol_g2_payload(
+                    dimensions=dims,
+                    measurement_instrument=instrument,
+                    regime_kind=claimed_regime,
+                )
+                res_bad = ev.verify_evidence_bundle(
+                    _sign_bundle(
+                        contradictory_payload, signer_identity="auditor@independent-lab.org"
+                    )
+                )
+                self.assertFalse(res_bad["ok"], msg=f"{label} deveria falhar fechado: {res_bad}")
+                self.assertIn(rgc.POL_G2_REGIME_CLASSIFICATION_MISMATCH, res_bad["error_codes"])
+
+                # 3. Bundles coerentes com a classificação canônica continuam aprovados.
+                coherent_payload = _make_pol_g2_payload(
+                    dimensions=dims,
+                    measurement_instrument=instrument,
+                    regime_kind=expected_regime,
+                )
+                res_ok = ev.verify_evidence_bundle(
+                    _sign_bundle(coherent_payload, signer_identity="auditor@independent-lab.org")
+                )
+                self.assertTrue(res_ok["ok"], msg=f"{label} coerente deveria passar: {res_ok}")
+
+    def test_pol_g2_contract_thresholds_match_observatory(self) -> None:
+        """Garante paridade exata de classificação e isolamento TCB entre o contrato offline e `political_economy_observatory.py`."""
+        import ast
+        import importlib.util
+        import subprocess
+
+        observatory_path = (
+            ROOT
+            / "cognition"
+            / "arkhe-runtime"
+            / "arkhe_runtime"
+            / "political_economy_observatory.py"
+        )
+        self.assertTrue(observatory_path.is_file(), msg=f"Arquivo ausente: {observatory_path}")
+
+        # 1. Verifica que nem o contrato nem o verificador offline importam `arkhe_runtime`.
+        for offline_file in (
+            ROOT / "scripts" / "release_governance_contract.py",
+            ROOT / "scripts" / "verify_release_evidence.py",
+        ):
+            offline_tree = ast.parse(
+                offline_file.read_text(encoding="utf-8"), filename=str(offline_file)
+            )
+            for node in ast.walk(offline_tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertFalse(
+                            alias.name == "arkhe_runtime" or alias.name.startswith("arkhe_runtime.")
+                        )
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertFalse(
+                        node.module == "arkhe_runtime" or node.module.startswith("arkhe_runtime.")
+                    )
+
+        # 2. Verificação AST fail-closed da delegação canônica (sempre executada em stdlib puro).
+        observatory_tree = ast.parse(
+            observatory_path.read_text(encoding="utf-8"), filename=str(observatory_path)
+        )
+        classifier_fn = next(
+            (
+                node
+                for node in ast.walk(observatory_tree)
+                if isinstance(node, ast.FunctionDef)
+                and node.name == "_classify_economic_regime_pol_g2"
+            ),
+            None,
+        )
+        self.assertIsNotNone(
+            classifier_fn,
+            msg="Função `_classify_economic_regime_pol_g2` ausente em `political_economy_observatory.py`.",
+        )
+        assert classifier_fn is not None
+
+        calls_loader = False
+        calls_contract_classifier = False
+        forbidden_thresholds = {0.65, 0.25, -0.05, 2500}
+        found_thresholds: set[int | float] = set()
+        for node in ast.walk(classifier_fn):
+            if isinstance(node, ast.Call):
+                if (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id == "_load_release_governance_contract"
+                ):
+                    calls_loader = True
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "classify_pol_g2_regime"
+                ):
+                    calls_contract_classifier = True
+            elif (
+                isinstance(node, ast.UnaryOp)
+                and isinstance(node.op, ast.USub)
+                and isinstance(node.operand, ast.Constant)
+                and isinstance(node.operand.value, (int, float))
+                and not isinstance(node.operand.value, bool)
+            ):
+                neg_val = -node.operand.value
+                if neg_val in forbidden_thresholds:
+                    found_thresholds.add(neg_val)
+            elif (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, (int, float))
+                and not isinstance(node.value, bool)
+                and node.value in forbidden_thresholds
+            ):
+                found_thresholds.add(node.value)
+
+        self.assertTrue(
+            calls_loader,
+            msg="`_classify_economic_regime_pol_g2` deve chamar `_load_release_governance_contract()`.",
+        )
+        self.assertTrue(
+            calls_contract_classifier,
+            msg="`_classify_economic_regime_pol_g2` deve delegar para `.classify_pol_g2_regime(...)`.",
+        )
+        self.assertEqual(
+            found_thresholds,
+            set(),
+            msg=(
+                "`_classify_economic_regime_pol_g2` não pode reintroduzir literais/limiares locais "
+                f"duplicados do contrato POL-G2: encontrados={sorted(found_thresholds)}"
+            ),
+        )
+
+        # 3. Validação dos 8 vetores de fronteira diretamente contra o contrato canônico.
+        vectors_with_expected = [
+            (
+                {
+                    "adoption": 0.90,
+                    "employment": -0.50,
+                    "wages": -0.50,
+                    "concentration": 0.95,
+                    "uncertainty_bps": 2500,
+                },
+                "INDETERMINATE",
+            ),
+            (
+                {
+                    "adoption": 0.90,
+                    "employment": -0.50,
+                    "wages": -0.50,
+                    "concentration": 0.65,
+                    "uncertainty_bps": 2499,
+                },
+                "CONCENTRATION_SHOCK",
+            ),
+            (
+                {
+                    "adoption": 0.25,
+                    "employment": -0.05,
+                    "wages": 0.10,
+                    "concentration": 0.649999,
+                    "uncertainty_bps": 0,
+                },
+                "DISPLACEMENT_TRANSITION",
+            ),
+            (
+                {
+                    "adoption": 0.25,
+                    "employment": 0.10,
+                    "wages": -0.05,
+                    "concentration": 0.649999,
+                    "uncertainty_bps": 0,
+                },
+                "DISPLACEMENT_TRANSITION",
+            ),
+            (
+                {
+                    "adoption": 0.25,
+                    "employment": 0.0,
+                    "wages": 0.0,
+                    "concentration": 0.649999,
+                    "uncertainty_bps": 0,
+                },
+                "DIFFUSION_AUGMENTATION",
+            ),
+            (
+                {
+                    "adoption": 0.30,
+                    "employment": -0.04,
+                    "wages": 0.01,
+                    "concentration": 0.30,
+                    "uncertainty_bps": 300,
+                },
+                "BASELINE_STABLE",
+            ),
+            (
+                {
+                    "adoption": 0.249999,
+                    "employment": 0.50,
+                    "wages": 0.50,
+                    "concentration": 0.30,
+                    "uncertainty_bps": 300,
+                },
+                "BASELINE_STABLE",
+            ),
+            (
+                {
+                    "adoption": 0.0,
+                    "employment": 0.0,
+                    "wages": 0.0,
+                    "concentration": 0.0,
+                    "uncertainty_bps": 0,
+                },
+                "BASELINE_STABLE",
+            ),
+        ]
+        vectors = [vec for vec, _ in vectors_with_expected]
+        expected_results = [expected for _, expected in vectors_with_expected]
+        contract_results = [
+            rgc.classify_pol_g2_regime(
+                {
+                    "adoption": v["adoption"],
+                    "employment": v["employment"],
+                    "wages": v["wages"],
+                    "concentration": v["concentration"],
+                },
+                v["uncertainty_bps"],
+            )
+            for v in vectors
+        ]
+        self.assertEqual(contract_results, expected_results)
+
+        # 4. Sonda comportamental em subprocesso isolado quando `cryptography` estiver disponível.
+        if importlib.util.find_spec("cryptography") is not None:
+            probe_script = (
+                "import json, sys; "
+                f"sys.path.insert(0, {str(ROOT / 'cognition' / 'arkhe-runtime')!r}); "
+                "import arkhe_runtime.political_economy_observatory as peo; "
+                "vectors = json.loads(sys.stdin.read()); "
+                "out = {'results': [peo._classify_economic_regime_pol_g2(**v).value for v in vectors]}; "
+                "print(json.dumps(out))"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", probe_script],
+                input=json.dumps(vectors),
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"Falha ao executar sonda isolada do observatório: stderr={proc.stderr}",
+            )
+            probe_data = json.loads(proc.stdout)
+            self.assertEqual(contract_results, probe_data["results"])
+
 
 def _make_pol_g2_legacy_payload(**overrides: object) -> dict:
     """Constrói payload legado do PR #2088 (`arkhe-evidence-political-economy-regime/v1`) para teste negativo."""
@@ -2020,12 +2610,12 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                         "bargaining_power_index_bps": 1800,
                     },
                     "participant_shares_bps": {
-                        "market_share_bps": [1200, 2800, 3500, 2500],
-                        "compute_control_bps": [1500, 3000, 3500, 2000],
-                        "data_control_bps": [1100, 2900, 3200, 2800],
-                        "bargaining_power_index_bps": [1800, 2700, 3000, 2500],
+                        "market_share_bps": [1200, 2200, 2200, 2200, 2200],
+                        "compute_control_bps": [1500, 2500, 2000, 2000, 2000],
+                        "data_control_bps": [1100, 2900, 2000, 2000, 2000],
+                        "bargaining_power_index_bps": [1800, 2800, 1800, 1800, 1800],
                     },
-                    "hhi_bps": 2200,
+                    "hhi_bps": 2162,
                     "methodology_ref": "cade-isic-concentration-methodology-v1",
                 },
                 {
@@ -2038,12 +2628,12 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                         "bargaining_power_index_bps": 1300,
                     },
                     "participant_shares_bps": {
-                        "market_share_bps": [900, 3100, 3200, 2800],
-                        "compute_control_bps": [1400, 2600, 3400, 2600],
-                        "data_control_bps": [1000, 3000, 3000, 3000],
-                        "bargaining_power_index_bps": [1300, 2700, 3000, 3000],
+                        "market_share_bps": [900, 2500, 2200, 2200, 2200],
+                        "compute_control_bps": [1400, 2600, 2000, 2000, 2000],
+                        "data_control_bps": [1000, 2500, 2500, 2000, 2000],
+                        "bargaining_power_index_bps": [1300, 2700, 2000, 2000, 2000],
                     },
-                    "hhi_bps": 2150,
+                    "hhi_bps": 2158,
                     "methodology_ref": "eu-dma-isic-concentration-methodology-v1",
                 },
             ],
@@ -2268,6 +2858,126 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
     def test_pol_g1_rust_python_allowlist_parity(self) -> None:
         test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na()
 
+    def test_pol_g1_rejects_zero_dimension_not_in_participant_shares(self) -> None:
+        """Falha fechado quando dimensions[dim] == 0 não consta em participant_shares_bps[dim]."""
+        import copy
+
+        for dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
+            with self.subTest(dimension=dim):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                seg = payload["segments"][0]
+                seg["dimensions"][dim] = 0
+                seg["participant_shares_bps"][dim] = [3000, 1750, 1750, 1750, 1750]
+                seg["hhi_bps"] = max(
+                    ev._compute_pol_g1_hhi_bps(shares)
+                    for shares in seg["participant_shares_bps"].values()
+                )
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.POL_G1_HHI_MISMATCH, res["error_codes"])
+
+    def test_pol_g1_rejects_zero_bps_ghost_participant_share(self) -> None:
+        """Falha fechado quando participant_shares_bps[dim] injeta participante fantasma com 0 bps."""
+        import copy
+
+        schema_dir = ROOT / "schemas" / "release-evidence"
+        schema_doc = json.loads(
+            (schema_dir / "political-economy-concentration.v1.schema.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        tcb_schema = json.loads(
+            (schema_dir / "trusted-base-manifest.v1.schema.json").read_text(encoding="utf-8")
+        )
+        sig_schema = json.loads(
+            (schema_dir / "signature-envelope.v1.schema.json").read_text(encoding="utf-8")
+        )
+
+        # Validação estrutural do contrato Draft 2020-12 (sempre ativa, inclusive em stdlib).
+        defs = schema_doc.get("$defs", {})
+        self.assertEqual(
+            defs.get("positive_bps_value"),
+            {"type": "integer", "minimum": 1, "maximum": 10000},
+        )
+        self.assertEqual(
+            defs.get("bps_share_list", {}).get("items"),
+            {"$ref": "#/$defs/positive_bps_value"},
+        )
+
+        validator = None
+        validation_error_cls = None
+        try:
+            import jsonschema
+            import referencing
+            import referencing.jsonschema
+
+            resources = [
+                (
+                    doc["$id"],
+                    referencing.Resource.from_contents(
+                        doc, default_specification=referencing.jsonschema.DRAFT202012
+                    ),
+                )
+                for doc in (tcb_schema, sig_schema, schema_doc)
+            ]
+            registry = referencing.Registry().with_resources(resources)
+            jsonschema.Draft202012Validator.check_schema(schema_doc)
+            validator = jsonschema.Draft202012Validator(schema_doc, registry=registry)
+            validation_error_cls = jsonschema.ValidationError
+        except ImportError:
+            pass
+
+        for dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
+            with self.subTest(dimension=dim):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                seg = payload["segments"][0]
+                seg["participant_shares_bps"][dim] = [4000, 1500, 1500, 1500, 1500, 0]
+                seg["dimensions"][dim] = 0
+                seg["hhi_bps"] = 2500
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_BPS_OUT_OF_RANGE, res["error_codes"])
+
+                if validator is not None and validation_error_cls is not None:
+                    with self.assertRaises(validation_error_cls):
+                        validator.validate(signed)
+
+    def test_pol_g1_rejects_whitespace_padded_region_and_sector(self) -> None:
+        """Falha fechado quando region_code ou sector_code possui espaços, tabs ou quebras de linha nas bordas."""
+        import copy
+
+        for padded_region in ("  BR  ", "\tBR", "BR\n"):
+            with self.subTest(region_code=padded_region):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                payload["segments"][0]["region_code"] = padded_region
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_SEGMENT_INVALID, res["error_codes"])
+
+        for padded_sector in ("\tCNAE-6201\n", "  CNAE-6201  ", "ISIC-J62\n"):
+            with self.subTest(sector_code=padded_sector):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                payload["segments"][0]["sector_code"] = padded_sector
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_SEGMENT_INVALID, res["error_codes"])
+
+    def test_pol_g2_rejects_missing_instrument_or_dimension(self) -> None:
+        test_pol_g2_canonical_schema_enforces_four_dimensions_f0_i08_and_tcb()
+
     def test_pol_g2_rejects_legacy_schema_and_requires_tcb(self) -> None:
         test_pol_g2_rejects_legacy_schema_and_requires_tcb()
 
@@ -2297,7 +3007,7 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                 "max_allowed_regression_bps": 250,
                 "verdict": "PASS",
                 "reason_code": "OK",
-                "audit_digest": VALID_SHA256,
+                "audit_digest": "",
             },
             "residual_claims": {
                 "model": [
@@ -2331,7 +3041,7 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                     }
                 ],
                 "total_control_share_bps": 10000,
-                "audit_digest": VALID_ATTESTATION_DIGEST,
+                "audit_digest": "",
             },
             "executed_at_utc": "2026-12-24T12:00:00Z",
             "trusted_base_manifest": {
@@ -2351,6 +3061,12 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                 "tau_classification": "DERIVADO",
             },
         }
+        payload["human_skill_atrophy"]["audit_digest"] = rgc.compute_pol_g3_atrophy_audit_digest(
+            payload["human_skill_atrophy"]
+        )
+        payload["residual_claims"]["audit_digest"] = (
+            rgc.compute_pol_g3_residual_claims_audit_digest(payload["residual_claims"])
+        )
         payload.update(overrides)
         return payload
 
@@ -2452,6 +3168,124 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
         res_self = ev.verify_evidence_bundle(self_signed, trusted_pubkeys={"acme-kms-key-01": pk})
         self.assertFalse(res_self["ok"])
         self.assertIn("EVIDENCE_INDEPENDENCE_VIOLATION", res_self["error_codes"])
+
+    def test_pol_g3_rejects_forged_pass_under_atrophy(self) -> None:
+        """Rejeita PASS forjado sob atrofia real, delta_bps adulterado e IC inconsistente."""
+        # 1. Atrofia estatisticamente significativa (delta=-650 bps, IC [-820, -480], max_reg=250)
+        #    com verdict='PASS' forjado e digest recomputado para tentar burlar o verificador.
+        forged_pass = self._make_pol_g3_payload()
+        atrophy = forged_pass["human_skill_atrophy"]
+        atrophy["baseline_unassisted_score"] = 0.845
+        atrophy["post_exposure_unassisted_score"] = 0.780
+        atrophy["delta_bps"] = -650
+        atrophy["confidence_interval_bps"] = {
+            "lower_bps": -820,
+            "upper_bps": -480,
+            "confidence_level": 0.95,
+        }
+        atrophy["max_allowed_regression_bps"] = 250
+        atrophy["verdict"] = "PASS"
+        atrophy["reason_code"] = "OK"
+        atrophy["audit_digest"] = rgc.compute_pol_g3_atrophy_audit_digest(atrophy)
+
+        signed_forged, pk = self._sign_pol_g1_ed25519(forged_pass)
+        res_forged = ev.verify_evidence_bundle(
+            signed_forged, trusted_pubkeys={"acme-kms-key-01": pk}
+        )
+        self.assertFalse(res_forged["ok"])
+        self.assertIn(rgc.POL_G3_VERDICT_MISMATCH, res_forged["error_codes"])
+
+        # 2. delta_bps adulterado em relação a (post - baseline) * 10_000 (ROUND_HALF_UP).
+        tampered_delta = self._make_pol_g3_payload()
+        tampered_atrophy = tampered_delta["human_skill_atrophy"]
+        tampered_atrophy["delta_bps"] = -10  # esperado: -50 bps (0.815 - 0.820)
+        tampered_atrophy["audit_digest"] = rgc.compute_pol_g3_atrophy_audit_digest(tampered_atrophy)
+
+        signed_delta, pk = self._sign_pol_g1_ed25519(tampered_delta)
+        res_delta = ev.verify_evidence_bundle(signed_delta, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_delta["ok"])
+        self.assertIn(rgc.POL_G3_DELTA_MISMATCH, res_delta["error_codes"])
+
+        # 3. Intervalo de confiança não contém delta_bps (lower_bps <= delta_bps <= upper_bps violado).
+        bad_ci = self._make_pol_g3_payload()
+        bad_ci_atrophy = bad_ci["human_skill_atrophy"]
+        bad_ci_atrophy["confidence_interval_bps"] = {
+            "lower_bps": 10,
+            "upper_bps": 120,
+            "confidence_level": 0.95,
+        }
+        bad_ci_atrophy["audit_digest"] = rgc.compute_pol_g3_atrophy_audit_digest(bad_ci_atrophy)
+
+        signed_ci, pk = self._sign_pol_g1_ed25519(bad_ci)
+        res_ci = ev.verify_evidence_bundle(signed_ci, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_ci["ok"])
+        self.assertIn(rgc.POL_G3_CI_BOUNDS_INVALID, res_ci["error_codes"])
+
+    def test_pol_g3_rejects_mismatched_audit_digests(self) -> None:
+        """Rejeita audit_digest divergente em human_skill_atrophy e residual_claims."""
+        # 1. human_skill_atrophy.audit_digest não corresponde ao SHA-256 canônico UTF-8 -> NFC -> JCS.
+        bad_atrophy_digest = self._make_pol_g3_payload()
+        bad_atrophy_digest["human_skill_atrophy"]["audit_digest"] = VALID_SHA256
+        signed_atrophy, pk = self._sign_pol_g1_ed25519(bad_atrophy_digest)
+        res_atrophy = ev.verify_evidence_bundle(
+            signed_atrophy, trusted_pubkeys={"acme-kms-key-01": pk}
+        )
+        self.assertFalse(res_atrophy["ok"])
+        self.assertIn(rgc.POL_G3_AUDIT_DIGEST_MISMATCH, res_atrophy["error_codes"])
+
+        # 2. residual_claims.audit_digest não corresponde ao SHA-256 canônico (compliance_card.rs).
+        bad_residual_digest = self._make_pol_g3_payload()
+        bad_residual_digest["residual_claims"]["audit_digest"] = VALID_ATTESTATION_DIGEST
+        signed_residual, pk = self._sign_pol_g1_ed25519(bad_residual_digest)
+        res_residual = ev.verify_evidence_bundle(
+            signed_residual, trusted_pubkeys={"acme-kms-key-01": pk}
+        )
+        self.assertFalse(res_residual["ok"])
+        self.assertIn(rgc.POL_G3_AUDIT_DIGEST_MISMATCH, res_residual["error_codes"])
+
+    def test_pol_g3_rejects_duplicate_residual_claim_holder_id(self) -> None:
+        """Rejeita holder_id duplicado dentro da mesma classe de ativo em residual_claims."""
+        for asset_class in rgc.POL_G3_REQUIRED_ASSET_CLASSES:
+            with self.subTest(duplicate_holder_asset=asset_class):
+                payload = self._make_pol_g3_payload()
+                payload["residual_claims"][asset_class] = [
+                    {
+                        "holder_id": "arkhe-foundation",
+                        "jurisdiction": "BR",
+                        "legal_basis": "estatuto-social-art-4",
+                        "control_share_bps": 6000,
+                    },
+                    {
+                        "holder_id": " arkhe-foundation ",
+                        "jurisdiction": "EU",
+                        "legal_basis": "public-mandate-2026",
+                        "control_share_bps": 4000,
+                    },
+                ]
+                payload["residual_claims"]["audit_digest"] = (
+                    rgc.compute_pol_g3_residual_claims_audit_digest(payload["residual_claims"])
+                )
+                signed, pk = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.POL_G3_DUPLICATE_HOLDER_ID, res["error_codes"])
+
+        # Mesmo holder_id em classes de ativo distintas (model e compute) permanece válido.
+        cross_class = self._make_pol_g3_payload()
+        cross_class["residual_claims"]["compute"] = [
+            {
+                "holder_id": "arkhe-foundation",
+                "jurisdiction": "BR",
+                "legal_basis": "contrato-infra-2026",
+                "control_share_bps": 10000,
+            }
+        ]
+        cross_class["residual_claims"]["audit_digest"] = (
+            rgc.compute_pol_g3_residual_claims_audit_digest(cross_class["residual_claims"])
+        )
+        signed_cross, pk = self._sign_pol_g1_ed25519(cross_class)
+        res_cross = ev.verify_evidence_bundle(signed_cross, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertTrue(res_cross["ok"], msg=res_cross["errors"])
 
     def test_pol_g3_bundle_validates_against_draft202012_schema(self) -> None:
         """Valida bundle POL-G3 completo contra Draft 2020-12 resolvendo ./trusted-base-manifest.v1.schema.json."""
@@ -2745,6 +3579,7 @@ def _extract_rust_const_str_slice(rust_path: Path, const_name: str) -> tuple[str
 def test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na() -> None:
     """Garante paridade exata de allowlist POL-G1 entre Rust e Python, rejeitando global/na e slugs livres."""
     import copy
+    import re
 
     gov_rs = ROOT / "governance" / "arkhe-governance" / "src" / "political_economy.rs"
     obs_rs = ROOT / "probes" / "arkhe-observability" / "src" / "lib.rs"
@@ -2805,6 +3640,149 @@ def test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na() -> None:
         errors = []
         ev.validate_pol_g1_bundle(payload, errors)
         assert any(e["code"] == rgc.EVIDENCE_POL_G1_SEGMENT_INVALID for e in errors), bad_sector
+
+    # 5. Fonte única de cálculo HHI: arkhe-observability delega para arkhe_governance::political_economy::compute_hhi_bps
+    # sem duplicar o laço aritmético `sum_sq`.
+    obs_src = obs_rs.read_text(encoding="utf-8")
+    hhi_fn_match = re.search(
+        r"pub fn compute_pol_g1_hhi_bps\b.*?^\}",
+        obs_src,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert hhi_fn_match is not None, f"compute_pol_g1_hhi_bps não encontrada em {obs_rs}"
+    hhi_fn_body = hhi_fn_match.group(0)
+    assert "arkhe_governance::political_economy::compute_hhi_bps" in hhi_fn_body, (
+        "compute_pol_g1_hhi_bps deve delegar para a fonte única em arkhe-governance"
+    )
+    assert "sum_sq" not in hhi_fn_body, (
+        "compute_pol_g1_hhi_bps não deve duplicar o laço aritmético de HHI em arkhe-observability"
+    )
+
+
+def test_pol_g2_canonical_schema_enforces_four_dimensions_f0_i08_and_tcb() -> None:
+    """Garante consolidação canônica POL-G2: rejeita legado, exige 4 dimensões, F0-I08 e TCB."""
+    import copy
+
+    # 1. Schema canônico Draft 2020-12 existe, é fechado e declara TCB + 4 dimensões + F0-I08; legado não existe.
+    schema_path = ROOT / rgc.POL_G2_EVIDENCE_SCHEMA_REL
+    assert schema_path.is_file(), f"Schema canônico POL-G2 ausente: {schema_path}"
+    legacy_schema_path = (
+        ROOT / "schemas" / "release-evidence" / "political-economy-regime.v1.schema.json"
+    )
+    assert not legacy_schema_path.exists(), (
+        f"Schema legado POL-G2 não deve existir: {legacy_schema_path}"
+    )
+
+    schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
+    assert schema_doc["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert schema_doc["additionalProperties"] is False
+    assert schema_doc["properties"]["schema"]["const"] == rgc.SCHEMA_POL_G2
+    assert schema_doc["properties"]["artifact_kind"]["const"] == "measurement"
+    assert schema_doc["properties"]["counts_as_forecast"]["const"] is False
+    assert "trusted_base_manifest" in schema_doc["required"]
+    assert "measurement_instrument" in schema_doc["required"]
+    assert "dimensions" in schema_doc["required"]
+    assert tuple(schema_doc["properties"]["dimensions"]["required"]) == (
+        "adoption",
+        "employment",
+        "wages",
+        "concentration",
+    )
+    assert rgc.POL_G2_REQUIRED_DIMENSIONS == ("adoption", "employment", "wages", "concentration")
+    assert rgc.GATE_ID_POL_G2 == "POL-G2"
+    assert rgc.RELEASE_GATE_ID_BY_CODE[rgc.GATE_POL_G2] == rgc.GATE_ID_POL_G2
+    assert rgc.GATE_ID_POL_G2 in rgc.ALLOWED_TCB_GATE_IDS
+
+    # 2. Formato legado não é aceito em SUPPORTED_SCHEMAS nem pelo verificador offline.
+    legacy_schema_id = "arkhe-evidence-political-economy-regime/v1"
+    assert legacy_schema_id not in ev.SUPPORTED_SCHEMAS
+    assert ev.SUPPORTED_SCHEMAS[rgc.SCHEMA_POL_G2] == rgc.GATE_POL_G2
+
+    legacy_bundle = _sign_bundle(
+        _make_pol_g2_payload(schema=legacy_schema_id),
+        signer_identity="auditor@independent-lab.org",
+    )
+    res_legacy = ev.verify_evidence_bundle(legacy_bundle)
+    assert res_legacy["ok"] is False
+    assert "EVIDENCE_SCHEMA_UNSUPPORTED" in res_legacy["error_codes"]
+
+    # 3. Bundle POL-G2 canônico válido passa verificação offline (em memória e via arquivo) com TCB verificado.
+    valid_bundle = _sign_bundle(
+        _make_pol_g2_payload(),
+        signer_identity="auditor@independent-lab.org",
+    )
+    res_ok = ev.verify_evidence_bundle(valid_bundle)
+    assert res_ok["ok"] is True, res_ok["errors"]
+    assert res_ok["gate"] == rgc.GATE_POL_G2
+    assert res_ok["trusted_base_manifest_verified"] is True
+    assert "arkhe_runtime.viability_observatory" not in sys.modules
+    verifier_source = (ROOT / "scripts" / "verify_release_evidence.py").read_text(encoding="utf-8")
+    assert "viability_observatory" not in verifier_source
+
+    with tempfile.TemporaryDirectory() as td:
+        bundle_file = _write_signed_bundle(Path(td), "pol-g2.json", copy.deepcopy(valid_bundle))
+        res_file = ev.verify_evidence_file(bundle_file)
+        assert res_file["ok"] is True, res_file["errors"]
+
+    # 4. Omissão ou gate_id divergente em trusted_base_manifest falha fechado.
+    no_tcb = _make_pol_g2_payload()
+    del no_tcb["trusted_base_manifest"]
+    res_no_tcb = ev.verify_evidence_bundle(
+        _sign_bundle(no_tcb, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_no_tcb["ok"] is False
+    assert rgc.EVIDENCE_TCB_MANIFEST_MISSING in res_no_tcb["error_codes"]
+
+    wrong_tcb_gate = _make_pol_g2_payload(
+        trusted_base_manifest=_make_tcb_manifest(rgc.GATE_ID_POL_G1)
+    )
+    res_wrong_tcb = ev.verify_evidence_bundle(
+        _sign_bundle(wrong_tcb_gate, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_wrong_tcb["ok"] is False
+    assert rgc.EVIDENCE_TCB_GATE_ID_MISMATCH in res_wrong_tcb["error_codes"]
+
+    # 5. Exigência estrita das 4 dimensões canônicas (adoption, employment, wages, concentration).
+    for dim_name in ("adoption", "employment", "wages", "concentration"):
+        payload = _make_pol_g2_payload()
+        del payload["dimensions"][dim_name]
+        res_missing_dim = ev.verify_evidence_bundle(
+            _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
+        )
+        assert res_missing_dim["ok"] is False
+        assert ev.EVIDENCE_POL_G2_DIMENSIONS_INVALID in res_missing_dim["error_codes"]
+
+    extra_dim_payload = _make_pol_g2_payload()
+    extra_dim_payload["dimensions"]["compute_concentration"] = 0.2
+    res_extra_dim = ev.verify_evidence_bundle(
+        _sign_bundle(extra_dim_payload, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_extra_dim["ok"] is False
+    assert rgc.EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES in res_extra_dim["error_codes"]
+
+    # 6. F0-I08: forecast disfarçado como observação de regime econômico falha fechado.
+    forecast_payload = _make_pol_g2_payload(artifact_kind="forecast", counts_as_forecast=True)
+    res_forecast = ev.verify_evidence_bundle(
+        _sign_bundle(forecast_payload, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_forecast["ok"] is False
+    assert ev.EVIDENCE_POL_G2_FORECAST_MASQUERADE_FORBIDDEN in res_forecast["error_codes"]
+
+    # 7. Ausência de measurement_instrument e observation_digest adulterado falham fechado.
+    no_instrument = _make_pol_g2_payload()
+    del no_instrument["measurement_instrument"]
+    res_no_inst = ev.verify_evidence_bundle(
+        _sign_bundle(no_instrument, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_no_inst["ok"] is False
+    assert ev.EVIDENCE_POL_G2_INSTRUMENT_INVALID in res_no_inst["error_codes"]
+
+    tampered_digest = _make_pol_g2_payload(observation_digest="f" * 64)
+    res_tampered = ev.verify_evidence_bundle(
+        _sign_bundle(tampered_digest, signer_identity="auditor@independent-lab.org")
+    )
+    assert res_tampered["ok"] is False
+    assert ev.EVIDENCE_POL_G2_DIGEST_INVALID in res_tampered["error_codes"]
 
 
 if __name__ == "__main__":

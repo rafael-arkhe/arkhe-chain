@@ -11,18 +11,21 @@ de carregamento, execução ou promoção no `ModelArtifactManifest`:
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import io
 import json
+import math
 import re
 import struct
+import unicodedata
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+
+from arkhe_runtime import jinja_ssti_guard as _jinja_ssti_guard
 
 PORTABLE_ARTIFACT_VALIDATOR_SCHEMA_VERSION = "arkhe.w3.portable-artifact-validator.v1"
 PORTABLE_ARTIFACT_INVARIANT = "INV-ARKHE-09"
@@ -383,296 +386,85 @@ def _decode_strict_utf8(data: bytes) -> tuple[str | None, str | None]:
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
     for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate_json_key:{key}")
+        nfc_key = unicodedata.normalize("NFC", key)
+        if nfc_key in seen_nfc:
+            raise ValueError(f"duplicate_json_key:{nfc_key}")
+        seen_nfc.add(nfc_key)
         result[key] = value
     return result
 
 
-# ---------------------------------------------------------------------------
-# 1. Templates: .jinja, .j2, .prompt, .mdc
-# ---------------------------------------------------------------------------
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"non_finite_json_constant:{token}")
 
 
-def _find_closing_jinja_delimiter(text: str, start: int, close_delim: str) -> int:
-    """Encontra o fechamento de tag Jinja respeitando literais de string."""
-    n = len(text)
-    i = start
-    quote: str | None = None
-    while i < n:
-        ch = text[i]
-        if quote is not None:
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            i += 1
-            continue
-        if text.startswith(close_delim, i):
-            return i
-        i += 1
-    return -1
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal float JSON garantindo finitude IEEE-754 (rejeita overflow como `1e309`/`-1e309`)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non_finite_json_float:{token}")
+    return value
 
 
-def _scan_jinja_tags(text: str) -> tuple[list[tuple[str, str]], tuple[str, str] | None]:
-    """Escaneia delimitadores Jinja (`{{ }}`, `{% %}`, `{# #}`) em modo fail-closed."""
-    tags: list[tuple[str, str]] = []
-    n = len(text)
-    i = 0
-    in_raw = False
-    open_delims = {"{{": "}}", "{%": "%}", "{#": "#}"}
-
-    while i < n:
-        if in_raw:
-            next_stmt = text.find("{%", i)
-            if next_stmt == -1:
-                return [], ("jinja_unclosed_raw_block", "Bloco {% raw %} sem {% endraw %}.")
-            end_idx = _find_closing_jinja_delimiter(text, next_stmt + 2, "%}")
-            if end_idx == -1:
-                return [], ("jinja_unclosed_tag", "Tag de fechamento {% endraw %} não fechada.")
-            inner = text[next_stmt + 2 : end_idx].strip().strip("-+").strip()
-            if inner == "endraw":
-                in_raw = False
-                tags.append(("stmt", "endraw"))
-            i = end_idx + 2
-            continue
-
-        two = text[i : i + 2]
-        if two in open_delims:
-            close_delim = open_delims[two]
-            end_idx = _find_closing_jinja_delimiter(text, i + 2, close_delim)
-            if end_idx == -1:
-                return [], (
-                    "jinja_unclosed_tag",
-                    f"Delimitador '{two}' sem fechamento '{close_delim}'.",
-                )
-            raw_inner = text[i + 2 : end_idx]
-            cleaned = raw_inner.strip()
-            if cleaned.startswith(("-", "+")):
-                cleaned = cleaned[1:].strip()
-            if cleaned.endswith(("-", "+")):
-                cleaned = cleaned[:-1].strip()
-            if two == "{{":
-                tags.append(("expr", cleaned))
-            elif two == "{%":
-                tags.append(("stmt", cleaned))
-                parts = cleaned.split(None, 1)
-                if parts and parts[0] == "raw":
-                    in_raw = True
-            else:
-                tags.append(("comment", cleaned))
-            i = end_idx + 2
-            continue
-
-        if two in ("}}", "%}", "#}"):
-            return [], (
-                "jinja_unmatched_closing_delimiter",
-                f"Delimitador de fechamento '{two}' sem abertura correspondente.",
-            )
-        i += 1
-
-    return tags, None
-
-
-def _replace_jinja_tilde_outside_strings(expr: str) -> str:
-    """Converte o operador de concatenação Jinja `~` fora de strings para `+` para inspeção AST."""
-    out: list[str] = []
-    quote: str | None = None
-    i = 0
-    n = len(expr)
-    while i < n:
-        ch = expr[i]
-        if quote is not None:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(expr[i + 1])
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            out.append(ch)
-        elif ch == "~":
-            out.append("+")
-        else:
-            out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _is_dunder(name: str) -> bool:
-    return len(name) > 4 and name.startswith("__") and name.endswith("__")
-
-
-def _analyze_jinja_expression_ast(expr: str) -> tuple[str, str] | None:
-    """Analisa uma expressão Jinja via AST Python bloqueando SSTI e atributos/símbolos proibidos."""
-    if not expr.strip():
-        return ("jinja_empty_expression", "Expressão Jinja vazia '{{ }}' não permitida.")
-
-    tree: ast.AST | None = None
-    try:
-        tree = ast.parse(expr, mode="eval")
-    except SyntaxError:
-        normalized = _replace_jinja_tilde_outside_strings(expr)
-        normalized = re.sub(r"\bis\s+not\s+([A-Za-z_][A-Za-z0-9_]*)\b", r"!= \1", normalized)
-        normalized = re.sub(r"\bis\s+([A-Za-z_][A-Za-z0-9_]*)\b", r"== \1", normalized)
+def _reject_lone_surrogates(value: Any) -> Any:
+    """Valida UTF-8 estrito em todas as chaves e strings decodificadas, rejeitando surrogates isolados."""
+    if isinstance(value, str):
         try:
-            tree = ast.parse(normalized, mode="eval")
-        except SyntaxError as exc:
-            return (
-                "jinja_invalid_expression_syntax",
-                f"Sintaxe inválida na expressão Jinja ({exc.msg}).",
-            )
-
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Lambda, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
-            return (
-                "ssti_forbidden_ast_node",
-                f"Nó AST proibido em template Jinja: {type(node).__name__}.",
-            )
-        if isinstance(node, ast.Attribute):
-            attr = node.attr
-            if attr in FORBIDDEN_JINJA_DUNDERS or _is_dunder(attr) or attr.startswith("_"):
-                return (
-                    "ssti_forbidden_attribute",
-                    f"Acesso a atributo proibido em template Jinja: '{attr}'.",
-                )
-        elif isinstance(node, ast.Name):
-            ident = node.id
-            if (
-                ident in FORBIDDEN_JINJA_SYMBOLS
-                or ident in FORBIDDEN_JINJA_DUNDERS
-                or _is_dunder(ident)
-            ):
-                return (
-                    "ssti_forbidden_symbol",
-                    f"Símbolo proibido em template Jinja: '{ident}'.",
-                )
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            literal = node.value
-            if literal in FORBIDDEN_JINJA_DUNDERS or _is_dunder(literal):
-                return (
-                    "ssti_forbidden_dunder_literal",
-                    f"Literal dunder proibido em template Jinja: '{literal}'.",
-                )
-        elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in (
-                FORBIDDEN_JINJA_SYMBOLS | {"attr"}
-            ):
-                return (
-                    "ssti_forbidden_call",
-                    f"Chamada proibida em template Jinja: '{node.func.id}'.",
-                )
-    return None
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"invalid_utf8_surrogate:{exc}") from exc
+        return value
+    if isinstance(value, list):
+        for item in value:
+            _reject_lone_surrogates(item)
+        return value
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_lone_surrogates(key)
+            _reject_lone_surrogates(item)
+        return value
+    return value
 
 
-def _analyze_jinja_statement(stmt: str, block_stack: list[str]) -> tuple[str, str] | None:
-    if not stmt:
-        return ("jinja_empty_statement", "Diretiva Jinja vazia '{% %}' não permitida.")
+def _strict_json_loads(text: str) -> Any:
+    """Decodifica JSON em modo fail-closed (F0.1/F0.2): bloqueia NaN/Infinity, overflow IEEE-754, surrogates e chaves duplicadas pós-NFC."""
+    parsed = json.loads(
+        text,
+        parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_strict_finite_float,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+    return _reject_lone_surrogates(parsed)
 
-    parts = stmt.split(None, 1)
-    keyword = parts[0]
-    rest = parts[1].strip() if len(parts) > 1 else ""
 
-    if keyword in FORBIDDEN_JINJA_DIRECTIVES:
-        return (
-            "ssti_forbidden_directive",
-            f"Diretiva Jinja proibida no sandbox: '{keyword}'.",
+# ---------------------------------------------------------------------------
+# 1. Templates: .jinja, .j2, .prompt, .mdc (delegação canônica ao jinja_ssti_guard)
+# ---------------------------------------------------------------------------
+
+
+def _delegate_jinja_ssti_guard(
+    text: str,
+    *,
+    source_name: str,
+    max_bytes: int,
+) -> tuple[str, str] | None:
+    """Delega validação anti-SSTI à fonte canônica `jinja_ssti_guard.validate_jinja_template`."""
+    policy = _jinja_ssti_guard.JinjaSstiGuardPolicy(max_bytes=max_bytes)
+    try:
+        _jinja_ssti_guard.validate_jinja_template(
+            text,
+            source_name=source_name,
+            policy=policy,
         )
-    if keyword not in ALLOWED_JINJA_STATEMENT_KEYWORDS:
-        return (
-            "jinja_unknown_directive",
-            f"Diretiva Jinja desconhecida ou não permitida: '{keyword}'.",
+    except _jinja_ssti_guard.JinjaSstiGuardError as exc:
+        reason = (
+            "ssti_forbidden_dunder_traversal"
+            if exc.reason == "jinja_ssti_dunder_traversal"
+            else exc.reason
         )
-
-    if keyword in ALLOWED_JINJA_BLOCK_PAIRS:
-        block_stack.append(keyword)
-    elif keyword in ALLOWED_JINJA_BLOCK_PAIRS.values():
-        if not block_stack or ALLOWED_JINJA_BLOCK_PAIRS[block_stack[-1]] != keyword:
-            return (
-                "jinja_unbalanced_block",
-                f"Fechamento de bloco '{keyword}' sem abertura correspondente.",
-            )
-        block_stack.pop()
-    elif keyword == "endset":
-        if not block_stack or block_stack[-1] != "set":
-            return (
-                "jinja_unbalanced_block",
-                "Fechamento 'endset' sem abertura 'set' de bloco correspondente.",
-            )
-        block_stack.pop()
-
-    if keyword in ("if", "elif"):
-        if not rest:
-            return ("jinja_invalid_statement", f"Diretiva '{keyword}' exige condição.")
-        return _analyze_jinja_expression_ast(rest)
-
-    if keyword == "for":
-        if " in " not in rest:
-            return ("jinja_invalid_statement", "Diretiva 'for' exige cláusula 'in'.")
-        target_part, iter_part = rest.split(" in ", 1)
-        if not target_part.strip() or not iter_part.strip():
-            return ("jinja_invalid_statement", "Diretiva 'for' malformada.")
-        err = _analyze_jinja_expression_ast(target_part.strip())
-        if err is not None:
-            return err
-        return _analyze_jinja_expression_ast(iter_part.strip())
-
-    if keyword == "set":
-        if "=" in rest:
-            lhs, rhs = rest.split("=", 1)
-            err = _analyze_jinja_expression_ast(lhs.strip())
-            if err is not None:
-                return err
-            return _analyze_jinja_expression_ast(rhs.strip())
-        if not rest:
-            return ("jinja_invalid_statement", "Diretiva 'set' exige identificador.")
-        block_stack.append("set")
-        return _analyze_jinja_expression_ast(rest)
-
-    if keyword == "with" and rest:
-        for assignment in rest.split(","):
-            if "=" in assignment:
-                lhs, rhs = assignment.split("=", 1)
-                err = _analyze_jinja_expression_ast(lhs.strip())
-                if err is not None:
-                    return err
-                err = _analyze_jinja_expression_ast(rhs.strip())
-                if err is not None:
-                    return err
-    return None
-
-
-def _validate_jinja_text(text: str) -> tuple[str, str] | None:
-    tags, scan_err = _scan_jinja_tags(text)
-    if scan_err is not None:
-        return scan_err
-
-    block_stack: list[str] = []
-    for kind, content in tags:
-        if kind == "expr":
-            err = _analyze_jinja_expression_ast(content)
-            if err is not None:
-                return err
-        elif kind == "stmt":
-            err = _analyze_jinja_statement(content, block_stack)
-            if err is not None:
-                return err
-
-    if block_stack:
-        return (
-            "jinja_unbalanced_block",
-            f"Bloco(s) Jinja abertos sem fechamento: {', '.join(block_stack)}.",
-        )
+        return (reason, str(exc))
     return None
 
 
@@ -711,7 +503,11 @@ def _validate_jinja_template(
             size_bytes=size,
             artifact_name=artifact_name,
         )
-    err = _validate_jinja_text(text)
+    err = _delegate_jinja_ssti_guard(
+        text,
+        source_name=artifact_name,
+        max_bytes=limits.max_template_bytes,
+    )
     if err is not None:
         return _fail(
             artifact_format,
@@ -823,7 +619,11 @@ def _validate_prompt_template(
             )
 
     if any(tok in body for tok in ("{{", "}}", "{%", "%}", "{#", "#}")):
-        jinja_err = _validate_jinja_text(body)
+        jinja_err = _delegate_jinja_ssti_guard(
+            body,
+            source_name=artifact_name,
+            max_bytes=limits.max_template_bytes,
+        )
         if jinja_err is not None:
             return _fail(
                 fmt,
@@ -903,7 +703,11 @@ def _validate_mdc_template(
         )
 
     if any(tok in body for tok in ("{{", "}}", "{%", "%}")):
-        jinja_err = _validate_jinja_text(body)
+        jinja_err = _delegate_jinja_ssti_guard(
+            body,
+            source_name=artifact_name,
+            max_bytes=limits.max_template_bytes,
+        )
         if jinja_err is not None:
             return _fail(
                 fmt,
@@ -960,7 +764,7 @@ def _validate_vocab_json(
         )
 
     try:
-        parsed = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
+        parsed = _strict_json_loads(text)
     except ValueError as exc:
         if str(exc).startswith("duplicate_json_key:"):
             return _fail(
@@ -1276,7 +1080,7 @@ def _validate_mtok(
                 artifact_name=artifact_name,
             )
         try:
-            parsed = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
+            parsed = _strict_json_loads(text)
         except ValueError:
             return _fail(
                 fmt,
@@ -1577,8 +1381,10 @@ def _validate_keras(
                         artifact_name=artifact_name,
                     )
                 try:
-                    config_obj = json.loads(zf.read("config.json").decode("utf-8", errors="strict"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                    config_obj = _strict_json_loads(
+                        zf.read("config.json").decode("utf-8", errors="strict")
+                    )
+                except (UnicodeDecodeError, ValueError):
                     return _fail(
                         fmt,
                         reason="keras_invalid_config_json",

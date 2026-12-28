@@ -1,12 +1,16 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <pybind11/pybind11.h>
 #include <set>
+#include <span>
 #include <string>
 #include <torch/extension.h>
 
+#include "../../tensor_boundary_utils.hpp"
 #include "../sequence.hpp"
 #include "block_load_plan.hpp"
 
@@ -59,7 +63,12 @@ BlockLoadPlan make_paged_block_load_plan(const PrepareArgs &args, int compress_r
 const std::vector<int> &get_engram_lookup_table();
 void set_engram_lookup_table(std::vector<int> lookup_table);
 
-void fill_engram_row(int32_t *out_row, int pos, const std::vector<int> &compressed, const std::vector<int> &last_next_n_token,
+/// Populates one row of ngram_token_ids.
+/// Preconditions (enforced fail-closed with TORCH_CHECK):
+///  - max_ngram_size >= 0 and out_row.size() >= static_cast<size_t>(max_ngram_size)
+///  - whenever s = pos - r >= compressed.size(), 0 <= s - compressed.size() < last_next_n_token.size()
+///  - when lookup_table is non-empty, 0 <= raw < lookup_table.size()
+void fill_engram_row(std::span<int32_t> out_row, int pos, const std::vector<int> &compressed, const std::vector<int> &last_next_n_token,
     const std::vector<int> &lookup_table, int max_ngram_size, int32_t engram_compressed_pad_token, int32_t image_sentinel);
 
 py::dict prepare_prompt_base(const PrepareArgs &args);
@@ -69,5 +78,15 @@ void fill_decode_context_lens(const PrepareArgs &args, py::dict &result);
 void fill_decode_block_tables(const PrepareArgs &args, py::dict &result, int compress_ratio);
 void fill_decode_query_indices(const PrepareArgs &args, py::dict &result);
 
+/// Prepara os tensores de entrada da arquitetura v4 (prompt e decode).
+/// Pré-condições de contrato (verificadas em modo fail-closed via TORCH_CHECK com prefixo FAIL_CLOSED):
+///  - args.swa_block_size > 0 e args.window_size >= 0
+///  - quando há compress_ratios não vazios, args.block_size > 0 e divisível por cada ratio > 0
+///  - todo ponteiro p_seq em args.seq_metadata_list é não-nulo (p_seq != nullptr), com
+///    p_seq->seqlen_q >= 0, p_seq->seqlen_k >= p_seq->seqlen_q e p_seq->state_id >= 0
+///  - todo índice derivado em p_seq->block_table satisfaz 0 <= block_idx < p_seq->block_table.size()
+///  - quando yoco_prefill_truncation_mode != OFF, p_seq->seq_data != nullptr
+///  - nenhum cálculo de slot de anel SWA (state_id * swa_block_size + pos % swa_block_size) sofre
+///    divisão por zero, resto negativo ou overflow de int32_t
 py::dict prepare_prompt_v4(const PrepareArgs &args);
 py::dict prepare_decode_v4(const PrepareArgs &args);

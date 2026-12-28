@@ -1,24 +1,45 @@
+use arkhe_safety_core::SafetyLimits;
 use arkhe_safety_daemon::{
-    active_stop::{ActiveStopConfig, JointMotionState},
+    active_stop::ActiveStopConfig,
     affinity::{available_cpus, pin_current_thread_to_cpu, read_system_isolcpus},
     audit::{verify_audit_journal, AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
-    clamp::JointLimits,
+    clamp::{canonical_33dof_initial_joints, canonical_33dof_limits_from_actuator_map},
     hardware::{CompositeHardwareEStopDriver, EtherCatHardwareEStopAdapter, HardwareEStopDriver},
     ipc::{
         load_capabilities_from_path, send_health_probe, serve_unix_socket, CapabilitySpec,
         SafetyPlaneConfig, SafetyPlaneEngine,
     },
+    sim_bridge::SimBridgeSession,
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
+use arkhe_safety_protocol::read_bounded_file_to_string;
 use arkhe_safety_transport::{load_required_signing_key, parse_verifying_key_hex};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+#[derive(Debug, Subcommand)]
+enum DaemonSubcommand {
+    /// Executa ponte síncrona de simulação física 33-DOF (1 kHz) via NDJSON em stdin/stdout.
+    SimBridge {
+        /// Limite máximo de torque por junta em N·m (CG-2).
+        #[arg(long, default_value_t = 60.0)]
+        max_torque_nm: f64,
+        /// Limite máximo de velocidade articular em rad/s (CG-2).
+        #[arg(long, default_value_t = 6.0)]
+        max_velocity_radps: f64,
+        /// Posição angular mínima permitida em radianos (CG-2).
+        #[arg(long, default_value_t = -2.5)]
+        min_position_rad: f64,
+        /// Posição angular máxima permitida em radianos (CG-2).
+        #[arg(long, default_value_t = 2.5)]
+        max_position_rad: f64,
+    },
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -26,6 +47,8 @@ use std::{
     about = "Dedicated out-of-process Rust safety plane daemon with CPU core isolation, BLAKE3+Ed25519 audit journal, and EtherCAT preemption"
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<DaemonSubcommand>,
     /// Restricted Unix domain socket path for safety plane IPC.
     #[arg(long, default_value = "/tmp/arkhe-safety-daemon.sock")]
     socket: PathBuf,
@@ -116,6 +139,9 @@ fn touch_heartbeat(path: &Path) {
     let _ = std::fs::write(path, payload);
 }
 
+/// Limite máximo de bytes aceitos ao carregar arquivos de chave pública Ed25519 em hex.
+const MAX_VERIFYING_KEY_FILE_BYTES: u64 = 4 * 1024;
+
 fn load_command_verifying_key(
     hex_arg: Option<&String>,
     file_arg: Option<&PathBuf>,
@@ -125,7 +151,7 @@ fn load_command_verifying_key(
         return parse_verifying_key_hex(hex_str).map_err(|e| e.to_string());
     }
     if let Some(path) = file_arg {
-        let raw = std::fs::read_to_string(path)
+        let raw = read_bounded_file_to_string(path, MAX_VERIFYING_KEY_FILE_BYTES)
             .map_err(|e| format!("failed to read verifying key file {}: {e}", path.display()))?;
         return parse_verifying_key_hex(&raw).map_err(|e| e.to_string());
     }
@@ -136,8 +162,11 @@ fn load_command_verifying_key(
     }
     if let Ok(env_file) = std::env::var("ARKHE_SAFETY_VERIFYING_KEY_FILE") {
         if !env_file.trim().is_empty() {
-            let raw = std::fs::read_to_string(env_file.trim())
-                .map_err(|e| format!("failed to read ARKHE_SAFETY_VERIFYING_KEY_FILE: {e}"))?;
+            let raw = read_bounded_file_to_string(
+                Path::new(env_file.trim()),
+                MAX_VERIFYING_KEY_FILE_BYTES,
+            )
+            .map_err(|e| format!("failed to read ARKHE_SAFETY_VERIFYING_KEY_FILE: {e}"))?;
             return parse_verifying_key_hex(&raw).map_err(|e| e.to_string());
         }
     }
@@ -170,48 +199,34 @@ fn load_capabilities(path: Option<&PathBuf>) -> Result<Vec<CapabilitySpec>, Stri
     load_capabilities_from_path(&path)
 }
 
-fn default_joint_limits() -> HashMap<String, JointLimits> {
-    let mut limits = HashMap::new();
-    for joint in ["hip_left", "hip_right", "knee_left", "knee_right"] {
-        limits.insert(
-            joint.to_string(),
-            JointLimits {
-                joint_id: joint.to_string(),
-                max_torque_nm: 60.0,
-                max_velocity_rad_s: 8.0,
-                min_position_rad: -2.0,
-                max_position_rad: 2.0,
-            },
-        );
-    }
-    limits
-}
-
-fn default_joints() -> Vec<JointMotionState> {
-    vec![
-        JointMotionState {
-            joint_id: "hip_left".into(),
-            velocity_rad_s: 2.0,
-            position_rad: 0.2,
-            inertia_kg_m2: 0.8,
-        },
-        JointMotionState {
-            joint_id: "knee_right".into(),
-            velocity_rad_s: 3.0,
-            position_rad: 0.3,
-            inertia_kg_m2: 0.8,
-        },
-    ]
-}
-
 fn main() -> Result<(), String> {
     let args = Args::parse();
+
+    if let Some(DaemonSubcommand::SimBridge {
+        max_torque_nm,
+        max_velocity_radps,
+        min_position_rad,
+        max_position_rad,
+    }) = args.command
+    {
+        let limits = SafetyLimits::new(
+            max_torque_nm,
+            max_velocity_radps,
+            min_position_rad,
+            max_position_rad,
+        );
+        let mut session = SimBridgeSession::with_uniform_limits(limits)?;
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let _ticks = session.run_stdio_loop(stdin.lock(), stdout.lock())?;
+        return Ok(());
+    }
 
     if let Some(audit_path) = args.verify_audit_log.as_ref() {
         let vk = if let Some(hex_str) = args.verifying_key_hex.as_ref() {
             parse_verifying_key_hex(hex_str).map_err(|e| e.to_string())?
         } else if let Some(file_path) = args.verifying_key_file.as_ref() {
-            let raw = std::fs::read_to_string(file_path)
+            let raw = read_bounded_file_to_string(file_path, MAX_VERIFYING_KEY_FILE_BYTES)
                 .map_err(|e| format!("failed to read verifying key file: {e}"))?;
             parse_verifying_key_hex(&raw).map_err(|e| e.to_string())?
         } else {
@@ -341,8 +356,8 @@ fn main() -> Result<(), String> {
             SafetyPlaneConfig {
                 arkhe_uids: args.arkhe_uids,
                 operator_uids: args.operator_uids,
-                limits: default_joint_limits(),
-                initial_joints: default_joints(),
+                limits: canonical_33dof_limits_from_actuator_map(),
+                initial_joints: canonical_33dof_initial_joints(),
                 verifying_key: Some(command_verifying_key),
                 watchdog_thresholds: WatchdogThresholds::default(),
                 active_stop_config: ActiveStopConfig::default(),

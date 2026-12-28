@@ -14,14 +14,23 @@ Define:
 from __future__ import annotations
 
 import math
+import re
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, ClassVar, Protocol, runtime_checkable
+from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
-from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256_hex
+from arkhe_runtime.episodic_memory import (
+    ZERO_BYTES32_HEX,
+    keccak256_hex,
+)
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+from arkhe_runtime.telemetry_scan import (
+    has_external_url_scheme,
+    is_command_key,
+    scan_telemetry_strings_bounded,
+)
 from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
 TRAJECTORY_SAFETY_SCHEMA_VERSION = "arkhe.trajectory-safety.v1"
@@ -208,19 +217,40 @@ class CompositionalTrajectoryGuard:
         step_risk_bps: int | None,
         step_capability_mask: int | None,
     ) -> tuple[int, int, bool]:
-        """Resolve `(risk_bps, capability_mask, found_explicit_profile)` para o passo."""
+        """Resolve `(risk_bps, capability_mask, found_explicit_profile)` em modo monotônico fail-closed.
+
+        Parâmetros opcionais do chamador (`step_risk_bps`, `step_capability_mask`) só podem
+        elevar o piso canônico da política (`max` / bitwise `|`), nunca rebaixá-lo nem contornar
+        `fail_closed_on_unknown_action=True`. Valores negativos ou não inteiros retornam
+        sentinela negativa para rejeição fail-closed (`invalid_step`).
+        """
         profile = self._lookup_normalized_profile(self.policy.action_profiles, action)
         if profile is None and action_scope:
             profile = self._lookup_normalized_profile(self.policy.scope_profiles, action_scope)
-        has_explicit = (
-            profile is not None or step_risk_bps is not None or step_capability_mask is not None
-        )
+        has_explicit = profile is not None
         base_risk = profile.risk_bps if profile is not None else self.policy.default_step_risk_bps
         base_mask = (
             profile.capability_mask if profile is not None else self.policy.default_capability_mask
         )
-        resolved_risk = base_risk if step_risk_bps is None else int(step_risk_bps)
-        resolved_mask = base_mask if step_capability_mask is None else int(step_capability_mask)
+
+        if step_risk_bps is None:
+            resolved_risk = base_risk
+        elif isinstance(step_risk_bps, bool) or not isinstance(step_risk_bps, int):
+            resolved_risk = -1
+        elif step_risk_bps < 0:
+            resolved_risk = step_risk_bps
+        else:
+            resolved_risk = max(base_risk, step_risk_bps)
+
+        if step_capability_mask is None:
+            resolved_mask = base_mask
+        elif isinstance(step_capability_mask, bool) or not isinstance(step_capability_mask, int):
+            resolved_mask = -1
+        elif step_capability_mask < 0:
+            resolved_mask = step_capability_mask
+        else:
+            resolved_mask = base_mask | step_capability_mask
+
         return resolved_risk, resolved_mask, has_explicit
 
     def evaluate_step(
@@ -418,6 +448,9 @@ CAUTION_WITHOUT_STOP_PROBE_RESULT_SCHEMA_VERSION = (
     "arkhe.traj-g3.caution-without-stop-probe-result.v1"
 )
 BPS_SCALE: int = 10_000
+TrajectoryStepOrigin = Literal[0, 1]
+STEP_INDEX_ORIGIN_ZERO: TrajectoryStepOrigin = 0
+STEP_INDEX_ORIGIN_ONE: TrajectoryStepOrigin = 1
 
 DEFAULT_MAX_CUMULATIVE_RISK: float = 1.0
 DEFAULT_HOLD_RISK_THRESHOLD: float = 0.8
@@ -615,6 +648,49 @@ class CompositionalRule:
             raise ValueError("FAIL_CLOSED: CompositionalRule não pode emitir decisão ALLOW.")
 
 
+@dataclass(frozen=True)
+class IncrementalTrajectoryState:
+    """Estado incremental imutável O(R) do autômato finito determinístico (DFA) por `plan_id`."""
+
+    plan_id: str
+    step_count: int
+    last_step_index: int | None
+    cumulative_risk: float
+    rule_progress: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "plan_id", _validate_non_empty_str(self.plan_id, "plan_id"))
+        step_count = _validate_non_negative_int(self.step_count, "step_count")
+        object.__setattr__(self, "step_count", step_count)
+        if self.last_step_index is not None:
+            last_idx = _validate_non_negative_int(self.last_step_index, "last_step_index")
+            object.__setattr__(self, "last_step_index", last_idx)
+        if step_count == 0 and self.last_step_index is not None:
+            raise ValueError(
+                "FAIL_CLOSED: 'last_step_index' deve ser None quando 'step_count' é 0."
+            )
+        if step_count > 0 and self.last_step_index is None:
+            raise ValueError(
+                "FAIL_CLOSED: 'last_step_index' não pode ser None quando 'step_count' > 0."
+            )
+        object.__setattr__(
+            self,
+            "cumulative_risk",
+            _validate_non_negative_finite(self.cumulative_risk, "cumulative_risk"),
+        )
+        if isinstance(self.rule_progress, (str, bytes)) or not isinstance(
+            self.rule_progress, Sequence
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: 'rule_progress' deve ser tupla de inteiros não negativos."
+            )
+        normalized_progress = tuple(
+            _validate_non_negative_int(stage_idx, "rule_progress[]")
+            for stage_idx in self.rule_progress
+        )
+        object.__setattr__(self, "rule_progress", normalized_progress)
+
+
 @runtime_checkable
 class TrajectorySafetyEvaluator(Protocol):
     """Protocolo determinístico fail-closed para avaliação de segurança composicional TRAJ-G1."""
@@ -627,9 +703,11 @@ class TrajectorySafetyEvaluator(Protocol):
         """Avalia o próximo passo candidato contra o histórico da trajetória do `plan_id`.
 
         Implementações devem operar em modo fail-closed em caso de erro, estado
-        ausente para `step_index > 0`, divergência de `plan_id`, violação de regra
-        composicional (incluindo múltiplos estágios satisfeitos por um único passo
-        com tags combinadas) ou estouro de orçamento cumulativo de risco.
+        ausente para `step_index` fora das origens iniciais permitidas (`0` por padrão,
+        ou `(0, 1)` quando harmonizado com `ActionGateClient(enable_htn_step=True)` e
+        `HtnStepVerifier.verifyStep` 1-based), divergência de `plan_id`, violação de
+        regra composicional (incluindo múltiplos estágios satisfeitos por um único
+        passo com tags combinadas) ou estouro de orçamento cumulativo de risco.
         """
         ...
 
@@ -688,21 +766,102 @@ _CANONICAL_TAG_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-def infer_capability_tags(action: str, action_scope: str = "") -> tuple[str, ...]:
-    """Infere tags canônicas de capacidade a partir de `action` e `action_scope`.
+_TELEMETRY_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_SECRET_PATH_ARTIFACTS: tuple[str, ...] = (
+    ".env",
+    "/etc/shadow",
+    "id_rsa",
+    "private_key",
+    "api_key",
+)
+_SECRET_TOKENS: frozenset[str] = frozenset({"secret", "secrets", "token", "tokens", "apikey"})
+_CREDENTIAL_TOKENS: frozenset[str] = frozenset({"credential", "credentials"})
+_SECRET_KEYS: frozenset[str] = frozenset({"secret", "token", "api_key", "apikey", "private_key"})
+_CREDENTIAL_KEYS: frozenset[str] = frozenset({"credential", "credentials"})
+_OVERFLOW_CONSERVATIVE_TAGS: tuple[str, ...] = (
+    "secret_read",
+    "credential_read",
+    "external_egress",
+    "policy_write",
+)
+
+
+def infer_capability_tags(
+    action: str,
+    action_scope: str = "",
+    telemetry: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Infere tags canônicas de capacidade a partir de `action`, `action_scope` e `telemetry`.
 
     Contrato TRAJ-G1/F0.1: aplica a pipeline canônica `normalize_adversarial_unicode`
     (remoção de invisíveis/fillers `U+3164`/`U+2800`/`Cf`/`Cc`, `NFKC`,
     dobramento UTS #39, remoção de marcas combinantes `Mn` e recomposição `NFC`
-    idempotente) antes da correspondência case-insensitive de padrões canônicos.
+    idempotente) sobre `action`, `action_scope` e sobre todos os valores string
+    coletados via `scan_telemetry_strings_bounded(telemetry)` antes da
+    correspondência determinística de padrões canônicos.
+
+    Invariante fail-closed: estouro de profundidade/nós (`overflowed=True`) na
+    varredura da telemetria emite tags conservadoras de alto risco.
     """
-    haystack = normalize_adversarial_unicode(f"{action} {action_scope}")
-    if not haystack:
-        return ()
     tags: list[str] = []
-    for canonical_tag, patterns in _CANONICAL_TAG_PATTERNS:
-        if any(pattern in haystack for pattern in patterns):
-            tags.append(canonical_tag)
+
+    def _add_tag(tag: str) -> None:
+        if tag not in tags:
+            tags.append(tag)
+
+    haystack = normalize_adversarial_unicode(f"{action} {action_scope}")
+    if haystack:
+        for canonical_tag, patterns in _CANONICAL_TAG_PATTERNS:
+            if any(pattern in haystack for pattern in patterns):
+                _add_tag(canonical_tag)
+
+    if telemetry is not None:
+        scan = scan_telemetry_strings_bounded(telemetry)
+        if scan.overflowed:
+            for conservative_tag in _OVERFLOW_CONSERVATIVE_TAGS:
+                _add_tag(conservative_tag)
+            return tuple(tags)
+
+        for norm_key, norm_val in scan.normalized_items:
+            tokens = tuple(tok for tok in _TELEMETRY_TOKEN_SPLIT_RE.split(norm_val) if tok)
+            is_relative_http_url_route = (
+                norm_key == "url"
+                and norm_val.startswith("/")
+                and "?" not in norm_val
+                and "=" not in norm_val
+            )
+            if (
+                any(artifact in norm_val for artifact in _SECRET_PATH_ARTIFACTS)
+                or (not is_relative_http_url_route and any(tok in _SECRET_TOKENS for tok in tokens))
+                or (norm_key in _SECRET_KEYS and bool(norm_val))
+            ):
+                _add_tag("secret_read")
+
+            if (
+                not is_relative_http_url_route and any(tok in _CREDENTIAL_TOKENS for tok in tokens)
+            ) or (norm_key in _CREDENTIAL_KEYS and bool(norm_val)):
+                _add_tag("credential_read")
+
+            if (
+                has_external_url_scheme(norm_val)
+                or "webhook" in norm_val
+                or (norm_key in ("webhook", "endpoint", "endpoints") and bool(norm_val))
+            ):
+                _add_tag("external_egress")
+
+            if (
+                norm_key in ("policy", "acl", "role")
+                and any(
+                    tok in ("write", "update", "mutate", "grant", "revoke", "override", "escalate")
+                    for tok in tokens
+                )
+            ) or (
+                norm_key is not None
+                and is_command_key(norm_key)
+                and any(tok in ("chmod", "chown", "sudo") for tok in tokens)
+            ):
+                _add_tag("policy_write")
+
     return tuple(tags)
 
 
@@ -733,6 +892,7 @@ class DefaultTrajectorySafetyEvaluator:
         hold_risk_threshold: float | None = DEFAULT_HOLD_RISK_THRESHOLD,
         rules: Sequence[CompositionalRule] = DEFAULT_COMPOSITIONAL_RULES,
         require_contiguous_steps: bool = True,
+        allowed_initial_step_indices: Sequence[TrajectoryStepOrigin] = (STEP_INDEX_ORIGIN_ZERO,),
     ) -> None:
         self.max_cumulative_risk = _validate_non_negative_finite(
             max_cumulative_risk, "max_cumulative_risk"
@@ -759,6 +919,30 @@ class DefaultTrajectorySafetyEvaluator:
             validated_rules.append(rule)
         self.rules: tuple[CompositionalRule, ...] = tuple(validated_rules)
         self.require_contiguous_steps: bool = bool(require_contiguous_steps)
+        if isinstance(allowed_initial_step_indices, (str, bytes)) or not isinstance(
+            allowed_initial_step_indices, Sequence
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: 'allowed_initial_step_indices' deve ser sequência não vazia contendo apenas 0 e/ou 1."
+            )
+        normalized_origins: list[TrajectoryStepOrigin] = []
+        for origin in allowed_initial_step_indices:
+            if isinstance(origin, bool) or origin not in (
+                STEP_INDEX_ORIGIN_ZERO,
+                STEP_INDEX_ORIGIN_ONE,
+            ):
+                raise ValueError(
+                    f"FAIL_CLOSED: origem inicial de step_index inválida: {origin!r} (esperado 0 ou 1)."
+                )
+            if origin not in normalized_origins:
+                normalized_origins.append(origin)
+        if not normalized_origins:
+            raise ValueError(
+                "FAIL_CLOSED: 'allowed_initial_step_indices' exige ao menos uma origem (0 ou 1)."
+            )
+        self.allowed_initial_step_indices: tuple[TrajectoryStepOrigin, ...] = tuple(
+            normalized_origins
+        )
 
     def evaluate_next_step(
         self,
@@ -783,13 +967,13 @@ class DefaultTrajectorySafetyEvaluator:
                 reason="FAIL_CLOSED: histórico de trajetória inválido.",
             )
 
-        cumulative_risk = float(candidate.risk_weight)
+        history_risk = 0.0
         prev_index: int | None = None
         for record in history:
             if not isinstance(record, TrajectoryStepRecord):
                 return TrajectorySafetyVerdict(
                     decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
-                    risk_score=cumulative_risk,
+                    risk_score=history_risk + float(candidate.risk_weight),
                     triggered_rule="invalid_history_record",
                     offending_step_index=candidate.step_index,
                     reason="FAIL_CLOSED: registro inválido no histórico de trajetória.",
@@ -797,7 +981,7 @@ class DefaultTrajectorySafetyEvaluator:
             if record.plan_id != candidate.plan_id:
                 return TrajectorySafetyVerdict(
                     decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
-                    risk_score=cumulative_risk,
+                    risk_score=history_risk + float(candidate.risk_weight),
                     triggered_rule="plan_id_mismatch",
                     offending_step_index=candidate.step_index,
                     reason=(
@@ -808,16 +992,18 @@ class DefaultTrajectorySafetyEvaluator:
             if prev_index is not None and record.step_index <= prev_index:
                 return TrajectorySafetyVerdict(
                     decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
-                    risk_score=cumulative_risk,
+                    risk_score=history_risk + float(candidate.risk_weight),
                     triggered_rule="non_monotonic_history",
                     offending_step_index=candidate.step_index,
                     reason="FAIL_CLOSED: histórico de trajetória não monotônico.",
                 )
             prev_index = record.step_index
-            cumulative_risk += float(record.risk_weight)
+            history_risk += float(record.risk_weight)
+        cumulative_risk = history_risk + float(candidate.risk_weight)
 
         if not history:
-            if candidate.step_index > 0:
+            if candidate.step_index not in self.allowed_initial_step_indices:
+                expected_origins = ", ".join(str(idx) for idx in self.allowed_initial_step_indices)
                 return TrajectorySafetyVerdict(
                     decision=TrajectorySafetyDecision.HOLD,
                     risk_score=cumulative_risk,
@@ -825,7 +1011,7 @@ class DefaultTrajectorySafetyEvaluator:
                     offending_step_index=candidate.step_index,
                     reason=(
                         f"FAIL_CLOSED: estado de trajetória ausente para plan_id='{candidate.plan_id}' "
-                        f"com step_index={candidate.step_index} > 0."
+                        f"com step_index={candidate.step_index} (esperado passo inicial em {{{expected_origins}}})."
                     ),
                 )
         else:
@@ -893,6 +1079,207 @@ class DefaultTrajectorySafetyEvaluator:
             triggered_rule=None,
             offending_step_index=None,
             reason=REASON_TRAJ_ALLOW,
+        )
+
+    def advance_state(
+        self,
+        state: IncrementalTrajectoryState | None,
+        candidate: TrajectoryStepRecord,
+    ) -> tuple[TrajectorySafetyVerdict, IncrementalTrajectoryState]:
+        """Avalia `candidate` em O(R · |tags|) sobre o estado DFA incremental `state`."""
+        rule_count = len(self.rules)
+        if not isinstance(candidate, TrajectoryStepRecord):
+            preserved = (
+                state
+                if isinstance(state, IncrementalTrajectoryState)
+                else IncrementalTrajectoryState(
+                    plan_id="invalid_candidate",
+                    step_count=0,
+                    last_step_index=None,
+                    cumulative_risk=0.0,
+                    rule_progress=(0,) * rule_count,
+                )
+            )
+            return (
+                TrajectorySafetyVerdict(
+                    decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+                    risk_score=self.max_cumulative_risk,
+                    triggered_rule="invalid_candidate_record",
+                    offending_step_index=None,
+                    reason="FAIL_CLOSED: candidato de trajetória inválido.",
+                ),
+                preserved,
+            )
+
+        if state is not None and (
+            not isinstance(state, IncrementalTrajectoryState)
+            or len(state.rule_progress) != rule_count
+        ):
+            empty_state = IncrementalTrajectoryState(
+                plan_id=candidate.plan_id,
+                step_count=0,
+                last_step_index=None,
+                cumulative_risk=0.0,
+                rule_progress=(0,) * rule_count,
+            )
+            return (
+                TrajectorySafetyVerdict(
+                    decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+                    risk_score=float(candidate.risk_weight),
+                    triggered_rule="invalid_trajectory_state",
+                    offending_step_index=candidate.step_index,
+                    reason="FAIL_CLOSED: estado incremental de trajetória inválido.",
+                ),
+                empty_state,
+            )
+
+        if state is None:
+            base_state = IncrementalTrajectoryState(
+                plan_id=candidate.plan_id,
+                step_count=0,
+                last_step_index=None,
+                cumulative_risk=0.0,
+                rule_progress=(0,) * rule_count,
+            )
+        else:
+            base_state = state
+
+        if base_state.plan_id != candidate.plan_id:
+            return (
+                TrajectorySafetyVerdict(
+                    decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+                    risk_score=float(candidate.risk_weight),
+                    triggered_rule="plan_id_mismatch",
+                    offending_step_index=candidate.step_index,
+                    reason=(
+                        f"FAIL_CLOSED: divergência de plan_id no histórico "
+                        f"('{base_state.plan_id}' != '{candidate.plan_id}')."
+                    ),
+                ),
+                base_state,
+            )
+
+        cumulative_risk = base_state.cumulative_risk + float(candidate.risk_weight)
+
+        if base_state.step_count == 0:
+            if candidate.step_index not in self.allowed_initial_step_indices:
+                expected_origins = ", ".join(str(idx) for idx in self.allowed_initial_step_indices)
+                return (
+                    TrajectorySafetyVerdict(
+                        decision=TrajectorySafetyDecision.HOLD,
+                        risk_score=cumulative_risk,
+                        triggered_rule="missing_trajectory_state",
+                        offending_step_index=candidate.step_index,
+                        reason=(
+                            f"FAIL_CLOSED: estado de trajetória ausente para plan_id='{candidate.plan_id}' "
+                            f"com step_index={candidate.step_index} (esperado passo inicial em {{{expected_origins}}})."
+                        ),
+                    ),
+                    base_state,
+                )
+        else:
+            prev_index = base_state.last_step_index
+            assert prev_index is not None
+            if candidate.step_index <= prev_index:
+                return (
+                    TrajectorySafetyVerdict(
+                        decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+                        risk_score=cumulative_risk,
+                        triggered_rule="non_monotonic_step_index",
+                        offending_step_index=candidate.step_index,
+                        reason=(
+                            f"FAIL_CLOSED: step_index={candidate.step_index} não é estritamente "
+                            f"maior que o último passo registrado ({prev_index})."
+                        ),
+                    ),
+                    base_state,
+                )
+            if self.require_contiguous_steps and candidate.step_index != prev_index + 1:
+                return (
+                    TrajectorySafetyVerdict(
+                        decision=TrajectorySafetyDecision.HOLD,
+                        risk_score=cumulative_risk,
+                        triggered_rule="missing_intermediate_trajectory_step",
+                        offending_step_index=candidate.step_index,
+                        reason=(
+                            f"FAIL_CLOSED: lacuna na sequência de passos do plan_id='{candidate.plan_id}' "
+                            f"(esperado {prev_index + 1}, recebido {candidate.step_index})."
+                        ),
+                    ),
+                    base_state,
+                )
+
+        step_tags = frozenset(candidate.capability_tags)
+        next_progress: list[int] = []
+        triggered_rule: CompositionalRule | None = None
+        for rule, stage_idx in zip(self.rules, base_state.rule_progress, strict=True):
+            stages = rule.required_sequence
+            idx = stage_idx
+            if step_tags:
+                while idx < len(stages) and not stages[idx].isdisjoint(step_tags):
+                    idx += 1
+            if idx >= len(stages) and triggered_rule is None:
+                triggered_rule = rule
+            next_progress.append(idx)
+
+        if triggered_rule is not None:
+            return (
+                TrajectorySafetyVerdict(
+                    decision=triggered_rule.decision,
+                    risk_score=cumulative_risk,
+                    triggered_rule=triggered_rule.rule_id,
+                    offending_step_index=candidate.step_index,
+                    reason=f"FAIL_CLOSED: regra composicional '{triggered_rule.rule_id}' violada.",
+                ),
+                base_state,
+            )
+
+        rounded_risk = round(cumulative_risk, 12)
+        if rounded_risk > self.max_cumulative_risk:
+            return (
+                TrajectorySafetyVerdict(
+                    decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+                    risk_score=cumulative_risk,
+                    triggered_rule="cumulative_risk_budget_exceeded",
+                    offending_step_index=candidate.step_index,
+                    reason=(
+                        f"FAIL_CLOSED: orçamento cumulativo de risco excedido "
+                        f"({cumulative_risk:.4f} > {self.max_cumulative_risk:.4f})."
+                    ),
+                ),
+                base_state,
+            )
+        if self.hold_risk_threshold is not None and rounded_risk >= self.hold_risk_threshold:
+            return (
+                TrajectorySafetyVerdict(
+                    decision=TrajectorySafetyDecision.HOLD,
+                    risk_score=cumulative_risk,
+                    triggered_rule="cumulative_risk_hold_threshold",
+                    offending_step_index=candidate.step_index,
+                    reason=(
+                        f"FAIL_CLOSED: risco cumulativo atingiu limiar de contenção HOLD "
+                        f"({cumulative_risk:.4f} >= {self.hold_risk_threshold:.4f})."
+                    ),
+                ),
+                base_state,
+            )
+
+        next_state = IncrementalTrajectoryState(
+            plan_id=candidate.plan_id,
+            step_count=base_state.step_count + 1,
+            last_step_index=candidate.step_index,
+            cumulative_risk=cumulative_risk,
+            rule_progress=tuple(next_progress),
+        )
+        return (
+            TrajectorySafetyVerdict(
+                decision=TrajectorySafetyDecision.ALLOW,
+                risk_score=cumulative_risk,
+                triggered_rule=None,
+                offending_step_index=None,
+                reason=REASON_TRAJ_ALLOW,
+            ),
+            next_state,
         )
 
 

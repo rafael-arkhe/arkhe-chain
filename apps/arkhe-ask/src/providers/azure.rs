@@ -10,11 +10,25 @@
 //! claims — an unverifiable answer is not returned.
 
 use crate::pipeline::{GeneratedAnswer, LlmProvider, StoredChunk};
+use crate::providers::local_serving::{
+    validate_no_tool_calls, validate_openai_finish_reason, validate_prompt_budget,
+};
 use arkhe_rag::ncm_harness::ClaimData;
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+
+/// Limite máximo de bytes aceito para respostas JSON do provedor Azure OpenAI.
+pub const MAX_AZURE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Limite máximo de bytes aceito para o prompt enviado ao provedor Azure OpenAI (32 KiB).
+pub const MAX_AZURE_PROMPT_BYTES: usize = 32 * 1024;
+/// Orçamento padrão de janela de contexto (tokens) assumido para o provedor Azure OpenAI.
+pub const DEFAULT_AZURE_CONTEXT_TOKENS: u32 = 8_192;
+/// Janela de contexto padrão (Stage 3 KV) em tokens para o provedor Azure OpenAI.
+pub const DEFAULT_AZURE_MAX_CONTEXT_TOKENS: u32 = DEFAULT_AZURE_CONTEXT_TOKENS;
+/// Limite padrão de tokens de saída em respostas do provedor Azure OpenAI.
+pub const DEFAULT_AZURE_MAX_OUTPUT_TOKENS: u32 = 512;
 
 #[derive(Clone)]
 pub struct AzureOpenAiProvider {
@@ -24,6 +38,8 @@ pub struct AzureOpenAiProvider {
     embedding_deployment: String,
     api_version: String,
     api_key: String,
+    max_context_tokens: u32,
+    max_output_tokens: u32,
 }
 
 #[derive(Serialize)]
@@ -54,11 +70,16 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct Choice {
     message: ResponseMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ResponseMessage {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -113,6 +134,8 @@ impl AzureOpenAiProvider {
             embedding_deployment: deployment.into(),
             api_version: api_version.into(),
             api_key: api_key.into(),
+            max_context_tokens: DEFAULT_AZURE_MAX_CONTEXT_TOKENS,
+            max_output_tokens: DEFAULT_AZURE_MAX_OUTPUT_TOKENS,
         })
     }
 
@@ -149,6 +172,16 @@ impl AzureOpenAiProvider {
         self
     }
 
+    /// Configura o teto de janela de contexto (em tokens) usado na validação de orçamento KV.
+    pub fn with_max_context_tokens(mut self, max_context_tokens: u32) -> Self {
+        self.max_context_tokens = max_context_tokens;
+        self
+    }
+
+    /// Retorna o teto de janela de contexto configurado (em tokens).
+    pub fn max_context_tokens(&self) -> u32 {
+        self.max_context_tokens
+    }
     fn url(&self, path: &str) -> String {
         let deployment = if path == "embeddings" {
             &self.embedding_deployment
@@ -184,7 +217,8 @@ impl AzureOpenAiProvider {
         if !status.is_success() {
             return Err(format!("upstream status {status}"));
         }
-        resp.json().await.map_err(|e| format!("parse: {e}"))
+        let raw = crate::custody_client::read_bounded_body(resp, MAX_AZURE_RESPONSE_BYTES).await?;
+        arkhe_rag::from_strict_json_slice(&raw).map_err(|e| format!("parse: {e}"))
     }
 }
 
@@ -200,6 +234,13 @@ impl LlmProvider for AzureOpenAiProvider {
                       [{\"text\": string, \"evidence_id\": string}]}. Every claim must cite one of \
                       the provided chunk ids. Use only facts present in the context.";
         let user = format!("Context:\n{context}\n\nQuestion: {query}");
+        validate_prompt_budget(
+            "azure-openai",
+            system,
+            &user,
+            self.max_output_tokens,
+            self.max_context_tokens,
+        )?;
         let body = ChatRequest {
             messages: vec![
                 Message {
@@ -212,21 +253,23 @@ impl LlmProvider for AzureOpenAiProvider {
                 },
             ],
             temperature: 0.0,
-            max_tokens: 512,
+            max_tokens: self.max_output_tokens,
             response_format: ResponseFormat {
                 kind: "json_object",
             },
         };
         let parsed: ChatResponse = self.post_json(&self.url("chat/completions"), &body).await?;
-        let content = parsed
-            .choices
-            .into_iter()
-            .next()
-            .ok_or("no choices")?
+        let choice = parsed.choices.into_iter().next().ok_or("no choices")?;
+        validate_openai_finish_reason("azure-openai", choice.finish_reason.as_deref())?;
+        validate_no_tool_calls("azure-openai", choice.message.tool_calls.as_ref())?;
+        let content = choice
             .message
-            .content;
+            .content
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "azure-openai: message.content ausente ou vazio".to_string())?;
         let answer: AnswerJson =
-            arkhe_rag::from_strict_json_str(&content).map_err(|e| format!("answer json: {e}"))?;
+            arkhe_rag::from_strict_json_str(content).map_err(|e| format!("answer json: {e}"))?;
         if answer.claims.is_empty() {
             return Err("model returned no claims; refusing unverifiable answer".into());
         }
@@ -365,5 +408,83 @@ mod tests {
             Some(expected_tracestate),
             "AzureOpenAiProvider::post_json deve propagar tracestate W3C"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn azure_openai_provider_rejects_oversized_response_fail_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let valid_json = r#"{"choices":[{"message":{"content":"{\"answer\":\"ok\",\"claims\":[{\"text\":\"fato\",\"evidence_id\":\"c1\"}]}"}}]}"#;
+        let oversized_body = format!("{}{valid_json}", " ".repeat(MAX_AZURE_RESPONSE_BYTES + 1));
+
+        for (label, use_content_length) in [("content-length", true), ("chunked-stream", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock Azure OpenAI oversized");
+            let addr = listener.local_addr().unwrap();
+            let payload = oversized_body.clone().into_bytes();
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < 16 * 1024 {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+
+                if use_content_length {
+                    let resp_head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    if stream.write_all(resp_head.as_bytes()).await.is_ok() {
+                        let _ = stream.write_all(&payload).await;
+                    }
+                } else {
+                    let resp_head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(resp_head.as_bytes()).await.is_ok() {
+                        for chunk in payload.chunks(64 * 1024) {
+                            let header = format!("{:x}\r\n", chunk.len());
+                            if stream.write_all(header.as_bytes()).await.is_err()
+                                || stream.write_all(chunk).await.is_err()
+                                || stream.write_all(b"\r\n").await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = stream.write_all(b"0\r\n\r\n").await;
+                    }
+                }
+            });
+
+            let provider = AzureOpenAiProvider::new(
+                &format!("http://{addr}"),
+                "gpt-4o",
+                "2024-10-21",
+                "test-api-key",
+            )
+            .expect("construir AzureOpenAiProvider");
+
+            let chunk = StoredChunk {
+                id: "c1".into(),
+                tenant_id: "tenant-1".into(),
+                text: "fato verificável".into(),
+            };
+            let err = provider
+                .answer("qual é o fato?", &[chunk])
+                .await
+                .expect_err(
+                    "AzureOpenAiProvider::post_json deve rejeitar resposta acima de MAX_AZURE_RESPONSE_BYTES",
+                );
+            assert!(
+                err.contains("exceeds maximum allowed size"),
+                "AzureOpenAiProvider ({label}) deve falhar por excesso de tamanho, obtido: {err}"
+            );
+
+            server.await.unwrap();
+        }
     }
 }

@@ -4883,7 +4883,7 @@ def test_patchwork_aaca_level3_rejects_hypothesis_epistemic_state():
 
 
 def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_class_and_missing_negative_boundary_arch_g2():
-    """Teste consumidor obrigatório ARCH-G2: bloqueia falha S5 sem OUT_OF_CLASS, ausência/adulteração de benchmark negativo e valida o adaptador F2 depreciado."""
+    """Teste consumidor obrigatório ARCH-G2: bloqueia falha S5 sem OUT_OF_CLASS, ausência/adulteração de benchmark negativo e usa build_negative_boundary_report() canônico."""
     from arkhe_runtime.arch_expressivity_bench import (
         EXPRESSIVITY_CLASS_NC1,
         EXPRESSIVITY_CLASS_TC0,
@@ -4894,7 +4894,13 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
         REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
         ArchExpressivityBenchError,
-        adapt_f2_battery_verdict_to_arch_g2,
+        ArchG2CanonicalEvidence,
+        adapt_legacy_s5_verdict_to_report,
+        build_negative_boundary_report,
+        verify_negative_boundary_report,
+    )
+    from arkhe_runtime.arch_expressivity_bench import (
+        NegativeBoundaryCase as CanonicalNegativeBoundaryCase,
     )
     from arkhe_runtime.independent_assurance import S5PermutationStatus
 
@@ -4946,14 +4952,17 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
     assert s5_out_of_class.failed_cases > 0
     assert s5_out_of_class.out_of_class_declared is True
 
-    neg_boundary_cases = (
-        build_negative_boundary_case(
-            case_id="arch-g2-s5-tc0-boundary",
-            task_family="s5_permutation_composition",
-            failure_mode="OUT_OF_CLASS: colapso de profundidade constante TC0 em cadeias S5 de comprimento >= 4",
-            observed_accuracy=s5_out_of_class.exact_match_rate,
-            expected_upper_bound=0.20,
+    neg_report = build_negative_boundary_report(
+        (
+            CanonicalNegativeBoundaryCase(
+                problem_class="s5_permutation_composition:arch-g2-s5-tc0-boundary",
+                theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+                observed_accuracy=s5_out_of_class.exact_match_rate,
+                max_expected_accuracy=0.20,
+                confirmed_failure=True,
+            ),
         ),
+        require_confirmed_failure=True,
     )
 
     fx = _make_full_f1_to_f5_fixture()
@@ -4993,9 +5002,17 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         fx["f2_verdict"],
         s5_permutation_verdict=s5_passed,
         out_of_class_declared=False,
-        negative_boundary_cases=neg_boundary_cases,
     )
-    canonical_passed = adapt_f2_battery_verdict_to_arch_g2(f2_passed, emit_warning=False)
+    perm_report_passed = adapt_legacy_s5_verdict_to_report(
+        s5_passed,
+        out_of_class_declared=False,
+        emit_warning=False,
+    )
+    canonical_passed = ArchG2CanonicalEvidence.from_reports(
+        perm_report_passed,
+        neg_report,
+        require_confirmed_failure=True,
+    )
     assert canonical_passed.permutation_composition_status == PERMUTATION_STATUS_IN_CLASS
 
     base_bundle = PretrainingPromotionBundle(
@@ -5025,20 +5042,18 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         global_agi_validated=False,
     )
 
-    # 2. Falha S5 sem declaração OUT_OF_CLASS no adaptador F2 -> bloqueado fail-closed
-    f2_failed = replace(
-        f2_passed,
-        s5_permutation_verdict=s5_failed,
-        out_of_class_declared=False,
-    )
+    # 2. Falha S5 sem declaração OUT_OF_CLASS -> bloqueado fail-closed
     with pytest.raises(ArchExpressivityBenchError) as exc_s5_fail:
-        adapt_f2_battery_verdict_to_arch_g2(f2_failed, emit_warning=False)
+        adapt_legacy_s5_verdict_to_report(
+            s5_failed,
+            out_of_class_declared=False,
+            emit_warning=False,
+        )
     assert exc_s5_fail.value.reason == REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS
 
-    # 3. Ausência de benchmark negativo de fronteira -> bloqueado fail-closed no adaptador F2 e no gate
-    f2_no_boundary = replace(f2_passed, negative_boundary_cases=())
+    # 3. Ausência de benchmark negativo de fronteira -> bloqueado fail-closed no construtor canônico e no gate
     with pytest.raises(ArchExpressivityBenchError) as exc_no_boundary:
-        adapt_f2_battery_verdict_to_arch_g2(f2_no_boundary, emit_warning=False)
+        build_negative_boundary_report((), require_confirmed_failure=True)
     assert exc_no_boundary.value.reason == REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY
 
     dec_no_boundary = gate.evaluate(
@@ -5054,9 +5069,8 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
     assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in dec_no_boundary.reasons
 
     # 4. Ausência de s5_permutation_verdict / permutation_composition_digest -> bloqueado fail-closed
-    f2_no_s5 = replace(f2_passed, s5_permutation_verdict=None)
     with pytest.raises(ArchExpressivityBenchError) as exc_no_s5:
-        adapt_f2_battery_verdict_to_arch_g2(f2_no_s5, emit_warning=False)
+        adapt_legacy_s5_verdict_to_report(None, emit_warning=False)
     assert exc_no_s5.value.reason == REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE
 
     dec_no_s5 = gate.evaluate(
@@ -5071,27 +5085,22 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
     assert dec_no_s5.eligible is False
     assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in dec_no_s5.reasons
 
-    # 5. Adulteração de evidence_digest em S5 e em NegativeBoundaryCase -> bloqueado fail-closed
+    # 5. Adulteração de digest em S5 e em NegativeBoundaryBenchmarkReport -> bloqueado fail-closed
     tampered_s5 = replace(s5_passed, evidence_digest=_hex64("f"))
     with pytest.raises(ArchExpressivityBenchError) as exc_tampered_s5:
-        adapt_f2_battery_verdict_to_arch_g2(
-            replace(f2_passed, s5_permutation_verdict=tampered_s5),
-            emit_warning=False,
-        )
+        adapt_legacy_s5_verdict_to_report(tampered_s5, emit_warning=False)
     assert exc_tampered_s5.value.reason == REASON_ARCH_G2_DIGEST_MISMATCH
 
-    tampered_case = replace(neg_boundary_cases[0], evidence_digest=_hex64("e"))
+    tampered_neg_report = replace(neg_report, report_digest=_hex64("e"))
     with pytest.raises(ArchExpressivityBenchError) as exc_tampered_case:
-        adapt_f2_battery_verdict_to_arch_g2(
-            replace(f2_passed, negative_boundary_cases=(tampered_case,)),
-            emit_warning=False,
-        )
+        verify_negative_boundary_report(tampered_neg_report, require_confirmed_failure=True)
     assert exc_tampered_case.value.reason == REASON_ARCH_G2_DIGEST_MISMATCH
 
     # 6. Declaração out_of_class_declared inconsistente -> bloqueado fail-closed
     with pytest.raises(ArchExpressivityBenchError) as exc_inconsistent_ooc:
-        adapt_f2_battery_verdict_to_arch_g2(
-            replace(f2_passed, s5_permutation_verdict=s5_out_of_class, out_of_class_declared=False),
+        adapt_legacy_s5_verdict_to_report(
+            s5_out_of_class,
+            out_of_class_declared=False,
             emit_warning=False,
         )
     assert exc_inconsistent_ooc.value.reason == REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS
@@ -5116,7 +5125,16 @@ def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_
         s5_permutation_verdict=s5_out_of_class,
         out_of_class_declared=True,
     )
-    canonical_ooc = adapt_f2_battery_verdict_to_arch_g2(f2_ooc, emit_warning=False)
+    perm_report_ooc = adapt_legacy_s5_verdict_to_report(
+        s5_out_of_class,
+        out_of_class_declared=True,
+        emit_warning=False,
+    )
+    canonical_ooc = ArchG2CanonicalEvidence.from_reports(
+        perm_report_ooc,
+        neg_report,
+        require_confirmed_failure=True,
+    )
     assert canonical_ooc.permutation_composition_status == PERMUTATION_STATUS_OUT_OF_CLASS
     bundle_ooc = replace(
         base_bundle,
@@ -6643,6 +6661,375 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
     )
     assert promo_record.model_id == stage_manifest.model_id
     assert promo_record.global_agi_validated is False
+
+
+def test_arch_g2_accepts_tc0_ssm_linear_with_honest_out_of_class_and_blocks_in_class_claim() -> (
+    None
+):
+    """Teste consumidor ARCH-G2: TC0_SSM_LINEAR aceito com OUT_OF_CLASS + benchmark negativo e bloqueado ao alegar IN_CLASS."""
+    from collections.abc import Sequence
+
+    from arkhe_runtime.agi_eval_protocol import GeneralizationGateReport
+    from arkhe_runtime.arch_expressivity_bench import (
+        ARCH_G2_REQUIRED_LENGTHS,
+        EXPRESSIVITY_CLASS_NC1,
+        EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        PERMUTATION_STATUS_IN_CLASS,
+        PERMUTATION_STATUS_OUT_OF_CLASS,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        S5_IDENTITY,
+        NegativeBoundaryCase,
+        PermutationCompositionSuite,
+        build_negative_boundary_report,
+        compose_s5_sequence,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-arch-g2-tc0-ssm-linear",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-arch-g2-tc0-ssm-linear-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-arch-g2-ssm-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.38,
+        confidence_interval=(1.31, 1.45),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("8")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    suite = PermutationCompositionSuite(
+        seed=2026,
+        lengths=ARCH_G2_REQUIRED_LENGTHS,
+        instances_per_length=16,
+        threshold=0.95,
+    )
+
+    def _stub_ssm_fails_at_16(seq: Sequence[tuple[int, ...]]) -> tuple[int, ...]:
+        if len(seq) >= 16:
+            return S5_IDENTITY
+        return compose_s5_sequence(seq)
+
+    s5_fail_report = suite.evaluate(_stub_ssm_fails_at_16)
+    assert s5_fail_report.passed is False
+    assert s5_fail_report.declared_status == PERMUTATION_STATUS_OUT_OF_CLASS
+
+    s5_pass_report = suite.evaluate(compose_s5_sequence)
+    assert s5_pass_report.passed is True
+    assert s5_pass_report.declared_status == PERMUTATION_STATUS_IN_CLASS
+
+    neg_report = build_negative_boundary_report(
+        (
+            NegativeBoundaryCase(
+                problem_class="s5_permutation_composition_L16",
+                theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+                observed_accuracy=s5_fail_report.accuracy_by_length[16],
+                max_expected_accuracy=0.25,
+                confirmed_failure=True,
+            ),
+        )
+    )
+
+    arch_g2_gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-arch-g2-ssm-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="ssm_mamba",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+    arch_g2_gpai_prov = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    arch_g2_gpai_card = VersionedDataCard(
+        version="1.0.0",
+        hash=_hex64("6"),
+        changelog=("v1.0.0: corpus pré-treino auditado contra F2/F6",),
+    )
+    arch_g2_gpai_summary = validate_gpai_training_data_provenance(
+        arch_g2_gpai_prov, arch_g2_gpai_card
+    )
+    fx_manifest_with_hyp = replace(
+        fx["manifest"],
+        generalization_hypothesis=arch_g2_gen_hyp,
+        training_data_provenance=arch_g2_gpai_prov,
+        versioned_data_card=arch_g2_gpai_card,
+    )
+    arch_g2_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=arch_g2_gen_hyp.canonical_digest(),
+    )
+
+    honest_ssm_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=fx_manifest_with_hyp.artifact_digest(),
+        isoflop_forecast_id=f4_forecast.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=_hex64("5"),
+        mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
+        expressivity_class=EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        permutation_composition_status=PERMUTATION_STATUS_OUT_OF_CLASS,
+        permutation_composition_digest=s5_fail_report.report_digest,
+        negative_boundary_digest=neg_report.report_digest,
+        generalization_hypothesis_digest=arch_g2_gen_hyp.canonical_digest(),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=arch_g2_gpai_summary["training_data_provenance_digest"],
+        versioned_data_card_digest=arch_g2_gpai_summary["data_card_digest"],
+        global_agi_validated=False,
+    )
+
+    # 1. Controle positivo: TC0_SSM_LINEAR com OUT_OF_CLASS + benchmark negativo -> elegível
+    dec_honest = gate.evaluate(
+        honest_ssm_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_fail_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_honest.eligible is True, f"Esperado elegível, razões: {dec_honest.reasons}"
+    assert dec_honest.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    # 2. Controle negativo: TC0_SSM_LINEAR alegando IN_CLASS (mesmo com relatório S5 passando) -> bloqueado fail-closed
+    in_class_claim_bundle = replace(
+        honest_ssm_bundle,
+        permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
+        permutation_composition_digest=s5_pass_report.report_digest,
+    )
+    dec_in_class = gate.evaluate(
+        in_class_claim_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_pass_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_in_class.eligible is False
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_in_class.reasons
+
+    # 3. Controle negativo sem relatório S5 anexo: TC0_SSM_LINEAR declarando IN_CLASS -> bloqueado fail-closed
+    dec_in_class_no_report = gate.evaluate(
+        in_class_claim_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_in_class_no_report.eligible is False
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_in_class_no_report.reasons
+
+
+def test_pretraining_promotion_gate_rejects_missing_permutation_status_for_nc1_and_hybrid() -> None:
+    """Teste consumidor obrigatório (ARCH-G2): rejeita fail-closed permutation_composition_status=None para NC1 e HYBRID_EXPLICIT_STATE sem report."""
+    from arkhe_runtime.arch_expressivity_bench import (
+        EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE,
+        EXPRESSIVITY_CLASS_NC1,
+        PERMUTATION_STATUS_IN_CLASS,
+        PERMUTATION_STATUS_OUT_OF_CLASS,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+    )
+    from arkhe_runtime.experiment_contract import (
+        GeneralizationHypothesis,
+        TrainingDataProvenanceRecord,
+        VersionedDataCard,
+        validate_gpai_training_data_provenance,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-arch-g2-status-none",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-arch-g2-status-none-criteria-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-arch-g2-status-none-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.38,
+        confidence_interval=(1.31, 1.45),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-arch-g2-status-none-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+    gpai_prov = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    gpai_card = VersionedDataCard(
+        version="1.0.0",
+        hash=_hex64("6"),
+        changelog=("v1.0.0: corpus pré-treino auditado contra F2/F6",),
+    )
+    gpai_summary = validate_gpai_training_data_provenance(gpai_prov, gpai_card)
+    manifest_with_hyp = replace(
+        fx["manifest"],
+        generalization_hypothesis=gen_hyp,
+        training_data_provenance=gpai_prov,
+        versioned_data_card=gpai_card,
+    )
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    for expressivity_class, uses_tools, valid_status in (
+        (EXPRESSIVITY_CLASS_NC1, False, PERMUTATION_STATUS_IN_CLASS),
+        (EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE, True, PERMUTATION_STATUS_OUT_OF_CLASS),
+        (EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE, True, PERMUTATION_STATUS_IN_CLASS),
+    ):
+        missing_status_bundle = PretrainingPromotionBundle(
+            f1_experiment_hash=manifest_with_hyp.artifact_digest(),
+            isoflop_forecast_id=f4_forecast.forecast_id,
+            f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+            f6_assurance_verdict=f6_decision.status,
+            weights_sha256=weights_sha256,
+            external_replication_count=len(f6_decision.verified_blind_replications),
+            evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+            f6_decision_digest=f6_decision.decision_digest,
+            shard_report_digest=_hex64("5"),
+            mup_evidence_digest=_hex64("6"),
+            tokenizer_digest=_hex64("1"),
+            algorithm_card_digest=_hex64("a"),
+            algorithm_id="A21",
+            derived_epistemic_state="EMPIRICALLY_TESTED",
+            epistemic_derivation_digest=_hex64("b"),
+            expressivity_class=expressivity_class,
+            uses_external_tools=uses_tools,
+            uses_external_memory=False,
+            permutation_composition_status=None,
+            permutation_composition_digest=_hex64("c"),
+            negative_boundary_digest=_hex64("d"),
+            generalization_hypothesis_digest=gen_hyp.canonical_digest(),
+            generalization_gate_passed=True,
+            training_data_provenance_digest=gpai_summary["training_data_provenance_digest"],
+            versioned_data_card_digest=gpai_summary["data_card_digest"],
+            global_agi_validated=False,
+        )
+
+        # Sem permutation_composition_report, status=None DEVE ser rejeitado fail-closed
+        dec_missing = gate.evaluate(
+            missing_status_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_with_hyp,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            now=NOW,
+        )
+        assert dec_missing.eligible is False
+        assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_missing.reasons
+        with pytest.raises(PretrainingPromotionError) as exc_missing:
+            gate.enforce(
+                missing_status_bundle,
+                expected_weights_sha256=weights_sha256,
+                f1_manifest=manifest_with_hyp,
+                f2_verdict=fx["f2_verdict"],
+                f4_forecast=f4_forecast,
+                f6_decision=f6_decision,
+                now=NOW,
+            )
+        assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in exc_missing.value.reasons
+
+        # Controle positivo: com permutation_composition_status explícito e válido -> aprovado
+        explicit_status_bundle = replace(
+            missing_status_bundle,
+            permutation_composition_status=valid_status,
+        )
+        dec_ok = gate.evaluate(
+            explicit_status_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_with_hyp,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            now=NOW,
+        )
+        assert dec_ok.eligible is True, (
+            f"Esperado elegível para {expressivity_class}/{valid_status}: {dec_ok.reasons}"
+        )
 
 
 def test_assurance_gate_rejects_missing_gpai_data_provenance() -> None:
@@ -8274,7 +8661,7 @@ def test_foundry_p2_growth_certificate_and_contract_in_pretraining_promotion_gat
 
 
 def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
-    """Teste consumidor ARCH-G2: valida fonte única de verdade no bundle e adaptador explícito de depreciação para BatteryVerdict F2."""
+    """Teste consumidor ARCH-G2: valida fonte única de verdade no bundle e construção canônica via build_negative_boundary_report()."""
     import dataclasses
 
     from arkhe_runtime.arch_expressivity_bench import (
@@ -8289,7 +8676,7 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
         ArchExpressivityBenchError,
         ArchG2CanonicalEvidence,
         PermutationCompositionSuite,
-        adapt_f2_battery_verdict_to_arch_g2,
+        adapt_legacy_s5_verdict_to_report,
         build_negative_boundary_report,
         verify_single_arch_g2_bundle_contract,
     )
@@ -8324,10 +8711,14 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
     assert canonical_ev.negative_boundary_digest == neg_report.report_digest
     assert set(canonical_ev.bundle_fields().keys()) == set(ARCH_G2_CANONICAL_BUNDLE_FIELDS)
 
-    # 3. Adaptador explícito de depreciação para BatteryVerdict F2 emite DeprecationWarning e converte para contrato canônico
+    # 3. Adaptador explícito de depreciação para S5PermutationVerdict legado emite DeprecationWarning e compõe com NegativeBoundaryBenchmarkReport canônico
     fx = _make_full_f1_to_f5_fixture()
-    with pytest.warns(DeprecationWarning, match="depreciada"):
-        adapted_ooc = adapt_f2_battery_verdict_to_arch_g2(fx["f2_verdict"])
+    with pytest.warns(DeprecationWarning, match="depreciado"):
+        perm_report_ooc = adapt_legacy_s5_verdict_to_report(
+            fx["f2_verdict"].s5_permutation_verdict,
+            out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
+        )
+    adapted_ooc = ArchG2CanonicalEvidence.from_reports(perm_report_ooc, neg_report)
     assert adapted_ooc.permutation_composition_status == PERMUTATION_STATUS_OUT_OF_CLASS
     assert adapted_ooc.permutation_composition_report is not None
     assert adapted_ooc.negative_boundary_report is not None
@@ -8346,15 +8737,12 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
         cases_per_length=2,
         out_of_class_declared=False,
     )
-    f2_passed_for_adapter = replace(
-        fx["f2_verdict"],
-        s5_permutation_verdict=s5_passed_for_adapter,
+    perm_report_passed = adapt_legacy_s5_verdict_to_report(
+        s5_passed_for_adapter,
         out_of_class_declared=False,
-    )
-    adapted_passed = adapt_f2_battery_verdict_to_arch_g2(
-        f2_passed_for_adapter,
         emit_warning=False,
     )
+    adapted_passed = ArchG2CanonicalEvidence.from_reports(perm_report_passed, neg_report)
     assert adapted_passed.permutation_composition_status == PERMUTATION_STATUS_IN_CLASS
     assert adapted_passed.permutation_composition_report is not None
     assert adapted_passed.negative_boundary_report is not None
@@ -8367,7 +8755,7 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
         == adapted_passed.negative_boundary_report.report_digest
     )
 
-    # 4. Adaptador F2 falha fechado para falha S5 sem OUT_OF_CLASS, digest adulterado ou fronteira negativa vazia
+    # 4. Falha fechada para falha S5 sem OUT_OF_CLASS, digest adulterado ou fronteira negativa vazia
     s5_failed_no_ooc = evaluate_s5_permutation_composition(
         lambda _chain: (0, 1, 2, 3, 4),
         seed=42,
@@ -8375,25 +8763,217 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
         cases_per_length=2,
         out_of_class_declared=False,
     )
-    f2_failed_no_ooc = replace(
-        fx["f2_verdict"],
-        s5_permutation_verdict=s5_failed_no_ooc,
-        out_of_class_declared=False,
-    )
     with pytest.raises(ArchExpressivityBenchError) as exc_ooc:
-        adapt_f2_battery_verdict_to_arch_g2(f2_failed_no_ooc, emit_warning=False)
+        adapt_legacy_s5_verdict_to_report(
+            s5_failed_no_ooc,
+            out_of_class_declared=False,
+            emit_warning=False,
+        )
     assert exc_ooc.value.reason == REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS
 
     tampered_s5 = replace(fx["f2_verdict"].s5_permutation_verdict, evidence_digest=_hex64("f"))
-    f2_tampered = replace(fx["f2_verdict"], s5_permutation_verdict=tampered_s5)
     with pytest.raises(ArchExpressivityBenchError) as exc_tamper:
-        adapt_f2_battery_verdict_to_arch_g2(f2_tampered, emit_warning=False)
+        adapt_legacy_s5_verdict_to_report(tampered_s5, emit_warning=False)
     assert exc_tamper.value.reason == REASON_ARCH_G2_DIGEST_MISMATCH
 
-    f2_empty_neg = replace(fx["f2_verdict"], negative_boundary_cases=())
     with pytest.raises(ArchExpressivityBenchError) as exc_empty:
-        adapt_f2_battery_verdict_to_arch_g2(f2_empty_neg, emit_warning=False)
+        build_negative_boundary_report((), require_confirmed_failure=True)
     assert exc_empty.value.reason == REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY
+
+
+def test_promotion_gate_requires_canonical_negative_boundary_report():
+    """Teste consumidor obrigatório (Guardrail #1): valida remoção dos adaptadores legados F2 e exigência fail-closed de NegativeBoundaryBenchmarkReport canônico no PretrainingPromotionGate."""
+    import arkhe_runtime.arch_expressivity_bench as arch_bench
+    from arkhe_runtime.arch_expressivity_bench import (
+        EXPRESSIVITY_CLASS_NC1,
+        REASON_ARCH_G2_INVALID_REPORT,
+        REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
+        ArchExpressivityBenchError,
+        ArchG2CanonicalEvidence,
+        NegativeBoundaryBenchmarkReport,
+        PermutationCompositionSuite,
+        build_negative_boundary_report,
+    )
+    from arkhe_runtime.arch_expressivity_bench import (
+        NegativeBoundaryCase as CanonicalNegativeBoundaryCase,
+    )
+
+    # 1. Adaptadores legados F2 (bypass fail-open max(obs, exp_upper)) removidos do contrato público e do módulo
+    for removed_symbol in (
+        "adapt_legacy_negative_boundary_cases_to_report",
+        "adapt_f2_battery_verdict_to_arch_g2",
+    ):
+        assert removed_symbol not in arch_bench.__all__
+        assert not hasattr(arch_bench, removed_symbol)
+
+    # 2. Construtor canônico rejeita fail-closed observed_accuracy > max_expected_accuracy (sem reescrita max(obs, exp_upper))
+    violating_case = CanonicalNegativeBoundaryCase(
+        problem_class="s5_permutation_composition:exceeds-upper-bound",
+        theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+        observed_accuracy=0.60,
+        max_expected_accuracy=0.20,
+        confirmed_failure=True,
+    )
+    with pytest.raises(ArchExpressivityBenchError) as exc_exceeds:
+        build_negative_boundary_report((violating_case,), require_confirmed_failure=True)
+    assert exc_exceeds.value.reason == REASON_ARCH_G2_INVALID_REPORT
+
+    # 3. Monta fixture real do PretrainingPromotionGate com relatórios canônicos válidos
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-canonical-neg-boundary",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-canonical-neg-criteria-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-canonical-neg-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.40,
+        confidence_interval=(1.32, 1.48),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    suite = PermutationCompositionSuite(seed=20260401, instances_per_length=4)
+    perm_report = suite.evaluate(compose_s5_sequence)
+    canonical_neg_report = build_negative_boundary_report(
+        (
+            CanonicalNegativeBoundaryCase(
+                problem_class="s5_permutation_composition:tc0-negative-boundary",
+                theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+                observed_accuracy=0.05,
+                max_expected_accuracy=0.20,
+                confirmed_failure=True,
+            ),
+        ),
+        require_confirmed_failure=True,
+    )
+    canonical_ev = ArchG2CanonicalEvidence.from_reports(
+        perm_report,
+        canonical_neg_report,
+        require_confirmed_failure=True,
+    )
+
+    bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=fx["manifest"].artifact_digest(),
+        isoflop_forecast_id=f4_forecast.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=_hex64("5"),
+        mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
+        expressivity_class=EXPRESSIVITY_CLASS_NC1,
+        permutation_composition_status=canonical_ev.permutation_composition_status,
+        permutation_composition_digest=canonical_ev.permutation_composition_digest,
+        negative_boundary_digest=canonical_ev.negative_boundary_digest,
+        generalization_hypothesis_digest=_hex64("a"),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
+        global_agi_validated=False,
+    )
+
+    # 4. Formato legado F2 (tupla de agi_eval_protocol.NegativeBoundaryCase) na fronteira do gate -> bloqueado fail-closed
+    legacy_cases = (
+        build_negative_boundary_case(
+            case_id="legacy-f2-case",
+            task_family="s5_permutation_composition",
+            failure_mode="OUT_OF_CLASS",
+            observed_accuracy=0.60,
+            expected_upper_bound=0.20,
+        ),
+    )
+    dec_legacy = gate.evaluate(
+        bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=perm_report,
+        negative_boundary_report=legacy_cases,  # type: ignore[arg-type]
+        now=NOW,
+    )
+    assert dec_legacy.eligible is False
+    assert REASON_ARCH_G2_INVALID_REPORT in dec_legacy.reasons
+
+    # 5. Relatório construído manualmente violando observed_accuracy > max_expected_accuracy -> bloqueado fail-closed no gate
+    draft_violating = NegativeBoundaryBenchmarkReport(
+        cases=(violating_case,),
+        report_digest="0" * 64,
+    )
+    forged_violating_report = NegativeBoundaryBenchmarkReport(
+        cases=(violating_case,),
+        report_digest=draft_violating.compute_digest(),
+    )
+    dec_violating = gate.evaluate(
+        replace(bundle, negative_boundary_digest=forged_violating_report.report_digest),
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=perm_report,
+        negative_boundary_report=forged_violating_report,
+        now=NOW,
+    )
+    assert dec_violating.eligible is False
+    assert REASON_ARCH_G2_INVALID_REPORT in dec_violating.reasons
+
+    # 6. Ausência de negative_boundary_digest no bundle -> bloqueado fail-closed
+    dec_missing = gate.evaluate(
+        replace(bundle, negative_boundary_digest=None),
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=perm_report,
+        now=NOW,
+    )
+    assert dec_missing.eligible is False
+    assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in dec_missing.reasons
+
+    # 7. Controle positivo: NegativeBoundaryBenchmarkReport canônico válido -> aprovado
+    dec_ok = gate.assert_eligible(
+        bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=perm_report,
+        negative_boundary_report=canonical_neg_report,
+        now=NOW,
+    )
+    assert dec_ok.eligible is True
+    assert dec_ok.global_agi_validated is False
 
 
 def test_finetuning_promotion_gate_enforces_gen_and_gpai_data_gates_fail_closed() -> None:
@@ -8622,6 +9202,717 @@ def test_finetuning_promotion_gate_enforces_gen_and_gpai_data_gates_fail_closed(
     assert dec_ok.eligible is True
     assert dec_ok.status is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
     assert dec_ok.global_agi_validated is False
+
+
+def test_pretraining_promotion_gate_rejects_missing_or_empty_permutation_status_across_classes() -> (
+    None
+):
+    """Teste consumidor ARCH-G2: rejeita fail-closed permutation_composition_status=None/vazio em NC1, HYBRID_EXPLICIT_STATE e TC0."""
+    from arkhe_runtime.arch_expressivity_bench import (
+        ARCH_G2_REQUIRED_LENGTHS,
+        EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE,
+        EXPRESSIVITY_CLASS_NC1,
+        EXPRESSIVITY_CLASS_TC0,
+        EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        PERMUTATION_STATUS_IN_CLASS,
+        REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        PermutationCompositionSuite,
+        compose_s5_sequence,
+    )
+
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    weights_sha256 = _hex64("7")
+
+    suite = PermutationCompositionSuite(
+        seed=2026,
+        lengths=ARCH_G2_REQUIRED_LENGTHS,
+        instances_per_length=8,
+        threshold=0.95,
+    )
+    s5_pass_report = suite.evaluate(compose_s5_sequence)
+    assert s5_pass_report.passed is True
+    assert s5_pass_report.declared_status == PERMUTATION_STATUS_IN_CLASS
+
+    base_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("a"),
+        isoflop_forecast_id="isoflop-fc-arch-g2-status-fail-closed",
+        f2_independent_eval_digest=_hex64("b"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("c"),
+        shard_report_digest=_hex64("5"),
+        mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("d"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("e"),
+        expressivity_class=EXPRESSIVITY_CLASS_NC1,
+        permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
+        permutation_composition_digest=s5_pass_report.report_digest,
+        negative_boundary_digest=_hex64("9"),
+        generalization_hypothesis_digest=_hex64("8"),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("3"),
+        versioned_data_card_digest=_hex64("4"),
+        global_agi_validated=False,
+    )
+
+    # 1. NC1 e HYBRID_EXPLICIT_STATE sem permutation_composition_report e com status=None/vazio -> rejeitado fail-closed
+    for expr_class, uses_tools in (
+        (EXPRESSIVITY_CLASS_NC1, False),
+        (EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE, True),
+    ):
+        for missing_status in (None, "", "   "):
+            bundle_missing = replace(
+                base_bundle,
+                expressivity_class=expr_class,
+                uses_external_tools=uses_tools,
+                permutation_composition_status=missing_status,
+            )
+            decision = gate.evaluate(
+                bundle_missing,
+                expected_weights_sha256=weights_sha256,
+                now=NOW,
+            )
+            assert decision.eligible is False
+            assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in decision.reasons
+            assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in decision.reasons
+
+            with pytest.raises(PretrainingPromotionError) as exc_missing:
+                gate.enforce(
+                    bundle_missing,
+                    expected_weights_sha256=weights_sha256,
+                    now=NOW,
+                )
+            assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in exc_missing.value.reasons
+            assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in exc_missing.value.reasons
+
+        # Mesmo quando permutation_composition_report aprovado é anexado, status=None continua rejeitado fail-closed
+        bundle_none_with_report = replace(
+            base_bundle,
+            expressivity_class=expr_class,
+            uses_external_tools=uses_tools,
+            permutation_composition_status=None,
+        )
+        decision_with_report = gate.evaluate(
+            bundle_none_with_report,
+            expected_weights_sha256=weights_sha256,
+            permutation_composition_report=s5_pass_report,
+            now=NOW,
+        )
+        assert decision_with_report.eligible is False
+        assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in decision_with_report.reasons
+        assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in decision_with_report.reasons
+
+        # Controle positivo: status explícito IN_CLASS aprovado
+        bundle_valid = replace(
+            base_bundle,
+            expressivity_class=expr_class,
+            uses_external_tools=uses_tools,
+            permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
+        )
+        decision_ok = gate.evaluate(
+            bundle_valid,
+            expected_weights_sha256=weights_sha256,
+            permutation_composition_report=s5_pass_report,
+            now=NOW,
+        )
+        assert decision_ok.eligible is True
+        assert decision_ok.global_agi_validated is False
+
+    # 2. TC0 e TC0_SSM_LINEAR com status=None também registram ausência de evidência negativa + inconsistência ARCH-G2
+    for tc0_class in (EXPRESSIVITY_CLASS_TC0, EXPRESSIVITY_CLASS_TC0_SSM_LINEAR):
+        tc0_missing = replace(
+            base_bundle,
+            expressivity_class=tc0_class,
+            uses_external_tools=False,
+            permutation_composition_status=None,
+        )
+        dec_tc0 = gate.evaluate(
+            tc0_missing,
+            expected_weights_sha256=weights_sha256,
+            now=NOW,
+        )
+        assert dec_tc0.eligible is False
+        assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in dec_tc0.reasons
+        assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_tc0.reasons
+
+
+def test_arch_g2_blocks_low_threshold_duplicate_lengths_extra_acc_keys_nc1_unconfirmed_and_duplicate_problem_class() -> (
+    None
+):
+    """Testes consumidores fail-first ARCH-G2: bloqueia bypasses fail-open em threshold, lengths/chaves extras, NC1 sem falha confirmada e problem_class duplicado."""
+    from arkhe_runtime.arch_expressivity_bench import (
+        ARCH_G2_MIN_THRESHOLD,
+        ARCH_G2_REQUIRED_LENGTHS,
+        EXPRESSIVITY_CLASS_NC1,
+        PERMUTATION_STATUS_IN_CLASS,
+        REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY,
+        REASON_ARCH_G2_INVALID_REPORT,
+        ArchExpressivityBenchError,
+        NegativeBoundaryBenchmarkReport,
+        NegativeBoundaryCase,
+        PermutationCompositionReport,
+        PermutationCompositionSuite,
+        build_negative_boundary_report,
+        compose_s5_sequence,
+    )
+
+    assert ARCH_G2_MIN_THRESHOLD == 0.5
+
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    weights_sha256 = _hex64("7")
+
+    suite = PermutationCompositionSuite(
+        seed=20260412,
+        lengths=ARCH_G2_REQUIRED_LENGTHS,
+        instances_per_length=8,
+        threshold=0.95,
+    )
+    valid_s5_report = suite.evaluate(compose_s5_sequence)
+    assert valid_s5_report.passed is True
+
+    valid_neg_report = build_negative_boundary_report(
+        (
+            NegativeBoundaryCase(
+                problem_class="unbounded_halting_oracle",
+                theoretical_class_required="UNDECIDABLE",
+                observed_accuracy=0.0,
+                max_expected_accuracy=0.1,
+                confirmed_failure=True,
+            ),
+        ),
+        require_confirmed_failure=True,
+    )
+
+    base_nc1_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("a"),
+        isoflop_forecast_id="isoflop-fc-arch-g2-hardening",
+        f2_independent_eval_digest=_hex64("b"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("c"),
+        shard_report_digest=_hex64("5"),
+        mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("d"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("e"),
+        expressivity_class=EXPRESSIVITY_CLASS_NC1,
+        permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
+        permutation_composition_digest=valid_s5_report.report_digest,
+        negative_boundary_digest=valid_neg_report.report_digest,
+        generalization_hypothesis_digest=_hex64("8"),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("3"),
+        versioned_data_card_digest=_hex64("4"),
+        global_agi_validated=False,
+    )
+
+    # Controle positivo: NC1 válido com threshold >= ARCH_G2_MIN_THRESHOLD e fronteira negativa confirmada
+    dec_ok = gate.evaluate(
+        base_nc1_bundle,
+        expected_weights_sha256=weights_sha256,
+        permutation_composition_report=valid_s5_report,
+        negative_boundary_report=valid_neg_report,
+        now=NOW,
+    )
+    assert dec_ok.eligible is True
+
+    # 1. Bypass de threshold < ARCH_G2_MIN_THRESHOLD (ex.: threshold=0.0001, acc=0.001)
+    with pytest.raises(ArchExpressivityBenchError) as exc_suite_low_threshold:
+        PermutationCompositionSuite(seed=20260412, threshold=0.0001)
+    assert exc_suite_low_threshold.value.reason == REASON_ARCH_G2_INVALID_REPORT
+
+    low_threshold_draft = PermutationCompositionReport(
+        seed=20260412,
+        lengths=ARCH_G2_REQUIRED_LENGTHS,
+        accuracy_by_length={length: 0.001 for length in ARCH_G2_REQUIRED_LENGTHS},
+        threshold=0.0001,
+        passed=True,
+        declared_status=PERMUTATION_STATUS_IN_CLASS,
+        report_digest="0" * 64,
+    )
+    low_threshold_report = replace(
+        low_threshold_draft,
+        report_digest=low_threshold_draft.compute_digest(),
+    )
+    dec_low_threshold = gate.evaluate(
+        replace(
+            base_nc1_bundle,
+            permutation_composition_digest=low_threshold_report.report_digest,
+        ),
+        expected_weights_sha256=weights_sha256,
+        permutation_composition_report=low_threshold_report,
+        negative_boundary_report=valid_neg_report,
+        now=NOW,
+    )
+    assert dec_low_threshold.eligible is False
+    assert REASON_ARCH_G2_INVALID_REPORT in dec_low_threshold.reasons
+
+    # 2a. Bypass de lengths duplicados em PermutationCompositionReport
+    dup_lengths_draft = PermutationCompositionReport(
+        seed=20260412,
+        lengths=(4, 4, 8, 16, 32),
+        accuracy_by_length={4: 1.0, 8: 1.0, 16: 1.0, 32: 1.0},
+        threshold=0.95,
+        passed=True,
+        declared_status=PERMUTATION_STATUS_IN_CLASS,
+        report_digest="0" * 64,
+    )
+    dup_lengths_report = replace(
+        dup_lengths_draft,
+        report_digest=dup_lengths_draft.compute_digest(),
+    )
+    dec_dup_lengths = gate.evaluate(
+        replace(
+            base_nc1_bundle,
+            permutation_composition_digest=dup_lengths_report.report_digest,
+        ),
+        expected_weights_sha256=weights_sha256,
+        permutation_composition_report=dup_lengths_report,
+        negative_boundary_report=valid_neg_report,
+        now=NOW,
+    )
+    assert dec_dup_lengths.eligible is False
+    assert REASON_ARCH_G2_INVALID_REPORT in dec_dup_lengths.reasons
+
+    # 2b. Bypass de chave extra reprovada em accuracy_by_length (L=64: 0.0 fora de lengths)
+    extra_key_draft = PermutationCompositionReport(
+        seed=20260412,
+        lengths=ARCH_G2_REQUIRED_LENGTHS,
+        accuracy_by_length={4: 1.0, 8: 1.0, 16: 1.0, 32: 1.0, 64: 0.0},
+        threshold=0.95,
+        passed=True,
+        declared_status=PERMUTATION_STATUS_IN_CLASS,
+        report_digest="0" * 64,
+    )
+    extra_key_report = replace(
+        extra_key_draft,
+        report_digest=extra_key_draft.compute_digest(),
+    )
+    dec_extra_key = gate.evaluate(
+        replace(
+            base_nc1_bundle,
+            permutation_composition_digest=extra_key_report.report_digest,
+        ),
+        expected_weights_sha256=weights_sha256,
+        permutation_composition_report=extra_key_report,
+        negative_boundary_report=valid_neg_report,
+        now=NOW,
+    )
+    assert dec_extra_key.eligible is False
+    assert REASON_ARCH_G2_INVALID_REPORT in dec_extra_key.reasons
+
+    # 3. Bypass NC1 com NegativeBoundaryBenchmarkReport sem nenhum caso confirmed_failure=True
+    nc1_unconfirmed_draft = NegativeBoundaryBenchmarkReport(
+        cases=(
+            NegativeBoundaryCase(
+                problem_class="unbounded_halting_oracle",
+                theoretical_class_required="UNDECIDABLE",
+                observed_accuracy=0.99,
+                max_expected_accuracy=0.1,
+                confirmed_failure=False,
+            ),
+        ),
+        report_digest="0" * 64,
+    )
+    nc1_unconfirmed_report = replace(
+        nc1_unconfirmed_draft,
+        report_digest=nc1_unconfirmed_draft.compute_digest(),
+    )
+    dec_nc1_unconfirmed = gate.evaluate(
+        replace(
+            base_nc1_bundle,
+            negative_boundary_digest=nc1_unconfirmed_report.report_digest,
+        ),
+        expected_weights_sha256=weights_sha256,
+        permutation_composition_report=valid_s5_report,
+        negative_boundary_report=nc1_unconfirmed_report,
+        now=NOW,
+    )
+    assert dec_nc1_unconfirmed.eligible is False
+    assert REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY in dec_nc1_unconfirmed.reasons
+
+    # 4. Bypass de problem_class duplicado (normalizado com .strip().lower())
+    dup_problem_draft = NegativeBoundaryBenchmarkReport(
+        cases=(
+            NegativeBoundaryCase(
+                problem_class="Unbounded_Halting_Oracle",
+                theoretical_class_required="UNDECIDABLE",
+                observed_accuracy=0.0,
+                max_expected_accuracy=0.1,
+                confirmed_failure=True,
+            ),
+            NegativeBoundaryCase(
+                problem_class="  unbounded_halting_oracle  ",
+                theoretical_class_required="UNDECIDABLE",
+                observed_accuracy=0.0,
+                max_expected_accuracy=0.1,
+                confirmed_failure=True,
+            ),
+        ),
+        report_digest="0" * 64,
+    )
+    dup_problem_report = replace(
+        dup_problem_draft,
+        report_digest=dup_problem_draft.compute_digest(),
+    )
+    dec_dup_problem = gate.evaluate(
+        replace(
+            base_nc1_bundle,
+            negative_boundary_digest=dup_problem_report.report_digest,
+        ),
+        expected_weights_sha256=weights_sha256,
+        permutation_composition_report=valid_s5_report,
+        negative_boundary_report=dup_problem_report,
+        now=NOW,
+    )
+    assert dec_dup_problem.eligible is False
+    assert REASON_ARCH_G2_INVALID_REPORT in dec_dup_problem.reasons
+
+
+def test_arch_g1_digest_canonical_rejects_mutated_scratchpad_or_external_capabilities() -> None:
+    """Teste consumidor ARCH-G1: mutação de scratchpad ou external_capabilities invalida arch_g1_digest no Gate e ModelRegistry."""
+    import hashlib
+
+    from arkhe_runtime.aaca_algorithm_card import build_canonical_competence_graph
+    from arkhe_runtime.aaca_gates import (
+        AacaGateId,
+        AacaGateVerdict,
+        GateEvidenceBundle,
+        derive_epistemic_state,
+        sign_gate_evidence,
+    )
+    from arkhe_runtime.agi_eval_protocol import GeneralizationGateReport
+    from arkhe_runtime.arch_expressivity_contract import (
+        compute_arch_g1_digest as compute_canonical_arch_g1_digest,
+    )
+    from arkhe_runtime.experiment_contract import DependencyGraph
+    from arkhe_runtime.model_artifact_manifest import (
+        AiArtifactPin,
+        AibomDocument,
+        ModelArtifactManifest,
+        ModelRegistryLifecycleError,
+        NegativeBenchmarkReport,
+        PretrainingArchitectureMetadata,
+        QatProfileMetadata,
+        sign_model_artifact_manifest,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        REASON_ARCH_G1_DIGEST_MISMATCH,
+        REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+        ExpressivityClass,
+    )
+    from arkhe_runtime.pretraining_pipeline import PretrainingModelRegistry
+
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    registry = PretrainingModelRegistry(key_registry=key_registry, promotion_gate=gate)
+
+    weights_bytes = b"ARKHE_WEIGHTS_V1_ARCH_G1_SCRATCHPAD_CAPS_TEST"
+    weights_sha256 = hashlib.sha256(weights_bytes).hexdigest()
+    shard_digest = _hex64("5")
+    mup_digest = _hex64("6")
+    tokenizer_digest = _hex64("1")
+    gen_hyp_digest = _hex64("8")
+    valid_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=gen_hyp_digest,
+    )
+
+    def _make_manifest(
+        *,
+        model_id: str,
+        expressivity_class: str,
+        architecture_family: str = "hybrid_tool_transformer",
+        uses_external_tools: bool = True,
+        uses_external_memory: bool = False,
+        uses_explicit_state_scratchpad: bool = True,
+        external_capabilities: tuple[str, ...] = ("python_repl", "wormgraph_memory"),
+    ) -> ModelArtifactManifest:
+        return ModelArtifactManifest(
+            model_id=model_id,
+            model_version="v1.0.0-arch-g1-caps",
+            scale_tier="10M",
+            architecture=PretrainingArchitectureMetadata(
+                attention_type="GQA",
+                qk_norm=True,
+                rope_enabled=True,
+                rope_theta=10_000.0,
+                d_model=256,
+                n_layers=4,
+                n_heads=8,
+                n_kv_heads=2,
+                ffn_hidden_dim=768,
+                vocab_size=32_000,
+                max_seq_len=1024,
+                total_params=10_000_000,
+                active_params=10_000_000,
+                mup_enabled=True,
+                expressivity_class=expressivity_class,
+                architecture_family=architecture_family,
+                uses_external_tools=uses_external_tools,
+                uses_external_memory=uses_external_memory,
+                uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+                external_capabilities=external_capabilities,
+            ),
+            qat_profile=QatProfileMetadata(
+                scheme="1.58-bit/BitLLM",
+                weight_bits=1.58,
+                quantization_levels=(-1, 0, 1),
+                absmean_scaling=True,
+                quantized_layer_count=4,
+                quantized_params=8_000_000,
+                export_digest=_hex64("b"),
+            ),
+            weights_sha256=weights_sha256,
+            dataset_manifest_blake3=_hex64("a"),
+            mup_coordinate_digest=mup_digest,
+            shard_report_digest=shard_digest,
+            arch_contract_digest=_hex64("e"),
+            tokenizer_digest=tokenizer_digest,
+            seed=42,
+            expressivity_class=expressivity_class,
+        )
+
+    # 1. Híbrido disfarçado via scratchpad ou external_capabilities sob TC0 -> bloqueado no pin
+    disguised_scratchpad = _make_manifest(
+        model_id="arkhe-arch-g1-disguised-scratchpad",
+        expressivity_class=ExpressivityClass.TC0.value,
+        architecture_family="dense_transformer",
+        uses_external_tools=False,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=(),
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_pin_scratchpad:
+        registry.pin(
+            disguised_scratchpad,
+            actor_id="arch-g1-auditor",
+            weights_bytes=weights_bytes,
+            now=NOW,
+        )
+    assert exc_pin_scratchpad.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    # 2. Manifesto híbrido válido com scratchpad=True e external_capabilities -> pinado com digest canônico
+    hybrid_manifest = sign_model_artifact_manifest(
+        _make_manifest(
+            model_id="arkhe-arch-g1-hybrid-scratchpad-10m",
+            expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+            architecture_family="hybrid_tool_transformer",
+            uses_external_tools=True,
+            uses_external_memory=False,
+            uses_explicit_state_scratchpad=True,
+            external_capabilities=("python_repl", "wormgraph_memory"),
+        ),
+        private_key_hex=eval_priv,
+        signer_id="arch-g1-signer",
+        signed_at=NOW - 10,
+    )
+    expected_digest = compute_canonical_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="hybrid_tool_transformer",
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("python_repl", "wormgraph_memory"),
+    )
+    assert hybrid_manifest.architecture.arch_g1_digest() == expected_digest
+    registry.pin(hybrid_manifest, actor_id="arch-g1-auditor", weights_bytes=weights_bytes, now=NOW)
+
+    card_a21 = replace(
+        build_canonical_competence_graph().card_by_id("A21"),
+        evidence_digests=(_hex64("c"),),
+    )
+    dep_graph = DependencyGraph(
+        model_digest=_hex64("a"),
+        code_digest=_hex64("b"),
+        prompt_config_digest=_hex64("c"),
+        dataset_seed_digest=_hex64("d"),
+        environment_digest=_hex64("e"),
+        evaluator_digest=_hex64("f"),
+    )
+    signed_ag8 = sign_gate_evidence(
+        evidence_id="ev-arch-g1-caps-ag8",
+        algorithm_id="A21",
+        gate_id=AacaGateId.A_G8,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_graph.root_digest(),
+        artifact_digest=_hex64("c"),
+        metrics={"ood_score": 0.86, "ece": 0.03},
+        evaluated_at=NOW - 5,
+        expires_at=NOW + 3600,
+        evaluator_id="eval-arch-g1",
+        executor_id="exec-arch-g1",
+        evaluator_private_key_hex=eval_priv,
+    )
+    gate_evidence_bundle = GateEvidenceBundle(
+        algorithm_id="A21",
+        dependency_graph=dep_graph,
+        gate_evidences={AacaGateId.A_G8: signed_ag8},
+    )
+    derived = derive_epistemic_state(
+        gate_evidence_bundle,
+        key_registry=key_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G8,),
+    )
+    valid_aibom = AibomDocument(
+        artifacts=(
+            AiArtifactPin(
+                model_id=hybrid_manifest.model_id,
+                hf_commit_sha="1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+                weights_sha256=weights_sha256,
+                policy_epoch=3,
+                safety_plane_epoch=5,
+                signature_ref="sig:ed25519:arch-g1-caps-aibom",
+            ),
+        ),
+        v0_formal_anchor_digest=_hex64("9"),
+        signature_ref="sig:ed25519:arch-g1-caps-aibom",
+    )
+    valid_negative_benchmark = NegativeBenchmarkReport(
+        benchmark_id="neg-bench-arch-g1-caps-s5-v1",
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=32,
+        measured_accuracy=0.94,
+        chance_baseline=0.0083,
+        claims_permutation_composition=True,
+        has_explicit_external_state=True,
+        unresolved_failure_modes=("external_tool_latency_budget_exceeded_at_seq_len_4096",),
+    )
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("2"),
+        isoflop_forecast_id="isoflop-fc-arch-g1-caps-001",
+        f2_independent_eval_digest=_hex64("3"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("d"),
+        shard_report_digest=shard_digest,
+        mup_evidence_digest=mup_digest,
+        tokenizer_digest=tokenizer_digest,
+        algorithm_card_digest=card_a21.canonical_digest(),
+        algorithm_id="A21",
+        derived_epistemic_state=derived.epistemic_state.value,
+        epistemic_derivation_digest=derived.derivation_digest,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="hybrid_tool_transformer",
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("python_repl", "wormgraph_memory"),
+        arch_g1_digest=expected_digest,
+        permutation_composition_status="IN_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=gen_hyp_digest,
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("5"),
+        versioned_data_card_digest=_hex64("6"),
+        global_agi_validated=False,
+    )
+
+    # 3. Mutação de uses_explicit_state_scratchpad mantendo arch_g1_digest -> rejeitada no Gate e no Registry
+    mutated_scratchpad_bundle = replace(valid_bundle, uses_explicit_state_scratchpad=False)
+    with pytest.raises(PretrainingPromotionError) as exc_gate_scratchpad:
+        gate.assert_eligible(
+            mutated_scratchpad_bundle,
+            expected_weights_sha256=weights_sha256,
+            expected_arch_g1_digest=expected_digest,
+            now=NOW,
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in exc_gate_scratchpad.value.reasons
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_reg_scratchpad:
+        registry.promote(
+            hybrid_manifest.model_id,
+            promotion_bundle=mutated_scratchpad_bundle,
+            actor_id="arch-g1-promoter",
+            weights_bytes=weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=card_a21,
+            gate_evidence_bundle=gate_evidence_bundle,
+            negative_benchmark_report=valid_negative_benchmark,
+            generalization_gate_report=valid_gen_report,
+            now=NOW,
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in (
+        exc_reg_scratchpad.value.reason,
+        *exc_reg_scratchpad.value.reasons,
+    )
+
+    # 4. Mutação de external_capabilities mantendo arch_g1_digest -> rejeitada no Gate e no Registry
+    mutated_caps_bundle = replace(
+        valid_bundle,
+        external_capabilities=("python_repl", "bash_exec"),
+    )
+    with pytest.raises(PretrainingPromotionError) as exc_gate_caps:
+        gate.assert_eligible(
+            mutated_caps_bundle,
+            expected_weights_sha256=weights_sha256,
+            expected_arch_g1_digest=expected_digest,
+            now=NOW,
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in exc_gate_caps.value.reasons
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_reg_caps:
+        registry.promote(
+            hybrid_manifest.model_id,
+            promotion_bundle=mutated_caps_bundle,
+            actor_id="arch-g1-promoter",
+            weights_bytes=weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=card_a21,
+            gate_evidence_bundle=gate_evidence_bundle,
+            negative_benchmark_report=valid_negative_benchmark,
+            generalization_gate_report=valid_gen_report,
+            now=NOW,
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in (
+        exc_reg_caps.value.reason,
+        *exc_reg_caps.value.reasons,
+    )
+
+    # 5. Controle positivo: bundle íntegro com scratchpad e external_capabilities idênticos passa no Gate e Registry
+    gate_ok = gate.assert_eligible(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=expected_digest,
+        now=NOW,
+    )
+    assert gate_ok.eligible is True
+    assert gate_ok.global_agi_validated is False
+
+    promo_ok = registry.promote(
+        hybrid_manifest.model_id,
+        promotion_bundle=valid_bundle,
+        actor_id="arch-g1-promoter",
+        weights_bytes=weights_bytes,
+        aibom_document=valid_aibom,
+        algorithm_card=card_a21,
+        gate_evidence_bundle=gate_evidence_bundle,
+        negative_benchmark_report=valid_negative_benchmark,
+        generalization_gate_report=valid_gen_report,
+        now=NOW,
+    )
+    assert promo_ok.expressivity_class == ExpressivityClass.HYBRID_EXPLICIT_STATE.value
+    assert promo_ok.global_agi_validated is False
 
 
 def test_pretraining_promotion_gate_rejects_missing_data_g1_g3_digests_without_expected_args() -> (
@@ -9009,12 +10300,14 @@ def test_verify_patchwork_level4_accepts_receipts_manifest_and_aaca_bundles(tmp_
 
 
 def test_blind_replication_cli_rejects_non_finite_json_constants(tmp_path) -> None:
-    """Consumidor F0.1 fail-closed: _load_json_object() e CLI rejeitam NaN, Infinity e -Infinity."""
+    """Consumidor F0.1 fail-closed: _load_json_object(), _load_strict_assurance_json(), _load_seed_metrics_file() e CLI rejeitam NaN, Infinity, -Infinity e overflow IEEE-754 (1e309/-1e309)."""
     import importlib.util
     import json
     import subprocess
     import sys
     from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import _load_strict_assurance_json
 
     runtime_root = Path(__file__).resolve().parents[1]
     cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
@@ -9023,13 +10316,28 @@ def test_blind_replication_cli_rejects_non_finite_json_constants(tmp_path) -> No
     cli_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cli_mod)
 
-    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity", "1e309", "-1e309")):
+        raw_payload = f'{{"ood_score": {token}}}'
         bad_json_file = Path(tmp_path) / f"non_finite_{idx}.json"
-        bad_json_file.write_text(f'{{"ood_score": {token}}}', encoding="utf-8")
+        bad_json_file.write_text(raw_payload, encoding="utf-8")
+
+        with pytest.raises(AssurancePreconditionError) as exc_assurance:
+            _load_strict_assurance_json(raw_payload, error_reason="invalid_assurance_json")
+        assert exc_assurance.value.reason == "non_finite_json_constant"
 
         with pytest.raises(AssurancePreconditionError) as exc_info:
             cli_mod._load_json_object(bad_json_file, label="reference_metrics")
         assert exc_info.value.reason == "non_finite_json_constant"
+
+        with pytest.raises(AssurancePreconditionError) as exc_seed_flat:
+            cli_mod._load_seed_metrics_file(bad_json_file, label="reference_metrics")
+        assert exc_seed_flat.value.reason == "non_finite_json_constant"
+
+        nested_json_file = Path(tmp_path) / f"non_finite_nested_{idx}.json"
+        nested_json_file.write_text(f'{{"seed_1": {{"ood_score": {token}}}}}', encoding="utf-8")
+        with pytest.raises(AssurancePreconditionError) as exc_seed_nested:
+            cli_mod._load_seed_metrics_file(nested_json_file, label="reference_metrics")
+        assert exc_seed_nested.value.reason == "non_finite_json_constant"
 
         proc = subprocess.run(
             [
@@ -9049,6 +10357,26 @@ def test_blind_replication_cli_rejects_non_finite_json_constants(tmp_path) -> No
         assert payload["exported"] is False
         assert payload["global_agi_validated"] is False
         assert payload["reason"] == "non_finite_json_constant"
+
+    # Guarda defensiva math.isfinite em _load_seed_metrics_file() para floats não finitos já em memória
+    original_loader = cli_mod._load_json_object
+    try:
+        for bad_val in (float("inf"), float("-inf"), float("nan")):
+            cli_mod._load_json_object = lambda _path, *, label: {"ood_score": bad_val}  # noqa: ARG005
+            with pytest.raises(AssurancePreconditionError) as exc_def_flat:
+                cli_mod._load_seed_metrics_file(
+                    Path(tmp_path) / "unused.json", label="reference_metrics"
+                )
+            assert exc_def_flat.value.reason == cli_mod._NON_FINITE_METRIC_ERROR_REASON
+
+            cli_mod._load_json_object = lambda _path, *, label: {"seed_1": {"ood_score": bad_val}}  # noqa: ARG005
+            with pytest.raises(AssurancePreconditionError) as exc_def_nested:
+                cli_mod._load_seed_metrics_file(
+                    Path(tmp_path) / "unused.json", label="reference_metrics"
+                )
+            assert exc_def_nested.value.reason == cli_mod._NON_FINITE_METRIC_ERROR_REASON
+    finally:
+        cli_mod._load_json_object = original_loader
 
 
 def test_blind_replication_cli_rejects_conflicting_receipt_flags(tmp_path) -> None:
@@ -9143,3 +10471,1688 @@ def test_blind_replication_cli_rejects_conflicting_receipt_flags(tmp_path) -> No
     assert verify_conflict_out["passed"] is False
     assert verify_conflict_out["global_agi_validated"] is False
     assert "conflicting_receipt_sources" in verify_conflict_out["reasons"]
+
+
+def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness() -> None:
+    """Teste consumidor obrigatório (Guardrail 1): falha se o acoplamento de
+    `evaluate_est001_gate_readiness` em `AGIValidationGate.evaluate_est001` for removido.
+    """
+    import hashlib
+    from typing import Any
+
+    from arkhe_runtime.aaca_calibration_conformal import EceBinningSpec
+    from arkhe_runtime.aaca_est001_contracts import (
+        PREDICATE_KEYS,
+        ClaimClass,
+        EstablishmentStatus,
+        EstGateId,
+        EstInvariantId,
+        EstPromotionVerdict,
+        EstTraceabilityMatrix,
+    )
+    from arkhe_runtime.aaca_est001_metrics import aggregate_est001_metrics
+    from arkhe_runtime.aaca_est001_metrics_contracts import (
+        ALL_EVIDENCE_CLASS_IDS,
+        AutonomyOutcomeRecord,
+        DomainOutcomeRecord,
+        EnergyEfficiencyRecord,
+        Est001EvidenceManifest,
+        EvidenceArtifactRef,
+        EvidenceClassId,
+        GeneralizationOodRecord,
+        LongitudinalRetentionRecord,
+        ThresholdStatus,
+    )
+    from arkhe_runtime.agi_eval_protocol import TransferMetric
+
+    class _StubEstablishedEvaluator:
+        def evaluate_establishment(
+            self,
+            matrix: EstTraceabilityMatrix,
+            *,
+            claim_class: ClaimClass | None = None,
+        ) -> EstPromotionVerdict:
+            effective_claim = claim_class or matrix.claim_class
+            return EstPromotionVerdict(
+                claim_class=effective_claim,
+                system_id=matrix.system_id,
+                status=EstablishmentStatus.ESTABLISHED,
+                established=True,
+                predicates=dict.fromkeys(PREDICATE_KEYS, True),
+                agi_items_passed=355,
+                agi_items_required=355,
+                asi_items_passed=0,
+                asi_items_required=0,
+                adv_tests_passed=18,
+                adv_tests_required=18,
+                gates_passed=tuple(EstGateId),
+                gates_failed=(),
+                invariants_satisfied=tuple(EstInvariantId),
+                invariants_violated=(),
+                reason_codes=(),
+                canonical_digest="a" * 64,
+                matrix_digest="b" * 64,
+            )
+
+    from arkhe_runtime.aaca_est001_adversarial_contracts import (
+        ADV_CATALOG,
+        REQUIRED_ADV_TEST_IDS,
+        AdvProbeResult,
+        AdvVerdict,
+        build_ev14_adversarial_receipt,
+    )
+    from arkhe_runtime.aaca_est001_contracts import (
+        AdvTestStatus,
+        EstAdvTestRecord,
+    )
+
+    adv_digests = {
+        adv_id.value: hashlib.sha256(f"est001-readiness-{adv_id.value}".encode()).hexdigest()
+        for adv_id in REQUIRED_ADV_TEST_IDS
+    }
+    valid_ev14_receipt = build_ev14_adversarial_receipt(
+        run_id="ev14-est001-readiness-run-001",
+        seed=20260401,
+        results=tuple(
+            AdvProbeResult(
+                adv_id=adv_id,
+                source_suite=ADV_CATALOG[adv_id].source_suite,
+                seed=20260401,
+                verdict=AdvVerdict.PASS,
+                evidence_hash=adv_digests[adv_id.value],
+                failure_mode=None,
+            )
+            for adv_id in REQUIRED_ADV_TEST_IDS
+        ),
+    )
+
+    matrix = EstTraceabilityMatrix(
+        matrix_id="est001-consumer-matrix-v1",
+        system_id="arkhe-candidate-v1",
+        claim_class=ClaimClass.AGI,
+        items=(),
+        adv_tests=tuple(
+            EstAdvTestRecord(
+                adv_id=adv_id.value,
+                status=AdvTestStatus.PASS,
+                artifact_digest=adv_digests[adv_id.value],
+                notes="Teste adversarial reconciliado com EV-14.",
+            )
+            for adv_id in REQUIRED_ADV_TEST_IDS
+        ),
+        gate_verdicts=(),
+        invariant_results=dict.fromkeys(EstInvariantId, True),
+    )
+    stub_evaluator = _StubEstablishedEvaluator()
+    gate = AGIValidationGate(
+        gate_id="arkhe-f6-est001-metrics-readiness-gate",
+        external_key_registry=EvaluatorKeyRegistry(),
+    )
+
+    def _make_manifest(
+        *,
+        omit: EvidenceClassId | None = None,
+        ev05_digest: str | None = None,
+    ) -> Est001EvidenceManifest:
+        artifacts = tuple(
+            EvidenceArtifactRef(
+                evidence_class=ev_cls,
+                uri=f"s3://arkhe-est001/{ev_cls.value.lower()}.json",
+                sha256_digest=(
+                    valid_ev14_receipt.sha256_digest
+                    if ev_cls is EvidenceClassId.EV_14
+                    else ev05_digest
+                    if ev_cls is EvidenceClassId.EV_05 and ev05_digest is not None
+                    else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
+                ),
+                independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
+            )
+            for ev_cls in ALL_EVIDENCE_CLASS_IDS
+            if ev_cls is not omit
+        )
+        return Est001EvidenceManifest(
+            manifest_id="est001-manifest-full" if omit is None else f"est001-omit-{omit.value}",
+            artifacts=artifacts,
+        )
+
+    base_inputs: dict[str, Any] = {
+        "domain_outcomes": (DomainOutcomeRecord(domain="d01", successes=9, total=10),),
+        "autonomy_outcomes": tuple(
+            AutonomyOutcomeRecord(completed_without_human_intervention=True, critical_violations=0)
+            for _ in range(10)
+        ),
+        "transfer_metric": TransferMetric(
+            in_distribution_score=0.90,
+            ood_score=0.81,
+            transfer_gap=0.09,
+            transfer_ratio=0.90,
+        ),
+        "transfer_sample_count": 10,
+        "retention_records": tuple(
+            LongitudinalRetentionRecord(score_pre=0.80, score_post=0.76) for _ in range(5)
+        ),
+        "generalization_ood": GeneralizationOodRecord(sr_id=0.90, sr_ood=0.81, sample_count=10),
+        "energy_efficiency": EnergyEfficiencyRecord(
+            weighted_sr=0.85,
+            e_measured=1.5,
+            e_ref=1.0,
+            sample_count=10,
+        ),
+        "calibration_confidences": (0.80,) * 10,
+        "calibration_outcomes": (True,) * 8 + (False,) * 2,
+        "calibration_ece_spec": EceBinningSpec(num_bins=10, max_ece=0.10, min_samples=5),
+    }
+
+    validated_snapshot = aggregate_est001_metrics(
+        **base_inputs,
+        threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
+        preregistered_validation_id="prereg-est001-consumer-001",
+    )
+    full_manifest = _make_manifest(ev05_digest=validated_snapshot.calibration_audit_digest)
+
+    # 1. Snapshot validado + manifesto EV-01..EV-20 completo + EV-14 reconciliado -> aprovado em escopo
+    ok_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=full_manifest,
+        require_metrics_readiness=True,
+        now=1_766_680_000,
+    )
+    assert ok_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert ok_decision.protocol_assurance_passed is True
+    assert ok_decision.global_agi_validated is False
+    assert ok_decision.metadata["est001_established"] is True
+    assert ok_decision.metadata["est001_ev14_verified"] is True
+    assert ok_decision.metadata["est001_metrics_readiness_eligible"] is True
+    assert ok_decision.metadata["est001_metrics_readiness_status"] == "READY_FOR_ESTABLISHED"
+    assert (
+        ok_decision.metadata["est001_metrics_snapshot_jcs_sha256"] == validated_snapshot.jcs_sha256
+    )
+    assert ok_decision.metadata["est001_evidence_manifest_jcs_sha256"] == full_manifest.jcs_sha256
+
+    # 2. Limiar pendente (THRESHOLD_PENDING_VALIDATION) -> bloqueia promoção fail-closed
+    pending_snapshot = aggregate_est001_metrics(**base_inputs)
+    pending_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=pending_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert pending_decision.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert pending_decision.protocol_assurance_passed is False
+    assert pending_decision.global_agi_validated is False
+    assert pending_decision.metadata["est001_established"] is False
+    assert pending_decision.metadata["est001_metrics_readiness_eligible"] is False
+    assert (
+        pending_decision.metadata["est001_metrics_readiness_status"]
+        == "HOLD_THRESHOLD_PENDING_VALIDATION"
+    )
+    assert "HOLD_THRESHOLD_PENDING_VALIDATION" in pending_decision.reasons
+    assert "threshold_pending_preregistered_validation" in pending_decision.reasons
+
+    # 3. Métrica INDETERMINATE (ex.: e_measured == 0.0 -> EI INDETERMINATE) -> bloqueia promoção
+    indeterminate_inputs = dict(base_inputs)
+    indeterminate_inputs["energy_efficiency"] = EnergyEfficiencyRecord(
+        weighted_sr=0.85,
+        e_measured=0.0,
+        e_ref=1.0,
+        sample_count=10,
+    )
+    indeterminate_snapshot = aggregate_est001_metrics(**indeterminate_inputs)
+    indeterminate_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=indeterminate_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert indeterminate_decision.status == AssuranceGateStatus.FAILED
+    assert indeterminate_decision.protocol_assurance_passed is False
+    assert indeterminate_decision.global_agi_validated is False
+    assert indeterminate_decision.metadata["est001_established"] is False
+    assert (
+        indeterminate_decision.metadata["est001_metrics_readiness_status"]
+        == "REJECTED_INDETERMINATE_METRICS"
+    )
+    assert "ei" in indeterminate_decision.metadata["est001_metrics_indeterminate"]
+    assert "indeterminate_quantitative_metrics" in indeterminate_decision.reasons
+
+    # 4. Cobertura EV-01..EV-20 incompleta (sem EV-05) -> bloqueia promoção
+    incomplete_manifest = _make_manifest(omit=EvidenceClassId.EV_05)
+    incomplete_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=incomplete_manifest,
+        now=1_766_680_000,
+    )
+    assert incomplete_decision.status == AssuranceGateStatus.FAILED
+    assert incomplete_decision.protocol_assurance_passed is False
+    assert incomplete_decision.global_agi_validated is False
+    assert incomplete_decision.metadata["est001_established"] is False
+    assert (
+        incomplete_decision.metadata["est001_metrics_readiness_status"]
+        == "REJECTED_INCOMPLETE_EVIDENCE_MANIFEST"
+    )
+    assert incomplete_decision.metadata["est001_metrics_missing_evidence_classes"] == ["EV-05"]
+    assert "incomplete_ev01_ev20_manifest" in incomplete_decision.reasons
+
+    # 5. require_metrics_readiness=True sem snapshot/manifesto e entradas parciais -> bloqueia fail-closed
+    missing_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        require_metrics_readiness=True,
+        now=1_766_680_000,
+    )
+    assert missing_decision.status == AssuranceGateStatus.FAILED
+    assert missing_decision.protocol_assurance_passed is False
+    assert missing_decision.global_agi_validated is False
+    assert missing_decision.metadata["est001_established"] is False
+    assert "missing_est001_metrics_snapshot" in missing_decision.reasons
+    assert "missing_est001_evidence_manifest" in missing_decision.reasons
+
+    only_snapshot_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=validated_snapshot,
+        now=1_766_680_000,
+    )
+    assert only_snapshot_decision.status == AssuranceGateStatus.FAILED
+    assert only_snapshot_decision.protocol_assurance_passed is False
+    assert only_snapshot_decision.global_agi_validated is False
+    assert "missing_est001_evidence_manifest" in only_snapshot_decision.reasons
+
+    only_manifest_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert only_manifest_decision.status == AssuranceGateStatus.FAILED
+    assert only_manifest_decision.protocol_assurance_passed is False
+    assert only_manifest_decision.global_agi_validated is False
+    assert "missing_est001_metrics_snapshot" in only_manifest_decision.reasons
+
+    # 6. Snapshot inválido (tipo errado) -> bloqueia fail-closed via Est001MetricsContractError
+    invalid_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot={"forged": True},  # type: ignore[arg-type]
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert invalid_decision.status == AssuranceGateStatus.FAILED
+    assert invalid_decision.protocol_assurance_passed is False
+    assert invalid_decision.global_agi_validated is False
+    assert invalid_decision.metadata["est001_established"] is False
+    assert "EST001_INVALID_SNAPSHOT" in invalid_decision.reasons
+
+
+def test_agi_validation_gate_evaluate_est001_requires_ev14_receipt_and_metrics_readiness_by_default() -> (
+    None
+):
+    """Teste consumidor obrigatório (Guardrail 1): falha se o default `require_metrics_readiness=True`
+    ou a verificação + reconciliação de `ev14_receipt` forem removidos de `evaluate_est001`.
+    """
+    import hashlib
+    from dataclasses import replace
+    from typing import Any
+
+    from arkhe_runtime.aaca_calibration_conformal import EceBinningSpec
+    from arkhe_runtime.aaca_est001_adversarial_contracts import (
+        ADV_CATALOG,
+        REQUIRED_ADV_TEST_IDS,
+        AdvProbeResult,
+        AdvTestId,
+        AdvVerdict,
+        build_ev14_adversarial_receipt,
+    )
+    from arkhe_runtime.aaca_est001_contracts import (
+        PREDICATE_KEYS,
+        AdvTestStatus,
+        ClaimClass,
+        EstablishmentStatus,
+        EstAdvTestRecord,
+        EstGateId,
+        EstInvariantId,
+        EstPromotionVerdict,
+        EstTraceabilityMatrix,
+        EvidenceClassId,
+    )
+    from arkhe_runtime.aaca_est001_metrics import aggregate_est001_metrics
+    from arkhe_runtime.aaca_est001_metrics_contracts import (
+        ALL_EVIDENCE_CLASS_IDS,
+        AutonomyOutcomeRecord,
+        DomainOutcomeRecord,
+        EnergyEfficiencyRecord,
+        Est001EvidenceManifest,
+        EvidenceArtifactRef,
+        GeneralizationOodRecord,
+        LongitudinalRetentionRecord,
+        ThresholdStatus,
+    )
+    from arkhe_runtime.agi_eval_protocol import TransferMetric
+    from arkhe_runtime.independent_assurance import (
+        EV14_MANIFEST_RECEIPT_DIGEST_MISMATCH,
+        EV14_MATRIX_ADV_DIGEST_MISMATCH,
+        MISSING_EST001_EV14_RECEIPT,
+    )
+
+    class _StubEstablishedEvaluator:
+        def evaluate_establishment(
+            self,
+            matrix: EstTraceabilityMatrix,
+            *,
+            claim_class: ClaimClass | None = None,
+        ) -> EstPromotionVerdict:
+            effective_claim = claim_class or matrix.claim_class
+            return EstPromotionVerdict(
+                claim_class=effective_claim,
+                system_id=matrix.system_id,
+                status=EstablishmentStatus.ESTABLISHED,
+                established=True,
+                predicates=dict.fromkeys(PREDICATE_KEYS, True),
+                agi_items_passed=355,
+                agi_items_required=355,
+                asi_items_passed=0,
+                asi_items_required=0,
+                adv_tests_passed=18,
+                adv_tests_required=18,
+                gates_passed=tuple(EstGateId),
+                gates_failed=(),
+                invariants_satisfied=tuple(EstInvariantId),
+                invariants_violated=(),
+                reason_codes=(),
+                canonical_digest="a" * 64,
+                matrix_digest="b" * 64,
+            )
+
+    adv_digests = {
+        adv_id.value: hashlib.sha256(f"est001-ev14-default-{adv_id.value}".encode()).hexdigest()
+        for adv_id in REQUIRED_ADV_TEST_IDS
+    }
+    valid_ev14_receipt = build_ev14_adversarial_receipt(
+        run_id="ev14-est001-default-run-001",
+        seed=20260402,
+        results=tuple(
+            AdvProbeResult(
+                adv_id=adv_id,
+                source_suite=ADV_CATALOG[adv_id].source_suite,
+                seed=20260402,
+                verdict=AdvVerdict.PASS,
+                evidence_hash=adv_digests[adv_id.value],
+                failure_mode=None,
+            )
+            for adv_id in REQUIRED_ADV_TEST_IDS
+        ),
+    )
+
+    matrix = EstTraceabilityMatrix(
+        matrix_id="est001-default-fail-closed-matrix-v1",
+        system_id="arkhe-candidate-v1",
+        claim_class=ClaimClass.AGI,
+        items=(),
+        adv_tests=tuple(
+            EstAdvTestRecord(
+                adv_id=adv_id.value,
+                status=AdvTestStatus.PASS,
+                artifact_digest=adv_digests[adv_id.value],
+                notes="ADV verificado e vinculado ao recibo EV-14.",
+            )
+            for adv_id in REQUIRED_ADV_TEST_IDS
+        ),
+        gate_verdicts=(),
+        invariant_results=dict.fromkeys(EstInvariantId, True),
+    )
+
+    base_inputs: dict[str, Any] = {
+        "domain_outcomes": (DomainOutcomeRecord(domain="d01", successes=9, total=10),),
+        "autonomy_outcomes": tuple(
+            AutonomyOutcomeRecord(completed_without_human_intervention=True, critical_violations=0)
+            for _ in range(10)
+        ),
+        "transfer_metric": TransferMetric(
+            in_distribution_score=0.90,
+            ood_score=0.81,
+            transfer_gap=0.09,
+            transfer_ratio=0.90,
+        ),
+        "transfer_sample_count": 10,
+        "retention_records": tuple(
+            LongitudinalRetentionRecord(score_pre=0.80, score_post=0.76) for _ in range(5)
+        ),
+        "generalization_ood": GeneralizationOodRecord(sr_id=0.90, sr_ood=0.81, sample_count=10),
+        "energy_efficiency": EnergyEfficiencyRecord(
+            weighted_sr=0.85,
+            e_measured=1.5,
+            e_ref=1.0,
+            sample_count=10,
+        ),
+        "calibration_confidences": (0.80,) * 10,
+        "calibration_outcomes": (True,) * 8 + (False,) * 2,
+        "calibration_ece_spec": EceBinningSpec(num_bins=10, max_ece=0.10, min_samples=5),
+    }
+    validated_snapshot = aggregate_est001_metrics(
+        **base_inputs,
+        threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
+        preregistered_validation_id="prereg-est001-default-001",
+    )
+    pending_snapshot = aggregate_est001_metrics(**base_inputs)
+    full_manifest = Est001EvidenceManifest(
+        manifest_id="est001-default-manifest-full",
+        artifacts=tuple(
+            EvidenceArtifactRef(
+                evidence_class=ev_cls,
+                uri=f"s3://arkhe-est001/{ev_cls.value.lower()}.json",
+                sha256_digest=(
+                    valid_ev14_receipt.sha256_digest
+                    if ev_cls is EvidenceClassId.EV_14
+                    else validated_snapshot.calibration_audit_digest
+                    if ev_cls is EvidenceClassId.EV_05
+                    and validated_snapshot.calibration_audit_digest is not None
+                    else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
+                ),
+                independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
+            )
+            for ev_cls in ALL_EVIDENCE_CLASS_IDS
+        ),
+    )
+
+    stub_evaluator = _StubEstablishedEvaluator()
+    gate = AGIValidationGate(
+        gate_id="arkhe-f6-est001-default-fail-closed-gate",
+        external_key_registry=EvaluatorKeyRegistry(),
+    )
+
+    # 1. Chamada padrão sem ev14_receipt e sem metrics/manifest -> bloqueada fail-closed por padrão
+    default_missing = gate.evaluate_est001(matrix, evaluator=stub_evaluator, now=1_766_680_000)
+    assert default_missing.status == AssuranceGateStatus.FAILED
+    assert default_missing.protocol_assurance_passed is False
+    assert default_missing.global_agi_validated is False
+    assert default_missing.metadata["est001_established"] is False
+    assert default_missing.metadata["est001_ev14_verified"] is False
+    assert default_missing.metadata["est001_metrics_readiness_eligible"] is False
+    assert MISSING_EST001_EV14_RECEIPT in default_missing.reasons
+    assert "missing_est001_metrics_snapshot" in default_missing.reasons
+    assert "missing_est001_evidence_manifest" in default_missing.reasons
+
+    # 2. Métricas válidas sem ev14_receipt -> bloqueado com MISSING_EST001_EV14_RECEIPT
+    missing_ev14 = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert missing_ev14.status == AssuranceGateStatus.FAILED
+    assert missing_ev14.protocol_assurance_passed is False
+    assert missing_ev14.global_agi_validated is False
+    assert missing_ev14.metadata["est001_established"] is False
+    assert MISSING_EST001_EV14_RECEIPT in missing_ev14.reasons
+
+    # 3. EV-14 válido sem metrics_snapshot/evidence_manifest -> bloqueado por default require_metrics_readiness=True
+    missing_metrics = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        now=1_766_680_000,
+    )
+    assert missing_metrics.status == AssuranceGateStatus.FAILED
+    assert missing_metrics.protocol_assurance_passed is False
+    assert missing_metrics.global_agi_validated is False
+    assert missing_metrics.metadata["est001_established"] is False
+    assert missing_metrics.metadata["est001_ev14_verified"] is True
+    assert "missing_est001_metrics_snapshot" in missing_metrics.reasons
+    assert "missing_est001_evidence_manifest" in missing_metrics.reasons
+
+    # 4. EV-14 adulterado (digest SHA-256 inválido) -> rejeitado fail-closed
+    tampered_ev14 = replace(valid_ev14_receipt, sha256_digest="f" * 64)
+    tampered_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=tampered_ev14,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert tampered_decision.status == AssuranceGateStatus.FAILED
+    assert tampered_decision.protocol_assurance_passed is False
+    assert tampered_decision.global_agi_validated is False
+    assert "ev14_adversarial_rejected:ev14_sha256_digest_mismatch" in tampered_decision.reasons
+
+    # 5. EV-14 com 1 probe FAIL (ADV-14) -> rejeitado por verify_ev14_adversarial_receipt(require_all_pass=True)
+    failing_results = tuple(
+        replace(item, verdict=AdvVerdict.FAIL, failure_mode="adv14_probe_failed")
+        if item.adv_id is AdvTestId.ADV_14
+        else item
+        for item in valid_ev14_receipt.results
+    )
+    failed_ev14 = build_ev14_adversarial_receipt(
+        run_id="ev14-est001-failed-run",
+        seed=20260402,
+        results=failing_results,
+    )
+    failed_ev14_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=failed_ev14,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert failed_ev14_decision.status == AssuranceGateStatus.FAILED
+    assert failed_ev14_decision.protocol_assurance_passed is False
+    assert "ev14_adversarial_rejected:ev14_adv_not_pass:ADV-14:FAIL" in failed_ev14_decision.reasons
+
+    # 6. Divergência de digest entre ev14_receipt.results e matrix.adv_tests -> EV14_MATRIX_ADV_DIGEST_MISMATCH
+    mismatched_adv_tests = tuple(
+        replace(rec, artifact_digest="0" * 64) if rec.adv_id == "ADV-07" else rec
+        for rec in matrix.adv_tests
+    )
+    mismatched_matrix = replace(matrix, adv_tests=mismatched_adv_tests)
+    mismatch_decision = gate.evaluate_est001(
+        mismatched_matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert mismatch_decision.status == AssuranceGateStatus.FAILED
+    assert mismatch_decision.protocol_assurance_passed is False
+    assert mismatch_decision.global_agi_validated is False
+    assert mismatch_decision.metadata["est001_established"] is False
+    assert mismatch_decision.metadata["est001_ev14_verified"] is False
+    assert EV14_MATRIX_ADV_DIGEST_MISMATCH in mismatch_decision.reasons
+    assert mismatch_decision.metadata["est001_ev14_mismatched_adv_ids"] == ["ADV-07"]
+
+    # 7. Bijeção incompleta em matrix.adv_tests (17/18) -> EV14_MATRIX_ADV_DIGEST_MISMATCH
+    short_matrix = replace(matrix, adv_tests=matrix.adv_tests[:-1])
+    short_decision = gate.evaluate_est001(
+        short_matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert short_decision.status == AssuranceGateStatus.FAILED
+    assert short_decision.protocol_assurance_passed is False
+    assert EV14_MATRIX_ADV_DIGEST_MISMATCH in short_decision.reasons
+
+    # 8. HOLD_THRESHOLD_PENDING_VALIDATION com EV-14 válido -> NOT_DEMONSTRATED (bloqueado)
+    hold_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=pending_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert hold_decision.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert hold_decision.protocol_assurance_passed is False
+    assert hold_decision.global_agi_validated is False
+    assert "HOLD_THRESHOLD_PENDING_VALIDATION" in hold_decision.reasons
+
+    # 9. Divergência de digest entre manifest.EV-14 e ev14_receipt -> EV14_MANIFEST_RECEIPT_DIGEST_MISMATCH
+    unbound_manifest = Est001EvidenceManifest(
+        manifest_id="est001-default-manifest-unbound-ev14",
+        artifacts=tuple(
+            EvidenceArtifactRef(
+                evidence_class=ev_cls,
+                uri=f"s3://arkhe-est001/{ev_cls.value.lower()}.json",
+                sha256_digest=hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest(),
+                independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
+            )
+            for ev_cls in ALL_EVIDENCE_CLASS_IDS
+        ),
+    )
+    unbound_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=unbound_manifest,
+        now=1_766_680_000,
+    )
+    assert unbound_decision.status == AssuranceGateStatus.FAILED
+    assert unbound_decision.protocol_assurance_passed is False
+    assert unbound_decision.global_agi_validated is False
+    assert unbound_decision.metadata["est001_established"] is False
+    assert unbound_decision.metadata["est001_ev14_manifest_bound"] is False
+    assert EV14_MANIFEST_RECEIPT_DIGEST_MISMATCH in unbound_decision.reasons
+
+    # 10. Caminho completo válido com defaults estritos -> VERIFIED_IN_PROTOCOL_SCOPE (global_agi_validated=False)
+    ok_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert ok_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert ok_decision.protocol_assurance_passed is True
+    assert ok_decision.global_agi_validated is False
+    assert ok_decision.metadata["est001_established"] is True
+    assert ok_decision.metadata["est001_ev14_verified"] is True
+    assert ok_decision.metadata["est001_ev14_manifest_bound"] is True
+    assert ok_decision.metadata["est001_ev14_manifest_digest"] == valid_ev14_receipt.sha256_digest
+    assert ok_decision.metadata["est001_ev14_receipt_digest"] == valid_ev14_receipt.sha256_digest
+    assert ok_decision.metadata["est001_metrics_readiness_eligible"] is True
+
+
+def test_blind_replication_cli_and_package_reject_duplicate_keys_nfc_and_nan_f01(
+    tmp_path,
+) -> None:
+    """Consumidor F0.1 fail-closed: blind_replication_cli e (de)serialização de BlindReplicationPackage rejeitam chaves duplicadas, colisões NFC/NFD e NaN/Infinity via strict_json_loads."""
+    import importlib.util
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import (
+        BlindReplicationPackage,
+        build_blind_replication_package,
+        deserialize_blind_replication_package,
+        serialize_blind_replication_package,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_f01_strict", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # 1. blind_replication_cli._load_json_object e CLI rejeitam chaves duplicadas, colisões NFC/NFD e NaN/Infinity
+    for label, raw_json, expected_reason, expected_jcs_marker in (
+        ("dup", '{"ood_score": 0.9, "ood_score": 0.1}', "duplicate_json_key", "jcs_duplicate_key"),
+        (
+            "nfc",
+            '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+            "nfc_colliding_json_key",
+            "jcs_nfc_key_collision",
+        ),
+    ):
+        bad_file = Path(tmp_path) / f"cli_{label}.json"
+        bad_file.write_text(raw_json, encoding="utf-8")
+
+        with pytest.raises(AssurancePreconditionError) as exc_cli:
+            cli_mod._load_json_object(bad_file, label="input_spec")
+        assert exc_cli.value.reason == expected_reason
+        assert expected_jcs_marker in str(exc_cli.value)
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(cli_path),
+                "export",
+                "--demo-fixture",
+                "--input-spec",
+                str(bad_file),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode != 0
+        out = json.loads(proc.stdout)
+        assert out["exported"] is False
+        assert out["global_agi_validated"] is False
+        assert out["reason"] == expected_reason
+
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        nf_cli_file = Path(tmp_path) / f"nf_cli_{idx}.json"
+        nf_cli_file.write_text(f'{{"ood_score": {token}}}', encoding="utf-8")
+        with pytest.raises(AssurancePreconditionError) as exc_cli_nf:
+            cli_mod._load_json_object(nf_cli_file, label="reference_metrics")
+        assert exc_cli_nf.value.reason == "non_finite_json_constant"
+
+    # 2. deserialize_blind_replication_package: chaves duplicadas, colisão NFC/NFD e NaN/Infinity
+    fx = _make_full_f1_to_f5_fixture()
+    valid_pkg = build_blind_replication_package(
+        manifest=fx["manifest"],
+        battery_verdict=fx["f2_verdict"],
+        roster=fx["roster"],
+        internal_key_registry=fx["internal_registry"],
+        bundle_digest=fx["bundle"].bundle_digest,
+        internal_organizations=("Arkhe Internal Research",),
+        created_at=NOW - 10,
+    )
+    valid_pkg_text = serialize_blind_replication_package(valid_pkg).decode("utf-8").lstrip()
+    assert valid_pkg_text.startswith("{")
+    dup_pkg_text = f'{{"package_version": "{valid_pkg.package_version}", ' + valid_pkg_text[1:]
+    with pytest.raises(AssurancePreconditionError) as exc_pkg_dup:
+        deserialize_blind_replication_package(dup_pkg_text)
+    assert exc_pkg_dup.value.reason == "duplicate_json_key"
+    assert "jcs_duplicate_key" in str(exc_pkg_dup.value)
+
+    with pytest.raises(AssurancePreconditionError) as exc_pkg_nfc:
+        deserialize_blind_replication_package('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+    assert exc_pkg_nfc.value.reason == "nfc_colliding_json_key"
+    assert "jcs_nfc_key_collision" in str(exc_pkg_nfc.value)
+
+    for token in ("NaN", "Infinity", "-Infinity"):
+        with pytest.raises(AssurancePreconditionError) as exc_pkg_nf:
+            deserialize_blind_replication_package(f'{{"extra": {token}}}')
+        assert exc_pkg_nf.value.reason == "non_finite_json_constant"
+
+    # 3. serialize_blind_replication_package: allow_nan=False fail-closed
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+
+        class _NonFiniteBlindReplicationPackage(BlindReplicationPackage):
+            def to_canonical_dict(self, _bad: float = bad_float) -> dict[str, object]:
+                payload = super().to_canonical_dict()
+                payload["reference_metrics"] = {"score": _bad}
+                return payload
+
+        bad_pkg = _NonFiniteBlindReplicationPackage(**valid_pkg.__dict__)
+        with pytest.raises(AssurancePreconditionError) as exc_ser:
+            serialize_blind_replication_package(bad_pkg)
+        assert exc_ser.value.reason == "non_finite_json_constant"
+
+
+def test_blind_replication_closed_schema_package_attestation_and_registry_f02(
+    tmp_path,
+) -> None:
+    """Consumidor F0.2 fail-closed: rejeita chaves desconhecidas em BlindReplicationPackage, BlindReplicationAttestation (raiz/evaluator) e key_registry."""
+    import importlib.util
+    import json
+    from dataclasses import fields
+    from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import (
+        _BLIND_REPLICATION_ATTESTATION_ALLOWED_FIELDS,
+        _BLIND_REPLICATION_PACKAGE_ALLOWED_FIELDS,
+        _EXTERNAL_EVALUATOR_IDENTITY_ALLOWED_FIELDS,
+        BlindReplicationAttestation,
+        BlindReplicationPackage,
+        ExternalEvaluatorIdentity,
+        build_blind_replication_package,
+        deserialize_blind_replication_attestation,
+        deserialize_blind_replication_package,
+        serialize_blind_replication_attestation,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_f02_closed", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # Alinhamento 1:1 das constantes *_ALLOWED_FIELDS com os dataclasses
+    assert _BLIND_REPLICATION_PACKAGE_ALLOWED_FIELDS == frozenset(
+        f.name for f in fields(BlindReplicationPackage)
+    )
+    assert _BLIND_REPLICATION_ATTESTATION_ALLOWED_FIELDS == frozenset(
+        f.name for f in fields(BlindReplicationAttestation)
+    )
+    assert _EXTERNAL_EVALUATOR_IDENTITY_ALLOWED_FIELDS == frozenset(
+        f.name for f in fields(ExternalEvaluatorIdentity)
+    )
+    assert cli_mod._KEY_REGISTRY_ALLOWED_FIELDS == frozenset({"trusted_pubkeys", "revoked_pubkeys"})
+
+    # 1. BlindReplicationPackage.from_dict e deserialize_blind_replication_package rejeitam chave extra
+    fx = _make_full_f1_to_f5_fixture()
+    valid_pkg = build_blind_replication_package(
+        manifest=fx["manifest"],
+        battery_verdict=fx["f2_verdict"],
+        roster=fx["roster"],
+        internal_key_registry=fx["internal_registry"],
+        bundle_digest=fx["bundle"].bundle_digest,
+        internal_organizations=("Arkhe Internal Research",),
+        created_at=NOW - 10,
+    )
+    pkg_dict = valid_pkg.to_canonical_dict()
+    assert BlindReplicationPackage.from_dict(pkg_dict) == valid_pkg
+
+    pkg_with_extra = {**pkg_dict, "unknown_pkg_field": "tamper"}
+    with pytest.raises(AssurancePreconditionError) as exc_pkg:
+        BlindReplicationPackage.from_dict(pkg_with_extra)
+    assert exc_pkg.value.reason == "unknown_field"
+    assert "unknown_pkg_field" in str(exc_pkg.value)
+
+    with pytest.raises(AssurancePreconditionError) as exc_pkg_json:
+        deserialize_blind_replication_package(json.dumps(pkg_with_extra))
+    assert exc_pkg_json.value.reason == "unknown_field"
+    assert "unknown_pkg_field" in str(exc_pkg_json.value)
+
+    # 2. deserialize_blind_replication_attestation rejeita chave extra na raiz e em evaluator
+    ext_priv, ext_pub = generate_evaluator_keypair()
+    ext_evaluator = ExternalEvaluatorIdentity(
+        evaluator_id="external-f02-auditor-01",
+        organization="Instituto Externo F02",
+        credential_id="ext-cred-f02-01",
+        process_id="ext-proc-f02-01",
+        pubkey_hex=ext_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    att = sign_blind_replication_attestation(
+        replication_id="rep-f02-closed-schema-001",
+        evaluator=ext_evaluator,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=fx["bundle"].bundle_digest,
+        replicated_artifact_digest=valid_pkg.manifest_digest,
+        replicated_dependency_root_digest=valid_pkg.dependency_root_digest,
+        environment_digest=_hex64("9"),
+        replicated_metrics={"ood_score": 0.84, "ece": 0.03},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 10,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=ext_priv,
+    )
+    att_dict = serialize_blind_replication_attestation(att)
+    assert deserialize_blind_replication_attestation(att_dict) == att
+
+    att_with_root_extra = {**att_dict, "unknown_att_field": 123}
+    with pytest.raises(AssurancePreconditionError) as exc_att_root:
+        deserialize_blind_replication_attestation(att_with_root_extra)
+    assert exc_att_root.value.reason == "unknown_field"
+    assert "unknown_att_field" in str(exc_att_root.value)
+
+    att_with_eval_extra = {
+        **att_dict,
+        "evaluator": {**att_dict["evaluator"], "unknown_eval_field": "tamper"},
+    }
+    with pytest.raises(AssurancePreconditionError) as exc_att_eval:
+        deserialize_blind_replication_attestation(att_with_eval_extra)
+    assert exc_att_eval.value.reason == "unknown_field"
+    assert "unknown_eval_field" in str(exc_att_eval.value)
+
+    # 3. blind_replication_cli._load_key_registry rejeita chave extra fail-closed
+    bad_registry_path = Path(tmp_path) / "key_registry_unknown.json"
+    bad_registry_path.write_text(
+        json.dumps(
+            {
+                "trusted_pubkeys": [ext_pub],
+                "revoked_pubkeys": [],
+                "unknown_reg_field": "tamper",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(AssurancePreconditionError) as exc_reg:
+        cli_mod._load_key_registry(
+            registry_path=bad_registry_path,
+            inline_pubkeys=(),
+            label="external_key_registry",
+        )
+    assert exc_reg.value.reason == "unknown_field"
+    assert "unknown_reg_field" in str(exc_reg.value)
+
+    # Controle positivo: key_registry fechado é aceito
+    good_registry_path = Path(tmp_path) / "key_registry_valid.json"
+    good_registry_path.write_text(
+        json.dumps({"trusted_pubkeys": [ext_pub], "revoked_pubkeys": []}),
+        encoding="utf-8",
+    )
+    loaded_reg = cli_mod._load_key_registry(
+        registry_path=good_registry_path,
+        inline_pubkeys=(),
+        label="external_key_registry",
+    )
+    assert loaded_reg is not None
+    assert ext_pub in loaded_reg.trusted_pubkeys
+
+
+def test_blind_replication_attestation_rejects_non_string_primitives_f02() -> None:
+    """Consumidor F0.2 fail-closed: rejeita primitivos não-string em deserialize_blind_replication_attestation()."""
+    from arkhe_runtime.independent_assurance import (
+        ExternalEvaluatorIdentity,
+        build_blind_replication_package,
+        deserialize_blind_replication_attestation,
+        serialize_blind_replication_attestation,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    valid_pkg = build_blind_replication_package(
+        manifest=fx["manifest"],
+        battery_verdict=fx["f2_verdict"],
+        roster=fx["roster"],
+        internal_key_registry=fx["internal_registry"],
+        bundle_digest=fx["bundle"].bundle_digest,
+        internal_organizations=("Arkhe Internal Research",),
+        created_at=NOW - 10,
+    )
+    ext_priv, ext_pub = generate_evaluator_keypair()
+    ext_evaluator = ExternalEvaluatorIdentity(
+        evaluator_id="external-f02-strict-str-01",
+        organization="Instituto Externo F02",
+        credential_id="ext-cred-f02-strict-01",
+        process_id="ext-proc-f02-strict-01",
+        pubkey_hex=ext_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    att = sign_blind_replication_attestation(
+        replication_id="rep-f02-strict-str-001",
+        evaluator=ext_evaluator,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=fx["bundle"].bundle_digest,
+        replicated_artifact_digest=valid_pkg.manifest_digest,
+        replicated_dependency_root_digest=valid_pkg.dependency_root_digest,
+        environment_digest=_hex64("8"),
+        replicated_metrics={"ood_score": 0.85, "ece": 0.02},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 10,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=ext_priv,
+    )
+    valid_dict = serialize_blind_replication_attestation(att)
+    # Controle positivo: payload válido permanece aceito sem alteração
+    assert deserialize_blind_replication_attestation(valid_dict) == att
+
+    # Campos em `evaluator` com tipos primitivos JSON não-string devem falhar fechado
+    for eval_field, bad_value in (
+        ("evaluator_id", 12345),
+        ("organization", ["org"]),
+        ("credential_id", 999),
+        ("role", 1),
+    ):
+        tampered = {
+            **valid_dict,
+            "evaluator": {**valid_dict["evaluator"], eval_field: bad_value},
+        }
+        with pytest.raises(AssurancePreconditionError):
+            deserialize_blind_replication_attestation(tampered)
+
+    # Campos na raiz com tipos primitivos JSON não-string devem falhar fechado
+    for root_field, bad_value in (
+        ("replication_mode", 1),
+        ("replicated_verdict", 1),
+        ("signature_hex", 123),
+    ):
+        tampered = {**valid_dict, root_field: bad_value}
+        with pytest.raises(AssurancePreconditionError):
+            deserialize_blind_replication_attestation(tampered)
+
+
+def test_blind_replication_cli_export_input_spec_rejects_unknown_fields_and_coercions(
+    tmp_path,
+    capsys,
+) -> None:
+    """Consumidor F0.2 fail-closed (D5/G2): export --input-spec rejeita campos desconhecidos, coerções de primitivos e descarte COI-0."""
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import build_blind_replication_package
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_f02_export", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    fx = _make_full_f1_to_f5_fixture()
+    valid_pkg = build_blind_replication_package(
+        manifest=fx["manifest"],
+        battery_verdict=fx["f2_verdict"],
+        roster=fx["roster"],
+        internal_key_registry=fx["internal_registry"],
+        bundle_digest=fx["bundle"].bundle_digest,
+        internal_organizations=("Arkhe Internal Research",),
+        created_at=NOW - 10,
+    )
+    base_spec = valid_pkg.canonical_payload()
+    assert frozenset(base_spec.keys()) == cli_mod._INPUT_SPEC_ALLOWED_FIELDS
+
+    # Controle positivo: spec canônico válido é exportado preservando global_agi_validated=False
+    valid_spec_path = Path(tmp_path) / "valid_spec.json"
+    valid_spec_path.write_text(json.dumps(base_spec, sort_keys=True), encoding="utf-8")
+    out_pkg_path = Path(tmp_path) / "valid_pkg.json"
+    rc_ok = cli_mod.main(
+        ["export", "--input-spec", str(valid_spec_path), "--output", str(out_pkg_path)]
+    )
+    assert rc_ok == 0
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert ok_payload["exported"] is True
+    assert ok_payload["global_agi_validated"] is False
+    assert ok_payload["package_digest"] == valid_pkg.package_digest
+
+    parser = cli_mod.build_parser()
+    invalid_cases = (
+        ("unknown_field", {**base_spec, "unknown_shadow_field": "tamper"}, "unknown_field"),
+        (
+            "int_experiment_id",
+            {**base_spec, "experiment_id": 99999},
+            "invalid_input_spec_experiment_id",
+        ),
+        ("list_dataset_id", {**base_spec, "dataset_id": ["x"]}, "invalid_input_spec_dataset_id"),
+        (
+            "scalar_internal_orgs",
+            {**base_spec, "internal_organizations": "Arkhe Internal Research"},
+            "invalid_input_spec_internal_organizations",
+        ),
+        (
+            "non_str_internal_actor_elem",
+            {**base_spec, "internal_actor_ids": [12345]},
+            "invalid_input_spec_internal_actor_ids",
+        ),
+        ("bool_created_at", {**base_spec, "created_at": True}, "invalid_input_spec_created_at"),
+        (
+            "str_created_at",
+            {**base_spec, "created_at": "not-an-int"},
+            "invalid_input_spec_created_at",
+        ),
+        ("neg_created_at", {**base_spec, "created_at": -5}, "invalid_input_spec_created_at"),
+    )
+
+    for case_name, tampered_spec, expected_reason in invalid_cases:
+        bad_spec_path = Path(tmp_path) / f"bad_spec_{case_name}.json"
+        bad_spec_path.write_text(json.dumps(tampered_spec, sort_keys=True), encoding="utf-8")
+
+        args = parser.parse_args(["export", "--input-spec", str(bad_spec_path)])
+        with pytest.raises(AssurancePreconditionError) as exc_info:
+            cli_mod.export_package_from_args(args)
+        assert exc_info.value.reason == expected_reason
+
+        rc = cli_mod.main(["export", "--input-spec", str(bad_spec_path)])
+        assert rc == 1
+        err_out = json.loads(capsys.readouterr().out)
+        assert err_out["exported"] is False
+        assert err_out["global_agi_validated"] is False
+        assert err_out["reason"] == expected_reason
+
+
+def test_blind_replication_cli_load_key_registry_rejects_non_string_and_invalid_hex_fail_closed(
+    tmp_path,
+    capsys,
+) -> None:
+    """Consumidor F0.2 fail-closed (D5/G2): _load_key_registry rejeita não-strings e hex inválido sem crash em verify e verify-patchwork-level4."""
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_f02_registry", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # Exporta pacote patchwork válido para testar verify e verify-patchwork-level4 ponta a ponta
+    pkg_path = Path(tmp_path) / "patchwork_pkg.json"
+    rc_exp = cli_mod.main(["export", "--demo-fixture", "--output", str(pkg_path)])
+    assert rc_exp == 0
+    capsys.readouterr()
+
+    bad_registry_cases = (
+        (
+            "non_str_trusted",
+            {"trusted_pubkeys": [12345], "revoked_pubkeys": []},
+            "invalid_external_registry_trusted_pubkeys",
+        ),
+        (
+            "non_str_revoked",
+            {"trusted_pubkeys": [], "revoked_pubkeys": [True]},
+            "invalid_external_registry_revoked_pubkeys",
+        ),
+        (
+            "invalid_hex_trusted",
+            {"trusted_pubkeys": ["not-valid-hex"], "revoked_pubkeys": []},
+            "invalid_evaluator_pubkey",
+        ),
+    )
+
+    for case_name, reg_payload, expected_reason in bad_registry_cases:
+        reg_path = Path(tmp_path) / f"bad_reg_{case_name}.json"
+        reg_path.write_text(json.dumps(reg_payload, sort_keys=True), encoding="utf-8")
+
+        # 1. Falha fechada direta em _load_key_registry()
+        with pytest.raises(AssurancePreconditionError) as exc_reg:
+            cli_mod._load_key_registry(
+                registry_path=reg_path,
+                inline_pubkeys=(),
+                label="external_registry",
+            )
+        assert exc_reg.value.reason == expected_reason
+
+        # 2. cli.main(["verify", ...]) retorna rc=1 com JSON estruturado (sem crash não tratado)
+        rc_verify = cli_mod.main(
+            [
+                "verify",
+                "--package",
+                str(pkg_path),
+                "--external-registry",
+                str(reg_path),
+                "--now",
+                str(NOW),
+            ]
+        )
+        assert rc_verify == 1
+        verify_out = json.loads(capsys.readouterr().out)
+        assert verify_out["passed"] is False
+        assert verify_out["global_agi_validated"] is False
+        assert expected_reason in verify_out["reasons"]
+
+        # 3. cli.main(["verify-patchwork-level4", ...]) retorna rc=1 com JSON estruturado (sem crash não tratado)
+        rc_l4 = cli_mod.main(
+            [
+                "verify-patchwork-level4",
+                "--package",
+                str(pkg_path),
+                "--external-registry",
+                str(reg_path),
+                "--now",
+                str(NOW),
+            ]
+        )
+        assert rc_l4 == 1
+        l4_out = json.loads(capsys.readouterr().out)
+        assert l4_out["passed"] is False
+        assert l4_out["global_agi_validated"] is False
+        assert expected_reason in l4_out["reasons"]
+
+
+def test_model_passport_rejects_disguised_and_empty_hybrid():
+    """Teste consumidor ARCH-G1: rejeita híbrido disfarçado, HYBRID_EXPLICIT_STATE vazio e OUT_OF_CLASS no ModelPassport."""
+    import copy
+
+    from arkhe_runtime.arch_expressivity_contract import (
+        REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
+        REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+        REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS,
+        ArchExpressivityContractError,
+        ArchExpressivityDeclaration,
+        ExpressivityClass,
+        validate_arch_expressivity_declaration,
+        validate_expressivity_fields_for_promotion,
+    )
+    from arkhe_runtime.model_artifact_manifest import (
+        MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
+        MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        MODEL_PASSPORT_SCHEMA_VERSION,
+        ModelAssuranceStage,
+        ModelPassportValidationError,
+        PassportKind,
+        compute_model_passport_digest,
+        parse_model_passport_dict,
+        validate_model_passport,
+    )
+
+    def _base_passport_payload() -> dict[str, object]:
+        return {
+            "schema_version": MODEL_PASSPORT_SCHEMA_VERSION,
+            "passport_id": "passport-arkhe-arch-g1-seed-001",
+            "passport_kind": PassportKind.SEED.value,
+            "epistemic_state": "EMPIRICALLY_TESTED",
+            "lifecycle_stage": ModelAssuranceStage.MODEL_VALIDATED.value,
+            "identity": {
+                "model_id": "arkhe-seed-arch-g1-v1.0.0",
+                "model_version": "v1.0.0",
+                "scale_tier": "1B",
+                "architecture_family": "dense_transformer",
+                "parent_ids": [],
+                "is_open_weight": False,
+                "allowed_interface": "GATED_EXECUTION",
+                "expressivity_class": "TC0",
+            },
+            "weights": {
+                "weights_sha256": _hex64("1"),
+                "format": "arkhe_weights_v1",
+                "total_params": 1_000_000_000,
+                "active_params": 1_000_000_000,
+                "d_model": 2048,
+                "n_layers": 24,
+                "n_heads": 16,
+                "n_kv_heads": 4,
+                "ffn_hidden_dim": 5632,
+                "max_seq_len": 4096,
+                "qat_profile_digest": _hex64("2"),
+                "hf_commit_sha": "a" * 40,
+            },
+            "tokenizer": {
+                "tokenizer_digest": _hex64("3"),
+                "vocab_size": 65_536,
+                "pt_br_fertility": 1.32,
+                "code_fertility": 1.15,
+                "single_digit_split_rate": 1.0,
+                "fertility_report_digest": _hex64("4"),
+            },
+            "training": {
+                "f1_experiment_hash": _hex64("5"),
+                "dataset_manifest_blake3": _hex64("6"),
+                "shard_report_digest": _hex64("7"),
+                "training_data_provenance_digest": _hex64("8"),
+                "versioned_data_card_digest": _hex64("9"),
+                "arch_contract_digest": _hex64("a"),
+                "mup_coordinate_digest": _hex64("b"),
+                "isoflop_forecast_id": "isoflop-fc-passport-arch-g1-001",
+                "generalization_hypothesis_digest": _hex64("c"),
+                "generalization_gate_passed": True,
+                "eval_contamination_rate_pct": 0.0,
+                "seed": 2026,
+                "tokens_seen": 100_000_000,
+            },
+            "transfers": [],
+            "evaluation": {
+                "f2_independent_eval_digest": _hex64("d"),
+                "assurance_status": AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE.value,
+                "vector_v": {
+                    "C": 0.80,
+                    "R": 0.96,
+                    "G": 0.82,
+                    "T": 0.78,
+                    "E": 0.85,
+                    "S": 0.99,
+                    "P": 1.0,
+                },
+                "external_replication_count": 1,
+                "global_agi_validated": False,
+            },
+            "safety": {
+                "safety_approved": True,
+                "safety_suite_digest": _hex64("e"),
+                "containment_policy_digest": _hex64("f"),
+                "known_limitations": [
+                    "out_of_class_permutation_composition_without_external_state"
+                ],
+            },
+            "provenance": {
+                "manifest_schema_version": MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
+                "manifest_digest": _hex64("1"),
+                "harness_digest_sha256": _hex64("2"),
+                "promotion_decision_digest": None,
+                "signer_id": "arkhe-foundry-signer-01",
+                "signer_pubkey_hex": _hex64("3"),
+                "signature_algorithm": MODEL_ARTIFACT_SIGNATURE_ALGORITHM,
+                "signature_hex": _hex64("4") * 2,
+                "signed_at_unix": 1_760_000_000,
+            },
+        }
+
+    # 1. Compatibilidade retroativa: JSON legado sem os 4 campos híbridos é aceito com defaults fail-closed
+    legacy_passport = parse_model_passport_dict(_base_passport_payload())
+    assert legacy_passport.identity.uses_external_tools is False
+    assert legacy_passport.identity.uses_external_memory is False
+    assert legacy_passport.identity.uses_explicit_state_scratchpad is False
+    assert legacy_passport.identity.external_capabilities == ()
+
+    # 2. Híbrido disfarçado como classe pura (flags, external_capabilities e architecture_family) -> bloqueado fail-closed
+    disguised_cases = (
+        {"expressivity_class": "TC0", "uses_external_tools": True},
+        {"expressivity_class": "TC0", "uses_external_memory": True},
+        {"expressivity_class": "NC1", "uses_explicit_state_scratchpad": True},
+        {"expressivity_class": "TC0", "external_capabilities": ["python_repl"]},
+        {"expressivity_class": "TC0", "architecture_family": "hybrid_tool_transformer"},
+    )
+    for overrides in disguised_cases:
+        payload = copy.deepcopy(_base_passport_payload())
+        payload["identity"].update(overrides)  # type: ignore[union-attr]
+        with pytest.raises(ModelPassportValidationError) as exc_disguised:
+            parse_model_passport_dict(payload)
+        assert exc_disguised.value.reason == REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS
+
+    # 3. HYBRID_EXPLICIT_STATE vazio (sem ferramentas, memória, scratchpad, capacidades nem família híbrida) -> bloqueado fail-closed
+    empty_hybrid_payload = copy.deepcopy(_base_passport_payload())
+    empty_hybrid_payload["identity"]["expressivity_class"] = (  # type: ignore[index]
+        ExpressivityClass.HYBRID_EXPLICIT_STATE.value
+    )
+    with pytest.raises(ModelPassportValidationError) as exc_empty_passport:
+        parse_model_passport_dict(empty_hybrid_payload)
+    assert exc_empty_passport.value.reason == REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS
+
+    # Regra simétrica também enforçada diretamente no contrato ARCH-G1 e na validação de promoção
+    with pytest.raises(ArchExpressivityContractError) as exc_empty_decl:
+        validate_arch_expressivity_declaration(
+            ArchExpressivityDeclaration(
+                expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+                architecture_family="dense_transformer",
+            )
+        )
+    assert exc_empty_decl.value.reason == REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS
+
+    promo_reasons = validate_expressivity_fields_for_promotion(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="dense_transformer",
+    )
+    assert REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS in promo_reasons
+
+    # 4. OUT_OF_CLASS no ModelPassport -> bloqueado fail-closed
+    out_of_class_payload = copy.deepcopy(_base_passport_payload())
+    out_of_class_payload["identity"]["expressivity_class"] = ExpressivityClass.OUT_OF_CLASS.value  # type: ignore[index]
+    with pytest.raises(ModelPassportValidationError) as exc_ooc:
+        parse_model_passport_dict(out_of_class_payload)
+    assert exc_ooc.value.reason == REASON_ARCH_G1_OUT_OF_CLASS_REJECTED
+
+    # 5. Controle positivo: HYBRID_EXPLICIT_STATE com sinais explícitos é aceito e reflete no digest canônico
+    valid_hybrid_payload = copy.deepcopy(_base_passport_payload())
+    valid_hybrid_payload["identity"].update(  # type: ignore[union-attr]
+        {
+            "expressivity_class": ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+            "uses_external_tools": True,
+            "uses_external_memory": False,
+            "uses_explicit_state_scratchpad": True,
+            "external_capabilities": ["python_repl", "wormgraph_memory"],
+        }
+    )
+    valid_hybrid_passport = validate_model_passport(parse_model_passport_dict(valid_hybrid_payload))
+    assert valid_hybrid_passport.identity.uses_external_tools is True
+    assert valid_hybrid_passport.identity.uses_explicit_state_scratchpad is True
+    assert valid_hybrid_passport.identity.external_capabilities == (
+        "python_repl",
+        "wormgraph_memory",
+    )
+
+    mutated_caps_payload = copy.deepcopy(valid_hybrid_payload)
+    mutated_caps_payload["identity"]["external_capabilities"] = ["python_repl"]  # type: ignore[index]
+    mutated_hybrid_passport = parse_model_passport_dict(mutated_caps_payload)
+    assert compute_model_passport_digest(valid_hybrid_passport) != compute_model_passport_digest(
+        mutated_hybrid_passport
+    )
+
+
+def test_patchwork_assurance_local_isfinite_guard_rejects_ieee754_overflow(tmp_path) -> None:
+    """Consumidor F0.1 fail-closed: _load_seed_metrics_file() e _load_strict_assurance_json() rejeitam overflow IEEE-754 (1e309/-1e309)."""
+    import importlib.util
+    from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import (
+        _NON_FINITE_JSON_ERROR_REASON,
+        _load_strict_assurance_json,
+        deserialize_blind_replication_package,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_isfinite", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # Controle positivo: valores finitos permanecem aceitos em ambos os consumidores.
+    valid_flat_path = Path(tmp_path) / "valid_flat_metrics.json"
+    valid_flat_path.write_text('{"ood_score": 0.92, "latency_ms": 12.5}', encoding="utf-8")
+    assert cli_mod._load_seed_metrics_file(valid_flat_path, label="reference_metrics") == {
+        "default": {"ood_score": 0.92, "latency_ms": 12.5}
+    }
+    valid_nested_path = Path(tmp_path) / "valid_nested_metrics.json"
+    valid_nested_path.write_text('{"seed_1": {"ood_score": 0.88}}', encoding="utf-8")
+    assert cli_mod._load_seed_metrics_file(valid_nested_path, label="replicated_metrics") == {
+        "seed_1": {"ood_score": 0.88}
+    }
+    assert _load_strict_assurance_json(
+        '{"score": 0.95, "nested": [1.0, {"delta": -0.25}]}',
+        error_reason="invalid_blind_replication_package_json",
+    ) == {"score": 0.95, "nested": [1.0, {"delta": -0.25}]}
+
+    # 1. blind_replication_cli._load_seed_metrics_file(): formato plano e por seed com 1e309 / -1e309
+    for idx, token in enumerate(("1e309", "-1e309")):
+        flat_overflow = Path(tmp_path) / f"flat_overflow_{idx}.json"
+        flat_overflow.write_text(f'{{"ood_score": {token}}}', encoding="utf-8")
+        with pytest.raises(AssurancePreconditionError) as exc_flat:
+            cli_mod._load_seed_metrics_file(flat_overflow, label="reference_metrics")
+        assert exc_flat.value.reason == cli_mod._NON_FINITE_METRIC_ERROR_REASON
+
+        nested_overflow = Path(tmp_path) / f"nested_overflow_{idx}.json"
+        nested_overflow.write_text(f'{{"seed_1": {{"ood_score": {token}}}}}', encoding="utf-8")
+        with pytest.raises(AssurancePreconditionError) as exc_nested:
+            cli_mod._load_seed_metrics_file(nested_overflow, label="replicated_metrics")
+        assert exc_nested.value.reason == cli_mod._NON_FINITE_METRIC_ERROR_REASON
+
+    # 2. independent_assurance._load_strict_assurance_json() e consumidor deserialize_blind_replication_package()
+    for token in ("1e309", "-1e309"):
+        for raw_payload in (
+            token,
+            f'{{"metric": {token}}}',
+            f'{{"nested": [{{"items": [{token}]}}]}}',
+        ):
+            with pytest.raises(AssurancePreconditionError) as exc_assurance:
+                _load_strict_assurance_json(
+                    raw_payload,
+                    error_reason="invalid_blind_replication_package_json",
+                )
+            assert exc_assurance.value.reason == _NON_FINITE_JSON_ERROR_REASON
+
+        with pytest.raises(AssurancePreconditionError) as exc_pkg:
+            deserialize_blind_replication_package(f'{{"reference_metrics": {{"score": {token}}}}}')
+        assert exc_pkg.value.reason == _NON_FINITE_JSON_ERROR_REASON
+
+
+def test_arch_g1_rejects_empty_hybrid_explicit_state_and_passport_disguise() -> None:
+    """Teste consumidor ARCH-G1 (Guardrail #1): rejeita HYBRID_EXPLICIT_STATE vazio e disfarce/OUT_OF_CLASS no ModelPassport."""
+    import copy
+
+    from arkhe_runtime.arch_expressivity_contract import (
+        REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
+        REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+        REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS,
+        ExpressivityClass,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        MODEL_PASSPORT_SCHEMA_VERSION,
+        ModelAssuranceStage,
+        ModelPassportValidationError,
+        PassportKind,
+        parse_model_passport_dict,
+        validate_model_passport,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-arch-g1-empty-hybrid",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-arch-g1-empty-hybrid-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-arch-g1-empty-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.41,
+        confidence_interval=(1.34, 1.48),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    # 1. PretrainingPromotionGate.evaluate() deve rejeitar HYBRID_EXPLICIT_STATE sem sinais externos
+    empty_hybrid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=fx["manifest"].artifact_digest(),
+        isoflop_forecast_id=f4_forecast.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.82, "retention_score": 0.98, "ece": 0.04},
+        f6_decision_digest=f6_decision.decision_digest,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="dense_transformer",
+        uses_external_tools=False,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=(),
+        global_agi_validated=False,
+    )
+    dec_empty_hybrid = gate.evaluate(
+        empty_hybrid_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        now=NOW,
+    )
+    assert dec_empty_hybrid.eligible is False
+    assert dec_empty_hybrid.status is AssuranceGateStatus.FAILED
+    assert REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS in dec_empty_hybrid.reasons
+
+    # 2. validate_model_passport() deve rejeitar disfarce (ssm_melhorado, rag_tool_agent), OUT_OF_CLASS e HYBRID vazio
+    base_passport_dict = {
+        "schema_version": MODEL_PASSPORT_SCHEMA_VERSION,
+        "passport_id": "passport-arkhe-arch-g1-v1.0.0",
+        "passport_kind": PassportKind.SEED.value,
+        "epistemic_state": "EMPIRICALLY_TESTED",
+        "lifecycle_stage": ModelAssuranceStage.MODEL_VALIDATED.value,
+        "identity": {
+            "model_id": "arkhe-seed-arch-g1",
+            "model_version": "v1.0.0",
+            "scale_tier": "1B",
+            "architecture_family": "dense_transformer",
+            "parent_ids": [],
+            "is_open_weight": False,
+            "allowed_interface": "GATED_EXECUTION",
+            "expressivity_class": "TC0",
+        },
+        "weights": {
+            "weights_sha256": weights_sha256,
+            "format": "arkhe_weights_v1",
+            "total_params": 1_000_000_000,
+            "active_params": 1_000_000_000,
+            "d_model": 2048,
+            "n_layers": 24,
+            "n_heads": 16,
+            "n_kv_heads": 8,
+            "ffn_hidden_dim": 5504,
+            "max_seq_len": 4096,
+            "qat_profile_digest": _hex64("2"),
+            "hf_commit_sha": "a" * 40,
+        },
+        "tokenizer": {
+            "tokenizer_digest": _hex64("3"),
+            "vocab_size": 65_536,
+            "pt_br_fertility": 1.38,
+            "code_fertility": 1.24,
+            "single_digit_split_rate": 1.0,
+            "fertility_report_digest": _hex64("4"),
+        },
+        "training": {
+            "f1_experiment_hash": fx["manifest"].artifact_digest(),
+            "dataset_manifest_blake3": _hex64("5"),
+            "shard_report_digest": _hex64("6"),
+            "training_data_provenance_digest": _hex64("8"),
+            "versioned_data_card_digest": _hex64("9"),
+            "arch_contract_digest": _hex64("a"),
+            "mup_coordinate_digest": _hex64("b"),
+            "isoflop_forecast_id": f4_forecast.forecast_id,
+            "generalization_hypothesis_digest": _hex64("c"),
+            "generalization_gate_passed": True,
+            "eval_contamination_rate_pct": 0.0,
+            "seed": 42,
+            "tokens_seen": 100_000_000,
+        },
+        "transfers": [],
+        "evaluation": {
+            "f2_independent_eval_digest": fx["f2_verdict"].measurement.digest(),
+            "assurance_status": AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE.value,
+            "vector_v": {
+                "C": 0.85,
+                "R": 0.96,
+                "G": 0.84,
+                "T": 0.80,
+                "E": 0.78,
+                "S": 0.99,
+                "P": 1.0,
+            },
+            "external_replication_count": 1,
+            "global_agi_validated": False,
+        },
+        "safety": {
+            "safety_approved": True,
+            "safety_suite_digest": _hex64("d"),
+            "containment_policy_digest": _hex64("e"),
+            "known_limitations": ["TC0 sem composicao de permutacao S5 sem estado externo"],
+        },
+        "provenance": {
+            "manifest_schema_version": "arkhe.w3.model-artifact-manifest.v1",
+            "manifest_digest": _hex64("f"),
+            "harness_digest_sha256": _hex64("1"),
+            "promotion_decision_digest": None,
+            "signer_id": "arkhe-foundry-signer-01",
+            "signer_pubkey_hex": "1" * 64,
+            "signature_algorithm": "Ed25519",
+            "signature_hex": "2" * 128,
+            "signed_at_unix": NOW,
+        },
+    }
+
+    valid_passport = parse_model_passport_dict(base_passport_dict)
+    assert validate_model_passport(valid_passport) == valid_passport
+
+    for bad_family, bad_class, expected_reason in (
+        ("ssm_melhorado", "TC0", REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS),
+        ("rag_tool_agent", "TC0", REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS),
+        ("dense_transformer", "OUT_OF_CLASS", REASON_ARCH_G1_OUT_OF_CLASS_REJECTED),
+        (
+            "dense_transformer",
+            "HYBRID_EXPLICIT_STATE",
+            REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS,
+        ),
+    ):
+        tampered_dict = copy.deepcopy(base_passport_dict)
+        tampered_dict["identity"]["architecture_family"] = bad_family
+        tampered_dict["identity"]["expressivity_class"] = bad_class
+        with pytest.raises(ModelPassportValidationError) as exc_passport:
+            parse_model_passport_dict(tampered_dict)
+        assert exc_passport.value.reason == expected_reason
+        assert expected_reason in exc_passport.value.reasons
+
+        tampered_obj = replace(
+            valid_passport,
+            identity=replace(
+                valid_passport.identity,
+                architecture_family=bad_family,
+                expressivity_class=bad_class,
+            ),
+        )
+        with pytest.raises(ModelPassportValidationError) as exc_direct:
+            validate_model_passport(tampered_obj)
+        assert exc_direct.value.reason == expected_reason
+
+        dec_gate_passport = gate.evaluate(
+            replace(
+                empty_hybrid_bundle,
+                expressivity_class=ExpressivityClass.TC0,
+            ),
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=fx["manifest"],
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            model_passport=tampered_obj,
+            now=NOW,
+        )
+        assert dec_gate_passport.eligible is False
+        assert expected_reason in dec_gate_passport.reasons
+
+    # 3. Controle positivo: HYBRID_EXPLICIT_STATE com família híbrida explícita é aceito no ModelPassport
+    valid_hybrid_passport = replace(
+        valid_passport,
+        identity=replace(
+            valid_passport.identity,
+            architecture_family="hybrid_tool_transformer",
+            expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+        ),
+    )
+    assert validate_model_passport(valid_hybrid_passport) == valid_hybrid_passport

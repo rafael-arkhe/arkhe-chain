@@ -2517,6 +2517,354 @@ async fn custody_anchor_batch_uses_single_unnest_insert_preserves_frontier_and_f
     );
 }
 
+struct CountingBatchPrepareSqlExecutor {
+    tenant_tx_calls: usize,
+    outbox_query_calls: usize,
+    anchor_query_calls: usize,
+    executed_sql: Vec<&'static str>,
+    requested_event_ids_by_tenant: std::collections::BTreeMap<String, Vec<String>>,
+    outbox_store: std::collections::HashMap<(String, String), (String, serde_json::Value)>,
+    anchor_store: std::collections::HashMap<
+        (String, String),
+        (serde_json::Value, serde_json::Value, Option<String>),
+    >,
+}
+
+impl CountingBatchPrepareSqlExecutor {
+    fn new() -> Self {
+        Self {
+            tenant_tx_calls: 0,
+            outbox_query_calls: 0,
+            anchor_query_calls: 0,
+            executed_sql: Vec::new(),
+            requested_event_ids_by_tenant: std::collections::BTreeMap::new(),
+            outbox_store: std::collections::HashMap::new(),
+            anchor_store: std::collections::HashMap::new(),
+        }
+    }
+
+    fn total_queries(&self) -> usize {
+        self.outbox_query_calls + self.anchor_query_calls
+    }
+
+    fn admit_event(&mut self, event: &VerifiedEvent) {
+        let payload = serde_json::to_value(event).unwrap();
+        self.outbox_store.insert(
+            (event.proof.tenant_id.clone(), event.event_id.clone()),
+            (event.proof.tenant_id.clone(), payload),
+        );
+    }
+
+    fn insert_anchor(
+        &mut self,
+        tenant_id: &str,
+        event_id: &str,
+        payload: serde_json::Value,
+        envelope: serde_json::Value,
+        policy_digest: Option<String>,
+    ) {
+        self.anchor_store.insert(
+            (tenant_id.to_owned(), event_id.to_owned()),
+            (payload, envelope, policy_digest),
+        );
+    }
+}
+
+#[async_trait]
+impl arkhe_ask::events::BatchPrepareSqlExecutor for CountingBatchPrepareSqlExecutor {
+    async fn fetch_tenant_prepare_batch(
+        &mut self,
+        tenant_id: &str,
+        outbox_sql: &'static str,
+        anchors_sql: Option<&'static str>,
+        event_ids: &[String],
+    ) -> Result<
+        (
+            Vec<arkhe_ask::events::OutboxBatchLookupRow>,
+            Vec<arkhe_ask::events::ProofAnchorBatchLookupRow>,
+        ),
+        String,
+    > {
+        self.tenant_tx_calls += 1;
+        self.outbox_query_calls += 1;
+        self.executed_sql.push(outbox_sql);
+        self.requested_event_ids_by_tenant
+            .insert(tenant_id.to_owned(), event_ids.to_vec());
+
+        let outbox_rows = event_ids
+            .iter()
+            .filter_map(|id| {
+                self.outbox_store
+                    .get(&(tenant_id.to_owned(), id.clone()))
+                    .map(|(row_tenant, payload)| (id.clone(), row_tenant.clone(), payload.clone()))
+            })
+            .collect();
+
+        let anchor_rows = if let Some(sql) = anchors_sql {
+            self.anchor_query_calls += 1;
+            self.executed_sql.push(sql);
+            event_ids
+                .iter()
+                .filter_map(|id| {
+                    self.anchor_store
+                        .get(&(tenant_id.to_owned(), id.clone()))
+                        .map(|(payload, envelope, policy)| {
+                            (
+                                id.clone(),
+                                payload.clone(),
+                                envelope.clone(),
+                                policy.clone(),
+                            )
+                        })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Ok((outbox_rows, anchor_rows))
+    }
+}
+
+#[tokio::test]
+async fn prepare_batch_uses_batched_any_lookup_per_tenant() {
+    use arkhe_ask::events::{
+        BatchCandidate, ConsumeRecordError, PoisonPillReason, SELECT_OUTBOX_BATCH_SQL,
+        SELECT_PROOF_ANCHORS_BATCH_SQL,
+    };
+
+    assert!(
+        SELECT_OUTBOX_BATCH_SQL.contains("WHERE event_id = ANY($1"),
+        "consulta de outbox deve usar filtro vetorizado ANY($1)"
+    );
+    assert!(
+        SELECT_PROOF_ANCHORS_BATCH_SQL.contains("WHERE event_id = ANY($1"),
+        "consulta de âncoras deve usar filtro vetorizado ANY($1)"
+    );
+
+    let make_event = |tenant: &str, idx: u64| {
+        VerifiedEvent::new(CitationProof {
+            tenant_id: tenant.into(),
+            evidence_ids: vec![format!("ev-{tenant}-{idx}")],
+            record_digest: Digest32::blake3(
+                b"prepare-batch-any-lookup",
+                format!("{tenant}:{idx}").as_bytes(),
+            ),
+        })
+    };
+
+    // 1) Lote vazio: 0 transações e 0 queries SQL.
+    let mut empty_exec = CountingBatchPrepareSqlExecutor::new();
+    let empty_res =
+        PgProofJournal::prepare_batch_candidates_with_executor(&mut empty_exec, Vec::new(), None)
+            .await
+            .expect("lote vazio deve retornar sem erro");
+    assert!(empty_res.is_empty());
+    assert_eq!(empty_exec.tenant_tx_calls, 0);
+    assert_eq!(empty_exec.total_queries(), 0);
+
+    // 2) Modo simples: 7 registros (6 distintos + 1 duplicado) intercalados em 2 tenants únicos.
+    // Deve abrir exatamente 1 transação por tenant (2 total) e executar 1 query ANY($1) por tenant (<= 2).
+    let t1_e0 = make_event("tenant-alpha", 0);
+    let t2_e0 = make_event("tenant-beta", 0);
+    let t1_e1 = make_event("tenant-alpha", 1);
+    let t2_e1 = make_event("tenant-beta", 1);
+    let t1_e2 = make_event("tenant-alpha", 2);
+    let t2_e2 = make_event("tenant-beta", 2);
+    let interleaved_plain = vec![
+        t1_e0.clone(),
+        t2_e0.clone(),
+        t1_e1.clone(),
+        t1_e0.clone(), // duplicado no mesmo lote deve ser deduplicado no array ANY($1)
+        t2_e1.clone(),
+        t1_e2.clone(),
+        t2_e2.clone(),
+    ];
+
+    let mut plain_exec = CountingBatchPrepareSqlExecutor::new();
+    for ev in [&t1_e0, &t2_e0, &t1_e1, &t2_e1, &t1_e2, &t2_e2] {
+        plain_exec.admit_event(ev);
+    }
+    let plain_results = PgProofJournal::prepare_batch_candidates_with_executor(
+        &mut plain_exec,
+        interleaved_plain.clone(),
+        None,
+    )
+    .await
+    .expect("pré-carregamento em modo simples deve concluir");
+
+    assert_eq!(
+        plain_exec.tenant_tx_calls, 2,
+        "deve abrir exatamente 1 transação begin_tenant por tenant único"
+    );
+    assert_eq!(plain_exec.outbox_query_calls, 2);
+    assert_eq!(plain_exec.anchor_query_calls, 0);
+    assert!(
+        plain_exec.total_queries() <= 2 * 2,
+        "modo simples deve executar no máximo 1 query por tenant (<= 2), obtido {}",
+        plain_exec.total_queries()
+    );
+    assert_eq!(
+        plain_exec.executed_sql,
+        vec![SELECT_OUTBOX_BATCH_SQL, SELECT_OUTBOX_BATCH_SQL]
+    );
+    assert_eq!(
+        plain_exec.requested_event_ids_by_tenant["tenant-alpha"].len(),
+        3,
+        "event_ids duplicados do mesmo tenant devem ser deduplicados antes da query ANY($1)"
+    );
+    assert_eq!(
+        plain_exec.requested_event_ids_by_tenant["tenant-beta"].len(),
+        3
+    );
+    assert_eq!(plain_results.len(), interleaved_plain.len());
+    for (expected_ev, candidate_res) in interleaved_plain.iter().zip(plain_results) {
+        match candidate_res.expect("evento admitido deve resolver como New") {
+            BatchCandidate::New { event, .. } => {
+                assert_eq!(
+                    event.event_id, expected_ev.event_id,
+                    "ordem original dos registros Kafka deve ser preservada"
+                );
+                assert_eq!(event.proof.tenant_id, expected_ev.proof.tenant_id);
+            }
+            other => panic!("esperado BatchCandidate::New, obtido {other:?}"),
+        }
+    }
+
+    // 3) Modo custódia: 6 eventos em 2 tenants cobrindo New, AlreadyAnchored,
+    // UnadmittedEvent e AnchorCollision (payload divergente e policy_digest divergente).
+    let policy_digest = Digest32::blake3(b"AKG:ASK:POLICY:v1\0", b"prepare-batch-custody-test");
+    let policy_hex = policy_digest.to_hex();
+
+    let ev_new_t1 = make_event("tenant-alpha", 10);
+    let ev_already_t2 = make_event("tenant-beta", 10);
+    let ev_unadmitted_t1 = make_event("tenant-alpha", 11);
+    let ev_payload_collision_t2 = make_event("tenant-beta", 11);
+    let ev_policy_collision_t1 = make_event("tenant-alpha", 12);
+    let ev_new_t2 = make_event("tenant-beta", 12);
+
+    let custody_batch = vec![
+        ev_new_t1.clone(),
+        ev_already_t2.clone(),
+        ev_unadmitted_t1.clone(),
+        ev_payload_collision_t2.clone(),
+        ev_policy_collision_t1.clone(),
+        ev_new_t2.clone(),
+    ];
+
+    let mut custody_exec = CountingBatchPrepareSqlExecutor::new();
+    for ev in [
+        &ev_new_t1,
+        &ev_already_t2,
+        &ev_payload_collision_t2,
+        &ev_policy_collision_t1,
+        &ev_new_t2,
+    ] {
+        custody_exec.admit_event(ev);
+    }
+    // Âncora já existente válida para ev_already_t2
+    let already_env = ev_already_t2
+        .envelope_with_policy(Some(policy_digest))
+        .unwrap();
+    custody_exec.insert_anchor(
+        &ev_already_t2.proof.tenant_id,
+        &ev_already_t2.event_id,
+        serde_json::to_value(&ev_already_t2).unwrap(),
+        serde_json::to_value(&already_env).unwrap(),
+        Some(policy_hex.clone()),
+    );
+    // Colisão de payload para ev_payload_collision_t2
+    custody_exec.insert_anchor(
+        &ev_payload_collision_t2.proof.tenant_id,
+        &ev_payload_collision_t2.event_id,
+        serde_json::json!({"tampered": true}),
+        serde_json::to_value(
+            ev_payload_collision_t2
+                .envelope_with_policy(Some(policy_digest))
+                .unwrap(),
+        )
+        .unwrap(),
+        Some(policy_hex.clone()),
+    );
+    // Colisão de policy_digest para ev_policy_collision_t1
+    custody_exec.insert_anchor(
+        &ev_policy_collision_t1.proof.tenant_id,
+        &ev_policy_collision_t1.event_id,
+        serde_json::to_value(&ev_policy_collision_t1).unwrap(),
+        serde_json::to_value(
+            ev_policy_collision_t1
+                .envelope_with_policy(Some(policy_digest))
+                .unwrap(),
+        )
+        .unwrap(),
+        Some("ff".repeat(32)),
+    );
+
+    let custody_results = PgProofJournal::prepare_batch_candidates_with_executor(
+        &mut custody_exec,
+        custody_batch,
+        Some(policy_digest),
+    )
+    .await
+    .expect("pré-carregamento em modo custódia deve concluir");
+
+    assert_eq!(
+        custody_exec.tenant_tx_calls, 2,
+        "modo custódia deve abrir exatamente 1 transação begin_tenant por tenant único"
+    );
+    assert_eq!(custody_exec.outbox_query_calls, 2);
+    assert_eq!(custody_exec.anchor_query_calls, 2);
+    assert_eq!(
+        custody_exec.total_queries(),
+        4,
+        "modo custódia deve executar exatamente 2 queries por tenant (<= 2/tenant); regressão N+1 saltaria para >= 4*N"
+    );
+    assert_eq!(
+        custody_exec.executed_sql,
+        vec![
+            SELECT_OUTBOX_BATCH_SQL,
+            SELECT_PROOF_ANCHORS_BATCH_SQL,
+            SELECT_OUTBOX_BATCH_SQL,
+            SELECT_PROOF_ANCHORS_BATCH_SQL,
+        ]
+    );
+
+    assert_eq!(custody_results.len(), 6);
+    assert!(matches!(
+        &custody_results[0],
+        Ok(BatchCandidate::New { event, .. }) if event.event_id == ev_new_t1.event_id
+    ));
+    assert!(matches!(
+        &custody_results[1],
+        Ok(BatchCandidate::AlreadyAnchored { envelope }) if envelope == &already_env
+    ));
+    assert!(matches!(
+        &custody_results[2],
+        Err(ConsumeRecordError::Permanent {
+            reason: PoisonPillReason::UnadmittedEvent,
+            ..
+        })
+    ));
+    assert!(matches!(
+        &custody_results[3],
+        Err(ConsumeRecordError::Permanent {
+            reason: PoisonPillReason::AnchorCollision,
+            ..
+        })
+    ));
+    assert!(matches!(
+        &custody_results[4],
+        Err(ConsumeRecordError::Permanent {
+            reason: PoisonPillReason::AnchorCollision,
+            ..
+        })
+    ));
+    assert!(matches!(
+        &custody_results[5],
+        Ok(BatchCandidate::New { event, .. }) if event.event_id == ev_new_t2.event_id
+    ));
+}
+
 #[test]
 fn custody_anchor_batch_sql_contract_and_column_vectorization() {
     use arkhe_ask::events::{
@@ -2986,4 +3334,413 @@ async fn buffered_batch_prepare_preserves_deterministic_offset_order_under_varia
         );
         assert_eq!(item.outcome, format!("prepared-offset-{expected_idx}"));
     }
+}
+
+struct CountingTopicCursorExecutor {
+    ensure_calls: usize,
+    fetch_calls: usize,
+    executed_sql: Vec<&'static str>,
+    store: std::collections::HashMap<(String, i32), i64>,
+    drop_partition_on_fetch: Option<i32>,
+    override_offset_on_fetch: Option<(i32, i64)>,
+}
+
+impl CountingTopicCursorExecutor {
+    fn new(seed: &[(String, i32, i64)]) -> Self {
+        let mut store = std::collections::HashMap::new();
+        for (topic, partition, offset) in seed {
+            store.insert((topic.clone(), *partition), *offset);
+        }
+        Self {
+            ensure_calls: 0,
+            fetch_calls: 0,
+            executed_sql: Vec::new(),
+            store,
+            drop_partition_on_fetch: None,
+            override_offset_on_fetch: None,
+        }
+    }
+}
+
+#[async_trait]
+impl arkhe_ask::events::TopicCursorBatchSqlExecutor for CountingTopicCursorExecutor {
+    async fn execute_ensure_topic_cursors_batch(
+        &mut self,
+        sql: &'static str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<(), String> {
+        self.ensure_calls += 1;
+        self.executed_sql.push(sql);
+        for &partition in partitions {
+            self.store
+                .entry((topic.to_string(), partition))
+                .or_insert(0);
+        }
+        Ok(())
+    }
+
+    async fn execute_fetch_topic_cursors_batch(
+        &mut self,
+        sql: &'static str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<Vec<(i32, i64)>, String> {
+        self.fetch_calls += 1;
+        self.executed_sql.push(sql);
+        let mut rows = Vec::new();
+        for &partition in partitions {
+            if self.drop_partition_on_fetch == Some(partition) {
+                continue;
+            }
+            if let Some((target_part, forced_offset)) = self.override_offset_on_fetch {
+                if target_part == partition {
+                    rows.push((partition, forced_offset));
+                    continue;
+                }
+            }
+            if let Some(&offset) = self.store.get(&(topic.to_string(), partition)) {
+                rows.push((partition, offset));
+            }
+        }
+        Ok(rows)
+    }
+}
+
+#[tokio::test]
+async fn ensure_and_fetch_topic_cursors_uses_single_unnest_batch_and_fails_closed_on_missing_partition(
+) {
+    use arkhe_ask::events::{ENSURE_TOPIC_CURSORS_BATCH_SQL, FETCH_TOPIC_CURSORS_BATCH_SQL};
+
+    assert!(ENSURE_TOPIC_CURSORS_BATCH_SQL.contains("INSERT INTO ask_kafka_cursors"));
+    assert!(ENSURE_TOPIC_CURSORS_BATCH_SQL.contains("FROM UNNEST($2::int4[])"));
+    assert!(ENSURE_TOPIC_CURSORS_BATCH_SQL.contains("ON CONFLICT (topic, partition) DO NOTHING"));
+    assert!(FETCH_TOPIC_CURSORS_BATCH_SQL.contains("FROM ask_kafka_cursors"));
+    assert!(FETCH_TOPIC_CURSORS_BATCH_SQL.contains("partition = ANY($2::int4[])"));
+
+    // Lista vazia não deve emitir nenhuma consulta SQL.
+    let mut empty_exec = CountingTopicCursorExecutor::new(&[]);
+    let empty_cursors = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut empty_exec,
+        "topic-a",
+        &[],
+    )
+    .await
+    .expect("lista vazia de partições deve retornar mapa vazio");
+    assert!(empty_cursors.is_empty());
+    assert_eq!(empty_exec.ensure_calls, 0);
+    assert_eq!(empty_exec.fetch_calls, 0);
+
+    // Múltiplas partições devem executar exatamente 1 INSERT UNNEST + 1 SELECT ANY,
+    // preservando offsets pré-existentes e inicializando partições novas em 0.
+    let mut exec = CountingTopicCursorExecutor::new(&[("topic-a".into(), 1, 42)]);
+    let cursors = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut exec,
+        "topic-a",
+        &[0, 1, 2, 3],
+    )
+    .await
+    .expect("inicialização e leitura em lote de cursores deve concluir");
+
+    assert_eq!(
+        exec.ensure_calls, 1,
+        "inicialização de cursores deve usar exatamente 1 instrução INSERT ... UNNEST (falha se reverter para N transações)"
+    );
+    assert_eq!(
+        exec.fetch_calls, 1,
+        "leitura de cursores deve usar exatamente 1 instrução SELECT ... ANY"
+    );
+    assert_eq!(
+        exec.executed_sql,
+        vec![
+            ENSURE_TOPIC_CURSORS_BATCH_SQL,
+            FETCH_TOPIC_CURSORS_BATCH_SQL
+        ]
+    );
+    assert_eq!(cursors.len(), 4);
+    assert_eq!(cursors.get(&0), Some(&0));
+    assert_eq!(cursors.get(&1), Some(&42));
+    assert_eq!(cursors.get(&2), Some(&0));
+    assert_eq!(cursors.get(&3), Some(&0));
+
+    // Fail-closed: partição solicitada ausente no retorno deve retornar erro.
+    let mut missing_exec = CountingTopicCursorExecutor::new(&[]);
+    missing_exec.drop_partition_on_fetch = Some(2);
+    let missing_err = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut missing_exec,
+        "topic-a",
+        &[0, 1, 2],
+    )
+    .await
+    .expect_err("partição ausente no retorno de cursores deve falhar fechado");
+    assert!(missing_err.contains("cursor ausente"));
+
+    // Fail-closed: offset negativo retornado deve falhar fechado.
+    let mut negative_offset_exec = CountingTopicCursorExecutor::new(&[]);
+    negative_offset_exec.override_offset_on_fetch = Some((1, -5));
+    let neg_offset_err = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut negative_offset_exec,
+        "topic-a",
+        &[0, 1],
+    )
+    .await
+    .expect_err("offset negativo deve falhar fechado");
+    assert!(neg_offset_err.contains("offset negativo"));
+
+    // Fail-closed: partição negativa na entrada deve falhar antes de emitir SQL.
+    let mut invalid_part_exec = CountingTopicCursorExecutor::new(&[]);
+    let invalid_part_err = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut invalid_part_exec,
+        "topic-a",
+        &[0, -1],
+    )
+    .await
+    .expect_err("partição negativa deve falhar fechado");
+    assert!(invalid_part_err.contains("partição Kafka inválida"));
+    assert_eq!(invalid_part_exec.ensure_calls, 0);
+    assert_eq!(invalid_part_exec.fetch_calls, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn ensure_and_fetch_topic_cursors_uses_single_unnest_statement_in_postgres() {
+    let (journal, admin, schema) = fixture().await;
+
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE {schema}.test_cursor_insert_stmts (cnt INT NOT NULL)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {schema}.test_cursor_insert_stmts VALUES (0)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {schema}.count_cursor_insert_stmt() RETURNS TRIGGER AS $$ \
+         BEGIN \
+           UPDATE {schema}.test_cursor_insert_stmts SET cnt = cnt + 1; \
+           RETURN NULL; \
+         END; $$ LANGUAGE plpgsql"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER trg_count_cursor_insert_stmt \
+         AFTER INSERT ON {schema}.ask_kafka_cursors \
+         FOR EACH STATEMENT EXECUTE FUNCTION {schema}.count_cursor_insert_stmt()"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let topic = "ask-batch-cursor-init-test";
+    // Pre-seed partition 1 with offset 7 to confirm ON CONFLICT DO NOTHING preserves it.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {schema}.ask_kafka_cursors(topic, partition, next_offset) VALUES($1, 1, 7)"
+    )))
+    .bind(topic)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {schema}.test_cursor_insert_stmts SET cnt = 0"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let cursors = journal
+        .ensure_and_fetch_topic_cursors(topic, &[0, 1, 2])
+        .await
+        .expect("inicialização em lote via UNNEST deve concluir no Postgres");
+
+    let (insert_stmts,): (i32,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT cnt FROM {schema}.test_cursor_insert_stmts"
+    )))
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+
+    cleanup(&journal, admin, schema).await;
+
+    assert_eq!(
+        insert_stmts, 1,
+        "esperada exatamente 1 instrução SQL INSERT via UNNEST para 3 partições, obtido {insert_stmts}"
+    );
+    assert_eq!(cursors.len(), 3);
+    assert_eq!(cursors.get(&0), Some(&0));
+    assert_eq!(cursors.get(&1), Some(&7));
+    assert_eq!(cursors.get(&2), Some(&0));
+}
+
+#[tokio::test]
+async fn prefetch_partition_batches_runs_concurrently_preserves_partition_order_and_fails_closed_on_retention_gap(
+) {
+    use arkhe_ask::events::{
+        prefetch_partition_batches, PartitionFetchClient, DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+    };
+    use rskafka::record::{Record, RecordAndOffset};
+    use std::collections::{BTreeMap, HashMap};
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct FakePartitionFetchClient {
+        partition_id: i32,
+        earliest: i64,
+        high_watermark: i64,
+        delay: Duration,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        fetch_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl PartitionFetchClient for FakePartitionFetchClient {
+        async fn earliest_offset(&self) -> Result<i64, String> {
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(self.earliest)
+        }
+
+        async fn fetch_records(
+            &self,
+            offset: i64,
+            _bytes: Range<i32>,
+            _max_wait_ms: i32,
+        ) -> Result<(Vec<RecordAndOffset>, i64), String> {
+            self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+            let record = RecordAndOffset {
+                record: Record {
+                    key: Some(format!("p{}", self.partition_id).into_bytes()),
+                    value: Some(format!("payload-p{}-o{offset}", self.partition_id).into_bytes()),
+                    headers: BTreeMap::new(),
+                    timestamp: rskafka::chrono::Utc::now(),
+                },
+                offset,
+            };
+            Ok((vec![record], self.high_watermark))
+        }
+    }
+
+    // 4 partições com atraso >= 50 ms cada (invertido para que partições maiores terminem antes):
+    // execução sequencial levaria >= 215 ms; paralela deve concluir em < 150 ms.
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let delays_ms: [(i32, u64); 4] = [(0, 58), (1, 55), (2, 52), (3, 50)];
+
+    let mut partitions: BTreeMap<i32, Arc<FakePartitionFetchClient>> = BTreeMap::new();
+    let mut cursors: HashMap<i32, i64> = HashMap::new();
+    for (pid, delay_ms) in delays_ms {
+        let cursor = i64::from(pid) * 10 + 5;
+        cursors.insert(pid, cursor);
+        partitions.insert(
+            pid,
+            Arc::new(FakePartitionFetchClient {
+                partition_id: pid,
+                earliest: cursor,
+                high_watermark: cursor + 3,
+                delay: Duration::from_millis(delay_ms),
+                in_flight: Arc::clone(&in_flight),
+                max_in_flight: Arc::clone(&max_in_flight),
+                fetch_calls: Arc::clone(&fetch_calls),
+            }),
+        );
+    }
+
+    let started = Instant::now();
+    let prefetched = prefetch_partition_batches(
+        &partitions,
+        &cursors,
+        Duration::from_secs(2),
+        DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+    )
+    .await
+    .expect("pré-fetch multi-partição paralelo deve concluir sem erros");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "pré-fetch multi-partição deve executar concorrentemente (< 150 ms vs >= 200 ms sequencial); observado: {elapsed:?}"
+    );
+    assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+    let observed_peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        observed_peak >= 2,
+        "pré-fetch multi-partição deve manter concorrência real (pico observado = {observed_peak})"
+    );
+    assert!(
+        observed_peak <= DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+        "pico de concorrência ({observed_peak}) não pode exceder limite ({DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY})"
+    );
+    assert_eq!(fetch_calls.load(Ordering::SeqCst), 4);
+
+    // Ordenação determinística por partition_id preservada independentemente da ordem de término.
+    let observed_ids: Vec<i32> = prefetched.iter().map(|p| p.partition_id).collect();
+    assert_eq!(observed_ids, vec![0, 1, 2, 3]);
+    for item in &prefetched {
+        let expected_offset = i64::from(item.partition_id) * 10 + 5;
+        assert_eq!(item.current_offset, expected_offset);
+        assert_eq!(item.earliest_offset, expected_offset);
+        assert_eq!(item.high_watermark, expected_offset + 3);
+        assert_eq!(item.records.len(), 1);
+        assert_eq!(item.records[0].offset, expected_offset);
+    }
+
+    // Contrato fail-closed: retention gap (current_offset < earliest_offset) deve falhar fechado
+    // sem invocar fetch_records na partição afetada.
+    let gap_fetch_calls = Arc::new(AtomicUsize::new(0));
+    let mut gap_partitions: BTreeMap<i32, Arc<FakePartitionFetchClient>> = BTreeMap::new();
+    let mut gap_cursors: HashMap<i32, i64> = HashMap::new();
+    gap_cursors.insert(0, 10);
+    gap_cursors.insert(1, 4);
+    gap_partitions.insert(
+        0,
+        Arc::new(FakePartitionFetchClient {
+            partition_id: 0,
+            earliest: 10,
+            high_watermark: 12,
+            delay: Duration::from_millis(10),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: Arc::new(AtomicUsize::new(0)),
+            fetch_calls: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    gap_partitions.insert(
+        1,
+        Arc::new(FakePartitionFetchClient {
+            partition_id: 1,
+            earliest: 12,
+            high_watermark: 20,
+            delay: Duration::from_millis(5),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: Arc::new(AtomicUsize::new(0)),
+            fetch_calls: Arc::clone(&gap_fetch_calls),
+        }),
+    );
+
+    let err = prefetch_partition_batches(
+        &gap_partitions,
+        &gap_cursors,
+        Duration::from_secs(2),
+        DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+    )
+    .await
+    .expect_err("retention gap (current_offset < earliest) deve falhar fechado");
+    assert!(
+        err.contains("Kafka retention gap"),
+        "erro esperado de retention gap, obtido: {err}"
+    );
+    assert_eq!(
+        gap_fetch_calls.load(Ordering::SeqCst),
+        0,
+        "fetch_records não deve ser invocado em partição com retention gap"
+    );
 }

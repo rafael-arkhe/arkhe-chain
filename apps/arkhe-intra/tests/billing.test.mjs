@@ -1364,3 +1364,335 @@ test('purgeExpiredBillingOperationalRecords removes expired alert deliveries PII
   }
 });
 
+test('billingAction(checkout|portal) and billingInvoices fail closed on non-http(s) URLs from gateway/storage', async () => {
+  const originalFetch = globalThis.fetch;
+  const savedGatewayUrl = process.env.ARKHE_BILLING_GATEWAY_URL;
+  process.env.ARKHE_BILLING_GATEWAY_URL = 'https://mcp.arkhe.test';
+
+  try {
+    // 1. billingAction('checkout') fails closed with 502 on javascript:/data: URLs from gateway
+    for (const badUrl of ['javascript:alert(1)', 'data:text/html,<script>alert(1)</script>', 'file:///etc/passwd']) {
+      globalThis.fetch = async () =>
+        Response.json({
+          session_id: 'cs_bad_scheme',
+          url: badUrl,
+          plan_tier: 'pro',
+          tenant_id: 'test-tenant',
+        });
+      await assert.rejects(
+        billingAction('checkout', { plan: 'pro', currency: 'USD' }, { role: 'owner' }, 'https://intra.arkhe.test'),
+        { status: 502 },
+        `checkout must reject non-http(s) gateway url=${badUrl} with 502`,
+      );
+    }
+
+    // 2. billingAction('portal') fails closed with 502 on javascript:/data:/file: URLs from gateway
+    for (const badUrl of ['javascript:alert(1)', 'JAVASCRIPT:alert(1)', 'file:///etc/passwd']) {
+      globalThis.fetch = async () =>
+        Response.json({
+          session_id: 'bps_bad_scheme',
+          url: badUrl,
+          tenant_id: 'test-tenant',
+        });
+      await assert.rejects(
+        billingAction('portal', {}, { role: 'owner' }, 'https://intra.arkhe.test'),
+        { status: 502 },
+        `portal must reject non-http(s) gateway url=${badUrl} with 502`,
+      );
+    }
+
+    // 3. billingInvoices in cloud-gateway mode strips non-http(s) URLs to null while preserving https: URLs
+    globalThis.fetch = async () =>
+      Response.json({
+        schema: 'arkhe-billing-invoices/v1',
+        tenant_id: 'test-tenant',
+        invoices: [
+          {
+            stripe_invoice_id: 'in_cloud_unsafe',
+            status: 'paid',
+            currency: 'USD',
+            total_minor: 5000,
+            updated_at: '2026-12-20T10:00:00Z',
+            hosted_invoice_url: 'javascript:alert(1)',
+            invoice_pdf_url: 'data:text/html,<script>alert(1)</script>',
+          },
+          {
+            stripe_invoice_id: 'in_cloud_safe',
+            status: 'paid',
+            currency: 'USD',
+            total_minor: 7500,
+            updated_at: '2026-12-21T10:00:00Z',
+            hosted_invoice_url: 'https://invoice.stripe.com/i/acct_1/in_cloud_safe',
+            invoice_pdf_url: 'https://pay.stripe.com/invoice/acct_1/in_cloud_safe/pdf',
+          },
+        ],
+        next_cursor: null,
+        has_more: false,
+      });
+
+    const cloudResult = await billingInvoices();
+    const cloudUnsafe = cloudResult.invoices.find(inv => inv.id === 'in_cloud_unsafe');
+    const cloudSafe = cloudResult.invoices.find(inv => inv.id === 'in_cloud_safe');
+    assert.ok(cloudUnsafe, 'expected unsafe cloud invoice row');
+    assert.equal(cloudUnsafe.hostedInvoiceUrl, null, 'cloud hostedInvoiceUrl must fail closed to null');
+    assert.equal(cloudUnsafe.invoicePdfUrl, null, 'cloud invoicePdfUrl must fail closed to null');
+    assert.equal(cloudSafe?.hostedInvoiceUrl, 'https://invoice.stripe.com/i/acct_1/in_cloud_safe');
+    assert.equal(cloudSafe?.invoicePdfUrl, 'https://pay.stripe.com/invoice/acct_1/in_cloud_safe/pdf');
+
+    // 4. billingInvoices in local SQLite mode strips poisoned non-http(s) URLs from storage to null
+    delete process.env.ARKHE_BILLING_GATEWAY_URL;
+    const sql = billingStore();
+    const nowSec = Math.floor(Date.now() / 1000) + 60;
+    sql.prepare(
+      `INSERT OR REPLACE INTO billing_invoices(
+        id, tenant_id, status, created, amount_minor, currency, hosted_invoice_url, invoice_pdf_url, settled_at
+      ) VALUES(?,?,?,?,?,?,?,?,?)`,
+    ).run(
+      'in_local_unsafe',
+      'test-tenant',
+      'paid',
+      nowSec,
+      4200,
+      'usd',
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      nowSec,
+    );
+    sql.prepare(
+      `INSERT OR REPLACE INTO billing_invoices(
+        id, tenant_id, status, created, amount_minor, currency, hosted_invoice_url, invoice_pdf_url, settled_at
+      ) VALUES(?,?,?,?,?,?,?,?,?)`,
+    ).run(
+      'in_local_safe',
+      'test-tenant',
+      'paid',
+      nowSec - 1,
+      4200,
+      'usd',
+      'https://invoice.stripe.com/i/acct_1/in_local_safe',
+      'https://pay.stripe.com/invoice/acct_1/in_local_safe/pdf',
+      nowSec - 1,
+    );
+
+    const localResult = await billingInvoices({ limit: '50' });
+    const localUnsafe = localResult.invoices.find(inv => inv.id === 'in_local_unsafe');
+    const localSafe = localResult.invoices.find(inv => inv.id === 'in_local_safe');
+    assert.ok(localUnsafe, 'expected unsafe local invoice row');
+    assert.equal(localUnsafe.hostedInvoiceUrl, null, 'local hostedInvoiceUrl must fail closed to null');
+    assert.equal(localUnsafe.invoicePdfUrl, null, 'local invoicePdfUrl must fail closed to null');
+    assert.equal(localSafe?.hostedInvoiceUrl, 'https://invoice.stripe.com/i/acct_1/in_local_safe');
+    assert.equal(localSafe?.invoicePdfUrl, 'https://pay.stripe.com/invoice/acct_1/in_local_safe/pdf');
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (savedGatewayUrl !== undefined) {
+      process.env.ARKHE_BILLING_GATEWAY_URL = savedGatewayUrl;
+    } else {
+      delete process.env.ARKHE_BILLING_GATEWAY_URL;
+    }
+  }
+});
+
+test('billing_invoices usa índices compostos (SEARCH billing_invoices USING, sem SCAN) nos 3 queries de faturamento', () => {
+  const conn = new DatabaseSync(':memory:');
+  try {
+    billingStore(conn);
+
+    // Popula faturas em múltiplos tenants para exercício realista do otimizador SQLite
+    const insertInvoice = conn.prepare(
+      `INSERT INTO billing_invoices(
+         id, tenant_id, status, due_date, created, valid_until, amount_minor, currency, settled_at
+       ) VALUES(?,?,?,?,?,?,?,?,?)`,
+    );
+    const baseTs = 1_760_000_000;
+    for (let t = 0; t < 4; t += 1) {
+      const tenantId = `tenant-${t}`;
+      for (let i = 0; i < 20; i += 1) {
+        const status = i % 5 === 0 ? 'open' : i % 7 === 0 ? 'uncollectible' : 'paid';
+        const created = baseTs + i * 3600;
+        const dueDate = status === 'open' ? created + 86400 : null;
+        const settledAt = status === 'paid' ? created + 60 : null;
+        const validUntil = status === 'paid' ? created + 2_592_000 : 0;
+        insertInvoice.run(
+          `in_${t}_${String(i).padStart(3, '0')}`,
+          tenantId,
+          status,
+          dueDate,
+          created,
+          validUntil,
+          29900,
+          'usd',
+          settledAt,
+        );
+      }
+    }
+
+    const indexNames = conn
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='billing_invoices' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name",
+      )
+      .all()
+      .map(r => r.name);
+    assert.ok(
+      indexNames.includes('idx_billing_invoices_tenant_status_due'),
+      `índice idx_billing_invoices_tenant_status_due deve existir em billing_invoices; encontrados: ${indexNames.join(', ')}`,
+    );
+    assert.ok(
+      indexNames.includes('idx_billing_invoices_tenant_created'),
+      `índice idx_billing_invoices_tenant_created deve existir em billing_invoices; encontrados: ${indexNames.join(', ')}`,
+    );
+
+    const queries = [
+      {
+        name: 'localBillingState (verificação de débito por tenant/status/due_date)',
+        sql: "SELECT id FROM billing_invoices WHERE tenant_id=? AND (status='uncollectible' OR (status='open' AND (due_date IS NULL OR due_date<=?))) LIMIT 1",
+      },
+      {
+        name: 'processStripeEvent (MAX(valid_until) por tenant e status=paid)',
+        sql: "SELECT MAX(valid_until) AS value FROM billing_invoices WHERE tenant_id=? AND status='paid'",
+      },
+      {
+        name: 'billingInvoices (primeira página sem cursor)',
+        sql: `SELECT id, status, due_date, created, valid_until, amount_minor, currency,
+                     hosted_invoice_url, invoice_pdf_url, settled_at, period_start, period_end
+              FROM billing_invoices
+              WHERE tenant_id=?
+              ORDER BY COALESCE(settled_at, created) DESC, id DESC
+              LIMIT ?`,
+      },
+      {
+        name: 'billingInvoices (página seguinte com cursor)',
+        sql: `SELECT id, status, due_date, created, valid_until, amount_minor, currency,
+                     hosted_invoice_url, invoice_pdf_url, settled_at, period_start, period_end
+              FROM billing_invoices
+              WHERE tenant_id=?
+                AND (COALESCE(settled_at, created) < ? OR (COALESCE(settled_at, created) = ? AND id < ?))
+              ORDER BY COALESCE(settled_at, created) DESC, id DESC
+              LIMIT ?`,
+      },
+    ];
+
+    for (const { name, sql } of queries) {
+      const details = conn
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all()
+        .map(row => String(row.detail || ''));
+      assert.ok(
+        details.some(d => d.includes('SEARCH billing_invoices USING')),
+        `${name} deve usar índice (SEARCH billing_invoices USING), obtido: ${JSON.stringify(details)}`,
+      );
+      assert.equal(
+        details.some(d => d.includes('SCAN billing_invoices')),
+        false,
+        `${name} não pode fazer varredura completa (SCAN billing_invoices), obtido: ${JSON.stringify(details)}`,
+      );
+    }
+  } finally {
+    conn.close();
+  }
+});
+
+test('billingStore cria índices compostos em billing_invoices eliminando SCAN e TEMP B-TREE nas consultas quentes', () => {
+  const conn = new DatabaseSync(':memory:');
+  const legacyConn = new DatabaseSync(':memory:');
+  try {
+    billingStore(conn);
+
+    const explain = (sql, query) =>
+      sql
+        .prepare(`EXPLAIN QUERY PLAN ${query}`)
+        .all()
+        .map(row => String(row.detail || ''));
+
+    const hotQueries = [
+      {
+        name: 'localBillingState (qDebt)',
+        sql: "SELECT id FROM billing_invoices WHERE tenant_id=? AND (status='uncollectible' OR (status='open' AND (due_date IS NULL OR due_date<=?))) LIMIT 1",
+      },
+      {
+        name: 'billingInvoices sem cursor (qPage)',
+        sql: `SELECT id, status, due_date, created, valid_until, amount_minor, currency,
+                     hosted_invoice_url, invoice_pdf_url, settled_at, period_start, period_end
+              FROM billing_invoices
+              WHERE tenant_id=?
+              ORDER BY COALESCE(settled_at, created) DESC, id DESC
+              LIMIT ?`,
+        expectedIndex: 'idx_billing_invoices_tenant_order',
+      },
+      {
+        name: 'billingInvoices com cursor (qPage)',
+        sql: `SELECT id, status, due_date, created, valid_until, amount_minor, currency,
+                     hosted_invoice_url, invoice_pdf_url, settled_at, period_start, period_end
+              FROM billing_invoices
+              WHERE tenant_id=?
+                AND (COALESCE(settled_at, created) < ? OR (COALESCE(settled_at, created) = ? AND id < ?))
+              ORDER BY COALESCE(settled_at, created) DESC, id DESC
+              LIMIT ?`,
+        expectedIndex: 'idx_billing_invoices_tenant_order',
+      },
+      {
+        name: 'processStripeEvent MAX(valid_until) (qMax)',
+        sql: "SELECT MAX(valid_until) AS value FROM billing_invoices WHERE tenant_id=? AND status='paid'",
+        expectedIndex: 'idx_billing_invoices_tenant_status_due',
+        requireCovering: true,
+      },
+    ];
+
+    for (const q of hotQueries) {
+      const plan = explain(conn, q.sql);
+      const joined = plan.join(' | ');
+      assert.ok(
+        !plan.some(line => line.includes('SCAN billing_invoices')),
+        `${q.name} não deve executar full table scan (SCAN billing_invoices); plano obtido: ${joined}`,
+      );
+      assert.ok(
+        !plan.some(line => line.includes('USE TEMP B-TREE FOR ORDER BY')),
+        `${q.name} não deve ordenar em B-tree temporária (USE TEMP B-TREE FOR ORDER BY); plano obtido: ${joined}`,
+      );
+      assert.ok(
+        plan.some(line => /USING (?:COVERING )?INDEX idx_billing_invoices_/.test(line)),
+        `${q.name} deve utilizar índice composto em billing_invoices; plano obtido: ${joined}`,
+      );
+      if (q.expectedIndex) {
+        assert.ok(
+          plan.some(line => line.includes(q.expectedIndex)),
+          `${q.name} deve utilizar o índice ${q.expectedIndex}; plano obtido: ${joined}`,
+        );
+      }
+      if (q.requireCovering) {
+        assert.ok(
+          plan.some(line => line.includes('USING COVERING INDEX')),
+          `${q.name} deve utilizar covering index; plano obtido: ${joined}`,
+        );
+      }
+    }
+
+    const indexNames = new Set(
+      conn.prepare('PRAGMA index_list(billing_invoices)').all().map(row => row.name),
+    );
+    assert.ok(
+      indexNames.has('idx_billing_invoices_tenant_status_due'),
+      'índice idx_billing_invoices_tenant_status_due deve existir em billing_invoices',
+    );
+    assert.ok(
+      indexNames.has('idx_billing_invoices_tenant_order'),
+      'índice idx_billing_invoices_tenant_order deve existir em billing_invoices',
+    );
+
+    // Migração idempotente: tabela legada sem settled_at recebe ALTER TABLE antes do índice de expressão.
+    legacyConn.exec(`CREATE TABLE billing_invoices (
+      id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, status TEXT NOT NULL,
+      due_date INTEGER, created INTEGER NOT NULL, valid_until INTEGER NOT NULL DEFAULT 0
+    );`);
+    billingStore(legacyConn);
+    const legacyIndexes = new Set(
+      legacyConn.prepare('PRAGMA index_list(billing_invoices)').all().map(row => row.name),
+    );
+    assert.ok(legacyIndexes.has('idx_billing_invoices_tenant_status_due'));
+    assert.ok(legacyIndexes.has('idx_billing_invoices_tenant_order'));
+  } finally {
+    conn.close();
+    legacyConn.close();
+  }
+});
+
+

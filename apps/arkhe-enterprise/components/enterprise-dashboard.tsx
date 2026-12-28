@@ -21,9 +21,19 @@ import { api } from '@intra/lib/client';
 import type { Dashboard, Document, User } from '@intra/lib/types';
 import { stateNames } from '@intra/lib/types';
 import {
+  ENTERPRISE_DASHBOARD_ERROR_FALLBACK,
+  buildEnterpriseMetricCards,
   describeEvidenceVerdict,
+  formatEnterpriseError,
+  formatEvidenceJson,
   formatProfileStatusNote,
+  formatShortDigest,
+  resolveEnterpriseCoreUrl,
+  resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
+  type EnterpriseDashboardQueryState,
+  type EnterpriseDashboardViewState,
+  type EnterpriseMetricCard,
   type EvidenceDialogQueryState,
   type EvidenceDialogViewState,
   type EvidenceVerdictPresentation,
@@ -34,9 +44,17 @@ import { useEnterprise, useVocabulary } from './enterprise-context';
 import { PersonaFocus } from './enterprise-persona-focus';
 
 export {
+  ENTERPRISE_DASHBOARD_ERROR_FALLBACK,
+  buildEnterpriseMetricCards,
   describeEvidenceVerdict,
+  formatEvidenceJson,
   formatProfileStatusNote,
+  formatShortDigest,
+  resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
+  type EnterpriseDashboardQueryState,
+  type EnterpriseDashboardViewState,
+  type EnterpriseMetricCard,
   type EvidenceDialogQueryState,
   type EvidenceDialogViewState,
   type EvidenceVerdictPresentation,
@@ -55,6 +73,7 @@ function EvidenceDialog({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const query = useQuery({
     queryKey: ['enterprise-proof', document.id],
     queryFn: () => api<Record<string, unknown>>(`documents/${document.id}/verify`),
@@ -79,6 +98,8 @@ function EvidenceDialog({
   const verdict = describeEvidenceVerdict(
     typeof query.data?.verdict === 'string' ? query.data.verdict : undefined,
   );
+  const digestValue = typeof document.digest === 'string' ? document.digest.trim() : '';
+  const evidenceJson = formatEvidenceJson(query.data);
 
   return (
     <dialog
@@ -126,7 +147,7 @@ function EvidenceDialog({
       <div className="ent-section-title">
         <p className="ent-label">DIGEST DO DOCUMENTO</p>
         <CopyButton
-          value={document.digest}
+          value={digestValue}
           label="Copiar digest"
           copiedLabel="Digest copiado"
           failedLabel="Falha ao copiar"
@@ -134,6 +155,16 @@ function EvidenceDialog({
           copiedAnnouncement="Digest do documento copiado para a área de transferência."
           failedAnnouncement="Não foi possível copiar o digest do documento."
           className="ent-button secondary"
+          disabled={!digestValue}
+          onCopySuccess={() => setCopyError(null)}
+          onCopyError={error =>
+            setCopyError(
+              formatEnterpriseError(
+                error,
+                'Não foi possível copiar o digest para a área de transferência.',
+              ),
+            )
+          }
         />
       </div>
       <code className="ent-hash">{document.digest}</code>
@@ -141,7 +172,12 @@ function EvidenceDialog({
         <p role="status">Verificando evidências…</p>
       ) : viewState === 'error' ? (
         <div role="alert" className="ent-alert">
-          <p>{query.error?.message ?? 'Não foi possível verificar as evidências.'}</p>
+          <p>
+            {formatEnterpriseError(
+              query.error,
+              'Não foi possível verificar as evidências.',
+            )}
+          </p>
           <button
             type="button"
             className="ent-button secondary"
@@ -182,10 +218,39 @@ function EvidenceDialog({
           </div>
           <details>
             <summary className="ent-text-link">Resultado técnico JSON</summary>
-            <pre aria-label="Resultado da verificação">{JSON.stringify(query.data, null, 2)}</pre>
+            <div className="ent-actions">
+              <CopyButton
+                value={evidenceJson ?? ''}
+                label="Copiar JSON"
+                copiedLabel="JSON copiado"
+                className="ent-button secondary"
+                disabled={evidenceJson === null}
+                onCopySuccess={() => setCopyError(null)}
+                onCopyError={error =>
+                  setCopyError(
+                    formatEnterpriseError(
+                      error,
+                      'Não foi possível copiar o JSON técnico para a área de transferência.',
+                    ),
+                  )
+                }
+              />
+            </div>
+            {evidenceJson !== null ? (
+              <pre aria-label="Resultado da verificação">{evidenceJson}</pre>
+            ) : (
+              <p role="alert" className="ent-alert">
+                Resultado técnico JSON indisponível para cópia.
+              </p>
+            )}
           </details>
         </>
       )}
+      {copyError ? (
+        <p role="alert" className="ent-alert">
+          {copyError}
+        </p>
+      ) : null}
       <div className="ent-actions">
         <a className="ent-button" href={`/api/documents/${document.id}/export`}>
           <ArrowDownToLine size={16} />
@@ -208,20 +273,47 @@ export function EnterpriseDashboard() {
   const { data, persona } = useEnterprise();
   const vocab = useVocabulary();
   const urls = resolveSurfaceUrls();
-  const coreUrl = urls.core || 'http://127.0.0.1:3003';
+  const coreUrl = resolveEnterpriseCoreUrl(urls);
   const dashboard = useQuery({
     queryKey: ['dashboard'],
     queryFn: () => api<Dashboard>('dashboard'),
   });
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const [selected, setSelected] = useState<Document | null>(null);
+  const [recordCopyError, setRecordCopyError] = useState<string | null>(null);
 
   const value = dashboard.data;
+  const viewState = resolveEnterpriseDashboardViewState(dashboard);
+  const dashboardErrorMessage = dashboard.isError
+    ? formatEnterpriseError(dashboard.error, ENTERPRISE_DASHBOARD_ERROR_FALLBACK)
+    : null;
   const sector = data.profile?.sectorSnapshot;
   const published = value?.counts.published || 0;
   const total = value?.counts.documents || 0;
   const coverage = total ? Math.round((published / total) * 100) : 0;
-  const metrics = [value?.counts.pending, value?.counts.published, value?.counts.documents];
+  const metricCards = buildEnterpriseMetricCards(persona.widgets, value?.counts, coreUrl);
+  const auditIntegrityLabel =
+    viewState === 'loading'
+      ? 'Consultando…'
+      : viewState === 'error'
+        ? 'Indisponível'
+        : value?.auditIntegrity
+          ? 'Íntegra'
+          : 'Falha detectada';
+  const rekorLabel =
+    viewState === 'loading'
+      ? 'Consultando…'
+      : viewState === 'error'
+        ? 'Indisponível'
+        : value?.rekorConfigured
+          ? 'Configurado'
+          : 'Não configurado';
+  const coverageSummary =
+    viewState === 'loading'
+      ? 'Aguardando dados'
+      : viewState === 'error'
+        ? 'Indisponível'
+        : `${published} de ${total} documentos`;
 
   return (
     <>
@@ -240,8 +332,8 @@ export function EnterpriseDashboard() {
             className="ent-button"
             href={
               user.data?.role === 'author'
-                ? `${urls.core}/documentos/novo`
-                : `${urls.core}/documentos`
+                ? `${coreUrl}/documentos/novo`
+                : `${coreUrl}/documentos`
             }
           >
             <FolderOpen size={16} />
@@ -252,9 +344,14 @@ export function EnterpriseDashboard() {
 
       {dashboard.isError ? (
         <div className="ent-alert" role="alert">
-          {dashboard.error.message}
-          <button type="button" onClick={() => dashboard.refetch()}>
-            Tentar novamente
+          <p>{dashboardErrorMessage}</p>
+          <button
+            type="button"
+            className="ent-button secondary"
+            disabled={dashboard.isFetching}
+            onClick={() => void dashboard.refetch()}
+          >
+            {dashboard.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
           </button>
         </div>
       ) : null}
@@ -299,19 +396,13 @@ export function EnterpriseDashboard() {
             <span className="ent-eyebrow">INTEGRIDADE DA TRILHA LOCAL</span>
             <strong className={value?.auditIntegrity ? 'ent-big' : 'ent-label'}>
               <ShieldCheck size={15} aria-hidden="true" />
-              {value ? (value.auditIntegrity ? 'Íntegra' : 'Falha detectada') : 'Consultando…'}
+              {auditIntegrityLabel}
             </strong>
           </div>
           <p>Consistência do encadeamento de eventos da aplicação.</p>
           <div className="ent-service">
             <span>Rekor</span>
-            <b>
-              {value
-                ? value.rekorConfigured
-                  ? 'Configurado'
-                  : 'Não configurado'
-                : 'Consultando…'}
-            </b>
+            <b>{rekorLabel}</b>
           </div>
           <div className="ent-service">
             <span>Cadastro CNPJ</span>
@@ -334,14 +425,19 @@ export function EnterpriseDashboard() {
         </div>
       </section>
 
-      <div className="ent-metrics" aria-busy={dashboard.isPending}>
-        {persona.widgets.map((label, index) => (
-          <section key={label} className="ent-panel ent-metric">
-            <span>{label}</span>
-            <strong>{metrics[index] ?? '—'}</strong>
+      <div className="ent-metrics" aria-busy={viewState === 'loading'}>
+        {metricCards.map(card => (
+          <a
+            key={card.key}
+            className="ent-panel ent-metric"
+            href={card.href}
+            aria-label={card.ariaLabel}
+          >
+            <span>{card.label}</span>
+            <strong>{card.displayValue}</strong>
             <small>Dados acessíveis à sua conta</small>
             <Fingerprint className="ent-metric-icon" size={44} aria-hidden="true" />
-          </section>
+          </a>
         ))}
       </div>
 
@@ -354,50 +450,28 @@ export function EnterpriseDashboard() {
               <FileText size={20} />
               Registros recentes
             </h2>
-            <a href={`${urls.core}/documentos`}>
+            <a href={`${coreUrl}/documentos`}>
               Ver biblioteca
               <ArrowRight size={14} />
             </a>
           </div>
-          {dashboard.isPending ? (
+          {viewState === 'loading' ? (
             <p role="status">Carregando registros…</p>
-          ) : value?.documents.length ? (
-            <div className="ent-records">
-              {value.documents.slice(0, 6).map(doc => (
-                <article key={doc.id} className="ent-record">
-                  <div className="ent-record-icon">
-                    <FileText size={19} />
-                  </div>
-                  <div className="ent-record-main">
-                    <a href={`${urls.core}/documentos/${doc.id}`}>
-                      <h3>{doc.title}</h3>
-                    </a>
-                    <p>
-                      {doc.department} · {new Date(doc.createdAt).toLocaleDateString('pt-BR')} ·{' '}
-                      {doc.signatures.length} assinatura(s)
-                    </p>
-                    <code>{doc.digest.slice(0, 20)}…</code>
-                  </div>
-                  <div className="ent-record-end">
-                    <span
-                      className={'ent-status ' + (doc.state === 'published' ? 'published' : '')}
-                    >
-                      {stateNames[doc.state] || doc.state}
-                    </span>
-                    <button
-                      type="button"
-                      className="ent-text-link"
-                      aria-label={`Inspecionar evidências de ${doc.title}`}
-                      onClick={() => setSelected(doc)}
-                    >
-                      Inspecionar
-                      <ArrowRight size={14} />
-                    </button>
-                  </div>
-                </article>
-              ))}
+          ) : viewState === 'error' ? (
+            <div className="ent-empty">
+              <Fingerprint size={36} aria-hidden="true" />
+              <h3>Não foi possível carregar os registros</h3>
+              <p>{dashboardErrorMessage}</p>
+              <button
+                type="button"
+                className="ent-button secondary"
+                disabled={dashboard.isFetching}
+                onClick={() => void dashboard.refetch()}
+              >
+                {dashboard.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
+              </button>
             </div>
-          ) : (
+          ) : viewState === 'empty' ? (
             <div className="ent-empty">
               <Fingerprint size={36} />
               <h3>O primeiro registro começa aqui</h3>
@@ -406,15 +480,86 @@ export function EnterpriseDashboard() {
                 className="ent-button secondary"
                 href={
                   user.data?.role === 'author'
-                    ? `${urls.core}/documentos/novo`
-                    : `${urls.core}/documentos`
+                    ? `${coreUrl}/documentos/novo`
+                    : `${coreUrl}/documentos`
                 }
               >
                 Abrir documentos
                 <ArrowRight size={16} />
               </a>
             </div>
-          )}
+          ) : value ? (
+            <>
+              {recordCopyError ? (
+                <p role="alert" className="ent-alert">
+                  {recordCopyError}
+                </p>
+              ) : null}
+              <div className="ent-records">
+                {value.documents.slice(0, 6).map(doc => {
+                  const fullDigest = typeof doc.digest === 'string' ? doc.digest.trim() : '';
+                  const truncatedDigest = formatShortDigest(fullDigest) || '-';
+                  return (
+                    <article key={doc.id} className="ent-record">
+                      <div className="ent-record-icon">
+                        <FileText size={19} />
+                      </div>
+                      <div className="ent-record-main">
+                        <a href={`${coreUrl}/documentos/${doc.id}`}>
+                          <h3>{doc.title}</h3>
+                        </a>
+                        <p>
+                          {doc.department} · {new Date(doc.createdAt).toLocaleDateString('pt-BR')} ·{' '}
+                          {doc.signatures.length} assinatura(s)
+                        </p>
+                        <div className="ent-record-digest">
+                          <code title={fullDigest || undefined}>{truncatedDigest}</code>
+                          <CopyButton
+                            value={fullDigest}
+                            label="Copiar digest"
+                            copiedLabel="Digest copiado"
+                            failedLabel="Falha ao copiar"
+                            ariaLabel={`Copiar digest completo de ${doc.title}`}
+                            copiedAnnouncement={`Digest completo de ${doc.title} copiado para a área de transferência.`}
+                            failedAnnouncement={`Não foi possível copiar o digest de ${doc.title}.`}
+                            className="ent-record-copy"
+                            iconSize={13}
+                            disabled={!fullDigest}
+                            stopPropagation
+                            onCopySuccess={() => setRecordCopyError(null)}
+                            onCopyError={error =>
+                              setRecordCopyError(
+                                formatEnterpriseError(
+                                  error,
+                                  'Não foi possível copiar o digest para a área de transferência.',
+                                ),
+                              )
+                            }
+                          />
+                        </div>
+                      </div>
+                      <div className="ent-record-end">
+                        <span
+                          className={'ent-status ' + (doc.state === 'published' ? 'published' : '')}
+                        >
+                          {stateNames[doc.state] || doc.state}
+                        </span>
+                        <button
+                          type="button"
+                          className="ent-text-link"
+                          aria-label={`Inspecionar evidências de ${doc.title}`}
+                          onClick={() => setSelected(doc)}
+                        >
+                          Inspecionar
+                          <ArrowRight size={14} />
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </>
+          ) : null}
         </div>
 
         <aside>
@@ -426,8 +571,8 @@ export function EnterpriseDashboard() {
               </h2>
             </div>
             <div className="ent-coverage">
-              <strong>{value ? `${coverage}%` : '—'}</strong>
-              <span>{value ? `${published} de ${total} documentos` : 'Aguardando dados'}</span>
+              <strong>{value ? `${coverage}%` : '-'}</strong>
+              <span>{coverageSummary}</span>
             </div>
             <progress
               value={value ? coverage : undefined}
@@ -438,7 +583,7 @@ export function EnterpriseDashboard() {
               Proporção no estado publicado. Não mede cobertura regulatória, risco ou retorno
               financeiro.
             </p>
-            <a className="ent-text-link" href={`${urls.core}/verificar`}>
+            <a className="ent-text-link" href={`${coreUrl}/verificar`}>
               Verificar pacote offline
               <ArrowRight size={15} />
             </a>
@@ -467,19 +612,19 @@ export function EnterpriseDashboard() {
           <p className="ent-eyebrow">CONTINUE SEU FLUXO</p>
           <h2>Da autoria à verificação independente</h2>
         </div>
-        <a href={`${urls.core}/juridico`}>
+        <a href={`${coreUrl}/juridico`}>
           Jurídico & políticas
           <ArrowRight size={16} />
         </a>
-        <a href={user.data?.role === 'owner' ? `${urls.core}/auditoria` : `${urls.core}/documentos`}>
+        <a href={user.data?.role === 'owner' ? `${coreUrl}/auditoria` : `${coreUrl}/documentos`}>
           {user.data?.role === 'owner' ? 'Trilha de auditoria' : 'Meus documentos'}
           <ArrowRight size={16} />
         </a>
         <a
           href={
             persona.id === 'engineering'
-              ? `${urls.core}/desenvolvimento`
-              : `${urls.core}/credenciais`
+              ? `${coreUrl}/desenvolvimento`
+              : `${coreUrl}/credenciais`
           }
         >
           {persona.id === 'engineering'

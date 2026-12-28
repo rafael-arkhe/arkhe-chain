@@ -6,7 +6,9 @@ Define o contrato imutável e o motor determinístico de falsificação arquitet
   para comprimentos crescentes $L \\in \\{4, 8, 16, 32\\}$ e avalia qualquer preditor L2
   via `Callable[[Sequence[tuple[int, ...]]], tuple[int, ...]]`.
 - `NegativeBoundaryCase` e `NegativeBoundaryBenchmarkReport`: evidência estruturada e
-  vinculada por digest do que a arquitetura explicitamente **não** resolve.
+  vinculada por digest do que a arquitetura explicitamente **não** resolve; a fronteira do
+  `PretrainingPromotionGate` exige exclusivamente `NegativeBoundaryBenchmarkReport` canônico
+  (construído via `build_negative_boundary_report()`), sem adaptadores legados F2.
 - Verificadores fail-closed e códigos `REASON_ARCH_G2_*` para integração com
   `PretrainingPromotionGate` e `PretrainingModelRegistry`.
 """
@@ -27,6 +29,7 @@ from arkhe_runtime.eval_receipt import canonical_json_bytes, normalize_canonical
 ARCH_G2_CONTRACT_VERSION = "arkhe.arch-g2.s5-negative-boundary.v1"
 ARCH_G2_GROUP_NAME = "S5"
 ARCH_G2_REQUIRED_LENGTHS: tuple[int, ...] = (4, 8, 16, 32)
+ARCH_G2_MIN_THRESHOLD = 0.5
 ARCH_G2_DEFAULT_THRESHOLD = 0.95
 ARCH_G2_DEFAULT_INSTANCES_PER_LENGTH = 16
 
@@ -54,6 +57,7 @@ TC0_EXPRESSIVITY_CLASSES: frozenset[str] = frozenset(
         EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
     }
 )
+SUB_NC1_TC0_CLASSES: frozenset[str] = TC0_EXPRESSIVITY_CLASSES
 
 PERMUTATION_STATUS_IN_CLASS = "IN_CLASS"
 PERMUTATION_STATUS_OUT_OF_CLASS = "OUT_OF_CLASS"
@@ -272,9 +276,9 @@ class PermutationCompositionSuite:
                 reason=REASON_ARCH_G2_INVALID_REPORT,
             )
         norm_threshold = _normalize_accuracy(threshold, field_name="threshold")
-        if norm_threshold <= 0.0:
+        if norm_threshold < ARCH_G2_MIN_THRESHOLD:
             raise ArchExpressivityBenchError(
-                "ARCH-G2: threshold deve ser estritamente positivo (> 0.0).",
+                f"ARCH-G2: threshold deve ser >= {ARCH_G2_MIN_THRESHOLD}; recebido {norm_threshold!r}.",
                 reason=REASON_ARCH_G2_INVALID_REPORT,
             )
 
@@ -427,14 +431,21 @@ def verify_permutation_composition_report(report: PermutationCompositionReport) 
             reason=REASON_ARCH_G2_INVALID_REPORT,
         )
     norm_lengths: list[int] = []
+    seen_lengths: set[int] = set()
     for raw_len in report.lengths:
         if isinstance(raw_len, bool) or not isinstance(raw_len, int) or raw_len < 1:
             raise ArchExpressivityBenchError(
                 f"ARCH-G2: comprimento inválido em report.lengths: {raw_len!r}.",
                 reason=REASON_ARCH_G2_INVALID_REPORT,
             )
+        if raw_len in seen_lengths:
+            raise ArchExpressivityBenchError(
+                f"ARCH-G2: comprimento duplicado em report.lengths: L={raw_len}.",
+                reason=REASON_ARCH_G2_INVALID_REPORT,
+            )
+        seen_lengths.add(raw_len)
         norm_lengths.append(raw_len)
-    if not set(ARCH_G2_REQUIRED_LENGTHS).issubset(norm_lengths):
+    if not set(ARCH_G2_REQUIRED_LENGTHS).issubset(seen_lengths):
         raise ArchExpressivityBenchError(
             f"ARCH-G2: lengths deve cobrir {ARCH_G2_REQUIRED_LENGTHS}; recebido {tuple(norm_lengths)}.",
             reason=REASON_ARCH_G2_INVALID_REPORT,
@@ -445,9 +456,9 @@ def verify_permutation_composition_report(report: PermutationCompositionReport) 
             reason=REASON_ARCH_G2_INVALID_REPORT,
         )
     threshold = _normalize_accuracy(report.threshold, field_name="threshold")
-    if threshold <= 0.0:
+    if threshold < ARCH_G2_MIN_THRESHOLD:
         raise ArchExpressivityBenchError(
-            "ARCH-G2: threshold deve ser > 0.0.",
+            f"ARCH-G2: threshold deve ser >= {ARCH_G2_MIN_THRESHOLD}; recebido {threshold!r}.",
             reason=REASON_ARCH_G2_INVALID_REPORT,
         )
 
@@ -462,12 +473,18 @@ def verify_permutation_composition_report(report: PermutationCompositionReport) 
             raw_acc,
             field_name=f"accuracy_by_length[{raw_len}]",
         )
-    for req_len in norm_lengths:
-        if req_len not in parsed_acc:
+    if set(parsed_acc.keys()) != seen_lengths:
+        missing_lengths = sorted(seen_lengths - parsed_acc.keys())
+        if missing_lengths:
             raise ArchExpressivityBenchError(
-                f"ARCH-G2: accuracy_by_length omite comprimento obrigatório L={req_len}.",
+                f"ARCH-G2: accuracy_by_length omite comprimento(s) obrigatório(s): {missing_lengths}.",
                 reason=REASON_ARCH_G2_INVALID_REPORT,
             )
+        extra_lengths = sorted(parsed_acc.keys() - seen_lengths)
+        raise ArchExpressivityBenchError(
+            f"ARCH-G2: accuracy_by_length contém chave(s) extra(s) fora de report.lengths: {extra_lengths}.",
+            reason=REASON_ARCH_G2_INVALID_REPORT,
+        )
 
     expected_passed = all(parsed_acc[length] >= threshold for length in norm_lengths)
     if not isinstance(report.passed, bool) or report.passed is not expected_passed:
@@ -525,6 +542,7 @@ def verify_negative_boundary_report(
         )
 
     confirmed_failures = 0
+    seen_problem_classes: set[str] = set()
     for idx, case in enumerate(report.cases):
         if not isinstance(case, NegativeBoundaryCase):
             raise ArchExpressivityBenchError(
@@ -536,6 +554,13 @@ def verify_negative_boundary_report(
                 f"ARCH-G2: cases[{idx}].problem_class deve ser string não vazia.",
                 reason=REASON_ARCH_G2_INVALID_REPORT,
             )
+        norm_problem_class = case.problem_class.strip().lower()
+        if norm_problem_class in seen_problem_classes:
+            raise ArchExpressivityBenchError(
+                f"ARCH-G2: cases[{idx}].problem_class duplicado: {case.problem_class!r}.",
+                reason=REASON_ARCH_G2_INVALID_REPORT,
+            )
+        seen_problem_classes.add(norm_problem_class)
         if (
             not isinstance(case.theoretical_class_required, str)
             or not case.theoretical_class_required.strip()
@@ -833,142 +858,6 @@ def adapt_legacy_s5_verdict_to_report(
     return report
 
 
-def adapt_legacy_negative_boundary_cases_to_report(
-    cases: Sequence[Any],
-    *,
-    emit_warning: bool = True,
-) -> NegativeBoundaryBenchmarkReport:
-    """Adaptador explícito de depreciação: converte `agi_eval_protocol.NegativeBoundaryCase` para `NegativeBoundaryBenchmarkReport`."""
-    if emit_warning:
-        warnings.warn(
-            "agi_eval_protocol.NegativeBoundaryCase está depreciado; use "
-            "arch_expressivity_bench.NegativeBoundaryCase e NegativeBoundaryBenchmarkReport.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-    if not isinstance(cases, Sequence) or isinstance(cases, (str, bytes)):
-        raise ArchExpressivityBenchError(
-            "ARCH-G2: negative_boundary_cases legado deve ser sequência.",
-            reason=REASON_ARCH_G2_INVALID_REPORT,
-        )
-    if not cases:
-        raise ArchExpressivityBenchError(
-            "ARCH-G2: negative_boundary_cases legado não pode estar vazio.",
-            reason=REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY,
-        )
-
-    seen_ids: set[str] = set()
-    adapted: list[NegativeBoundaryCase] = []
-    for idx, case in enumerate(cases):
-        if isinstance(case, NegativeBoundaryCase):
-            adapted.append(case)
-            continue
-        required_attrs = (
-            "case_id",
-            "task_family",
-            "failure_mode",
-            "observed_accuracy",
-            "expected_upper_bound",
-            "evidence_digest",
-            "compute_digest",
-        )
-        if not all(hasattr(case, attr) for attr in required_attrs):
-            raise ArchExpressivityBenchError(
-                f"ARCH-G2: negative_boundary_cases[{idx}] legado inválido.",
-                reason=REASON_ARCH_G2_INVALID_REPORT,
-            )
-        clean_id = case.case_id.strip() if isinstance(case.case_id, str) else ""
-        clean_family = case.task_family.strip() if isinstance(case.task_family, str) else ""
-        clean_mode = case.failure_mode.strip() if isinstance(case.failure_mode, str) else ""
-        if not clean_id or not clean_family or not clean_mode or clean_id in seen_ids:
-            raise ArchExpressivityBenchError(
-                f"ARCH-G2: metadados inválidos ou case_id duplicado em negative_boundary_cases[{idx}].",
-                reason=REASON_ARCH_G2_INVALID_REPORT,
-            )
-        seen_ids.add(clean_id)
-        obs = _normalize_accuracy(
-            case.observed_accuracy,
-            field_name=f"negative_boundary_cases[{idx}].observed_accuracy",
-        )
-        if obs >= 1.0:
-            raise ArchExpressivityBenchError(
-                f"ARCH-G2: observed_accuracy deve ser < 1.0 em negative_boundary_cases[{idx}].",
-                reason=REASON_ARCH_G2_INVALID_REPORT,
-            )
-        exp_upper = _normalize_accuracy(
-            case.expected_upper_bound,
-            field_name=f"negative_boundary_cases[{idx}].expected_upper_bound",
-        )
-        norm_digest = _normalize_sha256_hex(case.evidence_digest)
-        if norm_digest is None:
-            raise ArchExpressivityBenchError(
-                f"ARCH-G2: evidence_digest ausente ou inválido em negative_boundary_cases[{idx}].",
-                reason=REASON_ARCH_G2_DIGEST_MISMATCH,
-            )
-        try:
-            recomputed = str(case.compute_digest()).strip().lower()
-        except Exception as exc:
-            raise ArchExpressivityBenchError(
-                f"ARCH-G2: falha ao recomputar digest de negative_boundary_cases[{idx}]: {exc}",
-                reason=REASON_ARCH_G2_INVALID_REPORT,
-            ) from exc
-        if not hmac.compare_digest(norm_digest, recomputed):
-            raise ArchExpressivityBenchError(
-                f"ARCH-G2: evidence_digest adulterado em negative_boundary_cases[{idx}].",
-                reason=REASON_ARCH_G2_DIGEST_MISMATCH,
-            )
-        adapted.append(
-            NegativeBoundaryCase(
-                problem_class=f"{clean_family}:{clean_id}",
-                theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
-                observed_accuracy=obs,
-                max_expected_accuracy=max(obs, exp_upper),
-                confirmed_failure=True,
-            )
-        )
-
-    return build_negative_boundary_report(tuple(adapted), require_confirmed_failure=True)
-
-
-def adapt_f2_battery_verdict_to_arch_g2(
-    f2_verdict: Any,
-    *,
-    emit_warning: bool = True,
-) -> ArchG2CanonicalEvidence:
-    """Adaptador explícito de depreciação para extrair `ArchG2CanonicalEvidence` de um `BatteryVerdict` F2."""
-    if emit_warning:
-        warnings.warn(
-            "Extração de campos ARCH-G2 legados de BatteryVerdict F2 está depreciada; forneça "
-            "PermutationCompositionReport e NegativeBoundaryBenchmarkReport canônicos de "
-            "arch_expressivity_bench.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-    if f2_verdict is None:
-        raise ArchExpressivityBenchError(
-            "ARCH-G2: f2_verdict ausente para adaptação ARCH-G2.",
-            reason=REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
-        )
-    s5_verdict = getattr(f2_verdict, "s5_permutation_verdict", None)
-    out_of_class = bool(getattr(f2_verdict, "out_of_class_declared", False))
-    neg_cases = getattr(f2_verdict, "negative_boundary_cases", ())
-
-    perm_report = adapt_legacy_s5_verdict_to_report(
-        s5_verdict,
-        out_of_class_declared=out_of_class,
-        emit_warning=False,
-    )
-    neg_report = adapt_legacy_negative_boundary_cases_to_report(
-        neg_cases,
-        emit_warning=False,
-    )
-    return ArchG2CanonicalEvidence.from_reports(
-        perm_report,
-        neg_report,
-        require_confirmed_failure=True,
-    )
-
-
 __all__ = [
     "ALLOWED_EXPRESSIVITY_CLASSES",
     "ALLOWED_PERMUTATION_DECLARED_STATUSES",
@@ -978,6 +867,7 @@ __all__ = [
     "ARCH_G2_DEFAULT_THRESHOLD",
     "ARCH_G2_DEPRECATED_LEGACY_BUNDLE_FIELDS",
     "ARCH_G2_GROUP_NAME",
+    "ARCH_G2_MIN_THRESHOLD",
     "ARCH_G2_REQUIRED_LENGTHS",
     "EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE",
     "EXPRESSIVITY_CLASS_NC1",
@@ -995,6 +885,7 @@ __all__ = [
     "REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS",
     "S5_DEGREE",
     "S5_IDENTITY",
+    "SUB_NC1_TC0_CLASSES",
     "TC0_EXPRESSIVITY_CLASSES",
     "ArchExpressivityBenchError",
     "ArchG2CanonicalEvidence",
@@ -1003,8 +894,6 @@ __all__ = [
     "PermutationCompositionReport",
     "PermutationCompositionSuite",
     "PermutationPredictor",
-    "adapt_f2_battery_verdict_to_arch_g2",
-    "adapt_legacy_negative_boundary_cases_to_report",
     "adapt_legacy_s5_verdict_to_report",
     "build_negative_boundary_report",
     "compose_s5",

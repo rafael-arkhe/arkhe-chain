@@ -34,6 +34,152 @@ export const GOVTECH_CASE_STATUSES = [
 export type GovTechCaseStatus = (typeof GOVTECH_CASE_STATUSES)[number];
 export type GovTechStatusFilter = typeof DEFAULT_GOVTECH_FILTER_ALL | GovTechCaseStatus;
 
+export const GOV_QUEUE_STAGES = [
+  'review',
+  'revalidation_required',
+  'authorized',
+  'rejected',
+] as const;
+
+export type GovQueueStage = (typeof GOV_QUEUE_STAGES)[number];
+
+export function groupGovCasesByStage<TCase extends { status: string }>(
+  cases: readonly TCase[],
+): Record<GovQueueStage, TCase[]> {
+  const grouped: Record<GovQueueStage, TCase[]> = {
+    review: [],
+    revalidation_required: [],
+    authorized: [],
+    rejected: [],
+  };
+
+  for (const item of cases) {
+    switch (item.status) {
+      case 'review':
+        grouped.review.push(item);
+        break;
+      case 'revalidation_required':
+        grouped.revalidation_required.push(item);
+        break;
+      case 'authorized':
+        grouped.authorized.push(item);
+        break;
+      case 'rejected':
+        grouped.rejected.push(item);
+        break;
+      default:
+        break;
+    }
+  }
+
+  return grouped;
+}
+
+export type GovQueueCaseLike = {
+  id: string;
+  title: string;
+  reference: string;
+  agency: string;
+  status: string;
+};
+
+export type GovQueueAgencyLike = {
+  id: string;
+  name?: string;
+  short: string;
+};
+
+export type GovQueueFilterInput = {
+  query?: string | null;
+  agency?: string | null;
+};
+
+export type GovQueueGroupedResult<
+  TCase extends GovQueueCaseLike,
+  TAgency extends GovQueueAgencyLike = GovQueueAgencyLike,
+> = {
+  agenciesById: Map<string, TAgency>;
+  casesByStage: Map<GovQueueStage, TCase[]>;
+  filteredCount: number;
+  matchedCount: number;
+  queueTotalCount: number;
+  normalizedAgency: string;
+  normalizedQuery: string;
+  hasActiveFilters: boolean;
+};
+
+export function groupGovQueueCases<
+  TCase extends GovQueueCaseLike,
+  TAgency extends GovQueueAgencyLike = GovQueueAgencyLike,
+>(
+  cases: readonly TCase[],
+  agencies: readonly TAgency[],
+  filter?: GovQueueFilterInput,
+): GovQueueGroupedResult<TCase, TAgency> {
+  const agenciesById = new Map<string, TAgency>();
+  for (const agencyItem of agencies) {
+    if (agencyItem && typeof agencyItem.id === 'string' && agencyItem.id.trim().length > 0) {
+      agenciesById.set(agencyItem.id, agencyItem);
+    }
+  }
+
+  const casesByStage = new Map<GovQueueStage, TCase[]>(
+    GOV_QUEUE_STAGES.map(stage => [stage, []]),
+  );
+
+  const normalizedQuery =
+    typeof filter?.query === 'string' ? filter.query.trim().toLowerCase() : '';
+  const rawAgency =
+    typeof filter?.agency === 'string' ? filter.agency.trim() : DEFAULT_GOVTECH_FILTER_ALL;
+  const normalizedAgency =
+    rawAgency.length > 0 ? rawAgency : DEFAULT_GOVTECH_FILTER_ALL;
+  const isAllAgencies = normalizedAgency === DEFAULT_GOVTECH_FILTER_ALL;
+  // Fail-closed: an unknown agency never widens to 'all' and matches zero cases.
+  const isUnknownAgency = !isAllAgencies && !agenciesById.has(normalizedAgency);
+  const hasActiveFilters = normalizedQuery.length > 0 || !isAllAgencies;
+
+  let queueTotalCount = 0;
+  let matchedCount = 0;
+
+  for (const item of cases) {
+    const bucket = casesByStage.get(item.status as GovQueueStage);
+    if (!bucket) continue;
+
+    queueTotalCount += 1;
+
+    if (isUnknownAgency) continue;
+    if (!isAllAgencies && item.agency !== normalizedAgency) continue;
+
+    if (normalizedQuery.length > 0) {
+      const agencyRecord = agenciesById.get(item.agency);
+      const haystack = [
+        item.title,
+        item.reference,
+        agencyRecord?.short ?? '',
+        agencyRecord?.name ?? '',
+        item.agency,
+      ]
+        .join(' ')
+        .toLowerCase();
+      if (!haystack.includes(normalizedQuery)) continue;
+    }
+
+    bucket.push(item);
+    matchedCount += 1;
+  }
+
+  return {
+    agenciesById,
+    casesByStage,
+    filteredCount: matchedCount,
+    matchedCount,
+    queueTotalCount,
+    normalizedAgency,
+    normalizedQuery,
+    hasActiveFilters,
+  };
+}
+
 export type GovTechQueryState = {
   tab: GovTechTab;
   caseId: string | null;
@@ -42,6 +188,9 @@ export type GovTechQueryState = {
   status: GovTechStatusFilter;
   evQ: string;
   evAction: string;
+  execQ: string;
+  queueQ: string;
+  queueAgency: string;
 };
 
 const VALID_TABS: ReadonlySet<string> = new Set(GOVTECH_TABS);
@@ -136,7 +285,20 @@ export function parseGovTechQueryState(searchParams?: GovTechSearchParamsInput):
     ? trimmedEvAction
     : DEFAULT_GOVTECH_FILTER_ALL;
 
-  return { tab, caseId, q, agency, status, evQ, evAction };
+  const rawExecQ = readSearchParam(searchParams, 'execQ');
+  const execQ = typeof rawExecQ === 'string' && rawExecQ.trim().length > 0 ? rawExecQ : '';
+
+  const rawQueueQ = readSearchParam(searchParams, 'queueQ');
+  const queueQ = typeof rawQueueQ === 'string' && rawQueueQ.trim().length > 0 ? rawQueueQ : '';
+
+  const rawQueueAgency = readSearchParam(searchParams, 'queueAgency');
+  const trimmedQueueAgency = typeof rawQueueAgency === 'string' ? rawQueueAgency.trim() : '';
+  const queueAgency =
+    trimmedQueueAgency.length > 0 && trimmedQueueAgency !== DEFAULT_GOVTECH_FILTER_ALL
+      ? trimmedQueueAgency
+      : DEFAULT_GOVTECH_FILTER_ALL;
+
+  return { tab, caseId, q, agency, status, evQ, evAction, execQ, queueQ, queueAgency };
 }
 
 function toMutableSearchParams(currentParams?: GovTechCurrentParamsInput): URLSearchParams {
@@ -247,6 +409,31 @@ export function buildGovTechQueryUrl(
       params.set('evAction', trimmedEvAction);
     } else {
       params.delete('evAction');
+    }
+  }
+
+  if (state.execQ !== undefined) {
+    if (state.execQ.trim().length > 0) {
+      params.set('execQ', state.execQ);
+    } else {
+      params.delete('execQ');
+    }
+  }
+
+  if (state.queueQ !== undefined) {
+    if (typeof state.queueQ === 'string' && state.queueQ.trim().length > 0) {
+      params.set('queueQ', state.queueQ);
+    } else {
+      params.delete('queueQ');
+    }
+  }
+
+  if (state.queueAgency !== undefined) {
+    const trimmedQueueAgency = typeof state.queueAgency === 'string' ? state.queueAgency.trim() : '';
+    if (trimmedQueueAgency.length > 0 && trimmedQueueAgency !== DEFAULT_GOVTECH_FILTER_ALL) {
+      params.set('queueAgency', trimmedQueueAgency);
+    } else {
+      params.delete('queueAgency');
     }
   }
 
@@ -478,6 +665,226 @@ export function formatGovEvidenceCsv(events: readonly GovEvidenceEventLike[]): s
       .join(','),
   );
   return [header, ...rows].join('\n');
+}
+
+export type GovExecutionReceiptLike = {
+  operationId: string;
+  caseId: string;
+  target: string;
+  total: number;
+  at: string;
+  externalEffect: boolean;
+};
+
+export type GovExecutionCaseTitleLike = {
+  id: string;
+  title: string;
+};
+
+export function filterGovExecutionReceipts<
+  TReceipt extends GovExecutionReceiptLike,
+  TCase extends GovExecutionCaseTitleLike = GovExecutionCaseTitleLike,
+>(
+  receipts: readonly TReceipt[],
+  query?: string | null,
+  casesById?: ReadonlyMap<string, TCase> | null,
+): TReceipt[] {
+  const normalizedQuery = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  if (!normalizedQuery) return receipts.slice();
+
+  return receipts.filter(item => {
+    const caseTitle = casesById?.get(item.caseId)?.title ?? '';
+    const haystack = [item.operationId, item.caseId, caseTitle, item.target, item.at]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(normalizedQuery);
+  });
+}
+
+export function formatGovExecutionCsv<
+  TCase extends GovExecutionCaseTitleLike = GovExecutionCaseTitleLike,
+>(
+  receipts: readonly GovExecutionReceiptLike[],
+  casesById?: ReadonlyMap<string, TCase> | null,
+): string {
+  const header = ['operationId', 'caseId', 'caseTitle', 'target', 'total', 'at', 'externalEffect'].join(',');
+  const rows = receipts.map(item => {
+    const caseTitle =
+      casesById?.get(item.caseId)?.title ||
+      (item.caseId ? `Processo ${item.caseId.slice(0, 8)}` : '');
+    return [
+      item.operationId,
+      item.caseId,
+      caseTitle,
+      item.target,
+      item.total,
+      item.at,
+      item.externalEffect,
+    ]
+      .map(sanitizeGovCsvCell)
+      .join(',');
+  });
+  return [header, ...rows].join('\n');
+}
+
+export type GovCaseCsvItemLike = {
+  amount: number;
+};
+
+export type GovCaseCsvLike = {
+  id: string;
+  reference: string;
+  title: string;
+  agency: string;
+  kind: string;
+  status: string;
+  revision?: number;
+  createdAt?: string;
+  items?: readonly GovCaseCsvItemLike[];
+};
+
+export type GovCaseAgencyLookupValue = string | { short?: string; name?: string };
+export type GovCaseKindLookupValue = string | { name?: string; target?: string };
+
+function resolveAgencyLabel(
+  agencyId: string,
+  agenciesById?: ReadonlyMap<string, GovCaseAgencyLookupValue> | null,
+): string {
+  const entry = agenciesById?.get(agencyId);
+  if (typeof entry === 'string') return entry || agencyId;
+  if (entry && typeof entry === 'object') {
+    return entry.short || entry.name || agencyId;
+  }
+  return agencyId;
+}
+
+function resolveKindLabel(
+  kindId: string,
+  kindsById?: ReadonlyMap<string, GovCaseKindLookupValue> | null,
+): string {
+  const entry = kindsById?.get(kindId);
+  if (typeof entry === 'string') return entry || kindId;
+  if (entry && typeof entry === 'object') {
+    return entry.name || kindId;
+  }
+  return kindId;
+}
+
+export function formatGovCasesCsv(
+  cases: readonly GovCaseCsvLike[],
+  agenciesById?: ReadonlyMap<string, GovCaseAgencyLookupValue> | null,
+  kindsById?: ReadonlyMap<string, GovCaseKindLookupValue> | null,
+): string {
+  const header = ['id', 'reference', 'title', 'agency', 'kind', 'status', 'total', 'revision', 'createdAt'].join(',');
+  const rows: string[] = new Array(cases.length);
+  for (let idx = 0; idx < cases.length; idx += 1) {
+    const item = cases[idx];
+    let total = 0;
+    if (Array.isArray(item.items)) {
+      for (const line of item.items) {
+        if (typeof line?.amount === 'number' && Number.isFinite(line.amount)) {
+          total += line.amount;
+        }
+      }
+    }
+    rows[idx] = [
+      item.id,
+      item.reference,
+      item.title,
+      resolveAgencyLabel(item.agency, agenciesById),
+      resolveKindLabel(item.kind, kindsById),
+      item.status,
+      total,
+      item.revision ?? '',
+      item.createdAt ?? '',
+    ]
+      .map(sanitizeGovCsvCell)
+      .join(',');
+  }
+  return [header, ...rows].join('\n');
+}
+
+export type GovMetricsCaseLike = {
+  status: string;
+};
+
+export type GovMetricsReceiptLike = {
+  total?: number;
+  externalEffect?: boolean;
+};
+
+export type GovMetricsSummary = {
+  totalCases: number;
+  draft: number;
+  review: number;
+  revalidationRequired: number;
+  authorized: number;
+  executed: number;
+  rejected: number;
+  receiptCount: number;
+  receiptTotal: number;
+  externalEffect: number;
+};
+
+export function summarizeGovMetrics(
+  cases: readonly GovMetricsCaseLike[],
+  receipts: readonly GovMetricsReceiptLike[] = [],
+): GovMetricsSummary {
+  let draft = 0;
+  let review = 0;
+  let revalidationRequired = 0;
+  let authorized = 0;
+  let executed = 0;
+  let rejected = 0;
+
+  for (const item of cases) {
+    switch (item.status) {
+      case 'draft':
+        draft += 1;
+        break;
+      case 'review':
+        review += 1;
+        break;
+      case 'revalidation_required':
+        revalidationRequired += 1;
+        break;
+      case 'authorized':
+        authorized += 1;
+        break;
+      case 'executed':
+        executed += 1;
+        break;
+      case 'rejected':
+        rejected += 1;
+        break;
+      default:
+        break;
+    }
+  }
+
+  let receiptTotal = 0;
+  let externalEffect = 0;
+  for (const receipt of receipts) {
+    if (typeof receipt.total === 'number' && Number.isFinite(receipt.total)) {
+      receiptTotal += receipt.total;
+    }
+    if (receipt.externalEffect === true) {
+      externalEffect += 1;
+    }
+  }
+
+  return {
+    totalCases: cases.length,
+    draft,
+    review,
+    revalidationRequired,
+    authorized,
+    executed,
+    rejected,
+    receiptCount: receipts.length,
+    receiptTotal,
+    externalEffect,
+  };
 }
 
 export const DEFAULT_GOV_BLOB_REVOKE_DELAY_MS = DEFAULT_BLOB_REVOKE_DELAY_MS;
@@ -915,3 +1322,83 @@ export async function resolveCaseByCursor<TCase extends { id: string }>({
     pagesFetched,
   };
 }
+
+export const GOV_SELECTED_CASE_ERROR_FALLBACK = 'Não foi possível carregar o processo.';
+
+export type GovTechSelectedCaseViewState<T = unknown> =
+  | { kind: 'idle' }
+  | { kind: 'found'; item: T }
+  | { kind: 'loading' }
+  | { kind: 'not_found' }
+  | { kind: 'error'; message: string };
+
+export type ResolveGovTechSelectedCaseStateInput<T> = {
+  hasData: boolean;
+  tab: GovTechTab | string;
+  selected: string | null | undefined;
+  cachedCase: T | null | undefined;
+  fetchedCase: T | null | undefined;
+  isPending: boolean;
+  isError: boolean;
+  error?: unknown;
+  formatError?: (cause: unknown, fallback: string) => string;
+  fallbackMessage?: string;
+};
+
+export function isGovTechNotFoundError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false;
+  return (error as { status?: unknown }).status === 404;
+}
+
+function defaultFormatSelectedCaseError(cause: unknown, fallback: string): string {
+  if (cause instanceof Error && cause.message.trim()) {
+    return cause.message.trim();
+  }
+  if (typeof cause === 'string' && cause.trim()) {
+    return cause.trim();
+  }
+  return fallback;
+}
+
+export function resolveGovTechSelectedCaseState<T>({
+  hasData,
+  tab,
+  selected,
+  cachedCase,
+  fetchedCase,
+  isPending,
+  isError,
+  error,
+  formatError,
+  fallbackMessage = GOV_SELECTED_CASE_ERROR_FALLBACK,
+}: ResolveGovTechSelectedCaseStateInput<T>): GovTechSelectedCaseViewState<T> {
+  if (!hasData || tab !== 'cases' || typeof selected !== 'string' || !selected.trim()) {
+    return { kind: 'idle' };
+  }
+
+  const resolvedItem = cachedCase ?? fetchedCase ?? null;
+  if (resolvedItem != null) {
+    return { kind: 'found', item: resolvedItem };
+  }
+
+  if (isError) {
+    if (isGovTechNotFoundError(error)) {
+      return { kind: 'not_found' };
+    }
+    const safeFallback =
+      typeof fallbackMessage === 'string' && fallbackMessage.trim()
+        ? fallbackMessage.trim()
+        : GOV_SELECTED_CASE_ERROR_FALLBACK;
+    const message = formatError
+      ? formatError(error, safeFallback)
+      : defaultFormatSelectedCaseError(error, safeFallback);
+    return { kind: 'error', message };
+  }
+
+  if (isPending) {
+    return { kind: 'loading' };
+  }
+
+  return { kind: 'idle' };
+}
+

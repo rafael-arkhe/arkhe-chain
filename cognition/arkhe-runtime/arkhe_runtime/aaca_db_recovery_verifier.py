@@ -342,7 +342,9 @@ class DeterministicWalRecoveryEngine:
 
         staged_ops: dict[str, list[WalEntry]] = {}
         committed_tx_ids: list[str] = []
+        committed_seen: set[str] = set()
         discarded_tx_ids: list[str] = []
+        discarded_seen: set[str] = set()
 
         ordered_wal = sorted(crash_state.wal_entries, key=lambda entry: entry.seq)
         for entry in ordered_wal:
@@ -350,7 +352,8 @@ class DeterministicWalRecoveryEngine:
                 staged_ops.setdefault(entry.tx_id, []).append(entry)
             elif entry.op == WalRecordOp.ABORT:
                 staged_ops.pop(entry.tx_id, None)
-                if entry.tx_id not in discarded_tx_ids:
+                if entry.tx_id not in discarded_seen:
+                    discarded_seen.add(entry.tx_id)
                     discarded_tx_ids.append(entry.tx_id)
             elif entry.op == WalRecordOp.COMMIT:
                 tx_ops = staged_ops.pop(entry.tx_id, [])
@@ -358,7 +361,8 @@ class DeterministicWalRecoveryEngine:
                     entry.commit_seq if entry.commit_seq is not None else entry.seq
                 )
                 if effective_commit_seq <= crash_state.checkpoint_seq:
-                    if entry.tx_id not in committed_tx_ids:
+                    if entry.tx_id not in committed_seen:
+                        committed_seen.add(entry.tx_id)
                         committed_tx_ids.append(entry.tx_id)
                     continue
 
@@ -375,11 +379,13 @@ class DeterministicWalRecoveryEngine:
 
                 recovered_seq = max(recovered_seq, effective_commit_seq)
                 snapshots_by_seq[effective_commit_seq] = copy.deepcopy(current_kv)
-                if entry.tx_id not in committed_tx_ids:
+                if entry.tx_id not in committed_seen:
+                    committed_seen.add(entry.tx_id)
                     committed_tx_ids.append(entry.tx_id)
 
         for uncommitted_tx_id in sorted(staged_ops.keys()):
-            if uncommitted_tx_id not in discarded_tx_ids:
+            if uncommitted_tx_id not in discarded_seen:
+                discarded_seen.add(uncommitted_tx_id)
                 discarded_tx_ids.append(uncommitted_tx_id)
 
         snapshots = tuple(
@@ -591,6 +597,121 @@ class IndependentV6RecoveryVerifier:
             ),
             reason_codes=deduped,
         )
+
+    def verify_report(
+        self,
+        report: RecoveryDeterminismReport,
+    ) -> V6VerificationResult:
+        """Executa auditoria independente fail-closed `V6` diretamente sobre `RecoveryDeterminismReport`."""
+        if not isinstance(report, RecoveryDeterminismReport):
+            return V6VerificationResult(
+                v6_verified=False,
+                schema_valid=False,
+                recomputed_bundle_digest_sha256=None,
+                reason_codes=("V6_INVALID_REPORT_TYPE",),
+            )
+
+        reasons: list[str] = []
+        schema_valid = True
+
+        # 1. Validação dos JSON Schemas Draft 2020-12
+        try:
+            validate_db_recovery_schema("RecoveryDeterminismReport", report.to_dict())
+        except (ValidationError, AacaDbRecoveryError, TypeError, ValueError):
+            schema_valid = False
+            reasons.append("V6_SCHEMA_INVALID:RecoveryDeterminismReport")
+
+        if report.canonical_digest_bundle is not None:
+            try:
+                validate_db_recovery_schema(
+                    "CanonicalEvidenceDigestBundle",
+                    report.canonical_digest_bundle.to_dict(),
+                )
+            except (ValidationError, AacaDbRecoveryError, TypeError, ValueError):
+                schema_valid = False
+                reasons.append("V6_SCHEMA_INVALID:CanonicalEvidenceDigestBundle")
+
+        # 2. Recálculo independente do `bundle_digest_sha256` via JCS (`aema_p30_primitives`)
+        recomputed_digest: str | None = None
+        if report.canonical_digest_bundle is None:
+            reasons.append("V6_MISSING_CANONICAL_DIGEST_BUNDLE")
+        else:
+            if (
+                report.canonical_digest_bundle.canonicalizer_id
+                != "aema_p30_primitives.jcs_canonicalize_aema"
+            ):
+                reasons.append("V6_INVALID_CANONICALIZER_ID")
+            bundle_payload = {
+                "domain": CANONICAL_BUNDLE_DOMAIN,
+                "o0_i19_digests": list(report.canonical_digest_bundle.o0_i19_digests),
+                "o0_i20_digests": list(report.canonical_digest_bundle.o0_i20_digests),
+                "commit_receipt_digests": list(
+                    report.canonical_digest_bundle.commit_receipt_digests
+                ),
+                "effect_ledger_digests": list(report.canonical_digest_bundle.effect_ledger_digests),
+            }
+            try:
+                recomputed_digest = canonicalize_and_digest_artifact(bundle_payload)
+            except AacaDbRecoveryError as exc:
+                reasons.append(f"V6_RECOMPUTE_JCS_FAILED:{exc.reason_code}")
+
+            if recomputed_digest is not None:
+                if recomputed_digest != report.canonical_digest_bundle.bundle_digest_sha256:
+                    reasons.append("V6_CANONICAL_DIGEST_MISMATCH")
+                if report.v6_result.recomputed_bundle_digest_sha256 != recomputed_digest:
+                    reasons.append("V6_RESULT_DIGEST_MISMATCH")
+
+        # 3. Verificação fail-closed dos 3 níveis DB-T30, passividade e consistência V6
+        if report.spec_id != DB_T30_SPEC_ID:
+            reasons.append("V6_INVALID_SPEC_ID")
+        if report.level1_runs_executed < LEVEL1_REQUIRED_RUNS:
+            reasons.append("V6_INSUFFICIENT_LEVEL1_RUNS")
+        if not report.level1_mvcc_equivalent:
+            reasons.append("V6_LEVEL1_MVCC_FAILED")
+        if not report.level2_jcs_bitwise_equal:
+            reasons.append("V6_LEVEL2_JCS_FAILED")
+        if not report.level3_crash_mid_recovery_idempotent:
+            reasons.append("V6_LEVEL3_CRASH_MID_RECOVERY_FAILED")
+        if not report.passive_recovery_only:
+            reasons.append("V6_PASSIVITY_VIOLATED")
+
+        if len(report.level3_cut_results) < LEVEL3_MIN_CUT_POINTS:
+            reasons.append("V6_INSUFFICIENT_LEVEL3_CUT_POINTS")
+        else:
+            for cut in report.level3_cut_results:
+                if (
+                    not cut.l1_equivalent
+                    or not cut.l2_bitwise_equal
+                    or not cut.passive_preserved
+                    or (
+                        recomputed_digest is not None
+                        and cut.bundle_digest_sha256 != recomputed_digest
+                    )
+                ):
+                    reasons.append("V6_LEVEL3_CUT_DIGEST_OR_FLAG_INCONSISTENT")
+                    break
+
+        if (
+            not report.v6_verified
+            or not report.v6_result.v6_verified
+            or not report.v6_result.schema_valid
+        ):
+            reasons.append("V6_REPORT_NOT_V6_VERIFIED")
+        if report.verdict != RecoveryVerdict.PASS:
+            reasons.append("V6_REPORT_VERDICT_NOT_PASS")
+        if report.reason_codes or report.v6_result.reason_codes:
+            reasons.append("V6_REPORT_HAS_FAILURE_REASONS")
+
+        deduped = tuple(sorted(set(reasons)))
+        return V6VerificationResult(
+            v6_verified=(len(deduped) == 0),
+            schema_valid=schema_valid,
+            recomputed_bundle_digest_sha256=recomputed_digest,
+            reason_codes=deduped,
+        )
+
+
+IndependentV6Verifier = IndependentV6RecoveryVerifier
 
 
 # =============================================================================
@@ -1033,6 +1154,7 @@ def audit_recovery_determinism_report_v6(
 __all__ = [
     "DeterministicWalRecoveryEngine",
     "IndependentV6RecoveryVerifier",
+    "IndependentV6Verifier",
     "PassiveRecoveryAuthority",
     "RecoveryDeterminismVerifier",
     "audit_recovery_determinism_report_v6",

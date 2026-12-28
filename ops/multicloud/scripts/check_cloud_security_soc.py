@@ -37,6 +37,13 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+from check_stride_threat_models import (  # noqa: E402, F401
+    SECURITY_BOUNDARIES_MANIFEST_INVALID_JSON,
+    SECURITY_BOUNDARIES_MANIFEST_MISSING,
+    SECURITY_BOUNDARIES_MANIFEST_REL_PATH,
+    SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+    load_security_boundaries_manifest,
+)
 from strict_io import (  # noqa: E402
     StrictParseError,
     strict_json_load_object,
@@ -156,6 +163,7 @@ REQUIRED_AI_ATLAS_BLINDSPOT_ALERTS: tuple[tuple[str, str], ...] = (
 )
 
 SOC_MITRE_ATLAS_TACTIC_MISSING = "SOC_MITRE_ATLAS_TACTIC_MISSING"
+AM_SOC_INHIBIT_SUPPRESSION = "AM_SOC_INHIBIT_SUPPRESSION"
 
 REQUIRED_MITRE_ATLAS_TACTICS: tuple[str, ...] = (
     "collection",
@@ -182,6 +190,8 @@ ZERO_TRUST_MATRIX_REL_PATH = "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md"
 SECURITY_MODEL_REL_PATH = "docs/SECURITY-MODEL.md"
 PR_TEMPLATE_REL_PATH = ".github/PULL_REQUEST_TEMPLATE.md"
 ZERO_TRUST_MATRIX_MTLS_DRIFT = "ZERO_TRUST_MATRIX_MTLS_DRIFT"
+SECURITY_BOUNDARIES_MATRIX_LINK_MISSING = "SECURITY_BOUNDARIES_MATRIX_LINK_MISSING"
+
 CHART_CLOUD_VALUES_REL_PATHS: tuple[str, ...] = (
     "ops/multicloud/charts/arkhe-service/values-aws.yaml",
     "ops/multicloud/charts/arkhe-service/values-azure.yaml",
@@ -976,6 +986,223 @@ def _normalize_matcher(matcher: Any) -> str:
     return re.sub(r"\s+", "", str(matcher).strip())
 
 
+_AM_MATCHER_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(=~|!~|=|!=)\s*(.*?)\s*$")
+_CompiledMatcher = tuple[str, str, str, re.Pattern[str] | None]
+
+
+def _unquote_matcher_value(raw: str) -> str:
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        return raw[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+        return raw[1:-1]
+    return raw
+
+
+def _compile_inhibit_matchers(
+    rule: dict[str, Any], side: str
+) -> tuple[list[_CompiledMatcher], str | None]:
+    """Compila matchers de `source`/`target` (modernos e legados) fora do loop de alertas."""
+    compiled: list[_CompiledMatcher] = []
+
+    raw_matchers = rule.get(f"{side}_matchers")
+    if raw_matchers is not None:
+        if not isinstance(raw_matchers, list):
+            return [], f"`{side}_matchers` deve ser uma lista."
+        for raw in raw_matchers:
+            if not isinstance(raw, str):
+                return [], f"matcher inválido em `{side}_matchers`: {raw!r}."
+            match = _AM_MATCHER_RE.match(raw)
+            if not match:
+                return [], f"sintaxe de matcher inválida em `{side}_matchers`: `{raw}`."
+            label_name, op, raw_val = match.groups()
+            val = _unquote_matcher_value(raw_val)
+            if op in {"=~", "!~"}:
+                try:
+                    pattern = re.compile(val)
+                except re.error as exc:
+                    return [], f"regex inválida em `{side}_matchers` (`{raw}`): {exc}."
+                compiled.append((label_name, op, val, pattern))
+            else:
+                compiled.append((label_name, op, val, None))
+
+    legacy_match = rule.get(f"{side}_match")
+    if legacy_match is not None:
+        if not isinstance(legacy_match, dict):
+            return [], f"`{side}_match` deve ser um mapeamento."
+        for key, val in legacy_match.items():
+            compiled.append((str(key), "=", str(val), None))
+
+    legacy_match_re = rule.get(f"{side}_match_re")
+    if legacy_match_re is not None:
+        if not isinstance(legacy_match_re, dict):
+            return [], f"`{side}_match_re` deve ser um mapeamento."
+        for key, val in legacy_match_re.items():
+            val_str = str(val)
+            try:
+                pattern = re.compile(val_str)
+            except re.error as exc:
+                return [], f"regex inválida em `{side}_match_re[{key!r}]`: {exc}."
+            compiled.append((str(key), "=~", val_str, pattern))
+
+    return compiled, None
+
+
+def _alert_matches_all(alert_labels: dict[str, str], matchers: list[_CompiledMatcher]) -> bool:
+    """Avalia matchers com a semântica exata do Alertmanager (label ausente == '')."""
+    for label_name, op, expected, pattern in matchers:
+        actual = alert_labels.get(label_name, "")
+        if op == "=":
+            if actual != expected:
+                return False
+        elif op == "!=":
+            if actual == expected:
+                return False
+        elif op == "=~":
+            if pattern is None or pattern.fullmatch(actual) is None:
+                return False
+        elif op == "!~":
+            if pattern is None or pattern.fullmatch(actual) is not None:
+                return False
+    return True
+
+
+def _audit_alertmanager_inhibit_rules(
+    am_cfg: dict[str, Any],
+    soc_alerts: list[dict[str, str]],
+    am_rel: str,
+) -> list[Finding]:
+    """Audita fail-closed que nenhuma regra em `inhibit_rules` pode suprimir alertas SOC."""
+    raw_rules = am_cfg.get("inhibit_rules")
+    if raw_rules is None:
+        return []
+    if not isinstance(raw_rules, list):
+        return [
+            Finding(
+                AM_SOC_INHIBIT_SUPPRESSION,
+                am_rel,
+                "`inhibit_rules` em alertmanager.yml deve ser uma lista.",
+            )
+        ]
+    if not soc_alerts:
+        return []
+
+    findings: list[Finding] = []
+    for idx, rule in enumerate(raw_rules):
+        if not isinstance(rule, dict):
+            findings.append(
+                Finding(
+                    AM_SOC_INHIBIT_SUPPRESSION,
+                    am_rel,
+                    f"inhibit_rules[{idx}] deve ser um mapeamento YAML.",
+                )
+            )
+            continue
+
+        source_matchers, src_err = _compile_inhibit_matchers(rule, "source")
+        if src_err is not None:
+            findings.append(
+                Finding(
+                    AM_SOC_INHIBIT_SUPPRESSION,
+                    am_rel,
+                    f"inhibit_rules[{idx}] inválido (fail-closed): {src_err}",
+                )
+            )
+            continue
+
+        target_matchers, tgt_err = _compile_inhibit_matchers(rule, "target")
+        if tgt_err is not None:
+            findings.append(
+                Finding(
+                    AM_SOC_INHIBIT_SUPPRESSION,
+                    am_rel,
+                    f"inhibit_rules[{idx}] inválido (fail-closed): {tgt_err}",
+                )
+            )
+            continue
+
+        raw_equal = rule.get("equal")
+        if raw_equal is None:
+            equal_labels: list[str] = []
+        elif isinstance(raw_equal, list) and all(
+            isinstance(lbl, str) and lbl.strip() for lbl in raw_equal
+        ):
+            equal_labels = [lbl.strip() for lbl in raw_equal]
+        else:
+            findings.append(
+                Finding(
+                    AM_SOC_INHIBIT_SUPPRESSION,
+                    am_rel,
+                    f"inhibit_rules[{idx}].equal deve ser uma lista de nomes de labels.",
+                )
+            )
+            continue
+
+        # Cenário 1: labels estáticos reais de soc-security-rules.yml (ausentes == "")
+        # + alerta crítico não-SOC sem labels `equal`.
+        scenarios: list[tuple[str, list[dict[str, str]], list[dict[str, str]]]] = [
+            (
+                "labels estáticos",
+                [*soc_alerts, {"alertname": "__SyntheticNonSocCritical__", "severity": "critical"}],
+                soc_alerts,
+            )
+        ]
+
+        # Cenário 2: alertas SOC enriquecidos em runtime com labels da métrica listados em `equal`
+        # + alerta crítico não-SOC com os mesmos valores não vazios.
+        if equal_labels:
+            enriched_extra = {lbl: f"arkhe-runtime-{lbl}" for lbl in equal_labels if lbl != "soc"}
+            enriched_soc = [{**enriched_extra, **alert} for alert in soc_alerts]
+            enriched_non_soc = {
+                "alertname": "__SyntheticNonSocCritical__",
+                "severity": "critical",
+                **enriched_extra,
+            }
+            scenarios.append(
+                (
+                    "labels enriquecidos em runtime",
+                    [*enriched_soc, enriched_non_soc],
+                    enriched_soc,
+                )
+            )
+
+        suppressed_detail: str | None = None
+        for scenario_name, source_pool, target_pool in scenarios:
+            matching_sources = [
+                alert for alert in source_pool if _alert_matches_all(alert, source_matchers)
+            ]
+            if not matching_sources:
+                continue
+            matching_targets = [
+                alert for alert in target_pool if _alert_matches_all(alert, target_matchers)
+            ]
+            if not matching_targets:
+                continue
+
+            for src in matching_sources:
+                src_name = src.get("alertname", "<desconhecido>")
+                for tgt in matching_targets:
+                    tgt_name = tgt.get("alertname", "<desconhecido>")
+                    if src_name == tgt_name:
+                        continue
+                    if all(src.get(lbl, "") == tgt.get(lbl, "") for lbl in equal_labels):
+                        suppressed_detail = (
+                            f"inhibit_rules[{idx}] pode suprimir o alerta SOC `{tgt_name}` "
+                            f"quando `{src_name}` dispara ({scenario_name}, equal={equal_labels}). "
+                            'Restrinja source_matchers e target_matchers com `soc!="true"` '
+                            "e matchers não vazios para os labels em `equal`."
+                        )
+                        break
+                if suppressed_detail is not None:
+                    break
+            if suppressed_detail is not None:
+                break
+
+        if suppressed_detail is not None:
+            findings.append(Finding(AM_SOC_INHIBIT_SUPPRESSION, am_rel, suppressed_detail))
+
+    return findings
+
+
 def _is_loopback_target(target: Any) -> bool:
     """Valida fail-closed se um target Prometheus ``host:port`` é estritamente loopback (CG-7)."""
     if not isinstance(target, str):
@@ -1162,6 +1389,7 @@ def audit_falco_and_prometheus_soc(
                     )
 
     # 2. Alertas Prometheus SOC
+    soc_alerts: list[dict[str, str]] = []
     if not soc_rules_path.is_file():
         findings.append(
             Finding(
@@ -1209,6 +1437,16 @@ def audit_falco_and_prometheus_soc(
                     found_alert_rules_by_name[alert_name] = rule
                     labels = rule.get("labels") or {}
                     annotations = rule.get("annotations") or {}
+                    alert_labels: dict[str, str] = {"alertname": alert_name}
+                    if isinstance(labels, dict):
+                        for k, v in labels.items():
+                            if k is None or v is None:
+                                continue
+                            if isinstance(v, bool):
+                                alert_labels[str(k)] = "true" if v else "false"
+                            else:
+                                alert_labels[str(k)] = str(v)
+                    soc_alerts.append(alert_labels)
                     if not expr:
                         findings.append(
                             Finding(
@@ -1796,6 +2034,10 @@ def audit_falco_and_prometheus_soc(
                             )
                         )
 
+            findings.extend(
+                _audit_alertmanager_inhibit_rules(am_cfg, soc_alerts, _rel(am_path, base))
+            )
+
     return findings
 
 
@@ -2011,6 +2253,35 @@ def audit_pr_security_template(root: Path, *, base: Path | None = None) -> list[
     return findings
 
 
+def audit_security_boundaries_manifest(root: Path, *, base: Path | None = None) -> list[Finding]:
+    """Audita em modo fail-closed o manifesto declarativo delegando para `load_security_boundaries_manifest`."""
+    base_dir = root if base is None else base
+    _, _, manifest_findings = load_security_boundaries_manifest(root)
+    findings: list[Finding] = [
+        Finding(
+            f.code,
+            _rel(root / f.path, base_dir),
+            f.message,
+        )
+        for f in manifest_findings
+    ]
+
+    matrix_path = root / ZERO_TRUST_MATRIX_REL_PATH
+    if matrix_path.is_file():
+        matrix_text = matrix_path.read_text(encoding="utf-8")
+        if "security-boundaries.manifest.json" not in matrix_text:
+            findings.append(
+                Finding(
+                    SECURITY_BOUNDARIES_MATRIX_LINK_MISSING,
+                    _rel(matrix_path, base_dir),
+                    "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md deve referenciar o manifesto "
+                    "declarativo `docs/security/security-boundaries.manifest.json`.",
+                )
+            )
+
+    return findings
+
+
 def run_all_checks(root: Path = ROOT, *, run_helm: bool = True) -> list[Finding]:
     """Executa todas as auditorias Cloud Security, SOC e Arquitetura de Segurança contra o diretório raiz informado."""
     findings: list[Finding] = []
@@ -2041,6 +2312,7 @@ def run_all_checks(root: Path = ROOT, *, run_helm: bool = True) -> list[Finding]
         )
     )
     findings.extend(audit_zero_trust_matrix(root, base=root))
+    findings.extend(audit_security_boundaries_manifest(root, base=root))
     findings.extend(audit_pr_security_template(root, base=root))
     return findings
 

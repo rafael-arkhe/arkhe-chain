@@ -23,6 +23,7 @@ import math
 import os
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -84,6 +85,80 @@ class DriftVerdictStatus(str, Enum):
 
 def _reject_non_finite_json_constant(token: str) -> Any:
     raise ValueError(f"Constante JSON não finita proibida: {token!r}.")
+
+
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal float JSON garantindo finitude IEEE-754 (rejeita overflow como `1e309`/`-1e309`)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(
+            f"FAIL_CLOSED: valor numérico JSON não finito (overflow IEEE-754) proibido: {token!r}."
+        )
+    return value
+
+
+def _reject_lone_surrogates(value: Any) -> Any:
+    """Valida UTF-8 estrito em todas as chaves e strings decodificadas, rejeitando surrogates isolados."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                f"FAIL_CLOSED: string JSON inválida em UTF-8 estrito (surrogate isolado): {exc}"
+            ) from exc
+        return value
+    if isinstance(value, list):
+        for item in value:
+            _reject_lone_surrogates(item)
+        return value
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_lone_surrogates(key)
+            _reject_lone_surrogates(item)
+        return value
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita chaves JSON duplicadas exatas ou colisões após normalização Unicode NFC em fail-closed."""
+    obj: dict[str, Any] = {}
+    seen_nfc: dict[str, str] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada proibida: {key!r}.")
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON inválida em UTF-8 estrito: {key!r}."
+            ) from exc
+        normalized_key = unicodedata.normalize("NFC", key)
+        if normalized_key in seen_nfc:
+            raise ValueError(
+                "FAIL_CLOSED: colisão de chaves JSON após normalização NFC: "
+                f"{seen_nfc[normalized_key]!r} vs {key!r} -> {normalized_key!r}."
+            )
+        seen_nfc[normalized_key] = key
+        obj[key] = value
+    return obj
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
+    """Desserializa JSON estrito em modo fail-closed (F0.1): rejeita não finitos, overflow IEEE-754, surrogates e chaves duplicadas/NFC."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"FAIL_CLOSED: payload JSON inválido em UTF-8 estrito: {exc}") from exc
+    else:
+        text = raw
+    parsed = json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_strict_finite_float,
+    )
+    return _reject_lone_surrogates(parsed)
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -1071,7 +1146,7 @@ class MlflowOrLocalTracker:
             if not stripped:
                 continue
             try:
-                entry = json.loads(stripped, parse_constant=_reject_non_finite_json_constant)
+                entry = _loads_strict_json(stripped)
             except (json.JSONDecodeError, ValueError) as exc:
                 raise MlopsTrackingError(
                     f"Linha {line_number} do ledger local contém JSON inválido: {exc}",
@@ -1494,11 +1569,7 @@ class MlflowHttpTracker:
         try:
             status, raw_bytes = fetch_bounded_bytes(req, timeout_secs=self.timeout_seconds)
             raw = raw_bytes.decode("utf-8")
-            data = (
-                json.loads(raw, parse_constant=_reject_non_finite_json_constant)
-                if raw.strip()
-                else {}
-            )
+            data = _loads_strict_json(raw) if raw.strip() else {}
             return status, data
         except urllib.error.HTTPError as exc:
             try:
@@ -1509,15 +1580,12 @@ class MlflowHttpTracker:
                 ) from egress_exc
             if exc.code == 404:
                 try:
-                    return 404, json.loads(
-                        err_body,
-                        parse_constant=_reject_non_finite_json_constant,
-                    )
+                    return 404, _loads_strict_json(err_body)
                 except json.JSONDecodeError:
                     return 404, {"error_code": "RESOURCE_DOES_NOT_EXIST", "message": err_body}
                 except ValueError as val_exc:
                     raise MlflowTrackingError(
-                        f"Resposta HTTP 404 do MLflow contém constante JSON não finita em {method} {path}: {val_exc}"
+                        f"Resposta HTTP 404 do MLflow contém JSON não estrito em {method} {path}: {val_exc}"
                     ) from val_exc
             raise MlflowTrackingError(
                 f"Servidor MLflow retornou HTTP {exc.code} em {method} {path}: {err_body}"

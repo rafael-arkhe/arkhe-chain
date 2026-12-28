@@ -401,6 +401,31 @@ async fn main() {
         router,
         admission_policy_trait,
     );
+    #[cfg(feature = "risc0-prover")]
+    let server = match omninode_service::zk_prover::InferenceProofDispatcher::try_from_env() {
+        Ok(Some(dispatcher)) => {
+            tracing::info!(
+                service = "omninode",
+                image_id = %hex::encode(dispatcher.image_id()),
+                chain_id = dispatcher.chain_id(),
+                verifying_contract = %format!("0x{}", hex::encode(dispatcher.verifying_contract())),
+                queue_capacity = dispatcher.queue_capacity(),
+                "Despachante RISC Zero 3.1.0 Groth16 de inferência conectado ao OmniNodeServer"
+            );
+            server.with_inference_proof_dispatcher(Some(Arc::new(dispatcher)))
+        }
+        Ok(None) => server,
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                error = %err,
+                "Falha fail-closed ao inicializar despachante RISC Zero Groth16 no omninode"
+            );
+            eprintln!("Erro de configuração RISC Zero no OmniNode: {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
     let health = OmniNodeHealthMonitor::with_admission_snapshot_check(
         &server,
         Arc::clone(&admission_policy),

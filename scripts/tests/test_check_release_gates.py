@@ -432,6 +432,191 @@ class CheckReleaseGatesAcalTests(unittest.TestCase):
                 ],
             )
 
+    def test_manifest_drift_and_evidence_readers_reject_duplicate_keys_and_nan(self) -> None:
+        """AACA/F0.1: leitores JSON em check_release_gates devem rejeitar chaves duplicadas, colisões NFC e NaN/Infinity."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = _copy_minimal_repo(Path(tmpdir))
+            computed = {"schema": rg.SCHEMA, "technical_preview": "OPEN"}
+            manifest_path = repo / rg.MANIFEST_REL
+
+            # 1. check_manifest_file_drift: chave duplicada explícita, colisão NFC e NaN/Infinity
+            valid_manifest_raw = rg.format_manifest_json(computed).strip()
+            manifest_path.write_text(valid_manifest_raw + "\n", encoding="utf-8")
+            self.assertEqual(rg.check_manifest_file_drift(repo, computed), [])
+            manifest_attacks = [
+                ("duplicate_tier", '{"technical_preview":"OPEN","technical_preview":"CLOSED"}'),
+                (
+                    "duplicate_schema_overwrite",
+                    '{"schema":"tampered",' + valid_manifest_raw[1:],
+                ),
+                (
+                    "nfc_collision",
+                    '{"caf\u00e9":1,"cafe\u0301":2,' + valid_manifest_raw[1:],
+                ),
+                (
+                    "nan_constant",
+                    '{"metric":NaN,' + valid_manifest_raw[1:],
+                ),
+                (
+                    "infinity_constant",
+                    '{"metric":Infinity,' + valid_manifest_raw[1:],
+                ),
+            ]
+            for label, raw_json in manifest_attacks:
+                with self.subTest(reader="check_manifest_file_drift", case=label):
+                    manifest_path.write_text(raw_json, encoding="utf-8")
+                    errors = rg.check_manifest_file_drift(repo, computed)
+                    self.assertTrue(errors, msg=f"Esperado erro para {label}")
+                    self.assertIn("Failed to parse", errors[0])
+                    self.assertIn("FAIL_CLOSED", errors[0])
+
+            # 2. inspect_podman_sandbox_bundles (leitor de evidência de sandbox alvo)
+            podman_rel = "evidence/release-ledger/podman/target-sandbox.json"
+            podman_path = repo / podman_rel
+            podman_path.parent.mkdir(parents=True, exist_ok=True)
+            valid_podman_obj = {
+                rg.SANDBOX_QUALIFICATION_ENVELOPE_KEY: {
+                    "schema": rg.SANDBOX_QUALIFICATION_SCHEMA,
+                    "backend": "landlock-lsm",
+                    "target_environment": "production",
+                    "landlock_active": True,
+                    "landlock_abi_version": rg.MIN_LANDLOCK_ABI_VERSION,
+                    "firecracker_active": False,
+                    "permissive_fallback_allowed": False,
+                    "fallback_mode": "none",
+                    "enforce_fail_closed": True,
+                    "barrier_qualification_sha256": VALID_SHA256,
+                    "synthetic": False,
+                }
+            }
+            valid_podman_raw = json.dumps(valid_podman_obj)
+            podman_path.write_text(valid_podman_raw, encoding="utf-8")
+            bundle_ref = [{"relative_path": podman_rel, "path": str(podman_path)}]
+            self.assertEqual(rg.inspect_podman_sandbox_bundles(repo, bundle_ref), [podman_rel])
+
+            podman_attacks = [
+                (
+                    "duplicate_key",
+                    '{"technical_preview":"OPEN","technical_preview":"CLOSED",'
+                    + valid_podman_raw[1:],
+                ),
+                (
+                    "nfc_collision",
+                    '{"caf\u00e9":1,"cafe\u0301":2,' + valid_podman_raw[1:],
+                ),
+                ("nan_constant", '{"metric":NaN,' + valid_podman_raw[1:]),
+                ("infinity_constant", '{"metric":Infinity,' + valid_podman_raw[1:]),
+            ]
+            for label, raw_json in podman_attacks:
+                with self.subTest(reader="inspect_podman_sandbox_bundles", case=label):
+                    podman_path.write_text(raw_json, encoding="utf-8")
+                    self.assertEqual(rg.inspect_podman_sandbox_bundles(repo, bundle_ref), [])
+
+            # 3. inspect_salesforce_bridge (leitor de evidência Salesforce)
+            sf_path = repo / rg.SALESFORCE_VALIDATION_EVIDENCE_REL
+            sf_path.parent.mkdir(parents=True, exist_ok=True)
+            valid_sf_raw = json.dumps(
+                {
+                    "is_sandbox": True,
+                    "salesforce_compilation_verified": True,
+                    "passed": True,
+                    "synthetic": False,
+                }
+            )
+            sf_path.write_text(valid_sf_raw, encoding="utf-8")
+            sf_baseline = rg.inspect_salesforce_bridge(repo)
+            self.assertTrue(sf_baseline["org_compilation_verified"])
+            self.assertEqual(
+                sf_baseline["sandbox_validation_evidence"],
+                [rg.SALESFORCE_VALIDATION_EVIDENCE_REL],
+            )
+
+            sf_attacks = [
+                ("duplicate_key", '{"passed":false,' + valid_sf_raw[1:]),
+                ("nfc_collision", '{"caf\u00e9":1,"cafe\u0301":2,' + valid_sf_raw[1:]),
+                ("nan_constant", '{"metric":NaN,' + valid_sf_raw[1:]),
+                ("infinity_constant", '{"metric":Infinity,' + valid_sf_raw[1:]),
+            ]
+            for label, raw_json in sf_attacks:
+                with self.subTest(reader="inspect_salesforce_bridge", case=label):
+                    sf_path.write_text(raw_json, encoding="utf-8")
+                    sf_res = rg.inspect_salesforce_bridge(repo)
+                    self.assertFalse(sf_res["org_compilation_verified"])
+                    self.assertEqual(sf_res["sandbox_validation_evidence"], [])
+
+            # 4. inspect_windows_signed_release (leitor de evidência Windows)
+            win_path = repo / rg.WINDOWS_ATTESTATION_EVIDENCE_REL
+            win_path.parent.mkdir(parents=True, exist_ok=True)
+            valid_win_raw = json.dumps(
+                {
+                    "authenticode_verified": True,
+                    "cosign_attestation_verified": True,
+                    "synthetic": False,
+                    "release_tag": "v0.2.0",
+                    "signer": "Azure Trusted Signing",
+                }
+            )
+            win_path.write_text(valid_win_raw, encoding="utf-8")
+            win_baseline = rg.inspect_windows_signed_release(repo)
+            self.assertEqual(
+                win_baseline["verified_release_attestations"],
+                [rg.WINDOWS_ATTESTATION_EVIDENCE_REL],
+            )
+
+            win_attacks = [
+                ("duplicate_key", '{"authenticode_verified":false,' + valid_win_raw[1:]),
+                ("nfc_collision", '{"caf\u00e9":1,"cafe\u0301":2,' + valid_win_raw[1:]),
+                ("nan_constant", '{"metric":NaN,' + valid_win_raw[1:]),
+                ("infinity_constant", '{"metric":Infinity,' + valid_win_raw[1:]),
+            ]
+            for label, raw_json in win_attacks:
+                with self.subTest(reader="inspect_windows_signed_release", case=label):
+                    win_path.write_text(raw_json, encoding="utf-8")
+                    win_res = rg.inspect_windows_signed_release(repo)
+                    self.assertEqual(win_res["verified_release_attestations"], [])
+
+    def test_manifest_drift_rejects_duplicate_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            manifest = {
+                "schema": rg.SCHEMA,
+                "gates": {"M1": {"overall_status": "OPEN"}},
+            }
+            manifest_path = repo / rg.MANIFEST_REL
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            canonical_text = rg.format_manifest_json(manifest)
+            manifest_path.write_text(canonical_text, encoding="utf-8")
+
+            self.assertEqual(rg.check_manifest_file_drift(repo, manifest), [])
+
+            # Inject a duplicate top-level key whose last-wins value still equals computed_manifest
+            assert canonical_text.lstrip().startswith("{")
+            brace_idx = canonical_text.index("{")
+            dup_text = (
+                canonical_text[: brace_idx + 1]
+                + '\n  "schema": "tampered-duplicate-schema",'
+                + canonical_text[brace_idx + 1 :]
+            )
+            manifest_path.write_text(dup_text, encoding="utf-8")
+
+            dup_errors = rg.check_manifest_file_drift(repo, manifest)
+            self.assertTrue(dup_errors, msg="Duplicate JSON keys in manifest must fail closed")
+            self.assertIn("Failed to parse", dup_errors[0])
+            self.assertIn("FAIL_CLOSED", dup_errors[0])
+
+            # Non-finite JSON constants (NaN) must also fail closed
+            nan_text = (
+                canonical_text[: brace_idx + 1]
+                + '\n  "nan_probe": NaN,'
+                + canonical_text[brace_idx + 1 :]
+            )
+            manifest_path.write_text(nan_text, encoding="utf-8")
+
+            nan_errors = rg.check_manifest_file_drift(repo, manifest)
+            self.assertTrue(nan_errors, msg="NaN constant in manifest must fail closed")
+            self.assertIn("Failed to parse", nan_errors[0])
+            self.assertIn("FAIL_CLOSED", nan_errors[0])
+
 
 if __name__ == "__main__":
     unittest.main()

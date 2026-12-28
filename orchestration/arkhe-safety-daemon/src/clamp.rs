@@ -3,6 +3,7 @@
 //! Clamping is ALWAYS executed unconditionally BEFORE any cryptographic
 //! authorization token validation. Non-finite inputs (NaN/Inf) fail closed.
 
+use crate::active_stop::JointMotionState;
 use arkhe_kernel::kill_switch_model::{allows_actuation, EStopState};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -215,35 +216,163 @@ pub fn evaluate_actuator_command(
     }
 }
 
+/// Inércia nominal positiva (kg·m²) atribuída a cada junta no estado inicial em repouso.
+pub const NOMINAL_JOINT_INERTIA_KG_M2: f64 = 0.8;
+
+/// Constrói em memória o mapa canônico de limites das 33 juntas do humanóide diretamente a
+/// partir de [`arkhe_ethercat_types::ActuatorMap::humanoid_33dof`], sem depender de arquivos
+/// URDF/MJCF em disco no diretório de trabalho (`cwd`).
+pub fn canonical_33dof_limits_from_actuator_map() -> HashMap<String, JointLimits> {
+    let actuator_map = arkhe_ethercat_types::ActuatorMap::humanoid_33dof();
+    let specs = actuator_map.specs();
+    let mut limits = HashMap::with_capacity(specs.len());
+    for spec in specs {
+        let joint_id = spec.id.name().to_string();
+        limits.insert(
+            joint_id.clone(),
+            JointLimits {
+                joint_id,
+                max_torque_nm: f64::from(spec.limits.max_torque_nm),
+                max_velocity_rad_s: f64::from(spec.limits.max_velocity_rad_s),
+                min_position_rad: f64::from(spec.limits.min_position_rad),
+                max_position_rad: f64::from(spec.limits.max_position_rad),
+            },
+        );
+    }
+    limits
+}
+
+/// Constrói em memória o estado cinemático inicial em repouso (posição e velocidade zero,
+/// inércia nominal positiva) das 33 juntas canônicas derivadas de
+/// [`arkhe_ethercat_types::ActuatorMap::humanoid_33dof`].
+pub fn canonical_33dof_initial_joints() -> Vec<JointMotionState> {
+    let actuator_map = arkhe_ethercat_types::ActuatorMap::humanoid_33dof();
+    let specs = actuator_map.specs();
+    let mut joints = Vec::with_capacity(specs.len());
+    for spec in specs {
+        joints.push(JointMotionState {
+            joint_id: spec.id.name().to_string(),
+            velocity_rad_s: 0.0,
+            position_rad: 0.0,
+            inertia_kg_m2: NOMINAL_JOINT_INERTIA_KG_M2,
+        });
+    }
+    joints
+}
+
+/// Carrega os limites físicos canônicos das 33 juntas do humanóide a partir dos modelos
+/// URDF e MJCF versionados, após validar deterministicamente a paridade contra
+/// [`arkhe_ethercat_types::ActuatorMap::humanoid_33dof`].
+pub fn canonical_humanoid_33dof_limits(
+) -> Result<HashMap<String, JointLimits>, Vec<arkhe_ethercat_types::ParityViolation>> {
+    let (urdf_spec, _mjcf_spec) = arkhe_ethercat_types::validate_canonical_humanoid_33dof_models()?;
+    let mut limits = HashMap::with_capacity(urdf_spec.joints.len());
+    for joint in urdf_spec.joints {
+        limits.insert(
+            joint.name.clone(),
+            JointLimits {
+                joint_id: joint.name,
+                max_torque_nm: joint.max_torque_nm,
+                max_velocity_rad_s: joint.max_velocity_rad_s,
+                min_position_rad: joint.min_position_rad,
+                max_position_rad: joint.max_position_rad,
+            },
+        );
+    }
+    Ok(limits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arkhe_ethercat_types::{
+        validate_urdf_mjcf_parity, ActuatorMap, JointId, CANONICAL_MJCF_REL_PATH,
+        CANONICAL_URDF_REL_PATH,
+    };
+    use arkhe_safety_core::CANONICAL_JOINT_ACTUATOR_IDS;
     use ed25519_dalek::{Signer, SigningKey};
+    use std::path::Path;
 
-    fn default_limits() -> HashMap<String, JointLimits> {
-        let mut m = HashMap::new();
-        m.insert(
-            "hip_left".into(),
-            JointLimits {
-                joint_id: "hip_left".into(),
-                max_torque_nm: 45.0,
-                max_velocity_rad_s: 6.0,
-                min_position_rad: -1.5,
-                max_position_rad: 1.5,
-            },
-        );
-        m
+    #[test]
+    fn clamp_limits_match_canonical_urdf_and_actuator_map() {
+        let limits = canonical_humanoid_33dof_limits()
+            .expect("paridade canônica URDF/MJCF/ActuatorMap deve ser válida");
+        assert_eq!(limits.len(), CANONICAL_JOINT_ACTUATOR_IDS.len());
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("raiz do repositório acessível");
+        let urdf_xml = std::fs::read_to_string(repo_root.join(CANONICAL_URDF_REL_PATH))
+            .expect("leitura do URDF canônico");
+        let mjcf_xml = std::fs::read_to_string(repo_root.join(CANONICAL_MJCF_REL_PATH))
+            .expect("leitura do MJCF canônico");
+
+        let actuator_map = ActuatorMap::humanoid_33dof();
+        let (urdf_spec, mjcf_spec) = validate_urdf_mjcf_parity(&urdf_xml, &mjcf_xml, &actuator_map)
+            .expect("URDF e MJCF em disco devem manter paridade com ActuatorMap");
+
+        for spec in actuator_map.specs() {
+            let joint_name = spec.id.name();
+            let daemon_limit = limits
+                .get(joint_name)
+                .unwrap_or_else(|| panic!("junta canônica ausente no clamp: {joint_name}"));
+            assert!(daemon_limit.is_valid());
+
+            let urdf_joint = urdf_spec
+                .joints
+                .iter()
+                .find(|j| j.name == joint_name)
+                .unwrap_or_else(|| panic!("junta ausente no URDF: {joint_name}"));
+            let mjcf_joint = mjcf_spec
+                .joints
+                .iter()
+                .find(|j| j.name == joint_name)
+                .unwrap_or_else(|| panic!("junta ausente no MJCF: {joint_name}"));
+
+            assert_eq!(daemon_limit.min_position_rad, urdf_joint.min_position_rad);
+            assert_eq!(daemon_limit.max_position_rad, urdf_joint.max_position_rad);
+            assert_eq!(
+                daemon_limit.max_velocity_rad_s,
+                urdf_joint.max_velocity_rad_s
+            );
+            assert_eq!(daemon_limit.max_torque_nm, urdf_joint.max_torque_nm);
+
+            assert_eq!(daemon_limit.min_position_rad, mjcf_joint.min_position_rad);
+            assert_eq!(daemon_limit.max_position_rad, mjcf_joint.max_position_rad);
+            assert_eq!(
+                daemon_limit.max_velocity_rad_s,
+                mjcf_joint.max_velocity_rad_s
+            );
+            assert_eq!(daemon_limit.max_torque_nm, mjcf_joint.max_torque_nm);
+
+            assert_eq!(
+                daemon_limit.min_position_rad as f32,
+                spec.limits.min_position_rad
+            );
+            assert_eq!(
+                daemon_limit.max_position_rad as f32,
+                spec.limits.max_position_rad
+            );
+            assert_eq!(
+                daemon_limit.max_velocity_rad_s as f32,
+                spec.limits.max_velocity_rad_s
+            );
+            assert_eq!(daemon_limit.max_torque_nm as f32, spec.limits.max_torque_nm);
+        }
     }
 
     #[test]
     fn clamps_over_torque_even_when_token_is_missing_or_invalid() {
-        let limits = default_limits();
+        let limits = canonical_humanoid_33dof_limits().expect("limites canônicos válidos");
+        let joint = JointId::LeftHipPitch;
+        let expected = &limits[joint.name()];
         let key = SigningKey::from_bytes(&[7u8; 32]);
         let vk = key.verifying_key();
 
         for token in [None, Some("not-hex".into()), Some("00".repeat(64))] {
             let cmd = ActuatorCommand {
-                joint_id: "hip_left".into(),
+                joint_id: joint.name().into(),
                 torque_nm: 250.0,
                 velocity_rad_s: -20.0,
                 position_rad: 5.0,
@@ -252,9 +381,9 @@ mod tests {
             };
             let eval = evaluate_actuator_command(&cmd, &limits, Some(&vk), EStopState::Nominal);
             assert!(eval.pre_token_clamp_applied);
-            assert_eq!(eval.clamped.torque_nm, 45.0);
-            assert_eq!(eval.clamped.velocity_rad_s, -6.0);
-            assert_eq!(eval.clamped.position_rad, 1.5);
+            assert_eq!(eval.clamped.torque_nm, expected.max_torque_nm);
+            assert_eq!(eval.clamped.velocity_rad_s, -expected.max_velocity_rad_s);
+            assert_eq!(eval.clamped.position_rad, expected.max_position_rad);
             assert!(eval.clamped.torque_clamped);
             assert!(!eval.released_to_wbc);
             assert_eq!(eval.applied_torque_nm, 0.0);
@@ -263,15 +392,17 @@ mod tests {
 
     #[test]
     fn valid_token_releases_clamped_command_in_nominal_state() {
-        let limits = default_limits();
+        let limits = canonical_humanoid_33dof_limits().expect("limites canônicos válidos");
+        let joint = JointId::LeftHipPitch;
+        let expected = &limits[joint.name()];
         let key = SigningKey::from_bytes(&[9u8; 32]);
         let vk = key.verifying_key();
 
         let mut cmd = ActuatorCommand {
-            joint_id: "hip_left".into(),
-            torque_nm: 120.0,
+            joint_id: joint.name().into(),
+            torque_nm: 220.0,
             velocity_rad_s: 3.0,
-            position_rad: 0.5,
+            position_rad: -0.5,
             payload_nonce: 42,
             auth_token_hex: None,
         };
@@ -282,14 +413,51 @@ mod tests {
         assert!(eval.pre_token_clamp_applied);
         assert_eq!(eval.token_verdict, TokenVerdict::Valid);
         assert!(eval.released_to_wbc);
-        assert_eq!(eval.applied_torque_nm, 45.0);
+        assert_eq!(eval.applied_torque_nm, expected.max_torque_nm);
+    }
+
+    #[test]
+    fn canonical_33dof_actuator_map_constructors_populate_all_joints_in_memory() {
+        let actuator_map = ActuatorMap::humanoid_33dof();
+        let limits = canonical_33dof_limits_from_actuator_map();
+        let initial_joints = canonical_33dof_initial_joints();
+
+        assert_eq!(limits.len(), CANONICAL_JOINT_ACTUATOR_IDS.len());
+        assert_eq!(initial_joints.len(), CANONICAL_JOINT_ACTUATOR_IDS.len());
+        assert!(!limits.contains_key("hip_left"));
+
+        for (spec, joint_state) in actuator_map.specs().iter().zip(initial_joints.iter()) {
+            let name = spec.id.name();
+            let limit = limits
+                .get(name)
+                .unwrap_or_else(|| panic!("junta canônica ausente no mapa em memória: {name}"));
+            assert!(limit.is_valid());
+            assert_eq!(limit.max_torque_nm, f64::from(spec.limits.max_torque_nm));
+            assert_eq!(
+                limit.max_velocity_rad_s,
+                f64::from(spec.limits.max_velocity_rad_s)
+            );
+            assert_eq!(
+                limit.min_position_rad,
+                f64::from(spec.limits.min_position_rad)
+            );
+            assert_eq!(
+                limit.max_position_rad,
+                f64::from(spec.limits.max_position_rad)
+            );
+
+            assert_eq!(joint_state.joint_id, name);
+            assert_eq!(joint_state.position_rad, 0.0);
+            assert_eq!(joint_state.velocity_rad_s, 0.0);
+            assert!(joint_state.inertia_kg_m2.is_finite() && joint_state.inertia_kg_m2 > 0.0);
+        }
     }
 
     #[test]
     fn nan_or_inf_command_fails_closed() {
-        let limits = default_limits();
+        let limits = canonical_humanoid_33dof_limits().expect("limites canônicos válidos");
         let cmd = ActuatorCommand {
-            joint_id: "hip_left".into(),
+            joint_id: JointId::LeftHipPitch.name().into(),
             torque_nm: f64::NAN,
             velocity_rad_s: f64::INFINITY,
             position_rad: 0.0,

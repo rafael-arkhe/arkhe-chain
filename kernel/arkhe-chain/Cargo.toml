@@ -14,11 +14,12 @@ name = "delegated_audit_ledger"
 path = "../../examples/delegated_audit_ledger.rs"
 
 [dependencies]
-arkhe-core = { path = "../arkhe-core" }
+arkhe-core = { path = "../arkhe-core", features = ["egress"] }
 arkhe-l10n = { path = "../arkhe-l10n" }
 arkhe-p2p-guard = { path = "../arkhe-p2p-guard", features = ["libp2p"] }
 arkhe-consensus-core = { path = "../arkhe-consensus-core" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
+arkhe-telemetry = { path = "../../orchestration/arkhe-telemetry" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 arkhe-verify-primitives = { workspace = true, features = ["ml-dsa-65"] }
 ark-bn254 = { version = "0.5", default-features = false, features = ["curve"] }
@@ -57,5 +58,10 @@ hex.workspace = true
 arkhe-kernel = { path = "../arkhe-kernel" }
 async-trait.workspace = true
 futures = "0.3"
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
 serde.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true

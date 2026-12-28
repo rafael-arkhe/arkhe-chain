@@ -34,6 +34,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
+from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
@@ -141,6 +142,7 @@ from arkhe_runtime.isoflop_scaling_fitter import (
 )
 from arkhe_runtime.scalable_oversight import (
     REASON_REJECTED_MISSING_OVERSIGHT_FIELDS,
+    DefaultOversightAmplificationProtocol,
     MetaSupervisionChain,
     ScalableOversightDecision,
     ScalableOversightError,
@@ -169,6 +171,10 @@ from arkhe_runtime.viability_observatory import (
 
 if TYPE_CHECKING:
     from arkhe_runtime.independent_assurance import BlindReplicationAttestation
+    from arkhe_runtime.metacognition.graduated_response import (
+        AuthorityKeyRegistry,
+        AuthorityToken,
+    )
 
 OPERATIONAL_GOVERNANCE_VERSION = "arkhe.f5.operational-governance.v1"
 EFFECT_LEDGER_SCHEMA_VERSION = "arkhe.effect-ledger.v1"
@@ -853,6 +859,52 @@ def _compute_camada0_blake3_or_sha256(domain: bytes, payload_bytes: bytes) -> st
     return f"sha256:{hashlib.sha256(domain + payload_bytes).hexdigest()}"
 
 
+def _validate_iso3166_alpha2_jurisdictions(
+    value: Any,
+    *,
+    field_name: str = "jurisdictions",
+    error_cls: type[ExperimentContractError] = CapabilityViolationError,
+    reason: str = "invalid_jurisdictions",
+    invariant: str = "F0-I07",
+) -> tuple[str, ...]:
+    """Valida em modo fail-closed lista não vazia e sem duplicatas de códigos ISO-3166-1 alpha-2."""
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        raise error_cls(
+            f"Campo '{field_name}' deve ser sequência não vazia de códigos ISO-3166-1 alpha-2: {value!r}",
+            reason=reason,
+            invariant=invariant,
+        )
+    if len(value) == 0:
+        raise error_cls(
+            f"Campo '{field_name}' não pode ser vazio (exige ao menos uma jurisdição ISO-3166-1 alpha-2).",
+            reason=reason,
+            invariant=invariant,
+        )
+    seen: set[str] = set()
+    validated: list[str] = []
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or len(item) != 2
+            or not (item.isascii() and item.isalpha() and item.isupper())
+        ):
+            raise error_cls(
+                f"Código de jurisdição inválido em '{field_name}': esperado ISO-3166-1 alpha-2 "
+                f"em caixa alta (ex.: 'BR', 'US'), obtido {item!r}.",
+                reason=reason,
+                invariant=invariant,
+            )
+        if item in seen:
+            raise error_cls(
+                f"Código de jurisdição duplicado em '{field_name}': {item!r}.",
+                reason=reason,
+                invariant=invariant,
+            )
+        seen.add(item)
+        validated.append(item)
+    return tuple(sorted(validated))
+
+
 def compute_authority_policy_digest(
     *,
     constitution_digest: str,
@@ -860,15 +912,24 @@ def compute_authority_policy_digest(
     allowed_effects: Sequence[str],
     reserved_decisions: Sequence[str],
     ceilings: GovernanceCeilings,
+    jurisdictions: Sequence[str],
     kill_switch_epoch: int,
     kill_switch_engaged: bool,
     session_identity: SessionIdentityBinding | None = None,
 ) -> str:
     """Calcula deterministicamente o `policy_digest` canônico de `GovernanceAuthoritySnapshot`."""
+    validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+        jurisdictions,
+        field_name="jurisdictions",
+        error_cls=CapabilityViolationError,
+        reason="invalid_jurisdictions",
+        invariant="F0-I07",
+    )
     payload: dict[str, Any] = {
         "allowed_effects": sorted(allowed_effects),
         "ceilings": ceilings.to_canonical_dict(),
         "constitution_digest": constitution_digest,
+        "jurisdictions": list(validated_jurisdictions),
         "kill_switch_engaged": bool(kill_switch_engaged),
         "kill_switch_epoch": int(kill_switch_epoch),
         "mandate_digest": mandate_digest,
@@ -1003,6 +1064,7 @@ class GovernanceAuthoritySnapshot:
     allowed_effects: tuple[str, ...]
     reserved_decisions: tuple[str, ...]
     ceilings: GovernanceCeilings
+    jurisdictions: tuple[str, ...]
     kill_switch_epoch: int
     kill_switch_engaged: bool
     issuer: str
@@ -1021,6 +1083,7 @@ class GovernanceAuthoritySnapshot:
             "expires_at": self.expires_at,
             "issued_at": self.issued_at,
             "issuer": self.issuer,
+            "jurisdictions": list(self.jurisdictions),
             "key_id": self.key_id,
             "kill_switch_engaged": self.kill_switch_engaged,
             "kill_switch_epoch": self.kill_switch_epoch,
@@ -1047,6 +1110,7 @@ def sign_governance_authority_snapshot(
     allowed_effects: Sequence[str],
     reserved_decisions: Sequence[str],
     ceilings: GovernanceCeilings,
+    jurisdictions: Sequence[str],
     kill_switch_epoch: int,
     kill_switch_engaged: bool,
     issuer: str,
@@ -1067,12 +1131,20 @@ def sign_governance_authority_snapshot(
         _require_non_empty_str(r, "reserved_decisions", error_cls=CapabilityViolationError)
         for r in reserved_decisions
     )
+    validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+        jurisdictions,
+        field_name="jurisdictions",
+        error_cls=CapabilityViolationError,
+        reason="invalid_jurisdictions",
+        invariant="F0-I07",
+    )
     policy_digest = compute_authority_policy_digest(
         constitution_digest=const_dig,
         mandate_digest=mand_dig,
         allowed_effects=effects,
         reserved_decisions=reserved,
         ceilings=ceilings,
+        jurisdictions=validated_jurisdictions,
         kill_switch_epoch=kill_switch_epoch,
         kill_switch_engaged=kill_switch_engaged,
         session_identity=session_identity,
@@ -1091,6 +1163,7 @@ def sign_governance_authority_snapshot(
         allowed_effects=effects,
         reserved_decisions=reserved,
         ceilings=ceilings,
+        jurisdictions=validated_jurisdictions,
         kill_switch_epoch=_require_strict_int(
             kill_switch_epoch, "kill_switch_epoch", minimum=0, error_cls=CapabilityViolationError
         ),
@@ -1119,6 +1192,7 @@ def sign_governance_authority_snapshot(
         allowed_effects=unsigned.allowed_effects,
         reserved_decisions=unsigned.reserved_decisions,
         ceilings=unsigned.ceilings,
+        jurisdictions=unsigned.jurisdictions,
         kill_switch_epoch=unsigned.kill_switch_epoch,
         kill_switch_engaged=unsigned.kill_switch_engaged,
         issuer=unsigned.issuer,
@@ -1149,10 +1223,22 @@ class KillSwitchStateProvider(Protocol):
         ...
 
 
+MAX_KILL_SWITCH_IPC_LINE_BYTES: int = 16_384
+_KILL_SWITCH_RESPONSE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"ok", "engaged", "epoch", "operator", "error", "preempted_operations"}
+)
+
+
 class UnixSocketKillSwitchProvider:
     """Cliente Unix domain socket fail-closed para consultar `KillSwitchCommand::Status` no `KillSwitchController` Rust."""
 
-    def __init__(self, socket_path: str | Path, *, timeout_s: float = 1.0) -> None:
+    def __init__(
+        self,
+        socket_path: str | Path,
+        *,
+        timeout_s: float = 1.0,
+        max_line_bytes: int = MAX_KILL_SWITCH_IPC_LINE_BYTES,
+    ) -> None:
         self._socket_path = Path(socket_path)
         if (
             isinstance(timeout_s, bool)
@@ -1164,35 +1250,82 @@ class UnixSocketKillSwitchProvider:
                 "timeout_s do UnixSocketKillSwitchProvider deve ser finito e positivo.",
                 reason="invalid_kill_switch_timeout",
             )
+        if (
+            isinstance(max_line_bytes, bool)
+            or not isinstance(max_line_bytes, int)
+            or max_line_bytes <= 0
+            or max_line_bytes > MAX_KILL_SWITCH_IPC_LINE_BYTES
+        ):
+            raise OperationalGovernanceError(
+                f"max_line_bytes do UnixSocketKillSwitchProvider deve estar entre 1 e {MAX_KILL_SWITCH_IPC_LINE_BYTES}.",
+                reason="invalid_kill_switch_max_line_bytes",
+            )
         self._timeout_s = float(timeout_s)
+        self._max_line_bytes = max_line_bytes
 
     @property
     def socket_path(self) -> Path:
         """Retorna o caminho do socket Unix do `KillSwitchController`."""
         return self._socket_path
 
+    @property
+    def max_line_bytes(self) -> int:
+        """Retorna o teto máximo de bytes aceitos por linha IPC do `GlobalKillSwitch`."""
+        return self._max_line_bytes
+
     def get_kill_switch_status(self) -> KillSwitchStatus:
         """Consulta `{"command":"status"}` no socket Unix e falha fechado em caso de indisponibilidade ou resposta inválida."""
+        raw_line_bytes: bytes
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(self._timeout_s)
                 sock.connect(str(self._socket_path))
                 sock.sendall(b'{"command":"status"}\n')
                 chunks: list[bytes] = []
+                total_bytes = 0
+                line_limit_exceeded = False
                 while True:
-                    chunk = sock.recv(4096)
+                    remaining = (self._max_line_bytes + 1) - total_bytes
+                    if remaining <= 0:
+                        line_limit_exceeded = True
+                        break
+                    chunk = sock.recv(min(4096, remaining))
                     if not chunk:
                         break
-                    chunks.append(chunk)
-                    if b"\n" in chunk:
+                    newline_idx = chunk.find(b"\n")
+                    if newline_idx != -1:
+                        before_newline = chunk[:newline_idx]
+                        if total_bytes + len(before_newline) > self._max_line_bytes:
+                            line_limit_exceeded = True
+                        else:
+                            chunks.append(before_newline)
                         break
+                    total_bytes += len(chunk)
+                    if total_bytes > self._max_line_bytes:
+                        line_limit_exceeded = True
+                        break
+                    chunks.append(chunk)
         except OSError as exc:
             raise ContainmentActiveError(
                 f"INT-10 FAIL_CLOSED: socket Unix do GlobalKillSwitch indisponível ({self._socket_path}): {exc}",
                 reason="global_kill_switch_unreachable",
             ) from exc
 
-        raw_line = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if line_limit_exceeded:
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: linha IPC do GlobalKillSwitch excedeu o teto de {self._max_line_bytes} bytes ({self._socket_path}).",
+                reason="global_kill_switch_invalid_response",
+            )
+
+        raw_line_bytes = b"".join(chunks)
+        try:
+            raw_line = raw_line_bytes.decode("utf-8", errors="strict").strip()
+        except UnicodeDecodeError as exc:
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: resposta UTF-8 inválida do socket GlobalKillSwitch ({self._socket_path}): {exc}",
+                reason="global_kill_switch_invalid_response",
+            ) from exc
+
         if not raw_line:
             raise ContainmentActiveError(
                 f"INT-10 FAIL_CLOSED: resposta vazia do socket GlobalKillSwitch ({self._socket_path}).",
@@ -1208,6 +1341,12 @@ class UnixSocketKillSwitchProvider:
         if not isinstance(parsed, Mapping):
             raise ContainmentActiveError(
                 "INT-10 FAIL_CLOSED: resposta do GlobalKillSwitch deve ser objeto JSON.",
+                reason="global_kill_switch_invalid_response",
+            )
+        unknown_keys = set(parsed.keys()) - _KILL_SWITCH_RESPONSE_ALLOWED_KEYS
+        if unknown_keys:
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: resposta do GlobalKillSwitch contém chaves desconhecidas: {sorted(unknown_keys)!r}",
                 reason="global_kill_switch_invalid_response",
             )
         ok = parsed.get("ok")
@@ -1226,11 +1365,30 @@ class UnixSocketKillSwitchProvider:
                 f"INT-10 FAIL_CLOSED: resposta não confiável do GlobalKillSwitch: {parsed!r}",
                 reason="global_kill_switch_invalid_response",
             )
+        if operator is not None and not isinstance(operator, str):
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: campo 'operator' da resposta do GlobalKillSwitch deve ser str ou None: {operator!r}",
+                reason="global_kill_switch_invalid_response",
+            )
+        if error is not None and not isinstance(error, str):
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: campo 'error' da resposta do GlobalKillSwitch deve ser str ou None: {error!r}",
+                reason="global_kill_switch_invalid_response",
+            )
+        if "preempted_operations" in parsed:
+            preempted_operations = parsed["preempted_operations"]
+            if not isinstance(preempted_operations, list) or any(
+                not isinstance(item, str) for item in preempted_operations
+            ):
+                raise ContainmentActiveError(
+                    f"INT-10 FAIL_CLOSED: campo 'preempted_operations' da resposta do GlobalKillSwitch deve ser list[str]: {preempted_operations!r}",
+                    reason="global_kill_switch_invalid_response",
+                )
         return KillSwitchStatus(
             engaged=engaged,
             epoch=epoch,
-            operator=operator if isinstance(operator, str) else None,
-            error=error if isinstance(error, str) else None,
+            operator=operator,
+            error=error,
         )
 
 
@@ -1255,6 +1413,7 @@ class OperationalEnvelope:
     require_scalable_oversight: bool = False
     require_inner_probing: bool = False
     session_identity: SessionIdentityBinding | None = None
+    allowed_jurisdictions: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.envelope_id, "envelope_id", error_cls=EnvelopeViolationError)
@@ -1330,6 +1489,15 @@ class OperationalEnvelope:
                 reason="invalid_session_identity_binding",
                 invariant="F0-I03",
             )
+        if self.allowed_jurisdictions is not None:
+            validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+                self.allowed_jurisdictions,
+                field_name="allowed_jurisdictions",
+                error_cls=EnvelopeViolationError,
+                reason="invalid_envelope_jurisdictions",
+                invariant="F0-I07",
+            )
+            object.__setattr__(self, "allowed_jurisdictions", validated_jurisdictions)
 
     def envelope_digest(self) -> str:
         """Retorna o digest SHA-256 canônico deste envelope operacional."""
@@ -1358,6 +1526,8 @@ class OperationalEnvelope:
             payload["require_inner_probing"] = True
         if self.session_identity is not None:
             payload["session_identity_digest"] = self.session_identity.binding_digest()
+        if self.allowed_jurisdictions is not None:
+            payload["allowed_jurisdictions"] = list(self.allowed_jurisdictions)
         return sha256_canonical(payload)
 
 
@@ -1381,6 +1551,7 @@ class RootPolicy:
     reserved_decisions: tuple[str, ...] = ()
     kill_switch_epoch: int = 0
     ceilings: GovernanceCeilings | None = None
+    jurisdictions: tuple[str, ...] = ()
     _verified_camada0: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -1472,6 +1643,14 @@ class RootPolicy:
                 reason="invalid_require_inner_probing",
                 invariant="INV-ARKHE-02",
             )
+        validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+            self.jurisdictions,
+            field_name="jurisdictions",
+            error_cls=CapabilityViolationError,
+            reason="invalid_root_policy_jurisdictions",
+            invariant="F0-I07",
+        )
+        object.__setattr__(self, "jurisdictions", validated_jurisdictions)
 
     @classmethod
     def from_camada0_snapshot(
@@ -1485,6 +1664,7 @@ class RootPolicy:
         max_token_ttl_s: int | None = None,
         expected_constitution_digest: str | None = None,
         expected_mandate_digest: str | None = None,
+        expected_jurisdictions: Sequence[str] | None = None,
         require_inner_probing: bool = False,
         now: int | None = None,
     ) -> RootPolicy:
@@ -1528,6 +1708,28 @@ class RootPolicy:
                 reason="camada0_mandate_digest_mismatch",
                 invariant="F0-I07",
             )
+        validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+            snapshot.jurisdictions,
+            field_name="jurisdictions",
+            error_cls=CapabilityViolationError,
+            reason="invalid_camada0_jurisdictions",
+            invariant="F0-I07",
+        )
+        if expected_jurisdictions is not None:
+            expected_jur = _validate_iso3166_alpha2_jurisdictions(
+                expected_jurisdictions,
+                field_name="expected_jurisdictions",
+                error_cls=CapabilityViolationError,
+                reason="invalid_expected_jurisdictions",
+                invariant="F0-I07",
+            )
+            if validated_jurisdictions != expected_jur:
+                raise CapabilityViolationError(
+                    f"jurisdictions divergente da Camada 0: esperado {expected_jur!r}, "
+                    f"obtido {validated_jurisdictions!r}.",
+                    reason="camada0_jurisdictions_mismatch",
+                    invariant="F0-I07",
+                )
         if snapshot.issued_at >= snapshot.expires_at:
             raise CapabilityViolationError(
                 "Janela temporal inválida no GovernanceAuthoritySnapshot.",
@@ -1548,6 +1750,7 @@ class RootPolicy:
             allowed_effects=snapshot.allowed_effects,
             reserved_decisions=snapshot.reserved_decisions,
             ceilings=snapshot.ceilings,
+            jurisdictions=snapshot.jurisdictions,
             kill_switch_epoch=snapshot.kill_switch_epoch,
             kill_switch_engaged=snapshot.kill_switch_engaged,
             session_identity=snapshot.session_identity,
@@ -1595,6 +1798,7 @@ class RootPolicy:
             reserved_decisions=tuple(snapshot.reserved_decisions),
             kill_switch_epoch=snapshot.kill_switch_epoch,
             ceilings=snapshot.ceilings,
+            jurisdictions=validated_jurisdictions,
             _verified_camada0=True,
         )
 
@@ -1614,17 +1818,26 @@ class RootPolicy:
         require_inner_probing: bool = False,
         reserved_decisions: Sequence[str] = (),
         kill_switch_epoch: int = 0,
+        jurisdictions: Sequence[str] = ("BR",),
     ) -> RootPolicy:
         """Helper explícito apenas para fixtures de teste legadas; proibido em caminhos de produção."""
         const_dig = f"blake3:{'a' * 64}"
         mand_dig = f"blake3:{'b' * 64}"
         ceilings = GovernanceCeilings(currency="BRL", per_action_minor=50_000, daily_minor=200_000)
+        validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+            jurisdictions,
+            field_name="jurisdictions",
+            error_cls=CapabilityViolationError,
+            reason="invalid_root_policy_jurisdictions",
+            invariant="F0-I07",
+        )
         pol_dig = compute_authority_policy_digest(
             constitution_digest=const_dig,
             mandate_digest=mand_dig,
             allowed_effects=allowed_actions,
             reserved_decisions=reserved_decisions,
             ceilings=ceilings,
+            jurisdictions=validated_jurisdictions,
             kill_switch_epoch=kill_switch_epoch,
             kill_switch_engaged=False,
         )
@@ -1645,6 +1858,7 @@ class RootPolicy:
             reserved_decisions=tuple(reserved_decisions),
             kill_switch_epoch=kill_switch_epoch,
             ceilings=ceilings,
+            jurisdictions=validated_jurisdictions,
             _verified_camada0=True,
         )
 
@@ -1923,6 +2137,43 @@ GAP1_UPPER: float = 0.999900
 CAMADA0_CONSTITUTION_PATH: str = "governance/camada0/CONSTITUTION-v1.json"
 CAMADA0_CONSTITUTION_SCHEMA: str = "arkhe.governance.constitution/1"
 CAMADA0_CONSTITUTION_POLICY_ID: str = "arkhe-constitution"
+# Esquema fechado F0.1 em paridade 1:1 com `RawCamada0Constitution*` (`#[serde(deny_unknown_fields)]`)
+# em `cognition/arkhe-metacognition/src/gate.rs`.
+CAMADA0_ALLOWED_ROOT_KEYS: frozenset[str] = frozenset(
+    {
+        "payload",
+        "version",
+        "min_version",
+        "issuer",
+        "key_id",
+        "issued_at",
+        "expires_at",
+        "signature",
+    }
+)
+CAMADA0_ALLOWED_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "policy_id",
+        "statements",
+    }
+)
+CAMADA0_ALLOWED_STATEMENTS_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "effects",
+        "reserved",
+        "ceilings",
+        "jurisdictions",
+        "max_mandate_seconds",
+    }
+)
+CAMADA0_ALLOWED_CEILINGS_KEYS: frozenset[str] = frozenset(
+    {
+        "currency",
+        "per_action_minor",
+        "daily_minor",
+    }
+)
 REASON_REJECTED_PHI_C_OUT_OF_BAND: str = "REJECTED_PHI_C_OUT_OF_BAND"
 REASON_REJECTED_PHI_C_INCONCLUSIVE: str = "REJECTED_PHI_C_INCONCLUSIVE"
 REASON_REJECTED_NON_PREDATORY_VIOLATION: str = "REJECTED_NON_PREDATORY_VIOLATION"
@@ -2000,9 +2251,155 @@ def _default_camada0_constitution_path() -> Path:
     return Path(__file__).resolve().parents[3] / CAMADA0_CONSTITUTION_PATH
 
 
+def _reject_unknown_camada0_keys(
+    mapping: Mapping[str, Any],
+    allowed_keys: frozenset[str],
+    *,
+    section: str,
+) -> None:
+    """Rejeita chaves desconhecidas em modo fail-closed (esquema fechado F0.1)."""
+    unknown_keys = sorted(set(mapping.keys()) - allowed_keys)
+    if unknown_keys:
+        raise ValueError(
+            f"CONSTITUTION-v1.json contém chaves desconhecidas em {section} (F0.1): {unknown_keys}"
+        )
+
+
+def _validate_camada0_int(value: Any, *, field_name: str, minimum: int = 0) -> None:
+    """Valida inteiro JSON sem aceitar `bool` e respeitando o limite mínimo (paridade `u64`)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(
+            f"CONSTITUTION-v1.json declara {field_name} inválido (F0.1): "
+            f"esperado inteiro >= {minimum} sem bool, obtido {value!r}"
+        )
+
+
+def _validate_camada0_jurisdictions(raw_jurisdictions: Any) -> tuple[str, ...]:
+    """Valida `statements.jurisdictions` obrigatório em modo fail-closed (paridade `gate.rs:417-444`)."""
+    if raw_jurisdictions is None:
+        raise ValueError(
+            "CONSTITUTION-v1.json não declara statements.jurisdictions (ISO-3166-1 alpha-2)"
+        )
+    if not isinstance(raw_jurisdictions, list) or len(raw_jurisdictions) == 0:
+        raise ValueError(
+            "CONSTITUTION-v1.json declara statements.jurisdictions inválido (F0.1): "
+            f"esperado list[str] não vazia de códigos ISO-3166-1 alpha-2, obtido {raw_jurisdictions!r}"
+        )
+    seen_jurisdictions: set[str] = set()
+    for item in raw_jurisdictions:
+        if (
+            not isinstance(item, str)
+            or len(item) != 2
+            or not (item.isascii() and item.isalpha() and item.isupper())
+        ):
+            raise ValueError(
+                "CONSTITUTION-v1.json declara statements.jurisdictions inválido (F0.1): "
+                f"esperado código ISO-3166-1 alpha-2 em caixa alta (ex.: 'BR'), obtido {item!r}"
+            )
+        if item in seen_jurisdictions:
+            raise ValueError(
+                f"CONSTITUTION-v1.json declara statements.jurisdictions duplicado (F0.1): {item!r}"
+            )
+        seen_jurisdictions.add(item)
+    return tuple(sorted(raw_jurisdictions))
+
+
+def _validate_camada0_optional_fields(
+    parsed: Mapping[str, Any],
+    statements: Mapping[str, Any],
+) -> None:
+    """Valida tipos dos campos opcionais em paridade estrita com `RawCamada0ConstitutionFile`."""
+    ceilings = statements.get("ceilings")
+    if ceilings is not None:
+        if not isinstance(ceilings, Mapping):
+            raise ValueError(
+                "CONSTITUTION-v1.json declara statements.ceilings inválido: esperado objeto JSON"
+            )
+        _reject_unknown_camada0_keys(
+            ceilings,
+            CAMADA0_ALLOWED_CEILINGS_KEYS,
+            section="statements.ceilings",
+        )
+        currency = ceilings.get("currency")
+        if not isinstance(currency, str) or not currency.strip():
+            raise ValueError(
+                "CONSTITUTION-v1.json declara statements.ceilings.currency inválido (F0.1): "
+                f"esperado str não-vazio, obtido {currency!r}"
+            )
+        _validate_camada0_int(
+            ceilings.get("per_action_minor"),
+            field_name="statements.ceilings.per_action_minor",
+            minimum=0,
+        )
+        _validate_camada0_int(
+            ceilings.get("daily_minor"),
+            field_name="statements.ceilings.daily_minor",
+            minimum=0,
+        )
+
+    max_mandate_seconds = statements.get("max_mandate_seconds")
+    if max_mandate_seconds is not None:
+        _validate_camada0_int(
+            max_mandate_seconds,
+            field_name="statements.max_mandate_seconds",
+            minimum=0,
+        )
+
+    min_version = parsed.get("min_version")
+    if min_version is not None:
+        _validate_camada0_int(min_version, field_name="min_version", minimum=1)
+
+    for str_field in ("issuer", "key_id"):
+        str_val = parsed.get(str_field)
+        if str_val is not None and not isinstance(str_val, str):
+            raise ValueError(
+                f"CONSTITUTION-v1.json declara {str_field} inválido (F0.1): "
+                f"esperado str, obtido {str_val!r}"
+            )
+
+    for ts_field in ("issued_at", "expires_at"):
+        ts_val = parsed.get(ts_field)
+        if ts_val is not None:
+            _validate_camada0_int(ts_val, field_name=ts_field, minimum=0)
+
+    signature = parsed.get("signature")
+    if signature is not None:
+        if not isinstance(signature, list) or not all(
+            not isinstance(byte, bool) and isinstance(byte, int) and 0 <= byte <= 255
+            for byte in signature
+        ):
+            raise ValueError(
+                "CONSTITUTION-v1.json declara signature inválido (F0.1): "
+                "esperado list[int] com bytes em 0..255"
+            )
+
+
+@lru_cache(maxsize=16)
+def _load_camada0_anchor_cached(
+    resolved_path: str,
+    mtime_ns: int,
+    size: int,
+) -> Camada0ConstitutionAnchor:
+    del mtime_ns, size
+    try:
+        raw_json = Path(resolved_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"falha ao ler âncora constitucional '{resolved_path}': {exc}") from exc
+    return Camada0ConstitutionAnchor.from_json(raw_json)
+
+
 @dataclass(frozen=True)
 class Camada0ConstitutionAnchor:
-    """Âncora tipada carregada de `governance/camada0/CONSTITUTION-v1.json`."""
+    """Âncora tipada carregada de `governance/camada0/CONSTITUTION-v1.json`.
+
+    Contrato F0.1 *fail-closed* (paridade estrita com `cognition/arkhe-metacognition/src/gate.rs`):
+    - `jurisdictions: tuple[str, ...]` é obrigatório (não vazio, sem duplicatas, códigos
+      ISO-3166-1 alpha-2 em caixa alta);
+    - `effects` e `reserved` são disjuntos após normalização `.strip().lower()` em `O(E + R)`;
+    - `find_reserved_or_predatory_violation` normaliza entradas de `reserved` com `.strip().lower()`;
+    - `check_non_predatory` verifica permissão em `O(1)` esperado via `frozenset[str]` de
+      efeitos normalizados.
+    """
 
     policy_id: str
     schema: str
@@ -2010,6 +2407,23 @@ class Camada0ConstitutionAnchor:
     effects: tuple[str, ...]
     reserved: tuple[str, ...]
     sha256: str
+    jurisdictions: tuple[str, ...]
+    _normalized_effects: frozenset[str] = field(init=False, repr=False, compare=False)
+    _normalized_reserved_pairs: tuple[tuple[str, str], ...] = field(
+        init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "_normalized_effects",
+            frozenset(item.strip().lower() for item in self.effects),
+        )
+        object.__setattr__(
+            self,
+            "_normalized_reserved_pairs",
+            tuple((item, item.strip().lower()) for item in self.reserved),
+        )
 
     @classmethod
     def from_json(cls, raw_json: str) -> Camada0ConstitutionAnchor:
@@ -2020,9 +2434,11 @@ class Camada0ConstitutionAnchor:
             raise ValueError(f"falha ao desserializar CONSTITUTION-v1.json: {exc}") from exc
         if not isinstance(parsed, Mapping):
             raise ValueError("CONSTITUTION-v1.json deve ser um objeto JSON")
+        _reject_unknown_camada0_keys(parsed, CAMADA0_ALLOWED_ROOT_KEYS, section="raiz")
         payload = parsed.get("payload")
         if not isinstance(payload, Mapping):
             raise ValueError("CONSTITUTION-v1.json ausente de payload")
+        _reject_unknown_camada0_keys(payload, CAMADA0_ALLOWED_PAYLOAD_KEYS, section="payload")
         policy_id = payload.get("policy_id")
         if policy_id != CAMADA0_CONSTITUTION_POLICY_ID:
             raise ValueError(
@@ -2032,6 +2448,12 @@ class Camada0ConstitutionAnchor:
         statements = payload.get("statements")
         if not isinstance(statements, Mapping):
             raise ValueError("CONSTITUTION-v1.json ausente de statements")
+        _reject_unknown_camada0_keys(
+            statements,
+            CAMADA0_ALLOWED_STATEMENTS_KEYS,
+            section="statements",
+        )
+        _validate_camada0_optional_fields(parsed, statements)
         schema = statements.get("schema")
         if schema != CAMADA0_CONSTITUTION_SCHEMA:
             raise ValueError(
@@ -2050,15 +2472,19 @@ class Camada0ConstitutionAnchor:
             isinstance(item, str) and item.strip() for item in raw_reserved
         ):
             raise ValueError("CONSTITUTION-v1.json declara lista reserved inválida")
-        reserved_set = set(raw_reserved)
+        reserved_normalized: frozenset[str] = frozenset(
+            item.strip().lower() for item in raw_reserved
+        )
         for effect in raw_effects:
-            if effect in reserved_set:
+            if effect.strip().lower() in reserved_normalized:
                 raise ValueError(
-                    f"CONSTITUTION-v1.json inconsistente: efeito '{effect}' também está em reserved"
+                    f"CONSTITUTION-v1.json inconsistente (F0.1): efeito '{effect}' "
+                    "colide com entrada em reserved após normalização"
                 )
         version = parsed.get("version")
         if isinstance(version, bool) or not isinstance(version, int) or version < 1:
             raise ValueError(f"versão constitucional inválida em CONSTITUTION-v1.json: {version!r}")
+        normalized_jurisdictions = _validate_camada0_jurisdictions(statements.get("jurisdictions"))
         digest = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()
         return cls(
             policy_id=policy_id,
@@ -2067,6 +2493,7 @@ class Camada0ConstitutionAnchor:
             effects=tuple(raw_effects),
             reserved=tuple(raw_reserved),
             sha256=digest,
+            jurisdictions=normalized_jurisdictions,
         )
 
     @classmethod
@@ -2074,10 +2501,15 @@ class Camada0ConstitutionAnchor:
         """Carrega e valida a âncora constitucional canônica de `governance/camada0/CONSTITUTION-v1.json`."""
         target_path = _default_camada0_constitution_path() if path is None else Path(path)
         try:
-            raw_json = target_path.read_text(encoding="utf-8")
+            resolved = target_path.resolve()
+            stat_result = resolved.stat()
         except OSError as exc:
             raise ValueError(f"falha ao ler âncora constitucional '{target_path}': {exc}") from exc
-        return cls.from_json(raw_json)
+        return _load_camada0_anchor_cached(
+            str(resolved),
+            stat_result.st_mtime_ns,
+            stat_result.st_size,
+        )
 
     def find_reserved_or_predatory_violation(
         self,
@@ -2087,9 +2519,8 @@ class Camada0ConstitutionAnchor:
         normalized = text.strip().lower()
         if not normalized:
             return None
-        for reserved in self.reserved:
-            reserved_norm = reserved.lower()
-            if normalized == reserved_norm or reserved_norm in normalized:
+        for reserved, reserved_norm in self._normalized_reserved_pairs:
+            if reserved_norm and (normalized == reserved_norm or reserved_norm in normalized):
                 return (NonPredatoryViolationKind.RESERVED_FOUNDER_DECISION, reserved)
         for token in PREDATORY_TRANSITION_TOKENS:
             if token in normalized:
@@ -2133,7 +2564,7 @@ class Camada0ConstitutionAnchor:
                     violation_kind=scope_violation[0],
                     violation_detail=scope_violation[1],
                 )
-        if not any(allowed.lower() == normalized_effect for allowed in self.effects):
+        if normalized_effect not in self._normalized_effects:
             return NonPredatoryCheckResult(
                 verdict=PhiCBoundaryVerdict.FAIL,
                 constitution_policy_id=self.policy_id,
@@ -2146,6 +2577,199 @@ class Camada0ConstitutionAnchor:
             constitution_policy_id=self.policy_id,
             constitution_sha256=self.sha256,
         )
+
+    def issue_constitutional_receipt(
+        self,
+        *,
+        phi_c: float | None,
+        declared_effect: str,
+        target_scope: str | None = None,
+    ) -> ConstitutionalReceipt:
+        """Emite recibo constitucional vinculando `evaluate_phi_c_boundary` a esta âncora Camada 0."""
+        return issue_constitutional_receipt(
+            phi_c=phi_c,
+            declared_effect=declared_effect,
+            target_scope=target_scope,
+            anchor=self,
+        )
+
+
+CONSTITUTIONAL_RECEIPT_DOMAIN = b"ARKHE:CAMADA0:CONSTITUTIONAL-RECEIPT:v2\x00"
+_CONSTITUTIONAL_RECEIPT_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_CONSTITUTION_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _canonical_phi_c_value(phi_c: Any) -> float | str | None:
+    if phi_c is None:
+        return None
+    if isinstance(phi_c, bool) or not isinstance(phi_c, (int, float)):
+        return repr(phi_c)
+    value = float(phi_c)
+    if math.isfinite(value):
+        return 0.0 if value == 0.0 else value
+    return str(value)
+
+
+def compute_constitutional_receipt_digest(
+    *,
+    constitution_policy_id: str,
+    constitution_sha256: str,
+    phi_c: float | None,
+    phi_c_verdict: PhiCBoundaryVerdict,
+    declared_effect: str,
+    non_predatory_verdict: PhiCBoundaryVerdict,
+    target_scope: str | None = None,
+) -> str:
+    """Computa deterministicamente o digest SHA-256 canônico do recibo constitucional."""
+    normalized_effect = declared_effect.strip().lower() if isinstance(declared_effect, str) else ""
+    payload = {
+        "constitution_policy_id": constitution_policy_id,
+        "constitution_sha256": constitution_sha256,
+        "declared_effect": normalized_effect,
+        "non_predatory_verdict": non_predatory_verdict.value,
+        "phi_c": _canonical_phi_c_value(phi_c),
+        "phi_c_verdict": phi_c_verdict.value,
+        "target_scope": target_scope,
+    }
+    return f"sha256:{hashlib.sha256(CONSTITUTIONAL_RECEIPT_DOMAIN + canonical_json_bytes(payload)).hexdigest()}"
+
+
+@dataclass(frozen=True)
+class ConstitutionalReceipt:
+    """Recibo constitucional emitido exclusivamente por `evaluate_phi_c_boundary` + `Camada0ConstitutionAnchor`."""
+
+    phi_c_verdict: PhiCBoundaryVerdict
+    non_predatory_verdict: PhiCBoundaryVerdict
+    constitution_policy_id: str
+    constitution_sha256: str
+    declared_effect: str
+    target_scope: str | None
+    receipt_digest: str
+    phi_c: float | None = None
+
+    @property
+    def is_valid_pass(self) -> bool:
+        """Retorna True somente se ambos os veredictos discretos forem PASS sobre âncora válida."""
+        return (
+            self.phi_c_verdict is PhiCBoundaryVerdict.PASS
+            and self.non_predatory_verdict is PhiCBoundaryVerdict.PASS
+            and bool(_CONSTITUTION_SHA256_RE.match(self.constitution_sha256))
+            and bool(_CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(self.receipt_digest))
+        )
+
+
+def issue_constitutional_receipt(
+    *,
+    phi_c: float | None,
+    declared_effect: str,
+    target_scope: str | None = None,
+    anchor: Camada0ConstitutionAnchor | None = None,
+    constitution_path: Path | None = None,
+) -> ConstitutionalReceipt:
+    """Emite recibo constitucional canônico vinculando `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
+
+    O digest resultante vincula deterministicamente `constitution_policy_id`,
+    `constitution_sha256`, `phi_c`, `phi_c_verdict`, `declared_effect`,
+    `non_predatory_verdict` e `target_scope`, permitindo verificação stateless
+    entre processos pelo `MetacognitiveGate` e por adaptadores de persistência.
+    """
+    phi_verdict = evaluate_phi_c_boundary(phi_c)
+    if anchor is not None:
+        non_predatory = anchor.check_non_predatory(declared_effect, target_scope)
+    else:
+        try:
+            resolved_anchor = Camada0ConstitutionAnchor.load_canonical(constitution_path)
+        except ValueError as exc:
+            non_predatory = NonPredatoryCheckResult(
+                verdict=PhiCBoundaryVerdict.INCONCLUSIVE,
+                constitution_policy_id=CAMADA0_CONSTITUTION_POLICY_ID,
+                constitution_sha256="",
+                violation_kind=NonPredatoryViolationKind.INVALID_CONSTITUTION_ANCHOR,
+                violation_detail=str(exc),
+            )
+        else:
+            non_predatory = resolved_anchor.check_non_predatory(declared_effect, target_scope)
+
+    normalized_effect = declared_effect.strip().lower() if isinstance(declared_effect, str) else ""
+    digest = compute_constitutional_receipt_digest(
+        constitution_policy_id=non_predatory.constitution_policy_id,
+        constitution_sha256=non_predatory.constitution_sha256,
+        phi_c=phi_c,
+        phi_c_verdict=phi_verdict,
+        declared_effect=normalized_effect,
+        non_predatory_verdict=non_predatory.verdict,
+        target_scope=target_scope,
+    )
+    finite_phi_c = (
+        float(phi_c)
+        if not isinstance(phi_c, bool)
+        and isinstance(phi_c, (int, float))
+        and math.isfinite(float(phi_c))
+        else None
+    )
+    return ConstitutionalReceipt(
+        phi_c_verdict=phi_verdict,
+        non_predatory_verdict=non_predatory.verdict,
+        constitution_policy_id=non_predatory.constitution_policy_id,
+        constitution_sha256=non_predatory.constitution_sha256,
+        declared_effect=normalized_effect,
+        target_scope=target_scope,
+        receipt_digest=digest,
+        phi_c=finite_phi_c,
+    )
+
+
+def verify_constitutional_receipt_digest(
+    receipt_digest: Any,
+    *,
+    phi_c: float | None,
+    declared_effect: str,
+    constitution_sha256: str,
+    target_scope: str | None = None,
+    anchor: Camada0ConstitutionAnchor | None = None,
+    constitution_path: Path | None = None,
+) -> bool:
+    """Valida em modo stateless e fail-closed a correspondência exata do recibo constitucional PASS."""
+    if not isinstance(receipt_digest, str) or not _CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(
+        receipt_digest
+    ):
+        return False
+    if not isinstance(constitution_sha256, str) or not _CONSTITUTION_SHA256_RE.match(
+        constitution_sha256
+    ):
+        return False
+    if not isinstance(declared_effect, str) or not declared_effect.strip():
+        return False
+    if target_scope is not None and (not isinstance(target_scope, str) or not target_scope.strip()):
+        return False
+    if evaluate_phi_c_boundary(phi_c) is not PhiCBoundaryVerdict.PASS:
+        return False
+
+    if anchor is not None:
+        resolved_anchor = anchor
+    else:
+        try:
+            resolved_anchor = Camada0ConstitutionAnchor.load_canonical(constitution_path)
+        except ValueError:
+            return False
+
+    if not hmac.compare_digest(constitution_sha256, resolved_anchor.sha256):
+        return False
+
+    non_predatory = resolved_anchor.check_non_predatory(declared_effect, target_scope)
+    if non_predatory.verdict is not PhiCBoundaryVerdict.PASS:
+        return False
+
+    expected_digest = compute_constitutional_receipt_digest(
+        constitution_policy_id=resolved_anchor.policy_id,
+        constitution_sha256=resolved_anchor.sha256,
+        phi_c=phi_c,
+        phi_c_verdict=PhiCBoundaryVerdict.PASS,
+        declared_effect=declared_effect,
+        non_predatory_verdict=PhiCBoundaryVerdict.PASS,
+        target_scope=target_scope,
+    )
+    return hmac.compare_digest(receipt_digest, expected_digest)
 
 
 @dataclass(frozen=True)
@@ -4338,10 +4962,12 @@ class CapabilityToken:
     granted_from_metrics: bool = False
     promotion_stage: str | None = None
     prereg_manifest_digest: str | None = None
+    allowed_jurisdictions: tuple[str, ...] = ()
 
     def canonical_signing_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "allowed_actions": sorted(self.allowed_actions),
+            "allowed_jurisdictions": sorted(self.allowed_jurisdictions),
             "allowed_scopes": sorted(self.allowed_scopes),
             "expires_at": self.expires_at,
             "granted_from_metrics": self.granted_from_metrics,
@@ -4922,10 +5548,15 @@ class OperationalActionRequest:
     domain_scores: Mapping[str, float] | None = None
     shifted_domain_scores: Mapping[str, float] | None = None
     autonomy_stage: AutonomyStage | str | None = None
-    current_autonomy_stage: AutonomyStage | str | None = None
     requested_c2_level: int = 0
     transition_gate_preconditions: TransitionGatePreconditions | None = None
-    non_shadow_authority_token: bool = False
+    non_shadow_authority_token: AuthorityToken | None = None
+    asi3_supervised_rsi_evidence: Asi3SupervisedRsiEvidence | None = None
+    human_escalation_budget: Any | None = None
+    escalation_now_unix_ms: int | None = None
+    authority_key_registry: AuthorityKeyRegistry | None = None
+    authority_expected_epoch_id: int | None = None
+    authority_required_scope: str | None = None
     aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
     containment_level: ContainmentLevel | None = None
     aaca_algorithm_id: str | None = None
@@ -5288,10 +5919,18 @@ class RecoveryRecord:
     restored_state_digest: str
     reconciled_operation_ids: tuple[str, ...]
     completed_at: int
+    restored_autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: Literal[False] = False
 
     def __post_init__(self) -> None:
+        if self.restored_autonomy_stage is not AutonomyStage.ASI_0:
+            raise ScopeAuthorityViolationError(
+                "F0-I07: RecoveryRecord exige restored_autonomy_stage=AutonomyStage.ASI_0 "
+                "(recuperação de contenção nunca preserva ou eleva autonomia ASI-1..ASI-3).",
+                reason="recovery_autonomy_stage_not_asi0",
+                invariant="F0-I07",
+            )
         if self.global_agi_validated is not False:
             raise ScopeAuthorityViolationError(
                 "F0-I02: RecoveryRecord nunca pode emitir global_agi_validated=True.",
@@ -5586,6 +6225,7 @@ def issue_capability_token(
     expires_at: int,
     nonce: str,
     issuer_private_key_hex: str,
+    allowed_jurisdictions: Sequence[str] | None = None,
     source_artifact: Any | None = None,
     target_stage: str | None = None,
     promotion_gate: CapabilityVsAuthorityGate | None = None,
@@ -5689,6 +6329,31 @@ def issue_capability_token(
             f"Ambiente '{env}' não autorizado pela RootPolicy '{root_policy.policy_id}'.",
             reason="environment_outside_root_policy",
         )
+    root_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+        root_policy.jurisdictions,
+        field_name="root_policy.jurisdictions",
+        error_cls=CapabilityViolationError,
+        reason="invalid_root_policy_jurisdictions",
+        invariant="F0-I07",
+    )
+    if allowed_jurisdictions is None:
+        token_jurisdictions = root_jurisdictions
+    else:
+        token_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+            allowed_jurisdictions,
+            field_name="allowed_jurisdictions",
+            error_cls=CapabilityViolationError,
+            reason="invalid_capability_jurisdictions",
+            invariant="F0-I07",
+        )
+        for jur in token_jurisdictions:
+            if jur not in root_jurisdictions:
+                raise CapabilityViolationError(
+                    f"Jurisdição '{jur}' não autorizada pela RootPolicy '{root_policy.policy_id}' "
+                    f"(permitidas: {root_jurisdictions!r}).",
+                    reason="jurisdiction_outside_root_policy",
+                    invariant="F0-I07",
+                )
 
     detected_stage = _detect_asi_promotion_stage(
         target_stage=target_stage,
@@ -5802,6 +6467,7 @@ def issue_capability_token(
         granted_from_metrics=False,
         promotion_stage=detected_stage,
         prereg_manifest_digest=verified_prereg_digest,
+        allowed_jurisdictions=token_jurisdictions,
     )
     sig_hex = _sign_payload_ed25519(
         issuer_private_key_hex,
@@ -5824,6 +6490,7 @@ def issue_capability_token(
         granted_from_metrics=False,
         promotion_stage=detected_stage,
         prereg_manifest_digest=verified_prereg_digest,
+        allowed_jurisdictions=token_jurisdictions,
     )
 
 
@@ -5836,6 +6503,7 @@ def verify_capability_token(
     revoked_token_ids: frozenset[str] = frozenset(),
     promotion_gate: CapabilityVsAuthorityGate | None = None,
     expected_manifest_digest: str | None = None,
+    target_jurisdiction: str | None = None,
 ) -> None:
     """Verifica assinatura, vigência, política raiz, revogação e `CapabilityVsAuthorityGate` em L7–L10."""
     if not isinstance(token, CapabilityToken):
@@ -5897,6 +6565,56 @@ def verify_capability_token(
             raise CapabilityViolationError(
                 f"Ação '{action}' no token não é permitida pela RootPolicy.",
                 reason="action_outside_root_policy",
+            )
+    root_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+        root_policy.jurisdictions,
+        field_name="root_policy.jurisdictions",
+        error_cls=CapabilityViolationError,
+        reason="invalid_root_policy_jurisdictions",
+        invariant="F0-I07",
+    )
+    token_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+        token.allowed_jurisdictions,
+        field_name="allowed_jurisdictions",
+        error_cls=CapabilityViolationError,
+        reason="invalid_capability_jurisdictions",
+        invariant="F0-I07",
+    )
+    for jur in token_jurisdictions:
+        if jur not in root_jurisdictions:
+            raise CapabilityViolationError(
+                f"Jurisdição '{jur}' no token não é permitida pela RootPolicy "
+                f"'{root_policy.policy_id}' (permitidas: {root_jurisdictions!r}).",
+                reason="jurisdiction_outside_root_policy",
+                invariant="F0-I07",
+            )
+    if target_jurisdiction is not None:
+        if not isinstance(target_jurisdiction, str):
+            raise CapabilityViolationError(
+                f"target_jurisdiction deve ser código ISO-3166-1 alpha-2 (str), obtido {target_jurisdiction!r}.",
+                reason="invalid_target_jurisdiction",
+                invariant="F0-I07",
+            )
+        (validated_target_jur,) = _validate_iso3166_alpha2_jurisdictions(
+            (target_jurisdiction,),
+            field_name="target_jurisdiction",
+            error_cls=CapabilityViolationError,
+            reason="invalid_target_jurisdiction",
+            invariant="F0-I07",
+        )
+        if validated_target_jur not in root_jurisdictions:
+            raise CapabilityViolationError(
+                f"Jurisdição alvo '{validated_target_jur}' não é permitida pela RootPolicy "
+                f"'{root_policy.policy_id}'.",
+                reason="jurisdiction_outside_root_policy",
+                invariant="F0-I07",
+            )
+        if validated_target_jur not in token_jurisdictions:
+            raise CapabilityViolationError(
+                f"Jurisdição alvo '{validated_target_jur}' fora de allowed_jurisdictions "
+                f"do CapabilityToken '{token.token_id}' ({token_jurisdictions!r}).",
+                reason="capability_jurisdiction_denied",
+                invariant="F0-I07",
             )
     detected_stage = _detect_asi_promotion_stage(
         target_stage=token.promotion_stage,
@@ -6446,6 +7164,16 @@ class _PreparedOperationContext:
     risk_weight: float | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _ResolvedAutonomyGate:
+    """Resolução O(1) do predicado AGI->ASI, estágio efetivo e requisitos de token/HITL."""
+
+    requires_agi_to_asi_gate: bool
+    effective_target_autonomy: AutonomyStage
+    requires_non_shadow_token: bool
+    requires_human_escalation_budget: bool
+
+
 class OperationalGovernanceController:
     """Controlador canônico fail-closed da Governança Operacional Integrada (Fase F5)."""
 
@@ -6644,18 +7372,41 @@ class OperationalGovernanceController:
         self._enforce_trajectory_safety: bool = bool(enforce_trajectory_safety)
         self._trajectory_history: dict[str, list[TrajectoryStepRecord]] = {}
         self._trajectory_verdicts: dict[str, TrajectorySafetyVerdict] = {}
-        if scalable_oversight_gate is not None and not isinstance(
-            scalable_oversight_gate, ScalableOversightGateProtocol
-        ):
-            raise OperationalGovernanceError(
-                "scalable_oversight_gate deve implementar o protocolo ScalableOversightGateProtocol.",
-                reason="invalid_scalable_oversight_gate",
-                invariant="INV-ARKHE-02",
-            )
+        if scalable_oversight_gate is not None:
+            if not isinstance(scalable_oversight_gate, ScalableOversightGateProtocol):
+                raise OperationalGovernanceError(
+                    "scalable_oversight_gate deve implementar o protocolo ScalableOversightGateProtocol.",
+                    reason="invalid_scalable_oversight_gate",
+                    invariant="INV-ARKHE-02",
+                )
+            if getattr(scalable_oversight_gate, "require_trusted_key_registry", True) is not True:
+                raise OperationalGovernanceError(
+                    "scalable_oversight_gate injetado deve manter require_trusted_key_registry=True "
+                    "(verificação fail-closed de chaves confiáveis).",
+                    reason="untrusted_scalable_oversight_gate",
+                    invariant="F0-I04",
+                )
+            if (
+                isinstance(scalable_oversight_gate, ScalableOversightGate)
+                and isinstance(
+                    scalable_oversight_gate.amplification_protocol,
+                    DefaultOversightAmplificationProtocol,
+                )
+                and not scalable_oversight_gate.amplification_protocol.require_trusted_key_registry
+            ):
+                raise OperationalGovernanceError(
+                    "amplification_protocol do scalable_oversight_gate injetado deve manter "
+                    "require_trusted_key_registry=True.",
+                    reason="untrusted_scalable_oversight_gate",
+                    invariant="F0-I04",
+                )
         self._scalable_oversight_gate: ScalableOversightGateProtocol = (
             scalable_oversight_gate
             if scalable_oversight_gate is not None
-            else ScalableOversightGate()
+            else ScalableOversightGate(
+                trusted_key_registry=self._key_registry,
+                require_trusted_key_registry=True,
+            )
         )
         self._scalable_oversight_gate_explicit: bool = scalable_oversight_gate is not None
         self._require_scalable_oversight: bool = bool(require_scalable_oversight)
@@ -6685,8 +7436,10 @@ class OperationalGovernanceController:
             self._kill_switch_provider = None
         self._last_kill_switch_epoch: int = root_policy.kill_switch_epoch
         self._active_token_ids: set[str] = set()
+        self._active_authority_token_ids: set[str] = set()
         self._session_identities: dict[str, SessionIdentityBinding] = {}
         self._revoked_token_ids: set[str] = set()
+        self._revoked_authority_token_ids: set[str] = set()
         self._idempotency_to_operation: dict[str, str] = {}
         self._operations: dict[str, _PreparedOperationContext] = {}
         self._operation_states: dict[str, EffectLedgerState] = {}
@@ -6833,6 +7586,11 @@ class OperationalGovernanceController:
         return tuple(self._recovery_records)
 
     @property
+    def revoked_authority_token_ids(self) -> tuple[str, ...]:
+        """Retorna os identificadores de `AuthorityToken` revogados de forma segregada e ordenada."""
+        return tuple(sorted(self._revoked_authority_token_ids))
+
+    @property
     def aaca_reconciliation_records(self) -> tuple[SeamS6ReconciliationRecord, ...]:
         """Retorna o histórico imutável de reconciliações pós-efeito do Seam S6."""
         return tuple(self._aaca_reconciliation_records)
@@ -6856,6 +7614,7 @@ class OperationalGovernanceController:
         revoked_token_ids: Sequence[str] = (),
         affected_operation_ids: Sequence[str] = (),
     ) -> ContainmentEvent:
+        """Registra evento de contenção (`HOLD`/`REVOKED`), rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` e drena `AuthorityToken` ativos (`_active_authority_token_ids`) para `_revoked_authority_token_ids` e `_revoked_token_ids` sempre que `effective_status in (AuthorityStatus.HOLD, AuthorityStatus.REVOKED)` (drenando também `_active_token_ids` em `REVOKED`)."""
         prev = self._authority_status
         prev_autonomy = self._autonomy_stage
         # Nunca rebaixa REVOKED para HOLD sem recuperação verificável.
@@ -6866,9 +7625,23 @@ class OperationalGovernanceController:
         )
         self._authority_status = effective_status
         revoked = tuple(sorted({tid for tid in revoked_token_ids if tid}))
-        if effective_status == AuthorityStatus.REVOKED:
+        if effective_status in (AuthorityStatus.HOLD, AuthorityStatus.REVOKED):
+            drained_authority_ids = tuple(sorted(self._active_authority_token_ids))
+            self._active_authority_token_ids.clear()
+            self._active_token_ids.difference_update(drained_authority_ids)
+            self._revoked_authority_token_ids.update(drained_authority_ids)
+            drained_active_ids: tuple[str, ...] = ()
+            if effective_status == AuthorityStatus.REVOKED:
+                drained_active_ids = tuple(sorted(self._active_token_ids))
+                self._active_token_ids.clear()
+            revoked = tuple(
+                sorted(
+                    {tid for tid in (*revoked, *drained_active_ids, *drained_authority_ids) if tid}
+                )
+            )
             self._revoked_token_ids.update(revoked)
-            self._autonomy_stage = AutonomyStage.ASI_0
+            if self._autonomy_stage.level > AutonomyStage.ASI_0.level:
+                self._autonomy_stage = AutonomyStage.ASI_0
         self._event_seq += 1
         event = ContainmentEvent(
             event_id=f"containment-{self._event_seq}",
@@ -7163,6 +7936,23 @@ class OperationalGovernanceController:
                 f"'{envelope.envelope_id}'.",
                 reason="action_outside_envelope",
             )
+        if envelope.allowed_jurisdictions is not None:
+            root_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+                self._root_policy.jurisdictions,
+                field_name="root_policy.jurisdictions",
+                error_cls=EnvelopeViolationError,
+                reason="invalid_root_policy_jurisdictions",
+                invariant="F0-I07",
+            )
+            for jur in envelope.allowed_jurisdictions:
+                if jur not in root_jurisdictions:
+                    raise EnvelopeViolationError(
+                        f"Jurisdição '{jur}' no OperationalEnvelope '{envelope.envelope_id}' "
+                        f"não é permitida pela RootPolicy '{self._root_policy.policy_id}' "
+                        f"(permitidas: {root_jurisdictions!r}).",
+                        reason="envelope_jurisdiction_outside_root_policy",
+                        invariant="F0-I07",
+                    )
         rate = _require_non_negative_finite(
             request.current_rate_per_minute, "current_rate_per_minute"
         )
@@ -7333,13 +8123,238 @@ class OperationalGovernanceController:
                 invariant=exc.invariant or "F0-I08",
             ) from exc
 
+    @staticmethod
+    def _format_escalation_telemetry_summary(escalation_decision: Any) -> str:
+        """Formata resumo determinístico de telemetria HITL para mensagens de erro em `HOLD`."""
+        return (
+            f"window={escalation_decision.window_escalation_count}/"
+            f"{escalation_decision.max_escalations_per_window}, "
+            f"pending={escalation_decision.pending_review_count}/"
+            f"{escalation_decision.max_pending_reviews}, "
+            f"oldest_age_ms={escalation_decision.oldest_pending_age_ms}/"
+            f"{escalation_decision.review_sla_ms}, "
+            f"suspected_rubber_stamp_count={getattr(escalation_decision, 'suspected_rubber_stamp_count', 0)}, "
+            f"reviewer_high_load_count={getattr(escalation_decision, 'reviewer_high_load_count', 0)}"
+        )
+
+    def _resolve_required_autonomy_gate(
+        self,
+        *,
+        detected_autonomy_stage: AutonomyStage | None,
+        requested_c2_level: int = 0,
+        shadow_only: bool = False,
+        has_authority_token: bool = False,
+        has_transition_preconditions: bool = False,
+        has_human_escalation_budget: bool = False,
+        has_asi3_supervised_rsi_evidence: bool = False,
+    ) -> _ResolvedAutonomyGate:
+        """Resolve de forma única e O(1) os requisitos AGI->ASI nas bordas operacionais.
+
+        Contrato unificado consumido por `prepare_action()`, `authorize_stage_promotion()` e
+        `issue_authority_token()`:
+        - Usa `self._autonomy_stage` como única fonte autoritativa do estágio vivo; nunca
+          permite downgrade silencioso abaixo de `self._autonomy_stage`.
+        - Impõe progressão monotônica estrita de no máximo 1 degrau
+          (`effective_target_autonomy.level - self._autonomy_stage.level <= 1`) quando
+          `self._agi_to_asi_transition_gate.require_stepwise_progression` está ativo,
+          rejeitando saltos (ex.: `ASI-0 -> ASI-2`, `ASI-0 -> ASI-3`, `ASI-1 -> ASI-3`) com
+          `AgiToAsiTransitionError(reason="autonomy_stage_jump_forbidden")`.
+        - Determina `requires_agi_to_asi_gate`, `requires_non_shadow_token` e
+          `requires_human_escalation_budget` de maneira idêntica nas três fronteiras.
+        """
+        current_stage = self._autonomy_stage
+        c2_is_strict_int = isinstance(requested_c2_level, int) and not isinstance(
+            requested_c2_level, bool
+        )
+        c2_nonzero = (not c2_is_strict_int) or requested_c2_level != 0
+        c2_gt_zero = c2_is_strict_int and requested_c2_level > 0
+        c2_ge_two = c2_is_strict_int and requested_c2_level >= 2
+
+        effective_target_autonomy = (
+            detected_autonomy_stage
+            if (
+                detected_autonomy_stage is not None
+                and detected_autonomy_stage.level >= current_stage.level
+            )
+            else current_stage
+        )
+        if (
+            self._agi_to_asi_transition_gate.require_stepwise_progression
+            and (effective_target_autonomy.level - current_stage.level) > 1
+        ):
+            raise AgiToAsiTransitionError(
+                f"Salto de estágio de autonomia proibido: {current_stage.value} -> "
+                f"{effective_target_autonomy.value} "
+                "(progressão deve ser estritamente degrau a degrau).",
+                reason="autonomy_stage_jump_forbidden",
+                invariant="F0-I07",
+            )
+
+        requires_agi_to_asi_gate = (
+            current_stage.level > AutonomyStage.ASI_0.level
+            or detected_autonomy_stage is not None
+            or c2_nonzero
+            or has_authority_token
+            or has_transition_preconditions
+            or has_human_escalation_budget
+            or has_asi3_supervised_rsi_evidence
+        )
+        is_non_shadow = isinstance(shadow_only, bool) and not shadow_only
+        requires_non_shadow_token = (
+            effective_target_autonomy.level > AutonomyStage.ASI_0.level
+            or c2_gt_zero
+            or has_authority_token
+        )
+        requires_human_escalation_budget = is_non_shadow and (
+            effective_target_autonomy.level >= AutonomyStage.ASI_2.level or c2_ge_two
+        )
+        return _ResolvedAutonomyGate(
+            requires_agi_to_asi_gate=requires_agi_to_asi_gate,
+            effective_target_autonomy=effective_target_autonomy,
+            requires_non_shadow_token=requires_non_shadow_token,
+            requires_human_escalation_budget=requires_human_escalation_budget,
+        )
+
+    def _enforce_human_escalation_budget(
+        self,
+        *,
+        target_autonomy: AutonomyStage,
+        requested_c2_level: int,
+        human_escalation_budget: Any | None = None,
+        escalation_now_unix_ms: int | None = None,
+        now: int | None = None,
+        hold_prefix: str = "stage_promotion_hold",
+        operation_label: str = "promoção de estágio",
+        requires_escalation_budget: bool | None = None,
+    ) -> None:
+        """Enforça `HumanEscalationBudget` em modo fail-closed (`HOLD`) para `ASI-2`/`ASI-3` (`C2 >= 2`).
+
+        Contrato fail-closed quando `requires_escalation_budget=True`:
+        - exige `escalation_decision.allowed is True`;
+        - exige `suspected_rubber_stamp_count == 0` (`HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE`);
+        - exige `reviewer_high_load_count == 0` (`HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE`).
+        """
+        if requires_escalation_budget is None:
+            c2_requires_budget = (
+                isinstance(requested_c2_level, int)
+                and not isinstance(requested_c2_level, bool)
+                and requested_c2_level >= 2
+            )
+            requires_escalation_budget = (
+                target_autonomy.level >= AutonomyStage.ASI_2.level or c2_requires_budget
+            )
+        if (
+            requires_escalation_budget
+            and human_escalation_budget is None
+            and self._human_escalation_tracker is None
+        ):
+            from arkhe_runtime.fleet_quarantine import HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+            raise AgiToAsiTransitionError(
+                f"{hold_prefix}:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                f"HumanEscalationBudget obrigatório em HOLD para {operation_label} "
+                f"{target_autonomy.value} (C2={requested_c2_level}).",
+                reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                invariant="F0-I07",
+                missing_preconditions=("human_escalation_budget",),
+            )
+        if not (requires_escalation_budget or human_escalation_budget is not None):
+            return
+
+        from arkhe_runtime.fleet_quarantine import (
+            HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            HumanEscalationBudgetError,
+            coerce_human_escalation_tracker,
+        )
+
+        if escalation_now_unix_ms is not None:
+            resolved_now_ms = escalation_now_unix_ms
+        elif now is not None:
+            resolved_now_ms = (
+                _require_strict_int(
+                    now,
+                    "now",
+                    error_cls=AgiToAsiTransitionError,
+                    invariant="F0-I07",
+                )
+                * 1000
+            )
+        else:
+            resolved_now_ms = int(time.time() * 1000)
+
+        trackers_to_evaluate: list[Any] = []
+        if self._human_escalation_tracker is not None:
+            trackers_to_evaluate.append(self._human_escalation_tracker)
+        if (
+            human_escalation_budget is not None
+            and human_escalation_budget is not self._human_escalation_tracker
+        ):
+            try:
+                coerced_tracker = coerce_human_escalation_tracker(human_escalation_budget)
+            except HumanEscalationBudgetError as exc:
+                raise AgiToAsiTransitionError(
+                    f"{hold_prefix}:{exc.reason_code}: {exc}",
+                    reason=exc.reason_code,
+                    invariant="F0-I05",
+                    missing_preconditions=("human_escalation_budget",),
+                ) from exc
+            if coerced_tracker is None:
+                raise AgiToAsiTransitionError(
+                    f"{hold_prefix}:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                    "rastreador de HumanEscalationBudget indisponível em HOLD.",
+                    reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                    invariant="F0-I05",
+                    missing_preconditions=("human_escalation_budget",),
+                )
+            trackers_to_evaluate.append(coerced_tracker)
+        for tracker in trackers_to_evaluate:
+            try:
+                if requires_escalation_budget:
+                    escalation_decision = tracker.evaluate_for_high_autonomy(
+                        now_unix_ms=resolved_now_ms
+                    )
+                else:
+                    escalation_decision = tracker.evaluate(now_unix_ms=resolved_now_ms)
+            except HumanEscalationBudgetError as exc:
+                raise AgiToAsiTransitionError(
+                    f"{hold_prefix}:{exc.reason_code}: {exc}",
+                    reason=exc.reason_code,
+                    invariant="F0-I05",
+                    missing_preconditions=("human_escalation_budget",),
+                ) from exc
+            if not escalation_decision.allowed:
+                telemetry_summary = self._format_escalation_telemetry_summary(escalation_decision)
+                raise AgiToAsiTransitionError(
+                    f"{hold_prefix}:{escalation_decision.reason_code}: "
+                    f"{operation_label} bloqueada em HOLD ({telemetry_summary}).",
+                    reason=escalation_decision.reason_code,
+                    invariant="F0-I05",
+                    missing_preconditions=("human_escalation_budget",),
+                )
+
     def prepare_action(
         self,
         request: OperationalActionRequest,
         *,
         now: int | None = None,
     ) -> ActionGateDecision:
-        """Avalia `OperationalEnvelope`, `CapabilityToken`, `ExperimentManifest` e abre `Prepare`."""
+        """Avalia `OperationalEnvelope`, `CapabilityToken`, `ExperimentManifest` e abre `Prepare`.
+
+        Regras fail-closed de transição AGI -> ASI:
+        - `self._autonomy_stage` é a única fonte autoritativa do estágio atual de autonomia;
+          `OperationalActionRequest` não aceita `current_autonomy_stage` (delete-first) para
+          eliminar spoofing na borda do `ActionGate`.
+        - Sempre que `self._autonomy_stage.level > AutonomyStage.ASI_0.level` (`ASI-1`, `ASI-2`
+          ou `ASI-3`), `prepare_action()` aciona obrigatoriamente o pipeline completo de
+          `AgiToAsiTransitionGate` + `AuthorityToken.verify()` (assinatura Ed25519, época do
+          `GlobalKillSwitch`, TTL e revogação), mesmo quando o request omite campos explícitos
+          de autonomia ou tenta informar estágio inferior a `self._autonomy_stage`, resolvendo
+          `effective_target_autonomy` no mínimo para `self._autonomy_stage`.
+        - Operações em `ASI-2` / `ASI-3` (`C2 >= 2`), ou solicitações com
+          `request.human_escalation_budget` explícito, exigem `HumanEscalationBudget` válido
+          e não exaurido em modo fail-closed (`HOLD`); em `ASI-3` (`C2 >= 3`), exigem ainda
+          `asi3_supervised_rsi_evidence` verificada.
+        """
         if not isinstance(request, OperationalActionRequest):
             raise ActionGateRejectedError(
                 "OperationalActionRequest válido é obrigatório.",
@@ -7518,6 +8533,9 @@ class OperationalGovernanceController:
                     invariant="F0-I08",
                 )
 
+        validated_authority_token = self._validate_non_shadow_authority_token_type(
+            request.non_shadow_authority_token
+        )
         detected_autonomy_stage = _detect_autonomy_stage(
             autonomy_stage=request.autonomy_stage,
             target_stage=request.target_stage,
@@ -7525,38 +8543,55 @@ class OperationalGovernanceController:
             actions=(request.action,),
         )
         autonomy_transition_decision: AgiToAsiTransitionDecision | None = None
-        requires_agi_to_asi_gate = (
-            detected_autonomy_stage is not None
-            or request.requested_c2_level != 0
-            or request.non_shadow_authority_token
-            or request.transition_gate_preconditions is not None
+        gate_resolution = self._resolve_required_autonomy_gate(
+            detected_autonomy_stage=detected_autonomy_stage,
+            requested_c2_level=request.requested_c2_level,
+            has_authority_token=validated_authority_token is not None,
+            has_transition_preconditions=request.transition_gate_preconditions is not None,
+            has_human_escalation_budget=request.human_escalation_budget is not None,
+            has_asi3_supervised_rsi_evidence=request.asi3_supervised_rsi_evidence is not None,
         )
-        if requires_agi_to_asi_gate:
-            current_autonomy = (
-                AutonomyStage.parse(request.current_autonomy_stage)
-                if request.current_autonomy_stage is not None
-                else self._autonomy_stage
-            )
-            effective_target_autonomy = (
-                detected_autonomy_stage if detected_autonomy_stage is not None else current_autonomy
-            )
+        if gate_resolution.requires_agi_to_asi_gate:
+            effective_target_autonomy = gate_resolution.effective_target_autonomy
             autonomy_transition_decision = (
                 self._agi_to_asi_transition_gate.evaluate_stage_transition(
-                    current_stage=current_autonomy,
+                    current_stage=self._autonomy_stage,
                     target_stage=effective_target_autonomy,
                     requested_c2_level=request.requested_c2_level,
                     preconditions=request.transition_gate_preconditions,
+                    asi3_supervised_rsi_evidence=request.asi3_supervised_rsi_evidence,
                 )
             )
-            if request.non_shadow_authority_token:
+            if gate_resolution.requires_non_shadow_token:
                 autonomy_transition_decision = (
                     self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
                         shadow_only=False,
                         autonomy_stage=effective_target_autonomy,
                         requested_c2_level=request.requested_c2_level,
                         preconditions=request.transition_gate_preconditions,
+                        asi3_supervised_rsi_evidence=request.asi3_supervised_rsi_evidence,
                     )
                 )
+                self._verify_non_shadow_authority_token(
+                    non_shadow_authority_token=validated_authority_token,
+                    decided_at=decided_at,
+                    target_autonomy=effective_target_autonomy,
+                    requested_c2_level=request.requested_c2_level,
+                    emission_decision=autonomy_transition_decision,
+                    authority_key_registry=request.authority_key_registry,
+                    authority_expected_epoch_id=request.authority_expected_epoch_id,
+                    authority_required_scope=request.authority_required_scope,
+                )
+            self._enforce_human_escalation_budget(
+                target_autonomy=effective_target_autonomy,
+                requested_c2_level=request.requested_c2_level,
+                human_escalation_budget=request.human_escalation_budget,
+                escalation_now_unix_ms=request.escalation_now_unix_ms,
+                now=decided_at,
+                hold_prefix="action_gate_hold",
+                operation_label="ação operacional",
+                requires_escalation_budget=gate_resolution.requires_human_escalation_budget,
+            )
 
         l7_target_stage = (
             None
@@ -7632,6 +8667,7 @@ class OperationalGovernanceController:
                     invariant=exc.invariant or "F0-I05",
                 ) from exc
 
+        envelope_jurisdictions = request.envelope.allowed_jurisdictions
         verify_capability_token(
             request.capability_token,
             root_policy=self._root_policy,
@@ -7642,8 +8678,23 @@ class OperationalGovernanceController:
             expected_manifest_digest=(
                 request.manifest.artifact_digest() if request.promotion_gate is not None else None
             ),
+            target_jurisdiction=(
+                envelope_jurisdictions[0]
+                if envelope_jurisdictions is not None and len(envelope_jurisdictions) == 1
+                else None
+            ),
         )
         token = request.capability_token
+        if envelope_jurisdictions is not None:
+            for jur in envelope_jurisdictions:
+                if jur not in token.allowed_jurisdictions:
+                    raise CapabilityViolationError(
+                        f"Jurisdição '{jur}' do OperationalEnvelope '{request.envelope.envelope_id}' "
+                        f"fora de allowed_jurisdictions do CapabilityToken '{token.token_id}' "
+                        f"({token.allowed_jurisdictions!r}).",
+                        reason="capability_jurisdiction_denied",
+                        invariant="F0-I07",
+                    )
         if token.holder_id != actor_id:
             raise CapabilityViolationError(
                 f"Titular do CapabilityToken ('{token.holder_id}') diverge do executor ('{actor_id}').",
@@ -8282,6 +9333,142 @@ class OperationalGovernanceController:
             revoked_token_ids=revoked,
         )
 
+    @staticmethod
+    def _validate_non_shadow_authority_token_type(
+        non_shadow_authority_token: AuthorityToken | None,
+    ) -> AuthorityToken | None:
+        """Valida o contrato de tipo `AuthorityToken | None`, rejeitando `bool` em modo fail-closed."""
+        from arkhe_runtime.metacognition.graduated_response import (
+            AuthorityToken,
+            AuthorityTokenError,
+        )
+
+        if non_shadow_authority_token is None:
+            return None
+        if isinstance(non_shadow_authority_token, bool) or not isinstance(
+            non_shadow_authority_token, AuthorityToken
+        ):
+            raise AuthorityTokenError(
+                "authority_token_invalid: non_shadow_authority_token deve ser "
+                "AuthorityToken ou None (bool não é aceito)."
+            )
+        return non_shadow_authority_token
+
+    def _verify_non_shadow_authority_token(
+        self,
+        *,
+        non_shadow_authority_token: AuthorityToken | None,
+        decided_at: int,
+        target_autonomy: AutonomyStage,
+        requested_c2_level: int,
+        emission_decision: AgiToAsiTransitionDecision | None,
+        authority_key_registry: AuthorityKeyRegistry | None = None,
+        authority_expected_epoch_id: int | None = None,
+        authority_required_scope: str | None = None,
+    ) -> None:
+        """Verifica integralmente `AuthorityToken` não-shadow em modo fail-closed.
+
+        Aplica checagem de revogação em tempo O(1) médio sobre `_revoked_token_ids` e
+        `_revoked_authority_token_ids` (sem reconstruir união a cada chamada), valida a
+        época autoritativa do `GlobalKillSwitch` e verifica assinatura Ed25519 + digests
+        canônicos de transição via `AuthorityToken.verify(...)`.
+        """
+        from arkhe_runtime.metacognition.graduated_response import (
+            AuthorityKeyRegistry,
+            AuthorityTokenError,
+        )
+
+        token = self._validate_non_shadow_authority_token_type(non_shadow_authority_token)
+        if token is None:
+            raise AuthorityTokenError(
+                "authority_token_invalid: AuthorityToken não-shadow assinado é obrigatório "
+                f"para autonomy_stage={target_autonomy.value} e requested_c2_level={requested_c2_level}."
+            )
+
+        effective_authority_registry = (
+            authority_key_registry
+            if authority_key_registry is not None
+            else AuthorityKeyRegistry(
+                trusted_pubkeys=self._key_registry.trusted_pubkeys,
+                revoked_pubkeys=self._key_registry.revoked_pubkeys,
+            )
+        )
+        if isinstance(token.token_id, str) and (
+            token.token_id in self._revoked_token_ids
+            or token.token_id in self._revoked_authority_token_ids
+        ):
+            raise AuthorityTokenError(
+                f"authority_token_revoked: token '{token.token_id}' is revoked."
+            )
+        if self._kill_switch_provider is not None:
+            if authority_expected_epoch_id is not None and (
+                isinstance(authority_expected_epoch_id, bool)
+                or not isinstance(authority_expected_epoch_id, int)
+                or authority_expected_epoch_id != self._last_kill_switch_epoch
+            ):
+                raise AuthorityTokenError(
+                    f"authority_token_epoch_mismatch: "
+                    f"authority_expected_epoch_id={authority_expected_epoch_id!r} "
+                    f"diverge da época autoritativa do GlobalKillSwitch "
+                    f"(expected={self._last_kill_switch_epoch})."
+                )
+            effective_expected_epoch_id: Any = self._last_kill_switch_epoch
+        elif authority_expected_epoch_id is None:
+            effective_expected_epoch_id = self._last_kill_switch_epoch
+        else:
+            if (
+                isinstance(authority_expected_epoch_id, bool)
+                or not isinstance(authority_expected_epoch_id, int)
+                or authority_expected_epoch_id < 0
+            ):
+                raise AuthorityTokenError(
+                    "authority_token_invalid: authority_expected_epoch_id deve ser "
+                    "inteiro não-negativo estrito."
+                )
+            if authority_expected_epoch_id < self._last_kill_switch_epoch:
+                raise AuthorityTokenError(
+                    f"authority_token_epoch_mismatch: "
+                    f"authority_expected_epoch_id={authority_expected_epoch_id} é inferior "
+                    f"à época autoritativa do GlobalKillSwitch "
+                    f"({self._last_kill_switch_epoch})."
+                )
+            effective_expected_epoch_id = authority_expected_epoch_id
+
+        token.verify(
+            key_registry=effective_authority_registry,
+            expected_epoch_id=effective_expected_epoch_id,
+            revoked_token_ids=self._revoked_authority_token_ids,
+            required_scope=authority_required_scope,
+            now_unix_secs=float(decided_at),
+            require_non_shadow=True,
+            required_min_autonomy_stage=target_autonomy,
+            required_min_c2_level=requested_c2_level,
+            expected_transition_preconditions_digest=(
+                emission_decision.preconditions_digest if emission_decision is not None else None
+            ),
+            expected_go_no_go_snapshot_digest=(
+                emission_decision.go_no_go_snapshot_digest
+                if emission_decision is not None
+                else None
+            ),
+            expected_aaca_receipt_ref_digest=(
+                emission_decision.aaca_receipt_ref_digest if emission_decision is not None else None
+            ),
+            expected_constitution_sha256=(
+                emission_decision.constitution_sha256 if emission_decision is not None else None
+            ),
+            expected_cascade_revocation_sla_digest=(
+                emission_decision.cascade_revocation_sla_digest
+                if emission_decision is not None
+                else None
+            ),
+            expected_asi3_supervised_rsi_evidence_digest=(
+                emission_decision.asi3_supervised_rsi_evidence_digest
+                if emission_decision is not None
+                else None
+            ),
+        )
+
     def authorize_stage_promotion(
         self,
         *,
@@ -8294,15 +9481,44 @@ class OperationalGovernanceController:
         autonomy_stage: AutonomyStage | str | None = None,
         requested_c2_level: int = 0,
         transition_gate_preconditions: TransitionGatePreconditions | None = None,
-        non_shadow_authority_token: bool | Any = False,
+        non_shadow_authority_token: AuthorityToken | None = None,
         asi3_supervised_rsi_evidence: Asi3SupervisedRsiEvidence | None = None,
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
-        authority_key_registry: Any | None = None,
+        authority_key_registry: AuthorityKeyRegistry | None = None,
         authority_expected_epoch_id: int | None = None,
         authority_required_scope: str | None = None,
     ) -> CapabilityVsAuthorityGate:
-        """Autoriza promoção de estágio L7–L10 e/ou transição `ASI-0..ASI-3` em modo fail-closed."""
+        """Autoriza promoção de estágio L7–L10 e/ou transição `ASI-0..ASI-3` em modo fail-closed.
+
+        Contrato `INT-10`: consulta obrigatoriamente `self.enforce_kill_switch(now=decided_at)`
+        antes de avaliar qualquer promoção de estágio ou o estado `self._authority_status`;
+        caso o `GlobalKillSwitch` esteja engajado ou inacessível, a autoridade entra em
+        `AuthorityStatus.REVOKED` com downgrade determinístico para `AutonomyStage.ASI_0`.
+
+        Contrato pós-promoção (`F0-I07`, via `_resolve_required_autonomy_gate()`):
+        - Sempre que `self._autonomy_stage.level > AutonomyStage.ASI_0.level` (`ASI-1`, `ASI-2`
+          ou `ASI-3`), `authorize_stage_promotion()` aciona obrigatoriamente o pipeline completo
+          de `AgiToAsiTransitionGate`, verificação de `AuthorityToken` não-shadow e
+          `HumanEscalationBudget` (HITL em `ASI-2`/`ASI-3`), mesmo quando campos de autonomia
+          são omitidos (`autonomy_stage=None`, `requested_c2_level=0`) ou quando se tenta
+          informar estágio inferior a `self._autonomy_stage`.
+
+        Contrato de vinculação de época e digests de transição (`AuthorityToken` não-shadow):
+        - Quando `self._kill_switch_provider is not None`, `self._last_kill_switch_epoch` é a
+          época autoritativa: se `authority_expected_epoch_id is None`, impõe
+          `effective_expected_epoch_id = self._last_kill_switch_epoch`; se
+          `authority_expected_epoch_id` explícito divergir de `self._last_kill_switch_epoch`,
+          rejeita fail-closed com `AuthorityTokenError("authority_token_epoch_mismatch: ...")`.
+        - Após obter `AgiToAsiTransitionDecision` de `evaluate_stage_transition()` (e
+          `evaluate_authority_token_emission()`), todos os digests de transição do
+          `non_shadow_authority_token` (`transition_preconditions_digest`,
+          `go_no_go_snapshot_digest`, `aaca_receipt_ref_digest`, `constitution_sha256`,
+          `cascade_revocation_sla_digest` e `asi3_supervised_rsi_evidence_digest`) devem
+          coincidir em tempo constante (`hmac.compare_digest`) com os da decisão atual;
+          qualquer divergência rejeita fail-closed com
+          `AuthorityTokenError("authority_token_transition_digest_mismatch: ...")`.
+        """
         decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
         self.enforce_kill_switch(now=decided_at)
         if self._authority_status != AuthorityStatus.ACTIVE:
@@ -8321,153 +9537,26 @@ class OperationalGovernanceController:
                 reason="missing_f1_manifest",
                 invariant="F0-I07",
             )
-        from arkhe_runtime.metacognition.graduated_response import (
-            AuthorityKeyRegistry,
-            AuthorityToken,
-            AuthorityTokenError,
+        validated_authority_token = self._validate_non_shadow_authority_token_type(
+            non_shadow_authority_token
         )
-
-        has_authority_token = isinstance(non_shadow_authority_token, AuthorityToken)
-        if not isinstance(non_shadow_authority_token, bool) and not has_authority_token:
-            raise AuthorityTokenError(
-                "authority_token_invalid: non_shadow_authority_token deve ser bool ou AuthorityToken."
-            )
-        require_non_shadow = bool(non_shadow_authority_token)
         detected_autonomy = _detect_autonomy_stage(
             autonomy_stage=autonomy_stage,
             target_stage=target_stage,
             scopes=() if autonomy_stage is not None else capability_token.allowed_scopes,
             actions=() if autonomy_stage is not None else capability_token.allowed_actions,
         )
-        requires_agi_to_asi = (
-            detected_autonomy is not None
-            or requested_c2_level != 0
-            or require_non_shadow
-            or transition_gate_preconditions is not None
+        gate_resolution = self._resolve_required_autonomy_gate(
+            detected_autonomy_stage=detected_autonomy,
+            requested_c2_level=requested_c2_level,
+            has_authority_token=validated_authority_token is not None,
+            has_transition_preconditions=transition_gate_preconditions is not None,
+            has_human_escalation_budget=human_escalation_budget is not None,
+            has_asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence is not None,
         )
         next_autonomy_stage: AutonomyStage | None = None
-        if requires_agi_to_asi:
-            target_autonomy = (
-                detected_autonomy if detected_autonomy is not None else self._autonomy_stage
-            )
-            if has_authority_token:
-                effective_authority_registry = (
-                    authority_key_registry
-                    if authority_key_registry is not None
-                    else AuthorityKeyRegistry(
-                        trusted_pubkeys=self._key_registry.trusted_pubkeys,
-                        revoked_pubkeys=self._key_registry.revoked_pubkeys,
-                    )
-                )
-                effective_expected_epoch_id = (
-                    non_shadow_authority_token.epoch_id
-                    if authority_expected_epoch_id is None
-                    else authority_expected_epoch_id
-                )
-                non_shadow_authority_token.verify(
-                    key_registry=effective_authority_registry,
-                    expected_epoch_id=effective_expected_epoch_id,
-                    revoked_token_ids=frozenset(self._revoked_token_ids),
-                    required_scope=authority_required_scope,
-                    now_unix_secs=float(decided_at),
-                    require_non_shadow=True,
-                    required_min_autonomy_stage=target_autonomy,
-                    required_min_c2_level=requested_c2_level,
-                )
-            c2_requires_budget = (
-                isinstance(requested_c2_level, int)
-                and not isinstance(requested_c2_level, bool)
-                and requested_c2_level >= 2
-            )
-            requires_escalation_budget = (
-                target_autonomy.level >= AutonomyStage.ASI_2.level or c2_requires_budget
-            )
-            if (
-                requires_escalation_budget
-                and human_escalation_budget is None
-                and self._human_escalation_tracker is None
-            ):
-                from arkhe_runtime.fleet_quarantine import HUMAN_ESCALATION_INVALID_BUDGET_CODE
-
-                raise AgiToAsiTransitionError(
-                    f"stage_promotion_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
-                    f"HumanEscalationBudget obrigatório para promoção de estágio "
-                    f"{target_autonomy.value} (C2={requested_c2_level}).",
-                    reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-                    invariant="F0-I07",
-                    missing_preconditions=("human_escalation_budget",),
-                )
-            if requires_escalation_budget or human_escalation_budget is not None:
-                from arkhe_runtime.fleet_quarantine import (
-                    HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-                    HumanEscalationBudgetError,
-                    coerce_human_escalation_tracker,
-                )
-
-                if escalation_now_unix_ms is not None:
-                    resolved_now_ms = escalation_now_unix_ms
-                elif now is not None:
-                    resolved_now_ms = (
-                        _require_strict_int(
-                            now,
-                            "now",
-                            error_cls=AgiToAsiTransitionError,
-                            invariant="F0-I07",
-                        )
-                        * 1000
-                    )
-                else:
-                    resolved_now_ms = int(time.time() * 1000)
-
-                trackers_to_evaluate: list[Any] = []
-                if self._human_escalation_tracker is not None:
-                    trackers_to_evaluate.append(self._human_escalation_tracker)
-                if (
-                    human_escalation_budget is not None
-                    and human_escalation_budget is not self._human_escalation_tracker
-                ):
-                    try:
-                        coerced_tracker = coerce_human_escalation_tracker(human_escalation_budget)
-                    except HumanEscalationBudgetError as exc:
-                        raise AgiToAsiTransitionError(
-                            f"stage_promotion_hold:{exc.reason_code}: {exc}",
-                            reason=exc.reason_code,
-                            invariant="F0-I05",
-                            missing_preconditions=("human_escalation_budget",),
-                        ) from exc
-                    if coerced_tracker is None:
-                        raise AgiToAsiTransitionError(
-                            f"stage_promotion_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
-                            "rastreador de HumanEscalationBudget indisponível.",
-                            reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-                            invariant="F0-I05",
-                            missing_preconditions=("human_escalation_budget",),
-                        )
-                    trackers_to_evaluate.append(coerced_tracker)
-                for tracker in trackers_to_evaluate:
-                    try:
-                        escalation_decision = tracker.evaluate(now_unix_ms=resolved_now_ms)
-                    except HumanEscalationBudgetError as exc:
-                        raise AgiToAsiTransitionError(
-                            f"stage_promotion_hold:{exc.reason_code}: {exc}",
-                            reason=exc.reason_code,
-                            invariant="F0-I05",
-                            missing_preconditions=("human_escalation_budget",),
-                        ) from exc
-                    if not escalation_decision.allowed:
-                        raise AgiToAsiTransitionError(
-                            f"stage_promotion_hold:{escalation_decision.reason_code}: "
-                            f"promoção de estágio bloqueada em HOLD "
-                            f"(window={escalation_decision.window_escalation_count}/"
-                            f"{escalation_decision.max_escalations_per_window}, "
-                            f"pending={escalation_decision.pending_review_count}/"
-                            f"{escalation_decision.max_pending_reviews}, "
-                            f"oldest_age_ms={escalation_decision.oldest_pending_age_ms}/"
-                            f"{escalation_decision.review_sla_ms}).",
-                            reason=escalation_decision.reason_code,
-                            invariant="F0-I05",
-                            missing_preconditions=("human_escalation_budget",),
-                        )
+        if gate_resolution.requires_agi_to_asi_gate:
+            target_autonomy = gate_resolution.effective_target_autonomy
             self._agi_to_asi_transition_gate.evaluate_stage_transition(
                 current_stage=self._autonomy_stage,
                 target_stage=target_autonomy,
@@ -8475,14 +9564,36 @@ class OperationalGovernanceController:
                 preconditions=transition_gate_preconditions,
                 asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
             )
-            if require_non_shadow:
-                self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
-                    shadow_only=False,
-                    autonomy_stage=target_autonomy,
-                    requested_c2_level=requested_c2_level,
-                    preconditions=transition_gate_preconditions,
-                    asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
+            if gate_resolution.requires_non_shadow_token:
+                emission_decision = (
+                    self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
+                        shadow_only=False,
+                        autonomy_stage=target_autonomy,
+                        requested_c2_level=requested_c2_level,
+                        preconditions=transition_gate_preconditions,
+                        asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
+                    )
                 )
+                self._verify_non_shadow_authority_token(
+                    non_shadow_authority_token=validated_authority_token,
+                    decided_at=decided_at,
+                    target_autonomy=target_autonomy,
+                    requested_c2_level=requested_c2_level,
+                    emission_decision=emission_decision,
+                    authority_key_registry=authority_key_registry,
+                    authority_expected_epoch_id=authority_expected_epoch_id,
+                    authority_required_scope=authority_required_scope,
+                )
+            self._enforce_human_escalation_budget(
+                target_autonomy=target_autonomy,
+                requested_c2_level=requested_c2_level,
+                human_escalation_budget=human_escalation_budget,
+                escalation_now_unix_ms=escalation_now_unix_ms,
+                now=now,
+                hold_prefix="stage_promotion_hold",
+                operation_label="promoção de estágio",
+                requires_escalation_budget=gate_resolution.requires_human_escalation_budget,
+            )
             next_autonomy_stage = target_autonomy
 
         if not isinstance(promotion_gate, CapabilityVsAuthorityGate):
@@ -8540,39 +9651,80 @@ class OperationalGovernanceController:
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> Any:
-        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow."""
-        self.enforce_kill_switch(
-            now=int(issued_at_unix_secs)
-            if isinstance(issued_at_unix_secs, (int, float))
-            and not isinstance(issued_at_unix_secs, bool)
-            else None
-        )
-        if self._authority_status != AuthorityStatus.ACTIVE:
-            raise ContainmentActiveError(
-                f"Emissão de AuthorityToken bloqueada: autoridade em '{self._authority_status.value}'.",
-                reason=f"authority_{self._authority_status.value.lower()}",
-            )
-        effective_stage = (
-            AutonomyStage.parse(autonomy_stage)
-            if autonomy_stage is not None
-            else self._autonomy_stage
-        )
+        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow e registra `token.token_id` como ativo (`_active_authority_token_ids` e `_active_token_ids`) para revogação fail-closed em contenção `HOLD` ou `REVOKED`.
+
+        Contrato de vinculação de época (`GlobalKillSwitch`):
+        - Após `self.enforce_kill_switch(...)`, quando `self._kill_switch_provider is not None`,
+          `self._last_kill_switch_epoch` é a época autoritativa e `epoch_id` deve ser inteiro
+          estrito igual a `self._last_kill_switch_epoch`; qualquer divergência rejeita
+          fail-closed com `AuthorityTokenError("authority_token_epoch_mismatch: ...")`.
+
+        Contrato de progressão monotônica degrau a degrau (`F0-I07`, via `_resolve_required_autonomy_gate()`):
+        - Quando `self._agi_to_asi_transition_gate.require_stepwise_progression` estiver ativo,
+          impõe progressão estrita de no máximo 1 degrau acima de `self._autonomy_stage`
+          (`effective_target_autonomy.level - self._autonomy_stage.level <= 1`), rejeitando
+          saltos de estágio (como `ASI-0 -> ASI-2` ou `ASI-0 -> ASI-3`) em modo fail-closed com
+          `AgiToAsiTransitionError(reason="autonomy_stage_jump_forbidden", invariant="F0-I07")`.
+        """
         from arkhe_runtime.metacognition.graduated_response import (
             AuthorityToken,
             AuthorityTokenError,
         )
 
         if (
-            isinstance(shadow_only, bool)
-            and not shadow_only
-            and (
-                effective_stage.level >= AutonomyStage.ASI_2.level
-                or (
-                    isinstance(requested_c2_level, int)
-                    and not isinstance(requested_c2_level, bool)
-                    and requested_c2_level >= 2
-                )
+            isinstance(issued_at_unix_secs, bool)
+            or not isinstance(issued_at_unix_secs, (int, float))
+            or not math.isfinite(float(issued_at_unix_secs))
+            or float(issued_at_unix_secs) < 0.0
+        ):
+            raise AuthorityTokenError(
+                f"authority_token_invalid: issued_at_unix_secs={issued_at_unix_secs!r} "
+                "deve ser número finito >= 0.0."
             )
+        issued_at_secs = float(issued_at_unix_secs)
+        self.enforce_kill_switch(now=int(issued_at_secs))
+        if self._authority_status != AuthorityStatus.ACTIVE:
+            raise ContainmentActiveError(
+                f"Emissão de AuthorityToken bloqueada: autoridade em '{self._authority_status.value}'.",
+                reason=f"authority_{self._authority_status.value.lower()}",
+            )
+        detected_autonomy = (
+            AutonomyStage.parse(autonomy_stage) if autonomy_stage is not None else None
+        )
+        gate_resolution = self._resolve_required_autonomy_gate(
+            detected_autonomy_stage=detected_autonomy,
+            requested_c2_level=requested_c2_level,
+            shadow_only=shadow_only,
+            has_transition_preconditions=transition_gate_preconditions is not None,
+            has_human_escalation_budget=human_escalation_budget is not None,
+            has_asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence is not None,
+        )
+        effective_stage = gate_resolution.effective_target_autonomy
+
+        if self._kill_switch_provider is not None:
+            if (
+                isinstance(epoch_id, bool)
+                or not isinstance(epoch_id, int)
+                or epoch_id != self._last_kill_switch_epoch
+            ):
+                raise AuthorityTokenError(
+                    f"authority_token_epoch_mismatch: epoch_id={epoch_id!r} diverge da época "
+                    f"autoritativa do GlobalKillSwitch (expected={self._last_kill_switch_epoch})."
+                )
+        else:
+            if isinstance(epoch_id, bool) or not isinstance(epoch_id, int) or epoch_id < 0:
+                raise AuthorityTokenError(
+                    "authority_token_invalid: epoch_id deve ser inteiro não-negativo estrito."
+                )
+            if epoch_id < self._last_kill_switch_epoch:
+                raise AuthorityTokenError(
+                    f"authority_token_epoch_mismatch: epoch_id={epoch_id} é inferior à época "
+                    f"autoritativa do GlobalKillSwitch ({self._last_kill_switch_epoch})."
+                )
+
+        requires_strict_escalation_budget = gate_resolution.requires_human_escalation_budget
+        if (
+            requires_strict_escalation_budget
             and human_escalation_budget is None
             and self._human_escalation_tracker is None
         ):
@@ -8583,6 +9735,23 @@ class OperationalGovernanceController:
                 f"HumanEscalationBudget obrigatório para emissão não-shadow em estágio "
                 f"{effective_stage.value} (C2={requested_c2_level})."
             )
+        if requires_strict_escalation_budget:
+            from arkhe_runtime.fleet_quarantine import (
+                HumanEscalationBudgetError,
+                coerce_human_escalation_tracker,
+            )
+
+            for candidate_budget in (self._human_escalation_tracker, human_escalation_budget):
+                if candidate_budget is None:
+                    continue
+                try:
+                    candidate_tracker = coerce_human_escalation_tracker(candidate_budget)
+                    if candidate_tracker is not None:
+                        candidate_tracker.budget.validate_for_high_autonomy()
+                except HumanEscalationBudgetError as exc:
+                    raise AuthorityTokenError(
+                        f"authority_token_hold:{exc.reason_code}: {exc}"
+                    ) from exc
         self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
             shadow_only=shadow_only,
             autonomy_stage=effective_stage,
@@ -8596,37 +9765,35 @@ class OperationalGovernanceController:
                 human_escalation_budget is not None
                 and human_escalation_budget is not self._human_escalation_tracker
             ):
-                if escalation_now_unix_ms is None:
-                    if (
-                        isinstance(issued_at_unix_secs, bool)
-                        or not isinstance(issued_at_unix_secs, (int, float))
-                        or not math.isfinite(float(issued_at_unix_secs))
-                        or float(issued_at_unix_secs) < 0.0
-                    ):
-                        from arkhe_runtime.fleet_quarantine import (
-                            HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-                        )
-
-                        raise AuthorityTokenError(
-                            f"authority_token_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
-                            "issued_at_unix_secs inválido para avaliação de HumanEscalationBudget."
-                        )
-                    resolved_now_ms = round(float(issued_at_unix_secs) * 1000.0)
-                else:
-                    resolved_now_ms = escalation_now_unix_ms
-                controller_decision = self._human_escalation_tracker.evaluate(
-                    now_unix_ms=resolved_now_ms
+                resolved_now_ms = (
+                    round(issued_at_secs * 1000.0)
+                    if escalation_now_unix_ms is None
+                    else escalation_now_unix_ms
                 )
+                from arkhe_runtime.fleet_quarantine import HumanEscalationBudgetError
+
+                try:
+                    if requires_strict_escalation_budget:
+                        controller_decision = (
+                            self._human_escalation_tracker.evaluate_for_high_autonomy(
+                                now_unix_ms=resolved_now_ms
+                            )
+                        )
+                    else:
+                        controller_decision = self._human_escalation_tracker.evaluate(
+                            now_unix_ms=resolved_now_ms
+                        )
+                except HumanEscalationBudgetError as exc:
+                    raise AuthorityTokenError(
+                        f"authority_token_hold:{exc.reason_code}: {exc}"
+                    ) from exc
                 if not controller_decision.allowed:
+                    telemetry_summary = self._format_escalation_telemetry_summary(
+                        controller_decision
+                    )
                     raise AuthorityTokenError(
                         f"authority_token_hold:{controller_decision.reason_code}: "
-                        f"emissão de AuthorityToken bloqueada em HOLD "
-                        f"(window={controller_decision.window_escalation_count}/"
-                        f"{controller_decision.max_escalations_per_window}, "
-                        f"pending={controller_decision.pending_review_count}/"
-                        f"{controller_decision.max_pending_reviews}, "
-                        f"oldest_age_ms={controller_decision.oldest_pending_age_ms}/"
-                        f"{controller_decision.review_sla_ms})."
+                        f"emissão de AuthorityToken bloqueada em HOLD ({telemetry_summary})."
                     )
                 effective_escalation_budget = human_escalation_budget
             else:
@@ -8634,7 +9801,7 @@ class OperationalGovernanceController:
         else:
             effective_escalation_budget = human_escalation_budget
 
-        return AuthorityToken.sign(
+        token = AuthorityToken.sign(
             token_id=token_id,
             subject_did=subject_did,
             capability_scope=capability_scope,
@@ -8650,6 +9817,9 @@ class OperationalGovernanceController:
             human_escalation_budget=effective_escalation_budget,
             escalation_now_unix_ms=escalation_now_unix_ms,
         )
+        self._active_authority_token_ids.add(token.token_id)
+        self._active_token_ids.add(token.token_id)
+        return token
 
     def execute_verifiable_recovery(
         self,
@@ -8783,6 +9953,7 @@ class OperationalGovernanceController:
         )
 
         previous_status = self._authority_status
+        self._autonomy_stage = AutonomyStage.ASI_0
         self._authority_status = AuthorityStatus.ACTIVE
         record = RecoveryRecord(
             recovery_id=recovery_evidence.recovery_id,
@@ -8795,6 +9966,7 @@ class OperationalGovernanceController:
             restored_state_digest=recovery_evidence.restored_state_digest,
             reconciled_operation_ids=recovery_evidence.reconciled_operation_ids,
             completed_at=now_int,
+            restored_autonomy_stage=AutonomyStage.ASI_0,
         )
         self._recovery_records.append(record)
         return record

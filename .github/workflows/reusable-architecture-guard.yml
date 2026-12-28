@@ -78,6 +78,7 @@ jobs:
           repository: rafael-arkhe/arkhe-chain
           ref: ${{ steps.gov.outputs.ref }}
           path: .architecture-registry-guard
+          fetch-depth: 0
           sparse-checkout: |
             architecture-registry.toml
             scripts/check_architecture_registry.py

@@ -2,9 +2,60 @@ import {ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject
 import {MatIconModule} from '@angular/material/icon';
 import {ArkheScrollRegionDirective} from '@arkhe/preflight-a11y';
 import {C2PAAssertion, C2PAManifestDetail} from '../models/arkhe.types';
+import {C2PA_EPISTEMIC_SCOPE_NOTICE} from '../models/epistemic-tau.contract';
 import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
 import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
+
+export type C2paTrustVisualTier = 'verified' | 'unverified' | 'compromised';
+
+export function trustVisualTier(trust: string | null | undefined): C2paTrustVisualTier {
+  const normalized = (trust ?? '').trim().toLowerCase();
+  if (normalized === 'trusted') {
+    return 'verified';
+  }
+  if (
+    normalized === '' ||
+    normalized === 'missing_manifest' ||
+    normalized === 'missing' ||
+    normalized === 'untrusted_self_signed' ||
+    normalized === 'untrusted' ||
+    normalized === 'not_checked_cli_required' ||
+    normalized === 'not_checked'
+  ) {
+    return 'unverified';
+  }
+  return 'compromised';
+}
+
+export function trustBadgeLabel(trust: string | null | undefined): string {
+  const normalized = (trust ?? '').trim().toLowerCase();
+  switch (normalized) {
+    case 'trusted':
+      return 'Assinante confiável';
+    case '':
+    case 'missing_manifest':
+    case 'missing':
+      return 'Sem manifesto';
+    case 'untrusted_self_signed':
+      return 'Autoassinado não confiável';
+    case 'untrusted':
+      return 'Assinante não confiável';
+    case 'not_checked_cli_required':
+    case 'not_checked':
+      return 'Não verificado (CLI)';
+    case 'revoked':
+      return 'Certificado revogado';
+    case 'tampered':
+      return 'Adulterado';
+    case 'invalid':
+      return 'Inválido';
+    case 'failed':
+      return 'Falha criptográfica';
+    default:
+      return 'Falha de confiança';
+  }
+}
 
 @Component({
   selector: 'app-c2pa-tab',
@@ -27,6 +78,11 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
               </h2>
               <p class="text-xs text-slate-300 mt-1 leading-relaxed">
                 O ledger declara os hashes e identidades dos ativos, mas o motor preflight só valida o selo de segurança com base no resultado verificado emitido pelo leitor C2PA independente. Isso impede que um ledger malicioso "declare" falsamente um status válido de um assinante não confiável.
+              </p>
+              <p
+                data-testid="c2pa-epistemic-scope-notice"
+                class="text-xs text-slate-200 mt-2.5 leading-relaxed rounded-xl bg-slate-950/70 border border-cyan-500/30 px-3 py-2">
+                {{ c2paEpistemicScopeNotice }}
               </p>
             </div>
           </div>
@@ -74,14 +130,18 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                   }
                   <span
                     [attr.data-testid]="'c2pa-trust-badge-' + card.target"
+                    [attr.data-trust-tier]="trustVisualTier(card.verified.trust)"
                     class="text-xs font-mono px-2 py-0.5 rounded border"
-                    [class.bg-emerald-950]="card.verified.trust === 'trusted'"
-                    [class.border-emerald-700/60]="card.verified.trust === 'trusted'"
-                    [class.text-emerald-300]="card.verified.trust === 'trusted'"
-                    [class.bg-rose-950]="card.verified.trust !== 'trusted'"
-                    [class.border-rose-700/60]="card.verified.trust !== 'trusted'"
-                    [class.text-rose-300]="card.verified.trust !== 'trusted'">
-                    {{ card.verified.trust }}
+                    [class.bg-emerald-950]="trustVisualTier(card.verified.trust) === 'verified'"
+                    [class.border-emerald-700/60]="trustVisualTier(card.verified.trust) === 'verified'"
+                    [class.text-emerald-300]="trustVisualTier(card.verified.trust) === 'verified'"
+                    [class.bg-amber-950/70]="trustVisualTier(card.verified.trust) === 'unverified'"
+                    [class.border-amber-600/50]="trustVisualTier(card.verified.trust) === 'unverified'"
+                    [class.text-amber-300]="trustVisualTier(card.verified.trust) === 'unverified'"
+                    [class.bg-rose-950]="trustVisualTier(card.verified.trust) === 'compromised'"
+                    [class.border-rose-700/60]="trustVisualTier(card.verified.trust) === 'compromised'"
+                    [class.text-rose-300]="trustVisualTier(card.verified.trust) === 'compromised'">
+                    {{ trustBadgeLabel(card.verified.trust) }}
                   </span>
                 </div>
               </div>
@@ -91,31 +151,31 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                 <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
                   <span class="text-slate-300">Integridade JUMBF (I10v)</span>
                   <span
-                    class="font-mono font-bold uppercase"
-                    [class.text-emerald-400]="card.verified.integrity === 'valid'"
-                    [class.text-amber-400]="card.verified.integrity === 'structural_only' || card.verified.integrity === 'scanning'"
-                    [class.text-rose-400]="card.verified.integrity !== 'valid' && card.verified.integrity !== 'structural_only' && card.verified.integrity !== 'scanning'">
-                    {{ card.verified.integrity }}
+                    class="font-mono font-bold"
+                    [class.text-emerald-400]="verificationRowTier(card.verified.integrity) === 'verified'"
+                    [class.text-amber-400]="verificationRowTier(card.verified.integrity) === 'unverified'"
+                    [class.text-rose-400]="verificationRowTier(card.verified.integrity) === 'compromised'">
+                    {{ verificationRowLabel(card.verified.integrity) }}
                   </span>
                 </div>
                 <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
                   <span class="text-slate-300">Assinatura Digital X.509</span>
                   <span
-                    class="font-mono font-bold uppercase"
-                    [class.text-emerald-400]="card.verified.signature === 'valid'"
-                    [class.text-amber-400]="card.verified.signature === 'not_checked_browser'"
-                    [class.text-rose-400]="card.verified.signature !== 'valid' && card.verified.signature !== 'not_checked_browser'">
-                    {{ card.verified.signature }}
+                    class="font-mono font-bold"
+                    [class.text-emerald-400]="verificationRowTier(card.verified.signature) === 'verified'"
+                    [class.text-amber-400]="verificationRowTier(card.verified.signature) === 'unverified'"
+                    [class.text-rose-400]="verificationRowTier(card.verified.signature) === 'compromised'">
+                    {{ verificationRowLabel(card.verified.signature) }}
                   </span>
                 </div>
                 <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
                   <span class="text-slate-300">Hard Binding SHA-256 (I3)</span>
                   <span
-                    class="font-mono font-bold uppercase"
-                    [class.text-emerald-400]="card.verified.hard_binding === 'match'"
-                    [class.text-amber-400]="card.verified.hard_binding === 'not_checked'"
-                    [class.text-rose-400]="card.verified.hard_binding !== 'match' && card.verified.hard_binding !== 'not_checked'">
-                    {{ card.verified.hard_binding }}
+                    class="font-mono font-bold"
+                    [class.text-emerald-400]="verificationRowTier(card.verified.hard_binding) === 'verified'"
+                    [class.text-amber-400]="verificationRowTier(card.verified.hard_binding) === 'unverified'"
+                    [class.text-rose-400]="verificationRowTier(card.verified.hard_binding) === 'compromised'">
+                    {{ verificationRowLabel(card.verified.hard_binding) }}
                   </span>
                 </div>
               </div>
@@ -161,16 +221,16 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                       <span
                         [attr.data-testid]="'c2pa-cert-status-' + card.target"
                         class="text-[10px] font-mono px-2 py-0.5 rounded border"
-                        [class.bg-emerald-950/70]="manifest.certificate.status === 'trusted'"
-                        [class.border-emerald-600/50]="manifest.certificate.status === 'trusted'"
-                        [class.text-emerald-300]="manifest.certificate.status === 'trusted'"
-                        [class.bg-amber-950/70]="manifest.certificate.status === 'untrusted_self_signed'"
-                        [class.border-amber-600/50]="manifest.certificate.status === 'untrusted_self_signed'"
-                        [class.text-amber-300]="manifest.certificate.status === 'untrusted_self_signed'"
-                        [class.bg-rose-950/70]="manifest.certificate.status === 'revoked'"
-                        [class.border-rose-600/50]="manifest.certificate.status === 'revoked'"
-                        [class.text-rose-300]="manifest.certificate.status === 'revoked'">
-                        {{ manifest.certificate.status }}
+                        [class.bg-emerald-950/70]="trustVisualTier(manifest.certificate.status) === 'verified'"
+                        [class.border-emerald-600/50]="trustVisualTier(manifest.certificate.status) === 'verified'"
+                        [class.text-emerald-300]="trustVisualTier(manifest.certificate.status) === 'verified'"
+                        [class.bg-amber-950/70]="trustVisualTier(manifest.certificate.status) === 'unverified'"
+                        [class.border-amber-600/50]="trustVisualTier(manifest.certificate.status) === 'unverified'"
+                        [class.text-amber-300]="trustVisualTier(manifest.certificate.status) === 'unverified'"
+                        [class.bg-rose-950/70]="trustVisualTier(manifest.certificate.status) === 'compromised'"
+                        [class.border-rose-600/50]="trustVisualTier(manifest.certificate.status) === 'compromised'"
+                        [class.text-rose-300]="trustVisualTier(manifest.certificate.status) === 'compromised'">
+                        {{ trustBadgeLabel(manifest.certificate.status) }}
                       </span>
                     </div>
 
@@ -299,33 +359,33 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                 <!-- Explicit Missing-Manifest State (Zero Hardcoded Certificates) -->
                 <div
                   [attr.data-testid]="'c2pa-state-missing-' + card.target"
-                  class="rounded-xl bg-slate-950/70 border border-rose-500/30 p-6 flex flex-col items-center justify-center text-center space-y-4 min-h-[240px]">
-                  <div class="w-12 h-12 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-300">
-                    <mat-icon class="text-2xl" aria-hidden="true" svgIcon="gpp_bad"></mat-icon>
+                  class="rounded-xl bg-slate-950/70 border border-amber-500/30 p-6 flex flex-col items-center justify-center text-center space-y-4 min-h-[240px]">
+                  <div class="w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-300">
+                    <mat-icon class="text-2xl" aria-hidden="true" svgIcon="info"></mat-icon>
                   </div>
                   <div class="space-y-1.5 max-w-md">
                     <p class="text-sm font-semibold text-white">
                       Nenhum manifesto C2PA embutido encontrado
                       @if (card.fileName) {
-                        em <code class="font-mono text-rose-300">{{ card.fileName }}</code>
+                        em <code class="font-mono text-amber-200">{{ card.fileName }}</code>
                       }
                     </p>
                     <p class="text-xs text-slate-300 leading-relaxed">
-                      O arquivo de áudio selecionado não possui contêiner JUMBF/C2PA nem cadeia de certificados X.509 associada. Para estabelecer proveniência verificável, carregue um arquivo assinado com manifesto C2PA 2.4.
+                      O arquivo de áudio selecionado não possui contêiner JUMBF/C2PA nem cadeia de certificados X.509 associada. A ausência de manifesto representa apenas falta de evidência C2PA embutida; para estabelecer proveniência verificável, carregue um arquivo assinado com manifesto C2PA 2.4.
                     </p>
                   </div>
                   <div class="w-full max-w-sm rounded-lg bg-slate-950 border border-slate-800 p-3 text-left space-y-1.5 text-[11px] font-mono">
                     <div class="flex items-center justify-between gap-2">
                       <span class="text-slate-400">Box JUMBF:</span>
-                      <span class="text-rose-300">ausente</span>
+                      <span class="text-amber-300">ausente</span>
                     </div>
                     <div class="flex items-center justify-between gap-2">
                       <span class="text-slate-400">Cadeia X.509:</span>
-                      <span class="text-rose-300">não disponível</span>
+                      <span class="text-amber-300">não disponível</span>
                     </div>
                     <div class="flex items-center justify-between gap-2">
                       <span class="text-slate-400">Estado P0-1:</span>
-                      <span class="text-rose-300">UNVERIFIED_SOURCE</span>
+                      <span class="text-amber-300">Sem evidência C2PA</span>
                     </div>
                   </div>
                 </div>
@@ -452,6 +512,9 @@ export class C2paTabComponent {
   readonly dismissBackendNotice = output<void>();
 
   readonly expandedAssertions = signal<Set<number>>(new Set());
+  readonly c2paEpistemicScopeNotice = C2PA_EPISTEMIC_SCOPE_NOTICE;
+  readonly trustVisualTier = trustVisualTier;
+  readonly trustBadgeLabel = trustBadgeLabel;
 
   readonly statusA = computed<C2paVerifiedStatus>(
     () => this.c2paAVerified() ?? this.c2paStore.c2paAVerified(),
@@ -555,6 +618,57 @@ export class C2paTabComponent {
         return 'falha';
       default:
         return 'demo';
+    }
+  }
+
+  verificationRowTier(status: string | null | undefined): C2paTrustVisualTier {
+    const normalized = (status ?? '').trim().toLowerCase();
+    if (normalized === 'valid' || normalized === 'match') {
+      return 'verified';
+    }
+    if (
+      normalized === '' ||
+      normalized === 'structural_only' ||
+      normalized === 'scanning' ||
+      normalized === 'not_checked_browser' ||
+      normalized === 'not_checked' ||
+      normalized === 'missing_manifest' ||
+      normalized === 'missing'
+    ) {
+      return 'unverified';
+    }
+    return 'compromised';
+  }
+
+  verificationRowLabel(status: string | null | undefined): string {
+    const normalized = (status ?? '').trim().toLowerCase();
+    switch (normalized) {
+      case 'valid':
+        return 'Válido';
+      case 'match':
+        return 'Correspondente';
+      case 'structural_only':
+        return 'Apenas estrutural';
+      case 'scanning':
+        return 'Analisando';
+      case 'not_checked_browser':
+        return 'Não verificado (navegador)';
+      case 'not_checked':
+        return 'Não verificado';
+      case '':
+      case 'missing_manifest':
+      case 'missing':
+        return 'Sem manifesto';
+      case 'invalid':
+        return 'Inválido';
+      case 'mismatch':
+        return 'Divergente';
+      case 'tampered':
+        return 'Adulterado';
+      case 'revoked':
+        return 'Revogado';
+      default:
+        return 'Falha';
     }
   }
 

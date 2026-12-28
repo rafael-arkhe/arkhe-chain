@@ -13,7 +13,7 @@ import {WormGraphReceiptAnchor} from "./WormGraphReceiptAnchor.sol";
 ///      `trajectoryMask`). O registro de progresso e a interrupção de horizonte são restritos ao `ActionGate`
 ///      (e configuração de envelope/política composicional ao `deployer`).
 contract HtnStepVerifier is IHTNCompositionalStepVerifier {
-    bytes32 public constant REJECTED_COMPOSITIONAL_RISK = keccak256("REJECTED_COMPOSITIONAL_RISK");
+    bytes32 public constant REJECTED_COMPOSITIONAL_RISK = ReasonCodes.REJECTED_COMPOSITIONAL_RISK;
 
     uint256 public constant TRAJ_CAP_READ_SENSITIVE = 1 << 0;
     uint256 public constant TRAJ_CAP_NETWORK_EGRESS = 1 << 1;
@@ -280,17 +280,17 @@ contract HtnStepVerifier is IHTNCompositionalStepVerifier {
             | ctx.trajectoryMask;
 
         if (_haltedPlans[ctx.planId] || prev.halted) {
-            revert PlanHorizonHalted(ctx.planId, ctx.stepIndex, nextRisk, nextMask, ReasonCodes.REJECTED_PLAN_HALTED);
+            return (false, nextRisk, nextMask, ReasonCodes.REJECTED_PLAN_HALTED);
         }
 
         uint256 forbiddenMask = planForbiddenTrajectoryMask[ctx.planId];
         if (forbiddenMask != 0 && (nextMask & forbiddenMask) == forbiddenMask) {
-            revert PlanHorizonHalted(ctx.planId, ctx.stepIndex, nextRisk, nextMask, REJECTED_COMPOSITIONAL_RISK);
+            return (false, nextRisk, nextMask, REJECTED_COMPOSITIONAL_RISK);
         }
 
         uint256 maxRisk = planMaxCumulativeRiskBps[ctx.planId];
         if (maxRisk > 0 && nextRisk > maxRisk) {
-            revert PlanHorizonHalted(ctx.planId, ctx.stepIndex, nextRisk, nextMask, REJECTED_COMPOSITIONAL_RISK);
+            return (false, nextRisk, nextMask, REJECTED_COMPOSITIONAL_RISK);
         }
 
         return (true, nextRisk, nextMask, ReasonCodes.APPROVED);

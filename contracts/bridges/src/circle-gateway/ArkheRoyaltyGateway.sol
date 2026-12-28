@@ -7,6 +7,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /// @notice Minimal Circle CCTP TokenMessenger interface for USDC burn-and-mint transfers (V1 + V2 hooks).
 interface ITokenMessenger {
@@ -72,9 +73,22 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     uint256 private constant CCTP_V2_HOOK_OFFSET = CCTP_V2_HEADER_LEN + CCTP_V2_BURN_BODY_FIXED_LEN;
     uint256 private constant ARKHE_HOOK_DATA_LEN = 128;
 
+    /// @notice Upper bound for defaultMaxFee (100 USDC in 6-decimal base units).
+    uint256 public constant MAX_DEFAULT_CCTP_FEE = 100_000_000;
+
+    /// @notice Hard upper bound for defaultMaxFeeBps (500 bps = 5% of principal).
+    uint16 public constant MAX_FEE_BPS_CAP = 500;
+
+    /// @notice Supported Circle CCTP V2 finality threshold bounds (1000 = fast/confirmed, 2000 = finalized).
+    uint32 public constant MIN_CCTP_FINALITY_THRESHOLD = 1000;
+    uint32 public constant MAX_CCTP_FINALITY_THRESHOLD = 2000;
+
     /// @notice Default CCTP V2 finality threshold (2000 = finalized).
     uint32 public defaultMinFinalityThreshold = 2000;
     uint256 public defaultMaxFee = 0;
+
+    /// @notice Default proportional CCTP V2 maxFee cap in basis points of principal (500 bps = 5%).
+    uint16 public defaultMaxFeeBps = MAX_FEE_BPS_CAP;
 
     struct RoyaltySplit {
         bytes32 recipient;
@@ -92,6 +106,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 destinationCaller;
         bytes32 clientNonce;
         bytes32 splitsHash;
+        uint256 maxFee;
+        uint32 minFinalityThreshold;
         uint64 timestamp;
     }
 
@@ -99,6 +115,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 receiptId;
         bytes32 workId;
         bytes32 provenanceHash;
+        uint256 amount;
+        bytes32 splitsHash;
         bytes32 sourceTxHash;
         uint32 sourceDomain;
         bytes32 sourceNonce;
@@ -143,6 +161,10 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 expectedWorkId, bytes32 actualWorkId, bytes32 expectedProvenanceHash, bytes32 actualProvenanceHash
     );
     error UntrustedRemoteGateway(uint32 sourceDomain, bytes32 messageSender);
+    error MaxFeeExceedsCap(uint256 maxFee, uint256 cap);
+    error MaxFeeBpsExceedsCap(uint16 maxFeeBps, uint16 cap);
+    error FeeExceedsPrincipal(uint256 amount, uint256 maxFee);
+    error InvalidFinalityThreshold(uint32 threshold, uint32 minThreshold, uint32 maxThreshold);
 
     event RoyaltySettledViaCCTP(
         bytes32 indexed settlementId,
@@ -154,7 +176,9 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 mintRecipient,
         bytes32 destinationCaller,
         bytes32 clientNonce,
-        bytes32 splitsHash
+        bytes32 splitsHash,
+        uint256 maxFee,
+        uint32 minFinalityThreshold
     );
 
     event RoyaltySettlementCompleted(
@@ -164,13 +188,19 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         uint32 sourceDomain,
         bytes32 sourceNonce,
         bytes32 sourceTxHash,
-        address relayer
+        address relayer,
+        uint256 amount,
+        bytes32 splitsHash
     );
 
     event DestinationDomainUpdated(uint32 indexed domain, bool allowed);
     event TrustedRemoteGatewayUpdated(uint32 indexed domain, bytes32 remoteGateway);
     event TokenMessengerUpdated(address indexed previousMessenger, address indexed newMessenger);
     event MessageTransmitterUpdated(address indexed previousTransmitter, address indexed newTransmitter);
+    event TreasuryParametersUpdated(
+        uint256 previousMaxFee, uint256 newMaxFee, uint32 previousMinFinalityThreshold, uint32 newMinFinalityThreshold
+    );
+    event DefaultMaxFeeBpsUpdated(uint16 previousMaxFeeBps, uint16 newMaxFeeBps);
 
     constructor(address admin, address usdcToken, address cctpTokenMessenger, address cctpMessageTransmitter) {
         if (
@@ -217,6 +247,12 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
 
         bytes32 splitsHash = _validateAndHashSplits(splits);
 
+        uint256 effectiveMaxFee = Math.min(defaultMaxFee, Math.mulDiv(amount, defaultMaxFeeBps, TOTAL_BPS));
+        if (amount <= effectiveMaxFee) {
+            revert FeeExceedsPrincipal(amount, effectiveMaxFee);
+        }
+        uint32 minFinalityThreshold = defaultMinFinalityThreshold;
+
         settlementId = computeSettlementId(
             block.chainid, msg.sender, workId, provenanceHash, amount, destinationDomain, mintRecipient, clientNonce
         );
@@ -238,8 +274,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             mintRecipient,
             address(usdc),
             destinationCaller,
-            defaultMaxFee,
-            defaultMinFinalityThreshold,
+            effectiveMaxFee,
+            minFinalityThreshold,
             hookData
         );
 
@@ -254,6 +290,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             destinationCaller: destinationCaller,
             clientNonce: clientNonce,
             splitsHash: splitsHash,
+            maxFee: effectiveMaxFee,
+            minFinalityThreshold: minFinalityThreshold,
             timestamp: uint64(block.timestamp)
         });
 
@@ -267,7 +305,9 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             mintRecipient,
             destinationCaller,
             clientNonce,
-            splitsHash
+            splitsHash,
+            effectiveMaxFee,
+            minFinalityThreshold
         );
     }
 
@@ -287,7 +327,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         if (workId == bytes32(0)) revert InvalidWorkId();
         if (provenanceHash == bytes32(0)) revert InvalidProvenanceHash();
 
-        _verifyCctpV2Message(cctpMessage, workId, provenanceHash, sourceDomain, sourceNonce);
+        (uint256 amount, bytes32 splitsHash) =
+            _verifyCctpV2Message(cctpMessage, workId, provenanceHash, sourceDomain, sourceNonce);
 
         bytes32 sourceAndNonce = keccak256(abi.encode(sourceDomain, sourceNonce));
         receiptId = computeReceiptId(workId, provenanceHash, sourceDomain, sourceNonce, sourceTxHash);
@@ -314,6 +355,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             receiptId: receiptId,
             workId: workId,
             provenanceHash: provenanceHash,
+            amount: amount,
+            splitsHash: splitsHash,
             sourceTxHash: sourceTxHash,
             sourceDomain: sourceDomain,
             sourceNonce: sourceNonce,
@@ -322,7 +365,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         });
 
         emit RoyaltySettlementCompleted(
-            receiptId, workId, provenanceHash, sourceDomain, sourceNonce, sourceTxHash, msg.sender
+            receiptId, workId, provenanceHash, sourceDomain, sourceNonce, sourceTxHash, msg.sender, amount, splitsHash
         );
     }
 
@@ -341,7 +384,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 expectedProvenanceHash,
         uint32 expectedSourceDomain,
         bytes32 expectedSourceNonce
-    ) internal view {
+    ) internal view returns (uint256 amount, bytes32 splitsHash) {
         if (cctpMessage.length < CCTP_V2_HOOK_OFFSET + ARKHE_HOOK_DATA_LEN) {
             revert InvalidCctpMessage("message shorter than CCTP V2 BurnMessage with Arkhe hook");
         }
@@ -362,6 +405,12 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
 
         if (uint32(bytes4(cctpMessage[CCTP_V2_HEADER_LEN:CCTP_V2_HEADER_LEN + 4])) != CCTP_V2_VERSION) {
             revert InvalidCctpMessage("unsupported CCTP BurnMessage version");
+        }
+
+        // BurnMessageV2.amount is at offset 68..100 within messageBody (216..248 overall).
+        amount = uint256(bytes32(cctpMessage[CCTP_V2_HEADER_LEN + 68:CCTP_V2_HEADER_LEN + 100]));
+        if (amount == 0) {
+            revert InvalidCctpMessage("zero amount in CCTP BurnMessage");
         }
 
         // BurnMessageV2.messageSender is at offset 100..132 within messageBody (248..280 overall).
@@ -387,6 +436,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         if (hookWorkId != expectedWorkId || hookProvenanceHash != expectedProvenanceHash) {
             revert CctpProvenanceMismatch(expectedWorkId, hookWorkId, expectedProvenanceHash, hookProvenanceHash);
         }
+
+        splitsHash = hookSplitsHash;
     }
 
     function _verifyCircleAttestation(bytes calldata cctpMessage, bytes calldata attestation) internal view {
@@ -480,6 +531,35 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         address previous = address(messageTransmitter);
         messageTransmitter = IMessageTransmitter(newTransmitter);
         emit MessageTransmitterUpdated(previous, newTransmitter);
+    }
+
+    function setDefaultFeePolicy(uint256 maxFee, uint32 minFinalityThreshold) external onlyRole(TREASURY_ROLE) {
+        if (maxFee > MAX_DEFAULT_CCTP_FEE) {
+            revert MaxFeeExceedsCap(maxFee, MAX_DEFAULT_CCTP_FEE);
+        }
+        if (minFinalityThreshold < MIN_CCTP_FINALITY_THRESHOLD || minFinalityThreshold > MAX_CCTP_FINALITY_THRESHOLD) {
+            revert InvalidFinalityThreshold(
+                minFinalityThreshold, MIN_CCTP_FINALITY_THRESHOLD, MAX_CCTP_FINALITY_THRESHOLD
+            );
+        }
+
+        uint256 previousMaxFee = defaultMaxFee;
+        uint32 previousMinFinalityThreshold = defaultMinFinalityThreshold;
+        defaultMaxFee = maxFee;
+        defaultMinFinalityThreshold = minFinalityThreshold;
+
+        emit TreasuryParametersUpdated(previousMaxFee, maxFee, previousMinFinalityThreshold, minFinalityThreshold);
+    }
+
+    function setDefaultMaxFeeBps(uint16 maxFeeBps) external onlyRole(TREASURY_ROLE) {
+        if (maxFeeBps > MAX_FEE_BPS_CAP) {
+            revert MaxFeeBpsExceedsCap(maxFeeBps, MAX_FEE_BPS_CAP);
+        }
+
+        uint16 previousMaxFeeBps = defaultMaxFeeBps;
+        defaultMaxFeeBps = maxFeeBps;
+
+        emit DefaultMaxFeeBpsUpdated(previousMaxFeeBps, maxFeeBps);
     }
 
     function pause() external onlyRole(PAUSER_ROLE) {

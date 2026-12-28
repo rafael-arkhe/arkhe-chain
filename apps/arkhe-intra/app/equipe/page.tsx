@@ -29,6 +29,7 @@ import {
   formatIssuedInvitesBulkCopy,
   formatUiError,
   parseBulkInviteInput,
+  resolveGovernanceAccessState,
   signLocally,
   type BulkInviteRow,
 } from '@/lib/client';
@@ -41,6 +42,7 @@ import {
   Notice,
   PageTitle,
   QueryPanelState,
+  SearchFilterField,
 } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 import { ConfirmDialog } from '@/components/confirm-dialog';
@@ -57,7 +59,9 @@ import {
   applyTeamHubFilterChange,
   formatTeamMembersCsv,
   hasActiveInviteFilters,
+  hasActiveMemberFilters,
   parseTeamHubQuery,
+  partitionActivationRequests,
   readValidatedBulkCsvFile,
   serializeTeamHubQuery,
   type TeamHubQueryState,
@@ -228,7 +232,8 @@ function EquipeContent() {
   const searchParams = useSearchParams();
   const announce = useAnnounce();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
-  const isOwner = canAccessRoute('/equipe', user.data?.role);
+  const accessState = resolveGovernanceAccessState(user);
+  const isOwner = accessState === 'ready' && canAccessRoute('/equipe', user.data?.role);
 
   const [initialQuery] = useState<TeamHubQueryState>(() => parseTeamHubQuery(searchParams));
   const [activeTab, setActiveTab] = useState<TeamHubTab>(initialQuery.tab);
@@ -349,6 +354,20 @@ function EquipeContent() {
     [currentQueryState],
   );
 
+  const memberFiltersActive = hasActiveMemberFilters({
+    q: memberSearchInput.trim() || debouncedMemberSearch,
+    role: memberRole,
+    status: memberStatus,
+  });
+
+  function clearMemberFilters() {
+    setMemberSearchInput('');
+    setDebouncedMemberSearch('');
+    setMemberRole('all');
+    setMemberStatus('all');
+    setMemberPage(1);
+  }
+
   const inviteFiltersActive = hasActiveInviteFilters({
     iq: inviteSearchInput.trim() || debouncedInviteSearch,
     irole: inviteRole,
@@ -457,8 +476,10 @@ function EquipeContent() {
     ) || [];
   const selectedRecovery = memberRecoveries.find(req => req.id === recoveryRequestId);
 
-  const pendingActivations =
-    credentialsQuery.data?.requests.filter(row => row.status === 'pending') || [];
+  const { pending: pendingActivations, decided: decidedActivations } = useMemo(
+    () => partitionActivationRequests(credentialsQuery.data?.requests),
+    [credentialsQuery.data?.requests],
+  );
   const reviewingActivation = pendingActivations.find(row => row.id === selectedActivationId);
 
   useEffect(() => {
@@ -689,8 +710,23 @@ function EquipeContent() {
     }
   }
 
-  if (user.isPending) return <LoadingCards />;
-  if (!isOwner) {
+  if (accessState === 'loading') return <LoadingCards />;
+  if (accessState === 'session_error') {
+    return (
+      <>
+        <PageTitle eyebrow="GOVERNANÇA / DIRETÓRIO" title="Equipe & acesso" />
+        <QueryPanelState
+          isPending={false}
+          isError
+          error={user.error}
+          errorMessage="Não foi possível validar sua sessão de governança."
+          onRetry={() => void user.refetch()}
+          retryDisabled={user.isFetching}
+        />
+      </>
+    );
+  }
+  if (accessState === 'forbidden') {
     return (
       <>
         <PageTitle eyebrow="GOVERNANÇA / DIRETÓRIO" title="Equipe & acesso" />
@@ -1126,18 +1162,16 @@ function EquipeContent() {
         >
           <section className="equipe-primary">
             <div className="equipe-toolbar">
-              <div className="equipe-search-wrap">
-                <Search size={16} className="equipe-search-icon" aria-hidden="true" />
-                <input
-                  type="search"
-                  aria-label="Filtrar membros"
-                  placeholder="Filtrar membros por nome, e-mail ou fingerprint…"
-                  value={memberSearchInput}
-                  onChange={event => {
-                    setMemberSearchInput(event.target.value);
-                  }}
-                />
-              </div>
+              <SearchFilterField
+                className="api-tokens-search"
+                ariaLabel="Filtrar membros"
+                placeholder="Filtrar membros por nome, e-mail ou fingerprint…"
+                clearLabel="Limpar busca"
+                value={memberSearchInput}
+                onChange={setMemberSearchInput}
+                searchIconSize={16}
+                clearIconSize={15}
+              />
               <select
                 aria-label="Filtrar por papel"
                 value={memberRole}
@@ -1169,6 +1203,15 @@ function EquipeContent() {
                 <option value="active">Status: Ativas</option>
                 <option value="revoked">Status: Revogada</option>
               </select>
+              {memberFiltersActive ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={clearMemberFilters}
+                >
+                  Limpar filtros
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="button secondary equipe-export-btn"
@@ -1195,9 +1238,25 @@ function EquipeContent() {
             >
               {membersList.length === 0 ? (
               <div className="panel">
-                <Empty title="Nenhum membro encontrado">
-                  <p>Ajuste os filtros de busca ou convide novas pessoas em lote.</p>
-                </Empty>
+                {memberFiltersActive ? (
+                  <Empty title="Nenhum membro corresponde aos filtros">
+                    <p>
+                      Ajuste os critérios selecionados ou limpe os filtros para ver todos os
+                      membros.
+                    </p>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={clearMemberFilters}
+                    >
+                      Limpar filtros
+                    </button>
+                  </Empty>
+                ) : (
+                  <Empty title="Nenhum membro registrado">
+                    <p>Use “Convidar em lote” para adicionar novas pessoas ao diretório.</p>
+                  </Empty>
+                )}
               </div>
             ) : (
               <div className="panel equipe-table-panel">
@@ -2000,7 +2059,7 @@ function EquipeContent() {
               )}
             </QueryPanelState>
 
-            {credentialsQuery.data?.requests.some(row => row.status !== 'pending') ? (
+            {decidedActivations.length > 0 ? (
               <details className="panel credential-history">
                 <summary>Ver decisões anteriores</summary>
                 <div className="table-wrap">
@@ -2014,9 +2073,7 @@ function EquipeContent() {
                       </tr>
                     </thead>
                     <tbody>
-                      {credentialsQuery.data.requests
-                        .filter(row => row.status !== 'pending')
-                        .map(row => (
+                      {decidedActivations.map(row => (
                           <tr key={row.id}>
                             <td>
                               {row.name}

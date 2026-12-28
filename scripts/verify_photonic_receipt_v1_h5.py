@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import io
 import json
 import os
 import subprocess
@@ -23,18 +24,25 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
-BUNDLE_SCHEMA_V1 = "arkhe-photonic-h5-bundle/v1"
-VERDICT_SCHEMA_V1 = "arkhe-photonic-h5-verification-verdict/v1"
-MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS = 5_000_000_000
-REJECTION_FRESHNESS_EXPIRED = "FRESHNESS_EXPIRED"
-
-_REPO_ROOT = Path(__file__).resolve().parent.parent
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from verify_federation_contract import loads_strict_json_object  # noqa: E402
+
+BUNDLE_SCHEMA_V1 = "arkhe-photonic-h5-bundle/v1"
+VERDICT_SCHEMA_V1 = "arkhe-photonic-h5-verification-verdict/v1"
+MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS = 5_000_000_000
+MAX_H5_BUNDLE_BYTES = 16 * 1024 * 1024
+VERIFIER_TIMEOUT_SECS = 30.0
+CARGO_BUILD_TIMEOUT_SECS = 180.0
+REJECTION_FRESHNESS_EXPIRED = "FRESHNESS_EXPIRED"
+REJECTION_INPUT_TOO_LARGE = "INPUT_TOO_LARGE"
+REJECTION_VERIFIER_TIMEOUT = "VERIFIER_TIMEOUT"
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Vetor determinístico pré-assinado de `PhotonicH5BundleV1` usado apenas para o
 # auto-teste do wrapper fino, sem qualquer lógica criptográfica em Python.
@@ -143,13 +151,20 @@ def resolve_verifier_binary() -> Path:
         if candidate.is_file():
             return candidate
 
-    build = subprocess.run(
-        ["cargo", "build", "-p", "photonic-h5-verifier", "--locked"],
-        cwd=_REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        build = subprocess.run(
+            ["cargo", "build", "-p", "photonic-h5-verifier", "--locked"],
+            cwd=_REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=CARGO_BUILD_TIMEOUT_SECS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"FAIL_CLOSED [{REJECTION_VERIFIER_TIMEOUT}]: tempo limite de "
+            f"{CARGO_BUILD_TIMEOUT_SECS}s excedido ao compilar photonic-h5-verifier"
+        ) from exc
     if build.returncode != 0:
         raise RuntimeError(
             "FAIL_CLOSED: falha ao compilar o verificador canônico photonic-h5-verifier: "
@@ -161,6 +176,61 @@ def resolve_verifier_binary() -> Path:
             f"FAIL_CLOSED: binário photonic-h5-verifier não encontrado em {candidate}"
         )
     return candidate
+
+
+class InputTooLargeError(ValueError):
+    """Erro fail-closed emitido quando a entrada excede `MAX_H5_BUNDLE_BYTES`."""
+
+
+def _read_bounded_text(
+    stream: Any,
+    max_bytes: int = MAX_H5_BUNDLE_BYTES,
+    *,
+    source: str = "entrada",
+) -> str:
+    """Lê texto UTF-8 com limite estrito de bytes em O(min(N, MAX)) tempo e espaço."""
+    if hasattr(stream, "buffer"):
+        raw_bytes = stream.buffer.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            raise InputTooLargeError(
+                f"FAIL_CLOSED [{REJECTION_INPUT_TOO_LARGE}]: {source} excede o limite de "
+                f"{max_bytes} bytes"
+            )
+        return raw_bytes.decode("utf-8")
+
+    chunk = stream.read(max_bytes + 1)
+    if isinstance(chunk, bytes):
+        if len(chunk) > max_bytes:
+            raise InputTooLargeError(
+                f"FAIL_CLOSED [{REJECTION_INPUT_TOO_LARGE}]: {source} excede o limite de "
+                f"{max_bytes} bytes"
+            )
+        return chunk.decode("utf-8")
+
+    text = str(chunk)
+    if len(text.encode("utf-8")) > max_bytes:
+        raise InputTooLargeError(
+            f"FAIL_CLOSED [{REJECTION_INPUT_TOO_LARGE}]: {source} excede o limite de "
+            f"{max_bytes} bytes"
+        )
+    return text
+
+
+def _write_atomic_text(path: Path, content: str) -> None:
+    """Grava arquivo de veredito atomicamente via temporário + `fsync` + `os.replace`."""
+    tmp_path = Path(f"{path}.tmp.{os.getpid()}")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except OSError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _fail_closed_verdict(message: str, rejection_code: str) -> dict[str, Any]:
@@ -180,8 +250,17 @@ def verify_bundle_json_text(
     trusted_pubkey_hex: str | None = None,
     trusted_pubkey_file: str | Path | None = None,
     max_freshness_window_ns: int | None = None,
+    timeout_secs: float = VERIFIER_TIMEOUT_SECS,
 ) -> dict[str, Any]:
     """Delega o texto JSON bruto do bundle ao binário Rust `photonic-h5-verifier`."""
+    raw_bytes = raw_text.encode("utf-8")
+    if len(raw_bytes) > MAX_H5_BUNDLE_BYTES:
+        return _fail_closed_verdict(
+            f"FAIL_CLOSED [{REJECTION_INPUT_TOO_LARGE}]: bundle excede o limite máximo de "
+            f"{MAX_H5_BUNDLE_BYTES} bytes",
+            REJECTION_INPUT_TOO_LARGE,
+        )
+
     try:
         verifier_bin = resolve_verifier_binary()
     except RuntimeError as exc:
@@ -195,12 +274,20 @@ def verify_bundle_json_text(
     if max_freshness_window_ns is not None:
         cmd.extend(["--max-freshness-window-ns", str(max_freshness_window_ns)])
 
-    proc = subprocess.run(
-        cmd,
-        input=raw_text.encode("utf-8"),
-        capture_output=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=raw_bytes,
+            capture_output=True,
+            check=False,
+            timeout=timeout_secs,
+        )
+    except subprocess.TimeoutExpired:
+        return _fail_closed_verdict(
+            f"FAIL_CLOSED [{REJECTION_VERIFIER_TIMEOUT}]: tempo limite de {timeout_secs}s "
+            "excedido ao executar photonic-h5-verifier",
+            REJECTION_VERIFIER_TIMEOUT,
+        )
     stdout = proc.stdout.decode("utf-8", errors="replace").strip()
     if not stdout:
         stderr = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -317,10 +404,43 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
         self.assertIn(REJECTION_FRESHNESS_EXPIRED, oversized_window["rejection_codes"])
 
         # Chave JSON duplicada deve falhar fechado
-        compact = json.dumps(base, separators=(",", ":"))
+        compact = json.dumps(base, separators=(",", ":"), allow_nan=False)
         dup_json = '{"h5_root_hex":"' + ("c" * 64) + '",' + compact[1:]
         dup_verdict = verify_bundle_json_text(dup_json, trusted_pubkey_hex=trusted_pk)
         self.assertEqual(dup_verdict["status"], "FAIL_CLOSED", dup_verdict)
+
+    def test_rejects_oversized_input_and_subprocess_timeout(self) -> None:
+        trusted_pk = _SELF_TEST_FIXTURE["public_key_hex"]
+
+        # 1. `_read_bounded_text` rejeita entrada com MAX_H5_BUNDLE_BYTES + 1 bytes
+        oversized_stream = io.BytesIO(b"a" * (MAX_H5_BUNDLE_BYTES + 1))
+        with self.assertRaises(InputTooLargeError):
+            _read_bounded_text(oversized_stream, MAX_H5_BUNDLE_BYTES, source="teste")
+
+        # 2. `verify_bundle_json_text` rejeita payload acima do limite sem invocar subprocesso
+        oversized_verdict = verify_bundle_json_text(
+            "a" * (MAX_H5_BUNDLE_BYTES + 1),
+            trusted_pubkey_hex=trusted_pk,
+        )
+        self.assertEqual(oversized_verdict["status"], "FAIL_CLOSED", oversized_verdict)
+        self.assertIn(REJECTION_INPUT_TOO_LARGE, oversized_verdict["rejection_codes"])
+
+        # 3. `subprocess.TimeoutExpired` resulta em FAIL_CLOSED + VERIFIER_TIMEOUT
+        compact = json.dumps(_SELF_TEST_FIXTURE, separators=(",", ":"), allow_nan=False)
+        with mock.patch(
+            "subprocess.run",
+            side_effect=subprocess.TimeoutExpired(
+                cmd=["photonic-h5-verifier"],
+                timeout=VERIFIER_TIMEOUT_SECS,
+            ),
+        ) as mock_run:
+            timeout_verdict = verify_bundle_json_text(
+                compact,
+                trusted_pubkey_hex=trusted_pk,
+            )
+        self.assertEqual(timeout_verdict["status"], "FAIL_CLOSED", timeout_verdict)
+        self.assertIn(REJECTION_VERIFIER_TIMEOUT, timeout_verdict["rejection_codes"])
+        self.assertEqual(mock_run.call_args.kwargs.get("timeout"), VERIFIER_TIMEOUT_SECS)
 
 
 def _run_self_test() -> int:
@@ -384,22 +504,38 @@ def main(argv: list[str] | None = None) -> int:
     if not bundle_source:
         parser.error("Informe --bundle <arquivo|-> ou use --self-test.")
 
-    if bundle_source == "-":
-        raw_text = sys.stdin.read()
+    try:
+        if bundle_source == "-":
+            raw_text = _read_bounded_text(sys.stdin, MAX_H5_BUNDLE_BYTES, source="stdin")
+        else:
+            with Path(bundle_source).open("rb") as handle:
+                raw_text = _read_bounded_text(
+                    handle,
+                    MAX_H5_BUNDLE_BYTES,
+                    source=f"arquivo '{bundle_source}'",
+                )
+    except InputTooLargeError as exc:
+        verdict = _fail_closed_verdict(str(exc), REJECTION_INPUT_TOO_LARGE)
     else:
-        raw_text = Path(bundle_source).read_text(encoding="utf-8")
+        verdict = verify_bundle_json_text(
+            raw_text,
+            trusted_pubkey_hex=args.trusted_pubkey_hex,
+            trusted_pubkey_file=args.trusted_pubkey_file,
+            max_freshness_window_ns=args.max_freshness_window_ns,
+        )
 
-    verdict = verify_bundle_json_text(
-        raw_text,
-        trusted_pubkey_hex=args.trusted_pubkey_hex,
-        trusted_pubkey_file=args.trusted_pubkey_file,
-        max_freshness_window_ns=args.max_freshness_window_ns,
-    )
     rendered = json.dumps(verdict, ensure_ascii=False, sort_keys=True, allow_nan=False)
     if args.verdict_json == "-":
         print(rendered)
     else:
-        Path(args.verdict_json).write_text(rendered + "\n", encoding="utf-8")
+        try:
+            _write_atomic_text(Path(args.verdict_json), rendered + "\n")
+        except OSError as exc:
+            print(
+                f"FAIL_CLOSED: falha ao gravar --verdict-json em '{args.verdict_json}': {exc}",
+                file=sys.stderr,
+            )
+            return 2
     return 0 if verdict.get("status") == "PASS" else 2
 
 

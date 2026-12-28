@@ -33,6 +33,8 @@ pub const DEFAULT_BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_BRIDGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Tamanho máximo aceito para respostas HTTP/JSON-RPC da ponte de heartbeat (1 MiB).
 pub const MAX_BRIDGE_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Tamanho máximo aceito para uma linha de resposta IPC Unix do `arkhe-safety-daemon` (64 KiB).
+pub const MAX_HEARTBEAT_IPC_LINE_BYTES: usize = 64 * 1024;
 
 /// Erros fail-closed da ponte de heartbeat.
 #[derive(Debug, Error)]
@@ -143,88 +145,19 @@ pub struct CosmWasmRpcXClockSource {
     contract_address: String,
 }
 
-fn is_forbidden_link_local_or_metadata_ip(host: &str) -> bool {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            let segs = v6.segments();
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            let is_v4_embedded = segs[0] == 0
-                && segs[1] == 0
-                && segs[2] == 0
-                && segs[3] == 0
-                && segs[4] == 0
-                && (segs[5] == 0xffff || segs[5] == 0);
-            is_v4_embedded && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
-        }
-        Err(_) => false,
-    }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
-        Err(_) => false,
-    }
-}
-
 fn validate_bridge_url(raw: &str) -> Result<String, BridgeError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(BridgeError::InvalidEndpointUrl(
-            "URL de endpoint vazia".into(),
-        ));
-    }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| BridgeError::InvalidEndpointUrl(format!("URL inválida: {e}")))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(BridgeError::InvalidEndpointUrl(
-            "URL não pode conter credenciais (userinfo)".into(),
-        ));
-    }
-    let scheme = parsed.scheme();
-    if scheme != "https" && scheme != "http" {
-        return Err(BridgeError::InvalidEndpointUrl(
-            "URL deve usar https:// ou http:// em loopback".into(),
-        ));
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| BridgeError::InvalidEndpointUrl("URL sem host".into()))?;
-    if is_forbidden_link_local_or_metadata_ip(host) {
-        return Err(BridgeError::InvalidEndpointUrl(
-            "URL aponta para endereço link-local ou metadata bloqueado".into(),
-        ));
-    }
-    if scheme == "http" && !is_loopback_host(host) {
-        return Err(BridgeError::InvalidEndpointUrl(
-            "URL externa deve usar https://".into(),
-        ));
-    }
-    Ok(trimmed.to_string())
+    arkhe_core::egress::validate_rpc_or_http_endpoint(raw, true)
+        .map(|_| raw.trim().to_string())
+        .map_err(|e| BridgeError::InvalidEndpointUrl(e.to_string()))
 }
 
 fn build_bridge_http_client() -> Result<reqwest::Client, BridgeError> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(DEFAULT_BRIDGE_CONNECT_TIMEOUT)
-        .timeout(DEFAULT_BRIDGE_TIMEOUT)
-        .build()
-        .map_err(|e| BridgeError::XClockQuery(format!("falha ao construir cliente HTTP: {e}")))
+    arkhe_core::egress::build_hardened_http_client(
+        DEFAULT_BRIDGE_TIMEOUT,
+        DEFAULT_BRIDGE_CONNECT_TIMEOUT,
+        true,
+    )
+    .map_err(|e| BridgeError::XClockQuery(format!("falha ao construir cliente HTTP: {e}")))
 }
 
 /// Injeta cabeçalhos W3C (`traceparent` e `tracestate`) do span ativo na requisição HTTP
@@ -693,7 +626,7 @@ pub async fn send_daemon_command(
     }
     #[cfg(unix)]
     {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::UnixStream;
 
         let payload = encode_json_line(cmd)?;
@@ -705,7 +638,7 @@ pub async fn send_daemon_command(
                 .write_all(&payload)
                 .await
                 .map_err(|e| BridgeError::DaemonIpc(e.to_string()))?;
-            let mut reader = BufReader::new(stream);
+            let mut reader = BufReader::new(stream.take((MAX_HEARTBEAT_IPC_LINE_BYTES + 1) as u64));
             let mut line = String::new();
             let read = reader
                 .read_line(&mut line)
@@ -713,6 +646,16 @@ pub async fn send_daemon_command(
                 .map_err(|e| BridgeError::DaemonIpc(e.to_string()))?;
             if read == 0 {
                 return Err(BridgeError::DaemonIpc("empty response from daemon".into()));
+            }
+            if read > MAX_HEARTBEAT_IPC_LINE_BYTES {
+                return Err(BridgeError::DaemonIpc(format!(
+                    "ipc response exceeds max line size of {MAX_HEARTBEAT_IPC_LINE_BYTES} bytes"
+                )));
+            }
+            if !line.ends_with('\n') {
+                return Err(BridgeError::DaemonIpc(
+                    "ipc response missing trailing newline delimiter".into(),
+                ));
             }
             decode_json_line::<CanonicalSafetyResponse>(&line).map_err(BridgeError::from)
         };
@@ -820,10 +763,15 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        // 1. Rejeita URLs inseguras (plain HTTP externo, userinfo, link-local/metadata).
+        // 1. Rejeita URLs inseguras (plain HTTP externo, userinfo, RFC1918/CGNAT/ULA, link-local/metadata).
         for bad_url in [
             "http://lcd.juno.example",
             "https://user:pass@lcd.juno.example",
+            "https://10.0.0.1",
+            "https://100.64.0.1",
+            "https://[fc00::1]",
+            "https://[fd00:ec2::254]",
+            "https://metadata.google.internal",
             "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254",
             "http://[fe80::1]:1317",
@@ -844,6 +792,35 @@ mod tests {
                 "EvmRpcSafetyPlaneSink deve rejeitar URL insegura: {bad_url}"
             );
         }
+
+        // 1b. build_bridge_http_client aplica SafeEgressResolver (falha fechado em metadata e IPs privados).
+        let hardened_client = build_bridge_http_client().expect("cliente HTTP endurecido");
+        let started = std::time::Instant::now();
+        assert!(
+            hardened_client
+                .get("http://metadata.google.internal/")
+                .send()
+                .await
+                .is_err(),
+            "build_bridge_http_client deve bloquear metadata via SafeEgressResolver"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "SafeEgressResolver deve rejeitar metadata imediatamente sem I/O"
+        );
+        let resolver = arkhe_core::egress::SafeEgressResolver::new(true);
+        assert!(resolver
+            .validate_addrs(vec!["10.0.0.1:443".parse().unwrap()])
+            .is_err());
+        assert!(resolver
+            .validate_addrs(vec!["100.64.0.1:443".parse().unwrap()])
+            .is_err());
+        assert!(resolver
+            .validate_addrs(vec!["[fc00::1]:443".parse().unwrap()])
+            .is_err());
+        assert!(resolver
+            .validate_addrs(vec!["[fd00:ec2::254]:80".parse().unwrap()])
+            .is_err());
 
         // 2. Rejeita redirect HTTP 302 em ambos clientes sem seguir.
         let evil_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1280,5 +1257,106 @@ mod tests {
                 "{label}: tracestate deve preservar o contexto W3C pai"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_daemon_command_rejects_oversized_ipc_response_without_newline_fail_closed() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-hb-ipc-limit-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("safety.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (release_open_tx, release_open_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            // Caso 1: resposta excedente (MAX_HEARTBEAT_IPC_LINE_BYTES + 4096) sem '\n' e fechamento.
+            let (mut stream1, _) = listener.accept().await.unwrap();
+            let mut req1 = String::new();
+            {
+                let mut reader = BufReader::new(&mut stream1);
+                let _ = reader.read_line(&mut req1).await;
+            }
+            let oversized = vec![b'a'; MAX_HEARTBEAT_IPC_LINE_BYTES + 4096];
+            let _ = stream1.write_all(&oversized).await;
+            let _ = stream1.shutdown().await;
+            drop(stream1);
+
+            // Caso 2: resposta excedente sem '\n' mantendo socket aberto (prova leitura limitada via take).
+            let (mut stream2, _) = listener.accept().await.unwrap();
+            let mut req2 = String::new();
+            {
+                let mut reader = BufReader::new(&mut stream2);
+                let _ = reader.read_line(&mut req2).await;
+            }
+            let _ = stream2.write_all(&oversized).await;
+            let _ = release_open_rx.await;
+            drop(stream2);
+
+            // Caso 3: resposta curta sem delimitador '\n' deve falhar fechado como DaemonIpc.
+            let (mut stream3, _) = listener.accept().await.unwrap();
+            let mut req3 = String::new();
+            {
+                let mut reader = BufReader::new(&mut stream3);
+                let _ = reader.read_line(&mut req3).await;
+            }
+            let _ = stream3.write_all(br#"{"ok":true}"#).await;
+            let _ = stream3.shutdown().await;
+            drop(stream3);
+        });
+
+        let err1 = send_daemon_command(
+            &sock_path,
+            Duration::from_secs(2),
+            &CanonicalSafetyCommand::Health,
+        )
+        .await
+        .expect_err("resposta IPC excedente sem '\\n' deve falhar fechado");
+        assert!(
+            matches!(err1, BridgeError::DaemonIpc(ref msg) if !msg.contains("timeout")),
+            "esperado BridgeError::DaemonIpc (sem timeout) para resposta excedente, obtido: {err1:?}"
+        );
+
+        let started = std::time::Instant::now();
+        let err2 = send_daemon_command(
+            &sock_path,
+            Duration::from_secs(2),
+            &CanonicalSafetyCommand::Health,
+        )
+        .await
+        .expect_err("resposta IPC excedente em socket aberto deve falhar fechado sem aguardar EOF");
+        let _ = release_open_tx.send(());
+        assert!(
+            matches!(err2, BridgeError::DaemonIpc(ref msg) if !msg.contains("timeout")),
+            "esperado BridgeError::DaemonIpc imediato (sem timeout) com take(MAX+1), obtido: {err2:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "leitura IPC limitada não deve bloquear aguardando EOF/timeout; levou {:?}",
+            started.elapsed()
+        );
+
+        let err3 = send_daemon_command(
+            &sock_path,
+            Duration::from_secs(2),
+            &CanonicalSafetyCommand::Health,
+        )
+        .await
+        .expect_err("resposta IPC sem delimitador '\\n' deve falhar fechado");
+        assert!(
+            matches!(err3, BridgeError::DaemonIpc(ref msg) if !msg.contains("timeout")),
+            "esperado BridgeError::DaemonIpc para resposta sem '\\n', obtido: {err3:?}"
+        );
+
+        server_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

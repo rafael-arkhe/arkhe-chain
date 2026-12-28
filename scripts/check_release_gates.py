@@ -75,6 +75,7 @@ from release_governance_contract import (  # noqa: E402
     WINDOWS_MSI_WORKFLOW_REL,
     WINDOWS_RELEASE_WORKFLOW_REL,
 )
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 STATUS_FINGERPRINT_RE = re.compile(r"release-status-fingerprint:\s*`?([0-9a-f]{16,64})`?")
 ACTION_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", re.MULTILINE)
@@ -440,7 +441,10 @@ def inspect_podman_sandbox_bundles(root: Path, raw_bundles: list[dict[str, Any]]
             continue
         bundle_path = Path(raw_path) if isinstance(raw_path, str) and raw_path else root / rel_path
         try:
-            payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+            payload = loads_strict_json_object(
+                bundle_path.read_text(encoding="utf-8"),
+                context=str(bundle_path),
+            )
         except Exception:
             continue
         if validate_target_sandbox_qualification(payload).ok:
@@ -622,7 +626,10 @@ def inspect_salesforce_bridge(root: Path) -> dict[str, Any]:
     validation_file = root / SALESFORCE_VALIDATION_EVIDENCE_REL
     if validation_file.is_file():
         try:
-            payload = json.loads(validation_file.read_text(encoding="utf-8"))
+            payload = loads_strict_json_object(
+                validation_file.read_text(encoding="utf-8"),
+                context=str(validation_file),
+            )
         except Exception:
             payload = {}
         if (
@@ -840,7 +847,10 @@ def inspect_windows_signed_release(root: Path) -> dict[str, Any]:
     valid_attestations: list[str] = []
     for ev_path in candidate_files:
         try:
-            payload = json.loads(ev_path.read_text(encoding="utf-8"))
+            payload = loads_strict_json_object(
+                ev_path.read_text(encoding="utf-8"),
+                context=str(ev_path),
+            )
         except Exception:
             continue
         if not isinstance(payload, dict):
@@ -1772,7 +1782,10 @@ def check_manifest_file_drift(root: Path, computed_manifest: dict[str, Any]) -> 
     if not manifest_path.is_file():
         return [f"Missing committed release gate manifest: {MANIFEST_REL}"]
     try:
-        committed = json.loads(manifest_path.read_text(encoding="utf-8"))
+        committed = loads_strict_json_object(
+            manifest_path.read_text(encoding="utf-8"),
+            context=MANIFEST_REL,
+        )
     except Exception as exc:
         return [f"Failed to parse {MANIFEST_REL}: {exc}"]
     if committed != computed_manifest:

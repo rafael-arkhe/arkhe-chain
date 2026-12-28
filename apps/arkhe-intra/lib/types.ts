@@ -18,6 +18,7 @@ export const ROUTE_ACCESS = {
   '/credenciais': { href: '/credenciais', ownerOnly: false },
   '/desenvolvimento': { href: '/desenvolvimento', ownerOnly: true },
   '/avaliacoes': { href: '/avaliacoes', ownerOnly: true },
+  '/usf': { href: '/usf', ownerOnly: true },
 } as const satisfies Record<string, RouteAccessPolicy>;
 
 export type AppRoutePath = keyof typeof ROUTE_ACCESS;
@@ -250,6 +251,7 @@ export type DevelopmentModule = {
 
 export type DevelopmentRun = {
   id: string;
+  studyId?: string;
   moduleId: string;
   objective: string;
   state: string;
@@ -267,8 +269,11 @@ export type DevelopmentRun = {
   review?: { statement: string; signature: string; publicKey: string; at: string };
 };
 
-export type DevelopmentOverview = {
+export type DevelopmentCatalog = {
   modules: DevelopmentModule[];
+};
+
+export type DevelopmentOverview = {
   runs: DevelopmentRun[];
   busy: boolean;
   policy: {
@@ -667,5 +672,11 @@ export type ApiKeyRotationContract = {
   readonly graceExpiresAt: string;
   readonly secretSync?: ApiKeySecretSyncStatus;
 };
+
+export type {
+  UsfAuditArtifactBundle,
+  UsfP7RepositorySnapshot,
+  UsfViewId,
+} from './usf-studio';
 
 

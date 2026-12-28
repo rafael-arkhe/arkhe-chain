@@ -19,6 +19,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import (  # noqa: E402
+    STRICT_JSON_REASON_DUPLICATE_KEY,
+    STRICT_JSON_REASON_NFC_KEY_COLLISION,
+    STRICT_JSON_REASON_NON_FINITE,
+    StrictJsonF01Error,
+    loads_strict_json,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PACKAGE_REL = "docs/compliance/eu-ai-act-gpai-package.json"
 EU_AI_ACT_GPAI_SCHEMA_VERSION = "arkhe.eu-ai-act.gpai-compliance.v1"
@@ -169,6 +181,9 @@ REQUIRED_VERSIONED_DATA_CARD_FIELDS: tuple[str, ...] = (
 
 ERR_PACKAGE_MISSING = "EU_AI_ACT_PACKAGE_MISSING"
 ERR_INVALID_JSON = "EU_AI_ACT_INVALID_JSON"
+ERR_JSON_DUPLICATE_KEY = "EU_AI_ACT_JSON_DUPLICATE_KEY"
+ERR_JSON_NFC_KEY_COLLISION = "EU_AI_ACT_JSON_NFC_KEY_COLLISION"
+ERR_JSON_NON_FINITE_CONSTANT = "EU_AI_ACT_JSON_NON_FINITE_CONSTANT"
 ERR_SCHEMA_VERSION_MISMATCH = "EU_AI_ACT_SCHEMA_VERSION_MISMATCH"
 ERR_MISSING_REQUIRED_FIELD = "EU_AI_ACT_MISSING_REQUIRED_FIELD"
 ERR_INVALID_FIELD_VALUE = "EU_AI_ACT_INVALID_FIELD_VALUE"
@@ -1554,6 +1569,35 @@ def validate_package_structure(
     return violations
 
 
+class _StrictJsonGpaiError(ValueError):
+    """Erro determinístico de violação JSON estrita F0.1 no validador EU AI Act GPAI."""
+
+    def __init__(self, message: str, *, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+_GPAI_STRICT_JSON_ERROR_CODES: dict[str, str] = {
+    STRICT_JSON_REASON_DUPLICATE_KEY: ERR_JSON_DUPLICATE_KEY,
+    STRICT_JSON_REASON_NFC_KEY_COLLISION: ERR_JSON_NFC_KEY_COLLISION,
+    STRICT_JSON_REASON_NON_FINITE: ERR_JSON_NON_FINITE_CONSTANT,
+}
+
+
+def _strict_json_loads_gpai(raw: str) -> Any:
+    """Desserializa JSON estritamente via helper compartilhado F0.1 de `verify_federation_contract`.
+
+    Delega rejeição fail-closed de chaves duplicadas, colisões Unicode NFC vs NFD,
+    constantes/literais numéricos não finitos (`NaN`, `Infinity`, `1e309`) e surrogates
+    decodificados ao helper canônico, mapeando `StrictJsonF01Error` para `_StrictJsonGpaiError`.
+    """
+    try:
+        return loads_strict_json(raw)
+    except StrictJsonF01Error as exc:
+        code = _GPAI_STRICT_JSON_ERROR_CODES.get(exc.reason, ERR_INVALID_JSON)
+        raise _StrictJsonGpaiError(str(exc), code=code) from exc
+
+
 def validate_package_file(
     package_path: Path,
     *,
@@ -1575,7 +1619,19 @@ def validate_package_file(
         )
 
     try:
-        raw = json.loads(resolved_package.read_text(encoding="utf-8"))
+        raw = _strict_json_loads_gpai(resolved_package.read_text(encoding="utf-8"))
+    except _StrictJsonGpaiError as exc:
+        return (
+            [
+                ComplianceViolation(
+                    code=exc.code,
+                    field="$",
+                    path=str(package_path),
+                    message=f"Violação JSON estrita F0.1 no pacote EU AI Act GPAI: {exc}",
+                )
+            ],
+            {"checked_paths": 0, "package_path": str(package_path)},
+        )
     except json.JSONDecodeError as exc:
         return (
             [

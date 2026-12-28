@@ -182,88 +182,19 @@ struct JsonRpcResponse {
     error: Option<JsonRpcErrorObj>,
 }
 
-fn is_forbidden_link_local_or_metadata_ip(host: &str) -> bool {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            let segs = v6.segments();
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            let is_v4_embedded = segs[0] == 0
-                && segs[1] == 0
-                && segs[2] == 0
-                && segs[3] == 0
-                && segs[4] == 0
-                && (segs[5] == 0xffff || segs[5] == 0);
-            is_v4_embedded && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
-        }
-        Err(_) => false,
-    }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
-        Err(_) => false,
-    }
-}
-
 fn validate_rpc_url(raw: &str) -> Result<String, OnchainClientError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(OnchainClientError::InvalidEndpointUrl(
-            "URL RPC vazia".into(),
-        ));
-    }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| OnchainClientError::InvalidEndpointUrl(format!("URL RPC inválida: {e}")))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(OnchainClientError::InvalidEndpointUrl(
-            "URL RPC não pode conter credenciais (userinfo)".into(),
-        ));
-    }
-    let scheme = parsed.scheme();
-    if scheme != "https" && scheme != "http" {
-        return Err(OnchainClientError::InvalidEndpointUrl(
-            "URL RPC deve usar https:// ou http:// em loopback".into(),
-        ));
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| OnchainClientError::InvalidEndpointUrl("URL RPC sem host".into()))?;
-    if is_forbidden_link_local_or_metadata_ip(host) {
-        return Err(OnchainClientError::InvalidEndpointUrl(
-            "URL RPC aponta para endereço link-local ou metadata bloqueado".into(),
-        ));
-    }
-    if scheme == "http" && !is_loopback_host(host) {
-        return Err(OnchainClientError::InvalidEndpointUrl(
-            "URL RPC externa deve usar https://".into(),
-        ));
-    }
-    Ok(trimmed.to_string())
+    arkhe_core::egress::validate_rpc_or_http_endpoint(raw, true)
+        .map(|_| raw.trim().to_string())
+        .map_err(|e| OnchainClientError::InvalidEndpointUrl(e.to_string()))
 }
 
 fn build_rpc_http_client() -> Result<reqwest::Client, OnchainClientError> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(DEFAULT_RPC_CONNECT_TIMEOUT)
-        .timeout(DEFAULT_RPC_TIMEOUT)
-        .build()
-        .map_err(|e| OnchainClientError::Transport(e.to_string()))
+    arkhe_core::egress::build_hardened_http_client(
+        DEFAULT_RPC_TIMEOUT,
+        DEFAULT_RPC_CONNECT_TIMEOUT,
+        true,
+    )
+    .map_err(|e| OnchainClientError::Transport(e.to_string()))
 }
 
 async fn read_rpc_body_bounded(
@@ -330,13 +261,15 @@ impl AgievmOnchainClient {
             method,
             params,
         };
-        let resp = self
-            .http
-            .post(&self.rpc_url)
-            .json(&req)
-            .send()
-            .await
-            .map_err(|e| OnchainClientError::Transport(e.to_string()))?;
+        let http_req = self.http.post(&self.rpc_url).json(&req);
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            http_req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|e| OnchainClientError::Transport(e.to_string()))?;
         let body = read_rpc_body_bounded(resp, MAX_RPC_RESPONSE_BYTES).await?;
         let parsed: JsonRpcResponse = serde_json::from_slice(&body)
             .map_err(|e| OnchainClientError::InvalidResponse(e.to_string()))?;
@@ -939,13 +872,15 @@ impl SolanaMmrAnchorClient {
                 { "encoding": "base64", "preflightCommitment": "confirmed" }
             ]),
         };
-        let resp = self
-            .http
-            .post(rpc_url)
-            .json(&req)
-            .send()
-            .await
-            .map_err(|e| OnchainClientError::Transport(e.to_string()))?;
+        let http_req = self.http.post(rpc_url).json(&req);
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            http_req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|e| OnchainClientError::Transport(e.to_string()))?;
         let body = read_rpc_body_bounded(resp, MAX_RPC_RESPONSE_BYTES).await?;
         let parsed: JsonRpcResponse = serde_json::from_slice(&body)
             .map_err(|e| OnchainClientError::InvalidResponse(e.to_string()))?;
@@ -1107,5 +1042,258 @@ mod tests {
         );
         assert_eq!(&ix.data[8..40], &root);
         assert_eq!(&ix.data[40..48], &12u64.to_le_bytes());
+    }
+
+    #[tokio::test]
+    async fn onchain_rpc_client_rejects_private_metadata_and_dns_rebinding() {
+        let addresses = AgievmContractAddresses {
+            action_gate: EvmAddress([0x01; 20]),
+            safety_plane: EvmAddress([0x02; 20]),
+            aegis_policy_registry: EvmAddress([0x03; 20]),
+            wavs_sgx_tee_verifier: EvmAddress([0x04; 20]),
+            proof_scheme_router: EvmAddress([0x05; 20]),
+        };
+
+        for bad_url in [
+            "",
+            "http://rpc.example.com",
+            "https://user:pass@rpc.example.com",
+            "https://10.0.0.1",
+            "https://100.64.0.1",
+            "https://[fc00::1]",
+            "https://[fd00:ec2::254]",
+            "https://169.254.169.254",
+            "https://[fe80::1]:8545",
+            "https://metadata.google.internal",
+        ] {
+            assert!(
+                matches!(
+                    AgievmOnchainClient::new(bad_url, addresses),
+                    Err(OnchainClientError::InvalidEndpointUrl(_))
+                ),
+                "AgievmOnchainClient::new deve rejeitar URL SSRF/insegura: {bad_url}"
+            );
+            assert!(
+                matches!(
+                    SolanaMmrAnchorClient::new(ARKHE_VERIFY_PROGRAM_ID, Some(bad_url.to_string())),
+                    Err(OnchainClientError::InvalidEndpointUrl(_))
+                ),
+                "SolanaMmrAnchorClient::new deve rejeitar URL SSRF/insegura: {bad_url}"
+            );
+        }
+
+        // Loopback local (Anvil) e HTTPS público permanecem válidos.
+        assert!(AgievmOnchainClient::new("http://127.0.0.1:8545", addresses).is_ok());
+        assert!(AgievmOnchainClient::new("https://rpc.example.com", addresses).is_ok());
+
+        // SafeEgressResolver configurado no cliente HTTP falha fechado em DNS rebinding / metadata.
+        let client = build_rpc_http_client().expect("cliente HTTP RPC endurecido");
+        let started = std::time::Instant::now();
+        assert!(
+            client
+                .get("http://metadata.google.internal/")
+                .send()
+                .await
+                .is_err(),
+            "build_rpc_http_client deve bloquear metadata.google.internal via SafeEgressResolver"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "SafeEgressResolver deve rejeitar metadata imediatamente sem I/O"
+        );
+        let resolver = arkhe_core::egress::SafeEgressResolver::new(true);
+        for private_addr in [
+            "10.0.0.1:443",
+            "100.64.0.1:443",
+            "[fc00::1]:443",
+            "[fd00:ec2::254]:80",
+        ] {
+            assert!(
+                resolver
+                    .validate_addrs(vec![private_addr.parse().unwrap()])
+                    .is_err(),
+                "SafeEgressResolver deve rejeitar {private_addr}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn agievm_and_solana_rpc_propagate_w3c_traceparent() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tracing::Instrument;
+
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-onchain-client-test", "info").await;
+            })
+            .await;
+
+        async fn read_http_headers(stream: &mut tokio::net::TcpStream) -> HashMap<String, String> {
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < 16 * 1024 {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let head = text.split("\r\n\r\n").next().unwrap_or("");
+            let mut headers = HashMap::new();
+            for line in head.lines().skip(1) {
+                if let Some((name, value)) = line.split_once(':') {
+                    headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+                }
+            }
+            headers
+        }
+
+        fn assert_w3c_traceparent(
+            headers: &HashMap<String, String>,
+            expected_trace_id: &str,
+            expected_tracestate: &str,
+            label: &str,
+        ) {
+            let tp = headers
+                .get("traceparent")
+                .unwrap_or_else(|| panic!("{label}: cabeçalho traceparent ausente: {headers:?}"));
+            let parts: Vec<&str> = tp.split('-').collect();
+            assert_eq!(
+                parts.len(),
+                4,
+                "{label}: traceparent deve seguir 00-<trace_id>-<span_id>-01, obtido: {tp}"
+            );
+            assert_eq!(parts[0], "00", "{label}: versão W3C inválida em {tp}");
+            assert_eq!(
+                parts[1], expected_trace_id,
+                "{label}: trace_id divergente em {tp}"
+            );
+            assert_eq!(
+                parts[2].len(),
+                16,
+                "{label}: span_id deve ter 16 hex em {tp}"
+            );
+            assert!(
+                parts[2].chars().all(|c| c.is_ascii_hexdigit()) && parts[2] != "0000000000000000",
+                "{label}: span_id inválido em {tp}"
+            );
+            assert_eq!(parts[3], "01", "{label}: trace-flags esperado 01 em {tp}");
+            assert_eq!(
+                headers.get("tracestate").map(String::as_str),
+                Some(expected_tracestate),
+                "{label}: tracestate divergente"
+            );
+        }
+
+        let agievm_captured: Arc<Mutex<Option<HashMap<String, String>>>> =
+            Arc::new(Mutex::new(None));
+        let agievm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let agievm_addr = agievm_listener.local_addr().unwrap();
+        let agievm_cap_srv = Arc::clone(&agievm_captured);
+        let agievm_srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = agievm_listener.accept().await {
+                let headers = read_http_headers(&mut stream).await;
+                *agievm_cap_srv.lock().unwrap() = Some(headers);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":"0x7a69"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let solana_captured: Arc<Mutex<Option<HashMap<String, String>>>> =
+            Arc::new(Mutex::new(None));
+        let solana_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let solana_addr = solana_listener.local_addr().unwrap();
+        let solana_cap_srv = Arc::clone(&solana_captured);
+        let solana_srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = solana_listener.accept().await {
+                let headers = read_http_headers(&mut stream).await;
+                *solana_cap_srv.lock().unwrap() = Some(headers);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":"5MockSig1111111111111111111111"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let expected_tracestate = "arkhe=onchain-client-rpc";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+        let span = tracing::info_span!("onchain_client.w3c_rpc");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        let addresses = AgievmContractAddresses {
+            action_gate: EvmAddress([0x01; 20]),
+            safety_plane: EvmAddress([0x02; 20]),
+            aegis_policy_registry: EvmAddress([0x03; 20]),
+            wavs_sgx_tee_verifier: EvmAddress([0x04; 20]),
+            proof_scheme_router: EvmAddress([0x05; 20]),
+        };
+        let agievm = AgievmOnchainClient::new(format!("http://{agievm_addr}"), addresses)
+            .expect("cliente AGIEVM loopback válido");
+        let solana = SolanaMmrAnchorClient::new(
+            ARKHE_VERIFY_PROGRAM_ID,
+            Some(format!("http://{solana_addr}")),
+        )
+        .expect("cliente Solana loopback válido");
+
+        async {
+            let chain_id = agievm
+                .eth_chain_id()
+                .await
+                .expect("eth_chainId deve suceder");
+            assert_eq!(chain_id, 31337);
+            let sig = solana
+                .send_signed_transaction("AAAA")
+                .await
+                .expect("send_signed_transaction deve suceder");
+            assert_eq!(sig, "5MockSig1111111111111111111111");
+        }
+        .instrument(span)
+        .await;
+
+        let _ = agievm_srv.await;
+        let _ = solana_srv.await;
+
+        let agievm_headers = agievm_captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("requisição AGIEVM não recebida");
+        assert_w3c_traceparent(
+            &agievm_headers,
+            expected_trace_id,
+            expected_tracestate,
+            "AgievmOnchainClient::rpc_call",
+        );
+
+        let solana_headers = solana_captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("requisição Solana não recebida");
+        assert_w3c_traceparent(
+            &solana_headers,
+            expected_trace_id,
+            expected_tracestate,
+            "SolanaMmrAnchorClient::send_signed_transaction",
+        );
     }
 }

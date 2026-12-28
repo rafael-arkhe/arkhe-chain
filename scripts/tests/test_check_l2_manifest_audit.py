@@ -292,6 +292,49 @@ class L2ManifestSchemaAndAuditTests(unittest.TestCase):
         assert rep_ok.permutation_result is not None
         self.assertEqual(rep_ok.permutation_result.verdict, l2a.PermutationVerdict.OUT_OF_CLASS)
 
+    def test_l2_manifest_audit_accepts_tc0_ssm_linear_out_of_class_and_blocks_s5_claim(
+        self,
+    ) -> None:
+        honest_ssm = _make_manifest(
+            expressivity_class=l2a.ExpressivityClass.TC0_SSM_LINEAR.value,
+            claims_solves=False,
+            verdict=l2a.PermutationVerdict.OUT_OF_CLASS.value,
+            claimed_accuracy=0.0,
+            correct_cases=False,
+            negative_benchmarks=[
+                {
+                    "benchmark_id": "s5-permutation-composition-ssm-len2",
+                    "task_family": "permutation_composition_s5",
+                    "expected_failure_mode": (
+                        "TC0_SSM_LINEAR (SSM/Mamba linear) não resolve composição em S5 (NC1-completo)"
+                    ),
+                    "measured_accuracy": 0.0,
+                    "max_claimed_accuracy": 0.1,
+                    "verdict": l2a.NegativeBenchmarkVerdict.OUT_OF_CLASS.value,
+                }
+            ],
+        )
+        rep_ok = l2a.audit_l2_manifest_dict(honest_ssm, source="tc0-ssm-linear-honest.json")
+        self.assertTrue(rep_ok.passed, msg=rep_ok.violations)
+        assert rep_ok.permutation_result is not None
+        self.assertEqual(rep_ok.permutation_result.verdict, l2a.PermutationVerdict.OUT_OF_CLASS)
+
+        ssm_claim = _make_manifest(
+            expressivity_class=l2a.ExpressivityClass.TC0_SSM_LINEAR.value,
+            claims_solves=True,
+            verdict=l2a.PermutationVerdict.IN_CLASS.value,
+            correct_cases=True,
+        )
+        rep_bad = l2a.audit_l2_manifest_dict(ssm_claim, source="tc0-ssm-linear-claim.json")
+        self.assertFalse(rep_bad.passed)
+        self.assertTrue(
+            any(
+                v.code == l2a.ERR_TC0_PERMUTATION_CLAIM
+                and v.verdict == l2a.PermutationVerdict.OUT_OF_CLASS.value
+                for v in rep_bad.violations
+            )
+        )
+
     def test_rejects_nc1_failing_permutation_benchmark_with_out_of_class(self) -> None:
         failing_nc1 = _make_manifest(
             expressivity_class=l2a.ExpressivityClass.NC1.value,
@@ -320,6 +363,237 @@ class L2ManifestSchemaAndAuditTests(unittest.TestCase):
         self.assertIn(l2a.ERR_MUTABLE_ALIAS, codes)
         self.assertIn(l2a.ERR_NON_PASSIVE_REGISTRY, codes)
         self.assertIn(l2a.ERR_NEGATIVE_BENCHMARK_MISSING, codes)
+
+    def test_audit_file_rejects_duplicate_json_keys_fail_closed(self) -> None:
+        base_json = json.dumps(_make_manifest())
+        dup_expr_json = base_json.replace(
+            '"expressivity_class": "NC1"',
+            '"expressivity_class": "TC0", "expressivity_class": "NC1"',
+            1,
+        )
+        dup_claims_json = base_json.replace(
+            '"claims_solves": true',
+            '"claims_solves": false, "claims_solves": true',
+            1,
+        )
+        dup_nfc_json = (
+            '{"e\\u0301": 1, "\\u00e9": 2, "schema_version": "arkhe.l2.model-manifest.v1"}'
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            for name, raw_payload in (
+                ("dup-expr.json", dup_expr_json),
+                ("dup-claims.json", dup_claims_json),
+                ("dup-nfc.json", dup_nfc_json),
+            ):
+                manifest_path = Path(td) / name
+                manifest_path.write_text(raw_payload, encoding="utf-8")
+                rep = l2a.audit_l2_manifest_file(manifest_path, root=Path(td))
+                self.assertFalse(rep.passed, msg=f"{name} deveria falhar em modo fail-closed")
+                self.assertTrue(
+                    any(v.code == l2a.ERR_INVALID_JSON for v in rep.violations),
+                    msg=f"{name} deveria emitir {l2a.ERR_INVALID_JSON}, obtido {rep.violations}",
+                )
+
+            # Schema com chave duplicada também deve falhar fechado via validate_schema_contract
+            schema_root = Path(td) / "schema_root"
+            schema_file = schema_root / l2a.L2_MANIFEST_SCHEMA_REL
+            schema_file.parent.mkdir(parents=True, exist_ok=True)
+            schema_file.write_text(
+                '{"type": "object", "type": "object", "properties": {}, "required": []}',
+                encoding="utf-8",
+            )
+            schema_violations = l2a.validate_schema_contract(schema_root)
+            self.assertTrue(
+                any(v.code == l2a.ERR_SCHEMA_INVALID for v in schema_violations),
+                msg=f"Schema duplicado deveria emitir {l2a.ERR_SCHEMA_INVALID}, obtido {schema_violations}",
+            )
+
+    def test_audit_file_rejects_non_finite_json_constants(self) -> None:
+        base_json = json.dumps(_make_manifest())
+        payloads = (
+            (
+                "nan-claimed.json",
+                base_json.replace('"claimed_accuracy": 1.0', '"claimed_accuracy": NaN', 1),
+            ),
+            (
+                "inf-min-pass.json",
+                base_json.replace('"min_pass_accuracy": 0.95', '"min_pass_accuracy": Infinity', 1),
+            ),
+            (
+                "neg-inf-nested.json",
+                base_json.replace('"measured_accuracy": 0.0', '"measured_accuracy": -Infinity', 1),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            for name, raw_payload in payloads:
+                manifest_path = Path(td) / name
+                manifest_path.write_text(raw_payload, encoding="utf-8")
+                rep = l2a.audit_l2_manifest_file(manifest_path, root=Path(td))
+                self.assertFalse(rep.passed, msg=f"{name} deveria rejeitar constante não-finita")
+                self.assertTrue(
+                    any(v.code == l2a.ERR_INVALID_JSON for v in rep.violations),
+                    msg=f"{name} deveria emitir {l2a.ERR_INVALID_JSON}, obtido {rep.violations}",
+                )
+
+    def test_audit_dict_rejects_unknown_nested_keys_per_schema(self) -> None:
+        extra_perm = _make_manifest()
+        extra_perm["permutation_composition"]["unexpected_flag"] = True
+        rep_perm = l2a.audit_l2_manifest_dict(extra_perm, source="extra-perm.json")
+        self.assertFalse(rep_perm.passed)
+        self.assertTrue(
+            any(
+                v.code in {l2a.ERR_SCHEMA_VIOLATION, l2a.ERR_PERMUTATION_BENCHMARK_INVALID}
+                for v in rep_perm.violations
+            ),
+            msg=rep_perm.violations,
+        )
+
+        extra_case = _make_manifest()
+        extra_case["permutation_composition"]["cases"][0]["extra_case_field"] = "bypass"
+        rep_case = l2a.audit_l2_manifest_dict(extra_case, source="extra-case.json")
+        self.assertFalse(rep_case.passed)
+        self.assertTrue(
+            any(
+                v.code in {l2a.ERR_SCHEMA_VIOLATION, l2a.ERR_PERMUTATION_BENCHMARK_INVALID}
+                for v in rep_case.violations
+            ),
+            msg=rep_case.violations,
+        )
+
+        extra_neg = _make_manifest()
+        extra_neg["negative_benchmarks"][0]["extra_neg_field"] = 123
+        rep_neg = l2a.audit_l2_manifest_dict(extra_neg, source="extra-neg.json")
+        self.assertFalse(rep_neg.passed)
+        self.assertTrue(
+            any(
+                v.code in {l2a.ERR_SCHEMA_VIOLATION, l2a.ERR_NEGATIVE_BENCHMARK_INVALID}
+                for v in rep_neg.violations
+            ),
+            msg=rep_neg.violations,
+        )
+
+    def test_audit_dict_rejects_missing_or_empty_case_id(self) -> None:
+        missing_case_id = _make_manifest()
+        del missing_case_id["permutation_composition"]["cases"][0]["case_id"]
+        rep_missing = l2a.audit_l2_manifest_dict(missing_case_id, source="missing-case-id.json")
+        self.assertFalse(rep_missing.passed)
+        self.assertTrue(
+            any(
+                v.code in {l2a.ERR_SCHEMA_VIOLATION, l2a.ERR_PERMUTATION_BENCHMARK_INVALID}
+                for v in rep_missing.violations
+            ),
+            msg=rep_missing.violations,
+        )
+
+        for label, bad_case_id in (
+            ("empty-case-id.json", ""),
+            ("whitespace-case-id.json", "   "),
+            ("non-str-case-id.json", 42),
+        ):
+            bad_doc = _make_manifest()
+            bad_doc["permutation_composition"]["cases"][0]["case_id"] = bad_case_id
+            rep_bad = l2a.audit_l2_manifest_dict(bad_doc, source=label)
+            self.assertFalse(rep_bad.passed, msg=f"{label} deveria ser rejeitado")
+            self.assertTrue(
+                any(
+                    v.code in {l2a.ERR_SCHEMA_VIOLATION, l2a.ERR_PERMUTATION_BENCHMARK_INVALID}
+                    for v in rep_bad.violations
+                ),
+                msg=rep_bad.violations,
+            )
+
+    def test_audit_rejects_nc1_with_out_of_class_verdict(self) -> None:
+        nc1_out_of_class = _make_manifest(
+            expressivity_class=l2a.ExpressivityClass.NC1.value,
+            claims_solves=False,
+            verdict=l2a.PermutationVerdict.OUT_OF_CLASS.value,
+            claimed_accuracy=0.0,
+            correct_cases=False,
+        )
+        rep = l2a.audit_l2_manifest_dict(nc1_out_of_class, source="nc1-out-of-class.json")
+        self.assertFalse(rep.passed)
+        self.assertTrue(
+            any(
+                v.code == l2a.ERR_PERMUTATION_VERDICT_MISMATCH
+                and v.verdict == l2a.PermutationVerdict.OUT_OF_CLASS.value
+                for v in rep.violations
+            ),
+            msg=rep.violations,
+        )
+
+    def test_audit_rejects_hybrid_explicit_state_without_external_tools_or_memory(self) -> None:
+        hybrid_no_state = _make_manifest(
+            expressivity_class=l2a.ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+            uses_external_tools=False,
+            uses_external_memory=False,
+        )
+        rep = l2a.audit_l2_manifest_dict(hybrid_no_state, source="hybrid-no-state.json")
+        self.assertFalse(rep.passed)
+        self.assertTrue(
+            any(v.code == l2a.ERR_HYBRID_CLASS_REQUIRED for v in rep.violations),
+            msg=rep.violations,
+        )
+
+    def test_audit_rejects_negative_benchmark_with_perfect_accuracy(self) -> None:
+        perfect_neg_bench = _make_manifest(
+            negative_benchmarks=[
+                {
+                    "benchmark_id": "fake-negative-boundary",
+                    "task_family": "undecidable_verification",
+                    "expected_failure_mode": "sem falha empírica observada",
+                    "measured_accuracy": 1.0,
+                    "max_claimed_accuracy": 1.0,
+                    "verdict": l2a.NegativeBenchmarkVerdict.OUT_OF_CLASS.value,
+                }
+            ],
+        )
+        rep = l2a.audit_l2_manifest_dict(perfect_neg_bench, source="neg-perfect-acc.json")
+        self.assertFalse(rep.passed)
+        self.assertTrue(
+            any(v.code == l2a.ERR_NEGATIVE_BENCHMARK_INVALID for v in rep.violations),
+            msg=rep.violations,
+        )
+
+    def test_audit_rejects_duplicate_permutation_case_ids(self) -> None:
+        dup_cases_doc = _make_manifest()
+        dup_cases_doc["permutation_composition"]["cases"][1]["case_id"] = dup_cases_doc[
+            "permutation_composition"
+        ]["cases"][0]["case_id"]
+        rep = l2a.audit_l2_manifest_dict(dup_cases_doc, source="dup-case-id.json")
+        self.assertFalse(rep.passed)
+        self.assertTrue(
+            any(v.code == l2a.ERR_PERMUTATION_BENCHMARK_INVALID for v in rep.violations),
+            msg=rep.violations,
+        )
+
+    def test_audit_rejects_duplicate_negative_benchmark_ids(self) -> None:
+        dup_neg_doc = _make_manifest(
+            negative_benchmarks=[
+                {
+                    "benchmark_id": "dup-neg-bench-1",
+                    "task_family": "undecidable_verification",
+                    "expected_failure_mode": "fora da classe finita sem oráculo externo",
+                    "measured_accuracy": 0.0,
+                    "max_claimed_accuracy": 0.1,
+                    "verdict": l2a.NegativeBenchmarkVerdict.OUT_OF_CLASS.value,
+                },
+                {
+                    "benchmark_id": "dup-neg-bench-1",
+                    "task_family": "unbounded_depth_parity",
+                    "expected_failure_mode": "degradação em horizonte longo",
+                    "measured_accuracy": 0.5,
+                    "max_claimed_accuracy": 0.55,
+                    "verdict": l2a.NegativeBenchmarkVerdict.BOUNDED_FAILURE.value,
+                },
+            ],
+        )
+        rep = l2a.audit_l2_manifest_dict(dup_neg_doc, source="dup-neg-id.json")
+        self.assertFalse(rep.passed)
+        self.assertTrue(
+            any(v.code == l2a.ERR_NEGATIVE_BENCHMARK_INVALID for v in rep.violations),
+            msg=rep.violations,
+        )
 
 
 class L2ManifestAuditCiConsumerContractTests(unittest.TestCase):

@@ -10,13 +10,13 @@ import { check, sleep } from 'k6';
  * (código de saída `99` no k6).
  *
  * Variáveis de ambiente suportadas:
- * - TARGET_SERVICE: arkhe-ask | arkhe-runtime | solana-swap-gateway | arkhe-intra | arkhe-custody | arkhe_serving_gateway (padrão: arkhe-ask)
+ * - TARGET_SERVICE: arkhe-ask | arkhe-runtime | solana-swap-gateway | arkhe-intra | arkhe-custody | arkhe_serving_gateway | aaca-evidence-api (padrão: arkhe-ask)
  * - PROFILE: smoke | load | stress (padrão: smoke)
  * - BASE_URL: sobrescreve `default_base_url` do serviço selecionado
  * - AUTH_TOKEN: token Bearer obrigatório em perfis com `fail_on_missing_auth: true` (`load`/`stress`) ou com `REQUIRE_AUTH_ROUTES=1` para rotas `requires_auth: true` (opcional em `smoke`); também serve como fallback em rotas `auth_mode: "session_cookie"`
  * - SESSION_COOKIE: valor do cookie `arkhe_session` para rotas `auth_mode: "session_cookie"` (ex.: `arkhe-intra`); quando ausente, faz fallback para `AUTH_TOKEN`
  * - REQUIRE_AUTH_ROUTES: defina `1` para exigir rotas autenticadas também em `smoke`
- * - <BODY_ENV> / <BODY_ENV>_JSON (ex.: `CUSTODY_COMMIT_BODY_FILE` / `CUSTODY_COMMIT_BODY_FILE_JSON`): caminho de arquivo JSON lido via `open()` na fase `init` ou JSON inline com fixture assinada para rotas `requires_signed_body: true` (obrigatório em `load`/`stress` ou com `REQUIRE_AUTH_ROUTES=1`)
+ * - <BODY_ENV> / <BODY_ENV>_JSON (ex.: `CUSTODY_COMMIT_BODY_FILE`, `EVIDENCE_SUBMIT_BODY_FILE`): caminho de arquivo JSON lido via `open()` na fase `init` ou JSON inline com fixture assinada para rotas `requires_signed_body: true` (obrigatório em `load`/`stress` ou com `REQUIRE_AUTH_ROUTES=1`)
  */
 
 const rawBudgets = open('./slo-budgets.json');

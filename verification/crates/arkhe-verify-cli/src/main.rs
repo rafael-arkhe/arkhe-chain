@@ -1,5 +1,11 @@
+mod release_spdx;
+
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use release_spdx::{
+    bounded_release_read, run_sign_license_policy, run_sign_sbom, run_verify_spdx,
+    SigstoreVerifyOpts,
+};
 
 #[derive(Parser)]
 #[command(name = "arkhe-verify")]
@@ -507,9 +513,119 @@ fn store_entitlement(raw: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn license(command: LicenseCommand) -> anyhow::Result<()> {
+const MAX_LICENSE_ISSUER_URL_LEN: usize = 2048;
+const MAX_ACTIVATION_ERROR_BODY_BYTES: u64 = 4096;
+
+/// Valida a URL base do emissor de licença sob a política canônica anti-SSRF
+/// (HTTPS-only em produção, sem `userinfo`, sem IPs privados/loopback/IMDS e sem query/fragmento)
+/// e retorna o endpoint normalizado `/v1/activate`.
+fn validate_license_issuer_url_with_policy(
+    issuer: &str,
+    allow_loopback: bool,
+) -> anyhow::Result<String> {
+    let policy = if allow_loopback {
+        arkhe_core::egress::EgressUrlPolicy::HTTPS_OR_LOOPBACK_HTTP
+    } else {
+        arkhe_core::egress::EgressUrlPolicy::STRICT_HTTPS_NO_QUERY
+    };
+    let trimmed = issuer.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_LICENSE_ISSUER_URL_LEN {
+        anyhow::bail!(
+            "license issuer URL rejected: URL vazia ou excede limite de {MAX_LICENSE_ISSUER_URL_LEN} bytes"
+        );
+    }
+    if !policy.allow_query_and_fragment && trimmed.contains('#') {
+        anyhow::bail!("license issuer URL rejected: fragmento não permitido na URL base");
+    }
+    let base_uri = arkhe_core::egress::validate_ureq_endpoint(trimmed, allow_loopback)
+        .map_err(|err| anyhow::anyhow!("license issuer URL rejected: {err}"))?;
+    if !policy.allow_loopback_http
+        && !base_uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
+        anyhow::bail!("license issuer URL rejected: esquema HTTPS obrigatório");
+    }
+    if !policy.allow_query_and_fragment && base_uri.query().is_some() {
+        anyhow::bail!("license issuer URL rejected: query string não permitida na URL base");
+    }
+
+    let url = format!("{}/v1/activate", trimmed.trim_end_matches('/'));
+    if url.len() > MAX_LICENSE_ISSUER_URL_LEN {
+        anyhow::bail!(
+            "license issuer URL rejected: URL final excede limite de {MAX_LICENSE_ISSUER_URL_LEN} bytes"
+        );
+    }
+    arkhe_core::egress::validate_ureq_endpoint(&url, allow_loopback)
+        .map_err(|err| anyhow::anyhow!("license issuer URL rejected: {err}"))?;
+    Ok(url)
+}
+
+fn validate_license_issuer_url(issuer: &str) -> anyhow::Result<String> {
+    validate_license_issuer_url_with_policy(issuer, false)
+}
+
+fn activate_license_request_with_policy(
+    issuer: &str,
+    key: &str,
+    name: &str,
+    allow_loopback: bool,
+) -> anyhow::Result<Vec<u8>> {
     use arkhe_verify_core::entitlement::MAX_TOKEN;
     use std::io::Read;
+
+    let url = if allow_loopback {
+        validate_license_issuer_url_with_policy(issuer, true)?
+    } else {
+        validate_license_issuer_url(issuer)?
+    };
+    let body = serde_json::to_vec(&serde_json::json!({
+        "key": key.trim(),
+        "instance_name": name
+    }))?;
+    let agent_config = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .max_redirects(0)
+        .max_redirects_will_error(true)
+        .http_status_as_error(false)
+        .proxy(None)
+        .build();
+    let agent = arkhe_core::egress::build_hardened_ureq_agent(agent_config, allow_loopback);
+    let mut response = agent
+        .post(&url)
+        .header("content-type", "application/json")
+        .send(body.as_slice())
+        .map_err(|e| anyhow::Error::new(e).context("contact license issuer"))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        let err_body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_ACTIVATION_ERROR_BODY_BYTES)
+            .read_to_string()
+            .unwrap_or_default();
+        anyhow::bail!("activation refused ({status}): {err_body}");
+    }
+    let mut raw = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(MAX_TOKEN as u64 + 1)
+        .read_to_end(&mut raw)?;
+    Ok(raw)
+}
+
+fn activate_license_request(issuer: &str, key: &str, name: &str) -> anyhow::Result<Vec<u8>> {
+    activate_license_request_with_policy(issuer, key, name, false)
+}
+
+fn activate_license(issuer: &str, key: &str, name: &str) -> anyhow::Result<()> {
+    let raw = activate_license_request(issuer, key, name)?;
+    store_entitlement(&raw)
+}
+
+fn license(command: LicenseCommand) -> anyhow::Result<()> {
+    use arkhe_verify_core::entitlement::MAX_TOKEN;
     match command {
         LicenseCommand::Activate { key, issuer, name } => {
             let issuer = issuer
@@ -519,26 +635,7 @@ fn license(command: LicenseCommand) -> anyhow::Result<()> {
                 .or_else(|| std::env::var("COMPUTERNAME").ok())
                 .or_else(|| std::env::var("HOSTNAME").ok())
                 .unwrap_or_else(|| "arkhe-verify".into());
-            let body = serde_json::json!({ "key": key.trim(), "instance_name": name });
-            let url = format!("{}/v1/activate", issuer.trim_end_matches('/'));
-            let response = match ureq::post(&url)
-                .timeout(std::time::Duration::from_secs(30))
-                .set("content-type", "application/json")
-                .send_string(&body.to_string())
-            {
-                Ok(r) => r,
-                Err(ureq::Error::Status(code, r)) => anyhow::bail!(
-                    "activation refused ({code}): {}",
-                    r.into_string().unwrap_or_default()
-                ),
-                Err(e) => return Err(anyhow::Error::new(e).context("contact license issuer")),
-            };
-            let mut raw = Vec::new();
-            response
-                .into_reader()
-                .take(MAX_TOKEN as u64 + 1)
-                .read_to_end(&mut raw)?;
-            store_entitlement(&raw)?;
+            activate_license(&issuer, &key, &name)?;
         }
         LicenseCommand::Install { token_file } => {
             store_entitlement(&bounded_release_read(&token_file, MAX_TOKEN)?)?;
@@ -556,415 +653,6 @@ fn license(command: LicenseCommand) -> anyhow::Result<()> {
                 serde_json::to_string_pretty(&check_entitlement(&raw)?)?
             );
         }
-    }
-    Ok(())
-}
-
-fn bounded_release_read(path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .with_context(|| format!("open {path}"))?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    anyhow::ensure!(bytes.len() <= limit, "release input exceeds limit");
-    Ok(bytes)
-}
-fn load_signing_key(
-    signing_key_env: Option<&str>,
-    signing_key_file: Option<&str>,
-) -> anyhow::Result<ed25519_dalek::SigningKey> {
-    let hex_seed = match (signing_key_env, signing_key_file) {
-        (Some(var), None) => {
-            std::env::var(var).with_context(|| format!("environment variable {var} is not set"))?
-        }
-        (None, Some(path)) => {
-            let bytes = bounded_release_read(path, 1024)?;
-            String::from_utf8(bytes).context("signing key file is not valid UTF-8")?
-        }
-        (Some(_), Some(_)) => {
-            anyhow::bail!("specify only one of --signing-key-env or --signing-key-file")
-        }
-        (None, None) => {
-            anyhow::bail!("one of --signing-key-env or --signing-key-file is required")
-        }
-    };
-    let seed: [u8; 32] = hex::decode(hex_seed.trim())
-        .context("decode signing key hex")?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Ed25519 signing seed must be 32 bytes (64 hex chars)"))?;
-    Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
-}
-
-struct SigstoreVerifyOpts<'a> {
-    bundle_path: &'a str,
-    trusted_root_path: Option<&'a str>,
-    policy_path: Option<&'a str>,
-    cosign_verifier_path: Option<&'a str>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CliSigstorePolicyFile {
-    certificate_identity: String,
-    certificate_oidc_issuer: String,
-    trusted_root_sha256: String,
-    earliest_signing_time: i64,
-    latest_signing_time: i64,
-}
-
-fn verify_sbom_sigstore_oidc(
-    spdx_path: &str,
-    spdx_bytes: &[u8],
-    opts: SigstoreVerifyOpts<'_>,
-    gov_pin: Option<&arkhe_core::formal_proof::SigstoreOidcPolicy>,
-) -> anyhow::Result<serde_json::Value> {
-    let trusted_root_path = opts
-        .trusted_root_path
-        .context("--trusted-root is required when --sigstore-bundle is set")?;
-    let policy_path = opts
-        .policy_path
-        .context("--sigstore-policy is required when --sigstore-bundle is set")?;
-
-    let root_bytes = bounded_release_read(trusted_root_path, 1024 * 1024)?;
-    let root_sha256 = hex::encode(arkhe_verify_core::hash::sha256(&root_bytes));
-
-    let policy_bytes = bounded_release_read(policy_path, 16 * 1024)?;
-    let sig_policy: CliSigstorePolicyFile = serde_json::from_slice(&policy_bytes)
-        .with_context(|| format!("parse Sigstore OIDC policy {policy_path}"))?;
-    anyhow::ensure!(
-        !sig_policy.certificate_identity.trim().is_empty()
-            && !sig_policy.certificate_oidc_issuer.trim().is_empty(),
-        "Sigstore policy must pin non-empty certificateIdentity and certificateOidcIssuer"
-    );
-    anyhow::ensure!(
-        sig_policy.earliest_signing_time >= 0
-            && sig_policy.latest_signing_time >= sig_policy.earliest_signing_time,
-        "Sigstore policy has invalid signing time bounds"
-    );
-    anyhow::ensure!(
-        sig_policy.trusted_root_sha256 == root_sha256,
-        "trusted_root.json SHA-256 ({root_sha256}) does not match policy trustedRootSha256 ({})",
-        sig_policy.trusted_root_sha256
-    );
-
-    if let Some(pin) = gov_pin {
-        anyhow::ensure!(
-            sig_policy.certificate_identity == pin.certificate_identity,
-            "Sigstore policy certificateIdentity does not match governance-pinned identity"
-        );
-        anyhow::ensure!(
-            sig_policy.certificate_oidc_issuer == pin.certificate_oidc_issuer,
-            "Sigstore policy certificateOidcIssuer does not match governance-pinned issuer"
-        );
-        anyhow::ensure!(
-            sig_policy.trusted_root_sha256 == pin.trusted_root_sha256,
-            "Sigstore policy trustedRootSha256 does not match governance-pinned trusted root digest"
-        );
-    }
-
-    let verifier_script = opts
-        .cosign_verifier_path
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("ARKHE_COSIGN_VERIFIER").map(std::path::PathBuf::from))
-        .unwrap_or_else(|| std::path::PathBuf::from("integrations/cosign/cli.mjs"));
-    anyhow::ensure!(
-        verifier_script.is_file(),
-        "Sigstore offline verifier script not found at {}; pass --cosign-verifier or set ARKHE_COSIGN_VERIFIER",
-        verifier_script.display()
-    );
-
-    let output = std::process::Command::new("node")
-        .arg(&verifier_script)
-        .arg("verify-blob")
-        .arg(spdx_path)
-        .arg("--bundle")
-        .arg(opts.bundle_path)
-        .arg("--trusted-root")
-        .arg(trusted_root_path)
-        .arg("--policy")
-        .arg(policy_path)
-        .output()
-        .with_context(|| {
-            format!(
-                "invoke offline Sigstore verifier via node {}",
-                verifier_script.display()
-            )
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "offline Sigstore OIDC verification failed (exit {:?}): {}",
-            output.status.code(),
-            stderr.trim()
-        );
-    }
-
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .context("parse JSON report from integrations/cosign/cli.mjs")?;
-    let expected_spdx_sha256 = hex::encode(arkhe_verify_core::hash::sha256(spdx_bytes));
-    anyhow::ensure!(
-        report.get("valid").and_then(serde_json::Value::as_bool) == Some(true),
-        "Sigstore verifier did not return valid=true"
-    );
-    anyhow::ensure!(
-        report
-            .get("artifact_sha256")
-            .and_then(serde_json::Value::as_str)
-            == Some(expected_spdx_sha256.as_str()),
-        "Sigstore verifier report artifact_sha256 does not match SPDX file digest"
-    );
-    anyhow::ensure!(
-        report
-            .get("certificate_identity")
-            .and_then(serde_json::Value::as_str)
-            == Some(sig_policy.certificate_identity.as_str()),
-        "Sigstore verifier certificate_identity mismatch"
-    );
-    anyhow::ensure!(
-        report
-            .get("certificate_oidc_issuer")
-            .and_then(serde_json::Value::as_str)
-            == Some(sig_policy.certificate_oidc_issuer.as_str()),
-        "Sigstore verifier certificate_oidc_issuer mismatch"
-    );
-    Ok(report)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_verify_spdx(
-    policy_bundle_path: &str,
-    trust_store_path: &str,
-    spdx_path: Option<&str>,
-    artifact_path: Option<&str>,
-    signatures_path: Option<&str>,
-    sigstore_opts: Option<SigstoreVerifyOpts<'_>>,
-    min_version: u64,
-    now: Option<i64>,
-    verify_bundle_only: bool,
-    allow_unsigned_sbom: bool,
-) -> anyhow::Result<serde_json::Value> {
-    use arkhe_core::formal_proof::{LicenseInput, SbomIssuerSignature};
-    use arkhe_governance::{
-        license_policy::{load_trust_store_from_json, load_verified_license_policy},
-        policy_bundle::SignedPolicyBundle,
-    };
-    use arkhe_verify_core::license::{
-        evaluate, evaluate_spdx_document, CHECKER, MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES,
-    };
-
-    let now_ts = match now {
-        Some(ts) => ts,
-        None => i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs(),
-        )
-        .context("system clock overflow")?,
-    };
-    let bundle_bytes = bounded_release_read(policy_bundle_path, 512 * 1024)?;
-    let bundle: SignedPolicyBundle = serde_json::from_slice(&bundle_bytes)
-        .with_context(|| format!("parse policy bundle {policy_bundle_path}"))?;
-    let trust_bytes = bounded_release_read(trust_store_path, 65_536)?;
-    let trust_json =
-        std::str::from_utf8(&trust_bytes).context("trust store file is not valid UTF-8")?;
-    let trust_store = load_trust_store_from_json(trust_json).map_err(anyhow::Error::new)?;
-    let (binding, policy) =
-        load_verified_license_policy(&bundle, &trust_store, min_version, now_ts)
-            .map_err(anyhow::Error::new)?;
-
-    if verify_bundle_only {
-        return Ok(serde_json::json!({
-            "status": "bundle_verified",
-            "checker": CHECKER,
-            "policy_id": binding.policy_id,
-            "policy_version": binding.version,
-            "policy_digest": hex::encode(binding.policy_digest.0),
-            "require_zk": policy.require_zk,
-            "require_tee": policy.require_tee,
-            "trusted_sbom_issuer_count": policy.trusted_sbom_issuers.len(),
-            "sbom_issuer_threshold": policy.sbom_issuer_threshold,
-            "has_sigstore_oidc_policy": policy.sigstore_oidc_policy.is_some(),
-        }));
-    }
-
-    let spdx_path = spdx_path.context("--spdx is required unless --verify-bundle-only is set")?;
-    let artifact_path =
-        artifact_path.context("--artifact is required unless --verify-bundle-only is set")?;
-
-    let spdx_bytes = bounded_release_read(spdx_path, MAX_SBOM_BYTES)?;
-    let spdx_json =
-        String::from_utf8(spdx_bytes.clone()).context("SPDX SBOM is not valid UTF-8")?;
-    let artifact = bounded_release_read(artifact_path, MAX_ARTIFACT_BYTES)?;
-
-    let sbom_signatures: Vec<SbomIssuerSignature> = match signatures_path {
-        Some(path) => {
-            let sig_bytes = bounded_release_read(path, 65_536)?;
-            serde_json::from_slice(&sig_bytes)
-                .with_context(|| format!("parse SBOM signatures {path}"))?
-        }
-        None => Vec::new(),
-    };
-
-    let input = LicenseInput {
-        spdx_json,
-        artifact,
-        sbom_signatures,
-    };
-
-    let (output, origin_mode, sigstore_report) = if let Some(opts) = sigstore_opts {
-        let report = verify_sbom_sigstore_oidc(
-            spdx_path,
-            &spdx_bytes,
-            opts,
-            policy.sigstore_oidc_policy.as_ref(),
-        )?;
-        let out =
-            evaluate_spdx_document(&input, &policy.obligations, &policy.permitted_obligations)
-                .map_err(anyhow::Error::msg)?;
-        (out, "sigstore-oidc", Some(report))
-    } else if allow_unsigned_sbom && input.sbom_signatures.is_empty() {
-        let out =
-            evaluate_spdx_document(&input, &policy.obligations, &policy.permitted_obligations)
-                .map_err(anyhow::Error::msg)?;
-        (out, "unsigned-bypass", None)
-    } else {
-        let out = evaluate(&input, &policy).map_err(anyhow::Error::msg)?;
-        (out, "ed25519-issuer", None)
-    };
-
-    let mut result = serde_json::json!({
-        "status": "verified",
-        "checker": CHECKER,
-        "sbom_origin_verification": origin_mode,
-        "policy_id": binding.policy_id,
-        "policy_version": binding.version,
-        "policy_digest": hex::encode(binding.policy_digest.0),
-        "compatible": output.compatible,
-        "sbom_digest": hex::encode(output.sbom_digest.0),
-        "artifact_digest": hex::encode(output.artifact_digest.0),
-    });
-    if let Some(report) = sigstore_report {
-        result["sigstore"] = report;
-    }
-    Ok(result)
-}
-
-fn run_sign_sbom(
-    spdx_path: &str,
-    artifact_path: &str,
-    key_id: &str,
-    signing_key_env: Option<&str>,
-    signing_key_file: Option<&str>,
-    out_path: Option<&str>,
-) -> anyhow::Result<()> {
-    use arkhe_core::formal_proof::{LicenseInput, SbomIssuerSignature};
-    use arkhe_verify_core::license::{MAX_ARTIFACT_BYTES, MAX_SBOM_BYTES};
-    use ed25519_dalek::Signer;
-
-    anyhow::ensure!(!key_id.trim().is_empty(), "--key-id must not be empty");
-    let signing_key = load_signing_key(signing_key_env, signing_key_file)?;
-    let spdx_bytes = bounded_release_read(spdx_path, MAX_SBOM_BYTES)?;
-    let spdx_json = String::from_utf8(spdx_bytes).context("SPDX SBOM is not valid UTF-8")?;
-    let artifact = bounded_release_read(artifact_path, MAX_ARTIFACT_BYTES)?;
-    let input = LicenseInput {
-        spdx_json,
-        artifact,
-        sbom_signatures: vec![],
-    };
-    let sig = signing_key.sign(&input.sbom_origin_message());
-    let signatures = vec![SbomIssuerSignature {
-        key_id: key_id.to_string(),
-        signature_hex: hex::encode(sig.to_bytes()),
-    }];
-    let rendered = serde_json::to_string_pretty(&signatures)?;
-    if let Some(path) = out_path {
-        if let Some(parent) = std::path::Path::new(path).parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(path, format!("{rendered}\n")).with_context(|| format!("write {path}"))?;
-    } else {
-        println!("{rendered}");
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_sign_license_policy(
-    key_id: &str,
-    issuer: &str,
-    sbom_issuer_key_id: &str,
-    sbom_issuer_pubkey_hex: &str,
-    version: u64,
-    min_version: u64,
-    issued_at: i64,
-    expires_at: i64,
-    signing_key_env: Option<&str>,
-    signing_key_file: Option<&str>,
-    out_bundle: &str,
-    out_trust_store: Option<&str>,
-) -> anyhow::Result<()> {
-    use arkhe_core::formal_proof::LicensePolicy;
-    use arkhe_governance::license_policy::{adopted_obligation_table, sign_license_policy_bundle};
-    use std::collections::BTreeMap;
-
-    let gov_key = load_signing_key(signing_key_env, signing_key_file)?;
-    let sbom_pubkey: [u8; 32] = hex::decode(sbom_issuer_pubkey_hex.trim())
-        .context("decode --sbom-issuer-pubkey-hex")?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("--sbom-issuer-pubkey-hex must be 32 bytes"))?;
-    let (obligations, permitted_obligations) = adopted_obligation_table();
-    let policy = LicensePolicy {
-        version: 1,
-        obligations,
-        permitted_obligations,
-        require_zk: false,
-        zk_config: None,
-        require_tee: false,
-        tee_config: None,
-        trusted_sbom_issuers: BTreeMap::from([(sbom_issuer_key_id.to_string(), sbom_pubkey)]),
-        sbom_issuer_threshold: 1,
-        sigstore_oidc_policy: None,
-    };
-    let bundle = sign_license_policy_bundle(
-        &policy,
-        version,
-        min_version,
-        issuer,
-        key_id,
-        issued_at,
-        expires_at,
-        &gov_key,
-    )
-    .map_err(|err| anyhow::anyhow!("{err}"))?;
-    if let Some(parent) = std::path::Path::new(out_bundle).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    std::fs::write(
-        out_bundle,
-        format!("{}\n", serde_json::to_string_pretty(&bundle)?),
-    )
-    .with_context(|| format!("write {out_bundle}"))?;
-
-    if let Some(ts_path) = out_trust_store {
-        let ts = serde_json::json!({
-            key_id: hex::encode(gov_key.verifying_key().to_bytes()),
-        });
-        if let Some(parent) = std::path::Path::new(ts_path).parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(
-            ts_path,
-            format!("{}\n", serde_json::to_string_pretty(&ts)?),
-        )
-        .with_context(|| format!("write {ts_path}"))?;
     }
     Ok(())
 }
@@ -1573,7 +1261,10 @@ mod tests {
 
         let rvf_report =
             run_verify_rvf(rvf_path.to_str().unwrap(), None, false, true, true).unwrap();
-        assert_eq!(rvf_report["experiment_id"], serde_json::json!("exp-f1-cli-001"));
+        assert_eq!(
+            rvf_report["experiment_id"],
+            serde_json::json!("exp-f1-cli-001")
+        );
         assert_eq!(rvf_report["mmr_receipts_verified"], serde_json::json!(1));
         assert_eq!(rvf_report["wasm_embedded"], serde_json::json!(true));
 
@@ -1586,5 +1277,149 @@ mod tests {
         assert!(run_verify_rvf(bad_rvf_path.to_str().unwrap(), None, false, true, true).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn license_activate_rejects_http_imds_userinfo_and_redirects() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let secret_key = "arkhe-secret-license-key-do-not-leak-9f8e7d";
+
+        assert_eq!(
+            validate_license_issuer_url("https://license.arkhe.os/").unwrap(),
+            "https://license.arkhe.os/v1/activate"
+        );
+        assert_eq!(
+            validate_license_issuer_url("https://license.arkhe.os/api").unwrap(),
+            "https://license.arkhe.os/api/v1/activate"
+        );
+
+        // 1. Rejeição fail-closed de HTTP em texto claro, IMDS IPv4/IPv6, RFC1918, userinfo, query/fragmento e loopback em produção.
+        for forbidden_issuer in [
+            "http://issuer.example",
+            "http://license.arkhe.os",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254",
+            "https://[fd00:ec2::254]",
+            "https://metadata.google.internal",
+            "https://10.0.0.1",
+            "https://127.0.0.1",
+            "http://127.0.0.1:8080",
+            "https://localhost:8443",
+            "https://user:pass@issuer.example",
+            "https://license.arkhe.os?redirect=1",
+            "https://license.arkhe.os#frag",
+        ] {
+            let url_err = validate_license_issuer_url(forbidden_issuer).expect_err(&format!(
+                "validate_license_issuer_url deve rejeitar {forbidden_issuer}"
+            ));
+            assert!(
+                !url_err.to_string().contains(secret_key),
+                "erro de validação não deve vazar a chave"
+            );
+
+            let req_err = activate_license_request(forbidden_issuer, secret_key, "test-node")
+                .expect_err(&format!(
+                    "activate_license_request deve rejeitar {forbidden_issuer}"
+                ));
+            let msg = req_err.to_string();
+            assert!(
+                msg.contains("license issuer URL rejected"),
+                "rejeição deve vir da política de egresso para {forbidden_issuer}, obtido: {msg}"
+            );
+            assert!(
+                !msg.contains(secret_key),
+                "mensagem de erro não deve vazar a chave para {forbidden_issuer}"
+            );
+
+            let cmd_err = license(LicenseCommand::Activate {
+                key: secret_key.to_string(),
+                issuer: Some(forbidden_issuer.to_string()),
+                name: Some("test-node".to_string()),
+            })
+            .expect_err(&format!(
+                "license(Activate) deve rejeitar {forbidden_issuer} antes da rede"
+            ));
+            assert!(
+                cmd_err.to_string().contains("license issuer URL rejected"),
+                "license(Activate) deve rejeitar {forbidden_issuer} via política de egresso, obtido: {cmd_err:#}"
+            );
+        }
+
+        // 2. Rejeição fail-closed de redirecionamentos HTTP 302/307/308 sem seguir Location nem vazar `key`.
+        for status_line in [
+            "302 Found",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            let sink_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            sink_listener.set_nonblocking(true).unwrap();
+            let sink_addr = sink_listener.local_addr().unwrap();
+            let sink_hit = Arc::new(AtomicBool::new(false));
+            let sink_done = Arc::new(AtomicBool::new(false));
+            let sink_hit_bg = Arc::clone(&sink_hit);
+            let sink_done_bg = Arc::clone(&sink_done);
+
+            let sink_thread = std::thread::spawn(move || {
+                while !sink_done_bg.load(Ordering::SeqCst) {
+                    match sink_listener.accept() {
+                        Ok((mut stream, _)) => {
+                            sink_hit_bg.store(true, Ordering::SeqCst);
+                            let mut buf = [0u8; 1024];
+                            let _ = stream.read(&mut buf);
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nstolen",
+                            );
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let redirect_addr = redirect_listener.local_addr().unwrap();
+            let redirect_response = format!(
+                "HTTP/1.1 {status_line}\r\nLocation: http://{sink_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+
+            let redirect_thread = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = redirect_listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(redirect_response.as_bytes());
+                }
+            });
+
+            let issuer = format!("http://{redirect_addr}");
+            let result =
+                activate_license_request_with_policy(&issuer, secret_key, "test-node", true);
+
+            let _ = redirect_thread.join();
+            sink_done.store(true, Ordering::SeqCst);
+            let _ = sink_thread.join();
+
+            let err = result.expect_err(&format!(
+                "activate_license_request deve rejeitar redirecionamento {status_line}"
+            ));
+            assert!(
+                !sink_hit.load(Ordering::SeqCst),
+                "cliente HTTP não deve seguir {status_line} nem enviar `key` ao destino de Location"
+            );
+            assert!(
+                !err.to_string().contains(secret_key),
+                "erro de redirecionamento {status_line} não deve vazar `key`"
+            );
+        }
     }
 }

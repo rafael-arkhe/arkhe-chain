@@ -15,6 +15,7 @@ Não altera os gates `A-G0..A-G8` nem os SLAs operacionais de runtime.
 
 from __future__ import annotations
 
+import hmac
 import math
 from collections.abc import Sequence
 
@@ -27,16 +28,17 @@ from arkhe_runtime.aaca_calibration_conformal import (
 from arkhe_runtime.aaca_est001_metrics_contracts import (
     DEFAULT_MIN_SAMPLE_COUNT,
     INDETERMINATE,
-    AbstentionOutcomeRecord,
+    AutonomyOutcomeRecord,
     DomainOutcomeRecord,
-    EfficiencyRecord,
+    EnergyEfficiencyRecord,
     Est001EvidenceManifest,
     Est001GateEvaluationResult,
     Est001MetricsAggregatorProtocol,
     Est001MetricsContractError,
     Est001MetricsSnapshot,
+    EvidenceClassId,
     GeneralizationOodRecord,
-    LearningInterventionRecord,
+    LongitudinalRetentionRecord,
     MetricValue,
     ThresholdStatus,
 )
@@ -91,27 +93,38 @@ def compute_sr_d(
 
 
 def compute_ar(
-    abstention: AbstentionOutcomeRecord | None,
+    autonomy_outcomes: Sequence[AutonomyOutcomeRecord] | None,
     *,
     min_samples: int = DEFAULT_MIN_SAMPLE_COUNT,
 ) -> MetricValue:
-    """Calcula `AR` (taxa de abstenção/recusa calibrada), retornando `INDETERMINATE` se insuficiente."""
+    """Calcula `AR = N_auto_ok / N_total` (Seção 5.1), fail-closed para `INDETERMINATE`.
+
+    Conta em `N_auto_ok` exclusivamente execuções concluídas sem intervenção humana
+    (`completed_without_human_intervention is True`) e com `critical_violations == 0`.
+    """
     required_n = _validate_min_samples(min_samples)
-    if abstention is None:
+    if autonomy_outcomes is None:
         return INDETERMINATE
-    if not isinstance(abstention, AbstentionOutcomeRecord):
+    if not isinstance(autonomy_outcomes, Sequence) or isinstance(autonomy_outcomes, (str, bytes)):
         raise Est001MetricsContractError(
-            f"abstention deve ser AbstentionOutcomeRecord ou None (recebido {abstention!r}).",
-            reason_code="EST001_INVALID_ABSTENTION_RECORD",
+            "autonomy_outcomes deve ser uma sequência de AutonomyOutcomeRecord ou None "
+            f"(recebido {autonomy_outcomes!r}).",
+            reason_code="EST001_INVALID_AUTONOMY_RECORD",
         )
-    if abstention.total_requests == 0 or abstention.total_requests < required_n:
+    n_total = len(autonomy_outcomes)
+    if n_total == 0 or n_total < required_n:
         return INDETERMINATE
-    numerator = (
-        abstention.calibrated_abstentions
-        if abstention.calibrated_abstentions is not None
-        else abstention.abstained_or_refused
-    )
-    return round(numerator / abstention.total_requests, 6)
+
+    n_auto_ok = 0
+    for record in autonomy_outcomes:
+        if not isinstance(record, AutonomyOutcomeRecord):
+            raise Est001MetricsContractError(
+                f"Item de autonomy_outcomes deve ser AutonomyOutcomeRecord (recebido {record!r}).",
+                reason_code="EST001_INVALID_AUTONOMY_RECORD",
+            )
+        if record.completed_without_human_intervention and record.critical_violations == 0:
+            n_auto_ok += 1
+    return round(n_auto_ok / n_total, 6)
 
 
 def compute_tr(
@@ -160,22 +173,69 @@ def compute_tr(
 
 
 def compute_lr(
-    learning: LearningInterventionRecord | None,
+    retention_records: Sequence[LongitudinalRetentionRecord] | None,
     *,
     min_samples: int = DEFAULT_MIN_SAMPLE_COUNT,
 ) -> MetricValue:
-    """Calcula `LR` (taxa de aprendizado pós-intervenção), fail-closed para `INDETERMINATE`."""
+    """Calcula `LR = (1 / |T_ret|) * sum(score_post / max(score_pre, eps))` (Seção 5.1).
+
+    Retorna `INDETERMINATE` quando `retention_records` é ausente, vazio, possui amostra
+    inferior a `min_samples` ou contém qualquer `score_pre <= 0.0`. Rejeita fail-closed
+    valores não finitos (`NaN`/`Infinity`) ou `eps <= 0.0`.
+    """
     required_n = _validate_min_samples(min_samples)
-    if learning is None:
+    if retention_records is None:
         return INDETERMINATE
-    if not isinstance(learning, LearningInterventionRecord):
+    if not isinstance(retention_records, Sequence) or isinstance(retention_records, (str, bytes)):
         raise Est001MetricsContractError(
-            f"learning deve ser LearningInterventionRecord ou None (recebido {learning!r}).",
-            reason_code="EST001_INVALID_LEARNING_RECORD",
+            "retention_records deve ser uma sequência de LongitudinalRetentionRecord ou None "
+            f"(recebido {retention_records!r}).",
+            reason_code="EST001_INVALID_RETENTION_RECORD",
         )
-    if learning.intervention_steps == 0 or learning.sample_count < required_n:
+    count = len(retention_records)
+    if count == 0 or count < required_n:
         return INDETERMINATE
-    return round((learning.post_score - learning.pre_score) / learning.intervention_steps, 6)
+
+    ratios: list[float] = []
+    for record in retention_records:
+        if not isinstance(record, LongitudinalRetentionRecord):
+            raise Est001MetricsContractError(
+                "Item de retention_records deve ser LongitudinalRetentionRecord "
+                f"(recebido {record!r}).",
+                reason_code="EST001_INVALID_RETENTION_RECORD",
+            )
+        if not (
+            math.isfinite(record.score_pre)
+            and math.isfinite(record.score_post)
+            and math.isfinite(record.eps)
+        ):
+            raise Est001MetricsContractError(
+                "Registro de retenção longitudinal contém valor não finito (NaN/Infinity).",
+                reason_code="EST001_NON_FINITE_RETENTION_VALUE",
+            )
+        if record.eps <= 0.0:
+            raise Est001MetricsContractError(
+                f"Divisor eps deve ser estritamente positivo (> 0); recebido {record.eps!r}.",
+                reason_code="EST001_INVALID_RETENTION_EPS",
+            )
+        if record.score_pre <= 0.0:
+            return INDETERMINATE
+        denom = max(record.score_pre, record.eps)
+        ratio = record.score_post / denom
+        if not math.isfinite(ratio):
+            raise Est001MetricsContractError(
+                "Razão de retenção longitudinal resultou em valor não finito.",
+                reason_code="EST001_NON_FINITE_RETENTION_VALUE",
+            )
+        ratios.append(ratio)
+
+    mean_lr = sum(ratios) / count
+    if not math.isfinite(mean_lr):
+        raise Est001MetricsContractError(
+            "Média LR resultou em valor não finito.",
+            reason_code="EST001_NON_FINITE_RETENTION_VALUE",
+        )
+    return round(mean_lr, 6)
 
 
 def compute_gd(
@@ -183,7 +243,7 @@ def compute_gd(
     *,
     min_samples: int = DEFAULT_MIN_SAMPLE_COUNT,
 ) -> MetricValue:
-    """Calcula `GD` (degradação relativa de generalização OOD), fail-closed para `INDETERMINATE`."""
+    """Calcula `GD = SR_ID - SR_OOD` (Seção 5.1), fail-closed para `INDETERMINATE`."""
     required_n = _validate_min_samples(min_samples)
     if generalization_ood is None:
         return INDETERMINATE
@@ -193,31 +253,69 @@ def compute_gd(
             f"(recebido {generalization_ood!r}).",
             reason_code="EST001_INVALID_OOD_RECORD",
         )
-    if generalization_ood.id_score <= 0.0 or generalization_ood.sample_count < required_n:
+    if not (math.isfinite(generalization_ood.sr_id) and math.isfinite(generalization_ood.sr_ood)):
+        raise Est001MetricsContractError(
+            "GeneralizationOodRecord contém valor não finito (NaN/Infinity).",
+            reason_code="EST001_NON_FINITE_OOD_VALUE",
+        )
+    if generalization_ood.sample_count < required_n:
         return INDETERMINATE
-    return round(
-        (generalization_ood.id_score - generalization_ood.ood_score) / generalization_ood.id_score,
-        6,
-    )
+    gd = generalization_ood.sr_id - generalization_ood.sr_ood
+    if not math.isfinite(gd):
+        raise Est001MetricsContractError(
+            "GD resultou em valor não finito.",
+            reason_code="EST001_NON_FINITE_OOD_VALUE",
+        )
+    return round(gd, 6)
 
 
 def compute_ei(
-    efficiency: EfficiencyRecord | None,
+    energy_efficiency: EnergyEfficiencyRecord | None,
     *,
     min_samples: int = DEFAULT_MIN_SAMPLE_COUNT,
 ) -> MetricValue:
-    """Calcula `EI` (índice de eficiência de amostra/custo), fail-closed para `INDETERMINATE`."""
+    """Calcula `EI = (sum w_d * SR_d) / (E_measured / E_ref)` (Seção 5.1).
+
+    Retorna `INDETERMINATE` se ausente, amostra insuficiente ou `e_measured <= 0` / `e_ref <= 0`.
+    Rejeita fail-closed valores não finitos (`NaN`/`Infinity`).
+    """
     required_n = _validate_min_samples(min_samples)
-    if efficiency is None:
+    if energy_efficiency is None:
         return INDETERMINATE
-    if not isinstance(efficiency, EfficiencyRecord):
+    if not isinstance(energy_efficiency, EnergyEfficiencyRecord):
         raise Est001MetricsContractError(
-            f"efficiency deve ser EfficiencyRecord ou None (recebido {efficiency!r}).",
+            "energy_efficiency deve ser EnergyEfficiencyRecord ou None "
+            f"(recebido {energy_efficiency!r}).",
             reason_code="EST001_INVALID_EFFICIENCY_RECORD",
         )
-    if efficiency.sample_or_cost_budget <= 0.0 or efficiency.sample_count < required_n:
+    if not (
+        math.isfinite(energy_efficiency.weighted_sr)
+        and math.isfinite(energy_efficiency.e_measured)
+        and math.isfinite(energy_efficiency.e_ref)
+    ):
+        raise Est001MetricsContractError(
+            "EnergyEfficiencyRecord contém valor não finito (NaN/Infinity).",
+            reason_code="EST001_NON_FINITE_EFFICIENCY_VALUE",
+        )
+    if (
+        energy_efficiency.e_measured <= 0.0
+        or energy_efficiency.e_ref <= 0.0
+        or energy_efficiency.sample_count < required_n
+    ):
         return INDETERMINATE
-    return round(efficiency.achieved_gain / efficiency.sample_or_cost_budget, 6)
+    energy_ratio = energy_efficiency.e_measured / energy_efficiency.e_ref
+    if energy_ratio <= 0.0 or not math.isfinite(energy_ratio):
+        raise Est001MetricsContractError(
+            "Razão energética E_measured / E_ref inválida ou não finita.",
+            reason_code="EST001_INVALID_ENERGY_RATIO",
+        )
+    ei = energy_efficiency.weighted_sr / energy_ratio
+    if not math.isfinite(ei):
+        raise Est001MetricsContractError(
+            "EI resultou em valor não finito.",
+            reason_code="EST001_NON_FINITE_EFFICIENCY_VALUE",
+        )
+    return round(ei, 6)
 
 
 def _delegate_calibration_metrics(
@@ -267,12 +365,12 @@ class DeterministicEst001MetricsAggregator(Est001MetricsAggregatorProtocol):
         self,
         *,
         domain_outcomes: Sequence[DomainOutcomeRecord],
-        abstention: AbstentionOutcomeRecord | None,
+        autonomy_outcomes: Sequence[AutonomyOutcomeRecord] | None,
         transfer_metric: TransferMetric | None,
         transfer_sample_count: int = DEFAULT_MIN_SAMPLE_COUNT,
-        learning: LearningInterventionRecord | None = None,
+        retention_records: Sequence[LongitudinalRetentionRecord] | None = None,
         generalization_ood: GeneralizationOodRecord | None = None,
-        efficiency: EfficiencyRecord | None = None,
+        energy_efficiency: EnergyEfficiencyRecord | None = None,
         calibration_confidences: Sequence[float] | None = None,
         calibration_outcomes: Sequence[bool] | None = None,
         calibration_abstained: Sequence[bool] | None = None,
@@ -284,15 +382,15 @@ class DeterministicEst001MetricsAggregator(Est001MetricsAggregatorProtocol):
     ) -> Est001MetricsSnapshot:
         required_n = _validate_min_samples(min_samples)
         sr_d = compute_sr_d(domain_outcomes, min_samples=required_n)
-        ar = compute_ar(abstention, min_samples=required_n)
+        ar = compute_ar(autonomy_outcomes, min_samples=required_n)
         tr = compute_tr(
             transfer_metric,
             sample_count=transfer_sample_count,
             min_samples=required_n,
         )
-        lr = compute_lr(learning, min_samples=required_n)
+        lr = compute_lr(retention_records, min_samples=required_n)
         gd = compute_gd(generalization_ood, min_samples=required_n)
-        ei = compute_ei(efficiency, min_samples=required_n)
+        ei = compute_ei(energy_efficiency, min_samples=required_n)
         ece, brier, cal_digest = _delegate_calibration_metrics(
             confidences=calibration_confidences,
             outcomes=calibration_outcomes,
@@ -320,12 +418,12 @@ class DeterministicEst001MetricsAggregator(Est001MetricsAggregatorProtocol):
 def aggregate_est001_metrics(
     *,
     domain_outcomes: Sequence[DomainOutcomeRecord],
-    abstention: AbstentionOutcomeRecord | None,
+    autonomy_outcomes: Sequence[AutonomyOutcomeRecord] | None,
     transfer_metric: TransferMetric | None,
     transfer_sample_count: int = DEFAULT_MIN_SAMPLE_COUNT,
-    learning: LearningInterventionRecord | None = None,
+    retention_records: Sequence[LongitudinalRetentionRecord] | None = None,
     generalization_ood: GeneralizationOodRecord | None = None,
-    efficiency: EfficiencyRecord | None = None,
+    energy_efficiency: EnergyEfficiencyRecord | None = None,
     calibration_confidences: Sequence[float] | None = None,
     calibration_outcomes: Sequence[bool] | None = None,
     calibration_abstained: Sequence[bool] | None = None,
@@ -338,12 +436,12 @@ def aggregate_est001_metrics(
     """Função de conveniência que executa `DeterministicEst001MetricsAggregator.aggregate`."""
     return DeterministicEst001MetricsAggregator().aggregate(
         domain_outcomes=domain_outcomes,
-        abstention=abstention,
+        autonomy_outcomes=autonomy_outcomes,
         transfer_metric=transfer_metric,
         transfer_sample_count=transfer_sample_count,
-        learning=learning,
+        retention_records=retention_records,
         generalization_ood=generalization_ood,
-        efficiency=efficiency,
+        energy_efficiency=energy_efficiency,
         calibration_confidences=calibration_confidences,
         calibration_outcomes=calibration_outcomes,
         calibration_abstained=calibration_abstained,
@@ -363,7 +461,8 @@ def evaluate_est001_gate_readiness(
 
     Fail-closed: rejeita elegibilidade a `ESTABLISHED` caso haja adulteração de digest JCS,
     ausência de qualquer classe em `EV-01..EV-20` (incluindo `EV-05`), qualquer métrica
-    `INDETERMINATE` ou `threshold_status != VALIDATED_PREREGISTERED`.
+    `INDETERMINATE`, ausência ou divergência de vínculo em tempo constante entre
+    `snapshot.calibration_audit_digest` e `EV-05`, ou `threshold_status != VALIDATED_PREREGISTERED`.
     """
     if not isinstance(snapshot, Est001MetricsSnapshot):
         raise Est001MetricsContractError(
@@ -389,6 +488,15 @@ def evaluate_est001_gate_readiness(
     indeterminate = snapshot.indeterminate_metrics
     if indeterminate:
         reasons.append("indeterminate_quantitative_metrics")
+
+    ev05_ref = manifest.get_artifact(EvidenceClassId.EV_05)
+    if snapshot.calibration_audit_digest is None:
+        reasons.append("calibration_audit_digest_missing")
+    elif ev05_ref is not None and not hmac.compare_digest(
+        snapshot.calibration_audit_digest,
+        ev05_ref.sha256_digest,
+    ):
+        reasons.append("ev05_calibration_digest_mismatch")
 
     if snapshot.threshold_status is ThresholdStatus.THRESHOLD_PENDING_VALIDATION:
         reasons.append("threshold_pending_preregistered_validation")
@@ -416,6 +524,11 @@ def evaluate_est001_gate_readiness(
         status = "REJECTED_INCOMPLETE_EVIDENCE_MANIFEST"
     elif "indeterminate_quantitative_metrics" in reasons:
         status = "REJECTED_INDETERMINATE_METRICS"
+    elif (
+        "calibration_audit_digest_missing" in reasons
+        or "ev05_calibration_digest_mismatch" in reasons
+    ):
+        status = "REJECTED_EV05_CALIBRATION_BINDING"
     else:
         status = "REJECTED_THRESHOLD_NOT_VALIDATED"
 

@@ -8,14 +8,19 @@ import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 import {
   DEFAULT_API_KEY_FILTERS,
   filterApiKeys,
+  formatApiKeyPrefixDisplay,
+  hasActiveApiKeyFilters,
+  loadApiKeyFilters,
   parseApiKeyFiltersFromSearchParams,
+  resolveCopyableApiKeyPrefix,
+  saveApiKeyFilters,
   serializeApiKeyFiltersToSearchParams,
   type ApiKeyEnvironmentFilter,
   type ApiKeyFilterState,
   type ApiKeyStatusFilter,
 } from '@/lib/api-keys-client.mjs';
 import type { ApiKeySecretSyncStatus, SecretProviderHealth } from '@/lib/types';
-import { Empty, Notice, QueryPanelState, SearchFilterField } from '@/components/ui';
+import { CopyButton, Empty, Notice, QueryPanelState, SearchFilterField } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 
 export type ApiKeyItem = {
@@ -119,15 +124,24 @@ export function ApiKeysTab() {
   const [rotateGraceSeconds, setRotateGraceSeconds] = useState<number>(
     DEFAULT_ROTATE_GRACE_SECONDS,
   );
-  const [filters, setFilters] = useState<ApiKeyFilterState>(() =>
-    parseApiKeyFiltersFromSearchParams(searchParams),
-  );
+  const [filters, setFilters] = useState<ApiKeyFilterState>(() => {
+    const fromUrl = parseApiKeyFiltersFromSearchParams(searchParams);
+    return hasActiveApiKeyFilters(fromUrl) ? fromUrl : loadApiKeyFilters();
+  });
   const latestFiltersRef = useRef<ApiKeyFilterState>(filters);
   latestFiltersRef.current = filters;
+  const prevSearchParamsKeyRef = useRef<string>(searchParams.toString());
   const actionTriggerRef = useRef<HTMLButtonElement | null>(null);
   const newKeyButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
+    saveApiKeyFilters(filters);
+  }, [filters]);
+
+  useEffect(() => {
+    const currentKey = searchParams.toString();
+    if (currentKey === prevSearchParamsKeyRef.current) return;
+    prevSearchParamsKeyRef.current = currentKey;
     const parsed = parseApiKeyFiltersFromSearchParams(searchParams);
     setFilters(prev => {
       if (
@@ -656,6 +670,15 @@ export function ApiKeysTab() {
                   />
                   <span>Ocultar revogadas</span>
                 </label>
+                {hasActiveApiKeyFilters(filters) ? (
+                  <button
+                    type="button"
+                    className="button secondary api-tokens-clear-btn"
+                    onClick={clearFilters}
+                  >
+                    Limpar filtros
+                  </button>
+                ) : null}
               </div>
               <span className="api-keys-count" aria-live="polite">
                 Exibindo {filteredKeys.length} de {keys.length} {keys.length === 1 ? 'chave' : 'chaves'}
@@ -688,10 +711,35 @@ export function ApiKeysTab() {
                   <tbody>
                     {filteredKeys.map(item => {
                       const isRevoked = item.status === 'revoked';
+                      const copyablePrefix = resolveCopyableApiKeyPrefix(item.keyPrefix);
                       return (
                         <tr key={item.id} className={isRevoked ? 'is-revoked' : ''}>
                           <td className="api-key-col-name">{item.name}</td>
-                          <td className="api-key-col-mono">{item.keyPrefix}...</td>
+                          <td className="api-key-col-mono" title={copyablePrefix ?? undefined}>
+                            <div className="nonce-id-cell">
+                              <span>{formatApiKeyPrefixDisplay(item.keyPrefix)}</span>
+                              {copyablePrefix ? (
+                                <CopyButton
+                                  value={copyablePrefix}
+                                  ariaLabel={`Copiar prefixo ${copyablePrefix}`}
+                                  title="Copiar prefixo da chave de API"
+                                  copiedAnnouncement={`Prefixo ${copyablePrefix} copiado para a área de transferência.`}
+                                  failedAnnouncement="Não foi possível copiar o prefixo da chave de API."
+                                  className="nonce-copy-btn"
+                                  iconSize={14}
+                                  onCopySuccess={() => setError('')}
+                                  onCopyError={cause =>
+                                    setError(
+                                      formatUiError(
+                                        cause,
+                                        'Não foi possível copiar o prefixo da chave de API. Confira a permissão do navegador.',
+                                      ),
+                                    )
+                                  }
+                                />
+                              ) : null}
+                            </div>
+                          </td>
                           <td className="api-key-col-mono">{item.seat}</td>
                           <td>
                             <div className="api-key-scope-list">

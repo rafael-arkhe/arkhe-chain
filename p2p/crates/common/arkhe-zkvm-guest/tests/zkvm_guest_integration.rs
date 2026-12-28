@@ -1,17 +1,18 @@
 use arkhe_pqc_core::{generate_ml_dsa_65_keypair, MlDsa65PrivateKey};
 use arkhe_zkvm_guest::{
-    afir_claim_payload, compute_quorum_certificate_hash, compute_validator_set_hash,
-    compute_vote_signing_digest, execute_guest_request, hash_blake3, settlement_canonical_payload,
-    tdx_report_data_commitment, verify_inference_claim, verify_mldsa65_settlement_batch,
-    verify_openclaw_bft_quorum, zkml_public_inputs_commitment, BftQuorumInput, GuestBftVote,
-    GuestError, GuestJournalHeader, GuestProvenanceRoute, GuestQuorumCertificate, GuestRequest,
-    GuestValidatorSet, InferenceClaimInput, SettlementBatchInput, SettlementVoucher,
+    afir_receipt_v2_signing_payload, compute_quorum_certificate_hash, compute_validator_set_hash,
+    compute_vote_signing_digest, execute_guest_request, hash_blake3, hash_keccak256,
+    settlement_canonical_payload, tdx_report_data_commitment, verify_inference_claim,
+    verify_mldsa65_settlement_batch, verify_openclaw_bft_quorum, zkml_public_inputs_commitment,
+    AfirReceiptClaimInput, BftQuorumInput, GuestBftVote, GuestError, GuestJournalHeader,
+    GuestProvenanceRoute, GuestQuorumCertificate, GuestRequest, GuestValidatorSet,
+    InferenceClaimInput, InferencePublicValues, SettlementBatchInput, SettlementVoucher,
     TdxQuoteCollateralInput, ZkmlVerificationInput, AFIR_INFERENCE_FIPS204_CONTEXT,
-    BFT_QUORUM_WORKLOAD_DOMAIN, BFT_QUORUM_WORKLOAD_ID, INFERENCE_CLAIM_WORKLOAD_DOMAIN,
-    INFERENCE_CLAIM_WORKLOAD_ID, SETTLEMENT_FIPS204_CONTEXT, SETTLEMENT_WORKLOAD_DOMAIN,
-    SETTLEMENT_WORKLOAD_ID, TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256, TDX_DCAP_MIN_QUOTE_LEN,
-    TDX_DCAP_MRTD_OFFSET, TDX_DCAP_QUOTE_VERSION_4, TDX_DCAP_REPORT_DATA_OFFSET,
-    TDX_DCAP_TEE_TYPE_TDX, ZKVM_JOURNAL_ABI_VERSION,
+    AFIR_RECEIPT_VERSION, BFT_QUORUM_WORKLOAD_DOMAIN, BFT_QUORUM_WORKLOAD_ID,
+    INFERENCE_CLAIM_WORKLOAD_DOMAIN, INFERENCE_CLAIM_WORKLOAD_ID, SETTLEMENT_FIPS204_CONTEXT,
+    SETTLEMENT_WORKLOAD_DOMAIN, SETTLEMENT_WORKLOAD_ID, TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256,
+    TDX_DCAP_MIN_QUOTE_LEN, TDX_DCAP_MRTD_OFFSET, TDX_DCAP_QUOTE_VERSION_4,
+    TDX_DCAP_REPORT_DATA_OFFSET, TDX_DCAP_TEE_TYPE_TDX, ZKVM_JOURNAL_ABI_VERSION,
 };
 use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
 use std::collections::BTreeMap;
@@ -178,6 +179,7 @@ fn test_guest_verifies_real_openclaw_bft_quorum_certificate_and_rejects_attacks(
             approve,
             round,
             signature: Vec::new(),
+            consensus_core_signature: Vec::new(),
         };
         let digest = compute_vote_signing_digest(&vote).unwrap();
         let sig = signing_keys[voter_id].sign(&digest);
@@ -280,14 +282,27 @@ fn test_guest_verifies_afir_inference_claim() {
     let chain_id = 31337u64;
     let contract = [0x77u8; 20];
     let root = hash_blake3(b"spice-inference-root");
-    let cid_hash = hash_blake3(b"bafk2-llama3-weights");
-    let proof_digest = hash_blake3(b"afir-receipt-body");
+    let cid = "bafk2-llama3-weights";
+    let cid_hash = hash_keccak256(cid.as_bytes());
+    let pk_bytes = pk.to_bytes().to_vec();
 
-    let payload = afir_claim_payload(chain_id, &contract, &root, &cid_hash, &proof_digest);
+    let receipt = AfirReceiptClaimInput {
+        version: AFIR_RECEIPT_VERSION,
+        session_id: "sess-guest-afir-v2".into(),
+        sequence_number: 1,
+        timestamp: 1_770_000_000,
+        nonce: [0x44u8; 16],
+        model_weights_cid: cid.into(),
+        input_digest: hash_blake3(b"prompt"),
+        output_digest: hash_blake3(b"completion"),
+    };
+    let payload =
+        afir_receipt_v2_signing_payload(&receipt, &root, &pk_bytes).expect("signing payload");
     let sig = sk
         .sign(&payload, AFIR_INFERENCE_FIPS204_CONTEXT)
         .unwrap()
         .to_vec();
+    let proof_digest = hash_blake3(&sig);
 
     let afir = InferenceClaimInput {
         chain_id,
@@ -297,8 +312,9 @@ fn test_guest_verifies_afir_inference_claim() {
         provenance_route: GuestProvenanceRoute::AfirDefault,
         proof_digest,
         measurement_digest: [0u8; 32],
-        prover_pubkey: pk.to_bytes().to_vec(),
+        prover_pubkey: pk_bytes,
         signature_or_evidence: sig,
+        afir_receipt: Some(receipt),
         tdx_collateral: None,
         zkml_input: None,
     };
@@ -314,12 +330,33 @@ fn test_guest_verifies_afir_inference_claim() {
         INFERENCE_CLAIM_WORKLOAD_ID,
         hash_blake3(INFERENCE_CLAIM_WORKLOAD_DOMAIN)
     );
+    assert_eq!(afir_pv.model_weights_cid_hash, cid_hash);
     let afir_abi = afir_pv.abi_encode();
     assert_eq!(afir_abi.len(), 320);
     assert_eq!(
         GuestJournalHeader::abi_decode_prefix(&afir_abi).unwrap(),
         afir_pv.header
     );
+    assert_eq!(
+        InferencePublicValues::abi_decode(&afir_abi).unwrap(),
+        afir_pv
+    );
+
+    // Rejeição fail-closed quando model_weights_cid_hash usa BLAKE3 em vez de Keccak-256
+    let mut blake3_cid_afir = afir.clone();
+    blake3_cid_afir.model_weights_cid_hash = hash_blake3(cid.as_bytes());
+    assert!(matches!(
+        verify_inference_claim(&blake3_cid_afir),
+        Err(GuestError::InvalidInferenceClaim(_))
+    ));
+
+    // Rejeição fail-closed quando afir_receipt está ausente
+    let mut missing_receipt = afir.clone();
+    missing_receipt.afir_receipt = None;
+    assert!(matches!(
+        verify_inference_claim(&missing_receipt),
+        Err(GuestError::InvalidInferenceClaim(_))
+    ));
 
     // Rejeição fail-closed de assinatura AFiR com contexto FIPS 204 vazio (&[])
     let mut empty_ctx_afir = afir.clone();
@@ -327,6 +364,7 @@ fn test_guest_verifies_afir_inference_claim() {
         .sign_deterministic_legacy_empty_context(&payload)
         .unwrap()
         .to_vec();
+    empty_ctx_afir.proof_digest = hash_blake3(&empty_ctx_afir.signature_or_evidence);
     assert!(matches!(
         verify_inference_claim(&empty_ctx_afir),
         Err(GuestError::InvalidInferenceClaim(_))
@@ -338,6 +376,7 @@ fn test_guest_verifies_afir_inference_claim() {
         .sign(&payload, SETTLEMENT_FIPS204_CONTEXT)
         .unwrap()
         .to_vec();
+    wrong_ctx_afir.proof_digest = hash_blake3(&wrong_ctx_afir.signature_or_evidence);
     assert!(matches!(
         verify_inference_claim(&wrong_ctx_afir),
         Err(GuestError::InvalidInferenceClaim(_))
@@ -393,6 +432,7 @@ fn verify_rejects_forged_tee_and_zkml_evidence() {
         measurement_digest: hash_blake3(b"tdx-mrtd"),
         prover_pubkey: b"tdx-enclave-key".to_vec(),
         signature_or_evidence: payload.clone(),
+        afir_receipt: None,
         tdx_collateral: None,
         zkml_input: None,
     };
@@ -411,6 +451,7 @@ fn verify_rejects_forged_tee_and_zkml_evidence() {
         measurement_digest: [0u8; 32],
         prover_pubkey: b"zkml-prover".to_vec(),
         signature_or_evidence: payload,
+        afir_receipt: None,
         tdx_collateral: None,
         zkml_input: None,
     };
@@ -435,6 +476,7 @@ fn verify_rejects_forged_tee_and_zkml_evidence() {
         measurement_digest: hash_blake3(&mrtd),
         prover_pubkey: b"tdx-enclave-key".to_vec(),
         signature_or_evidence: valid_shape_quote,
+        afir_receipt: None,
         tdx_collateral: Some(make_fresh_tdx_collateral()),
         zkml_input: None,
     };
@@ -515,6 +557,7 @@ fn verify_rejects_forged_tee_and_zkml_evidence() {
         measurement_digest: [0u8; 32],
         prover_pubkey: b"zkml-prover".to_vec(),
         signature_or_evidence: zkml_proof,
+        afir_receipt: None,
         tdx_collateral: None,
         zkml_input: Some(ZkmlVerificationInput {
             proof_system: "Halo2-KZG".into(),
@@ -548,4 +591,201 @@ fn verify_rejects_forged_tee_and_zkml_evidence() {
             ..
         })
     ));
+}
+
+fn encode_cbor_value(val: &ciborium::Value) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(val, &mut bytes).expect("serialização CBOR deve suceder");
+    bytes
+}
+
+fn assert_cbor_struct_rejects_unknown_field<T>(value: &T, type_name: &str)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let mut clean_bytes = Vec::new();
+    ciborium::into_writer(value, &mut clean_bytes).expect("serialização CBOR limpa deve suceder");
+    let _: T = ciborium::from_reader(&clean_bytes[..])
+        .unwrap_or_else(|e| panic!("roundtrip CBOR limpo de {type_name} deve suceder: {e}"));
+
+    let mut cbor_val =
+        ciborium::Value::serialized(value).expect("conversão para ciborium::Value deve suceder");
+    match &mut cbor_val {
+        ciborium::Value::Map(entries) => {
+            entries.push((
+                ciborium::Value::Text("campo_desconhecido_injetado".into()),
+                ciborium::Value::Bool(true),
+            ));
+        }
+        other => panic!("{type_name} deveria serializar como CBOR Map, obtido {other:?}"),
+    }
+
+    let poisoned_bytes = encode_cbor_value(&cbor_val);
+    let err = ciborium::from_reader::<T, _>(&poisoned_bytes[..])
+        .err()
+        .unwrap_or_else(|| {
+            panic!(
+                "{type_name} deveria rejeitar campo desconhecido com #[serde(deny_unknown_fields)]"
+            )
+        });
+    assert!(
+        err.to_string().contains("unknown field"),
+        "erro inesperado ao rejeitar campo desconhecido em {type_name}: {err}"
+    );
+}
+
+#[test]
+fn zkvm_guest_request_and_headers_reject_unknown_fields() {
+    let header = GuestJournalHeader::new(SETTLEMENT_WORKLOAD_ID);
+    assert_cbor_struct_rejects_unknown_field(&header, "GuestJournalHeader");
+
+    let voucher = SettlementVoucher {
+        chain_id: 31337,
+        verifying_contract: [0xABu8; 20],
+        channel_id: [0x11u8; 32],
+        cumulative_amount: 500,
+        nonce: 1,
+        settlement_digest: [0x22u8; 32],
+        signature: vec![0x33u8; 64],
+    };
+    assert_cbor_struct_rejects_unknown_field(&voucher, "SettlementVoucher");
+
+    let settlement_batch = SettlementBatchInput {
+        chain_id: 31337,
+        verifying_contract: [0xABu8; 20],
+        channel_id: [0x11u8; 32],
+        sender_pubkey: vec![0x44u8; 32],
+        expected_sender_pubkey_hash: [0x55u8; 32],
+        max_deposit: 1000,
+        vouchers: vec![voucher],
+    };
+    assert_cbor_struct_rejects_unknown_field(&settlement_batch, "SettlementBatchInput");
+
+    let settlement_pv = arkhe_zkvm_guest::SettlementPublicValues {
+        header,
+        chain_id: 31337,
+        verifying_contract: [0xABu8; 20],
+        channel_id: [0x11u8; 32],
+        sender_pubkey_hash: [0x55u8; 32],
+        cumulative_amount: 500,
+        nonce: 1,
+    };
+    assert_cbor_struct_rejects_unknown_field(&settlement_pv, "SettlementPublicValues");
+
+    let mut validators = BTreeMap::new();
+    validators.insert("validator-1".to_string(), [0x12u8; 32]);
+    let validator_set = GuestValidatorSet {
+        chain_id: "arkhe-testnet-1".into(),
+        epoch: 1,
+        byzantine_nodes: 0,
+        validators,
+        validator_set_hash: [0x66u8; 32],
+    };
+    assert_cbor_struct_rejects_unknown_field(&validator_set, "GuestValidatorSet");
+
+    let vote = GuestBftVote {
+        chain_id: "arkhe-testnet-1".into(),
+        epoch: 1,
+        validator_set_hash: [0x66u8; 32],
+        voter_id: "validator-1".into(),
+        proposal_id: [0x77u8; 32],
+        approve: true,
+        round: 1,
+        signature: vec![0x88u8; 64],
+        consensus_core_signature: Vec::new(),
+    };
+    let cert = GuestQuorumCertificate {
+        chain_id: "arkhe-testnet-1".into(),
+        epoch: 1,
+        validator_set_hash: [0x66u8; 32],
+        proposal_id: [0x77u8; 32],
+        round: 1,
+        approve: true,
+        votes: vec![vote],
+        certificate_hash: [0x99u8; 32],
+    };
+    assert_cbor_struct_rejects_unknown_field(&cert, "GuestQuorumCertificate");
+
+    let bft_input = BftQuorumInput {
+        evm_chain_id: 31337,
+        governance_contract: [0x11u8; 20],
+        expected_validator_set_hash: [0x66u8; 32],
+        expected_epoch: 1,
+        validator_set,
+        certificate: cert,
+    };
+    assert_cbor_struct_rejects_unknown_field(&bft_input, "BftQuorumInput");
+
+    let bft_pv = arkhe_zkvm_guest::BftQuorumPublicValues {
+        header: GuestJournalHeader::new(BFT_QUORUM_WORKLOAD_ID),
+        chain_id: 31337,
+        governance_contract: [0x11u8; 20],
+        validator_set_hash: [0x66u8; 32],
+        epoch: 1,
+        proposal_id: [0x77u8; 32],
+        round: 1,
+        approve: true,
+        signed_weight: 3,
+        total_weight: 4,
+        certificate_hash: [0x99u8; 32],
+    };
+    assert_cbor_struct_rejects_unknown_field(&bft_pv, "BftQuorumPublicValues");
+
+    let inference_pv = InferencePublicValues {
+        header: GuestJournalHeader::new(INFERENCE_CLAIM_WORKLOAD_ID),
+        chain_id: 31337,
+        verifying_contract: [0x77u8; 20],
+        inference_root: [0xAAu8; 32],
+        model_weights_cid_hash: [0xBBu8; 32],
+        provenance_route: GuestProvenanceRoute::AfirDefault,
+        proof_digest: [0xCCu8; 32],
+        measurement_digest: [0x00u8; 32],
+        prover_pubkey_hash: [0xDDu8; 32],
+    };
+    assert_cbor_struct_rejects_unknown_field(&inference_pv, "InferencePublicValues");
+
+    // GuestProvenanceRoute deve rejeitar variante desconhecida.
+    let bad_route_bytes = encode_cbor_value(&ciborium::Value::Text("UnknownRoute".into()));
+    assert!(
+        ciborium::from_reader::<GuestProvenanceRoute, _>(&bad_route_bytes[..]).is_err(),
+        "GuestProvenanceRoute deve rejeitar variante desconhecida"
+    );
+
+    // GuestRequest deve rejeitar campos extras no envelope externo e no payload interno.
+    let req = GuestRequest::SettlementBatch(settlement_batch);
+    let mut req_val =
+        ciborium::Value::serialized(&req).expect("serialização de GuestRequest deve suceder");
+    if let ciborium::Value::Map(entries) = &mut req_val {
+        entries.push((
+            ciborium::Value::Text("extra_envelope_field".into()),
+            ciborium::Value::Bool(true),
+        ));
+    } else {
+        panic!("GuestRequest deveria serializar como CBOR Map");
+    }
+    let poisoned_outer = encode_cbor_value(&req_val);
+    assert!(
+        ciborium::from_reader::<GuestRequest, _>(&poisoned_outer[..]).is_err(),
+        "GuestRequest deve rejeitar chave extra no envelope externo"
+    );
+
+    let mut req_inner_val =
+        ciborium::Value::serialized(&req).expect("serialização de GuestRequest deve suceder");
+    if let ciborium::Value::Map(entries) = &mut req_inner_val {
+        if let ciborium::Value::Map(inner_entries) = &mut entries[0].1 {
+            inner_entries.push((
+                ciborium::Value::Text("campo_desconhecido_interno".into()),
+                ciborium::Value::Bool(true),
+            ));
+        } else {
+            panic!("payload interno de GuestRequest deveria ser CBOR Map");
+        }
+    }
+    let poisoned_inner = encode_cbor_value(&req_inner_val);
+    let err = ciborium::from_reader::<GuestRequest, _>(&poisoned_inner[..])
+        .expect_err("GuestRequest deve rejeitar campo desconhecido no payload interno");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "erro inesperado ao rejeitar campo desconhecido em GuestRequest: {err}"
+    );
 }

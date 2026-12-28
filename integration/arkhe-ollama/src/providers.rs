@@ -264,6 +264,9 @@ impl RemoteProviderKind {
 }
 
 /// Configuração validada de um provedor remoto sob a fronteira de egress.
+///
+/// Invariante Stage 3 KV: quando `max_context_tokens` está definido, deve respeitar
+/// `default_max_output_tokens < max_context_tokens` para reservar orçamento ao prompt.
 #[derive(Debug, Clone)]
 pub struct RemoteProviderConfig {
     pub kind: RemoteProviderKind,
@@ -274,6 +277,8 @@ pub struct RemoteProviderConfig {
     pub snapshot_id: String,
     pub timeout_seconds: u64,
     pub default_max_output_tokens: u32,
+    /// Janela máxima de contexto KV (entrada + saída) opcional para validação de orçamento.
+    pub max_context_tokens: Option<u32>,
     pub extra_headers: Vec<(String, String)>,
 }
 
@@ -294,6 +299,7 @@ impl RemoteProviderConfig {
             snapshot_id: snapshot_id.into(),
             timeout_seconds: 30,
             default_max_output_tokens: 1024,
+            max_context_tokens: None,
             extra_headers: Vec::new(),
         };
         cfg.validate()?;
@@ -357,6 +363,17 @@ impl RemoteProviderConfig {
         Ok(self)
     }
 
+    /// Define a janela máxima de contexto KV (`512..=2_097_152`), exigindo
+    /// `default_max_output_tokens < max_context_tokens`.
+    pub fn with_max_context_tokens(
+        mut self,
+        max_context_tokens: u32,
+    ) -> Result<Self, ModelProviderError> {
+        self.max_context_tokens = Some(max_context_tokens);
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Adiciona cabeçalho extra validado (sem caracteres de controle CR/LF).
     pub fn with_extra_header(
         mut self,
@@ -389,9 +406,9 @@ impl RemoteProviderConfig {
             ));
         }
         let host = unbracket_host(host_raw);
-        if host.parse::<IpAddr>().is_ok_and(is_blocked_ip) {
+        if is_blocked_metadata_hostname(host) || host.parse::<IpAddr>().is_ok_and(is_blocked_ip) {
             return Err(ModelProviderError::InvalidRequest(
-                "base_url não pode apontar para endereços link-local, metadata ou indefinidos"
+                "base_url não pode apontar para endereços privados, link-local, metadata, multicast, reservados ou indefinidos"
                     .into(),
             ));
         }
@@ -418,6 +435,19 @@ impl RemoteProviderConfig {
             return Err(ModelProviderError::InvalidRequest(
                 "default_max_output_tokens deve estar entre 1 e 65536".into(),
             ));
+        }
+        if let Some(max_ctx) = self.max_context_tokens {
+            if !(512..=2_097_152).contains(&max_ctx) {
+                return Err(ModelProviderError::InvalidRequest(
+                    "max_context_tokens deve estar entre 512 e 2097152".into(),
+                ));
+            }
+            if self.default_max_output_tokens >= max_ctx {
+                return Err(ModelProviderError::InvalidRequest(
+                    "default_max_output_tokens deve ser estritamente menor que max_context_tokens"
+                        .into(),
+                ));
+            }
         }
         for (name, value) in &self.extra_headers {
             if name.trim().is_empty()
@@ -457,17 +487,58 @@ fn unbracket_host(host: &str) -> &str {
         .unwrap_or(host)
 }
 
+fn is_blocked_metadata_hostname(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.');
+    normalized.is_empty()
+        || normalized.eq_ignore_ascii_case("metadata")
+        || normalized.eq_ignore_ascii_case("metadata.google.internal")
+        || normalized.eq_ignore_ascii_case("metadata.goog")
+        || normalized.eq_ignore_ascii_case("instance-data")
+        || normalized.eq_ignore_ascii_case("metadata.aws.internal")
+        || normalized.eq_ignore_ascii_case("metadata.azure.internal")
+}
+
 fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_link_local() || ip.is_unspecified()
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    let is_reserved = octets[0] >= 240;
+    ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_private()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || is_cgnat
+        || is_reserved
 }
 
 fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_ipv4(v4),
         IpAddr::V6(v6) => {
-            v6.is_unspecified()
-                || v6.is_unicast_link_local()
-                || v6.to_ipv4_mapped().is_some_and(is_blocked_ipv4)
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ipv4(mapped);
+            }
+            let segs = v6.segments();
+            let is_v4_compatible = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+                && (segs[6] != 0 || segs[7] > 1);
+            if is_v4_compatible {
+                let compat_v4 = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_blocked_ipv4(compat_v4);
+            }
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_ula || is_aws_imds_v6
         }
     }
 }
@@ -567,11 +638,12 @@ fn build_proposal(
     }
 
     let json_slice = strip_optional_json_fence(trimmed);
-    let parsed: StructuredProposalOutput = serde_json::from_str(json_slice).map_err(|_| {
-        ModelProviderError::InvalidOutput(format!(
-            "{provider}: saída não corresponde ao schema JSON estruturado de proposta"
-        ))
-    })?;
+    let parsed: StructuredProposalOutput =
+        crate::from_strict_json_str(json_slice).map_err(|_| {
+            ModelProviderError::InvalidOutput(format!(
+                "{provider}: saída não corresponde ao schema JSON estruturado de proposta"
+            ))
+        })?;
 
     if parsed.action_class.trim().is_empty() {
         return Err(ModelProviderError::InvalidOutput(format!(
@@ -655,7 +727,7 @@ fn parse_json_response(
     if !(200..300).contains(&response.status) {
         return Err(map_http_status_error(provider, response.status));
     }
-    serde_json::from_slice(&response.body).map_err(|_| {
+    crate::from_strict_json_slice(&response.body).map_err(|_| {
         ModelProviderError::InvalidOutput(format!("{provider}: corpo JSON inválido na resposta"))
     })
 }
@@ -928,11 +1000,26 @@ impl<T: HttpTransport> OpenAiCompatibleAdapter<T> {
                 extra_headers,
             )
             .await?;
-        if matches!(finish_reason, FinishReason::Filtered) {
-            return Err(ModelProviderError::Rejected(format!(
-                "{}: resposta bloqueada por filtro de conteúdo",
-                self.config.kind.provider_name()
-            )));
+        match finish_reason {
+            FinishReason::Stop => {}
+            FinishReason::Filtered => {
+                return Err(ModelProviderError::Rejected(format!(
+                    "{}: resposta bloqueada por filtro de conteúdo",
+                    self.config.kind.provider_name()
+                )));
+            }
+            FinishReason::Length => {
+                return Err(ModelProviderError::InvalidOutput(format!(
+                    "{}: geração truncada por limite de tokens (finish_reason=length)",
+                    self.config.kind.provider_name()
+                )));
+            }
+            FinishReason::Other => {
+                return Err(ModelProviderError::InvalidOutput(format!(
+                    "{}: finish_reason inesperado ou ausente na resposta",
+                    self.config.kind.provider_name()
+                )));
+            }
         }
         if content.trim().is_empty() {
             return Err(ModelProviderError::InvalidOutput(format!(

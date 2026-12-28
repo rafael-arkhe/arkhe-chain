@@ -417,6 +417,8 @@ fn routed_fixture() -> (
             kind: ContextKind::AnalysisRecord,
             hash: worker_hash,
         },
+        arkhe_kernel::phi_c_signal_entry(0.85),
+        arkhe_kernel::constitution_effect_signal_entry("prepare_release"),
     ];
     let base_intent = WorkIntent {
         requested_by: "alice".into(),
@@ -1070,6 +1072,8 @@ async fn attestation_client_and_runtime_propagate_window_closing_alert_comp_g4()
                     kind: ContextKind::AnalysisRecord,
                     hash: worker_hash,
                 },
+                arkhe_kernel::phi_c_signal_entry(0.85),
+                arkhe_kernel::constitution_effect_signal_entry("prepare_release"),
             ],
             context_refs: vec![],
             request_identity: RequestIdentity::new(req_id),

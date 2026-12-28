@@ -8,9 +8,11 @@
 
 pub mod audit;
 pub mod clock;
+pub mod depth;
 pub mod encoder;
 pub mod engine;
 pub mod lockfree;
+pub mod pc5;
 pub mod proprioceptive;
 pub mod structured;
 pub mod vision;
@@ -22,6 +24,10 @@ pub use clock::{
     CaptureTiming, MonotonicClock, SkewRejectionEvent, TemporalAlignmentValidator,
     DEFAULT_MAX_SKEW_NS, MAX_CAPTURE_TO_TIMESTAMP_NS,
 };
+pub use depth::{
+    DepthCloudSummary, DepthFilterConfig, DepthFrame, DepthIntrinsics, Point3D, PointCloud3D,
+    DEPTH_CLOUD_SUMMARY_WORDS, MAX_INVALID_DEPTH_RATIO, MIN_VOXEL_SIZE_M,
+};
 pub use encoder::{
     EncodingError, FeatureEncoder, FeatureVector, StatisticalFeatureEncoder,
     DEFAULT_MAX_INPUT_BYTES,
@@ -31,16 +37,33 @@ pub use engine::DualTierPerceptionEngine;
 pub use engine::{
     default_realtime_pacer, DualTierConfig, EngineRunMetrics, FusedPerceptionSnapshot,
     HybridSpinPacer, PacerProfile, PosixRealTimePacer, RealTimePacer, SensoryAnomalySignal,
-    MCU_RING_CAPACITY,
+    MCU_RING_CAPACITY, PROPRIO_LATENCY_SAMPLE_CAPACITY, VISION_LATENCY_SAMPLE_CAPACITY,
 };
 pub use lockfree::{AtomicSnapshotBus, FixedWords, McuStateRing};
+pub use pc5::{
+    DefaultPc5ContractVerifier, Pc5AcceleratorContract, Pc5ContractVerifier,
+    Pc5ExecutionEnvironment, Pc5PrecisionProfile, Pc5RuntimeObservation, Pc5TensorRtManifest,
+    Pc5VerificationResult, Pc5VerificationStatus, PC5_CONTRACT_VERSION, PC5_MAX_LATENCY_P95_MS,
+    PC5_MAX_LATENCY_P99_MS, PC5_MIN_ORIN_CUDA_MAJOR, PC5_MIN_TENSORRT_MAJOR,
+};
 #[cfg(any(test, feature = "test-utils"))]
 pub use proprioceptive::SyntheticImuFrameSource;
 pub use proprioceptive::{
-    fuse_proprioceptive_and_vision, EkfState, FusedProprioceptiveState, ImuCaptureAdapter,
-    ImuFrameSource, ImuSample, ProprioceptiveEkf, RecordedImuFrameSource, FLAG_IMU_INVALID,
-    FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE, FLAG_VISION_STALE, FUSED_STATE_WORDS,
-    MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS, MAX_PHYSICAL_DT_S,
+    fuse_proprioceptive_33dof_and_vision, fuse_proprioceptive_and_vision, is_symmetric_psd,
+    DepthCloudSample, DeterministicSensorFusionEkf, EkfState, EncoderFrameSource, FusedPoseState,
+    FusedProprioceptiveState, ImuCaptureAdapter, ImuFrameSource, ImuSample, JointEncoderSample,
+    JointEncoderVector33, ProprioceptiveEkf, ProprioceptiveJointEncoderSample,
+    RecordedEncoderFrameSource, RecordedImuFrameSource, SensorFreshnessPolicy, SensorFusionError,
+    SensorFusionFilter, SensorModality, DEFAULT_DEPTH_MAX_AGE_NS, DEFAULT_ENCODER_MAX_AGE_NS,
+    DEFAULT_ENCODER_MAX_STALE_NS, DEFAULT_IMU_MAX_AGE_NS, DEFAULT_JOINT_STALE_THRESHOLD_NS,
+    DEFAULT_MAX_FUTURE_SKEW_NS, DEFAULT_MAX_STEP_DT_NS, FLAG_ENCODERS_AVAILABLE,
+    FLAG_ENCODERS_INVALID, FLAG_ENCODERS_STALE, FLAG_IMU_INVALID, FLAG_JOINTS_AVAILABLE,
+    FLAG_JOINTS_INVALID, FLAG_JOINTS_STALE, FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE,
+    FLAG_VISION_STALE, FUSED_STATE_WORDS, FUSION_MAX_JOINT_POSITION_RAD,
+    FUSION_MAX_JOINT_VELOCITY_RADPS, FUSION_STATE_DIM, JOINT_DOF_COUNT,
+    JOINT_ENCODER_VECTOR33_WORDS, MAX_DEPTH_CLOUD_POINTS, MAX_DEPTH_RANGE_M, MAX_IMU_ACCEL_MPS2,
+    MAX_IMU_GYRO_RADPS, MAX_JOINT_ENCODERS, MAX_ODOMETRY_VELOCITY_MPS, MAX_PHYSICAL_DT_S,
+    MAX_POSE_OBSERVATION_M, MIN_DEPTH_RANGE_M,
 };
 use serde::{
     de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},
@@ -55,13 +78,15 @@ pub use vision::{
     camera_fault_worker_record, compute_file_sha256_hex, normalize_sha256_hex, sha256_hex,
     AiArtifactPin, CalibratedCpuReferenceBackend, CalibratedStereoDatasetReader,
     CameraCaptureError, CameraFaultMode, Obstacle, ShmFrameHeader, StereoCalibration,
-    StereoCameraCaptureAdapter, StereoDatasetFrameEntry, StereoDatasetManifest, StereoFrame,
-    StereoFrameSource, SyntheticStubBackend, TensorRtYoloV8Config, TensorRtYoloV8GpuStereoBackend,
-    VerificationMode, VisionBackend, VisionBackendError, VisionInferenceOutput, VisionPipeline,
-    VisionSnapshot, DEFAULT_IPC_TIMEOUT_MS, DEFAULT_VISION_STALE_THRESHOLD_NS, IPC_OBSTACLE_BYTES,
-    IPC_REQ_BYTES, IPC_REQ_MAGIC, IPC_RESP_HEADER_BYTES, IPC_RESP_MAGIC, MAX_OBSTACLES,
-    RING6_CANONICAL_ESCALATION_PATH, SHM_HEADER_BYTES, SHM_MAGIC, SHM_PROTOCOL_VERSION,
-    SHM_RING_SLOTS, VISION_SNAPSHOT_WORDS,
+    StereoCameraCaptureAdapter, StereoDatasetError, StereoDatasetFrameEntry, StereoDatasetManifest,
+    StereoFrame, StereoFrameSource, SyntheticStubBackend, TensorRtYoloV8Config,
+    TensorRtYoloV8GpuStereoBackend, VerificationMode, VisionBackend, VisionBackendError,
+    VisionInferenceOutput, VisionPipeline, VisionSnapshot, DEFAULT_IPC_TIMEOUT_MS,
+    DEFAULT_VISION_STALE_THRESHOLD_NS, IPC_OBSTACLE_BYTES, IPC_REQ_BYTES, IPC_REQ_MAGIC,
+    IPC_RESP_HEADER_BYTES, IPC_RESP_MAGIC, MAX_OBSTACLES, MAX_STEREO_DATASET_FRAMES,
+    MAX_STEREO_FRAME_BYTES, MAX_STEREO_IMAGE_HEIGHT, MAX_STEREO_IMAGE_WIDTH,
+    MAX_STEREO_MANIFEST_BYTES, MAX_STEREO_PGM_HEADER_BYTES, RING6_CANONICAL_ESCALATION_PATH,
+    SHM_HEADER_BYTES, SHM_MAGIC, SHM_PROTOCOL_VERSION, SHM_RING_SLOTS, VISION_SNAPSHOT_WORDS,
 };
 
 pub const MAX_OBSERVATION_BYTES: usize = 65_536;
@@ -563,15 +588,6 @@ fn observe_with_optional_timing(
         }
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ProprioceptiveSample {
-    pub capture_timestamp_ns: u64,
-    pub imu_accel_mps2: f64,
-    pub encoder_position_rad: f64,
-    pub encoder_velocity_radps: f64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VisionHint {
     pub capture_timestamp_ns: u64,
@@ -583,81 +599,80 @@ pub struct VisionHint {
 pub struct ProprioceptiveEkfState {
     pub cycle_index: u64,
     pub capture_timestamp_ns: u64,
-    pub estimated_position_rad: f64,
-    pub estimated_velocity_radps: f64,
-    pub covariance: f64,
+    pub encoder_timestamp_ns: u64,
+    pub roll_rad: f64,
+    pub pitch_rad: f64,
+    pub yaw_rad: f64,
+    pub imu_covariance_trace: f64,
+    pub encoder_covariance_trace: f64,
+    pub joint_positions_rad: [f32; JOINT_DOF_COUNT],
+    pub joint_velocities_rad_s: [f32; JOINT_DOF_COUNT],
     pub vision_online: bool,
     pub latest_vision_hint: Option<VisionHint>,
 }
 
-/// Decoupled 1 kHz proprioceptive EKF loop (PC-3, PC-6).
-/// Never blocks on camera frames and continues delivering MCU state when cameras are offline.
+/// Loop proprioceptivo desacoplado de 1 kHz com fusão IMU 6-eixos + 33 encoders (`PC-3`, `PC-6`).
+/// Nunca bloqueia em quadros de câmera e continua entregando estado ao MCU quando câmeras estão offline.
 #[derive(Debug, Clone)]
 pub struct DecoupledPerceptionLoop {
     dt_s: f64,
-    process_noise: f64,
-    measurement_noise: f64,
-    position_rad: f64,
-    velocity_radps: f64,
-    covariance: f64,
+    max_encoder_stale_ns: u64,
+    ekf: ProprioceptiveEkf,
     cycle_index: u64,
     latest_vision: Option<VisionHint>,
 }
 
 impl Default for DecoupledPerceptionLoop {
     fn default() -> Self {
-        Self::new(0.001, 1e-4, 5e-4)
+        Self::new(0.001, DEFAULT_ENCODER_MAX_STALE_NS)
     }
 }
 
 impl DecoupledPerceptionLoop {
-    pub fn new(dt_s: f64, process_noise: f64, measurement_noise: f64) -> Self {
+    /// Cria o loop desacoplado com período nominal `dt_s` e limite de obsolescência de encoders.
+    pub fn new(dt_s: f64, max_encoder_stale_ns: u64) -> Self {
         Self {
             dt_s,
-            process_noise,
-            measurement_noise,
-            position_rad: 0.0,
-            velocity_radps: 0.0,
-            covariance: 1e-2,
+            max_encoder_stale_ns,
+            ekf: ProprioceptiveEkf::new(),
             cycle_index: 0,
             latest_vision: None,
         }
     }
 
+    /// Atualiza de forma assíncrona o último indício de visão sem bloquear o laço de 1 kHz.
     pub fn update_vision_async(&mut self, hint: Option<VisionHint>) {
         self.latest_vision = hint.filter(|h| h.camera_online);
     }
 
-    pub fn tick_mcu(&mut self, sample: ProprioceptiveSample) -> ProprioceptiveEkfState {
-        if sample.imu_accel_mps2.is_finite() && sample.imu_accel_mps2.abs() <= MAX_IMU_ACCEL_MPS2 {
-            let pred_pos = self.position_rad
-                + self.velocity_radps * self.dt_s
-                + 0.5 * sample.imu_accel_mps2 * self.dt_s * self.dt_s;
-            let pred_vel = self.velocity_radps + sample.imu_accel_mps2 * self.dt_s;
-            let pred_cov = self.covariance + self.process_noise;
-
-            if sample.encoder_position_rad.is_finite() && sample.encoder_velocity_radps.is_finite()
-            {
-                let gain = pred_cov / (pred_cov + self.measurement_noise);
-                self.position_rad = pred_pos + gain * (sample.encoder_position_rad - pred_pos);
-                self.velocity_radps = pred_vel + gain * (sample.encoder_velocity_radps - pred_vel);
-                self.covariance = (1.0 - gain) * pred_cov;
-            } else {
-                self.position_rad = pred_pos;
-                self.velocity_radps = pred_vel;
-                self.covariance = pred_cov;
-            }
-        }
-
+    /// Executa um ciclo determinístico de fusão IMU + 33 encoders em modo fail-closed.
+    pub fn tick_mcu(
+        &mut self,
+        imu: &ImuSample,
+        encoders: &JointEncoderVector33,
+        now_ns: u64,
+    ) -> Result<ProprioceptiveEkfState, SensorFusionError> {
+        let ekf_state = self.ekf.step_with_encoders(
+            imu,
+            encoders,
+            self.dt_s,
+            now_ns,
+            self.max_encoder_stale_ns,
+        )?;
         self.cycle_index += 1;
-        ProprioceptiveEkfState {
+        Ok(ProprioceptiveEkfState {
             cycle_index: self.cycle_index,
-            capture_timestamp_ns: sample.capture_timestamp_ns,
-            estimated_position_rad: self.position_rad,
-            estimated_velocity_radps: self.velocity_radps,
-            covariance: self.covariance,
+            capture_timestamp_ns: imu.timing.captured_at_ns,
+            encoder_timestamp_ns: encoders.captured_at_ns,
+            roll_rad: ekf_state.roll_rad,
+            pitch_rad: ekf_state.pitch_rad,
+            yaw_rad: ekf_state.yaw_rad,
+            imu_covariance_trace: ekf_state.covariance_trace,
+            encoder_covariance_trace: ekf_state.encoder_covariance_trace,
+            joint_positions_rad: ekf_state.joint_positions_rad,
+            joint_velocities_rad_s: ekf_state.joint_velocities_rad_s,
             vision_online: self.latest_vision.is_some(),
             latest_vision_hint: self.latest_vision,
-        }
+        })
     }
 }

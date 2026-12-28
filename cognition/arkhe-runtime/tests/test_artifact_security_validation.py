@@ -32,6 +32,7 @@ from arkhe_runtime.artifact_security_validation import (
     TokenizerValidationError,
     TokenizerValidationResult,
     ValidationStatus,
+    _is_valid_json_bytes,
     assert_not_pickle_artifact,
     inspect_pickle_artifact,
     validate_artifact_file,
@@ -474,3 +475,135 @@ def test_validate_artifact_file_end_to_end_dispatch(tmp_path: Path) -> None:
     mlmodel_path = tmp_path / "model.mlmodel"
     mlmodel_path.write_bytes(_build_valid_mlmodel_bytes())
     assert validate_artifact_file(mlmodel_path).status is ValidationStatus.VALID
+
+
+def test_artifact_security_validator_delegates_jinja_ssti_guard_and_blocks_dynamic_synthesis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Garante delegação de ArtifactSecurityValidator para jinja_ssti_guard bloqueando os 6 vetores PoC."""
+    from arkhe_runtime import jinja_ssti_guard
+
+    poc_payloads = (
+        "{{ ''[['__', 'class', '__']|join] }}",
+        "{{ ''['_' * 2 ~ 'class' ~ '_' * 2] }}",
+        "{{ ''['%sclass%s' % ('__', '__')] }}",
+        "{{ ''['XXclassXX'|replace('X', '_')] }}",
+        "{% set u = '_' %}{% set c = u ~ u ~ 'class' ~ u ~ u %}{{ ''[c] }}",
+        "{% set u = '_' %}{% set c = u ~ u ~ 'class' ~ u ~ u %}"
+        "{% set m = u ~ u ~ 'mro' ~ u ~ u %}{% set s = u ~ u ~ 'subclasses' ~ u ~ u %}"
+        "{{ ''[c][m][1][s]() }}",
+    )
+    for payload in poc_payloads:
+        with pytest.raises(TemplateSstiViolationError):
+            validate_jinja_template(payload, source="poc.jinja")
+
+    delegated_calls: list[str] = []
+    real_validate = jinja_ssti_guard.validate_jinja_template
+
+    def _spy_validate(content: str | bytes, **kwargs: Any) -> Any:
+        delegated_calls.append(str(kwargs.get("source_name", "")))
+        return real_validate(content, **kwargs)
+
+    monkeypatch.setattr(jinja_ssti_guard, "validate_jinja_template", _spy_validate)
+    res = validate_jinja_template("Olá {{ user_name | trim }}", source="delegated.jinja")
+    assert res.status is ValidationStatus.VALID
+    assert delegated_calls == ["delegated.jinja"]
+
+
+def test_artifact_security_validator_rejects_non_finite_and_nfc_colliding_json_fail_closed() -> (
+    None
+):
+    """Rejeita NaN/Infinity e chaves duplicadas pós-NFC em vocab.json, .mtok, .keras e _is_valid_json_bytes."""
+    # validate_vocab_json: colisão NFC e NaN
+    with pytest.raises(TokenizerValidationError) as exc_vocab_nfc:
+        validate_vocab_json(b'{"caf\\u00e9": 0, "cafe\\u0301": 1}')
+    assert exc_vocab_nfc.value.reason == "duplicate_json_key"
+
+    with pytest.raises(TokenizerValidationError) as exc_vocab_nan:
+        validate_vocab_json(b'{"tok": NaN}')
+    assert exc_vocab_nan.value.reason == "non_finite_json_constant"
+
+    # validate_mtok: NaN, Infinity e colisão NFC
+    with pytest.raises(TokenizerValidationError) as exc_mtok_nan:
+        validate_mtok(b'{"version": 1, "tokens": ["a"], "scale": NaN}')
+    assert exc_mtok_nan.value.reason == "non_finite_json_constant"
+
+    with pytest.raises(TokenizerValidationError) as exc_mtok_inf:
+        validate_mtok(b'{"version": 1, "tokens": ["a"], "scale": Infinity}')
+    assert exc_mtok_inf.value.reason == "non_finite_json_constant"
+
+    with pytest.raises(TokenizerValidationError) as exc_mtok_nfc:
+        validate_mtok(b'{"version": 1, "tokens": ["a"], "caf\\u00e9": 1, "cafe\\u0301": 2}')
+    assert exc_mtok_nfc.value.reason == "duplicate_json_key"
+
+    # validate_keras: NaN/Infinity e colisão NFC em config.json
+    keras_nan_buf = io.BytesIO()
+    with zipfile.ZipFile(keras_nan_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "config.json",
+            b'{"class_name": "Sequential", "lr": NaN, "clip": Infinity}',
+        )
+        zf.writestr("metadata.json", b'{"keras_version": "3.0.0"}')
+        zf.writestr("model.weights.h5", b"\x89HDF\r\n\x1a\n" + b"\x00" * 56)
+    with pytest.raises(PortableWeightValidationError) as exc_keras_nan:
+        validate_keras(keras_nan_buf.getvalue())
+    assert exc_keras_nan.value.reason == "non_finite_json_constant"
+
+    keras_nfc_buf = io.BytesIO()
+    with zipfile.ZipFile(keras_nfc_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "config.json",
+            b'{"class_name": "Sequential", "caf\\u00e9": 1, "cafe\\u0301": 2}',
+        )
+        zf.writestr("metadata.json", b'{"keras_version": "3.0.0"}')
+        zf.writestr("model.weights.h5", b"\x89HDF\r\n\x1a\n" + b"\x00" * 56)
+    with pytest.raises(PortableWeightValidationError) as exc_keras_nfc:
+        validate_keras(keras_nfc_buf.getvalue())
+    assert exc_keras_nfc.value.reason == "duplicate_json_key"
+
+    # _is_valid_json_bytes: rejeita NaN, Infinity, overflow IEEE-754, surrogates, chaves duplicadas e colisão NFC
+    assert _is_valid_json_bytes(b'{"a": NaN, "b": 2}') is False
+    assert _is_valid_json_bytes(b'{"a": Infinity}') is False
+    assert _is_valid_json_bytes(b'{"a": 1e309}') is False
+    assert _is_valid_json_bytes(b'{"a": -1e309}') is False
+    assert _is_valid_json_bytes(b'{"a": "\\ud800"}') is False
+    assert _is_valid_json_bytes(b'{"\\ud800": 1}') is False
+    assert _is_valid_json_bytes(b'{"a": 1, "a": 2}') is False
+    assert _is_valid_json_bytes(b'{"caf\\u00e9": 0, "cafe\\u0301": 1}') is False
+    assert _is_valid_json_bytes(b'{"ok": 1}') is True
+
+    # Overflow IEEE-754 (1e309/-1e309) e surrogates isolados (\ud800) em vocab.json, .mtok e .keras
+    for overflow_vocab in (b'{"tok": 1e309}', b'{"tok": -1e309}'):
+        with pytest.raises(TokenizerValidationError) as exc_vocab_ov:
+            validate_vocab_json(overflow_vocab)
+        assert exc_vocab_ov.value.reason == "non_finite_json_constant"
+
+    with pytest.raises(TokenizerValidationError) as exc_vocab_sur:
+        validate_vocab_json(b'{"\\ud800": 0}')
+    assert exc_vocab_sur.value.reason == "invalid_utf8_surrogate"
+
+    for overflow_mtok in (
+        b'{"version": 1, "tokens": ["a"], "scale": 1e309}',
+        b'{"version": 1, "tokens": ["a"], "scale": -1e309}',
+    ):
+        with pytest.raises(TokenizerValidationError) as exc_mtok_ov:
+            validate_mtok(overflow_mtok)
+        assert exc_mtok_ov.value.reason == "non_finite_json_constant"
+
+    with pytest.raises(TokenizerValidationError) as exc_mtok_sur:
+        validate_mtok(b'{"version": 1, "tokens": ["\\ud800"]}')
+    assert exc_mtok_sur.value.reason == "invalid_utf8_surrogate"
+
+    for bad_keras_cfg, expected_reason in (
+        (b'{"class_name": "Sequential", "lr": 1e309}', "non_finite_json_constant"),
+        (b'{"class_name": "Sequential", "lr": -1e309}', "non_finite_json_constant"),
+        (b'{"class_name": "Sequential", "note": "\\ud800"}', "invalid_utf8_surrogate"),
+    ):
+        keras_f01_buf = io.BytesIO()
+        with zipfile.ZipFile(keras_f01_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("config.json", bad_keras_cfg)
+            zf.writestr("metadata.json", b'{"keras_version": "3.0.0"}')
+            zf.writestr("model.weights.h5", b"\x89HDF\r\n\x1a\n" + b"\x00" * 56)
+        with pytest.raises(PortableWeightValidationError) as exc_keras_f01:
+            validate_keras(keras_f01_buf.getvalue())
+        assert exc_keras_f01.value.reason == expected_reason

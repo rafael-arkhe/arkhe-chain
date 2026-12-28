@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import json
@@ -517,3 +518,181 @@ def test_unknown_format_and_manifest_digest_mismatch_fail_closed(tmp_path: Path)
             expected_digests={"vocab.json": "1" * 64},
         )
     assert exc_digest.value.reason == "portable_artifact_digest_mismatch"
+
+
+def test_portable_validator_delegates_jinja_ssti_guard_and_blocks_dynamic_subscripts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor obrigatório: falha se portable_artifact_validator deixar de delegar ao jinja_ssti_guard."""
+    from arkhe_runtime import jinja_ssti_guard
+
+    validator = UnifiedPortableArtifactValidator()
+    poc_payloads = (
+        b"{{ ''[['__', 'class', '__']|join] }}",
+        b"{{ ''['_' * 2 ~ 'class' ~ '_' * 2] }}",
+        b"{{ ''['%sclass%s' % ('__', '__')] }}",
+        b"{{ ''['XXclassXX'|replace('X', '_')] }}",
+        b"{% set u = '_' %}{% set c = u ~ u ~ 'class' ~ u ~ u %}{{ ''[c] }}",
+        (
+            b"{% set u = '_' %}{% set c = u ~ u ~ 'class' ~ u ~ u %}"
+            b"{% set m = u ~ u ~ 'mro' ~ u ~ u %}{% set s = u ~ u ~ 'subclasses' ~ u ~ u %}"
+            b"{{ ''[c][m][1][s]() }}"
+        ),
+    )
+
+    for payload in poc_payloads:
+        for artifact_name in ("poc.jinja", "poc.j2", "poc.prompt"):
+            verdict = validator.validate_bytes(payload, artifact_name=artifact_name)
+            assert verdict.passed is False, (
+                f"Vetor SSTI dinâmico deveria ser bloqueado em {artifact_name}: {payload!r}"
+            )
+
+    # Verifica delegação efetiva para a fonte canônica `jinja_ssti_guard.validate_jinja_template`
+    delegated_calls: list[str] = []
+    real_validate = jinja_ssti_guard.validate_jinja_template
+
+    def _spy_validate(content: str | bytes, **kwargs: object) -> object:
+        delegated_calls.append(str(kwargs.get("source_name", "")))
+        return real_validate(content, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(jinja_ssti_guard, "validate_jinja_template", _spy_validate)
+    verdict_ok = validator.validate_bytes(b"Ola {{ user_name | upper }}!", artifact_name="ok.jinja")
+    assert verdict_ok.passed is True
+    assert delegated_calls == ["ok.jinja"]
+
+
+def test_portable_validator_rejects_duplicate_nfc_keys_and_non_finite_json_fail_closed() -> None:
+    """Rejeita chaves duplicadas/colisão NFC, NaN/Infinity e garante guarda AST em json.loads (F0.1/F0.2)."""
+    # (a) .keras com chave duplicada mascarando Lambda + constante não finita NaN
+    keras_buf = io.BytesIO()
+    with zipfile.ZipFile(keras_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "config.json",
+            b'{"class_name": "Lambda", "class_name": "Dense", "lr": NaN}',
+        )
+        zf.writestr("metadata.json", b'{"keras_version": "3.0.0"}')
+        zf.writestr("model.weights.h5", HDF5_MAGIC_BYTES + bytes([0]) + b"\x00" * 47)
+    keras_verdict = validate_portable_artifact(
+        keras_buf.getvalue(), artifact_name="bypass.keras", raise_on_failure=False
+    )
+    assert keras_verdict.passed is False
+    assert keras_verdict.reason == "keras_invalid_config_json"
+
+    # Também rejeita .keras apenas com chave duplicada mascarando Lambda (sem NaN)
+    keras_dup_buf = io.BytesIO()
+    with zipfile.ZipFile(keras_dup_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "config.json",
+            b'{"class_name": "Lambda", "class_name": "Dense", "config": {}}',
+        )
+        zf.writestr("metadata.json", b'{"keras_version": "3.0.0"}')
+        zf.writestr("model.weights.h5", HDF5_MAGIC_BYTES + bytes([0]) + b"\x00" * 47)
+    keras_dup_verdict = validate_portable_artifact(
+        keras_dup_buf.getvalue(), artifact_name="dup_lambda.keras", raise_on_failure=False
+    )
+    assert keras_dup_verdict.passed is False
+    assert keras_dup_verdict.reason == "keras_invalid_config_json"
+
+    # (b) vocab.json com colisão Unicode NFC ("caf\u00e9" vs "cafe\u0301") e NaN
+    vocab_nfc_bytes = b'{"caf\\u00e9": 0, "cafe\\u0301": 1}'
+    vocab_nfc_verdict = validate_portable_artifact(
+        vocab_nfc_bytes, artifact_name="vocab.json", raise_on_failure=False
+    )
+    assert vocab_nfc_verdict.passed is False
+    assert vocab_nfc_verdict.reason == "vocab_json_duplicate_token"
+
+    vocab_nan_bytes = b'{"ok": 0, "bad": NaN}'
+    vocab_nan_verdict = validate_portable_artifact(
+        vocab_nan_bytes, artifact_name="vocab.json", raise_on_failure=False
+    )
+    assert vocab_nan_verdict.passed is False
+
+    # (c) .mtok JSON com NaN, Infinity e colisão NFC
+    mtok_nan_bytes = b'{"version": 1, "tokens": ["a"], "scale": NaN}'
+    mtok_nan_verdict = validate_portable_artifact(
+        mtok_nan_bytes, artifact_name="tok_nan.mtok", raise_on_failure=False
+    )
+    assert mtok_nan_verdict.passed is False
+    assert mtok_nan_verdict.reason == "mtok_invalid_json"
+
+    mtok_inf_bytes = b'{"version": 1, "tokens": ["a"], "scale": Infinity}'
+    mtok_inf_verdict = validate_portable_artifact(
+        mtok_inf_bytes, artifact_name="tok_inf.mtok", raise_on_failure=False
+    )
+    assert mtok_inf_verdict.passed is False
+    assert mtok_inf_verdict.reason == "mtok_invalid_json"
+
+    mtok_nfc_bytes = b'{"version": 1, "tokens": ["a"], "caf\\u00e9": 1, "cafe\\u0301": 2}'
+    mtok_nfc_verdict = validate_portable_artifact(
+        mtok_nfc_bytes, artifact_name="tok_nfc.mtok", raise_on_failure=False
+    )
+    assert mtok_nfc_verdict.passed is False
+    assert mtok_nfc_verdict.reason == "mtok_invalid_json"
+
+    # (c2) Overflow IEEE-754 (1e309 / -1e309) e lone surrogates (\ud800) em .keras, vocab.json e .mtok
+    for bad_cfg in (
+        b'{"class_name": "Dense", "lr": 1e309}',
+        b'{"class_name": "Dense", "lr": -1e309}',
+        b'{"class_name": "Dense", "note": "\\ud800"}',
+    ):
+        keras_bad_buf = io.BytesIO()
+        with zipfile.ZipFile(keras_bad_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("config.json", bad_cfg)
+            zf.writestr("metadata.json", b'{"keras_version": "3.0.0"}')
+            zf.writestr("model.weights.h5", HDF5_MAGIC_BYTES + bytes([0]) + b"\x00" * 47)
+        keras_bad_verdict = validate_portable_artifact(
+            keras_bad_buf.getvalue(), artifact_name="f01_bad.keras", raise_on_failure=False
+        )
+        assert keras_bad_verdict.passed is False
+        assert keras_bad_verdict.reason == "keras_invalid_config_json"
+
+    for bad_vocab in (
+        b'{"ok": 0, "overflow": 1e309}',
+        b'{"ok": 0, "overflow_neg": -1e309}',
+        b'{"ok": 0, "bad": "\\ud800"}',
+        b'{"\\ud800": 0}',
+    ):
+        vocab_bad_verdict = validate_portable_artifact(
+            bad_vocab, artifact_name="vocab.json", raise_on_failure=False
+        )
+        assert vocab_bad_verdict.passed is False
+        assert vocab_bad_verdict.reason == "vocab_json_truncated_or_invalid"
+
+    for bad_mtok in (
+        b'{"version": 1, "tokens": ["a"], "scale": 1e309}',
+        b'{"version": 1, "tokens": ["a"], "scale": -1e309}',
+        b'{"version": 1, "tokens": ["\\ud800"]}',
+    ):
+        mtok_bad_verdict = validate_portable_artifact(
+            bad_mtok, artifact_name="tok_f01.mtok", raise_on_failure=False
+        )
+        assert mtok_bad_verdict.passed is False
+        assert mtok_bad_verdict.reason == "mtok_invalid_json"
+
+    # (d) Guarda AST: nenhum json.loads nos validadores pode omitir parse_constant, parse_float ou object_pairs_hook
+    target_modules = (
+        REPO_ROOT / "cognition/arkhe-runtime/arkhe_runtime/portable_artifact_validator.py",
+        REPO_ROOT / "cognition/arkhe-runtime/arkhe_runtime/artifact_security_validation.py",
+    )
+    for module_path in target_modules:
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        json_loads_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "loads"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "json"
+        ]
+        assert json_loads_calls, f"Esperado ao menos um json.loads em {module_path.name}"
+        for call in json_loads_calls:
+            kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+            for required_kw in ("parse_constant", "parse_float", "object_pairs_hook"):
+                assert required_kw in kw_map, (
+                    f"{module_path.name}:{call.lineno} chama json.loads sem {required_kw}"
+                )
+                kw_val = kw_map[required_kw]
+                assert not (isinstance(kw_val, ast.Constant) and kw_val.value is None), (
+                    f"{module_path.name}:{call.lineno} passa {required_kw}=None em json.loads"
+                )

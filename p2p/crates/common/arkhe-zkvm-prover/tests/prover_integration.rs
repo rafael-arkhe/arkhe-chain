@@ -1,15 +1,14 @@
 use arkhe_afir::AFIR_V2_FIPS204_CONTEXT;
 use arkhe_crypto::MlDsa65KeyPair;
 use arkhe_hyperspace_sdk::payment::{PaymentChannel, SETTLEMENT_DOMAIN as SDK_SETTLEMENT_DOMAIN};
-#[cfg(any(feature = "local-prover", feature = "bonsai"))]
-use arkhe_zkvm_prover::RISC0_GROTH16_SELECTOR;
 use arkhe_zkvm_prover::{
-    afir_claim_payload, guest_image_id, hash_blake3, verify_journal_header, EmbeddedZkvmProver,
+    afir_receipt_v2_signing_payload, encode_canonical_risc0_seal, guest_image_id, hash_blake3,
+    hash_keccak256, sha256_bytes, verify_journal_header, AfirReceiptClaimInput, EmbeddedZkvmProver,
     GuestError, GuestProvenanceRoute, GuestRequest, InferenceClaimInput, ProverConfig, ProverError,
-    SettlementBatchInput, SettlementVoucher, AFIR_INFERENCE_FIPS204_CONTEXT,
+    SettlementBatchInput, SettlementVoucher, AFIR_INFERENCE_FIPS204_CONTEXT, AFIR_RECEIPT_VERSION,
     DEFAULT_MAX_CONCURRENT_PROOFS, INFERENCE_CLAIM_WORKLOAD_ID, PINNED_GUEST_IMAGE_ID,
-    SETTLEMENT_DOMAIN as GUEST_SETTLEMENT_DOMAIN, SETTLEMENT_FIPS204_CONTEXT,
-    SETTLEMENT_WORKLOAD_ID, ZKVM_JOURNAL_ABI_VERSION,
+    RISC0_GROTH16_SELECTOR, SETTLEMENT_DOMAIN as GUEST_SETTLEMENT_DOMAIN,
+    SETTLEMENT_FIPS204_CONTEXT, SETTLEMENT_WORKLOAD_ID, ZKVM_JOURNAL_ABI_VERSION,
 };
 #[cfg(feature = "local-prover")]
 use arkhe_zkvm_prover::{
@@ -102,6 +101,7 @@ fn build_bft_quorum_input() -> BftQuorumInput {
             approve,
             round,
             signature: Vec::new(),
+            consensus_core_signature: Vec::new(),
         };
         let digest = compute_vote_signing_digest(&vote).unwrap();
         let sig = signing_keys[voter_id].sign(&digest);
@@ -137,10 +137,23 @@ fn build_inference_claim_input_with_context(context: &[u8]) -> InferenceClaimInp
     let chain_id = 31337u64;
     let contract = [0x77u8; 20];
     let root = hash_blake3(b"spice-inference-root-prover-test");
-    let cid_hash = hash_blake3(b"bafk2-llama3-weights");
-    let proof_digest = hash_blake3(b"afir-receipt-body");
+    let cid = "bafk2-llama3-weights";
+    let cid_hash = hash_keccak256(cid.as_bytes());
+    let pk_bytes = pk.to_bytes().to_vec();
 
-    let payload = afir_claim_payload(chain_id, &contract, &root, &cid_hash, &proof_digest);
+    let receipt = AfirReceiptClaimInput {
+        version: AFIR_RECEIPT_VERSION,
+        session_id: "sess-prover-afir-v2".into(),
+        sequence_number: 1,
+        timestamp: 1_770_000_000,
+        nonce: [0x44u8; 16],
+        model_weights_cid: cid.into(),
+        input_digest: hash_blake3(b"prompt"),
+        output_digest: hash_blake3(b"completion"),
+    };
+    let payload =
+        afir_receipt_v2_signing_payload(&receipt, &root, &pk_bytes).expect("guest signing payload");
+
     let sig = if context.is_empty() {
         sk.sign_deterministic_legacy_empty_context(&payload)
             .unwrap()
@@ -148,6 +161,7 @@ fn build_inference_claim_input_with_context(context: &[u8]) -> InferenceClaimInp
     } else {
         sk.sign(&payload, context).unwrap().to_vec()
     };
+    let proof_digest = hash_blake3(&sig);
 
     InferenceClaimInput {
         chain_id,
@@ -157,8 +171,9 @@ fn build_inference_claim_input_with_context(context: &[u8]) -> InferenceClaimInp
         provenance_route: GuestProvenanceRoute::AfirDefault,
         proof_digest,
         measurement_digest: [0u8; 32],
-        prover_pubkey: pk.to_bytes().to_vec(),
+        prover_pubkey: pk_bytes,
         signature_or_evidence: sig,
+        afir_receipt: Some(receipt),
         tdx_collateral: None,
         zkml_input: None,
     }
@@ -222,6 +237,94 @@ fn test_guest_rejects_empty_fips204_context_afir_claim() {
 }
 
 #[test]
+fn risc0_guest_matches_arkhe_zk_verifier_selector_and_claim_digest() {
+    // Constantes canônicas de `contracts/p2p/ArkheZkVerifier.sol` e `contracts/p2p/test/ArkheZkVerifier.t.sol`.
+    const EXPECTED_SELECTOR: [u8; 4] = [0xe7, 0x1e, 0x66, 0x20];
+    const GOLDEN_JOURNAL: &[u8] = b"arkhe-p2p-golden-risc0-journal-v1";
+    const EXPECTED_CLAIM_DIGEST_HEX: &str =
+        "c0158d78ec233b2eb3e2bee3fc3492436299a76340043dc9f7dc98089c94a419";
+
+    assert_eq!(
+        RISC0_GROTH16_SELECTOR, EXPECTED_SELECTOR,
+        "RISC0_GROTH16_SELECTOR divergiu de ArkheZkVerifier.sol (0xe71e6620)"
+    );
+
+    let image_id = guest_image_id();
+    assert_eq!(
+        image_id, PINNED_GUEST_IMAGE_ID,
+        "guest_image_id() divergiu de PINNED_GUEST_IMAGE_ID"
+    );
+
+    // Selo canônico de 260 bytes: `0xe71e6620 || proof[256]`.
+    let canonical_seal = encode_canonical_risc0_seal(RISC0_GROTH16_SELECTOR, &[0x42u8; 256]);
+    assert_eq!(canonical_seal.len(), 260);
+    assert_eq!(&canonical_seal[..4], &EXPECTED_SELECTOR);
+
+    // Espelha exatamente `ArkheZkVerifier.computeClaimDigest(imageId, sha256(journal))`.
+    let tag_system_state = sha256_bytes(b"risc0.SystemState");
+    let mut sys_zero_buf = Vec::with_capacity(32 + 32 + 4 + 2);
+    sys_zero_buf.extend_from_slice(&tag_system_state);
+    sys_zero_buf.extend_from_slice(&[0u8; 32]);
+    sys_zero_buf.extend_from_slice(&[0u8; 4]);
+    sys_zero_buf.extend_from_slice(&[0x01, 0x00]);
+    let system_state_zero_digest = sha256_bytes(&sys_zero_buf);
+
+    let tag_output = sha256_bytes(b"risc0.Output");
+    let journal_digest = sha256_bytes(GOLDEN_JOURNAL);
+    let mut output_buf = Vec::with_capacity(32 + 32 + 32 + 2);
+    output_buf.extend_from_slice(&tag_output);
+    output_buf.extend_from_slice(&journal_digest);
+    output_buf.extend_from_slice(&[0u8; 32]);
+    output_buf.extend_from_slice(&[0x02, 0x00]);
+    let output_digest = sha256_bytes(&output_buf);
+
+    let tag_receipt_claim = sha256_bytes(b"risc0.ReceiptClaim");
+    let mut claim_buf = Vec::with_capacity(32 * 5 + 4 + 4 + 2);
+    claim_buf.extend_from_slice(&tag_receipt_claim);
+    claim_buf.extend_from_slice(&[0u8; 32]);
+    claim_buf.extend_from_slice(&image_id);
+    claim_buf.extend_from_slice(&system_state_zero_digest);
+    claim_buf.extend_from_slice(&output_digest);
+    claim_buf.extend_from_slice(&[0u8; 4]);
+    claim_buf.extend_from_slice(&[0u8; 4]);
+    claim_buf.extend_from_slice(&[0x04, 0x00]);
+    let claim_digest = sha256_bytes(&claim_buf);
+
+    assert_eq!(
+        hex::encode(claim_digest),
+        EXPECTED_CLAIM_DIGEST_HEX,
+        "claimDigest calculado pelo guest RISC Zero divergiu de ArkheZkVerifier.sol"
+    );
+
+    // Verifica contra o arquivo Solidity real para falhar imediatamente em caso de deriva de seletor.
+    let verifier_sol = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../../contracts/p2p/ArkheZkVerifier.sol"
+    ))
+    .expect("contracts/p2p/ArkheZkVerifier.sol deve existir no repositório");
+    assert!(
+        verifier_sol.contains("0xe71e6620"),
+        "ArkheZkVerifier.sol deve fixar o seletor RISC Zero 3.1.0 0xe71e6620"
+    );
+
+    #[cfg(feature = "local-prover")]
+    {
+        let params_digest = risc0_zkvm::sha::Digestible::digest(
+            &risc0_zkvm::Groth16ReceiptVerifierParameters::default(),
+        );
+        assert_eq!(&params_digest.as_bytes()[..4], &RISC0_GROTH16_SELECTOR);
+        let claim = risc0_zkvm::ReceiptClaim::ok(
+            risc0_zkvm::Digest::from_bytes(image_id),
+            GOLDEN_JOURNAL.to_vec(),
+        );
+        assert_eq!(
+            risc0_zkvm::sha::Digestible::digest(&claim).as_bytes(),
+            &claim_digest
+        );
+    }
+}
+
+#[test]
 fn default_concurrency_semaphore_caps_at_one() {
     let prover = EmbeddedZkvmProver::new(ProverConfig::local()).unwrap();
     assert_eq!(
@@ -260,6 +363,7 @@ fn preflight_rejects_forged_tee_and_zkml_inference_claims() {
         measurement_digest: hash_blake3(b"tdx-mrtd"),
         prover_pubkey: b"tdx-enclave-key".to_vec(),
         signature_or_evidence: payload.clone(),
+        afir_receipt: None,
         tdx_collateral: None,
         zkml_input: None,
     };
@@ -281,6 +385,7 @@ fn preflight_rejects_forged_tee_and_zkml_inference_claims() {
         measurement_digest: [0u8; 32],
         prover_pubkey: b"zkml-prover".to_vec(),
         signature_or_evidence: payload,
+        afir_receipt: None,
         tdx_collateral: None,
         zkml_input: None,
     };
@@ -1034,6 +1139,133 @@ async fn test_bonsai_client_rejects_ssrf_presigned_url_302_and_oversized_body() 
             "esperado BonsaiHttp para corpo > 4 MiB (content_length={use_content_length}), obtido: {err:?}"
         );
 
+        server.await.unwrap();
+    }
+}
+
+#[cfg(feature = "bonsai")]
+#[tokio::test]
+async fn bonsai_responses_reject_unknown_fields() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let batch = build_sdk_settlement_batch();
+    let prover_preflight = EmbeddedZkvmProver::new(ProverConfig::local()).unwrap();
+    let expected_journal = prover_preflight
+        .preflight(&GuestRequest::SettlementBatch(batch.clone()))
+        .unwrap();
+
+    // Testa injeção de campo desconhecido em cada um dos 6 schemas Deserialize de bonsai.rs:
+    // 0: UploadRes, 1: CreateSessionRes, 2: SessionStatusRes,
+    // 3: SnarkStatusRes, 4: SnarkReceiptPayload, 5: Groth16SealJson.
+    for stage in 0..6usize {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_for_server = base_url.clone();
+        let journal_for_server = expected_journal.clone();
+
+        let expected_reqs = match stage {
+            0 => 2, // GET /images/upload + GET /inputs/upload (UploadRes)
+            1 => 4, // + PUT /put-input + POST /sessions/create (CreateSessionRes)
+            2 => 5, // + GET /sessions/status/sess-1 (SessionStatusRes)
+            _ => 7, // + POST /snark/create + GET /snark/status/snark-1 (SnarkStatusRes / SnarkReceiptPayload / Groth16SealJson)
+        };
+
+        let server = tokio::spawn(async move {
+            for _ in 0..expected_reqs {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default();
+
+                let (status, body) = if first_line.starts_with("GET /images/upload/") {
+                    ("204 No Content", String::new())
+                } else if first_line.starts_with("GET /inputs/upload") {
+                    let mut obj = serde_json::json!({
+                        "url": format!("{base_for_server}/put-input"),
+                        "uuid": "inp-1"
+                    });
+                    if stage == 0 {
+                        obj["unexpected_field"] = serde_json::json!("injected");
+                    }
+                    ("200 OK", obj.to_string())
+                } else if first_line.starts_with("PUT /put-input") {
+                    ("200 OK", String::new())
+                } else if first_line.starts_with("POST /sessions/create") {
+                    let mut obj = serde_json::json!({ "uuid": "sess-1" });
+                    if stage == 1 {
+                        obj["unexpected_field"] = serde_json::json!("injected");
+                    }
+                    ("200 OK", obj.to_string())
+                } else if first_line.starts_with("GET /sessions/status/sess-1") {
+                    let mut obj = serde_json::json!({ "status": "SUCCEEDED" });
+                    if stage == 2 {
+                        obj["unexpected_field"] = serde_json::json!("injected");
+                    }
+                    ("200 OK", obj.to_string())
+                } else if first_line.starts_with("POST /snark/create") {
+                    (
+                        "200 OK",
+                        serde_json::json!({ "uuid": "snark-1" }).to_string(),
+                    )
+                } else if first_line.starts_with("GET /snark/status/snark-1") {
+                    let word = vec![1u8; 32];
+                    let mut snark = serde_json::json!({
+                        "a": [word, word],
+                        "b": [[word, word], [word, word]],
+                        "c": [word, word]
+                    });
+                    if stage == 5 {
+                        snark["unexpected_field"] = serde_json::json!("injected");
+                    }
+                    let mut output = serde_json::json!({
+                        "snark": snark,
+                        "journal": journal_for_server
+                    });
+                    if stage == 4 {
+                        output["unexpected_field"] = serde_json::json!("injected");
+                    }
+                    let mut root = serde_json::json!({
+                        "status": "SUCCEEDED",
+                        "output": output
+                    });
+                    if stage == 3 {
+                        root["unexpected_field"] = serde_json::json!("injected");
+                    }
+                    ("200 OK", root.to_string())
+                } else {
+                    ("404 Not Found", String::new())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = ProverConfig::bonsai(&base_url, "test-api-key");
+        if let arkhe_zkvm_prover::ProverBackend::Bonsai {
+            ref mut poll_interval_ms,
+            ..
+        } = cfg.backend
+        {
+            *poll_interval_ms = 10;
+        }
+        let prover = EmbeddedZkvmProver::new(cfg).unwrap();
+        let err = prover
+            .prove_settlement_batch(batch.clone())
+            .await
+            .expect_err(&format!(
+                "resposta Bonsai com campo desconhecido no estágio {stage} deve falhar fail-closed"
+            ));
+        assert!(
+            matches!(err, ProverError::BonsaiHttp(ref msg) if msg.contains("unknown field")),
+            "esperado BonsaiHttp com 'unknown field' no estágio {stage}, obtido: {err:?}"
+        );
         server.await.unwrap();
     }
 }

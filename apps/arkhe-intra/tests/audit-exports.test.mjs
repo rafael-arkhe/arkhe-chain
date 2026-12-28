@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
@@ -36,6 +36,16 @@ const {
 
 const origin = 'http://127.0.0.1:3003';
 const cookies = {};
+// Relógio determinístico às 12:00 UTC (fora da janela anômala 00:00–05:59 UTC de auth-security.mjs)
+const DETERMINISTIC_UTC_NOW = Date.UTC(2026, 6, 15, 12, 0, 0);
+
+before(() => {
+  mock.timers.enable({ apis: ['Date'], now: DETERMINISTIC_UTC_NOW });
+});
+
+after(() => {
+  mock.timers.reset();
+});
 
 async function request(pathWithQuery, { method = 'GET', data, user, raw = false } = {}) {
   const [pathOnly] = pathWithQuery.split('?');
@@ -1113,3 +1123,78 @@ test('redactPiiText redacts CPF, CNPJ, email, and phone obfuscated with Unicode 
     assert.equal(dl.text.includes(rawObf), false, `exportação redigida não pode conter PII ofuscado: ${rawObf}`);
   }
 });
+
+test('auditoria normaliza erros de exportação e assinatura Ed25519 via formatUiError sem error.message cru', async () => {
+  const { formatUiError } = await import('../lib/client.ts');
+  assert.equal(
+    formatUiError(new Error('   '), 'Não foi possível criar a exportação.'),
+    'Não foi possível criar a exportação.',
+  );
+
+  const pageSrc = readFileSync(resolve(cwd, 'app/auditoria/page.tsx'), 'utf8');
+
+  assert.match(
+    pageSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/auditoria/page.tsx deve importar formatUiError de @/lib/client',
+  );
+
+  assert.equal(
+    /error\s+instanceof\s+Error/.test(pageSrc),
+    false,
+    'app/auditoria/page.tsx não deve usar ternário cru error instanceof Error com error.message',
+  );
+  assert.equal(
+    /\berror\.message\b/.test(pageSrc),
+    false,
+    'app/auditoria/page.tsx não deve interpolar ou retornar error.message cru fora de formatUiError',
+  );
+
+  const formatUiErrorCalls = pageSrc.match(/\bformatUiError\s*\(\s*error\b/g) || [];
+  assert.equal(
+    formatUiErrorCalls.length,
+    4,
+    `app/auditoria/page.tsx deve normalizar os 4 fluxos de erro (auto-assinatura, criação, retry e assinatura manual) com formatUiError(error, ...); encontrado: ${formatUiErrorCalls.length}`,
+  );
+});
+
+test('audit_export_jobs queue and expiration cleanup queries use indexes without SCAN or USE TEMP B-TREE', () => {
+  const connection = db();
+  const cases = [
+    {
+      label: 'audit_export_jobs queued FIFO dequeue',
+      indexName: 'audit_export_jobs_status_created',
+      sql: "SELECT * FROM audit_export_jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1",
+      params: [],
+    },
+    {
+      label: 'audit_export_jobs expired file cleanup',
+      indexName: 'audit_export_jobs_expires_file',
+      sql: 'SELECT id, file_path FROM audit_export_jobs WHERE expires_at <= ? AND file_path IS NOT NULL',
+      params: [Date.now()],
+    },
+  ];
+
+  for (const { label, indexName, sql, params } of cases) {
+    const plan = connection
+      .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...params)
+      .map(row => row.detail)
+      .join('\n');
+    assert.equal(
+      /\bSCAN\b/.test(plan),
+      false,
+      `expected ${label} to avoid table SCAN, got:\n${plan}`,
+    );
+    assert.equal(
+      plan.includes('USE TEMP B-TREE'),
+      false,
+      `expected ${label} to avoid USE TEMP B-TREE, got:\n${plan}`,
+    );
+    assert.ok(
+      plan.includes(indexName),
+      `expected ${label} to use index ${indexName}, got:\n${plan}`,
+    );
+  }
+});
+

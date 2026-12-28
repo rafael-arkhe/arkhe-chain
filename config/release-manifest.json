@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "22cb3e6f610b7d04605c2532eb961b3c6e1439c4f3e073b573ef6a089cbb5abd"
+    "manifest_content_sha256": "9bc97e4e4ab2d5710602a387db820a6d367a3d625faaad3dd1e7feeeeaacf706"
   },
   "interfaces": [
     {
@@ -29,15 +29,15 @@
           "id": "arkhe-verify-cli-manifest",
           "path": "verification/crates/arkhe-verify-cli/Cargo.toml",
           "kind": "cargo-manifest",
-          "sha256": "f016c7fdf868e8998f6926bfee03dae4d9e472f3acf8c52dfd2912293d18a9b9",
-          "size_bytes": 511
+          "sha256": "19205c8d8581c0be5b8b8a0128e4f5bef31d4703a9505be41a726d96f540ac01",
+          "size_bytes": 599
         },
         {
           "id": "arkhe-provenance-mcp-cli-manifest",
           "path": "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
           "kind": "cargo-manifest",
-          "sha256": "82bfb616f3b9591f7335e59760a02a568fcc7c93addc833115b01b71f1b0eacb",
-          "size_bytes": 1540
+          "sha256": "3ba6966e5c838bda63bceb057372562ca6723f764b66de1999a8dbac0106ed51",
+          "size_bytes": 1484
         },
         {
           "id": "arkhe-pix-cli-manifest",
@@ -98,8 +98,8 @@
           "id": "windows-artifact-verifier",
           "path": "packaging/windows/verify-artifacts.py",
           "kind": "verification-script",
-          "sha256": "633d7a5010ff4327fb3ad7f621630ec06b09275ab93f3102402b71282ebb09f1",
-          "size_bytes": 4161
+          "sha256": "e7d0a613d2bca885e9f10db1f75ce05fa6a9422a707b8019abba33197af67ff5",
+          "size_bytes": 8534
         }
       ],
       "smoke_test": {
@@ -127,8 +127,8 @@
           "id": "linux-deb-appimage-recipe",
           "path": "packaging/linux/build.py",
           "kind": "packaging-script",
-          "sha256": "a1a673f04042fe1d97a934614efe66ae8afead344a38907d2740b744ef447eda",
-          "size_bytes": 17701
+          "sha256": "be5eb33128c725a22db1a716fa5459fe3d90610680d142dac24da146b3172745",
+          "size_bytes": 24428
         }
       ],
       "smoke_test": {
@@ -250,8 +250,8 @@
           "id": "runtime-openapi",
           "path": "orchestration/arkhe-runtime/openapi.json",
           "kind": "openapi-spec",
-          "sha256": "14e6a67f1aa9557f782734f2b4babceb08ad5d5de7ae068102f503ec7d460df9",
-          "size_bytes": 33365
+          "sha256": "32fc9744f3b515b3209c5bd96759aab7dba0738a18efd55c4c3197d0e8860728",
+          "size_bytes": 33852
         },
         {
           "id": "arkhe-ask-openapi",
@@ -271,15 +271,15 @@
           "id": "python-runtime-openapi",
           "path": "integrations/arkhe-python-runtime/openapi.json",
           "kind": "openapi-spec",
-          "sha256": "4743c584727bf3edc770c0833ebf4b6d33beae17b7be2b0e9f8270b806357ef3",
-          "size_bytes": 38123
+          "sha256": "886607fb6d1bbe634d010b08c2c8d217ee0d6490ef05889157c5de06ce1292de",
+          "size_bytes": 38396
         },
         {
           "id": "federation-grpc-proto",
           "path": "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
           "kind": "protobuf-grpc-contract",
-          "sha256": "da277adea818939bbd30512bc6cd78a7df3b0adb8ec82eb8b7c387c1d6ad7e41",
-          "size_bytes": 14410
+          "sha256": "35e6bf42c1d61591369532db5e761262cd9ec474a5bc38ecc920f3b7156bf810",
+          "size_bytes": 14480
         }
       ],
       "smoke_test": {
@@ -319,8 +319,8 @@
           "id": "mcp-server-entrypoint",
           "path": "integrations/mcp-server/src/index.js",
           "kind": "mcp-server-source",
-          "sha256": "b4d90f5fe35bfa96210b4f8e0700d84e1d8592c58e00022873d367e0c8363e91",
-          "size_bytes": 12520
+          "sha256": "8b5c3392785e22613a53e051406a6ab15a33043af483ac1ca011d27142a39974",
+          "size_bytes": 13780
         },
         {
           "id": "verify-mcp-package",
@@ -333,8 +333,8 @@
           "id": "provenance-mcp-crate",
           "path": "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
           "kind": "cargo-manifest",
-          "sha256": "82bfb616f3b9591f7335e59760a02a568fcc7c93addc833115b01b71f1b0eacb",
-          "size_bytes": 1540
+          "sha256": "3ba6966e5c838bda63bceb057372562ca6723f764b66de1999a8dbac0106ed51",
+          "size_bytes": 1484
         }
       ],
       "smoke_test": {
@@ -368,22 +368,22 @@
           "id": "core-python-sdk",
           "path": "packaging/core/sdk/arkhe_sdk.py",
           "kind": "python-sdk",
-          "sha256": "6b6253ca104b07adf785bf1d5e7cd070004f2cc80b94d775a9a179ca2c75a6b4",
-          "size_bytes": 10141
+          "sha256": "b756922fc8f9643900d08f350bbc68df6060b5184f602831646dc00fa61a4ee6",
+          "size_bytes": 12463
         },
         {
           "id": "cognition-rust-sdk",
           "path": "cognition/arkhe-cognition-sdk/Cargo.toml",
           "kind": "rust-sdk",
-          "sha256": "b0b68392e58b5c03a8d0e87d8725462ed5740e763fd71cac5b1a16c52f4d4b9e",
-          "size_bytes": 334
+          "sha256": "c22ea96794a649313cc776a65fdb7614758868d6ff6aa9790a9d6497f3c4846d",
+          "size_bytes": 430
         },
         {
           "id": "runtime-client-rust-sdk",
           "path": "orchestration/arkhe-runtime-client/Cargo.toml",
           "kind": "rust-sdk",
-          "sha256": "928eab315b4e1da80fb7963492c452d42a58a6da1984e76e60ba111766011074",
-          "size_bytes": 747
+          "sha256": "90155f7e8cd6163fc4fadb2ea6afc5691b27f19e64380661e9c824cbfb931636",
+          "size_bytes": 770
         },
         {
           "id": "attestation-python-sdk",

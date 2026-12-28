@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
+import urllib.error
 from datetime import UTC, datetime
+from email.message import Message
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1171,3 +1176,394 @@ def test_cli_rejects_duplicate_nfc_nan_and_unknown_keys_in_snapshot() -> None:
         pass
     else:
         raise AssertionError("Serialização JSON deve rejeitar NaN com allow_nan=False")
+
+
+def test_render_markdown_summary_uses_dynamic_repo_count() -> None:
+    """Garante que o cabeçalho Markdown interpola dinamicamente len(report.repos)."""
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+
+    default_report = auditor.analyze_queue_snapshot([], now=now)
+    default_md = auditor.render_markdown_summary(default_report)
+    expected_default_header = (
+        f"## Auditoria de Gargalos da Fila de PRs ({len(auditor.DEFAULT_REPOS)} Repositórios Arkhe)"
+    )
+    assert len(default_report.repos) == len(auditor.DEFAULT_REPOS)
+    assert expected_default_header in default_md
+    assert "5 Repositórios Arkhe" not in default_md
+
+    subset_repos = ("rafael-arkhe/arkhe", "rafael-arkhe/arkhe-chain")
+    subset_report = auditor.analyze_queue_snapshot([], repos=subset_repos, now=now)
+    subset_md = auditor.render_markdown_summary(subset_report)
+    assert "## Auditoria de Gargalos da Fila de PRs (2 Repositórios Arkhe)" in subset_md
+
+
+def test_github_request_json_retries_transient_429_and_503_with_backoff(
+    monkeypatch: object,
+) -> None:
+    """Valida retry/backoff exponencial em 429/503 com Retry-After e falha fail-closed ao esgotar."""
+
+    class _FakeResponse:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def read(self) -> bytes:
+            return self._payload
+
+        def __enter__(self) -> _FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    def _make_http_error(
+        code: int, body: bytes, retry_after: str | None = None
+    ) -> urllib.error.HTTPError:
+        headers = Message()
+        if retry_after is not None:
+            headers["Retry-After"] = retry_after
+        return urllib.error.HTTPError(
+            url="https://api.github.com/repos/rafael-arkhe/arkhe-chain/pulls",
+            code=code,
+            msg=f"HTTP {code}",
+            hdrs=headers,
+            fp=io.BytesIO(body),
+        )
+
+    # 1) 429 com Retry-After: 2 -> 503 com backoff exponencial -> 200 OK
+    attempts = 0
+    sleeps: list[float] = []
+
+    def fake_urlopen_recover(_request: object, timeout: int = 20) -> _FakeResponse:
+        nonlocal attempts
+        _ = timeout
+        attempts += 1
+        if attempts == 1:
+            raise _make_http_error(429, b'{"message": "rate limit"}', retry_after="2")
+        if attempts == 2:
+            raise _make_http_error(503, b'{"message": "service unavailable"}')
+        return _FakeResponse(b'{"ok": true}')
+
+    monkeypatch.setattr(auditor.urllib.request, "urlopen", fake_urlopen_recover)  # type: ignore[attr-defined]
+    result = auditor._github_request_json(
+        "https://api.github.com/repos/rafael-arkhe/arkhe-chain/pulls",
+        max_retries=3,
+        backoff_base_seconds=0.5,
+        sleep_fn=sleeps.append,
+    )
+    assert result == {"ok": True}
+    assert attempts == 3
+    assert sleeps == [2.0, 1.0]
+
+    # 2) Esgotamento de max_retries -> falha fail-closed com RuntimeError
+    exhausted_attempts = 0
+    exhausted_sleeps: list[float] = []
+
+    def fake_urlopen_always_503(_request: object, timeout: int = 20) -> _FakeResponse:
+        nonlocal exhausted_attempts
+        _ = timeout
+        exhausted_attempts += 1
+        raise _make_http_error(503, b'{"message": "still down"}')
+
+    monkeypatch.setattr(auditor.urllib.request, "urlopen", fake_urlopen_always_503)  # type: ignore[attr-defined]
+    try:
+        auditor._github_request_json(
+            "https://api.github.com/repos/rafael-arkhe/arkhe-chain/pulls",
+            max_retries=2,
+            backoff_base_seconds=0.25,
+            sleep_fn=exhausted_sleeps.append,
+        )
+    except RuntimeError as exc:
+        assert "503" in str(exc)
+    else:
+        raise AssertionError("Deveria falhar em modo fail-closed após esgotar max_retries.")
+    assert exhausted_attempts == 3
+    assert exhausted_sleeps == [0.25, 0.5]
+
+    # 3) Erro 404 não-transitório -> falha imediata sem retry/sleep
+    non_retryable_attempts = 0
+    non_retryable_sleeps: list[float] = []
+
+    def fake_urlopen_404(_request: object, timeout: int = 20) -> _FakeResponse:
+        nonlocal non_retryable_attempts
+        _ = timeout
+        non_retryable_attempts += 1
+        raise _make_http_error(404, b'{"message": "not found"}')
+
+    monkeypatch.setattr(auditor.urllib.request, "urlopen", fake_urlopen_404)  # type: ignore[attr-defined]
+    try:
+        auditor._github_request_json(
+            "https://api.github.com/repos/rafael-arkhe/arkhe-chain/pulls/999999",
+            max_retries=3,
+            backoff_base_seconds=1.0,
+            sleep_fn=non_retryable_sleeps.append,
+        )
+    except RuntimeError as exc:
+        assert "404" in str(exc)
+    else:
+        raise AssertionError("Erro HTTP 404 deve falhar imediatamente sem retry.")
+    assert non_retryable_attempts == 1
+    assert non_retryable_sleeps == []
+
+
+def test_collect_github_queue_enforces_max_job_fetches_budget(monkeypatch: object) -> None:
+    """Garante validação fail-closed e teto max_job_fetches de chamadas /actions/runs/{id}/jobs."""
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+
+    # Validação fail-closed para valores inválidos
+    for invalid_budget in (-1, True):
+        try:
+            auditor.collect_github_queue(
+                repos=("rafael-arkhe/arkhe-chain",),
+                now=now,
+                max_job_fetches=invalid_budget,  # type: ignore[arg-type]
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"max_job_fetches={invalid_budget!r} deveria lançar ValueError fail-closed."
+            )
+
+    job_fetch_urls: list[str] = []
+
+    def fake_request(url: str, **_kwargs: object) -> object:
+        if url.endswith("/pulls?state=open&per_page=100"):
+            return [
+                {
+                    "number": pr_num,
+                    "title": f"PR #{pr_num}",
+                    "html_url": f"https://github.com/rafael-arkhe/arkhe-chain/pull/{pr_num}",
+                    "user": {"login": "bot"},
+                    "created_at": "2026-12-27T10:00:00Z",
+                    "updated_at": "2026-12-27T11:00:00Z",
+                    "labels": [],
+                }
+                for pr_num in (101, 102, 103)
+            ]
+        if "/pulls/" in url and "/files" not in url:
+            pr_num = int(url.rsplit("/", 1)[-1])
+            return {
+                "number": pr_num,
+                "title": f"PR #{pr_num}",
+                "html_url": f"https://github.com/rafael-arkhe/arkhe-chain/pull/{pr_num}",
+                "user": {"login": "bot"},
+                "created_at": "2026-12-27T10:00:00Z",
+                "updated_at": "2026-12-27T11:00:00Z",
+                "mergeable": True,
+                "mergeable_state": "clean",
+                "changed_files": 0,
+                "labels": [],
+                "head": {"sha": f"sha-{pr_num}", "ref": f"feat/pr-{pr_num}"},
+            }
+        if "/actions/runs?" in url:
+            return {
+                "workflow_runs": [
+                    {"id": 1001},
+                    {"id": 1002},
+                    {"id": 1003},
+                ]
+            }
+        if "/actions/runs/" in url and "/jobs?" in url:
+            job_fetch_urls.append(url)
+            return {
+                "jobs": [
+                    {
+                        "name": "ci",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "steps": [{"name": "ok"}],
+                    }
+                ]
+            }
+        if "state=closed" in url:
+            return []
+        raise AssertionError(f"URL inesperada: {url}")
+
+    monkeypatch.setattr(auditor, "_github_request_json", fake_request)  # type: ignore[attr-defined]
+
+    collected = auditor.collect_github_queue(
+        repos=("rafael-arkhe/arkhe-chain",),
+        token="test-token",
+        now=now,
+        max_job_fetches=4,
+    )
+    assert len(collected) == 3
+    assert len(job_fetch_urls) == 4
+
+    job_fetch_urls.clear()
+    collected_zero = auditor.collect_github_queue(
+        repos=("rafael-arkhe/arkhe-chain",),
+        token="test-token",
+        now=now,
+        max_job_fetches=0,
+    )
+    assert len(collected_zero) == 3
+    assert len(job_fetch_urls) == 0
+
+
+def test_analyze_queue_snapshot_indexed_parity_and_linear_scaling(monkeypatch: object) -> None:
+    """Verifica paridade exata de duplicados/subsumidos (ordem canônica) e escalabilidade linear em N=600."""
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+
+    # 1) Paridade de ordem canônica quando um PR casa com múltiplos canônicos (menor number vence)
+    parity_open = [
+        {
+            "repo": "rafael-arkhe/arkhe-chain",
+            "number": 20,
+            "title": "feat(queue): consolidar indice invertido deterministico",
+            "head_ref": "stitch/queue-index-canonical-aa1-11111111-2222-3333-4444-555555555555",
+            "created_at": "2026-12-27T08:00:00Z",
+            "updated_at": "2026-12-27T10:00:00Z",
+            "mergeable_state": "clean",
+            "files": ["scripts/a.py", "scripts/b.py"],
+        },
+        {
+            "repo": "rafael-arkhe/arkhe-chain",
+            "number": 30,
+            "title": "fix(other): ajuste independente de contrato",
+            "head_ref": "fix/other-contract-update",
+            "created_at": "2026-12-27T08:30:00Z",
+            "updated_at": "2026-12-27T10:30:00Z",
+            "mergeable_state": "clean",
+            "files": ["scripts/c.py", "scripts/d.py"],
+        },
+        {
+            "repo": "rafael-arkhe/arkhe-chain",
+            "number": 40,
+            "title": "fix(mixed): tenta casar com branch do #20 e arquivos do #30",
+            "head_ref": "stitch/queue-index-canonical-bb2-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "created_at": "2026-12-27T09:00:00Z",
+            "updated_at": "2026-12-27T11:00:00Z",
+            "mergeable_state": "clean",
+            "files": ["scripts/c.py", "scripts/d.py"],
+        },
+        {
+            "repo": "rafael-arkhe/arkhe-chain",
+            "number": 50,
+            "title": "feat(subsumed): alterado em PR mergeado recente",
+            "head_ref": "feat/subsumed-pr-50",
+            "created_at": "2026-12-27T09:30:00Z",
+            "updated_at": "2026-12-27T11:30:00Z",
+            "mergeable_state": "clean",
+            "files": ["scripts/merged_only.py", "scripts/merged_helper.py"],
+        },
+    ]
+    parity_merged = [
+        {
+            "repo": "rafael-arkhe/arkhe-chain",
+            "number": 10,
+            "state": "closed",
+            "merged_at": "2026-12-27T09:00:00Z",
+            "files": ["scripts/merged_only.py", "scripts/merged_helper.py", "README.md"],
+        }
+    ]
+    parity_report = auditor.analyze_queue_snapshot(
+        parity_open,
+        repos=("rafael-arkhe/arkhe-chain",),
+        merged_prs=parity_merged,
+        now=now,
+    )
+    parity_by_num = {entry.number: entry for entry in parity_report.ranked_bottlenecks}
+    assert parity_by_num[40].duplicate_of == 20
+    assert auditor.BOTTLENECK_DUPLICATE_OPEN_PR in parity_by_num[40].bottlenecks
+    assert parity_by_num[50].superseded_by == (10,)
+    assert auditor.BOTTLENECK_SUPERSEDED_BY_MERGED_PR in parity_by_num[50].bottlenecks
+    assert 20 not in parity_by_num
+    assert 30 not in parity_by_num
+
+    # 2) Escalabilidade linear em N=600 PRs abertos disjuntos + M=100 PRs mergeados disjuntos
+    n_open = 600
+    n_merged = 100
+    disjoint_open = [
+        {
+            "repo": "rafael-arkhe/arkhe-chain",
+            "number": 1000 + i,
+            "title": f"feat(module-{i}): implementar rotina dedicada numero {i}",
+            "head_ref": f"feat/module-branch-unique-{i:04d}-abc",
+            "created_at": "2026-12-27T09:00:00Z",
+            "updated_at": "2026-12-27T11:00:00Z",
+            "mergeable_state": "clean",
+            "files": [f"src/mod_{i}/file_a.py", f"src/mod_{i}/file_b.py"],
+        }
+        for i in range(n_open)
+    ]
+    disjoint_merged = [
+        {
+            "repo": "rafael-arkhe/arkhe-chain",
+            "number": 500 + j,
+            "state": "closed",
+            "merged_at": "2026-12-27T09:00:00Z",
+            "files": [f"merged/mod_{j}/file_a.py", f"merged/mod_{j}/file_b.py"],
+        }
+        for j in range(n_merged)
+    ]
+
+    dup_calls = 0
+    overlap_calls = 0
+    orig_is_dup = auditor._is_duplicate_pair
+    orig_overlap = auditor._file_overlap_score
+
+    def counted_is_dup(**kwargs: object) -> bool:
+        nonlocal dup_calls
+        dup_calls += 1
+        return orig_is_dup(**kwargs)  # type: ignore[arg-type]
+
+    def counted_overlap(*args: object, **kwargs: object) -> float:
+        nonlocal overlap_calls
+        overlap_calls += 1
+        return orig_overlap(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(auditor, "_is_duplicate_pair", counted_is_dup)  # type: ignore[attr-defined]
+    monkeypatch.setattr(auditor, "_file_overlap_score", counted_overlap)  # type: ignore[attr-defined]
+
+    started = time.perf_counter()
+    scale_report = auditor.analyze_queue_snapshot(
+        disjoint_open,
+        repos=("rafael-arkhe/arkhe-chain",),
+        merged_prs=disjoint_merged,
+        now=now,
+    )
+    elapsed_s = time.perf_counter() - started
+
+    assert scale_report.total_open_prs == n_open
+    assert scale_report.total_duplicate_open_prs == 0
+    assert scale_report.total_superseded_prs == 0
+    assert dup_calls == 0, f"Esperado 0 comparações de pares disjuntos, obtido {dup_calls}"
+    assert overlap_calls == 0, f"Esperado 0 comparações de overlap disjunto, obtido {overlap_calls}"
+    assert elapsed_s < 1.0, f"Escalabilidade linear violada para N={n_open}: {elapsed_s:.3f}s"
+
+
+_DORA_USES_RE = re.compile(
+    r"^[ \t]+uses:\s*rafael-arkhe/arkhe/\.github/workflows/reusable-dora-metrics\.yml@([0-9a-f]{40})\b",
+    re.MULTILINE,
+)
+_DORA_HUB_REF_RE = re.compile(
+    r"^[ \t]+hub_ref:\s*['\"]?([0-9a-f]{40})['\"]?\s*(?:#.*)?$",
+    re.MULTILINE,
+)
+DENYLIST_DORA_SHAS = frozenset({"da5bb1e39158a8cec5cb6ea2aff2dd05344d6c49"})
+
+
+def test_dora_workflow_pin_matches_hub_ref_and_excludes_buggy_revision() -> None:
+    """Garante paridade intra-workflow (uses@SHA == hub_ref) e exclusão de SHAs DORA com viés."""
+    workflow_path = ROOT / ".github" / "workflows" / "dora-metrics.yml"
+    assert workflow_path.is_file(), f"Workflow ausente: {workflow_path}"
+    content = workflow_path.read_text(encoding="utf-8")
+
+    uses_match = _DORA_USES_RE.search(content)
+    assert uses_match is not None, (
+        "dora-metrics.yml deve fixar reusable-dora-metrics.yml por SHA hexadecimal completo de 40 caracteres."
+    )
+    hub_ref_match = _DORA_HUB_REF_RE.search(content)
+    assert hub_ref_match is not None, (
+        "dora-metrics.yml deve declarar with.hub_ref com SHA hexadecimal completo de 40 caracteres."
+    )
+
+    uses_sha = uses_match.group(1)
+    hub_ref_sha = hub_ref_match.group(1)
+    assert uses_sha == hub_ref_sha, (
+        f"Drift detectado em dora-metrics.yml: uses@{uses_sha} != hub_ref={hub_ref_sha}"
+    )
+    assert uses_sha not in DENYLIST_DORA_SHAS, (
+        f"dora-metrics.yml referencia SHA DORA obsoleto com viés multi-workflow: {uses_sha}"
+    )

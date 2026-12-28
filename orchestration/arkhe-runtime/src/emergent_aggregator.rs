@@ -850,6 +850,7 @@ mod tests {
             cascade_revocation_sla_ms: 500,
             local_workload_identity: Some(workload.clone()),
             trusted_workloads: vec![workload],
+            durability_profile: None,
         }
     }
 

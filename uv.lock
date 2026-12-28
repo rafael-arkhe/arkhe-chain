@@ -305,6 +305,7 @@ cpsat = [
 dev = [
     { name = "fastapi" },
     { name = "httpx" },
+    { name = "jsonschema" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -319,6 +320,7 @@ rsi-jax = [
 dev = [
     { name = "fastapi" },
     { name = "httpx" },
+    { name = "jsonschema" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -341,6 +343,7 @@ requires-dist = [
     { name = "cross-verification", editable = "python/packages/cross-verification" },
     { name = "fastapi", marker = "extra == 'dev'", specifier = ">=0.115" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
+    { name = "jsonschema", marker = "extra == 'dev'", specifier = ">=4.23,<5" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "q-agi", editable = "python/packages/q-agi" },
     { name = "quadratic-agi", editable = "python/packages/quadratic-agi" },
@@ -355,6 +358,7 @@ provides-extras = ["analytics", "rsi-jax", "cpsat", "ml", "dev"]
 dev = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", specifier = ">=0.27" },
+    { name = "jsonschema", specifier = ">=4.23,<5" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "ruff", specifier = ">=0.4" },
 ]
@@ -800,6 +804,9 @@ wheels = [
 name = "catedral-os"
 version = "0.1.0"
 source = { editable = "python/packages/catedral-os" }
+dependencies = [
+    { name = "arkhe-native" },
+]
 
 [package.optional-dependencies]
 crypto = [
@@ -845,6 +852,7 @@ v304 = [
 requires-dist = [
     { name = "aiohttp", marker = "extra == 'v304'", specifier = ">=3.9.0" },
     { name = "amaranth", marker = "extra == 'hdl'", specifier = ">=0.5" },
+    { name = "arkhe-native", editable = "python/arkhe-native" },
     { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=42.0" },
     { name = "cryptography", marker = "extra == 'dev'", specifier = ">=42.0" },
     { name = "dash", marker = "extra == 'dashboard'", specifier = ">=2.14" },

@@ -74,12 +74,17 @@ MANDATORY_L5_CATEGORIES: frozenset[str] = frozenset(
         "l10-quarantine",
     }
 )
+VALID_TRIPWIRE_IDS: frozenset[str] = frozenset({"TW1", "TW2", "TW3", "TW4", "TW5"})
+MANDATORY_L5_TRIPWIRES: frozenset[str] = frozenset({"TW4", "TW5"})
 L5_TRACE_LEVEL_INVALID_CODE = "L5_TRACE_LEVEL_INVALID"
 L5_AUDIT_ANCHOR_MISSING_CODE = "L5_AUDIT_ANCHOR_MISSING"
 V1_H5_INTEGRITY_REQUIRED_CODE = "V1_H5_INTEGRITY_REQUIRED"
 V1_H5_INTEGRITY_CHECK_INVALID_CODE = "V1_H5_INTEGRITY_CHECK_INVALID"
 FORENSIC_NON_FINITE_NUMBER_CODE = "FORENSIC_NON_FINITE_NUMBER"
 FORENSIC_DUPLICATE_JSON_KEY_CODE = "FORENSIC_DUPLICATE_JSON_KEY"
+FORENSIC_UNKNOWN_FIELD_CODE = "FORENSIC_UNKNOWN_FIELD"
+INVALID_TRIPWIRE_CODE = "INVALID_TRIPWIRE"
+TRIPWIRE_MISMATCH_CODE = "TRIPWIRE_MISMATCH"
 NO_FIRING_ALERTS_CODE = "NO_FIRING_ALERTS"
 NO_FIRING_ALERTS_ERROR_CODE = NO_FIRING_ALERTS_CODE
 TIMELINE_CEILING_INFLATED_CODE = "TIMELINE_CEILING_INFLATED"
@@ -94,6 +99,26 @@ BUNDLE_SYMLINK_FORBIDDEN_CODE = "BUNDLE_SYMLINK_FORBIDDEN"
 INCIDENT_METADATA_ALERT_MISSING_CODE = "INCIDENT_METADATA_ALERT_MISSING"
 MULTI_TARGET_COUNT_MISMATCH_CODE = "MULTI_TARGET_COUNT_MISMATCH"
 QUARANTINE_TARGET_MISMATCH_CODE = "QUARANTINE_TARGET_MISMATCH"
+RECOVERY_DRILL_INVALID_CODE = "RECOVERY_DRILL_INVALID"
+PROCESS_SOCKET_SNAPSHOT_INVALID_CODE = "PROCESS_SOCKET_SNAPSHOT_INVALID"
+QUARANTINE_NETPOL_SELECTOR_INVALID_CODE = "QUARANTINE_NETPOL_SELECTOR_INVALID"
+QUARANTINE_NETPOL_NAMESPACE_MISMATCH_CODE = "QUARANTINE_NETPOL_NAMESPACE_MISMATCH"
+QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE = "QUARANTINE_LABEL_PATCH_TARGET_MISMATCH"
+RUNTIME_HALT_SESSION_REVOCATION_INVALID_CODE = "RUNTIME_HALT_SESSION_REVOCATION_INVALID"
+RUNTIME_SESSION_REVOCATION_ACTION = "revoke_all_active_sessions"
+TENANT_CONTAINMENT_ACTIONS_INVALID_CODE = "TENANT_CONTAINMENT_ACTIONS_INVALID"
+TENANT_CONTAINMENT_ACTIONS_MISSING_CODE = "TENANT_CONTAINMENT_ACTIONS_MISSING"
+RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE = "RUNTIME_HALT_TARGET_INSTANCE_MISMATCH"
+RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE = "RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME"
+REQUIRED_TENANT_CONTAINMENT_ACTIONS: frozenset[str] = frozenset(
+    {
+        "enforce_tenant_trace_throttle_l2",
+        "revoke_tenant_credentials_l3",
+    }
+)
+FORENSIC_MODE_MISMATCH_CODE = "FORENSIC_MODE_MISMATCH"
+TIMELINE_SLA_FLAG_MISMATCH_CODE = "TIMELINE_SLA_FLAG_MISMATCH"
+MANDATORY_L5_SEVERITIES: frozenset[str] = frozenset({"critical", "high", "sev-1", "p0"})
 CANONICAL_JSON_PROFILE = "F0.1:UTF-8->NFC->RFC8785-JCS"
 
 VALID_TRACE_LEVELS: frozenset[str] = frozenset({"L2", "L3", "L4", "L5"})
@@ -104,6 +129,245 @@ V1_H5_INTEGRITY_CHECK_REQUIRED_FIELDS: tuple[str, ...] = (
     "targets",
     "preserve_before_termination",
 )
+V1_H5_INTEGRITY_CHECK_ALLOWED_KEYS: frozenset[str] = frozenset(
+    V1_H5_INTEGRITY_CHECK_REQUIRED_FIELDS
+)
+INCIDENT_METADATA_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "incident_id",
+        "mode",
+        "preserve_evidence_before_termination",
+        "alert",
+        "firing_alerts_count",
+        "resolved_alerts_ignored",
+        "suppressed_alerts_count",
+        "secondary_alertnames",
+        "playbook_containment_ceiling_seconds",
+        "playbook_mttr_ceiling_seconds",
+        "recovery_drill",
+        "additional_alerts",
+    }
+)
+RECOVERY_DRILL_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "at",
+        "scope",
+        "sqliteBackupRestore",
+        "integrityCheck",
+        "syntheticCredentialReplacement",
+        "backupSha256",
+    }
+)
+ALERT_META_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "alertname",
+        "severity",
+        "severity_level",
+        "category",
+        "target_scope",
+        "instance",
+        "tenant_id",
+        "k8s_ns_name",
+        "k8s_pod_name",
+        "startsAt",
+        "summary",
+        "description",
+        "decision",
+        "tripwire",
+    }
+)
+QUARANTINE_PLAN_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "mode",
+        "target_scope",
+        "applied",
+        "target",
+        "tripwire",
+        "destructive_actions_prohibited",
+        "label_patch",
+        "network_policy",
+        "commands",
+        "containment_actions",
+        "runtime_halt",
+        "tenant_containment",
+        "additional_targets",
+        "trace_level",
+        "audit_anchor",
+        "v1_h5_integrity_check",
+    }
+)
+QUARANTINE_PLAN_ADDITIONAL_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "alertname",
+        "severity",
+        "severity_level",
+        "category",
+        "tripwire",
+        "target_scope",
+        "applied",
+        "target",
+        "label_patch",
+        "network_policy",
+        "commands",
+        "containment_actions",
+        "runtime_halt",
+        "tenant_containment",
+        "trace_level",
+        "audit_anchor",
+        "v1_h5_integrity_check",
+    }
+)
+QUARANTINE_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "scope",
+        "namespace",
+        "pod",
+        "instance",
+        "tenant_id",
+    }
+)
+QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "action",
+        "tenant_id",
+        "trace_level",
+        "effective_trace_level",
+        "fail_closed",
+        "audit_anchor",
+        "target_instance",
+        "setting",
+        "cg7_loopback_only",
+        "policy_name",
+        "command",
+        "label",
+        "removed_label",
+        "quarantined_app_label",
+    }
+)
+QUARANTINE_NETWORK_POLICY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "apiVersion",
+        "kind",
+        "metadata",
+        "spec",
+    }
+)
+QUARANTINE_NETWORK_POLICY_METADATA_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "namespace",
+        "labels",
+        "annotations",
+    }
+)
+QUARANTINE_NETWORK_POLICY_SPEC_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "podSelector",
+        "policyTypes",
+        "ingress",
+        "egress",
+    }
+)
+QUARANTINE_NETWORK_POLICY_POD_SELECTOR_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "matchLabels",
+    }
+)
+PROCESS_SOCKET_SNAPSHOT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "source",
+        "captured_at",
+        "target",
+        "host_pid",
+        "processes",
+        "sockets",
+    }
+)
+PROCESS_SOCKET_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "pid",
+        "user",
+        "cmdline",
+    }
+)
+SOCKET_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "proto",
+        "local",
+        "remote",
+        "state",
+    }
+)
+QUARANTINE_LABEL_PATCH_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "metadata",
+    }
+)
+QUARANTINE_LABEL_PATCH_METADATA_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "namespace",
+        "labels",
+    }
+)
+QUARANTINE_RUNTIME_HALT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "emergency_halt",
+        "planned_only",
+        "trace_level",
+        "audit_anchor",
+        "v1_h5_integrity_check",
+        "halt_file",
+        "session_revocation_file",
+        "session_revocation_action",
+        "target_instance",
+    }
+)
+QUARANTINE_TENANT_CONTAINMENT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "fail_closed",
+        "planned_only",
+        "tenant_id",
+        "trace_level",
+        "audit_anchor",
+        "v1_h5_integrity_check",
+        "containment_file",
+        "session_revocation_file",
+        "actions",
+    }
+)
+TIMELINE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "detected_at",
+        "alerted_at",
+        "contained_at",
+        "mttd_seconds",
+        "mttr_containment_seconds",
+        "playbook_containment_ceiling_seconds",
+        "playbook_mttr_ceiling_seconds",
+        "within_mttr_sla",
+    }
+)
+SHA256SUMS_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "algorithm",
+        "generated_at",
+        "bundle_files",
+        "manifest_digest_sha256",
+    }
+)
+SHA256SUMS_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "sha256",
+        "size_bytes",
+    }
+)
+SHA256SUMS_FILE_ENTRY_ALLOWED_KEYS: frozenset[str] = SHA256SUMS_ENTRY_ALLOWED_KEYS
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _INSTANCE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -171,6 +435,7 @@ SEVERITY_TO_SEV_LEVEL: dict[str, str] = {
     "sev-1": "SEV-1",
     "sev1": "SEV-1",
     "high": "SEV-1",
+    "p0": "SEV-1",
     "warning": "SEV-2",
     "sev-2": "SEV-2",
     "sev2": "SEV-2",
@@ -193,9 +458,14 @@ def _resolve_effective_severity_level(
     alertname: str,
     severity: str,
     category: str,
+    tripwire: str = "",
 ) -> str:
     """Resolve o nível SEV efetivo com piso imutável SEV-1 para alertas TRACE L5 obrigatórios."""
-    if alertname in MANDATORY_L5_ALERTNAMES or category in MANDATORY_L5_CATEGORIES:
+    if (
+        alertname in MANDATORY_L5_ALERTNAMES
+        or category in MANDATORY_L5_CATEGORIES
+        or tripwire.strip().upper() in MANDATORY_L5_TRIPWIRES
+    ):
         return "SEV-1"
     return SEVERITY_TO_SEV_LEVEL.get(severity.strip().lower(), "SEV-1")
 
@@ -270,6 +540,7 @@ class AlertContext:
     instance: str = ""
     decision: str = ""
     tenant_id: str = ""
+    tripwire: str = ""
     firing_alerts_count: int = 1
     resolved_alerts_ignored: int = 0
     suppressed_alerts_count: int = 0
@@ -278,12 +549,19 @@ class AlertContext:
     @property
     def requires_l5(self) -> bool:
         """Indica se o alerta exige contenção obrigatória TRACE L5."""
-        return self.category in MANDATORY_L5_CATEGORIES or self.alertname in MANDATORY_L5_ALERTNAMES
+        return (
+            self.category in MANDATORY_L5_CATEGORIES
+            or self.alertname in MANDATORY_L5_ALERTNAMES
+            or self.tripwire.strip().upper() in MANDATORY_L5_TRIPWIRES
+        )
 
     def to_dict(self) -> dict[str, Any]:
+        effective_severity = self.severity
+        if self.requires_l5 and effective_severity.strip().lower() not in MANDATORY_L5_SEVERITIES:
+            effective_severity = "critical"
         payload: dict[str, Any] = {
             "alertname": self.alertname,
-            "severity": self.severity,
+            "severity": effective_severity,
             "severity_level": self.severity_level,
             "category": self.category,
             "target_scope": self.target_scope.value,
@@ -297,6 +575,8 @@ class AlertContext:
         }
         if self.decision:
             payload["decision"] = self.decision
+        if self.tripwire:
+            payload["tripwire"] = self.tripwire
         return payload
 
 
@@ -634,6 +914,102 @@ def _read_forensic_json_object(
         return None
 
 
+def _check_closed_keys(
+    obj: dict[str, Any],
+    allowed_keys: frozenset[str],
+    path: str,
+    findings: list[VerificationFinding],
+) -> None:
+    """Rejeita em modo fail-closed qualquer chave fora do schema fechado F0.1."""
+    for key in sorted(k for k in obj if k not in allowed_keys):
+        findings.append(
+            VerificationFinding(
+                code=FORENSIC_UNKNOWN_FIELD_CODE,
+                path=path,
+                message=f"Campo desconhecido fora do schema fechado F0.1 em '{path}': {key!r}.",
+            )
+        )
+
+
+def _verify_recovery_drill(
+    drill: Any,
+    findings: list[VerificationFinding],
+) -> None:
+    """Valida em modo fail-closed o bloco ``recovery_drill`` de ``incident-metadata.json``."""
+    rel = "incident-metadata.json"
+    if not isinstance(drill, dict):
+        findings.append(
+            VerificationFinding(
+                code=RECOVERY_DRILL_INVALID_CODE,
+                path=rel,
+                message=(
+                    "Campo 'recovery_drill' em incident-metadata.json deve ser um objeto JSON "
+                    f"válido (obtido: {type(drill).__name__})."
+                ),
+            )
+        )
+        return
+
+    _check_closed_keys(drill, RECOVERY_DRILL_ALLOWED_KEYS, f"{rel}:recovery_drill", findings)
+
+    for status_key in (
+        "sqliteBackupRestore",
+        "integrityCheck",
+        "syntheticCredentialReplacement",
+    ):
+        status_val = drill.get(status_key)
+        if status_val != "PASS":
+            findings.append(
+                VerificationFinding(
+                    code=RECOVERY_DRILL_INVALID_CODE,
+                    path=rel,
+                    message=(
+                        f"Campo 'recovery_drill.{status_key}' deve ser 'PASS' "
+                        f"(obtido: {status_val!r})."
+                    ),
+                )
+            )
+
+    backup_sha = drill.get("backupSha256")
+    if not isinstance(backup_sha, str) or not _SHA256_HEX_RE.match(backup_sha):
+        findings.append(
+            VerificationFinding(
+                code=RECOVERY_DRILL_INVALID_CODE,
+                path=rel,
+                message=(
+                    "Campo 'recovery_drill.backupSha256' deve ser um hash SHA-256 hexadecimal "
+                    f"minúsculo de 64 caracteres (obtido: {backup_sha!r})."
+                ),
+            )
+        )
+
+    at_raw = drill.get("at")
+    try:
+        parse_utc_timestamp(at_raw)  # type: ignore[arg-type]
+    except ValueError as exc:
+        findings.append(
+            VerificationFinding(
+                code=RECOVERY_DRILL_INVALID_CODE,
+                path=rel,
+                message=f"Campo 'recovery_drill.at' inválido: {exc}",
+            )
+        )
+
+    if "scope" in drill:
+        scope_val = drill.get("scope")
+        if not isinstance(scope_val, str) or not scope_val.strip():
+            findings.append(
+                VerificationFinding(
+                    code=RECOVERY_DRILL_INVALID_CODE,
+                    path=rel,
+                    message=(
+                        "Campo 'recovery_drill.scope' deve ser uma string não vazia "
+                        f"(obtido: {scope_val!r})."
+                    ),
+                )
+            )
+
+
 def _verify_v1_h5_integrity_check(
     check: Any,
     *,
@@ -659,6 +1035,8 @@ def _verify_v1_h5_integrity_check(
             )
         )
         return
+
+    _check_closed_keys(check, V1_H5_INTEGRITY_CHECK_ALLOWED_KEYS, path, findings)
 
     required_flag = check.get("required")
     targets = check.get("targets")
@@ -700,9 +1078,12 @@ def _requires_l5_alert_meta(alert_meta: dict[str, Any] | None) -> bool:
     """Indica se o alerta exige contenção obrigatória TRACE L5 e integridade V1/H5."""
     if not isinstance(alert_meta, dict):
         return False
+    raw_tripwire = alert_meta.get("tripwire")
+    normalized_tripwire = raw_tripwire.strip().upper() if isinstance(raw_tripwire, str) else ""
     return (
         alert_meta.get("category") in MANDATORY_L5_CATEGORIES
         or alert_meta.get("alertname") in MANDATORY_L5_ALERTNAMES
+        or normalized_tripwire in MANDATORY_L5_TRIPWIRES
     )
 
 
@@ -795,6 +1176,127 @@ def _verify_target_containment_entry(
                 path=rel,
                 message=f"{context_prefix}target_scope inválido em quarantine-plan.json: {target_scope!r}.",
             )
+        )
+
+    if "tripwire" in entry:
+        entry_tripwire = entry.get("tripwire")
+        if not isinstance(entry_tripwire, str) or entry_tripwire not in VALID_TRIPWIRE_IDS:
+            findings.append(
+                VerificationFinding(
+                    code=INVALID_TRIPWIRE_CODE,
+                    path=rel,
+                    message=(
+                        f"{context_prefix}Campo 'tripwire' inválido em quarantine-plan.json: "
+                        f"{entry_tripwire!r} (permitidos: {sorted(VALID_TRIPWIRE_IDS)})."
+                    ),
+                )
+            )
+
+    if alert_meta is not None:
+        expected_tripwire = alert_meta.get("tripwire")
+        actual_tripwire = entry.get("tripwire")
+        if (
+            expected_tripwire is not None or actual_tripwire is not None
+        ) and actual_tripwire != expected_tripwire:
+            findings.append(
+                VerificationFinding(
+                    code=TRIPWIRE_MISMATCH_CODE,
+                    path=rel,
+                    message=(
+                        f"{context_prefix}Campo 'tripwire' em quarantine-plan.json "
+                        f"({actual_tripwire!r}) diverge de incident-metadata.json "
+                        f"({expected_tripwire!r})."
+                    ),
+                )
+            )
+
+    entry_path_prefix = f"{rel}:{context_prefix.rstrip(': ')}" if context_prefix else rel
+    target_entry = entry.get("target")
+    if isinstance(target_entry, dict):
+        _check_closed_keys(
+            target_entry,
+            QUARANTINE_TARGET_ALLOWED_KEYS,
+            f"{entry_path_prefix}:target",
+            findings,
+        )
+
+    raw_actions = entry.get("containment_actions")
+    if isinstance(raw_actions, list):
+        for action_idx, action_item in enumerate(raw_actions):
+            if isinstance(action_item, dict):
+                _check_closed_keys(
+                    action_item,
+                    QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS,
+                    f"{entry_path_prefix}:containment_actions[{action_idx}]",
+                    findings,
+                )
+
+    network_policy_entry = entry.get("network_policy")
+    if isinstance(network_policy_entry, dict):
+        _check_closed_keys(
+            network_policy_entry,
+            QUARANTINE_NETWORK_POLICY_ALLOWED_KEYS,
+            f"{entry_path_prefix}:network_policy",
+            findings,
+        )
+        netpol_metadata = network_policy_entry.get("metadata")
+        if isinstance(netpol_metadata, dict):
+            _check_closed_keys(
+                netpol_metadata,
+                QUARANTINE_NETWORK_POLICY_METADATA_ALLOWED_KEYS,
+                f"{entry_path_prefix}:network_policy.metadata",
+                findings,
+            )
+        netpol_spec = network_policy_entry.get("spec")
+        if isinstance(netpol_spec, dict):
+            _check_closed_keys(
+                netpol_spec,
+                QUARANTINE_NETWORK_POLICY_SPEC_ALLOWED_KEYS,
+                f"{entry_path_prefix}:network_policy.spec",
+                findings,
+            )
+            netpol_pod_selector = netpol_spec.get("podSelector")
+            if isinstance(netpol_pod_selector, dict):
+                _check_closed_keys(
+                    netpol_pod_selector,
+                    QUARANTINE_NETWORK_POLICY_POD_SELECTOR_ALLOWED_KEYS,
+                    f"{entry_path_prefix}:network_policy.spec.podSelector",
+                    findings,
+                )
+
+    label_patch_entry = entry.get("label_patch")
+    if isinstance(label_patch_entry, dict):
+        _check_closed_keys(
+            label_patch_entry,
+            QUARANTINE_LABEL_PATCH_ALLOWED_KEYS,
+            f"{entry_path_prefix}:label_patch",
+            findings,
+        )
+        label_patch_metadata = label_patch_entry.get("metadata")
+        if isinstance(label_patch_metadata, dict):
+            _check_closed_keys(
+                label_patch_metadata,
+                QUARANTINE_LABEL_PATCH_METADATA_ALLOWED_KEYS,
+                f"{entry_path_prefix}:label_patch.metadata",
+                findings,
+            )
+
+    runtime_halt_entry = entry.get("runtime_halt")
+    if isinstance(runtime_halt_entry, dict):
+        _check_closed_keys(
+            runtime_halt_entry,
+            QUARANTINE_RUNTIME_HALT_ALLOWED_KEYS,
+            f"{entry_path_prefix}:runtime_halt",
+            findings,
+        )
+
+    tenant_containment_entry = entry.get("tenant_containment")
+    if isinstance(tenant_containment_entry, dict):
+        _check_closed_keys(
+            tenant_containment_entry,
+            QUARANTINE_TENANT_CONTAINMENT_ALLOWED_KEYS,
+            f"{entry_path_prefix}:tenant_containment",
+            findings,
         )
 
     requires_l5 = _requires_l5_alert_meta(alert_meta) or _requires_l5_alert_meta(entry)
@@ -907,17 +1409,40 @@ def _verify_target_containment_entry(
                         ),
                     )
                 )
+            elif "v1_h5_integrity_check" in tenant_containment:
+                _verify_v1_h5_integrity_check(
+                    tenant_containment.get("v1_h5_integrity_check"),
+                    require_mandatory=False,
+                    path=rel,
+                    context_label=f"{context_prefix}tenant_containment",
+                    findings=findings,
+                )
+            tc_actions = tenant_containment.get("actions")
+            if (
+                not isinstance(tc_actions, list)
+                or not tc_actions
+                or any(not isinstance(action, str) for action in tc_actions)
+                or frozenset(tc_actions) != REQUIRED_TENANT_CONTAINMENT_ACTIONS
+            ):
+                findings.append(
+                    VerificationFinding(
+                        code=TENANT_CONTAINMENT_ACTIONS_INVALID_CODE,
+                        path=rel,
+                        message=(
+                            f"{context_prefix}tenant_containment.actions inválido ({tc_actions!r}); "
+                            "esperado conjunto exato "
+                            f"{sorted(REQUIRED_TENANT_CONTAINMENT_ACTIONS)!r}."
+                        ),
+                    )
+                )
         containment_actions = entry.get("containment_actions")
         action_names = {
             item.get("action") for item in (containment_actions or []) if isinstance(item, dict)
         }
-        if not {
-            "enforce_tenant_trace_throttle_l2",
-            "revoke_tenant_credentials_l3",
-        }.issubset(action_names):
+        if not REQUIRED_TENANT_CONTAINMENT_ACTIONS.issubset(action_names):
             findings.append(
                 VerificationFinding(
-                    code="TENANT_CONTAINMENT_ACTIONS_MISSING",
+                    code=TENANT_CONTAINMENT_ACTIONS_MISSING_CODE,
                     path=rel,
                     message=(
                         f"{context_prefix}Plano em escopo 'tenant' deve registrar ações TRACE L2/L3 "
@@ -964,12 +1489,37 @@ def _verify_target_containment_entry(
                     ),
                 )
             )
-    elif mode in {"dry-run", "kubernetes"}:
-        labels = (
-            ((entry.get("label_patch") or {}).get("metadata") or {}).get("labels")
-            if isinstance(entry.get("label_patch"), dict)
-            else None
-        )
+    elif mode in {"dry-run", "kubernetes", "runtime"}:
+        label_patch = entry.get("label_patch")
+        label_patch_meta = label_patch.get("metadata") if isinstance(label_patch, dict) else None
+        lp_name = label_patch_meta.get("name") if isinstance(label_patch_meta, dict) else None
+        lp_ns = label_patch_meta.get("namespace") if isinstance(label_patch_meta, dict) else None
+        target_pod = target_entry.get("pod") if isinstance(target_entry, dict) else None
+        target_ns = target_entry.get("namespace") if isinstance(target_entry, dict) else None
+        if (
+            not isinstance(lp_name, str)
+            or not lp_name.strip()
+            or not isinstance(target_pod, str)
+            or not target_pod.strip()
+            or lp_name != target_pod
+            or not isinstance(lp_ns, str)
+            or not lp_ns.strip()
+            or not isinstance(target_ns, str)
+            or not target_ns.strip()
+            or lp_ns != target_ns
+        ):
+            findings.append(
+                VerificationFinding(
+                    code=QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE,
+                    path=rel,
+                    message=(
+                        f"{context_prefix}label_patch.metadata ({lp_ns!r}/{lp_name!r}) "
+                        f"diverge de target ({target_ns!r}/{target_pod!r})."
+                    ),
+                )
+            )
+
+        labels = label_patch_meta.get("labels") if isinstance(label_patch_meta, dict) else None
         if (
             not isinstance(labels, dict)
             or labels.get(QUARANTINE_LABEL_KEY) != QUARANTINE_LABEL_VALUE
@@ -1001,60 +1551,119 @@ def _verify_target_containment_entry(
                 )
             )
 
-        containment_actions = entry.get("containment_actions")
-        has_disconnect = isinstance(containment_actions, list) and any(
-            isinstance(item, dict)
-            and item.get("action") == "disconnect_service_endpoints"
-            and isinstance(item.get("command"), list)
-            and f"{SERVICE_SELECTOR_LABEL_KEY}-" in item["command"]
-            for item in containment_actions
-        )
-        if not has_disconnect:
-            findings.append(
-                VerificationFinding(
-                    code="SERVICE_DISCONNECT_ACTION_MISSING",
-                    path=rel,
-                    message=(
-                        f"{context_prefix}containment_actions deve registrar ação "
-                        f"disconnect_service_endpoints removendo {SERVICE_SELECTOR_LABEL_KEY}-."
-                    ),
-                )
+        if mode in {"dry-run", "kubernetes"}:
+            containment_actions = entry.get("containment_actions")
+            has_disconnect = isinstance(containment_actions, list) and any(
+                isinstance(item, dict)
+                and item.get("action") == "disconnect_service_endpoints"
+                and isinstance(item.get("command"), list)
+                and f"{SERVICE_SELECTOR_LABEL_KEY}-" in item["command"]
+                for item in containment_actions
             )
+            if not has_disconnect:
+                findings.append(
+                    VerificationFinding(
+                        code="SERVICE_DISCONNECT_ACTION_MISSING",
+                        path=rel,
+                        message=(
+                            f"{context_prefix}containment_actions deve registrar ação "
+                            f"disconnect_service_endpoints removendo {SERVICE_SELECTOR_LABEL_KEY}-."
+                        ),
+                    )
+                )
 
-        netpol = entry.get("network_policy")
-        if not isinstance(netpol, dict) or netpol.get("kind") != "NetworkPolicy":
-            findings.append(
-                VerificationFinding(
-                    code="QUARANTINE_NETPOL_MISSING",
-                    path=rel,
-                    message=f"{context_prefix}Manifesto NetworkPolicy de isolamento total ausente.",
-                )
-            )
-        else:
-            spec = netpol.get("spec") if isinstance(netpol.get("spec"), dict) else {}
-            policy_types = set(spec.get("policyTypes") or [])
-            if not {"Ingress", "Egress"}.issubset(policy_types):
+            netpol = entry.get("network_policy")
+            if not isinstance(netpol, dict) or netpol.get("kind") != "NetworkPolicy":
                 findings.append(
                     VerificationFinding(
-                        code="QUARANTINE_NETPOL_POLICY_TYPES",
+                        code="QUARANTINE_NETPOL_MISSING",
                         path=rel,
-                        message=(
-                            f"{context_prefix}NetworkPolicy de quarentena deve incluir "
-                            "policyTypes Ingress e Egress."
-                        ),
+                        message=f"{context_prefix}Manifesto NetworkPolicy de isolamento total ausente.",
                     )
                 )
-            if spec.get("ingress") != [] or spec.get("egress") != []:
-                findings.append(
-                    VerificationFinding(
-                        code="QUARANTINE_NETPOL_NOT_TOTAL_ISOLATION",
-                        path=rel,
-                        message=(
-                            f"{context_prefix}NetworkPolicy de quarentena deve impor "
-                            "ingress: [] e egress: []."
-                        ),
+            else:
+                netpol_meta = netpol.get("metadata")
+                netpol_ns = netpol_meta.get("namespace") if isinstance(netpol_meta, dict) else None
+                if (
+                    not isinstance(netpol_ns, str)
+                    or not netpol_ns.strip()
+                    or not isinstance(target_ns, str)
+                    or not target_ns.strip()
+                    or netpol_ns != target_ns
+                ):
+                    findings.append(
+                        VerificationFinding(
+                            code=QUARANTINE_NETPOL_NAMESPACE_MISMATCH_CODE,
+                            path=rel,
+                            message=(
+                                f"{context_prefix}NetworkPolicy.metadata.namespace ({netpol_ns!r}) "
+                                f"diverge de target.namespace ({target_ns!r})."
+                            ),
+                        )
                     )
-                )
+
+                spec = netpol.get("spec")
+                if not isinstance(spec, dict):
+                    findings.append(
+                        VerificationFinding(
+                            code=QUARANTINE_NETPOL_SELECTOR_INVALID_CODE,
+                            path=rel,
+                            message=(
+                                f"{context_prefix}NetworkPolicy de quarentena deve declarar objeto "
+                                "'spec' válido com podSelector de quarentena."
+                            ),
+                        )
+                    )
+                else:
+                    expected_match_labels = {QUARANTINE_LABEL_KEY: QUARANTINE_LABEL_VALUE}
+                    pod_selector = spec.get("podSelector")
+                    match_labels = (
+                        pod_selector.get("matchLabels") if isinstance(pod_selector, dict) else None
+                    )
+                    if (
+                        not isinstance(pod_selector, dict)
+                        or set(pod_selector.keys())
+                        != QUARANTINE_NETWORK_POLICY_POD_SELECTOR_ALLOWED_KEYS
+                        or not isinstance(match_labels, dict)
+                        or match_labels != expected_match_labels
+                    ):
+                        findings.append(
+                            VerificationFinding(
+                                code=QUARANTINE_NETPOL_SELECTOR_INVALID_CODE,
+                                path=rel,
+                                message=(
+                                    f"{context_prefix}NetworkPolicy de quarentena deve definir "
+                                    f"spec.podSelector.matchLabels={expected_match_labels!r} "
+                                    f"(obtido: {pod_selector!r})."
+                                ),
+                            )
+                        )
+                    raw_policy_types = spec.get("policyTypes")
+                    policy_types = (
+                        set(raw_policy_types) if isinstance(raw_policy_types, list) else set()
+                    )
+                    if not {"Ingress", "Egress"}.issubset(policy_types):
+                        findings.append(
+                            VerificationFinding(
+                                code="QUARANTINE_NETPOL_POLICY_TYPES",
+                                path=rel,
+                                message=(
+                                    f"{context_prefix}NetworkPolicy de quarentena deve incluir "
+                                    "policyTypes Ingress e Egress."
+                                ),
+                            )
+                        )
+                    if spec.get("ingress") != [] or spec.get("egress") != []:
+                        findings.append(
+                            VerificationFinding(
+                                code="QUARANTINE_NETPOL_NOT_TOTAL_ISOLATION",
+                                path=rel,
+                                message=(
+                                    f"{context_prefix}NetworkPolicy de quarentena deve impor "
+                                    "ingress: [] e egress: []."
+                                ),
+                            )
+                        )
 
     if target_scope != AlertTargetScope.TENANT.value and (
         mode == "runtime" or target_scope == AlertTargetScope.RUNTIME_INSTANCE.value
@@ -1096,6 +1705,73 @@ def _verify_target_containment_entry(
                         ),
                     )
                 )
+            session_revocation_action = runtime_halt.get("session_revocation_action")
+            if (
+                not isinstance(session_revocation_action, str)
+                or session_revocation_action != RUNTIME_SESSION_REVOCATION_ACTION
+            ):
+                findings.append(
+                    VerificationFinding(
+                        code=RUNTIME_HALT_SESSION_REVOCATION_INVALID_CODE,
+                        path=rel,
+                        message=(
+                            f"{context_prefix}runtime_halt.session_revocation_action inválido "
+                            f"({session_revocation_action!r}); esperado "
+                            f"'{RUNTIME_SESSION_REVOCATION_ACTION}'."
+                        ),
+                    )
+                )
+            expected_instance = (
+                target_entry.get("instance")
+                if isinstance(target_entry, dict) and isinstance(target_entry.get("instance"), str)
+                else ""
+            )
+            rh_target_instance = runtime_halt.get("target_instance")
+            if target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
+                if (
+                    not isinstance(rh_target_instance, str)
+                    or not rh_target_instance.strip()
+                    or not expected_instance.strip()
+                    or rh_target_instance != expected_instance
+                ):
+                    findings.append(
+                        VerificationFinding(
+                            code=RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE,
+                            path=rel,
+                            message=(
+                                f"{context_prefix}runtime_halt.target_instance "
+                                f"({rh_target_instance!r}) diverge de target.instance "
+                                f"({expected_instance!r})."
+                            ),
+                        )
+                    )
+            elif rh_target_instance is not None and (
+                not isinstance(rh_target_instance, str) or rh_target_instance != expected_instance
+            ):
+                findings.append(
+                    VerificationFinding(
+                        code=RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE,
+                        path=rel,
+                        message=(
+                            f"{context_prefix}runtime_halt.target_instance "
+                            f"({rh_target_instance!r}) diverge de target.instance "
+                            f"({expected_instance!r})."
+                        ),
+                    )
+                )
+            if mode == "runtime":
+                rh_planned_only = runtime_halt.get("planned_only")
+                if rh_planned_only is not False:
+                    findings.append(
+                        VerificationFinding(
+                            code=RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE,
+                            path=rel,
+                            message=(
+                                f"{context_prefix}runtime_halt.planned_only deve ser False em "
+                                f"mode='runtime' (obtido: {rh_planned_only!r})."
+                            ),
+                        )
+                    )
             _verify_v1_h5_integrity_check(
                 runtime_halt.get("v1_h5_integrity_check"),
                 require_mandatory=requires_l5,
@@ -1133,6 +1809,14 @@ def _verify_target_containment_entry(
             require_mandatory=True,
             path=rel,
             context_label=f"{context_prefix}quarantine-plan.json (TRACE L5)",
+            findings=findings,
+        )
+    elif "v1_h5_integrity_check" in entry and entry.get("v1_h5_integrity_check") is not None:
+        _verify_v1_h5_integrity_check(
+            entry.get("v1_h5_integrity_check"),
+            require_mandatory=False,
+            path=rel,
+            context_label=f"{context_prefix}quarantine-plan.json",
             findings=findings,
         )
 
@@ -1213,6 +1897,12 @@ def _verify_quarantine_plan(
                     )
                 )
                 continue
+            _check_closed_keys(
+                item,
+                QUARANTINE_PLAN_ADDITIONAL_TARGET_ALLOWED_KEYS,
+                f"{rel}:additional_targets[{idx}]",
+                findings,
+            )
             item_key = _plan_entry_target_key(item)
             covered_additional_keys.add(item_key)
             _verify_target_containment_entry(
@@ -1287,6 +1977,22 @@ def _validate_alert_meta_dict(
         )
         return None
 
+    _check_closed_keys(alert_obj, ALERT_META_ALLOWED_KEYS, f"{rel}:{field_label}", findings)
+
+    if "tripwire" in alert_obj:
+        tripwire_val = alert_obj.get("tripwire")
+        if not isinstance(tripwire_val, str) or tripwire_val not in VALID_TRIPWIRE_IDS:
+            findings.append(
+                VerificationFinding(
+                    code=INVALID_TRIPWIRE_CODE,
+                    path=rel,
+                    message=(
+                        f"Campo '{field_label}.tripwire' inválido em incident-metadata.json: "
+                        f"{tripwire_val!r} (permitidos: {sorted(VALID_TRIPWIRE_IDS)})."
+                    ),
+                )
+            )
+
     alertname = alert_obj.get("alertname")
     severity = alert_obj.get("severity")
     severity_level = alert_obj.get("severity_level")
@@ -1294,7 +2000,7 @@ def _validate_alert_meta_dict(
         not isinstance(alertname, str)
         or not alertname.strip()
         or not isinstance(severity, str)
-        or not severity.strip()
+        or severity.strip().lower() not in SEVERITY_TO_SEV_LEVEL
         or not isinstance(severity_level, str)
         or severity_level.strip().upper() not in PLAYBOOK_CONTAINMENT_CEILING_SECONDS
     ):
@@ -1527,10 +2233,15 @@ def _expected_playbook_ceiling_for_alerts(
         meta_alertname = str(item.get("alertname", "")).strip()
         meta_severity = str(item.get("severity", "")).strip().lower()
         meta_category = str(item.get("category", "")).strip()
+        raw_meta_tripwire = item.get("tripwire")
+        meta_tripwire = (
+            raw_meta_tripwire.strip().upper() if isinstance(raw_meta_tripwire, str) else ""
+        )
         expected_sev = _resolve_effective_severity_level(
             alertname=meta_alertname,
             severity=meta_severity,
             category=meta_category,
+            tripwire=meta_tripwire,
         )
         recorded_sev = str(item.get("severity_level", "")).strip().upper()
         if _requires_l5_alert_meta(item):
@@ -1542,8 +2253,23 @@ def _expected_playbook_ceiling_for_alerts(
                         path="incident-metadata.json",
                         message=(
                             f"Alerta obrigatório TRACE L5 ({item.get('alertname')!r}, "
-                            f"category={item.get('category')!r}) viola piso SEV-1 "
+                            f"category={item.get('category')!r}, "
+                            f"tripwire={item.get('tripwire')!r}) viola piso SEV-1 "
                             f"(severity_level={item.get('severity_level')!r})."
+                        ),
+                    )
+                )
+            if meta_severity not in MANDATORY_L5_SEVERITIES:
+                findings.append(
+                    VerificationFinding(
+                        code=L5_SEVERITY_FLOOR_VIOLATION_CODE,
+                        path="incident-metadata.json",
+                        message=(
+                            f"Alerta obrigatório TRACE L5 ({item.get('alertname')!r}, "
+                            f"category={item.get('category')!r}, "
+                            f"tripwire={item.get('tripwire')!r}) viola piso de severidade L5 "
+                            f"(severity={item.get('severity')!r}; "
+                            f"permitidos: {sorted(MANDATORY_L5_SEVERITIES)})."
                         ),
                     )
                 )
@@ -1720,6 +2446,20 @@ def _verify_timeline(
                 )
             )
 
+    within_sla = timeline.get("within_mttr_sla")
+    within_sla_is_bool = isinstance(within_sla, bool)
+    if not within_sla_is_bool:
+        findings.append(
+            VerificationFinding(
+                code=TIMELINE_SLA_FLAG_MISMATCH_CODE,
+                path=rel,
+                message=(
+                    "Campo 'within_mttr_sla' em timeline.json deve ser booleano "
+                    f"(obtido: {within_sla!r})."
+                ),
+            )
+        )
+
     if mttr_finite:
         effective_ceiling: float | None = None
         if ceiling_finite:
@@ -1736,17 +2476,252 @@ def _verify_timeline(
                 if effective_ceiling is not None
                 else max_mttr_seconds
             )
-        if effective_ceiling is not None and float(mttr) > effective_ceiling:
+        if effective_ceiling is not None:
+            expected_within_sla = float(mttr) <= effective_ceiling
+            if not expected_within_sla:
+                findings.append(
+                    VerificationFinding(
+                        code="MTTR_SLA_EXCEEDED",
+                        path=rel,
+                        message=(
+                            f"mttr_containment_seconds ({mttr}s) excede o teto do playbook "
+                            f"({effective_ceiling}s)."
+                        ),
+                    )
+                )
+            if within_sla_is_bool and within_sla is not expected_within_sla:
+                findings.append(
+                    VerificationFinding(
+                        code=TIMELINE_SLA_FLAG_MISMATCH_CODE,
+                        path=rel,
+                        message=(
+                            f"Campo 'within_mttr_sla' ({within_sla!r}) diverge da avaliação "
+                            f"mttr ({mttr}s) <= teto efetivo ({effective_ceiling}s) "
+                            f"(esperado: {expected_within_sla!r})."
+                        ),
+                    )
+                )
+
+
+def _verify_process_socket_snapshot(
+    snapshot: dict[str, Any],
+    findings: list[VerificationFinding],
+    *,
+    alert_meta: dict[str, Any] | None = None,
+) -> None:
+    """Valida em modo fail-closed o contrato F0.1 e alvo de ``process-socket-snapshot.json``."""
+    rel = "process-socket-snapshot.json"
+    _check_closed_keys(snapshot, PROCESS_SOCKET_SNAPSHOT_ALLOWED_KEYS, rel, findings)
+
+    if snapshot.get("schema_version") != SCHEMA_VERSION:
+        findings.append(
+            VerificationFinding(
+                code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
+                path=rel,
+                message=(
+                    f"Campo 'schema_version' inválido em {rel}: {snapshot.get('schema_version')!r} "
+                    f"(esperado: {SCHEMA_VERSION!r})."
+                ),
+            )
+        )
+
+    source = snapshot.get("source")
+    if not isinstance(source, str) or not source.strip():
+        findings.append(
+            VerificationFinding(
+                code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
+                path=rel,
+                message=f"Campo 'source' em {rel} deve ser string não vazia (obtido: {source!r}).",
+            )
+        )
+
+    captured_at = snapshot.get("captured_at")
+    try:
+        parse_utc_timestamp(captured_at)  # type: ignore[arg-type]
+    except ValueError as exc:
+        findings.append(
+            VerificationFinding(
+                code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
+                path=rel,
+                message=f"Campo 'captured_at' inválido em {rel}: {exc}",
+            )
+        )
+
+    if "host_pid" in snapshot:
+        host_pid = snapshot.get("host_pid")
+        if isinstance(host_pid, bool) or not isinstance(host_pid, int) or host_pid < 1:
             findings.append(
                 VerificationFinding(
-                    code="MTTR_SLA_EXCEEDED",
+                    code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
                     path=rel,
                     message=(
-                        f"mttr_containment_seconds ({mttr}s) excede o teto do playbook "
-                        f"({effective_ceiling}s)."
+                        f"Campo 'host_pid' em {rel} deve ser inteiro positivo "
+                        f"(obtido: {host_pid!r})."
                     ),
                 )
             )
+
+    valid_scopes = {
+        AlertTargetScope.KUBERNETES_POD.value,
+        AlertTargetScope.RUNTIME_INSTANCE.value,
+        AlertTargetScope.TENANT.value,
+    }
+    target = snapshot.get("target")
+    if not isinstance(target, dict):
+        findings.append(
+            VerificationFinding(
+                code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
+                path=rel,
+                message=(
+                    f"Campo 'target' em {rel} deve ser objeto JSON válido "
+                    f"(obtido: {type(target).__name__})."
+                ),
+            )
+        )
+    else:
+        _check_closed_keys(target, QUARANTINE_TARGET_ALLOWED_KEYS, f"{rel}:target", findings)
+        snap_scope = target.get("scope")
+        if not isinstance(snap_scope, str) or snap_scope not in valid_scopes:
+            findings.append(
+                VerificationFinding(
+                    code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
+                    path=rel,
+                    message=f"Campo 'target.scope' inválido em {rel}: {snap_scope!r}.",
+                )
+            )
+        elif alert_meta is not None:
+            expected_scope = str(
+                alert_meta.get("target_scope") or AlertTargetScope.KUBERNETES_POD.value
+            )
+            snap_key = _target_identity_key_from_parts(
+                snap_scope,
+                namespace=str(target.get("namespace") or ""),
+                pod=str(target.get("pod") or ""),
+                instance=str(target.get("instance") or ""),
+                tenant_id=str(target.get("tenant_id") or ""),
+            )
+            meta_key = _alert_meta_target_key(alert_meta)
+            if snap_scope != expected_scope or snap_key != meta_key:
+                findings.append(
+                    VerificationFinding(
+                        code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
+                        path=rel,
+                        message=(
+                            f"Alvo em {rel} ({snap_key!r}) diverge do alvo declarado em "
+                            f"incident-metadata.json ({meta_key!r})."
+                        ),
+                    )
+                )
+
+    processes = snapshot.get("processes")
+    if not isinstance(processes, list):
+        findings.append(
+            VerificationFinding(
+                code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
+                path=rel,
+                message=(
+                    f"Campo 'processes' em {rel} deve ser uma lista "
+                    f"(obtido: {type(processes).__name__})."
+                ),
+            )
+        )
+    else:
+        for idx, proc in enumerate(processes):
+            if not isinstance(proc, dict):
+                findings.append(
+                    VerificationFinding(
+                        code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
+                        path=rel,
+                        message=f"Item processes[{idx}] em {rel} deve ser objeto JSON válido.",
+                    )
+                )
+                continue
+            _check_closed_keys(
+                proc,
+                PROCESS_SOCKET_ENTRY_ALLOWED_KEYS,
+                f"{rel}:processes[{idx}]",
+                findings,
+            )
+            pid = proc.get("pid")
+            if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1:
+                findings.append(
+                    VerificationFinding(
+                        code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
+                        path=rel,
+                        message=(
+                            f"Campo 'processes[{idx}].pid' em {rel} deve ser inteiro positivo "
+                            f"(obtido: {pid!r})."
+                        ),
+                    )
+                )
+            cmdline = proc.get("cmdline")
+            if not isinstance(cmdline, str) or not cmdline.strip():
+                findings.append(
+                    VerificationFinding(
+                        code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
+                        path=rel,
+                        message=(
+                            f"Campo 'processes[{idx}].cmdline' em {rel} deve ser string não vazia "
+                            f"(obtido: {cmdline!r})."
+                        ),
+                    )
+                )
+            if "user" in proc:
+                user = proc.get("user")
+                if not isinstance(user, str) or not user.strip():
+                    findings.append(
+                        VerificationFinding(
+                            code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
+                            path=rel,
+                            message=(
+                                f"Campo 'processes[{idx}].user' em {rel} deve ser string não vazia "
+                                f"(obtido: {user!r})."
+                            ),
+                        )
+                    )
+
+    sockets = snapshot.get("sockets")
+    if not isinstance(sockets, list):
+        findings.append(
+            VerificationFinding(
+                code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
+                path=rel,
+                message=(
+                    f"Campo 'sockets' em {rel} deve ser uma lista "
+                    f"(obtido: {type(sockets).__name__})."
+                ),
+            )
+        )
+    else:
+        for idx, sock in enumerate(sockets):
+            if not isinstance(sock, dict):
+                findings.append(
+                    VerificationFinding(
+                        code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
+                        path=rel,
+                        message=f"Item sockets[{idx}] em {rel} deve ser objeto JSON válido.",
+                    )
+                )
+                continue
+            _check_closed_keys(
+                sock,
+                SOCKET_ENTRY_ALLOWED_KEYS,
+                f"{rel}:sockets[{idx}]",
+                findings,
+            )
+            for sock_field in ("proto", "local", "remote", "state"):
+                sock_val = sock.get(sock_field)
+                if not isinstance(sock_val, str) or not sock_val.strip():
+                    findings.append(
+                        VerificationFinding(
+                            code=PROCESS_SOCKET_SNAPSHOT_INVALID_CODE,
+                            path=rel,
+                            message=(
+                                f"Campo 'sockets[{idx}].{sock_field}' em {rel} deve ser string "
+                                f"não vazia (obtido: {sock_val!r})."
+                            ),
+                        )
+                    )
 
 
 def verify_forensic_bundle(
@@ -1799,6 +2774,8 @@ def verify_forensic_bundle(
     sums_doc = _read_forensic_json_object(sums_path, SHA256SUMS_FILENAME, findings)
     if sums_doc is None:
         return VerificationResult(False, str(bundle_dir), 0, tuple(findings))
+
+    _check_closed_keys(sums_doc, SHA256SUMS_ALLOWED_KEYS, SHA256SUMS_FILENAME, findings)
 
     if sums_doc.get("algorithm") != "sha256":
         findings.append(
@@ -1895,6 +2872,13 @@ def verify_forensic_bundle(
             )
             continue
 
+        _check_closed_keys(
+            entry,
+            SHA256SUMS_FILE_ENTRY_ALLOWED_KEYS,
+            f"{SHA256SUMS_FILENAME}:bundle_files[{rel_path}]",
+            findings,
+        )
+
         expected_sha = entry.get("sha256")
         expected_size = entry.get("size_bytes")
         if not isinstance(expected_sha, str) or not _SHA256_HEX_RE.match(expected_sha):
@@ -1944,6 +2928,13 @@ def verify_forensic_bundle(
     metadata_path = _resolve_bundle_member_path(bundle_dir, "incident-metadata.json")
     if metadata_path is not None and metadata_path.is_file():
         metadata_doc = _read_forensic_json_object(metadata_path, "incident-metadata.json", findings)
+        if metadata_doc is not None:
+            _check_closed_keys(
+                metadata_doc,
+                INCIDENT_METADATA_ALLOWED_KEYS,
+                "incident-metadata.json",
+                findings,
+            )
         if (
             metadata_doc is not None
             and metadata_doc.get("preserve_evidence_before_termination") is not True
@@ -1969,11 +2960,20 @@ def verify_forensic_bundle(
         additional_alerts_meta, firing_alerts_count, secondary_alertnames = (
             _reconcile_multi_target_metadata(metadata_doc, findings)
         )
+        if metadata_doc.get("recovery_drill") is not None:
+            _verify_recovery_drill(metadata_doc.get("recovery_drill"), findings)
 
+    plan_doc: dict[str, Any] | None = None
     plan_path = _resolve_bundle_member_path(bundle_dir, "quarantine-plan.json")
     if plan_path is not None and plan_path.is_file():
         plan_doc = _read_forensic_json_object(plan_path, "quarantine-plan.json", findings)
         if plan_doc is not None:
+            _check_closed_keys(
+                plan_doc,
+                QUARANTINE_PLAN_ALLOWED_KEYS,
+                "quarantine-plan.json",
+                findings,
+            )
             _verify_quarantine_plan(
                 plan_doc,
                 findings,
@@ -1983,10 +2983,42 @@ def verify_forensic_bundle(
                 secondary_alertnames=secondary_alertnames,
             )
 
+    if metadata_doc is not None and plan_doc is not None:
+        metadata_mode = metadata_doc.get("mode")
+        plan_mode = plan_doc.get("mode")
+        if (
+            not isinstance(metadata_mode, str)
+            or not isinstance(plan_mode, str)
+            or metadata_mode != plan_mode
+        ):
+            findings.append(
+                VerificationFinding(
+                    code=FORENSIC_MODE_MISMATCH_CODE,
+                    path="quarantine-plan.json",
+                    message=(
+                        f"Campo 'mode' em quarantine-plan.json ({plan_mode!r}) diverge de "
+                        f"incident-metadata.json ({metadata_mode!r})."
+                    ),
+                )
+            )
+
+    snapshot_path = _resolve_bundle_member_path(bundle_dir, "process-socket-snapshot.json")
+    if snapshot_path is not None and snapshot_path.is_file():
+        snapshot_doc = _read_forensic_json_object(
+            snapshot_path, "process-socket-snapshot.json", findings
+        )
+        if snapshot_doc is not None:
+            _verify_process_socket_snapshot(
+                snapshot_doc,
+                findings,
+                alert_meta=alert_meta,
+            )
+
     timeline_path = _resolve_bundle_member_path(bundle_dir, "timeline.json")
     if timeline_path is not None and timeline_path.is_file():
         timeline_doc = _read_forensic_json_object(timeline_path, "timeline.json", findings)
         if timeline_doc is not None:
+            _check_closed_keys(timeline_doc, TIMELINE_ALLOWED_KEYS, "timeline.json", findings)
             _verify_timeline(
                 timeline_doc,
                 findings,
@@ -2074,6 +3106,26 @@ def _alert_priority_key(alert: AlertContext) -> tuple[int, int, str, tuple[str, 
     return (l5_rank, sev_rank, alert.starts_at, _alert_target_key(alert), alert.alertname)
 
 
+def _validate_tripwire(value: Any) -> str:
+    """Valida fail-closed o label ``tripwire`` (``TW1``–``TW5`` quando presente)."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{INVALID_TRIPWIRE_CODE}: Campo 'tripwire' inválido (esperado um de "
+            f"{sorted(VALID_TRIPWIRE_IDS)}; obtido: {value!r})."
+        )
+    if value == "":
+        return ""
+    cleaned = value.strip().upper()
+    if cleaned not in VALID_TRIPWIRE_IDS:
+        raise ValueError(
+            f"{INVALID_TRIPWIRE_CODE}: Campo 'tripwire' fora do conjunto permitido "
+            f"{sorted(VALID_TRIPWIRE_IDS)}: {value!r}."
+        )
+    return cleaned
+
+
 def _parse_single_alert(
     labels: dict[str, Any],
     annotations: dict[str, Any],
@@ -2090,11 +3142,13 @@ def _parse_single_alert(
             "Payload de alerta deve conter 'alertname', 'severity' e 'category' não vazios."
         )
 
+    tripwire = _validate_tripwire(labels.get("tripwire"))
     starts_at_dt = parse_utc_timestamp(str(starts_at_raw or ""))
     sev_level = _resolve_effective_severity_level(
         alertname=alertname,
         severity=severity,
         category=category,
+        tripwire=tripwire,
     )
 
     raw_ns = str(labels.get("k8s_ns_name", "")).strip()
@@ -2157,6 +3211,7 @@ def _parse_single_alert(
         instance=instance,
         decision=decision,
         tenant_id=tenant_id,
+        tripwire=tripwire,
     )
 
 
@@ -2329,7 +3384,11 @@ def _execute_kubernetes_containment(
 
 def _requires_l5_containment(alert: AlertContext) -> bool:
     """Indica se o alerta exige contenção obrigatória TRACE L5 e integridade V1/H5."""
-    return alert.category in MANDATORY_L5_CATEGORIES or alert.alertname in MANDATORY_L5_ALERTNAMES
+    return (
+        alert.category in MANDATORY_L5_CATEGORIES
+        or alert.alertname in MANDATORY_L5_ALERTNAMES
+        or alert.tripwire.strip().upper() in MANDATORY_L5_TRIPWIRES
+    )
 
 
 def _runtime_trace_level(alert: AlertContext) -> str:
@@ -2393,15 +3452,19 @@ def _execute_runtime_containment(
         json.dumps(revocation_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
-    return {
+    result: dict[str, Any] = {
         "emergency_halt": True,
+        "planned_only": False,
         "trace_level": trace_level,
         "audit_anchor": AUDIT_ANCHOR_FS_H5_V1,
         "v1_h5_integrity_check": v1_h5_integrity_check,
         "halt_file": str(halt_file),
         "session_revocation_file": str(revocation_file),
-        "session_revocation_action": "revoke_all_active_sessions",
+        "session_revocation_action": RUNTIME_SESSION_REVOCATION_ACTION,
     }
+    if alert.instance:
+        result["target_instance"] = alert.instance
+    return result
 
 
 def _tenant_trace_level(alert: AlertContext) -> str:
@@ -2852,6 +3915,8 @@ def _build_target_containment_plan(
         "runtime_halt": runtime_halt,
         "tenant_containment": tenant_containment,
     }
+    if alert.tripwire:
+        entry["tripwire"] = alert.tripwire
     if _requires_l5_containment(alert) or (not is_tenant_scope and mode == "runtime"):
         entry["trace_level"] = _runtime_trace_level(alert)
         entry["audit_anchor"] = AUDIT_ANCHOR_FS_H5_V1
@@ -3000,9 +4065,9 @@ def execute_incident_response(
         "tenant_containment": primary_entry["tenant_containment"],
         "additional_targets": additional_entries,
     }
-    for l5_key in ("trace_level", "audit_anchor", "v1_h5_integrity_check"):
-        if l5_key in primary_entry:
-            plan_doc_raw[l5_key] = primary_entry[l5_key]
+    for optional_key in ("tripwire", "trace_level", "audit_anchor", "v1_h5_integrity_check"):
+        if optional_key in primary_entry:
+            plan_doc_raw[optional_key] = primary_entry[optional_key]
 
     quarantine_plan = sanitize_structure(plan_doc_raw)
 
