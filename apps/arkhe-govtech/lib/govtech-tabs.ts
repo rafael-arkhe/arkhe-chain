@@ -1,6 +1,7 @@
 import {
   DEFAULT_BLOB_REVOKE_DELAY_MS,
   triggerBlobDownload,
+  type BlobDownloadContent,
   type TriggerBlobDownloadOptions,
 } from '@arkhe/offline-web-policy/blob-download';
 
@@ -889,7 +890,21 @@ export function summarizeGovMetrics(
 
 export const DEFAULT_GOV_BLOB_REVOKE_DELAY_MS = DEFAULT_BLOB_REVOKE_DELAY_MS;
 
+export const GOV_BLOB_EXPORT_UNAVAILABLE_ERROR =
+  'Não foi possível exportar o arquivo neste navegador.';
+
 export type GovBlobDownloadOptions = TriggerBlobDownloadOptions;
+
+export type GovBlobExportResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly error: string };
+
+export type GovBlobExportOptions = GovBlobDownloadOptions & {
+  readonly successMessage?: string;
+  readonly errorMessage?: string;
+  readonly onSuccess?: (message: string) => void;
+  readonly onError?: (error: string) => void;
+};
 
 export function triggerGovBlobDownload(
   blob: Blob,
@@ -898,6 +913,48 @@ export function triggerGovBlobDownload(
 ): boolean {
   const hasOptions = options && ('env' in options || 'revokeDelayMs' in options);
   return triggerBlobDownload(blob, blob.type, filename, hasOptions ? options : undefined);
+}
+
+export function exportGovBlobWithFeedback(
+  content: BlobDownloadContent,
+  mimeType: string,
+  filename: string,
+  options?: GovBlobExportOptions,
+): GovBlobExportResult {
+  const hasDownloadOptions =
+    options !== undefined &&
+    (options.env !== undefined || options.revokeDelayMs !== undefined);
+  const downloadOptions: GovBlobDownloadOptions | undefined = hasDownloadOptions
+    ? {
+        ...(options.env !== undefined ? { env: options.env } : {}),
+        ...(options.revokeDelayMs !== undefined
+          ? { revokeDelayMs: options.revokeDelayMs }
+          : {}),
+      }
+    : undefined;
+
+  const fallbackError =
+    typeof options?.errorMessage === 'string' && options.errorMessage.trim().length > 0
+      ? options.errorMessage.trim()
+      : GOV_BLOB_EXPORT_UNAVAILABLE_ERROR;
+
+  let triggered = false;
+  try {
+    triggered = triggerBlobDownload(content, mimeType, filename, downloadOptions);
+  } catch {
+    options?.onError?.(fallbackError);
+    return { ok: false, error: fallbackError };
+  }
+
+  if (!triggered) {
+    options?.onError?.(fallbackError);
+    return { ok: false, error: fallbackError };
+  }
+
+  if (typeof options?.successMessage === 'string' && options.successMessage.trim().length > 0) {
+    options.onSuccess?.(options.successMessage);
+  }
+  return { ok: true };
 }
 
 export const GOV_CASE_DRAFT_STORAGE_KEY = 'arkhe-govtech:draft:new-case:v1';
