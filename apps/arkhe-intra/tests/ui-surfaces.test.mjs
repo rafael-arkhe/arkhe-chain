@@ -6008,6 +6008,17 @@ test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, ob
     const src = readFileSync(join(root, relPath), 'utf8');
     assert.ok(src.includes(token), `${relPath} deve conectar-se ao USF P7 Studio via ${token}`);
   }
+
+  // Sincronização de URL ao clicar nas abas do USF P7 Studio
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.ok(
+    usfPageSrc.includes('useRouter'),
+    'app/usf/page.tsx deve usar useRouter para sincronizar a URL das abas',
+  );
+  assert.ok(
+    usfPageSrc.includes('router.replace(buildUsfViewHref('),
+    'app/usf/page.tsx deve chamar router.replace(buildUsfViewHref(...) ao alternar abas',
+  );
 });
 
 
