@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -99,6 +99,20 @@ impl EmergentPolicyBudget {
                     format!("FAIL_CLOSED: invalid ARKHE_EMERGENT_MAX_CLOCK_SKEW: {e}")
                 })?;
                 budget.max_clock_skew = parsed;
+            }
+        }
+        if let Ok(raw) = std::env::var("ARKHE_EMERGENT_MAX_TRACKED_INSTANCES") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let parsed = trimmed.parse::<usize>().map_err(|e| {
+                    format!("FAIL_CLOSED: invalid ARKHE_EMERGENT_MAX_TRACKED_INSTANCES: {e}")
+                })?;
+                if parsed == 0 {
+                    return Err(
+                        "FAIL_CLOSED: ARKHE_EMERGENT_MAX_TRACKED_INSTANCES must be > 0".into(),
+                    );
+                }
+                budget.max_tracked_instances = parsed;
             }
         }
         Ok(budget)
@@ -649,6 +663,28 @@ struct AggregatorState {
     max_observed_clock: u64,
     last_clock_by_instance: HashMap<String, u64>,
     contributing_instances: BTreeSet<String>,
+    tracked_order: VecDeque<String>,
+}
+
+fn collect_contributing_with_candidate(
+    existing: &BTreeSet<String>,
+    candidate: &str,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(existing.len() + usize::from(!existing.contains(candidate)));
+    let mut inserted = false;
+    for id in existing {
+        if !inserted && candidate < id.as_str() {
+            out.push(candidate.to_owned());
+            inserted = true;
+        } else if id.as_str() == candidate {
+            inserted = true;
+        }
+        out.push(id.clone());
+    }
+    if !inserted {
+        out.push(candidate.to_owned());
+    }
+    out
 }
 
 /// Fail-closed multi-instance emergent effect aggregator shared across fleet coordinators.
@@ -660,7 +696,8 @@ pub struct FleetEmergentEffectAggregator {
 
 impl FleetEmergentEffectAggregator {
     #[must_use]
-    pub fn new(budget: EmergentPolicyBudget) -> Self {
+    pub fn new(mut budget: EmergentPolicyBudget) -> Self {
+        budget.max_tracked_instances = budget.max_tracked_instances.max(1);
         Self {
             budget,
             state: Mutex::new(AggregatorState::default()),
@@ -718,13 +755,14 @@ impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
             .aggregate_blast_radius_bps
             .saturating_add(effect.blast_radius_bps);
 
-        let mut instances = st.contributing_instances.clone();
-        instances.insert(effect.instance_id.clone());
-
         if next_risk > self.budget.max_risk_e6
             || next_resource > self.budget.max_resource_e6
             || next_blast > self.budget.max_blast_radius_bps
         {
+            let contributing_instances = collect_contributing_with_candidate(
+                &st.contributing_instances,
+                &effect.instance_id,
+            );
             return Ok(EmergentInvariantVerdict {
                 allowed: false,
                 reason: format!(
@@ -739,7 +777,7 @@ impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
                 resource_budget_e6: self.budget.max_resource_e6,
                 aggregate_blast_radius_bps: next_blast,
                 blast_radius_budget_bps: self.budget.max_blast_radius_bps,
-                contributing_instances: instances.into_iter().collect(),
+                contributing_instances,
             });
         }
 
@@ -747,9 +785,23 @@ impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
         st.aggregate_resource_e6 = next_resource;
         st.aggregate_blast_radius_bps = next_blast;
         st.max_observed_clock = st.max_observed_clock.max(effect.logical_clock);
+
+        if !st.last_clock_by_instance.contains_key(&effect.instance_id) {
+            while st.contributing_instances.len() >= self.budget.max_tracked_instances {
+                if let Some(evicted) = st.tracked_order.pop_front() {
+                    st.contributing_instances.remove(&evicted);
+                    st.last_clock_by_instance.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            st.contributing_instances.insert(effect.instance_id.clone());
+            st.tracked_order.push_back(effect.instance_id.clone());
+        }
         st.last_clock_by_instance
             .insert(effect.instance_id, effect.logical_clock);
-        st.contributing_instances = instances.clone();
+
+        let contributing_instances = st.contributing_instances.iter().cloned().collect();
 
         Ok(EmergentInvariantVerdict {
             allowed: true,
@@ -760,7 +812,7 @@ impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
             resource_budget_e6: self.budget.max_resource_e6,
             aggregate_blast_radius_bps: next_blast,
             blast_radius_budget_bps: self.budget.max_blast_radius_bps,
-            contributing_instances: instances.into_iter().collect(),
+            contributing_instances,
         })
     }
 }

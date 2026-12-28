@@ -509,32 +509,48 @@ impl DefaultCredentialIsolator {
         });
     }
 
-    /// Retorna `true` se o peer P2P informado já foi isolado.
+    /// Retorna `true` se o peer P2P informado já foi isolado (ou fail-closed sob lock envenenado).
     #[must_use]
     pub fn is_p2p_revoked(&self, peer_id: &str) -> bool {
         self.revoked_p2p
             .lock()
             .map(|g| g.contains(peer_id))
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
-    /// Retorna `true` se a sessão MCP informada já foi revogada.
+    /// Retorna `true` se a sessão MCP informada já foi revogada (ou fail-closed sob lock envenenado).
     #[must_use]
     pub fn is_mcp_revoked(&self, session_id: &str) -> bool {
         self.revoked_mcp
             .lock()
             .map(|g| g.contains(session_id))
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
-    /// Retorna `true` se a chave on-chain informada já foi revogada.
+    /// Retorna `true` se a chave on-chain informada já foi revogada (ou fail-closed sob lock envenenado).
     #[must_use]
     pub fn is_onchain_revoked(&self, signer_key: &str) -> bool {
         self.revoked_onchain
             .lock()
             .map(|g| g.contains(signer_key))
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
+}
+
+fn insert_bounded(set: &mut BTreeSet<String>, keys: &[String], max_entries: usize) -> bool {
+    let mut seen_new: BTreeSet<&str> = BTreeSet::new();
+    for key in keys {
+        if !set.contains(key.as_str()) {
+            seen_new.insert(key.as_str());
+        }
+    }
+    if set.len().saturating_add(seen_new.len()) > max_entries {
+        return false;
+    }
+    for key in seen_new {
+        set.insert(key.to_owned());
+    }
+    true
 }
 
 impl CredentialIsolator for DefaultCredentialIsolator {
@@ -546,10 +562,11 @@ impl CredentialIsolator for DefaultCredentialIsolator {
         let p2p_isolated = if self.fail_p2p {
             false
         } else if let Ok(mut guard) = self.revoked_p2p.lock() {
-            for peer in &requested.p2p_peer_ids {
-                guard.insert(peer.clone());
-            }
-            true
+            insert_bounded(
+                &mut guard,
+                &requested.p2p_peer_ids,
+                self.max_revoked_entries,
+            )
         } else {
             false
         };
@@ -557,10 +574,11 @@ impl CredentialIsolator for DefaultCredentialIsolator {
         let mcp_isolated = if self.fail_mcp {
             false
         } else if let Ok(mut guard) = self.revoked_mcp.lock() {
-            for sess in &requested.mcp_session_ids {
-                guard.insert(sess.clone());
-            }
-            true
+            insert_bounded(
+                &mut guard,
+                &requested.mcp_session_ids,
+                self.max_revoked_entries,
+            )
         } else {
             false
         };
@@ -568,10 +586,11 @@ impl CredentialIsolator for DefaultCredentialIsolator {
         let onchain_isolated = if self.fail_onchain {
             false
         } else if let Ok(mut guard) = self.revoked_onchain.lock() {
-            for key in &requested.onchain_signer_keys {
-                guard.insert(key.clone());
-            }
-            true
+            insert_bounded(
+                &mut guard,
+                &requested.onchain_signer_keys,
+                self.max_revoked_entries,
+            )
         } else {
             false
         };
