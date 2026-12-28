@@ -47,35 +47,64 @@ pub use crate::billing_stripe::{
 };
 pub use arkhe_platform::LedgerMeterEvent;
 
+fn billing_error_response(
+    status: StatusCode,
+    code: &'static str,
+    msg: impl Into<String>,
+) -> axum::response::Response {
+    (status, Json(json!({ "code": code, "error": msg.into() }))).into_response()
+}
+
 async fn load_tenant_account(
     state: &AppState,
     tenant_id: &str,
-) -> Result<Option<TenantBillingAccount>, (StatusCode, String)> {
+) -> Result<Option<TenantBillingAccount>, (StatusCode, &'static str, String)> {
     if let Some(pool) = &state.pool {
         return pg_get_billing_account(pool, tenant_id)
             .await
             .map_err(|err| {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
+                    "BILLING_STORE_UNAVAILABLE",
                     format!("billing store error: {err}"),
                 )
             });
     }
-    Ok(state
-        .cloud
-        .billing_ledger
-        .as_ref()
-        .and_then(|ledger| ledger.get_account(tenant_id)))
+    match &state.cloud.billing_ledger {
+        Some(ledger) => ledger.get_account(tenant_id).map_err(|err| {
+            tracing::error!(tenant_id = %tenant_id, error = %err, "billing ledger account lookup failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "BILLING_LEDGER_UNAVAILABLE",
+                format!("billing ledger unavailable: {err}"),
+            )
+        }),
+        None => Ok(None),
+    }
 }
 
 async fn persist_tenant_account(
     state: &AppState,
     account: &TenantBillingAccount,
-) -> Result<TenantBillingAccount, (StatusCode, String)> {
+) -> Result<TenantBillingAccount, (StatusCode, &'static str, String)> {
     if let Some(ledger) = &state.cloud.billing_ledger {
-        ledger
-            .upsert_account(account.clone())
-            .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+        ledger.upsert_account(account.clone()).map_err(|err| {
+            let msg = err.to_string();
+            if msg.contains("poisoned") {
+                tracing::error!(tenant_id = %account.tenant_id, error = %err, "billing ledger upsert failed (poisoned)");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "BILLING_LEDGER_UNAVAILABLE",
+                    format!("billing ledger unavailable: {err}"),
+                )
+            } else {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "BILLING_LEDGER_ERROR",
+                    msg,
+                )
+            }
+        })?;
     }
     if let Some(pool) = &state.pool {
         return pg_upsert_billing_account(pool, account)
@@ -83,6 +112,7 @@ async fn persist_tenant_account(
             .map_err(|err| {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
+                    "BILLING_STORE_UNAVAILABLE",
                     format!("billing store error: {err}"),
                 )
             });
@@ -135,7 +165,7 @@ pub async fn billing_account_http(
             Json(json!({"error": "billing account not found for tenant"})),
         )
             .into_response(),
-        Err((status, msg)) => (status, Json(json!({"error": msg}))).into_response(),
+        Err((status, code, msg)) => billing_error_response(status, code, msg),
     }
 }
 
@@ -216,7 +246,7 @@ pub async fn create_checkout_session_http(
 
     let existing_account = match load_tenant_account(&state, &tenant_id).await {
         Ok(acc) => acc,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+        Err((status, code, msg)) => return billing_error_response(status, code, msg),
     };
 
     let stripe_customer_id = match existing_account {
@@ -240,8 +270,9 @@ pub async fn create_checkout_session_http(
                 status: "incomplete".to_string(),
                 updated_at: Utc::now(),
             };
-            if let Err((status, msg)) = persist_tenant_account(&state, &initial_account).await {
-                return (status, Json(json!({"error": msg}))).into_response();
+            if let Err((status, code, msg)) = persist_tenant_account(&state, &initial_account).await
+            {
+                return billing_error_response(status, code, msg);
             }
             customer.id
         }
@@ -325,7 +356,7 @@ pub async fn create_portal_session_http(
             )
                 .into_response();
         }
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+        Err((status, code, msg)) => return billing_error_response(status, code, msg),
     };
 
     let session = match stripe_client
@@ -560,13 +591,22 @@ pub async fn billing_usage_http(
 
     let account = match load_tenant_account(&state, &tenant_id).await {
         Ok(acc) => acc,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+        Err((status, code, msg)) => return billing_error_response(status, code, msg),
     };
 
     let local_usage_fut = async {
         let mut daily_local: BTreeMap<String, u64> = BTreeMap::new();
         if let Some(pool) = &state.pool {
-            let rows = pg_daily_meter_events_in_window(pool, &tenant_id, from, to).await?;
+            let rows = pg_daily_meter_events_in_window(pool, &tenant_id, from, to)
+                .await
+                .map_err(|err| {
+                    tracing::error!(tenant_id = %tenant_id, error = %err, "postgres usage lookup failed");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "BILLING_STORE_ERROR",
+                        "failed to query tenant metered usage".to_string(),
+                    )
+                })?;
             let mut total = 0u64;
             for row in rows {
                 let day_key = row.day_start.format("%Y-%m-%d").to_string();
@@ -575,18 +615,33 @@ pub async fn billing_usage_http(
                 total = total.saturating_add(row.local_units);
             }
             let buckets = usage_buckets_from_daily(&daily_local, monthly);
-            Ok::<(Vec<UsageBucket>, BTreeMap<String, u64>, u64), sqlx::Error>((
-                buckets,
-                daily_local,
-                total,
-            ))
+            Ok::<(Vec<UsageBucket>, BTreeMap<String, u64>, u64), (StatusCode, &'static str, String)>(
+                (buckets, daily_local, total),
+            )
         } else if let Some(ledger) = &state.cloud.billing_ledger {
             let buckets: Vec<UsageBucket> = ledger
                 .meter_usage_buckets_for_tenant(&tenant_id, from, to, monthly)
+                .map_err(|err| {
+                    tracing::error!(tenant_id = %tenant_id, error = %err, "billing ledger usage buckets lookup failed");
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "BILLING_LEDGER_UNAVAILABLE",
+                        format!("billing ledger unavailable: {err}"),
+                    )
+                })?
                 .into_iter()
                 .map(|(bucket, units)| UsageBucket { bucket, units })
                 .collect();
-            let evs = ledger.meter_events_in_window(&tenant_id, from, to);
+            let evs = ledger
+                .meter_events_in_window(&tenant_id, from, to)
+                .map_err(|err| {
+                    tracing::error!(tenant_id = %tenant_id, error = %err, "billing ledger usage window lookup failed");
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "BILLING_LEDGER_UNAVAILABLE",
+                        format!("billing ledger unavailable: {err}"),
+                    )
+                })?;
             let mut total = 0u64;
             for ev in &evs {
                 let day_key = ev.recorded_at.format("%Y-%m-%d").to_string();
@@ -634,14 +689,7 @@ pub async fn billing_usage_http(
 
     let (buckets, daily_local, local_units) = match local_result {
         Ok(res) => res,
-        Err(err) => {
-            tracing::error!(tenant_id = %tenant_id, error = %err, "postgres usage lookup failed");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "failed to query tenant metered usage"})),
-            )
-                .into_response();
-        }
+        Err((status, code, msg)) => return billing_error_response(status, code, msg),
     };
 
     let mut stripe_units: Option<u64> = None;
@@ -916,8 +964,18 @@ pub async fn billing_invoices_http(
             }
         }
     } else if let Some(ledger) = &state.cloud.billing_ledger {
-        let mut items: Vec<InvoiceRecord> = ledger
-            .list_invoices_for_tenant(&tenant_id)
+        let ledger_invoices = match ledger.list_invoices_for_tenant(&tenant_id) {
+            Ok(invs) => invs,
+            Err(err) => {
+                tracing::error!(tenant_id = %tenant_id, error = %err, "billing ledger invoice lookup failed");
+                return billing_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "BILLING_LEDGER_UNAVAILABLE",
+                    format!("billing ledger unavailable: {err}"),
+                );
+            }
+        };
+        let mut items: Vec<InvoiceRecord> = ledger_invoices
             .into_iter()
             .map(|inv| {
                 let updated_at = inv.settled_at.unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
