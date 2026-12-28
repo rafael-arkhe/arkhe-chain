@@ -7543,3 +7543,61 @@ test('UsfAgiStudio encapsula conectividade online/offline via useUsfConnectivity
   }
 });
 
+test('downloadPrivateKey delega para triggerBlobDownload retornando boolean e /registro + /recuperar são fail-closed', () => {
+  const credKeysSrc = readFileSync(join(root, 'lib/credential-keys.ts'), 'utf8');
+  assert.doesNotMatch(
+    credKeysSrc,
+    /URL\.createObjectURL\(/,
+    'apps/arkhe-intra/lib/credential-keys.ts não deve usar URL.createObjectURL inline',
+  );
+  assert.doesNotMatch(
+    credKeysSrc,
+    /URL\.revokeObjectURL\(/,
+    'apps/arkhe-intra/lib/credential-keys.ts não deve usar URL.revokeObjectURL inline',
+  );
+  assert.match(
+    credKeysSrc,
+    /import\s*\{\s*triggerBlobDownload\s*\}\s*from\s*['"]@arkhe\/offline-web-policy\/blob-download['"]/,
+    'apps/arkhe-intra/lib/credential-keys.ts deve importar triggerBlobDownload de @arkhe/offline-web-policy/blob-download',
+  );
+  assert.match(
+    credKeysSrc,
+    /export\s+function\s+downloadPrivateKey\s*\(\s*value:\s*string\s*\)\s*:\s*boolean\s*\{[\s\S]*?return\s+triggerBlobDownload\(\s*value\s*,\s*['"]application\/x-pem-file['"]\s*,\s*['"]arkhe-signing-key\.private\.pem['"]\s*\)\s*;/,
+    'downloadPrivateKey(value: string): boolean deve delegar diretamente para triggerBlobDownload',
+  );
+
+  // Garantir ausência de URL.createObjectURL( em toda a árvore apps/arkhe-intra/{lib,app}
+  const collectCodeFiles = (dir) => {
+    const out = [];
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry);
+      if (statSync(full).isDirectory()) out.push(...collectCodeFiles(full));
+      else if (/\.(?:ts|tsx|js|mjs)$/.test(full)) out.push(full);
+    }
+    return out;
+  };
+  for (const file of [...collectCodeFiles(join(root, 'lib')), ...collectCodeFiles(join(root, 'app'))]) {
+    const src = readFileSync(file, 'utf8');
+    assert.doesNotMatch(
+      src,
+      /URL\.createObjectURL\(/,
+      `${file.slice(root.length + 1)} não deve usar URL.createObjectURL( inline`,
+    );
+  }
+
+  // /registro: só chama setDownloaded(true) quando ok === true e chama setError(...) em pt-BR quando false
+  const registroSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  assert.match(
+    registroSrc,
+    /const\s+ok\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)\s*;\s*if\s*\(\s*!ok\s*\)\s*\{\s*setError\(\s*['"][^'"]*Não foi possível baixar[^'"]*['"]\s*\)\s*;\s*return\s*;\s*\}\s*setError\(\s*['"]['"]\s*\)\s*;\s*setDownloaded\(\s*true\s*\)\s*;/,
+    'apps/arkhe-intra/app/registro/page.tsx deve verificar ok = downloadPrivateKey(signingKey.privatePem), emitir erro pt-BR em setError quando false e só chamar setDownloaded(true) quando true',
+  );
+
+  // /recuperar: só chama setSaved(true) quando ok === true e chama setError(...) em pt-BR quando false
+  const recuperarSrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+  assert.match(
+    recuperarSrc,
+    /const\s+ok\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)\s*;\s*if\s*\(\s*!ok\s*\)\s*\{\s*setError\(\s*['"][^'"]*Não foi possível baixar[^'"]*['"]\s*\)\s*;\s*return\s*;\s*\}\s*setError\(\s*['"]['"]\s*\)\s*;\s*setSaved\(\s*true\s*\)\s*;/,
+    'apps/arkhe-intra/app/recuperar/page.tsx deve verificar ok = downloadPrivateKey(signingKey.privatePem), emitir erro pt-BR em setError quando false e só chamar setSaved(true) quando true',
+  );
+});
