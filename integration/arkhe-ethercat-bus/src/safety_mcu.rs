@@ -197,38 +197,10 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         drained
     }
 
-    /// Executa um ciclo legado de 1 kHz sem verificação de amostras de torque em canal duplo (ADR-001).
-    ///
-    /// Restrito a `sim-test-only` e obsoleto: novos chamadores devem utilizar
-    /// [`Self::step_1khz_cycle_verified`].
-    #[cfg(feature = "sim-test-only")]
-    #[deprecated(
-        note = "use `step_1khz_cycle_verified` com amostras de torque em canal duplo (ADR-001)"
-    )]
-    pub fn step_1khz_cycle(
-        &mut self,
-        intent_frame: Option<&CanFdIntentFrame>,
-        requested: &[JointCommand; DOF_COUNT],
-    ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
-        self.step_1khz_cycle_unverified(intent_frame, requested)
-    }
-
-    fn build_mcu_requests(
-        requested: &[JointCommand; DOF_COUNT],
-    ) -> [JointActuationCommand; DOF_COUNT] {
-        let mut mcu_req = [JointActuationCommand::default(); DOF_COUNT];
-        for i in 0..DOF_COUNT {
-            mcu_req[i] = JointActuationCommand {
-                joint_index: i as u8,
-                torque_nm: f64::from(requested[i].target_torque_nm),
-                velocity_radps: f64::from(requested[i].target_velocity_rad_s),
-                position_rad: f64::from(requested[i].target_position_rad),
-            };
-        }
-        mcu_req
-    }
-
-    fn finalize_1khz_cycle(
+    /// Aplica o desfecho de um ciclo do MCU de segurança ao anel redundante EtherCAT:
+    /// sincroniza o estágio do watchdog, aciona preempção idempotente em `DeEnergized`
+    /// e retém falhas duplas de enlace (`DoubleLinkLoss`) sob a trava do watchdog hierárquico.
+    fn apply_mcu_outcome_to_ring(
         &mut self,
         outcome: CycleOutcome,
         requested: &[JointCommand; DOF_COUNT],
@@ -276,6 +248,37 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         })
     }
 
+    /// Executa um ciclo legado de 1 kHz sem verificação de amostras de torque em canal duplo (ADR-001).
+    ///
+    /// Restrito a `sim-test-only` e obsoleto: novos chamadores devem utilizar
+    /// [`Self::step_1khz_cycle_verified`].
+    #[cfg(feature = "sim-test-only")]
+    #[deprecated(
+        note = "use `step_1khz_cycle_verified` com amostras de torque em canal duplo (ADR-001)"
+    )]
+    pub fn step_1khz_cycle(
+        &mut self,
+        intent_frame: Option<&CanFdIntentFrame>,
+        requested: &[JointCommand; DOF_COUNT],
+    ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
+        self.step_1khz_cycle_unverified(intent_frame, requested)
+    }
+
+    fn build_mcu_requests(
+        requested: &[JointCommand; DOF_COUNT],
+    ) -> [JointActuationCommand; DOF_COUNT] {
+        let mut mcu_req = [JointActuationCommand::default(); DOF_COUNT];
+        for i in 0..DOF_COUNT {
+            mcu_req[i] = JointActuationCommand {
+                joint_index: i as u8,
+                torque_nm: f64::from(requested[i].target_torque_nm),
+                velocity_radps: f64::from(requested[i].target_velocity_rad_s),
+                position_rad: f64::from(requested[i].target_position_rad),
+            };
+        }
+        mcu_req
+    }
+
     fn step_1khz_cycle_unverified(
         &mut self,
         intent_frame: Option<&CanFdIntentFrame>,
@@ -304,7 +307,7 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
                 }
             };
 
-        self.finalize_1khz_cycle(outcome, requested)
+        self.apply_mcu_outcome_to_ring(outcome, requested)
     }
 
     /// Simulate host SoC power loss / freeze for `elapsed_ms` 1 kHz hardware timer ticks
@@ -374,7 +377,7 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
             }
         };
 
-        let report = self.finalize_1khz_cycle(outcome, requested)?;
+        let report = self.apply_mcu_outcome_to_ring(outcome, requested)?;
         Ok((report, admit_receipt))
     }
 }

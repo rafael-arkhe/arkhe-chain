@@ -30,6 +30,8 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from arkhe_runtime.f01_jcs_core import F01JcsCanonicalizationError, strict_json_loads
+
 # =============================================================================
 # Constantes Canônicas USF v0.1 / MVP F5
 # =============================================================================
@@ -337,27 +339,21 @@ class VmTrapCode(str, Enum):
 # =============================================================================
 
 
-def _reject_duplicate_keys_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise UsfCanonicalizationError(
-                f"Chave JSON duplicada rejeitada por USF-CANON-1: {key!r}",
-                reason_code="DUPLICATE_JSON_KEY",
-            )
-        result[key] = value
-    return result
-
-
 def parse_json_strict(raw_json: str | bytes) -> Any:
-    """Faz parse de JSON bruto rejeitando chaves duplicadas e BOM UTF-8."""
+    """Faz parse de JSON bruto via núcleo F0.1 rejeitando BOM UTF-8, duplicatas, não-finitos e surrogates."""
     if isinstance(raw_json, bytes):
         if raw_json.startswith(b"\xef\xbb\xbf"):
             raise UsfCanonicalizationError(
                 "BOM UTF-8 não é permitido em USF-CANON-1.",
                 reason_code="UTF8_BOM_FORBIDDEN",
             )
-        text = raw_json.decode("utf-8")
+        try:
+            text = raw_json.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise UsfCanonicalizationError(
+                f"Bytes inválidos em UTF-8 rejeitados por USF-CANON-1: {exc}",
+                reason_code="INVALID_JSON",
+            ) from exc
     else:
         if raw_json.startswith("\ufeff"):
             raise UsfCanonicalizationError(
@@ -367,13 +363,16 @@ def parse_json_strict(raw_json: str | bytes) -> Any:
         text = raw_json
 
     try:
-        return json.loads(text, object_pairs_hook=_reject_duplicate_keys_pairs_hook)
-    except UsfCanonicalizationError:
-        raise
-    except (json.JSONDecodeError, ValueError) as exc:
+        return strict_json_loads(text)
+    except F01JcsCanonicalizationError as exc:
+        reason_code = (
+            "DUPLICATE_JSON_KEY"
+            if exc.reason in {"jcs_duplicate_key", "jcs_nfc_key_collision"}
+            else "INVALID_JSON"
+        )
         raise UsfCanonicalizationError(
             f"JSON inválido rejeitado por USF-CANON-1: {exc}",
-            reason_code="INVALID_JSON",
+            reason_code=reason_code,
         ) from exc
 
 
