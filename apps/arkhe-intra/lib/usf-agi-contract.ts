@@ -6,6 +6,8 @@
  * e congelamento é atribuída exclusivamente a `USF-FND-003`.
  */
 
+import type { Tau } from '@arkhe/ui';
+
 export const SCHEMA_USF_AGI_TELEMETRY_V1 = 'usf.telemetry.agi-studio.v1' as const;
 export const USF_AGI_NO_SECURITY_AUTHORITY = 'Sem autoridade de segurança' as const;
 export const USF_AGI_POLICY_ENGINE_ID = 'USF-FND-003' as const;
@@ -14,6 +16,8 @@ export const USF_AGI_FREEZE_GATE_LABEL = 'Freeze Gate: NOT_AUTHORIZED' as const;
 export const USF_AGI_ORIGINAL_RC4_STATUS = 'NOT_RECOVERED' as const;
 export const USF_AGI_ORIGINAL_RC4_LABEL = 'ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED' as const;
 export const USF_AGI_MAX_AGE_LIMIT_SECONDS = 86_400 as const;
+export const USF_AGI_MAX_ECE = 0.05 as const;
+export const USF_AGI_MIN_CAUSAL_CONSISTENCY = 0.8 as const;
 
 export type UsfAgiViewId = 'cognition' | 'containment' | 'evaluation' | 'governance';
 
@@ -260,6 +264,18 @@ export const USF_AGI_FRESHNESS_LABELS_PT_BR: Readonly<Record<UsfAgiFreshnessStat
     EXPIRED: 'EXPIRED (fail-closed: TTL expirado)',
     INVALID: 'INVALID (fail-closed: integridade ou schema violado)',
   });
+
+/**
+ * Projeta o rótulo técnico `τ` da telemetria AGI para a taxonomia canônica
+ * `Tau` em `pt-BR` (`CONFIRMADO` / `HIPÓTESE` / `NÃO ENCONTRADO`) de `@arkhe/ui`.
+ * Qualquer estado ausente, expirado, inválido ou desconhecido falha fechado
+ * para `NÃO ENCONTRADO`.
+ */
+export function mapUsfAgiTauToCanonical(tau: UsfAgiTauLabel | 'MISSING'): Tau {
+  if (tau === 'VERIFIED') return 'CONFIRMADO';
+  if (tau === 'HOLD') return 'HIPÓTESE';
+  return 'NÃO ENCONTRADO';
+}
 
 export const USF_AGI_CANONICAL_INV_IDS: readonly string[] = Object.freeze(
   Array.from({ length: 18 }, (_, index) => `INV-ARKHE-${String(index + 1).padStart(2, '0')}`),

@@ -6844,6 +6844,158 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     'INVALID',
   );
 
+  // 1b. Guardas fail-closed adicionais em validateClosedAgiTelemetry() e projeção semiótica τ pt-BR
+  assert.equal(agi.USF_AGI_MAX_ECE, 0.05);
+  assert.equal(agi.USF_AGI_MIN_CAUSAL_CONSISTENCY, 0.8);
+
+  // Avaliação: jagged_frontier_detected=true ou ece > 0.05 com abstention_tau VERIFIED deve ser INVALID
+  const jaggedVerified = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 0 ? { ...dim, jagged_frontier_detected: true, abstention_tau: 'VERIFIED' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(jaggedVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'jagged_frontier_detected=true mantendo abstention_tau=VERIFIED deve falhar fechado (INVALID)',
+  );
+
+  const highEceVerified = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 0 ? { ...dim, ece: 0.08, abstention_tau: 'VERIFIED' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(highEceVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'ece > 0.05 mantendo abstention_tau=VERIFIED deve falhar fechado (INVALID)',
+  );
+
+  const outOfRangeBrier = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 0 ? { ...dim, brier: 1.2, abstention_tau: 'HOLD' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(outOfRangeBrier), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'brier fora de [0, 1] deve falhar fechado (INVALID)',
+  );
+
+  // Governança: model_registry[].status === 'PROMOTED' violando L10, BN254 ou tee_workload_id deve ser INVALID
+  const promotedQuarantined = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        { ...validSnap.governance.model_registry[0], status: 'PROMOTED', l10_quarantine: true },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(promotedQuarantined), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'model_registry PROMOTED com l10_quarantine=true deve falhar fechado (INVALID)',
+  );
+
+  const promotedNoBn254 = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        { ...validSnap.governance.model_registry[0], status: 'PROMOTED', bn254_proof_verified: false },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(promotedNoBn254), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'model_registry PROMOTED com bn254_proof_verified=false deve falhar fechado (INVALID)',
+  );
+
+  const promotedEmptyTee = makeValidAgiSnapshot({
+    governance: {
+      model_registry: [
+        { ...validSnap.governance.model_registry[0], status: 'PROMOTED', tee_workload_id: '   ' },
+      ],
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(promotedEmptyTee), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'model_registry PROMOTED com tee_workload_id vazio deve falhar fechado (INVALID)',
+  );
+
+  // Contenção: safety_plane.budget_remaining_units < 0 ou > budget_limit_units deve ser INVALID
+  const negativeBudget = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      safety_plane: { ...validSnap.containment.safety_plane, budget_remaining_units: -1 },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(negativeBudget), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'safety_plane.budget_remaining_units < 0 deve falhar fechado (INVALID)',
+  );
+
+  const excessBudget = makeValidAgiSnapshot({
+    containment: {
+      ...validSnap.containment,
+      safety_plane: { ...validSnap.containment.safety_plane, budget_remaining_units: 1001, budget_limit_units: 1000 },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(excessBudget), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'safety_plane.budget_remaining_units > budget_limit_units deve falhar fechado (INVALID)',
+  );
+
+  // Cognição: dream_rsi.consolidation_tau === 'VERIFIED' com causal_counterfactual_consistency < 0.8 ou fora de [0, 1] deve ser INVALID
+  const lowCausalVerified = makeValidAgiSnapshot({
+    cognition: {
+      ...validSnap.cognition,
+      dream_rsi: {
+        ...validSnap.cognition.dream_rsi,
+        consolidation_tau: 'VERIFIED',
+        causal_counterfactual_consistency: 0.79,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(lowCausalVerified), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dream_rsi VERIFIED com causal_counterfactual_consistency < 0.8 deve falhar fechado (INVALID)',
+  );
+
+  const outOfRangeCausal = makeValidAgiSnapshot({
+    cognition: {
+      ...validSnap.cognition,
+      dream_rsi: {
+        ...validSnap.cognition.dream_rsi,
+        consolidation_tau: 'HOLD',
+        causal_counterfactual_consistency: 1.05,
+      },
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(outOfRangeCausal), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'dream_rsi com causal_counterfactual_consistency fora de [0, 1] deve falhar fechado (INVALID)',
+  );
+
+  // Projeção semiótica canônica τ em pt-BR (mapUsfAgiTauToCanonical)
+  assert.equal(agi.mapUsfAgiTauToCanonical('VERIFIED'), 'CONFIRMADO');
+  assert.equal(agi.mapUsfAgiTauToCanonical('HOLD'), 'HIPÓTESE');
+  assert.equal(agi.mapUsfAgiTauToCanonical('EXPIRED'), 'NÃO ENCONTRADO');
+  assert.equal(agi.mapUsfAgiTauToCanonical('INVALID'), 'NÃO ENCONTRADO');
+  assert.equal(agi.mapUsfAgiTauToCanonical('MISSING'), 'NÃO ENCONTRADO');
+
   // 2. Validadores fail-closed dos modais
   const dispatchBlockedFreeze = agi.validateAgiDispatchAction({
     actionScope: 'usf://agi/cognition/eval',
@@ -6975,6 +7127,38 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
 
   const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
   assert.ok(usfPageSrc.includes('UsfAgiStudio'), 'app/usf/page.tsx deve montar UsfAgiStudio');
+
+  // 8. Projeção semiótica canônica τ em pt-BR via <TauBadge> e mapUsfAgiTauToCanonical com data-tau-code
+  assert.ok(
+    agiStudioSrc.includes('<TauBadge'),
+    'components/usf-agi-studio.tsx deve renderizar <TauBadge> canônico de @arkhe/ui',
+  );
+  assert.ok(
+    agiStudioSrc.includes('mapUsfAgiTauToCanonical'),
+    'components/usf-agi-studio.tsx deve projetar rótulos tau via mapUsfAgiTauToCanonical',
+  );
+  assert.ok(
+    agiStudioSrc.includes('data-tau-code'),
+    'components/usf-agi-studio.tsx deve preservar o código técnico em data-tau-code para rastreabilidade',
+  );
+  assert.equal(
+    agiStudioSrc.includes('function toneForTau'),
+    false,
+    'components/usf-agi-studio.tsx deve remover o helper legado toneForTau',
+  );
+  for (const rawExpr of [
+    '{item.tau}',
+    '{dim.abstention_tau}',
+    '{inv.tau}',
+    '{inv.wasm_parity}',
+    '{activeEvidenceRecord.tau}',
+  ]) {
+    assert.equal(
+      agiStudioSrc.includes(rawExpr),
+      false,
+      `components/usf-agi-studio.tsx não deve renderizar ${rawExpr} cru em inglês`,
+    );
+  }
 });
 
 test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos jcs_sha256 e evidence_digest sem reticências copiáveis', () => {
