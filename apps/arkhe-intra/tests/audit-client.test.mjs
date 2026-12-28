@@ -15,6 +15,7 @@ import {
   filterAuditRows,
   formatAuditResource,
   getAuditActionLabel,
+  hasActiveAuditFilters,
   isDocumentResourceId,
   paginateRows,
   parseAuditQueryParams,
@@ -583,4 +584,34 @@ test('test_auditoria_copy_query_link_handles_clipboard_failure_and_cleans_timers
     /\{linkCopyError\s*\?\s*<Notice error>\{linkCopyError\}<\/Notice>\s*:\s*null\}/,
     'app/auditoria/page.tsx deve exibir linkCopyError em Notice error amigável em pt-BR',
   );
+});
+
+test('hasActiveAuditFilters evaluates active audit filters in O(1) including immediate search input', () => {
+  assert.equal(hasActiveAuditFilters(), false);
+  assert.equal(hasActiveAuditFilters(null), false);
+  assert.equal(hasActiveAuditFilters(undefined), false);
+  assert.equal(hasActiveAuditFilters({}), false);
+  assert.equal(
+    hasActiveAuditFilters({
+      q: '   ',
+      search: '\t\n ',
+      debouncedSearch: '',
+      actor: '',
+      action: '',
+      from: '',
+      to: '',
+      order: 'asc',
+      page: 5,
+    }),
+    false,
+  );
+
+  // Deve detectar busca imediata antes mesmo do debounce concluir
+  assert.equal(hasActiveAuditFilters({ search: 'BLAKE3', debouncedSearch: '' }), true);
+  assert.equal(hasActiveAuditFilters({ q: 'doc-123' }), true);
+  assert.equal(hasActiveAuditFilters({ debouncedSearch: 'evt-0001' }), true);
+  assert.equal(hasActiveAuditFilters({ actor: 'Mariana Costa' }), true);
+  assert.equal(hasActiveAuditFilters({ action: 'approve' }), true);
+  assert.equal(hasActiveAuditFilters({ from: '2026-12-01' }), true);
+  assert.equal(hasActiveAuditFilters({ to: '2026-12-20' }), true);
 });
