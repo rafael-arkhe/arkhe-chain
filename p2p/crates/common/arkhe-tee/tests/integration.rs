@@ -2006,3 +2006,131 @@ fn test_cached_collateral_and_provenance_binding_reject_unknown_fields() {
         "ProvenanceBinding::from_json deve rejeitar campos desconhecidos"
     );
 }
+
+#[test]
+fn tdx_metadata_rtmr_and_verification_types_reject_unknown_fields() {
+    use arkhe_tee::quote_meta::TdxQuoteMetadata;
+    use arkhe_tee::rtmr::{RtmrBackend, RtmrExtension};
+    use arkhe_tee::verifier::{CollateralDecision, QuoteVerification};
+
+    // 1. TdxQuoteMetadata deve rejeitar campos desconhecidos via #[serde(deny_unknown_fields)].
+    let meta = TdxQuoteMetadata {
+        quote_version: 4,
+        tee_type: TEE_TYPE_TDX,
+        report_kind: TdReportKind::Td10,
+        tee_tcb_svn: [0u8; 16],
+        mr_td: Digest48::from([0xaa; 48]),
+        mr_config_id: Digest48::from([0x10; 48]),
+        mr_owner: Digest48::from([0x11; 48]),
+        mr_owner_config: Digest48::from([0x12; 48]),
+        rtmrs: [
+            Digest48::from([0x01; 48]),
+            Digest48::from([0x02; 48]),
+            Digest48::from([0x03; 48]),
+            Digest48::from([0x04; 48]),
+        ],
+        report_data: ReportData64::from([0x55; 64]),
+        mr_service_td: None,
+    };
+    let mut meta_json = serde_json::to_value(&meta).expect("serializa TdxQuoteMetadata");
+    assert!(
+        serde_json::from_value::<TdxQuoteMetadata>(meta_json.clone()).is_ok(),
+        "TdxQuoteMetadata válido deve desserializar normalmente"
+    );
+    meta_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("injected_meta".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<TdxQuoteMetadata>(meta_json).is_err(),
+        "TdxQuoteMetadata deve rejeitar campos desconhecidos"
+    );
+
+    // 2. RtmrExtension deve rejeitar campos desconhecidos via #[serde(deny_unknown_fields)].
+    let rtmr = RtmrExtension {
+        index: 2,
+        backend: RtmrBackend::SysfsTsm,
+        submitted: Digest48::from([0x22; 48]),
+        expected: Some(Digest48::from([0x33; 48])),
+        observed: Some(Digest48::from([0x33; 48])),
+        matches_expected: Some(true),
+    };
+    let mut rtmr_json = serde_json::to_value(&rtmr).expect("serializa RtmrExtension");
+    assert!(
+        serde_json::from_value::<RtmrExtension>(rtmr_json.clone()).is_ok(),
+        "RtmrExtension válido deve desserializar normalmente"
+    );
+    rtmr_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("injected_rtmr".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<RtmrExtension>(rtmr_json).is_err(),
+        "RtmrExtension deve rejeitar campos desconhecidos"
+    );
+
+    // 3. CollateralDecision deve rejeitar campos desconhecidos via #[serde(deny_unknown_fields)].
+    let decision = CollateralDecision {
+        cached: CachedCollateral::new(
+            collateral_with_tcb_info(TCB_INFO_JSON),
+            1_700_000_000_000_000,
+            CollateralSource::Pccs {
+                url: "https://pccs.phala.network".into(),
+            },
+        ),
+        validity: CollateralValidity::Fresh,
+        age: Duration::from_secs(10),
+        degraded: false,
+        network_error: None,
+        cache_write_error: None,
+    };
+    let mut decision_json = serde_json::to_value(&decision).expect("serializa CollateralDecision");
+    assert!(
+        serde_json::from_value::<CollateralDecision>(decision_json.clone()).is_ok(),
+        "CollateralDecision válido deve desserializar normalmente"
+    );
+    decision_json.as_object_mut().expect("objeto JSON").insert(
+        "injected_decision".to_string(),
+        serde_json::Value::Bool(true),
+    );
+    assert!(
+        serde_json::from_value::<CollateralDecision>(decision_json).is_err(),
+        "CollateralDecision deve rejeitar campos desconhecidos"
+    );
+
+    // 4. QuoteVerification deve rejeitar campos desconhecidos via #[serde(deny_unknown_fields)].
+    let verification = QuoteVerification {
+        valid: true,
+        report_data: ReportData64::from([0x77; 64]),
+        tcb_status: "UpToDate".to_string(),
+        advisory_ids: vec![],
+        qe_status: "UpToDate".to_string(),
+        platform_status: "UpToDate".to_string(),
+        quote_version: 4,
+        report_kind: TdReportKind::Td10,
+        collateral_source: CollateralSource::Pccs {
+            url: "https://pccs.phala.network".into(),
+        },
+        collateral_age: Duration::from_secs(10),
+        collateral_validity: CollateralValidity::Fresh,
+        degraded: false,
+        verified_at_unix_us: 1_700_000_000_000_000,
+    };
+    let mut verification_json =
+        serde_json::to_value(&verification).expect("serializa QuoteVerification");
+    assert!(
+        serde_json::from_value::<QuoteVerification>(verification_json.clone()).is_ok(),
+        "QuoteVerification válido deve desserializar normalmente"
+    );
+    verification_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert(
+            "injected_verification".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    assert!(
+        serde_json::from_value::<QuoteVerification>(verification_json).is_err(),
+        "QuoteVerification deve rejeitar campos desconhecidos"
+    );
+}
