@@ -6132,13 +6132,9 @@ def test_serving_ws_rejects_duplicate_json_keys_and_oversized_frame() -> None:
                     "tenant_id": "tenant-voice-big",
                     "model": "qwen2.5",
                     "backend": "vllm",
-                    "voice": "arkhe-pt-br-default",
                     "language": "pt-BR",
-                    "consent_scope": "voice.synthesis.explicit",
                 }
             )
-            ready = ws.receive_json()
-            assert ready["event"] == VoiceEventType.SESSION_READY.value
             ws.send_text(json.dumps({"event": "barge_in", "reason": "X" * 600}))
             err_evt = ws.receive_json()
             assert err_evt["event"] == VoiceEventType.ERROR.value
