@@ -5,7 +5,10 @@
 //! and 10 ms monotonic watchdog path.
 
 use crate::{
-    active_stop::{ActiveStopConfig, ActiveStopController, ActiveStopTelemetry, JointMotionState},
+    active_stop::{
+        ActiveStopConfig, ActiveStopController, ActiveStopError, ActiveStopTelemetry,
+        JointMotionState,
+    },
     audit::{sign_safety_receipt, AuditJournalHandle},
     clamp::{evaluate_actuator_command, ActuatorCommand, CommandEvaluation, JointLimits},
     hardware::{EtherCatHardwareEStopAdapter, HardwareEStopDriver, HardwareStopCommand},
@@ -1797,31 +1800,51 @@ impl SafetyPlaneEngine {
                 let _ = self
                     .hardware_driver
                     .command_stop(HardwareStopCommand::QuickStop, &reason);
-                let fallback_bridge = arkhe_ethercat_types::barrier::FailClosedFsoePlcBridge;
-                let bridge_holder = self.hardware_driver.fsoe_bridge();
-                let fsoe_ref: &dyn arkhe_safety_core::FsoePlcBridge = match bridge_holder.as_deref()
-                {
-                    Some(b) => b,
-                    None => &fallback_bridge,
+                let active_stop_result = match (
+                    self.hardware_driver.fsoe_bridge(),
+                    self.hardware_driver.safety_layer(),
+                ) {
+                    (Some(bridge), Some(safety_layer)) => self.active_stop.monitor_active_stop(
+                        inner.safety_state,
+                        bridge.as_ref(),
+                        safety_layer,
+                        &*self.clock,
+                    ),
+                    _ => Err(ActiveStopError::SafetyLayerUnavailable),
                 };
-                let safety_layer = arkhe_safety_core::SafetyLayer::with_uniform_limits(
-                    arkhe_safety_core::SafetyLimits::default(),
-                    [0x42u8; 32],
-                );
-                let (final_state, telemetry) = self.active_stop.monitor_active_stop(
-                    inner.safety_state,
-                    fsoe_ref,
-                    &safety_layer,
-                    &*self.clock,
-                );
-                inner.safety_state = final_state;
-                if final_state == EStopState::DeEnergized {
-                    inner.watchdog_stage = WatchdogStage::DeEnergized;
-                    let _ = self
-                        .hardware_driver
-                        .command_stop(HardwareStopCommand::SafeTorqueOff, &reason);
-                }
-                inner.last_active_stop = Some(telemetry.clone());
+
+                let (ok, audit_code, response_telemetry, err_msg) = match active_stop_result {
+                    Ok((final_state, telemetry)) => {
+                        inner.safety_state = final_state;
+                        if final_state == EStopState::DeEnergized {
+                            inner.watchdog_stage = WatchdogStage::DeEnergized;
+                            let _ = self
+                                .hardware_driver
+                                .command_stop(HardwareStopCommand::SafeTorqueOff, &reason);
+                        }
+                        inner.last_active_stop = Some(telemetry.clone());
+                        (true, "OK".to_string(), Some(telemetry), None)
+                    }
+                    Err(err) => {
+                        inner.safety_state = match decide_estop_transition(
+                            inner.safety_state,
+                            EStopEvent::TriggerEStop,
+                        ) {
+                            EStopTransitionOutcome::Transitioned { next, .. } => next,
+                            _ if inner.safety_state == EStopState::Nominal => {
+                                EStopState::ActiveStop
+                            }
+                            _ => inner.safety_state,
+                        };
+                        let code = err.audit_code().to_string();
+                        (
+                            false,
+                            code,
+                            inner.last_active_stop.clone(),
+                            Some(err.to_string()),
+                        )
+                    }
+                };
                 let current_state = inner.safety_state;
                 self.emit_audit(
                     &mut inner,
@@ -1835,7 +1858,7 @@ impl SafetyPlaneEngine {
                         peer_pid,
                         role,
                         action: format!("trigger_estop:{reason}"),
-                        code: "OK".into(),
+                        code: audit_code.clone(),
                         safety_state: current_state,
                         clamps_active: true,
                     },
@@ -1854,14 +1877,14 @@ impl SafetyPlaneEngine {
                 );
                 self.build_response(
                     &inner,
-                    true,
-                    "OK".into(),
+                    ok,
+                    audit_code,
                     Some(peer_uid),
                     None,
-                    Some(telemetry),
+                    response_telemetry,
                     None,
                     Some(receipt),
-                    None,
+                    err_msg,
                 )
             }
             SafetyIpcCommand::DisableSafety { reason } => {
