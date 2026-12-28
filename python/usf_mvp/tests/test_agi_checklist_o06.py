@@ -160,6 +160,12 @@ _NEW_PROBE_MUTATION_CASES: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "P-04",
+        "arkhe-chain",
+        "governance/arkhe-governance/src/plural_deliberation.rs",
+        "SignedPluralDeliberationAttestation",
+    ),
+    (
+        "P-04",
         "arkhe",
         "arkhe-monorepo/packages/arkhe-reputation/src/governance.rs",
         "compute_bridging_metrics",
@@ -211,6 +217,7 @@ def _create_isolated_4repo_workspace(base_dir: Path) -> tuple[Path, Path, Path, 
             "}\n"
         ),
         "arkhe-monorepo/packages/arkhe-reputation/src/governance.rs": (
+            "pub struct PluralDeliberationAttestation;\n"
             "pub fn compute_dissent_log_hash() {}\n"
             "pub fn compute_bridging_metrics() {}\n"
             "pub fn issue_plural_deliberation_attestation() {}\n"
@@ -620,8 +627,12 @@ def test_p04_probe_requires_arkhe_governance_rs_and_rejects_social_py_false_posi
     )
     full_items = {item.item_id: item for domain in full_report.domains for item in domain.items}
     assert full_items["P-04"].status == ItemEvidenceStatus.VERIFIED
-    assert full_items["P-04"].evidence_repos == ("rafael-arkhe/arkhe",)
+    assert full_items["P-04"].evidence_repos == (
+        "rafael-arkhe/arkhe-chain",
+        "rafael-arkhe/arkhe",
+    )
     assert full_items["P-04"].evidence_paths == (
+        "rafael-arkhe/arkhe-chain:governance/arkhe-governance/src/plural_deliberation.rs",
         "rafael-arkhe/arkhe:arkhe-monorepo/packages/arkhe-reputation/src/governance.rs",
     )
 
@@ -644,7 +655,8 @@ def test_p04_probe_requires_arkhe_governance_rs_and_rejects_social_py_false_posi
     )
     items = {item.item_id: item for domain in report.domains for item in domain.items}
     assert items["P-04"].status == ItemEvidenceStatus.MISSING
-    assert items["P-04"].evidence_paths == ()
+    assert all("social.py" not in path for path in items["P-04"].evidence_paths)
+    assert all("governance.rs" not in path for path in items["P-04"].evidence_paths)
     assert items["O-06"].status == ItemEvidenceStatus.BLOCKED_FAIL_CLOSED
     assert report.freeze_gate == FREEZE_GATE_NOT_AUTHORIZED
 

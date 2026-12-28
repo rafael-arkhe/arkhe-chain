@@ -7,7 +7,7 @@ Bloqueia novas migrações em ``apps/arkhe-ask/migrations/``,
 ``packaging/core/deploy/cloud/migrations/`` e
 ``evidence/aaca-evidence-api/migrations/`` que contenham operações bloqueantes em PostgreSQL:
 
-1. ``MISSING_LOCK_TIMEOUT``: DDL sem ``SET [LOCAL|SESSION] lock_timeout`` ou ``set_config('lock_timeout', ...)``;
+1. ``MISSING_LOCK_TIMEOUT``: DDL sem ``SET [LOCAL|SESSION] lock_timeout`` positivo (ou ``set_config('lock_timeout', ...)``) antes do primeiro DDL;
 2. ``NON_CONCURRENT_INDEX``: ``CREATE [UNIQUE] INDEX`` sem ``CONCURRENTLY``;
 3. ``NON_CONCURRENT_DROP_INDEX``: ``DROP INDEX`` sem ``CONCURRENTLY``;
 4. ``BLOCKING_ADD_CONSTRAINT``: ``ALTER TABLE ... ADD CONSTRAINT`` sem ``NOT VALID``;
@@ -209,8 +209,11 @@ DROP_COLUMN_CONTRACT_MARKER_RE = re.compile(
     r"\b(?:contract|expand(?:[-_\s]+(?:and[-_\s]+contract|migration|phase|ref))?)\b",
     re.IGNORECASE,
 )
+LOCK_TIMEOUT_VALUE_PATTERN = r"[1-9]\d*(?:ms|s|min)?"
 SET_LOCK_TIMEOUT_RE = re.compile(
-    r"(?:^\s*SET\s+(?:LOCAL\s+|SESSION\s+)?lock_timeout\s*(?:=|TO)\s*|\bset_config\s*\(\s*'lock_timeout'\s*,)",
+    rf"(?:^\s*SET\s+(?:LOCAL\s+|SESSION\s+)?lock_timeout\s*(?:=|TO)\s*"
+    rf"(?:'\s*{LOCK_TIMEOUT_VALUE_PATTERN}\s*'|{LOCK_TIMEOUT_VALUE_PATTERN})\s*$"
+    rf"|\bset_config\s*\(\s*'lock_timeout'\s*,\s*'\s*{LOCK_TIMEOUT_VALUE_PATTERN}\s*'\s*,)",
     re.IGNORECASE,
 )
 DDL_STATEMENT_RE = re.compile(
@@ -655,16 +658,30 @@ def lint_migration_text(
     findings: list[LintFinding] = list(pragma_findings)
     active_indexes: dict[str, str] = dict(prior_indexes) if prior_indexes is not None else {}
 
-    has_lock_timeout = any(SET_LOCK_TIMEOUT_RE.search(stmt.text) for stmt in statements)
-    first_ddl_stmt = next(
+    first_ddl_idx_stmt = next(
         (
-            stmt
-            for stmt in statements
+            (idx, stmt)
+            for idx, stmt in enumerate(statements)
             if not CREATE_ROUTINE_RE.search(stmt.text)
             and not DO_BLOCK_RE.search(stmt.text)
             and DDL_STATEMENT_RE.search(stmt.text)
         ),
         None,
+    )
+    first_ddl_idx = first_ddl_idx_stmt[0] if first_ddl_idx_stmt is not None else None
+    first_ddl_stmt = first_ddl_idx_stmt[1] if first_ddl_idx_stmt is not None else None
+    first_lock_timeout_idx = next(
+        (
+            idx
+            for idx, stmt in enumerate(statements)
+            if not CREATE_ROUTINE_RE.search(stmt.text) and SET_LOCK_TIMEOUT_RE.search(stmt.text)
+        ),
+        None,
+    )
+    has_lock_timeout = (
+        first_lock_timeout_idx is not None
+        and first_ddl_idx is not None
+        and first_lock_timeout_idx < first_ddl_idx
     )
     if (
         first_ddl_stmt is not None
@@ -677,9 +694,9 @@ def lint_migration_text(
                 line=first_ddl_stmt.start_line,
                 rule=RULE_MISSING_LOCK_TIMEOUT,
                 message=(
-                    "Migração executa DDL sem declarar 'SET lock_timeout' "
-                    "(ou 'SET LOCAL lock_timeout' / set_config('lock_timeout', ...)), "
-                    "podendo bloquear tráfego em produção."
+                    "Migração executa DDL sem declarar 'SET lock_timeout' positivo "
+                    "(ou 'SET LOCAL lock_timeout' / set_config('lock_timeout', ...)) "
+                    "antes do primeiro DDL, podendo bloquear tráfego em produção."
                 ),
             )
         )
