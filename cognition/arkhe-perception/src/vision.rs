@@ -46,6 +46,14 @@ pub const IPC_RESP_HEADER_BYTES: usize = 24;
 pub const IPC_OBSTACLE_BYTES: usize = 24;
 /// Timeout padrão determinístico de leitura IPC do worker GPU (ms).
 pub const DEFAULT_IPC_TIMEOUT_MS: u64 = 100;
+/// Tamanho máximo aceito para `dataset_manifest.json` em `CalibratedStereoDatasetReader` (2 MiB).
+pub const MAX_STEREO_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+/// Número máximo de pares estéreo carregados por dataset em `CalibratedStereoDatasetReader`.
+pub const MAX_STEREO_DATASET_FRAMES: usize = 4_096;
+/// Tamanho máximo aceito para o cabeçalho ASCII de imagens PGM P5 (4 KiB).
+pub const MAX_PGM_HEADER_BYTES: usize = 4_096;
+/// Tamanho máximo aceito para o payload luma de um único quadro estéreo (16 MiB).
+pub const MAX_STEREO_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Caminho canônico único de escalonamento Ring 0–6 v7 para falhas de cadeia de suprimentos de IA.
 /// Inclui `R8` (RFC 3161 Freshness) e `R9` (Policy Validation) antes do fechamento `R3/R4 -> G0`.
 pub const RING6_CANONICAL_ESCALATION_PATH: &str =
@@ -141,6 +149,51 @@ impl Default for StereoCalibration {
             cy_px: 240.0,
             rectified: true,
         }
+    }
+}
+
+impl StereoCalibration {
+    /// Valida em modo fail-closed todos os parâmetros intrínsecos e extrínsecos da calibração estéreo.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 {
+            return Err(format!(
+                "calibração estéreo inválida: dimensões devem ser > 0 (recebido {}x{})",
+                self.width, self.height
+            ));
+        }
+        let expected_len = usize::from(self.width)
+            .checked_mul(usize::from(self.height))
+            .ok_or_else(|| "calibração estéreo inválida: overflow em width * height".to_string())?;
+        if expected_len > MAX_STEREO_FRAME_BYTES {
+            return Err(format!(
+                "calibração estéreo inválida: quadro de {expected_len} bytes excede o teto de {MAX_STEREO_FRAME_BYTES} bytes"
+            ));
+        }
+        if !self.baseline_m.is_finite() || self.baseline_m <= 0.0 {
+            return Err(format!(
+                "calibração estéreo inválida: baseline_m deve ser finito e > 0 (recebido {})",
+                self.baseline_m
+            ));
+        }
+        if !self.focal_px.is_finite() || self.focal_px <= 0.0 {
+            return Err(format!(
+                "calibração estéreo inválida: focal_px deve ser finito e > 0 (recebido {})",
+                self.focal_px
+            ));
+        }
+        if !self.cx_px.is_finite() || self.cx_px < 0.0 || self.cx_px > f32::from(self.width) {
+            return Err(format!(
+                "calibração estéreo inválida: cx_px deve ser finito e em [0, {}] (recebido {})",
+                self.width, self.cx_px
+            ));
+        }
+        if !self.cy_px.is_finite() || self.cy_px < 0.0 || self.cy_px > f32::from(self.height) {
+            return Err(format!(
+                "calibração estéreo inválida: cy_px deve ser finito e em [0, {}] (recebido {})",
+                self.height, self.cy_px
+            ));
+        }
+        Ok(())
     }
 }
 
