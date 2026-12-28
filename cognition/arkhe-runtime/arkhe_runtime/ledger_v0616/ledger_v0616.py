@@ -2906,7 +2906,17 @@ class LedgerV0616:
             return checkpoint
 
     def verify_chain(self) -> dict:
-        """Valida toda a cadeia de segmentos arquivados, checkpoints assinados e segmento ativo."""
+        """Valida toda a cadeia de segmentos arquivados, checkpoints assinados e segmento ativo.
+
+        Contrato fail-closed da matriz estado <-> sidecars (`I-1`, `H-130`, `H-157`, `H-165`):
+          - `RESERVED`: rejeita com `I-1: ANCHOR_RESERVED_NOT_INITIALIZED`.
+          - `QUARANTINED_SUPERSEDED`: rejeita com `I-1: LEDGER_QUARANTINED_SUPERSEDED_NOT_WRITABLE`.
+          - `REGISTERED_CLEAN`: exige ausência de `pending_marker`, `manifest_sidecar` e `approval_record` (`H-157`).
+          - `CLEAN_VERIFIED`: exige `manifest_sidecar` válido contra a âncora com `tail_integrity_failed=False` e ausência de `pending_marker`/`approval_record` (`H-157`).
+          - `APPROVED`: exige `manifest_sidecar` com `tail_integrity_failed=True`, ausência de `pending_marker`, e `approval_record` sem symlinks, assinado via Ed25519 e vinculado ao `approval_digest` da âncora (`H-157`, `H-165`).
+          - `PENDING`: exige `manifest_sidecar` com `tail_integrity_failed=True`, ausência de `approval_record` e `pending_marker` sem symlinks cujo digest coincide com o manifesto (`H-130`, `H-157`).
+          - Estados desconhecidos: rejeita com `I-1: UNKNOWN_ANCHOR_STATE`.
+        """
         with KernelFileLock(self.lock_path, self.lock_timeout_sec):
             self._invalidate_active_segment_cache()
             assert_safe_path_no_symlinks(self.persist_path, self.allowed_root, "persist_path")
