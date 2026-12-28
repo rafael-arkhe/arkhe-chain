@@ -14,10 +14,11 @@ Bloqueia novas migrações em ``apps/arkhe-ask/migrations/``,
 5. ``UNSAFE_ADD_NOT_NULL``: ``ALTER TABLE ... ADD COLUMN ... NOT NULL`` sem ``DEFAULT``;
 6. ``BLOCKING_SET_NOT_NULL``: ``ALTER TABLE ... ALTER [COLUMN] ... SET NOT NULL``;
 7. ``BLOCKING_ALTER_COLUMN_TYPE``: ``ALTER TABLE ... ALTER [COLUMN] ... [SET DATA] TYPE``;
-8. ``UNPAGINATED_UPDATE``: ``UPDATE``/``DELETE`` de nível superior sem paginação (``LIMIT``/lote por ``ctid``);
-9. ``DUPLICATE_INDEX_DEFINITION``: ``CREATE [UNIQUE] INDEX`` redeclarando nome de índice já ativo na mesma migração ou em migração anterior sem ``DROP INDEX`` intermediário;
-10. ``UNKNOWN_ALLOW_PRAGMA``: diretiva ``-- zero-downtime-allow: <TOKEN>`` fora do enum fechado ``KNOWN_RULES`` / ``LEGACY_RULE_ALIASES``;
-11. ``MISSING_MIGRATIONS_DIR``: diretório configurado em ``--migrations-dir`` ausente ou inacessível.
+8. ``UNSAFE_DROP_COLUMN``: ``ALTER TABLE ... DROP [COLUMN]`` sem pragma explícito ``-- zero-downtime-allow: UNSAFE_DROP_COLUMN``;
+9. ``UNPAGINATED_UPDATE``: ``UPDATE``/``DELETE`` de nível superior sem paginação (``LIMIT``/lote por ``ctid``);
+10. ``DUPLICATE_INDEX_DEFINITION``: ``CREATE [UNIQUE] INDEX`` redeclarando nome de índice já ativo na mesma migração ou em migração anterior sem ``DROP INDEX`` intermediário;
+11. ``UNKNOWN_ALLOW_PRAGMA``: diretiva ``-- zero-downtime-allow: <TOKEN>`` fora do enum fechado ``KNOWN_RULES`` / ``LEGACY_RULE_ALIASES``;
+12. ``MISSING_MIGRATIONS_DIR``: diretório configurado em ``--migrations-dir`` ausente ou inacessível.
 
 Migrações históricas imutáveis já seladas antes da introdução deste gate são
 isoladas na allowlist congelada (``HISTORICAL_MIGRATIONS_ALLOWLIST`` /
@@ -174,6 +175,7 @@ RULE_BLOCKING_ADD_CONSTRAINT = "BLOCKING_ADD_CONSTRAINT"
 RULE_UNSAFE_ADD_NOT_NULL = "UNSAFE_ADD_NOT_NULL"
 RULE_BLOCKING_SET_NOT_NULL = "BLOCKING_SET_NOT_NULL"
 RULE_BLOCKING_ALTER_COLUMN_TYPE = "BLOCKING_ALTER_COLUMN_TYPE"
+RULE_UNSAFE_DROP_COLUMN = "UNSAFE_DROP_COLUMN"
 RULE_UNPAGINATED_UPDATE = "UNPAGINATED_UPDATE"
 RULE_DUPLICATE_INDEX_DEFINITION = "DUPLICATE_INDEX_DEFINITION"
 RULE_UNKNOWN_ALLOW_PRAGMA = "UNKNOWN_ALLOW_PRAGMA"
@@ -188,6 +190,7 @@ KNOWN_RULES: frozenset[str] = frozenset(
         RULE_UNSAFE_ADD_NOT_NULL,
         RULE_BLOCKING_SET_NOT_NULL,
         RULE_BLOCKING_ALTER_COLUMN_TYPE,
+        RULE_UNSAFE_DROP_COLUMN,
         RULE_UNPAGINATED_UPDATE,
         RULE_DUPLICATE_INDEX_DEFINITION,
         RULE_UNKNOWN_ALLOW_PRAGMA,
