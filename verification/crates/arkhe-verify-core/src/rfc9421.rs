@@ -163,7 +163,7 @@ pub fn parse_content_digest(header_value: &str) -> Option<[u8; 32]> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HttpRequestEvidence {
     pub method: String,
     pub authority: String,
@@ -175,7 +175,7 @@ pub struct HttpRequestEvidence {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HttpResponseEvidence {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
@@ -774,7 +774,9 @@ mod tests {
     fn verifies_versioned_official_0x_capture_and_rejects_mutations() {
         let raw = include_str!("../../../../integrations/solana-proof/fixtures/zerox-official-solana-swap-instructions.json");
         let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
-        let req: HttpRequestEvidence = serde_json::from_value(parsed["request"].clone()).unwrap();
+        let mut req_val = parsed["request"].clone();
+        req_val.as_object_mut().unwrap().remove("bodyObj");
+        let req: HttpRequestEvidence = serde_json::from_value(req_val).unwrap();
         let res: HttpResponseEvidence = serde_json::from_value(parsed["response"].clone()).unwrap();
         let created = parsed["verification"]["created"].as_i64().unwrap();
         let keys = official_0x_prod_keys();

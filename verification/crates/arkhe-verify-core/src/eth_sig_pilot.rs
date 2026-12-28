@@ -40,6 +40,7 @@ mod serde_sig65 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EthSigInputRecord {
     pub server_id: String,
     pub tool_id: String,
@@ -50,6 +51,7 @@ pub struct EthSigInputRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EthSigResponseRecord {
     pub server_id: String,
     pub tool_id: String,

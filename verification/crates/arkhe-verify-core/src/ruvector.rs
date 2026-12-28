@@ -418,6 +418,7 @@ pub mod rvf {
 
     /// Seção obrigatória do manifesto F1 empacotado no container `.rvf`.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct F1ManifestSection {
         pub schema_version: String,
         pub experiment_id: String,
@@ -434,6 +435,7 @@ pub mod rvf {
 
     /// Entrada de recibo de inclusão `AKG-MMR-v2` vinculada ao container `.rvf`.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct MmrReceiptEntry {
         pub leaf_payload_hex: String,
         pub root_hex: String,
@@ -442,6 +444,7 @@ pub mod rvf {
 
     /// Seção obrigatória de evidências criptográficas (AFiR v2 e/ou AKG-MMR-v2).
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct EvidenceSection {
         #[serde(default)]
         pub afir_receipts: Vec<AfirV2Receipt>,
@@ -449,9 +452,28 @@ pub mod rvf {
         pub mmr_receipts: Vec<MmrReceiptEntry>,
     }
 
+    /// Representação auxiliar de desserialização para `WasmVerifierMode`:
+    /// força `deny_unknown_fields` também na variante `Embedded` (em Serde, variantes
+    /// unitárias de enums com tag interna ignoram `deny_unknown_fields`).
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    enum WasmVerifierModeWire {
+        Embedded {},
+        Reference { uri: String },
+    }
+
+    impl From<WasmVerifierModeWire> for WasmVerifierMode {
+        fn from(wire: WasmVerifierModeWire) -> Self {
+            match wire {
+                WasmVerifierModeWire::Embedded {} => Self::Embedded,
+                WasmVerifierModeWire::Reference { uri } => Self::Reference { uri },
+            }
+        }
+    }
+
     /// Modo de empacotamento do verificador offline `.wasm`.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(tag = "kind", rename_all = "snake_case")]
+    #[serde(tag = "kind", rename_all = "snake_case", from = "WasmVerifierModeWire")]
     pub enum WasmVerifierMode {
         /// Payload `.wasm` embarcado integralmente no container.
         Embedded,
@@ -461,6 +483,7 @@ pub mod rvf {
 
     /// Descritor do verificador offline `.wasm` empacotado ou referenciado no `.rvf`.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct WasmVerifierDescriptor {
         pub module_id: String,
         pub abi_version: u64,
