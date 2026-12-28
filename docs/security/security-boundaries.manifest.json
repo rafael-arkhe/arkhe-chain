@@ -1375,6 +1375,46 @@
       "path": "scripts/verify_agi_n1_receipts.py",
       "symbol": "assert_tcb_isolated",
       "symbol_kind": "function"
+    },
+    {
+      "id": "SB-135",
+      "ring": "ring-5",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "path": "ops/multicloud/scripts/ir_quarantine_forensics.py",
+      "symbol": "verify_forensic_bundle",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-136",
+      "ring": "ring-2",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "RAG & Cognition Boundary",
+      "path": "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py",
+      "symbol": "verify_capability_token",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-137",
+      "ring": "ring-5",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "path": "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/ledger_v0616.py",
+      "symbol": "validate_anchor_entry_v0616",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-138",
+      "ring": "ring-6",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "Data Plane HTTP/API",
+      "path": "ops/multicloud/policies/kubernetes.rego",
+      "symbol": "pod_has_valid_termination_grace_period",
+      "symbol_kind": "rego_rule"
     }
   ]
 }
