@@ -268,6 +268,33 @@ impl ChunkStore for GatedChunkStore {
     ) -> Result<(), ChunkStorageError> {
         self.inner.save_router_state(chain_cbor, replay_cbor)
     }
+
+    fn append_router_step(
+        &self,
+        step: &omninode_service::storage::PersistedStepRecord,
+        nonce: Option<&omninode_service::storage::PersistedReplayNonce>,
+    ) -> Result<(), ChunkStorageError> {
+        self.inner.append_router_step(step, nonce)
+    }
+
+    fn load_incremental_router_state(
+        &self,
+    ) -> Result<Option<omninode_service::storage::PersistedIncrementalRouterState>, ChunkStorageError>
+    {
+        self.inner.load_incremental_router_state()
+    }
+
+    fn load_legacy_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+        self.inner.load_legacy_router_state()
+    }
+
+    fn migrate_legacy_router_state(
+        &self,
+        steps: &[omninode_service::storage::PersistedStepRecord],
+        nonces: &[omninode_service::storage::PersistedReplayNonce],
+    ) -> Result<(), ChunkStorageError> {
+        self.inner.migrate_legacy_router_state(steps, nonces)
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

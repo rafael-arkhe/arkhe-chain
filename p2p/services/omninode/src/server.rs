@@ -2,26 +2,28 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use arkhe_afir::verifier::AfirReplaySnapshot;
-use arkhe_core::{from_canonical_cbor, to_canonical_cbor, Digest32};
+use arkhe_core::{from_canonical_cbor, Digest32};
 use arkhe_crypto::{MlDsa65PublicKey, MLDSA65_PUBLIC_KEY_LEN};
+pub use arkhe_inference_router::MAX_PERSISTED_CHAIN_STEPS;
 use arkhe_inference_router::{
     verify_prepared_async, AttestationProof, RoutedInferenceEnvelope, RouterPersistedState,
-    SemanticInferenceRouter,
+    RoutingError, SemanticInferenceRouter,
 };
 use arkhe_p2p_guard::{P2pGuardPolicy, PeerAdmissionPolicy};
-use arkhe_spice::InferenceChain;
+use arkhe_spice::{InferenceChain, InferenceStepNode};
 use libp2p_core::multiaddr::Protocol;
 use libp2p_core::Multiaddr;
 use libp2p_identity::{Keypair, PeerId};
 use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore};
 
 use crate::health::OmniNodeHealthMonitor;
 use crate::libp2p_transport::{
     serve_libp2p_until_with_health, serve_libp2p_with_health_and_shutdown,
 };
-use crate::storage::ChunkStorage;
+use crate::storage::{ChunkStorage, PersistedReplayNonce, PersistedStepRecord};
 
 pub use crate::libp2p_transport::{send_request, OMNINODE_RPC_PROTOCOL};
 
@@ -65,26 +67,98 @@ pub fn parse_trusted_afir_keys_hex(raw: &str) -> Result<Vec<MlDsa65PublicKey>, S
 }
 
 /// Restaura atomicamente `InferenceChain` e `AfirReplaySnapshot` persistidos em `storage`
-/// para dentro de `router` em modo fail-closed (`verify_steps_integrity()`).
+/// para dentro de `router` em modo fail-closed (`verify_steps_integrity()` + `rebuild_frontier()`).
 ///
+/// Caso exista estado legado na tabela `omninode_router_state`, valida sua integridade em modo
+/// fail-closed e realiza migração única atômica para `omninode_chain_steps` /
+/// `omninode_replay_nonces`, removendo a linha legada após confirmação.
 /// Se nenhum estado tiver sido gravado ainda no banco SQLite WAL, retorna `router` intacto.
 pub fn restore_router_from_storage(
     router: SemanticInferenceRouter,
     storage: &ChunkStorage,
 ) -> Result<SemanticInferenceRouter, String> {
-    let Some((chain_cbor, replay_cbor)) = storage
-        .load_router_state()
-        .map_err(|err| format!("falha ao carregar estado persistido do roteador: {err}"))?
+    if let Some((chain_cbor, replay_cbor)) = storage
+        .load_legacy_router_state()
+        .map_err(|err| format!("falha ao carregar estado legado persistido do roteador: {err}"))?
+    {
+        let chain: InferenceChain = from_canonical_cbor(&chain_cbor).map_err(|err| {
+            format!("falha ao decodificar InferenceChain legada em CBOR canônico: {err}")
+        })?;
+        let replay_snapshot: AfirReplaySnapshot =
+            from_canonical_cbor(&replay_cbor).map_err(|err| {
+                format!("falha ao decodificar AfirReplaySnapshot legado em CBOR canônico: {err}")
+            })?;
+
+        chain.verify_steps_integrity().map_err(|err| {
+            format!("falha fail-closed na integridade do estado legado persistido: {err}")
+        })?;
+
+        let migrated_steps: Vec<PersistedStepRecord> = chain
+            .steps()
+            .iter()
+            .map(PersistedStepRecord::from_step_node)
+            .collect();
+        let mut session_ids: Vec<&String> = replay_snapshot.sessions.keys().collect();
+        session_ids.sort();
+        let mut migrated_nonces = Vec::new();
+        for session_id in session_ids {
+            if let Some(nonces) = replay_snapshot.sessions.get(session_id) {
+                for nonce in nonces {
+                    migrated_nonces.push(PersistedReplayNonce {
+                        session_id: session_id.clone(),
+                        nonce: *nonce,
+                    });
+                }
+            }
+        }
+
+        storage
+            .migrate_legacy_router_state(&migrated_steps, &migrated_nonces)
+            .map_err(|err| {
+                format!(
+                    "falha ao migrar estado legado do roteador para tabelas incrementais: {err}"
+                )
+            })?;
+
+        return router
+            .restore_persisted_state(RouterPersistedState {
+                chain,
+                replay_snapshot,
+            })
+            .map_err(|err| {
+                format!("falha fail-closed na integridade do estado persistido: {err}")
+            });
+    }
+
+    let Some(incremental) = storage.load_incremental_router_state().map_err(|err| {
+        format!("falha ao carregar estado incremental persistido do roteador: {err}")
+    })?
     else {
         return Ok(router);
     };
 
-    let chain: InferenceChain = from_canonical_cbor(&chain_cbor).map_err(|err| {
-        format!("falha ao decodificar InferenceChain persistida em CBOR canônico: {err}")
-    })?;
-    let replay_snapshot: AfirReplaySnapshot = from_canonical_cbor(&replay_cbor).map_err(|err| {
-        format!("falha ao decodificar AfirReplaySnapshot persistido em CBOR canônico: {err}")
-    })?;
+    let steps = incremental
+        .steps
+        .into_iter()
+        .map(|record| {
+            InferenceStepNode::from_parts(
+                record.step_index,
+                Digest32(record.input_digest),
+                Digest32(record.output_digest),
+                Digest32(record.step_hash),
+            )
+        })
+        .collect();
+    let chain = InferenceChain::from_steps_unverified(steps);
+
+    let mut sessions: HashMap<String, Vec<[u8; 16]>> = HashMap::new();
+    for entry in incremental.replay_nonces {
+        sessions
+            .entry(entry.session_id)
+            .or_default()
+            .push(entry.nonce);
+    }
+    let replay_snapshot = AfirReplaySnapshot { sessions };
 
     router
         .restore_persisted_state(RouterPersistedState {
@@ -392,6 +466,12 @@ impl OmniNodeServer {
             } => {
                 let prepared = {
                     let router = self.router.read().unwrap_or_else(|e| e.into_inner());
+                    let max_steps = router.max_chain_steps();
+                    if router.chain_len() >= max_steps {
+                        return OmniNodeResponse::Error {
+                            message: RoutingError::ChainCapacityExceeded { max_steps }.to_string(),
+                        };
+                    }
                     router.prepare_verification(input_digest, output_digest)
                 };
                 let expected_chain_len = prepared.expected_chain_len();
@@ -422,19 +502,15 @@ impl OmniNodeServer {
                 };
 
                 let _commit_guard = self.commit_mutex.lock().await;
-                let (envelope, previous_state, next_state) = {
+                let (envelope, commit_delta) = {
                     let router = self.router.write().unwrap_or_else(|e| e.into_inner());
-                    let previous_state = router.export_persisted_state();
-                    match router.commit_verified(
+                    match router.commit_verified_delta(
                         expected_chain_len,
                         input_digest,
                         output_digest,
                         verified,
                     ) {
-                        Ok(envelope) => {
-                            let next_state = router.export_persisted_state();
-                            (envelope, previous_state, next_state)
-                        }
+                        Ok(pair) => pair,
                         Err(err) => {
                             return OmniNodeResponse::Error {
                                 message: err.to_string(),
@@ -443,36 +519,34 @@ impl OmniNodeServer {
                     }
                 };
 
-                let encoded = to_canonical_cbor(&next_state.chain)
-                    .map_err(|err| {
-                        format!("falha ao serializar InferenceChain em CBOR canônico: {err}")
-                    })
-                    .and_then(|chain_cbor| {
-                        to_canonical_cbor(&next_state.replay_snapshot)
-                            .map(|replay_cbor| (chain_cbor, replay_cbor))
-                            .map_err(|err| {
-                                format!(
-                                    "falha ao serializar AfirReplaySnapshot em CBOR canônico: {err}"
-                                )
-                            })
-                    });
-
-                let (chain_cbor, replay_cbor) = match encoded {
-                    Ok(pair) => pair,
-                    Err(err_msg) => {
-                        let router = self.router.write().unwrap_or_else(|e| e.into_inner());
-                        let _ = router.replace_persisted_state(previous_state);
-                        return OmniNodeResponse::Error { message: err_msg };
-                    }
-                };
+                let step_record = PersistedStepRecord::from_step_node(commit_delta.step());
+                let replay_nonce =
+                    commit_delta
+                        .replay_nonce()
+                        .map(|(session_id, nonce)| PersistedReplayNonce {
+                            session_id: session_id.to_string(),
+                            nonce,
+                        });
 
                 if let Err(err) = self
                     .storage
-                    .save_router_state_async(chain_cbor, replay_cbor)
+                    .append_router_step_async(step_record, replay_nonce)
                     .await
                 {
                     let router = self.router.write().unwrap_or_else(|e| e.into_inner());
-                    let _ = router.replace_persisted_state(previous_state);
+                    if let Err(rollback_err) = router.rollback_commit_delta(commit_delta) {
+                        tracing::error!(
+                            service = "omninode",
+                            persist_error = %err,
+                            rollback_error = %rollback_err,
+                            "Falha crítica ao reverter delta em memória após erro de persistência SQLite WAL"
+                        );
+                        return OmniNodeResponse::Error {
+                            message: format!(
+                                "falha fail-closed ao persistir estado do roteador no SQLite WAL ({err}) e falha ao reverter delta em memória ({rollback_err})"
+                            ),
+                        };
+                    }
                     return OmniNodeResponse::Error {
                         message: format!(
                             "falha fail-closed ao persistir estado do roteador no SQLite WAL: {err}"
@@ -1423,6 +1497,16 @@ mod tests {
                     "erro simulado de escrita WAL".to_string(),
                 ))
             }
+
+            fn append_router_step(
+                &self,
+                _step: &PersistedStepRecord,
+                _nonce: Option<&PersistedReplayNonce>,
+            ) -> Result<(), ChunkStorageError> {
+                Err(ChunkStorageError::Persistence(
+                    "erro simulado de escrita WAL".to_string(),
+                ))
+            }
         }
 
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());
@@ -1494,6 +1578,317 @@ mod tests {
         assert!(
             exported.replay_snapshot.sessions.is_empty(),
             "replay_guard deve ser revertido após falha WAL"
+        );
+    }
+
+    #[tokio::test]
+    async fn chain_status_uses_frontier_root_and_route_inference_rejects_above_max_steps() {
+        use crate::storage::{ChunkStorageError, ChunkStore};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleFailStore {
+            fail_saves: AtomicBool,
+            inner: ChunkStorage,
+        }
+
+        impl ChunkStore for ToggleFailStore {
+            fn put_chunk(&self, _cid: &str, _data: &[u8]) -> Result<(), ChunkStorageError> {
+                Ok(())
+            }
+
+            fn get_chunk(&self, _cid: &str) -> Result<Option<Vec<u8>>, ChunkStorageError> {
+                Ok(None)
+            }
+
+            fn health_check(&self) -> Result<(), ChunkStorageError> {
+                Ok(())
+            }
+
+            fn load_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+                self.inner.load_router_state()
+            }
+
+            fn save_router_state(
+                &self,
+                chain_cbor: &[u8],
+                replay_cbor: &[u8],
+            ) -> Result<(), ChunkStorageError> {
+                if self.fail_saves.load(Ordering::SeqCst) {
+                    return Err(ChunkStorageError::Persistence(
+                        "falha transitória simulada WAL".to_string(),
+                    ));
+                }
+                self.inner.save_router_state(chain_cbor, replay_cbor)
+            }
+
+            fn append_router_step(
+                &self,
+                step: &PersistedStepRecord,
+                nonce: Option<&PersistedReplayNonce>,
+            ) -> Result<(), ChunkStorageError> {
+                if self.fail_saves.load(Ordering::SeqCst) {
+                    return Err(ChunkStorageError::Persistence(
+                        "falha transitória simulada WAL".to_string(),
+                    ));
+                }
+                self.inner.append_router_step(step, nonce)
+            }
+
+            fn load_incremental_router_state(
+                &self,
+            ) -> Result<Option<crate::storage::PersistedIncrementalRouterState>, ChunkStorageError>
+            {
+                self.inner.load_incremental_router_state()
+            }
+
+            fn load_legacy_router_state(
+                &self,
+            ) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+                self.inner.load_legacy_router_state()
+            }
+
+            fn migrate_legacy_router_state(
+                &self,
+                steps: &[PersistedStepRecord],
+                nonces: &[PersistedReplayNonce],
+            ) -> Result<(), ChunkStorageError> {
+                self.inner.migrate_legacy_router_state(steps, nonces)
+            }
+        }
+
+        // Garante que o teto padrão exportado é aplicado por padrão no roteador.
+        assert_eq!(
+            SemanticInferenceRouter::new().max_chain_steps(),
+            MAX_PERSISTED_CHAIN_STEPS
+        );
+
+        let toggle_store = Arc::new(ToggleFailStore {
+            fail_saves: AtomicBool::new(false),
+            inner: ChunkStorage::new(),
+        });
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()])
+            .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_NOW)
+            .with_max_chain_steps(2);
+
+        let server = OmniNodeServer::with_router(
+            ChunkStorage::with_store(Arc::clone(&toggle_store) as Arc<dyn ChunkStore>),
+            "/ip4/127.0.0.1/tcp/0".parse().expect("loopback multiaddr"),
+            Keypair::generate_ed25519(),
+            router,
+            Arc::new(PeerAllowlist::new(Vec::new())),
+        );
+
+        // 1. Passo 1: roteia com sucesso e valida paridade entre ChainStatus (cached_root) e compute_root.
+        let in0 = arkhe_core::hash_blake3(b"frontier-in-0");
+        let out0 = arkhe_core::hash_blake3(b"frontier-out-0");
+        let root0 = match server
+            .handle_request(OmniNodeRequest::PreviewNextRoot {
+                input_digest: in0,
+                output_digest: out0,
+            })
+            .await
+        {
+            OmniNodeResponse::NextRoot {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 0);
+                inference_root
+            }
+            other => panic!("esperado NextRoot, obtido: {other:?}"),
+        };
+        let receipt0 = signer
+            .issue_receipt(
+                "sess-frontier",
+                1,
+                TEST_NOW,
+                [0x01; 16],
+                "bafk2-frontier-model",
+                in0,
+                out0,
+                root0,
+            )
+            .expect("recibo 0");
+        match server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-frontier".to_string(),
+                input_digest: in0,
+                output_digest: out0,
+                proof: AttestationProof::Afir(receipt0),
+            })
+            .await
+        {
+            OmniNodeResponse::Routed { envelope } => {
+                assert_eq!(envelope.inference_root, root0);
+            }
+            other => panic!("esperado Routed no passo 1, obtido: {other:?}"),
+        }
+
+        match server.handle_request(OmniNodeRequest::ChainStatus).await {
+            OmniNodeResponse::ChainStatus {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 1);
+                assert_eq!(inference_root, root0);
+                let persisted = server.router.read().unwrap().export_persisted_state();
+                assert_eq!(inference_root, persisted.chain.cached_root());
+                assert_eq!(inference_root, persisted.chain.compute_root());
+            }
+            other => panic!("esperado ChainStatus, obtido: {other:?}"),
+        }
+
+        // 2. Passo 2 com falha transitória WAL: rollback por delta preserva passo 1 e permite reenvio do mesmo nonce.
+        let in1 = arkhe_core::hash_blake3(b"frontier-in-1");
+        let out1 = arkhe_core::hash_blake3(b"frontier-out-1");
+        let root1 = match server
+            .handle_request(OmniNodeRequest::PreviewNextRoot {
+                input_digest: in1,
+                output_digest: out1,
+            })
+            .await
+        {
+            OmniNodeResponse::NextRoot {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 1);
+                inference_root
+            }
+            other => panic!("esperado NextRoot, obtido: {other:?}"),
+        };
+        let receipt1 = signer
+            .issue_receipt(
+                "sess-frontier",
+                2,
+                TEST_NOW,
+                [0x02; 16],
+                "bafk2-frontier-model",
+                in1,
+                out1,
+                root1,
+            )
+            .expect("recibo 1");
+
+        toggle_store.fail_saves.store(true, Ordering::SeqCst);
+        let failed_resp = server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-frontier".to_string(),
+                input_digest: in1,
+                output_digest: out1,
+                proof: AttestationProof::Afir(receipt1.clone()),
+            })
+            .await;
+        assert!(
+            matches!(failed_resp, OmniNodeResponse::Error { ref message } if message.contains("falha transitória simulada WAL")),
+            "falha WAL deve retornar erro fail-closed, obtido: {failed_resp:?}"
+        );
+        match server.handle_request(OmniNodeRequest::ChainStatus).await {
+            OmniNodeResponse::ChainStatus {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 1, "rollback por delta deve manter chain_len=1");
+                assert_eq!(
+                    inference_root, root0,
+                    "rollback por delta deve restaurar frontier root0"
+                );
+            }
+            other => panic!("esperado ChainStatus, obtido: {other:?}"),
+        }
+
+        // Recupera WAL e reenvia o mesmo recibo/nonce: só funciona se o rollback reverteu o nonce.
+        toggle_store.fail_saves.store(false, Ordering::SeqCst);
+        match server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-frontier".to_string(),
+                input_digest: in1,
+                output_digest: out1,
+                proof: AttestationProof::Afir(receipt1),
+            })
+            .await
+        {
+            OmniNodeResponse::Routed { envelope } => {
+                assert_eq!(envelope.inference_root, root1);
+            }
+            other => panic!("reenvio após rollback por delta deve rotear, obtido: {other:?}"),
+        }
+        match server.handle_request(OmniNodeRequest::ChainStatus).await {
+            OmniNodeResponse::ChainStatus {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 2);
+                assert_eq!(inference_root, root1);
+            }
+            other => panic!("esperado ChainStatus, obtido: {other:?}"),
+        }
+
+        // 3. Passo 3 acima de max_chain_steps (=2): rejeição fail-closed sem mutar cadeia nem replay_guard.
+        let in2 = arkhe_core::hash_blake3(b"frontier-in-2");
+        let out2 = arkhe_core::hash_blake3(b"frontier-out-2");
+        let root2 = match server
+            .handle_request(OmniNodeRequest::PreviewNextRoot {
+                input_digest: in2,
+                output_digest: out2,
+            })
+            .await
+        {
+            OmniNodeResponse::NextRoot {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 2);
+                inference_root
+            }
+            other => panic!("esperado NextRoot, obtido: {other:?}"),
+        };
+        let receipt2 = signer
+            .issue_receipt(
+                "sess-frontier",
+                3,
+                TEST_NOW,
+                [0x03; 16],
+                "bafk2-frontier-model",
+                in2,
+                out2,
+                root2,
+            )
+            .expect("recibo 2");
+
+        let capped_resp = server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-frontier".to_string(),
+                input_digest: in2,
+                output_digest: out2,
+                proof: AttestationProof::Afir(receipt2),
+            })
+            .await;
+        assert!(
+            matches!(
+                capped_resp,
+                OmniNodeResponse::Error { ref message }
+                    if message.contains("Capacidade máxima") && message.contains("2")
+            ),
+            "RouteInference acima do teto deve falhar fechado com ChainCapacityExceeded, obtido: {capped_resp:?}"
+        );
+        match server.handle_request(OmniNodeRequest::ChainStatus).await {
+            OmniNodeResponse::ChainStatus {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 2, "cadeia não deve avançar acima do teto");
+                assert_eq!(inference_root, root1);
+            }
+            other => panic!("esperado ChainStatus, obtido: {other:?}"),
+        }
+        let persisted_final = server.router.read().unwrap().export_persisted_state();
+        assert_eq!(
+            persisted_final.replay_snapshot.sessions["sess-frontier"].len(),
+            2,
+            "replay_guard não deve registrar nonce de inferência rejeitada pelo teto"
         );
     }
 
@@ -1670,5 +2065,303 @@ mod tests {
         );
         assert!(blocking.metrics_snapshot().dropped_backpressure >= 1);
         gate.notify_waiters();
+    }
+
+    #[tokio::test]
+    async fn route_inference_persists_incrementally_and_rolls_back_without_full_rewrite() {
+        use crate::storage::{
+            ChunkStorageError, ChunkStore, PersistedIncrementalRouterState, SqliteChunkStore,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CountingFaultChunkStore {
+            inner: SqliteChunkStore,
+            append_calls: AtomicUsize,
+            full_save_calls: AtomicUsize,
+            fail_next_append: AtomicBool,
+        }
+
+        impl ChunkStore for CountingFaultChunkStore {
+            fn put_chunk(&self, cid: &str, data: &[u8]) -> Result<(), ChunkStorageError> {
+                self.inner.put_chunk(cid, data)
+            }
+
+            fn get_chunk(&self, cid: &str) -> Result<Option<Vec<u8>>, ChunkStorageError> {
+                self.inner.get_chunk(cid)
+            }
+
+            fn health_check(&self) -> Result<(), ChunkStorageError> {
+                self.inner.health_check()
+            }
+
+            fn load_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+                self.inner.load_router_state()
+            }
+
+            fn save_router_state(
+                &self,
+                chain_cbor: &[u8],
+                replay_cbor: &[u8],
+            ) -> Result<(), ChunkStorageError> {
+                self.full_save_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.save_router_state(chain_cbor, replay_cbor)
+            }
+
+            fn append_router_step(
+                &self,
+                step: &PersistedStepRecord,
+                nonce: Option<&PersistedReplayNonce>,
+            ) -> Result<(), ChunkStorageError> {
+                self.append_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_next_append.swap(false, Ordering::SeqCst) {
+                    return Err(ChunkStorageError::Persistence(
+                        "falha injetada em append_router_step".to_string(),
+                    ));
+                }
+                self.inner.append_router_step(step, nonce)
+            }
+
+            fn load_incremental_router_state(
+                &self,
+            ) -> Result<Option<PersistedIncrementalRouterState>, ChunkStorageError> {
+                self.inner.load_incremental_router_state()
+            }
+
+            fn load_legacy_router_state(
+                &self,
+            ) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+                self.inner.load_legacy_router_state()
+            }
+
+            fn migrate_legacy_router_state(
+                &self,
+                steps: &[PersistedStepRecord],
+                nonces: &[PersistedReplayNonce],
+            ) -> Result<(), ChunkStorageError> {
+                self.inner.migrate_legacy_router_state(steps, nonces)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-omninode-incremental-server-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_path = dir.join("omninode.db");
+
+        let store = Arc::new(CountingFaultChunkStore {
+            inner: SqliteChunkStore::open(&db_path).expect("abrir SQLite WAL"),
+            append_calls: AtomicUsize::new(0),
+            full_save_calls: AtomicUsize::new(0),
+            fail_next_append: AtomicBool::new(false),
+        });
+
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()])
+            .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_NOW);
+
+        let server = OmniNodeServer::with_router(
+            ChunkStorage::with_store(Arc::clone(&store) as Arc<dyn ChunkStore>),
+            "/ip4/127.0.0.1/tcp/0".parse().expect("loopback multiaddr"),
+            Keypair::generate_ed25519(),
+            router,
+            Arc::new(PeerAllowlist::new(Vec::new())),
+        );
+
+        let mut issued_receipts = Vec::new();
+        let mut root_after_3 = Digest32::ZERO;
+
+        for idx in 0..3u8 {
+            let in_d = arkhe_core::hash_blake3(&[b'p', idx]);
+            let out_d = arkhe_core::hash_blake3(&[b'c', idx]);
+            let candidate_root = match server
+                .handle_request(OmniNodeRequest::PreviewNextRoot {
+                    input_digest: in_d,
+                    output_digest: out_d,
+                })
+                .await
+            {
+                OmniNodeResponse::NextRoot {
+                    inference_root,
+                    chain_len,
+                } => {
+                    assert_eq!(chain_len, usize::from(idx));
+                    inference_root
+                }
+                other => panic!("esperado NextRoot, obtido: {other:?}"),
+            };
+
+            let receipt = signer
+                .issue_receipt(
+                    "sess-inc",
+                    u64::from(idx) + 1,
+                    TEST_NOW,
+                    [idx + 1; 16],
+                    "bafk2-inc-model",
+                    in_d,
+                    out_d,
+                    candidate_root,
+                )
+                .expect("recibo válido");
+            let resp = server
+                .handle_request(OmniNodeRequest::RouteInference {
+                    session_id: "sess-inc".to_string(),
+                    input_digest: in_d,
+                    output_digest: out_d,
+                    proof: AttestationProof::Afir(receipt.clone()),
+                })
+                .await;
+            match resp {
+                OmniNodeResponse::Routed { envelope } => {
+                    assert_eq!(envelope.inference_root, candidate_root);
+                    root_after_3 = envelope.inference_root;
+                }
+                other => panic!("esperado Routed, obtido: {other:?}"),
+            }
+            issued_receipts.push((in_d, out_d, receipt));
+
+            let inc = store
+                .load_incremental_router_state()
+                .expect("carregar incremental")
+                .expect("estado incremental deve existir");
+            assert_eq!(
+                inc.steps.len(),
+                usize::from(idx) + 1,
+                "cada RouteInference deve gravar exatamente 1 linha em omninode_chain_steps"
+            );
+        }
+
+        // Nenhuma reescrita monolítica em omninode_router_state deve ocorrer no hot path
+        assert_eq!(store.full_save_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(store.append_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(store.load_legacy_router_state().unwrap(), None);
+
+        // Injeta falha no 4º append: memória (chain_len, cached_root e replay_guard) deve reverter em O(log N)
+        let in_4 = arkhe_core::hash_blake3(b"prompt-4");
+        let out_4 = arkhe_core::hash_blake3(b"completion-4");
+        let root_4 = match server
+            .handle_request(OmniNodeRequest::PreviewNextRoot {
+                input_digest: in_4,
+                output_digest: out_4,
+            })
+            .await
+        {
+            OmniNodeResponse::NextRoot {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 3);
+                inference_root
+            }
+            other => panic!("esperado NextRoot 4, obtido: {other:?}"),
+        };
+        let receipt_4 = signer
+            .issue_receipt(
+                "sess-inc",
+                4,
+                TEST_NOW,
+                [0x44; 16],
+                "bafk2-inc-model",
+                in_4,
+                out_4,
+                root_4,
+            )
+            .expect("recibo 4 válido");
+
+        store.fail_next_append.store(true, Ordering::SeqCst);
+        let failed_resp = server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-inc".to_string(),
+                input_digest: in_4,
+                output_digest: out_4,
+                proof: AttestationProof::Afir(receipt_4.clone()),
+            })
+            .await;
+        assert!(matches!(
+            failed_resp,
+            OmniNodeResponse::Error { ref message } if message.contains("falha injetada em append_router_step")
+        ));
+
+        let (root_after_fail, len_after_fail) = server.router_snapshot().await;
+        assert_eq!(len_after_fail, 3);
+        assert_eq!(root_after_fail, root_after_3);
+
+        // Como o nonce também foi revertido, reenviar o recibo 4 agora deve suceder
+        let retried_resp = server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-inc".to_string(),
+                input_digest: in_4,
+                output_digest: out_4,
+                proof: AttestationProof::Afir(receipt_4.clone()),
+            })
+            .await;
+        assert!(matches!(
+            retried_resp,
+            OmniNodeResponse::Routed { ref envelope } if envelope.inference_root == root_4
+        ));
+        assert_eq!(store.full_save_calls.load(Ordering::SeqCst), 0);
+
+        // Reabrir o SQLite WAL via restore_router_from_storage deve reconstruir exatamente a mesma raiz e nonces
+        let reopened_storage = ChunkStorage::open(&db_path).expect("reabrir SQLite WAL");
+        let restored_router = restore_router_from_storage(
+            SemanticInferenceRouter::new()
+                .with_trusted_afir_keys(vec![signer.public_key().clone()])
+                .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_NOW),
+            &reopened_storage,
+        )
+        .expect("restaurar roteador a partir das tabelas incrementais");
+
+        assert_eq!(restored_router.chain_len(), 4);
+        assert_eq!(restored_router.current_inference_root(), root_4);
+        assert_eq!(
+            restored_router
+                .export_persisted_state()
+                .chain
+                .compute_root(),
+            root_4
+        );
+
+        // Migração única no boot a partir de tabela legada omninode_router_state
+        let (legacy_chain_cbor, legacy_replay_cbor) = reopened_storage
+            .load_router_state()
+            .expect("exportar CBOR para simular DB legado")
+            .expect("estado deve existir");
+        let legacy_dir = dir.join("legacy-migration");
+        let legacy_db = legacy_dir.join("omninode-legacy.db");
+        let legacy_storage = ChunkStorage::open(&legacy_db).expect("abrir DB legado");
+        legacy_storage
+            .save_router_state(&legacy_chain_cbor, &legacy_replay_cbor)
+            .expect("gravar estado legado");
+        assert!(legacy_storage.load_legacy_router_state().unwrap().is_some());
+
+        let migrated_router = restore_router_from_storage(
+            SemanticInferenceRouter::new()
+                .with_trusted_afir_keys(vec![signer.public_key().clone()])
+                .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_NOW),
+            &legacy_storage,
+        )
+        .expect("migrar estado legado no boot");
+        assert_eq!(migrated_router.chain_len(), 4);
+        assert_eq!(migrated_router.current_inference_root(), root_4);
+        assert_eq!(
+            legacy_storage.load_legacy_router_state().unwrap(),
+            None,
+            "linha legada omninode_router_state deve ser removida após migração"
+        );
+        assert_eq!(
+            legacy_storage
+                .load_incremental_router_state()
+                .unwrap()
+                .expect("passos migrados")
+                .steps
+                .len(),
+            4
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
