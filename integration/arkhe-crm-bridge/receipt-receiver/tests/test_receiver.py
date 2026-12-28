@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import socket
 import sys
 import tempfile
@@ -18,6 +19,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
 RECEIVER_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RECEIVER_DIR))
@@ -238,8 +240,9 @@ class ReceiptReceiverTests(unittest.TestCase):
                     dead_letter_webhook_url=bad_webhook,
                 )
 
-        # Verify 3xx webhook redirect is blocked (never followed)
+        # Verify 3xx webhook redirect is blocked (never followed) AND HTTP_PROXY/HTTPS_PROXY/ALL_PROXY are ignored
         redirect_hits = []
+        proxy_hits = []
 
         class _RedirectWebhookHandler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
@@ -252,10 +255,25 @@ class ReceiptReceiverTests(unittest.TestCase):
             def log_message(self, fmt: str, *args: object) -> None:
                 pass
 
+        class _ProxyTrapHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                proxy_hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
         webhook_srv = HTTPServer(("127.0.0.1", 0), _RedirectWebhookHandler)
         webhook_port = webhook_srv.server_address[1]
         webhook_thread = threading.Thread(target=webhook_srv.serve_forever, daemon=True)
         webhook_thread.start()
+
+        proxy_srv = HTTPServer(("127.0.0.1", 0), _ProxyTrapHandler)
+        proxy_port = proxy_srv.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thread.start()
         try:
             cfg_wh = receiver.load_vault_config(
                 db_path=self.db_path,
@@ -263,7 +281,20 @@ class ReceiptReceiverTests(unittest.TestCase):
                 dead_letter_webhook_url=f"http://127.0.0.1:{webhook_port}/alert",
             )
             wh_app = receiver.ReceiptReceiverApp(cfg_wh, logger=self.logger)
-            wh_app.emit_dead_letter_alert("receipt_hash_conflict", event_id="evt-dup")
+            proxy_url = f"http://127.0.0.1:{proxy_port}"
+            env_patch = {
+                "HTTP_PROXY": proxy_url,
+                "HTTPS_PROXY": proxy_url,
+                "ALL_PROXY": proxy_url,
+                "http_proxy": proxy_url,
+                "https_proxy": proxy_url,
+                "all_proxy": proxy_url,
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                os.environ.pop("NO_PROXY", None)
+                os.environ.pop("no_proxy", None)
+                wh_app.emit_dead_letter_alert("receipt_hash_conflict", event_id="evt-dup")
+            self.assertEqual(proxy_hits, [], "Dead-letter webhook must ignore HTTP_PROXY/ALL_PROXY")
             self.assertEqual(redirect_hits, ["/alert"])
             self.assertTrue(
                 any("dead_letter_webhook_delivery_failed" in m for m in self.log_handler.messages),
@@ -273,6 +304,65 @@ class ReceiptReceiverTests(unittest.TestCase):
             webhook_srv.shutdown()
             webhook_srv.server_close()
             webhook_thread.join(timeout=5)
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            proxy_thread.join(timeout=5)
+
+    def test_validate_webhook_url_blocks_imds_v6_rfc1918_cgnat_and_dns_rebinding(self) -> None:
+        self.assertLessEqual(len(receiver.FORBIDDEN_WEBHOOK_IP_NETWORKS), 8)
+
+        # Public HTTPS webhook resolving to public IP is accepted
+        accepted = receiver.validate_webhook_url(
+            "https://hooks.public.example/dead-letter",
+            resolver=lambda _host, _port: ["93.184.216.34"],
+        )
+        self.assertEqual(accepted, "https://hooks.public.example/dead-letter")
+
+        # IMDSv6, RFC1918, CGNAT, ULA, Alibaba metadata, NAT64, IPv4-mapped -> rejected
+        for bad_url in (
+            "https://[fd00:ec2::254]/hook",
+            "https://10.0.0.1/hook",
+            "https://100.64.0.1/hook",
+            "https://100.100.100.200/hook",
+            "https://192.168.1.1/hook",
+            "https://[fd12::1]/hook",
+            "https://[64:ff9b::10.0.0.1]/hook",
+            "https://[::ffff:10.0.0.1]/hook",
+            "https://[::ffff:169.254.169.254]/hook",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_url}"):
+                receiver.validate_webhook_url(bad_url)
+
+        # DNS rebinding to private, CGNAT, IMDSv6, loopback, mixed or empty -> rejected
+        for resolved_ips in (
+            ["10.0.0.1"],
+            ["100.64.0.1"],
+            ["fd00:ec2::254"],
+            ["fd12::1"],
+            ["127.0.0.1"],
+            ["93.184.216.34", "192.168.0.10"],
+            [],
+        ):
+            with self.assertRaises(
+                ValueError, msg=f"Should reject DNS rebinding to {resolved_ips}"
+            ):
+                receiver.validate_webhook_url(
+                    "https://rebind.example/hook",
+                    resolver=lambda _host, _port, ips=resolved_ips: ips,
+                )
+
+        # DNS resolution failure -> fail-closed
+        def _failing_resolver(_host: str, _port: int) -> list[str]:
+            raise socket.gaierror("Name or service not known")
+
+        with self.assertRaises(ValueError):
+            receiver.validate_webhook_url(
+                "https://unresolvable.example/hook", resolver=_failing_resolver
+            )
+
+        # Explicit loopback rejected when allow_loopback=False
+        with self.assertRaises(ValueError):
+            receiver.validate_webhook_url("http://127.0.0.1:8080/alert", allow_loopback=False)
 
     def test_enforces_oauth_auth_and_scope(self) -> None:
         # Missing bearer -> 401

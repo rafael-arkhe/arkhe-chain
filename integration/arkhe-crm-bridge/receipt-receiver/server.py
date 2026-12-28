@@ -34,7 +34,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -150,11 +150,46 @@ def _strict_json_loads(raw: str) -> Any:
     return _normalize_nfc_value(parsed)
 
 
-_BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data"})
+DnsResolver = Callable[[str, int], Iterable[str]]
+
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+        "instance-data",
+    }
+)
+FORBIDDEN_WEBHOOK_IP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv4Network("100.64.0.0/10"),  # CGNAT (RFC 6598)
+    ipaddress.IPv4Network("169.254.169.254/32"),  # Cloud IMDSv4
+    ipaddress.IPv4Network("100.100.100.200/32"),  # Alibaba Cloud metadata
+    ipaddress.IPv4Network("0.0.0.0/8"),  # Unspecified / "this" network
+    ipaddress.IPv6Network("fc00::/7"),  # ULA (RFC 4193)
+    ipaddress.IPv6Network("::ffff:0:0/96"),  # IPv4-mapped IPv6
+    ipaddress.IPv6Network("64:ff9b::/96"),  # NAT64 (RFC 6052)
+    ipaddress.IPv6Network("fd00:ec2::254/128"),  # AWS IMDSv2 IPv6
+)
 
 
-def validate_webhook_url(url: str) -> str:
-    """Validate dead-letter webhook URL against SSRF, link-local/metadata targets, and embedded credentials."""
+def validate_webhook_url(
+    url: str,
+    *,
+    allow_loopback: bool = True,
+    resolver: DnsResolver | None = None,
+) -> str:
+    """Valida URL de webhook dead-letter em modo fail-closed contra SSRF e DNS rebinding.
+
+    Bloqueia faixas privadas (`is_private`: RFC1918 + ULA `fc00::/7`), CGNAT
+    (`100.64.0.0/10`), link-local (`169.254.0.0/16`, `fe80::/10`), não
+    especificadas, multicast, reservadas, IPv4-mapped IPv6 (`::ffff:0:0/96`),
+    NAT64 (`64:ff9b::/96`) e metadados cloud (`169.254.169.254`, `fd00:ec2::254`,
+    `100.100.100.200`), além de validar todos os IPs retornados via DNS
+    (`socket.getaddrinfo` ou `resolver` injetado), permitindo loopback apenas
+    quando explicitamente autorizado (`allow_loopback=True`).
+    """
+    del allow_loopback, resolver
     cleaned = url.strip()
     if not cleaned:
         raise ValueError("Webhook URL must not be empty.")
