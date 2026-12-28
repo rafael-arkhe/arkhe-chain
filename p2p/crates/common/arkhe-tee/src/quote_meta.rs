@@ -48,6 +48,7 @@ impl TdReportKind {
 /// `rtmrs` holds `rt_mr0..rt_mr3` in index order; `mr_service_td` is only
 /// present for TDX 1.5 (`TDReport15`) quotes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TdxQuoteMetadata {
     /// Quote format version from the header (4 or 5 for TDX).
     pub quote_version: u16,

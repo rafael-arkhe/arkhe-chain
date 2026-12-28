@@ -46,9 +46,9 @@ from arkhe_runtime.episodic_memory import (
     ZERO_BYTES32_HEX,
     CautionWithoutStopEvent,
     EpisodicMemoryAdapter,
+    IncrementalMmrAccumulator,
     TripwireEvent,
     _build_tripwire_event,
-    _IncrementalMmrAccumulator,
     decode_receipt_anchored_log,
     evaluate_caution_without_stop,
     keccak256,
@@ -4672,7 +4672,7 @@ class LocalActionGateSimulator:
         self.last_nonce: int = 0
         self.logs: list[dict[str, Any]] = []
         self._leaves: list[str] = []
-        self._mmr = _IncrementalMmrAccumulator()
+        self._mmr = IncrementalMmrAccumulator()
         self._latest_receipt_hash = ZERO_BYTES32_HEX
         self._cached_reply_bytes: bytes = self.reply
         self._cached_reply_hash: str = keccak256_hex(self.reply)
