@@ -56,6 +56,7 @@ import {
   filterXcfFindings,
   hasActiveUsfListFilters,
   reconcileQuarantineRecord,
+  resolveNextUsfTabIndex,
   resolveUsfViewId,
   simulateAtomicPublish,
   simulateExecutionEscape,
@@ -77,6 +78,7 @@ import {
   USF_INITIAL_LEASES,
   USF_INITIAL_QUARANTINE,
   USF_INITIAL_SYSCALL_TRACE,
+  USF_LAB_BY_ID,
   USF_LABS,
   USF_LOGICAL_HIERARCHY,
   USF_NEG_VECTORS,
@@ -90,7 +92,9 @@ import {
   USF_RPC_IDEM_STEPS,
   USF_TRUST_CRITERIA,
   USF_TRUST_DOMAINS,
+  USF_VIEW_BY_ID,
   USF_VIEWS,
+  USF_XCF_BY_ID,
   USF_XCF_FINDINGS,
   validateInterfaceContractI5,
 } from '../lib/usf-studio.ts';
@@ -6063,6 +6067,36 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
   assert.equal(simulateRpcValidation('replay').code, 'RPC_REPLAY_DETECTED');
   assert.equal(simulateRpcValidation('conflict').code, 'RPC_IDEMPOTENCY_CONFLICT');
 
+  // Índices ReadonlyMap O(1) (USF_VIEW_BY_ID, USF_LAB_BY_ID, USF_XCF_BY_ID)
+  assert.equal(USF_VIEW_BY_ID.size, USF_VIEWS.length, 'USF_VIEW_BY_ID deve indexar todas as 9 visões');
+  assert.equal(USF_VIEW_BY_ID.get('workspace')?.id, 'workspace');
+  assert.equal(USF_VIEW_BY_ID.get('rpc')?.id, 'rpc');
+  assert.equal(USF_VIEW_BY_ID.get('inexistente'), undefined);
+
+  assert.equal(USF_LAB_BY_ID.size, USF_LABS.length, 'USF_LAB_BY_ID deve indexar todos os 25 labs');
+  assert.equal(USF_LAB_BY_ID.get('USF-SYS-002')?.id, 'USF-SYS-002');
+  assert.equal(USF_LAB_BY_ID.get('USF-INEXISTENTE'), undefined);
+
+  assert.equal(USF_XCF_BY_ID.size, USF_XCF_FINDINGS.length, 'USF_XCF_BY_ID deve indexar todos os 9 achados XCF');
+  assert.equal(USF_XCF_BY_ID.get('XCF-001')?.id, 'XCF-001');
+  assert.equal(USF_XCF_BY_ID.get('XCF-999'), undefined);
+
+  // Navegação por teclado WAI-ARIA O(1) fail-closed (resolveNextUsfTabIndex)
+  assert.equal(resolveNextUsfTabIndex(0, 'ArrowRight', 9), 1);
+  assert.equal(resolveNextUsfTabIndex(8, 'ArrowRight', 9), 0, 'ArrowRight na última aba deve fazer wrap-around para 0');
+  assert.equal(resolveNextUsfTabIndex(3, 'ArrowLeft', 9), 2);
+  assert.equal(resolveNextUsfTabIndex(0, 'ArrowLeft', 9), 8, 'ArrowLeft na primeira aba deve fazer wrap-around para total - 1');
+  assert.equal(resolveNextUsfTabIndex(4, 'Home', 9), 0);
+  assert.equal(resolveNextUsfTabIndex(4, 'End', 9), 8);
+  assert.equal(resolveNextUsfTabIndex(0, 'Enter', 9), null, 'Tecla não mapeada deve retornar null (fail-closed)');
+  assert.equal(resolveNextUsfTabIndex(0, 'Tab', 9), null);
+  assert.equal(resolveNextUsfTabIndex(0, 'ArrowRight', 0), null, 'total <= 0 deve retornar null');
+  assert.equal(resolveNextUsfTabIndex(0, 'ArrowRight', -3), null);
+  assert.equal(resolveNextUsfTabIndex(-1, 'ArrowRight', 9), null, 'índice negativo deve retornar null');
+  assert.equal(resolveNextUsfTabIndex(9, 'ArrowLeft', 9), null, 'índice fora do limite deve retornar null');
+  assert.equal(resolveNextUsfTabIndex(1.5, 'ArrowRight', 9), null, 'índice não-inteiro deve retornar null');
+  assert.equal(resolveNextUsfTabIndex(Number.NaN, 'Home', 9), null, 'NaN deve retornar null');
+
   // Superfície app/usf/page.tsx: componentes acessíveis, sem XSS e todas as 9 visões/modais
   const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
   assert.equal(usfPageSrc.includes('dangerouslySetInnerHTML'), false, '/usf não pode usar dangerouslySetInnerHTML');
@@ -6100,12 +6134,35 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
     'Erros & Critérios (RPC-001..016)',
     'Simular Validação RPC',
     'usf/snapshot',
+    'useRouter',
+    'buildUsfViewHref',
     'resolveUsfViewId',
+    'resolveNextUsfTabIndex',
+    'tabIndex={activeView === view.id ? 0 : -1}',
+    'onKeyDown',
+    'USF_VIEW_BY_ID',
+    'USF_LAB_BY_ID',
+    'USF_XCF_BY_ID',
     'buildUsfAuditArtifactBundle',
     'ORIGINAL_RC4_SOURCE_127ED848',
   ]) {
     assert.ok(usfPageSrc.includes(requiredToken), `app/usf/page.tsx deve conter "${requiredToken}"`);
   }
+  assert.equal(
+    usfPageSrc.includes('USF_VIEWS.find('),
+    false,
+    'app/usf/page.tsx não deve usar lookup linear USF_VIEWS.find(); usar USF_VIEW_BY_ID',
+  );
+  assert.equal(
+    usfPageSrc.includes('USF_LABS.find('),
+    false,
+    'app/usf/page.tsx não deve usar lookup linear USF_LABS.find(); usar USF_LAB_BY_ID',
+  );
+  assert.equal(
+    usfPageSrc.includes('USF_XCF_FINDINGS.find('),
+    false,
+    'app/usf/page.tsx não deve usar lookup linear USF_XCF_FINDINGS.find(); usar USF_XCF_BY_ID',
+  );
   assert.doesNotMatch(
     usfPageSrc,
     /<input\b[^>]*usf-search/,
