@@ -46,6 +46,10 @@ pub const IPC_RESP_HEADER_BYTES: usize = 24;
 pub const IPC_OBSTACLE_BYTES: usize = 24;
 /// Timeout padrão determinístico de leitura IPC do worker GPU (ms).
 pub const DEFAULT_IPC_TIMEOUT_MS: u64 = 100;
+/// Tamanho do bloco de streaming (64 KiB) usado no cálculo de SHA-256 de artefatos locais (`O(1)` espaço).
+pub const SHA256_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Limite máximo de tamanho permitido para artefatos TensorRT `.engine` (2 GiB) no cálculo de SHA-256.
+pub const MAX_TENSORRT_ENGINE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Caminho canônico único de escalonamento Ring 0–6 v7 para falhas de cadeia de suprimentos de IA.
 /// Inclui `R8` (RFC 3161 Freshness) e `R9` (Policy Validation) antes do fechamento `R3/R4 -> G0`.
 pub const RING6_CANONICAL_ESCALATION_PATH: &str =
