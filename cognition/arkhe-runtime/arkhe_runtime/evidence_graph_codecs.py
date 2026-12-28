@@ -27,6 +27,8 @@ from typing import Any, Protocol, runtime_checkable
 from xml.parsers import expat
 from xml.sax.saxutils import escape as xml_escape
 
+from arkhe_runtime.f01_jcs_core import F01JcsCanonicalizationError, strict_json_loads
+
 EVIDENCE_GRAPH_SCHEMA_VERSION = "arkhe.evidence_graph.f0_4.v1"
 EVIDENCE_GRAPH_DIGEST_DOMAIN = "ARKHE:EVIDENCE_GRAPH:F0_4:v1"
 
@@ -716,37 +718,21 @@ def _ensure_bounded_text(raw: str | bytes, *, format_label: str) -> str:
 
 
 def _loads_strict_json(text: str, *, error_reason: str) -> Any:
-    """Decodifica JSON rejeitando chaves duplicadas e constantes não finitas (`NaN`/`Infinity`)."""
-
-    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        obj: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in obj:
-                raise EvidenceGraphCodecError(
-                    f"Chave JSON duplicada detectada: {k!r}.",
-                    reason=REASON_DUPLICATE_JSON_KEY,
-                )
-            obj[k] = v
-        return obj
-
-    def _reject_non_finite(token: str) -> Any:
-        raise EvidenceGraphCodecError(
-            f"Constante numérica JSON não finita proibida: {token!r}.",
-            reason=REASON_NON_FINITE_VALUE,
-        )
-
+    """Decodifica JSON estritamente via núcleo F0.1 (`strict_json_loads`), fail-closed."""
     try:
-        return json.loads(
-            text,
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_non_finite,
-        )
-    except EvidenceGraphCodecError:
-        raise
-    except (json.JSONDecodeError, ValueError) as exc:
+        return strict_json_loads(text)
+    except F01JcsCanonicalizationError as exc:
+        if exc.reason in {"jcs_duplicate_key", "jcs_nfc_key_collision"}:
+            reason = REASON_DUPLICATE_JSON_KEY
+        elif exc.reason == "invalid_jcs_non_finite_number":
+            reason = REASON_NON_FINITE_VALUE
+        elif exc.reason == "invalid_jcs_utf8_string":
+            reason = REASON_INVALID_UTF8
+        else:
+            reason = error_reason
         raise EvidenceGraphCodecError(
             f"JSON malformado: {exc}.",
-            reason=error_reason,
+            reason=reason,
         ) from exc
 
 
