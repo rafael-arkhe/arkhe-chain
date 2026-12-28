@@ -14,6 +14,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import { api, resolveGovernanceAccessState } from '@/lib/client';
 import type { User } from '@/lib/types';
 import {
@@ -442,13 +443,17 @@ function UsfUnifiedStudioContent() {
   }
 
   function handleExportXcfJson() {
-    const blob = new Blob([xcfSummaryJson], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'usf-xcf-review-summary.json';
-    link.click();
-    URL.revokeObjectURL(url);
+    const downloaded = triggerBlobDownload(
+      xcfSummaryJson,
+      'application/json;charset=utf-8',
+      'usf-xcf-review-summary.json',
+    );
+    if (!downloaded) {
+      setLiveMessage(
+        'Não foi possível exportar o resumo JSON da revisão XCF-001..009 neste ambiente.',
+      );
+      return;
+    }
     setLiveMessage('Resumo JSON da revisão XCF-001..009 exportado.');
   }
 
@@ -3478,7 +3483,7 @@ function UsfUnifiedStudioContent() {
               if (!open) setEvidenceTarget(null);
             }}
             eyebrow="CONTRATO DE EVIDÊNCIA"
-            title={`Contrato de Evidência — ${evidenceTarget?.id ?? ''}`}
+            title={`Contrato de Evidência: ${evidenceTarget?.id ?? ''}`}
             description={evidenceTarget?.description}
           >
             {evidenceTarget ? (
