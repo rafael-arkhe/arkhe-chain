@@ -606,7 +606,7 @@ test.describe('Trusted Types — hidratação React 19.3, isolamento cross-realm
     const response = await page.goto('/login', { waitUntil: 'domcontentloaded' });
     expect(response, 'Resposta ausente em /login').not.toBeNull();
     expect(response.status(), '/login retornou erro HTTP').toBeLessThan(400);
-    await page.waitForLoadState('networkidle');
+    await expect(page.getByRole('main')).toBeVisible();
 
     await page.waitForFunction(
       () => Boolean(window.__rootSwProbe && window.__rootSwProbe.getSwCalls().length >= 1),
