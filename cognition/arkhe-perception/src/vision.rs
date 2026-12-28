@@ -887,6 +887,8 @@ impl TensorRtYoloV8GpuStereoBackend {
         };
         cmd.arg("--engine")
             .arg(&self.config.engine_path)
+            .arg("--expected-engine-sha256")
+            .arg(&self.verified_engine_sha256)
             .arg("--confidence-threshold")
             .arg(format!("{:.4}", self.config.confidence_threshold))
             .arg("--max-disparity")
