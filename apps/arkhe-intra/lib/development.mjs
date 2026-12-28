@@ -1,7 +1,6 @@
 import {
   buildSandboxArguments,
-  PINNED_SECCOMP_PROFILE_RELPATH,
-  PINNED_SECCOMP_PROFILE_SHA256,
+  resolveSandboxPolicyConfig,
   verifySeccompProfileDigest,
 } from './sandbox-policy.mjs';
 import { randomUUID, createHash } from 'node:crypto';
@@ -165,31 +164,36 @@ export function sourceSnapshot(destination) {
   return baseline;
 }
 function engine() { return ['--connection', process.env.ARKHE_SANDBOX_CONNECTION || configuration.connection || 'arkhe-runtime']; }
-export function verifyPinnedSeccompProfile() {
-  const seccompPath = resolve(process.env.ARKHE_SANDBOX_SECCOMP_PROFILE || join(sourceRoot, PINNED_SECCOMP_PROFILE_RELPATH));
+export function verifyPinnedSeccompProfile(policy = resolveSandboxPolicyConfig(process.env, sourceRoot)) {
+  const seccompPath = policy.seccompProfilePath;
   let bytes;
   try { bytes = readFileSync(seccompPath); } catch {
     demand(false, 503, 'Perfil seccomp fixado ausente: ' + seccompPath);
   }
   const actualSha256 = sha(bytes);
-  const expectedDigest = process.env.ARKHE_SANDBOX_SECCOMP_DIGEST || PINNED_SECCOMP_PROFILE_SHA256;
-  verifySeccompProfileDigest(actualSha256, expectedDigest);
-  return { path: seccompPath, sha256: actualSha256, expectedSha256: expectedDigest };
+  verifySeccompProfileDigest(actualSha256, policy.expectedSeccompSha256);
+  return {
+    path: seccompPath,
+    sha256: actualSha256,
+    expectedSha256: policy.expectedSeccompSha256,
+    runtime: policy.runtime,
+  };
 }
-export function sandboxArguments(image, name, snapshot, module) {
-  const seccomp = verifyPinnedSeccompProfile();
+export function sandboxArguments(image, name, snapshot, module, preverifiedSeccomp = null) {
+  const seccomp = preverifiedSeccomp || verifyPinnedSeccompProfile(resolveSandboxPolicyConfig(process.env, sourceRoot));
   return buildSandboxArguments(image, name, snapshot, module, {
     connection: engine()[1],
     cgroupParent: process.env.ARKHE_SANDBOX_CGROUP_PARENT,
-    runtime: process.env.ARKHE_SANDBOX_RUNTIME || 'runsc',
     seccompProfile: seccomp.path,
     seccompSha256: seccomp.sha256,
     expectedSeccompSha256: seccomp.expectedSha256,
+    runtime: seccomp.runtime,
   });
 }
 export async function sandboxReady() {
   const image = sandboxImage();
-  sandboxArguments(image, 'check', '/unused', { id: 'check' });
+  const seccomp = verifyPinnedSeccompProfile(resolveSandboxPolicyConfig(process.env, sourceRoot));
+  sandboxArguments(image, 'check', '/unused', { id: 'check' }, seccomp);
   let rootlessOut;
   try {
     ({ stdout: rootlessOut } = await execute('podman', [...engine(), 'info', '--format', '{{.Host.Security.Rootless}}'], { windowsHide: true, timeout: 15000 }));
@@ -222,7 +226,7 @@ export async function sandboxReady() {
     demand(false, 503, 'Imagem imutável da sandbox não encontrada localmente.');
   }
   const name = 'arkhe-preflight-' + randomUUID();
-  const args = sandboxArguments(image, name, '/unused', { id: 'check' });
+  const args = sandboxArguments(image, name, '/unused', { id: 'check' }, seccomp);
   args.splice(args.indexOf('--volume'), 2);
   args.splice(args.indexOf('-c') + 1, 3, 'test "$(id -u)" = 10001 && grep -q "^Seccomp:[[:space:]]*2$" /proc/self/status && test "$(cat /sys/fs/cgroup/memory.max)" = 1610612736 && test "$(cat /sys/fs/cgroup/pids.max)" = 128 && test "$(cat /sys/fs/cgroup/cpu.max)" = "200000 100000"');
   try { await execute('podman', args, { windowsHide: true, timeout: 20000, maxBuffer: 65536 }); }

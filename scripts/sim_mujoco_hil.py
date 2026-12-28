@@ -36,6 +36,9 @@ try:
         REPO_ROOT,
         SafetyDaemonBridge,
         SafetyLimitsConfig,
+        _require_finite_float,
+        _require_finite_positive,
+        _require_non_negative_int,
         parse_strict_json_object,
         resolve_safety_daemon_binary,
     )
@@ -56,6 +59,9 @@ except ModuleNotFoundError:
         REPO_ROOT,
         SafetyDaemonBridge,
         SafetyLimitsConfig,
+        _require_finite_float,
+        _require_finite_positive,
+        _require_non_negative_int,
         parse_strict_json_object,
         resolve_safety_daemon_binary,
     )
@@ -149,6 +155,28 @@ class PerturbationConfig:
     over_torque_command_nm: float | None = None
     over_torque_start_tick: int = 0
 
+    def __post_init__(self) -> None:
+        mass_scale = _require_finite_positive("mass_scale", self.mass_scale)
+        friction_scale = _require_finite_positive("friction_scale", self.friction_scale)
+        latency_ms = _require_non_negative_int("latency_ms", self.latency_ms)
+        if self.heartbeat_dropout_at_tick is not None:
+            _require_non_negative_int("heartbeat_dropout_at_tick", self.heartbeat_dropout_at_tick)
+        if self.hardware_estop_at_tick is not None:
+            _require_non_negative_int("hardware_estop_at_tick", self.hardware_estop_at_tick)
+        over_torque = (
+            _require_finite_float("over_torque_command_nm", self.over_torque_command_nm)
+            if self.over_torque_command_nm is not None
+            else None
+        )
+        over_torque_start_tick = _require_non_negative_int(
+            "over_torque_start_tick", self.over_torque_start_tick
+        )
+        object.__setattr__(self, "mass_scale", mass_scale)
+        object.__setattr__(self, "friction_scale", friction_scale)
+        object.__setattr__(self, "latency_ms", latency_ms)
+        object.__setattr__(self, "over_torque_command_nm", over_torque)
+        object.__setattr__(self, "over_torque_start_tick", over_torque_start_tick)
+
 
 @dataclass
 class TickTelemetry:
@@ -234,13 +262,6 @@ class MujocoHilRunner:
             qpos_adr = int(model.jnt_qposadr[joint_id])
             dof_adr = int(model.jnt_dofadr[joint_id])
             joint_addresses.append((qpos_adr, dof_adr))
-
-        if perturbation.mass_scale <= 0.0:
-            raise ValueError("mass_scale deve ser > 0.0")
-        if perturbation.friction_scale <= 0.0:
-            raise ValueError("friction_scale deve ser > 0.0")
-        if perturbation.latency_ms < 0:
-            raise ValueError("latency_ms deve ser >= 0")
 
         # Perturbação de massa em todos os corpos dinâmicos (exclui worldbody=0).
         if perturbation.mass_scale != 1.0:
