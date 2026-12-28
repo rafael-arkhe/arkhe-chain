@@ -12,6 +12,7 @@ export default function manifest(): MetadataRoute.Manifest {
     short_name: 'Arkhe-Intra',
     description: 'Documentos, assinaturas e evidências em um workplace verificável.',
     start_url: '/',
+    scope: '/',
     display: 'standalone',
     lang: 'pt-BR',
     background_color: '#fafafa',

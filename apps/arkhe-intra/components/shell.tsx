@@ -39,6 +39,7 @@ import {
 } from '@/lib/client';
 import { buildGlobalSearchHref } from '@/lib/document-drafts';
 import { canAccessRoute, type AppRoutePath, type User, type Dashboard } from '@/lib/types';
+import { useConnectivityState } from './providers';
 import { Badge, LiveStatus, Notice } from './ui';
 
 type NavSection = {
@@ -89,6 +90,24 @@ function initials(name: string): string {
     .slice(0, 2)
     .map(part => part[0]?.toUpperCase() ?? '')
     .join('');
+}
+
+function OfflineModeBanner() {
+  const connectivity = useConnectivityState();
+  if (!connectivity.offline) return null;
+  return (
+    <div
+      className="offline-mode-banner"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+      data-testid="offline-mode-banner"
+      data-connectivity-tau={connectivity.tau}
+    >
+      <strong>{connectivity.labelPtBr}</strong>
+      <span>{connectivity.detailPtBr}</span>
+    </div>
+  );
 }
 
 export function Shell({ children }: { children: React.ReactNode }) {
@@ -171,52 +190,67 @@ export function Shell({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  if (publicAccess) return <>{children}</>;
+  if (publicAccess)
+    return (
+      <>
+        <OfflineModeBanner />
+        {children}
+      </>
+    );
   if (sessionState === 'loading')
     return (
-      <main className="loading">
-        <div role="status" aria-live="polite" aria-atomic="true">
-          <span className="spinner" aria-hidden="true" />
-          <strong>Abrindo seu ambiente</strong>
-          <p>Consultando sua sessão e preparando os documentos.</p>
-        </div>
-      </main>
+      <>
+        <OfflineModeBanner />
+        <main className="loading">
+          <div role="status" aria-live="polite" aria-atomic="true">
+            <span className="spinner" aria-hidden="true" />
+            <strong>Abrindo seu ambiente</strong>
+            <p>Consultando sua sessão e preparando os documentos.</p>
+          </div>
+        </main>
+      </>
     );
   if (sessionState === 'session_error')
     return (
-      <main className="loading">
-        <div role="alert" aria-live="assertive" aria-atomic="true">
-          <ShieldCheck size={40} aria-hidden="true" />
-          <h1>Não foi possível verificar sua sessão</h1>
-          <p>{formatUiError(user.error, 'Não foi possível verificar sua sessão agora.')}</p>
-          <button
-            type="button"
-            className="button"
-            disabled={user.isFetching}
-            aria-busy={user.isFetching || undefined}
-            onClick={() => void user.refetch()}
-          >
-            {user.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
-          </button>
-        </div>
-      </main>
+      <>
+        <OfflineModeBanner />
+        <main className="loading">
+          <div role="alert" aria-live="assertive" aria-atomic="true">
+            <ShieldCheck size={40} aria-hidden="true" />
+            <h1>Não foi possível verificar sua sessão</h1>
+            <p>{formatUiError(user.error, 'Não foi possível verificar sua sessão agora.')}</p>
+            <button
+              type="button"
+              className="button"
+              disabled={user.isFetching}
+              aria-busy={user.isFetching || undefined}
+              onClick={() => void user.refetch()}
+            >
+              {user.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
+            </button>
+          </div>
+        </main>
+      </>
     );
   if (sessionState === 'unauthenticated' || !user.data)
     return (
-      <main className="loading">
-        <ShieldCheck size={40} aria-hidden="true" />
-        <h1>Seu ambiente verificável</h1>
-        <p>Entre para acessar documentos e evidências.</p>
-        <Link
-          className="button"
-          href={buildLoginRedirectHref(
-            pathname,
-            typeof window !== 'undefined' ? window.location.search : '',
-          )}
-        >
-          Entrar no Arkhe-Intra
-        </Link>
-      </main>
+      <>
+        <OfflineModeBanner />
+        <main className="loading">
+          <ShieldCheck size={40} aria-hidden="true" />
+          <h1>Seu ambiente verificável</h1>
+          <p>Entre para acessar documentos e evidências.</p>
+          <Link
+            className="button"
+            href={buildLoginRedirectHref(
+              pathname,
+              typeof window !== 'undefined' ? window.location.search : '',
+            )}
+          >
+            Entrar no Arkhe-Intra
+          </Link>
+        </main>
+      </>
     );
 
   const configuredSurfaceUrls = getConfiguredSurfaceUrls();
@@ -231,6 +265,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
       <a className="skip" href="#conteudo">
         Pular para o conteúdo
       </a>
+      <OfflineModeBanner />
       <header className="topbar">
         <button
           ref={mobileMenuTrigger}
