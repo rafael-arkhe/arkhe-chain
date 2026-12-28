@@ -935,14 +935,16 @@ impl HttpWebhookAlertNotifier {
         let (parsed, host_str, validated_addrs) =
             self.resolve_and_validate_target(target_url).await?;
 
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(self.timeout)
-            .resolve_to_addrs(&host_str, &validated_addrs)
-            .build()
-            .map_err(|err| {
-                AlertDeliveryError::retryable(format!("failed to construct HTTP client: {err}"))
-            })?;
+        let client = arkhe_core::egress::hardened_http_client_builder(
+            self.timeout,
+            self.timeout,
+            self.allow_private_addrs_for_testing,
+        )
+        .resolve_to_addrs(&host_str, &validated_addrs)
+        .build()
+        .map_err(|err| {
+            AlertDeliveryError::retryable(format!("failed to construct HTTP client: {err}"))
+        })?;
 
         let timestamp = Utc::now().timestamp();
         let mut req = client
