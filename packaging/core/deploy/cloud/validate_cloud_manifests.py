@@ -726,7 +726,7 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
         return errors
 
     cluster: dict | None = None
-    pooler: dict | None = None
+    poolers_by_name: dict[str, dict] = {}
     netpols_by_name: dict[str, dict] = {}
     for doc in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8")):
         if not isinstance(doc, dict):
@@ -735,7 +735,13 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
         if kind == "Cluster":
             cluster = doc
         elif kind == "Pooler":
-            pooler = doc
+            pooler_name = (doc.get("metadata") or {}).get("name")
+            if isinstance(pooler_name, str) and pooler_name:
+                if pooler_name in poolers_by_name:
+                    errors.append(f"postgres-ha.yaml duplicate Pooler/{pooler_name}")
+                poolers_by_name[pooler_name] = doc
+            else:
+                errors.append("postgres-ha.yaml Pooler missing metadata.name")
         elif kind == "NetworkPolicy":
             np_name = (doc.get("metadata") or {}).get("name")
             if isinstance(np_name, str) and np_name:
@@ -783,62 +789,76 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
                         f"{dest!r} (got: {data_encryption!r})"
                     )
 
-    if not isinstance(pooler, dict):
+    expected_poolers = (
+        ("arkhe-postgres-pooler-rw", "rw"),
+        ("arkhe-postgres-pooler-ro", "ro"),
+    )
+    if not poolers_by_name:
         errors.append("postgres-ha.yaml missing Pooler document")
     else:
-        pooler_spec = pooler.get("spec", {})
-        pgb_params = pooler_spec.get("pgbouncer", {}).get("parameters", {})
-        if str(pgb_params.get("reserve_pool_size", "")).strip() != "5":
-            errors.append(
-                'postgres-ha.yaml Pooler.spec.pgbouncer.parameters.reserve_pool_size must be "5"'
-            )
-        constraints = (
-            pooler_spec.get("template", {}).get("spec", {}).get("topologySpreadConstraints")
-        )
-        if not isinstance(constraints, list) or not constraints:
-            errors.append(
-                "postgres-ha.yaml Pooler.spec.template.spec.topologySpreadConstraints must be configured"
-            )
-        else:
-            has_zone_spread = any(
-                isinstance(c, dict)
-                and c.get("topologyKey") == "topology.kubernetes.io/zone"
-                and c.get("whenUnsatisfiable") == "DoNotSchedule"
-                and c.get("maxSkew") == 1
-                and c.get("labelSelector", {}).get("matchLabels", {}).get("cnpg.io/poolerName")
-                == "arkhe-postgres-pooler-rw"
-                for c in constraints
-            )
-            if not has_zone_spread:
+        for pooler_name, expected_type in expected_poolers:
+            pooler = poolers_by_name.get(pooler_name)
+            if not isinstance(pooler, dict):
+                errors.append(f"postgres-ha.yaml missing Pooler/{pooler_name}")
+                continue
+            pooler_spec = pooler.get("spec", {})
+            if pooler_spec.get("type") != expected_type:
                 errors.append(
-                    "postgres-ha.yaml Pooler topologySpreadConstraints must spread by "
-                    "topology.kubernetes.io/zone with maxSkew: 1, whenUnsatisfiable: DoNotSchedule, "
-                    "and labelSelector.matchLabels['cnpg.io/poolerName'] == 'arkhe-postgres-pooler-rw'"
+                    f"postgres-ha.yaml Pooler/{pooler_name} spec.type must be {expected_type!r} "
+                    f"(got: {pooler_spec.get('type')!r})"
                 )
-
-        pooler_pod_spec = pooler_spec.get("template", {}).get("spec", {})
-        pod_seccomp_type = (
-            pooler_pod_spec.get("securityContext", {}).get("seccompProfile", {}).get("type")
-        )
-        pooler_containers = pooler_pod_spec.get("containers", [])
-        if not isinstance(pooler_containers, list) or not pooler_containers:
-            errors.append(
-                "postgres-ha.yaml Pooler.spec.template.spec.containers must declare pgbouncer with seccompProfile"
+            pgb_params = pooler_spec.get("pgbouncer", {}).get("parameters", {})
+            if str(pgb_params.get("reserve_pool_size", "")).strip() != "5":
+                errors.append(
+                    f'postgres-ha.yaml Pooler/{pooler_name} spec.pgbouncer.parameters.reserve_pool_size must be "5"'
+                )
+            constraints = (
+                pooler_spec.get("template", {}).get("spec", {}).get("topologySpreadConstraints")
             )
-        else:
-            for container in pooler_containers:
-                if not isinstance(container, dict):
-                    continue
-                c_name = container.get("name", "<unnamed>")
-                c_seccomp_type = (
-                    container.get("securityContext", {}).get("seccompProfile", {}).get("type")
+            if not isinstance(constraints, list) or not constraints:
+                errors.append(
+                    f"postgres-ha.yaml Pooler/{pooler_name} spec.template.spec.topologySpreadConstraints must be configured"
                 )
-                effective_seccomp = c_seccomp_type or pod_seccomp_type
-                if effective_seccomp != "RuntimeDefault":
+            else:
+                has_zone_spread = any(
+                    isinstance(c, dict)
+                    and c.get("topologyKey") == "topology.kubernetes.io/zone"
+                    and c.get("whenUnsatisfiable") == "DoNotSchedule"
+                    and c.get("maxSkew") == 1
+                    and c.get("labelSelector", {}).get("matchLabels", {}).get("cnpg.io/poolerName")
+                    == pooler_name
+                    for c in constraints
+                )
+                if not has_zone_spread:
                     errors.append(
-                        f"postgres-ha.yaml Pooler container {c_name!r} must enforce "
-                        f"seccompProfile.type == 'RuntimeDefault' (got: {effective_seccomp!r})"
+                        f"postgres-ha.yaml Pooler/{pooler_name} topologySpreadConstraints must spread by "
+                        "topology.kubernetes.io/zone with maxSkew: 1, whenUnsatisfiable: DoNotSchedule, "
+                        f"and labelSelector.matchLabels['cnpg.io/poolerName'] == {pooler_name!r}"
                     )
+
+            pooler_pod_spec = pooler_spec.get("template", {}).get("spec", {})
+            pod_seccomp_type = (
+                pooler_pod_spec.get("securityContext", {}).get("seccompProfile", {}).get("type")
+            )
+            pooler_containers = pooler_pod_spec.get("containers", [])
+            if not isinstance(pooler_containers, list) or not pooler_containers:
+                errors.append(
+                    f"postgres-ha.yaml Pooler/{pooler_name} spec.template.spec.containers must declare pgbouncer with seccompProfile"
+                )
+            else:
+                for container in pooler_containers:
+                    if not isinstance(container, dict):
+                        continue
+                    c_name = container.get("name", "<unnamed>")
+                    c_seccomp_type = (
+                        container.get("securityContext", {}).get("seccompProfile", {}).get("type")
+                    )
+                    effective_seccomp = c_seccomp_type or pod_seccomp_type
+                    if effective_seccomp != "RuntimeDefault":
+                        errors.append(
+                            f"postgres-ha.yaml Pooler/{pooler_name} container {c_name!r} must enforce "
+                            f"seccompProfile.type == 'RuntimeDefault' (got: {effective_seccomp!r})"
+                        )
 
     errors.extend(
         _validate_postgres_pooler_netpol(netpols_by_name.get("arkhe-postgres-pooler-netpol"))
@@ -1808,6 +1828,9 @@ def main() -> int:
         "method: barmanObjectStore",
         "kind: Pooler",
         "name: arkhe-postgres-pooler-rw",
+        "name: arkhe-postgres-pooler-ro",
+        "type: rw",
+        "type: ro",
         "poolMode: transaction",
         'max_client_conn: "1000"',
         'default_pool_size: "25"',
@@ -1816,6 +1839,7 @@ def main() -> int:
         "topologySpreadConstraints:",
         "whenUnsatisfiable: DoNotSchedule",
         "cnpg.io/poolerName: arkhe-postgres-pooler-rw",
+        "cnpg.io/poolerName: arkhe-postgres-pooler-ro",
         "seccompProfile:",
         "type: RuntimeDefault",
         "kind: NetworkPolicy",
