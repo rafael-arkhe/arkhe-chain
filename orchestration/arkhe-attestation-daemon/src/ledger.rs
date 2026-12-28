@@ -114,6 +114,18 @@ pub enum LedgerError {
     ReplayDetected(String),
     #[error("FAIL_CLOSED: política de durabilidade SQLite violada ({0})")]
     DurabilityViolation(String),
+    #[error(
+        "FAIL_CLOSED: violação de integridade criptográfica do estado formal para scope={scope} (digest esperado={expected}, encontrado={actual})"
+    )]
+    StateIntegrityViolation {
+        scope: String,
+        expected: String,
+        actual: String,
+    },
+    #[error(
+        "FAIL_CLOSED: valor inteiro fora da faixa suportada pelo razão SQLite para campo={field}"
+    )]
+    IntegerRangeViolation { field: &'static str },
 }
 
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
