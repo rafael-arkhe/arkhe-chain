@@ -1,6 +1,7 @@
 'use client';
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -117,6 +118,11 @@ import {
 } from '@/components/ui';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
+
+const UsfAgiStudio = dynamic(
+  () => import('@/components/usf-agi-studio').then(mod => mod.UsfAgiStudio),
+  { loading: () => <LoadingCards /> },
+);
 
 type PolicyInspector = {
   subtitle: string;
@@ -3108,6 +3114,11 @@ function UsfUnifiedStudioContent() {
               </>
             ) : null}
           </ArkheDrawer>
+
+          <UsfAgiStudio
+            agiTelemetry={repoSnapshot.data?.agi_telemetry ?? null}
+            repositorySnapshot={repoSnapshot.data ?? null}
+          />
 
           {/* ================================================================
               MODAIS ACESSÍVEIS (SlideOverDialog & ConfirmDialog)
