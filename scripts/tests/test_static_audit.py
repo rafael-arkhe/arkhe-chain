@@ -341,6 +341,8 @@ class TestStaticAudit(unittest.TestCase):
             "apps/arkhe-custody/src/service.rs",
             "integration/arkhe-anchor-gateway/src/witness.rs",
             "integration/arkhe-bugbounty/src/mcp.rs",
+            "integration/arkhe-ollama/src/lib.rs",
+            "integration/arkhe-ollama/src/providers.rs",
             "integration/arkhe-ritual/src/anchor_gateway.rs",
             "integration/arkhe-p2p/src/transport.rs",
             "integrations/superapp-pilot/src/lib.rs",
@@ -350,10 +352,41 @@ class TestStaticAudit(unittest.TestCase):
             "orchestration/arkhe-runtime/src/solana_swap_upstream.rs",
             "orchestration/arkhe-runtime/evm-governance-hub/src/lib.rs",
             "packaging/core/crates/arkhe-provenance-mcp/src/billing_stripe.rs",
+            "packaging/core/crates/arkhe-provenance-mcp/src/meter_worker.rs",
             "verification/crates/arkhe-license-issuer/src/main.rs",
         )
         for rel in forbidden_in_allowlist:
             self.assertNotIn(rel, static_audit.LEGACY_UNMIGRATED_HTTP_CLIENT_ALLOWLIST)
+
+    def test_static_audit_flags_meter_worker_without_no_proxy(self) -> None:
+        """Falha o gate estático se `meter_worker.rs` construir `reqwest::Client::builder()` sem `.no_proxy()`."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            _create_minimal_repo(
+                tmp_root,
+                status_content="# Status\n\n| Alegação de AGI | PENDENTE / NÃO DEMONSTRADA |\n",
+            )
+            meter_worker = (
+                tmp_root / "packaging/core/crates/arkhe-provenance-mcp/src/meter_worker.rs"
+            )
+            meter_worker.parent.mkdir(parents=True, exist_ok=True)
+            meter_worker.write_text(
+                "pub fn deliver_without_no_proxy() {\n"
+                "    let _ = reqwest::Client::builder()\n"
+                "        .redirect(reqwest::redirect::Policy::none())\n"
+                "        .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(false)))\n"
+                "        .build();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            if str(SCRIPTS_DIR) not in sys.path:
+                sys.path.insert(0, str(SCRIPTS_DIR))
+            static_audit = importlib.import_module("static_audit")
+            self.assertEqual(
+                static_audit.audit_unhardened_http_clients(tmp_root),
+                ["packaging/core/crates/arkhe-provenance-mcp/src/meter_worker.rs:2"],
+            )
 
 
 if __name__ == "__main__":

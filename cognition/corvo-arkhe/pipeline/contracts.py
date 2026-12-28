@@ -161,14 +161,14 @@ def _reject_json_constant(constant: str) -> Any:
     )
 
 
-def _parse_strict_finite_float(raw_value: str) -> float:
-    """Decodifica float JSON garantindo finitude IEEE-754 (rejeita overflow como `1e309`/`-1e309`)."""
-    parsed = float(raw_value)
-    if not math.isfinite(parsed):
+def _parse_strict_finite_float(raw_number: str) -> float:
+    """Converte literal float JSON rejeitando overflow não finito (ex.: `1e309`, `-1e309`)."""
+    value = float(raw_number)
+    if not math.isfinite(value):
         raise SchemaValidationError(
-            f"constante numérica JSON não finita (overflow float) proibida sob F0.1: {raw_value!r}"
+            f"constante numérica JSON não finita (overflow IEEE-754) proibida sob F0.1: {raw_number!r}"
         )
-    return parsed
+    return value
 
 
 def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -184,14 +184,14 @@ def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def _normalize_strict_utf8_nfc_value(value: Any) -> Any:
-    """Garante UTF-8 estrito (rejeita surrogates isolados) e normaliza strings decodificadas em NFC."""
+def _normalize_strict_utf8_value(value: Any) -> Any:
+    """Garante UTF-8 estrito e normalização NFC em todas as strings decodificadas (rejeita surrogates isolados)."""
     if isinstance(value, str):
         return _jcs_normalize_utf8_nfc(value)
     if isinstance(value, list):
-        return [_normalize_strict_utf8_nfc_value(item) for item in value]
+        return [_normalize_strict_utf8_value(item) for item in value]
     if isinstance(value, dict):
-        return {key: _normalize_strict_utf8_nfc_value(item) for key, item in value.items()}
+        return {key: _normalize_strict_utf8_value(item) for key, item in value.items()}
     return value
 
 
@@ -229,7 +229,14 @@ def _prepare_strict_json_value(value: Any) -> Any:
 
 
 def loads_strict_json(raw: str) -> Any:
-    """Decodifica JSON sob disciplina F0.1: UTF-8 estrito, NFC, números finitos e sem chaves duplicadas/colisões NFC."""
+    """Decodifica JSON sob disciplina F0.1 na fronteira de entrada.
+
+    Invariantes fail-closed aplicados na decodificação:
+    - UTF-8 estrito (rejeita surrogates isolados literais ou escapados como `\\ud800`);
+    - Números finitos IEEE-754 (rejeita `NaN`, `Infinity`, `-Infinity` e overflow como `1e309`/`-1e309`);
+    - Normalização Unicode NFC de todas as chaves e valores string decodificados;
+    - Rejeição de chaves duplicadas e colisões pós-NFC.
+    """
     if not isinstance(raw, str):
         raise SchemaValidationError("entrada de loads_strict_json deve ser string")
     try:
@@ -239,13 +246,13 @@ def loads_strict_json(raw: str) -> Any:
     try:
         parsed = json.loads(
             raw,
-            parse_float=_parse_strict_finite_float,
             parse_constant=_reject_json_constant,
+            parse_float=_parse_strict_finite_float,
             object_pairs_hook=_strict_object_pairs_hook,
         )
     except json.JSONDecodeError as exc:
         raise SchemaValidationError(f"JSON inválido: {exc}") from exc
-    return _normalize_strict_utf8_nfc_value(parsed)
+    return _normalize_strict_utf8_value(parsed)
 
 
 def dumps_strict_json(

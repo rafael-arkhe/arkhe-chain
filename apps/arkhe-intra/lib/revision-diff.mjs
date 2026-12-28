@@ -58,6 +58,70 @@ const MAX_LCS_CELLS = (MAX_LCS_LINES + 1) * (MAX_LCS_LINES + 1);
  */
 
 /**
+ * Invert base and target revision identifiers.
+ * @param {number} baseRevision
+ * @param {number} targetRevision
+ * @returns {{ baseRevision: number; targetRevision: number }}
+ */
+export function swapRevisionSelection(baseRevision, targetRevision) {
+  return {
+    baseRevision: targetRevision,
+    targetRevision: baseRevision,
+  };
+}
+
+/**
+ * Resolve effective base and target revision entries in O(1) amortized time using a Map index.
+ * @template {{ revision: number }} T
+ * @param {Map<number, T>} entryByRevision
+ * @param {number} baseRevision
+ * @param {number} targetRevision
+ * @param {number} defaultBase
+ * @param {number} defaultTarget
+ * @returns {{
+ *   effectiveBaseRev: number;
+ *   effectiveTargetRev: number;
+ *   baseEntry: T | undefined;
+ *   targetEntry: T | undefined;
+ * }}
+ */
+export function resolveRevisionPair(
+  entryByRevision,
+  baseRevision,
+  targetRevision,
+  defaultBase,
+  defaultTarget,
+) {
+  const effectiveBaseRev = entryByRevision.has(baseRevision) ? baseRevision : defaultBase;
+  const effectiveTargetRev = entryByRevision.has(targetRevision) ? targetRevision : defaultTarget;
+  return {
+    effectiveBaseRev,
+    effectiveTargetRev,
+    baseEntry: entryByRevision.get(effectiveBaseRev),
+    targetEntry: entryByRevision.get(effectiveTargetRev),
+  };
+}
+
+/**
+ * Deduplicate revision entries in O(k) time using a Map keyed by revision number,
+ * preserving first-seen order and discarding nullish items.
+ * @template {{ revision: number }} T
+ * @param {Iterable<T | null | undefined>} entries
+ * @returns {T[]}
+ */
+export function collectUniqueRevisions(entries) {
+  /** @type {Map<number, T>} */
+  const unique = new Map();
+  for (const entry of entries) {
+    if (!entry) continue;
+    if (!unique.has(entry.revision)) {
+      unique.set(entry.revision, entry);
+    }
+  }
+  return Array.from(unique.values());
+}
+
+/**
  * Serialize a document revision snapshot using the canonical arkhe-intra/document/v1 envelope.
  * @param {string} docId
  * @param {string} authorId
@@ -433,4 +497,46 @@ export function computeRevisionDiff(previous, current, options = {}) {
     identical: !hasChanges,
     truncatedToParagraph,
   };
+}
+
+/**
+ * Serializa um `RevisionDiff` em texto unificado (`---` / `+++` / `@@` e linhas `+`/`-`/` `)
+ * de forma determinística em tempo O(L) e espaço O(L).
+ * Falha fechado retornando `''` quando `!diff` ou `diff.hunks.length === 0`.
+ *
+ * @param {RevisionDiff | null | undefined} diff
+ * @param {{ baseRev?: number | string; targetRev?: number | string; documentTitle?: string }} [options]
+ * @returns {string}
+ */
+export function formatUnifiedDiffText(diff, options = {}) {
+  if (!diff || !Array.isArray(diff.hunks) || diff.hunks.length === 0) {
+    return '';
+  }
+
+  const rawTitle = typeof options?.documentTitle === 'string' ? options.documentTitle.trim() : '';
+  const titleLabel = rawTitle.length > 0 ? rawTitle : 'documento';
+  const baseLabel =
+    options?.baseRev !== undefined && options?.baseRev !== null ? `v${options.baseRev}` : 'base';
+  const targetLabel =
+    options?.targetRev !== undefined && options?.targetRev !== null ? `v${options.targetRev}` : 'alvo';
+
+  /** @type {string[]} */
+  const out = [`--- ${titleLabel} (${baseLabel})`, `+++ ${titleLabel} (${targetLabel})`];
+
+  for (const hunk of diff.hunks) {
+    const oldStart = hunk.baseStart ?? hunk.oldStart ?? 0;
+    const oldCount = hunk.baseCount ?? hunk.oldCount ?? 0;
+    const newStart = hunk.targetStart ?? hunk.newStart ?? 0;
+    const newCount = hunk.targetCount ?? hunk.newCount ?? 0;
+    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
+
+    const hunkLines = Array.isArray(hunk.lines) ? hunk.lines : [];
+    for (const line of hunkLines) {
+      const prefix = line.type === 'added' ? '+' : line.type === 'removed' ? '-' : ' ';
+      const text = typeof line.text === 'string' ? line.text : '';
+      out.push(`${prefix}${text}`);
+    }
+  }
+
+  return out.join('\n');
 }

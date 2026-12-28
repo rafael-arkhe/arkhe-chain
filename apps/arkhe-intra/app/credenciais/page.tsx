@@ -43,6 +43,7 @@ import {
   type CredentialsTab,
 } from '@/lib/client';
 import type { User } from '@/lib/types';
+import { buildUsfViewHref, USF_HYBRID_SIG_PROFILE } from '@/lib/usf-studio';
 import {
   CopyButton,
   Digest,
@@ -370,10 +371,16 @@ function CredentialsContent() {
                     </p>
                   </div>
                 </div>
-                <Link className="button secondary" href="/equipe">
-                  Abrir Equipe &amp; acesso
-                  <ArrowRight size={16} />
-                </Link>
+                <div className="auditoria-header-actions">
+                  <Link className="button secondary" href="/equipe">
+                    Abrir Equipe &amp; acesso
+                    <ArrowRight size={16} />
+                  </Link>
+                  <Link className="button secondary" href={buildUsfViewHref('trust')}>
+                    Trust &amp; Identidade USF ({USF_HYBRID_SIG_PROFILE})
+                    <ArrowRight size={16} />
+                  </Link>
+                </div>
               </section>
 
               <AccountManagement onReinviteRoleChange={handleReinviteRoleChange} />

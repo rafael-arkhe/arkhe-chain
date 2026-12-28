@@ -20,265 +20,47 @@ import argparse
 import base64
 import hashlib
 import hmac
-import ipaddress
 import json
 import logging
-import math
 import os
 import re
 import secrets
 import sqlite3
 import threading
 import time
-import unicodedata
-import urllib.error
-import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-REQUIRED_SCOPE = "receipts:write"
+from receiver_security import (
+    ALLOWED_OAUTH_CLIENT_KEYS,
+    ALLOWED_TOKEN_REQUEST_KEYS,
+    ALLOWED_VAULT_ROOT_KEYS,
+    FORBIDDEN_WEBHOOK_IP_NETWORKS,
+    REQUIRED_SCOPE,
+    DnsResolver,
+    ReceiverConfig,
+    _b64url_decode,
+    _b64url_encode,
+    _NoRedirectHandler,
+    _parse_strict_form_urlencoded,
+    _strict_json_loads,
+    load_vault_config,
+    validate_webhook_url,
+)
+
 MAX_BODY_BYTES = 1_048_576
 MAX_BATCH_EVENTS = 200
 ALLOWED_TOP_KEYS = frozenset({"schema", "events"})
 ALLOWED_EVENT_KEYS = frozenset({"event_id", "request_hash", "checkpoint_hash", "consumed_at"})
-ALLOWED_VAULT_ROOT_KEYS = frozenset(
-    {
-        "clients",
-        "signing_secret",
-        "issuer",
-        "audience",
-        "token_ttl_seconds",
-        "dead_letter_webhook_url",
-    }
-)
-ALLOWED_OAUTH_CLIENT_KEYS = frozenset({"secret", "scopes"})
 ALLOWED_JWT_HEADER_KEYS = frozenset({"alg", "typ"})
-ALLOWED_TOKEN_REQUEST_KEYS = frozenset({"grant_type", "client_id", "client_secret", "scope"})
 ALLOWED_TOKEN_CONTENT_TYPES = frozenset({"application/json", "application/x-www-form-urlencoded"})
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$")
-
-
-def _b64url_encode(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
-
-def _b64url_decode(encoded: str) -> bytes:
-    padding = "=" * (-len(encoded) % 4)
-    return base64.urlsafe_b64decode(encoded + padding)
-
-
-def _reject_non_finite_constant(token: str) -> Any:
-    """Fail closed on non-finite JSON constants (NaN, Infinity, -Infinity) under F0.1."""
-    raise ValueError(f"Non-finite JSON constant forbidden under F0.1: {token!r}")
-
-
-def _parse_finite_float(token: str) -> float:
-    """Fail closed on JSON floats that overflow to non-finite values under F0.1."""
-    val = float(token)
-    if not math.isfinite(val):
-        raise ValueError(f"Non-finite JSON float forbidden under F0.1: {token!r}")
-    return val
-
-
-def _normalize_utf8_nfc_str(value: str) -> str:
-    try:
-        value.encode("utf-8", errors="strict")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"Invalid UTF-8 string forbidden under F0.1: {exc}") from exc
-    return unicodedata.normalize("NFC", value)
-
-
-def _parse_strict_form_urlencoded(raw: bytes) -> dict[str, str]:
-    """Faz parsing estrito fail-closed de formulário OAuth rejeitando chaves duplicadas."""
-    text = raw.decode("utf-8", errors="strict")
-    pairs = urllib.parse.parse_qsl(text, keep_blank_values=False, strict_parsing=True)
-    params: dict[str, str] = {}
-    for raw_key, raw_value in pairs:
-        key = _normalize_utf8_nfc_str(raw_key)
-        if key in params:
-            raise ValueError(f"FAIL_CLOSED: chave duplicada em formulário OAuth: {key!r}")
-        if key not in ALLOWED_TOKEN_REQUEST_KEYS:
-            raise ValueError(f"FAIL_CLOSED: chave desconhecida em formulário OAuth: {key!r}")
-        params[key] = _normalize_utf8_nfc_str(raw_value)
-    return params
-
-
-def _normalize_nfc_value(value: Any) -> Any:
-    if isinstance(value, str):
-        return _normalize_utf8_nfc_str(value)
-    if isinstance(value, list):
-        return [_normalize_nfc_value(item) for item in value]
-    if isinstance(value, dict):
-        return {k: _normalize_nfc_value(v) for k, v in value.items()}
-    return value
-
-
-def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Reject duplicate JSON keys and post-NFC key collisions under F0.1."""
-    result: dict[str, Any] = {}
-    for raw_key, raw_val in pairs:
-        norm_key = _normalize_utf8_nfc_str(raw_key)
-        if norm_key in result:
-            raise ValueError(
-                f"Duplicate or NFC-colliding JSON key forbidden under F0.1: {norm_key!r}"
-            )
-        result[norm_key] = raw_val
-    return result
-
-
-def _strict_json_loads(raw: str) -> Any:
-    """Self-contained F0.1 strict JSON decoder (UTF-8 strict, NFC, no duplicate keys, no NaN/Inf)."""
-    if not isinstance(raw, str):
-        raise ValueError(f"Strict JSON input must be str, got {type(raw).__name__}")
-    try:
-        raw.encode("utf-8", errors="strict")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"Invalid UTF-8 JSON input forbidden under F0.1: {exc}") from exc
-    parsed = json.loads(
-        raw,
-        parse_constant=_reject_non_finite_constant,
-        parse_float=_parse_finite_float,
-        object_pairs_hook=_strict_object_pairs_hook,
-    )
-    return _normalize_nfc_value(parsed)
-
-
-_BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data"})
-
-
-def validate_webhook_url(url: str) -> str:
-    """Validate dead-letter webhook URL against SSRF, link-local/metadata targets, and embedded credentials."""
-    cleaned = url.strip()
-    if not cleaned:
-        raise ValueError("Webhook URL must not be empty.")
-    parsed = urllib.parse.urlsplit(cleaned)
-    if parsed.scheme not in {"http", "https"}:
-        raise ValueError(f"Unsupported webhook URL scheme: {parsed.scheme!r}")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("Webhook URL must not contain embedded credentials.")
-    host = parsed.hostname
-    if not host:
-        raise ValueError("Webhook URL must include a hostname.")
-
-    host_clean = host.rstrip(".").lower()
-    if host_clean in _BLOCKED_METADATA_HOSTS:
-        raise ValueError(f"Webhook URL targets blocked metadata host: {host!r}")
-
-    is_loopback = False
-    try:
-        ip = ipaddress.ip_address(host_clean)
-    except ValueError:
-        is_loopback = host_clean == "localhost"
-    else:
-        mapped = getattr(ip, "ipv4_mapped", None)
-        if (
-            ip.is_link_local
-            or ip.is_unspecified
-            or ip.is_multicast
-            or (
-                mapped is not None
-                and (mapped.is_link_local or mapped.is_unspecified or mapped.is_multicast)
-            )
-        ):
-            raise ValueError(f"Webhook URL targets blocked link-local or reserved IP: {ip}")
-        is_loopback = ip.is_loopback or (mapped is not None and mapped.is_loopback)
-
-    if not is_loopback and parsed.scheme != "https":
-        raise ValueError("Non-loopback webhook URLs must use https://.")
-    return cleaned
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Fail-closed redirect handler that blocks all HTTP 3xx webhook redirects."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            f"HTTP redirects are disabled for webhook egress ({code})",
-            headers,
-            fp,
-        )
-
-
-@dataclass
-class ReceiverConfig:
-    db_path: Path
-    signing_secret: bytes
-    clients: dict[str, dict[str, Any]]
-    issuer: str = "https://receipts.arkhe.internal"
-    audience: str = "arkhe-crm-receipt-receiver"
-    token_ttl_seconds: int = 300
-    dead_letter_webhook_url: str = ""
-
-
-def load_vault_config(
-    *,
-    db_path: Path,
-    vault_file: Path | None = None,
-    clients_json: str | None = None,
-    signing_secret: str | None = None,
-    dead_letter_webhook_url: str = "",
-) -> ReceiverConfig:
-    """Load OAuth client credentials and token signing secret from vault mount or env."""
-    raw_vault: dict[str, Any] = {}
-    if vault_file is not None and vault_file.is_file():
-        loaded_vault = _strict_json_loads(vault_file.read_text(encoding="utf-8"))
-        if not isinstance(loaded_vault, dict):
-            raise ValueError("Vault credentials file must contain a JSON object.")
-        unknown_vault_keys = set(loaded_vault.keys()) - ALLOWED_VAULT_ROOT_KEYS
-        if unknown_vault_keys:
-            raise ValueError(f"Unknown vault configuration keys: {sorted(unknown_vault_keys)}")
-        raw_vault = loaded_vault
-
-    clients_raw = raw_vault.get("clients")
-    if clients_raw is None and clients_json:
-        clients_raw = _strict_json_loads(clients_json)
-    if not isinstance(clients_raw, dict) or not clients_raw:
-        raise ValueError("Vault credentials must define at least one OAuth client under 'clients'.")
-
-    clients: dict[str, dict[str, Any]] = {}
-    for client_id, meta in clients_raw.items():
-        if not isinstance(meta, dict):
-            raise ValueError(f"Invalid OAuth client entry for {client_id!r}")
-        unknown_client_keys = set(meta.keys()) - ALLOWED_OAUTH_CLIENT_KEYS
-        if unknown_client_keys:
-            raise ValueError(
-                f"Unknown OAuth client keys for {client_id!r}: {sorted(unknown_client_keys)}"
-            )
-        if not isinstance(meta.get("secret"), str) or not meta["secret"]:
-            raise ValueError(f"Invalid OAuth client entry for {client_id!r}")
-        scopes = meta.get("scopes", [REQUIRED_SCOPE])
-        if not isinstance(scopes, list) or not all(isinstance(s, str) for s in scopes):
-            raise ValueError(f"Invalid scopes for OAuth client {client_id!r}")
-        clients[client_id] = {"secret": meta["secret"], "scopes": set(scopes)}
-
-    secret_str = signing_secret or raw_vault.get("signing_secret") or ""
-    if len(secret_str) < 32:
-        raise ValueError("Token signing_secret must be at least 32 characters.")
-
-    resolved_webhook_url = (
-        dead_letter_webhook_url or str(raw_vault.get("dead_letter_webhook_url", ""))
-    ).strip()
-    if resolved_webhook_url:
-        resolved_webhook_url = validate_webhook_url(resolved_webhook_url)
-
-    return ReceiverConfig(
-        db_path=db_path,
-        signing_secret=secret_str.encode("utf-8"),
-        clients=clients,
-        issuer=str(raw_vault.get("issuer", "https://receipts.arkhe.internal")),
-        audience=str(raw_vault.get("audience", "arkhe-crm-receipt-receiver")),
-        token_ttl_seconds=int(raw_vault.get("token_ttl_seconds", 300)),
-        dead_letter_webhook_url=resolved_webhook_url,
-    )
 
 
 class MetricsRegistry:
@@ -707,7 +489,9 @@ class ReceiptReceiverApp:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            opener = urllib.request.build_opener(_NoRedirectHandler())
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), _NoRedirectHandler()
+            )
             try:
                 with opener.open(req, timeout=5):
                     pass
@@ -946,6 +730,40 @@ def main() -> None:
         pass
     finally:
         server.server_close()
+
+
+__all__ = [
+    "ALLOWED_EVENT_KEYS",
+    "ALLOWED_JWT_HEADER_KEYS",
+    "ALLOWED_OAUTH_CLIENT_KEYS",
+    "ALLOWED_TOKEN_CONTENT_TYPES",
+    "ALLOWED_TOKEN_REQUEST_KEYS",
+    "ALLOWED_TOP_KEYS",
+    "ALLOWED_VAULT_ROOT_KEYS",
+    "ConflictError",
+    "DnsResolver",
+    "EVENT_ID_RE",
+    "FORBIDDEN_WEBHOOK_IP_NETWORKS",
+    "HEX64_RE",
+    "ISO_UTC_RE",
+    "MAX_BATCH_EVENTS",
+    "MAX_BODY_BYTES",
+    "MetricsRegistry",
+    "REQUIRED_SCOPE",
+    "ReceiptReceiverApp",
+    "ReceiptStore",
+    "ReceiverConfig",
+    "_NoRedirectHandler",
+    "_b64url_decode",
+    "_b64url_encode",
+    "_parse_strict_form_urlencoded",
+    "_strict_json_loads",
+    "create_server",
+    "load_vault_config",
+    "main",
+    "make_handler",
+    "validate_webhook_url",
+]
 
 
 if __name__ == "__main__":

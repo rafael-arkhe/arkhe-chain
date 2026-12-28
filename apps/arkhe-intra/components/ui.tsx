@@ -2,7 +2,13 @@
 
 import type { ReactNode } from 'react';
 import Link from 'next/link';
-import { LoadingCards, Notice } from '@arkhe/ui';
+import {
+  Digest as BaseDigest,
+  LoadingCards,
+  Notice,
+  type DigestProps as BaseDigestProps,
+} from '@arkhe/ui';
+import { formatUiError } from '@/lib/client';
 
 export interface PublicMainProps {
   children: ReactNode;
@@ -64,8 +70,7 @@ export function QueryPanelState({
     );
   }
   if (isError) {
-    const resolvedMessage =
-      error instanceof Error && error.message.trim() ? error.message : errorMessage;
+    const resolvedMessage = formatUiError(error, errorMessage);
     return (
       <div className="query-panel-error">
         <Notice error>
@@ -101,9 +106,27 @@ export function QueryPanelState({
   return <>{children}</>;
 }
 
+export interface DigestProps extends BaseDigestProps {
+  /** Renderiza o botão de digest em modo compacto para KPIs e células de tabela estreitas. */
+  compact?: boolean;
+  /** Classe CSS opcional aplicada ao contêiner externo quando compact ou className é informado. */
+  className?: string;
+}
+
+export function Digest({ compact = false, className, ...props }: DigestProps) {
+  if (!compact && !className) {
+    return <BaseDigest {...props} />;
+  }
+  const wrapperClassName = [compact ? 'digest-compact' : '', className].filter(Boolean).join(' ');
+  return (
+    <span className={wrapperClassName} data-compact={compact ? 'true' : undefined}>
+      <BaseDigest {...props} />
+    </span>
+  );
+}
+
 export {
   Badge,
-  Digest,
   Empty,
   isTau,
   LoadingCards,

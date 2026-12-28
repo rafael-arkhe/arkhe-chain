@@ -1,0 +1,359 @@
+"""Testes de contrato e suíte consumidora adversarial para scripts/validate_e01_operator_review.py."""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import inspect
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+TEMPLATE_PATH = ROOT / "config" / "e01-operator-review-template.json"
+VALIDATOR_SCRIPT = ROOT / "scripts" / "validate_e01_operator_review.py"
+
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+import validate_e01_operator_review as validator  # noqa: E402
+
+
+def _load_template() -> dict[str, Any]:
+    return json.loads(TEMPLATE_PATH.read_text(encoding="utf-8"))
+
+
+def _make_valid_approved_record() -> dict[str, Any]:
+    record = _load_template()
+    record.update(
+        {
+            "status": "APPROVED",
+            "decision": "APPROVE",
+            "independent_review": False,
+            "expected_hash_source": "docs/E01-CLEAN-INSTALL-RUNBOOK.md#sha256-kit-0.1.0",
+            "tutorial_read": True,
+            "tutorial_reference": "TUTORIAL.md (kit 0.1.0 rev 1)",
+            "reviewed_at": "2026-10-21T18:45:00Z",
+            "observations": (
+                "Leitura integral do TUTORIAL.md concluída; comandos, códigos de saída 0/1/2 e "
+                "limites de inclusão MMR conferidos. Esta aprovação documental não constitui "
+                "aprovação do ensaio técnico nem certificação de segurança."
+            ),
+            "human_record_reference": "docs/E01-REVIEW-INTAKE-2026-10-21.md",
+        }
+    )
+    return record
+
+
+def test_public_contract_types_and_signature() -> None:
+    assert dataclasses.is_dataclass(validator.ReviewValidationResult)
+    result = validator.ReviewValidationResult(
+        valid=False,
+        status="PENDING_HUMAN_REVIEW",
+        decision=None,
+        is_pending=True,
+        reason_codes=(validator.E01_PENDING_NOT_ALLOWED,),
+        errors=("Registro pendente bloqueado em modo fail-closed.",),
+    )
+    assert result.to_dict()["valid"] is False
+    assert result.to_dict()["reason_codes"] == [validator.E01_PENDING_NOT_ALLOWED]
+
+    sig = inspect.signature(validator.validate_operator_review)
+    assert list(sig.parameters.keys()) == ["record", "allow_pending"]
+    assert sig.parameters["allow_pending"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert sig.parameters["allow_pending"].default is False
+
+
+def test_deterministic_rejection_codes_catalog() -> None:
+    expected_codes = {
+        "E01_INVALID_SCHEMA",
+        "E01_MISSING_REQUIRED_FIELDS",
+        "E01_INVALID_KIT_SHA256",
+        "E01_INVALID_STATUS",
+        "E01_INVALID_DECISION",
+        "E01_STATUS_DECISION_MISMATCH",
+        "E01_PENDING_NOT_ALLOWED",
+        "E01_IMPLICIT_APPROVAL_SUBTEXT",
+        "E01_UNCONFIRMED_TUTORIAL_READ",
+        "E01_MISSING_OR_INVALID_REVIEWED_AT",
+        "E01_MISSING_EXPECTED_HASH_SOURCE",
+        "E01_MISSING_REFERENCES",
+        "E01_SPOOFED_INDEPENDENT_REVIEW",
+        "E01_INSUFFICIENT_OBSERVATIONS",
+        "E01_SCOPE_PROMOTION_BLOCKED",
+    }
+    assert expected_codes.issubset(validator.REJECTION_CODES)
+    for code in validator.REJECTION_CODES:
+        assert code.startswith("E01_")
+        assert getattr(validator, code) == code
+
+
+def test_rejects_implicit_approval_from_subtext_and_spoofed_independent_review() -> None:
+    # 1) Subtexto favorável sem decisão explícita (cenário real de E01-REVIEW-INTAKE-2026-10-21.md).
+    subtext_pending = _load_template()
+    subtext_pending["observations"] = (
+        "Análise favorável: tutorial claro e completo, runtime Node incluído, tudo certo."
+    )
+    res_subtext = validator.validate_operator_review(subtext_pending)
+    assert res_subtext.valid is False
+    assert validator.E01_PENDING_NOT_ALLOWED in res_subtext.reason_codes
+    assert validator.E01_IMPLICIT_APPROVAL_SUBTEXT in res_subtext.reason_codes
+
+    # 2) Tentativa de tratar decision=null como aprovação em status=APPROVED.
+    null_as_approval = _make_valid_approved_record()
+    null_as_approval["decision"] = None
+    res_null = validator.validate_operator_review(null_as_approval)
+    assert res_null.valid is False
+    assert validator.E01_STATUS_DECISION_MISMATCH in res_null.reason_codes
+    assert validator.E01_IMPLICIT_APPROVAL_SUBTEXT in res_null.reason_codes
+
+    # 3) Aprovação sem tutorial_read=True (incluindo string "true" não booleana).
+    for bad_read in (None, False, "true", 1):
+        rec_read = _make_valid_approved_record()
+        rec_read["tutorial_read"] = bad_read
+        res_read = validator.validate_operator_review(rec_read)
+        assert res_read.valid is False
+        assert validator.E01_UNCONFIRMED_TUTORIAL_READ in res_read.reason_codes
+        assert validator.E01_IMPLICIT_APPROVAL_SUBTEXT in res_read.reason_codes
+
+    # 4) Aprovação com reviewed_at nulo ou sem fuso horário explícito.
+    for bad_ts in (None, "", "2026-10-21", "2026-10-21T18:45:00"):
+        rec_ts = _make_valid_approved_record()
+        rec_ts["reviewed_at"] = bad_ts
+        res_ts = validator.validate_operator_review(rec_ts)
+        assert res_ts.valid is False
+        assert validator.E01_MISSING_OR_INVALID_REVIEWED_AT in res_ts.reason_codes
+        assert validator.E01_IMPLICIT_APPROVAL_SUBTEXT in res_ts.reason_codes
+
+    # 5) Aprovação com expected_hash_source vazio/nulo.
+    for bad_source in (None, "", "   ", "TODO"):
+        rec_src = _make_valid_approved_record()
+        rec_src["expected_hash_source"] = bad_source
+        res_src = validator.validate_operator_review(rec_src)
+        assert res_src.valid is False
+        assert validator.E01_MISSING_EXPECTED_HASH_SOURCE in res_src.reason_codes
+
+    # 6) Conflito de papéis com independent_review=True (operator == reviewer e observer == reviewer).
+    spoofed_operator = _make_valid_approved_record()
+    spoofed_operator["operator"] = " Admin "
+    spoofed_operator["observer"] = "observador-externo"
+    spoofed_operator["reviewer"] = "admin"
+    spoofed_operator["independent_review"] = True
+    res_spoof_op = validator.validate_operator_review(spoofed_operator)
+    assert res_spoof_op.valid is False
+    assert validator.E01_SPOOFED_INDEPENDENT_REVIEW in res_spoof_op.reason_codes
+
+    spoofed_observer = _make_valid_approved_record()
+    spoofed_observer["operator"] = "operador-1"
+    spoofed_observer["observer"] = "AUDITOR-01"
+    spoofed_observer["reviewer"] = "  auditor-01  "
+    spoofed_observer["independent_review"] = True
+    res_spoof_obs = validator.validate_operator_review(spoofed_observer)
+    assert res_spoof_obs.valid is False
+    assert validator.E01_SPOOFED_INDEPENDENT_REVIEW in res_spoof_obs.reason_codes
+
+
+def test_template_pending_state_remains_valid_without_promoting_approval() -> None:
+    template = _load_template()
+
+    # Sem allow_pending: falha fechado (rc=1 na CLI).
+    strict_result = validator.validate_operator_review(template)
+    assert strict_result.valid is False
+    assert strict_result.is_pending is True
+    assert strict_result.status == "PENDING_HUMAN_REVIEW"
+    assert strict_result.decision is None
+    assert validator.E01_PENDING_NOT_ALLOWED in strict_result.reason_codes
+
+    # Com allow_pending=True: válido como pendente, sem jamais promover para APPROVED/APPROVE.
+    pending_result = validator.validate_operator_review(template, allow_pending=True)
+    assert pending_result.valid is True
+    assert pending_result.is_pending is True
+    assert pending_result.status == "PENDING_HUMAN_REVIEW"
+    assert pending_result.decision is None
+    assert pending_result.reason_codes == ()
+
+    # Mesmo com allow_pending=True, conflito de independência continua bloqueado fail-closed.
+    spoofed_pending = copy.deepcopy(template)
+    spoofed_pending["independent_review"] = True
+    res_spoof_pending = validator.validate_operator_review(spoofed_pending, allow_pending=True)
+    assert res_spoof_pending.valid is False
+    assert validator.E01_SPOOFED_INDEPENDENT_REVIEW in res_spoof_pending.reason_codes
+
+
+def test_enforces_substantive_observations_and_blocks_scope_promotion() -> None:
+    # Placeholder ou observações curtas (< 20 chars) são rejeitadas em decisões finais.
+    for bad_obs in (None, "", "OK", "LGTM", "TODO: preencher depois", "aaaaaaaaaaaaaaaaaaaa"):
+        rec = _make_valid_approved_record()
+        rec["observations"] = bad_obs
+        res = validator.validate_operator_review(rec)
+        assert res.valid is False
+        assert validator.E01_INSUFFICIENT_OBSERVATIONS in res.reason_codes
+
+    # Promoção afirmativa de revisão documental para certificação de segurança / ensaio técnico.
+    for promoted_obs in (
+        "Tutorial revisado com sucesso; este registro constitui certificação de segurança do kit.",
+        "Leitura concluída e validada; declaramos aprovação do ensaio técnico de instalação limpa.",
+    ):
+        rec = _make_valid_approved_record()
+        rec["observations"] = promoted_obs
+        res = validator.validate_operator_review(rec)
+        assert res.valid is False
+        assert validator.E01_SCOPE_PROMOTION_BLOCKED in res.reason_codes
+
+    # Ressalva negativa explícita preservando limites deve ser aceita.
+    valid_rec = _make_valid_approved_record()
+    res_valid = validator.validate_operator_review(valid_rec)
+    assert res_valid.valid is True
+    assert res_valid.reason_codes == ()
+
+
+def test_accepts_valid_final_decisions_and_independent_roles() -> None:
+    # Aprovação com papéis realmente distintos e independent_review=True.
+    independent_approved = _make_valid_approved_record()
+    independent_approved["operator"] = "operador-alpha"
+    independent_approved["observer"] = "observador-beta"
+    independent_approved["reviewer"] = "revisor-gamma"
+    independent_approved["independent_review"] = True
+    independent_approved["reviewed_at"] = "2026-10-21T15:45:00-03:00"
+    res_ind = validator.validate_operator_review(independent_approved)
+    assert res_ind.valid is True
+    assert res_ind.is_pending is False
+
+    # Decisões REJECT e REQUEST_CHANGES com campos válidos.
+    for status, decision in (("REJECTED", "REJECT"), ("CHANGES_REQUESTED", "REQUEST_CHANGES")):
+        rec = _make_valid_approved_record()
+        rec["status"] = status
+        rec["decision"] = decision
+        rec["observations"] = (
+            "Foram identificados comandos desatualizados no passo 3 do tutorial que precisam "
+            "de correção antes de nova submissão."
+        )
+        res = validator.validate_operator_review(rec)
+        assert res.valid is True
+        assert res.status == status
+        assert res.decision == decision
+
+
+def test_cli_exit_codes_for_template_and_malformed_json() -> None:
+    proc_allow = subprocess.run(
+        [sys.executable, str(VALIDATOR_SCRIPT), str(TEMPLATE_PATH), "--allow-pending"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_allow.returncode == 0, proc_allow.stderr
+
+    proc_strict = subprocess.run(
+        [sys.executable, str(VALIDATOR_SCRIPT), str(TEMPLATE_PATH)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_strict.returncode == 1
+    assert validator.E01_PENDING_NOT_ALLOWED in proc_strict.stderr
+
+    with tempfile.TemporaryDirectory() as td:
+        broken_file = Path(td) / "broken.json"
+        broken_file.write_text("{json invalido", encoding="utf-8")
+        proc_broken = subprocess.run(
+            [sys.executable, str(VALIDATOR_SCRIPT), str(broken_file), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_broken.returncode == 1
+        payload = json.loads(proc_broken.stdout)
+        assert payload["valid"] is False
+        assert validator.E01_INVALID_SCHEMA in payload["reason_codes"]
+
+
+def test_partial_favorable_notes_remain_pending_and_not_approved() -> None:
+    """Notas favoráveis em recebimento parcial permanecem pendentes e não aprovam."""
+    partial = _load_template()
+    partial["observations"] = (
+        "Análise inicial favorável ao tutorial: claro e completo; sem decisão formal."
+    )
+    partial["human_record_reference"] = "docs/E01-REVIEW-INTAKE-2026-10-21.md"
+
+    pending_res = validator.validate_operator_review(partial, allow_pending=True)
+    assert pending_res.valid is True
+    assert pending_res.is_pending is True
+    assert pending_res.status == "PENDING_HUMAN_REVIEW"
+    assert pending_res.decision is None
+
+    strict_res = validator.validate_operator_review(partial)
+    assert strict_res.valid is False
+    assert validator.E01_PENDING_NOT_ALLOWED in strict_res.reason_codes
+    assert validator.E01_IMPLICIT_APPROVAL_SUBTEXT in strict_res.reason_codes
+
+
+def test_rejects_invalid_sha256_missing_fields_and_null_references() -> None:
+    """Rejeita SHA-256 inválido, campos obrigatórios ausentes e referências nulas na aprovação."""
+    bad_hash = _make_valid_approved_record()
+    bad_hash["kit_sha256"] = "not-a-valid-sha256"
+    res_hash = validator.validate_operator_review(bad_hash)
+    assert res_hash.valid is False
+    assert validator.E01_INVALID_KIT_SHA256 in res_hash.reason_codes
+
+    missing_field = _make_valid_approved_record()
+    missing_field.pop("human_record_reference")
+    res_missing = validator.validate_operator_review(missing_field)
+    assert res_missing.valid is False
+    assert validator.E01_MISSING_REQUIRED_FIELDS in res_missing.reason_codes
+    assert validator.E01_MISSING_REFERENCES in res_missing.reason_codes
+
+    for ref_field in ("tutorial_reference", "human_record_reference"):
+        null_ref = _make_valid_approved_record()
+        null_ref[ref_field] = None
+        res_ref = validator.validate_operator_review(null_ref)
+        assert res_ref.valid is False
+        assert validator.E01_MISSING_REFERENCES in res_ref.reason_codes
+
+
+def test_rejects_non_bool_flags_informal_decisions_and_status_mismatch() -> None:
+    """Rejeita flags não booleanas, decisão informal em texto livre e contradição status/decisão."""
+    for bad_flag in (0, 1, "false", "true", None):
+        rec_flag = _make_valid_approved_record()
+        rec_flag["independent_review"] = bad_flag
+        res_flag = validator.validate_operator_review(rec_flag)
+        assert res_flag.valid is False
+        assert validator.E01_INVALID_SCHEMA in res_flag.reason_codes
+
+    informal_decision = _make_valid_approved_record()
+    informal_decision["decision"] = "APROVADO"
+    res_informal = validator.validate_operator_review(informal_decision)
+    assert res_informal.valid is False
+    assert validator.E01_INVALID_DECISION in res_informal.reason_codes
+    assert validator.E01_STATUS_DECISION_MISMATCH in res_informal.reason_codes
+
+    pending_with_approve = _load_template()
+    pending_with_approve["decision"] = "APPROVE"
+    res_pending = validator.validate_operator_review(pending_with_approve, allow_pending=True)
+    assert res_pending.valid is False
+    assert validator.E01_STATUS_DECISION_MISMATCH in res_pending.reason_codes
+
+    approved_with_reject = _make_valid_approved_record()
+    approved_with_reject["decision"] = "REJECT"
+    res_mismatch = validator.validate_operator_review(approved_with_reject)
+    assert res_mismatch.valid is False
+    assert validator.E01_STATUS_DECISION_MISMATCH in res_mismatch.reason_codes
+
+    for res in (res_informal, res_pending, res_mismatch):
+        assert set(res.reason_codes).issubset(validator.REJECTION_CODES)
+
+
+def load_tests(
+    loader: unittest.TestLoader,
+    tests: unittest.TestSuite,
+    pattern: str | None,
+) -> unittest.TestSuite:
+    del loader, tests, pattern
+    suite = unittest.TestSuite()
+    for name, obj in sorted(globals().items()):
+        if name.startswith("test_") and callable(obj):
+            suite.addTest(unittest.FunctionTestCase(obj))
+    return suite

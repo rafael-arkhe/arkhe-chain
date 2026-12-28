@@ -247,6 +247,63 @@ class TestOciosoRunner(unittest.TestCase):
                         ocioso.http_json("GET", "https://ocioso.genesisinnovation.io/api/gpus")
                 self.assertIn(expected_msg, str(ctx.exception))
 
+    def test_parse_strict_json_and_http_json_reject_f01_overflow_nfc_and_surrogates(self) -> None:
+        """Teste consumidor fail-first (F0.1): ocioso_runner permanece stdlib-only e rejeita vetores F0.1."""
+        source = RUNNER_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("verify_federation_contract", source)
+
+        valid = ocioso.parse_strict_json('{"caf\\u00e9": 1.25, "itens": [{"ok": true}]}')
+        self.assertEqual(valid, {"café": 1.25, "itens": [{"ok": True}]})
+
+        f01_vectors = (
+            ('{"price_brl": 1e309}', "nao finito"),
+            ('{"price_brl": -1e309}', "nao finito"),
+            ('{"caf\\u00e9": 1, "cafe\\u0301": 2}', "NFC"),
+            ('{"\\ud800": 1}', "UTF-8"),
+            ('{"status": "\\ud800"}', "UTF-8"),
+            ('{"items": [{"status": "\\ud800"}]}', "UTF-8"),
+            ('{"status": "\ud800"}', "UTF-8"),
+        )
+        for raw, expected_msg in f01_vectors:
+            with self.subTest(direct_payload=raw):
+                with self.assertRaises(ocioso.OciosoError) as ctx:
+                    ocioso.parse_strict_json(raw)
+                self.assertIn(expected_msg, str(ctx.exception))
+
+        with self.assertRaises(ocioso.OciosoError):
+            ocioso.parse_strict_json(123)  # type: ignore[arg-type]
+
+        class _FakeResponse:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def __enter__(self) -> _FakeResponse:
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self._payload
+
+        http_vectors = (
+            (b'{"price_brl": 1e309}', "nao finito"),
+            (b'{"price_brl": -1e309}', "nao finito"),
+            (b'{"caf\\u00e9": 1, "cafe\\u0301": 2}', "NFC"),
+            (b'{"\\ud800": 1}', "UTF-8"),
+            (b'{"status": "\\ud800"}', "UTF-8"),
+        )
+        for raw_bytes, expected_msg in http_vectors:
+            with self.subTest(http_payload=raw_bytes.decode("utf-8")):
+                with mock.patch.object(
+                    ocioso.urllib.request,
+                    "urlopen",
+                    return_value=_FakeResponse(raw_bytes),
+                ):
+                    with self.assertRaises(ocioso.OciosoError) as ctx:
+                        ocioso.http_json("GET", "https://ocioso.genesisinnovation.io/api/gpus")
+                self.assertIn(expected_msg, str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

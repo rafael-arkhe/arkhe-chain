@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -324,10 +325,16 @@ def _build_fixture_trust_store(
 
 
 def test_01_zero_ast_assert_nodes_optimization_proof() -> None:
-    """Garante que nem o validador nem esta suíte usam `assert` (ativos sob `python -O`)."""
+    """Garante que os 3 módulos do validador e esta suíte não usam `assert` (ativos sob `python -O`)."""
     here = Path(__file__).resolve()
-    validator_py = here.parents[1] / "rc4_canon_validator.py"
-    for target in (here, validator_py):
+    usf_mvp_dir = here.parents[1]
+    targets = (
+        here,
+        usf_mvp_dir / "rc4_canon_validator.py",
+        usf_mvp_dir / "rc4_wire_codec.py",
+        usf_mvp_dir / "rc4_semantic_gate.py",
+    )
+    for target in targets:
         tree = ast.parse(target.read_text(encoding="utf-8"), filename=str(target))
         assert_nodes = [n for n in ast.walk(tree) if isinstance(n, ast.Assert)]
         require_rc4(
@@ -1622,6 +1629,172 @@ def test_23_graph_dag_large_fanout_lexicographic_parity_and_profile_cache() -> N
         "DAG_LARGE_FANOUT_ORDER_MISMATCH",
         f"ordem topológica divergente em V=2000/E=3997 (primeiros 5: {topo_order[:5]})",
     )
+
+
+def test_24_kahn_heap_parity_messagespec_contract_and_profile_cache() -> None:
+    """Valida contrato de `MessageSpec`, paridade lexicográfica de Kahn em escala e cache de perfil."""
+    profile = load_rc4_normative_profile()
+    verifier = UsfRc4SemanticGateVerifier(profile)
+
+    # 1. Contrato imutável pré-computado em MessageSpec
+    gcp_spec = profile.messages["GraphCompletenessProof"]
+    require_rc4(
+        tuple(f.number for f in gcp_spec.ordered_fields)
+        == tuple(sorted(gcp_spec.fields_by_number)),
+        "MESSAGESPEC_ORDERED_FIELDS_MISMATCH",
+        "ordered_fields deve preservar ordem crescente por número de campo",
+    )
+    require_rc4(
+        gcp_spec.field_names == frozenset(gcp_spec.fields_by_name),
+        "MESSAGESPEC_FIELD_NAMES_MISMATCH",
+        "field_names deve corresponder exatamente às chaves de fields_by_name",
+    )
+    sc_spec = profile.messages["SubcontrolResultVerifierAttestation"]
+    require_rc4(
+        len(sc_spec.oneof_members) == len(sc_spec.oneofs) and len(sc_spec.oneof_members) >= 1,
+        "MESSAGESPEC_ONEOF_MEMBERS_MISMATCH",
+        "oneof_members deve pré-computar todos os grupos oneof",
+    )
+    for oneof_name, members in sc_spec.oneof_members:
+        expected_members = tuple(f.name for f in sc_spec.ordered_fields if f.oneof == oneof_name)
+        require_rc4(
+            members == expected_members and len(members) > 0,
+            "MESSAGESPEC_ONEOF_MEMBERS_MISMATCH",
+            f"membros oneof divergentes para {oneof_name}: {members}",
+        )
+
+    # 2. Paridade lexicográfica de Kahn em grafo fan-out grande (V=2000, E=3997)
+    num_nodes = 2000
+    ev = _sample_evidence_ref(1)
+    node_ids = [f"n-{idx:04d}" for idx in range(num_nodes)]
+    nodes = [
+        {
+            "node_id": nid,
+            "node_type": "COMPONENT",
+            "authority_id": "auth-u",
+            "provenance": ev,
+            "observed_at_ms": 100,
+            "valid_from_ms": 100,
+            "valid_until_ms": 200,
+        }
+        for nid in node_ids
+    ]
+    # Arestas em ordem reversa de destino para exercitar desempate lexicográfico sob fan-out
+    edges: list[dict[str, Any]] = []
+    eid = 0
+    for dst_idx in range(num_nodes - 1, 0, -1):
+        eid += 1
+        edges.append(
+            {
+                "edge_id": f"e-{eid:04d}",
+                "relation": "DEPENDS_ON",
+                "source_node_id": "n-0000",
+                "target_node_id": node_ids[dst_idx],
+                "authority_id": "auth-u",
+                "provenance": ev,
+                "observed_at_ms": 100,
+                "valid_from_ms": 100,
+                "valid_until_ms": 200,
+            }
+        )
+    for dst_idx in range(num_nodes - 1, 1, -1):
+        eid += 1
+        edges.append(
+            {
+                "edge_id": f"e-{eid:04d}",
+                "relation": "DEPENDS_ON",
+                "source_node_id": "n-0001",
+                "target_node_id": node_ids[dst_idx],
+                "authority_id": "auth-u",
+                "provenance": ev,
+                "observed_at_ms": 100,
+                "valid_from_ms": 100,
+                "valid_until_ms": 200,
+            }
+        )
+    require_rc4(len(edges) == 3997, "TEST_GRAPH_EDGE_COUNT", f"esperado 3997, obtido {len(edges)}")
+
+    large_proof = {
+        "schema_version": "1.0.0-rc4",
+        "proof_id": "gcp-dag-scale-2000",
+        "domain_id": "dom-01",
+        "universe_authority_id": "auth-u",
+        "snapshot_id": "snap-scale-01",
+        "expected_inventory_digest": sha256_bytes(b"exp-scale"),
+        "observed_inventory_digest": sha256_bytes(b"obs-scale"),
+        "automaton_digest": sha256_bytes(b"aut-scale"),
+        "nodes": nodes,
+        "edges": edges,
+        "source_evidence": [ev],
+        "coverage_start_ms": 100,
+        "coverage_end_ms": 200,
+        "signatures": [
+            {
+                "algorithm": "Ed25519",
+                "key_id": "k1",
+                "authority_id": "a1",
+                "signature": b"\x44" * 64,
+            }
+        ],
+        "enumeration_method": "STATIC_DAG_AUDIT",
+        "query_digest": sha256_bytes(b"q-scale"),
+        "result_digest": sha256_bytes(b"r-scale"),
+        "expected_entity_ids": node_ids,
+        "observed_entity_ids": node_ids,
+    }
+    t0 = time.perf_counter()
+    order = verifier.verify_graph_dag_acyclicity(large_proof)
+    elapsed_s = time.perf_counter() - t0
+    require_rc4(
+        order == node_ids,
+        "KAHN_LEXICOGRAPHICAL_PARITY_MISMATCH",
+        "ordem topológica canônica divergente em grafo fan-out V=2000/E=3997",
+    )
+    require_rc4(
+        elapsed_s < 1.5,
+        "KAHN_SCALE_BUDGET_EXCEEDED",
+        f"verify_graph_dag_acyclicity (V=2000, E=3997) excedeu orçamento: {elapsed_s:.3f}s",
+    )
+
+    # 3. Cache de load_rc4_normative_profile: reuso no mesmo (mtime_ns, size) e invalidação ao alterar arquivo
+    src_json = default_rc4_schema_dir() / "usf_canon_v1_rc4_normative_profile.json"
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        dst_json = tmp_path / "usf_canon_v1_rc4_normative_profile.json"
+        raw_bytes = src_json.read_bytes()
+        dst_json.write_bytes(raw_bytes)
+
+        p1 = load_rc4_normative_profile(tmp_path)
+        p2 = load_rc4_normative_profile(tmp_path)
+        require_rc4(
+            p1 is p2,
+            "PROFILE_CACHE_MISS_ON_UNCHANGED_FILE",
+            "load_rc4_normative_profile deve reutilizar instância em cache para mesmo (path, mtime_ns, size)",
+        )
+
+        # Alteração de tamanho e mtime_ns invalida o cache
+        dst_json.write_bytes(raw_bytes + b"\n")
+        st_after_size = dst_json.stat()
+        os.utime(dst_json, ns=(st_after_size.st_atime_ns, st_after_size.st_mtime_ns + 1_000_000))
+        p3 = load_rc4_normative_profile(tmp_path)
+        require_rc4(
+            p3 is not p1,
+            "PROFILE_CACHE_NOT_INVALIDATED_ON_SIZE_CHANGE",
+            "load_rc4_normative_profile deve invalidar cache quando o arquivo muda em disco",
+        )
+
+        # Alteração apenas de mtime_ns (mesmo tamanho) também invalida o cache
+        st_before_mtime = dst_json.stat()
+        os.utime(
+            dst_json,
+            ns=(st_before_mtime.st_atime_ns, st_before_mtime.st_mtime_ns + 2_000_000),
+        )
+        p4 = load_rc4_normative_profile(tmp_path)
+        require_rc4(
+            p4 is not p3,
+            "PROFILE_CACHE_NOT_INVALIDATED_ON_MTIME_CHANGE",
+            "load_rc4_normative_profile deve invalidar cache quando st_mtime_ns muda",
+        )
 
 
 def run_all_rc4_checks() -> dict[str, Any]:

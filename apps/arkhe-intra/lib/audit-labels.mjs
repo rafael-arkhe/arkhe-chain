@@ -45,18 +45,25 @@ export const AUDIT_ACTION_LABELS = Object.freeze({
   'api-key-created': 'Chave de API criada',
   'api-key-rotated': 'Chave de API rotacionada',
   'api-key-revoked': 'Chave de API revogada',
+  'api-key-sync-rollback': 'Rollback de sincronização de chave de API',
+  'api-key-rotate-sync-rollback': 'Rollback de sincronização na rotação de chave de API',
 
   // Enterprise & Pix
   'pix-receipt-evaluated': 'Recibo Pix avaliado',
   'enterprise-profile-confirmed': 'Perfil corporativo confirmado',
   'enterprise-representation-declared': 'Representação declarada',
+  'enterprise-representation-verified': 'Representação verificada',
 
   // Development & preview
   development_started: 'Desenvolvimento iniciado',
   development_finished: 'Testes concluídos',
+  development_halted: 'Desenvolvimento interrompido',
   development_approved: 'Exportação aprovada',
   development_rejected: 'Proposta rejeitada',
   preview_admitted: 'Prévia admitida',
+
+  // USF P7
+  usf_snapshot_access_denied: 'Acesso negado ao snapshot USF P7',
 
   // Evaluations
   evaluation_baseline_frozen: 'Baseline congelado',
@@ -65,6 +72,8 @@ export const AUDIT_ACTION_LABELS = Object.freeze({
   evaluation_cycle_measured: 'Capacidades comparadas',
   evaluation_promote: 'Candidato promovido no estudo',
   evaluation_rollback: 'Rollback do estudo',
+  roleplay_n1_manifest_registered: 'Manifesto de roleplay N1 registrado',
+  roleplay_n1_receipt_issued: 'Recibo de roleplay N1 emitido',
 });
 
 /**

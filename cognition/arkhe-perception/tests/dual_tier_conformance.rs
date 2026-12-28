@@ -805,6 +805,188 @@ while True:
 }
 
 #[test]
+fn tensorrt_worker_propaga_expected_engine_sha256_e_falha_fechado_em_divergencia() {
+    use arkhe_perception::{TensorRtYoloV8Config, VisionBackendError};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SHA_PROP_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique_id = SHA_PROP_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let test_dir = std::env::temp_dir().join(format!(
+        "arkhe-perception-trt-sha256-prop-{}-{unique_id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
+    let fake_engine = test_dir.join("sha256_prop.engine");
+    let fake_engine_bytes = b"arkhe-trt-engine-verified-bytes";
+    std::fs::write(&fake_engine, fake_engine_bytes).expect("gravar engine de teste");
+    let fake_engine_sha256 = arkhe_perception::sha256_hex(fake_engine_bytes);
+    let worker_script = test_dir.join("sha256_strict_worker.py");
+    std::fs::write(
+        &worker_script,
+        r#"#!/usr/bin/env python3
+import argparse, hashlib, hmac, pathlib, struct, sys
+
+REQ_FMT = struct.Struct("<4sIQ")
+RESP_HDR_FMT = struct.Struct("<4sIIIQ")
+OBS_FMT = struct.Struct("<Ifffff")
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--engine", required=True)
+parser.add_argument("--expected-engine-sha256", required=True)
+parser.add_argument("--shm-name", required=True)
+parser.add_argument("--shm-size", type=int, required=True)
+parser.add_argument("--slot-stride", type=int, required=True)
+parser.add_argument("--confidence-threshold", type=float, default=0.45)
+parser.add_argument("--max-disparity", type=int, default=64)
+args = parser.parse_args()
+
+actual = hashlib.sha256(pathlib.Path(args.engine).read_bytes()).hexdigest()
+if not hmac.compare_digest(actual, args.expected_engine_sha256.strip().lower()):
+    sys.stderr.write("FAIL_CLOSED: engine sha256 mismatch\n")
+    raise SystemExit(2)
+
+(pathlib.Path(__file__).resolve().parent / "received_sha256.txt").write_text(
+    args.expected_engine_sha256, encoding="utf-8"
+)
+sys.stdout.buffer.write(b"ARK0")
+sys.stdout.buffer.flush()
+while True:
+    req = sys.stdin.buffer.read(REQ_FMT.size)
+    if not req or len(req) < REQ_FMT.size:
+        break
+    sys.stdout.buffer.write(RESP_HDR_FMT.pack(b"ARKR", 0, 1, 1, 9_000_000))
+    sys.stdout.buffer.write(OBS_FMT.pack(1, 0.94, 2.0, 0.0, 0.5, 1.5))
+    sys.stdout.buffer.flush()
+"#,
+    )
+    .expect("gravar worker estrito com --expected-engine-sha256");
+
+    let clock = MonotonicClock::new();
+    let mut cam = StereoCameraCaptureAdapter::new(640, 480, 0.12, 520.0);
+    let frame = cam
+        .capture_synthetic(&clock, CameraFaultMode::Nominal)
+        .expect("captura estéreo");
+
+    // 1. Caminho nominal: worker recebe --expected-engine-sha256 exato e conclui inferência.
+    {
+        let cfg = TensorRtYoloV8Config {
+            engine_path: fake_engine.clone(),
+            expected_engine_sha256: Some(fake_engine_sha256.clone()),
+            worker_command: worker_script.clone(),
+            ipc_timeout_ms: 500,
+            shm_prefix: "vis_sha_ok".to_string(),
+            ..TensorRtYoloV8Config::default()
+        };
+        let pipeline = VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg)
+            .expect("inicializar backend com SHA-256 verificado");
+        let snap = pipeline
+            .process_frame_checked(&frame, &clock)
+            .expect("worker deve aceitar --expected-engine-sha256 compatível");
+        assert!(snap.camera_online);
+        assert_eq!(snap.obstacle_count, 1);
+        let received = std::fs::read_to_string(test_dir.join("received_sha256.txt"))
+            .expect("ler digest propagado ao worker");
+        assert_eq!(received.trim(), fake_engine_sha256);
+    }
+
+    // 2. Adulteração TOCTOU após ::new() antes do spawn: worker deve falhar fechado.
+    {
+        let cfg = TensorRtYoloV8Config {
+            engine_path: fake_engine.clone(),
+            expected_engine_sha256: Some(fake_engine_sha256),
+            worker_command: worker_script,
+            ipc_timeout_ms: 500,
+            shm_prefix: "vis_sha_tamper".to_string(),
+            ..TensorRtYoloV8Config::default()
+        };
+        let pipeline = VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg)
+            .expect("inicializar backend antes da adulteração");
+        std::fs::write(&fake_engine, b"tampered-trt-engine-bytes")
+            .expect("simular adulteração TOCTOU do .engine");
+        let err = pipeline
+            .process_frame_checked(&frame, &clock)
+            .expect_err("adulteração do .engine antes do boot do worker deve falhar fechado");
+        assert!(
+            matches!(err, VisionBackendError::HardwareUnavailable(_)),
+            "esperado HardwareUnavailable na divergência SHA-256 no boot, obtido: {err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
+
+#[test]
+fn compute_file_sha256_hex_rejeita_symlink_e_diretorio_fail_closed() {
+    use arkhe_perception::{
+        compute_file_sha256_hex, sha256_hex, VisionBackendError, MAX_TENSORRT_ENGINE_BYTES,
+        SHA256_STREAM_CHUNK_BYTES,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SHA_HARDEN_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique_id = SHA_HARDEN_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let test_dir = std::env::temp_dir().join(format!(
+        "arkhe-perception-sha256-hardening-{}-{unique_id}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&test_dir);
+    std::fs::create_dir_all(&test_dir).expect("criar diretório temporário");
+
+    // 1. Caminho nominal multi-bloco (> SHA256_STREAM_CHUNK_BYTES = 64 KiB): digest deve casar exatamente com sha256_hex.
+    assert_eq!(SHA256_STREAM_CHUNK_BYTES, 64 * 1024);
+    let regular_file = test_dir.join("valid_multi_chunk.engine");
+    let mut payload = Vec::with_capacity(SHA256_STREAM_CHUNK_BYTES * 2 + 137);
+    for idx in 0..(SHA256_STREAM_CHUNK_BYTES * 2 + 137) {
+        payload.push((idx % 251) as u8);
+    }
+    std::fs::write(&regular_file, &payload).expect("gravar arquivo regular multi-bloco");
+    let expected = sha256_hex(&payload);
+    let actual = compute_file_sha256_hex(&regular_file)
+        .expect("arquivo regular válido deve calcular SHA-256");
+    assert_eq!(actual, expected);
+
+    // 2. Diretório deve ser rejeitado fail-closed (`!metadata.is_file()`).
+    let sub_dir = test_dir.join("dir_engine");
+    std::fs::create_dir_all(&sub_dir).expect("criar subdiretório");
+    let dir_err = compute_file_sha256_hex(&sub_dir)
+        .expect_err("diretório deve ser rejeitado fail-closed em compute_file_sha256_hex");
+    assert!(
+        matches!(dir_err, VisionBackendError::HardwareUnavailable(_)),
+        "esperado HardwareUnavailable para diretório, obtido: {dir_err:?}"
+    );
+
+    // 3. Symlink apontando para arquivo regular válido deve ser rejeitado fail-closed (`O_NOFOLLOW`).
+    #[cfg(unix)]
+    {
+        let symlink_path = test_dir.join("symlink_to_valid.engine");
+        std::os::unix::fs::symlink(&regular_file, &symlink_path).expect("criar symlink de teste");
+        let sym_err = compute_file_sha256_hex(&symlink_path)
+            .expect_err("symlink deve ser rejeitado fail-closed por O_NOFOLLOW");
+        assert!(
+            matches!(sym_err, VisionBackendError::HardwareUnavailable(_)),
+            "esperado HardwareUnavailable para symlink, obtido: {sym_err:?}"
+        );
+    }
+
+    // 4. Arquivo acima de MAX_TENSORRT_ENGINE_BYTES deve ser rejeitado fail-closed (usando arquivo esparso).
+    let oversized_path = test_dir.join("oversized_sparse.engine");
+    let oversized_file =
+        std::fs::File::create(&oversized_path).expect("criar arquivo esparso acima do teto");
+    oversized_file
+        .set_len(MAX_TENSORRT_ENGINE_BYTES + 1)
+        .expect("ajustar tamanho lógico acima de MAX_TENSORRT_ENGINE_BYTES");
+    drop(oversized_file);
+    let oversized_err = compute_file_sha256_hex(&oversized_path)
+        .expect_err("arquivo acima de MAX_TENSORRT_ENGINE_BYTES deve falhar fechado");
+    assert!(
+        matches!(oversized_err, VisionBackendError::HardwareUnavailable(_)),
+        "esperado HardwareUnavailable para arquivo acima do teto, obtido: {oversized_err:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
+
+#[test]
 fn spsc_ring_concorrente_sem_perda_ou_corrupcao() {
     use arkhe_perception::{FusedProprioceptiveState, McuStateRing, FUSED_STATE_WORDS};
     use std::sync::Arc;
@@ -1928,7 +2110,7 @@ fn stereo_dataset_manifest_rejeita_campos_desconhecidos_e_chaves_duplicadas_fail
             "caso {case_name} deve falhar fechado ao carregar dataset_manifest.json"
         ));
         assert!(
-            err.contains(expected_err_fragment),
+            err.to_string().contains(expected_err_fragment),
             "caso {case_name} deve conter '{expected_err_fragment}', obtido: {err}"
         );
     }
@@ -2910,4 +3092,1142 @@ fn proprioceptive_ekf_rejeita_encoder_timestamp_zero_e_regressivo_nos_primeiros_
     assert_eq!(recovered.joint_feedback_timestamp_ns, 2_800_000);
     assert!(recovered.joint_positions_rad[0] > baseline.joint_positions_rad[0]);
     assert!(recovered.joint_positions_rad[0] < 1.0);
+}
+
+#[test]
+fn depth_cloud_summary_stays_finite_on_empty_cloud_and_rejects_voxel_key_overflow() {
+    use arkhe_perception::{
+        DepthCloudSummary, DepthFilterConfig, DepthFrame, DepthIntrinsics, SensorFusionError,
+        SensorModality, DEPTH_CLOUD_SUMMARY_WORDS, MIN_VOXEL_SIZE_M,
+    };
+
+    let now_ns = 1_000_000_000u64;
+    let intrinsics = DepthIntrinsics {
+        fx: 500.0,
+        fy: 500.0,
+        cx: 1.0,
+        cy: 1.0,
+    };
+
+    // 1. Nuvem vazia (todos os pixels finitos porém fora de [z_min_m, z_max_m], com max_invalid_ratio = 1.0):
+    //    `DepthCloudSummary::nearest_point_m` deve permanecer finito (`0.0`), preservando
+    //    `has_points() == false`, `nearest_point_m_checked() == None` e serialização lock-free
+    //    no `AtomicSnapshotBus` de 7 palavras `u64`.
+    let allow_empty_cfg = DepthFilterConfig {
+        z_min_m: 0.5,
+        z_max_m: 5.0,
+        voxel_size_m: 0.05,
+        max_age_ns: 100_000_000,
+        max_skew_ns: 5_000_000,
+        max_invalid_ratio: 1.0,
+    };
+    let empty_frame = DepthFrame {
+        frame_id: 700,
+        width: 2,
+        height: 2,
+        captured_at_ns: now_ns - 1_000_000,
+        intrinsics,
+        depth_m: vec![0.1, 0.2, 9.5, 12.0],
+    };
+    let empty_cloud = empty_frame
+        .to_point_cloud(now_ns, &allow_empty_cfg)
+        .expect("quadro com max_invalid_ratio=1.0 deve produzir nuvem vazia determinística");
+    assert!(empty_cloud.points.is_empty());
+    assert_eq!(empty_cloud.valid_pixels, 0);
+    assert_eq!(empty_cloud.invalid_pixels, 4);
+
+    let empty_summary = empty_cloud.summary();
+    assert_eq!(empty_summary.point_count, 0);
+    assert!(!empty_summary.has_points());
+    assert!(
+        empty_summary.nearest_point_m.is_finite(),
+        "nearest_point_m nunca pode ser infinito em nuvem vazia, obtido: {}",
+        empty_summary.nearest_point_m
+    );
+    assert_eq!(empty_summary.nearest_point_m, 0.0);
+    assert_eq!(empty_summary.nearest_point_m_checked(), None);
+    assert_eq!(empty_summary.centroid_m, [0.0; 3]);
+
+    let bus = AtomicSnapshotBus::<DEPTH_CLOUD_SUMMARY_WORDS>::new();
+    bus.publish(&empty_summary);
+    let (_seq, bus_summary) = bus
+        .latest::<DepthCloudSummary>()
+        .expect("barramento lock-free deve devolver DepthCloudSummary publicado");
+    assert_eq!(bus_summary, empty_summary);
+    assert!(bus_summary.nearest_point_m.is_finite());
+    assert!(!bus_summary.has_points());
+    assert_eq!(bus_summary.nearest_point_m_checked(), None);
+
+    // 2. Configuração com voxel_size_m < MIN_VOXEL_SIZE_M é rejeitada fail-closed.
+    let invalid_voxel_cfg = DepthFilterConfig {
+        voxel_size_m: MIN_VOXEL_SIZE_M * 0.25,
+        ..DepthFilterConfig::default()
+    };
+    let probe_frame = DepthFrame {
+        frame_id: 701,
+        width: 2,
+        height: 2,
+        captured_at_ns: now_ns - 1_000_000,
+        intrinsics,
+        depth_m: vec![1.0, 1.2, 1.4, 1.6],
+    };
+    assert!(matches!(
+        probe_frame.to_point_cloud(now_ns, &invalid_voxel_cfg),
+        Err(SensorFusionError::InvalidDepthConfig(_))
+    ));
+
+    // 3. Coordenadas voxelizadas acima de `i32::MAX` (mas dentro de `i64`) com
+    //    `voxel_size_m == MIN_VOXEL_SIZE_M`: permanecem em voxels distintos em `i64`
+    //    em vez de saturarem silenciosamente em `i32::MAX`.
+    let fine_voxel_cfg = DepthFilterConfig {
+        z_min_m: 0.20,
+        z_max_m: 10.0,
+        voxel_size_m: MIN_VOXEL_SIZE_M,
+        max_age_ns: 100_000_000,
+        max_skew_ns: 5_000_000,
+        max_invalid_ratio: 0.50,
+    };
+    let beyond_i32_frame = DepthFrame {
+        frame_id: 702,
+        width: 2,
+        height: 1,
+        captured_at_ns: now_ns - 1_000_000,
+        intrinsics: DepthIntrinsics {
+            fx: 1e-5,
+            fy: 500.0,
+            cx: -1.0,
+            cy: 0.0,
+        },
+        depth_m: vec![4.0, 5.0],
+    };
+    let beyond_i32_cloud = beyond_i32_frame
+        .to_point_cloud(now_ns, &fine_voxel_cfg)
+        .expect("voxelização em faixa i64 acima de i32::MAX deve suceder sem saturação");
+    assert_eq!(
+        beyond_i32_cloud.points.len(),
+        2,
+        "chaves de voxel > i32::MAX devem permanecer distintas em i64"
+    );
+
+    // 4. Consumidor DualTierPerceptionEngine rejeita fail-closed overflow positivo e negativo
+    //    de VoxelKey (`i64`) sem sobrescrever o último DepthCloudSummary válido publicado no barramento.
+    let engine_cfg = DualTierConfig {
+        depth_filter: fine_voxel_cfg,
+        ..DualTierConfig::default()
+    };
+    let camera = Box::new(StereoCameraCaptureAdapter::new(
+        engine_cfg.frame_width,
+        engine_cfg.frame_height,
+        0.12,
+        320.0,
+    ));
+    let engine = DualTierPerceptionEngine::start_with_pacer(
+        engine_cfg,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        camera,
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+
+    let valid_frame = DepthFrame {
+        frame_id: 703,
+        width: 2,
+        height: 2,
+        captured_at_ns: engine.now_ns(),
+        intrinsics,
+        depth_m: vec![2.0, 2.1, 2.2, 2.3],
+    };
+    let valid_cloud = engine
+        .ingest_depth_frame(&valid_frame)
+        .expect("DepthFrame nominal com voxel_size_m == MIN_VOXEL_SIZE_M deve ser aceito");
+    let valid_summary = valid_cloud.summary();
+    assert!(valid_summary.has_points());
+    assert!(valid_summary.nearest_point_m_checked().is_some());
+
+    // u=1, cx=0, z=5.0, fx=1e-20 => x = 5e20 m => x / 1e-4 = 5e24 > i64::MAX (overflow positivo).
+    let overflow_pos_frame = DepthFrame {
+        frame_id: 704,
+        width: 2,
+        height: 1,
+        captured_at_ns: engine.now_ns(),
+        intrinsics: DepthIntrinsics {
+            fx: 1e-20,
+            fy: 500.0,
+            cx: 0.0,
+            cy: 0.0,
+        },
+        depth_m: vec![1.0, 5.0],
+    };
+    let overflow_pos_err = engine
+        .ingest_depth_frame(&overflow_pos_frame)
+        .expect_err("overflow positivo de chave de voxel i64 deve falhar fechado no consumidor");
+    assert!(
+        matches!(
+            overflow_pos_err,
+            SensorFusionError::OutOfPhysicalBounds {
+                modality: SensorModality::DepthCloud,
+                ..
+            }
+        ),
+        "esperado OutOfPhysicalBounds para overflow positivo de VoxelKey, obtido: {overflow_pos_err:?}"
+    );
+
+    // u=0, cx=1, z=5.0, fx=1e-20 => x = -5e20 m => x / 1e-4 = -5e24 < i64::MIN (overflow negativo).
+    let overflow_neg_frame = DepthFrame {
+        frame_id: 705,
+        width: 2,
+        height: 1,
+        captured_at_ns: engine.now_ns(),
+        intrinsics: DepthIntrinsics {
+            fx: 1e-20,
+            fy: 500.0,
+            cx: 1.0,
+            cy: 0.0,
+        },
+        depth_m: vec![5.0, 1.0],
+    };
+    let overflow_neg_err = engine
+        .ingest_depth_frame(&overflow_neg_frame)
+        .expect_err("overflow negativo de chave de voxel i64 deve falhar fechado no consumidor");
+    assert!(
+        matches!(
+            overflow_neg_err,
+            SensorFusionError::OutOfPhysicalBounds {
+                modality: SensorModality::DepthCloud,
+                ..
+            }
+        ),
+        "esperado OutOfPhysicalBounds para overflow negativo de VoxelKey, obtido: {overflow_neg_err:?}"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let snap = loop {
+        if let Some(snap) = engine.latest_fused_snapshot() {
+            break snap;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "snapshot fundido deve permanecer disponível após rejeição"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(
+        snap.depth_cloud,
+        Some(valid_summary),
+        "overflow de chave de voxel não pode sobrescrever o último DepthCloudSummary válido"
+    );
+    assert_eq!(snap.depth_rejections_total, 2);
+
+    let metrics = engine.stop();
+    assert_eq!(metrics.depth_frames_processed, 1);
+    assert_eq!(metrics.depth_frames_rejected, 2);
+}
+
+#[test]
+fn calibrated_stereo_dataset_reader_emite_erro_tipado_em_traversal_oom_e_pgm_invalido() {
+    use arkhe_perception::{
+        CalibratedStereoDatasetReader, StereoCalibration, StereoDatasetError,
+        MAX_STEREO_DATASET_FRAMES, MAX_STEREO_MANIFEST_BYTES, MAX_STEREO_PGM_HEADER_BYTES,
+    };
+
+    let root_tmp = std::env::temp_dir().join(format!(
+        "arkhe-perception-stereo-dataset-security-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root_tmp);
+    let dataset_dir = root_tmp.join("dataset");
+    std::fs::create_dir_all(&dataset_dir).expect("criar diretório de dataset");
+
+    // Arquivo fora do dataset para testar escape via `../`, caminho absoluto e symlink.
+    let outside_secret = root_tmp.join("outside_secret.raw");
+    std::fs::write(&outside_secret, [0xAAu8; 4]).expect("gravar arquivo externo");
+
+    // Par estéreo válido em PGM P5 (2x2 = 4 bytes) com comentário para controle positivo.
+    let valid_pgm_left = b"P5\n# comentario valido\n2 2\n255\n\x10\x20\x30\x40";
+    let valid_pgm_right = b"P5\n2 2\n255\n\x11\x21\x31\x41";
+    std::fs::write(dataset_dir.join("left.pgm"), valid_pgm_left).expect("gravar left.pgm");
+    std::fs::write(dataset_dir.join("right.pgm"), valid_pgm_right).expect("gravar right.pgm");
+    std::fs::write(dataset_dir.join("right.raw"), [0x22u8; 4]).expect("gravar right.raw");
+
+    let write_manifest = |json: &str| {
+        std::fs::write(dataset_dir.join("dataset_manifest.json"), json)
+            .expect("gravar dataset_manifest.json");
+    };
+
+    // 0. Controle positivo: PGM P5 válido carrega sem erros.
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"left.pgm","right_path":"right.pgm"}]
+        }"#,
+    );
+    let ok_reader = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect("PGM P5 válido deve carregar normalmente");
+    assert_eq!(ok_reader.frame_count(), 1);
+
+    // 1. PathEscape: traversal relativo `../`.
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"../outside_secret.raw","right_path":"right.raw"}]
+        }"#,
+    );
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("traversal relativo ../ deve retornar PathEscape");
+    assert!(
+        matches!(err, StereoDatasetError::PathEscape { .. }),
+        "esperado StereoDatasetError::PathEscape para ../, obtido: {err:?}"
+    );
+
+    // 2. PathEscape: caminho absoluto.
+    let abs_manifest = format!(
+        r#"{{
+            "calibration": {{"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true}},
+            "frames": [{{"left_path":"{}","right_path":"right.raw"}}]
+        }}"#,
+        outside_secret.display()
+    );
+    write_manifest(&abs_manifest);
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("caminho absoluto deve retornar PathEscape");
+    assert!(
+        matches!(err, StereoDatasetError::PathEscape { .. }),
+        "esperado StereoDatasetError::PathEscape para caminho absoluto, obtido: {err:?}"
+    );
+
+    // 3. PathEscape: symlink dentro do dataset apontando para fora.
+    #[cfg(unix)]
+    {
+        let escape_link = dataset_dir.join("escape_link.raw");
+        let _ = std::fs::remove_file(&escape_link);
+        std::os::unix::fs::symlink(&outside_secret, &escape_link).expect("criar symlink de escape");
+        write_manifest(
+            r#"{
+                "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+                "frames": [{"left_path":"escape_link.raw","right_path":"right.raw"}]
+            }"#,
+        );
+        let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+            .expect_err("symlink apontando para fora deve retornar PathEscape");
+        assert!(
+            matches!(err, StereoDatasetError::PathEscape { .. }),
+            "esperado StereoDatasetError::PathEscape para symlink externo, obtido: {err:?}"
+        );
+        let _ = std::fs::remove_file(&escape_link);
+    }
+
+    // 4. NonRegularFile: entrada apontando para um subdiretório.
+    let subdir = dataset_dir.join("not_a_file");
+    std::fs::create_dir_all(&subdir).expect("criar subdiretório");
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"not_a_file","right_path":"right.raw"}]
+        }"#,
+    );
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("diretório no lugar de arquivo de luma deve retornar NonRegularFile");
+    assert!(
+        matches!(err, StereoDatasetError::NonRegularFile { .. }),
+        "esperado StereoDatasetError::NonRegularFile, obtido: {err:?}"
+    );
+
+    // 5. OversizedFile: arquivo de quadro acima de expected_len + MAX_STEREO_PGM_HEADER_BYTES.
+    let oversized_frame_len = 4 + MAX_STEREO_PGM_HEADER_BYTES + 1;
+    std::fs::write(
+        dataset_dir.join("oversized.raw"),
+        vec![0x55u8; oversized_frame_len],
+    )
+    .expect("gravar arquivo oversized");
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"oversized.raw","right_path":"right.raw"}]
+        }"#,
+    );
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("arquivo de quadro acima do limite deve retornar OversizedFile");
+    assert!(
+        matches!(err, StereoDatasetError::OversizedFile { .. }),
+        "esperado StereoDatasetError::OversizedFile para luma gigante, obtido: {err:?}"
+    );
+
+    // 6. OversizedFile: manifesto acima de MAX_STEREO_MANIFEST_BYTES.
+    let oversized_manifest = " ".repeat((MAX_STEREO_MANIFEST_BYTES as usize) + 1);
+    write_manifest(&oversized_manifest);
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("manifesto acima de 1 MiB deve retornar OversizedFile");
+    assert!(
+        matches!(err, StereoDatasetError::OversizedFile { .. }),
+        "esperado StereoDatasetError::OversizedFile para manifesto gigante, obtido: {err:?}"
+    );
+
+    // 7. InvalidCalibration: baseline_m <= 0 em disco e dimensões zero em memória.
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":-0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"left.pgm","right_path":"right.pgm"}]
+        }"#,
+    );
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("baseline_m negativo deve retornar InvalidCalibration");
+    assert!(
+        matches!(err, StereoDatasetError::InvalidCalibration { .. }),
+        "esperado StereoDatasetError::InvalidCalibration para baseline_m <= 0, obtido: {err:?}"
+    );
+
+    let zero_cal = StereoCalibration {
+        width: 0,
+        height: 2,
+        ..StereoCalibration::default()
+    };
+    let err = CalibratedStereoDatasetReader::from_in_memory(zero_cal, vec![(vec![], vec![])])
+        .expect_err("calibração com width=0 deve retornar InvalidCalibration");
+    assert!(
+        matches!(err, StereoDatasetError::InvalidCalibration { .. }),
+        "esperado StereoDatasetError::InvalidCalibration em from_in_memory, obtido: {err:?}"
+    );
+
+    // 8. InvalidPgmHeader: maxval=65535 (16-bit), dimensões divergentes e payload com bytes extras.
+    let pgm_cases: &[(&str, &[u8])] = &[
+        ("maxval-65535", b"P5\n2 2\n65535\n\x01\x02\x03\x04"),
+        ("dimensoes-divergentes", b"P5\n3 2\n255\n\x01\x02\x03\x04"),
+        ("payload-excedente", b"P5\n2 2\n255\n\x01\x02\x03\x04\x05"),
+        ("assinatura-invalida", b"P6\n2 2\n255\n\x01\x02\x03\x04"),
+    ];
+    for (case_name, bytes) in pgm_cases {
+        let pgm_name = format!("bad_{case_name}.pgm");
+        std::fs::write(dataset_dir.join(&pgm_name), bytes).expect("gravar PGM inválido");
+        let manifest = format!(
+            r#"{{
+                "calibration": {{"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true}},
+                "frames": [{{"left_path":"{pgm_name}","right_path":"right.pgm"}}]
+            }}"#
+        );
+        write_manifest(&manifest);
+        let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir).expect_err(&format!(
+            "caso PGM {case_name} deve retornar InvalidPgmHeader"
+        ));
+        assert!(
+            matches!(err, StereoDatasetError::InvalidPgmHeader { .. }),
+            "caso PGM {case_name}: esperado StereoDatasetError::InvalidPgmHeader, obtido: {err:?}"
+        );
+    }
+
+    // 9. FrameCountExceeded: mais quadros que MAX_STEREO_DATASET_FRAMES em memória.
+    let small_cal = StereoCalibration {
+        width: 2,
+        height: 2,
+        baseline_m: 0.12,
+        focal_px: 525.0,
+        cx_px: 1.0,
+        cy_px: 1.0,
+        rectified: true,
+    };
+    let too_many_frames = vec![(vec![0u8; 4], vec![0u8; 4]); MAX_STEREO_DATASET_FRAMES + 1];
+    let err = CalibratedStereoDatasetReader::from_in_memory(small_cal, too_many_frames)
+        .expect_err("excesso de quadros deve retornar FrameCountExceeded");
+    assert!(
+        matches!(
+            err,
+            StereoDatasetError::FrameCountExceeded {
+                count,
+                max
+            } if count == MAX_STEREO_DATASET_FRAMES + 1 && max == MAX_STEREO_DATASET_FRAMES
+        ),
+        "esperado StereoDatasetError::FrameCountExceeded, obtido: {err:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root_tmp);
+}
+
+#[test]
+fn dual_tier_vision_loop_respeita_teto_de_amostras_e_nao_panica_em_mutex_envenenado() {
+    use arkhe_perception::{
+        CameraCaptureError, DepthFrame, DepthIntrinsics, SensorFusionError, StereoFrame,
+        StereoFrameSource, PROPRIO_LATENCY_SAMPLE_CAPACITY, VISION_LATENCY_SAMPLE_CAPACITY,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    struct FastBurstStereoSource {
+        emitted: Arc<AtomicU64>,
+        width: u16,
+        height: u16,
+        luma_template: Vec<u8>,
+    }
+
+    impl FastBurstStereoSource {
+        fn new(emitted: Arc<AtomicU64>, width: u16, height: u16) -> Self {
+            let len = usize::from(width) * usize::from(height);
+            Self {
+                emitted,
+                width,
+                height,
+                luma_template: vec![128u8; len],
+            }
+        }
+    }
+
+    impl StereoFrameSource for FastBurstStereoSource {
+        fn next_frame(
+            &mut self,
+            clock: &MonotonicClock,
+            fault: CameraFaultMode,
+        ) -> Result<StereoFrame, CameraCaptureError> {
+            let frame_id = self.emitted.fetch_add(1, Ordering::AcqRel) + 1;
+            match fault {
+                CameraFaultMode::Offline => Err(CameraCaptureError::Offline {
+                    frame_attempt: frame_id,
+                }),
+                CameraFaultMode::Delayed { delay_ms } => {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    Ok(StereoFrame {
+                        frame_id,
+                        width: self.width,
+                        height: self.height,
+                        baseline_m: 0.12,
+                        focal_px: 320.0,
+                        left_luma: self.luma_template.clone(),
+                        right_luma: self.luma_template.clone(),
+                        timing: clock.stamp_capture(),
+                    })
+                }
+                CameraFaultMode::Nominal => Ok(StereoFrame {
+                    frame_id,
+                    width: self.width,
+                    height: self.height,
+                    baseline_m: 0.12,
+                    focal_px: 320.0,
+                    left_luma: self.luma_template.clone(),
+                    right_luma: self.luma_template.clone(),
+                    timing: clock.stamp_capture(),
+                }),
+            }
+        }
+    }
+
+    // 1. Teto explícito VISION_LATENCY_SAMPLE_CAPACITY (4.096) com > 4.500 quadros processados.
+    let target_frames: u64 = 4_500;
+    assert!(target_frames as usize > VISION_LATENCY_SAMPLE_CAPACITY);
+    let emitted = Arc::new(AtomicU64::new(0));
+    let burst_cfg = DualTierConfig {
+        vision_period_ms: 0,
+        frame_width: 8,
+        frame_height: 8,
+        ..DualTierConfig::default()
+    };
+    let burst_engine = DualTierPerceptionEngine::start_with_pacer(
+        burst_cfg,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        Box::new(FastBurstStereoSource::new(Arc::clone(&emitted), 8, 8)),
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+    let burst_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while emitted.load(Ordering::Acquire) < target_frames + 32 {
+        assert!(
+            std::time::Instant::now() < burst_deadline,
+            "fonte rápida de visão não atingiu {} quadros dentro de 10s (emitidos={})",
+            target_frames,
+            emitted.load(Ordering::Acquire)
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let burst_metrics = burst_engine.stop();
+    assert!(
+        burst_metrics.vision_frames_processed >= target_frames,
+        "esperado >= {target_frames} quadros de visão processados, obtido {}",
+        burst_metrics.vision_frames_processed
+    );
+    assert!(
+        burst_metrics.vision_pipeline_ns.len() <= VISION_LATENCY_SAMPLE_CAPACITY,
+        "buffer de latência de visão excedeu teto VISION_LATENCY_SAMPLE_CAPACITY ({}): obtido {}",
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        burst_metrics.vision_pipeline_ns.len()
+    );
+    assert_eq!(
+        burst_metrics.vision_pipeline_ns.len(),
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        "buffer de latência de visão deve preencher exatamente até o teto configurado"
+    );
+    assert!(
+        burst_metrics.capture_to_timestamp_ns.len()
+            <= PROPRIO_LATENCY_SAMPLE_CAPACITY + VISION_LATENCY_SAMPLE_CAPACITY,
+        "buffer combinado capture_to_timestamp_ns excedeu soma dos tetos proprioceptivo e de visão"
+    );
+
+    // 2. Degradação fail-closed sem pânico em Mutex envenenado (latest_point_cloud e vision_fault_records).
+    let fault_emitted = Arc::new(AtomicU64::new(0));
+    let poison_cfg = DualTierConfig {
+        vision_period_ms: 5,
+        frame_width: 8,
+        frame_height: 8,
+        ..DualTierConfig::default()
+    };
+    let poison_engine = DualTierPerceptionEngine::start_with_pacer(
+        poison_cfg,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        Box::new(FastBurstStereoSource::new(Arc::clone(&fault_emitted), 8, 8)),
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+
+    poison_engine.poison_latest_point_cloud_mutex_for_test();
+    poison_engine.poison_vision_fault_records_mutex_for_test();
+
+    // latest_point_cloud() deve degradar fail-closed retornando None sem pânico.
+    assert_eq!(
+        poison_engine.latest_point_cloud(),
+        None,
+        "latest_point_cloud() com mutex envenenado deve retornar None"
+    );
+
+    // ingest_depth_frame() deve rejeitar fail-closed com SensorFusionError::LockPoisoned sem pânico.
+    let valid_depth = DepthFrame {
+        frame_id: 900,
+        width: 2,
+        height: 2,
+        captured_at_ns: poison_engine.now_ns(),
+        intrinsics: DepthIntrinsics {
+            fx: 500.0,
+            fy: 500.0,
+            cx: 1.0,
+            cy: 1.0,
+        },
+        depth_m: vec![1.5, 1.6, 1.7, 1.8],
+    };
+    let ingest_err = poison_engine
+        .ingest_depth_frame(&valid_depth)
+        .expect_err("ingest_depth_frame() com mutex envenenado deve retornar Err(LockPoisoned)");
+    assert!(
+        matches!(ingest_err, SensorFusionError::LockPoisoned(_)),
+        "esperado SensorFusionError::LockPoisoned, obtido: {ingest_err:?}"
+    );
+
+    // vision_fault_records() deve emitir registro de degradação sem pânico.
+    let degraded_records = poison_engine.vision_fault_records();
+    assert!(
+        !degraded_records.is_empty(),
+        "vision_fault_records() com mutex envenenado deve retornar registro explícito de degradação"
+    );
+    assert!(
+        degraded_records[0]
+            .uncertainty_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("envenenado"),
+        "registro de degradação deve documentar envenenamento do mutex: {:?}",
+        degraded_records[0].uncertainty_note
+    );
+
+    // Falha de câmera na thread de visão com vision_fault_records envenenado não pode derrubar a thread.
+    poison_engine.set_camera_fault(CameraFaultMode::Offline);
+    let fault_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while poison_engine
+        .latest_fused_snapshot()
+        .is_none_or(|snap| snap.camera_fault_count == 0)
+    {
+        assert!(
+            std::time::Instant::now() < fault_deadline,
+            "falha de câmera não foi contabilizada durante envenenamento do mutex"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // stop() deve finalizar ambas as threads sem pânico e preservar o registro de degradação.
+    let poison_metrics = poison_engine.stop();
+    assert!(poison_metrics.camera_fault_count >= 1);
+    assert_eq!(poison_metrics.depth_frames_processed, 0);
+    assert!(poison_metrics.depth_frames_rejected >= 1);
+    assert!(!poison_metrics.vision_fault_records.is_empty());
+    assert!(poison_metrics.vision_fault_records[0]
+        .uncertainty_note
+        .as_deref()
+        .unwrap_or("")
+        .contains("envenenado"));
+}
+
+#[test]
+fn dual_tier_vision_loop_mantem_janela_deslizante_limitada_e_sobrevive_a_mutex_envenenado() {
+    use arkhe_perception::{
+        CameraCaptureError, CaptureTiming, DepthFrame, DepthIntrinsics, SensorFusionError,
+        StereoFrame, StereoFrameSource, VerificationMode, VisionBackend, VisionBackendError,
+        VisionInferenceOutput, VISION_LATENCY_SAMPLE_CAPACITY,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    const VISION_CAPTURE_TAG_NS: u64 = 10_000_000_000;
+    const TARGET_FRAMES: u64 = (VISION_LATENCY_SAMPLE_CAPACITY as u64) + 128;
+
+    struct SequentialTagFrameSource {
+        next_frame_id: u64,
+    }
+
+    impl StereoFrameSource for SequentialTagFrameSource {
+        fn next_frame(
+            &mut self,
+            clock: &MonotonicClock,
+            fault: CameraFaultMode,
+        ) -> Result<StereoFrame, CameraCaptureError> {
+            self.next_frame_id = self.next_frame_id.wrapping_add(1);
+            let frame_id = self.next_frame_id;
+            if matches!(fault, CameraFaultMode::Offline) {
+                return Err(CameraCaptureError::Offline {
+                    frame_attempt: frame_id,
+                });
+            }
+            let now_ns = clock.now_ns();
+            Ok(StereoFrame {
+                frame_id,
+                width: 4,
+                height: 4,
+                baseline_m: 0.12,
+                focal_px: 320.0,
+                left_luma: vec![0u8; 16],
+                right_luma: vec![0u8; 16],
+                timing: CaptureTiming {
+                    captured_at_ns: now_ns,
+                    stamped_at_ns: now_ns,
+                    capture_to_timestamp_ns: VISION_CAPTURE_TAG_NS + frame_id,
+                },
+            })
+        }
+    }
+
+    struct FastToggleVisionBackend {
+        fail_inference: Arc<AtomicBool>,
+    }
+
+    impl VisionBackend for FastToggleVisionBackend {
+        fn backend_name(&self) -> &'static str {
+            "fast-toggle-conformance-backend"
+        }
+
+        fn is_hardware_accelerated(&self) -> bool {
+            false
+        }
+
+        fn verification_mode(&self) -> VerificationMode {
+            VerificationMode::SyntheticStub
+        }
+
+        fn infer(&self, _frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError> {
+            if self.fail_inference.load(Ordering::Acquire) {
+                return Err(VisionBackendError::InferenceFailed(
+                    "falha sintética de inferência para teste de mutex envenenado".into(),
+                ));
+            }
+            Ok(VisionInferenceOutput {
+                obstacles: Vec::new(),
+                hardware_accelerated: false,
+            })
+        }
+    }
+
+    // Parte 1: Janela deslizante circular limitada a VISION_LATENCY_SAMPLE_CAPACITY (4_096)
+    // retendo exatamente as amostras mais recentes após > 4_096 quadros processados.
+    assert_eq!(VISION_LATENCY_SAMPLE_CAPACITY, 4_096);
+    let fail_inference = Arc::new(AtomicBool::new(false));
+    let config = DualTierConfig {
+        vision_period_ms: 0,
+        frame_width: 4,
+        frame_height: 4,
+        ..DualTierConfig::default()
+    };
+    let pipeline = VisionPipeline::with_backend(
+        Box::new(FastToggleVisionBackend {
+            fail_inference: Arc::clone(&fail_inference),
+        }),
+        0.5,
+        16,
+    );
+    let engine = DualTierPerceptionEngine::start_with_pacer(
+        config,
+        CameraFaultMode::Nominal,
+        pipeline,
+        Box::new(SequentialTagFrameSource { next_frame_id: 0 }),
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(fused) = engine.latest_fused_snapshot() {
+            if let Some(vision) = fused.vision {
+                if vision.frame_id >= TARGET_FRAMES {
+                    break;
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "run_vision_loop não processou {TARGET_FRAMES} quadros dentro de 5s"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let metrics = engine.stop();
+    assert!(
+        metrics.vision_frames_processed > VISION_LATENCY_SAMPLE_CAPACITY as u64,
+        "esperado > {} quadros processados, obtido {}",
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        metrics.vision_frames_processed
+    );
+    assert!(
+        metrics.vision_pipeline_ns.len() <= VISION_LATENCY_SAMPLE_CAPACITY,
+        "vision_pipeline_ns excedeu o teto de {}: {}",
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        metrics.vision_pipeline_ns.len()
+    );
+    assert_eq!(
+        metrics.vision_pipeline_ns.len(),
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        "janela deslizante deve permanecer cheia com exatamente {} amostras",
+        VISION_LATENCY_SAMPLE_CAPACITY
+    );
+
+    let vision_capture_samples: Vec<u64> = metrics
+        .capture_to_timestamp_ns
+        .iter()
+        .copied()
+        .filter(|&sample| sample > VISION_CAPTURE_TAG_NS)
+        .collect();
+    assert_eq!(
+        vision_capture_samples.len(),
+        VISION_LATENCY_SAMPLE_CAPACITY,
+        "capture_to_timestamp_ns do tier de visão deve respeitar o teto de {}",
+        VISION_LATENCY_SAMPLE_CAPACITY
+    );
+    let expected_newest = VISION_CAPTURE_TAG_NS + metrics.vision_frames_processed;
+    let expected_oldest = expected_newest - (VISION_LATENCY_SAMPLE_CAPACITY as u64) + 1;
+    assert_eq!(
+        vision_capture_samples.first().copied(),
+        Some(expected_oldest),
+        "amostra mais antiga retida deve corresponder ao início da janela mais recente"
+    );
+    assert_eq!(
+        vision_capture_samples.last().copied(),
+        Some(expected_newest),
+        "amostra mais recente retida deve corresponder ao último quadro processado"
+    );
+    assert!(
+        vision_capture_samples
+            .windows(2)
+            .all(|pair| pair[1] == pair[0] + 1),
+        "amostras da janela deslizante devem preservar ordem FIFO contígua das mais recentes"
+    );
+
+    // Parte 2: Sobrevivência fail-closed sem panic! diante de Mutex envenenado (PoisonError)
+    // em todos os pontos de lock de DualTierPerceptionEngine e run_vision_loop.
+    let fail_inference_p2 = Arc::new(AtomicBool::new(true));
+    let pipeline_p2 = VisionPipeline::with_backend(
+        Box::new(FastToggleVisionBackend {
+            fail_inference: Arc::clone(&fail_inference_p2),
+        }),
+        0.5,
+        16,
+    );
+    let engine_poisoned = DualTierPerceptionEngine::start_with_pacer(
+        config,
+        CameraFaultMode::Nominal,
+        pipeline_p2,
+        Box::new(SequentialTagFrameSource { next_frame_id: 0 }),
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+    engine_poisoned.poison_mutexes_for_conformance_test();
+
+    // Leitura e escrita de nuvem de pontos 3D sob latest_point_cloud envenenado não podem dar panic!.
+    assert!(
+        engine_poisoned.latest_point_cloud().is_none(),
+        "latest_point_cloud deve retornar None em modo fail-closed sob PoisonError"
+    );
+    let depth_frame = DepthFrame {
+        frame_id: 1,
+        width: 2,
+        height: 2,
+        captured_at_ns: engine_poisoned.now_ns(),
+        intrinsics: DepthIntrinsics {
+            fx: 500.0,
+            fy: 500.0,
+            cx: 1.0,
+            cy: 1.0,
+        },
+        depth_m: vec![2.0, 2.1, 2.2, 2.3],
+    };
+    let ingest_err = engine_poisoned
+        .ingest_depth_frame(&depth_frame)
+        .expect_err("ingest_depth_frame deve falhar fechado com LockPoisoned sob PoisonError");
+    assert!(
+        matches!(ingest_err, SensorFusionError::LockPoisoned(_)),
+        "esperado SensorFusionError::LockPoisoned, obtido: {ingest_err:?}"
+    );
+    assert!(
+        engine_poisoned.latest_point_cloud().is_none(),
+        "mutex envenenado deve permanecer fail-closed retornando None"
+    );
+
+    // Leitura de registros de falha sob vision_fault_records envenenado não pode dar panic!
+    // e deve emitir registro explícito de degradação.
+    let degraded_records = engine_poisoned.vision_fault_records();
+    assert!(
+        !degraded_records.is_empty(),
+        "vision_fault_records deve emitir registro explícito de degradação sob PoisonError"
+    );
+    assert!(
+        degraded_records[0]
+            .uncertainty_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("envenenado"),
+        "registro de degradação deve documentar envenenamento do mutex: {:?}",
+        degraded_records[0].uncertainty_note
+    );
+
+    // Exercita os dois ramos de falha em run_vision_loop (erro de inferência e câmera offline)
+    // garantindo que a thread de visão não sofra panic! ao registrar falhas sob PoisonError.
+    let wait_faults = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(snap) = engine_poisoned.latest_fused_snapshot() {
+            if snap.camera_fault_count >= 2 {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < wait_faults,
+            "run_vision_loop deve continuar contabilizando falhas de inferência sob PoisonError"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let faults_before_offline = engine_poisoned
+        .latest_fused_snapshot()
+        .map(|s| s.camera_fault_count)
+        .unwrap_or(0);
+    engine_poisoned.set_camera_fault(CameraFaultMode::Offline);
+    let wait_offline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(snap) = engine_poisoned.latest_fused_snapshot() {
+            if snap.camera_fault_count > faults_before_offline {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < wait_offline,
+            "run_vision_loop deve continuar contabilizando falhas de câmera offline sob PoisonError"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let poisoned_metrics = engine_poisoned.stop();
+    assert!(
+        poisoned_metrics.camera_fault_count > faults_before_offline,
+        "stop() deve encerrar sem panic! preservando contadores atômicos de falha"
+    );
+    assert!(
+        !poisoned_metrics.vision_fault_records.is_empty(),
+        "stop() deve preservar registro explícito de degradação sob PoisonError"
+    );
+}
+
+#[test]
+fn calibrated_stereo_dataset_reader_rejeita_path_traversal_symlink_e_leitura_ilimitada() {
+    use arkhe_perception::{
+        CalibratedStereoDatasetReader, StereoCalibration, MAX_STEREO_DATASET_FRAMES,
+        MAX_STEREO_MANIFEST_BYTES, MAX_STEREO_PGM_HEADER_BYTES,
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "arkhe-perception-stereo-hardening-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let dataset_dir = root.join("dataset");
+    let outside_dir = root.join("outside");
+    std::fs::create_dir_all(&dataset_dir).expect("criar diretório de dataset");
+    std::fs::create_dir_all(&outside_dir).expect("criar diretório externo");
+
+    let write_manifest = |left_path: &str, right_path: &str, cal_json: &str| {
+        let json = format!(
+            r#"{{
+                "calibration": {cal_json},
+                "frames": [{{ "left_path": "{left_path}", "right_path": "{right_path}" }}]
+            }}"#
+        );
+        std::fs::write(dataset_dir.join("dataset_manifest.json"), json)
+            .expect("gravar dataset_manifest.json");
+    };
+
+    let valid_cal_json = r#"{"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true}"#;
+    let valid_pgm_left = b"P5\n# quadro esquerdo calibrado\n2 2\n255\n\x10\x20\x30\x40";
+    let valid_pgm_right = b"P5\n2 2\n255\n\x11\x21\x31\x41";
+    std::fs::write(dataset_dir.join("left.pgm"), valid_pgm_left).expect("gravar left.pgm");
+    std::fs::write(dataset_dir.join("right.pgm"), valid_pgm_right).expect("gravar right.pgm");
+    std::fs::write(outside_dir.join("fora.pgm"), valid_pgm_left).expect("gravar fora.pgm");
+
+    // Controle positivo: PGM P5 válido com comentário carrega exatamente os 4 bytes de payload.
+    write_manifest("left.pgm", "right.pgm", valid_cal_json);
+    let mut reader = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect("dataset PGM P5 válido e confinado deve carregar");
+    assert_eq!(reader.frame_count(), 1);
+    let clock = MonotonicClock::new();
+    let frame = arkhe_perception::StereoFrameSource::next_frame(
+        &mut reader,
+        &clock,
+        CameraFaultMode::Nominal,
+    )
+    .expect("leitura do quadro PGM P5 válido");
+    assert_eq!(frame.left_luma, vec![0x10, 0x20, 0x30, 0x40]);
+    assert_eq!(frame.right_luma, vec![0x11, 0x21, 0x31, 0x41]);
+
+    // (a) Path traversal (`../fora.pgm`) e caminho absoluto (`/etc/hosts`) devem falhar fechado.
+    write_manifest("../outside/fora.pgm", "right.pgm", valid_cal_json);
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("path traversal ../outside/fora.pgm deve falhar fechado");
+
+    write_manifest("/etc/hosts", "right.pgm", valid_cal_json);
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("caminho absoluto /etc/hosts deve falhar fechado");
+
+    // (b) Symlink apontando para fora de `dataset_dir` deve falhar fechado.
+    #[cfg(unix)]
+    {
+        let escaped_link = dataset_dir.join("escape_link.pgm");
+        std::os::unix::fs::symlink(outside_dir.join("fora.pgm"), &escaped_link)
+            .expect("criar symlink externo");
+        write_manifest("escape_link.pgm", "right.pgm", valid_cal_json);
+        CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+            .expect_err("symlink apontando para fora de dataset_dir deve falhar fechado");
+        let _ = std::fs::remove_file(&escaped_link);
+    }
+
+    // (c) Manifesto válido acima de MAX_STEREO_MANIFEST_BYTES deve falhar fechado.
+    let max_manifest_bytes = MAX_STEREO_MANIFEST_BYTES as usize;
+    let valid_manifest_body = format!(
+        r#"{{"calibration": {valid_cal_json}, "frames": [{{"left_path": "left.pgm", "right_path": "right.pgm"}}]}}"#
+    );
+    let mut oversized_manifest = String::with_capacity(max_manifest_bytes + 256);
+    oversized_manifest.push_str(&valid_manifest_body);
+    oversized_manifest.push_str(&" ".repeat(max_manifest_bytes + 16));
+    std::fs::write(
+        dataset_dir.join("dataset_manifest.json"),
+        &oversized_manifest,
+    )
+    .expect("gravar manifesto acima do teto");
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("manifesto acima de MAX_STEREO_MANIFEST_BYTES deve falhar fechado");
+
+    // (c.2) Quadro acima de expected_len + MAX_STEREO_PGM_HEADER_BYTES deve falhar fechado.
+    let mut oversized_frame = Vec::with_capacity(4 + MAX_STEREO_PGM_HEADER_BYTES + 64);
+    oversized_frame.extend_from_slice(b"P5\n2 2\n255\n");
+    oversized_frame.resize(4 + MAX_STEREO_PGM_HEADER_BYTES + 32, 0xAA);
+    std::fs::write(dataset_dir.join("oversized.pgm"), &oversized_frame)
+        .expect("gravar quadro acima do teto");
+    write_manifest("oversized.pgm", "right.pgm", valid_cal_json);
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir).expect_err(
+        "quadro acima de expected_len + MAX_STEREO_PGM_HEADER_BYTES deve falhar fechado",
+    );
+
+    // (d) StereoCalibration inválida deve falhar fechado em validate(), from_in_memory() e from_directory().
+    let invalid_calibrations = [
+        StereoCalibration {
+            width: 0,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            height: 0,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            baseline_m: 0.0,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            baseline_m: -0.05,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            focal_px: f32::NAN,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            focal_px: f32::INFINITY,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            cx_px: -1.0,
+            ..StereoCalibration::default()
+        },
+        StereoCalibration {
+            cy_px: 999.0,
+            ..StereoCalibration::default()
+        },
+    ];
+    for cal in invalid_calibrations {
+        cal.validate()
+            .expect_err("calibração inválida deve falhar em StereoCalibration::validate");
+        let len = usize::from(cal.width) * usize::from(cal.height);
+        CalibratedStereoDatasetReader::from_in_memory(cal, vec![(vec![0u8; len], vec![0u8; len])])
+            .expect_err("from_in_memory deve rejeitar StereoCalibration inválida");
+    }
+
+    // Limite de quantidade de quadros em from_in_memory.
+    let tiny_cal = StereoCalibration {
+        width: 1,
+        height: 1,
+        baseline_m: 0.12,
+        focal_px: 100.0,
+        cx_px: 0.5,
+        cy_px: 0.5,
+        rectified: true,
+    };
+    let too_many_frames = vec![(vec![1u8], vec![1u8]); MAX_STEREO_DATASET_FRAMES + 1];
+    CalibratedStereoDatasetReader::from_in_memory(tiny_cal, too_many_frames)
+        .expect_err("from_in_memory deve rejeitar acima de MAX_STEREO_DATASET_FRAMES");
+
+    // Calibração inválida no manifesto em disco (`width == 0`, `baseline_m <= 0.0`).
+    write_manifest(
+        "left.pgm",
+        "right.pgm",
+        r#"{"width":0,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":0.0,"cy_px":1.0,"rectified":true}"#,
+    );
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("manifesto com width == 0 deve falhar fechado");
+
+    write_manifest(
+        "left.pgm",
+        "right.pgm",
+        r#"{"width":2,"height":2,"baseline_m":0.0,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true}"#,
+    );
+    CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("manifesto com baseline_m <= 0.0 deve falhar fechado");
+
+    // (e) PGM P5 estrito: dimensões divergentes, maxval != 255 e bytes excedentes devem falhar fechado.
+    let bad_pgm_cases: &[(&str, &[u8])] = &[
+        (
+            "pgm-dimensoes-divergentes",
+            b"P5\n4 1\n255\n\x10\x20\x30\x40",
+        ),
+        ("pgm-maxval-divergente", b"P5\n2 2\n65535\n\x10\x20\x30\x40"),
+        (
+            "pgm-bytes-excedentes",
+            b"P5\n2 2\n255\n\x10\x20\x30\x40\x50\x60",
+        ),
+        ("pgm-payload-truncado", b"P5\n2 2\n255\n\x10\x20\x30"),
+    ];
+    for (name, bytes) in bad_pgm_cases {
+        let fname = format!("{name}.pgm");
+        std::fs::write(dataset_dir.join(&fname), bytes).expect("gravar PGM P5 inválido");
+        write_manifest(&fname, "right.pgm", valid_cal_json);
+        CalibratedStereoDatasetReader::from_directory(&dataset_dir).expect_err(&format!(
+            "caso {name} deve falhar fechado no parser PGM P5 estrito"
+        ));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
 }

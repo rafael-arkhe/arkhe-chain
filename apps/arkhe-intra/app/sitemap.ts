@@ -14,6 +14,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
     { url: `${BASE_URL}/verificar`, changeFrequency: 'weekly', priority: 0.9 },
     { url: `${BASE_URL}/verificar/e02`, changeFrequency: 'weekly', priority: 0.7 },
     { url: `${BASE_URL}/verificar/solana-swap`, changeFrequency: 'weekly', priority: 0.7 },
+    { url: `${BASE_URL}/usf`, changeFrequency: 'weekly', priority: 0.8 },
     { url: `${BASE_URL}/login`, changeFrequency: 'monthly', priority: 0.5 },
   ];
 }
