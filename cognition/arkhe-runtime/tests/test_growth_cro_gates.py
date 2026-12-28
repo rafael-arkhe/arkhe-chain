@@ -30,6 +30,8 @@ from arkhe_runtime.growth_cro_gates import (
     GtmMotion,
     GtmMotionDeclaration,
     MvpKillCriteriaSpec,
+    OrganicFunnelSeoSpec,
+    OrganicSeoGateStatus,
     PmfDiscoveryGate,
     PmfGateEvidence,
     PmfGateStatus,
@@ -38,6 +40,7 @@ from arkhe_runtime.growth_cro_gates import (
     VersionedInstrumentationSpec,
     compute_fixed_horizon_sample_size,
     compute_z_scores_from_alpha_power,
+    evaluate_organic_funnel_seo_gate,
     get_revenue_gate_descriptor,
     validate_discovery_icp,
     validate_gtm_motion_declaration,
@@ -585,3 +588,165 @@ def test_growth_gates_canonical_single_source() -> None:
             pii_scrubbed=True,
         ),
     )
+
+
+def test_organic_funnel_seo_gate_fail_closed() -> None:
+    """SEO-G1: bloqueia CSR puro, link quebrado, noindex acidental e sitemap ausente no GSC/Bing."""
+    healthy = OrganicFunnelSeoSpec(
+        route="/faturamento",
+        ssr_html_present=True,
+        has_og_and_x_cards=True,
+        has_json_ld=True,
+        broken_link_count=0,
+        accidental_noindex=False,
+        gsc_sitemap_submitted=True,
+        bing_sitemap_submitted=True,
+    )
+    ok_verdict = evaluate_organic_funnel_seo_gate(healthy)
+    assert ok_verdict.passed is True
+    assert ok_verdict.status is OrganicSeoGateStatus.APPROVED_ORGANIC_SEO_GATE
+    assert ok_verdict.route == "/faturamento"
+    assert ok_verdict.violated_invariants == ()
+
+    # 1. CSR puro sem HTML pré-renderizado falha fechado
+    pure_csr = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            route="/arkhe-chain/",
+            ssr_html_present=False,
+            has_og_and_x_cards=True,
+            has_json_ld=True,
+            broken_link_count=0,
+            accidental_noindex=False,
+            gsc_sitemap_submitted=True,
+            bing_sitemap_submitted=True,
+        )
+    )
+    assert pure_csr.passed is False
+    assert pure_csr.status is OrganicSeoGateStatus.REJECTED_PURE_CSR_WITHOUT_SSR
+    assert "SEO-SSR" in pure_csr.violated_invariants
+
+    # 2. Link quebrado falha fechado
+    broken_links = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            route="/registro",
+            ssr_html_present=True,
+            has_og_and_x_cards=True,
+            has_json_ld=True,
+            broken_link_count=2,
+            accidental_noindex=False,
+            gsc_sitemap_submitted=True,
+            bing_sitemap_submitted=True,
+        )
+    )
+    assert broken_links.passed is False
+    assert broken_links.status is OrganicSeoGateStatus.REJECTED_BROKEN_LINKS
+    assert "SEO-LINKS" in broken_links.violated_invariants
+
+    # 3. noindex acidental falha fechado
+    noindex = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            route="/faturamento",
+            ssr_html_present=True,
+            has_og_and_x_cards=True,
+            has_json_ld=True,
+            broken_link_count=0,
+            accidental_noindex=True,
+            gsc_sitemap_submitted=True,
+            bing_sitemap_submitted=True,
+        )
+    )
+    assert noindex.passed is False
+    assert noindex.status is OrganicSeoGateStatus.REJECTED_ACCIDENTAL_NOINDEX
+    assert "SEO-INDEX" in noindex.violated_invariants
+
+    # 4. Sitemap não submetido no GSC ou no Bing falha fechado
+    missing_gsc = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            route="/arkhe-chain/",
+            ssr_html_present=True,
+            has_og_and_x_cards=True,
+            has_json_ld=True,
+            broken_link_count=0,
+            accidental_noindex=False,
+            gsc_sitemap_submitted=False,
+            bing_sitemap_submitted=True,
+        )
+    )
+    assert missing_gsc.passed is False
+    assert missing_gsc.status is OrganicSeoGateStatus.REJECTED_SITEMAP_NOT_SUBMITTED
+    assert "Google Search Console" in missing_gsc.reason
+
+    missing_bing = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            route="/arkhe-chain/",
+            ssr_html_present=True,
+            has_og_and_x_cards=True,
+            has_json_ld=True,
+            broken_link_count=0,
+            accidental_noindex=False,
+            gsc_sitemap_submitted=True,
+            bing_sitemap_submitted=False,
+        )
+    )
+    assert missing_bing.passed is False
+    assert missing_bing.status is OrganicSeoGateStatus.REJECTED_SITEMAP_NOT_SUBMITTED
+    assert "Bing Webmaster Tools" in missing_bing.reason
+
+    # 5. Ausência de OG/X Cards ou JSON-LD falha fechado
+    missing_social = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            route="/faturamento",
+            ssr_html_present=True,
+            has_og_and_x_cards=False,
+            has_json_ld=True,
+            broken_link_count=0,
+            accidental_noindex=False,
+            gsc_sitemap_submitted=True,
+            bing_sitemap_submitted=True,
+        )
+    )
+    assert missing_social.passed is False
+    assert missing_social.status is OrganicSeoGateStatus.REJECTED_MISSING_SOCIAL_META
+
+    missing_jsonld = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            route="/faturamento",
+            ssr_html_present=True,
+            has_og_and_x_cards=True,
+            has_json_ld=False,
+            broken_link_count=0,
+            accidental_noindex=False,
+            gsc_sitemap_submitted=True,
+            bing_sitemap_submitted=True,
+        )
+    )
+    assert missing_jsonld.passed is False
+    assert missing_jsonld.status is OrganicSeoGateStatus.REJECTED_MISSING_JSON_LD
+
+    # 6. Rota vazia ou tipos inválidos falham fechado
+    empty_route = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            route="   ",
+            ssr_html_present=True,
+            has_og_and_x_cards=True,
+            has_json_ld=True,
+            broken_link_count=0,
+            accidental_noindex=False,
+            gsc_sitemap_submitted=True,
+            bing_sitemap_submitted=True,
+        )
+    )
+    assert empty_route.passed is False
+    assert empty_route.status is OrganicSeoGateStatus.REJECTED_INVALID_SPEC
+
+    with pytest.raises(GrowthCroGateError):
+        OrganicFunnelSeoSpec(
+            route="/faturamento",
+            ssr_html_present=True,
+            has_og_and_x_cards=True,
+            has_json_ld=True,
+            broken_link_count=-1,
+            accidental_noindex=False,
+            gsc_sitemap_submitted=True,
+            bing_sitemap_submitted=True,
+        )

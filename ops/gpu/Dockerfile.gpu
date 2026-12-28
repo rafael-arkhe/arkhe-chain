@@ -46,5 +46,7 @@ WORKDIR /workspace
 
 USER arkhe
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD python3 -c "import pathlib, sys; sys.exit(0 if pathlib.Path('ops/gpu/run_gpu_validation.py').is_file() else 1)"
+
 ENTRYPOINT ["python3", "ops/gpu/run_gpu_validation.py"]
 CMD ["--mode", "probe", "--output-dir", "/output"]

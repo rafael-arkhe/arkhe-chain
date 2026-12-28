@@ -58,6 +58,13 @@ from arkhe_runtime.model_artifact_manifest import (
     FORBIDDEN_PLACEHOLDER_TOKENS,
     REASON_FORBIDDEN_PLACEHOLDER_VALUE,
 )
+from arkhe_runtime.training_dynamics_contract import (
+    REASON_DISTRIBUTED_GRAD_ACCUM_MISMATCH,
+    REASON_INVALID_TRAINING_DYNAMICS_SPEC,
+    TrainingDynamicsContractError,
+    TrainingDynamicsSpec,
+    validate_training_dynamics,
+)
 
 PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION = "arkhe.f1.pretraining-arch-contract.v1"
 
@@ -1053,6 +1060,7 @@ class PretrainingArchitectureOptimizerContract:
     numeric_precision: NumericPrecisionSpec
     schema_version: str = PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION
     distributed_training: DistributedTrainingSpec | None = None
+    training_dynamics: TrainingDynamicsSpec | None = None
 
     def validate(
         self,
@@ -1079,6 +1087,8 @@ class PretrainingArchitectureOptimizerContract:
         }
         if self.distributed_training is not None:
             canonical["distributed_training"] = self.distributed_training.to_canonical_dict()
+        if self.training_dynamics is not None:
+            canonical["training_dynamics"] = self.training_dynamics.to_canonical_dict()
         return canonical
 
     def contract_digest(self) -> str:
@@ -1603,6 +1613,13 @@ def validate_arch_optimizer_contract(
             "distributed_training deve ser uma instância válida de DistributedTrainingSpec.",
             reason=REASON_DIST_INVALID_SPEC,
         )
+    if contract.training_dynamics is not None and not isinstance(
+        contract.training_dynamics, TrainingDynamicsSpec
+    ):
+        raise PretrainingArchContractError(
+            "training_dynamics deve ser uma instância válida de TrainingDynamicsSpec.",
+            reason=REASON_INVALID_TRAINING_DYNAMICS_SPEC,
+        )
 
     _validate_scale_tier_and_architecture(
         contract.architecture,
@@ -1617,6 +1634,27 @@ def validate_arch_optimizer_contract(
             contract.numeric_precision,
             contract.distributed_training,
         )
+    if contract.training_dynamics is not None:
+        try:
+            validate_training_dynamics(contract.training_dynamics)
+        except TrainingDynamicsContractError as exc:
+            raise PretrainingArchContractError(
+                str(exc),
+                reason=exc.reason,
+                invariant=exc.invariant,
+            ) from exc
+        if (
+            contract.distributed_training is not None
+            and contract.training_dynamics.gradient_accumulation_steps
+            != contract.distributed_training.gradient_accumulation_steps
+        ):
+            raise PretrainingArchContractError(
+                "Divergência fail-closed entre training_dynamics.gradient_accumulation_steps "
+                f"({contract.training_dynamics.gradient_accumulation_steps}) e "
+                "distributed_training.gradient_accumulation_steps "
+                f"({contract.distributed_training.gradient_accumulation_steps}).",
+                reason=REASON_DISTRIBUTED_GRAD_ACCUM_MISMATCH,
+            )
 
     if require_measured_mup_evidence:
         mup = contract.mup_coordinate_check
@@ -1730,6 +1768,8 @@ __all__ = [
     "PretrainingArchitectureOptimizerContract",
     "ScaleTier",
     "ShardingStrategy",
+    "TrainingDynamicsContractError",
+    "TrainingDynamicsSpec",
     "compute_arch_g1_digest",
     "compute_pipeline_bubble_ratio",
     "derive_rank_seed",

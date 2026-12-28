@@ -44,6 +44,8 @@ pub const IPC_REQ_BYTES: usize = 16;
 pub const IPC_RESP_HEADER_BYTES: usize = 24;
 /// Tamanho fixo de cada obstáculo serializado em binário (`u32 + 5 * f32`).
 pub const IPC_OBSTACLE_BYTES: usize = 24;
+/// Limite máximo explícito de bytes para mensagens de erro UTF-8 no protocolo binário `ARKR`.
+pub const MAX_IPC_ERROR_BYTES: usize = 4096;
 /// Timeout padrão determinístico de leitura IPC do worker GPU (ms).
 pub const DEFAULT_IPC_TIMEOUT_MS: u64 = 100;
 /// Tamanho fixo do bloco de streaming para cálculo de SHA-256 em `O(1)` espaço (64 KiB).
@@ -309,6 +311,25 @@ pub struct Obstacle {
     pub width_m: f32,
     /// Altura estimada do obstáculo (metros).
     pub height_m: f32,
+}
+
+impl Obstacle {
+    /// Valida em `O(1)` os invariantes numéricos e físicos do obstáculo em modo fail-closed.
+    ///
+    /// Rejeita `NaN`, `±∞`, confiança fora de `[0.0, 1.0]`, distância não positiva (`<= 0.0`)
+    /// e dimensões negativas (`width_m < 0.0` ou `height_m < 0.0`).
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.confidence.is_finite()
+            && (0.0..=1.0).contains(&self.confidence)
+            && self.distance_m.is_finite()
+            && self.distance_m > 0.0
+            && self.bearing_rad.is_finite()
+            && self.width_m.is_finite()
+            && self.width_m >= 0.0
+            && self.height_m.is_finite()
+            && self.height_m >= 0.0
+    }
 }
 
 /// Quadro estéreo capturado com timestamp atribuído imediatamente na aquisição (`PC-2`).
@@ -1559,11 +1580,28 @@ impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
                 let count_or_len =
                     u32::from_le_bytes(resp_hdr[12..16].try_into().expect("4 bytes"));
 
+                if hw_accel > 1 {
+                    return Err(VisionBackendError::InferenceFailed(format!(
+                        "campo hw_accel inválido na resposta binária ARKR: {hw_accel} (esperado 0 ou 1)"
+                    )));
+                }
+
                 let payload_len = if status == 0 {
-                    let count = (count_or_len as usize).min(MAX_OBSTACLES);
+                    let count = count_or_len as usize;
+                    if count > MAX_OBSTACLES {
+                        return Err(VisionBackendError::InferenceFailed(format!(
+                            "contagem de obstáculos ARKR ({count}) excede o limite máximo ({MAX_OBSTACLES})"
+                        )));
+                    }
                     count * IPC_OBSTACLE_BYTES
                 } else {
-                    (count_or_len as usize).min(4096)
+                    let err_len = count_or_len as usize;
+                    if err_len > MAX_IPC_ERROR_BYTES {
+                        return Err(VisionBackendError::InferenceFailed(format!(
+                            "tamanho de erro ARKR ({err_len} bytes) excede o limite máximo ({MAX_IPC_ERROR_BYTES} bytes)"
+                        )));
+                    }
+                    err_len
                 };
                 let mut body = vec![0u8; payload_len];
                 if payload_len > 0 {
@@ -1600,7 +1638,7 @@ impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
                 return Err(VisionBackendError::InferenceFailed(msg));
             }
 
-            let count = (count_or_len as usize).min(MAX_OBSTACLES);
+            let count = count_or_len as usize;
             let mut obstacles = Vec::with_capacity(count);
             for chunk in body.as_chunks::<IPC_OBSTACLE_BYTES>().0 {
                 let class_id = u32::from_le_bytes(chunk[0..4].try_into().expect("4 bytes"));
@@ -1862,7 +1900,7 @@ impl VisionPipeline {
         let mut count = 0usize;
         let mut nearest = f64::INFINITY;
         for obs in output.obstacles.into_iter().take(MAX_OBSTACLES) {
-            if obs.confidence < self.confidence_threshold || !obs.distance_m.is_finite() {
+            if !obs.is_valid() || obs.confidence < self.confidence_threshold {
                 continue;
             }
             if f64::from(obs.distance_m) < nearest {

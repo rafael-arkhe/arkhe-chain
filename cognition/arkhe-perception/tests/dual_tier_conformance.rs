@@ -4272,3 +4272,365 @@ fn calibrated_stereo_dataset_reader_rejeita_path_traversal_symlink_e_leitura_ili
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn arkr_protocolo_rejeita_count_or_len_acima_do_limite_e_recicla_worker() {
+    use arkhe_perception::{
+        StereoFrame, TensorRtYoloV8Config, TensorRtYoloV8GpuStereoBackend, VisionBackend,
+        VisionBackendError, MAX_IPC_ERROR_BYTES, MAX_OBSTACLES,
+    };
+
+    let pid = std::process::id();
+    let root = PathBuf::from(format!("/tmp/arkhe-perception-arkr-strict-{pid}"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("criar diretório temporário de teste ARKR");
+
+    let fake_engine = root.join("yolov8n_arkr_strict.engine");
+    let fake_engine_bytes = b"trt-engine-arkr-strict";
+    std::fs::write(&fake_engine, fake_engine_bytes).expect("gravar engine de teste");
+    let fake_engine_sha256 = arkhe_perception::sha256_hex(fake_engine_bytes);
+
+    let make_frame = |frame_id: u64| {
+        let clock = MonotonicClock::new();
+        let mut cam = StereoCameraCaptureAdapter::new(32, 24, 0.12, 320.0);
+        let mut frame: StereoFrame = cam
+            .capture_synthetic(&clock, CameraFaultMode::Nominal)
+            .expect("captura estéreo sintética");
+        frame.frame_id = frame_id;
+        frame
+    };
+
+    // Caso 1: status == 0 com count_or_len == MAX_OBSTACLES + 1 -> rejeita e recicla worker.
+    // Caso 2: status == 1 com count_or_len == MAX_IPC_ERROR_BYTES + 1 -> rejeita e recicla worker.
+    // Caso 3: hw_accel == 2 (fora de {0, 1}) -> rejeita e recicla worker.
+    let scenarios: &[(&str, &str)] = &[
+        (
+            "overflow_obstacles",
+            r#"
+        if attempt == 1:
+            n = MAX_OBSTACLES + 1
+            try:
+                stdout.write(RESP_HDR_FMT.pack(b"ARKR", 0, 1, n, 1_000_000))
+                for _ in range(n):
+                    stdout.write(OBS_FMT.pack(1, 0.90, 2.0, 0.0, 0.5, 1.5))
+                stdout.flush()
+            except (BrokenPipeError, OSError):
+                break
+        else:
+            stdout.write(RESP_HDR_FMT.pack(b"ARKR", 0, 1, 1, 1_200_000))
+            stdout.write(OBS_FMT.pack(7, 0.88, 3.25, -0.1, 0.55, 1.65))
+            stdout.flush()
+"#,
+        ),
+        (
+            "overflow_error_len",
+            r#"
+        if attempt == 1:
+            n = MAX_IPC_ERROR_BYTES + 1
+            try:
+                stdout.write(RESP_HDR_FMT.pack(b"ARKR", 1, 0, n, 500_000))
+                stdout.write(b"E" * n)
+                stdout.flush()
+            except (BrokenPipeError, OSError):
+                break
+        else:
+            stdout.write(RESP_HDR_FMT.pack(b"ARKR", 0, 1, 1, 1_200_000))
+            stdout.write(OBS_FMT.pack(7, 0.88, 3.25, -0.1, 0.55, 1.65))
+            stdout.flush()
+"#,
+        ),
+        (
+            "invalid_hw_accel",
+            r#"
+        if attempt == 1:
+            try:
+                stdout.write(RESP_HDR_FMT.pack(b"ARKR", 0, 2, 0, 500_000))
+                stdout.flush()
+            except (BrokenPipeError, OSError):
+                break
+        else:
+            stdout.write(RESP_HDR_FMT.pack(b"ARKR", 0, 1, 1, 1_200_000))
+            stdout.write(OBS_FMT.pack(7, 0.88, 3.25, -0.1, 0.55, 1.65))
+            stdout.flush()
+"#,
+        ),
+    ];
+
+    for (name, branch_body) in scenarios {
+        let scenario_dir = root.join(name);
+        std::fs::create_dir_all(&scenario_dir).expect("criar diretório de cenário");
+        let attempt_file = scenario_dir.join("attempt.txt");
+        let pids_file = scenario_dir.join("pids.txt");
+        let worker_script = scenario_dir.join("mock_worker.py");
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import argparse, mmap, os, struct, sys
+
+REQ_FMT = struct.Struct("<4sIQ")
+RESP_HDR_FMT = struct.Struct("<4sIIIQ")
+OBS_FMT = struct.Struct("<Ifffff")
+MAX_OBSTACLES = {MAX_OBSTACLES}
+MAX_IPC_ERROR_BYTES = {MAX_IPC_ERROR_BYTES}
+ATTEMPT_FILE = {attempt_path:?}
+PIDS_FILE = {pids_path:?}
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--engine", required=True)
+parser.add_argument("--shm-name", required=True)
+parser.add_argument("--shm-size", type=int, required=True)
+parser.add_argument("--slot-stride", type=int, required=True)
+parser.add_argument("--slot-count", type=int, default=2)
+parser.add_argument("--confidence-threshold", type=float, default=0.45)
+parser.add_argument("--max-disparity", type=int, default=64)
+args, _ = parser.parse_known_args()
+
+with open(PIDS_FILE, "a", encoding="utf-8") as fp:
+    fp.write(f"{{os.getpid()}}\n")
+
+shm_path = os.path.join("/dev/shm", args.shm_name.lstrip("/"))
+fd = os.open(shm_path, os.O_RDONLY)
+mm = mmap.mmap(fd, args.shm_size, mmap.MAP_SHARED, mmap.PROT_READ)
+os.close(fd)
+
+try:
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+    stdout.write(b"ARK0")
+    stdout.flush()
+    while True:
+        req = stdin.read(REQ_FMT.size)
+        if not req or len(req) < REQ_FMT.size:
+            break
+        magic, _slot_idx, _frame_id = REQ_FMT.unpack(req)
+        assert magic == b"ARKQ"
+        attempt = 0
+        if os.path.exists(ATTEMPT_FILE):
+            with open(ATTEMPT_FILE, "r", encoding="utf-8") as fp:
+                attempt = int(fp.read().strip() or "0")
+        attempt += 1
+        with open(ATTEMPT_FILE, "w", encoding="utf-8") as fp:
+            fp.write(str(attempt))
+{branch_body}
+finally:
+    mm.close()
+"#,
+            attempt_path = attempt_file.to_string_lossy(),
+            pids_path = pids_file.to_string_lossy(),
+        );
+        std::fs::write(&worker_script, script).expect("gravar script mock ARKR");
+
+        let cfg = TensorRtYoloV8Config {
+            engine_path: fake_engine.clone(),
+            expected_engine_sha256: Some(fake_engine_sha256.clone()),
+            worker_command: worker_script,
+            confidence_threshold: 0.45,
+            max_disparity_px: 16,
+            gpu_device_id: 0,
+            ipc_timeout_ms: 500,
+            ..TensorRtYoloV8Config::default()
+        };
+        let backend = TensorRtYoloV8GpuStereoBackend::new(cfg)
+            .expect("inicializar backend TensorRT para cenário ARKR");
+
+        // Primeira chamada deve falhar fechado e reciclar o handle do worker (*guard = None).
+        let first_err = match backend.infer(&make_frame(1)) {
+            Err(err) => err,
+            Ok(out) => {
+                panic!("cenário {name} deve falhar fechado na 1ª chamada, mas retornou Ok({out:?})")
+            }
+        };
+        assert!(
+            matches!(first_err, VisionBackendError::InferenceFailed(_)),
+            "cenário {name} deve retornar InferenceFailed, obteve: {first_err:?}"
+        );
+
+        // Segunda chamada deve iniciar um novo processo worker limpo e concluir sem dessincronização.
+        let second_ok = backend
+            .infer(&make_frame(2))
+            .unwrap_or_else(|err| panic!("cenário {name} deve recuperar na 2ª chamada: {err:?}"));
+        assert!(second_ok.hardware_accelerated);
+        assert_eq!(second_ok.obstacles.len(), 1);
+        assert_eq!(second_ok.obstacles[0].class_id, 7);
+        assert!((second_ok.obstacles[0].distance_m - 3.25).abs() < 1e-5);
+
+        let pids_raw = std::fs::read_to_string(&pids_file).expect("ler log de PIDs do worker");
+        let pids: Vec<&str> = pids_raw.lines().collect();
+        assert_eq!(
+            pids.len(),
+            2,
+            "cenário {name} deve reciclar o worker e iniciar novo processo (pids={pids:?})"
+        );
+        assert_ne!(
+            pids[0], pids[1],
+            "cenário {name} deve ter PID distinto após reciclagem do worker"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn vision_pipeline_descarta_obstaculos_invalidos_nan_e_nao_positivos_fail_closed() {
+    use arkhe_perception::{
+        Obstacle, StereoFrame, VerificationMode, VisionBackend, VisionBackendError,
+        VisionInferenceOutput,
+    };
+
+    struct FixedObstaclesBackend {
+        obstacles: Vec<Obstacle>,
+    }
+
+    impl VisionBackend for FixedObstaclesBackend {
+        fn backend_name(&self) -> &'static str {
+            "fixed-obstacles-test"
+        }
+
+        fn is_hardware_accelerated(&self) -> bool {
+            false
+        }
+
+        fn verification_mode(&self) -> VerificationMode {
+            VerificationMode::SyntheticStub
+        }
+
+        fn infer(&self, _frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError> {
+            Ok(VisionInferenceOutput {
+                obstacles: self.obstacles.clone(),
+                hardware_accelerated: false,
+            })
+        }
+    }
+
+    let invalid_obstacles = vec![
+        Obstacle {
+            class_id: 1,
+            confidence: f32::NAN,
+            distance_m: 2.0,
+            bearing_rad: 0.0,
+            width_m: 0.5,
+            height_m: 1.5,
+        },
+        Obstacle {
+            class_id: 2,
+            confidence: -0.1,
+            distance_m: 2.0,
+            bearing_rad: 0.0,
+            width_m: 0.5,
+            height_m: 1.5,
+        },
+        Obstacle {
+            class_id: 3,
+            confidence: 1.5,
+            distance_m: 2.0,
+            bearing_rad: 0.0,
+            width_m: 0.5,
+            height_m: 1.5,
+        },
+        Obstacle {
+            class_id: 4,
+            confidence: 0.9,
+            distance_m: 0.0,
+            bearing_rad: 0.0,
+            width_m: 0.5,
+            height_m: 1.5,
+        },
+        Obstacle {
+            class_id: 5,
+            confidence: 0.9,
+            distance_m: -1.5,
+            bearing_rad: 0.0,
+            width_m: 0.5,
+            height_m: 1.5,
+        },
+        Obstacle {
+            class_id: 6,
+            confidence: 0.9,
+            distance_m: f32::INFINITY,
+            bearing_rad: 0.0,
+            width_m: 0.5,
+            height_m: 1.5,
+        },
+        Obstacle {
+            class_id: 7,
+            confidence: 0.9,
+            distance_m: 2.0,
+            bearing_rad: f32::NAN,
+            width_m: 0.5,
+            height_m: 1.5,
+        },
+        Obstacle {
+            class_id: 8,
+            confidence: 0.9,
+            distance_m: 2.0,
+            bearing_rad: 0.0,
+            width_m: f32::INFINITY,
+            height_m: 1.5,
+        },
+        Obstacle {
+            class_id: 9,
+            confidence: 0.9,
+            distance_m: 2.0,
+            bearing_rad: 0.0,
+            width_m: 0.5,
+            height_m: -0.1,
+        },
+    ];
+
+    for obs in &invalid_obstacles {
+        assert!(
+            !obs.is_valid(),
+            "obstáculo inválido class_id={} não pode ser aceito por Obstacle::is_valid",
+            obs.class_id
+        );
+    }
+
+    let valid_obstacle = Obstacle {
+        class_id: 42,
+        confidence: 0.92,
+        distance_m: 2.75,
+        bearing_rad: -0.15,
+        width_m: 0.6,
+        height_m: 1.7,
+    };
+    assert!(valid_obstacle.is_valid());
+
+    let clock = MonotonicClock::new();
+    let mut cam = StereoCameraCaptureAdapter::new(32, 24, 0.12, 320.0);
+    let frame = cam
+        .capture_synthetic(&clock, CameraFaultMode::Nominal)
+        .expect("captura estéreo nominal");
+
+    // Somente obstáculos inválidos -> todos descartados, obstacle_count == 0 e distância == +inf.
+    let pipeline_only_invalid = VisionPipeline::with_backend(
+        Box::new(FixedObstaclesBackend {
+            obstacles: invalid_obstacles.clone(),
+        }),
+        0.45,
+        16,
+    );
+    let snap_empty = pipeline_only_invalid
+        .process_frame_checked(&frame, &clock)
+        .expect("pipeline deve processar quadro descartando obstáculos inválidos");
+    assert_eq!(snap_empty.obstacle_count, 0);
+    assert!(snap_empty.nearest_obstacle_distance_m.is_infinite());
+    assert!(snap_empty.nearest_obstacle_distance_m.is_sign_positive());
+
+    // Coexistência de obstáculos inválidos e um válido -> apenas o válido sobrevive.
+    let mut mixed = invalid_obstacles;
+    mixed.push(valid_obstacle);
+    let pipeline_mixed = VisionPipeline::with_backend(
+        Box::new(FixedObstaclesBackend { obstacles: mixed }),
+        0.45,
+        16,
+    );
+    let snap_mixed = pipeline_mixed
+        .process_frame_checked(&frame, &clock)
+        .expect("pipeline deve preservar obstáculo válido entre inválidos");
+    assert_eq!(snap_mixed.obstacle_count, 1);
+    assert_eq!(
+        snap_mixed.nearest_obstacle_distance_m,
+        f64::from(valid_obstacle.distance_m)
+    );
+    assert_eq!(snap_mixed.obstacles[0], valid_obstacle);
+}

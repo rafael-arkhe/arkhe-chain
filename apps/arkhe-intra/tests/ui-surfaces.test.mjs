@@ -6816,6 +6816,38 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     assert.ok(agiStudioSrc.includes(token), `components/usf-agi-studio.tsx deve conter "${token}"`);
   }
 
+  // 7. Paridade cirúrgica com app/usf/page.tsx: tipos discriminados, triggerBlobDownload fail-closed e onCopyError obrigatório
+  assert.match(
+    agiStudioSrc,
+    /export\s+type\s+AgiExportFeedback\s*=/,
+    'components/usf-agi-studio.tsx deve declarar o tipo discriminado AgiExportFeedback',
+  );
+  assert.match(
+    agiStudioSrc,
+    /export\s+type\s+CopyFeedbackState\s*=/,
+    'components/usf-agi-studio.tsx deve declarar o tipo discriminado CopyFeedbackState',
+  );
+  assert.match(
+    agiStudioSrc,
+    /function\s+handleExportAgiJcs\s*\(\)\s*\{[\s\S]*?const\s+downloaded\s*=\s*triggerBlobDownload\([\s\S]*?if\s*\(\s*!downloaded\s*\)\s*\{[\s\S]*?setAgiExportFeedback\(\s*\{\s*kind:\s*'err'[\s\S]*?setLiveMessage\([\s\S]*?return;/,
+    'handleExportAgiJcs deve verificar o retorno booleano de triggerBlobDownload e emitir erro explícito em pt-BR sem anunciar sucesso quando false',
+  );
+  assert.ok(
+    agiStudioSrc.includes('role="alert"'),
+    'components/usf-agi-studio.tsx deve renderizar alerta visível com role="alert" para falhas de exportação e área de transferência',
+  );
+  const copyButtonBlocks = agiStudioSrc.match(/<CopyButton\b[\s\S]*?\/>/g) ?? [];
+  assert.ok(
+    copyButtonBlocks.length >= 2,
+    'components/usf-agi-studio.tsx deve renderizar os dois <CopyButton> no Inspetor de Evidência',
+  );
+  for (const [idx, block] of copyButtonBlocks.entries()) {
+    assert.ok(
+      block.includes('onCopyError='),
+      `CopyButton #${idx + 1} em components/usf-agi-studio.tsx não pode omitir onCopyError`,
+    );
+  }
+
   const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
   assert.ok(usfPageSrc.includes('UsfAgiStudio'), 'app/usf/page.tsx deve montar UsfAgiStudio');
 });
@@ -6899,6 +6931,33 @@ test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos 
     /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
     'app/usf/page.tsx deve renderizar evidence_digest com <Digest value={gate.evidence_digest} compact />',
   );
+
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  assert.match(
+    agiStudioSrc,
+    /import\s*\{[\s\S]*?\bDigest\b[\s\S]*?\}\s*from\s*'@\/components\/ui'/,
+    'components/usf-agi-studio.tsx deve importar Digest de @/components/ui',
+  );
+  assert.equal(
+    /evidence_digest\.slice\([^)]*\)\s*\}\.\.\./.test(agiStudioSrc),
+    false,
+    'components/usf-agi-studio.tsx não pode truncar evidence_digest com .slice(...) seguido de reticências literais',
+  );
+  assert.equal(
+    /agievm_replay_digest\.slice\([^)]*\)\s*\}\.\.\./.test(agiStudioSrc),
+    false,
+    'components/usf-agi-studio.tsx não pode truncar agievm_replay_digest com .slice(...) seguido de reticências literais',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
+    'components/usf-agi-studio.tsx deve renderizar evidence_digest com <Digest value={gate.evidence_digest} compact />',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{m\.agievm_replay_digest\}\s+compact\s*\/>/,
+    'components/usf-agi-studio.tsx deve renderizar agievm_replay_digest com <Digest value={m.agievm_replay_digest} compact />',
+  );
 });
 
 test('USF P7 (/usf): 6 sub-abas migradas para @radix-ui/react-tabs e :focus-visible em .usf-tab e .usf-dag-node', () => {
@@ -6970,5 +7029,84 @@ test('USF P7 (/usf): 6 sub-abas migradas para @radix-ui/react-tabs e :focus-visi
     /\.usf-dag-node:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*outline-offset:\s*2px/,
     'apps/arkhe-intra/app/development.css deve definir .usf-dag-node:focus-visible com outline: 3px solid var(--arkhe-focus-ring) e outline-offset: 2px',
   );
+});
+
+test('Contrato SEO: todas as rotas em sitemap.ts têm metadata própria (canonical autorreferente, title <= 60) e index.html publica JSON-LD WebApplication', () => {
+  const sitemapSrc = readFileSync(join(root, 'app/sitemap.ts'), 'utf8');
+  const sitemapRoutes = [...sitemapSrc.matchAll(/\$\{BASE_URL\}(\/[^`'"\s}]*)/g)].map(m => m[1]);
+  assert.ok(sitemapRoutes.length >= 2, 'app/sitemap.ts deve declarar rotas indexáveis');
+
+  function extractRouteMetadataSource(routePath) {
+    const dir = routePath === '/' ? join(root, 'app') : join(root, 'app', routePath.slice(1));
+    const candidates = [join(dir, 'page.tsx'), join(dir, 'layout.tsx')].filter(p => existsSync(p));
+    for (const candidate of candidates) {
+      const src = readFileSync(candidate, 'utf8');
+      if (/export\s+const\s+metadata\b/.test(src)) {
+        return { file: candidate, src };
+      }
+    }
+    return null;
+  }
+
+  for (const routePath of sitemapRoutes) {
+    const meta = extractRouteMetadataSource(routePath);
+    assert.ok(meta, `Rota ${routePath} de sitemap.ts deve exportar metadata própria em page.tsx ou layout.tsx`);
+
+    const canonicalMatch = meta.src.match(/alternates\s*:\s*\{\s*canonical\s*:\s*['"]([^'"]+)['"]/);
+    assert.ok(canonicalMatch, `Rota ${routePath} (${meta.file}) deve declarar alternates.canonical`);
+    const canonical = canonicalMatch[1];
+    assert.equal(
+      canonical,
+      routePath,
+      `Rota ${routePath} (${meta.file}) deve declarar alternates.canonical autorreferente igual a '${routePath}', obtido '${canonical}'`,
+    );
+    if (routePath !== '/') {
+      assert.notEqual(
+        canonical,
+        '/',
+        `Sub-rota ${routePath} (${meta.file}) não pode reutilizar canonical '/'`,
+      );
+    }
+
+    const stringTitleMatch = meta.src.match(/\btitle\s*:\s*['"]([^'"]+)['"]/);
+    const objectTitleMatch = meta.src.match(/\btitle\s*:\s*\{[^}]*\bdefault\s*:\s*['"]([^'"]+)['"]/s);
+    const resolvedTitle = stringTitleMatch?.[1] ?? objectTitleMatch?.[1] ?? '';
+    assert.ok(resolvedTitle.length > 0, `Rota ${routePath} (${meta.file}) deve declarar title não vazio`);
+    assert.ok(
+      resolvedTitle.length <= 60,
+      `Rota ${routePath} (${meta.file}) deve manter title <= 60 chars (atual: ${resolvedTitle.length}: "${resolvedTitle}")`,
+    );
+
+    assert.match(
+      meta.src,
+      /\bdescription\s*:\s*['"][^'"]+['"]/,
+      `Rota ${routePath} (${meta.file}) deve declarar description específica`,
+    );
+  }
+
+  for (const relHtml of ['apps/melodic-lab/src/index.html', 'apps/preflight/src/index.html']) {
+    const html = readFileSync(join(repoRoot, relHtml), 'utf8');
+    const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+    assert.ok(titleMatch, `${relHtml} deve declarar tag <title>`);
+    const titleText = titleMatch[1].trim();
+    assert.ok(
+      titleText.length > 0 && titleText.length < 60,
+      `${relHtml} deve manter <title> com < 60 caracteres (atual: ${titleText.length}: "${titleText}")`,
+    );
+
+    const jsonLdMatch = html.match(
+      /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/i,
+    );
+    assert.ok(jsonLdMatch, `${relHtml} deve publicar bloco estático <script type="application/ld+json">`);
+    const jsonLd = JSON.parse(jsonLdMatch[1].trim());
+    assert.equal(jsonLd['@context'], 'https://schema.org', `${relHtml}: JSON-LD @context deve ser https://schema.org`);
+    assert.equal(jsonLd['@type'], 'WebApplication', `${relHtml}: JSON-LD @type deve ser WebApplication`);
+    assert.ok(typeof jsonLd.name === 'string' && jsonLd.name.length > 0, `${relHtml}: JSON-LD deve declarar name`);
+    assert.ok(typeof jsonLd.url === 'string' && jsonLd.url.startsWith('https://'), `${relHtml}: JSON-LD deve declarar url`);
+    assert.ok(
+      typeof jsonLd.description === 'string' && jsonLd.description.length > 0,
+      `${relHtml}: JSON-LD deve declarar description`,
+    );
+  }
 });
 
