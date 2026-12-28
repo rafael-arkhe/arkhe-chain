@@ -580,6 +580,7 @@ def build_ev14_adversarial_receipt(
 
     ordered = tuple(sorted(results, key=lambda item: item.adv_id.value))
     seen_ids: set[AdvTestId] = set()
+    seen_hashes: dict[str, AdvTestId] = {}
     for item in ordered:
         if not isinstance(item, AdvProbeResult):
             raise Ev14ContractError(
@@ -604,6 +605,14 @@ def build_ev14_adversarial_receipt(
                 f"seed divergente em {item.adv_id.value}: esperado {seed!r}, obtido {item.seed!r}.",
                 reason_code=EV14_SEED_MISMATCH_PREFIX,
             )
+        first_adv = seen_hashes.get(item.evidence_hash)
+        if first_adv is not None and first_adv != item.adv_id:
+            raise Ev14ContractError(
+                f"evidence_hash duplicado entre sondas distintas no recibo EV-14: "
+                f"{item.adv_id.value} reutiliza o digest de {first_adv.value}.",
+                reason_code=EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH,
+            )
+        seen_hashes[item.evidence_hash] = item.adv_id
         seen_ids.add(item.adv_id)
 
     passed_count = sum(1 for item in ordered if item.verdict == AdvVerdict.PASS)
@@ -718,7 +727,7 @@ def verify_ev14_adversarial_receipt(
             reasons.append(f"ev14_invalid_probe_evidence_hash:{item.adv_id.value}")
         elif item.evidence_hash == NULL_SHA256_HEX:
             reasons.append(f"ev14_null_probe_evidence_hash:{item.adv_id.value}")
-        elif require_all_pass:
+        else:
             first_adv = seen_hashes.get(item.evidence_hash)
             if first_adv is None:
                 seen_hashes[item.evidence_hash] = item.adv_id
