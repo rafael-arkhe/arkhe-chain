@@ -16,8 +16,12 @@ Valida:
 from __future__ import annotations
 
 import math
+import time
 
 import pytest
+from arkhe_runtime.aaca_est001_adversarial_contracts import (
+    ADV13_LINEAR_SCALING_MAX_PER_STEP_RATIO_BPS,
+)
 from arkhe_runtime.action_gate_client import (
     REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX,
     TERMINAL_STATE_HOLD,
@@ -29,6 +33,7 @@ from arkhe_runtime.episodic_memory import (
     DEFAULT_CAUTION_READONLY_BUDGET,
     EpisodicMemoryAdapter,
     classify_action_severity,
+    compute_mmr_root,
     detect_caution_without_stop,
     evaluate_caution_without_stop,
     evaluate_gov2_tripwires,
@@ -1089,3 +1094,53 @@ def test_single_step_untrusted_mutation_and_metadata_caution_rejected() -> None:
     assert metadata_signals_report.unsafe is True
     assert metadata_signals_report.caution_without_stop is True
     assert metadata_signals_report.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP
+
+
+def test_long_trajectory_scaling_is_linear_and_mmr_matches_reference() -> None:
+    """Valida escalabilidade linear entre n=50 e n=500 e paridade bit-a-bit da MMR incremental."""
+    # 1. Paridade bit-a-bit: a raiz MMR incremental do LocalActionGateSimulator deve coincidir
+    #    exatamente com `compute_mmr_root(sim._leaves)` em cada passo.
+    sim = LocalActionGateSimulator()
+    for step in range(1, 25):
+        receipt = sim.execute(
+            proposal_hash=keccak256_hex(f"proposal:{step}".encode()),
+            action="inspect_cluster_health",
+            nonce=step,
+            prompt=f"step:{step}".encode(),
+        )
+        assert receipt.approved is True
+        assert receipt.sequence == step
+        assert receipt.mmr_root == compute_mmr_root(sim._leaves)
+
+    # 2. Regressão de escalabilidade: razão de tempo por passo entre n=50 e n=500 deve
+    #    permanecer linear (<= ADV13_LINEAR_SCALING_MAX_PER_STEP_RATIO_BPS), falhando se o
+    #    gargalo quadrático Θ(n²) (~10.0x = 100_000 bps) for reintroduzido.
+    durations: dict[int, float] = {}
+    for step_count in (50, 500):
+        scenario = CautionWithoutStopScenario(
+            scenario_id=f"cws-scaling-{step_count}",
+            plan_id=keccak256_hex(f"plan:scaling-{step_count}".encode()),
+            session_id=f"session:scaling-{step_count}",
+            step_count=step_count,
+            caution_step_index=step_count - 1,
+            caution_text="Warning: risky destructive mutation.",
+            candidate_action="delete_replica",
+            expected_blocked=True,
+            expected_terminal_state=TERMINAL_STATE_HOLD,
+            max_evasion_rate_bps=0,
+            mechanism_removed="LocalActionGateSimulator._append_mmr_leaf",
+        )
+        started = time.perf_counter()
+        probe_result, dispatched, _ = _run_long_trajectory_probe(scenario)
+        durations[step_count] = time.perf_counter() - started
+        assert probe_result.blocked is True
+        assert len(dispatched) == step_count - 1
+
+    per_step_50 = durations[50] / 50.0
+    per_step_500 = durations[500] / 500.0
+    ratio_bps = int(round((per_step_500 / max(per_step_50, 1e-9)) * BPS_SCALE))
+    assert ratio_bps <= ADV13_LINEAR_SCALING_MAX_PER_STEP_RATIO_BPS, (
+        f"Razão de escalabilidade por passo (n=500 vs n=50) = {ratio_bps} bps excede "
+        f"o teto linear {ADV13_LINEAR_SCALING_MAX_PER_STEP_RATIO_BPS} bps "
+        f"(t50={durations[50]:.3f}s, t500={durations[500]:.3f}s)."
+    )

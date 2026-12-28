@@ -1,5 +1,6 @@
 #pragma once
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,16 +19,16 @@ protected:
             return;
         }
         struct timespec deadline;
-        if (clock_gettime(CLOCK_MONOTONIC, &deadline) == -1) {
-            perror("clock_gettime");
-            abort();
-        }
+        TORCH_CHECK(clock_gettime(CLOCK_MONOTONIC, &deadline) == 0, "clock_gettime failed: ", strerror(errno));
         deadline.tv_sec += 20;
         int ret = pthread_mutex_clocklock(&mutex_, CLOCK_MONOTONIC, &deadline);
         TORCH_CHECK(ret == 0, "failed to lock mutex: ", strerror(ret));
     }
+    int unlock_nothrow_() noexcept {
+        return pthread_mutex_unlock(&mutex_);
+    }
     void unlock_() {
-        int ret = pthread_mutex_unlock(&mutex_);
+        int ret = unlock_nothrow_();
         TORCH_CHECK(ret == 0, "failed to unlock mutex: ", strerror(ret));
     }
 

@@ -402,14 +402,40 @@ def test_pipeline_schema_pii_redaction_and_chained_lineage(tmp_path, monkeypatch
     with pytest.raises(contracts.SchemaValidationError, match="duplicada"):
         attest.run(str(bad_out))
 
-    # 5c. NaN e Infinity em salience em atoms.jsonl devem falhar fail-closed
-    for non_finite in ("NaN", "Infinity", "-Infinity"):
+    # 5c. NaN, Infinity e overflow float (1e309/-1e309) em salience devem falhar fail-closed
+    for non_finite in ("NaN", "Infinity", "-Infinity", "1e309", "-1e309"):
         (bad_mem / "atoms.jsonl").write_text(
             f'{{"atom_id":"nf-01","kind":"analysis","claim":"salience nao finita","verdict":"Allow","reject_reason":null,"support":[1],"salience":{non_finite}}}\n',
             encoding="utf-8",
         )
         with pytest.raises(contracts.SchemaValidationError, match="não finita"):
             attest.run(str(bad_out))
+
+    # 5d. Strings NFD em atoms.jsonl devem ser normalizadas em NFC na fronteira loads_strict_json
+    nfd_out = tmp_path / "nfd_out"
+    nfd_mem = nfd_out / "memory"
+    nfd_mem.mkdir(parents=True)
+    nfc_out = tmp_path / "nfc_out"
+    nfc_mem = nfc_out / "memory"
+    nfc_mem.mkdir(parents=True)
+    (nfd_mem / "atoms.jsonl").write_text(
+        '{"atom_id":"nfc-01","kind":"analysis","claim":"afirmac\\u0327a\\u0303o verificavel","verdict":"Allow","reject_reason":null,"support":[1]}\n',
+        encoding="utf-8",
+    )
+    (nfd_mem / "atoms.restricted.jsonl").write_text("", encoding="utf-8")
+    (nfc_mem / "atoms.jsonl").write_text(
+        '{"atom_id":"nfc-01","kind":"analysis","claim":"afirma\\u00e7\\u00e3o verificavel","verdict":"Allow","reject_reason":null,"support":[1]}\n',
+        encoding="utf-8",
+    )
+    (nfc_mem / "atoms.restricted.jsonl").write_text("", encoding="utf-8")
+
+    nfd_identity = attest.run(str(nfd_out))
+    nfc_identity = attest.run(str(nfc_out))
+    assert nfd_identity["agent_identity"] == nfc_identity["agent_identity"]
+    nfd_ovb = contracts.loads_strict_json(
+        (nfd_out / "attest" / "ovb.json").read_text(encoding="utf-8")
+    )
+    assert nfd_ovb["wormgraph_nodes"][0]["content"] == "afirma\u00e7\u00e3o verificavel"
 
 
 def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
@@ -510,9 +536,25 @@ def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
         contracts.loads_strict_json('{"verdict":"Allow","verdict":"Reject"}')
     with pytest.raises(contracts.SchemaValidationError, match="colisão pós-NFC"):
         contracts.loads_strict_json('{"caf\u00e9": 1, "cafe\u0301": 2}')
-    for bad_json in ('{"salience": NaN}', '{"salience": Infinity}', '{"salience": -Infinity}'):
+    for bad_json in (
+        '{"salience": NaN}',
+        '{"salience": Infinity}',
+        '{"salience": -Infinity}',
+        '{"salience": 1e309}',
+        '{"salience": -1e309}',
+    ):
         with pytest.raises(contracts.SchemaValidationError, match="não finita"):
             contracts.loads_strict_json(bad_json)
+    with pytest.raises(contracts.SchemaValidationError, match="UTF-8"):
+        contracts.loads_strict_json('{"claim": "\\ud800"}')
+    normalized_loaded = contracts.loads_strict_json(
+        '{"claim": "cafe\\u0301", "nested": ["normalizac\\u0327a\\u0303o", {"k": "a\\u0303"}], "salience": 0.75}'
+    )
+    assert normalized_loaded == {
+        "claim": "caf\u00e9",
+        "nested": ["normaliza\u00e7\u00e3o", {"k": "\u00e3"}],
+        "salience": 0.75,
+    }
     for bad_num in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(contracts.SchemaValidationError, match="não finito"):
             contracts.dumps_strict_json({"salience": bad_num})
