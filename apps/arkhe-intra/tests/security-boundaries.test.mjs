@@ -605,7 +605,7 @@ test('test_assistant_route_propagates_request_signal_to_ask_ollama_and_releases_
   const credentials = await ensureTestCredentials();
   db().exec('DELETE FROM login_attempts');
   const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
-  const authorSession = login(authorCred.email, authorCred.password);
+  const authorSession = await login(authorCred.email, authorCred.password);
   assert.equal(typeof authorSession?.token, 'string', 'authorSession.token deve ser string obtida via await login()');
   assert.ok(authorSession.token.length > 0, 'authorSession.token deve ser não vazio');
 
