@@ -168,6 +168,11 @@ PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT = "PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT
 PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT = "PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT"
 FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING = "FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING"
 FALCO_PMATCH_GLOB_INVALID = "FALCO_PMATCH_GLOB_INVALID"
+FALCO_REQUIRED_PATH_FIELDS: tuple[str, ...] = (
+    "fs.path.name",
+    "fs.path.source",
+    "fs.path.target",
+)
 
 _INTERPOLATED_LABEL_RE = re.compile(r"\$labels\.([a-zA-Z_][a-zA-Z0-9_]*)")
 _PROMQL_SERIES_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"([^"]*)"')
@@ -1656,19 +1661,22 @@ def _audit_falco_indicator_removal_path_fields(
     expanded = _expand_falco_condition(target_rule["condition"], macros_by_name)
     has_single_path_syscalls = _FALCO_SINGLE_PATH_SYSCALL_RE.search(expanded) is not None
     has_rename_syscalls = _FALCO_RENAME_SYSCALL_RE.search(expanded) is not None
+    uses_modern_fs_path = any(_falco_has_field(expanded, f) for f in FALCO_REQUIRED_PATH_FIELDS)
 
     if has_single_path_syscalls:
         covers_modern = _falco_has_field(expanded, "fs.path.name")
         covers_legacy = _falco_has_field(expanded, "evt.arg.path")
-        if not (covers_modern or covers_legacy):
+        if (uses_modern_fs_path and not covers_modern) or (
+            not uses_modern_fs_path and not covers_legacy
+        ):
             findings.append(
                 Finding(
                     FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING,
                     _rel(falco_path, base),
                     (
                         f"Regra Falco `{target_rule_name}` monitora syscalls path-based "
-                        "(`unlink`/`unlinkat`/`truncate`) sem referenciar `fs.path.name` "
-                        "nem o fallback legado `evt.arg.path`."
+                        "(`unlink`/`unlinkat`/`truncate`) sem cobertura completa de `fs.path.name` "
+                        "ou fallback legado `evt.arg.path`."
                     ),
                 )
             )
@@ -1680,15 +1688,17 @@ def _audit_falco_indicator_removal_path_fields(
         covers_legacy_rename = _falco_has_field(expanded, "evt.arg.oldpath") and _falco_has_field(
             expanded, "evt.arg.newpath"
         )
-        if not (covers_modern_rename or covers_legacy_rename):
+        if (uses_modern_fs_path and not covers_modern_rename) or (
+            not uses_modern_fs_path and not covers_legacy_rename
+        ):
             findings.append(
                 Finding(
                     FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING,
                     _rel(falco_path, base),
                     (
                         f"Regra Falco `{target_rule_name}` monitora syscalls de renomeação "
-                        "(`rename`/`renameat`/`renameat2`) sem referenciar "
-                        "`fs.path.source`/`fs.path.target` nem o fallback legado "
+                        "(`rename`/`renameat`/`renameat2`) sem cobertura completa de "
+                        "`fs.path.source`/`fs.path.target` ou fallback legado "
                         "`evt.arg.oldpath`/`evt.arg.newpath`."
                     ),
                 )
