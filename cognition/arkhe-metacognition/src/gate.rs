@@ -143,6 +143,31 @@ pub struct NonPredatoryCheckResult {
     pub violation: Option<NonPredatoryViolation>,
 }
 
+/// Motivo discreto de bloqueio na checagem de jurisdição constitucional ancorada na Camada 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JurisdictionViolation {
+    /// Código de jurisdição vazio ou composto apenas por espaços em branco.
+    EmptyJurisdiction,
+    /// Código fora do formato ISO-3166-1 alpha-2 em caixa alta (`[A-Z]{2}`).
+    InvalidJurisdictionFormat(String),
+    /// Código ISO-3166-1 alpha-2 válido, mas não autorizado em `statements.jurisdictions`.
+    JurisdictionNotPermittedByConstitution(String),
+}
+
+/// Resultado discreto da verificação de jurisdição constitucional ancorada em
+/// `governance/camada0/CONSTITUTION-v1.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JurisdictionCheckResult {
+    /// Veredito discreto (`Pass`, `Fail` ou `Inconclusive`).
+    pub verdict: PhiCBoundaryVerdict,
+    /// Identificador da política constitucional consultada (`arkhe-constitution`).
+    pub constitution_policy_id: String,
+    /// Digest SHA-256 em hexadecimal do documento `governance/camada0/CONSTITUTION-v1.json`.
+    pub constitution_sha256: String,
+    /// Motivo detalhado quando `verdict` é bloqueante.
+    pub violation: Option<JurisdictionViolation>,
+}
+
 /// Âncora tipada carregada de `governance/camada0/CONSTITUTION-v1.json` para validação
 /// de restrições éticas não-predatórias durante transições de estado.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +207,18 @@ pub trait PhiCBoundaryEvaluator {
 
     /// Combina em modo *fail-closed* a avaliação de `Φ_C` e a checagem não-predatória.
     fn evaluate_transition(&self, check: &ConstitutionalTransitionCheck) -> PhiCBoundaryVerdict;
+}
+
+/// Contrato discreto de verificação de jurisdição constitucional ISO-3166-1 alpha-2
+/// ancorada em `governance/camada0/CONSTITUTION-v1.json`.
+pub trait JurisdictionEvaluator {
+    /// Retorna `true` somente quando `code` é um código ISO-3166-1 alpha-2 em caixa alta
+    /// explicitamente autorizado pela lista constitucional `statements.jurisdictions`.
+    fn allows_jurisdiction(&self, code: &str) -> bool;
+
+    /// Avalia `code` em modo *fail-closed* contra a lista constitucional `statements.jurisdictions`,
+    /// retornando veredito discreto (`Pass` / `Fail`) e o motivo estruturado da violação.
+    fn check_jurisdiction(&self, code: &str) -> JurisdictionCheckResult;
 }
 
 /// Padrões predatórios, coercitivos ou de captura de autoridade bloqueados em modo *fail-closed*.
