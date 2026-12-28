@@ -6482,4 +6482,58 @@ test('USF P7 telemetria viva UsfAcMatrixTelemetryV1: RFC 8785 JCS, TTL fail-clos
   );
 });
 
+test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos jcs_sha256 e evidence_digest sem reticências copiáveis', () => {
+  const uiSrc = readFileSync(join(root, 'components/ui.tsx'), 'utf8');
+  assert.ok(
+    uiSrc.includes('export interface DigestProps'),
+    'components/ui.tsx deve exportar DigestProps com suporte a compact',
+  );
+  assert.match(
+    uiSrc,
+    /export interface DigestProps[\s\S]*?\bcompact\?:\s*boolean;/,
+    'DigestProps deve declarar a prop opcional compact?: boolean',
+  );
+  assert.ok(
+    uiSrc.includes('export function Digest('),
+    'components/ui.tsx deve exportar o componente compartilhado Digest',
+  );
+  assert.ok(
+    uiSrc.includes('digest-compact') && uiSrc.includes('data-compact'),
+    'Digest deve aplicar classe digest-compact e atributo data-compact no modo compacto',
+  );
+
+  const baseCss = readFileSync(join(root, 'app/base.css'), 'utf8');
+  assert.ok(
+    baseCss.includes('.digest-compact') && baseCss.includes('.digest-compact .digest'),
+    'app/base.css deve estilizar .digest-compact para células de tabela estreitas e KPIs',
+  );
+
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.match(
+    usfPageSrc,
+    /import\s*\{[\s\S]*?\bDigest\b[\s\S]*?\}\s*from\s*'@\/components\/ui'/,
+    'app/usf/page.tsx deve importar Digest de @/components/ui',
+  );
+  assert.equal(
+    usfPageSrc.includes('jcs_sha256.slice(0, 22)'),
+    false,
+    'app/usf/page.tsx não pode truncar jcs_sha256 manualmente com .slice(0, 22)',
+  );
+  assert.equal(
+    usfPageSrc.includes('evidence_digest.slice(0, 23)'),
+    false,
+    'app/usf/page.tsx não pode truncar evidence_digest manualmente com .slice(0, 23)',
+  );
+  assert.match(
+    usfPageSrc,
+    /<Digest\s+value=\{verifiedTelemetry\.snapshot\.jcs_sha256\}\s+compact\s*\/>/,
+    'app/usf/page.tsx deve renderizar jcs_sha256 com <Digest value={verifiedTelemetry.snapshot.jcs_sha256} compact />',
+  );
+  assert.match(
+    usfPageSrc,
+    /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
+    'app/usf/page.tsx deve renderizar evidence_digest com <Digest value={gate.evidence_digest} compact />',
+  );
+});
+
 

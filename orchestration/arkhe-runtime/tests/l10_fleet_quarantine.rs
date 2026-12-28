@@ -10,6 +10,7 @@ use arkhe_runtime::{
         derive_quarantine_ledger_path, DurabilityProfile, FederationConfig, FederationCoordinator,
         RegionalHubEndpoint, WalQuarantineLedgerStore, DEFAULT_CASCADE_REVOCATION_SLA_MS,
     },
+    federation_pool::{EwmaHubHealthTracker, HubHealthTracker},
     fleet_quarantine::{
         CredentialIsolationManifest, DefaultCredentialIsolator, DiscreteVerdict,
         FleetQuarantineError, FleetQuarantineRequest, IFleetQuarantine, QuarantineController,
@@ -367,4 +368,113 @@ fn l10_quarantine_persists_committed_seam_s7_across_restart_and_avoids_prefix_co
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_l10_poisoned_credential_isolator_and_hub_health_fail_closed() {
+    use arkhe_runtime::federation_pool::HubHealthConfig;
+    use arkhe_runtime::fleet_quarantine::CredentialIsolator;
+
+    // 1. DefaultCredentialIsolator: sob lock envenenado, consultas de revogação devem falhar fechado (true).
+    let poisoned_isolator = DefaultCredentialIsolator::new();
+    assert!(!poisoned_isolator.is_p2p_revoked("peer-clean"));
+    assert!(!poisoned_isolator.is_mcp_revoked("mcp-clean"));
+    assert!(!poisoned_isolator.is_onchain_revoked("0xclean"));
+
+    poisoned_isolator.poison_locks_for_test();
+    assert!(
+        poisoned_isolator.is_p2p_revoked("peer-clean"),
+        "FAIL_CLOSED: lock envenenado em revoked_p2p deve assumir credencial revogada"
+    );
+    assert!(
+        poisoned_isolator.is_mcp_revoked("mcp-clean"),
+        "FAIL_CLOSED: lock envenenado em revoked_mcp deve assumir credencial revogada"
+    );
+    assert!(
+        poisoned_isolator.is_onchain_revoked("0xclean"),
+        "FAIL_CLOSED: lock envenenado em revoked_onchain deve assumir credencial revogada"
+    );
+    let poisoned_manifest =
+        poisoned_isolator.isolate("inst-poisoned", &sample_credentials("inst-poisoned"));
+    assert!(!poisoned_manifest.p2p_isolated);
+    assert!(!poisoned_manifest.mcp_isolated);
+    assert!(!poisoned_manifest.onchain_isolated);
+
+    // 2. DefaultCredentialIsolator com teto configurável (max_revoked_entries = 2):
+    //    chave nova acima do teto falha fechado (*_isolated = false) sem crescer além do limite.
+    let bounded_isolator = DefaultCredentialIsolator::with_max_revoked_entries(2);
+    let m1 = bounded_isolator.isolate("inst-1", &sample_credentials("inst-1"));
+    assert!(m1.all_isolated());
+    let m2 = bounded_isolator.isolate("inst-2", &sample_credentials("inst-2"));
+    assert!(m2.all_isolated());
+    // Re-isolamento idempotente de chave já revogada continua permitido.
+    let m1_repeat = bounded_isolator.isolate("inst-1", &sample_credentials("inst-1"));
+    assert!(m1_repeat.all_isolated());
+    // 3ª chave nova excede o teto de 2 -> fail-closed em todos os planos.
+    let m3 = bounded_isolator.isolate("inst-3", &sample_credentials("inst-3"));
+    assert!(
+        !m3.p2p_isolated,
+        "FAIL_CLOSED: revoked_p2p atingiu max_revoked_entries e deve retornar p2p_isolated=false"
+    );
+    assert!(
+        !m3.mcp_isolated,
+        "FAIL_CLOSED: revoked_mcp atingiu max_revoked_entries e deve retornar mcp_isolated=false"
+    );
+    assert!(
+        !m3.onchain_isolated,
+        "FAIL_CLOSED: revoked_onchain atingiu max_revoked_entries e deve retornar onchain_isolated=false"
+    );
+    assert!(!bounded_isolator.is_p2p_revoked("12D3KooW-inst-3"));
+    assert!(!bounded_isolator.is_mcp_revoked("mcp-inst-3"));
+    assert!(!bounded_isolator.is_onchain_revoked("0xsigner-inst-3"));
+
+    // 3. EwmaHubHealthTracker: sob lock envenenado, circuit-breaker deve abrir fail-closed.
+    let poisoned_tracker = EwmaHubHealthTracker::default();
+    poisoned_tracker.record_success("hub-a", Duration::from_millis(12));
+    assert!(!poisoned_tracker.is_circuit_open("hub-a"));
+    assert!(!poisoned_tracker.is_circuit_open("hub-unknown"));
+    assert!(!poisoned_tracker.snapshot("hub-a").circuit_open);
+    assert!(!poisoned_tracker.snapshot("hub-unknown").circuit_open);
+
+    poisoned_tracker.poison_lock_for_test();
+    assert!(
+        poisoned_tracker.is_circuit_open("hub-a"),
+        "FAIL_CLOSED: lock envenenado em EwmaHubHealthTracker deve abrir circuit-breaker"
+    );
+    assert!(
+        poisoned_tracker.is_circuit_open("hub-unknown"),
+        "FAIL_CLOSED: hub desconhecido também deve abrir circuit-breaker sob PoisonError"
+    );
+    assert!(
+        poisoned_tracker.snapshot("hub-a").circuit_open,
+        "FAIL_CLOSED: snapshot sob PoisonError deve retornar circuit_open=true"
+    );
+    assert!(
+        poisoned_tracker.snapshot("hub-unknown").circuit_open,
+        "FAIL_CLOSED: snapshot para hub desconhecido sob PoisonError deve retornar circuit_open=true"
+    );
+    assert_eq!(
+        poisoned_tracker.rank_hub_indices(&["hub-a", "hub-b"]),
+        vec![0, 1]
+    );
+
+    // 4. EwmaHubHealthTracker com teto configurável (max_tracked_hubs = 2): evicção FIFO.
+    let bounded_tracker = EwmaHubHealthTracker::new(HubHealthConfig {
+        max_tracked_hubs: 2,
+        ..HubHealthConfig::default()
+    });
+    bounded_tracker.record_success("hub-1", Duration::from_millis(10));
+    bounded_tracker.record_success("hub-2", Duration::from_millis(20));
+    bounded_tracker.record_success("hub-3", Duration::from_millis(30));
+
+    let tracked_ids: Vec<String> = bounded_tracker
+        .all_snapshots()
+        .into_iter()
+        .map(|s| s.hub_id)
+        .collect();
+    assert_eq!(
+        tracked_ids,
+        vec!["hub-2".to_string(), "hub-3".to_string()],
+        "evicção FIFO deve limitar hubs rastreados a max_tracked_hubs=2 removendo hub-1"
+    );
 }

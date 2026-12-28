@@ -14,6 +14,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import { api, resolveGovernanceAccessState } from '@/lib/client';
 import type { User } from '@/lib/types';
 import {
@@ -105,6 +106,7 @@ import {
   ArkheDrawer,
   Badge,
   CopyButton,
+  Digest,
   Empty,
   LiveStatus,
   LoadingCards,
@@ -442,13 +444,17 @@ function UsfUnifiedStudioContent() {
   }
 
   function handleExportXcfJson() {
-    const blob = new Blob([xcfSummaryJson], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'usf-xcf-review-summary.json';
-    link.click();
-    URL.revokeObjectURL(url);
+    const downloaded = triggerBlobDownload(
+      xcfSummaryJson,
+      'application/json;charset=utf-8',
+      'usf-xcf-review-summary.json',
+    );
+    if (!downloaded) {
+      setLiveMessage(
+        'Não foi possível exportar o resumo JSON da revisão XCF-001..009 neste ambiente.',
+      );
+      return;
+    }
     setLiveMessage('Resumo JSON da revisão XCF-001..009 exportado.');
   }
 
@@ -610,13 +616,9 @@ function UsfUnifiedStudioContent() {
                         gap: 8,
                         flexWrap: 'wrap',
                       }}
+                      title={verifiedTelemetry.snapshot.jcs_sha256}
                     >
-                      <strong
-                        className="usf-mono"
-                        title={verifiedTelemetry.snapshot.jcs_sha256}
-                      >
-                        {verifiedTelemetry.snapshot.jcs_sha256.slice(0, 22)}…
-                      </strong>
+                      <Digest value={verifiedTelemetry.snapshot.jcs_sha256} compact />
                       <CopyButton
                         value={verifiedTelemetry.snapshot.jcs_sha256}
                         label="Copiar digest JCS"
@@ -691,10 +693,9 @@ function UsfUnifiedStudioContent() {
                                   gap: 8,
                                   flexWrap: 'wrap',
                                 }}
+                                title={gate.evidence_digest}
                               >
-                                <span title={gate.evidence_digest}>
-                                  {gate.evidence_digest.slice(0, 23)}…
-                                </span>
+                                <Digest value={gate.evidence_digest} compact />
                                 <CopyButton
                                   value={gate.evidence_digest}
                                   label={`Copiar digest ${gate.ac_id}`}
@@ -3517,7 +3518,7 @@ function UsfUnifiedStudioContent() {
               if (!open) setEvidenceTarget(null);
             }}
             eyebrow="CONTRATO DE EVIDÊNCIA"
-            title={`Contrato de Evidência — ${evidenceTarget?.id ?? ''}`}
+            title={`Contrato de Evidência: ${evidenceTarget?.id ?? ''}`}
             description={evidenceTarget?.description}
           >
             {evidenceTarget ? (
