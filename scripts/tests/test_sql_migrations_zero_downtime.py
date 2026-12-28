@@ -848,6 +848,42 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
             )
             self.assertEqual(path.parent, storage_dir)
 
+    def test_broker_ap2_risk_drawdown_state_rls_and_lock_contract(self) -> None:
+        storage_dir = ROOT / "storage" / "sql" / "migrations"
+        drawdown_rel = "storage/sql/migrations/20261227000039_broker_ap2_risk_drawdown_state.sql"
+        drawdown_path = ROOT / drawdown_rel
+
+        self.assertTrue(drawdown_path.is_file(), f"migração ausente: {drawdown_rel}")
+        self.assertNotIn(drawdown_rel, linter.HISTORICAL_MIGRATIONS_ALLOWLIST)
+        self.assertEqual(drawdown_path.parent, storage_dir)
+
+        drawdown_sql = drawdown_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            linter.lint_sql_content(drawdown_rel, drawdown_sql),
+            [],
+            f"{drawdown_rel} não pode violar o linter zero-downtime",
+        )
+        for table in ("broker_ap2_risk_channel_state", "broker_ap2_risk_drawdown_resets"):
+            self.assertIn(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;", drawdown_sql)
+            self.assertIn(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY;", drawdown_sql)
+
+        lock_path = ROOT / "config" / "migrations.lock.json"
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        storage_suite = lock_data["suites"]["storage-sql"]
+        for table in ("broker_ap2_risk_channel_state", "broker_ap2_risk_drawdown_resets"):
+            self.assertIn(
+                table,
+                storage_suite["rls_tables"],
+                f"config/migrations.lock.json deve registrar '{table}' em suites.storage-sql.rls_tables",
+            )
+
+        expected_sha = hashlib.sha256(drawdown_path.read_bytes()).hexdigest()
+        self.assertEqual(
+            storage_suite["migrations"].get(drawdown_path.name),
+            expected_sha,
+            f"SHA-256 de {drawdown_path.name} ausente ou divergente em config/migrations.lock.json",
+        )
+
     def test_broker_ap2_risk_drawdown_resets_composite_index_and_rls_lock_contract(self) -> None:
         storage_dir = ROOT / "storage" / "sql" / "migrations"
         state_rel = "storage/sql/migrations/20261227000039_broker_ap2_risk_drawdown_state.sql"
