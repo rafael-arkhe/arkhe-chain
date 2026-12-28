@@ -184,16 +184,22 @@ def estimate_leo_doppler_max(
     R_earth = _config.EARTH_RADIUS_M  # m
     c = _config.SPEED_OF_LIGHT_MS  # m/s
 
-    r = R_earth + altitude_km * 1e3
+    h = altitude_km * 1e3
+    if h <= 0:
+        raise ValueError(f"altitude_km deve ser positivo (h > 0), recebido: {altitude_km}")
+
+    r = R_earth + h
     v_orbital = np.sqrt(G * M_earth / r)
 
     # No horizonte, a componente radial pode atingir até v_orbital
     # (dependendo do azimute). Usamos o pior caso.
     delta_f_max = (v_orbital / c) * freq_hz
 
-    # Taxa de variação: d(Δf)/dt ≈ v² / (r × c) × f
-    # Ordem de grandeza: alguns kHz/s
-    doppler_rate = (v_orbital**2 / (r * c)) * freq_hz
+    # Taxa de variação Doppler máxima no zênite (t = 0) para órbita circular:
+    # A partir da distância inclinada s(t) = sqrt(R_earth² + r² - 2·R_earth·r·cos(ωt)),
+    # com ω = v_orbital / r, temos s(0) = h, s'(0) = 0 e s''(0) = (R_earth / r) · v_orbital² / h.
+    # Logo |d(Δf)/dt|_{t=0} = (s''(0) / c) · f₀ = (R_earth / r) · (v_orbital² / (h · c)) · f₀.
+    doppler_rate = (R_earth / r) * (v_orbital**2 / (h * c)) * freq_hz
 
     return {
         "altitude_km": altitude_km,
