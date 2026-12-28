@@ -1151,6 +1151,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         preference_consistency: None,
         phi_c: Some(0.75),
         declared_effect: Some("run_tests".to_string()),
+        target_jurisdiction: None,
     };
     let ok_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {
@@ -1205,6 +1206,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         preference_consistency: None,
         phi_c: Some(0.75),
         declared_effect: Some("run_tests".to_string()),
+        target_jurisdiction: None,
     };
     let falsified_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {
@@ -1240,6 +1242,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         preference_consistency: None,
         phi_c: Some(0.75),
         declared_effect: Some("run_tests".to_string()),
+        target_jurisdiction: None,
     };
     let oversized_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {
@@ -3128,6 +3131,7 @@ async fn evaluate_weight_proposal_ipc_enforces_strict_phi_c_and_camada0_audit_le
             preference_consistency: None,
             phi_c,
             declared_effect: declared_effect.map(ToString::to_string),
+            target_jurisdiction: None,
         };
 
     struct NegativeCase<'a> {

@@ -673,4 +673,10 @@ export type ApiKeyRotationContract = {
   readonly secretSync?: ApiKeySecretSyncStatus;
 };
 
+export type {
+  UsfAuditArtifactBundle,
+  UsfP7RepositorySnapshot,
+  UsfViewId,
+} from './usf-studio';
+
 
