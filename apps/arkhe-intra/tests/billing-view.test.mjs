@@ -24,6 +24,11 @@ import {
   validateAlertRowDrafts,
 } from '../lib/billing-view.ts';
 import { formatUiError } from '../lib/client.ts';
+import {
+  ORGANIC_FUNNEL_ROUTES,
+  PUBLIC_LANDING_ROUTE,
+  resolveSearchVerificationMetadata,
+} from '../lib/public-landing.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -1117,5 +1122,93 @@ test('billing UI surface contracts: invoice SearchFilterField, inline clear butt
     page,
     /<td className="billing-mono">[\s\S]*?<span>\{inv\.id\}<\/span>[\s\S]*?<CopyButton[\s\S]*?value=\{inv\.id\}[\s\S]*?ariaLabel=\{`Copiar ID da fatura \$\{inv\.id\}`\}[\s\S]*?copiedAnnouncement=\{`ID da fatura \$\{inv\.id\} copiado para a área de transferência\.`\}[\s\S]*?failedAnnouncement=\{`Não foi possível copiar o ID da fatura \$\{inv\.id\}\.`\}/,
     'cada linha da tabela de faturas deve renderizar CopyButton fail-closed com anúncios pt-BR para inv.id',
+  );
+});
+
+test('organic SEO funnel contracts: /, /arkhe-chain, /faturamento e /registro com metadados/canonicals sem noindex, GSC/Bing via env e site/ aposentado', () => {
+  const repoRoot = join(root, '..', '..');
+
+  // 1. Delete-first: o build legado Vite CSR em site/ deve ter sido removido
+  assert.equal(
+    existsSync(join(repoRoot, 'site')),
+    false,
+    'o pacote legado Vite CSR site/ deve estar removido após consolidação SSR',
+  );
+  assert.deepEqual([...ORGANIC_FUNNEL_ROUTES], ['/', '/arkhe-chain', '/faturamento', '/registro']);
+  assert.equal(PUBLIC_LANDING_ROUTE, '/arkhe-chain');
+
+  // 2. Verificação GSC/Bing via env em resolveSearchVerificationMetadata
+  assert.equal(resolveSearchVerificationMetadata({}), undefined);
+  assert.equal(
+    resolveSearchVerificationMetadata({
+      NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION: '   ',
+      NEXT_PUBLIC_BING_SITE_VERIFICATION: '',
+    }),
+    undefined,
+  );
+  assert.deepEqual(
+    resolveSearchVerificationMetadata({
+      GOOGLE_SITE_VERIFICATION: 'gsc-token-123',
+      BING_SITE_VERIFICATION: 'bing-token-456',
+    }),
+    {
+      google: 'gsc-token-123',
+      other: { 'msvalidate.01': 'bing-token-456' },
+    },
+  );
+  assert.deepEqual(
+    resolveSearchVerificationMetadata({
+      NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION: 'gsc-public-789',
+      GOOGLE_SITE_VERIFICATION: 'gsc-fallback',
+    }),
+    { google: 'gsc-public-789' },
+  );
+
+  // 3. Metadados e canonicals sem noindex em /, /arkhe-chain, /faturamento e /registro
+  const rootLayout = readFileSync(join(root, 'app/layout.tsx'), 'utf8');
+  assert.match(rootLayout, /alternates:\s*\{\s*canonical:\s*['"]\/['"]\s*\}/);
+  assert.match(rootLayout, /robots:\s*\{\s*index:\s*true,\s*follow:\s*true\s*\}/);
+  assert.match(rootLayout, /resolveSearchVerificationMetadata\(\)/);
+  assert.match(rootLayout, /verification:\s*SEARCH_VERIFICATION/);
+  assert.equal(/\bnoindex\b/i.test(rootLayout), false, 'app/layout.tsx não deve declarar noindex');
+  assert.equal(/index:\s*false/.test(rootLayout), false, 'app/layout.tsx não deve desativar indexação');
+
+  const landingPage = readFileSync(join(root, 'app/arkhe-chain/page.tsx'), 'utf8');
+  assert.equal(
+    /['"]use client['"]/.test(landingPage),
+    false,
+    'app/arkhe-chain/page.tsx deve ser Server Component SSR nativo',
+  );
+  assert.match(landingPage, /alternates:\s*\{\s*canonical:\s*PUBLIC_LANDING_ROUTE\s*\}/);
+  assert.match(landingPage, /robots:\s*\{\s*index:\s*true,\s*follow:\s*true\s*\}/);
+  assert.equal(/\bnoindex\b/i.test(landingPage), false, '/arkhe-chain não deve declarar noindex');
+
+  const faturamentoLayout = readFileSync(join(root, 'app/faturamento/layout.tsx'), 'utf8');
+  assert.match(faturamentoLayout, /export\s+const\s+metadata:\s*Metadata/);
+  assert.match(faturamentoLayout, /alternates:\s*\{\s*canonical:\s*['"]\/faturamento['"]\s*\}/);
+  assert.match(faturamentoLayout, /robots:\s*\{\s*index:\s*true,\s*follow:\s*true\s*\}/);
+  assert.equal(/\bnoindex\b/i.test(faturamentoLayout), false, '/faturamento não deve declarar noindex');
+  assert.equal(/index:\s*false/.test(faturamentoLayout), false, '/faturamento não deve definir index: false');
+
+  const registroLayout = readFileSync(join(root, 'app/registro/layout.tsx'), 'utf8');
+  assert.match(registroLayout, /export\s+const\s+metadata:\s*Metadata/);
+  assert.match(registroLayout, /alternates:\s*\{\s*canonical:\s*['"]\/registro['"]\s*\}/);
+  assert.match(registroLayout, /robots:\s*\{\s*index:\s*true,\s*follow:\s*true\s*\}/);
+  assert.equal(/\bnoindex\b/i.test(registroLayout), false, '/registro não deve declarar noindex');
+  assert.equal(/index:\s*false/.test(registroLayout), false, '/registro não deve definir index: false');
+
+  // 4. Sitemap cobre /, /arkhe-chain, /faturamento e /registro e Shell permite acesso público a /arkhe-chain
+  const sitemapSrc = readFileSync(join(root, 'app/sitemap.ts'), 'utf8');
+  for (const suffix of ['/', '/arkhe-chain', '/faturamento', '/registro']) {
+    assert.ok(
+      sitemapSrc.includes(`\${BASE_URL}${suffix}`),
+      `app/sitemap.ts deve listar \${BASE_URL}${suffix}`,
+    );
+  }
+
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.ok(
+    shellSrc.includes("pathname === '/arkhe-chain'"),
+    'components/shell.tsx deve permitir acesso público em /arkhe-chain',
   );
 });

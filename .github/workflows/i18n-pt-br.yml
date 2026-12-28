@@ -4,7 +4,6 @@ on:
   pull_request:
     paths:
       - "packages/i18n-pt-br/**"
-      - "site/**"
       - "apps/arkhe-intra/**"
       - "apps/melodic-lab/**"
       - "apps/preflight/**"
@@ -47,9 +46,6 @@ jobs:
 
       - name: Run @arkhe/i18n-pt-br unit tests
         run: node --test packages/i18n-pt-br/tests/*.test.mjs
-
-      - name: Run site offline-assets guard tests
-        run: node --experimental-strip-types --test site/tests/*.test.ts
 
       - name: Upload built @arkhe/i18n-pt-br package directory
         if: github.event_name == 'release'

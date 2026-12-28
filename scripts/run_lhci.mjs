@@ -31,13 +31,10 @@ const POLL_INTERVAL_MS = 300;
 export const TARGETS = Object.freeze({
   site: Object.freeze({
     name: 'site',
-    url: 'http://127.0.0.1:4173/arkhe-chain/',
-    buildMarker: path.join(ROOT_DIR, 'site', 'dist', 'index.html'),
-    buildCmd: ['npm', ['--prefix', 'site', 'run', 'build']],
-    serverCmd: [
-      'npm',
-      ['--prefix', 'site', 'run', 'preview', '--', '--host', '127.0.0.1', '--port', '4173', '--strictPort'],
-    ],
+    url: 'http://127.0.0.1:3003/arkhe-chain',
+    buildMarker: path.join(ROOT_DIR, 'apps', 'arkhe-intra', '.next', 'BUILD_ID'),
+    buildCmd: ['pnpm', ['--filter', '@arkhe/intra...', 'build']],
+    serverCmd: ['pnpm', ['--filter', '@arkhe/intra', 'start']],
     cwd: ROOT_DIR,
     env: {},
   }),

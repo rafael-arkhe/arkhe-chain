@@ -30,6 +30,9 @@ from arkhe_runtime.growth_cro_gates import (
     GtmMotion,
     GtmMotionDeclaration,
     MvpKillCriteriaSpec,
+    OrganicFunnelSeoSpec,
+    OrganicRouteSeoSpec,
+    OrganicSeoGateStatus,
     PmfDiscoveryGate,
     PmfGateEvidence,
     PmfGateStatus,
@@ -38,6 +41,7 @@ from arkhe_runtime.growth_cro_gates import (
     VersionedInstrumentationSpec,
     compute_fixed_horizon_sample_size,
     compute_z_scores_from_alpha_power,
+    evaluate_organic_funnel_seo_gate,
     get_revenue_gate_descriptor,
     validate_discovery_icp,
     validate_gtm_motion_declaration,
@@ -585,3 +589,207 @@ def test_growth_gates_canonical_single_source() -> None:
             pii_scrubbed=True,
         ),
     )
+
+
+def test_organic_funnel_seo_gate_fail_closed() -> None:
+    """Portão fail-closed de SEO orgânico: bloqueia CSR legado, divergência de canonical, noindex e lacunas."""
+    repo_root = Path(__file__).resolve().parents[3]
+    assert not (repo_root / "site").exists(), (
+        "pacote legado Vite CSR site/ deve permanecer removido"
+    )
+
+    healthy_routes = (
+        OrganicRouteSeoSpec(
+            path="/",
+            title="Arkhe-Intra | Governança verificável",
+            description="Documentos, assinaturas e evidências em um workplace verificável.",
+            canonical="/",
+            ssr_rendered=True,
+            robots_index=True,
+            in_sitemap=True,
+        ),
+        OrganicRouteSeoSpec(
+            path="/arkhe-chain",
+            title="arkhe-chain | Nó local com falha fechada",
+            description="arkhe-chain — nó local com falha fechada. Não homologado.",
+            canonical="/arkhe-chain",
+            ssr_rendered=True,
+            robots_index=True,
+            in_sitemap=True,
+        ),
+        OrganicRouteSeoSpec(
+            path="/faturamento",
+            title="Faturamento e Planos | Arkhe-Intra",
+            description="Consulte planos, consumo verificável, faturas e alertas de cota.",
+            canonical="/faturamento",
+            ssr_rendered=True,
+            robots_index=True,
+            in_sitemap=True,
+        ),
+        OrganicRouteSeoSpec(
+            path="/registro",
+            title="Registro de Credencial | Arkhe-Intra",
+            description="Valide seu convite de governança e registre sua chave Ed25519.",
+            canonical="/registro",
+            ssr_rendered=True,
+            robots_index=True,
+            in_sitemap=True,
+        ),
+    )
+
+    healthy_spec = OrganicFunnelSeoSpec(
+        canonical_origin="https://intra.arkhe.chain",
+        landing_route="/arkhe-chain",
+        routes=healthy_routes,
+        legacy_csr_site_present=False,
+        google_site_verification="gsc-live-token",
+        bing_site_verification="bing-live-token",
+        require_search_verification=True,
+    )
+    ok_verdict = evaluate_organic_funnel_seo_gate(healthy_spec)
+    assert ok_verdict.passed is True
+    assert ok_verdict.status is OrganicSeoGateStatus.APPROVED_ORGANIC_SEO_GATE
+    assert ok_verdict.violated_invariants == ()
+
+    # 1. Bloqueia se o pacote legado Vite CSR (site/) ainda existir
+    csr_legacy = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            canonical_origin="https://intra.arkhe.chain",
+            landing_route="/arkhe-chain",
+            routes=healthy_routes,
+            legacy_csr_site_present=True,
+        )
+    )
+    assert csr_legacy.passed is False
+    assert csr_legacy.status is OrganicSeoGateStatus.REJECTED_LEGACY_CSR_SITE_PRESENT
+
+    # 2. Bloqueia divergência de canonical/subpath (ex.: base '/arkhe-chain/' vs 'https://arkhe.chain/')
+    divergent_origin = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            canonical_origin="https://arkhe.chain/arkhe-chain/",
+            landing_route="/arkhe-chain",
+            routes=healthy_routes,
+        )
+    )
+    assert divergent_origin.passed is False
+    assert divergent_origin.status is OrganicSeoGateStatus.REJECTED_CANONICAL_DIVERGENCE
+
+    divergent_route_canonical = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            canonical_origin="https://intra.arkhe.chain",
+            landing_route="/arkhe-chain",
+            routes=(
+                healthy_routes[0],
+                OrganicRouteSeoSpec(
+                    path="/arkhe-chain",
+                    title="arkhe-chain",
+                    description="Landing",
+                    canonical="https://arkhe.chain/",
+                    ssr_rendered=True,
+                    robots_index=True,
+                    in_sitemap=True,
+                ),
+                healthy_routes[2],
+                healthy_routes[3],
+            ),
+        )
+    )
+    assert divergent_route_canonical.passed is False
+    assert divergent_route_canonical.status is OrganicSeoGateStatus.REJECTED_CANONICAL_DIVERGENCE
+
+    # 3. Bloqueia landing sem SSR nativo
+    non_ssr = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            canonical_origin="https://intra.arkhe.chain",
+            landing_route="/arkhe-chain",
+            routes=(
+                healthy_routes[0],
+                OrganicRouteSeoSpec(
+                    path="/arkhe-chain",
+                    title="arkhe-chain",
+                    description="Landing CSR",
+                    canonical="/arkhe-chain",
+                    ssr_rendered=False,
+                    robots_index=True,
+                    in_sitemap=True,
+                ),
+                healthy_routes[2],
+                healthy_routes[3],
+            ),
+        )
+    )
+    assert non_ssr.passed is False
+    assert non_ssr.status is OrganicSeoGateStatus.REJECTED_NON_SSR_LANDING
+
+    # 4. Bloqueia noindex em rota do funil (/faturamento ou /registro)
+    noindex_faturamento = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            canonical_origin="https://intra.arkhe.chain",
+            landing_route="/arkhe-chain",
+            routes=(
+                healthy_routes[0],
+                healthy_routes[1],
+                OrganicRouteSeoSpec(
+                    path="/faturamento",
+                    title="Faturamento",
+                    description="Planos",
+                    canonical="/faturamento",
+                    ssr_rendered=True,
+                    robots_index=False,
+                    in_sitemap=True,
+                ),
+                healthy_routes[3],
+            ),
+        )
+    )
+    assert noindex_faturamento.passed is False
+    assert noindex_faturamento.status is OrganicSeoGateStatus.REJECTED_NOINDEX_ON_FUNNEL_ROUTE
+
+    # 5. Bloqueia ausência no sitemap.xml
+    missing_sitemap = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            canonical_origin="https://intra.arkhe.chain",
+            landing_route="/arkhe-chain",
+            routes=(
+                healthy_routes[0],
+                healthy_routes[1],
+                healthy_routes[2],
+                OrganicRouteSeoSpec(
+                    path="/registro",
+                    title="Registro",
+                    description="Cadastro",
+                    canonical="/registro",
+                    ssr_rendered=True,
+                    robots_index=True,
+                    in_sitemap=False,
+                ),
+            ),
+        )
+    )
+    assert missing_sitemap.passed is False
+    assert missing_sitemap.status is OrganicSeoGateStatus.REJECTED_MISSING_SITEMAP_COVERAGE
+
+    # 6. Bloqueia ausência de verificação GSC/Bing quando exigida
+    missing_verification = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            canonical_origin="https://intra.arkhe.chain",
+            landing_route="/arkhe-chain",
+            routes=healthy_routes,
+            google_site_verification="   ",
+            bing_site_verification=None,
+            require_search_verification=True,
+        )
+    )
+    assert missing_verification.passed is False
+    assert missing_verification.status is OrganicSeoGateStatus.REJECTED_MISSING_SEARCH_VERIFICATION
+
+    # 7. Bloqueia rota obrigatória ausente (ex.: /registro faltando)
+    missing_route = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            canonical_origin="https://intra.arkhe.chain",
+            landing_route="/arkhe-chain",
+            routes=healthy_routes[:3],
+        )
+    )
+    assert missing_route.passed is False
+    assert missing_route.status is OrganicSeoGateStatus.REJECTED_MISSING_ROUTE_METADATA

@@ -11,17 +11,22 @@ import './billing.css';
 import './editor-drafts.css';
 import { Providers } from '@/components/providers';
 import { Shell } from '@/components/shell';
+import { resolveSearchVerificationMetadata } from '@/lib/public-landing';
 
 const INTRA_BASE_URL =
   process.env.ARKHE_INTRA_ORIGIN ||
   process.env.NEXT_PUBLIC_ARKHE_CORE_URL ||
   'https://intra.arkhe.chain';
 
+const SEARCH_VERIFICATION = resolveSearchVerificationMetadata();
+
 export const metadata: Metadata = {
   metadataBase: new URL(INTRA_BASE_URL),
   title: { default: 'Arkhe-Intra | Governança verificável', template: '%s | Arkhe-Intra' },
   description: 'Documentos, assinaturas e evidências em um workplace verificável.',
   alternates: { canonical: '/' },
+  robots: { index: true, follow: true },
+  ...(SEARCH_VERIFICATION ? { verification: SEARCH_VERIFICATION } : {}),
   openGraph: {
     type: 'website',
     locale: 'pt_BR',
