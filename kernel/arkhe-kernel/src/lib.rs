@@ -423,8 +423,8 @@ impl Default for PhotonicCapacityLimits {
 /// Conjunto anti-replay com capacidade máxima explícita e comportamento *fail-closed*
 /// (`HashSet<String>`).
 ///
-/// - Inserção, lookup e rollback em `O(1)` amortizado, espaço estritamente limitado em `O(C)`
-///   sem duplicação de chaves em heap.
+/// - Inserção, lookup e remoção (`remove()`) em `O(1)` amortizado, espaço estritamente
+///   limitado em `O(C)` sem duplicação de chaves em heap.
 /// - Nunca evicta silenciosamente um `nonce` ou `handle_id` dentro da mesma `policy_epoch`;
 ///   quando o teto `max_entries` é atingido, novas reservas falham fechado com
 ///   [`PhotonicRejectionCode::RejectedReplay`] até que ocorra rotação monotônica de `policy_epoch`.

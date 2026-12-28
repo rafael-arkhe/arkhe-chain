@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use arkhe_cognition_sdk::model_provider::{
     ConsensusPolicy, ConsensusReviewRouter, FinishReason, ModelProvider, ModelProviderError,
@@ -36,7 +37,7 @@ use arkhe_kernel::{
 use arkhe_ollama::providers::{
     AnthropicAdapter, GoogleGeminiAdapter, HttpFuture, HttpRequest, HttpResponse, HttpTransport,
     HttpTransportError, OpenAiCompatibleAdapter, RemoteModelAdapter, RemoteProviderConfig,
-    RemoteProviderKind, SecretKey, DEFAULT_ANTHROPIC_VERSION,
+    RemoteProviderKind, ReqwestHttpTransport, SecretKey, DEFAULT_ANTHROPIC_VERSION,
 };
 use async_trait::async_trait;
 use axum::{
@@ -1230,8 +1231,9 @@ async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() 
         "https://172.16.0.1/v1",
         "https://172.31.255.254/v1",
         "https://192.168.1.1/v1",
-        // CGNAT (100.64.0.0/10)
+        // CGNAT (100.64.0.0/10) e Alibaba IMDS (100.100.100.200)
         "https://100.64.0.1/v1",
+        "https://100.100.100.200/v1",
         "https://100.127.255.254/v1",
         // Faixas reservadas (240.0.0.0/4) e broadcast
         "https://240.0.0.1/v1",
@@ -1244,6 +1246,7 @@ async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() 
         "https://[fd12:3456:789a::1]/v1",
         "http://[fd00:ec2::254]/latest",
         "https://[fd00:ec2::254]/latest",
+        "https://[fd00:ec2::254]/v1",
         // Equivalentes IPv4-mapped e IPv4-compatible em IPv6
         "https://[::ffff:10.0.0.1]/v1",
         "https://[::ffff:100.64.0.1]/v1",
@@ -1251,6 +1254,7 @@ async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() 
         // Hostnames de metadata de nuvem conhecidos (incluindo FQDN com ponto final)
         "http://metadata.google.internal/computeMetadata/v1",
         "https://metadata.google.internal/computeMetadata/v1",
+        "https://metadata.google.internal/v1",
         "https://METADATA.GOOGLE.INTERNAL./v1",
         "https://metadata.goog/v1",
         "https://metadata/v1",
@@ -1303,6 +1307,57 @@ async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() 
             .with_base_url(allowed_url)
             .unwrap_or_else(|err| panic!("URL permitida {allowed_url} falhou: {err:?}"));
     }
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn remote_transport_blocks_metadata_dns_via_safe_egress_resolver() {
+    // 1. Falha fechada imediata sem I/O via SafeEgressResolver ao tentar hostname de metadata.
+    let transport =
+        ReqwestHttpTransport::new(Duration::from_secs(5)).expect("transporte deve inicializar");
+    let started = Instant::now();
+    let err = transport
+        .post_json(HttpRequest {
+            url: "https://metadata.google.internal/v1".into(),
+            headers: Vec::new(),
+            body: json!({}),
+        })
+        .await
+        .expect_err("metadata.google.internal deve falhar fechado via SafeEgressResolver");
+    assert!(
+        matches!(err, HttpTransportError::Transport(_)),
+        "esperado HttpTransportError::Transport para metadata.google.internal, obteve {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "bloqueio de metadata via SafeEgressResolver deve ser imediato sem aguardar timeout"
+    );
+
+    // 2. Em modo estrito (allow_loopback = false), SafeEgressResolver bloqueia até servidor
+    //    local ativo via hostname `localhost` sem realizar nenhuma requisição ao destino (prova
+    //    determinística de que o SafeEgressResolver está acoplado no cliente reqwest).
+    let (local_base, state, handle) = start_local_server().await;
+    let localhost_base = local_base.replacen("http://127.0.0.1:", "http://localhost:", 1);
+    let strict_transport =
+        ReqwestHttpTransport::with_loopback_policy(Duration::from_secs(5), false)
+            .expect("transporte estrito deve inicializar");
+    let strict_err = strict_transport
+        .post_json(HttpRequest {
+            url: format!("{localhost_base}/openai/v1/chat/completions"),
+            headers: Vec::new(),
+            body: json!({}),
+        })
+        .await
+        .expect_err("transporte estrito deve bloquear localhost via SafeEgressResolver");
+    assert!(
+        matches!(strict_err, HttpTransportError::Transport(_)),
+        "esperado HttpTransportError::Transport em modo estrito, obteve {strict_err:?}"
+    );
+    assert!(
+        state.calls.lock().unwrap().is_empty(),
+        "servidor local não deve receber nenhuma chamada quando SafeEgressResolver bloqueia loopback"
+    );
 
     handle.abort();
 }

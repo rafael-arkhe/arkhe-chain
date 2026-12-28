@@ -35,11 +35,12 @@ use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 
 struct StaticAllowPolicy;
@@ -1781,64 +1782,72 @@ fn workspace_root() -> PathBuf {
         .expect("deve resolver raiz do workspace Cargo")
 }
 
+static PHOTONIC_H5_VERIFIER_BIN: OnceLock<PathBuf> = OnceLock::new();
+
 fn compile_and_locate_external_verifier() -> PathBuf {
-    let root = workspace_root();
-    let manifest_path = root.join("verification/crates/photonic-h5-verifier/Cargo.toml");
-    assert!(
-        manifest_path.is_file(),
-        "manifesto do verificador externo ausente em {}",
-        manifest_path.display()
-    );
+    PHOTONIC_H5_VERIFIER_BIN
+        .get_or_init(|| {
+            let root = workspace_root();
+            let manifest_path = root.join("verification/crates/photonic-h5-verifier/Cargo.toml");
+            assert!(
+                manifest_path.is_file(),
+                "manifesto do verificador externo ausente em {}",
+                manifest_path.display()
+            );
 
-    let output = Command::new(env!("CARGO"))
-        .current_dir(&root)
-        .args([
-            "build",
-            "-p",
-            "photonic-h5-verifier",
-            "--locked",
-            "--message-format=json",
-        ])
-        .output()
-        .expect("falha ao invocar cargo build -p photonic-h5-verifier");
-    assert!(
-        output.status.success(),
-        "falha ao compilar o binário independente photonic-h5-verifier: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+            let output = Command::new(env!("CARGO"))
+                .current_dir(&root)
+                .args([
+                    "build",
+                    "-p",
+                    "photonic-h5-verifier",
+                    "--locked",
+                    "--message-format=json",
+                ])
+                .output()
+                .expect("falha ao invocar cargo build -p photonic-h5-verifier");
+            assert!(
+                output.status.success(),
+                "falha ao compilar o binário independente photonic-h5-verifier: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
 
-    let stdout = String::from_utf8(output.stdout).expect("saída JSON do cargo deve ser UTF-8");
-    for line in stdout.lines() {
-        if let Ok(msg) = serde_json::from_str::<Value>(line) {
-            if msg.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
-                && msg
-                    .get("target")
-                    .and_then(|t| t.get("name"))
-                    .and_then(Value::as_str)
-                    == Some("photonic-h5-verifier")
-            {
-                if let Some(exe) = msg.get("executable").and_then(Value::as_str) {
-                    let bin_path = PathBuf::from(exe);
-                    assert!(
-                        bin_path.is_file(),
-                        "binário compilado photonic-h5-verifier não encontrado em {}",
-                        bin_path.display()
-                    );
-                    return bin_path;
+            let stdout =
+                String::from_utf8(output.stdout).expect("saída JSON do cargo deve ser UTF-8");
+            for line in stdout.lines() {
+                if let Ok(msg) = serde_json::from_str::<Value>(line) {
+                    if msg.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
+                        && msg
+                            .get("target")
+                            .and_then(|t| t.get("name"))
+                            .and_then(Value::as_str)
+                            == Some("photonic-h5-verifier")
+                    {
+                        if let Some(exe) = msg.get("executable").and_then(Value::as_str) {
+                            let bin_path = PathBuf::from(exe);
+                            assert!(
+                                bin_path.is_file(),
+                                "binário compilado photonic-h5-verifier não encontrado em {}",
+                                bin_path.display()
+                            );
+                            return bin_path;
+                        }
+                    }
                 }
             }
-        }
-    }
-    panic!("cargo build não retornou o caminho do executável photonic-h5-verifier");
+            panic!("cargo build não retornou o caminho do executável photonic-h5-verifier");
+        })
+        .clone()
 }
 
-fn invoke_photonic_h5_verifier(
+fn invoke_photonic_h5_verifier_with_args(
     verifier_bin: &Path,
+    base_args: &[&str],
     payload: &str,
     extra_args: &[&str],
 ) -> (bool, Value) {
     let mut cmd = Command::new(verifier_bin);
-    cmd.args(["--bundle", "-", "--verdict-json"]);
+    cmd.args(base_args);
     for arg in extra_args {
         cmd.arg(arg);
     }
@@ -1848,12 +1857,16 @@ fn invoke_photonic_h5_verifier(
         .stderr(Stdio::piped())
         .spawn()
         .expect("invocar binário canônico photonic-h5-verifier");
-    {
-        use std::io::Write as _;
-        let stdin = child.stdin.as_mut().expect("stdin do verificador");
-        stdin
-            .write_all(payload.as_bytes())
-            .expect("escrever bundle H5 no stdin");
+    if let Some(mut stdin) = child.stdin.take() {
+        // Quando o verificador encerra cedo na validação de CLI (ex.: TRUSTED_PUBKEY_MISSING),
+        // o pipe de stdin pode fechar antes da escrita concluir (ErrorKind::BrokenPipe).
+        if let Err(err) = stdin.write_all(payload.as_bytes()) {
+            assert_eq!(
+                err.kind(),
+                ErrorKind::BrokenPipe,
+                "erro inesperado ao escrever bundle H5 no stdin: {err}"
+            );
+        }
     }
     let output = child.wait_with_output().expect("aguardar verificador H5");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1864,6 +1877,19 @@ fn invoke_photonic_h5_verifier(
         )
     });
     (output.status.success(), verdict)
+}
+
+fn invoke_photonic_h5_verifier(
+    verifier_bin: &Path,
+    payload: &str,
+    extra_args: &[&str],
+) -> (bool, Value) {
+    invoke_photonic_h5_verifier_with_args(
+        verifier_bin,
+        &["--bundle", "-", "--verdict-json"],
+        payload,
+        extra_args,
+    )
 }
 
 /// Mock de streaming gNMI (100 ms) + network tap de I/O para testes fail-closed do Commit 3.
@@ -3008,76 +3034,16 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
         "TCB do photonic-h5-verifier não pode depender de arkhe-core, arkhe-kernel ou PhotonicFinalitySink"
     );
 
-    // 2. Compila o binário independente `photonic-h5-verifier` e resolve o executável.
-    let build_out = Command::new(env!("CARGO"))
-        .current_dir(&workspace_root)
-        .args([
-            "build",
-            "-p",
-            "photonic-h5-verifier",
-            "--message-format=json",
-        ])
-        .output()
-        .expect("compilar binário photonic-h5-verifier");
-    assert!(
-        build_out.status.success(),
-        "falha ao compilar photonic-h5-verifier:\n{}",
-        String::from_utf8_lossy(&build_out.stderr)
-    );
-    let verifier_bin = String::from_utf8_lossy(&build_out.stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find_map(|msg| {
-            let is_target = msg
-                .get("target")
-                .and_then(|t| t.get("name"))
-                .and_then(|n| n.as_str())
-                == Some("photonic-h5-verifier");
-            if is_target {
-                msg.get("executable")
-                    .and_then(|e| e.as_str())
-                    .map(PathBuf::from)
-            } else {
-                None
-            }
-        })
-        .expect("executável photonic-h5-verifier não encontrado na saída JSON do cargo build");
-    assert!(
-        verifier_bin.is_file(),
-        "executável photonic-h5-verifier ausente em {}",
-        verifier_bin.display()
-    );
+    // 2. Compila uma única vez (OnceLock) o binário independente `photonic-h5-verifier`.
+    let verifier_bin = compile_and_locate_external_verifier();
 
     let invoke_rust_verifier = |payload: &str, extra_args: &[&str]| -> (bool, serde_json::Value) {
-        let mut cmd = Command::new(&verifier_bin);
-        cmd.args(["--bundle", "-"]);
-        for arg in extra_args {
-            cmd.arg(arg);
-        }
-        let mut child = cmd
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("invocar binário photonic-h5-verifier");
-        {
-            use std::io::Write as _;
-            let stdin = child.stdin.as_mut().expect("stdin do photonic-h5-verifier");
-            stdin
-                .write_all(payload.as_bytes())
-                .expect("escrever PhotonicH5BundleV1 no stdin");
-        }
-        let output = child
-            .wait_with_output()
-            .expect("aguardar saída do photonic-h5-verifier");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let verdict: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
-            panic!(
-                "saída JSON inválida do photonic-h5-verifier ({e}): stdout={stdout} stderr={}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-        });
-        (output.status.success(), verdict)
+        invoke_photonic_h5_verifier_with_args(
+            &verifier_bin,
+            &["--bundle", "-"],
+            payload,
+            extra_args,
+        )
     };
 
     // 3. Caminho nominal nos 3 perfis IETF canônicos emitidos pelo ContainmentGate.
@@ -3999,77 +3965,18 @@ fn build_signed_h5_bundle_for_differential_test(
 /// (ou remoção das regras no verificador) falha este teste imediatamente.
 #[tokio::test]
 async fn test_differential_parity_between_containment_gate_and_photonic_h5_verifier() {
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let build_out = Command::new(env!("CARGO"))
-        .current_dir(&workspace_root)
-        .args([
-            "build",
-            "--locked",
-            "-p",
-            "photonic-h5-verifier",
-            "--message-format=json",
-        ])
-        .output()
-        .expect("compilar binário photonic-h5-verifier");
-    assert!(
-        build_out.status.success(),
-        "falha ao compilar photonic-h5-verifier:\n{}",
-        String::from_utf8_lossy(&build_out.stderr)
-    );
-    let verifier_bin = String::from_utf8_lossy(&build_out.stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find_map(|msg| {
-            let is_target = msg
-                .get("target")
-                .and_then(|t| t.get("name"))
-                .and_then(|n| n.as_str())
-                == Some("photonic-h5-verifier");
-            if is_target {
-                msg.get("executable")
-                    .and_then(|e| e.as_str())
-                    .map(PathBuf::from)
-            } else {
-                None
-            }
-        })
-        .expect("executável photonic-h5-verifier não encontrado");
+    let verifier_bin = compile_and_locate_external_verifier();
 
     let signer = SigningKey::from_bytes(&[0x5Au8; 32]);
     let trusted_pubkey_hex = hex::encode(signer.verifying_key().as_bytes());
 
     let invoke_verifier = |bundle_json: &str, extra_args: &[&str]| -> (bool, serde_json::Value) {
-        let mut cmd = Command::new(&verifier_bin);
-        cmd.args(["--bundle", "-", "--trusted-pubkey-hex", &trusted_pubkey_hex]);
-        for arg in extra_args {
-            cmd.arg(arg);
-        }
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("invocar binário photonic-h5-verifier");
-        {
-            use std::io::Write as _;
-            child
-                .stdin
-                .as_mut()
-                .expect("stdin do photonic-h5-verifier")
-                .write_all(bundle_json.as_bytes())
-                .expect("escrever bundle no stdin");
-        }
-        let output = child
-            .wait_with_output()
-            .expect("aguardar saída do photonic-h5-verifier");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let verdict: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
-            panic!(
-                "saída JSON inválida do photonic-h5-verifier ({e}): stdout={stdout} stderr={}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-        });
-        (output.status.success(), verdict)
+        invoke_photonic_h5_verifier_with_args(
+            &verifier_bin,
+            &["--bundle", "-", "--trusted-pubkey-hex", &trusted_pubkey_hex],
+            bundle_json,
+            extra_args,
+        )
     };
 
     let nominal_gnmi = |envelope: &PhotonicPolicyEnvelope| GnmiTelemetrySample {
@@ -4392,6 +4299,8 @@ async fn rejects_fail_closed_when_photonic_replay_capacity_is_saturated() {
     let (mut gate, _provider) = build_governed_gate(Arc::clone(&sink), &envelope);
     gate = gate.with_photonic_replay_capacity(2);
     assert_eq!(gate.photonic_replay_capacity(), 2);
+    assert_eq!(gate.photonic_capacity_limits().max_consumed_handles, 2);
+    assert_eq!(gate.photonic_capacity_limits().max_consumed_nonces, 2);
 
     // 1. Dois atos distintos preenchem exatamente a capacidade configurada (C = 2).
     let mut act1 = fixture_act();
@@ -4477,6 +4386,19 @@ async fn rejects_fail_closed_when_photonic_capacity_limits_are_saturated() {
             max_evidence_records: 8,
             max_ring6_escalations: 8,
         });
+    assert_eq!(
+        gate_nonces.photonic_replay_capacity(),
+        2,
+        "photonic_replay_capacity() deve refletir min(max_consumed_handles, max_consumed_nonces)"
+    );
+    assert_eq!(
+        gate_nonces.photonic_capacity_limits().max_consumed_handles,
+        8
+    );
+    assert_eq!(
+        gate_nonces.photonic_capacity_limits().max_consumed_nonces,
+        2
+    );
 
     // Verifica consultas indexadas O(log N) em `PhotonicPolicyBundleView`.
     let policy_view = gate_nonces
@@ -4542,6 +4464,11 @@ async fn rejects_fail_closed_when_photonic_capacity_limits_are_saturated() {
             max_evidence_records: 8,
             max_ring6_escalations: 8,
         });
+    assert_eq!(
+        gate_handles.photonic_replay_capacity(),
+        1,
+        "photonic_replay_capacity() deve refletir min(max_consumed_handles, max_consumed_nonces)"
+    );
 
     let mut h1 = fixture_act();
     h1.act_id = "act-cap-handle-1".into();
@@ -4716,6 +4643,220 @@ async fn photonic_gate_rejects_revoked_device_and_disallowed_tenant_or_data_clas
 
     assert_eq!(sink.issued_count(), 0);
     assert_eq!(sink.consumed_count(), 0);
+}
+
+#[tokio::test]
+async fn rolls_back_photonic_nonce_reservation_after_safety_plane_pre_dispatch_veto() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    /// Cliente `SafetyPlaneClient` com status nominal que permite vetar `pre_dispatch`
+    /// sob demanda e sincronizar reservas intercaladas para validar rollback `O(1)` em
+    /// `BoundedReplaySet::remove()`.
+    struct VetoablePreDispatchSafetyClient {
+        inner: NominalPhotonicSafetyPlaneClient,
+        veto_pre_dispatch: AtomicBool,
+        veto_target_nonce_pause: AtomicBool,
+        entered_pre_dispatch: Notify,
+        release_veto: Notify,
+        pre_dispatch_calls: AtomicU64,
+    }
+
+    impl VetoablePreDispatchSafetyClient {
+        fn new() -> Self {
+            Self {
+                inner: NominalPhotonicSafetyPlaneClient::nominal(),
+                veto_pre_dispatch: AtomicBool::new(false),
+                veto_target_nonce_pause: AtomicBool::new(false),
+                entered_pre_dispatch: Notify::new(),
+                release_veto: Notify::new(),
+                pre_dispatch_calls: AtomicU64::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CapabilityChecker for VetoablePreDispatchSafetyClient {
+        async fn check_capability(
+            &self,
+            principal: &str,
+            action: &str,
+            scope: &str,
+            now: u64,
+        ) -> GateDecision {
+            self.inner
+                .check_capability(principal, action, scope, now)
+                .await
+        }
+    }
+
+    #[async_trait]
+    impl SafetyPlaneClient for VetoablePreDispatchSafetyClient {
+        async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+            self.inner.fetch_status().await
+        }
+
+        async fn check_pre_dispatch_clamp(
+            &self,
+            cmd: &PreDispatchActuatorCommand,
+        ) -> Result<PreDispatchClampResult, SafetyClientError> {
+            self.inner.check_pre_dispatch_clamp(cmd).await
+        }
+
+        fn verify_signed_receipt(
+            &self,
+            receipt: &SignedSafetyReceipt,
+        ) -> Result<(), SafetyClientError> {
+            self.inner.verify_signed_receipt(receipt)
+        }
+
+        async fn pre_dispatch(
+            &self,
+            intent_digest: &str,
+            action: &str,
+            principal: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            self.pre_dispatch_calls.fetch_add(1, Ordering::SeqCst);
+            if self.veto_target_nonce_pause.swap(false, Ordering::SeqCst) {
+                self.entered_pre_dispatch.notify_one();
+                self.release_veto.notified().await;
+                return Err(SafetyClientError::Rejected(
+                    "veto intercalado em SafetyPlane::pre_dispatch".into(),
+                ));
+            }
+            if self.veto_pre_dispatch.load(Ordering::SeqCst) {
+                return Err(SafetyClientError::Rejected(
+                    "veto determinístico em SafetyPlane::pre_dispatch".into(),
+                ));
+            }
+            self.inner
+                .pre_dispatch(intent_digest, action, principal)
+                .await
+        }
+
+        async fn record_post_execution(
+            &self,
+            intent_digest: &str,
+            authorization_ref: &str,
+            outcome: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            self.inner
+                .record_post_execution(intent_digest, authorization_ref, outcome)
+                .await
+        }
+
+        fn pre_dispatch_blocking(
+            &self,
+            intent_digest: &str,
+            action: &str,
+            principal: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            self.inner
+                .pre_dispatch_blocking(intent_digest, action, principal)
+        }
+
+        fn record_post_execution_blocking(
+            &self,
+            intent_digest: &str,
+            authorization_ref: &str,
+            outcome: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            self.inner
+                .record_post_execution_blocking(intent_digest, authorization_ref, outcome)
+        }
+    }
+
+    let envelope = fixture_envelope();
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let safety_client = Arc::new(VetoablePreDispatchSafetyClient::new());
+    let (gate, _provider) = build_governed_gate(Arc::clone(&sink), &envelope);
+    let gate = Arc::new(
+        gate.with_safety_plane_client(Arc::clone(&safety_client) as Arc<dyn SafetyPlaneClient>)
+            .with_photonic_capacity_limits(arkhe_kernel::PhotonicCapacityLimits {
+                max_consumed_handles: 4,
+                max_consumed_nonces: 2,
+                max_evidence_records: 8,
+                max_ring6_escalations: 8,
+            }),
+    );
+    assert_eq!(gate.photonic_replay_capacity(), 2);
+
+    // 1. Veto síncrono em `SafetyPlane::pre_dispatch` deve desfazer a reserva do nonce
+    //    sem consumir capacidade nem bloquear reutilização posterior do mesmo nonce.
+    safety_client
+        .veto_pre_dispatch
+        .store(true, Ordering::SeqCst);
+    let mut act_vetoed = fixture_act();
+    act_vetoed.act_id = "act-pre-dispatch-veto-1".into();
+    act_vetoed.nonce = "nonce-pre-dispatch-veto-1".into();
+    let veto_err = gate
+        .authorize_photonic_act_with_evidence(&act_vetoed, &envelope)
+        .await
+        .expect_err("veto em SafetyPlane::pre_dispatch deve falhar fechado");
+    assert_eq!(veto_err.code, PhotonicRejectionCode::RejectedInvalidReceipt);
+    assert_eq!(sink.issued_count(), 0);
+    assert_eq!(sink.commit_count(), 0);
+
+    // 2. Rollback intercalado: tarefa A reserva `act_vetoed` e pausa em `pre_dispatch`;
+    //    tarefa B reserva e confirma `act_other` (ocupando 2/2 slots temporariamente);
+    //    tarefa A então sofre veto e remove `act_vetoed` (não-cauda), liberando o slot.
+    safety_client
+        .veto_pre_dispatch
+        .store(false, Ordering::SeqCst);
+    safety_client
+        .veto_target_nonce_pause
+        .store(true, Ordering::SeqCst);
+
+    let gate_a = Arc::clone(&gate);
+    let env_a = envelope.clone();
+    let act_a = act_vetoed.clone();
+    let task_a = tokio::spawn(async move {
+        gate_a
+            .authorize_photonic_act_with_evidence(&act_a, &env_a)
+            .await
+    });
+
+    safety_client.entered_pre_dispatch.notified().await;
+
+    let mut act_other = fixture_act();
+    act_other.act_id = "act-pre-dispatch-committed-1".into();
+    act_other.nonce = "nonce-pre-dispatch-committed-1".into();
+    gate.authorize_photonic_act_with_evidence(&act_other, &envelope)
+        .await
+        .expect("ato concorrente dentro da capacidade restante (2/2) deve suceder");
+    assert_eq!(sink.commit_count(), 1);
+
+    safety_client.release_veto.notify_one();
+    let interleaved_err = task_a
+        .await
+        .expect("join tarefa A")
+        .expect_err("tarefa A vetada em SafetyPlane::pre_dispatch deve falhar fechado");
+    assert_eq!(
+        interleaved_err.code,
+        PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+    assert_eq!(sink.commit_count(), 1);
+
+    // 3. Reenvio do mesmo nonce após o rollback deve suceder (preenchendo 2/2).
+    gate.authorize_photonic_act_with_evidence(&act_vetoed, &envelope)
+        .await
+        .expect("nonce devolvido pelo rollback O(1) deve poder ser reutilizado com sucesso");
+    assert_eq!(sink.commit_count(), 2);
+
+    // 4. Terceiro nonce inédito excede max_consumed_nonces = 2 e falha fechado.
+    let mut act_overflow = fixture_act();
+    act_overflow.act_id = "act-pre-dispatch-overflow".into();
+    act_overflow.nonce = "nonce-pre-dispatch-overflow".into();
+    let overflow_err = gate
+        .authorize_photonic_act_with_evidence(&act_overflow, &envelope)
+        .await
+        .expect_err("capacidade saturada (2/2) deve continuar fail-closed");
+    assert_eq!(overflow_err.code, PhotonicRejectionCode::RejectedReplay);
+    assert_eq!(sink.commit_count(), 2);
 }
 
 /// Cliente `SafetyPlaneClient` nominal que cede o executor (`yield_now`) em `fetch_status`,
