@@ -50,12 +50,42 @@ from strict_io import (  # noqa: E402
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_RECOVERY_DRILL_SCRIPT = ROOT / "scripts/security_recovery_drill.py"
 SCHEMA_VERSION = "1.0.0"
-QUARANTINE_PLAN_SCHEMA_VERSION = "1.1.0"
+QUARANTINE_PLAN_SCHEMA_VERSION = "1.2.0"
 SUPPORTED_QUARANTINE_PLAN_SCHEMA_VERSIONS: frozenset[str] = frozenset(
-    {SCHEMA_VERSION, QUARANTINE_PLAN_SCHEMA_VERSION}
+    {SCHEMA_VERSION, "1.1.0", QUARANTINE_PLAN_SCHEMA_VERSION}
 )
 QUARANTINE_LABEL_KEY = "arkhe.io/quarantine"
 QUARANTINE_LABEL_VALUE = "true"
+HOST_QUARANTINE_LABEL_KEY = "arkhe.io/host-quarantine"
+HOST_QUARANTINE_LABEL_VALUE = "true"
+HOST_QUARANTINE_TAINT_KEY = "arkhe.io/host-quarantine"
+HOST_QUARANTINE_TAINT_VALUE = "true"
+HOST_QUARANTINE_TAINT_EFFECT = "NoSchedule"
+HOST_QUARANTINE_TAINT_SPEC = (
+    f"{HOST_QUARANTINE_TAINT_KEY}={HOST_QUARANTINE_TAINT_VALUE}:{HOST_QUARANTINE_TAINT_EFFECT}"
+)
+HOST_QUARANTINE_CONTROL_PLANE_ENTITY = "kube-apiserver"
+HOST_QUARANTINE_CONTROL_PLANE_PORT = "6443"
+HOST_QUARANTINE_FORENSIC_NAMESPACE = "monitoring"
+HOST_QUARANTINE_FORENSIC_PART_OF = "arkhe-forensics"
+HOST_QUARANTINE_FORENSIC_PORTS: tuple[str, ...] = ("4317", "9090")
+HOST_QUARANTINE_FORBIDDEN_EGRESS_ENTITIES: frozenset[str] = frozenset(
+    {"all", "world", "cluster", "remote-node", "unmanaged"}
+)
+HOST_ISOLATION_ALERTNAMES: frozenset[str] = frozenset(
+    {
+        "ArkheSocFalcoSystemBinaryWrite",
+        "ArkheSocFalcoPrivilegeEscalation",
+        "ArkheSocFalcoExporterDown",
+    }
+)
+HOST_ISOLATION_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "persistence",
+        "privilege-escalation",
+        "telemetry-blindspot",
+    }
+)
 SERVICE_SELECTOR_LABEL_KEY = "app.kubernetes.io/name"
 QUARANTINED_APP_LABEL_KEY = "arkhe.io/quarantined-app"
 SHA256SUMS_FILENAME = "SHA256SUMS.json"
@@ -104,6 +134,15 @@ PROCESS_SOCKET_SNAPSHOT_INVALID_CODE = "PROCESS_SOCKET_SNAPSHOT_INVALID"
 QUARANTINE_NETPOL_SELECTOR_INVALID_CODE = "QUARANTINE_NETPOL_SELECTOR_INVALID"
 QUARANTINE_NETPOL_NAMESPACE_MISMATCH_CODE = "QUARANTINE_NETPOL_NAMESPACE_MISMATCH"
 QUARANTINE_NETPOL_NAME_INVALID_CODE = "QUARANTINE_NETPOL_NAME_INVALID"
+HOST_ISOLATION_MISSING_CODE = "HOST_ISOLATION_MISSING"
+HOST_ISOLATION_INVALID_CODE = "HOST_ISOLATION_INVALID"
+HOST_ISOLATION_NODE_MISMATCH_CODE = "HOST_ISOLATION_NODE_MISMATCH"
+HOST_NETPOL_MISSING_CODE = "HOST_NETPOL_MISSING"
+HOST_NETPOL_INVALID_CODE = "HOST_NETPOL_INVALID"
+HOST_NETPOL_NODE_SELECTOR_INVALID_CODE = "HOST_NETPOL_NODE_SELECTOR_INVALID"
+HOST_NETPOL_INGRESS_NOT_DENY_ALL_CODE = "HOST_NETPOL_INGRESS_NOT_DENY_ALL"
+HOST_NETPOL_CONTROL_PLANE_MISSING_CODE = "HOST_NETPOL_CONTROL_PLANE_MISSING"
+HOST_NETPOL_EGRESS_OVERPERMISSIVE_CODE = "HOST_NETPOL_EGRESS_OVERPERMISSIVE"
 QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE = "QUARANTINE_LABEL_PATCH_TARGET_MISMATCH"
 RUNTIME_HALT_SESSION_REVOCATION_INVALID_CODE = "RUNTIME_HALT_SESSION_REVOCATION_INVALID"
 RUNTIME_SESSION_REVOCATION_ACTION = "revoke_all_active_sessions"
@@ -171,6 +210,7 @@ ALERT_META_ALLOWED_KEYS: frozenset[str] = frozenset(
         "tenant_id",
         "k8s_ns_name",
         "k8s_pod_name",
+        "node",
         "startsAt",
         "summary",
         "description",
@@ -189,6 +229,8 @@ QUARANTINE_PLAN_ALLOWED_KEYS: frozenset[str] = frozenset(
         "destructive_actions_prohibited",
         "label_patch",
         "network_policy",
+        "host_isolation",
+        "host_network_policy",
         "commands",
         "containment_actions",
         "runtime_halt",
@@ -211,6 +253,8 @@ QUARANTINE_PLAN_ADDITIONAL_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
         "target",
         "label_patch",
         "network_policy",
+        "host_isolation",
+        "host_network_policy",
         "commands",
         "containment_actions",
         "runtime_halt",
@@ -225,6 +269,7 @@ QUARANTINE_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
         "scope",
         "namespace",
         "pod",
+        "node",
         "instance",
         "tenant_id",
     }
@@ -245,6 +290,49 @@ QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
         "label",
         "removed_label",
         "quarantined_app_label",
+        "node",
+        "taint",
+    }
+)
+QUARANTINE_HOST_ISOLATION_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "required",
+        "node",
+        "cordon",
+        "taint",
+        "host_firewall_policy_name",
+        "preserve_control_plane",
+        "preserve_forensic_collection",
+        "fail_closed",
+        "commands",
+    }
+)
+QUARANTINE_HOST_NETPOL_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "apiVersion",
+        "kind",
+        "metadata",
+        "spec",
+    }
+)
+QUARANTINE_HOST_NETPOL_METADATA_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "labels",
+        "annotations",
+    }
+)
+QUARANTINE_HOST_NETPOL_SPEC_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "description",
+        "nodeSelector",
+        "ingress",
+        "egress",
+    }
+)
+QUARANTINE_HOST_NETPOL_NODE_SELECTOR_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "matchLabels",
     }
 )
 QUARANTINE_NETWORK_POLICY_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -542,6 +630,7 @@ class AlertContext:
     decision: str = ""
     tenant_id: str = ""
     tripwire: str = ""
+    node: str = ""
     firing_alerts_count: int = 1
     resolved_alerts_ignored: int = 0
     suppressed_alerts_count: int = 0
