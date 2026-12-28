@@ -1002,6 +1002,19 @@ def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
     return (signal,) if signal is not None else ()
 
 
+MAX_TELEMETRY_WALK_DEPTH: int = 16
+MAX_TELEMETRY_WALK_NODES: int = 256
+
+
+@dataclass(frozen=True)
+class _BoundedTelemetryScan:
+    """Resultado estruturado da inspeção DFS iterativa acotada sobre payloads de telemetria."""
+
+    tokens: tuple[str, ...]
+    truncated_or_overflow: bool
+    strict_ascii: bool
+
+
 def _is_strict_ascii_identifier(value: str) -> bool:
     """Retorna True somente se `value` contém apenas ASCII imprimível (sem não-ASCII, `Cf`/`Cc`/`Mn` ou invisíveis)."""
     return all(0x20 <= ord(ch) <= 0x7E for ch in value)
