@@ -1,0 +1,99 @@
+{
+  "schema": "arkhe-hcadg-family-k-acceptance-cards/v1",
+  "contract_version": "1.0-draft",
+  "authority": false,
+  "frozen": false,
+  "family_id": "K",
+  "card_count": 8,
+  "source_repertoire": "docs/specs/HUMAN-FACTORS-REPERTOIRE-v1.md",
+  "cards": [
+    {
+      "gap_id": "GAP-H81-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": ["H81"],
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "observed_result": null,
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    },
+    {
+      "gap_id": "GAP-H82-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": ["H82"],
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "observed_result": null,
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    },
+    {
+      "gap_id": "GAP-H83-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": ["H83"],
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "observed_result": null,
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    },
+    {
+      "gap_id": "GAP-H84-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": ["H84"],
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "observed_result": null,
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    },
+    {
+      "gap_id": "GAP-H85-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": ["H85"],
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "observed_result": null,
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    },
+    {
+      "gap_id": "GAP-H86-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": ["H86"],
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "observed_result": null,
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    },
+    {
+      "gap_id": "GAP-H87-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": ["H87"],
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "observed_result": null,
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    },
+    {
+      "gap_id": "GAP-H88-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": ["H88"],
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "observed_result": null,
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    }
+  ]
+}
