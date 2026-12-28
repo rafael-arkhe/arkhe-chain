@@ -1,5 +1,5 @@
 use arkhe_anchor_gateway::{
-    router, AnchorGateway, BitcoinRpcQuorum, GatewayAuth, LocalEd25519WitnessSigner,
+    build_api_router, AnchorGateway, BitcoinRpcQuorum, GatewayAuth, LocalEd25519WitnessSigner,
     LocalRfc3161TsaProvider, RpcQuorumConfig, WitnessQuorumCollector, WitnessSigner,
 };
 use arkhe_supervisor::{serve_http_with_lifecycle, ShutdownToken};
@@ -67,7 +67,7 @@ async fn anchor_gateway_readyz_reflects_rpc_and_witness_quorum_and_drains_cleanl
     });
 
     let health = gateway.build_health_registry();
-    let app = router(
+    let app = build_api_router(
         gateway,
         GatewayAuth {
             bearer_tokens: vec!["test-token".into()],
@@ -104,6 +104,7 @@ async fn anchor_gateway_readyz_reflects_rpc_and_witness_quorum_and_drains_cleanl
     assert_eq!(resp.status(), 200);
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["ready"], true);
+    assert_eq!(body["components"]["tsa"], "ready");
     assert_eq!(body["components"]["bitcoin_rpc_quorum"], "ready");
     assert_eq!(body["components"]["witness_quorum"], "ready");
     assert_eq!(body["components"]["lifecycle"], "ready");

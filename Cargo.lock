@@ -459,6 +459,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-health",
  "arkhe-observability",
+ "arkhe-supervisor",
  "arkhe-telemetry",
  "arkhe-verify-core",
  "async-trait",
