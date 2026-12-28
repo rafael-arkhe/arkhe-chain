@@ -283,7 +283,9 @@ class AdversarialScorerAndReleaseGateTests(unittest.TestCase):
             self.assertIn("control_test", spec, msg=attack_class)
 
         adapter.clear_runtime_cache()
-        with mock.patch("adversarial_adapter.subprocess.run", side_effect=FileNotFoundError("cargo")):
+        with mock.patch(
+            "adversarial_adapter.subprocess.run", side_effect=FileNotFoundError("cargo")
+        ):
             with self.assertRaises(adapter.RuntimeProbeUnavailableError):
                 adapter.evaluate_probe(
                     probe_id="ADV-001",
