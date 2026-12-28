@@ -217,7 +217,8 @@ export type UsfAgiJcsExportPayload = {
   readonly exported_at_utc: string;
   readonly active_agi_view: UsfAgiViewId;
   readonly normative_gates: UsfAgiNormativeGates;
-  readonly agi_telemetry_status: UsfAgiFreshnessStatus;
+  readonly agi_telemetry_status: UsfAgiFreshnessStatus | 'HOLD';
+  readonly connectivity_degraded_reason?: string;
   readonly agi_telemetry: UsfAgiTelemetryEvaluation | null;
   readonly jcs_sha256: string;
 };
@@ -1098,6 +1099,8 @@ export function buildAgiJcsExportPayload(input: {
   readonly activeAgiView: UsfAgiViewId;
   readonly agiTelemetry: UsfAgiTelemetryEvaluation | null;
   readonly exportedAtUtc?: string;
+  readonly effectiveStatus?: UsfAgiFreshnessStatus | 'HOLD';
+  readonly degradedReasonCode?: string | null;
 }): UsfAgiJcsExportPayload {
   const exportedAt = input.exportedAtUtc ?? new Date().toISOString();
   const base = {
@@ -1105,7 +1108,11 @@ export function buildAgiJcsExportPayload(input: {
     exported_at_utc: exportedAt,
     active_agi_view: input.activeAgiView,
     normative_gates: defaultUsfAgiNormativeGates(),
-    agi_telemetry_status: input.agiTelemetry?.status ?? ('MISSING' as const),
+    agi_telemetry_status:
+      input.effectiveStatus ?? input.agiTelemetry?.status ?? ('MISSING' as const),
+    ...(input.degradedReasonCode
+      ? { connectivity_degraded_reason: input.degradedReasonCode }
+      : {}),
     agi_telemetry: input.agiTelemetry,
   };
   const digest = `sha256:${sha256HexUtf8(canonicalizeUsfAgiJcs(base))}`;
