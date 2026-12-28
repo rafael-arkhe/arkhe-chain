@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import re
 import struct
 import unicodedata
@@ -397,6 +398,32 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _reject_non_finite_json_constant(token: str) -> Any:
     raise ValueError(f"non_finite_json_constant:{token}")
+
+
+def _parse_strict_finite_float(raw_number: str) -> float:
+    """Converte literal float JSON rejeitando overflow IEEE-754 (ex.: `1e309`, `-1e309`)."""
+    value = float(raw_number)
+    if not math.isfinite(value):
+        raise ValueError(f"non_finite_json_constant:{raw_number}")
+    return value
+
+
+def _validate_strict_utf8_json_value(value: Any) -> Any:
+    """Valida UTF-8 estrito (rejeita surrogates isolados como `\\ud800`) em chaves e strings decodificadas."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"invalid_utf8_surrogate:{exc}") from exc
+        return value
+    if isinstance(value, list):
+        return [_validate_strict_utf8_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            _validate_strict_utf8_json_value(key): _validate_strict_utf8_json_value(item)
+            for key, item in value.items()
+        }
+    return value
 
 
 def _strict_json_loads(text: str) -> Any:

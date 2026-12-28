@@ -5176,7 +5176,7 @@ def test_serving_gateway_rejects_duplicate_and_nfc_colliding_json_keys() -> None
     )
     from arkhe_serving_gateway.gateway import RedisJobQueue, _loads_strict_json
 
-    # 1. _loads_strict_json rejeita chaves duplicadas exatas, aninhadas, colisões NFC e bytes com duplicata.
+    # 1. _loads_strict_json rejeita chaves duplicadas exatas, aninhadas, colisões NFC, overflow IEEE-754 e surrogates.
     assert _loads_strict_json(b'{"ok": 1.5}') == {"ok": 1.5}
     for bad_payload in (
         '{"a": 1, "a": 2}',
@@ -5184,6 +5184,14 @@ def test_serving_gateway_rejects_duplicate_and_nfc_colliding_json_keys() -> None
         '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
         b'{"a": 1, "a": 2}',
         b'{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        '{"overflow": 1e309}',
+        '{"overflow": -1e309}',
+        b'{"overflow": 1e309}',
+        b'{"overflow": -1e309}',
+        '{"surrogate": "\ud800"}',
+        '{"surrogate": "\\ud800"}',
+        b'{"surrogate": "\\ud800"}',
+        '{"\\ud800": 1}',
     ):
         with pytest.raises(ValueError, match="FAIL_CLOSED"):
             _loads_strict_json(bad_payload)
@@ -5212,10 +5220,13 @@ def test_serving_gateway_rejects_duplicate_and_nfc_colliding_json_keys() -> None
             return self._job_value
 
     async def _run() -> None:
-        # 2. _iter_vllm_tokens rejeita chunk SSE com chave duplicada ou colisão NFC.
+        # 2. _iter_vllm_tokens rejeita chunk SSE com chave duplicada, colisão NFC, overflow IEEE-754 ou surrogate.
         for bad_sse in (
             'data: {"choices": [{"delta": {"content": "ok", "content": "evil"}}]}',
             'data: {"caf\\u00e9": 1, "cafe\\u0301": 2, "choices": []}',
+            'data: {"usage": {"score": 1e309}, "choices": []}',
+            'data: {"usage": {"score": -1e309}, "choices": []}',
+            'data: {"choices": [{"delta": {"content": "\\ud800"}}]}',
         ):
             resp = _FakeLineResponse([bad_sse])
             with pytest.raises(UpstreamServingError) as vllm_exc:
@@ -5224,15 +5235,18 @@ def test_serving_gateway_rejects_duplicate_and_nfc_colliding_json_keys() -> None
             assert vllm_exc.value.error_code == "vllm_malformed_chunk"
             assert isinstance(vllm_exc.value.__cause__, ValueError)
 
-        # 3. _iter_ollama_tokens rejeita chunk NDJSON com chave duplicada.
-        ollama_resp = _FakeLineResponse(
-            ['{"message": {"content": "ok"}, "done": false, "done": true}']
-        )
-        with pytest.raises(UpstreamServingError) as ollama_exc:
-            async for _ in UpstreamInferenceProxy._iter_ollama_tokens(ollama_resp):  # type: ignore[arg-type]
-                pass
-        assert ollama_exc.value.error_code == "ollama_malformed_chunk"
-        assert isinstance(ollama_exc.value.__cause__, ValueError)
+        # 3. _iter_ollama_tokens rejeita chunk NDJSON com chave duplicada, overflow IEEE-754 ou surrogate.
+        for bad_ollama in (
+            '{"message": {"content": "ok"}, "done": false, "done": true}',
+            '{"message": {"content": "ok"}, "eval_duration": 1e309, "done": false}',
+            '{"message": {"content": "\\ud800"}, "done": false}',
+        ):
+            ollama_resp = _FakeLineResponse([bad_ollama])
+            with pytest.raises(UpstreamServingError) as ollama_exc:
+                async for _ in UpstreamInferenceProxy._iter_ollama_tokens(ollama_resp):  # type: ignore[arg-type]
+                    pass
+            assert ollama_exc.value.error_code == "ollama_malformed_chunk"
+            assert isinstance(ollama_exc.value.__cause__, ValueError)
 
         # 4. _parse_grounded_regions rejeita payload de visão com chave duplicada.
         dup_vision_json = (
@@ -5342,6 +5356,16 @@ def test_serving_gateway_ast_forbids_permissive_json_calls() -> None:
                 ):
                     violations.append(
                         f"{rel_path}:{node.lineno}: json.loads sem parse_constant fail-closed"
+                    )
+                parse_float_kw = next(
+                    (kw for kw in node.keywords if kw.arg == "parse_float"), None
+                )
+                if parse_float_kw is None or (
+                    isinstance(parse_float_kw.value, ast.Constant)
+                    and parse_float_kw.value.value is None
+                ):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: json.loads sem parse_float fail-closed"
                     )
                 pairs_hook_kw = next(
                     (kw for kw in node.keywords if kw.arg == "object_pairs_hook"), None
