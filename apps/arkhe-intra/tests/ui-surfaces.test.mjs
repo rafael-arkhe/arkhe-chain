@@ -6460,6 +6460,26 @@ test('USF P7 telemetria viva UsfAcMatrixTelemetryV1: RFC 8785 JCS, TTL fail-clos
       `app/usf/page.tsx deve consumir telemetria viva fail-closed ("${requiredToken}")`,
     );
   }
+
+  // 10. Cópia acessível e atributo title integral para digest JCS e evidence_digest (WCAG 2.2 SC 2.4.6 / 4.1.2 / 4.1.3)
+  assert.ok(
+    usfPageSrc.includes('title={verifiedTelemetry.snapshot.jcs_sha256}'),
+    'app/usf/page.tsx deve expor title={verifiedTelemetry.snapshot.jcs_sha256} com o hash JCS integral',
+  );
+  assert.match(
+    usfPageSrc,
+    /<CopyButton[\s\S]*?value=\{verifiedTelemetry\.snapshot\.jcs_sha256\}[\s\S]*?label="Copiar digest JCS"[\s\S]*?copiedLabel="Digest JCS copiado"[\s\S]*?copiedAnnouncement="Digest JCS \(RFC 8785\) copiado para a área de transferência\."/,
+    'app/usf/page.tsx deve renderizar <CopyButton> vinculado a verifiedTelemetry.snapshot.jcs_sha256 com rótulos e anúncio pt-BR',
+  );
+  assert.ok(
+    usfPageSrc.includes('title={gate.evidence_digest}'),
+    'app/usf/page.tsx deve expor title={gate.evidence_digest} com o digest de evidência integral',
+  );
+  assert.match(
+    usfPageSrc,
+    /<CopyButton[\s\S]*?value=\{gate\.evidence_digest\}[\s\S]*?label=\{`Copiar digest \$\{gate\.ac_id\}`\}[\s\S]*?copiedLabel=\{`Digest \$\{gate\.ac_id\} copiado`\}[\s\S]*?copiedAnnouncement=\{`Digest de evidência \$\{gate\.ac_id\} copiado para a área de transferência\.`\}/,
+    'app/usf/page.tsx deve renderizar <CopyButton> vinculado a gate.evidence_digest com rótulo descritivo por linha e anúncio pt-BR',
+  );
 });
 
 
