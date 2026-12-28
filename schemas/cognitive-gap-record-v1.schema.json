@@ -115,7 +115,7 @@
         "object",
         "null"
       ],
-      "description": "Contexto opcional e estruturado de fatores humanos (carga afetiva, risco de vínculo relacional e restrição neurobiológica) vinculado aos domínios H15, H50 e H73-H88 sobre o catálogo canônico HCADG H01-H88.",
+      "description": "Contexto estruturado de fatores humanos (carga afetiva, risco de vínculo relacional e restrição neurobiológica) vinculado aos domínios H15, H50 e H73-H88 (incluindo Família K, H81-H88), alinhado ao catálogo HCADG de 88 domínios (H01-H88). Opcional fora de escopo verificado e obrigatório (não nulo) para registros da Família K em VERIFIED_IN_SCOPE.",
       "additionalProperties": false,
       "required": [
         "affective_load",
