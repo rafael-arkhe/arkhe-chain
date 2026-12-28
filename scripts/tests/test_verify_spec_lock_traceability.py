@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import shutil
@@ -14,6 +15,8 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "verify_spec_lock.py"
+CHECK_CONFIGS_PATH = REPO_ROOT / "scripts" / "check_configs.py"
+FEDERATION_CONTRACT_PATH = REPO_ROOT / "scripts" / "verify_federation_contract.py"
 MANIFEST_PATH = REPO_ROOT / "docs" / "humanoid" / "humanoid-invariants-v1.json"
 SPEC_PATH = REPO_ROOT / "docs" / "humanoid" / "architecture-spec-v1.md"
 
@@ -456,6 +459,122 @@ class VerifySpecLockTraceabilityTests(unittest.TestCase):
                 ) as ctx:
                     verify_spec_lock.verify_kinematic_urdf_33dof(urdf_path, repo_root=REPO_ROOT)
                 self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+    def test_load_strict_json_rejects_float_overflow_and_surrogates(self) -> None:
+        """Falha fechado em overflow IEEE-754 (1e309/-1e309) e surrogates UTF-16 isolados."""
+        for payload in (
+            '{"x": 1e309}',
+            '{"x": -1e309}',
+            '{"x": "\\ud800"}',
+            '{"x": "\\udfff"}',
+            '{"\\ud800": 1}',
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValueError) as ctx:
+                    verify_spec_lock.load_strict_json(payload)
+                self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+    def test_check_configs_fails_closed_under_python_O_and_duplicate_keys(self) -> None:
+        """`python3 -O scripts/check_configs.py` deve falhar fechado em fail_closed=false e chaves duplicadas."""
+        env_src = (REPO_ROOT / "config" / "environment.toml").read_text(encoding="utf-8")
+        reg_src = (REPO_ROOT / "config" / "transition-registry.json").read_text(encoding="utf-8")
+
+        def _run_in_temp_repo(env_text: str, reg_text: str) -> subprocess.CompletedProcess[str]:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_root = Path(tmp)
+                (tmp_root / "scripts").mkdir(parents=True, exist_ok=True)
+                (tmp_root / "config").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(CHECK_CONFIGS_PATH, tmp_root / "scripts" / "check_configs.py")
+                shutil.copy2(
+                    FEDERATION_CONTRACT_PATH,
+                    tmp_root / "scripts" / "verify_federation_contract.py",
+                )
+                (tmp_root / "config" / "environment.toml").write_text(env_text, encoding="utf-8")
+                (tmp_root / "config" / "transition-registry.json").write_text(
+                    reg_text, encoding="utf-8"
+                )
+                return subprocess.run(
+                    [sys.executable, "-O", str(tmp_root / "scripts" / "check_configs.py")],
+                    cwd=tmp_root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+        # 1. environment.toml com fail_closed = false deve falhar mesmo sob `python3 -O`.
+        mutated_env = env_src.replace("fail_closed = true", "fail_closed = false", 1)
+        self.assertNotEqual(mutated_env, env_src)
+        proc_fail_open = _run_in_temp_repo(mutated_env, reg_src)
+        self.assertNotEqual(
+            proc_fail_open.returncode,
+            0,
+            f"check_configs.py aceitou fail_closed=false sob python3 -O: stdout={proc_fail_open.stdout!r}",
+        )
+
+        # 2. transition-registry.json com chaves duplicadas deve falhar fechado sob `python3 -O`.
+        dup_reg = (
+            "{\n"
+            '  "version": 1,\n'
+            '  "protected": ["simulate"],\n'
+            '  "protected": ["publish"],\n'
+            '  "unprotected": ["simulate"]\n'
+            "}\n"
+        )
+        proc_dup = _run_in_temp_repo(env_src, dup_reg)
+        self.assertNotEqual(
+            proc_dup.returncode,
+            0,
+            f"check_configs.py aceitou chaves duplicadas em transition-registry.json: stdout={proc_dup.stdout!r}",
+        )
+
+        # 3. Configuração canônica válida deve continuar passando sob `python3 -O`.
+        proc_ok = _run_in_temp_repo(env_src, reg_src)
+        self.assertEqual(
+            proc_ok.returncode,
+            0,
+            f"check_configs.py falhou na configuração válida sob python3 -O: stderr={proc_ok.stderr!r}",
+        )
+
+    def test_check_configs_ast_forbids_assert_and_raw_json_loads(self) -> None:
+        """Guarda AST: `scripts/check_configs.py` não pode conter `assert` nem `json.loads` nu."""
+        source = CHECK_CONFIGS_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(CHECK_CONFIGS_PATH))
+
+        assert_lines = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+        self.assertEqual(
+            assert_lines,
+            [],
+            f"scripts/check_configs.py ainda contém ast.Assert nas linhas {assert_lines}",
+        )
+
+        raw_json_imports: list[int] = []
+        raw_json_loads_calls: list[int] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                if any(alias.name == "json" for alias in node.names):
+                    raw_json_imports.append(node.lineno)
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                raw_json_imports.append(node.lineno)
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "loads"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "json"
+                ):
+                    raw_json_loads_calls.append(node.lineno)
+
+        self.assertEqual(
+            raw_json_imports,
+            [],
+            f"scripts/check_configs.py ainda importa json nu nas linhas {raw_json_imports}",
+        )
+        self.assertEqual(
+            raw_json_loads_calls,
+            [],
+            f"scripts/check_configs.py ainda chama json.loads nu nas linhas {raw_json_loads_calls}",
+        )
 
 
 if __name__ == "__main__":

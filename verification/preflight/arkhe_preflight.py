@@ -27,7 +27,7 @@ CORREÇÕES SOBRE A v22 (fecho):
   P1    Correcção do JSON de teste (hashes literais válidos).
 
 DEPENDÊNCIAS:
-  pip install rfc8785 requests base58 cryptography pydantic scipy encypher-c2pa
+  pip install rfc8785==0.1.4 requests base58 cryptography pydantic scipy encypher-c2pa
 """
 
 import argparse
@@ -242,7 +242,9 @@ def canonical_bytes(obj) -> bytes:
     - Formatação numérica ECMAScript `Number::toString` (RFC 8785 §3.2.2.3, ex.: `1.0 -> 1`, `-0.0 -> 0`);
     - Ordenação de chaves de objetos por code units UTF-16 big-endian (RFC 8785 §3.2.3);
     - Preservação de tuplas como arrays JSON e rejeição fail-closed de `NaN`/`Infinity` e inteiros
-      fora da faixa segura IEEE-754 (`±9_007_199_254_740_991`).
+      fora da faixa segura IEEE-754 (`±9_007_199_254_740_991`);
+    - Fail-closed com `RuntimeError` explícito quando nem `rfc8785` nem `arkhe_runtime.f01_jcs_core`
+      estão disponíveis (sem fallback permissivo `json.dumps`).
     """
     normalized = _normalize_nfc(obj)
     if rfc8785 is not None:
