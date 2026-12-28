@@ -5,7 +5,9 @@
 //! Run only against a disposable PostgreSQL cluster: this test creates a
 //! database and login role.
 
-use arkhe_broker_daemon::queue::{BrokerDispatchStore, PgBrokerDispatchStore};
+use arkhe_broker_daemon::queue::{
+    BrokerDispatchStore, PersistentRiskLedger, PgBrokerDispatchStore,
+};
 use arkhe_core::Digest32;
 use sqlx::{PgPool, Row};
 
@@ -468,14 +470,14 @@ async fn risk_ledger_hot_paths_use_partial_indexes() {
 
 #[tokio::test]
 #[ignore = "requires ARKHE_TEST_BROKER_ADMIN_DATABASE_URL or ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL pointing only to a disposable PostgreSQL cluster"]
-async fn drawdown_reset_audits_uses_composite_index() {
-    let (pool, runtime, _runtime_url) = setup_test_db().await;
+async fn drawdown_reset_audits_uses_covering_index_without_seq_scan() {
+    let (pool, runtime, runtime_url) = setup_test_db().await;
     let tenant = "broker-drawdown-perf-tenant";
     let target_channel = "pix-br-target";
     let currency = "BRL";
 
-    // Popula trilha append-only em múltiplos canais para garantir que o planejador
-    // do PostgreSQL selecione o índice B-Tree composto em vez de Seq Scan + Sort.
+    // Popula histórico append-only em múltiplos canais para garantir que o planejador
+    // do PostgreSQL escolha o índice B-Tree covering em vez de Seq Scan.
     let mut tx = pool.begin().await.unwrap();
     arkhe_sql::tenant::set_tenant(&mut tx, tenant)
         .await
@@ -485,9 +487,9 @@ async fn drawdown_reset_audits_uses_composite_index() {
              tenant_id, channel_id, currency, operator_id, reason,
              reset_at_unix, previous_drawdown_minor
          )
-         SELECT $1, 'hist-channel-' || (i % 50), $2, 'ops-hist', 'rotina historica',
-                1766800000 + i, 5000
-         FROM generate_series(1, 5000) AS i",
+         SELECT $1, 'hist-channel-' || (i % 50), $2, 'ops-hist-' || (i % 5),
+                'revisao-historica-' || i, 1766800000 + i, 5000 + i
+         FROM generate_series(1, 10000) AS i",
     )
     .bind(tenant)
     .bind(currency)
@@ -499,10 +501,9 @@ async fn drawdown_reset_audits_uses_composite_index() {
         "INSERT INTO broker_ap2_risk_drawdown_resets(
              tenant_id, channel_id, currency, operator_id, reason,
              reset_at_unix, previous_drawdown_minor
-         )
-         SELECT $1, $2, $3, 'ops-target', 'reset auditado',
-                1766810000 + i, 12000
-         FROM generate_series(1, 5) AS i",
+         ) VALUES
+             ($1, $2, $3, 'ops-alice', 'aprovacao-comite-1', 1766900001, 12000),
+             ($1, $2, $3, 'ops-bob', 'aprovacao-comite-2', 1766900002, 24000)",
     )
     .bind(tenant)
     .bind(target_channel)
@@ -517,43 +518,65 @@ async fn drawdown_reset_audits_uses_composite_index() {
         .await
         .unwrap();
 
-    // Consulta de auditoria de PgBrokerDispatchStore::drawdown_reset_audits sob RLS.
-    let mut tx = runtime.begin().await.unwrap();
-    sqlx::query("SET LOCAL ROLE arkhe_broker_execute")
-        .execute(&mut *tx)
+    {
+        let mut tx = runtime.begin().await.unwrap();
+        sqlx::query("SET LOCAL ROLE arkhe_broker_execute")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        arkhe_sql::tenant::set_tenant(&mut tx, tenant)
+            .await
+            .unwrap();
+        let rows = sqlx::query(
+            "EXPLAIN (ANALYZE, BUFFERS)
+             SELECT operator_id, reason, reset_at_unix, previous_drawdown_minor
+             FROM broker_ap2_risk_drawdown_resets
+             WHERE tenant_id = arkhe_assert_tenant()
+               AND channel_id = $1
+               AND currency = $2
+             ORDER BY id ASC",
+        )
+        .bind(target_channel)
+        .bind(currency)
+        .fetch_all(&mut *tx)
         .await
         .unwrap();
-    arkhe_sql::tenant::set_tenant(&mut tx, tenant)
+        let plan: String = rows
+            .iter()
+            .map(|r| r.get::<String, _>(0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !plan.contains("Seq Scan"),
+            "drawdown_reset_audits escolheu Seq Scan em vez do índice covering:\n{plan}"
+        );
+        assert!(
+            plan.contains("idx_broker_ap2_risk_drawdown_resets_channel_covering"),
+            "drawdown_reset_audits não utilizou idx_broker_ap2_risk_drawdown_resets_channel_covering:\n{plan}"
+        );
+        assert!(
+            plan.contains("Index Only Scan"),
+            "drawdown_reset_audits não realizou Index Only Scan após VACUUM ANALYZE:\n{plan}"
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    let store = PgBrokerDispatchStore::connect(&runtime_url, tenant)
         .await
         .unwrap();
-    let rows = sqlx::query(
-        "EXPLAIN (ANALYZE, BUFFERS)
-         SELECT operator_id, reason, reset_at_unix, previous_drawdown_minor
-          FROM broker_ap2_risk_drawdown_resets
-          WHERE tenant_id = arkhe_assert_tenant()
-            AND channel_id = $1
-            AND currency = $2
-          ORDER BY id ASC",
-    )
-    .bind(target_channel)
-    .bind(currency)
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap();
-    let plan: String = rows
-        .iter()
-        .map(|r| r.get::<String, _>(0))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        !plan.contains("Seq Scan"),
-        "drawdown_reset_audits escolheu Seq Scan em vez do índice B-Tree composto:\n{plan}"
-    );
-    assert!(
-        plan.contains("idx_broker_ap2_risk_drawdown_resets_channel_id"),
-        "drawdown_reset_audits não utilizou idx_broker_ap2_risk_drawdown_resets_channel_id:\n{plan}"
-    );
-    tx.rollback().await.unwrap();
+    let audits = store
+        .drawdown_reset_audits(tenant, target_channel, currency)
+        .await
+        .unwrap();
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[0].operator_id, "ops-alice");
+    assert_eq!(audits[0].reason, "aprovacao-comite-1");
+    assert_eq!(audits[0].reset_at_unix, 1_766_900_001);
+    assert_eq!(audits[0].previous_drawdown_minor, 12_000);
+    assert_eq!(audits[1].operator_id, "ops-bob");
+    assert_eq!(audits[1].reason, "aprovacao-comite-2");
+    assert_eq!(audits[1].reset_at_unix, 1_766_900_002);
+    assert_eq!(audits[1].previous_drawdown_minor, 24_000);
 
     runtime.close().await;
     pool.close().await;
