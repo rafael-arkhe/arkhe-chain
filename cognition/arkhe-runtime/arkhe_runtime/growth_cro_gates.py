@@ -1647,11 +1647,178 @@ def validate_instrumentation_evolution(
         )
 
 
+class OrganicSeoGateStatus(str, Enum):
+    """Status fail-closed do portão de SEO orgânico do funil SSR."""
+
+    APPROVED_ORGANIC_SEO_GATE = "APPROVED_ORGANIC_SEO_GATE"
+    REJECTED_LEGACY_CSR_SITE_PRESENT = "REJECTED_LEGACY_CSR_SITE_PRESENT"
+    REJECTED_NON_SSR_LANDING = "REJECTED_NON_SSR_LANDING"
+    REJECTED_CANONICAL_DIVERGENCE = "REJECTED_CANONICAL_DIVERGENCE"
+    REJECTED_MISSING_ROUTE_METADATA = "REJECTED_MISSING_ROUTE_METADATA"
+    REJECTED_NOINDEX_ON_FUNNEL_ROUTE = "REJECTED_NOINDEX_ON_FUNNEL_ROUTE"
+    REJECTED_MISSING_SITEMAP_COVERAGE = "REJECTED_MISSING_SITEMAP_COVERAGE"
+    REJECTED_MISSING_SEARCH_VERIFICATION = "REJECTED_MISSING_SEARCH_VERIFICATION"
+
+
+DEFAULT_REQUIRED_ORGANIC_FUNNEL_PATHS: tuple[str, ...] = (
+    "/",
+    "/faturamento",
+    "/registro",
+)
+
+
+@dataclass(frozen=True)
+class OrganicRouteSeoSpec:
+    """Contrato de metadados e indexabilidade de uma rota do funil orgânico."""
+
+    path: str
+    title: str
+    description: str
+    canonical: str
+    ssr_rendered: bool = True
+    robots_index: bool = True
+    in_sitemap: bool = True
+
+    def __post_init__(self) -> None:
+        cleaned_path = _require_non_empty_str(self.path, "path", invariant="M-SEO-1")
+        if not cleaned_path.startswith("/"):
+            raise GrowthCroGateError(
+                f"Campo 'path' deve iniciar com '/'; recebido {self.path!r}.",
+                reason="invalid_route_path",
+                invariant="M-SEO-1",
+            )
+        if not isinstance(self.title, str):
+            raise GrowthCroGateError(
+                "Campo 'title' deve ser string.",
+                reason="invalid_title",
+                invariant="M-SEO-2",
+            )
+        if not isinstance(self.description, str):
+            raise GrowthCroGateError(
+                "Campo 'description' deve ser string.",
+                reason="invalid_description",
+                invariant="M-SEO-2",
+            )
+        if not isinstance(self.canonical, str):
+            raise GrowthCroGateError(
+                "Campo 'canonical' deve ser string.",
+                reason="invalid_canonical",
+                invariant="M-SEO-1",
+            )
+        for flag_name in ("ssr_rendered", "robots_index", "in_sitemap"):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise GrowthCroGateError(
+                    f"Campo '{flag_name}' deve ser booleano explícito.",
+                    reason=f"invalid_{flag_name}",
+                    invariant="M-SEO-2",
+                )
+        object.__setattr__(self, "path", cleaned_path)
+        object.__setattr__(self, "title", self.title.strip())
+        object.__setattr__(self, "description", self.description.strip())
+        object.__setattr__(self, "canonical", self.canonical.strip())
+
+
+@dataclass(frozen=True)
+class OrganicFunnelSeoSpec:
+    """Contrato do portão fail-closed de SEO orgânico para landing SSR e funil de conversão."""
+
+    canonical_origin: str
+    landing_route: str
+    routes: tuple[OrganicRouteSeoSpec, ...]
+    legacy_csr_site_present: bool = False
+    google_site_verification: str | None = None
+    bing_site_verification: str | None = None
+    require_search_verification: bool = False
+    required_funnel_paths: tuple[str, ...] = DEFAULT_REQUIRED_ORGANIC_FUNNEL_PATHS
+
+    def __post_init__(self) -> None:
+        cleaned_origin = _require_non_empty_str(
+            self.canonical_origin,
+            "canonical_origin",
+            invariant="M-SEO-1",
+        )
+        cleaned_landing = _require_non_empty_str(
+            self.landing_route,
+            "landing_route",
+            invariant="M-SEO-1",
+        )
+        if not cleaned_landing.startswith("/"):
+            raise GrowthCroGateError(
+                f"Campo 'landing_route' deve iniciar com '/'; recebido {self.landing_route!r}.",
+                reason="invalid_landing_route",
+                invariant="M-SEO-1",
+            )
+        if not isinstance(self.routes, tuple) or not all(
+            isinstance(r, OrganicRouteSeoSpec) for r in self.routes
+        ):
+            raise GrowthCroGateError(
+                "Campo 'routes' deve ser tupla de OrganicRouteSeoSpec.",
+                reason="invalid_routes",
+                invariant="M-SEO-2",
+            )
+        if not isinstance(self.legacy_csr_site_present, bool):
+            raise GrowthCroGateError(
+                "Campo 'legacy_csr_site_present' deve ser booleano explícito.",
+                reason="invalid_legacy_csr_site_present",
+                invariant="M-SEO-1",
+            )
+        if not isinstance(self.require_search_verification, bool):
+            raise GrowthCroGateError(
+                "Campo 'require_search_verification' deve ser booleano explícito.",
+                reason="invalid_require_search_verification",
+                invariant="M-SEO-4",
+            )
+        if not isinstance(self.required_funnel_paths, tuple) or not self.required_funnel_paths:
+            raise GrowthCroGateError(
+                "Campo 'required_funnel_paths' deve ser tupla não vazia de caminhos.",
+                reason="invalid_required_funnel_paths",
+                invariant="M-SEO-2",
+            )
+        normalized_required: list[str] = []
+        for req_path in self.required_funnel_paths:
+            cleaned_req = _require_non_empty_str(
+                req_path,
+                "required_funnel_paths[]",
+                invariant="M-SEO-2",
+            )
+            if not cleaned_req.startswith("/"):
+                raise GrowthCroGateError(
+                    f"Caminho obrigatório '{req_path}' deve iniciar com '/'.",
+                    reason="invalid_required_funnel_path",
+                    invariant="M-SEO-2",
+                )
+            normalized_required.append(cleaned_req)
+        object.__setattr__(self, "canonical_origin", cleaned_origin.rstrip("/"))
+        object.__setattr__(self, "landing_route", cleaned_landing)
+        object.__setattr__(self, "required_funnel_paths", tuple(normalized_required))
+
+
+@dataclass(frozen=True)
+class OrganicSeoGateVerdict:
+    """Veredito fail-closed do portão de SEO orgânico do funil SSR."""
+
+    passed: bool
+    status: OrganicSeoGateStatus
+    canonical_origin: str
+    landing_route: str
+    checked_paths: tuple[str, ...]
+    reason: str
+    violated_invariants: tuple[str, ...] = ()
+
+
+def evaluate_organic_funnel_seo_gate(spec: OrganicFunnelSeoSpec) -> OrganicSeoGateVerdict:
+    """Avalia fail-closed o contrato de SEO orgânico da landing SSR e do funil de conversão."""
+    raise NotImplementedError(
+        "evaluate_organic_funnel_seo_gate será ativado no commit de substituição."
+    )
+
+
 __all__ = [
     "CANONICAL_UTM_ALLOWED_KEYS",
     "CAPI_EVENT_ID_DOMAIN",
     "DEFAULT_CAPI_DEDUP_WINDOW_SECONDS",
     "DEFAULT_MIN_ICP_EVIDENCE_COUNT",
+    "DEFAULT_REQUIRED_ORGANIC_FUNNEL_PATHS",
     "GROWTH_CRO_GATES_SCHEMA_VERSION",
     "MAX_PMF_ANNUAL_CHURN_RATE",
     "MAX_PMF_MONTHLY_CHURN_RATE",
@@ -1671,6 +1838,10 @@ __all__ = [
     "GtmMotion",
     "GtmMotionDeclaration",
     "MvpKillCriteriaSpec",
+    "OrganicFunnelSeoSpec",
+    "OrganicRouteSeoSpec",
+    "OrganicSeoGateStatus",
+    "OrganicSeoGateVerdict",
     "PmfDiscoveryGate",
     "PmfGateEvidence",
     "PmfGateStatus",
@@ -1682,6 +1853,7 @@ __all__ = [
     "VersionedInstrumentationSpec",
     "compute_fixed_horizon_sample_size",
     "compute_z_scores_from_alpha_power",
+    "evaluate_organic_funnel_seo_gate",
     "get_revenue_gate_descriptor",
     "validate_discovery_icp",
     "validate_gtm_motion_declaration",
