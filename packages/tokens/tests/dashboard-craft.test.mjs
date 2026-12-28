@@ -825,8 +825,8 @@ test('apps preflight, melodic-lab e chladni-dashboard passam no slop-gate --stri
       );
       assert.match(
         output,
-        /transition_all:\s*0,\s*layout_animations:\s*0\b/,
-        `${target} deve ter transition_all: 0 e layout_animations: 0 (SLOP-G4)`,
+        /transition_all:\s*0,\s*layout_animations:\s*0,\s*reduced_motion_ok:\s*true\b/,
+        `${target} deve ter transition_all: 0, layout_animations: 0 e reduced_motion_ok: true (SLOP-G4)`,
       );
       const scoreMatch = output.match(/tell_score_raw:\s*(\d+)/);
       assert.ok(scoreMatch, `${target} deve emitir tell_score_raw`);
@@ -855,6 +855,47 @@ test('apps preflight, melodic-lab e chladni-dashboard passam no slop-gate --stri
           output,
           /off_scale_spacing:\s*0\b/,
           `${target} deve ter off_scale_spacing: 0 (SLOP-I13)`,
+        );
+      }
+
+      if (target === 'apps/melodic-lab') {
+        const melodicAppHtml = readFileSync(join(repoRoot, 'apps/melodic-lab/src/app/app.html'), 'utf8');
+        const melodicStepperTs = readFileSync(
+          join(repoRoot, 'apps/melodic-lab/src/app/components/pipeline-stepper.ts'),
+          'utf8',
+        );
+        const melodicPlayerTs = readFileSync(
+          join(repoRoot, 'apps/melodic-lab/src/app/components/audio-player-bar.ts'),
+          'utf8',
+        );
+        assert.equal(
+          melodicAppHtml.includes('animate-pulse'),
+          false,
+          'apps/melodic-lab/src/app/app.html não deve usar animate-pulse (SLOP-I17)',
+        );
+        assert.equal(
+          melodicStepperTs.includes('animate-pulse'),
+          false,
+          'apps/melodic-lab/src/app/components/pipeline-stepper.ts não deve usar animate-pulse',
+        );
+        assert.equal(
+          melodicPlayerTs.includes('animate-pulse'),
+          false,
+          'apps/melodic-lab/src/app/components/audio-player-bar.ts não deve usar animate-pulse',
+        );
+        assert.equal(
+          (melodicAppHtml.match(/data-loading-state="loading"/g) ?? []).length >= 5,
+          true,
+          'apps/melodic-lab/src/app/app.html deve declarar data-loading-state="loading" nos 5 blocos @loading',
+        );
+        assert.equal(
+          (melodicAppHtml.match(/aria-busy="true"/g) ?? []).length >= 5,
+          true,
+          'apps/melodic-lab/src/app/app.html deve declarar aria-busy="true" nos 5 blocos @loading',
+        );
+        assert.ok(
+          melodicAppHtml.includes('craft-loading-panel') && melodicAppHtml.includes('craft-skeleton'),
+          'apps/melodic-lab/src/app/app.html deve usar .craft-loading-panel e .craft-skeleton',
         );
       }
 
@@ -985,7 +1026,17 @@ test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json 
     );
     writeFileSync(
       join(fixtureDir, 'regression.tsx'),
-      'export const Copy = () => <p>Regressão real — travessão</p>;\n',
+      'export const Copy = () => <p className="transition-all">Regressão real — travessão</p>;\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'regression.ts'),
+      'export const cls = "px-2 transition-all";\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'regression.html'),
+      '<div class="rounded transition-all">Template</div>\n',
       'utf8',
     );
     const fixtureBaselinePath = join(fixtureDir, 'slop_baseline.json');
@@ -1035,6 +1086,11 @@ test('pnpm run slop:gate bloqueia regressões reais acima de slop_baseline.json 
       `${regRes.stdout}\n${regRes.stderr}`,
       /REJECTED_RATCHET_REGRESSION/,
       'Saída da regressão deve reportar REJECTED_RATCHET_REGRESSION',
+    );
+    assert.match(
+      regRes.stdout,
+      /transition_all:\s*3\b/,
+      'slop-gate.mjs deve detectar transition-all em .ts, .tsx e .html (3 ocorrências)',
     );
 
     // Regra imutável: --update-baseline NUNCA pode elevar o baseline em caso de regressão

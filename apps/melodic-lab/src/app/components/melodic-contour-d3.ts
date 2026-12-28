@@ -244,7 +244,7 @@ export function computeContourPitchBounds(
         <!-- Tooltip overlay -->
         @if (hoveredData()) {
           <div
-            class="pointer-events-none absolute z-30 p-2.5 rounded-lg bg-slate-900/95 border border-slate-700 text-[11px] font-mono text-slate-200 shadow-xl backdrop-blur-sm transition-all"
+            class="pointer-events-none absolute z-30 p-2.5 rounded-lg bg-slate-900/95 border border-slate-700 text-[11px] font-mono text-slate-200 shadow-xl backdrop-blur-sm transition-opacity"
             [style.left.px]="tooltipPos().x"
             [style.top.px]="tooltipPos().y"
           >

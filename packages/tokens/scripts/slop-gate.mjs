@@ -168,6 +168,7 @@ function auditTarget(targetSpec, shared) {
   const tsxFiles = walk(targetDir, ['.tsx', '.ts']).filter(
     f => !f.endsWith('.d.ts') && !TEST_FILE_RE.test(f),
   );
+  const htmlFiles = walk(targetDir, ['.html']);
 
   const uncontractedHex = new Set();
   let appBannedPaletteHits = 0;
@@ -257,8 +258,21 @@ function auditTarget(targetSpec, shared) {
       sparkleHits++;
       notes.push(`D8 ${r}: Sparkles icon`);
     }
+    for (const _m of text.matchAll(/\btransition-all\b/g)) {
+      transitionAllHits++;
+      notes.push(`D5 ${r}: transition-all banned`);
+    }
     if (/—/.test(text)) emDashHits++;
     if (/>\s*[^<{]{1,40}→\s*</.test(text)) arrowLabelHits++;
+  }
+
+  for (const file of htmlFiles) {
+    const text = fs.readFileSync(file, 'utf8');
+    const r = rel(file);
+    for (const _m of text.matchAll(/\btransition-all\b/g)) {
+      transitionAllHits++;
+      notes.push(`D5 ${r}: transition-all banned`);
+    }
   }
 
   if (!reducedMotionOk) {

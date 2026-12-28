@@ -42,6 +42,9 @@ test('dist/a11y.css includes focus-visible, sr-only, focus-within, placeholder, 
   assert.match(css, /\.placeholder-slate-400::placeholder/);
   assert.match(css, /#94a3b8/);
   assert.match(css, /#22d3ee/);
+  assert.match(css, /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/);
+  assert.match(css, /animation-duration:\s*0ms\s*!important/);
+  assert.match(css, /transition-duration:\s*0ms\s*!important/);
 });
 
 test('built FESM bundle exports all accessibility components, services, and directives', () => {
