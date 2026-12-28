@@ -727,6 +727,166 @@ export function formatGovExecutionCsv<
   return [header, ...rows].join('\n');
 }
 
+export type GovCaseCsvItemLike = {
+  amount: number;
+};
+
+export type GovCaseCsvLike = {
+  id: string;
+  reference: string;
+  title: string;
+  agency: string;
+  kind: string;
+  status: string;
+  revision?: number;
+  createdAt?: string;
+  items?: readonly GovCaseCsvItemLike[];
+};
+
+export type GovCaseAgencyLookupValue = string | { short?: string; name?: string };
+export type GovCaseKindLookupValue = string | { name?: string; target?: string };
+
+function resolveAgencyLabel(
+  agencyId: string,
+  agenciesById?: ReadonlyMap<string, GovCaseAgencyLookupValue> | null,
+): string {
+  const entry = agenciesById?.get(agencyId);
+  if (typeof entry === 'string') return entry || agencyId;
+  if (entry && typeof entry === 'object') {
+    return entry.short || entry.name || agencyId;
+  }
+  return agencyId;
+}
+
+function resolveKindLabel(
+  kindId: string,
+  kindsById?: ReadonlyMap<string, GovCaseKindLookupValue> | null,
+): string {
+  const entry = kindsById?.get(kindId);
+  if (typeof entry === 'string') return entry || kindId;
+  if (entry && typeof entry === 'object') {
+    return entry.name || kindId;
+  }
+  return kindId;
+}
+
+export function formatGovCasesCsv(
+  cases: readonly GovCaseCsvLike[],
+  agenciesById?: ReadonlyMap<string, GovCaseAgencyLookupValue> | null,
+  kindsById?: ReadonlyMap<string, GovCaseKindLookupValue> | null,
+): string {
+  const header = ['id', 'reference', 'title', 'agency', 'kind', 'status', 'total', 'revision', 'createdAt'].join(',');
+  const rows: string[] = new Array(cases.length);
+  for (let idx = 0; idx < cases.length; idx += 1) {
+    const item = cases[idx];
+    let total = 0;
+    if (Array.isArray(item.items)) {
+      for (const line of item.items) {
+        if (typeof line?.amount === 'number' && Number.isFinite(line.amount)) {
+          total += line.amount;
+        }
+      }
+    }
+    rows[idx] = [
+      item.id,
+      item.reference,
+      item.title,
+      resolveAgencyLabel(item.agency, agenciesById),
+      resolveKindLabel(item.kind, kindsById),
+      item.status,
+      total,
+      item.revision ?? '',
+      item.createdAt ?? '',
+    ]
+      .map(sanitizeGovCsvCell)
+      .join(',');
+  }
+  return [header, ...rows].join('\n');
+}
+
+export type GovMetricsCaseLike = {
+  status: string;
+};
+
+export type GovMetricsReceiptLike = {
+  total?: number;
+  externalEffect?: boolean;
+};
+
+export type GovMetricsSummary = {
+  totalCases: number;
+  draft: number;
+  review: number;
+  revalidationRequired: number;
+  authorized: number;
+  executed: number;
+  rejected: number;
+  receiptCount: number;
+  receiptTotal: number;
+  externalEffect: number;
+};
+
+export function summarizeGovMetrics(
+  cases: readonly GovMetricsCaseLike[],
+  receipts: readonly GovMetricsReceiptLike[] = [],
+): GovMetricsSummary {
+  let draft = 0;
+  let review = 0;
+  let revalidationRequired = 0;
+  let authorized = 0;
+  let executed = 0;
+  let rejected = 0;
+
+  for (const item of cases) {
+    switch (item.status) {
+      case 'draft':
+        draft += 1;
+        break;
+      case 'review':
+        review += 1;
+        break;
+      case 'revalidation_required':
+        revalidationRequired += 1;
+        break;
+      case 'authorized':
+        authorized += 1;
+        break;
+      case 'executed':
+        executed += 1;
+        break;
+      case 'rejected':
+        rejected += 1;
+        break;
+      default:
+        break;
+    }
+  }
+
+  let receiptTotal = 0;
+  let externalEffect = 0;
+  for (const receipt of receipts) {
+    if (typeof receipt.total === 'number' && Number.isFinite(receipt.total)) {
+      receiptTotal += receipt.total;
+    }
+    if (receipt.externalEffect === true) {
+      externalEffect += 1;
+    }
+  }
+
+  return {
+    totalCases: cases.length,
+    draft,
+    review,
+    revalidationRequired,
+    authorized,
+    executed,
+    rejected,
+    receiptCount: receipts.length,
+    receiptTotal,
+    externalEffect,
+  };
+}
+
 export const DEFAULT_GOV_BLOB_REVOKE_DELAY_MS = DEFAULT_BLOB_REVOKE_DELAY_MS;
 
 export type GovBlobDownloadOptions = TriggerBlobDownloadOptions;

@@ -2583,14 +2583,13 @@ int main() {
         std::cerr << "BlockManager::unlock() did not release mutex!\n";
         return 1;
     }
-
     return 0;
 }
 """
 
 
 def test_block_manager_timed_mutex_raii_rollback(tmp_path: Path) -> None:
-    """Compila e executa `lockable.hpp` e `block_manager.hpp` reais validando `std::timed_mutex` e rollback RAII.
+    """Compila e executa `lockable.hpp` e `block_manager.hpp` reais com ASan/UBSan validando `std::timed_mutex` e rollback RAII.
 
     Falha imediatamente se `Lockable` reintroduzir `pthread_mutex_t`/`clock_gettime`/`abort()` ou se
     `BlockManagerMutexAcquire` vazar `state_manager` em exceção no construtor ou perder destrutor `noexcept`.
@@ -2607,7 +2606,6 @@ def test_block_manager_timed_mutex_raii_rollback(tmp_path: Path) -> None:
         "abort(",
     ):
         assert forbidden not in lockable_src, f"Símbolo legado proibido encontrado em lockable.hpp: {forbidden}"
-
     compiler = _find_cxx_compiler()
     stub_inc = tmp_path / "stubs"
     (stub_inc / "torch").mkdir(parents=True)
@@ -2625,7 +2623,10 @@ def test_block_manager_timed_mutex_raii_rollback(tmp_path: Path) -> None:
     cmd = [
         compiler,
         "-std=c++20",
-        "-O2",
+        "-O1",
+        "-g",
+        "-fsanitize=address,undefined",
+        "-fno-omit-frame-pointer",
         "-Wall",
         "-Wextra",
         "-Wno-unused-parameter",
@@ -2639,7 +2640,7 @@ def test_block_manager_timed_mutex_raii_rollback(tmp_path: Path) -> None:
         str(binary),
     ]
     res_compile = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    assert res_compile.returncode == 0, f"Falha ao compilar lockable.hpp/block_manager.hpp:\n{res_compile.stderr}"
+    assert res_compile.returncode == 0, f"Falha ao compilar lockable.hpp/block_manager.hpp com ASan/UBSan:\n{res_compile.stderr}"
 
     res_run = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
     assert res_run.returncode == 0, (
