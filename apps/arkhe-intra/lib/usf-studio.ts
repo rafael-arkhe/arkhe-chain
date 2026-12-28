@@ -6,6 +6,8 @@
  * de política e congelamento é atribuída exclusivamente a `USF-FND-003`.
  */
 
+import type { UsfAgiTelemetryEvaluation } from './usf-agi-contract';
+
 export const USF_NO_SECURITY_AUTHORITY_LABEL = 'Sem autoridade de segurança' as const;
 export const USF_POLICY_ENGINE_ID = 'USF-FND-003' as const;
 export const USF_FREEZE_GATE_STATUS = 'NOT_AUTHORIZED' as const;
@@ -2202,6 +2204,7 @@ export type UsfP7RepositorySnapshot = {
   readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
   readonly canonical_labs_count: number | null;
   readonly ac_matrix_telemetry: UsfAcMatrixTelemetryEvaluation;
+  readonly agi_telemetry?: UsfAgiTelemetryEvaluation;
   readonly schema_registry: {
     readonly registry_version: string;
     readonly draft: string;
