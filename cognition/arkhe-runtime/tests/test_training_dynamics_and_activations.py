@@ -13,6 +13,11 @@ from __future__ import annotations
 import math
 
 import pytest
+from arkhe_runtime import pretraining_arch_contract
+from arkhe_runtime.arch_expressivity_contract import (
+    ARCH_G1_INVARIANT,
+    ArchExpressivityContractError,
+)
 from arkhe_runtime.pretraining_arch_contract import (
     ArchitectureSpec,
     DistributedTrainingSpec,
@@ -44,6 +49,7 @@ from arkhe_runtime.training_dynamics_contract import (
     REASON_UNDERFITTING_DETECTED,
     REASON_VANISHING_GRADIENT_DETECTED,
     TRAINING_DYNAMICS_CONCEPTS,
+    TRAINING_DYNAMICS_INVARIANT,
     ActivationGradientCheck,
     ActivationKind,
     TrainingDynamicsContractError,
@@ -496,13 +502,139 @@ def test_consumer_gate_rejects_invalid_training_dynamics_type_and_distributed_mi
     assert not math.isnan(mismatch_contract.training_dynamics.train_loss)  # type: ignore[union-attr]
 
 
+@pytest.mark.parametrize("missing_invariant", [None, ""])
+def test_pretraining_arch_contract_except_branches_fallback_invariant(
+    monkeypatch: pytest.MonkeyPatch,
+    missing_invariant: str | None,
+) -> None:
+    """Garante fallback explícito de invariante nos 4 ramos except quando exc.invariant é ausente."""
+    arch = ArchitectureSpec(
+        scale_tier=ScaleTier.LOCAL_FIRST,
+        architecture_family="dense_transformer",
+        total_params=3_000_000_000,
+        active_params=3_000_000_000,
+        attention_type="GQA",
+        qk_norm=True,
+        qat_or_bitllm_compatible=True,
+        mup_enabled=True,
+        router_z_loss_coeff=0.0,
+    )
+
+    def _raise_arch_err(*_args: object, **_kwargs: object) -> object:
+        err = ArchExpressivityContractError("falha simulada ARCH-G1", reason="sim_arch_g1")
+        err.invariant = missing_invariant
+        raise err
+
+    # 1 e 2: ArchitectureSpec.validate() e ArchitectureSpec.to_canonical_dict()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            pretraining_arch_contract,
+            "validate_arch_expressivity_declaration",
+            _raise_arch_err,
+        )
+        with pytest.raises(PretrainingArchContractError) as exc_validate:
+            arch.validate()
+        assert exc_validate.value.reason == "sim_arch_g1"
+        assert exc_validate.value.invariant == ARCH_G1_INVARIANT
+
+        with pytest.raises(PretrainingArchContractError) as exc_canonical:
+            arch.to_canonical_dict()
+        assert exc_canonical.value.reason == "sim_arch_g1"
+        assert exc_canonical.value.invariant == ARCH_G1_INVARIANT
+
+    # 3: _validate_scale_tier_and_architecture() no ramo ScaleTier.FRONTIER_MOE
+    frontier_contract = PretrainingArchitectureOptimizerContract(
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.FRONTIER_MOE,
+            architecture_family="moe",
+            total_params=40_000_000_000,
+            active_params=4_000_000_000,
+            attention_type="GQA",
+            qk_norm=True,
+            qat_or_bitllm_compatible=True,
+            mup_enabled=True,
+            router_z_loss_coeff=1e-2,
+        ),
+        mup_coordinate_check=MuPCoordinateCheckSpec(
+            mup_enabled=True,
+            coordinate_check_passed=True,
+            transfer_ladder_scales_m=(50, 200, 500),
+            optimal_lr_drift=0.02,
+            max_optimal_lr_drift=0.05,
+            hyperparams_exported=True,
+        ),
+        optimizer_partition=OptimizerPartitionSpec(
+            lr_schedule="WSD",
+            warmup_steps=1_000,
+            stable_steps=20_000,
+            decay_steps=4_000,
+            muon_param_groups=("hidden_2d_attn_proj", "hidden_2d_mlp_weights"),
+            adamw_param_groups=("token_embeddings", "lm_head", "rmsnorm_1d", "bias_1d"),
+        ),
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+        ),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            pretraining_arch_contract,
+            "validate_architecture_family_for_scale_tier",
+            _raise_arch_err,
+        )
+        with pytest.raises(PretrainingArchContractError) as exc_frontier:
+            validate_arch_optimizer_contract(frontier_contract)
+        assert exc_frontier.value.reason == "sim_arch_g1"
+        assert exc_frontier.value.invariant == ARCH_G1_INVARIANT
+
+    # 4: validate_arch_optimizer_contract() no ramo training_dynamics
+    def _raise_dynamics_err(*_args: object, **_kwargs: object) -> object:
+        err = TrainingDynamicsContractError("falha simulada dinâmica", reason="sim_dynamics")
+        err.invariant = missing_invariant
+        raise err
+
+    dynamics_contract = _build_contract_with_dynamics(TrainingDynamicsSpec())
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            pretraining_arch_contract,
+            "validate_training_dynamics",
+            _raise_dynamics_err,
+        )
+        with pytest.raises(PretrainingArchContractError) as exc_dynamics:
+            validate_arch_optimizer_contract(dynamics_contract)
+        assert exc_dynamics.value.reason == "sim_dynamics"
+        assert exc_dynamics.value.invariant == TRAINING_DYNAMICS_INVARIANT
+
+
+def test_pretraining_arch_contract_except_branches_preserve_explicit_invariant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preserva exc.invariant explícito nos ramos except sem sobrescrever com o fallback."""
+    dynamics_contract = _build_contract_with_dynamics(TrainingDynamicsSpec())
+
+    def _raise_custom_dynamics(*_args: object, **_kwargs: object) -> object:
+        raise TrainingDynamicsContractError(
+            "falha customizada",
+            reason="sim_custom_dynamics",
+            invariant="F0-CUSTOM",
+        )
+
+    monkeypatch.setattr(
+        pretraining_arch_contract,
+        "validate_training_dynamics",
+        _raise_custom_dynamics,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc:
+        validate_arch_optimizer_contract(dynamics_contract)
+    assert exc.value.reason == "sim_custom_dynamics"
+    assert exc.value.invariant == "F0-CUSTOM"
+
+
 def test_pretraining_arch_contract_error_normalizes_none_invariant(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """PretrainingArchContractError normaliza invariant=None para F0-I03 na construção e propagação."""
-    from arkhe_runtime import pretraining_arch_contract as pac
-    from arkhe_runtime.arch_expressivity_contract import ArchExpressivityContractError
-
+    """PretrainingArchContractError normaliza invariant=None para F0-I03 na construção e usa fallback por domínio na propagação."""
     err = PretrainingArchContractError("msg", invariant=None)
     assert err.invariant == "F0-I03"
 
@@ -514,12 +646,16 @@ def test_pretraining_arch_contract_error_normalizes_none_invariant(
         exc.invariant = None
         raise exc
 
-    monkeypatch.setattr(pac, "validate_training_dynamics", _raise_dynamics_without_invariant)
+    monkeypatch.setattr(
+        pretraining_arch_contract,
+        "validate_training_dynamics",
+        _raise_dynamics_without_invariant,
+    )
     contract = _build_contract_with_dynamics(TrainingDynamicsSpec())
     with pytest.raises(PretrainingArchContractError) as exc_dyn:
         validate_arch_optimizer_contract(contract)
     assert exc_dyn.value.reason == "dyn_none"
-    assert exc_dyn.value.invariant == "F0-I03"
+    assert exc_dyn.value.invariant == TRAINING_DYNAMICS_INVARIANT
 
     def _raise_arch_without_invariant(_decl: object) -> None:
         exc = ArchExpressivityContractError(
@@ -530,11 +666,11 @@ def test_pretraining_arch_contract_error_normalizes_none_invariant(
         raise exc
 
     monkeypatch.setattr(
-        pac,
+        pretraining_arch_contract,
         "validate_arch_expressivity_declaration",
         _raise_arch_without_invariant,
     )
     with pytest.raises(PretrainingArchContractError) as exc_arch:
         contract.architecture.validate()
     assert exc_arch.value.reason == "arch_none"
-    assert exc_arch.value.invariant == "F0-I03"
+    assert exc_arch.value.invariant == ARCH_G1_INVARIANT
