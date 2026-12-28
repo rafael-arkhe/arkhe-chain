@@ -2932,23 +2932,84 @@ class LedgerV0616:
             anchor_entry = self.anchor_service.get_entry(self.persist_path)
             if anchor_entry is None:
                 raise IntegrityError("H-145: ANCHOR_ENTRY_MISSING_FOR_LEDGER")
+
+            st = anchor_entry["status"]
+            mk_p = pending_marker_path(self.persist_path)
+            mf_p = manifest_sidecar_path(self.persist_path)
+            ap_p = approval_record_path(self.persist_path)
+            mk_ex, mf_ex, ap_ex = (
+                os.path.lexists(mk_p),
+                os.path.lexists(mf_p),
+                os.path.lexists(ap_p),
+            )
+
+            if st == "RESERVED":
+                raise IntegrityError("I-1: ANCHOR_RESERVED_NOT_INITIALIZED")
+            if st == "QUARANTINED_SUPERSEDED":
+                raise IntegrityError("I-1: LEDGER_QUARANTINED_SUPERSEDED_NOT_WRITABLE")
+
+            is_recovered_ledger = st in {"CLEAN_VERIFIED", "APPROVED", "PENDING"}
+            mf: dict | None = None
+            if st == "REGISTERED_CLEAN":
+                if mk_ex or mf_ex or ap_ex:
+                    raise IntegrityError("H-157: UNEXPECTED_SIDECAR_ON_REGISTERED_CLEAN")
+            elif st == "CLEAN_VERIFIED":
+                if not mf_ex or mk_ex or ap_ex or not os.path.isfile(mf_p):
+                    raise IntegrityError("H-157: CLEAN_VERIFIED_SIDECAR_INCONSISTENT")
+                mf, _ = self._load_and_check_manifest_against_anchor(mf_p, anchor_entry)
+                if mf["tail_integrity_failed"]:
+                    raise IntegrityError("H-157: CLEAN_VERIFIED_CANNOT_HAVE_TAIL_FAILURE")
+            elif st == "APPROVED":
+                if (
+                    not mf_ex
+                    or mk_ex
+                    or not ap_ex
+                    or not os.path.isfile(mf_p)
+                    or not os.path.isfile(ap_p)
+                ):
+                    raise IntegrityError("H-157: APPROVED_SIDECAR_INCONSISTENT")
+                mf, mf_digest = self._load_and_check_manifest_against_anchor(mf_p, anchor_entry)
+                if not mf["tail_integrity_failed"]:
+                    raise IntegrityError("H-157: APPROVED_REQUIRES_TAIL_FAILURE_MANIFEST")
+                assert_safe_path_no_symlinks(ap_p, self.allowed_root, "approval_record")
+                with open(ap_p, encoding="utf-8") as af:
+                    ap = strict_json_loads(af.read())
+                ap_dig = validate_approval_v0616(
+                    ap,
+                    mf,
+                    mf_digest,
+                    self.trust_store,
+                    historical_anchor_seq=mf["valid_events_recovered"],
+                )
+                if anchor_entry["approval_digest"] != ap_dig:
+                    raise IntegrityError("H-165: ANCHOR_APPROVAL_DIGEST_MISMATCH")
+            elif st == "PENDING":
+                if (
+                    not mk_ex
+                    or not mf_ex
+                    or ap_ex
+                    or not os.path.isfile(mf_p)
+                    or not os.path.isfile(mk_p)
+                ):
+                    raise IntegrityError("H-157: PENDING_SIDECAR_INCONSISTENT")
+                mf, mf_digest = self._load_and_check_manifest_against_anchor(mf_p, anchor_entry)
+                if not mf["tail_integrity_failed"]:
+                    raise IntegrityError("H-157: PENDING_REQUIRES_TAIL_FAILURE_MANIFEST")
+                assert_safe_path_no_symlinks(mk_p, self.allowed_root, "pending_marker")
+                with open(mk_p, "rb") as mkf:
+                    try:
+                        marker_digest = mkf.read().decode("utf-8", errors="strict").strip()
+                    except UnicodeDecodeError as exc:
+                        raise IntegrityError("H-130: MARKER_MANIFEST_HASH_MISMATCH") from exc
+                if marker_digest != mf_digest:
+                    raise IntegrityError("H-130: MARKER_MANIFEST_HASH_MISMATCH")
+            else:
+                raise IntegrityError(f"I-1: UNKNOWN_ANCHOR_STATE ({st})")
+
             if not os.path.isfile(self.persist_path):
                 raise IntegrityError("LEDGER_FILE_MISSING")
 
             current_registry_epoch = self.anchor_service.get_registry_epoch()
-            is_recovered_ledger = anchor_entry["status"] in {
-                "CLEAN_VERIFIED",
-                "APPROVED",
-                "PENDING",
-            }
-            mf: dict | None = None
-            if is_recovered_ledger:
-                mf_p = manifest_sidecar_path(self.persist_path)
-                if not os.path.isfile(mf_p):
-                    raise IntegrityError(
-                        "H-157: RECOVERED_LEDGER_MISSING_MANIFEST_FOR_VERIFY_CHAIN"
-                    )
-                mf, _ = self._load_and_check_manifest_against_anchor(mf_p, anchor_entry)
 
             base_segment_id, archived = self._resolve_base_segment_and_archived_unlocked(
                 anchor_entry, mf
