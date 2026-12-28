@@ -138,7 +138,7 @@
 .usf-kpi strong{font-size:20px;font-variant-numeric:tabular-nums;color:var(--arkhe-on-surface)}
 .usf-kpi span{font-size:var(--craft-font-size-min, 13px);color:var(--arkhe-on-surface-variant)}
 .usf-split{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(280px,.85fr);gap:20px;align-items:start}
-.usf-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+.usf-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
 .usf-filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .usf-table-wrap{overflow-x:auto;border:1px solid var(--arkhe-border);border-radius:var(--radius-lg);background:var(--arkhe-surface-lowest)}
 .usf-table{width:100%;border-collapse:collapse;font-size:13px}
@@ -148,7 +148,7 @@
 .usf-mono{font-family:var(--arkhe-font-mono,monospace);font-variant-numeric:tabular-nums;font-size:var(--craft-font-size-min, 13px);overflow-wrap:anywhere}
 .usf-dag-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 .usf-dag-family{padding:12px;border-radius:var(--radius-lg);border:1px solid var(--arkhe-border);background:var(--arkhe-surface-low);display:grid;gap:8px;align-content:start}
-.usf-dag-family h3{margin:0;font-size:13px;color:var(--arkhe-on-surface-variant);padding-bottom:6px;border-bottom:1px solid var(--arkhe-border)}
+.usf-dag-family h3{margin:0;font-size:13px;color:var(--arkhe-on-surface-variant);padding-bottom:8px;border-bottom:1px solid var(--arkhe-border)}
 .usf-dag-node{width:100%;text-align:left;padding:8px 12px;border-radius:var(--radius-sm);border:1px solid var(--border-control);background:var(--arkhe-surface-lowest);color:var(--arkhe-on-surface);cursor:pointer;display:grid;gap:4px}
 .usf-dag-node[aria-pressed=true]{background:var(--arkhe-primary);border-color:var(--arkhe-primary);color:var(--arkhe-on-primary)}
 .usf-dag-node[data-rel=up]{background:var(--arkhe-primary-fixed);border-color:var(--arkhe-primary);color:var(--arkhe-primary)}
