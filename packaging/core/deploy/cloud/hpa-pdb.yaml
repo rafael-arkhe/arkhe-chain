@@ -17,6 +17,9 @@ spec:
         target:
           type: Utilization
           averageUtilization: 65
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
