@@ -846,4 +846,34 @@ mod tests {
         assert!(!tampered.ok);
         assert_eq!(tampered.code, "RESPONSE_BODY_DIGEST_MISMATCH");
     }
+
+    #[test]
+    fn rejects_unknown_fields_in_http_request_and_response_evidence() {
+        let bad_req = serde_json::json!({
+            "method": "POST",
+            "authority": "api.0x.org",
+            "path": "/solana/swap-instructions",
+            "query": "?",
+            "headers": { "content-type": "application/json" },
+            "bodyBase64": "",
+            "unknownField": true
+        });
+        let err_req = serde_json::from_value::<HttpRequestEvidence>(bad_req).unwrap_err();
+        assert!(
+            err_req.to_string().contains("unknown field"),
+            "esperado erro de campo desconhecido em HttpRequestEvidence, obtido: {err_req}"
+        );
+
+        let bad_res = serde_json::json!({
+            "status": 200,
+            "headers": { "content-type": "application/json" },
+            "bodyBase64": "",
+            "unknownField": true
+        });
+        let err_res = serde_json::from_value::<HttpResponseEvidence>(bad_res).unwrap_err();
+        assert!(
+            err_res.to_string().contains("unknown field"),
+            "esperado erro de campo desconhecido em HttpResponseEvidence, obtido: {err_res}"
+        );
+    }
 }

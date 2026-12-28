@@ -1079,6 +1079,178 @@ mod absence_tests {
     }
 
     #[test]
+    fn wasm_solana_rejects_unknown_fields_in_untrusted_json_inputs() {
+        use super::js_bindings::{compile_solana_swap_inner, reconcile_solana_swap_inner};
+        use arkhe_verify_core::rfc9421::base64_encode;
+        use arkhe_verify_core::solana_swap::base58_encode;
+
+        let key = |s: u8| {
+            let mut b = [s; 32];
+            b[0] = s.wrapping_add(1);
+            base58_encode(&b)
+        };
+        let taker = key(11);
+        let taker_in = key(12);
+        let recipient = key(13);
+        let dest_ata = key(14);
+        let in_mint = key(21);
+        let out_mint = key(22);
+        let swap_prog = key(31);
+        let alt_key = key(51);
+        let guard_prog = key(61);
+        let blockhash = base58_encode(&[77u8; 32]);
+        let ix_data = [0xa1u8, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x08];
+
+        let base_compile_req = |alts: serde_json::Value| {
+            serde_json::json!({
+                "payer": taker,
+                "recentBlockhash": blockhash,
+                "swapInstructionsPayload": {
+                    "network": "solana-mainnet-beta",
+                    "instructions": [{
+                        "programId": swap_prog,
+                        "accounts": [
+                            { "pubkey": taker, "isSigner": true, "isWritable": true }
+                        ],
+                        "data": base64_encode(&ix_data)
+                    }]
+                },
+                "addressLookupTables": alts
+            })
+        };
+
+        // 1. Campo desconhecido em AddressLookupTableSnapshot.
+        let req_bad_alt = base_compile_req(serde_json::json!([{
+            "key": alt_key,
+            "addresses": [taker_in],
+            "unknownField": true
+        }]));
+        let err_alt = compile_solana_swap_inner(&req_bad_alt.to_string()).unwrap_err();
+        assert!(
+            err_alt.contains("unknown field"),
+            "esperado erro de campo desconhecido em AddressLookupTableSnapshot, obtido: {err_alt}"
+        );
+
+        // 2. Campo desconhecido em AltSnapshotAttestation.
+        let req_bad_att = base_compile_req(serde_json::json!([{
+            "key": alt_key,
+            "addresses": [taker_in],
+            "attestation": {
+                "keyId": "attester-1",
+                "signatureHex": "00",
+                "unknownField": true
+            }
+        }]));
+        let err_att = compile_solana_swap_inner(&req_bad_att.to_string()).unwrap_err();
+        assert!(
+            err_att.contains("unknown field"),
+            "esperado erro de campo desconhecido em AltSnapshotAttestation, obtido: {err_att}"
+        );
+
+        let compiled_json =
+            compile_solana_swap_inner(&base_compile_req(serde_json::json!([])).to_string())
+                .unwrap();
+        let compiled: serde_json::Value = serde_json::from_str(&compiled_json).unwrap();
+        let msg_b64 = compiled["compiledMessageBase64"].as_str().unwrap();
+
+        let base_reconcile_req = serde_json::json!({
+            "policy": {
+                "policyId": "wasm-reconcile-unknown-field-test",
+                "network": "solana-mainnet-beta",
+                "taker": taker,
+                "takerInputTokenAccount": taker_in,
+                "authorizedRecipient": recipient,
+                "authorizedDestinationTokenAccount": dest_ata,
+                "inputMint": in_mint,
+                "outputMint": out_mint,
+                "maxInputAssetDebit": "100000000",
+                "maxSolAncillaryDebit": "3000000",
+                "minOutputNetCredit": "95000000",
+                "trustedAltAttesterKeys": {},
+                "coveredSwapPrograms": {}
+            },
+            "authorizedSha256": compiled["sha256"],
+            "authorizedBlake3": compiled["blake3"],
+            "evidence": {
+                "network": "solana-mainnet-beta",
+                "signature": "5WasmReconcileTestSig1111111111111111111111111111111111111111111111",
+                "slot": 310000050,
+                "confirmationStatus": "finalized",
+                "err": null,
+                "compiledMessageBase64": msg_b64,
+                "accountKeys": [taker, taker_in, dest_ata],
+                "feeLamports": 5000,
+                "preBalances": [1000000000, 2039280, 2039280],
+                "postBalances": [999995000, 2039280, 2039280],
+                "preTokenBalances": [
+                    { "accountIndex": 1, "mint": in_mint, "owner": taker, "amount": "200000000" }
+                ],
+                "postTokenBalances": [
+                    { "accountIndex": 1, "mint": in_mint, "owner": taker, "amount": "120000000" }
+                ]
+            }
+        });
+
+        // 3. Campo desconhecido em SolanaSwapPolicy.
+        let mut bad_policy = base_reconcile_req.clone();
+        bad_policy["policy"]["unknownField"] = serde_json::json!(true);
+        let err_policy = reconcile_solana_swap_inner(&bad_policy.to_string()).unwrap_err();
+        assert!(
+            err_policy.contains("unknown field"),
+            "esperado erro de campo desconhecido em SolanaSwapPolicy, obtido: {err_policy}"
+        );
+
+        // 4. Campo desconhecido em CoveredSwapProgramProfile.
+        let mut bad_covered = base_reconcile_req.clone();
+        bad_covered["policy"]["coveredSwapPrograms"] = serde_json::json!({
+            swap_prog.clone(): {
+                "name": "test-swap",
+                "discriminatorHex": "a1b2c3d4e5f60708",
+                "guarantees": [],
+                "unknownField": true
+            }
+        });
+        let err_covered = reconcile_solana_swap_inner(&bad_covered.to_string()).unwrap_err();
+        assert!(
+            err_covered.contains("unknown field"),
+            "esperado erro de campo desconhecido em CoveredSwapProgramProfile, obtido: {err_covered}"
+        );
+
+        // 5. Campo desconhecido em SwapGuardProgramProfile.
+        let mut bad_guard = base_reconcile_req.clone();
+        bad_guard["policy"]["trustedSwapGuardProgram"] = serde_json::json!({
+            "programId": guard_prog,
+            "preCheckDiscriminatorHex": "0102030405060708",
+            "postCheckDiscriminatorHex": "1112131415161718",
+            "unknownField": true
+        });
+        let err_guard = reconcile_solana_swap_inner(&bad_guard.to_string()).unwrap_err();
+        assert!(
+            err_guard.contains("unknown field"),
+            "esperado erro de campo desconhecido em SwapGuardProgramProfile, obtido: {err_guard}"
+        );
+
+        // 6. Campo desconhecido em OnChainConfirmationEvidence.
+        let mut bad_evidence = base_reconcile_req.clone();
+        bad_evidence["evidence"]["unknownField"] = serde_json::json!(true);
+        let err_evidence = reconcile_solana_swap_inner(&bad_evidence.to_string()).unwrap_err();
+        assert!(
+            err_evidence.contains("unknown field"),
+            "esperado erro de campo desconhecido em OnChainConfirmationEvidence, obtido: {err_evidence}"
+        );
+
+        // 7. Campo desconhecido em TokenBalanceSnapshot.
+        let mut bad_token_balance = base_reconcile_req;
+        bad_token_balance["evidence"]["preTokenBalances"][0]["unknownField"] =
+            serde_json::json!(true);
+        let err_tb = reconcile_solana_swap_inner(&bad_token_balance.to_string()).unwrap_err();
+        assert!(
+            err_tb.contains("unknown field"),
+            "esperado erro de campo desconhecido em TokenBalanceSnapshot, obtido: {err_tb}"
+        );
+    }
+
+    #[test]
     fn wasm_verify_mmr_enforces_akg_mmr_v2_fail_closed() {
         use super::js_bindings::verify_mmr_inner;
 

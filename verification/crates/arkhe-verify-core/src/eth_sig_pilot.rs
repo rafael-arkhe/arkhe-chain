@@ -506,4 +506,36 @@ mod tests {
         assert!(hash.starts_with("sha256:"));
         assert_eq!(hash.len(), 7 + 64);
     }
+
+    #[test]
+    fn rejects_unknown_fields_in_eth_sig_records() {
+        let mut bad_input = serde_json::to_value(sample_input()).unwrap();
+        bad_input
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_field".to_string(), serde_json::json!(true));
+        let err_in = serde_json::from_value::<EthSigInputRecord>(bad_input).unwrap_err();
+        assert!(
+            err_in.to_string().contains("unknown field"),
+            "esperado erro de campo desconhecido em EthSigInputRecord, obtido: {err_in}"
+        );
+
+        let resp = EthSigResponseRecord {
+            server_id: "eth-sig-local".into(),
+            tool_id: "verify_ethereum_message".into(),
+            valid: true,
+            recovered_address: Some([0x11; 20]),
+            error_code: String::new(),
+        };
+        let mut bad_resp = serde_json::to_value(resp).unwrap();
+        bad_resp
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_field".to_string(), serde_json::json!(true));
+        let err_resp = serde_json::from_value::<EthSigResponseRecord>(bad_resp).unwrap_err();
+        assert!(
+            err_resp.to_string().contains("unknown field"),
+            "esperado erro de campo desconhecido em EthSigResponseRecord, obtido: {err_resp}"
+        );
+    }
 }
