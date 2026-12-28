@@ -11,6 +11,7 @@ Usa apenas a biblioteca padrão do Python 3.10+.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import math
 import re
@@ -238,6 +239,7 @@ ERR_INVALID_PROVIDER_DEPLOYER_BOUNDARY = "EU_AI_ACT_INVALID_PROVIDER_DEPLOYER_BO
 ERR_MISSING_SERIOUS_INCIDENT_NOTIFICATION = "EU_AI_ACT_MISSING_SERIOUS_INCIDENT_NOTIFICATION"
 ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION = "EU_AI_ACT_INVALID_SERIOUS_INCIDENT_NOTIFICATION"
 ERR_RUNBOOK_SECTION_MISSING = "EU_AI_ACT_RUNBOOK_SECTION_MISSING"
+ERR_PB_IR_08_EXECUTABLE_EVIDENCE_MISSING = "EU_AI_ACT_PB_IR_08_EXECUTABLE_EVIDENCE_MISSING"
 
 PROVIDER_DEPLOYER_BOUNDARY_SCHEMA: dict[str, Any] = {
     "title": "ProviderDeployerBoundary",
@@ -865,6 +867,77 @@ def _validate_provider_deployer_and_downstream(
         )
 
 
+def _file_has_executable_pb_ir_08_coverage(file_path: Path) -> bool:
+    """Verifica via AST se o arquivo Python define símbolo executável de PB-IR-08 e referencia serious_incident_notification."""
+    if file_path.suffix != ".py" or not file_path.is_file():
+        return False
+    try:
+        source = file_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if "serious_incident_notification" not in source.lower():
+        return False
+    try:
+        tree = ast.parse(source, filename=str(file_path))
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if "pb_ir_08" in node.name.lower():
+                return True
+    return False
+
+
+def _validate_pb_ir_08_drill_paths(
+    section: Mapping[str, Any],
+    *,
+    section_name: str,
+    key: str,
+    repo_root: Path,
+    violations: list[ComplianceViolation],
+    checked_paths: set[str],
+) -> None:
+    """Valida caminhos de drill/teste e exige cobertura executável real de PB-IR-08 (fail-closed)."""
+    before_count = len(violations)
+    _validate_path_list(
+        section,
+        section_name=section_name,
+        key=key,
+        repo_root=repo_root,
+        violations=violations,
+        checked_paths=checked_paths,
+    )
+    if len(violations) != before_count:
+        return
+    raw_list = section.get(key)
+    if not isinstance(raw_list, list) or not raw_list:
+        return
+
+    resolved_root = repo_root.resolve()
+    has_executable_pb_ir_08 = False
+    for rel_item in raw_list:
+        if not isinstance(rel_item, str):
+            continue
+        candidate = (resolved_root / rel_item.strip()).resolve()
+        if candidate.is_relative_to(resolved_root) and _file_has_executable_pb_ir_08_coverage(
+            candidate
+        ):
+            has_executable_pb_ir_08 = True
+            break
+
+    if not has_executable_pb_ir_08:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_PB_IR_08_EXECUTABLE_EVIDENCE_MISSING,
+                field=f"{section_name}.{key}",
+                message=(
+                    f"Nenhum arquivo em '{section_name}.{key}' define símbolo executável "
+                    "'pb_ir_08' cobrindo 'serious_incident_notification' (PB-IR-08 / Art. 55(1)(c))."
+                ),
+            )
+        )
+
+
 def _validate_serious_incident_notification(
     art55: Mapping[str, Any],
     *,
@@ -1045,7 +1118,7 @@ def _validate_serious_incident_notification(
             checked_paths=checked_paths,
         )
 
-    _validate_path_list(
+    _validate_pb_ir_08_drill_paths(
         notif,
         section_name=notif_prefix,
         key="drill_test_paths",
@@ -1063,7 +1136,7 @@ def _validate_serious_incident_notification(
         )
 
     if "executable_drill_refs" in notif:
-        _validate_path_list(
+        _validate_pb_ir_08_drill_paths(
             notif,
             section_name=notif_prefix,
             key="executable_drill_refs",

@@ -132,6 +132,19 @@ function collectTsx(dir) {
   return files;
 }
 
+function collectIntraSourceFiles(dir) {
+  const files = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    if (statSync(full).isDirectory()) {
+      files.push(...collectIntraSourceFiles(full));
+    } else if (/\.(?:ts|tsx|mjs|js|mts)$/.test(full)) {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
 /**
  * Extrai todos os elementos JSX `<CopyButton ... />` respeitando aninhamento de chaves `{...}`
  * e literais de string para não interromper em `=>` dentro de callbacks.
@@ -195,13 +208,14 @@ function extractCopyButtonTags(source) {
 
 /**
  * Valida estaticamente os contratos transversais de superfície UI em `apps/arkhe-intra/`:
- * 1. Toda chamada a `triggerBlobDownload(...)` deve verificar o retorno booleano.
- * 2. Todo `<CopyButton>` com `onCopySuccess` deve também declarar `onCopyError`.
- * 3. Nenhum digest pode ser truncado manualmente com `.slice(...)...` (usar `<Digest compact>`).
+ * 1. Toda chamada a `triggerBlobDownload(...)` e `downloadPrivateKey(...)` deve verificar o retorno booleano.
+ * 2. Nenhuma chamada inline a `URL.createObjectURL(` é permitida em `app/`, `components/` ou `lib/` (usar `@arkhe/offline-web-policy/blob-download`).
+ * 3. Todo `<CopyButton>` com `onCopySuccess` deve também declarar `onCopyError`.
+ * 4. Nenhum digest pode ser truncado manualmente com `.slice(...)...` (usar `<Digest compact>`).
  *
  * @param {string} source
  * @param {string} label
- * @returns {Array<{ rule: 'triggerBlobDownload' | 'copyButtonError' | 'digestSlice', file: string, line: number, snippet: string }>}
+ * @returns {Array<{ rule: 'triggerBlobDownload' | 'downloadPrivateKey' | 'inlineCreateObjectUrl' | 'copyButtonError' | 'digestSlice', file: string, line: number, snippet: string }>}
  */
 function auditIntraSurfaceContracts(source, label) {
   const violations = [];
@@ -210,23 +224,42 @@ function auditIntraSurfaceContracts(source, label) {
   for (let idx = 0; idx < lines.length; idx += 1) {
     const rawLine = lines[idx];
     const lineNum = idx + 1;
-    const callIdx = rawLine.indexOf('triggerBlobDownload(');
-    if (callIdx !== -1) {
-      const prefix = rawLine.slice(0, callIdx);
-      const trimmedPrefix = prefix.trim();
-      if (!trimmedPrefix.startsWith('//') && !/\bfunction\s+$/.test(prefix)) {
-        const prevLine = idx > 0 ? lines[idx - 1].trim() : '';
-        const consumesReturn =
-          /(?:=|return|\(|!|&&|\|\||\?|:)\s*$/.test(trimmedPrefix) ||
-          (trimmedPrefix === '' && /(?:=|return|\(|!|&&|\|\||\?|:)\s*$/.test(prevLine));
-        if (!consumesReturn) {
-          violations.push({
-            rule: 'triggerBlobDownload',
-            file: label,
-            line: lineNum,
-            snippet: rawLine.trim(),
-          });
+    const prevLine = idx > 0 ? lines[idx - 1].trim() : '';
+
+    for (const [fnName, rule] of [
+      ['triggerBlobDownload(', 'triggerBlobDownload'],
+      ['downloadPrivateKey(', 'downloadPrivateKey'],
+    ]) {
+      const callIdx = rawLine.indexOf(fnName);
+      if (callIdx !== -1) {
+        const prefix = rawLine.slice(0, callIdx);
+        const trimmedPrefix = prefix.trim();
+        if (!trimmedPrefix.startsWith('//') && !rawLine.trim().startsWith('*') && !/\bfunction\s+$/.test(prefix)) {
+          const consumesReturn =
+            /(?:=|return|\(|!|&&|\|\||\?|:)\s*$/.test(trimmedPrefix) ||
+            (trimmedPrefix === '' && /(?:=|return|\(|!|&&|\|\||\?|:)\s*$/.test(prevLine));
+          if (!consumesReturn) {
+            violations.push({
+              rule,
+              file: label,
+              line: lineNum,
+              snippet: rawLine.trim(),
+            });
+          }
         }
+      }
+    }
+
+    const createObjectUrlIdx = rawLine.indexOf('URL.createObjectURL(');
+    if (createObjectUrlIdx !== -1) {
+      const prefix = rawLine.slice(0, createObjectUrlIdx).trim();
+      if (!prefix.startsWith('//') && !rawLine.trim().startsWith('*')) {
+        violations.push({
+          rule: 'inlineCreateObjectUrl',
+          file: label,
+          line: lineNum,
+          snippet: rawLine.trim(),
+        });
       }
     }
 
@@ -7424,6 +7457,8 @@ test('arkhe-intra: todas as chamadas a triggerBlobDownload verificam retorno boo
   const syntheticBad = [
     'function badExport() {',
     "  triggerBlobDownload('{}', 'application/json', 'bad.json');",
+    "  downloadPrivateKey('-----BEGIN PRIVATE KEY-----');",
+    "  const url = URL.createObjectURL(new Blob(['x']));",
     '}',
     '<CopyButton value="x" onCopySuccess={() => setAnn("ok")} />',
     '<td>{gate.evidence_digest.slice(0, 22)}...</td>',
@@ -7431,17 +7466,22 @@ test('arkhe-intra: todas as chamadas a triggerBlobDownload verificam retorno boo
   const syntheticViolations = auditIntraSurfaceContracts(syntheticBad, 'synthetic.tsx');
   assert.deepEqual(
     syntheticViolations.map(v => v.rule).sort(),
-    ['copyButtonError', 'digestSlice', 'triggerBlobDownload'],
-    'auditIntraSurfaceContracts deve detectar chamadas sem retorno, CopyButton sem onCopyError e digest.slice(...)...',
+    ['copyButtonError', 'digestSlice', 'downloadPrivateKey', 'inlineCreateObjectUrl', 'triggerBlobDownload'],
+    'auditIntraSurfaceContracts deve detectar chamadas sem retorno, URL.createObjectURL inline, CopyButton sem onCopyError e digest.slice(...)...',
   );
 
-  // 2. Varredura transversal em toda a árvore apps/arkhe-intra/{app,components}
-  const tsxFiles = [...collectTsx(join(root, 'app')), ...collectTsx(join(root, 'components'))];
-  assert.ok(tsxFiles.length > 0, 'apps/arkhe-intra deve conter arquivos .tsx em app/ e components/');
+  // 2. Varredura transversal em toda a árvore apps/arkhe-intra/{app,components,lib}
+  const sourceFiles = [
+    ...collectIntraSourceFiles(join(root, 'app')),
+    ...collectIntraSourceFiles(join(root, 'components')),
+    ...collectIntraSourceFiles(join(root, 'lib')),
+  ];
+  assert.ok(sourceFiles.length > 0, 'apps/arkhe-intra deve conter arquivos de código em app/, components/ e lib/');
 
   const allViolations = [];
-  for (const file of tsxFiles) {
-    const relPath = file.slice(root.length + 1);
+  const rootPrefixLen = root.endsWith('/') ? root.length : root.length + 1;
+  for (const file of sourceFiles) {
+    const relPath = file.slice(rootPrefixLen);
     const src = readFileSync(file, 'utf8');
     allViolations.push(...auditIntraSurfaceContracts(src, relPath));
   }
@@ -7452,6 +7492,38 @@ test('arkhe-intra: todas as chamadas a triggerBlobDownload verificam retorno boo
     `Violações de contrato de superfície em apps/arkhe-intra:\n${allViolations
       .map(v => `- [${v.rule}] ${v.file}:${v.line} -> ${v.snippet}`)
       .join('\n')}`,
+  );
+
+  // 2b. Verificação consumidora: downloadPrivateKey delega a triggerBlobDownload e /registro + /recuperar tratam retorno false em modo fail-closed
+  const credentialKeysSrc = readFileSync(join(root, 'lib/credential-keys.ts'), 'utf8');
+  assert.match(
+    credentialKeysSrc,
+    /import\s*\{[^}]*\btriggerBlobDownload\b[^}]*\}\s*from\s*['"]@arkhe\/offline-web-policy\/blob-download['"]/,
+    'lib/credential-keys.ts deve importar triggerBlobDownload de @arkhe/offline-web-policy/blob-download',
+  );
+  assert.match(
+    credentialKeysSrc,
+    /export\s+function\s+downloadPrivateKey\s*\(\s*value:\s*string\s*\)\s*:\s*boolean\s*\{[\s\S]*?return\s+triggerBlobDownload\(\s*value,\s*'application\/x-pem-file',\s*'arkhe-signing-key\.private\.pem',?\s*\)/,
+    'downloadPrivateKey deve retornar o booleano de triggerBlobDownload para arkhe-signing-key.private.pem',
+  );
+  assert.equal(
+    credentialKeysSrc.includes('URL.revokeObjectURL('),
+    false,
+    'lib/credential-keys.ts não deve chamar URL.revokeObjectURL inline; delegar a triggerBlobDownload',
+  );
+
+  const registroSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  assert.match(
+    registroSrc,
+    /const\s+(\w+)\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)[\s\S]*?if\s*\(\s*!\1\s*\)\s*\{[\s\S]*?setError\([\s\S]*?return;[\s\S]*?\}[\s\S]*?setDownloaded\(true\)/,
+    'app/registro/page.tsx deve verificar o booleano de downloadPrivateKey e manter downloaded=false com erro explícito quando falhar',
+  );
+
+  const recuperarSrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+  assert.match(
+    recuperarSrc,
+    /const\s+(\w+)\s*=\s*downloadPrivateKey\(\s*signingKey\.privatePem\s*\)[\s\S]*?if\s*\(\s*!\1\s*\)\s*\{[\s\S]*?setError\([\s\S]*?return;[\s\S]*?\}[\s\S]*?setSaved\(true\)/,
+    'app/recuperar/page.tsx deve verificar o booleano de downloadPrivateKey e manter saved=false com erro explícito quando falhar',
   );
 
   // 3. Verificações específicas de UsfAgiStudio (agiExportFeedback, <Digest compact>, onCopyError)
@@ -7735,80 +7807,92 @@ test('PWA manifest (app/manifest.ts), ícones em public/icons/ e degradação of
   );
 });
 
-test('UsfAgiStudio encapsula conectividade online/offline via useUsfConnectivityState sem prop isOnline e degrada VERIFIED -> HOLD', () => {
-  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+test('UsfAgiStudio: propaga isOnline de app/usf/page.tsx e degrada VERIFIED -> HOLD (CONEXAO_OFFLINE_DADOS_EM_CACHE) ao disparar evento offline sem promover EXPIRED/INVALID/MISSING', () => {
   const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
 
-  // 1. Assinatura de props preservada sem isOnline (encapsulamento local)
-  const propsMatch = agiStudioSrc.match(/export interface UsfAgiStudioProps\s*\{[\s\S]*?\}/);
-  assert.ok(propsMatch, 'components/usf-agi-studio.tsx deve declarar UsfAgiStudioProps');
-  assert.equal(
-    propsMatch[0].includes('isOnline'),
-    false,
-    'UsfAgiStudioProps não deve exigir prop isOnline',
+  // Contrato de interface: UsfAgiStudioProps aceita isOnline?: boolean com default true
+  assert.match(
+    agiStudioSrc,
+    /interface UsfAgiStudioProps[\s\S]*?readonly isOnline\?: boolean/,
+    'UsfAgiStudioProps deve declarar readonly isOnline?: boolean',
   );
-  const mountMatch = usfPageSrc.match(/<UsfAgiStudio[\s\S]*?\/>/);
-  assert.ok(mountMatch, 'app/usf/page.tsx deve montar <UsfAgiStudio ... />');
-  assert.equal(
-    mountMatch[0].includes('isOnline'),
-    false,
-    'app/usf/page.tsx não deve passar isOnline por props para UsfAgiStudio',
+  assert.match(
+    agiStudioSrc,
+    /isOnline\s*=\s*true/,
+    'UsfAgiStudio deve assumir default isOnline = true',
   );
 
-  // 2. Hook local useUsfConnectivityState com navigator.onLine, add/removeEventListener e resolveUsfConnectivityTauState
-  assert.ok(
-    agiStudioSrc.includes('function useUsfConnectivityState'),
-    'components/usf-agi-studio.tsx deve encapsular conectividade no hook local useUsfConnectivityState',
+  // Propagacao de isOnline do shell USF P7 para <UsfAgiStudio />
+  assert.match(
+    usfPageSrc,
+    /<UsfAgiStudio[\s\S]*?isOnline=\{isOnline\}/,
+    'apps/arkhe-intra/app/usf/page.tsx deve propagar isOnline={isOnline} para <UsfAgiStudio />',
   );
-  assert.ok(
-    agiStudioSrc.includes('navigator.onLine'),
-    'components/usf-agi-studio.tsx deve ler navigator.onLine',
-  );
+
+  // Degradacao deterministica O(1) no subpainel AGI
   assert.ok(
     agiStudioSrc.includes('resolveUsfConnectivityTauState'),
-    'components/usf-agi-studio.tsx deve aplicar resolveUsfConnectivityTauState',
+    'components/usf-agi-studio.tsx deve importar e consumir resolveUsfConnectivityTauState',
   );
   assert.match(
     agiStudioSrc,
-    /addEventListener\(\s*['"]online['"]/,
-    'components/usf-agi-studio.tsx deve registrar listener de evento online',
-  );
-  assert.match(
-    agiStudioSrc,
-    /addEventListener\(\s*['"]offline['"]/,
-    'components/usf-agi-studio.tsx deve registrar listener de evento offline',
-  );
-  assert.match(
-    agiStudioSrc,
-    /removeEventListener\(\s*['"]online['"]/,
-    'components/usf-agi-studio.tsx deve remover listener online no cleanup do useEffect',
-  );
-  assert.match(
-    agiStudioSrc,
-    /removeEventListener\(\s*['"]offline['"]/,
-    'components/usf-agi-studio.tsx deve remover listener offline no cleanup do useEffect',
+    /resolveUsfConnectivityTauState\(\s*isOnline\s*,\s*telemetryStatus\s*\)/,
+    'components/usf-agi-studio.tsx deve derivar agiConnectivityTau via resolveUsfConnectivityTauState(isOnline, telemetryStatus)',
   );
   assert.ok(
-    agiStudioSrc.includes('role="status"') &&
-      agiStudioSrc.includes('usf-agi-connectivity-status-banner') &&
-      agiStudioSrc.includes('connectivityTauState.reasonCode'),
-    'components/usf-agi-studio.tsx deve renderizar banner acessível role="status" expondo connectivityTauState.reasonCode',
+    agiStudioSrc.includes('agiConnectivityTau.degradedToHold'),
+    'components/usf-agi-studio.tsx deve rebaixar badges/KPIs/exportacao quando agiConnectivityTau.degradedToHold === true',
+  );
+  assert.ok(
+    agiStudioSrc.includes('role="status"'),
+    'components/usf-agi-studio.tsx deve renderizar aviso acessivel role="status" quando offline',
+  );
+  assert.equal(
+    agiStudioSrc.includes('usf-badge--ok'),
+    false,
+    'components/usf-agi-studio.tsx nao deve emitir classe usf-badge--ok',
   );
 
-  // 3. Mapeamento consumidor dos status AGI (VERIFIED, MISSING -> FAIL_CLOSED_MISSING, EXPIRED, INVALID)
-  const agiOfflineVerified = resolveUsfConnectivityTauState(false, 'VERIFIED');
-  assert.equal(agiOfflineVerified.status, 'HOLD');
-  assert.equal(agiOfflineVerified.reasonCode, USF_OFFLINE_HOLD_REASON_CODE);
-  assert.equal(agiOfflineVerified.degradedToHold, true);
+  // Simulacao de window.dispatchEvent(new Event('offline')) sobre snapshot AGI VERIFIED e estados falhos
+  const fakeWindow = new EventTarget();
+  let observedOnline = true;
+  const onOffline = () => {
+    observedOnline = false;
+  };
+  const onOnline = () => {
+    observedOnline = true;
+  };
+  fakeWindow.addEventListener('offline', onOffline);
+  fakeWindow.addEventListener('online', onOnline);
 
-  for (const status of ['FAIL_CLOSED_MISSING', 'EXPIRED', 'INVALID']) {
-    for (const online of [true, false]) {
-      const res = resolveUsfConnectivityTauState(online, /** @type {any} */ (status));
-      assert.equal(res.status, status);
-      assert.equal(res.degradedToHold, false);
-      assert.notEqual(res.status, 'VERIFIED');
-    }
+  const beforeOffline = resolveUsfConnectivityTauState(observedOnline, 'VERIFIED');
+  assert.equal(beforeOffline.status, 'VERIFIED');
+  assert.equal(beforeOffline.degradedToHold, false);
+
+  fakeWindow.dispatchEvent(new Event('offline'));
+  const afterOffline = resolveUsfConnectivityTauState(observedOnline, 'VERIFIED');
+  assert.equal(afterOffline.status, 'HOLD');
+  assert.equal(afterOffline.reasonCode, 'CONEXAO_OFFLINE_DADOS_EM_CACHE');
+  assert.equal(afterOffline.degradedToHold, true);
+
+  for (const nonVerified of ['EXPIRED', 'INVALID', 'MISSING', 'FAIL_CLOSED_MISSING']) {
+    const offlineState = resolveUsfConnectivityTauState(observedOnline, nonVerified);
+    assert.equal(offlineState.status, nonVerified);
+    assert.notEqual(offlineState.status, 'VERIFIED');
+    assert.equal(offlineState.degradedToHold, false);
   }
+
+  fakeWindow.dispatchEvent(new Event('online'));
+  for (const nonVerified of ['EXPIRED', 'INVALID', 'MISSING', 'FAIL_CLOSED_MISSING']) {
+    const onlineState = resolveUsfConnectivityTauState(observedOnline, nonVerified);
+    assert.equal(onlineState.status, nonVerified);
+    assert.notEqual(onlineState.status, 'VERIFIED');
+    assert.equal(onlineState.degradedToHold, false);
+  }
+
+  fakeWindow.removeEventListener('offline', onOffline);
+  fakeWindow.removeEventListener('online', onOnline);
 });
 
 test('downloadPrivateKey delega para triggerBlobDownload retornando boolean e /registro + /recuperar são fail-closed', () => {

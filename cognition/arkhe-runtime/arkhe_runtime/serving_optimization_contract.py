@@ -196,17 +196,11 @@ def _is_non_empty_trimmed(value: object) -> bool:
 
 
 def _is_pinned_sha256_digest(value: object) -> bool:
-    if not _is_non_empty_trimmed(value):
+    """Valida digest SHA-256 (regra F0.1): exatamente 64 hex ASCII minúsculos, sem whitespace interno."""
+    if not isinstance(value, str) or not value or value != value.strip():
         return False
-    assert isinstance(value, str)
     hex_part = value[7:] if value.startswith("sha256:") else value
-    if len(hex_part) != 64:
-        return False
-    try:
-        bytes.fromhex(hex_part)
-    except ValueError:
-        return False
-    return True
+    return len(hex_part) == 64 and all(ch in "0123456789abcdef" for ch in hex_part)
 
 
 def _validate_closed_mapping(

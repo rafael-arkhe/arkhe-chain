@@ -1791,3 +1791,207 @@ test('slop-gate.mjs fecha 3 pontos cegos (shorthand font:<13px, animate-pulse/bo
     'apps/melodic-lab/src/app/components/header.ts não deve usar backdrop-blur-md',
   );
 });
+
+test('ratchet permanente: --all-apps audita packages/preflight-a11y com 0 regressões, bloqueia text-[<13px] (G6:REJECTED_RATCHET_REGRESSION) e valida Rank 1 (font:<13px, animate-pulse, backdrop-blur-md)', () => {
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const childEnv = { ...process.env, SLOP_GATE_IN_G0: '1' };
+
+  // (a) Contrato de baseline para packages/preflight-a11y e tailwind_micro_text
+  const baseline = JSON.parse(readFileSync(join(pkgRoot, 'slop_baseline.json'), 'utf8'));
+  const a11yMetrics = baseline.targets?.['packages/preflight-a11y']?.metrics;
+  assert.ok(a11yMetrics, 'slop_baseline.json deve declarar targets["packages/preflight-a11y"].metrics');
+  for (const [metric, val] of Object.entries(a11yMetrics)) {
+    assert.equal(
+      val,
+      0,
+      `slop_baseline.json deve travar packages/preflight-a11y.${metric} em 0 (obtido: ${val})`,
+    );
+  }
+  assert.equal(
+    baseline.targets['apps/preflight'].metrics.tailwind_micro_text,
+    112,
+    'slop_baseline.json deve congelar apps/preflight.tailwind_micro_text em 112',
+  );
+  assert.equal(
+    baseline.targets['apps/melodic-lab'].metrics.tailwind_micro_text,
+    148,
+    'slop_baseline.json deve congelar apps/melodic-lab.tailwind_micro_text em 148',
+  );
+  for (const zeroTarget of [
+    'apps/arkhe-intra',
+    'apps/arkhe-enterprise',
+    'apps/arkhe-govtech',
+    'apps/chladni-dashboard',
+    'packages/preflight-a11y',
+  ]) {
+    assert.equal(
+      baseline.targets[zeroTarget].metrics.tailwind_micro_text,
+      0,
+      `slop_baseline.json deve travar ${zeroTarget}.tailwind_micro_text em 0`,
+    );
+    assert.equal(
+      baseline.targets[zeroTarget].metrics.banned_animations,
+      0,
+      `slop_baseline.json deve travar ${zeroTarget}.banned_animations em 0`,
+    );
+    assert.equal(
+      baseline.targets[zeroTarget].metrics.backdrop_blur_md,
+      0,
+      `slop_baseline.json deve travar ${zeroTarget}.backdrop_blur_md em 0`,
+    );
+  }
+
+  // (b) --all-apps audita packages/preflight-a11y com 0 regressões e verdict PASS_RATCHET
+  const allAppsRes = spawnSync(
+    process.execPath,
+    [slopGateScript, '--all-apps', '--skip-build'],
+    { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+  );
+  assert.equal(
+    allAppsRes.status,
+    0,
+    `slop-gate.mjs --all-apps deve passar com 0 regressões em todos os 7 alvos; stdout=${allAppsRes.stdout} stderr=${allAppsRes.stderr}`,
+  );
+  const blocks = allAppsRes.stdout.split(/^---$/m);
+  const a11yBlock = blocks.find((b) => b.includes('target: "packages/preflight-a11y"'));
+  assert.ok(a11yBlock, 'slop-gate.mjs --all-apps deve auditar packages/preflight-a11y');
+  assert.match(a11yBlock, /regressions:\s*0\b/, 'packages/preflight-a11y deve ter 0 regressões');
+  assert.match(a11yBlock, /tailwind_micro_text:\s*0\b/, 'packages/preflight-a11y deve ter tailwind_micro_text: 0');
+  assert.match(a11yBlock, /backdrop_blur_md:\s*0\b/, 'packages/preflight-a11y deve ter backdrop_blur_md: 0');
+  assert.match(a11yBlock, /verdict:\s*"PASS_RATCHET"/, 'packages/preflight-a11y deve emitir verdict PASS_RATCHET');
+
+  // (c) Injetar text-[10px], shorthand font:<13px, animate-pulse/animate-bounce e backdrop-blur-md em fixture Angular falha G6:REJECTED_RATCHET_REGRESSION
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'arkhe-slop-gate-rank1-fixture-'));
+  try {
+    writeFileSync(
+      join(fixtureDir, 'widget.component.ts'),
+      [
+        'export const template = `',
+        '  <section class="backdrop-blur-md rounded-xl p-4">',
+        '    <span class="text-[10px]">Micro texto injetado</span>',
+        '    <div class="motion-safe:animate-pulse animate-bounce h-4"></div>',
+        '  </section>',
+        '`;',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(fixtureDir, 'widget.css'),
+      '.legacy-shorthand { font: 500 10px/14px monospace; }\n@media (prefers-reduced-motion: reduce) { * { transition-duration: 0ms !important; } }\n',
+      'utf8',
+    );
+    const fixtureBaselinePath = join(fixtureDir, 'slop_baseline.json');
+    writeFileSync(
+      fixtureBaselinePath,
+      JSON.stringify(
+        {
+          commit: 'fixture',
+          target: fixtureDir,
+          targets: {
+            [fixtureDir]: {
+              commit: 'fixture',
+              metrics: {
+                dtcg_banned_palette_inventory: 0,
+                dtcg_banned_semantic_refs: 0,
+                app_banned_palette_hits: 0,
+                hardcoded: 0,
+                distinct_uncontracted_hex: 0,
+                micro_text: 0,
+                tailwind_micro_text: 0,
+                dim_text: 0,
+                gradient_text: 0,
+                radius_scales_max: 0,
+                off_scale_spacing: 0,
+                transition_all: 0,
+                layout_animations: 0,
+                banned_animations: 0,
+                backdrop_blur_md: 0,
+                interactive_divs: 0,
+                focus_removed: 0,
+                competing_libs: 0,
+                sparkles: 0,
+                em_dashes: 0,
+                arrow_labels: 0,
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+      'utf8',
+    );
+
+    const ratchetRes = spawnSync(
+      process.execPath,
+      [slopGateScript, '--skip-build', `--target=${fixtureDir}`, `--baseline=${fixtureBaselinePath}`],
+      { cwd: repoRoot, encoding: 'utf8', env: childEnv },
+    );
+    const ratchetCombined = `${ratchetRes.stdout}\n${ratchetRes.stderr}`;
+    assert.notEqual(
+      ratchetRes.status,
+      0,
+      `Fixture com text-[10px]/shorthand font/animate-pulse/backdrop-blur-md deve falhar ratchet; stdout=${ratchetRes.stdout} stderr=${ratchetRes.stderr}`,
+    );
+    assert.match(ratchetCombined, /G6:REJECTED_RATCHET_REGRESSION/, 'Fixture deve falhar com G6:REJECTED_RATCHET_REGRESSION');
+    assert.match(ratchetCombined, /tailwind_micro_text:0->1\b/, 'Fixture deve acusar tailwind_micro_text:0->1');
+    assert.match(ratchetCombined, /micro_text:0->1\b/, 'Fixture deve acusar micro_text:0->1 para shorthand font:<13px');
+    assert.match(ratchetCombined, /banned_animations:0->2\b/, 'Fixture deve acusar banned_animations:0->2 para animate-pulse/animate-bounce');
+    assert.match(ratchetCombined, /backdrop_blur_md:0->1\b/, 'Fixture deve acusar backdrop_blur_md:0->1');
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+
+  // (d) Asserções Rank 1 nos 4 arquivos reais corrigidos
+  const credentialsCss = readFileSync(join(repoRoot, 'apps/arkhe-intra/app/credentials.css'), 'utf8');
+  const credentialsShorthandMicro = [...credentialsCss.matchAll(/(?<![a-z0-9_-])font\s*:\s*(?:[a-z0-9-]+\s+)*(\d+(?:\.\d+)?)px\b/gi)]
+    .filter((m) => Number(m[1]) > 0 && Number(m[1]) < 13)
+    .map((m) => m[0]);
+  assert.deepEqual(
+    credentialsShorthandMicro,
+    [],
+    `apps/arkhe-intra/app/credentials.css deve ter 0 shorthands font:<13px (encontrado: ${credentialsShorthandMicro.join(', ')})`,
+  );
+
+  const asyncPrimitivesTs = readFileSync(
+    join(repoRoot, 'apps/melodic-lab/src/app/shared/async-state-primitives.ts'),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    asyncPrimitivesTs,
+    /\banimate-(?:pulse|bounce)\b/,
+    'apps/melodic-lab/src/app/shared/async-state-primitives.ts não deve usar animate-pulse/animate-bounce (SLOP-I17)',
+  );
+  assert.ok(
+    asyncPrimitivesTs.includes('craft-skeleton'),
+    'DeferredPanelSkeleton deve usar .craft-skeleton no lugar de animate-pulse',
+  );
+
+  const fileUploadTs = readFileSync(
+    join(repoRoot, 'packages/preflight-a11y/src/lib/file-upload/arkhe-file-upload.component.ts'),
+    'utf8',
+  );
+  assert.equal(
+    fileUploadTs.includes('backdrop-blur-md'),
+    false,
+    'packages/preflight-a11y/src/lib/file-upload/arkhe-file-upload.component.ts não deve usar backdrop-blur-md',
+  );
+  const uploadMicroText = [...fileUploadTs.matchAll(/\btext-\[(\d+(?:\.\d+)?)px\]/g)]
+    .filter((m) => Number(m[1]) > 0 && Number(m[1]) < 13)
+    .map((m) => m[0]);
+  assert.deepEqual(
+    uploadMicroText,
+    [],
+    `arkhe-file-upload.component.ts não deve usar text-[<13px] (encontrado: ${uploadMicroText.join(', ')})`,
+  );
+
+  const melodicHeaderTs = readFileSync(
+    join(repoRoot, 'apps/melodic-lab/src/app/components/header.ts'),
+    'utf8',
+  );
+  assert.equal(
+    melodicHeaderTs.includes('backdrop-blur-md'),
+    false,
+    'apps/melodic-lab/src/app/components/header.ts não deve usar backdrop-blur-md',
+  );
+});

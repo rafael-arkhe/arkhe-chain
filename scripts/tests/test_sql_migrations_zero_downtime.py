@@ -597,6 +597,8 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
                 linter.RULE_DUPLICATE_INDEX_DEFINITION,
                 linter.RULE_UNKNOWN_ALLOW_PRAGMA,
                 linter.RULE_MISSING_MIGRATIONS_DIR,
+                linter.RULE_FINANCIAL_FLOAT_TYPE,
+                linter.RULE_MV_MISSING_UNIQUE_INDEX,
             }
         )
         self.assertEqual(linter.KNOWN_RULES, expected_rules)
@@ -1147,6 +1149,227 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
             linter.lint_migration_text("20261228000005_no_fp.sql", no_false_positive_sql),
             [],
         )
+
+    def test_rejects_float_in_financial_table_and_mv_without_unique_index(self) -> None:
+        unsafe_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE fact_billing_revenue_bad (
+            event_id bigserial PRIMARY KEY,
+            tenant_id text NOT NULL,
+            amount_usd DOUBLE PRECISION NOT NULL
+        );
+
+        CREATE MATERIALIZED VIEW mv_tenant_mrr_without_pk AS
+        SELECT tenant_id, COUNT(*)::bigint AS n
+        FROM fact_billing_revenue_bad
+        GROUP BY tenant_id;
+        """
+        findings = linter.lint_migration_text(
+            "packaging/core/deploy/cloud/migrations/20261228000099_bad_analytics.sql",
+            unsafe_sql,
+        )
+        rules = {f.rule for f in findings}
+        self.assertIn(linter.RULE_FINANCIAL_FLOAT_TYPE, rules)
+        self.assertIn(linter.RULE_MV_MISSING_UNIQUE_INDEX, rules)
+
+    def test_cloud_billing_revenue_analytics_scd2_and_mvs_passes_zero_downtime_gate(self) -> None:
+        for mig_name in (
+            "20261228000012_revenue_analytics_scd2_and_mvs.sql",
+            "20261228000013_revenue_analytics_mv_views_and_refresh.sql",
+        ):
+            mig_path = ROOT / "packaging" / "core" / "deploy" / "cloud" / "migrations" / mig_name
+            self.assertTrue(mig_path.is_file(), f"migração analítica ausente: {mig_path}")
+            sql = mig_path.read_text(encoding="utf-8")
+            findings = linter.lint_migration_text(
+                f"packaging/core/deploy/cloud/migrations/{mig_name}",
+                sql,
+            )
+            self.assertEqual(
+                findings,
+                [],
+                f"{mig_name} deve passar sem violações: {findings}",
+            )
+        sql_12 = (
+            ROOT
+            / "packaging"
+            / "core"
+            / "deploy"
+            / "cloud"
+            / "migrations"
+            / "20261228000012_revenue_analytics_scd2_and_mvs.sql"
+        ).read_text(encoding="utf-8")
+        self.assertIn("dim_tenant_subscription_scd2", sql_12)
+        self.assertIn("fact_billing_revenue_events", sql_12)
+        self.assertIn("mv_tenant_mrr_monthly", sql_12)
+        self.assertIn("mv_tenant_retention_cohort_monthly", sql_12)
+        self.assertIn("FORCE ROW LEVEL SECURITY", sql_12)
+
+    def test_stateful_lock_timeout_rejects_zero_default_late_and_reset_vectors(self) -> None:
+        # 1. Vetores negativos de valor não-positivo, DEFAULT, negativos e unidades inválidas.
+        invalid_set_vectors = [
+            ("zero_quoted", "SET lock_timeout = '0';"),
+            ("zero_ms", "SET lock_timeout = '0ms';"),
+            ("zero_s", "SET lock_timeout = '0s';"),
+            ("zero_min", "SET lock_timeout = '0min';"),
+            ("zero_unquoted", "SET lock_timeout = 0;"),
+            ("default_unquoted", "SET lock_timeout = DEFAULT;"),
+            ("set_config_zero", "SELECT set_config('lock_timeout', '0', true);"),
+            ("negative_quoted", "SET lock_timeout = '-5s';"),
+            ("negative_unquoted", "SET lock_timeout = -1;"),
+            ("invalid_unit", "SET lock_timeout = '5sec';"),
+        ]
+        for label, stmt in invalid_set_vectors:
+            with self.subTest(vector=label):
+                self.assertIsNone(
+                    linter._parse_positive_lock_timeout_ms(stmt.rstrip(";")),
+                    f"parser deve rejeitar vetor inválido/não-positivo: {stmt}",
+                )
+                sql = f"{stmt}\nALTER TABLE users ADD COLUMN IF NOT EXISTS note TEXT;\n"
+                findings = linter.lint_migration_text(f"20261228000010_{label}.sql", sql)
+                self.assertEqual(
+                    [f.rule for f in findings],
+                    [linter.RULE_MISSING_LOCK_TIMEOUT],
+                    f"vetor {label} deve falhar fechado com MISSING_LOCK_TIMEOUT",
+                )
+                self.assertEqual(findings[0].line, 2)
+
+        # 2. SET lock_timeout positivo declarado APÓS o DDL não protege o DDL anterior.
+        late_timeout_sql = (
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS note TEXT;\nSET lock_timeout = '2s';\n"
+        )
+        late_findings = linter.lint_migration_text("20261228000011_late_lt.sql", late_timeout_sql)
+        self.assertEqual([f.rule for f in late_findings], [linter.RULE_MISSING_LOCK_TIMEOUT])
+        self.assertEqual(late_findings[0].line, 1)
+
+        # 3. RESET lock_timeout / RESET ALL / sobrescrita para '0' ou DEFAULT antes de ALTER TABLE falha fechado.
+        for label, disarm_stmt in (
+            ("reset_lock_timeout", "RESET lock_timeout;"),
+            ("reset_all", "RESET ALL;"),
+            ("override_zero", "SET lock_timeout = '0';"),
+            ("override_default", "SET LOCAL lock_timeout TO DEFAULT;"),
+        ):
+            with self.subTest(disarm=label):
+                sql = (
+                    "SET LOCAL lock_timeout = '2s';\n"
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS safe_col TEXT;\n"
+                    f"{disarm_stmt}\n"
+                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS unsafe_col TEXT;\n"
+                )
+                findings = linter.lint_migration_text(f"20261228000012_{label}.sql", sql)
+                self.assertEqual(
+                    [f.rule for f in findings],
+                    [linter.RULE_MISSING_LOCK_TIMEOUT],
+                    f"{label} deve desativar lock_timeout e falhar no DDL subsequente",
+                )
+                self.assertEqual(findings[0].line, 4)
+
+    def test_stateful_lock_timeout_accepts_positive_timeout_before_ddl(self) -> None:
+        positive_vectors = [
+            ("set_local_seconds", "SET LOCAL lock_timeout = '2s';", 2000),
+            ("set_to_milliseconds", "SET lock_timeout TO '500ms';", 500),
+            ("set_session_bare_ms", "SET SESSION lock_timeout = 1500;", 1500),
+            ("set_config_seconds", "SELECT set_config('lock_timeout', '3s', true);", 3000),
+        ]
+        for label, stmt, expected_ms in positive_vectors:
+            with self.subTest(vector=label):
+                self.assertEqual(
+                    linter._parse_positive_lock_timeout_ms(stmt.rstrip(";")),
+                    expected_ms,
+                )
+                sql = f"{stmt}\nALTER TABLE users ADD COLUMN IF NOT EXISTS note TEXT;\n"
+                self.assertEqual(
+                    linter.lint_migration_text(f"20261228000020_{label}.sql", sql),
+                    [],
+                    f"vetor positivo {label} deve ser aceito",
+                )
+
+        # Reativação após RESET lock_timeout protege o segundo DDL.
+        rearmed_sql = (
+            "SET LOCAL lock_timeout = '2s';\n"
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS first_col TEXT;\n"
+            "RESET lock_timeout;\n"
+            "SET lock_timeout TO '500ms';\n"
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS second_col TEXT;\n"
+        )
+        self.assertEqual(
+            linter.lint_migration_text("20261228000021_rearmed.sql", rearmed_sql),
+            [],
+        )
+
+    def test_rejects_non_positive_default_or_late_lock_timeout(self) -> None:
+        # 1. Valores não positivos (0, 0ms, 0s, negativo), DEFAULT e unidades inválidas falham fechado.
+        invalid_lock_timeouts = (
+            "SET lock_timeout = 0;",
+            "SET lock_timeout = '0';",
+            "SET lock_timeout = '0ms';",
+            "SET lock_timeout = 0ms;",
+            "SET LOCAL lock_timeout = '0s';",
+            "SET lock_timeout = '0min';",
+            "SET lock_timeout = DEFAULT;",
+            "SET lock_timeout TO DEFAULT;",
+            "SET LOCAL lock_timeout = 'DEFAULT';",
+            "SET lock_timeout = '-5s';",
+            "SET lock_timeout = '5h';",
+            "SELECT set_config('lock_timeout', '0', true);",
+            "SELECT set_config('lock_timeout', '0ms', true);",
+            "SELECT set_config('lock_timeout', 'DEFAULT', true);",
+        )
+        for stmt in invalid_lock_timeouts:
+            sql = (
+                f"{stmt}\nCREATE TABLE IF NOT EXISTS lock_timeout_probe (id BIGINT PRIMARY KEY);\n"
+            )
+            findings = linter.lint_migration_text("20261228000006_bad_lock_timeout.sql", sql)
+            self.assertEqual(
+                [f.rule for f in findings],
+                [linter.RULE_MISSING_LOCK_TIMEOUT],
+                f"declaração inválida de lock_timeout deve falhar fechado: {stmt}",
+            )
+
+        # 2. SET lock_timeout válido declarado APÓS o primeiro DDL deve falhar fechado.
+        late_sql = """
+        CREATE TABLE IF NOT EXISTS lock_timeout_late_probe (id BIGINT PRIMARY KEY);
+        SET lock_timeout = '5s';
+        """
+        late_findings = linter.lint_migration_text("20261228000007_late_lock_timeout.sql", late_sql)
+        self.assertEqual(
+            [f.rule for f in late_findings],
+            [linter.RULE_MISSING_LOCK_TIMEOUT],
+        )
+
+        # 3. Valor inválido antes do primeiro DDL seguido de valor válido após o DDL continua falhando.
+        invalid_before_valid_after_sql = """
+        SET lock_timeout = '0ms';
+        CREATE TABLE IF NOT EXISTS lock_timeout_mixed_probe (id BIGINT PRIMARY KEY);
+        SET lock_timeout = '5s';
+        """
+        mixed_findings = linter.lint_migration_text(
+            "20261228000008_mixed_lock_timeout.sql", invalid_before_valid_after_sql
+        )
+        self.assertEqual(
+            [f.rule for f in mixed_findings],
+            [linter.RULE_MISSING_LOCK_TIMEOUT],
+        )
+
+        # 4. Valores positivos válidos (ms, s, min ou inteiro positivo) antes do primeiro DDL passam.
+        valid_lock_timeouts = (
+            "SET lock_timeout = '500ms';",
+            "SET LOCAL lock_timeout = '2s';",
+            "SET SESSION lock_timeout TO '1min';",
+            "SET lock_timeout = '2000';",
+            "SET lock_timeout = 2000;",
+            "SET lock_timeout = 5s;",
+            "SELECT set_config('lock_timeout', '500ms', true);",
+            "SELECT set_config('lock_timeout', '2000', false);",
+        )
+        for stmt in valid_lock_timeouts:
+            sql = f"{stmt}\nCREATE TABLE IF NOT EXISTS lock_timeout_ok_probe (id BIGINT PRIMARY KEY);\n"
+            findings = linter.lint_migration_text("20261228000009_ok_lock_timeout.sql", sql)
+            self.assertEqual(
+                findings,
+                [],
+                f"declaração válida de lock_timeout antes do DDL não deve falhar: {stmt}",
+            )
 
 
 def test_rejects_blocking_index_and_missing_lock_timeout() -> None:

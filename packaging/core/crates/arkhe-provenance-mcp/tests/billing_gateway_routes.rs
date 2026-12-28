@@ -1679,3 +1679,283 @@ fn test_cobrar_1_real_skeleton_blocks_when_engine_capacity_reached() {
         None
     );
 }
+
+#[test]
+fn test_cloud_billing_analytics_scd2_and_mv_contracts() {
+    use arkhe_platform::{ChurnReason, MetricDefinitionVersion, SaasGovernanceError};
+    use arkhe_provenance_mcp::billing_api::{
+        SubscriptionScd2Metadata, DEFAULT_REVENUE_DEFINITION_VERSION,
+        SQL_CLOSE_CURRENT_SUBSCRIPTION_SCD2, SQL_INSERT_FACT_REVENUE_EVENT,
+        SQL_INSERT_SUBSCRIPTION_SCD2, SQL_SELECT_CURRENT_SUBSCRIPTION_SCD2,
+    };
+    use arkhe_provenance_mcp::billing_pg::{
+        RetentionCohortMonthlyRow, TenantMrrMonthlyRow, TenantSubscriptionScd2Row,
+        SQL_REFRESH_REVENUE_ANALYTICS_MVS, SQL_SELECT_RETENTION_COHORT_MONTHLY,
+        SQL_SELECT_SUBSCRIPTION_SCD2_HISTORY, SQL_SELECT_TENANT_MRR_MONTHLY,
+    };
+    use chrono::NaiveDate;
+    use sha2::{Digest, Sha256};
+    use std::path::PathBuf;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../..")
+        .canonicalize()
+        .expect("raiz do repositório deve ser resolvível");
+    let migration_rel =
+        "packaging/core/deploy/cloud/migrations/20261228000012_revenue_analytics_scd2_and_mvs.sql";
+    let migration_path = repo_root.join(migration_rel);
+    let migration_bytes = std::fs::read(&migration_path)
+        .expect("migração 20261228000012_revenue_analytics_scd2_and_mvs.sql deve existir");
+    let migration_sql =
+        String::from_utf8(migration_bytes.clone()).expect("migração SQL deve ser UTF-8 válido");
+
+    // 1. Invariantes estruturais e de segurança (SCD2, tabela fato, MVs, FORCE RLS e sem trigger em tenant_billing_accounts)
+    for token in [
+        "SET LOCAL lock_timeout",
+        "dim_tenant_subscription_scd2",
+        "fact_billing_revenue_events",
+        "mv_tenant_mrr_monthly",
+        "mv_tenant_retention_cohort_monthly",
+        "valid_from",
+        "valid_to",
+        "is_current",
+        "churn_kind",
+        "definition_version",
+        "net_contribution_minor",
+        "ENABLE ROW LEVEL SECURITY",
+        "FORCE ROW LEVEL SECURITY",
+        "arkhe_assert_tenant()",
+        "arkhe_reject_mutation()",
+        "REVOKE ALL ON dim_tenant_subscription_scd2 FROM PUBLIC",
+        "REVOKE ALL ON fact_billing_revenue_events FROM PUBLIC",
+        "REVOKE ALL ON mv_tenant_mrr_monthly, mv_tenant_retention_cohort_monthly FROM PUBLIC",
+    ] {
+        assert!(
+            migration_sql.contains(token),
+            "migração {migration_rel} deve conter invariante '{token}'"
+        );
+    }
+    assert!(
+        !migration_sql
+            .to_ascii_uppercase()
+            .contains("ON TENANT_BILLING_ACCOUNTS"),
+        "Rank 2 exige SCD Type 2 explícito na camada de aplicação, sem trigger SQL em tenant_billing_accounts"
+    );
+
+    // 1b. Proibir tipos de ponto flutuante (FLOAT/DOUBLE/REAL) na migração financeira fora de comentários.
+    let sql_without_line_comments: String = migration_sql
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_uppercase();
+    for forbidden in [
+        " DOUBLE ",
+        " DOUBLE\n",
+        " FLOAT ",
+        " FLOAT4 ",
+        " FLOAT8 ",
+        " REAL ",
+        " REAL,",
+        "::FLOAT",
+        "::DOUBLE",
+        "::REAL",
+    ] {
+        assert!(
+            !sql_without_line_comments.contains(forbidden),
+            "migração financeira {migration_rel} não pode usar tipo de ponto flutuante ({forbidden})"
+        );
+    }
+
+    // 1c. Migração aditiva 20261228000013: view SECURITY INVOKER filtrada por arkhe_assert_tenant() e refresh concorrente.
+    let views_mig_name = "20261228000013_revenue_analytics_mv_views_and_refresh.sql";
+    let views_mig_path = repo_root
+        .join("packaging/core/deploy/cloud/migrations")
+        .join(views_mig_name);
+    let views_mig_bytes = std::fs::read(&views_mig_path)
+        .expect("migração 20261228000013_revenue_analytics_mv_views_and_refresh.sql deve existir");
+    let views_mig_sql = String::from_utf8(views_mig_bytes.clone())
+        .expect("migração views SQL deve ser UTF-8 válido");
+    for token in [
+        "SET LOCAL lock_timeout",
+        "CREATE OR REPLACE VIEW v_tenant_mrr_monthly",
+        "WITH (security_invoker = true)",
+        "WHERE tenant_id = arkhe_assert_tenant()",
+        "REVOKE ALL ON v_tenant_mrr_monthly FROM PUBLIC",
+        "CREATE OR REPLACE FUNCTION arkhe_refresh_revenue_analytics_mvs()",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_tenant_mrr_monthly;",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_tenant_retention_cohort_monthly;",
+        "REVOKE ALL ON FUNCTION arkhe_refresh_revenue_analytics_mvs() FROM PUBLIC",
+    ] {
+        assert!(
+            views_mig_sql.contains(token),
+            "migração {views_mig_name} deve conter cláusula obrigatória '{token}'"
+        );
+    }
+
+    // 2. Paridade com config/migrations.lock.json (rls_tables + checksums SHA-256)
+    let lock_path = repo_root.join("config/migrations.lock.json");
+    let lock_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(&lock_path).expect("config/migrations.lock.json deve ser legível"),
+    )
+    .expect("config/migrations.lock.json deve ser JSON válido");
+    let cloud_suite = &lock_json["suites"]["cloud-billing"];
+    let rls_tables: Vec<&str> = cloud_suite["rls_tables"]
+        .as_array()
+        .expect("cloud-billing.rls_tables deve ser array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        rls_tables.contains(&"dim_tenant_subscription_scd2"),
+        "dim_tenant_subscription_scd2 deve constar em cloud-billing.rls_tables"
+    );
+    assert!(
+        rls_tables.contains(&"fact_billing_revenue_events"),
+        "fact_billing_revenue_events deve constar em cloud-billing.rls_tables"
+    );
+    let expected_sha = cloud_suite["migrations"]
+        ["20261228000012_revenue_analytics_scd2_and_mvs.sql"]
+        .as_str()
+        .expect("checksum da migração 20261228000012 deve estar selado em migrations.lock.json");
+    let actual_sha = hex::encode(Sha256::digest(&migration_bytes));
+    assert_eq!(
+        actual_sha, expected_sha,
+        "checksum SHA-256 da migração 20261228000012 deve coincidir com config/migrations.lock.json"
+    );
+    let expected_views_sha = cloud_suite["migrations"][views_mig_name]
+        .as_str()
+        .expect("checksum da migração 20261228000013 deve estar selado em migrations.lock.json");
+    let actual_views_sha = hex::encode(Sha256::digest(&views_mig_bytes));
+    assert_eq!(
+        actual_views_sha, expected_views_sha,
+        "checksum SHA-256 da migração 20261228000013 deve coincidir com config/migrations.lock.json"
+    );
+
+    // 3. Contrato SQL explícito da camada de aplicação Rust em billing_pg.rs (escrita + leitura + refresh)
+    assert!(SQL_SELECT_CURRENT_SUBSCRIPTION_SCD2.contains("dim_tenant_subscription_scd2"));
+    assert!(SQL_SELECT_CURRENT_SUBSCRIPTION_SCD2.contains("is_current = true"));
+    assert!(SQL_SELECT_CURRENT_SUBSCRIPTION_SCD2.contains("FOR UPDATE"));
+    assert!(SQL_CLOSE_CURRENT_SUBSCRIPTION_SCD2.contains("valid_to"));
+    assert!(SQL_CLOSE_CURRENT_SUBSCRIPTION_SCD2.contains("is_current = false"));
+    assert!(SQL_INSERT_SUBSCRIPTION_SCD2.contains("churn_kind"));
+    assert!(SQL_INSERT_SUBSCRIPTION_SCD2.contains("definition_version"));
+    assert!(SQL_INSERT_FACT_REVENUE_EVENT.contains("fact_billing_revenue_events"));
+    assert!(SQL_INSERT_FACT_REVENUE_EVENT.contains("ON CONFLICT (tenant_id, event_id) DO NOTHING"));
+    assert!(SQL_SELECT_SUBSCRIPTION_SCD2_HISTORY.contains("FROM dim_tenant_subscription_scd2"));
+    assert!(SQL_SELECT_TENANT_MRR_MONTHLY.contains("FROM v_tenant_mrr_monthly"));
+    assert!(SQL_SELECT_RETENTION_COHORT_MONTHLY.contains("FROM mv_tenant_retention_cohort_monthly"));
+    assert_eq!(
+        SQL_REFRESH_REVENUE_ANALYTICS_MVS,
+        "SELECT arkhe_refresh_revenue_analytics_mvs()"
+    );
+
+    let now = Utc::now();
+    let month = NaiveDate::from_ymd_opt(2026, 12, 1).expect("data mensal válida");
+    let scd_row = TenantSubscriptionScd2Row {
+        version_id: 1,
+        tenant_id: "org-acme-br".to_string(),
+        stripe_customer_id: "cus_acme_001".to_string(),
+        stripe_subscription_id: Some("sub_acme_001".to_string()),
+        plan_tier: "pro".to_string(),
+        status: "active".to_string(),
+        churn_kind: None,
+        definition_version: DEFAULT_REVENUE_DEFINITION_VERSION.to_string(),
+        source_event_id: Some("evt_001".to_string()),
+        source_event_type: Some("customer.subscription.updated".to_string()),
+        valid_from: now,
+        valid_to: None,
+        is_current: true,
+        created_at: now,
+    };
+    let mrr_row = TenantMrrMonthlyRow {
+        tenant_id: "org-acme-br".to_string(),
+        revenue_month: month,
+        currency: "BRL".to_string(),
+        plan_tier: "pro".to_string(),
+        definition_version: DEFAULT_REVENUE_DEFINITION_VERSION.to_string(),
+        paid_event_count: 1,
+        gross_mrr_minor: 29_900,
+        total_psp_fees_minor: 900,
+        total_taxes_minor: 1_500,
+        total_ai_inference_cost_minor: 500,
+        contribution_mrr_minor: 27_000,
+    };
+    let cohort_row = RetentionCohortMonthlyRow {
+        cohort_month: month,
+        activity_month: month,
+        month_offset: 0,
+        plan_tier: "pro".to_string(),
+        definition_version: DEFAULT_REVENUE_DEFINITION_VERSION.to_string(),
+        total_tenants: 10,
+        retained_tenants: 9,
+        voluntary_churn_tenants: 1,
+        involuntary_churn_tenants: 0,
+    };
+    assert_eq!(serde_json::to_value(&scd_row).unwrap()["version_id"], 1);
+    assert_eq!(
+        serde_json::to_value(&mrr_row).unwrap()["contribution_mrr_minor"],
+        27_000
+    );
+    assert_eq!(
+        serde_json::to_value(&cohort_row).unwrap()["retained_tenants"],
+        9
+    );
+
+    // 4. Integração de domínio: MetricDefinitionVersion (saas_governance.rs) e ChurnReason (ring6_reconciliation.rs)
+    let valid_def = MetricDefinitionVersion {
+        version: "saas-metrics-v2".to_string(),
+        effective_from: Utc::now(),
+        formula_notes: "MRR líquido após PSP, impostos e inferência IA".to_string(),
+        deductions_required: true,
+    };
+    let meta = SubscriptionScd2Metadata::from_metric_definition(
+        Some(ChurnReason::Involuntary),
+        &valid_def,
+    )
+    .expect("MetricDefinitionVersion válida deve construir SubscriptionScd2Metadata");
+    assert_eq!(meta.definition_version, "saas-metrics-v2");
+    assert_eq!(meta.churn_kind_sql(), Some("involuntary"));
+
+    let invalid_def = MetricDefinitionVersion {
+        version: "saas-metrics-unsafe".to_string(),
+        effective_from: Utc::now(),
+        formula_notes: "Sem deduções".to_string(),
+        deductions_required: false,
+    };
+    let err = SubscriptionScd2Metadata::from_metric_definition(None, &invalid_def)
+        .expect_err("definição sem deduções obrigatórias deve falhar fechado");
+    assert!(matches!(
+        err,
+        SaasGovernanceError::InvalidMetricDefinition(_)
+    ));
+
+    let voluntary = SubscriptionScd2Metadata::from_webhook_context(
+        "customer.subscription.deleted",
+        "canceled",
+        None,
+    );
+    assert_eq!(voluntary.churn_kind, Some(ChurnReason::Voluntary));
+    assert_eq!(voluntary.churn_kind_sql(), Some("voluntary"));
+    assert_eq!(
+        voluntary.definition_version,
+        DEFAULT_REVENUE_DEFINITION_VERSION
+    );
+
+    let involuntary = SubscriptionScd2Metadata::from_webhook_context(
+        "invoice.payment_failed",
+        "unpaid",
+        Some("saas-metrics-v2"),
+    );
+    assert_eq!(involuntary.churn_kind, Some(ChurnReason::Involuntary));
+    assert_eq!(involuntary.churn_kind_sql(), Some("involuntary"));
+    assert_eq!(involuntary.definition_version, "saas-metrics-v2");
+
+    let active = SubscriptionScd2Metadata::from_webhook_context(
+        "customer.subscription.updated",
+        "active",
+        None,
+    );
+    assert_eq!(active.churn_kind, None);
+    assert_eq!(active.churn_kind_sql(), None);
+}

@@ -656,6 +656,51 @@ class ContainerHardeningTests(unittest.TestCase):
                     f"Serviço '{service_name}' deve declarar `security_opt: [\"no-new-privileges:true\"]`.",
                 )
 
+                cap_drop = svc.get("cap_drop", [])
+                self.assertIsInstance(
+                    cap_drop,
+                    list,
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar `cap_drop` como lista.",
+                )
+                self.assertIn(
+                    "ALL",
+                    cap_drop,
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar `cap_drop: [\"ALL\"]`.",
+                )
+                self.assertIs(
+                    svc.get("read_only"),
+                    True,
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar `read_only: true`.",
+                )
+                raw_tmpfs = svc.get("tmpfs", [])
+                tmpfs_entries = (
+                    [raw_tmpfs]
+                    if isinstance(raw_tmpfs, str)
+                    else [str(item) for item in raw_tmpfs]
+                    if isinstance(raw_tmpfs, list)
+                    else []
+                )
+                tmpfs_by_target = dict(_parse_tmpfs_spec(entry) for entry in tmpfs_entries)
+                self.assertIn(
+                    "/tmp",
+                    tmpfs_by_target,
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar "
+                    f"`tmpfs` limitado para '/tmp' (encontrado: {raw_tmpfs!r}).",
+                )
+                tmp_opts = tmpfs_by_target["/tmp"]
+                for required_opt in ("nosuid", "nodev"):
+                    self.assertIn(
+                        required_opt,
+                        tmp_opts,
+                        f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar "
+                        f"`{required_opt}` no `tmpfs` de '/tmp' (encontrado: {raw_tmpfs!r}).",
+                    )
+                self.assertTrue(
+                    _has_positive_tmpfs_size(tmp_opts),
+                    f"Serviço '{service_name}' em ops/mlops/docker-compose.yml deve declarar "
+                    f"`size=<limite>` explícito no `tmpfs` de '/tmp' (encontrado: {raw_tmpfs!r}).",
+                )
+
                 env_map = svc.get("environment", {})
                 secret_expr = str(env_map.get(secret_env_var, ""))
                 self.assertTrue(
@@ -763,6 +808,15 @@ class ContainerHardeningTests(unittest.TestCase):
             with self.subTest(rendered_service=service_name):
                 svc = rendered_services[service_name]
                 self.assertIn("no-new-privileges:true", svc.get("security_opt", []))
+                self.assertIn("ALL", svc.get("cap_drop", []))
+                self.assertIs(svc.get("read_only"), True)
+                rendered_tmpfs = dict(
+                    _parse_tmpfs_spec(str(item)) for item in svc.get("tmpfs", [])
+                )
+                self.assertIn("/tmp", rendered_tmpfs)
+                self.assertIn("nosuid", rendered_tmpfs["/tmp"])
+                self.assertIn("nodev", rendered_tmpfs["/tmp"])
+                self.assertTrue(_has_positive_tmpfs_size(rendered_tmpfs["/tmp"]))
 
     def test_operational_compose_hardening_and_loopback_binds(self) -> None:
         compose_specs = (
@@ -866,7 +920,38 @@ class ContainerHardeningTests(unittest.TestCase):
                     ),
                 ),
                 ("change-me-local-only",),
-                {},
+                {
+                    "solana-swap-gateway": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "arkhe-intra": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "otel-collector": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "prometheus": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/prometheus"),
+                        "bounded_tmpfs": ("/tmp", "/prometheus"),
+                    },
+                    "grafana": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/var/lib/grafana"),
+                        "bounded_tmpfs": ("/tmp", "/var/lib/grafana"),
+                    },
+                },
                 (),
                 False,
             ),
@@ -903,9 +988,101 @@ class ContainerHardeningTests(unittest.TestCase):
                 "ops/jobplan/docker-compose.yml",
                 JOBPLAN_COMPOSE_FILE,
                 {},
-                (),
-                (),
-                {},
+                (
+                    (
+                        "postgres",
+                        "POSTGRES_PASSWORD",
+                        "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                        True,
+                    ),
+                    (
+                        "pgbouncer",
+                        "DB_PASSWORD",
+                        "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                        True,
+                    ),
+                    (
+                        "keycloak",
+                        "KC_BOOTSTRAP_ADMIN_PASSWORD",
+                        "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD",
+                        True,
+                    ),
+                    (
+                        "postgres-exporter",
+                        "DATA_SOURCE_NAME",
+                        "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                        False,
+                    ),
+                    (
+                        "grafana",
+                        "GF_SECURITY_ADMIN_PASSWORD",
+                        "ARKHE_JOBPLAN_GRAFANA_PASSWORD",
+                        True,
+                    ),
+                    (
+                        "ask",
+                        "DATABASE_URL",
+                        "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                        False,
+                    ),
+                ),
+                ("arkhe-dev", "admin-dev", "local-dev-only"),
+                {
+                    "postgres": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/var/run/postgresql"),
+                        "bounded_tmpfs": ("/tmp", "/var/run/postgresql"),
+                    },
+                    "pgbouncer": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/etc/pgbouncer", "/var/run/pgbouncer"),
+                        "bounded_tmpfs": ("/tmp", "/etc/pgbouncer", "/var/run/pgbouncer"),
+                    },
+                    "keycloak": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/opt/keycloak/data"),
+                        "bounded_tmpfs": ("/tmp", "/opt/keycloak/data"),
+                    },
+                    "kafka": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "postgres-exporter": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "grafana": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/var/lib/grafana"),
+                        "bounded_tmpfs": ("/tmp", "/var/lib/grafana"),
+                    },
+                    "otel-collector": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                    "prometheus": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp", "/prometheus"),
+                        "bounded_tmpfs": ("/tmp", "/prometheus"),
+                    },
+                    "ask": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    },
+                },
                 (),
                 False,
             ),
@@ -936,8 +1113,16 @@ class ContainerHardeningTests(unittest.TestCase):
                     "observer": {"127.0.0.1:19004:19004"},
                 },
                 (),
-                (),
-                {},
+                ("../../../../:/workspace",),
+                {
+                    svc_name: {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    }
+                    for svc_name in ("node1", "node2", "node3", "observer")
+                },
                 (),
                 False,
             ),
@@ -1197,6 +1382,33 @@ class ContainerHardeningTests(unittest.TestCase):
                 "POSTGRES_PASSWORD",
                 {},
             ),
+            (
+                "ops/jobplan/docker-compose.yml",
+                JOBPLAN_COMPOSE_FILE,
+                "ARKHE_JOBPLAN_POSTGRES_PASSWORD",
+                {
+                    "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD": "ci-jobplan-kc-secret",
+                    "ARKHE_JOBPLAN_GRAFANA_PASSWORD": "ci-jobplan-grafana-secret",
+                },
+            ),
+            (
+                "ops/jobplan/docker-compose.yml",
+                JOBPLAN_COMPOSE_FILE,
+                "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD",
+                {
+                    "ARKHE_JOBPLAN_POSTGRES_PASSWORD": "ci-jobplan-pg-secret",
+                    "ARKHE_JOBPLAN_GRAFANA_PASSWORD": "ci-jobplan-grafana-secret",
+                },
+            ),
+            (
+                "ops/jobplan/docker-compose.yml",
+                JOBPLAN_COMPOSE_FILE,
+                "ARKHE_JOBPLAN_GRAFANA_PASSWORD",
+                {
+                    "ARKHE_JOBPLAN_POSTGRES_PASSWORD": "ci-jobplan-pg-secret",
+                    "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD": "ci-jobplan-kc-secret",
+                },
+            ),
         )
 
         for rel_path, compose_path, required_var, extra_env in dynamic_checks:
@@ -1358,6 +1570,95 @@ class ContainerHardeningTests(unittest.TestCase):
                     )
                 },
             ),
+            (
+                "ops/solana-swap-firewall/docker-compose.yml",
+                [
+                    docker,
+                    "compose",
+                    "-f",
+                    str(SOLANA_FIREWALL_COMPOSE_FILE),
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                {
+                    "ARKHE_SOLANA_SWAP_TOKEN": "ci-solana-swap-token",
+                    "GRAFANA_ADMIN_PASSWORD": "ci-solana-grafana-secret",
+                },
+                {
+                    svc_name: {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    }
+                    for svc_name in (
+                        "solana-swap-gateway",
+                        "arkhe-intra",
+                        "otel-collector",
+                        "prometheus",
+                        "grafana",
+                    )
+                },
+            ),
+            (
+                "ops/jobplan/docker-compose.yml",
+                [
+                    docker,
+                    "compose",
+                    "-f",
+                    str(JOBPLAN_COMPOSE_FILE),
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                {
+                    "ARKHE_JOBPLAN_POSTGRES_PASSWORD": "ci-jobplan-pg-secret",
+                    "ARKHE_JOBPLAN_KC_ADMIN_PASSWORD": "ci-jobplan-kc-secret",
+                    "ARKHE_JOBPLAN_GRAFANA_PASSWORD": "ci-jobplan-grafana-secret",
+                },
+                {
+                    svc_name: {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    }
+                    for svc_name in (
+                        "postgres",
+                        "pgbouncer",
+                        "keycloak",
+                        "kafka",
+                        "postgres-exporter",
+                        "grafana",
+                        "otel-collector",
+                        "prometheus",
+                        "ask",
+                    )
+                },
+            ),
+            (
+                "kernel/arkhe-chain/testnet/docker-compose.yml",
+                [
+                    docker,
+                    "compose",
+                    "-f",
+                    str(KERNEL_TESTNET_COMPOSE_FILE),
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                {},
+                {
+                    svc_name: {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                        "bounded_tmpfs": ("/tmp",),
+                    }
+                    for svc_name in ("node1", "node2", "node3", "observer")
+                },
+            ),
         )
 
         for rel_path, cmd, extra_env, strict_rendered in rendered_compose_checks:
@@ -1409,6 +1710,110 @@ class ContainerHardeningTests(unittest.TestCase):
                                 f"Serviço renderizado '{service_name}' em {rel_path} deve declarar "
                                 f"`size=<limite>` no `tmpfs` de {mount!r} (encontrado: {tmpfs_list!r}).",
                             )
+
+    def test_kernel_testnet_compose_restricts_workspace_mounts(self) -> None:
+        self.assertTrue(
+            KERNEL_TESTNET_COMPOSE_FILE.is_file(),
+            "Manifesto esperado não encontrado: kernel/arkhe-chain/testnet/docker-compose.yml",
+        )
+        raw_text = KERNEL_TESTNET_COMPOSE_FILE.read_text(encoding="utf-8")
+        self.assertNotIn(
+            "../../../../:/workspace",
+            raw_text,
+            "kernel/arkhe-chain/testnet/docker-compose.yml não pode montar o monorepo inteiro em `/workspace:rw`.",
+        )
+
+        parsed = yaml.safe_load(raw_text)
+        self.assertIsInstance(parsed, dict)
+        services = parsed.get("services", {})
+        expected_ro_targets = {
+            "/workspace/target",
+            "/workspace/kernel/arkhe-chain/testnet/scripts",
+        }
+        expected_rw_target = "/workspace/kernel/arkhe-chain/testnet/local"
+
+        for service_name in ("node1", "node2", "node3", "observer"):
+            with self.subTest(source="yaml", service=service_name):
+                svc = services.get(service_name)
+                self.assertIsInstance(svc, dict)
+                assert isinstance(svc, dict)
+                volumes = svc.get("volumes", [])
+                self.assertIsInstance(volumes, list)
+                ro_targets: set[str] = set()
+                rw_targets: set[str] = set()
+                for entry in volumes:
+                    spec = str(entry).strip()
+                    parts = spec.split(":")
+                    self.assertGreaterEqual(
+                        len(parts),
+                        2,
+                        f"Volume malformado em {service_name}: {spec!r}",
+                    )
+                    target = parts[1].strip()
+                    mode = parts[2].strip() if len(parts) >= 3 else "rw"
+                    self.assertNotEqual(
+                        target,
+                        "/workspace",
+                        f"Serviço '{service_name}' não pode montar `/workspace` inteiro ({spec!r}).",
+                    )
+                    if mode == "ro":
+                        ro_targets.add(target)
+                    else:
+                        rw_targets.add(target)
+                self.assertEqual(
+                    ro_targets,
+                    expected_ro_targets,
+                    f"Serviço '{service_name}' deve montar binário e scripts em modo `:ro`.",
+                )
+                self.assertEqual(
+                    rw_targets,
+                    {expected_rw_target},
+                    f"Serviço '{service_name}' deve restringir escrita apenas ao volume isolado `{expected_rw_target}`.",
+                )
+
+        docker = shutil.which("docker")
+        if not docker:
+            return
+        compose_check = subprocess.run(
+            [docker, "compose", "version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if compose_check.returncode != 0:
+            return
+
+        rendered_res = subprocess.run(
+            [
+                docker,
+                "compose",
+                "-f",
+                str(KERNEL_TESTNET_COMPOSE_FILE),
+                "config",
+                "--format",
+                "json",
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(rendered_res.returncode, 0, rendered_res.stderr)
+        rendered_services = json.loads(rendered_res.stdout).get("services", {})
+        for service_name in ("node1", "node2", "node3", "observer"):
+            with self.subTest(source="rendered", service=service_name):
+                svc = rendered_services[service_name]
+                ro_targets = set()
+                rw_targets = set()
+                for vol in svc.get("volumes", []):
+                    target = str(vol.get("target", "")).strip()
+                    self.assertNotEqual(target, "/workspace")
+                    if vol.get("read_only") is True:
+                        ro_targets.add(target)
+                    else:
+                        rw_targets.add(target)
+                self.assertEqual(ro_targets, expected_ro_targets)
+                self.assertEqual(rw_targets, {expected_rw_target})
 
     def test_gpu_readonly_cache_env_and_bounded_tmpfs(self) -> None:
         required_cache_subdir_vars = (

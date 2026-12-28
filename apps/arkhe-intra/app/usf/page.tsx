@@ -3160,6 +3160,7 @@ function UsfUnifiedStudioContent() {
           <UsfAgiStudio
             agiTelemetry={repoSnapshot.data?.agi_telemetry ?? null}
             repositorySnapshot={repoSnapshot.data ?? null}
+            isOnline={isOnline}
           />
 
           {/* ================================================================
