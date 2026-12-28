@@ -18,6 +18,7 @@ import pytest
 from arkhe_runtime.aaca_algorithm_card import (
     REASON_UNTESTED_MECHANISM,
     AdversarialMechanismTest,
+    AlgorithmCardError,
     AlgorithmCardV1,
     build_canonical_competence_graph,
 )
@@ -3239,6 +3240,82 @@ def test_promote_rejects_missing_algorithm_card_or_self_declared_epistemic_state
     assert promo.model_id == model_id
     assert promo.algorithm_card_digest == valid_card.canonical_digest()
     assert promo.derived_epistemic_state == AacaEpistemicState.EMPIRICALLY_TESTED.value
+
+
+def test_promote_normalizes_none_invariant_from_algorithm_card_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste fail-first (Guardrail #1): promote() normaliza invariant=None de AlgorithmCardError para 'AACA-I9'."""
+    from arkhe_runtime import pretraining_pipeline as pp
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-aaca-inv-none",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-aaca-01",
+        seed=20260420,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+    model_id = artifact_1b.manifest.model_id
+    registry.pin(
+        artifact_1b.manifest,
+        actor_id="aaca-pinner-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW + 1,
+    )
+
+    valid_card, valid_gate_bundle, valid_state, valid_deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex, key_registry, algorithm_id="A21", now=FIXED_NOW + 20
+        )
+    )
+    valid_aibom = _make_valid_aibom_document(model_id, artifact_1b.weights_sha256)
+    valid_bundle = _make_valid_promotion_bundle(
+        artifact_1b.weights_sha256,
+        shard_report_digest=artifact_1b.manifest.shard_report_digest,
+        mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        algorithm_card=valid_card,
+        derived_epistemic_state=valid_state,
+        epistemic_derivation_digest=valid_deriv_digest,
+    )
+
+    def _raise_card_error_with_none_invariant(*_args: object, **_kwargs: object) -> None:
+        err = AlgorithmCardError(
+            "Violação de AlgorithmCard sem invariante explícita.",
+            reason="algorithm_card_violation",
+        )
+        err.invariant = None
+        raise err
+
+    monkeypatch.setattr(pp, "validate_algorithm_card", _raise_card_error_with_none_invariant)
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_info:
+        registry.promote(
+            model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="aaca-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            now=FIXED_NOW + 10,
+        )
+
+    assert exc_info.value.reason == "algorithm_card_violation"
+    assert isinstance(exc_info.value.invariant, str)
+    assert exc_info.value.invariant == "AACA-I9"
+    assert registry.active_model_id is None
 
 
 def test_promote_finetuned_adapter_rejects_non_neural_algorithm_card() -> None:
