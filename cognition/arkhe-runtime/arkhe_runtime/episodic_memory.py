@@ -502,6 +502,30 @@ def validate_monotonic_self_reference_transition(
         ) from exc
 
 
+def validate_cross_instance_handoff_transition(
+    candidate: SelfReferenceEnvelope,
+    *,
+    baselines: Sequence[SelfReferenceEnvelope | None],
+    target_instance_id: str,
+    context: str,
+    max_depth: int | None = None,
+    anchor_hash: str | None = None,
+) -> None:
+    """Contrato canônico fail-closed para validação de handoff cross-instância (`O(B * L)` tempo, `O(1)` espaço).
+
+    Unifica em um único ponto para `issue_continuity_replay_token`,
+    `resume_session_with_replay_token` e `AutonomousStateManager.restore_snapshot`:
+    - anti-ciclo de `target_instance_id` via `lineage_instances` (`FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE`);
+    - anti-reentrada de `anchor_hash` já visitado em qualquer baseline (`FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE`);
+    - monotonicidade de `recursion_depth` (`FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION`) e preservação
+      integral do prefixo `lineage_hashes` (`FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN`) contra
+      todos os baselines não nulos (`persisted_anchor_env`, `pre_recovery_env`, `_last_self_reference`);
+    - anti-reentrada da ponta `candidate.lineage_hashes[-1]` em qualquer baseline
+      (`FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE`).
+    """
+    raise NotImplementedError("validate_cross_instance_handoff_transition ainda não implementado")
+
+
 RETRACTION_PAYLOAD_DOMAIN = b"AKG-WORMGRAPH-RETRACTION-v1:"
 CrashSimulationStage = Literal[
     "after_wal_before_anchor",
