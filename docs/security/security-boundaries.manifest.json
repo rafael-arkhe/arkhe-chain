@@ -1295,6 +1295,56 @@
       "path": "arkhe/crates/arkhe-crypto/src/nonce_store.rs",
       "symbol": "FileNonceStore",
       "symbol_kind": "type"
+    },
+    {
+      "id": "SB-127",
+      "ring": "ring-6",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "Data Plane HTTP/API",
+      "path": "integration/arkhe-crm-bridge/receipt-receiver/receiver_security.py",
+      "symbol": "validate_webhook_url",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-128",
+      "ring": "ring-5",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "path": "ops/multicloud/scripts/ir_quarantine_forensics.py",
+      "symbol": "verify_forensic_bundle",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-129",
+      "ring": "ring-2",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "RAG & Cognition Boundary",
+      "path": "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py",
+      "symbol": "verify_capability_token",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-130",
+      "ring": "ring-5",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "path": "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/ledger_v0616.py",
+      "symbol": "validate_anchor_entry_v0616",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-131",
+      "ring": "ring-6",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "Data Plane HTTP/API",
+      "path": "ops/multicloud/policies/kubernetes.rego",
+      "symbol": "pod_has_valid_termination_grace_period",
+      "symbol_kind": "rego_rule"
     }
   ]
 }
