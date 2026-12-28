@@ -32,6 +32,7 @@ from arkhe_runtime.fleet_quarantine import (
     HUMAN_ESCALATION_APPROVED_CODE,
     HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE,
     HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
+    HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE,
     HUMAN_ESCALATION_INVALID_BUDGET_CODE,
     HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
     HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
@@ -2271,6 +2272,127 @@ def test_authority_token_rejects_observe_budget_and_requires_sla_digest_for_c2_g
             human_escalation_budget=strict_budget,
             escalation_now_unix_ms=500_000,
         )
+
+
+def test_human_escalation_post_rejection_cooldown_blocks_impulsive_retry(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor fail-closed: cooldown pós-rejeição por reviewer_id bloqueia retentativa impulsiva."""
+    # 1. Validação inteira estrita (>= 0) de post_rejection_cooldown_ms (INV-ARKHE-02).
+    with pytest.raises(HumanEscalationBudgetError) as exc_neg:
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=5,
+            review_sla_ms=20_000,
+            post_rejection_cooldown_ms=-1,
+        )
+    assert exc_neg.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_float:
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=5,
+            review_sla_ms=20_000,
+            post_rejection_cooldown_ms=5_000.0,  # type: ignore[arg-type]
+        )
+    assert exc_float.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_bool:
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=5,
+            review_sla_ms=20_000,
+            post_rejection_cooldown_ms=True,  # type: ignore[arg-type]
+        )
+    assert exc_bool.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    base_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=6,
+        review_sla_ms=20_000,
+        min_deliberation_ms=1_500,
+    )
+    cooldown_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=6,
+        review_sla_ms=20_000,
+        min_deliberation_ms=1_500,
+        post_rejection_cooldown_ms=5_000,
+    )
+    assert base_budget.post_rejection_cooldown_ms == 0
+    assert base_budget.to_dict()["post_rejection_cooldown_ms"] == 0
+    assert cooldown_budget.to_dict()["post_rejection_cooldown_ms"] == 5_000
+    assert cooldown_budget.canonical_digest() != base_budget.canonical_digest()
+
+    # 2. Rejeição por rubber-stamp ativa cooldown por reviewer_id e bloqueia retentativa impulsiva.
+    tracker = HumanEscalationWindowTracker(cooldown_budget)
+    controller = _make_l10_controller(tmp_path / "with_cooldown", tracker)
+    controller.record_human_escalation("esc-cd-1", scope="fleet:act", now_unix_ms=120_000)
+    controller.record_human_escalation("esc-cd-2", scope="fleet:act", now_unix_ms=120_000)
+
+    # Tentativa apressada (200 ms < 1_500 ms) rejeitada por rubber-stamp -> cooldown até 125_200 ms.
+    with pytest.raises(HumanEscalationBudgetError) as exc_rs:
+        controller.resolve_human_escalation(
+            "esc-cd-1", reviewer_id="rev-impulsive", now_unix_ms=120_200
+        )
+    assert exc_rs.value.reason_code == HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE
+    assert controller.ood_hold_state is OodHoldState.OOD_HOLD
+
+    # Nova tentativa impulsiva do mesmo revisor aos 122_000 ms (deliberação 2_000 ms >= 1_500 ms,
+    # mas ainda dentro do cooldown até 125_200 ms) deve ser bloqueada com COOLDOWN_ACTIVE.
+    with pytest.raises(HumanEscalationBudgetError) as exc_cd_same:
+        controller.resolve_human_escalation(
+            "esc-cd-1", reviewer_id="rev-impulsive", now_unix_ms=122_000
+        )
+    assert exc_cd_same.value.reason_code == HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE
+    assert exc_cd_same.value.decision is not None
+    assert exc_cd_same.value.decision.terminal_state == "HOLD"
+    assert controller.ood_hold_state is OodHoldState.OOD_HOLD
+    assert controller.last_escalation_decision is not None
+    assert controller.last_escalation_decision.reason_code == HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE
+
+    # 3. Outro revisor distinto não é afetado pelo cooldown e resolve esc-cd-1 normalmente.
+    resolved_other = controller.resolve_human_escalation(
+        "esc-cd-1", reviewer_id="rev-independent", now_unix_ms=122_500
+    )
+    assert resolved_other.is_resolved is True
+    assert resolved_other.reviewer_id == "rev-independent"
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
+
+    # Cooldown é por reviewer_id: o mesmo revisor continua bloqueado em outra escalação pendente
+    # até o limite exato da janela (125_199 ms < 125_200 ms).
+    with pytest.raises(HumanEscalationBudgetError) as exc_cd_other_esc:
+        controller.resolve_human_escalation(
+            "esc-cd-2", reviewer_id="rev-impulsive", now_unix_ms=125_199
+        )
+    assert exc_cd_other_esc.value.reason_code == HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE
+    assert controller.ood_hold_state is OodHoldState.OOD_HOLD
+    assert len(tracker.pending_escalations()) == 1
+
+    # 4. Expirado o cooldown no limite exato (125_200 ms >= 125_200 ms), o revisor original volta a operar.
+    resolved_after_cd = controller.resolve_human_escalation(
+        "esc-cd-2", reviewer_id="rev-impulsive", now_unix_ms=125_200
+    )
+    assert resolved_after_cd.is_resolved is True
+    assert resolved_after_cd.reviewer_id == "rev-impulsive"
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
+    assert len(tracker.pending_escalations()) == 0
+
+    # 5. Compatibilidade retroativa: com post_rejection_cooldown_ms=0 (padrão), não há bloqueio pós-rejeição.
+    no_cd_tracker = HumanEscalationWindowTracker(base_budget)
+    no_cd_controller = _make_l10_controller(tmp_path / "no_cooldown", no_cd_tracker)
+    no_cd_controller.record_human_escalation("esc-nocd-1", scope="fleet:act", now_unix_ms=200_000)
+    with pytest.raises(HumanEscalationBudgetError) as exc_nocd_rs:
+        no_cd_controller.resolve_human_escalation(
+            "esc-nocd-1", reviewer_id="rev-fast", now_unix_ms=200_100
+        )
+    assert exc_nocd_rs.value.reason_code == HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE
+
+    resolved_nocd = no_cd_controller.resolve_human_escalation(
+        "esc-nocd-1", reviewer_id="rev-fast", now_unix_ms=201_500
+    )
+    assert resolved_nocd.is_resolved is True
+    assert no_cd_controller.ood_hold_state is OodHoldState.NOMINAL
 
 
 def test_escalation_tracker_incremental_indices_match_full_history_and_avoid_quadratic_scan(
