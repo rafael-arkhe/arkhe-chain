@@ -508,4 +508,3 @@ def test_softspace2_phase0_sha256_hex_rejects_whitespace_bypass() -> None:
         "  " + "a" * 62,
     ):
         assert _is_valid_sha256_hex(bad_sha) is False, f"SHA-256 inválido aceito: {bad_sha!r}"
-

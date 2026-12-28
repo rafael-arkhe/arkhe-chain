@@ -4589,4 +4589,3 @@ def test_experiment_pretraining_isoflop_hex_validators_reject_whitespace_bypass(
         with pytest.raises(IsoFlopScalingError) as exc_iso:
             verify_isoflop_empirical_report(tampered)
         assert exc_iso.value.reason == "invalid_isoflop_empirical_report_digest"
-

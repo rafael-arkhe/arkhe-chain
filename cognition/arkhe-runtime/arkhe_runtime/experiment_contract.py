@@ -524,13 +524,19 @@ def _require_hex(value: Any, length: int, field_name: str) -> str:
             invariant="F0-I03",
         )
     try:
-        bytes.fromhex(value)
+        raw = bytes.fromhex(value)
     except ValueError as exc:
         raise ExperimentContractError(
             f"Campo '{field_name}' contém bytes hexadecimais inválidos.",
             reason=f"invalid_{field_name}",
             invariant="F0-I03",
         ) from exc
+    if len(raw) * 2 != length:
+        raise ExperimentContractError(
+            f"Campo '{field_name}' contém bytes hexadecimais inválidos.",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
     return value
 
 

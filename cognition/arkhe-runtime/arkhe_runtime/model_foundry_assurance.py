@@ -595,12 +595,17 @@ def _require_non_zero_hex(value: Any, field_name: str, *, length: int = 64) -> s
             reason=f"invalid_{field_name}",
         )
     try:
-        bytes.fromhex(cleaned)
+        raw = bytes.fromhex(cleaned)
     except ValueError as exc:
         raise ModelPassportValidationError(
             f"Campo '{field_name}' contém bytes hexadecimais inválidos.",
             reason=f"invalid_{field_name}",
         ) from exc
+    if len(raw) * 2 != length:
+        raise ModelPassportValidationError(
+            f"Campo '{field_name}' contém bytes hexadecimais inválidos.",
+            reason=f"invalid_{field_name}",
+        )
     return cleaned
 
 

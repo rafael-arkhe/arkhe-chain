@@ -12895,4 +12895,3 @@ def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
         with pytest.raises(ModelArtifactManifestError) as exc_mfg:
             mfg_require_sha256_hex(bad_hex, "digest", error_cls=ModelArtifactManifestError)
         assert exc_mfg.value.reason == "invalid_digest"
-

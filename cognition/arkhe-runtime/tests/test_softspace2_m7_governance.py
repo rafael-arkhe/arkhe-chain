@@ -837,4 +837,3 @@ def test_softspace2_m7_hex_validators_reject_whitespace_bypass() -> None:
 
     for bad_hex in ("  ", "aa  bb", "aa\t\nbb", "  deadbeef", "deadbeef  "):
         assert _is_valid_hex(bad_hex) is False, f"Hex inválido aceito: {bad_hex!r}"
-

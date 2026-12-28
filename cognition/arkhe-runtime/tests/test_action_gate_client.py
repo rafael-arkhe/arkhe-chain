@@ -3909,4 +3909,3 @@ def test_inference_envelope_hex_validators_reject_whitespace_bypass() -> None:
 
     with pytest.raises(ValueError):
         _abi_address("0x" + "bb " * 20)
-

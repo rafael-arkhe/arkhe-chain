@@ -348,12 +348,17 @@ def _require_hex64(value: Any, field_name: str) -> str:
             reason=f"invalid_{field_name}",
         )
     try:
-        bytes.fromhex(value)
+        raw = bytes.fromhex(value)
     except ValueError as exc:
         raise PretrainingArchContractError(
             f"Campo '{field_name}' contém hexadecimal inválido.",
             reason=f"invalid_{field_name}",
         ) from exc
+    if len(raw) != 32:
+        raise PretrainingArchContractError(
+            f"Campo '{field_name}' contém hexadecimal inválido.",
+            reason=f"invalid_{field_name}",
+        )
     return value
 
 
