@@ -3853,3 +3853,60 @@ def test_execute_state_candidate_act_enforces_state_transition_agency_threshold(
     assert adapter_approved.reason_code == REASON_APPROVED_HEX
     assert client.last_request_v2["action_type"] == int(ActionType.STATE_TRANSITION)
     assert len(executor_calls) == 2
+
+
+def test_inference_envelope_hex_validators_reject_whitespace_bypass() -> None:
+    """Fail-closed: validadores hex de inference_envelope rejeitam whitespace aceito por bytes.fromhex."""
+    from arkhe_runtime.inference_envelope import (
+        AgencyTier,
+        _abi_address,
+        _abi_bytes32,
+        is_valid_hardware_quote,
+        normalize_bytes32_strict,
+        normalize_evm_address_strict,
+    )
+
+    assert normalize_bytes32_strict("0x" + "ab" * 32) == "0x" + "ab" * 32
+    assert normalize_evm_address_strict("0x" + "cd" * 20) == "0x" + "cd" * 20
+    assert (
+        is_valid_hardware_quote(
+            "0x" + "ef" * 32,
+            require_tee=True,
+            agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+        )
+        is True
+    )
+
+    for bad_b32 in (
+        "0x" + "a" * 30 + "  " + "b" * 32,
+        "0x" + "a" * 31 + "\t\n" + "b" * 31,
+        "a" * 30 + "  " + "b" * 32,
+    ):
+        assert normalize_bytes32_strict(bad_b32) is None, f"bytes32 inválido aceito: {bad_b32!r}"
+
+    for bad_addr in (
+        "0x" + "a" * 18 + "  " + "b" * 20,
+        "0x" + "0" * 18 + "  " + "0" * 20,
+        "0x" + "a" * 19 + "\t\n" + "b" * 19,
+    ):
+        assert normalize_evm_address_strict(bad_addr) is None, f"addr inválido aceito: {bad_addr!r}"
+
+    for bad_quote in (
+        "0x" + "aa" + " " * 60 + "bb",
+        "0x" + "a" * 30 + "\t\n" + "b" * 32,
+    ):
+        assert (
+            is_valid_hardware_quote(
+                bad_quote,
+                require_tee=True,
+                agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+            )
+            is False
+        ), f"hardware_quote inválido aceito: {bad_quote!r}"
+
+    with pytest.raises(ValueError):
+        _abi_bytes32("0x" + "aa " * 32)
+
+    with pytest.raises(ValueError):
+        _abi_address("0x" + "bb " * 20)
+
