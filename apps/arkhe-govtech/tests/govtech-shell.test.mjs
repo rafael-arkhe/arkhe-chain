@@ -1163,11 +1163,17 @@ test('test_govtech_forms_disable_fields_while_busy', () => {
 });
 
 test('GovTech usa triggerBlobDownload compartilhado com revogação assíncrona e sem vazamento de <a> órfãos', () => {
+  const tabsSrc = readFileSync(resolve(root, 'lib/govtech-tabs.ts'), 'utf8');
   const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
   assert.match(
-    appSrc,
+    tabsSrc,
     /from\s+['"]@arkhe\/offline-web-policy\/blob-download['"]/,
-    'components/govtech-app.tsx deve importar triggerBlobDownload do pacote compartilhado',
+    'lib/govtech-tabs.ts deve importar triggerBlobDownload do pacote compartilhado',
+  );
+  assert.match(
+    appSrc,
+    /\bexportGovBlobWithFeedback\b/,
+    'components/govtech-app.tsx deve delegar exportação ao helper exportGovBlobWithFeedback de @/lib/govtech-tabs',
   );
   assert.doesNotMatch(
     appSrc,
@@ -1450,7 +1456,7 @@ test('triggerGovBlobDownload delegates to shared helper and revokes object URL a
   assert.deepEqual(revoked, ['blob:gov-1'], 'URL.revokeObjectURL deve ser chamado 1 vez após 1000ms');
 
   const opsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
-  assert.match(opsSrc, /triggerGovBlobDownload\(/, 'components/govtech-operations.tsx deve usar triggerGovBlobDownload');
+  assert.match(opsSrc, /exportGovBlobWithFeedback\(/, 'components/govtech-operations.tsx deve usar exportGovBlobWithFeedback');
   assert.doesNotMatch(
     opsSrc,
     /URL\.revokeObjectURL\(/,
@@ -2727,8 +2733,8 @@ test('test_govtech_execution_filters_csv_map_lookup_and_copy_controls', () => {
   );
   assert.match(
     govExecSrc,
-    /triggerGovBlobDownload\([\s\S]*?'arkhe-govtech-execucoes\.csv'/,
-    'GovExecution deve exportar arkhe-govtech-execucoes.csv via triggerGovBlobDownload',
+    /exportGovBlobWithFeedback\([\s\S]*?'arkhe-govtech-execucoes\.csv'/,
+    'GovExecution deve exportar arkhe-govtech-execucoes.csv via exportGovBlobWithFeedback',
   );
   assert.match(
     govExecSrc,
