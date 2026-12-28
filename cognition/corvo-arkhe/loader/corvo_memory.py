@@ -29,12 +29,10 @@ explicito na chamada, uma decisao por conversa.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import math
 import os
 import re
 import sys
-from collections.abc import Iterator
 from typing import Any
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -45,24 +43,46 @@ import contracts as C  # noqa: E402
 WORD = re.compile(r"[0-9A-Za-zÀ-ÿ']+")
 
 
-def _read_strict_json_file(path: str) -> Any:
-    """Lê e decodifica um arquivo JSON sob disciplina estrita F0.1."""
+def load_strict_json_file(path: str) -> Any:
+    """Lê e decodifica arquivo JSON sob disciplina F0.1 (`contracts.loads_strict_json`).
+
+    Garante abertura com `with open(...)` (sem vazamento de descritores) e
+    rejeição fail-closed (`SchemaValidationError`) para UTF-8 inválido, chaves
+    duplicadas, colisões pós-NFC, `NaN`/`Infinity`/overflow IEEE-754 e
+    surrogates UTF-8.
+    """
     try:
         with open(path, encoding="utf-8") as fh:
             raw = fh.read()
     except UnicodeDecodeError as exc:
-        raise C.SchemaValidationError(f"UTF-8 inválido em {path}: {exc}") from exc
-    return C.loads_strict_json(raw)
+        raise C.SchemaValidationError(f"UTF-8 inválido em {os.path.basename(path)}: {exc}") from exc
+    try:
+        return C.loads_strict_json(raw)
+    except C.SchemaValidationError as exc:
+        raise C.SchemaValidationError(f"JSON inválido em {os.path.basename(path)}: {exc}") from exc
 
 
-def _iter_strict_jsonl_file(path: str) -> Iterator[Any]:
-    """Itera linhas JSONL decodificadas sob disciplina estrita F0.1 com fechamento garantido."""
+def load_strict_jsonl_file(path: str) -> list[Any]:
+    """Lê e decodifica arquivo JSONL linha a linha sob disciplina F0.1.
+
+    Mantém complexidade linear O(N) com `with open(...)` e valida todas as
+    linhas não vazias contra `contracts.loads_strict_json`.
+    """
+    records: list[Any] = []
     try:
         with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                yield C.loads_strict_json(line)
+            for line_no, raw in enumerate(fh, start=1):
+                if not raw.strip():
+                    continue
+                try:
+                    records.append(C.loads_strict_json(raw))
+                except C.SchemaValidationError as exc:
+                    raise C.SchemaValidationError(
+                        f"JSON inválido em {os.path.basename(path)}:{line_no}: {exc}"
+                    ) from exc
     except UnicodeDecodeError as exc:
-        raise C.SchemaValidationError(f"UTF-8 inválido em {path}: {exc}") from exc
+        raise C.SchemaValidationError(f"UTF-8 inválido em {os.path.basename(path)}: {exc}") from exc
+    return records
 
 
 # O tokenizador TEM de ser o mesmo que construiu o indice (pipeline/atoms.py
@@ -96,7 +116,14 @@ class CorvoMemory:
     # ---- carregamento preguicoso ------------------------------------------
     def _load(self, name):
         path = os.path.join(self.out, "memory", name)
-        return list(_iter_strict_jsonl_file(path))
+        records = []
+        for line_no, parsed in enumerate(load_strict_jsonl_file(path), start=1):
+            try:
+                C.AtomRecord.from_dict(parsed)
+            except C.SchemaValidationError as exc:
+                raise C.SchemaValidationError(f"átomo inválido em {name}:{line_no}: {exc}") from exc
+            records.append(parsed)
+        return records
 
     @property
     def atoms(self):
@@ -119,9 +146,12 @@ class CorvoMemory:
     @property
     def index(self):
         if self._index is None:
-            self._index = _read_strict_json_file(os.path.join(self.out, "memory", "index.json"))[
-                "index"
-            ]
+            data = load_strict_json_file(os.path.join(self.out, "memory", "index.json"))
+            if not isinstance(data, dict) or not isinstance(data.get("index"), dict):
+                raise C.SchemaValidationError(
+                    "index.json deve ser objeto JSON contendo mapeamento 'index'"
+                )
+            self._index = data["index"]
             self._df = {w: len(ids) for w, ids in self._index.items()}
         return self._index
 
@@ -219,13 +249,16 @@ class CorvoMemory:
     def exemplars(self, funcao=None, k=10):
         path = os.path.join(self.out, "persona", "exemplars.jsonl")
         out = []
-        with contextlib.closing(_iter_strict_jsonl_file(path)) as rows:
-            for e in rows:
-                if funcao and e["funcao"] != funcao:
-                    continue
-                out.append(e)
-                if len(out) >= k:
-                    break
+        for e in load_strict_jsonl_file(path):
+            if not isinstance(e, dict):
+                raise C.SchemaValidationError(
+                    f"registro de exemplar deve ser objeto JSON em {os.path.basename(path)}"
+                )
+            if funcao and e["funcao"] != funcao:
+                continue
+            out.append(e)
+            if len(out) >= k:
+                break
         return out
 
     def reasoning_profile(self):
@@ -234,13 +267,18 @@ class CorvoMemory:
 
     # ---- integridade -------------------------------------------------------
     def verify(self):
-        ovb = _read_strict_json_file(os.path.join(self.out, "attest", "ovb.json"))
+        ovb = load_strict_json_file(os.path.join(self.out, "attest", "ovb.json"))
+        if not isinstance(ovb, dict):
+            raise C.SchemaValidationError("ovb.json deve ser objeto JSON")
         import attest
 
         return attest.verify(ovb)
 
     def identity(self):
-        return _read_strict_json_file(os.path.join(self.out, "attest", "identity.json"))
+        ident = load_strict_json_file(os.path.join(self.out, "attest", "identity.json"))
+        if not isinstance(ident, dict):
+            raise C.SchemaValidationError("identity.json deve ser objeto JSON")
+        return ident
 
     def stats(self):
         ident = self.identity()
@@ -305,9 +343,9 @@ def main(argv=None):
         for ex in m.exemplars(a.funcao, a.k):
             print(f"[{ex['funcao']:11s} L{ex['ln']}] {ex['text']}")
     elif a.cmd == "verify":
-        print(C.dumps_strict_json(m.verify(), indent=2))
+        print(C.dumps_strict_json(m.verify(), ensure_ascii=False, indent=2))
     elif a.cmd == "stats":
-        print(C.dumps_strict_json(m.stats(), indent=2))
+        print(C.dumps_strict_json(m.stats(), ensure_ascii=False, indent=2))
     elif a.cmd == "reasoning":
         print(m.reasoning_profile())
 
