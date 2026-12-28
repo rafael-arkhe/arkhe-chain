@@ -1,6 +1,6 @@
 use arkhe_p2p::{
     discovery::{Candidate, NostrDiscovery},
-    transport::BlossomTransport,
+    transport::{BlossomTransport, TraceHeaders},
     verify::{DualVerifier, ExpectedDigests},
     EndpointPolicy, Error, Limits,
 };
@@ -8,7 +8,11 @@ use futures_util::{SinkExt, StreamExt};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -517,4 +521,215 @@ async fn fetch_block_fails_over_to_second_origin_when_primary_fails() {
         .await
         .unwrap();
     assert_eq!(fetched2, bytes);
+}
+
+async fn http_capturing_headers(
+    bytes: Vec<u8>,
+    status: &str,
+) -> (Url, Arc<Mutex<Vec<HashMap<String, String>>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let status = status.to_owned();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_task = Arc::clone(&captured);
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < 16 * 1024 {
+            match socket.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+            }
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let mut headers = HashMap::new();
+        for line in text.lines().skip(1) {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        captured_task.lock().unwrap().push(headers);
+        let header = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(&bytes).await;
+    });
+    (base, captured)
+}
+
+#[tokio::test]
+async fn fetch_block_forwards_explicit_traceparent_header() {
+    let bytes = b"traced-blossom-block-payload";
+    let digests = expected(bytes);
+    let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let tracestate = "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE";
+    let trace = TraceHeaders::new(traceparent)
+        .unwrap()
+        .with_tracestate(tracestate)
+        .unwrap();
+
+    // 1. fetch_block_with_headers propaga traceparent e tracestate na origem primária.
+    let (origin, captured) = http_capturing_headers(bytes.to_vec(), "200 OK").await;
+    let transport = BlossomTransport::new(vec![origin], POLICY).unwrap();
+    let fetched = transport
+        .fetch_block_with_headers(digests.sha256, limits(1024), Some(&trace))
+        .await
+        .unwrap();
+    assert_eq!(fetched, bytes);
+    {
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].get("traceparent").map(String::as_str),
+            Some(traceparent),
+            "fetch_block_with_headers deve encaminhar traceparent explícito"
+        );
+        assert_eq!(
+            requests[0].get("tracestate").map(String::as_str),
+            Some(tracestate),
+            "fetch_block_with_headers deve encaminhar tracestate explícito"
+        );
+    }
+
+    // 2. Failover/hedged em fetch_block_with_headers propaga os cabeçalhos W3C para todas as origens.
+    let (failing_origin, captured_primary) =
+        http_capturing_headers(b"unavailable".to_vec(), "500 Internal Server Error").await;
+    let (fallback_origin, captured_secondary) =
+        http_capturing_headers(bytes.to_vec(), "200 OK").await;
+    let failover_transport =
+        BlossomTransport::new(vec![failing_origin, fallback_origin], POLICY).unwrap();
+    let fetched_failover = failover_transport
+        .fetch_block_with_headers(digests.sha256, limits(1024), Some(&trace))
+        .await
+        .unwrap();
+    assert_eq!(fetched_failover, bytes);
+    for (label, cap) in [
+        ("origem primária", &captured_primary),
+        ("origem secundária (failover)", &captured_secondary),
+    ] {
+        let requests = cap.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{label} deve receber 1 requisição");
+        assert_eq!(
+            requests[0].get("traceparent").map(String::as_str),
+            Some(traceparent),
+            "{label} deve receber traceparent W3C"
+        );
+        assert_eq!(
+            requests[0].get("tracestate").map(String::as_str),
+            Some(tracestate),
+            "{label} deve receber tracestate W3C"
+        );
+    }
+
+    // 3. fetch_with_headers e acquire_with_headers propagam os cabeçalhos W3C.
+    let (fetch_origin, captured_fetch) = http_capturing_headers(bytes.to_vec(), "200 OK").await;
+    let fetch_transport = BlossomTransport::new(vec![fetch_origin.clone()], POLICY).unwrap();
+    let cand = candidate(
+        fetch_origin.join(&hex::encode(digests.sha256)).unwrap(),
+        digests,
+    );
+    let blob = fetch_transport
+        .fetch_with_headers(&cand, digests, limits(1024), Some(&trace))
+        .await
+        .unwrap();
+    assert_eq!(blob.bytes(), bytes);
+    {
+        let requests = captured_fetch.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].get("traceparent").map(String::as_str),
+            Some(traceparent)
+        );
+        assert_eq!(
+            requests[0].get("tracestate").map(String::as_str),
+            Some(tracestate)
+        );
+    }
+
+    let (acq_origin, captured_acq) = http_capturing_headers(bytes.to_vec(), "200 OK").await;
+    let acq_transport = BlossomTransport::new(vec![acq_origin.clone()], POLICY).unwrap();
+    let acq_cand = candidate(
+        acq_origin.join(&hex::encode(digests.sha256)).unwrap(),
+        digests,
+    );
+    let acq_blob = acq_transport
+        .acquire_with_headers(&[acq_cand], digests, limits(1024), Some(&trace))
+        .await
+        .unwrap();
+    assert_eq!(acq_blob.bytes(), bytes);
+    {
+        let requests = captured_acq.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].get("traceparent").map(String::as_str),
+            Some(traceparent)
+        );
+        assert_eq!(
+            requests[0].get("tracestate").map(String::as_str),
+            Some(tracestate)
+        );
+    }
+
+    // 4. Sem TraceHeaders (None), nenhum cabeçalho W3C é adicionado.
+    let (plain_origin, captured_plain) = http_capturing_headers(bytes.to_vec(), "200 OK").await;
+    let plain_transport = BlossomTransport::new(vec![plain_origin], POLICY).unwrap();
+    let plain = plain_transport
+        .fetch_block(digests.sha256, limits(1024))
+        .await
+        .unwrap();
+    assert_eq!(plain, bytes);
+    {
+        let requests = captured_plain.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].contains_key("traceparent"));
+        assert!(!requests[0].contains_key("tracestate"));
+    }
+}
+
+#[test]
+fn trace_headers_rejects_malformed_or_injected_values() {
+    for bad_traceparent in [
+        "",
+        "invalid",
+        // Versão inválida
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        // trace-id só de zeros
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        // parent-id só de zeros
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        // Hex maiúsculo não conforme W3C
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+        // Injeção CRLF
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nX-Injected: 1",
+    ] {
+        assert!(
+            matches!(TraceHeaders::new(bad_traceparent), Err(Error::InvalidInput)),
+            "TraceHeaders::new deve rejeitar traceparent inválido: {bad_traceparent:?}"
+        );
+    }
+
+    let valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let oversized = "k=v,".repeat(130); // > 512 bytes
+    for bad_tracestate in [
+        "",
+        "   ",
+        "rojo=1\r\nX-Evil: 1",
+        "rojo=1\nbar=2",
+        &oversized,
+    ] {
+        assert!(
+            matches!(
+                TraceHeaders::from_parts(valid_tp, Some(bad_tracestate)),
+                Err(Error::InvalidInput)
+            ),
+            "TraceHeaders::with_tracestate deve rejeitar tracestate inválido: {bad_tracestate:?}"
+        );
+    }
 }
