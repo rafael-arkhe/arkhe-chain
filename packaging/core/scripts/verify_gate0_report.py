@@ -90,24 +90,25 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 PLACEHOLDER_RE = re.compile(r"^[_.\-\s`]+$|^YYYY-MM-DD")
 
 
-def strict_json_loads(raw: str) -> Any:
-    """Parse JSON strictly, rejecting duplicate keys and NaN/Infinity constants."""
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Chave JSON duplicada rejeitada (fail-closed): {key!r}")
+        result[key] = value
+    return result
 
-    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        obj: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in obj:
-                raise ValueError(f"duplicate JSON key: {k!r}")
-            obj[k] = v
-        return obj
 
-    def _reject_nonstandard_constant(token: str) -> Any:
-        raise ValueError(f"non-standard JSON constant: {token}")
+def _reject_non_finite_json_constant(constant: str) -> Any:
+    raise ValueError(f"Constante JSON não finita rejeitada (fail-closed): {constant!r}")
 
+
+def strict_json_loads(raw: str | bytes | bytearray) -> Any:
+    """Interpreta JSON em modo estrito (fail-closed), rejeitando chaves duplicadas e NaN/Infinity."""
     return json.loads(
         raw,
-        object_pairs_hook=_reject_duplicate_keys,
-        parse_constant=_reject_nonstandard_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_finite_json_constant,
     )
 
 

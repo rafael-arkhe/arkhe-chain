@@ -263,7 +263,6 @@ class Gate0ReportVerifyTests(unittest.TestCase):
     def test_verify_attestation_bundle_rejects_duplicate_keys_and_nan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-
             # 1. Duplicate mediaType key in outer Sigstore bundle
             valid_statement = {
                 "_type": "https://in-toto.io/Statement/v1",
@@ -287,10 +286,13 @@ class Gate0ReportVerifyTests(unittest.TestCase):
                 "}",
                 encoding="utf-8",
             )
-            errs_dup_bundle, _ = MOD.verify_attestation_bundle_detailed(
+            errs_dup_bundle, details_dup_bundle = MOD.verify_attestation_bundle_detailed(
                 dup_bundle, VALID_LINUX_ARCHIVE, VALID_LINUX_SHA256
             )
-            self.assertTrue(errs_dup_bundle, "duplicate mediaType in bundle must fail")
+            self.assertTrue(
+                errs_dup_bundle, "Esperado erro para chave duplicada no bundle Sigstore"
+            )
+            self.assertEqual(details_dup_bundle[0]["code"], "GATE0_ATTESTATION_PARSE_ERROR")
 
             # 2. NaN constant in outer Sigstore bundle
             nan_bundle = root / "nan-bundle.json"
@@ -304,10 +306,11 @@ class Gate0ReportVerifyTests(unittest.TestCase):
                 "}",
                 encoding="utf-8",
             )
-            errs_nan_bundle, _ = MOD.verify_attestation_bundle_detailed(
+            errs_nan_bundle, details_nan_bundle = MOD.verify_attestation_bundle_detailed(
                 nan_bundle, VALID_LINUX_ARCHIVE, VALID_LINUX_SHA256
             )
-            self.assertTrue(errs_nan_bundle, "NaN in bundle must fail")
+            self.assertTrue(errs_nan_bundle, "Esperado erro para NaN no bundle Sigstore")
+            self.assertEqual(details_nan_bundle[0]["code"], "GATE0_ATTESTATION_PARSE_ERROR")
 
             # 3. Duplicate subject key in base64-decoded DSSE payload
             dup_stmt_raw = (
@@ -332,10 +335,11 @@ class Gate0ReportVerifyTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            errs_dup_dsse, _ = MOD.verify_attestation_bundle_detailed(
+            errs_dup_dsse, details_dup_dsse = MOD.verify_attestation_bundle_detailed(
                 dup_dsse_bundle, VALID_LINUX_ARCHIVE, VALID_LINUX_SHA256
             )
-            self.assertTrue(errs_dup_dsse, "duplicate subject in DSSE payload must fail")
+            self.assertTrue(errs_dup_dsse, "Esperado erro para chave duplicada no payload DSSE")
+            self.assertEqual(details_dup_dsse[0]["code"], "GATE0_ATTESTATION_DSSE_DECODE_ERROR")
 
             # 4. NaN constant in base64-decoded DSSE payload
             nan_stmt_raw = (
@@ -359,10 +363,11 @@ class Gate0ReportVerifyTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            errs_nan_dsse, _ = MOD.verify_attestation_bundle_detailed(
+            errs_nan_dsse, details_nan_dsse = MOD.verify_attestation_bundle_detailed(
                 nan_dsse_bundle, VALID_LINUX_ARCHIVE, VALID_LINUX_SHA256
             )
-            self.assertTrue(errs_nan_dsse, "NaN in DSSE payload must fail")
+            self.assertTrue(errs_nan_dsse, "Esperado erro para NaN no payload DSSE")
+            self.assertEqual(details_nan_dsse[0]["code"], "GATE0_ATTESTATION_DSSE_DECODE_ERROR")
 
     def test_audit_receipt_rejects_duplicate_keys_and_nan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
