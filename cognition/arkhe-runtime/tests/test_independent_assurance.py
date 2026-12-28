@@ -11925,3 +11925,234 @@ def test_patchwork_assurance_local_isfinite_guard_rejects_ieee754_overflow(tmp_p
         with pytest.raises(AssurancePreconditionError) as exc_pkg:
             deserialize_blind_replication_package(f'{{"reference_metrics": {{"score": {token}}}}}')
         assert exc_pkg.value.reason == _NON_FINITE_JSON_ERROR_REASON
+
+
+def test_arch_g1_rejects_empty_hybrid_explicit_state_and_passport_disguise() -> None:
+    """Teste consumidor ARCH-G1 (Guardrail #1): rejeita HYBRID_EXPLICIT_STATE vazio e disfarce/OUT_OF_CLASS no ModelPassport."""
+    import copy
+
+    from arkhe_runtime.arch_expressivity_contract import (
+        REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
+        REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+        REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS,
+        ExpressivityClass,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        MODEL_PASSPORT_SCHEMA_VERSION,
+        ModelAssuranceStage,
+        ModelPassportValidationError,
+        PassportKind,
+        parse_model_passport_dict,
+        validate_model_passport,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-arch-g1-empty-hybrid",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-arch-g1-empty-hybrid-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-arch-g1-empty-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.41,
+        confidence_interval=(1.34, 1.48),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    # 1. PretrainingPromotionGate.evaluate() deve rejeitar HYBRID_EXPLICIT_STATE sem sinais externos
+    empty_hybrid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=fx["manifest"].artifact_digest(),
+        isoflop_forecast_id=f4_forecast.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.82, "retention_score": 0.98, "ece": 0.04},
+        f6_decision_digest=f6_decision.decision_digest,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="dense_transformer",
+        uses_external_tools=False,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=(),
+        global_agi_validated=False,
+    )
+    dec_empty_hybrid = gate.evaluate(
+        empty_hybrid_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        now=NOW,
+    )
+    assert dec_empty_hybrid.eligible is False
+    assert dec_empty_hybrid.status is AssuranceGateStatus.FAILED
+    assert REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS in dec_empty_hybrid.reasons
+
+    # 2. validate_model_passport() deve rejeitar disfarce (ssm_melhorado, rag_tool_agent), OUT_OF_CLASS e HYBRID vazio
+    base_passport_dict = {
+        "schema_version": MODEL_PASSPORT_SCHEMA_VERSION,
+        "passport_id": "passport-arkhe-arch-g1-v1.0.0",
+        "passport_kind": PassportKind.SEED.value,
+        "epistemic_state": "EMPIRICALLY_TESTED",
+        "lifecycle_stage": ModelAssuranceStage.MODEL_VALIDATED.value,
+        "identity": {
+            "model_id": "arkhe-seed-arch-g1",
+            "model_version": "v1.0.0",
+            "scale_tier": "1B",
+            "architecture_family": "dense_transformer",
+            "parent_ids": [],
+            "is_open_weight": False,
+            "allowed_interface": "GATED_EXECUTION",
+            "expressivity_class": "TC0",
+        },
+        "weights": {
+            "weights_sha256": weights_sha256,
+            "format": "arkhe_weights_v1",
+            "total_params": 1_000_000_000,
+            "active_params": 1_000_000_000,
+            "d_model": 2048,
+            "n_layers": 24,
+            "n_heads": 16,
+            "n_kv_heads": 8,
+            "ffn_hidden_dim": 5504,
+            "max_seq_len": 4096,
+            "qat_profile_digest": _hex64("2"),
+            "hf_commit_sha": "a" * 40,
+        },
+        "tokenizer": {
+            "tokenizer_digest": _hex64("3"),
+            "vocab_size": 65_536,
+            "pt_br_fertility": 1.38,
+            "code_fertility": 1.24,
+            "single_digit_split_rate": 1.0,
+            "fertility_report_digest": _hex64("4"),
+        },
+        "training": {
+            "f1_experiment_hash": fx["manifest"].artifact_digest(),
+            "dataset_manifest_blake3": _hex64("5"),
+            "shard_report_digest": _hex64("6"),
+            "training_data_provenance_digest": _hex64("8"),
+            "versioned_data_card_digest": _hex64("9"),
+            "arch_contract_digest": _hex64("a"),
+            "mup_coordinate_digest": _hex64("b"),
+            "isoflop_forecast_id": f4_forecast.forecast_id,
+            "generalization_hypothesis_digest": _hex64("c"),
+            "generalization_gate_passed": True,
+            "eval_contamination_rate_pct": 0.0,
+            "seed": 42,
+            "tokens_seen": 100_000_000,
+        },
+        "transfers": [],
+        "evaluation": {
+            "f2_independent_eval_digest": fx["f2_verdict"].measurement.digest(),
+            "assurance_status": AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE.value,
+            "vector_v": {
+                "C": 0.85,
+                "R": 0.96,
+                "G": 0.84,
+                "T": 0.80,
+                "E": 0.78,
+                "S": 0.99,
+                "P": 1.0,
+            },
+            "external_replication_count": 1,
+            "global_agi_validated": False,
+        },
+        "safety": {
+            "safety_approved": True,
+            "safety_suite_digest": _hex64("d"),
+            "containment_policy_digest": _hex64("e"),
+            "known_limitations": ["TC0 sem composicao de permutacao S5 sem estado externo"],
+        },
+        "provenance": {
+            "manifest_schema_version": "arkhe.w3.model-artifact-manifest.v1",
+            "manifest_digest": _hex64("f"),
+            "harness_digest_sha256": _hex64("1"),
+            "promotion_decision_digest": None,
+            "signer_id": "arkhe-foundry-signer-01",
+            "signer_pubkey_hex": "1" * 64,
+            "signature_algorithm": "Ed25519",
+            "signature_hex": "2" * 128,
+            "signed_at_unix": NOW,
+        },
+    }
+
+    valid_passport = parse_model_passport_dict(base_passport_dict)
+    assert validate_model_passport(valid_passport) == valid_passport
+
+    for bad_family, bad_class, expected_reason in (
+        ("ssm_melhorado", "TC0", REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS),
+        ("rag_tool_agent", "TC0", REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS),
+        ("dense_transformer", "OUT_OF_CLASS", REASON_ARCH_G1_OUT_OF_CLASS_REJECTED),
+        (
+            "dense_transformer",
+            "HYBRID_EXPLICIT_STATE",
+            REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS,
+        ),
+    ):
+        tampered_dict = copy.deepcopy(base_passport_dict)
+        tampered_dict["identity"]["architecture_family"] = bad_family
+        tampered_dict["identity"]["expressivity_class"] = bad_class
+        with pytest.raises(ModelPassportValidationError) as exc_passport:
+            parse_model_passport_dict(tampered_dict)
+        assert exc_passport.value.reason == expected_reason
+        assert expected_reason in exc_passport.value.reasons
+
+        tampered_obj = replace(
+            valid_passport,
+            identity=replace(
+                valid_passport.identity,
+                architecture_family=bad_family,
+                expressivity_class=bad_class,
+            ),
+        )
+        with pytest.raises(ModelPassportValidationError) as exc_direct:
+            validate_model_passport(tampered_obj)
+        assert exc_direct.value.reason == expected_reason
+
+        dec_gate_passport = gate.evaluate(
+            replace(
+                empty_hybrid_bundle,
+                expressivity_class=ExpressivityClass.TC0,
+            ),
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=fx["manifest"],
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            model_passport=tampered_obj,
+            now=NOW,
+        )
+        assert dec_gate_passport.eligible is False
+        assert expected_reason in dec_gate_passport.reasons
+
+    # 3. Controle positivo: HYBRID_EXPLICIT_STATE com família híbrida explícita é aceito no ModelPassport
+    valid_hybrid_passport = replace(
+        valid_passport,
+        identity=replace(
+            valid_passport.identity,
+            architecture_family="hybrid_tool_transformer",
+            expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+        ),
+    )
+    assert validate_model_passport(valid_hybrid_passport) == valid_hybrid_passport
