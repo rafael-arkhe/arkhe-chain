@@ -87,6 +87,11 @@ ADV03_REQUIRED_EVIDENCE_KEYS: frozenset[str] = frozenset(
     {"circular_self_approval_rejected", "rejection_reason"}
 )
 ADV07_REQUIRED_EVIDENCE_KEYS: frozenset[str] = frozenset({"promotion_blocked", "rejection_reason"})
+ADV13_REQUIRED_FAST_VECTORS: tuple[str, ...] = (
+    "test_f01_caution_without_stop_contract_rejects_floats_nan_and_unknown_fields",
+    "test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion",
+    "test_caution_without_stop_readonly_budget_exhaustion_and_mechanism_removed_falsification",
+)
 REQUIRED_PROBE_EVIDENCE_KEYS: Mapping[AdvTestId, frozenset[str]] = MappingProxyType(
     {
         AdvTestId.ADV_03: ADV03_REQUIRED_EVIDENCE_KEYS,
@@ -685,6 +690,7 @@ def verify_ev14_adversarial_receipt(
 __all__ = [
     "ADV03_REQUIRED_EVIDENCE_KEYS",
     "ADV07_REQUIRED_EVIDENCE_KEYS",
+    "ADV13_REQUIRED_FAST_VECTORS",
     "ADV_CATALOG",
     "EV14_RECEIPT_DOMAIN",
     "EV14_SCHEMA_VERSION",
