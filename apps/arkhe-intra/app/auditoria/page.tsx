@@ -24,6 +24,7 @@ import {
   AUDIT_DATE_PRESETS,
   buildAuditQueryParams,
   formatAuditResource,
+  hasActiveAuditFilters,
   parseAuditQueryParams,
   resolveAuditDatePreset,
   validateAuditGovernancePemFile,
@@ -41,6 +42,7 @@ import {
   type Dashboard,
   type User,
 } from '@/lib/types';
+import { buildUsfViewHref, USF_FREEZE_GATE_STATUS } from '@/lib/usf-studio';
 import {
   ArkheDrawer,
   Badge,
@@ -138,6 +140,7 @@ function AuditTrail() {
   const searchParams = useSearchParams();
   const announce = useAnnounce();
   const exportTriggerRef = useRef<HTMLButtonElement>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const {
     status: linkCopyStatus,
     announcement: linkCopyAnnouncement,
@@ -292,7 +295,14 @@ function AuditTrail() {
   const events: AuditEvent[] = data?.events ?? [];
   const integrity = data?.auditIntegrity ?? dashboard.data?.auditIntegrity;
   const verdict = integrity === undefined ? 'INCONCLUSIVE' : integrity ? 'PASS' : 'FAIL';
-  const hasFilters = Boolean(debouncedSearch || actorFilter || actionFilter || fromDate || toDate);
+  const hasFilters = hasActiveAuditFilters({
+    search: searchInput,
+    debouncedSearch,
+    actor: actorFilter,
+    action: actionFilter,
+    from: fromDate,
+    to: toDate,
+  });
 
   const actorOptions = useMemo(() => {
     const set = new Set<string>(data?.facets.actors ?? []);
@@ -534,6 +544,9 @@ function AuditTrail() {
       <PageTitle eyebrow="TRANSPARÊNCIA / EVIDÊNCIAS" title="Trilha de auditoria">
         <div className="auditoria-header-actions">
           <Badge verdict={verdict}>Cadeia local</Badge>
+          <Link className="button secondary" href={buildUsfViewHref('artifacts')}>
+            WORM &amp; Artefatos USF P7 ({USF_FREEZE_GATE_STATUS})
+          </Link>
           <button
             ref={exportTriggerRef}
             type="button"
@@ -585,11 +598,27 @@ function AuditTrail() {
             <div className="auditoria-search">
               <Search size={16} className="auditoria-search-icon" aria-hidden="true" />
               <input
+                ref={searchInputRef}
                 aria-label="Buscar evento, recurso ou digest"
                 placeholder="Buscar evento, recurso ou digest..."
                 value={searchInput}
                 onChange={event => setSearchInput(event.target.value)}
               />
+              {searchInput ? (
+                <button
+                  type="button"
+                  className="auditoria-search-clear clear-filter"
+                  aria-label="Limpar busca"
+                  onClick={() => {
+                    setSearchInput('');
+                    setDebouncedSearch('');
+                    setPage(1);
+                    searchInputRef.current?.focus();
+                  }}
+                >
+                  <X size={16} aria-hidden="true" />
+                </button>
+              ) : null}
             </div>
 
             <label className="auditoria-filter-field">

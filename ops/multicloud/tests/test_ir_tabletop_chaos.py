@@ -2219,6 +2219,22 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
         """Schema fechado F0.1 rejeita chaves desconhecidas nos 4 JSONs forenses e v1_h5_integrity_check."""
         test_verify_forensic_bundle_rejects_unknown_keys_f01()
 
+    def test_verify_forensic_bundle_rejects_empty_or_invalid_tenant_containment_actions(
+        self,
+    ) -> None:
+        """Rejeita tenant_containment.actions vazio, incompleto ou com ações inválidas."""
+        test_verify_forensic_bundle_rejects_empty_or_invalid_tenant_containment_actions()
+
+    def test_verify_forensic_bundle_rejects_runtime_halt_target_instance_mismatch(self) -> None:
+        """Rejeita runtime_halt.target_instance divergente ou ausente em relação a target.instance."""
+        test_verify_forensic_bundle_rejects_runtime_halt_target_instance_mismatch()
+
+    def test_verify_forensic_bundle_rejects_runtime_halt_planned_only_in_runtime_mode(
+        self,
+    ) -> None:
+        """Rejeita runtime_halt.planned_only=True ou não booleano em mode='runtime'."""
+        test_verify_forensic_bundle_rejects_runtime_halt_planned_only_in_runtime_mode()
+
 
 def test_multi_alert_emits_quarantine_actions_for_all_firing_targets() -> None:
     """Falha se alertas firing secundários deixarem de gerar ações de contenção em quarantine-plan.json."""
@@ -4630,6 +4646,380 @@ def test_verify_bundle_rejects_tampered_runtime_halt_session_revocation_action()
                     f.code for f in res.findings
                 }
                 _restore()
+
+
+def test_verify_forensic_bundle_rejects_empty_or_invalid_tenant_containment_actions() -> None:
+    """Rejeita tenant_containment.actions vazio, ausente, incompleto ou com ação inválida."""
+    assert ir.TENANT_CONTAINMENT_ACTIONS_INVALID_CODE == "TENANT_CONTAINMENT_ACTIONS_INVALID"
+    assert ir.REQUIRED_TENANT_CONTAINMENT_ACTIONS == frozenset(
+        {
+            "enforce_tenant_trace_throttle_l2",
+            "revoke_tenant_credentials_l3",
+        }
+    )
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    dos_rule = soc_rules["ArkheSocAiDenialOfServiceSaturation"]
+    cost_rule = soc_rules["ArkheSocAiCostHarvestingSpike"]
+
+    multi_tenant_webhook: dict[str, Any] = {
+        "receiver": "soc-webhook-critical",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": dos_rule["alertname"],
+                    "severity": dos_rule["severity"],
+                    "category": dos_rule["category"],
+                    "tenant_id": "tenant-containment-primary",
+                    "soc": "true",
+                    "siem": "arkhe-serving-gateway",
+                    "mitre_atlas": "AML.T0029",
+                },
+                "annotations": {"summary": "alvo primario tenant_containment.actions"},
+                "startsAt": "2026-12-27T18:20:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": cost_rule["alertname"],
+                    "severity": cost_rule["severity"],
+                    "category": cost_rule["category"],
+                    "tenant_id": "tenant-containment-secondary",
+                    "soc": "true",
+                    "siem": "arkhe-serving-gateway",
+                    "mitre_atlas": "AML.T0029",
+                },
+                "annotations": {"summary": "alvo secundario tenant_containment.actions"},
+                "startsAt": "2026-12-27T18:20:05Z",
+            },
+        ],
+    }
+
+    for mode in ("dry-run", "runtime"):
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-tc-actions-{mode}-") as tmp:
+            tmp_path = Path(tmp)
+            bundle_dir = tmp_path / "bundle"
+            state_dir = tmp_path / "tenant-state"
+            _, baseline = ir.execute_incident_response(
+                multi_tenant_webhook,
+                mode=mode,
+                output_dir=bundle_dir,
+                runtime_state_dir=state_dir if mode == "runtime" else None,
+                detected_at="2026-12-27T18:20:00Z",
+                contained_at="2026-12-27T18:20:20Z",
+            )
+            assert baseline.ok, f"Baseline ({mode}) falhou: {baseline.findings}"
+
+            orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+            orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+            def _restore() -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+            def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(
+                    json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                recomputed = ir.build_sha256sums_manifest(bundle_dir)
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                    json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+
+            invalid_mutators = (
+                ("vazio", lambda tc: tc.__setitem__("actions", [])),
+                ("ausente", lambda tc: tc.pop("actions", None)),
+                (
+                    "incompleto",
+                    lambda tc: tc.__setitem__("actions", ["enforce_tenant_trace_throttle_l2"]),
+                ),
+                ("acao_desconhecida", lambda tc: tc.__setitem__("actions", ["noop"])),
+                (
+                    "acao_extra_invalida",
+                    lambda tc: tc.__setitem__(
+                        "actions",
+                        [
+                            "enforce_tenant_trace_throttle_l2",
+                            "revoke_tenant_credentials_l3",
+                            "noop",
+                        ],
+                    ),
+                ),
+                ("tipo_invalido", lambda tc: tc.__setitem__("actions", [123])),
+            )
+
+            for label, mutator in invalid_mutators:
+                plan = json.loads(orig_plan)
+                mutator(plan["tenant_containment"])
+                _rewrite_plan_and_rehash(plan)
+                res = ir.verify_forensic_bundle(bundle_dir)
+                assert not res.ok, f"({mode}) tenant_containment.actions ({label}) deveria falhar."
+                assert ir.TENANT_CONTAINMENT_ACTIONS_INVALID_CODE in {f.code for f in res.findings}
+                _restore()
+
+            # Adulteração em additional_targets[0].tenant_containment.actions -> falha fail-closed
+            plan = json.loads(orig_plan)
+            plan["additional_targets"][0]["tenant_containment"]["actions"] = []
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, (
+                f"({mode}) additional_targets[0].tenant_containment.actions=[] deveria falhar."
+            )
+            assert ir.TENANT_CONTAINMENT_ACTIONS_INVALID_CODE in {f.code for f in res.findings}
+            _restore()
+
+
+def test_verify_forensic_bundle_rejects_runtime_halt_target_instance_mismatch() -> None:
+    """Rejeita runtime_halt.target_instance divergente ou ausente em relação a target.instance."""
+    assert ir.RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE == "RUNTIME_HALT_TARGET_INSTANCE_MISMATCH"
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    l10_rule = soc_rules["ArkheSocL10QuarantineActive"]
+    sidecar_rule = soc_rules["ArkheSocSafetySidecarUnhealthy"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    multi_instance_webhook: dict[str, Any] = {
+        "receiver": "soc-webhook-critical",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": l10_rule["alertname"],
+                    "severity": l10_rule["severity"],
+                    "category": l10_rule["category"],
+                    "instance": "127.0.0.1:9100",
+                    "soc": "true",
+                    "siem": "arkhe-jules",
+                },
+                "annotations": {"summary": "alvo primario runtime_instance"},
+                "startsAt": "2026-12-27T18:25:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": sidecar_rule["alertname"],
+                    "severity": sidecar_rule["severity"],
+                    "category": sidecar_rule["category"],
+                    "instance": "127.0.0.1:9101",
+                    "soc": "true",
+                    "siem": "arkhe-safety-sidecar",
+                },
+                "annotations": {"summary": "alvo secundario runtime_instance"},
+                "startsAt": "2026-12-27T18:25:05Z",
+            },
+        ],
+    }
+
+    for mode in ("dry-run", "runtime"):
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-rh-instance-{mode}-") as tmp:
+            tmp_path = Path(tmp)
+            bundle_dir = tmp_path / "bundle"
+            state_dir = tmp_path / "runtime-state"
+            _, baseline = ir.execute_incident_response(
+                multi_instance_webhook,
+                mode=mode,
+                output_dir=bundle_dir,
+                runtime_state_dir=state_dir if mode == "runtime" else None,
+                detected_at="2026-12-27T18:25:00Z",
+                contained_at="2026-12-27T18:25:20Z",
+            )
+            assert baseline.ok, f"Baseline ({mode}) falhou: {baseline.findings}"
+
+            orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+            orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+            def _restore() -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+            def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(
+                    json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                recomputed = ir.build_sha256sums_manifest(bundle_dir)
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                    json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+
+            # 1. target_instance divergente ou ausente no alvo primário -> falha fail-closed
+            for bad_mutator in (
+                lambda rh: rh.__setitem__("target_instance", "10.0.0.99:9100"),
+                lambda rh: rh.pop("target_instance", None),
+                lambda rh: rh.__setitem__("target_instance", ""),
+            ):
+                plan = json.loads(orig_plan)
+                bad_mutator(plan["runtime_halt"])
+                _rewrite_plan_and_rehash(plan)
+                res = ir.verify_forensic_bundle(bundle_dir)
+                assert not res.ok, (
+                    f"({mode}) runtime_halt.target_instance adulterado deveria falhar."
+                )
+                assert ir.RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE in {
+                    f.code for f in res.findings
+                }
+                _restore()
+
+            # 2. target_instance divergente em additional_targets[0] -> falha fail-closed
+            plan = json.loads(orig_plan)
+            plan["additional_targets"][0]["runtime_halt"]["target_instance"] = "10.0.0.99:9101"
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, (
+                f"({mode}) additional_targets[0].runtime_halt.target_instance divergente deveria falhar."
+            )
+            assert ir.RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE in {f.code for f in res.findings}
+            _restore()
+
+    # 3. Escopo kubernetes_pod em mode='runtime': injetar target_instance forjado -> falha fail-closed
+    pod_webhook = _build_alertmanager_webhook(
+        shell_rule,
+        namespace="arkhe-prod",
+        pod="arkhe-api-7d9f8c6b4-inst1",
+        starts_at="2026-12-27T18:26:00Z",
+    )
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-rh-pod-instance-") as tmp:
+        tmp_path = Path(tmp)
+        bundle_dir = tmp_path / "bundle"
+        state_dir = tmp_path / "runtime-state"
+        _, baseline = ir.execute_incident_response(
+            pod_webhook,
+            mode="runtime",
+            output_dir=bundle_dir,
+            runtime_state_dir=state_dir,
+            detected_at="2026-12-27T18:26:00Z",
+            contained_at="2026-12-27T18:26:20Z",
+        )
+        assert baseline.ok, f"Baseline pod runtime falhou: {baseline.findings}"
+
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        plan["runtime_halt"]["target_instance"] = "10.0.0.99:9100"
+        (bundle_dir / "quarantine-plan.json").write_text(
+            json.dumps(plan, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "target_instance forjado em pod runtime deveria falhar."
+        assert ir.RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE in {f.code for f in res.findings}
+
+
+def test_verify_forensic_bundle_rejects_runtime_halt_planned_only_in_runtime_mode() -> None:
+    """Rejeita runtime_halt.planned_only=True (ou não booleano) em mode='runtime'."""
+    assert ir.RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE == "RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME"
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    l10_rule = soc_rules["ArkheSocL10QuarantineActive"]
+    sidecar_rule = soc_rules["ArkheSocSafetySidecarUnhealthy"]
+
+    multi_instance_webhook: dict[str, Any] = {
+        "receiver": "soc-webhook-critical",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": l10_rule["alertname"],
+                    "severity": l10_rule["severity"],
+                    "category": l10_rule["category"],
+                    "instance": "127.0.0.1:9100",
+                    "soc": "true",
+                    "siem": "arkhe-jules",
+                },
+                "annotations": {"summary": "alvo primario planned_only"},
+                "startsAt": "2026-12-27T18:30:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": sidecar_rule["alertname"],
+                    "severity": sidecar_rule["severity"],
+                    "category": sidecar_rule["category"],
+                    "instance": "127.0.0.1:9101",
+                    "soc": "true",
+                    "siem": "arkhe-safety-sidecar",
+                },
+                "annotations": {"summary": "alvo secundario planned_only"},
+                "startsAt": "2026-12-27T18:30:05Z",
+            },
+        ],
+    }
+
+    # 1. Em mode='dry-run', planned_only=True continua sendo aceito normalmente
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-rh-planned-dry-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, dry_res = ir.execute_incident_response(
+            multi_instance_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T18:30:00Z",
+            contained_at="2026-12-27T18:30:20Z",
+        )
+        assert dry_res.ok, f"dry-run com planned_only=True deveria passar: {dry_res.findings}"
+
+    # 2. Em mode='runtime', planned_only=True ou não booleano falha no primário e em additional_targets
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-rh-planned-runtime-") as tmp:
+        tmp_path = Path(tmp)
+        bundle_dir = tmp_path / "bundle"
+        state_dir = tmp_path / "runtime-state"
+        _, baseline = ir.execute_incident_response(
+            multi_instance_webhook,
+            mode="runtime",
+            output_dir=bundle_dir,
+            runtime_state_dir=state_dir,
+            detected_at="2026-12-27T18:30:00Z",
+            contained_at="2026-12-27T18:30:20Z",
+        )
+        assert baseline.ok, f"Baseline runtime falhou: {baseline.findings}"
+
+        orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+        orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+        def _restore() -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+        def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        for bad_value in (True, "true", "false", 1):
+            plan = json.loads(orig_plan)
+            plan["runtime_halt"]["planned_only"] = bad_value
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, (
+                f"runtime_halt.planned_only={bad_value!r} em mode='runtime' deveria falhar."
+            )
+            assert ir.RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE in {f.code for f in res.findings}
+            _restore()
+
+        plan = json.loads(orig_plan)
+        plan["additional_targets"][0]["runtime_halt"]["planned_only"] = True
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, (
+            "additional_targets[0].runtime_halt.planned_only=True em mode='runtime' deveria falhar."
+        )
+        assert ir.RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE in {f.code for f in res.findings}
+        _restore()
 
 
 if __name__ == "__main__":

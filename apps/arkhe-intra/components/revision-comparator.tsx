@@ -1,13 +1,19 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Columns2, FileDiff, Rows3, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
+import { ArrowLeftRight, Columns2, FileDiff, Rows3, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
 import type {
   Document,
   RevisionComparatorEntry,
   SnapshotVerificationStatus,
 } from '@/lib/types';
-import { canonicalDocumentBytes, computeRevisionDiff } from '@/lib/revision-diff.mjs';
+import {
+  canonicalDocumentBytes,
+  collectUniqueRevisions,
+  computeRevisionDiff,
+  resolveRevisionPair,
+  swapRevisionSelection,
+} from '@/lib/revision-diff.mjs';
 import { Badge, Notice } from './ui';
 
 type DiffLayout = 'unified' | 'split';
@@ -122,18 +128,24 @@ export function RevisionComparator({ document }: { document: Document }) {
   const [verificationMap, setVerificationMap] = useState<Record<number, SnapshotVerificationStatus>>({});
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
-  const effectiveBaseRev = entries.some(e => e.revision === baseRevision) ? baseRevision : defaultBase;
-  const effectiveTargetRev = entries.some(e => e.revision === targetRevision) ? targetRevision : defaultTarget;
+  const entryByRevision = useMemo(
+    () => new Map<number, RevisionComparatorEntry>(entries.map(entry => [entry.revision, entry])),
+    [entries],
+  );
 
-  const baseEntry = entries.find(e => e.revision === effectiveBaseRev) ?? entries[0];
-  const targetEntry = entries.find(e => e.revision === effectiveTargetRev) ?? entries[entries.length - 1];
+  const {
+    effectiveBaseRev,
+    effectiveTargetRev,
+    baseEntry: resolvedBaseEntry,
+    targetEntry: resolvedTargetEntry,
+  } = resolveRevisionPair(entryByRevision, baseRevision, targetRevision, defaultBase, defaultTarget);
+
+  const baseEntry = resolvedBaseEntry ?? entries[0];
+  const targetEntry = resolvedTargetEntry ?? entries[entries.length - 1];
 
   useEffect(() => {
     let cancelled = false;
-    const toVerify = [baseEntry, targetEntry].filter(
-      (entry, idx, list): entry is RevisionComparatorEntry =>
-        Boolean(entry) && list.findIndex(item => item?.revision === entry.revision) === idx,
-    );
+    const toVerify = collectUniqueRevisions([baseEntry, targetEntry]);
 
     const initial: Record<number, SnapshotVerificationStatus> = {};
     for (const entry of toVerify) {
@@ -180,6 +192,12 @@ export function RevisionComparator({ document }: { document: Document }) {
   }, [baseEntry, targetEntry, changedOnly]);
 
   if (entries.length < 2 || !baseEntry || !targetEntry) return null;
+
+  function handleSwapRevisions() {
+    const next = swapRevisionSelection(effectiveBaseRev, effectiveTargetRev);
+    setBaseRevision(next.baseRevision);
+    setTargetRevision(next.targetRevision);
+  }
 
   function handleLayoutKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, index: number) {
     const tabs: DiffLayout[] = ['unified', 'split'];
@@ -232,6 +250,17 @@ export function RevisionComparator({ document }: { document: Document }) {
               ))}
             </select>
           </label>
+
+          <button
+            type="button"
+            className="comparator-swap-btn"
+            onClick={handleSwapRevisions}
+            disabled={effectiveBaseRev === effectiveTargetRev}
+            title="Inverter revisão base e revisão alvo"
+          >
+            <ArrowLeftRight size={15} aria-hidden="true" />
+            Inverter revisões
+          </button>
 
           <label className="comparator-select-field" htmlFor="comparator-target-select">
             <span>Revisão alvo</span>

@@ -1,6 +1,7 @@
 'use client';
 
-import { useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import {
   Download,
@@ -18,12 +19,14 @@ import type { User } from '@/lib/types';
 import {
   advanceRpcIdempotencyStep,
   buildConformanceReport,
+  buildUsfAuditArtifactBundle,
   buildXcfReviewSummaryJson,
   detectDependencyCycles,
   evaluateTemporaryCleanup,
   filterUsfLabs,
   filterXcfFindings,
   reconcileQuarantineRecord,
+  resolveUsfViewId,
   simulateAtomicPublish,
   simulateExecutionEscape,
   simulateRpcCrashUnknown,
@@ -48,6 +51,7 @@ import {
   USF_LOGICAL_HIERARCHY,
   USF_NEG_VECTORS,
   USF_NO_SECURITY_AUTHORITY_LABEL,
+  USF_ORIGINAL_RC4_SOURCE_STATUS,
   USF_POLICY_ENGINE_ID,
   USF_PRINCIPALS,
   USF_PUBLISH_PIPELINE_STEPS,
@@ -72,6 +76,7 @@ import {
   type UsfFsTestCategory,
   type UsfNegBucket,
   type UsfNegVector,
+  type UsfP7RepositorySnapshot,
   type UsfProjectionModality,
   type UsfProjectionRecord,
   type UsfPublishSimulationMode,
@@ -157,12 +162,23 @@ const LAB_FAMILIES: ReadonlyArray<{ code: UsfFamilyCode; title: string }> = [
   { code: 'F', title: 'Família F · Foundry Services' },
 ];
 
-export default function UsfUnifiedStudioPage() {
+function UsfUnifiedStudioContent() {
+  const searchParams = useSearchParams();
+  const requestedView = resolveUsfViewId(searchParams.get('view'));
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const accessState = resolveGovernanceAccessState(user);
+  const repoSnapshot = useQuery({
+    queryKey: ['usf-snapshot'],
+    queryFn: () => api<UsfP7RepositorySnapshot>('usf/snapshot'),
+    enabled: accessState === 'ready',
+  });
 
-  const [activeView, setActiveView] = useState<UsfViewId>('workspace');
+  const [activeView, setActiveView] = useState<UsfViewId>(requestedView);
   const [liveMessage, setLiveMessage] = useState('');
+
+  useEffect(() => {
+    setActiveView(requestedView);
+  }, [requestedView]);
 
   // Visão 1: Workspace (25 Labs)
   const [labFamily, setLabFamily] = useState<UsfFamilyCode | 'ALL'>('ALL');
@@ -362,6 +378,19 @@ export default function UsfUnifiedStudioPage() {
     () => USF_VIEWS.find(v => v.id === activeView) ?? USF_VIEWS[0],
     [activeView],
   );
+  const auditBundleJson = useMemo(
+    () =>
+      JSON.stringify(
+        buildUsfAuditArtifactBundle({
+          activeView,
+          conformanceReport,
+          repositorySnapshot: repoSnapshot.data ?? null,
+        }),
+        null,
+        2,
+      ),
+    [activeView, conformanceReport, repoSnapshot.data],
+  );
   const currentRpcEnvelope = USF_RPC_ENVELOPES[rpcPreset];
 
   function appendWorm(operation: string) {
@@ -432,6 +461,54 @@ export default function UsfUnifiedStudioPage() {
               <span className="usf-pill">{USF_CONTRACT_VERSION}</span>
             </div>
             <span className="usf-mono">Visão ativa: {currentViewMeta.title}</span>
+          </section>
+
+          <section className="panel" aria-label="Ponte de repositório e schemas USF P7">
+            <div className="usf-toolbar">
+              <div>
+                <strong>Ponte de repositório USF P7</strong>
+                <p>
+                  Leitura verificada de <code>schemas/usf/registry.json</code>,{' '}
+                  <code>schemas/usf/canon_v1_rc4/</code> e <code>architecture-registry.toml</code>{' '}
+                  via <code>GET /api/usf/snapshot</code>.
+                </p>
+              </div>
+              <CopyButton
+                value={auditBundleJson}
+                label="Copiar pacote de auditoria USF P7 (JSON)"
+              />
+            </div>
+            {repoSnapshot.isPending || repoSnapshot.isError ? (
+              <QueryPanelState
+                isPending={repoSnapshot.isPending}
+                isError={repoSnapshot.isError}
+                error={repoSnapshot.error}
+                errorMessage="Não foi possível carregar o snapshot verificado do repositório USF P7."
+                onRetry={() => void repoSnapshot.refetch()}
+                retryDisabled={repoSnapshot.isFetching}
+              />
+            ) : repoSnapshot.data ? (
+              <div className="usf-context-pills">
+                <span
+                  className="usf-pill"
+                  data-tone={repoSnapshot.data.schema_registry.all_digests_verified ? 'info' : 'danger'}
+                >
+                  Schemas: {repoSnapshot.data.schema_registry.total_schemas} verificados (
+                  {repoSnapshot.data.schema_registry.offline_resolution_mode})
+                </span>
+                <span className="usf-pill" data-tone="info">
+                  RC4 Canon: {repoSnapshot.data.rc4_canon.message_count} mensagens ·{' '}
+                  {repoSnapshot.data.rc4_canon.enum_count} enums
+                </span>
+                <span className="usf-pill" data-tone="danger">
+                  ORIGINAL_RC4_SOURCE_127ED848: {USF_ORIGINAL_RC4_SOURCE_STATUS}
+                </span>
+                <span className="usf-pill">
+                  Crates canônicos:{' '}
+                  {repoSnapshot.data.architecture_registry_crates.map(c => c.crate_name).join(', ')}
+                </span>
+              </div>
+            ) : null}
           </section>
 
           <div
@@ -3304,5 +3381,13 @@ export default function UsfUnifiedStudioPage() {
         </>
       )}
     </>
+  );
+}
+
+export default function UsfUnifiedStudioPage() {
+  return (
+    <Suspense fallback={<LoadingCards />}>
+      <UsfUnifiedStudioContent />
+    </Suspense>
   );
 }
