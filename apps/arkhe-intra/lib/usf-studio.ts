@@ -2385,6 +2385,74 @@ export function resolveNextUsfTabIndex(
   return null;
 }
 
+export const USF_OFFLINE_HOLD_REASON_CODE = 'CONEXAO_OFFLINE_DADOS_EM_CACHE' as const;
+
+export type UsfConnectivityEvaluatedStatus =
+  | TelemetryFreshnessStatus
+  | 'HOLD'
+  | 'EXPIRED'
+  | 'INVALID'
+  | 'UNAVAILABLE';
+
+export type UsfConnectivityTauStatus = UsfConnectivityEvaluatedStatus;
+
+export type UsfConnectivityTauState = {
+  readonly status: UsfConnectivityTauStatus;
+  readonly reasonCode: typeof USF_OFFLINE_HOLD_REASON_CODE | null;
+  readonly isOnline: boolean;
+  readonly degradedToHold: boolean;
+};
+
+/**
+ * Resolve o estado epistêmico τ de conectividade do USF P7 Studio em O(1) tempo e espaço.
+ * Regra estritamente fail-closed:
+ * - Se `!isOnline && evaluatedStatus === 'VERIFIED'`, degrada para `{ status: 'HOLD', reasonCode: 'CONEXAO_OFFLINE_DADOS_EM_CACHE' }`.
+ * - Preserva `EXPIRED`, `INVALID`, `UNAVAILABLE`, `FAIL_CLOSED_*` e `HOLD` sem nunca promover para `VERIFIED`.
+ */
+export function resolveUsfConnectivityTauState(
+  isOnline: boolean,
+  evaluatedStatus: UsfConnectivityEvaluatedStatus,
+): UsfConnectivityTauState {
+  const online = Boolean(isOnline);
+  switch (evaluatedStatus) {
+    case 'VERIFIED':
+      if (!online) {
+        return {
+          status: 'HOLD',
+          reasonCode: USF_OFFLINE_HOLD_REASON_CODE,
+          isOnline: false,
+          degradedToHold: true,
+        };
+      }
+      return {
+        status: 'VERIFIED',
+        reasonCode: null,
+        isOnline: true,
+        degradedToHold: false,
+      };
+    case 'HOLD':
+    case 'EXPIRED':
+    case 'INVALID':
+    case 'UNAVAILABLE':
+    case 'FAIL_CLOSED_MISSING':
+    case 'FAIL_CLOSED_EXPIRED':
+    case 'FAIL_CLOSED_INVALID':
+      return {
+        status: evaluatedStatus,
+        reasonCode: null,
+        isOnline: online,
+        degradedToHold: false,
+      };
+    default:
+      return {
+        status: 'UNAVAILABLE',
+        reasonCode: null,
+        isOnline: online,
+        degradedToHold: false,
+      };
+  }
+}
+
 /**
  * Constrói o pacote JSON determinístico de auditoria USF P7 para exportação no Arkhe-Intra,
  * preservando estritamente todos os portões normativos ativos e o estado fail-closed da
@@ -2412,17 +2480,17 @@ export function buildUsfAuditArtifactBundle(input: {
   };
 }
 
-export type UsfConnectivityMode = 'online' | 'offline' | 'unknown';
-export type UsfConnectivityTauStatus = 'ONLINE' | 'HOLD';
+export type ShellConnectivityMode = 'online' | 'offline' | 'unknown';
+export type ShellConnectivityTauStatus = 'ONLINE' | 'HOLD';
 
-export interface UsfConnectivityTauStateInput {
+export interface ShellConnectivityTauStateInput {
   readonly online: boolean | null | undefined;
   readonly serviceWorkerReady?: boolean;
 }
 
-export interface UsfConnectivityTauState {
-  readonly mode: UsfConnectivityMode;
-  readonly tau: UsfConnectivityTauStatus;
+export interface ShellConnectivityTauState {
+  readonly mode: ShellConnectivityMode;
+  readonly tau: ShellConnectivityTauStatus;
   readonly offline: boolean;
   readonly apiNetworkOnly: true;
   readonly labelPtBr: string;
@@ -2436,9 +2504,9 @@ export interface UsfConnectivityTauState {
  * Quando offline ou indeterminado, rebaixa `τ` para `HOLD` e sinaliza explicitamente que `/api/*`
  * opera estritamente em modo network-only.
  */
-export function resolveUsfConnectivityTauState(
-  input: UsfConnectivityTauStateInput,
-): UsfConnectivityTauState {
+export function resolveShellConnectivityTauState(
+  input: ShellConnectivityTauStateInput,
+): ShellConnectivityTauState {
   if (input.online === true) {
     return {
       mode: 'online',

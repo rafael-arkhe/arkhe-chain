@@ -5,7 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import manifest from '../app/manifest.ts';
-import { resolveUsfConnectivityTauState } from '../lib/usf-studio.ts';
+import { resolveShellConnectivityTauState } from '../lib/usf-studio.ts';
 import {
   ROOT_SW_POLICY_NAME,
   ROOT_SW_SCOPE,
@@ -18,7 +18,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..');
 
-test('app/manifest.ts expõe manifesto PWA em pt-BR apontando para raiz e /icon.svg', () => {
+test('app/manifest.ts expõe manifesto PWA em pt-BR apontando para raiz e /icons/icon.svg', () => {
   const data = manifest();
   assert.equal(data.lang, 'pt-BR');
   assert.equal(data.start_url, '/');
@@ -26,23 +26,23 @@ test('app/manifest.ts expõe manifesto PWA em pt-BR apontando para raiz e /icon.
   assert.equal(data.display, 'standalone');
   assert.equal(data.short_name, 'Arkhe-Intra');
   assert.ok(Array.isArray(data.icons) && data.icons.length >= 1);
-  assert.equal(data.icons[0].src, '/icon.svg');
+  assert.ok(data.icons.some((icon) => icon.src === '/icons/icon.svg'));
 });
 
-test('resolveUsfConnectivityTauState aplica disciplina tau fail-closed (ONLINE vs HOLD)', () => {
-  const onlineNoSw = resolveUsfConnectivityTauState({ online: true, serviceWorkerReady: false });
+test('resolveShellConnectivityTauState aplica disciplina tau fail-closed (ONLINE vs HOLD)', () => {
+  const onlineNoSw = resolveShellConnectivityTauState({ online: true, serviceWorkerReady: false });
   assert.equal(onlineNoSw.mode, 'online');
   assert.equal(onlineNoSw.tau, 'ONLINE');
   assert.equal(onlineNoSw.offline, false);
   assert.equal(onlineNoSw.apiNetworkOnly, true);
   assert.equal(onlineNoSw.tone, 'success');
 
-  const onlineWithSw = resolveUsfConnectivityTauState({ online: true, serviceWorkerReady: true });
+  const onlineWithSw = resolveShellConnectivityTauState({ online: true, serviceWorkerReady: true });
   assert.equal(onlineWithSw.tau, 'ONLINE');
   assert.match(onlineWithSw.detailPtBr, /cache local/i);
   assert.match(onlineWithSw.detailPtBr, /network-only/i);
 
-  const offline = resolveUsfConnectivityTauState({ online: false, serviceWorkerReady: true });
+  const offline = resolveShellConnectivityTauState({ online: false, serviceWorkerReady: true });
   assert.equal(offline.mode, 'offline');
   assert.equal(offline.tau, 'HOLD');
   assert.equal(offline.offline, true);
@@ -52,7 +52,7 @@ test('resolveUsfConnectivityTauState aplica disciplina tau fail-closed (ONLINE v
   assert.match(offline.labelPtBr, /HOLD/);
   assert.match(offline.detailPtBr, /\/api\/\*/);
 
-  const unknown = resolveUsfConnectivityTauState({ online: null });
+  const unknown = resolveShellConnectivityTauState({ online: null });
   assert.equal(unknown.mode, 'unknown');
   assert.equal(unknown.tau, 'HOLD');
   assert.equal(unknown.offline, false);

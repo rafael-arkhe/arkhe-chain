@@ -35,6 +35,7 @@ import {
   isUsfAcMatrixTelemetryVerified,
   reconcileQuarantineRecord,
   resolveNextUsfTabIndex,
+  resolveUsfConnectivityTauState,
   resolveUsfViewId,
   SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
   simulateAtomicPublish,
@@ -201,10 +202,34 @@ function UsfUnifiedStudioContent() {
   const [liveMessage, setLiveMessage] = useState('');
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [telemetryViewMode, setTelemetryViewMode] = useState<'ac' | 'labs'>('ac');
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine,
+  );
 
   useEffect(() => {
     setActiveView(requestedView);
   }, [requestedView]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => {
+      setIsOnline(true);
+      setLiveMessage('Conexão restaurada. Telemetria USF P7 apta a revalidação.');
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      setLiveMessage(
+        'Conexão offline detectada. Estado de telemetria degradado em modo fail-closed para HOLD (CONEXAO_OFFLINE_DADOS_EM_CACHE).',
+      );
+    };
+    setIsOnline(window.navigator.onLine);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   function selectView(viewId: UsfViewId) {
     setActiveView(viewId);
@@ -413,6 +438,14 @@ function UsfUnifiedStudioContent() {
   const telemetryStatusLabel = telemetryEvaluation
     ? telemetryEvaluation.status_label_pt_br
     : formatTelemetryFreshnessLabelPtBr('FAIL_CLOSED_MISSING');
+  const connectivityTauState = useMemo(
+    () => resolveUsfConnectivityTauState(isOnline, telemetryStatusCode),
+    [isOnline, telemetryStatusCode],
+  );
+  const effectiveTelemetryStatusCode = connectivityTauState.status;
+  const effectiveTelemetryStatusLabel = connectivityTauState.degradedToHold
+    ? 'HOLD (conexão offline · dados em cache)'
+    : telemetryStatusLabel;
   const currentRpcEnvelope = USF_RPC_ENVELOPES[rpcPreset];
 
   const labFiltersActive = hasActiveUsfListFilters(labFamily, labSearch);
@@ -521,6 +554,34 @@ function UsfUnifiedStudioContent() {
             <span className="usf-mono">Visão ativa: {currentViewMeta.title}</span>
           </section>
 
+          {!connectivityTauState.isOnline ? (
+            <div
+              className="panel"
+              role="status"
+              aria-live="polite"
+              data-testid="usf-connectivity-status-banner"
+            >
+              <strong>
+                {connectivityTauState.degradedToHold
+                  ? 'Modo offline (HOLD · fail-closed):'
+                  : 'Modo offline detectado:'}
+              </strong>{' '}
+              {connectivityTauState.degradedToHold ? (
+                <>
+                  Telemetria degradada de <code>VERIFIED</code> para <code>HOLD</code> (
+                  <code>{connectivityTauState.reasonCode}</code>). Dados em cache não são tratados
+                  como verificação ativa enquanto a conexão permanecer indisponível.
+                </>
+              ) : (
+                <>
+                  Sem conectividade de rede. O estado atual{' '}
+                  <code>{effectiveTelemetryStatusCode}</code> permanece preservado em modo
+                  fail-closed sem promoção para <code>VERIFIED</code>.
+                </>
+              )}
+            </div>
+          ) : null}
+
           <section className="panel" aria-label="Ponte de repositório e schemas USF P7">
             <div className="usf-toolbar">
               <div>
@@ -585,13 +646,24 @@ function UsfUnifiedStudioContent() {
               <div className="usf-context-pills">
                 <span
                   className="usf-pill"
-                  data-tone={verifiedTelemetry ? 'success' : 'danger'}
+                  data-tone={
+                    verifiedTelemetry && !connectivityTauState.degradedToHold
+                      ? 'success'
+                      : connectivityTauState.degradedToHold
+                        ? 'warn'
+                        : 'danger'
+                  }
                 >
-                  {telemetryStatusLabel}
+                  {effectiveTelemetryStatusLabel}
                 </span>
                 <span className="usf-pill" data-tone="info">
-                  Estado: {telemetryStatusCode}
+                  Estado: {effectiveTelemetryStatusCode}
                 </span>
+                {connectivityTauState.reasonCode ? (
+                  <span className="usf-pill" data-tone="warn">
+                    Motivo: {connectivityTauState.reasonCode}
+                  </span>
+                ) : null}
               </div>
             </div>
 

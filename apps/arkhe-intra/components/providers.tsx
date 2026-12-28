@@ -3,15 +3,15 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { registerRootServiceWorker } from '@/lib/service-worker';
 import {
-  resolveUsfConnectivityTauState,
-  type UsfConnectivityTauState,
+  resolveShellConnectivityTauState,
+  type ShellConnectivityTauState,
 } from '@/lib/usf-studio';
 
 type AnnounceFn = (message: string) => void;
 
 const LiveAnnouncerContext = createContext<AnnounceFn>(() => {});
-const ConnectivityContext = createContext<UsfConnectivityTauState>(
-  resolveUsfConnectivityTauState({ online: null, serviceWorkerReady: false }),
+const ConnectivityContext = createContext<ShellConnectivityTauState>(
+  resolveShellConnectivityTauState({ online: null, serviceWorkerReady: false }),
 );
 
 const QUEUE_INTERVAL_MS = 200;
@@ -118,7 +118,7 @@ function ConnectivityProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const connectivityState = useMemo(
-    () => resolveUsfConnectivityTauState({ online, serviceWorkerReady }),
+    () => resolveShellConnectivityTauState({ online, serviceWorkerReady }),
     [online, serviceWorkerReady],
   );
 
@@ -129,7 +129,7 @@ function ConnectivityProvider({ children }: { children: React.ReactNode }) {
   );
 }
 
-export function useConnectivityState(): UsfConnectivityTauState {
+export function useConnectivityState(): ShellConnectivityTauState {
   return useContext(ConnectivityContext);
 }
 
