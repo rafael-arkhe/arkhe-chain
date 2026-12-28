@@ -477,12 +477,41 @@ impl MeterSyncWorker {
         }
 
         // 2. Fallback for in-memory single-node mode and unit tests without PostgreSQL.
-        let mem_events = self.ledger.unsent_meter_events(self.batch_size);
+        let mem_events = match self.ledger.unsent_meter_events(self.batch_size) {
+            Ok(events) => events,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "failed to read unsent meter events from billing ledger (fail-closed)"
+                );
+                report.failed += 1;
+                self.metrics
+                    .meter_sync_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                return report;
+            }
+        };
         let mut event_tasks = JoinSet::new();
         for ev in mem_events {
-            let Some(account) = self.ledger.get_account(&ev.tenant_id) else {
-                report.skipped_no_account += 1;
-                continue;
+            let account = match self.ledger.get_account(&ev.tenant_id) {
+                Ok(Some(account)) => account,
+                Ok(None) => {
+                    report.skipped_no_account += 1;
+                    continue;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        tenant_id = %ev.tenant_id,
+                        idempotency_key = %ev.idempotency_key,
+                        error = %err,
+                        "failed to read tenant account from billing ledger (fail-closed)"
+                    );
+                    report.failed += 1;
+                    self.metrics
+                        .meter_sync_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
             };
             match build_stripe_usage_payload(&self.stripe_config, &account.stripe_customer_id, &ev)
             {
@@ -1220,9 +1249,23 @@ impl QuotaAlertEvaluator {
                 tenant_ids.push(tid);
             }
         }
-        for acc in self.ledger.list_accounts() {
-            if seen.insert(acc.tenant_id.clone()) {
-                tenant_ids.push(acc.tenant_id);
+        match self.ledger.list_accounts() {
+            Ok(accounts) => {
+                for acc in accounts {
+                    if seen.insert(acc.tenant_id.clone()) {
+                        tenant_ids.push(acc.tenant_id);
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "failed to list accounts from billing ledger (fail-closed)"
+                );
+                report.alerts_failed += 1;
+                if self.pool.is_none() {
+                    return report;
+                }
             }
         }
 
@@ -1269,10 +1312,21 @@ impl QuotaAlertEvaluator {
         for tenant_id in tenant_ids {
             let (rules, plan_tier_opt, current_units) = if let Some(batch_map) = &batch_by_tenant {
                 if let Some(rows) = batch_map.get(&tenant_id) {
-                    let plan_tier = rows
-                        .first()
-                        .and_then(|r| r.plan_tier.clone())
-                        .or_else(|| self.ledger.get_account(&tenant_id).map(|a| a.plan_tier));
+                    let plan_tier = match rows.first().and_then(|r| r.plan_tier.clone()) {
+                        Some(tier) => Some(tier),
+                        None => match self.ledger.get_account(&tenant_id) {
+                            Ok(acc) => acc.map(|a| a.plan_tier),
+                            Err(err) => {
+                                tracing::error!(
+                                    tenant_id = %tenant_id,
+                                    error = %err,
+                                    "failed to read tenant account from billing ledger (fail-closed)"
+                                );
+                                report.alerts_failed += 1;
+                                continue;
+                            }
+                        },
+                    };
                     let units = rows.first().map(|r| r.current_units).unwrap_or(0);
                     let rules: Vec<QuotaAlertRule> = rows
                         .iter()
@@ -1296,13 +1350,34 @@ impl QuotaAlertEvaluator {
                     if fallback_rules.is_empty() {
                         continue;
                     }
-                    let plan_tier = self.ledger.get_account(&tenant_id).map(|a| a.plan_tier);
-                    let units: u64 = self
-                        .ledger
-                        .meter_events_in_window(&tenant_id, period_start, period_end)
-                        .iter()
-                        .map(|e| e.units)
-                        .sum();
+                    let plan_tier = match self.ledger.get_account(&tenant_id) {
+                        Ok(acc) => acc.map(|a| a.plan_tier),
+                        Err(err) => {
+                            tracing::error!(
+                                tenant_id = %tenant_id,
+                                error = %err,
+                                "failed to read tenant account from billing ledger (fail-closed)"
+                            );
+                            report.alerts_failed += 1;
+                            continue;
+                        }
+                    };
+                    let units: u64 = match self.ledger.meter_events_in_window(
+                        &tenant_id,
+                        period_start,
+                        period_end,
+                    ) {
+                        Ok(evs) => evs.iter().map(|e| e.units).sum(),
+                        Err(err) => {
+                            tracing::error!(
+                                tenant_id = %tenant_id,
+                                error = %err,
+                                "failed to read meter events from billing ledger (fail-closed)"
+                            );
+                            report.alerts_failed += 1;
+                            continue;
+                        }
+                    };
                     (fallback_rules, plan_tier, units)
                 }
             } else {
@@ -1310,13 +1385,34 @@ impl QuotaAlertEvaluator {
                 if fallback_rules.is_empty() {
                     continue;
                 }
-                let plan_tier = self.ledger.get_account(&tenant_id).map(|a| a.plan_tier);
-                let units: u64 = self
-                    .ledger
-                    .meter_events_in_window(&tenant_id, period_start, period_end)
-                    .iter()
-                    .map(|e| e.units)
-                    .sum();
+                let plan_tier = match self.ledger.get_account(&tenant_id) {
+                    Ok(acc) => acc.map(|a| a.plan_tier),
+                    Err(err) => {
+                        tracing::error!(
+                            tenant_id = %tenant_id,
+                            error = %err,
+                            "failed to read tenant account from billing ledger (fail-closed)"
+                        );
+                        report.alerts_failed += 1;
+                        continue;
+                    }
+                };
+                let units: u64 =
+                    match self
+                        .ledger
+                        .meter_events_in_window(&tenant_id, period_start, period_end)
+                    {
+                        Ok(evs) => evs.iter().map(|e| e.units).sum(),
+                        Err(err) => {
+                            tracing::error!(
+                                tenant_id = %tenant_id,
+                                error = %err,
+                                "failed to read meter events from billing ledger (fail-closed)"
+                            );
+                            report.alerts_failed += 1;
+                            continue;
+                        }
+                    };
                 (fallback_rules, plan_tier, units)
             };
 

@@ -2586,4 +2586,270 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    struct StaticObstaclesBackend {
+        obstacles: Vec<Obstacle>,
+    }
+
+    impl VisionBackend for StaticObstaclesBackend {
+        fn backend_name(&self) -> &'static str {
+            "static-test-backend"
+        }
+
+        fn is_hardware_accelerated(&self) -> bool {
+            false
+        }
+
+        fn verification_mode(&self) -> VerificationMode {
+            VerificationMode::SyntheticStub
+        }
+
+        fn infer(&self, _frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError> {
+            Ok(VisionInferenceOutput {
+                obstacles: self.obstacles.clone(),
+                hardware_accelerated: false,
+            })
+        }
+    }
+
+    fn test_stereo_frame(frame_id: u64) -> StereoFrame {
+        let width = 8u16;
+        let height = 8u16;
+        let len = usize::from(width) * usize::from(height);
+        StereoFrame {
+            frame_id,
+            width,
+            height,
+            baseline_m: 0.12,
+            focal_px: 320.0,
+            left_luma: vec![128; len],
+            right_luma: vec![128; len],
+            timing: CaptureTiming {
+                captured_at_ns: 1_000,
+                stamped_at_ns: 1_100,
+                capture_to_timestamp_ns: 100,
+            },
+        }
+    }
+
+    #[test]
+    fn vision_pipeline_rejects_non_finite_and_invalid_obstacles() {
+        let clock = MonotonicClock::new();
+        let frame = test_stereo_frame(1);
+
+        let valid_near = Obstacle {
+            class_id: 7,
+            confidence: 0.9,
+            distance_m: 2.5,
+            bearing_rad: 0.1,
+            width_m: 0.5,
+            height_m: 1.2,
+        };
+        let valid_zero_dims = Obstacle {
+            class_id: 8,
+            confidence: 0.5,
+            distance_m: 4.0,
+            bearing_rad: -0.25,
+            width_m: 0.0,
+            height_m: 0.0,
+        };
+
+        let invalid_cases = vec![
+            Obstacle {
+                confidence: f32::NAN,
+                ..valid_near
+            },
+            Obstacle {
+                confidence: f32::INFINITY,
+                ..valid_near
+            },
+            Obstacle {
+                confidence: f32::NEG_INFINITY,
+                ..valid_near
+            },
+            Obstacle {
+                confidence: 0.49,
+                ..valid_near
+            },
+            Obstacle {
+                distance_m: f32::NAN,
+                ..valid_near
+            },
+            Obstacle {
+                distance_m: f32::INFINITY,
+                ..valid_near
+            },
+            Obstacle {
+                distance_m: 0.0,
+                ..valid_near
+            },
+            Obstacle {
+                distance_m: -1.5,
+                ..valid_near
+            },
+            Obstacle {
+                bearing_rad: f32::NAN,
+                ..valid_near
+            },
+            Obstacle {
+                bearing_rad: f32::INFINITY,
+                ..valid_near
+            },
+            Obstacle {
+                width_m: f32::NAN,
+                ..valid_near
+            },
+            Obstacle {
+                width_m: -0.1,
+                ..valid_near
+            },
+            Obstacle {
+                height_m: f32::NAN,
+                ..valid_near
+            },
+            Obstacle {
+                height_m: -0.2,
+                ..valid_near
+            },
+        ];
+
+        // 1. Apenas obstáculos inválidos devem resultar em snapshot vazio e distância infinita.
+        let only_invalid_pipeline = VisionPipeline::with_backend(
+            Box::new(StaticObstaclesBackend {
+                obstacles: invalid_cases.clone(),
+            }),
+            0.5,
+            16,
+        );
+        let empty_snap = only_invalid_pipeline
+            .process_frame_checked(&frame, &clock)
+            .expect("inferência com obstáculos filtrados deve retornar snapshot válido");
+        assert_eq!(empty_snap.obstacle_count, 0);
+        assert!(empty_snap.nearest_obstacle_distance_m.is_infinite());
+
+        // 2. Mistura de inválidos + válidos deve preservar apenas os válidos.
+        let mut mixed = invalid_cases;
+        mixed.push(valid_zero_dims);
+        mixed.push(valid_near);
+        assert_eq!(mixed.len(), MAX_OBSTACLES);
+        let mixed_pipeline = VisionPipeline::with_backend(
+            Box::new(StaticObstaclesBackend { obstacles: mixed }),
+            0.5,
+            16,
+        );
+        let snap = mixed_pipeline
+            .process_frame_checked(&frame, &clock)
+            .expect("inferência mista deve retornar snapshot válido");
+        assert_eq!(snap.obstacle_count, 2);
+        assert_eq!(
+            snap.nearest_obstacle_distance_m,
+            f64::from(valid_near.distance_m)
+        );
+        assert_eq!(snap.obstacles[0], valid_zero_dims);
+        assert_eq!(snap.obstacles[1], valid_near);
+    }
+
+    #[cfg(all(feature = "posix-ipc", not(target_arch = "wasm32")))]
+    #[test]
+    fn tensorrt_backend_rejects_oversized_arkr_count_and_recycles_worker() {
+        let dir = temp_vision_dir("arkhe-vision-arkr-bounds");
+        let engine_path = dir.join("yolov8n_bounds.engine");
+        let worker_path = dir.join("mock_arkr_worker.py");
+        let counter_path = dir.join("spawn_count.txt");
+        let engine_bytes = b"arkhe-tensorrt-engine-bounds-test";
+        std::fs::write(&engine_path, engine_bytes).expect("gravar engine de teste");
+
+        let worker_script = format!(
+            r#"#!/usr/bin/env python3
+import pathlib
+import struct
+import sys
+
+counter = pathlib.Path({counter:?})
+spawn_n = int(counter.read_text().strip()) + 1 if counter.exists() else 1
+counter.write_text(str(spawn_n))
+
+sys.stdout.buffer.write(b"ARK0")
+sys.stdout.buffer.flush()
+
+while True:
+    req = sys.stdin.buffer.read(16)
+    if len(req) < 16:
+        break
+    if spawn_n == 1:
+        # status=0 com count_or_len = MAX_OBSTACLES + 1 (17) viola teto ARKR
+        hdr = struct.pack("<4sIIIQ", b"ARKR", 0, 1, 17, 1000)
+        body = b"\x00" * (17 * 24)
+        sys.stdout.buffer.write(hdr + body)
+    elif spawn_n == 2:
+        # status=1 com count_or_len = 4097 viola teto de erro ARKR (4096 bytes)
+        hdr = struct.pack("<4sIIIQ", b"ARKR", 1, 0, 4097, 1000)
+        body = b"E" * 4097
+        sys.stdout.buffer.write(hdr + body)
+    else:
+        # Spawn 3: resposta ARKR válida após reciclagem determinística do worker
+        hdr = struct.pack("<4sIIIQ", b"ARKR", 0, 1, 1, 1000)
+        body = struct.pack("<Ifffff", 3, 0.85, 3.25, 0.05, 0.6, 1.1)
+        sys.stdout.buffer.write(hdr + body)
+    sys.stdout.buffer.flush()
+"#,
+            counter = counter_path.to_string_lossy(),
+        );
+        std::fs::write(&worker_path, worker_script).expect("gravar mock worker");
+
+        let cfg = TensorRtYoloV8Config {
+            engine_path,
+            expected_engine_sha256: Some(sha256_hex(engine_bytes)),
+            artifact_pin: None,
+            worker_command: worker_path,
+            shm_prefix: format!("arkhe_test_arkr_{}", std::process::id()),
+            ipc_timeout_ms: 2_000,
+            ..TensorRtYoloV8Config::default()
+        };
+        let backend = TensorRtYoloV8GpuStereoBackend::new(cfg).expect("criar backend TensorRT");
+        let frame = test_stereo_frame(1);
+
+        // 1. status == 0 com count_or_len > MAX_OBSTACLES deve falhar fechado e reciclar o worker.
+        let err_obs = backend
+            .infer(&frame)
+            .expect_err("count_or_len > MAX_OBSTACLES deve retornar erro");
+        assert!(
+            matches!(err_obs, VisionBackendError::InferenceFailed(ref msg) if msg.contains("17") && msg.contains("16")),
+            "erro inesperado para count_or_len > MAX_OBSTACLES: {err_obs:?}"
+        );
+        assert!(
+            backend.worker.lock().expect("lock worker").is_none(),
+            "worker deve ser reciclado (*guard = None) após violação de teto ARKR"
+        );
+
+        // 2. status != 0 com count_or_len > 4096 deve falhar fechado e reciclar o worker.
+        let err_payload = backend
+            .infer(&frame)
+            .expect_err("count_or_len > 4096 em resposta de erro deve retornar erro");
+        assert!(
+            matches!(err_payload, VisionBackendError::InferenceFailed(ref msg) if msg.contains("4097") && msg.contains("4096")),
+            "erro inesperado para payload de erro > 4096: {err_payload:?}"
+        );
+        assert!(
+            backend.worker.lock().expect("lock worker").is_none(),
+            "worker deve ser reciclado (*guard = None) após payload de erro acima de 4096"
+        );
+
+        // 3. Quadro seguinte reinicia o worker limpo e decodifica a resposta sem dessincronização.
+        let out = backend
+            .infer(&frame)
+            .expect("quadro após reciclagem do worker deve suceder sem dessincronização");
+        assert!(out.hardware_accelerated);
+        assert_eq!(out.obstacles.len(), 1);
+        assert_eq!(out.obstacles[0].class_id, 3);
+        assert!((out.obstacles[0].distance_m - 3.25).abs() < 1e-6);
+        assert_eq!(
+            std::fs::read_to_string(&counter_path)
+                .expect("ler contador de spawns")
+                .trim(),
+            "3"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

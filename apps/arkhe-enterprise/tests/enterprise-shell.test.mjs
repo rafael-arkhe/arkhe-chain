@@ -2349,6 +2349,11 @@ test('EnterpriseDashboard renders clickable KPI drill-down links and CopyButton 
   );
   assert.match(
     a11yCss,
+    /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{[^}]*a\.ent-metric\s*\{[^}]*transition:\s*none/s,
+    'enterprise-a11y.css deve desabilitar a transição de a.ent-metric sob prefers-reduced-motion: reduce',
+  );
+  assert.match(
+    a11yCss,
     /\.ent-record-copy:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--arkhe-primary\)/s,
     'enterprise-a11y.css deve estilizar .ent-record-copy:focus-visible com outline acessível',
   );

@@ -57,7 +57,9 @@ import {
   hasActiveUsfListFilters,
   reconcileQuarantineRecord,
   resolveNextUsfTabIndex,
+  resolveUsfConnectivityTauState,
   resolveUsfViewId,
+  USF_OFFLINE_HOLD_REASON_CODE,
   simulateAtomicPublish,
   simulateExecutionEscape,
   simulateRpcCrashUnknown,
@@ -6939,6 +6941,38 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     assert.ok(agiStudioSrc.includes(token), `components/usf-agi-studio.tsx deve conter "${token}"`);
   }
 
+  // 7. Paridade cirúrgica com app/usf/page.tsx: tipos discriminados, triggerBlobDownload fail-closed e onCopyError obrigatório
+  assert.match(
+    agiStudioSrc,
+    /export\s+type\s+AgiExportFeedback\s*=/,
+    'components/usf-agi-studio.tsx deve declarar o tipo discriminado AgiExportFeedback',
+  );
+  assert.match(
+    agiStudioSrc,
+    /export\s+type\s+CopyFeedbackState\s*=/,
+    'components/usf-agi-studio.tsx deve declarar o tipo discriminado CopyFeedbackState',
+  );
+  assert.match(
+    agiStudioSrc,
+    /function\s+handleExportAgiJcs\s*\(\)\s*\{[\s\S]*?const\s+downloaded\s*=\s*triggerBlobDownload\([\s\S]*?if\s*\(\s*!downloaded\s*\)\s*\{[\s\S]*?setAgiExportFeedback\(\s*\{\s*kind:\s*'err'[\s\S]*?setLiveMessage\([\s\S]*?return;/,
+    'handleExportAgiJcs deve verificar o retorno booleano de triggerBlobDownload e emitir erro explícito em pt-BR sem anunciar sucesso quando false',
+  );
+  assert.ok(
+    agiStudioSrc.includes('role="alert"'),
+    'components/usf-agi-studio.tsx deve renderizar alerta visível com role="alert" para falhas de exportação e área de transferência',
+  );
+  const copyButtonBlocks = agiStudioSrc.match(/<CopyButton\b[\s\S]*?\/>/g) ?? [];
+  assert.ok(
+    copyButtonBlocks.length >= 2,
+    'components/usf-agi-studio.tsx deve renderizar os dois <CopyButton> no Inspetor de Evidência',
+  );
+  for (const [idx, block] of copyButtonBlocks.entries()) {
+    assert.ok(
+      block.includes('onCopyError='),
+      `CopyButton #${idx + 1} em components/usf-agi-studio.tsx não pode omitir onCopyError`,
+    );
+  }
+
   const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
   assert.ok(usfPageSrc.includes('UsfAgiStudio'), 'app/usf/page.tsx deve montar UsfAgiStudio');
 });
@@ -7016,6 +7050,33 @@ test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos 
     usfPageSrc,
     /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
     'app/usf/page.tsx deve renderizar evidence_digest com <Digest value={gate.evidence_digest} compact />',
+  );
+
+  const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
+  assert.match(
+    agiStudioSrc,
+    /import\s*\{[\s\S]*?\bDigest\b[\s\S]*?\}\s*from\s*'@\/components\/ui'/,
+    'components/usf-agi-studio.tsx deve importar Digest de @/components/ui',
+  );
+  assert.equal(
+    /evidence_digest\.slice\([^)]*\)\s*\}\.\.\./.test(agiStudioSrc),
+    false,
+    'components/usf-agi-studio.tsx não pode truncar evidence_digest com .slice(...) seguido de reticências literais',
+  );
+  assert.equal(
+    /agievm_replay_digest\.slice\([^)]*\)\s*\}\.\.\./.test(agiStudioSrc),
+    false,
+    'components/usf-agi-studio.tsx não pode truncar agievm_replay_digest com .slice(...) seguido de reticências literais',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{gate\.evidence_digest\}\s+compact\s*\/>/,
+    'components/usf-agi-studio.tsx deve renderizar evidence_digest com <Digest value={gate.evidence_digest} compact />',
+  );
+  assert.match(
+    agiStudioSrc,
+    /<Digest\s+value=\{m\.agievm_replay_digest\}\s+compact\s*\/>/,
+    'components/usf-agi-studio.tsx deve renderizar agievm_replay_digest com <Digest value={m.agievm_replay_digest} compact />',
   );
 });
 
@@ -7125,12 +7186,12 @@ test('arkhe-intra: todas as chamadas a triggerBlobDownload verificam retorno boo
       .join('\n')}`,
   );
 
-  // 3. Verificações específicas de UsfAgiStudio (exportFeedback, <Digest compact>, onCopyError)
+  // 3. Verificações específicas de UsfAgiStudio (agiExportFeedback, <Digest compact>, onCopyError)
   const agiStudioSrc = readFileSync(join(root, 'components/usf-agi-studio.tsx'), 'utf8');
   assert.match(
     agiStudioSrc,
-    /export\s+type\s+ExportFeedback\s*=/,
-    'usf-agi-studio.tsx deve exportar o tipo ExportFeedback',
+    /export\s+type\s+AgiExportFeedback\s*=/,
+    'usf-agi-studio.tsx deve exportar o tipo AgiExportFeedback',
   );
   assert.match(
     agiStudioSrc,
@@ -7139,8 +7200,8 @@ test('arkhe-intra: todas as chamadas a triggerBlobDownload verificam retorno boo
   );
   assert.match(
     agiStudioSrc,
-    /if\s*\(\s*!downloaded\s*\)[\s\S]*?setExportFeedback\(\s*\{\s*status:\s*'error'/,
-    'handleExportAgiJcs deve sinalizar erro fail-closed em exportFeedback quando triggerBlobDownload retornar false',
+    /if\s*\(\s*!downloaded\s*\)[\s\S]*?setAgiExportFeedback\(\s*\{\s*kind:\s*'err'/,
+    'handleExportAgiJcs deve sinalizar erro fail-closed em agiExportFeedback quando triggerBlobDownload retornar false',
   );
   assert.match(
     agiStudioSrc,
@@ -7161,10 +7222,24 @@ test('arkhe-intra: todas as chamadas a triggerBlobDownload verificam retorno boo
   for (const { tag, line } of agiCopyButtons) {
     assert.match(
       tag,
-      /\bonCopyError\s*=\s*\{[\s\S]*?setEvidenceCopyAnnouncement\(/,
-      `CopyButton em usf-agi-studio.tsx:${line} deve atualizar evidenceCopyAnnouncement em onCopyError`,
+      /\bonCopyError\s*=\s*\{[\s\S]*?setEvidenceCopyFeedback\(/,
+      `CopyButton em usf-agi-studio.tsx:${line} deve atualizar evidenceCopyFeedback em onCopyError`,
     );
   }
+
+  // 4. Verificação consumidora: falha de exportação em E02Verifier é exibida dentro do E02ResultDialog (acima do backdrop) com role="alert"
+  const e02VerifierSrc = readFileSync(join(root, 'components/e02-verifier.tsx'), 'utf8');
+  assert.match(
+    e02VerifierSrc,
+    /<E02ResultDialog\b[\s\S]*?\bexportError=\{error\}/,
+    'e02-verifier.tsx deve propagar o estado error via exportError={error} para E02ResultDialog para não ficar oculto atrás do backdrop',
+  );
+  const e02DialogSrc = readFileSync(join(root, 'components/e02-result-dialog.tsx'), 'utf8');
+  assert.match(
+    e02DialogSrc,
+    /<dialog\b[\s\S]*?\{exportError\s*\?[\s\S]*?role="alert"[\s\S]*?\{exportError\}[\s\S]*?<\/dialog>/,
+    'e02-result-dialog.tsx deve renderizar exportError com role="alert" dentro de <dialog> para permanecer visível acima do backdrop',
+  );
 });
 
 test('Contrato SEO: todas as rotas em sitemap.ts têm metadata própria (canonical autorreferente, title <= 60) e index.html publica JSON-LD WebApplication', () => {
@@ -7244,5 +7319,151 @@ test('Contrato SEO: todas as rotas em sitemap.ts têm metadata própria (canonic
       `${relHtml}: JSON-LD deve declarar description`,
     );
   }
+});
+
+test('USF P7 conectividade: tabela verdade O(1) de resolveUsfConnectivityTauState degrada VERIFIED -> HOLD offline sem promover estados falhos', () => {
+  assert.equal(USF_OFFLINE_HOLD_REASON_CODE, 'CONEXAO_OFFLINE_DADOS_EM_CACHE');
+
+  // Offline + VERIFIED => degradação fail-closed para HOLD com código explícito
+  const offlineVerified = resolveUsfConnectivityTauState(false, 'VERIFIED');
+  assert.equal(offlineVerified.status, 'HOLD');
+  assert.equal(offlineVerified.reasonCode, 'CONEXAO_OFFLINE_DADOS_EM_CACHE');
+  assert.equal(offlineVerified.isOnline, false);
+  assert.equal(offlineVerified.degradedToHold, true);
+
+  // Online + VERIFIED => mantém VERIFIED sem degradação
+  const onlineVerified = resolveUsfConnectivityTauState(true, 'VERIFIED');
+  assert.equal(onlineVerified.status, 'VERIFIED');
+  assert.equal(onlineVerified.reasonCode, null);
+  assert.equal(onlineVerified.isOnline, true);
+  assert.equal(onlineVerified.degradedToHold, false);
+
+  // Preserva estados não verificados tanto online quanto offline sem nunca promover para VERIFIED
+  const nonVerifiedStatuses = [
+    'EXPIRED',
+    'INVALID',
+    'UNAVAILABLE',
+    'FAIL_CLOSED_EXPIRED',
+    'FAIL_CLOSED_INVALID',
+    'FAIL_CLOSED_MISSING',
+    'HOLD',
+  ];
+  for (const status of nonVerifiedStatuses) {
+    for (const isOnline of [true, false]) {
+      const resolved = resolveUsfConnectivityTauState(isOnline, status);
+      assert.equal(
+        resolved.status,
+        status,
+        `resolveUsfConnectivityTauState(${isOnline}, '${status}') deve preservar '${status}'`,
+      );
+      assert.notEqual(
+        resolved.status,
+        'VERIFIED',
+        `resolveUsfConnectivityTauState(${isOnline}, '${status}') nunca pode promover para VERIFIED`,
+      );
+      assert.equal(resolved.reasonCode, null);
+      assert.equal(resolved.degradedToHold, false);
+      assert.equal(resolved.isOnline, isOnline);
+    }
+  }
+
+  // Valor desconhecido em runtime => fail-closed para UNAVAILABLE
+  const unknownOffline = resolveUsfConnectivityTauState(false, /** @type {any} */ ('UNKNOWN_STATUS'));
+  assert.equal(unknownOffline.status, 'UNAVAILABLE');
+  assert.equal(unknownOffline.reasonCode, null);
+  assert.equal(unknownOffline.degradedToHold, false);
+});
+
+test('PWA manifest (app/manifest.ts), ícones em public/icons/ e degradação offline VERIFIED -> HOLD em /usf', async () => {
+  const manifestPath = join(root, 'app/manifest.ts');
+  assert.equal(
+    existsSync(manifestPath),
+    true,
+    'apps/arkhe-intra/app/manifest.ts deve existir para publicar o manifesto PWA',
+  );
+
+  const manifestSrc = readFileSync(manifestPath, 'utf8');
+  assert.match(
+    manifestSrc,
+    /MetadataRoute\.Manifest/,
+    'apps/arkhe-intra/app/manifest.ts deve tipar o retorno como MetadataRoute.Manifest',
+  );
+
+  const manifestMod = await import(new URL('../app/manifest.ts', import.meta.url));
+  assert.equal(
+    typeof manifestMod.default,
+    'function',
+    'apps/arkhe-intra/app/manifest.ts deve exportar função default manifest()',
+  );
+  const manifestData = manifestMod.default();
+
+  assert.ok(typeof manifestData.name === 'string' && manifestData.name.length > 0, 'manifest.name obrigatório');
+  assert.ok(
+    typeof manifestData.short_name === 'string' && manifestData.short_name.length > 0,
+    'manifest.short_name obrigatório',
+  );
+  assert.equal(manifestData.start_url, '/', 'manifest.start_url deve ser "/"');
+  assert.equal(manifestData.display, 'standalone', 'manifest.display deve ser "standalone"');
+  assert.equal(manifestData.lang, 'pt-BR', 'manifest.lang deve ser "pt-BR"');
+  assert.equal(
+    manifestData.background_color,
+    '#fafafa',
+    'manifest.background_color deve alinhar ao token --surface light (#fafafa)',
+  );
+  assert.equal(
+    manifestData.theme_color,
+    '#004ac6',
+    'manifest.theme_color deve alinhar ao token --surface-core-accent (#004ac6)',
+  );
+
+  assert.ok(Array.isArray(manifestData.icons) && manifestData.icons.length >= 2, 'manifest.icons deve declarar ícones PWA');
+  const iconSizes = new Set(manifestData.icons.map((icon) => icon.sizes));
+  assert.ok(iconSizes.has('192x192'), 'manifest.icons deve incluir ícone 192x192');
+  assert.ok(iconSizes.has('512x512'), 'manifest.icons deve incluir ícone 512x512');
+
+  for (const icon of manifestData.icons) {
+    assert.ok(
+      typeof icon.src === 'string' && icon.src.startsWith('/icons/'),
+      `ícone PWA deve apontar para /icons/: recebido ${icon.src}`,
+    );
+    const diskPath = join(root, 'public', icon.src.replace(/^\/+/, ''));
+    assert.equal(existsSync(diskPath), true, `ícone referenciado no manifesto deve existir em public/: ${icon.src}`);
+    assert.ok(statSync(diskPath).size > 0, `ícone referenciado no manifesto não pode estar vazio: ${icon.src}`);
+  }
+
+  // Integração reativa online/offline e banner role="status" em app/usf/page.tsx
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.ok(
+    usfPageSrc.includes('resolveUsfConnectivityTauState'),
+    'apps/arkhe-intra/app/usf/page.tsx deve consumir resolveUsfConnectivityTauState',
+  );
+  assert.match(
+    usfPageSrc,
+    /addEventListener\(\s*['"]online['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve registrar listener de evento online',
+  );
+  assert.match(
+    usfPageSrc,
+    /addEventListener\(\s*['"]offline['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve registrar listener de evento offline',
+  );
+  assert.match(
+    usfPageSrc,
+    /removeEventListener\(\s*['"]online['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve limpar listener online no cleanup do useEffect',
+  );
+  assert.match(
+    usfPageSrc,
+    /removeEventListener\(\s*['"]offline['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve limpar listener offline no cleanup do useEffect',
+  );
+  assert.ok(
+    usfPageSrc.includes('role="status"'),
+    'apps/arkhe-intra/app/usf/page.tsx deve renderizar banner acessível role="status" para estado offline/HOLD',
+  );
+  assert.ok(
+    usfPageSrc.includes('CONEXAO_OFFLINE_DADOS_EM_CACHE') || usfPageSrc.includes('connectivityTauState.reasonCode'),
+    'apps/arkhe-intra/app/usf/page.tsx deve expor o código CONEXAO_OFFLINE_DADOS_EM_CACHE na degradação HOLD',
+  );
 });
 

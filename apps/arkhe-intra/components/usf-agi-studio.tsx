@@ -54,8 +54,13 @@ export interface UsfAgiStudioProps {
   readonly repositorySnapshot: UsfP7RepositorySnapshot | null;
 }
 
-export type ExportFeedback = {
-  readonly status: 'error' | 'success';
+export type AgiExportFeedback = {
+  readonly kind: 'ok' | 'err';
+  readonly message: string;
+} | null;
+
+export type CopyFeedbackState = {
+  readonly kind: 'idle' | 'ok' | 'err';
   readonly message: string;
 };
 
@@ -65,6 +70,11 @@ type InspectedEvidence = {
   readonly tau: UsfAgiTauLabel | 'MISSING';
   readonly digest: string;
   readonly payloadJson: string;
+};
+
+const DEFAULT_EVIDENCE_COPY_FEEDBACK: CopyFeedbackState = {
+  kind: 'idle',
+  message: 'Pronto para cópia verificada em 1 clique.',
 };
 
 const TAU_FILTERS: ReadonlyArray<readonly [UsfAgiTauLabel | 'ALL', string]> = [
@@ -93,7 +103,7 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
   const [activeModal, setActiveModal] = useState<UsfAgiModalId | null>(null);
   const [busyModal, setBusyModal] = useState(false);
   const [liveMessage, setLiveMessage] = useState('');
-  const [exportFeedback, setExportFeedback] = useState<ExportFeedback | null>(null);
+  const [agiExportFeedback, setAgiExportFeedback] = useState<AgiExportFeedback>(null);
 
   // Filtros das 4 visões AGI
   const [asmQuery, setAsmQuery] = useState('');
@@ -129,7 +139,9 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
 
   // Estado do modal 3: agi-evidence-inspector
   const [inspectedEvidence, setInspectedEvidence] = useState<InspectedEvidence | null>(null);
-  const [evidenceCopyAnnouncement, setEvidenceCopyAnnouncement] = useState('');
+  const [evidenceCopyFeedback, setEvidenceCopyFeedback] = useState<CopyFeedbackState>(
+    DEFAULT_EVIDENCE_COPY_FEEDBACK,
+  );
 
   // Estado do modal 4: agi-model-promotion
   const [promoModelId, setPromoModelId] = useState('');
@@ -228,7 +240,7 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
 
   function openEvidenceInspector(target: InspectedEvidence | null) {
     setInspectedEvidence(target);
-    setEvidenceCopyAnnouncement('');
+    setEvidenceCopyFeedback(DEFAULT_EVIDENCE_COPY_FEEDBACK);
     setActiveModal('agi-evidence-inspector');
   }
 
@@ -240,14 +252,13 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
       `usf-p7-agi-${activeView}-jcs.json`,
     );
     if (!downloaded) {
-      const errorMessage =
-        'Não foi possível exportar o snapshot AGI (RFC 8785 JCS) neste ambiente.';
-      setExportFeedback({ status: 'error', message: errorMessage });
+      const errorMessage = `Não foi possível exportar o snapshot AGI (${activeView}) em RFC 8785 JCS neste ambiente.`;
+      setAgiExportFeedback({ kind: 'err', message: errorMessage });
       setLiveMessage(errorMessage);
       return;
     }
     const successMessage = `Snapshot AGI (${activeView}) exportado em RFC 8785 JCS.`;
-    setExportFeedback({ status: 'success', message: successMessage });
+    setAgiExportFeedback({ kind: 'ok', message: successMessage });
     setLiveMessage(successMessage);
   }
 
@@ -401,9 +412,9 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
         </button>
       </div>
 
-      {exportFeedback ? (
-        <div style={{ marginBottom: 16 }}>
-          <Notice error={exportFeedback.status === 'error'}>{exportFeedback.message}</Notice>
+      {agiExportFeedback?.kind === 'err' ? (
+        <div role="alert" style={{ marginBottom: 16 }}>
+          <Notice error>{agiExportFeedback.message}</Notice>
         </div>
       ) : null}
 
@@ -1319,16 +1330,18 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
               label="Copiar recibo JCS"
               copiedLabel="Recibo JCS copiado"
               copiedAnnouncement={`Recibo JCS ${activeEvidenceRecord.id} copiado para a área de transferência.`}
-              failedAnnouncement="Não foi possível copiar o recibo JCS. Confira a permissão do navegador."
+              failedAnnouncement={`Não foi possível copiar o recibo JCS ${activeEvidenceRecord.id}. Confira a permissão da área de transferência.`}
               onCopySuccess={() =>
-                setEvidenceCopyAnnouncement(
-                  `Recibo JCS ${activeEvidenceRecord.id} copiado para a área de transferência.`,
-                )
+                setEvidenceCopyFeedback({
+                  kind: 'ok',
+                  message: `Recibo JCS ${activeEvidenceRecord.id} copiado para a área de transferência.`,
+                })
               }
               onCopyError={() =>
-                setEvidenceCopyAnnouncement(
-                  'Não foi possível copiar o recibo JCS. Confira a permissão do navegador.',
-                )
+                setEvidenceCopyFeedback({
+                  kind: 'err',
+                  message: `Não foi possível copiar o recibo JCS ${activeEvidenceRecord.id} para a área de transferência.`,
+                })
               }
             />
             <CopyButton
@@ -1336,20 +1349,30 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
               label="Copiar SHA-256"
               copiedLabel="SHA-256 copiado"
               copiedAnnouncement="Digest SHA-256 copiado para a área de transferência."
-              failedAnnouncement="Não foi possível copiar o digest SHA-256. Confira a permissão do navegador."
+              failedAnnouncement="Não foi possível copiar o digest SHA-256. Confira a permissão da área de transferência."
               onCopySuccess={() =>
-                setEvidenceCopyAnnouncement('Digest SHA-256 copiado para a área de transferência.')
+                setEvidenceCopyFeedback({
+                  kind: 'ok',
+                  message: 'Digest SHA-256 copiado para a área de transferência.',
+                })
               }
               onCopyError={() =>
-                setEvidenceCopyAnnouncement(
-                  'Não foi possível copiar o digest SHA-256. Confira a permissão do navegador.',
-                )
+                setEvidenceCopyFeedback({
+                  kind: 'err',
+                  message: 'Não foi possível copiar o digest SHA-256 para a área de transferência.',
+                })
               }
             />
           </div>
-          <p aria-live="polite" className="usf-mono">
-            {evidenceCopyAnnouncement || 'Pronto para cópia verificada em 1 clique.'}
-          </p>
+          {evidenceCopyFeedback.kind === 'err' ? (
+            <div role="alert">
+              <Notice error>{evidenceCopyFeedback.message}</Notice>
+            </div>
+          ) : (
+            <p aria-live="polite" className="usf-mono">
+              {evidenceCopyFeedback.message}
+            </p>
+          )}
           <pre className="usf-pre" tabIndex={0}>
             {activeEvidenceRecord.payloadJson}
           </pre>

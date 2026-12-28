@@ -448,6 +448,12 @@ a.ent-metric:focus-visible > span {
   color: var(--arkhe-primary);
 }
 
+@media (prefers-reduced-motion: reduce) {
+  a.ent-metric {
+    transition: none;
+  }
+}
+
 /* Digest truncado com ação CopyButton fail-closed em Registros recentes (WCAG 2.2 SC 2.5.8 / 2.4.7) */
 .ent-record-digest {
   display: inline-flex;

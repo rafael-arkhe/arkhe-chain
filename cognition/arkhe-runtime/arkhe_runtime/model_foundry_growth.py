@@ -1850,7 +1850,7 @@ def parse_growth_certificate_dict(data: Mapping[str, Any]) -> GrowthCertificate:
 
 
 def parse_growth_certificate_json(raw_json: str) -> GrowthCertificate:
-    """Desserializa `GrowthCertificate` de JSON estrito F0.1 (sem chaves duplicadas/NFC, surrogates UTF-16, `NaN`/`±Inf`/overflow e campos extras)."""
+    """Desserializa `GrowthCertificate` de JSON estrito F0.1 (sem `NaN`/`±Inf`, overflow IEEE-754, chaves duplicadas, colisões Unicode NFC, surrogates UTF-16 ou campos extras)."""
     if not isinstance(raw_json, str) or not raw_json.strip():
         raise GrowthCertificateValidationError(
             "Entrada JSON de GrowthCertificate deve ser string não vazia.",
@@ -1860,8 +1860,9 @@ def parse_growth_certificate_json(raw_json: str) -> GrowthCertificate:
         parsed = strict_json_loads(raw_json)
     except (F01JcsCanonicalizationError, ValueError, TypeError) as exc:
         raise GrowthCertificateValidationError(
-            f"JSON inválido para GrowthCertificate: {exc}",
+            f"JSON estrito F0.1 inválido para GrowthCertificate: {exc}",
             reason=REASON_INVALID_STRICT_JSON,
+            invariant="ARK-M10",
         ) from exc
     if not isinstance(parsed, Mapping):
         raise GrowthCertificateValidationError(
@@ -2403,7 +2404,7 @@ def parse_transformation_contract_dict(data: Mapping[str, Any]) -> Transformatio
 
 
 def parse_transformation_contract_json(raw_json: str) -> TransformationContract:
-    """Desserializa `TransformationContract` de JSON estrito F0.1 (sem chaves duplicadas/NFC, surrogates UTF-16, `NaN`/`±Inf`/overflow e campos extras)."""
+    """Desserializa `TransformationContract` de JSON estrito F0.1 (sem `NaN`/`±Inf`, overflow IEEE-754, chaves duplicadas, colisões Unicode NFC, surrogates UTF-16 ou campos extras)."""
     if not isinstance(raw_json, str) or not raw_json.strip():
         raise TransformationContractValidationError(
             "Entrada JSON de TransformationContract deve ser string não vazia.",
@@ -2413,8 +2414,9 @@ def parse_transformation_contract_json(raw_json: str) -> TransformationContract:
         parsed = strict_json_loads(raw_json)
     except (F01JcsCanonicalizationError, ValueError, TypeError) as exc:
         raise TransformationContractValidationError(
-            f"JSON inválido para TransformationContract: {exc}",
+            f"JSON estrito F0.1 inválido para TransformationContract: {exc}",
             reason=REASON_INVALID_STRICT_JSON,
+            invariant="ARK-M10",
         ) from exc
     if not isinstance(parsed, Mapping):
         raise TransformationContractValidationError(

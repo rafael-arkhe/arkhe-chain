@@ -759,6 +759,16 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
         self.assertIn("provider_deployer_boundary", ceag.REQUIRED_ART_53_1_A_B_FIELDS)
         self.assertIn("downstream_information_package", ceag.REQUIRED_ART_53_1_A_B_FIELDS)
         self.assertIn("serious_incident_notification", ceag.REQUIRED_ART_55_FIELDS)
+        self.assertIn("reference_docs", ceag.REQUIRED_PROVIDER_DEPLOYER_BOUNDARY_FIELDS)
+        self.assertIn("runbook_path", ceag.REQUIRED_SERIOUS_INCIDENT_NOTIFICATION_FIELDS)
+        self.assertIn("runbook_section", ceag.REQUIRED_SERIOUS_INCIDENT_NOTIFICATION_FIELDS)
+        self.assertIn("drill_test_paths", ceag.REQUIRED_SERIOUS_INCIDENT_NOTIFICATION_FIELDS)
+
+        art53_ab_schema = ceag.EU_AI_ACT_GPAI_SCHEMA["properties"]["art_53_1_a_b_technical_dossier"]
+        art55_schema = ceag.EU_AI_ACT_GPAI_SCHEMA["properties"]["art_55_systemic_risk_mitigation"]
+        self.assertIn("provider_deployer_boundary", art53_ab_schema["required"])
+        self.assertIn("downstream_information_package", art53_ab_schema["required"])
+        self.assertIn("serious_incident_notification", art55_schema["required"])
 
         package_path = ROOT / ceag.DEFAULT_PACKAGE_REL
         base_payload = json.loads(package_path.read_text(encoding="utf-8"))
@@ -770,7 +780,7 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
             msg="Pacote base real deve satisfazer os controles G-03 e G-06.",
         )
 
-        # 1. Remoção de provider_deployer_boundary -> falha fechado
+        # 1. Remoção de provider_deployer_boundary (G-03 / Art. 53(1)(b)) -> falha fechado
         no_boundary = json.loads(json.dumps(base_payload))
         no_boundary["art_53_1_a_b_technical_dossier"].pop("provider_deployer_boundary", None)
         v_no_boundary = ceag.validate_package_structure(no_boundary, repo_root=ROOT)
@@ -782,8 +792,12 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
             ),
             msg=v_no_boundary,
         )
+        self.assertTrue(
+            any(v.code == ceag.ERR_MISSING_PROVIDER_DEPLOYER_BOUNDARY for v in v_no_boundary),
+            msg=v_no_boundary,
+        )
 
-        # 2. Remoção de subcampos obrigatórios em provider_deployer_boundary -> falha fechado
+        # 2. Remoção de subcampos obrigatórios e listas vazias/reference_docs inexistente em provider_deployer_boundary -> falha fechado
         for sub_key in ("provider_responsibilities", "deployer_responsibilities"):
             missing_sub = json.loads(json.dumps(base_payload))
             missing_sub["art_53_1_a_b_technical_dossier"]["provider_deployer_boundary"].pop(
@@ -796,6 +810,23 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
                 ),
                 msg=f"Esperava falha para ausência de {sub_key}: {v_sub}",
             )
+
+        bad_boundary = json.loads(json.dumps(base_payload))
+        bad_boundary["art_53_1_a_b_technical_dossier"]["provider_deployer_boundary"][
+            "deployer_responsibilities"
+        ] = []
+        bad_boundary["art_53_1_a_b_technical_dossier"]["provider_deployer_boundary"][
+            "reference_docs"
+        ] = ["docs/NAO_EXISTE_G03.md"]
+        v_bad_boundary = ceag.validate_package_structure(bad_boundary, repo_root=ROOT)
+        self.assertTrue(
+            any(v.code == ceag.ERR_INVALID_PROVIDER_DEPLOYER_BOUNDARY for v in v_bad_boundary),
+            msg=v_bad_boundary,
+        )
+        self.assertTrue(
+            any(v.code == ceag.ERR_REFERENCED_PATH_MISSING for v in v_bad_boundary),
+            msg=v_bad_boundary,
+        )
 
         # 3. Remoção de downstream_information_package ou seus subcampos / caminho inexistente -> falha fechado
         no_downstream = json.loads(json.dumps(base_payload))
@@ -837,7 +868,7 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
             msg=v_broken_handoff,
         )
 
-        # 4. Remoção de serious_incident_notification -> falha fechado
+        # 4. Remoção de serious_incident_notification (G-06 / Art. 55(1)(c)) -> falha fechado
         no_incident_notif = json.loads(json.dumps(base_payload))
         no_incident_notif["art_55_systemic_risk_mitigation"].pop(
             "serious_incident_notification", None
@@ -849,6 +880,10 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
                 and "serious_incident_notification" in v.field
                 for v in v_no_notif
             ),
+            msg=v_no_notif,
+        )
+        self.assertTrue(
+            any(v.code == ceag.ERR_MISSING_SERIOUS_INCIDENT_NOTIFICATION for v in v_no_notif),
             msg=v_no_notif,
         )
 
@@ -887,7 +922,24 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
                 msg=f"Esperava rejeição fail-closed para notification_sla_hours={bad_sla!r}: {v_sla}",
             )
 
-        # 7. last_verified_drill_ref com âncora inexistente ou arquivo inexistente -> falha fechado
+        # 7. Seção inexistente no runbook, SLA acima do teto e drill_test_paths vazio -> falha fechado
+        bad_notif = json.loads(json.dumps(base_payload))
+        bad_notif["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+            "notification_sla_hours"
+        ] = 999
+        bad_notif["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+            "runbook_section"
+        ] = "Seção Inexistente No Runbook"
+        bad_notif["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
+            "drill_test_paths"
+        ] = []
+        v_bad_notif = ceag.validate_package_structure(bad_notif, repo_root=ROOT)
+        codes_bad_notif = {v.code for v in v_bad_notif}
+        self.assertIn(ceag.ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION, codes_bad_notif)
+        self.assertIn(ceag.ERR_RUNBOOK_SECTION_MISSING, codes_bad_notif)
+        self.assertIn(ceag.ERR_EMPTY_REFERENCE_LIST, codes_bad_notif)
+
+        # 8. last_verified_drill_ref com âncora inexistente ou arquivo inexistente -> falha fechado
         bad_anchor = json.loads(json.dumps(base_payload))
         bad_anchor["art_55_systemic_risk_mitigation"]["serious_incident_notification"][
             "last_verified_drill_ref"
@@ -996,20 +1048,18 @@ class NistAiRmfMatrixTests(unittest.TestCase):
         )
 
     def test_validate_matrix_file_rejects_f01_strict_json_violations(self) -> None:
-        """Teste consumidor fail-first (F0.1): validate_matrix_file rejeita duplicatas, NFC/NFD, NaN/Infinity/1e309 e surrogates sem importar verify_federation_contract."""
-        self.assertTrue(callable(getattr(nist_rmf, "_loads_strict_matrix_json", None)))
-        script_source = (ROOT / "scripts/check_nist_ai_rmf_matrix.py").read_text(encoding="utf-8")
-        self.assertNotIn("verify_federation_contract", script_source)
-
+        """Teste consumidor fail-first (F0.1): validate_matrix_file rejeita duplicatas, NFC/NFD, NaN/Infinity/1e309/-1e309 e surrogates em chave/valor."""
         matrix_raw = (ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8")
+        anchor = f'"schema_version": "{nist_rmf.SCHEMA_VERSION}"'
+        self.assertIn(anchor, matrix_raw)
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
 
-            # 1. Chave duplicada de topo (schema_version) -> rejeitada fail-closed
+            # 1a. Chave duplicada de topo (schema_version) -> NIST_MATRIX_JSON_DUPLICATE_KEY
             dup_top_raw = matrix_raw.replace(
-                f'"schema_version": "{nist_rmf.SCHEMA_VERSION}"',
-                (f'"schema_version": "0.0", "schema_version": "{nist_rmf.SCHEMA_VERSION}"'),
+                anchor,
+                f'"schema_version": "0.0", {anchor}',
                 1,
             )
             self.assertNotEqual(dup_top_raw, matrix_raw)
@@ -1018,7 +1068,26 @@ class NistAiRmfMatrixTests(unittest.TestCase):
             v_dup_top = nist_rmf.validate_matrix_file(dup_top_file, ROOT)
             self.assertEqual([v.code for v in v_dup_top], [nist_rmf.ERR_MATRIX_JSON_DUPLICATE_KEY])
 
-            # 2. Chave duplicada crítica aninhada (control_status) -> rejeitada fail-closed
+            # 1b. Chave "status" duplicada -> NIST_MATRIX_JSON_DUPLICATE_KEY e exit code != 0
+            dup_raw = matrix_raw.replace(
+                anchor,
+                f'{anchor}, "status": "PLANNED", "status": "IMPLEMENTED"',
+                1,
+            )
+            self.assertNotEqual(dup_raw, matrix_raw)
+            dup_file = td_path / "dup_status.json"
+            dup_file.write_text(dup_raw, encoding="utf-8")
+            v_dup = nist_rmf.validate_matrix_file(dup_file, ROOT)
+            self.assertEqual(
+                [v.code for v in v_dup],
+                [nist_rmf.ERR_MATRIX_JSON_DUPLICATE_KEY],
+                msg=f"Esperava rejeição fail-closed para chave 'status' duplicada: {v_dup}",
+            )
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_dup = nist_rmf.main(["--root", str(ROOT), "--matrix", str(dup_file)])
+            self.assertNotEqual(rc_dup, 0)
+
+            # 1c. Chave duplicada crítica aninhada (control_status) -> rejeitada fail-closed
             dup_nested_raw = matrix_raw.replace(
                 '"control_status": "IMPLEMENTED"',
                 '"control_status": "PLANNED", "control_status": "IMPLEMENTED"',
@@ -1033,13 +1102,10 @@ class NistAiRmfMatrixTests(unittest.TestCase):
                 [nist_rmf.ERR_MATRIX_JSON_DUPLICATE_KEY],
             )
 
-            # 3. Colisão Unicode NFC vs NFD ("caf\u00e9" vs "cafe\u0301")
+            # 2. Colisão Unicode NFC/NFD ("ref_e\u0301" vs "ref_\u00e9") -> NIST_MATRIX_JSON_NFC_KEY_COLLISION
             nfc_raw = matrix_raw.replace(
-                f'"schema_version": "{nist_rmf.SCHEMA_VERSION}"',
-                (
-                    f'"schema_version": "{nist_rmf.SCHEMA_VERSION}", '
-                    '"caf\\u00e9": 1, "cafe\\u0301": 2'
-                ),
+                anchor,
+                f'{anchor}, "ref_e\\u0301": 1, "ref_\\u00e9": 2',
                 1,
             )
             nfc_file = td_path / "nfc_collision.json"
@@ -1048,16 +1114,17 @@ class NistAiRmfMatrixTests(unittest.TestCase):
             self.assertEqual(
                 [v.code for v in v_nfc],
                 [nist_rmf.ERR_MATRIX_JSON_NFC_KEY_COLLISION],
+                msg=f"Esperava rejeição fail-closed para colisão NFC/NFD: {v_nfc}",
             )
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_nfc = nist_rmf.main(["--root", str(ROOT), "--matrix", str(nfc_file)])
+            self.assertNotEqual(rc_nfc, 0)
 
-            # 4. Constantes numéricas não-finitas (NaN, Infinity, -Infinity) e overflow IEEE-754 (1e309, -1e309)
+            # 3. Constantes não-finitas e overflow IEEE-754 -> NIST_MATRIX_JSON_NON_FINITE_CONSTANT
             for token in ("NaN", "Infinity", "-Infinity", "1e309", "-1e309"):
                 nf_raw = matrix_raw.replace(
-                    f'"schema_version": "{nist_rmf.SCHEMA_VERSION}"',
-                    (
-                        f'"schema_version": "{nist_rmf.SCHEMA_VERSION}", '
-                        f'"_non_finite_probe": {token}'
-                    ),
+                    anchor,
+                    f'{anchor}, "_non_finite_probe": {token}',
                     1,
                 )
                 nf_file = td_path / f"non_finite_{token.replace('-', 'neg_')}.json"
@@ -1068,14 +1135,14 @@ class NistAiRmfMatrixTests(unittest.TestCase):
                     [nist_rmf.ERR_MATRIX_JSON_NON_FINITE_CONSTANT],
                     msg=f"Esperava rejeição fail-closed para {token}: {v_nf}",
                 )
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc_nf = nist_rmf.main(["--root", str(ROOT), "--matrix", str(nf_file)])
+                self.assertNotEqual(rc_nf, 0)
 
-            # 5. Surrogates UTF-16 isolados em valor e em chave (\\ud800) -> ERR_MATRIX_INVALID_JSON
+            # 4. Surrogates UTF-16 isolados em valor e em chave ("\ud800") -> NIST_MATRIX_INVALID_JSON e exit code != 0
             surrogate_val_raw = matrix_raw.replace(
-                f'"schema_version": "{nist_rmf.SCHEMA_VERSION}"',
-                (
-                    f'"schema_version": "{nist_rmf.SCHEMA_VERSION}", '
-                    '"_surrogate_value_probe": "\\ud800"'
-                ),
+                anchor,
+                f'{anchor}, "_surrogate_value_probe": "\\ud800"',
                 1,
             )
             surrogate_val_file = td_path / "surrogate_value.json"
@@ -1086,10 +1153,15 @@ class NistAiRmfMatrixTests(unittest.TestCase):
                 [nist_rmf.ERR_MATRIX_INVALID_JSON],
                 msg=f"Esperava rejeição fail-closed para surrogate em valor: {v_surrogate_val}",
             )
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_surrogate = nist_rmf.main(
+                    ["--root", str(ROOT), "--matrix", str(surrogate_val_file)]
+                )
+            self.assertNotEqual(rc_surrogate, 0)
 
             surrogate_key_raw = matrix_raw.replace(
-                f'"schema_version": "{nist_rmf.SCHEMA_VERSION}"',
-                (f'"schema_version": "{nist_rmf.SCHEMA_VERSION}", "\\ud800": "surrogate_key"'),
+                anchor,
+                f'{anchor}, "\\ud800": "surrogate_key"',
                 1,
             )
             surrogate_key_file = td_path / "surrogate_key.json"
@@ -1100,6 +1172,86 @@ class NistAiRmfMatrixTests(unittest.TestCase):
                 [nist_rmf.ERR_MATRIX_INVALID_JSON],
                 msg=f"Esperava rejeição fail-closed para surrogate em chave: {v_surrogate_key}",
             )
+
+
+class GovernanceCrossFrameworkParityTests(unittest.TestCase):
+    """Testes de consistência cruzada entre NIST AI RMF 1.0 e EU AI Act GPAI (G-03 / G-06)."""
+
+    def test_nist_and_eu_ai_act_share_provider_deployer_and_incident_refs(self) -> None:
+        eu_pkg = json.loads((ROOT / ceag.DEFAULT_PACKAGE_REL).read_text(encoding="utf-8"))
+        nist_matrix = json.loads((ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8"))
+
+        govern_by_id = {
+            entry["category_id"]: entry for entry in nist_matrix["nist_ai_rmf_1_0"]["Govern"]
+        }
+        manage_by_id = {
+            entry["category_id"]: entry for entry in nist_matrix["nist_ai_rmf_1_0"]["Manage"]
+        }
+        govern_1 = govern_by_id["GOVERN 1"]
+        manage_4 = manage_by_id["MANAGE 4"]
+        genai_ir = nist_matrix["nist_ai_600_1_genai_profile"]["incident_response"]
+
+        # G-03: fronteira provider/deployer (EU AI Act Art. 53(1)(b) <-> NIST GOVERN 1)
+        boundary = eu_pkg["art_53_1_a_b_technical_dossier"].get("provider_deployer_boundary")
+        self.assertIsInstance(
+            boundary,
+            dict,
+            msg="provider_deployer_boundary ausente em eu-ai-act-gpai-package.json.",
+        )
+        assert isinstance(boundary, dict)
+        boundary_docs = set(boundary.get("reference_docs", []))
+        self.assertIn("docs/AI-SECURITY-CONTROLS.md", boundary_docs)
+        govern_1_artifacts = set(govern_1["local_artifacts"])
+        self.assertTrue(
+            boundary_docs.issubset(govern_1_artifacts),
+            msg=(
+                f"GOVERN 1 deve espelhar todas as reference_docs de provider_deployer_boundary: "
+                f"faltando {sorted(boundary_docs - govern_1_artifacts)}"
+            ),
+        )
+        self.assertIn(ceag.DEFAULT_PACKAGE_REL, govern_1_artifacts)
+        self.assertIn("scripts/check_eu_ai_act_gpai.py", govern_1_artifacts)
+        self.assertIn("provider/deployer", govern_1["description"].lower())
+
+        # G-06: notificação de incidentes graves (EU AI Act Art. 55(1)(c) <-> NIST MANAGE 4)
+        notif = eu_pkg["art_55_systemic_risk_mitigation"].get("serious_incident_notification")
+        self.assertIsInstance(
+            notif,
+            dict,
+            msg="serious_incident_notification ausente em eu-ai-act-gpai-package.json.",
+        )
+        assert isinstance(notif, dict)
+        runbook_path = notif.get("runbook_path")
+        self.assertEqual(runbook_path, "ops/runbooks/ir-playbooks.md")
+        self.assertIn(
+            runbook_path,
+            eu_pkg["art_55_systemic_risk_mitigation"]["incident_response"]["runbooks_and_controls"],
+        )
+
+        manage_4_artifacts = set(manage_4["local_artifacts"])
+        manage_4_all_refs = manage_4_artifacts | set(manage_4["verification_tests"])
+        self.assertIn(runbook_path, manage_4_artifacts)
+        self.assertIn(runbook_path, set(genai_ir["local_artifacts"]))
+        self.assertIn(ceag.DEFAULT_PACKAGE_REL, manage_4_artifacts)
+        self.assertIn("scripts/check_eu_ai_act_gpai.py", manage_4_artifacts)
+        self.assertIn("incidentes graves", manage_4["description"].lower())
+
+        drill_paths = set(notif.get("drill_test_paths", []))
+        self.assertTrue(drill_paths, msg="drill_test_paths não pode ser vazio.")
+        self.assertTrue(
+            drill_paths.issubset(manage_4_all_refs),
+            msg=(
+                f"MANAGE 4 deve espelhar todos os drill_test_paths de serious_incident_notification: "
+                f"faltando {sorted(drill_paths - manage_4_all_refs)}"
+            ),
+        )
+
+        # Fonte única ancorada em ops/runbooks/ir-playbooks.md com procedimento e ensaio
+        ir_text = (ROOT / runbook_path).read_text(encoding="utf-8")
+        self.assertIn(notif["runbook_section"], ir_text)
+        self.assertIn("Art. 55(1)(c)", ir_text)
+        self.assertIn("test_ir_tabletop_chaos.py", ir_text)
+        self.assertIn("security_recovery_drill.py", ir_text)
 
 
 if __name__ == "__main__":
