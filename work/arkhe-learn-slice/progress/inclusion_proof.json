@@ -45,20 +45,20 @@
       "minimal_counterexample": "binary_search([2], 2): esperado 0, observado -1 com 'while lo < hi'"
     },
     "curiosity_hypothesis": null,
-    "node_id": "0fc6e9d8de8a3a87fd6efa5838ed52a40d1cc281d1f00c8fd330ff9d41857d9a"
+    "node_id": "4b28326737c6c1315c691b2ac022e6e23cb54035ca042ab7009feca248d7d756"
   },
   "proof": {
     "profile": "AKG-MMR-v2",
     "leaf_index": 7,
     "total_leaves": 80,
     "hashes": [
-      "b13bd75c6f55e80aef8a730c5e3e52734bc643e8f56777c3398ef7bedd3720fe",
-      "59c1dd4f3b635bc34fa48c2e6bd8fa31f40c4dc3383a4ae2b16b863149f32370",
-      "cdde662c133659140ce952db1faf68d733fadbe734f0966fec83528b209059a8",
-      "760f26e4b933ba56b2015d6ce79e8bffae0197ee2cd03fb99056db7f3e28e3a0",
-      "98c101e2d3b7c21a2e17e8d3e9592646dced028a90413d68cb569f75d4faa519",
-      "a3abb9f1d7a2a6f315996e05e34d544135cf7ce8068d1d633384de04a721bfd3",
-      "7f1e2fd13fa868030e91014563f7077c5aa965be405b1b12a642096e3c775238"
+      "e10a30ea50db80d04e08c0972f84d7bde881c66f7cf83cd9efddfc1b26b6fc6a",
+      "cdaf678acc5f7b0dfe972b27b4d29dfb16fc1993d2158a0f906277783a9b942b",
+      "f58e0a3f0b24a039b7409f9c373cf0e02a55fadb43440155b9a10b31803b8d9b",
+      "f6d8861e8fc84148e9565c93e931820d944e203ac8b51f00a134aee58b4e39fc",
+      "b854dc9d7d896bce88d6575b1c914900cd2f13f0cc2c100e70eabbd3ddfe046a",
+      "da9687276ce04395f87bd821b020489712fec93d39cf6d612b7310e5ffac3259",
+      "539dcf2a205a8e19763783fd64b467b43186287bc4abadcc95f2f37f7be5f068"
     ],
     "directions": [
       "left",
@@ -70,6 +70,6 @@
       "bag_peak_1"
     ]
   },
-  "mmr_root": "ce11dfdd5aed2da4a45e5336e77e34118e17896678d59fa4bbcf24935d071c83",
+  "mmr_root": "a3f05151869dc08debefc8275361109a63c77bb4a837506c4b5c45db00cdd2dd",
   "verifica": true
 }

@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 
 SPEC_REL = "docs/specs/AACA-EST-001-CANONICAL.md"
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_HEX_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}$")
 REQUIRED_MANIFEST_PATHS: frozenset[str] = frozenset(
     {
         "docs/evidence/2026-12-26-agi-external-audit-handoff/README.md",
@@ -28,7 +28,7 @@ REQUIRED_MANIFEST_PATHS: frozenset[str] = frozenset(
         "formal/constitutional_invariants.json",
     }
 )
-VALID_HUMAN_APPROVAL_STATES: frozenset[str] = frozenset({"PENDING", "APPROVED"})
+VALID_HUMAN_APPROVAL_STATES: frozenset[str] = frozenset({"PENDING", "APPROVED", "REJECTED"})
 ALLOWED_UNMANIFESTED_HANDOFF_NAMES: frozenset[str] = frozenset({"MANIFEST.sha256", "__pycache__"})
 FORBIDDEN_PATTERNS = (
     ("forbidden_marker", re.compile(r"\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b")),
@@ -126,7 +126,7 @@ def _validate_manifest_rel_path(
     try:
         target.relative_to(resolved_repo_root)
     except ValueError:
-        return None, f"caminho escapa da raiz do repositório em MANIFEST.sha256: {rel_path!r}"
+        return None, f"symlink ou caminho fora de REPO_ROOT em MANIFEST.sha256: {rel_path!r}"
     return target, None
 
 
@@ -153,14 +153,14 @@ def verify_manifest_file(
             continue
         expected_hash, rel_path = parts
         if not SHA256_HEX_RE.fullmatch(expected_hash) or expected_hash == "0" * 64:
-            errors.append(f"hash SHA-256 inválido em MANIFEST.sha256: {rel_path}")
+            errors.append(f"hash invalido (SHA-256) em MANIFEST.sha256: {rel_path}")
             continue
         target, path_error = _validate_manifest_rel_path(rel_path, resolved_repo_root)
         if path_error is not None or target is None:
             errors.append(path_error or f"caminho inválido em MANIFEST.sha256: {rel_path}")
             continue
         if rel_path in seen_paths:
-            errors.append(f"caminho duplicado em MANIFEST.sha256: {rel_path}")
+            errors.append(f"entrada duplicada em MANIFEST.sha256: {rel_path}")
             continue
         seen_paths.add(rel_path)
         if not target.is_file():
@@ -175,8 +175,11 @@ def verify_manifest_file(
     if not seen_paths:
         errors.append("MANIFEST.sha256 vazio (nenhum arquivo verificado)")
 
-    for missing_req in sorted(REQUIRED_MANIFEST_PATHS - seen_paths):
-        errors.append(f"artefato obrigatório ausente em MANIFEST.sha256: {missing_req}")
+    missing_reqs = sorted(REQUIRED_MANIFEST_PATHS - seen_paths)
+    if missing_reqs:
+        errors.append(
+            f"artefatos obrigatórios ausentes em MANIFEST.sha256: {', '.join(missing_reqs)}"
+        )
 
     effective_handoff_dir = (
         handoff_dir if handoff_dir is not None else manifest_path.parent
@@ -234,7 +237,6 @@ def verify_threshold_matrix_payload(
             "total_marker_occurrences divergente: "
             f"matriz={total_marker_occurrences} spec={spec_occ_count}"
         )
-
     entries = matrix.get("entries")
     if not isinstance(entries, list):
         errors.append("campo entries em threshold-matrix.json deve ser uma lista")
@@ -253,16 +255,19 @@ def verify_threshold_matrix_payload(
         entry_id = entry.get("index", idx)
         approval = entry.get("human_approval")
         if not isinstance(approval, str) or approval not in VALID_HUMAN_APPROVAL_STATES:
-            errors.append(f"human_approval fora do enum fechado em item #{entry_id}: {approval!r}")
+            errors.append(
+                f"human_approval invalido (fora do enum fechado) em item #{entry_id}: {approval!r}"
+            )
             continue
-        if approval == "PENDING":
-            recomputed_pending += 1
+        if approval in ("PENDING", "REJECTED"):
+            if approval == "PENDING":
+                recomputed_pending += 1
             if entry.get("approved_value") is not None:
-                errors.append(f"valor fabricado detectado para item pendente #{entry_id}")
+                errors.append(f"valor fabricado detectado para item {approval} #{entry_id}")
         elif approval == "APPROVED":
             recomputed_approved += 1
             if entry.get("approved_value") is None:
-                errors.append(f"item aprovado sem approved_value em #{entry_id}")
+                errors.append(f"item APPROVED sem approved_value em #{entry_id}")
 
     declared_pending = matrix.get("pending_count")
     if not _is_strict_int(declared_pending) or declared_pending != recomputed_pending:
