@@ -90,7 +90,7 @@ use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     env,
     net::SocketAddr,
     sync::{
@@ -307,7 +307,7 @@ pub struct FederationCoordinator {
     seam_s7_envelope_config: SeamS7EnvelopeConfig,
     seam_s7_prereg_refutation_hash: [u8; 32],
     seam_s7_authority_store: Arc<dyn SeamS7AuthorityStore>,
-    cascade_revocation_latencies_ms: Mutex<Vec<u64>>,
+    cascade_revocation_latencies_ms: Mutex<VecDeque<u64>>,
     fleet_ood_reporter: Option<Arc<dyn FleetOodDemotionReporter>>,
     fleet_ood_policy_id: Option<[u8; 32]>,
     local_workload_identity: WorkloadIdentityBinding,
@@ -473,7 +473,7 @@ impl FederationCoordinator {
             seam_s7_envelope_config: SeamS7EnvelopeConfig::default(),
             seam_s7_prereg_refutation_hash: [0u8; 32],
             seam_s7_authority_store,
-            cascade_revocation_latencies_ms: Mutex::new(Vec::new()),
+            cascade_revocation_latencies_ms: Mutex::new(VecDeque::new()),
             fleet_ood_reporter: None,
             fleet_ood_policy_id: None,
             local_workload_identity,
@@ -605,13 +605,17 @@ impl FederationCoordinator {
         self.config.cascade_revocation_sla_ms
     }
 
-    /// Registra uma amostra observada de latência (ms) da revogação em cascata Seam S7.
+    /// Registra uma amostra observada de latência (ms) da revogação em cascata Seam S7
+    /// em ring buffer limitado (`MAX_CASCADE_LATENCY_SAMPLES`) com inserção `O(1)`.
     fn record_cascade_revocation_latency(&self, elapsed_ms: u64) {
         let mut guard = self
             .cascade_revocation_latencies_ms
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.push(elapsed_ms);
+        while guard.len() >= MAX_CASCADE_LATENCY_SAMPLES {
+            guard.pop_front();
+        }
+        guard.push_back(elapsed_ms);
     }
 
     /// Retorna o snapshot estruturado de percentis (`p50`/`p95`/`p99` + contagem de amostras)
@@ -624,11 +628,13 @@ impl FederationCoordinator {
         } else {
             CASCADE_REVOCATION_SLA_PROFILE_FEDERATED
         };
-        let mut sorted_samples = self
+        let mut sorted_samples: Vec<u64> = self
             .cascade_revocation_latencies_ms
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+            .iter()
+            .copied()
+            .collect();
         sorted_samples.sort_unstable();
         let sample_count = u64::try_from(sorted_samples.len()).unwrap_or(u64::MAX);
         let p50_ms = compute_nearest_rank_percentile_ms(&sorted_samples, 50);
@@ -3603,7 +3609,21 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                     self.coordinator.max_acal_calibration_error_e6
                 ));
             }
-            if let Ok(mut guard) = self.coordinator.instance_calibration_errors_e6.lock() {
+            {
+                let mut guard = self
+                    .coordinator
+                    .instance_calibration_errors_e6
+                    .lock()
+                    .map_err(|_| Status::internal(FAIL_CLOSED_CALIBRATION_LOCK_POISONED_MSG))?;
+                if !guard.contains_key(&report.instance_id) {
+                    while guard.len() >= MAX_TRACKED_CALIBRATION_INSTANCES {
+                        if let Some(evict_key) = guard.keys().min().cloned() {
+                            guard.remove(&evict_key);
+                        } else {
+                            break;
+                        }
+                    }
+                }
                 guard.insert(report.instance_id.clone(), att.calibration_error_e6);
                 if guard.len() >= 2 {
                     let min_err = guard.values().copied().min().unwrap_or(0);
@@ -4709,6 +4729,278 @@ mod tests {
                         && msg.contains(ENV_DURABILITY_PROFILE)
             ),
             "esperado AuditSinkFailed com FAIL_CLOSED e ARKHE_DURABILITY_PROFILE, obtido: {err:?}"
+        );
+    }
+
+    async fn spawn_test_quarantine_mtls_client(
+        coordinator: &Arc<FederationCoordinator>,
+        mtls: &MtlsMaterials,
+    ) -> (
+        FederationQuarantineServiceClient<tonic::transport::Channel>,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let (addr, handle) = coordinator
+            .spawn_quarantine_grpc_server(rx)
+            .await
+            .expect("servidor gRPC mTLS de quarentena deve subir")
+            .expect("quarantine_listen_addr deve estar configurado");
+        let channel = tonic::transport::Endpoint::from_shared(format!("https://{addr}"))
+            .expect("endpoint gRPC loopback válido")
+            .tls_config(mtls.client_tls_config("runtime.arkhe.local"))
+            .expect("configuração mTLS de cliente válida")
+            .connect()
+            .await
+            .expect("cliente mTLS deve conectar ao servidor de quarentena");
+        (FederationQuarantineServiceClient::new(channel), tx, handle)
+    }
+
+    fn sample_mtls_quarantine_federation_config(
+        audit_path: std::path::PathBuf,
+    ) -> FederationConfig {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+            SanType,
+        };
+
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut ca_dn = DistinguishedName::new();
+        ca_dn.push(DnType::CommonName, "arkhe-unit-ca");
+        ca_params.distinguished_name = ca_dn;
+        let ca_key = KeyPair::generate().expect("chave CA rcgen");
+        let ca_cert = ca_params.self_signed(&ca_key).expect("certificado CA");
+        let ca_pem = ca_cert.pem().into_bytes();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let mut leaf_params = CertificateParams::default();
+        let mut leaf_dn = DistinguishedName::new();
+        leaf_dn.push(DnType::CommonName, "runtime.arkhe.local");
+        leaf_params.distinguished_name = leaf_dn;
+        leaf_params.subject_alt_names = vec![
+            SanType::DnsName("runtime.arkhe.local".try_into().unwrap()),
+            SanType::DnsName("localhost".try_into().unwrap()),
+        ];
+        let leaf_key = KeyPair::generate().expect("chave leaf rcgen");
+        let leaf_cert = leaf_params
+            .signed_by(&leaf_key, &issuer)
+            .expect("cert leaf");
+
+        let mut cfg = sample_durability_federation_config(
+            Some(audit_path),
+            Some(DurabilityProfile::SingleNodeDev),
+        );
+        cfg.mtls = MtlsMaterials {
+            ca_cert_pem: ca_pem,
+            cert_pem: leaf_cert.pem().into_bytes(),
+            key_pem: leaf_key.serialize_pem().into_bytes(),
+        };
+        cfg.quarantine_listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.quarantine_allowed_peers = vec!["runtime.arkhe.local".into()];
+        cfg
+    }
+
+    #[tokio::test]
+    async fn report_coherence_rejects_fail_closed_on_poisoned_calibration_lock() {
+        use arkhe_federation_proto::sign_coherence_report;
+        use ed25519_dalek::SigningKey;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-federation-poison-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg = sample_mtls_quarantine_federation_config(tmp_dir.join("audit.ndjson"));
+        let mtls = cfg.mtls.clone();
+        let coordinator = Arc::new(
+            FederationCoordinator::try_new(cfg)
+                .expect("coordenador em SingleNodeDev deve inicializar"),
+        );
+
+        // Envenena deliberadamente o lock de `instance_calibration_errors_e6`.
+        let coord_for_poison = Arc::clone(&coordinator);
+        let join_res = std::thread::spawn(move || {
+            let _guard = coord_for_poison
+                .instance_calibration_errors_e6
+                .lock()
+                .expect("lock inicial deve estar livre");
+            panic!("envenenamento intencional de lock ACAL para teste fail-closed");
+        })
+        .join();
+        assert!(join_res.is_err(), "thread de envenenamento deve dar panic");
+        assert!(
+            coordinator.instance_calibration_errors_e6.lock().is_err(),
+            "Mutex de calibração deve permanecer envenenado após panic"
+        );
+
+        let (mut client, shutdown_tx, server_handle) =
+            spawn_test_quarantine_mtls_client(&coordinator, &mtls).await;
+        let signer_key = SigningKey::from_bytes(&[0x51; 32]);
+        let mut report = CoherenceReport {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: "hub-durability-0".into(),
+            region_id: "sa-east-1".into(),
+            instance_id: "inst-poison-check".into(),
+            coherence_score_e6: 950_000,
+            threshold_e6: 750_000,
+            circuit_breaker_tripped: false,
+            reported_at_unix: current_unix_secs(),
+            reason: "nominal coherence under poisoned calibration lock".into(),
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+            acal_attestation: Some(AcalEpistemicAttestation {
+                tau_label: "DERIVADO".into(),
+                provenance: "in_memory_simulation".into(),
+                ablation_integrity_ok: true,
+                calibration_error_e6: 10_000,
+                attestation_digest: Vec::new(),
+            }),
+            ood_hold_state: OodHoldState::Nominal as i32,
+        };
+        sign_coherence_report(&mut report, &signer_key);
+
+        let err = client
+            .report_coherence(report)
+            .await
+            .expect_err("report_coherence deve falhar fechado quando o lock ACAL está envenenado");
+        let _ = shutdown_tx.send(true);
+        let _ = server_handle.await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(
+            err.code(),
+            tonic::Code::Internal,
+            "PoisonError em instance_calibration_errors_e6 deve retornar Status::internal"
+        );
+        assert_eq!(
+            err.message(),
+            FAIL_CLOSED_CALIBRATION_LOCK_POISONED_MSG,
+            "mensagem fail-closed deve corresponder ao contrato canônico"
+        );
+    }
+
+    #[test]
+    fn cascade_revocation_latencies_respects_ring_buffer_cap() {
+        let cfg = sample_durability_federation_config(None, Some(DurabilityProfile::SingleNodeDev));
+        let coordinator = FederationCoordinator::try_new(cfg)
+            .expect("coordenador em SingleNodeDev deve inicializar");
+
+        let overflow_samples: u64 = 500;
+        let total_samples: u64 = (MAX_CASCADE_LATENCY_SAMPLES as u64) + overflow_samples;
+        for sample_ms in 1..=total_samples {
+            coordinator.record_cascade_revocation_latency(sample_ms);
+        }
+
+        let snapshot = coordinator.cascade_revocation_latency_snapshot();
+        assert_eq!(
+            snapshot.sample_count, MAX_CASCADE_LATENCY_SAMPLES as u64,
+            "ring buffer deve limitar sample_count a MAX_CASCADE_LATENCY_SAMPLES"
+        );
+
+        let guard = coordinator
+            .cascade_revocation_latencies_ms
+            .lock()
+            .expect("lock de latências não deve estar envenenado");
+        assert_eq!(guard.len(), MAX_CASCADE_LATENCY_SAMPLES);
+        assert_eq!(
+            guard.front().copied(),
+            Some(overflow_samples + 1),
+            "amostras mais antigas devem ser descartadas via pop_front()"
+        );
+        assert_eq!(
+            guard.back().copied(),
+            Some(total_samples),
+            "amostra mais recente deve ser preservada no final do VecDeque"
+        );
+    }
+
+    #[tokio::test]
+    async fn instance_calibration_errors_respects_bounded_capacity() {
+        use arkhe_federation_proto::sign_coherence_report;
+        use ed25519_dalek::SigningKey;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-federation-cap-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg = sample_mtls_quarantine_federation_config(tmp_dir.join("audit.ndjson"));
+        let mtls = cfg.mtls.clone();
+        let coordinator = Arc::new(
+            FederationCoordinator::try_new(cfg)
+                .expect("coordenador em SingleNodeDev deve inicializar"),
+        );
+
+        // Pré-popula exatamente no teto `MAX_TRACKED_CALIBRATION_INSTANCES` com chaves determinísticas.
+        {
+            let mut guard = coordinator
+                .instance_calibration_errors_e6
+                .lock()
+                .expect("lock inicial deve estar livre");
+            for idx in 0..MAX_TRACKED_CALIBRATION_INSTANCES {
+                guard.insert(format!("inst-{idx:04}"), 10_000);
+            }
+            assert_eq!(guard.len(), MAX_TRACKED_CALIBRATION_INSTANCES);
+        }
+
+        let (mut client, shutdown_tx, server_handle) =
+            spawn_test_quarantine_mtls_client(&coordinator, &mtls).await;
+        let signer_key = SigningKey::from_bytes(&[0x51; 32]);
+        let mut report = CoherenceReport {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: "hub-durability-0".into(),
+            region_id: "sa-east-1".into(),
+            instance_id: "inst-9999".into(),
+            coherence_score_e6: 950_000,
+            threshold_e6: 750_000,
+            circuit_breaker_tripped: false,
+            reported_at_unix: current_unix_secs(),
+            reason: "nominal calibration at capacity".into(),
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+            acal_attestation: Some(AcalEpistemicAttestation {
+                tau_label: "DERIVADO".into(),
+                provenance: "in_memory_simulation".into(),
+                ablation_integrity_ok: true,
+                calibration_error_e6: 10_000,
+                attestation_digest: Vec::new(),
+            }),
+            ood_hold_state: OodHoldState::Nominal as i32,
+        };
+        sign_coherence_report(&mut report, &signer_key);
+
+        let ack = client
+            .report_coherence(report)
+            .await
+            .expect("report_coherence nominal no teto de capacidade deve ser aceito")
+            .into_inner();
+        let _ = shutdown_tx.send(true);
+        let _ = server_handle.await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(!ack.quarantine_active);
+
+        let guard = coordinator
+            .instance_calibration_errors_e6
+            .lock()
+            .expect("lock de calibração deve estar íntegro");
+        assert_eq!(
+            guard.len(),
+            MAX_TRACKED_CALIBRATION_INSTANCES,
+            "mapa de calibração não pode ultrapassar MAX_TRACKED_CALIBRATION_INSTANCES"
+        );
+        assert!(
+            !guard.contains_key("inst-0000"),
+            "evicção determinística deve remover a menor chave lexicográfica (inst-0000)"
+        );
+        assert_eq!(
+            guard.get("inst-9999").copied(),
+            Some(10_000),
+            "nova instância deve ser registrada após evicção determinística"
         );
     }
 }
