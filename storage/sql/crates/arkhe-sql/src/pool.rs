@@ -355,20 +355,45 @@ impl PgPoolConfig {
     /// com [`validate_database_url_environment`] antes de estabelecer qualquer conexão.
     pub async fn connect_read_write(
         &self,
-        _write_database_url: &str,
-        _read_database_url: &str,
+        write_database_url: &str,
+        read_database_url: &str,
     ) -> Result<PgReadWritePools, sqlx::Error> {
-        todo!("implementar connect_read_write com validação fail-closed de escrita e leitura")
+        let write_opts = self.connect_options(write_database_url)?;
+        let read_opts = self.connect_options(read_database_url)?;
+
+        let mut write_pool_opts = PgPoolOptions::new().max_connections(self.max_connections);
+        let mut read_pool_opts = PgPoolOptions::new().max_connections(self.max_connections);
+        if let Some(timeout) = self.acquire_timeout {
+            write_pool_opts = write_pool_opts.acquire_timeout(timeout);
+            read_pool_opts = read_pool_opts.acquire_timeout(timeout);
+        }
+
+        let write = write_pool_opts.connect_with(write_opts).await?;
+        let read = read_pool_opts.connect_with(read_opts).await?;
+        Ok(PgReadWritePools { write, read })
     }
 
     /// Cria um par de [`PgPool`] lazy (`write` e `read`) validando ambas as URLs fail-closed
     /// com [`validate_database_url_environment`].
     pub fn connect_read_write_lazy(
         &self,
-        _write_database_url: &str,
-        _read_database_url: &str,
+        write_database_url: &str,
+        read_database_url: &str,
     ) -> Result<PgReadWritePools, sqlx::Error> {
-        todo!("implementar connect_read_write_lazy com validação fail-closed de escrita e leitura")
+        let write_opts = self.connect_options(write_database_url)?;
+        let read_opts = self.connect_options(read_database_url)?;
+
+        let mut write_pool_opts = PgPoolOptions::new().max_connections(self.max_connections);
+        let mut read_pool_opts = PgPoolOptions::new().max_connections(self.max_connections);
+        if let Some(timeout) = self.acquire_timeout {
+            write_pool_opts = write_pool_opts.acquire_timeout(timeout);
+            read_pool_opts = read_pool_opts.acquire_timeout(timeout);
+        }
+
+        Ok(PgReadWritePools {
+            write: write_pool_opts.connect_lazy_with(write_opts),
+            read: read_pool_opts.connect_lazy_with(read_opts),
+        })
     }
 }
 
@@ -544,8 +569,8 @@ mod tests {
         .expect("Development deve permitir banco local/de teste");
     }
 
-    #[test]
-    fn connect_read_write_lazy_validates_both_urls_fail_closed() {
+    #[tokio::test]
+    async fn connect_read_write_lazy_validates_both_urls_fail_closed() {
         assert_eq!(ENV_DATABASE_READ_URL, "DATABASE_READ_URL");
 
         let prod_cfg = PgPoolConfig::from_env_with(8, |_| None);

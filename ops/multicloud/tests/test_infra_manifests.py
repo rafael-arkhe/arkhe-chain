@@ -1170,9 +1170,7 @@ class InfraManifestTests(unittest.TestCase):
                 .get("containers", [])
             )
             pgbouncer_containers = [
-                c
-                for c in pooler_containers
-                if isinstance(c, dict) and c.get("name") == "pgbouncer"
+                c for c in pooler_containers if isinstance(c, dict) and c.get("name") == "pgbouncer"
             ]
             self.assertEqual(
                 len(pgbouncer_containers),
@@ -4812,6 +4810,24 @@ class InfraManifestTests(unittest.TestCase):
                 self.assertTrue(
                     any("arkhe-postgres-pooler-netpol" in e for e in errs),
                     f"Esperado erro ao remover arkhe-postgres-pooler-netpol, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_missing_pooler_ro_netpol_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                    and not (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-pooler-ro-netpol"
+                    )
+                ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-pooler-ro-netpol.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("arkhe-postgres-pooler-ro-netpol" in e for e in errs),
+                    f"Esperado erro ao remover arkhe-postgres-pooler-ro-netpol, obtido: {errs}",
                 )
 
             with self.subTest("postgres_cluster_exposing_5432_to_verify_api_fails"):

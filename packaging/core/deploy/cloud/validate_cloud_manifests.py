@@ -344,31 +344,36 @@ def _is_namespace_peer(peer: dict, namespace_name: str) -> bool:
     )
 
 
-def _validate_postgres_pooler_netpol(netpol: dict | None) -> list[str]:
-    """Validate NetworkPolicy/arkhe-postgres-pooler-netpol in O(R)."""
+def _validate_postgres_pooler_netpol(
+    netpol: dict | None,
+    *,
+    netpol_name: str = "arkhe-postgres-pooler-netpol",
+    pooler_name: str = "arkhe-postgres-pooler-rw",
+) -> list[str]:
+    """Validate a PostgreSQL Pooler NetworkPolicy in O(R)."""
     errors: list[str] = []
     if not isinstance(netpol, dict):
-        return ["postgres-ha.yaml missing NetworkPolicy/arkhe-postgres-pooler-netpol"]
+        return [f"postgres-ha.yaml missing NetworkPolicy/{netpol_name}"]
 
     meta = netpol.get("metadata") or {}
     if meta.get("namespace") != "arkhe-verify-cloud":
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must declare "
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must declare "
             "metadata.namespace == 'arkhe-verify-cloud'"
         )
 
     spec = netpol.get("spec") or {}
     pod_labels = (spec.get("podSelector") or {}).get("matchLabels") or {}
-    if pod_labels.get("cnpg.io/poolerName") != "arkhe-postgres-pooler-rw":
+    if pod_labels.get("cnpg.io/poolerName") != pooler_name:
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must select "
-            "podSelector.matchLabels['cnpg.io/poolerName'] == 'arkhe-postgres-pooler-rw'"
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must select "
+            f"podSelector.matchLabels['cnpg.io/poolerName'] == '{pooler_name}'"
         )
 
     policy_types = {str(t) for t in (spec.get("policyTypes") or []) if isinstance(t, str)}
     if not REQUIRED_POLICY_TYPES.issubset(policy_types):
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must enforce "
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must enforce "
             "policyTypes Ingress and Egress"
         )
 
@@ -376,33 +381,33 @@ def _validate_postgres_pooler_netpol(netpol: dict | None) -> list[str]:
     ingress_rules = spec.get("ingress")
     if not isinstance(ingress_rules, list) or not ingress_rules:
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must declare non-empty spec.ingress"
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must declare non-empty spec.ingress"
         )
     else:
         for idx, rule in enumerate(ingress_rules):
             if not isinstance(rule, dict):
                 errors.append(
-                    f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol ingress rule #{idx} must be a mapping"
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} ingress rule #{idx} must be a mapping"
                 )
                 continue
             ports = _extract_netpol_ports(rule)
             if not ports or not ports.issubset(POOLER_INGRESS_ALLOWED_PORTS):
                 errors.append(
-                    f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol ingress rule #{idx} "
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} ingress rule #{idx} "
                     f"has forbidden or empty ports: {sorted(ports)}"
                 )
                 continue
             from_peers = rule.get("from")
             if not isinstance(from_peers, list) or not from_peers:
                 errors.append(
-                    f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol ingress rule #{idx} "
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} ingress rule #{idx} "
                     "must declare a non-empty 'from' block"
                 )
                 continue
             for peer_idx, peer in enumerate(from_peers):
                 if not isinstance(peer, dict) or not peer:
                     errors.append(
-                        f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol ingress rule #{idx} "
+                        f"postgres-ha.yaml NetworkPolicy/{netpol_name} ingress rule #{idx} "
                         f"peer #{peer_idx} must be a non-empty selector"
                     )
                     continue
@@ -411,18 +416,18 @@ def _validate_postgres_pooler_netpol(netpol: dict | None) -> list[str]:
                         has_verify_api_6432 = True
                     else:
                         errors.append(
-                            f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol ingress rule #{idx} "
+                            f"postgres-ha.yaml NetworkPolicy/{netpol_name} ingress rule #{idx} "
                             "must restrict TCP 6432 exclusively to podSelector app: arkhe-verify-api"
                         )
                 if ("TCP", 9127) in ports and not _is_namespace_peer(peer, "monitoring"):
                     errors.append(
-                        f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol ingress rule #{idx} "
+                        f"postgres-ha.yaml NetworkPolicy/{netpol_name} ingress rule #{idx} "
                         "must restrict TCP 9127 exclusively to namespaceSelector monitoring"
                     )
 
     if not has_verify_api_6432:
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must allow ingress "
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must allow ingress "
             "TCP 6432 from podSelector app: arkhe-verify-api"
         )
 
@@ -431,33 +436,33 @@ def _validate_postgres_pooler_netpol(netpol: dict | None) -> list[str]:
     egress_rules = spec.get("egress")
     if not isinstance(egress_rules, list) or not egress_rules:
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must declare non-empty spec.egress"
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must declare non-empty spec.egress"
         )
     else:
         for idx, rule in enumerate(egress_rules):
             if not isinstance(rule, dict):
                 errors.append(
-                    f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol egress rule #{idx} must be a mapping"
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} must be a mapping"
                 )
                 continue
             ports = _extract_netpol_ports(rule)
             if not ports or not ports.issubset(POOLER_EGRESS_ALLOWED_PORTS):
                 errors.append(
-                    f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol egress rule #{idx} "
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
                     f"has forbidden or empty ports: {sorted(ports)}"
                 )
                 continue
             to_peers = rule.get("to")
             if not isinstance(to_peers, list) or not to_peers:
                 errors.append(
-                    f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol egress rule #{idx} "
+                    f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
                     "must declare a non-empty 'to' block"
                 )
                 continue
             for peer_idx, peer in enumerate(to_peers):
                 if not isinstance(peer, dict) or not peer:
                     errors.append(
-                        f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol egress rule #{idx} "
+                        f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
                         f"peer #{peer_idx} must be a non-empty selector"
                     )
                     continue
@@ -466,7 +471,7 @@ def _validate_postgres_pooler_netpol(netpol: dict | None) -> list[str]:
                         has_cluster_5432_egress = True
                     else:
                         errors.append(
-                            f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol egress rule #{idx} "
+                            f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
                             "must restrict TCP 5432 exclusively to podSelector cnpg.io/cluster: arkhe-postgres"
                         )
                 rule_dns_ports = ports & DNS_REQUIRED_PORTS
@@ -475,18 +480,18 @@ def _validate_postgres_pooler_netpol(netpol: dict | None) -> list[str]:
                         dns_ports_seen.update(rule_dns_ports)
                     else:
                         errors.append(
-                            f"postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol egress rule #{idx} "
+                            f"postgres-ha.yaml NetworkPolicy/{netpol_name} egress rule #{idx} "
                             "must restrict DNS 53 exclusively to kube-system/kube-dns"
                         )
 
     if not has_cluster_5432_egress:
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must allow egress "
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must allow egress "
             "TCP 5432 to podSelector cnpg.io/cluster: arkhe-postgres"
         )
     if not DNS_REQUIRED_PORTS.issubset(dns_ports_seen):
         errors.append(
-            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-pooler-netpol must allow DNS "
+            f"postgres-ha.yaml NetworkPolicy/{netpol_name} must allow DNS "
             "UDP/TCP 53 egress to kube-system (k8s-app: kube-dns)"
         )
 
@@ -521,7 +526,8 @@ def _validate_postgres_cluster_netpol(netpol: dict | None) -> list[str]:
             "policyTypes Ingress and Egress"
         )
 
-    has_pooler_5432 = False
+    has_pooler_rw_5432 = False
+    has_pooler_ro_5432 = False
     has_intra_5432 = False
     has_cnpg_operator_8000 = False
     has_monitoring_9187 = False
@@ -571,7 +577,11 @@ def _validate_postgres_cluster_netpol(netpol: dict | None) -> list[str]:
                     continue
                 if ("TCP", 5432) in ports:
                     if _is_same_ns_pod_peer(peer, "cnpg.io/poolerName", "arkhe-postgres-pooler-rw"):
-                        has_pooler_5432 = True
+                        has_pooler_rw_5432 = True
+                    elif _is_same_ns_pod_peer(
+                        peer, "cnpg.io/poolerName", "arkhe-postgres-pooler-ro"
+                    ):
+                        has_pooler_ro_5432 = True
                     elif _is_same_ns_pod_peer(peer, "cnpg.io/cluster", "arkhe-postgres"):
                         has_intra_5432 = True
                     else:
@@ -596,10 +606,15 @@ def _validate_postgres_cluster_netpol(netpol: dict | None) -> list[str]:
                             "must restrict TCP 9187 exclusively to namespaceSelector monitoring"
                         )
 
-    if not has_pooler_5432:
+    if not has_pooler_rw_5432:
         errors.append(
             "postgres-ha.yaml NetworkPolicy/arkhe-postgres-cluster-netpol must allow TCP 5432 "
             "ingress from cnpg.io/poolerName: arkhe-postgres-pooler-rw"
+        )
+    if not has_pooler_ro_5432:
+        errors.append(
+            "postgres-ha.yaml NetworkPolicy/arkhe-postgres-cluster-netpol must allow TCP 5432 "
+            "ingress from cnpg.io/poolerName: arkhe-postgres-pooler-ro"
         )
     if not has_intra_5432:
         errors.append(
@@ -726,7 +741,7 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
         return errors
 
     cluster: dict | None = None
-    pooler: dict | None = None
+    poolers_by_type: dict[str, dict] = {}
     netpols_by_name: dict[str, dict] = {}
     for doc in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8")):
         if not isinstance(doc, dict):
@@ -735,7 +750,10 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
         if kind == "Cluster":
             cluster = doc
         elif kind == "Pooler":
-            pooler = doc
+            p_type = str((doc.get("spec") or {}).get("type", "")).strip()
+            if p_type in poolers_by_type:
+                errors.append(f"postgres-ha.yaml duplicate Pooler type={p_type!r}")
+            poolers_by_type[p_type] = doc
         elif kind == "NetworkPolicy":
             np_name = (doc.get("metadata") or {}).get("name")
             if isinstance(np_name, str) and np_name:
@@ -783,21 +801,33 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
                         f"{dest!r} (got: {data_encryption!r})"
                     )
 
-    if not isinstance(pooler, dict):
-        errors.append("postgres-ha.yaml missing Pooler document")
-    else:
+    for pooler_type, expected_pooler_name in (
+        ("rw", "arkhe-postgres-pooler-rw"),
+        ("ro", "arkhe-postgres-pooler-ro"),
+    ):
+        pooler = poolers_by_type.get(pooler_type)
+        if not isinstance(pooler, dict):
+            errors.append(
+                f"postgres-ha.yaml missing Pooler document with spec.type={pooler_type!r} ({expected_pooler_name})"
+            )
+            continue
+        actual_name = (pooler.get("metadata") or {}).get("name")
+        if actual_name != expected_pooler_name:
+            errors.append(
+                f"postgres-ha.yaml Pooler (type={pooler_type}) must have metadata.name == {expected_pooler_name!r} (got: {actual_name!r})"
+            )
         pooler_spec = pooler.get("spec", {})
         pgb_params = pooler_spec.get("pgbouncer", {}).get("parameters", {})
         if str(pgb_params.get("reserve_pool_size", "")).strip() != "5":
             errors.append(
-                'postgres-ha.yaml Pooler.spec.pgbouncer.parameters.reserve_pool_size must be "5"'
+                f'postgres-ha.yaml Pooler ({expected_pooler_name}) spec.pgbouncer.parameters.reserve_pool_size must be "5"'
             )
         constraints = (
             pooler_spec.get("template", {}).get("spec", {}).get("topologySpreadConstraints")
         )
         if not isinstance(constraints, list) or not constraints:
             errors.append(
-                "postgres-ha.yaml Pooler.spec.template.spec.topologySpreadConstraints must be configured"
+                f"postgres-ha.yaml Pooler ({expected_pooler_name}) spec.template.spec.topologySpreadConstraints must be configured"
             )
         else:
             has_zone_spread = any(
@@ -806,14 +836,14 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
                 and c.get("whenUnsatisfiable") == "DoNotSchedule"
                 and c.get("maxSkew") == 1
                 and c.get("labelSelector", {}).get("matchLabels", {}).get("cnpg.io/poolerName")
-                == "arkhe-postgres-pooler-rw"
+                == expected_pooler_name
                 for c in constraints
             )
             if not has_zone_spread:
                 errors.append(
-                    "postgres-ha.yaml Pooler topologySpreadConstraints must spread by "
+                    f"postgres-ha.yaml Pooler ({expected_pooler_name}) topologySpreadConstraints must spread by "
                     "topology.kubernetes.io/zone with maxSkew: 1, whenUnsatisfiable: DoNotSchedule, "
-                    "and labelSelector.matchLabels['cnpg.io/poolerName'] == 'arkhe-postgres-pooler-rw'"
+                    f"and labelSelector.matchLabels['cnpg.io/poolerName'] == '{expected_pooler_name}'"
                 )
 
         pooler_pod_spec = pooler_spec.get("template", {}).get("spec", {})
@@ -823,7 +853,7 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
         pooler_containers = pooler_pod_spec.get("containers", [])
         if not isinstance(pooler_containers, list) or not pooler_containers:
             errors.append(
-                "postgres-ha.yaml Pooler.spec.template.spec.containers must declare pgbouncer with seccompProfile"
+                f"postgres-ha.yaml Pooler ({expected_pooler_name}) spec.template.spec.containers must declare pgbouncer with seccompProfile"
             )
         else:
             for container in pooler_containers:
@@ -836,12 +866,23 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
                 effective_seccomp = c_seccomp_type or pod_seccomp_type
                 if effective_seccomp != "RuntimeDefault":
                     errors.append(
-                        f"postgres-ha.yaml Pooler container {c_name!r} must enforce "
+                        f"postgres-ha.yaml Pooler ({expected_pooler_name}) container {c_name!r} must enforce "
                         f"seccompProfile.type == 'RuntimeDefault' (got: {effective_seccomp!r})"
                     )
 
     errors.extend(
-        _validate_postgres_pooler_netpol(netpols_by_name.get("arkhe-postgres-pooler-netpol"))
+        _validate_postgres_pooler_netpol(
+            netpols_by_name.get("arkhe-postgres-pooler-netpol"),
+            netpol_name="arkhe-postgres-pooler-netpol",
+            pooler_name="arkhe-postgres-pooler-rw",
+        )
+    )
+    errors.extend(
+        _validate_postgres_pooler_netpol(
+            netpols_by_name.get("arkhe-postgres-pooler-ro-netpol"),
+            netpol_name="arkhe-postgres-pooler-ro-netpol",
+            pooler_name="arkhe-postgres-pooler-ro",
+        )
     )
     errors.extend(
         _validate_postgres_cluster_netpol(netpols_by_name.get("arkhe-postgres-cluster-netpol"))
@@ -1739,6 +1780,7 @@ def main() -> int:
         "name: arkhe-verify-api-netpol",
         "app: arkhe-verify-api",
         "cnpg.io/poolerName: arkhe-postgres-pooler-rw",
+        "cnpg.io/poolerName: arkhe-postgres-pooler-ro",
         "port: 6432",
         "port: 4222",
         "app: arkhe-nats",
@@ -1808,6 +1850,9 @@ def main() -> int:
         "method: barmanObjectStore",
         "kind: Pooler",
         "name: arkhe-postgres-pooler-rw",
+        "name: arkhe-postgres-pooler-ro",
+        "type: rw",
+        "type: ro",
         "poolMode: transaction",
         'max_client_conn: "1000"',
         'default_pool_size: "25"',
@@ -1816,10 +1861,12 @@ def main() -> int:
         "topologySpreadConstraints:",
         "whenUnsatisfiable: DoNotSchedule",
         "cnpg.io/poolerName: arkhe-postgres-pooler-rw",
+        "cnpg.io/poolerName: arkhe-postgres-pooler-ro",
         "seccompProfile:",
         "type: RuntimeDefault",
         "kind: NetworkPolicy",
         "name: arkhe-postgres-pooler-netpol",
+        "name: arkhe-postgres-pooler-ro-netpol",
         "name: arkhe-postgres-cluster-netpol",
     ]:
         if token not in pg_ha:
