@@ -46,10 +46,23 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   `test_verify_linux_packages_rejects_symlinks_traversal_extra_and_secret_files`,
   `test_verify_linux_packages_requires_strict_parity_between_sums_txt_and_json` e
   `test_verify_linux_packages_fails_closed_when_dpkg_deb_unavailable` falham imediatamente.
+- Se `loads_strict_json` em `scripts/release_governance_contract.py` perder o `parse_float` finito
+  `O(1)` (`1e309`/`-1e309`) ou a validação iterativa pós-decode `O(N)` contra surrogates UTF-8
+  (`\ud800`/`\udfff`), `test_loads_strict_json_rejects_float_overflow_and_decoded_surrogates` falha
+  imediatamente.
+- Se `_matches_json_type` perder `math.isfinite()` para valores `number` em
+  `validate_gate0_payload_v2()`, `test_validate_gate0_payload_v2_rejects_non_finite_numbers` falha
+  imediatamente.
+- Se `scripts/release_governance_contract.py` mantiver chamadas `json.loads(...)` nuas fora de
+  `loads_strict_json` (incluindo os 6 loaders de schema) ou passar a importar
+  `verify_federation_contract`,
+  `test_release_governance_contract_ast_guard_no_raw_json_loads_and_no_federation_dep` falha
+  imediatamente.
 """
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import copy
 import importlib.util
@@ -75,11 +88,14 @@ from release_governance_contract import (  # noqa: E402
     ERR_RELEASE_MANIFEST_SHA256_INVALID,
     ERR_RELEASE_MANIFEST_SHA256_MISMATCH,
     ERR_RELEASE_MANIFEST_SHA256_VALIDATION_DISABLED,
+    GATE0_V2_SCHEMA_REL,
     LINUX_PACKAGING_BUILD_REL,
     RELEASE_MANIFEST_REL,
     REQUIRED_RELEASE_INTERFACE_FAMILIES,
     UNIFIED_RELEASE_PACKAGING_SCRIPT_REL,
+    load_gate0_v2_schema,
     loads_strict_json,
+    validate_gate0_payload_v2,
     validate_release_manifest_contract,
     verify_release_manifest_checksums,
 )
@@ -614,6 +630,165 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             msg="`scripts/unified_release_packaging.py` não deve duplicar `_loads_strict_json`.",
         )
         self.assertIs(unified.loads_strict_json, loads_strict_json)
+
+    def test_loads_strict_json_rejects_float_overflow_and_decoded_surrogates(self) -> None:
+        """Fail-first: `loads_strict_json` rejeita `1e309`/`-1e309` (O(1)) e surrogates `\\ud800`/`\\udfff` (iterativo O(N))."""
+        for literal in ("1e309", "-1e309", "1e1000"):
+            with self.subTest(overflow_literal=literal):
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    loads_strict_json(f'{{"value": {literal}}}')
+
+        for label, payload in (
+            ("dict_value_high", '{"msg": "\\ud800"}'),
+            ("dict_value_low", '{"msg": "\\udfff"}'),
+            ("nested_list", '{"items": [{"nested": ["ok", "\\udc00"]}]}'),
+            ("dict_key", '{"\\ud800": 1}'),
+            ("root_string", '"\\ud800"'),
+        ):
+            with self.subTest(surrogate_case=label):
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    loads_strict_json(payload)
+
+        # Par substituto válido (`\ud83d\ude00` -> 😀) e floats finitos permanecem aceitos.
+        self.assertEqual(
+            loads_strict_json('{"emoji": "\\ud83d\\ude00", "score": 0.25}'),
+            {"emoji": "\U0001f600", "score": 0.25},
+        )
+
+        # Validação iterativa O(N) em payload profundamente aninhado sem RecursionError.
+        depth = 400
+        nested_payload = "[" * depth + '"\\ud800"' + "]" * depth
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+            loads_strict_json(nested_payload)
+
+        # Loader de schema migrado deve herdar o mesmo bloqueio fail-closed.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            schema_file = tmp_root / GATE0_V2_SCHEMA_REL
+            schema_file.parent.mkdir(parents=True, exist_ok=True)
+            schema_file.write_text('{"type": "object", "x": 1e309}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                load_gate0_v2_schema(tmp_root)
+
+    def test_validate_gate0_payload_v2_rejects_non_finite_numbers(self) -> None:
+        """Fail-first: `validate_gate0_payload_v2()` rejeita `NaN`, `Inf` e `-Inf` em campos `number`."""
+        number_schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["metric"],
+            "properties": {
+                "metric": {"type": "number"},
+            },
+        }
+
+        for label, bad_value in (
+            ("nan", float("nan")),
+            ("pos_inf", float("inf")),
+            ("neg_inf", float("-inf")),
+            ("bool_true", True),
+        ):
+            with self.subTest(non_finite_value=label):
+                errors = validate_gate0_payload_v2({"metric": bad_value}, schema=number_schema)
+                self.assertTrue(
+                    errors,
+                    msg=f"Valor não finito/inválido {label!r} deveria falhar em validate_gate0_payload_v2().",
+                )
+
+        for label, valid_value in (
+            ("finite_float", 3.14),
+            ("zero_float", 0.0),
+            ("int_value", 42),
+            ("large_int", 10**400),
+        ):
+            with self.subTest(valid_value=label):
+                errors = validate_gate0_payload_v2({"metric": valid_value}, schema=number_schema)
+                self.assertEqual(
+                    errors,
+                    [],
+                    msg=f"Valor finito válido {label!r} não deveria falhar: {errors}",
+                )
+
+    def test_release_governance_contract_ast_guard_no_raw_json_loads_and_no_federation_dep(
+        self,
+    ) -> None:
+        """Guarda AST: zero `json.loads` nu fora de `loads_strict_json` e zero import de `verify_federation_contract`."""
+        contract_path = ROOT / RELEASE_GOVERNANCE_CONTRACT_REL
+        tree = ast.parse(contract_path.read_text(encoding="utf-8"), filename=str(contract_path))
+
+        strict_calls = 0
+        raw_violations: list[str] = []
+        forbidden_imports: list[str] = []
+
+        class ContractAstVisitor(ast.NodeVisitor):
+            def __init__(self) -> None:
+                self.func_stack: list[str] = []
+
+            def visit_Import(self, node: ast.Import) -> None:
+                for alias in node.names:
+                    if alias.name == "verify_federation_contract" or alias.name.endswith(
+                        ".verify_federation_contract"
+                    ):
+                        forbidden_imports.append(f"linha {node.lineno}: import {alias.name}")
+                self.generic_visit(node)
+
+            def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+                module = node.module or ""
+                if module == "verify_federation_contract" or module.endswith(
+                    ".verify_federation_contract"
+                ):
+                    forbidden_imports.append(f"linha {node.lineno}: from {module} import ...")
+                self.generic_visit(node)
+
+            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                self.func_stack.append(node.name)
+                self.generic_visit(node)
+                self.func_stack.pop()
+
+            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                self.func_stack.append(node.name)
+                self.generic_visit(node)
+                self.func_stack.pop()
+
+            def visit_Call(self, node: ast.Call) -> None:
+                nonlocal strict_calls
+                is_json_loads = (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "loads"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "json"
+                ) or (isinstance(node.func, ast.Name) and node.func.id == "loads")
+
+                if is_json_loads:
+                    enclosing = self.func_stack[-1] if self.func_stack else "<module>"
+                    kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+                    if (
+                        enclosing == "loads_strict_json"
+                        and {"object_pairs_hook", "parse_constant", "parse_float"} <= kw_names
+                    ):
+                        strict_calls += 1
+                    else:
+                        raw_violations.append(
+                            f"linha {node.lineno} em {enclosing} (keywords={sorted(kw_names)})"
+                        )
+                self.generic_visit(node)
+
+        ContractAstVisitor().visit(tree)
+        self.assertEqual(
+            forbidden_imports,
+            [],
+            f"`scripts/release_governance_contract.py` não deve depender de `verify_federation_contract`: {forbidden_imports}",
+        )
+        self.assertEqual(
+            raw_violations,
+            [],
+            f"Chamadas `json.loads()` nuas detectadas em `{RELEASE_GOVERNANCE_CONTRACT_REL}`: {raw_violations}",
+        )
+        self.assertEqual(
+            strict_calls,
+            1,
+            "Esperada exatamente 1 chamada estrita `json.loads(..., object_pairs_hook=..., parse_constant=..., parse_float=...)` "
+            "dentro de `loads_strict_json`.",
+        )
 
     def test_verify_linux_packages_fails_closed_on_strict_json_inventory_secrets_symlinks_and_missing_dpkg(
         self,

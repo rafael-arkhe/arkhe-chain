@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::Instrument;
 
 /// Requisição enviada a cada testemunha independente para coassinatura.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,7 +308,7 @@ impl WitnessQuorumCollector {
         let mut set = tokio::task::JoinSet::new();
         for signer in &self.signers {
             let signer = Arc::clone(signer);
-            set.spawn(async move { signer.health_check().await });
+            set.spawn(async move { signer.health_check().await }.in_current_span());
         }
         let mut healthy = 0usize;
         while let Some(res) = set.join_next().await {

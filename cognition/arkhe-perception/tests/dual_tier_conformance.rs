@@ -918,48 +918,70 @@ while True:
 #[test]
 fn compute_file_sha256_hex_rejeita_symlink_e_diretorio_fail_closed() {
     use arkhe_perception::{
-        compute_file_sha256_hex, sha256_hex, VisionBackendError, SHA256_STREAM_CHUNK_BYTES,
+        compute_file_sha256_hex, sha256_hex, VisionBackendError, MAX_TENSORRT_ENGINE_BYTES,
+        SHA256_STREAM_CHUNK_BYTES,
     };
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    static NOFOLLOW_SHA_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let unique_id = NOFOLLOW_SHA_COUNTER.fetch_add(1, Ordering::Relaxed);
+    static SHA_HARDEN_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique_id = SHA_HARDEN_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     let test_dir = std::env::temp_dir().join(format!(
-        "arkhe-perception-sha256-nofollow-{}-{unique_id}",
+        "arkhe-perception-sha256-hardening-{}-{unique_id}",
         std::process::id()
     ));
+    let _ = std::fs::remove_dir_all(&test_dir);
     std::fs::create_dir_all(&test_dir).expect("criar diretório temporário");
 
-    // Arquivo regular multi-bloco (> 64 KiB) valida streaming O(1) espaço.
-    let regular_file = test_dir.join("valid_multichunk.engine");
-    let payload: Vec<u8> = (0..(SHA256_STREAM_CHUNK_BYTES + 1_234))
-        .map(|i| (i % 251) as u8)
-        .collect();
+    // 1. Caminho nominal multi-bloco (> SHA256_STREAM_CHUNK_BYTES = 64 KiB): digest deve casar exatamente com sha256_hex.
+    assert_eq!(SHA256_STREAM_CHUNK_BYTES, 64 * 1024);
+    let regular_file = test_dir.join("valid_multi_chunk.engine");
+    let mut payload = Vec::with_capacity(SHA256_STREAM_CHUNK_BYTES * 2 + 137);
+    for idx in 0..(SHA256_STREAM_CHUNK_BYTES * 2 + 137) {
+        payload.push((idx % 251) as u8);
+    }
     std::fs::write(&regular_file, &payload).expect("gravar arquivo regular multi-bloco");
-    let streamed = compute_file_sha256_hex(&regular_file)
-        .expect("arquivo regular deve calcular SHA-256 em streaming");
-    assert_eq!(streamed, sha256_hex(&payload));
+    let expected = sha256_hex(&payload);
+    let actual = compute_file_sha256_hex(&regular_file)
+        .expect("arquivo regular válido deve calcular SHA-256");
+    assert_eq!(actual, expected);
 
-    // Diretório deve ser rejeitado fail-closed pela checagem file_type().is_file() no descritor aberto.
-    let dir_err = compute_file_sha256_hex(&test_dir)
+    // 2. Diretório deve ser rejeitado fail-closed (`!metadata.is_file()`).
+    let sub_dir = test_dir.join("dir_engine");
+    std::fs::create_dir_all(&sub_dir).expect("criar subdiretório");
+    let dir_err = compute_file_sha256_hex(&sub_dir)
         .expect_err("diretório deve ser rejeitado fail-closed em compute_file_sha256_hex");
     assert!(
         matches!(dir_err, VisionBackendError::HardwareUnavailable(ref msg) if msg.contains("FAIL_CLOSED")),
         "esperado HardwareUnavailable com FAIL_CLOSED para diretório, obtido: {dir_err:?}"
     );
 
-    // Symlink deve ser rejeitado fail-closed via O_NOFOLLOW em Unix.
+    // 3. Symlink apontando para arquivo regular válido deve ser rejeitado fail-closed (`O_NOFOLLOW`).
     #[cfg(unix)]
     {
-        let symlink_path = test_dir.join("linked.engine");
+        let symlink_path = test_dir.join("symlink_to_valid.engine");
         std::os::unix::fs::symlink(&regular_file, &symlink_path).expect("criar symlink de teste");
         let sym_err = compute_file_sha256_hex(&symlink_path)
-            .expect_err("symlink deve ser rejeitado fail-closed em compute_file_sha256_hex");
+            .expect_err("symlink deve ser rejeitado fail-closed por O_NOFOLLOW");
         assert!(
             matches!(sym_err, VisionBackendError::HardwareUnavailable(ref msg) if msg.contains("FAIL_CLOSED")),
             "esperado HardwareUnavailable com FAIL_CLOSED para symlink, obtido: {sym_err:?}"
         );
     }
+
+    // 4. Arquivo acima de MAX_TENSORRT_ENGINE_BYTES deve ser rejeitado fail-closed (usando arquivo esparso).
+    let oversized_path = test_dir.join("oversized_sparse.engine");
+    let oversized_file =
+        std::fs::File::create(&oversized_path).expect("criar arquivo esparso acima do teto");
+    oversized_file
+        .set_len(MAX_TENSORRT_ENGINE_BYTES + 1)
+        .expect("ajustar tamanho lógico acima de MAX_TENSORRT_ENGINE_BYTES");
+    drop(oversized_file);
+    let oversized_err = compute_file_sha256_hex(&oversized_path)
+        .expect_err("arquivo acima de MAX_TENSORRT_ENGINE_BYTES deve falhar fechado");
+    assert!(
+        matches!(oversized_err, VisionBackendError::HardwareUnavailable(ref msg) if msg.contains("FAIL_CLOSED")),
+        "esperado HardwareUnavailable com FAIL_CLOSED para arquivo acima do teto, obtido: {oversized_err:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&test_dir);
 }
@@ -1002,7 +1024,6 @@ fn onnx_backend_rejeita_symlink_fail_closed() {
             "esperado erro FAIL_CLOSED para symlink ONNX, obtido: {sym_err}"
         );
     }
-
     let _ = std::fs::remove_dir_all(&test_dir);
 }
 
