@@ -1715,7 +1715,7 @@ async fn test_containment_gate_discriminates_ietf_204_205_and_optical_lane_profi
         .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
         .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
 
-    let verifier_bin = compile_and_locate_external_verifier();
+    let verifier_bin = external_verifier_bin();
 
     let cases = [
         (
@@ -1762,7 +1762,7 @@ async fn test_containment_gate_discriminates_ietf_204_205_and_optical_lane_profi
 
         let bundle_json = serde_json::to_string(&bundle).expect("serializar bundle H5");
         let (ok, verdict) = invoke_photonic_h5_verifier(
-            &verifier_bin,
+            verifier_bin,
             &bundle_json,
             &["--trusted-pubkey-hex", &bundle.public_key_hex],
         );
@@ -1781,7 +1781,6 @@ fn workspace_root() -> PathBuf {
         .expect("deve resolver raiz do workspace Cargo")
 }
 
-#[allow(dead_code)]
 fn external_verifier_bin() -> &'static Path {
     static EXTERNAL_VERIFIER_BIN: OnceLock<PathBuf> = OnceLock::new();
     EXTERNAL_VERIFIER_BIN
@@ -1837,57 +1836,6 @@ fn external_verifier_bin() -> &'static Path {
             panic!("cargo build não retornou o caminho do executável photonic-h5-verifier");
         })
         .as_path()
-}
-
-fn compile_and_locate_external_verifier() -> PathBuf {
-    let root = workspace_root();
-    let manifest_path = root.join("verification/crates/photonic-h5-verifier/Cargo.toml");
-    assert!(
-        manifest_path.is_file(),
-        "manifesto do verificador externo ausente em {}",
-        manifest_path.display()
-    );
-
-    let output = Command::new(env!("CARGO"))
-        .current_dir(&root)
-        .args([
-            "build",
-            "-p",
-            "photonic-h5-verifier",
-            "--locked",
-            "--message-format=json",
-        ])
-        .output()
-        .expect("falha ao invocar cargo build -p photonic-h5-verifier");
-    assert!(
-        output.status.success(),
-        "falha ao compilar o binário independente photonic-h5-verifier: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let stdout = String::from_utf8(output.stdout).expect("saída JSON do cargo deve ser UTF-8");
-    for line in stdout.lines() {
-        if let Ok(msg) = serde_json::from_str::<Value>(line) {
-            if msg.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
-                && msg
-                    .get("target")
-                    .and_then(|t| t.get("name"))
-                    .and_then(Value::as_str)
-                    == Some("photonic-h5-verifier")
-            {
-                if let Some(exe) = msg.get("executable").and_then(Value::as_str) {
-                    let bin_path = PathBuf::from(exe);
-                    assert!(
-                        bin_path.is_file(),
-                        "binário compilado photonic-h5-verifier não encontrado em {}",
-                        bin_path.display()
-                    );
-                    return bin_path;
-                }
-            }
-        }
-    }
-    panic!("cargo build não retornou o caminho do executável photonic-h5-verifier");
 }
 
 fn invoke_photonic_h5_verifier(
@@ -2275,10 +2223,10 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         .expect("exportação do pacote H5 com assinador configurado deve ter sucesso");
     let bundle_json = serde_json::to_string_pretty(&bundle).expect("serializar PhotonicH5BundleV1");
 
-    let verifier_bin = compile_and_locate_external_verifier();
+    let verifier_bin = external_verifier_bin();
     let trusted_pubkey_hex = bundle.public_key_hex.clone();
     let run_verifier_with_args = |payload: &str, extra_args: &[&str]| -> (bool, Value) {
-        invoke_photonic_h5_verifier(&verifier_bin, payload, extra_args)
+        invoke_photonic_h5_verifier(verifier_bin, payload, extra_args)
     };
     let run_verifier = |payload: &str| -> (bool, Value) {
         run_verifier_with_args(payload, &["--trusted-pubkey-hex", &trusted_pubkey_hex])
@@ -3069,77 +3017,8 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
         "TCB do photonic-h5-verifier não pode depender de arkhe-core, arkhe-kernel ou PhotonicFinalitySink"
     );
 
-    // 2. Compila o binário independente `photonic-h5-verifier` e resolve o executável.
-    let build_out = Command::new(env!("CARGO"))
-        .current_dir(&workspace_root)
-        .args([
-            "build",
-            "-p",
-            "photonic-h5-verifier",
-            "--message-format=json",
-        ])
-        .output()
-        .expect("compilar binário photonic-h5-verifier");
-    assert!(
-        build_out.status.success(),
-        "falha ao compilar photonic-h5-verifier:\n{}",
-        String::from_utf8_lossy(&build_out.stderr)
-    );
-    let verifier_bin = String::from_utf8_lossy(&build_out.stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find_map(|msg| {
-            let is_target = msg
-                .get("target")
-                .and_then(|t| t.get("name"))
-                .and_then(|n| n.as_str())
-                == Some("photonic-h5-verifier");
-            if is_target {
-                msg.get("executable")
-                    .and_then(|e| e.as_str())
-                    .map(PathBuf::from)
-            } else {
-                None
-            }
-        })
-        .expect("executável photonic-h5-verifier não encontrado na saída JSON do cargo build");
-    assert!(
-        verifier_bin.is_file(),
-        "executável photonic-h5-verifier ausente em {}",
-        verifier_bin.display()
-    );
-
-    let invoke_rust_verifier = |payload: &str, extra_args: &[&str]| -> (bool, serde_json::Value) {
-        let mut cmd = Command::new(&verifier_bin);
-        cmd.args(["--bundle", "-"]);
-        for arg in extra_args {
-            cmd.arg(arg);
-        }
-        let mut child = cmd
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("invocar binário photonic-h5-verifier");
-        {
-            use std::io::Write as _;
-            let stdin = child.stdin.as_mut().expect("stdin do photonic-h5-verifier");
-            stdin
-                .write_all(payload.as_bytes())
-                .expect("escrever PhotonicH5BundleV1 no stdin");
-        }
-        let output = child
-            .wait_with_output()
-            .expect("aguardar saída do photonic-h5-verifier");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let verdict: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
-            panic!(
-                "saída JSON inválida do photonic-h5-verifier ({e}): stdout={stdout} stderr={}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-        });
-        (output.status.success(), verdict)
-    };
+    // 2. Compila uma única vez (OnceLock) o binário independente `photonic-h5-verifier`.
+    let verifier_bin = external_verifier_bin();
 
     // 3. Caminho nominal nos 3 perfis IETF canônicos emitidos pelo ContainmentGate.
     let signer = SigningKey::from_bytes(&[0x5Au8; 32]);
@@ -3198,8 +3077,11 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
         let bundle_json =
             serde_json::to_string(&bundle).expect("serializar PhotonicH5BundleV1 canônico");
 
-        let (ok, verdict) =
-            invoke_rust_verifier(&bundle_json, &["--trusted-pubkey-hex", &trusted_pubkey_hex]);
+        let (ok, verdict) = invoke_photonic_h5_verifier(
+            verifier_bin,
+            &bundle_json,
+            &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+        );
         assert!(
             ok && verdict["status"] == "PASS",
             "verificador Rust deveria retornar PASS para perfil {expected_profile}: {verdict}"
@@ -3229,7 +3111,8 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
         .as_u64()
         .expect("sampled_at_ns");
     stale_gnmi["gnmi_evidence"]["observed_at_now_ns"] = serde_json::json!(sampled_at + 150_000_000);
-    let (ok_stale, v_stale) = invoke_rust_verifier(
+    let (ok_stale, v_stale) = invoke_photonic_h5_verifier(
+        verifier_bin,
         &serde_json::to_string(&stale_gnmi).unwrap(),
         &["--trusted-pubkey-hex", &trusted_pubkey_hex],
     );
@@ -3241,7 +3124,8 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
     // 4b. gNMI cadence_ms > 100 ms deve falhar fechado.
     let mut slow_cadence = base_bundle.clone();
     slow_cadence["gnmi_evidence"]["cadence_ms"] = serde_json::json!(150);
-    let (ok_cadence, v_cadence) = invoke_rust_verifier(
+    let (ok_cadence, v_cadence) = invoke_photonic_h5_verifier(
+        verifier_bin,
         &serde_json::to_string(&slow_cadence).unwrap(),
         &["--trusted-pubkey-hex", &trusted_pubkey_hex],
     );
@@ -3256,7 +3140,8 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
         .as_u64()
         .expect("baseline_ber_e12");
     i12_violated["gnmi_evidence"]["pre_fec_ber_e12"] = serde_json::json!(baseline * 10);
-    let (ok_i12, v_i12) = invoke_rust_verifier(
+    let (ok_i12, v_i12) = invoke_photonic_h5_verifier(
+        verifier_bin,
         &serde_json::to_string(&i12_violated).unwrap(),
         &["--trusted-pubkey-hex", &trusted_pubkey_hex],
     );
@@ -3268,7 +3153,8 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
     // 4d. Adulteração de signature_hex deve falhar fechado.
     let mut bad_sig = base_bundle.clone();
     bad_sig["signature_hex"] = serde_json::json!("ff".repeat(64));
-    let (ok_sig, v_sig) = invoke_rust_verifier(
+    let (ok_sig, v_sig) = invoke_photonic_h5_verifier(
+        verifier_bin,
         &serde_json::to_string(&bad_sig).unwrap(),
         &["--trusted-pubkey-hex", &trusted_pubkey_hex],
     );
@@ -3283,7 +3169,8 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
             .verifying_key()
             .as_bytes(),
     );
-    let (ok_wrong_key, v_wrong_key) = invoke_rust_verifier(
+    let (ok_wrong_key, v_wrong_key) = invoke_photonic_h5_verifier(
+        verifier_bin,
         &serde_json::to_string(&base_bundle).unwrap(),
         &["--trusted-pubkey-hex", &wrong_pubkey_hex],
     );
@@ -3297,8 +3184,11 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
     );
 
     // 4f. Chave pública confiável ausente -> TRUSTED_PUBKEY_MISSING.
-    let (ok_no_key, v_no_key) =
-        invoke_rust_verifier(&serde_json::to_string(&base_bundle).unwrap(), &[]);
+    let (ok_no_key, v_no_key) = invoke_photonic_h5_verifier(
+        verifier_bin,
+        &serde_json::to_string(&base_bundle).unwrap(),
+        &[],
+    );
     assert!(
         !ok_no_key
             && v_no_key["status"] == "FAIL_CLOSED"
@@ -3311,7 +3201,8 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
     // 4g. Adulteração de io_fingerprint e campo desconhecido injetado devem falhar fechado.
     let mut bad_io = base_bundle.clone();
     bad_io["io_fingerprint"]["egress_digest_hex"] = serde_json::json!("aa".repeat(32));
-    let (ok_io, v_io) = invoke_rust_verifier(
+    let (ok_io, v_io) = invoke_photonic_h5_verifier(
+        verifier_bin,
         &serde_json::to_string(&bad_io).unwrap(),
         &["--trusted-pubkey-hex", &trusted_pubkey_hex],
     );
@@ -3325,7 +3216,8 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
         .as_object_mut()
         .unwrap()
         .insert("unexpected_field".to_string(), serde_json::json!(true));
-    let (ok_extra, v_extra) = invoke_rust_verifier(
+    let (ok_extra, v_extra) = invoke_photonic_h5_verifier(
+        verifier_bin,
         &serde_json::to_string(&extra_field).unwrap(),
         &["--trusted-pubkey-hex", &trusted_pubkey_hex],
     );
@@ -3468,7 +3360,8 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
     };
 
     // Sanidade: bundle nominal re-assinado passa integralmente no verificador Rust.
-    let (ok_resigned, v_resigned) = invoke_rust_verifier(
+    let (ok_resigned, v_resigned) = invoke_photonic_h5_verifier(
+        verifier_bin,
         &recompute_and_sign_bundle(base_bundle_struct.clone()),
         &["--trusted-pubkey-hex", &trusted_pubkey_hex],
     );
@@ -3483,7 +3376,8 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
         bad_wl_bundle.descriptor.ietf_profile = PhotonicIetfProfile::Ietf204WavelengthRetune;
         bad_wl_bundle.descriptor.act_type = OpticalActType::ReconfigureOpticalRoute;
         bad_wl_bundle.descriptor.wavelength_nm = bad_wavelength;
-        let (ok_wl, v_wl) = invoke_rust_verifier(
+        let (ok_wl, v_wl) = invoke_photonic_h5_verifier(
+            verifier_bin,
             &recompute_and_sign_bundle(bad_wl_bundle),
             &["--trusted-pubkey-hex", &trusted_pubkey_hex],
         );
@@ -3501,7 +3395,8 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
     let mut bad_ola_bundle = base_bundle_struct.clone();
     bad_ola_bundle.descriptor.ietf_profile = PhotonicIetfProfile::OpticalLaneActivation;
     bad_ola_bundle.descriptor.act_type = OpticalActType::ReconfigureOpticalRoute;
-    let (ok_ola, v_ola) = invoke_rust_verifier(
+    let (ok_ola, v_ola) = invoke_photonic_h5_verifier(
+        verifier_bin,
         &recompute_and_sign_bundle(bad_ola_bundle),
         &["--trusted-pubkey-hex", &trusted_pubkey_hex],
     );
@@ -3521,7 +3416,8 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
     for bad_issued_at in [freshness_ns - 1, observed_now_ns + GNMI_MAX_AGE_NS + 1] {
         let mut bad_rcpt_ts = base_bundle_struct.clone();
         bad_rcpt_ts.finality_receipt.issued_at_ns = bad_issued_at;
-        let (ok_ts, v_ts) = invoke_rust_verifier(
+        let (ok_ts, v_ts) = invoke_photonic_h5_verifier(
+            verifier_bin,
             &recompute_and_sign_bundle(bad_rcpt_ts),
             &["--trusted-pubkey-hex", &trusted_pubkey_hex],
         );
@@ -3543,7 +3439,8 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
     ] {
         let mut bad_tap_ts = base_bundle_struct.clone();
         bad_tap_ts.io_fingerprint.captured_at_ns = bad_captured_at;
-        let (ok_tap, v_tap) = invoke_rust_verifier(
+        let (ok_tap, v_tap) = invoke_photonic_h5_verifier(
+            verifier_bin,
             &recompute_and_sign_bundle(bad_tap_ts),
             &["--trusted-pubkey-hex", &trusted_pubkey_hex],
         );
@@ -4060,78 +3957,10 @@ fn build_signed_h5_bundle_for_differential_test(
 /// (ou remoção das regras no verificador) falha este teste imediatamente.
 #[tokio::test]
 async fn test_differential_parity_between_containment_gate_and_photonic_h5_verifier() {
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let build_out = Command::new(env!("CARGO"))
-        .current_dir(&workspace_root)
-        .args([
-            "build",
-            "--locked",
-            "-p",
-            "photonic-h5-verifier",
-            "--message-format=json",
-        ])
-        .output()
-        .expect("compilar binário photonic-h5-verifier");
-    assert!(
-        build_out.status.success(),
-        "falha ao compilar photonic-h5-verifier:\n{}",
-        String::from_utf8_lossy(&build_out.stderr)
-    );
-    let verifier_bin = String::from_utf8_lossy(&build_out.stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find_map(|msg| {
-            let is_target = msg
-                .get("target")
-                .and_then(|t| t.get("name"))
-                .and_then(|n| n.as_str())
-                == Some("photonic-h5-verifier");
-            if is_target {
-                msg.get("executable")
-                    .and_then(|e| e.as_str())
-                    .map(PathBuf::from)
-            } else {
-                None
-            }
-        })
-        .expect("executável photonic-h5-verifier não encontrado");
+    let verifier_bin = external_verifier_bin();
 
     let signer = SigningKey::from_bytes(&[0x5Au8; 32]);
     let trusted_pubkey_hex = hex::encode(signer.verifying_key().as_bytes());
-
-    let invoke_verifier = |bundle_json: &str, extra_args: &[&str]| -> (bool, serde_json::Value) {
-        let mut cmd = Command::new(&verifier_bin);
-        cmd.args(["--bundle", "-", "--trusted-pubkey-hex", &trusted_pubkey_hex]);
-        for arg in extra_args {
-            cmd.arg(arg);
-        }
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("invocar binário photonic-h5-verifier");
-        {
-            use std::io::Write as _;
-            child
-                .stdin
-                .as_mut()
-                .expect("stdin do photonic-h5-verifier")
-                .write_all(bundle_json.as_bytes())
-                .expect("escrever bundle no stdin");
-        }
-        let output = child
-            .wait_with_output()
-            .expect("aguardar saída do photonic-h5-verifier");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let verdict: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
-            panic!(
-                "saída JSON inválida do photonic-h5-verifier ({e}): stdout={stdout} stderr={}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-        });
-        (output.status.success(), verdict)
-    };
 
     let nominal_gnmi = |envelope: &PhotonicPolicyEnvelope| GnmiTelemetrySample {
         stream_id: "gnmi-stream-cpo-01".into(),
@@ -4202,7 +4031,11 @@ async fn test_differential_parity_between_containment_gate_and_photonic_h5_verif
         let bundle = gate
             .export_photonic_h5_bundle(&act, &envelope, &governed)
             .expect("export_photonic_h5_bundle");
-        let (ok, verdict) = invoke_verifier(&serde_json::to_string(&bundle).unwrap(), &[]);
+        let (ok, verdict) = invoke_photonic_h5_verifier(
+            verifier_bin,
+            &serde_json::to_string(&bundle).unwrap(),
+            &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+        );
         assert!(
             ok && verdict["status"] == "PASS",
             "paridade positiva violada em '{case_id}': ContainmentGate aceitou, mas photonic-h5-verifier retornou {verdict}"
@@ -4289,7 +4122,11 @@ async fn test_differential_parity_between_containment_gate_and_photonic_h5_verif
             envelope.now_ns,
             &signer,
         );
-        let (ok, verdict) = invoke_verifier(&serde_json::to_string(&bundle).unwrap(), &[]);
+        let (ok, verdict) = invoke_photonic_h5_verifier(
+            verifier_bin,
+            &serde_json::to_string(&bundle).unwrap(),
+            &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+        );
         assert!(
             !ok && verdict["status"] == "FAIL_CLOSED",
             "paridade diferencial violada em '{case_id}': ContainmentGate rejeitou com {:?}, mas photonic-h5-verifier retornou {verdict}",
@@ -4378,9 +4215,15 @@ async fn test_differential_parity_between_containment_gate_and_photonic_h5_verif
             envelope.now_ns,
             &signer,
         );
-        let (ok, verdict) = invoke_verifier(
+        let (ok, verdict) = invoke_photonic_h5_verifier(
+            verifier_bin,
             &serde_json::to_string(&bundle).unwrap(),
-            &["--max-freshness-window-ns", &max_window_str],
+            &[
+                "--trusted-pubkey-hex",
+                &trusted_pubkey_hex,
+                "--max-freshness-window-ns",
+                &max_window_str,
+            ],
         );
         assert!(
             !ok && verdict["status"] == "FAIL_CLOSED",
@@ -4428,7 +4271,11 @@ async fn test_differential_parity_between_containment_gate_and_photonic_h5_verif
             captured_at_ns,
             &signer,
         );
-        let (ok, verdict) = invoke_verifier(&serde_json::to_string(&bundle).unwrap(), &[]);
+        let (ok, verdict) = invoke_photonic_h5_verifier(
+            verifier_bin,
+            &serde_json::to_string(&bundle).unwrap(),
+            &["--trusted-pubkey-hex", &trusted_pubkey_hex],
+        );
         assert!(
             !ok && verdict["status"] == "FAIL_CLOSED",
             "coerência temporal '{case_id}' deveria falhar fechado no photonic-h5-verifier: {verdict}"

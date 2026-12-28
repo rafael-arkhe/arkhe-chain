@@ -23,6 +23,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const PHOTONIC_H5_BUNDLE_SCHEMA: &str = "arkhe-photonic-h5-bundle/v1";
 const PHOTONIC_H5_VERDICT_SCHEMA: &str = "arkhe-photonic-h5-verification-verdict/v1";
@@ -2046,23 +2047,60 @@ fn parse_cli_args(args: &[String]) -> Result<CliConfig, CliError> {
     })
 }
 
-fn write_atomic_file(path: &str, payload: &[u8]) -> Result<(), io::Error> {
-    let tmp_path = format!("{path}.tmp.{}", std::process::id());
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_tmp_path(path: &str, seq: u64) -> String {
+    format!("{path}.tmp.{}.{seq}", std::process::id())
+}
+
+fn sync_parent_dir(path: &str) -> Result<(), io::Error> {
+    #[cfg(unix)]
+    {
+        let parent = match std::path::Path::new(path).parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => std::path::Path::new("."),
+        };
+        let dir = fs::File::open(parent)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn write_atomic_file_with_tmp_path(
+    path: &str,
+    tmp_path: &str,
+    payload: &[u8],
+) -> Result<(), io::Error> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp_path)?;
     let write_result = (|| -> Result<(), io::Error> {
-        let mut file = fs::File::create(&tmp_path)?;
         file.write_all(payload)?;
         file.sync_all()?;
         Ok(())
     })();
     if let Err(err) = write_result {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(tmp_path);
         return Err(err);
     }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
+    drop(file);
+    if let Err(err) = fs::rename(tmp_path, path) {
+        let _ = fs::remove_file(tmp_path);
         return Err(err);
     }
+    sync_parent_dir(path)?;
     Ok(())
+}
+
+fn write_atomic_file(path: &str, payload: &[u8]) -> Result<(), io::Error> {
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = atomic_tmp_path(path, seq);
+    write_atomic_file_with_tmp_path(path, &tmp_path, payload)
 }
 
 fn emit_verdict(verdict: &Value, out_path: Option<&str>) -> Result<(), String> {
@@ -3238,6 +3276,24 @@ mod tests {
             leftover_tmps.is_empty(),
             "nenhum arquivo temporário .tmp.* pode restar após escritas concorrentes: {leftover_tmps:?}"
         );
+
+        // 3. Criação exclusiva (`create_new(true)`): se o caminho temporário exato já existir,
+        //    deve falhar com `AlreadyExists` sem sobrescrever nem remover o arquivo existente.
+        let collision_target = test_dir.join("collision-target.json");
+        let collision_target_str = collision_target.to_string_lossy().into_owned();
+        let collision_tmp = atomic_tmp_path(&collision_target_str, 999_999);
+        fs::write(&collision_tmp, b"preexisting-exclusive-sentinel")
+            .expect("criar arquivo temporário colidente");
+        let collision_err =
+            write_atomic_file_with_tmp_path(&collision_target_str, &collision_tmp, b"novo")
+                .expect_err("create_new(true) deve rejeitar arquivo temporário já existente");
+        assert_eq!(collision_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read_to_string(&collision_tmp)
+                .expect("arquivo pré-existente não pode ser removido em erro AlreadyExists"),
+            "preexisting-exclusive-sentinel"
+        );
+        assert!(!collision_target.exists());
 
         let _ = fs::remove_dir_all(&test_dir);
     }
