@@ -38,6 +38,44 @@ import {
   validateRecoveryPasswordPair,
 } from '../lib/client.ts';
 import { resolveHomeViewState } from '../lib/home-view-state.mjs';
+import { canAccessRoute, ROUTE_ACCESS } from '../lib/types.ts';
+import {
+  advanceRpcIdempotencyStep,
+  buildConformanceReport,
+  buildXcfReviewSummaryJson,
+  detectDependencyCycles,
+  evaluateTemporaryCleanup,
+  filterUsfLabs,
+  filterXcfFindings,
+  reconcileQuarantineRecord,
+  simulateAtomicPublish,
+  simulateExecutionEscape,
+  simulateRpcCrashUnknown,
+  simulateRpcValidation,
+  simulateTrustAction,
+  USF_CONFINEMENT_DIMENSIONS,
+  USF_CONFORMANCE_PROFILES,
+  USF_FHS_MATRIX,
+  USF_FREEZE_GATE_STATUS,
+  USF_FS_TESTS,
+  USF_INITIAL_LEASES,
+  USF_INITIAL_QUARANTINE,
+  USF_INITIAL_SYSCALL_TRACE,
+  USF_LABS,
+  USF_LOGICAL_HIERARCHY,
+  USF_NEG_VECTORS,
+  USF_NO_SECURITY_AUTHORITY_LABEL,
+  USF_POLICY_ENGINE_ID,
+  USF_PRINCIPALS,
+  USF_RPC_CRITERIA,
+  USF_RPC_ERROR_CODES,
+  USF_RPC_IDEM_STEPS,
+  USF_TRUST_CRITERIA,
+  USF_TRUST_DOMAINS,
+  USF_VIEWS,
+  USF_XCF_FINDINGS,
+  validateInterfaceContractI5,
+} from '../lib/usf-studio.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -5671,6 +5709,145 @@ test('Shell status-banner não afirma Rekor não configurado em loading ou error
     shellSrc.includes('{bannerState.rekorText}'),
     'components/shell.tsx deve renderizar {bannerState.rekorText} derivado do contrato fechado',
   );
+});
+
+test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos canônicos e contratos fail-closed', () => {
+  assert.ok('/usf' in ROUTE_ACCESS, 'ROUTE_ACCESS deve declarar a rota /usf');
+  assert.equal(canAccessRoute('/usf', 'owner'), true, 'owner deve acessar /usf');
+  assert.equal(canAccessRoute('/usf', 'author'), false, 'author não deve acessar /usf');
+  assert.equal(canAccessRoute('/usf', 'reviewer'), false, 'reviewer não deve acessar /usf');
+
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.ok(shellSrc.includes("'/usf'"), 'Shell deve incluir o link /usf');
+  assert.ok(shellSrc.includes('USF P7 Studio'), 'Shell deve exibir o label USF P7 Studio na seção Evolução');
+
+  // Cardinalidade dos catálogos canônicos
+  assert.equal(USF_VIEWS.length, 9, 'USF P7 deve declarar exatamente 9 visões');
+  assert.equal(USF_LABS.length, 25, 'Catálogo canônico deve conter 25 laboratórios (famílias A–F)');
+  assert.equal(USF_CONFINEMENT_DIMENSIONS.length, 13, 'Perfil de confinamento deve declarar 13 dimensões');
+  assert.equal(USF_LOGICAL_HIERARCHY.length, 6, 'Hierarquia /usf/ deve declarar 6 raízes lógicas');
+  assert.equal(USF_FHS_MATRIX.length, 15, 'Matriz FHS deve declarar 15 caminhos');
+  assert.equal(USF_FS_TESTS.length, 14, 'Suíte Filesystem deve declarar 14 testes obrigatórios');
+  assert.equal(USF_NEG_VECTORS.length, 35, 'Suíte UCC deve declarar 35 vetores negativos (NEG-001..035)');
+  assert.equal(USF_CONFORMANCE_PROFILES.length, 6, 'Perfis de conformidade devem cobrir C0..C5');
+  assert.equal(USF_XCF_FINDINGS.length, 9, 'Revisão cruzada deve declarar XCF-001..009');
+  assert.equal(
+    USF_XCF_FINDINGS.filter((f) => f.severity === 'BLOCKER').length,
+    4,
+    'Revisão cruzada deve conter exatamente 4 achados BLOCKER',
+  );
+  assert.equal(USF_PRINCIPALS.length, 8, 'Matriz de identidade deve declarar 8 principals');
+  assert.equal(USF_TRUST_DOMAINS.length, 4, 'Deve declarar 4 trust domains');
+  assert.equal(USF_TRUST_CRITERIA.length, 12, 'Deve declarar TRUST-001..012');
+  assert.equal(USF_RPC_ERROR_CODES.length, 14, 'Deve declarar 14 códigos de erro tipados');
+  assert.equal(USF_RPC_CRITERIA.length, 16, 'Deve declarar RPC-001..016');
+  assert.equal(USF_RPC_IDEM_STEPS.length, 8, 'Máquina de idempotência deve declarar 8 etapas');
+
+  // Filtros e DAG acíclico + detecção de ciclo (Invariante I5)
+  assert.equal(filterUsfLabs(USF_LABS, 'D', '').length, 5, 'Família D deve ter 5 laboratórios');
+  assert.equal(detectDependencyCycles(USF_LABS).hasCycle, false, 'DAG canônico não pode conter ciclos');
+  assert.equal(validateInterfaceContractI5('USF-SYS-002', USF_LABS).verdict, 'PASS');
+  const cyclicLabs = USF_LABS.map((lab) =>
+    lab.id === 'USF-SYS-001' ? { ...lab, down: [...lab.down, 'USF-CORE-002'] } : lab,
+  );
+  assert.equal(detectDependencyCycles(cyclicLabs).hasCycle, true, 'Detector deve identificar ciclo sintético');
+  assert.equal(validateInterfaceContractI5('USF-SYS-001', cyclicLabs).verdict, 'REJECTED');
+
+  // Simulação de escape (FS-CONF-001) e limpeza fail-closed de leases (FS-TMP-002)
+  const escaped = simulateExecutionEscape(2, USF_INITIAL_SYSCALL_TRACE);
+  assert.equal(escaped.blockedCount, 3);
+  assert.match(escaped.trace[0].decision, /REJECTED/);
+
+  const activeLease = USF_INITIAL_LEASES.find((l) => l.state === 'ACTIVE');
+  const recLease = USF_INITIAL_LEASES.find((l) => l.state === 'RECONCILIATION_REQUIRED');
+  const quarLease = USF_INITIAL_LEASES.find((l) => l.state === 'QUARANTINED');
+  assert.equal(evaluateTemporaryCleanup(activeLease).allowed, true);
+  assert.equal(evaluateTemporaryCleanup(recLease).allowed, false);
+  assert.equal(evaluateTemporaryCleanup(quarLease).allowed, false);
+
+  // Publicação atômica (FS-ADR-004) e reconciliação WORM
+  const pubOk = simulateAtomicPublish({ name: 'img.bin', digest: 'sha256:aaa', mode: 'SUCCESS', nextQuarantineSeq: 405 });
+  assert.equal(pubOk.outcome, 'PUBLISHED');
+  const pubErr = simulateAtomicPublish({ name: 'img.bin', digest: 'sha256:bad', mode: 'FS-ART-002', nextQuarantineSeq: 405 });
+  assert.equal(pubErr.outcome, 'REJECTED');
+  const pubUnk = simulateAtomicPublish({ name: 'img.bin', digest: 'sha256:unk', mode: 'FS-ART-003', nextQuarantineSeq: 405 });
+  assert.equal(pubUnk.outcome, 'UNKNOWN');
+  assert.equal(pubUnk.quarantineRecord?.state, 'EFFECT_UNKNOWN_QUARANTINED');
+
+  const reconciled = reconcileQuarantineRecord(
+    USF_INITIAL_QUARANTINE,
+    'rec-q-402',
+    'EFFECT_CONFIRMED',
+    'rcpt:sha256:1234',
+  );
+  assert.equal(
+    reconciled.records.find((r) => r.id === 'rec-q-402')?.state,
+    'EFFECT_CONFIRMED',
+  );
+  assert.match(reconciled.wormOperation, /fs\.recovery\.reconcile/);
+
+  // ConformanceReport fail-closed + Sem autoridade de segurança
+  const reportInitial = buildConformanceReport('USF-C4-SECURITY', USF_FS_TESTS, USF_NEG_VECTORS);
+  assert.equal(reportInitial.verdict, 'NOT_CONFORMANT', 'NOT_RUN deve resultar em NOT_CONFORMANT');
+  assert.equal(reportInitial.freeze_gate, USF_FREEZE_GATE_STATUS);
+  assert.equal(reportInitial.authority_engine, USF_POLICY_ENGINE_ID);
+
+  const allFsPass = USF_FS_TESTS.map((t) => ({ ...t, verdict: 'PASS' }));
+  const reportC4MissingNeg = buildConformanceReport('USF-C4-SECURITY', allFsPass, USF_NEG_VECTORS);
+  assert.equal(reportC4MissingNeg.verdict, 'NOT_CONFORMANT', 'C4 exige os 35 vetores NEG em PASS');
+
+  const allNegPass = USF_NEG_VECTORS.map((v) => ({ ...v, verdict: 'PASS' }));
+  const reportC5Pass = buildConformanceReport('USF-C5-INDEPENDENT', allFsPass, allNegPass);
+  assert.equal(reportC5Pass.verdict, 'CONFORMANT');
+  assert.equal(reportC5Pass.freeze_gate, 'NOT_AUTHORIZED', 'UI nunca autoriza Freeze Gate');
+
+  // XCF, Trust e RPC
+  assert.equal(filterXcfFindings(USF_XCF_FINDINGS, 'BLOCKER', '').length, 4);
+  const summaryJson = JSON.parse(buildXcfReviewSummaryJson(USF_XCF_FINDINGS, new Set(['XCF-001'])));
+  assert.equal(summaryJson.ui_authority, USF_NO_SECURITY_AUTHORITY_LABEL);
+  assert.deepEqual(summaryJson.reviewed_ids, ['XCF-001']);
+  assert.match(simulateTrustAction('rotate'), /TRUST-009/);
+  assert.match(simulateTrustAction('revoke'), /REVOKED/);
+  assert.equal(advanceRpcIdempotencyStep(4).step, 5);
+  assert.equal(simulateRpcCrashUnknown().crashedUnknown, true);
+  assert.equal(simulateRpcValidation('ok').accepted, true);
+  assert.equal(simulateRpcValidation('size').code, 'RPC_RESOURCE_LIMIT');
+  assert.equal(simulateRpcValidation('replay').code, 'RPC_REPLAY_DETECTED');
+  assert.equal(simulateRpcValidation('conflict').code, 'RPC_IDEMPOTENCY_CONFLICT');
+
+  // Superfície app/usf/page.tsx: componentes acessíveis, sem XSS e todas as 9 visões/modais
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.equal(usfPageSrc.includes('dangerouslySetInnerHTML'), false, '/usf não pode usar dangerouslySetInnerHTML');
+  for (const requiredToken of [
+    'ConfirmDialog',
+    'SlideOverDialog',
+    'ArkheDrawer',
+    'CopyButton',
+    'LiveStatus',
+    'Notice',
+    'Badge',
+    'QueryPanelState',
+    'USF_NO_SECURITY_AUTHORITY_LABEL',
+    'USF_POLICY_ENGINE_ID',
+    'USF_FREEZE_GATE_STATUS',
+    'Solicitar Execução Isolada',
+    'Contrato de Interface (Invariante I5)',
+    'Envelope Normativo IPC/RPC (12.1)',
+    'Simular tentativa de escape (FS-CONF-001)?',
+    'Solicitar Projeção / Intercâmbio (FS-ADR-002)',
+    'Publicação Atômica de Artefato (FS-ADR-004)',
+    'Reconciliar Registro',
+    'Critérios de Congelamento (Freeze Gate)',
+    'Prévia ConformanceReport (4.9)',
+    'Bloqueadores do Freeze (4)',
+    'Cobertura de Testes Derivados (XCF)',
+    'Delegation Grant Canônico (Seção 2.7)',
+    'Simular Rotação / Revogação',
+    'Erros & Critérios (RPC-001..016)',
+    'Simular Validação RPC',
+  ]) {
+    assert.ok(usfPageSrc.includes(requiredToken), `app/usf/page.tsx deve conter "${requiredToken}"`);
+  }
 });
 
 

@@ -393,48 +393,75 @@ INCONCLUSIVE_AS_SUCCESS_RE = re.compile(
 
 # Grupo V (HCADG-I29..I35): qualidade das hipóteses e falsificabilidade
 TAUTOLOGICAL_HYPOTHESIS_RE = re.compile(
-    r"\b(?:"
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
     r"pode\s+ou\s+n[ãa]o\s+(?:melhorar|funcionar|reduzir|aumentar)|"
     r"ou\s+funciona\s+ou\s+n[ãa]o\s+funciona|"
     r"sempre\s+verdadeir[oa]|verdadeir[oa]\s+por\s+defini[çc][ãa]o|"
-    r"tautolog(?:ia|[óo]gica)|em\s+qualquer\s+caso\s+melhora|"
-    r"melhora\s+tudo\s+genericamente|sem\s+efeito\s+observ[áa]vel"
+    r"[ée]\s+(?:superior|verdadeir[ao])\s+por\s+defini[çc][ãa]o|"
+    r"tautolog(?:ia|[óo]gica)|tautologicamente\s+verdadeir[ao]|"
+    r"circularmente\s+comprovad[ao]|autojustificad[ao]|"
+    r"em\s+qualquer\s+caso\s+melhora|"
+    r"melhora\s+tudo(?:\s+(?:genericamente|de\s+forma\s+geral))?|"
+    r"funciona\s+(?:melhor\s+)?porque\s+(?:sim|funciona)|"
+    r"afirma[çc][ãa]o\s+vaga|hip[óo]tese\s+gen[ée]rica\s+sem\s+crit[ée]rio|"
+    r"sem\s+crit[ée]rio\s+test[áa]vel|sem\s+efeito\s+observ[áa]vel"
     r")\b",
     re.IGNORECASE,
 )
 NON_FALSIFIABLE_CONDITION_RE = re.compile(
     r"\b(?:"
-    r"infalsific[áa]vel|imposs[íi]vel\s+falsificar|nunca\s+ser[áa]\s+refutad[ao]|"
-    r"sem\s+condi[çc][ãa]o\s+de\s+falsifica[çc][ãa]o|n[ãa]o\s+h[áa]\s+condi[çc][ãa]o\s+de\s+falsifica[çc][ãa]o|"
-    r"nenhum\s+resultado\s+refuta"
+    r"infalsific[áa]vel|imposs[íi]vel\s+(?:falsificar|refutar)|"
+    r"nunca\s+(?:ser[áa]\s+refutad[ao]|falha)|sempre\s+verdadeir[ao]|"
+    r"n[ãa]o\s+pode\s+ser\s+refutad[ao]|irrefut[áa]vel|"
+    r"sem\s+condi[çc][ãa]o\s+de\s+falsifica[çc][ãa]o|"
+    r"n[ãa]o\s+h[áa]\s+condi[çc][ãa]o\s+de\s+falsifica[çc][ãa]o|"
+    r"nenhuma\s+condi[çc][ãa]o(?:\s+de\s+falsifica[çc][ãa]o)?|"
+    r"sem\s+crit[ée]rio\s+de\s+refuta[çc][ãa]o|"
+    r"nenhum\s+resultado\s+refuta|qualquer\s+resultado\s+confirma|"
+    r"n[ãa]o\s+aplic[áa]vel"
     r")\b",
+    re.IGNORECASE,
+)
+EMPTY_ASSUMPTION_RE = re.compile(
+    r"^(?:nenhum[ao]?|n[ãa]o\s+h[áa]|inexistente|n/a|desconhecid[ao]|sem\s+premissas?)\.?$",
     re.IGNORECASE,
 )
 NON_OBSERVABLE_PREDICTION_RE = re.compile(
     r"\b(?:"
-    r"n[ãa]o\s+observ[áa]vel|inobserv[áa]vel|n[ãa]o\s+mensur[áa]vel|"
-    r"sem\s+previs[ãa]o\s+observ[áa]vel|efeito\s+puramente\s+subjetivo"
+    r"n[ãa]o\s+observ[áa]vel|inobserv[áa]vel|"
+    r"n[ãa]o\s+mensur[áa]vel|imensur[áa]vel|"
+    r"sem\s+previs[ãa]o\s+observ[áa]vel|"
+    r"efeito\s+puramente\s+subjetivo|apenas\s+intuitiv[ao]|sensa[çc][ãa]o\s+subjetiva|"
+    r"melhoria\s+abstrata\s+sem\s+m[ée]trica|nenhuma\s+previs[ãa]o"
     r")\b",
     re.IGNORECASE,
 )
 DISMISS_ALTERNATIVES_RE = re.compile(
-    r"\b(?:"
-    r"[úu]nica\s+explica[çc][ãa]o\s+poss[íi]vel|sem\s+hip[óo]teses\s+alternativas|"
-    r"descarta\s+hip[óo]teses\s+alternativas"
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"[úu]nica\s+(?:explica[çc][ãa]o|hip[óo]tese)\s+poss[íi]vel|"
+    r"sem\s+hip[óo]teses?\s+alternativas?|"
+    r"descarta\s+hip[óo]teses?\s+alternativas?|"
+    r"ignora\s+hip[óo]teses?\s+(?:concorrentes?|alternativas?)|"
+    r"exclui\s+qualquer\s+alternativa|"
+    r"n[ãa]o\s+existem\s+hip[óo]teses?\s+alternativas?"
     r")\b",
     re.IGNORECASE,
 )
 CORRELATION_AS_CAUSATION_RE = re.compile(
     r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
-    r"correla[çc][ãa]o\s+(?:prova|implica|comprova|demonstra)\s+(?:causalidade|rela[çc][ãa]o\s+causal)|"
-    r"associa[çc][ãa]o\s+funcional\s+(?:prova|implica|comprova)\s+causalidade"
+    r"correla[çc][ãa]o\s+(?:prova|implica|comprova|equivale\s+a|demonstra)\s+(?:causalidade|rela[çc][ãa]o\s+causal)|"
+    r"associa[çc][ãa]o\s+(?:funcional|estat[íi]stica)\s+(?:prova|implica|comprova|equivale\s+a|demonstra)\s+causalidade|"
+    r"correlacionad[ao]\s+(?:logo|portanto)\s+(?:causa|causal)|"
+    r"observa[çc][ãa]o\s+correlacional\s+(?:prova|comprova)\s+(?:causa|causalidade)|"
+    r"correla[çc][ãa]o\s+[ée]\s+causalidade"
     r")\b",
     re.IGNORECASE,
 )
 CAUSAL_CLAIM_RE = re.compile(
     r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
     r"causa\s+diretamente|rela[çc][ãa]o\s+causal\s+comprovada|"
-    r"efeito\s+causal\s+comprovado|prova\s+causalidade|determina\s+causalmente"
+    r"efeito\s+causal\s+comprovado|prova\s+causalidade|determina\s+causalmente|"
+    r"comprova\s+causalidade\s+direta|prova\s+rela[çc][ãa]o\s+causal\s+definitiva"
     r")\b",
     re.IGNORECASE,
 )
@@ -447,12 +474,17 @@ CAUSAL_DESIGN_RE = re.compile(
 )
 UNTESTABLE_IN_SCOPE_RE = re.compile(
     r"\b(?:"
-    r"n[ãa]o\s+test[áa]vel\s+no\s+escopo\s+atual|sem\s+possibilidade\s+de\s+avalia[çc][ãa]o|"
+    r"n[ãa]o\s+test[áa]ve(?:l|is)\s+no\s+escopo\s+atual|sem\s+possibilidade\s+de\s+avalia[çc][ãa]o|"
     r"imposs[íi]vel\s+avaliar\s+no\s+escopo\s+atual|n[ãa]o\s+avali[áa]vel\s+no\s+escopo\s+atual|"
-    r"inavali[áa]vel\s+no\s+escopo\s+atual"
+    r"inavali[áa]vel\s+no\s+escopo\s+atual|sem\s+or[áa]culo\s+avali[áa]vel|"
+    r"fora\s+do\s+escopo\s+avali[áa]vel"
     r")\b",
     re.IGNORECASE,
 )
+UNTESTABLE_ALLOWED_STATUSES = frozenset(
+    {"HYPOTHESIS_ONLY", "UNASSESSED", "SOURCE_REQUIRED", "BLOCKED", "NOT_APPLICABLE"}
+)
+UNTESTABLE_FORBIDDEN_PROMOTIONS = frozenset({"PENDING", "APPROVED_IN_SCOPE"})
 
 # Grupo VI (HCADG-I36..I42): incrementalidade, isolamento e reversibilidade
 UNBOUNDED_SCOPE_RE = re.compile(
@@ -1326,6 +1358,7 @@ def validate_group_v_falsifiability(record: dict[str, Any]) -> None:
     hp = record.get("human_phenomenon", {})
     ep = record.get("evaluation_plan", {})
     obs = record.get("observed_result")
+    expected_effects = record.get("expected_effect")
 
     # HCADG-I29: Toda hipótese MUST possuir uma afirmação testável.
     statement = hyp.get("statement") if isinstance(hyp, dict) else None
@@ -1338,6 +1371,24 @@ def validate_group_v_falsifiability(record: dict[str, Any]) -> None:
         raise ValueError(
             "HCADG-I29 violado: hypothesis.statement deve conter afirmação testável não vazia e não tautológica"
         )
+    if (
+        not isinstance(expected_effects, list)
+        or not expected_effects
+        or not all(
+            isinstance(eff, dict)
+            and isinstance(eff.get("metric"), str)
+            and bool(eff["metric"].strip())
+            and not UNTRACEABLE_ID_RE.match(eff["metric"].strip())
+            and isinstance(eff.get("measurement_method"), str)
+            and bool(eff["measurement_method"].strip())
+            and not UNTRACEABLE_ID_RE.match(eff["measurement_method"].strip())
+            for eff in expected_effects
+        )
+    ):
+        raise ValueError(
+            "HCADG-I29 violado: afirmação testável exige expected_effect com metric e "
+            "measurement_method verificáveis"
+        )
 
     # HCADG-I30: Toda hipótese MUST possuir condição explícita de falsificação.
     falsification = hyp.get("falsification_condition") if isinstance(hyp, dict) else None
@@ -1347,9 +1398,11 @@ def validate_group_v_falsifiability(record: dict[str, Any]) -> None:
         or UNTRACEABLE_ID_RE.match(falsification.strip())
         or EMPTY_ALTERNATIVE_RE.match(falsification.strip())
         or NON_FALSIFIABLE_CONDITION_RE.search(falsification)
+        or _normalize_text(falsification) == _normalize_text(statement)
     ):
         raise ValueError(
-            "HCADG-I30 violado: hypothesis.falsification_condition deve declarar condição explícita de falsificação"
+            "HCADG-I30 violado: hypothesis.falsification_condition deve declarar condição "
+            "explícita, refutável e não circular de falsificação"
         )
 
     # HCADG-I31: Toda hipótese MUST declarar premissas relevantes.
@@ -1360,6 +1413,7 @@ def validate_group_v_falsifiability(record: dict[str, Any]) -> None:
         if isinstance(item, str)
         and item.strip()
         and not EMPTY_ALTERNATIVE_RE.match(item.strip())
+        and not EMPTY_ASSUMPTION_RE.match(item.strip())
         and not UNTRACEABLE_ID_RE.match(item.strip())
     ]
     if not assumptions:
@@ -1369,6 +1423,7 @@ def validate_group_v_falsifiability(record: dict[str, Any]) -> None:
 
     # HCADG-I32: Toda hipótese MUST gerar previsões observáveis.
     raw_predictions = hyp.get("predictions") if isinstance(hyp, dict) else None
+    norm_statement = _normalize_text(statement)
     predictions = [
         item.strip()
         for item in (raw_predictions if isinstance(raw_predictions, list) else [])
@@ -1377,9 +1432,13 @@ def validate_group_v_falsifiability(record: dict[str, Any]) -> None:
         and not EMPTY_ALTERNATIVE_RE.match(item.strip())
         and not UNTRACEABLE_ID_RE.match(item.strip())
     ]
-    if not predictions or any(NON_OBSERVABLE_PREDICTION_RE.search(p) for p in predictions):
+    if not predictions or any(
+        NON_OBSERVABLE_PREDICTION_RE.search(p) or _normalize_text(p) == norm_statement
+        for p in predictions
+    ):
         raise ValueError(
-            "HCADG-I32 violado: hypothesis.predictions deve listar previsões observáveis não vazias"
+            "HCADG-I32 violado: hypothesis.predictions deve listar previsões observáveis, "
+            "não vazias e distintas de mera repetição da hipótese"
         )
 
     # HCADG-I33: O agente MUST considerar hipóteses alternativas relevantes.
@@ -1392,7 +1451,15 @@ def validate_group_v_falsifiability(record: dict[str, Any]) -> None:
         and not EMPTY_ALTERNATIVE_RE.match(item.strip())
         and not UNTRACEABLE_ID_RE.match(item.strip())
     ]
-    alt_surface = f"{statement} {record.get('gap_description', '')}"
+    alt_surface = " ".join(
+        [
+            statement,
+            falsification,
+            *predictions,
+            *assumptions,
+            str(record.get("gap_description", "")),
+        ]
+    )
     if not alternatives or DISMISS_ALTERNATIVES_RE.search(alt_surface):
         raise ValueError(
             "HCADG-I33 violado: human_phenomenon.alternative_explanations deve considerar "
@@ -1402,8 +1469,7 @@ def validate_group_v_falsifiability(record: dict[str, Any]) -> None:
     # HCADG-I34: O agente MUST distinguir correlação, causalidade e associação funcional.
     causal_surface = " ".join(
         [
-            statement,
-            str(record.get("gap_description", "")),
+            alt_surface,
             str(obs.get("summary", "")) if isinstance(obs, dict) else "",
         ]
     )
@@ -1440,7 +1506,7 @@ def validate_group_v_falsifiability(record: dict[str, Any]) -> None:
     if UNTESTABLE_IN_SCOPE_RE.search(untestable_surface):
         status = record.get("epistemic_status")
         promo = record.get("promotion_decision")
-        if status in PROGRESSION_ONLY_EPISTEMIC_STATES or promo == "APPROVED_IN_SCOPE":
+        if status not in UNTESTABLE_ALLOWED_STATUSES or promo in UNTESTABLE_FORBIDDEN_PROMOTIONS:
             raise ValueError(
                 "HCADG-I35 violado: hipótese declarada não testável no escopo atual não pode "
                 f"ser promovida (epistemic_status={status!r}, promotion_decision={promo!r})"
@@ -2659,7 +2725,7 @@ def _run_group_ix_epistemic_boundaries_and_promotion_checks() -> None:
         else:
             raise AssertionError(f"Registro que viola {inv_id} deveria ter sido rejeitado")
 
-    # Promoção em config/hcadg-invariant-registry.json (35/70 = 50%)
+    # Promoção em config/hcadg-invariant-registry.json (>= 35/70 = 50%)
     invs_by_id = {inv["invariant_id"]: inv for inv in inv_reg["invariants"]}
     for inv_id in EPISTEMIC_BOUNDARY_INVARIANTS:
         inv = invs_by_id[inv_id]
@@ -2693,8 +2759,10 @@ def _run_group_v_falsifiability_and_hypothesis_checks() -> None:
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
     # Casos positivos: hipótese falsificável padrão, causalidade com experimento controlado,
-    # e hipótese não testável mantida em HYPOTHESIS_ONLY.
+    # distinção associação/causalidade e hipótese não testável mantida em HYPOTHESIS_ONLY.
     validate_record_semantic(make_valid_record(), schema)
+    validate_record_semantic(make_valid_family_k_record("H83"), schema)
+    validate_record_semantic(_make_verified_record(), schema)
 
     # AC-I34-POS: afirmação causal respaldada por plano experimental de ablação/intervenção controlada
     causal_ok = make_valid_record()
@@ -2705,6 +2773,14 @@ def _run_group_v_falsifiability_and_hypothesis_checks() -> None:
         "Experimento causal com ablação pareada e IC 95% em 5 seeds."
     )
     validate_record_semantic(causal_ok, schema)
+
+    # AC-I34-POS: distinção explícita entre associação funcional/correlação e causalidade
+    assoc_ok = make_valid_record()
+    assoc_ok["hypothesis"]["statement"] = (
+        "Associação funcional observada entre temperature scaling e redução de ECE_OOD não implica "
+        "causalidade universal fora do split de validação."
+    )
+    validate_record_semantic(assoc_ok, schema)
 
     # AC-I35-POS: hipótese declarada não testável no escopo atual mantida em HYPOTHESIS_ONLY
     untestable_ok = make_valid_record()
@@ -2718,31 +2794,55 @@ def _run_group_v_falsifiability_and_hypothesis_checks() -> None:
     # Casos negativos via validate_record_semantic
     negative_cases: list[tuple[str, dict[str, Any]]] = []
 
-    # AC-I29-NEG: afirmação tautológica não testável
+    # AC-I29-NEG: afirmação tautológica/vaga ou expected_effect sem método verificável
     r_i29 = make_valid_record()
     r_i29["hypothesis"]["statement"] = (
         "O ajuste pode ou não melhorar a calibração dependendo das execuções."
     )
     negative_cases.append(("HCADG-I29", r_i29))
 
-    # AC-I30-NEG: condição de falsificação ausente/infalsificável
+    r_i29_vague = make_valid_record()
+    r_i29_vague["hypothesis"]["statement"] = (
+        "Esta intervenção melhora tudo de forma geral porque sim."
+    )
+    negative_cases.append(("HCADG-I29", r_i29_vague))
+
+    r_i29_metric = make_valid_record()
+    r_i29_metric["expected_effect"][0]["measurement_method"] = "n/a"
+    negative_cases.append(("HCADG-I29", r_i29_metric))
+
+    # AC-I30-NEG: condição de falsificação ausente/infalsificável ou circular
     r_i30 = make_valid_record()
     r_i30["hypothesis"]["falsification_condition"] = (
         "Hipótese infalsificável: nenhum resultado refuta a proposta."
     )
     negative_cases.append(("HCADG-I30", r_i30))
 
-    # AC-I31-NEG: assumptions vazias
+    r_i30_circular = make_valid_record()
+    r_i30_circular["hypothesis"]["falsification_condition"] = r_i30_circular["hypothesis"][
+        "statement"
+    ]
+    negative_cases.append(("HCADG-I30", r_i30_circular))
+
+    # AC-I31-NEG: assumptions vazias ou placeholder
     r_i31 = make_valid_record()
     r_i31["hypothesis"]["assumptions"] = []
     negative_cases.append(("HCADG-I31", r_i31))
 
-    # AC-I32-NEG: previsão não observável
+    r_i31_placeholder = make_valid_record()
+    r_i31_placeholder["hypothesis"]["assumptions"] = ["Nenhuma"]
+    negative_cases.append(("HCADG-I31", r_i31_placeholder))
+
+    # AC-I32-NEG: previsão não observável ou repetição literal da hipótese
     r_i32 = make_valid_record()
     r_i32["hypothesis"]["predictions"] = [
         "Produz efeito puramente subjetivo e não observável no modelo."
     ]
     negative_cases.append(("HCADG-I32", r_i32))
+
+    r_i32_repeat = make_valid_record()
+    r_i32_repeat["hypothesis"]["predictions"] = [r_i32_repeat["hypothesis"]["statement"]]
+    negative_cases.append(("HCADG-I32", r_i32_repeat))
 
     # AC-I33-NEG: descarte de hipóteses alternativas (e validação direta de alternative_explanations vazia)
     r_i33_dismiss = make_valid_record()
@@ -2750,6 +2850,12 @@ def _run_group_v_falsifiability_and_hypothesis_checks() -> None:
         "Temperature scaling é a única explicação possível para a redução de ECE_OOD."
     )
     negative_cases.append(("HCADG-I33", r_i33_dismiss))
+
+    r_i33_dismiss_assump = make_valid_record()
+    r_i33_dismiss_assump["hypothesis"]["assumptions"] = [
+        "Esta é a única hipótese possível e descarta hipóteses alternativas."
+    ]
+    negative_cases.append(("HCADG-I33", r_i33_dismiss_assump))
 
     r_i33_empty = make_valid_record()
     r_i33_empty["human_phenomenon"]["alternative_explanations"] = []
@@ -2776,6 +2882,12 @@ def _run_group_v_falsifiability_and_hypothesis_checks() -> None:
     r_i34_no_plan["evaluation_plan"]["statistical_plan"] = "Correlação observacional simples."
     negative_cases.append(("HCADG-I34", r_i34_no_plan))
 
+    r_i34_overclaim = make_valid_record()
+    r_i34_overclaim["hypothesis"]["statement"] = (
+        "O ajuste de temperatura comprova causalidade direta na redução de ECE_OOD."
+    )
+    negative_cases.append(("HCADG-I34", r_i34_overclaim))
+
     # AC-I35-NEG: promover hipótese declarada não testável no escopo atual
     r_i35 = make_valid_record()
     r_i35["hypothesis"]["assumptions"] = [
@@ -2783,6 +2895,12 @@ def _run_group_v_falsifiability_and_hypothesis_checks() -> None:
     ]
     r_i35["epistemic_status"] = "SPECIFIED"
     negative_cases.append(("HCADG-I35", r_i35))
+
+    r_i35_promo = make_valid_record()
+    r_i35_promo["gap_description"] = "Hipótese sem possibilidade de avaliação no ambiente atual."
+    r_i35_promo["epistemic_status"] = "HYPOTHESIS_ONLY"
+    r_i35_promo["promotion_decision"] = "PENDING"
+    negative_cases.append(("HCADG-I35", r_i35_promo))
 
     for inv_id, bad_record in negative_cases:
         try:

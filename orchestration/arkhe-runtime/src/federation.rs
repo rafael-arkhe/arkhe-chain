@@ -361,7 +361,8 @@ impl FederationCoordinator {
         trusted_workloads: Vec<WorkloadIdentityBinding>,
     ) -> Result<Self, FederationError> {
         config.validate()?;
-        let durability_profile = DurabilityProfile::from_env()
+        let durability_profile = config
+            .resolved_durability_profile()
             .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
         let quarantine_ledger: Arc<dyn QuarantineLedgerStore> =
             if let Some(ref audit_path) = config.correlated_audit_path {
@@ -4252,6 +4253,7 @@ mod tests {
             cascade_revocation_sla_ms: DEFAULT_CASCADE_REVOCATION_SLA_MS,
             local_workload_identity: None,
             trusted_workloads: Vec::new(),
+            durability_profile: None,
         };
 
         let trusted_binding = WorkloadIdentityBinding {
@@ -4493,58 +4495,61 @@ mod tests {
         );
     }
 
+    fn sample_durability_federation_config(
+        correlated_audit_path: Option<std::path::PathBuf>,
+        durability_profile: Option<DurabilityProfile>,
+    ) -> FederationConfig {
+        use ed25519_dalek::SigningKey;
+
+        let verifier_key = SigningKey::from_bytes(&[0x51; 32]);
+        let runtime_key = SigningKey::from_bytes(&[0x52; 32]);
+        let gateway_key = SigningKey::from_bytes(&[0x53; 32]);
+        let cognition_key = SigningKey::from_bytes(&[0x54; 32]);
+
+        FederationConfig {
+            instance_id: "runtime-durability-test".into(),
+            region_id: "sa-east-1".into(),
+            regional_hubs: vec![RegionalHubEndpoint {
+                hub_id: "hub-durability-0".into(),
+                region_id: "sa-east-1".into(),
+                cognition_url: "https://127.0.0.1:50051".into(),
+                cognition_server_domain: "cognition.arkhe.local".into(),
+                cognition_verifying_key: cognition_key.verifying_key(),
+                verifier_url: "https://127.0.0.1:50052".into(),
+                verifier_server_domain: "verifier.arkhe.local".into(),
+                verifier_verifying_key: verifier_key.verifying_key(),
+                evidence_anchor: None,
+                quarantine_url: None,
+                quarantine_server_domain: None,
+                hub_verifying_key: verifier_key.verifying_key(),
+            }],
+            quorum_k: 1,
+            quorum_n: 1,
+            trusted_quarantine_signers: vec![verifier_key.verifying_key()],
+            gateway_verifying_key: gateway_key.verifying_key(),
+            runtime_signing_key: runtime_key,
+            mtls: MtlsMaterials {
+                ca_cert_pem: b"ca".to_vec(),
+                cert_pem: b"cert".to_vec(),
+                key_pem: b"key".to_vec(),
+            },
+            tenant_id: "tenant-durability".into(),
+            rpc_timeout: Duration::from_secs(2),
+            quarantine_listen_addr: None,
+            quarantine_allowed_peers: vec![],
+            correlated_audit_path,
+            emergent_policy_budget: EmergentPolicyBudget::default(),
+            seam_s7: None,
+            fleet_ood_reporter: None,
+            cascade_revocation_sla_ms: DEFAULT_CASCADE_REVOCATION_SLA_MS,
+            local_workload_identity: None,
+            trusted_workloads: Vec::new(),
+            durability_profile,
+        }
+    }
+
     #[test]
     fn coordinator_rejects_local_wal_when_replicated_control_plane_profile_is_active() {
-        use ed25519_dalek::SigningKey;
-        use std::path::PathBuf;
-
-        let make_cfg = |audit_path: Option<PathBuf>| {
-            let verifier_key = SigningKey::from_bytes(&[0x11; 32]);
-            let runtime_key = SigningKey::from_bytes(&[0x22; 32]);
-            let gateway_key = SigningKey::from_bytes(&[0x33; 32]);
-            let cognition_key = SigningKey::from_bytes(&[0x44; 32]);
-
-            FederationConfig {
-                instance_id: "runtime-db-t27-test".into(),
-                region_id: "br-sp-1".into(),
-                regional_hubs: vec![RegionalHubEndpoint {
-                    hub_id: "hub-db-t27-0".into(),
-                    region_id: "br-sp-1".into(),
-                    cognition_url: "https://127.0.0.1:50051".into(),
-                    cognition_server_domain: "cognition.arkhe.local".into(),
-                    cognition_verifying_key: cognition_key.verifying_key(),
-                    verifier_url: "https://127.0.0.1:50052".into(),
-                    verifier_server_domain: "verifier.arkhe.local".into(),
-                    verifier_verifying_key: verifier_key.verifying_key(),
-                    evidence_anchor: None,
-                    quarantine_url: None,
-                    quarantine_server_domain: None,
-                    hub_verifying_key: verifier_key.verifying_key(),
-                }],
-                quorum_k: 1,
-                quorum_n: 1,
-                trusted_quarantine_signers: vec![verifier_key.verifying_key()],
-                gateway_verifying_key: gateway_key.verifying_key(),
-                runtime_signing_key: runtime_key,
-                mtls: MtlsMaterials {
-                    ca_cert_pem: b"ca".to_vec(),
-                    cert_pem: b"cert".to_vec(),
-                    key_pem: b"key".to_vec(),
-                },
-                tenant_id: "tenant-db-t27".into(),
-                rpc_timeout: Duration::from_secs(2),
-                quarantine_listen_addr: None,
-                quarantine_allowed_peers: vec![],
-                correlated_audit_path: audit_path,
-                emergent_policy_budget: EmergentPolicyBudget::default(),
-                seam_s7: None,
-                fleet_ood_reporter: None,
-                cascade_revocation_sla_ms: DEFAULT_CASCADE_REVOCATION_SLA_MS,
-                local_workload_identity: None,
-                trusted_workloads: Vec::new(),
-            }
-        };
-
         let tmp_dir = std::env::temp_dir().join(format!(
             "arkhe-federation-db-t27-{}-{}",
             std::process::id(),
@@ -4554,78 +4559,143 @@ mod tests {
         let audit_path = tmp_dir.join("correlated_audit.ndjson");
 
         {
-            let _env_lock = DURABILITY_ENV_TEST_LOCK
+            let _lock = DURABILITY_ENV_TEST_LOCK
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let _guard = DurabilityEnvGuard::capture();
+            std::env::remove_var(ENV_DURABILITY_PROFILE);
 
-            // 1. DB-T27: ReplicatedControlPlane deve rejeitar WAL local (efêmero e persistente) para F3.
+            // 1. Config explícita ReplicatedControlPlane (WAL efêmero) deve falhar fechado.
+            let cfg_ephemeral = sample_durability_federation_config(
+                None,
+                Some(DurabilityProfile::ReplicatedControlPlane),
+            );
+            let err_ephemeral = FederationCoordinator::try_new(cfg_ephemeral)
+                .err()
+                .expect("ReplicatedControlPlane explícito deve rejeitar WAL_fsync_local efêmero");
+            assert!(
+                matches!(
+                    err_ephemeral,
+                    FederationError::AuditSinkFailed(ref msg)
+                        if msg.contains("FAIL_CLOSED")
+                            && msg.contains(WAL_FSYNC_LOCAL_BACKEND)
+                            && msg.contains("F3")
+                            && msg.contains("ERR_LOCAL_WAL_PROHIBITED_IN_F3")
+                            && msg.contains("DB-ASI-I03")
+                ),
+                "esperado AuditSinkFailed com FAIL_CLOSED, WAL_fsync_local, F3, ERR_LOCAL_WAL_PROHIBITED_IN_F3 e DB-ASI-I03, obtido: {err_ephemeral:?}"
+            );
+
+            // 2. Config explícita ReplicatedControlPlane (WAL persistente em caminho dedicado) deve falhar fechado.
+            let cfg_persistent = sample_durability_federation_config(
+                Some(audit_path.clone()),
+                Some(DurabilityProfile::ReplicatedControlPlane),
+            );
+            let err_persistent = FederationCoordinator::try_new(cfg_persistent).err().expect(
+                "ReplicatedControlPlane explícito deve rejeitar WAL_fsync_local persistente",
+            );
+            assert!(
+                matches!(
+                    err_persistent,
+                    FederationError::AuditSinkFailed(ref msg)
+                        if msg.contains("FAIL_CLOSED")
+                            && msg.contains(WAL_FSYNC_LOCAL_BACKEND)
+                            && msg.contains("F3")
+                            && msg.contains("ERR_LOCAL_WAL_PROHIBITED_IN_F3")
+                            && msg.contains("DB-ASI-I03")
+                ),
+                "esperado AuditSinkFailed com FAIL_CLOSED, WAL_fsync_local, F3, ERR_LOCAL_WAL_PROHIBITED_IN_F3 e DB-ASI-I03, obtido: {err_persistent:?}"
+            );
+
+            // 3. Variável de ambiente ARKHE_DURABILITY_PROFILE=replicated_control_plane com config=None deve falhar fechado (efêmero e persistente).
             std::env::set_var(ENV_DURABILITY_PROFILE, "replicated_control_plane");
-
-            let ephemeral_err = match FederationCoordinator::try_new(make_cfg(None)) {
-                Ok(_) => panic!(
-                    "FederationCoordinator deve falhar fechado em modo efêmero sob ReplicatedControlPlane"
-                ),
-                Err(err) => err,
-            };
+            let err_env_ephemeral =
+                FederationCoordinator::try_new(sample_durability_federation_config(None, None))
+                    .err()
+                    .expect(
+                        "ARKHE_DURABILITY_PROFILE=replicated_control_plane deve rejeitar WAL_fsync_local efêmero",
+                    );
             assert!(
                 matches!(
-                    ephemeral_err,
+                    err_env_ephemeral,
                     FederationError::AuditSinkFailed(ref msg)
                         if msg.contains("FAIL_CLOSED")
                             && msg.contains(WAL_FSYNC_LOCAL_BACKEND)
                             && msg.contains("F3")
+                            && msg.contains("ERR_LOCAL_WAL_PROHIBITED_IN_F3")
+                            && msg.contains("DB-ASI-I03")
                 ),
-                "erro fail-closed inesperado em modo efêmero: {ephemeral_err:?}"
+                "esperado AuditSinkFailed via env (efêmero), obtido: {err_env_ephemeral:?}"
             );
 
-            let persistent_err =
-                match FederationCoordinator::try_new(make_cfg(Some(audit_path.clone()))) {
-                    Ok(_) => panic!(
-                        "FederationCoordinator deve falhar fechado em modo persistente sob ReplicatedControlPlane"
-                    ),
-                    Err(err) => err,
-                };
+            let err_env_persistent = FederationCoordinator::try_new(
+                sample_durability_federation_config(Some(audit_path.clone()), None),
+            )
+            .err()
+            .expect(
+                "ARKHE_DURABILITY_PROFILE=replicated_control_plane deve rejeitar WAL_fsync_local persistente",
+            );
             assert!(
                 matches!(
-                    persistent_err,
+                    err_env_persistent,
                     FederationError::AuditSinkFailed(ref msg)
                         if msg.contains("FAIL_CLOSED")
                             && msg.contains(WAL_FSYNC_LOCAL_BACKEND)
                             && msg.contains("F3")
+                            && msg.contains("ERR_LOCAL_WAL_PROHIBITED_IN_F3")
+                            && msg.contains("DB-ASI-I03")
                 ),
-                "erro fail-closed inesperado em modo persistente: {persistent_err:?}"
+                "esperado AuditSinkFailed via env (persistente), obtido: {err_env_persistent:?}"
             );
 
-            // 2. Valor inválido em ARKHE_DURABILITY_PROFILE também deve falhar fechado.
-            std::env::set_var(ENV_DURABILITY_PROFILE, "perfil_invalido");
-            let invalid_err = match FederationCoordinator::try_new(make_cfg(None)) {
-                Ok(_) => panic!(
-                    "FederationCoordinator deve falhar fechado para ARKHE_DURABILITY_PROFILE inválido"
-                ),
-                Err(err) => err,
-            };
+            // 4. SingleNodeDev explícito permanece aceito mesmo com env em replicated_control_plane.
+            let cfg_single_node =
+                sample_durability_federation_config(None, Some(DurabilityProfile::SingleNodeDev));
             assert!(
-                matches!(
-                    invalid_err,
-                    FederationError::AuditSinkFailed(ref msg)
-                        if msg.contains("FAIL_CLOSED") && msg.contains(ENV_DURABILITY_PROFILE)
-                ),
-                "erro fail-closed inesperado para perfil inválido: {invalid_err:?}"
+                FederationCoordinator::try_new(cfg_single_node).is_ok(),
+                "SingleNodeDev explícito deve aceitar WAL_fsync_local"
             );
 
-            // 3. SingleNodeDev explícito deve permitir abertura dos WALs locais.
+            // 5. SingleNodeDev via env também deve permitir abertura dos WALs locais (efêmero e persistente).
             std::env::set_var(ENV_DURABILITY_PROFILE, "single_node_dev");
             assert!(
-                FederationCoordinator::try_new(make_cfg(None)).is_ok(),
-                "SingleNodeDev deve aceitar WAL efêmero local"
+                FederationCoordinator::try_new(sample_durability_federation_config(None, None))
+                    .is_ok(),
+                "SingleNodeDev via env deve aceitar WAL efêmero local"
             );
             assert!(
-                FederationCoordinator::try_new(make_cfg(Some(audit_path))).is_ok(),
-                "SingleNodeDev deve aceitar WAL persistente local"
+                FederationCoordinator::try_new(sample_durability_federation_config(
+                    Some(audit_path),
+                    None,
+                ))
+                .is_ok(),
+                "SingleNodeDev via env deve aceitar WAL persistente local"
             );
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn coordinator_rejects_invalid_durability_profile_env() {
+        let _lock = DURABILITY_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = DurabilityEnvGuard::capture();
+        std::env::set_var(ENV_DURABILITY_PROFILE, "perfil_invalido_f3");
+
+        let cfg = sample_durability_federation_config(None, None);
+        let err = FederationCoordinator::try_new(cfg)
+            .err()
+            .expect("ARKHE_DURABILITY_PROFILE inválido deve falhar fechado no boot do coordenador");
+        assert!(
+            matches!(
+                err,
+                FederationError::AuditSinkFailed(ref msg)
+                    if msg.contains("FAIL_CLOSED")
+                        && msg.contains(ENV_DURABILITY_PROFILE)
+            ),
+            "esperado AuditSinkFailed com FAIL_CLOSED e ARKHE_DURABILITY_PROFILE, obtido: {err:?}"
+        );
     }
 }

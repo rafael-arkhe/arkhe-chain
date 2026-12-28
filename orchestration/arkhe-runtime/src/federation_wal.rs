@@ -20,6 +20,60 @@ use std::{
 use thiserror::Error;
 use uuid::Uuid;
 
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let dir = File::open(dir_path).map_err(|e| {
+            format!(
+                "falha ao abrir diretório pai ({}) para fsync: {e}",
+                dir_path.display()
+            )
+        })?;
+        dir.sync_all().map_err(|e| {
+            format!(
+                "falha ao sincronizar diretório pai ({}) após criação do WAL: {e}",
+                dir_path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn append_bytes_fsync_with_rollback(file: &mut File, payload: &[u8]) -> Result<(), String> {
+    append_bytes_fsync_with_rollback_inner(file, payload, |f, buf| {
+        f.write_all(buf)
+            .map_err(|e| format!("falha ao gravar no WAL: {e}"))?;
+        f.flush()
+            .map_err(|e| format!("falha ao executar flush no WAL: {e}"))?;
+        f.sync_data()
+            .map_err(|e| format!("falha ao executar sync_data no WAL: {e}"))?;
+        Ok(())
+    })
+}
+
+fn append_bytes_fsync_with_rollback_inner<F>(
+    file: &mut File,
+    payload: &[u8],
+    write_and_sync: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut File, &[u8]) -> Result<(), String>,
+{
+    let pre_append_len = file
+        .metadata()
+        .map_err(|e| format!("falha ao consultar tamanho atual do WAL: {e}"))?
+        .len();
+    if let Err(err) = write_and_sync(file, payload) {
+        let _ = file.set_len(pre_append_len).and_then(|()| file.sync_data());
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Identificador canônico do mecanismo de persistência baseado apenas em WAL com `fsync` local.
 pub const WAL_FSYNC_LOCAL_BACKEND: &str = "WAL_fsync_local";
 
@@ -58,7 +112,7 @@ pub enum DurabilityBackend {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DurabilityPolicyError {
     #[error(
-        "FAIL_CLOSED: perfil {profile:?} rejeita {WAL_FSYNC_LOCAL_BACKEND} isolado para classe de falha {failure_class:?} ({component})"
+        "FAIL_CLOSED: [ERR_LOCAL_WAL_PROHIBITED_IN_F3 / DB-ASI-I03] perfil {profile:?} rejeita {WAL_FSYNC_LOCAL_BACKEND} isolado para classe de falha {failure_class:?} ({component})"
     )]
     LocalWalRejectedForF3 {
         component: String,
@@ -423,6 +477,7 @@ impl WalQuarantineLedgerStore {
                 })?;
             }
         }
+        let existed_before_open = path.exists();
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -433,6 +488,9 @@ impl WalQuarantineLedgerStore {
                     path.display()
                 ))
             })?;
+        if !existed_before_open {
+            sync_parent_dir(&path).map_err(QuarantineLedgerError::Persistence)?;
+        }
 
         let initial_entries = Self::replay_wal(&path)?;
         let published = Arc::new(RwLock::new(PublishedLedgerState::from_entries(
@@ -477,16 +535,6 @@ impl WalQuarantineLedgerStore {
             let result = Self::apply_batch_on_actor(&mut file, &mut state, &published, req.ops);
             req.reply.send(result);
         }
-    }
-
-    fn write_payload_fsync(file: &mut File, payload: &[u8]) -> Result<(), String> {
-        file.write_all(payload)
-            .map_err(|e| format!("falha ao gravar no WAL: {e}"))?;
-        file.flush()
-            .map_err(|e| format!("falha ao executar flush no WAL: {e}"))?;
-        file.sync_data()
-            .map_err(|e| format!("falha ao executar fsync no WAL: {e}"))?;
-        Ok(())
     }
 
     fn apply_batch_on_actor(
@@ -673,7 +721,8 @@ impl WalQuarantineLedgerStore {
             payload.push(b'\n');
         }
 
-        Self::write_payload_fsync(file, &payload).map_err(QuarantineLedgerError::Persistence)?;
+        append_bytes_fsync_with_rollback(file, &payload)
+            .map_err(QuarantineLedgerError::Persistence)?;
 
         {
             let mut guard = published
@@ -1070,6 +1119,7 @@ impl WalSeamS7AuthorityStore {
                 })?;
             }
         }
+        let existed_before_open = path.exists();
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1080,6 +1130,9 @@ impl WalSeamS7AuthorityStore {
                     path.display()
                 ))
             })?;
+        if !existed_before_open {
+            sync_parent_dir(&path).map_err(SeamS7AuthorityStoreError::Persistence)?;
+        }
 
         let initial_active = Self::replay_wal(&path)?;
         Ok(Self {
@@ -1113,20 +1166,8 @@ impl WalSeamS7AuthorityStore {
             payload.extend_from_slice(line.as_bytes());
             payload.push(b'\n');
         }
-        file.write_all(&payload).map_err(|e| {
-            SeamS7AuthorityStoreError::Persistence(format!("falha ao gravar no WAL Seam S7: {e}"))
-        })?;
-        file.flush().map_err(|e| {
-            SeamS7AuthorityStoreError::Persistence(format!(
-                "falha ao executar flush no WAL Seam S7: {e}"
-            ))
-        })?;
-        file.sync_data().map_err(|e| {
-            SeamS7AuthorityStoreError::Persistence(format!(
-                "falha ao executar sync_data no WAL Seam S7: {e}"
-            ))
-        })?;
-        Ok(())
+        append_bytes_fsync_with_rollback(file, &payload)
+            .map_err(SeamS7AuthorityStoreError::Persistence)
     }
 
     fn replay_wal(
@@ -1637,6 +1678,76 @@ mod tests {
             matches!(err, QuarantineLedgerError::CorruptedWal(_)),
             "esperado CorruptedWal, recebido: {err:?}"
         );
+        let _ = std::fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn append_failure_truncates_partial_tail_back_to_pre_append_len() {
+        let wal_path = env::temp_dir().join(format!(
+            "arkhe-quarantine-rollback-{}-{}.wal.ndjson",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let now = 1_760_000_000i64;
+        {
+            let store = WalQuarantineLedgerStore::open(wal_path.clone())
+                .expect("abertura inicial do WAL de quarentena deve suceder");
+            store
+                .prepare_for_instance(
+                    sample_order_snapshot("q-rollback-base", now, now + 300),
+                    vec!["plane:p2p".into()],
+                    Some("node-rollback".into()),
+                    now,
+                )
+                .expect("registro inicial no WAL deve suceder");
+        }
+
+        let pre_append_len = std::fs::metadata(&wal_path)
+            .expect("leitura de metadados pré-append")
+            .len();
+        assert!(
+            pre_append_len > 0,
+            "WAL deve conter registro inicial válido antes da falha simulada"
+        );
+
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .expect("abertura em modo append para simular falha parcial");
+        let err = append_bytes_fsync_with_rollback_inner(
+            &mut file,
+            b"{\"kind\":\"prepare\",\"partial_tail\":true",
+            |f, buf| {
+                f.write_all(&buf[..12])
+                    .expect("escrita parcial simulada deve gravar prefixo sujo");
+                f.flush()
+                    .expect("flush da escrita parcial simulada deve suceder");
+                Err("falha simulada de write/sync no WAL".into())
+            },
+        )
+        .expect_err("falha simulada de write/sync deve retornar Err");
+        assert!(
+            err.contains("falha simulada"),
+            "mensagem de erro inesperada: {err}"
+        );
+        drop(file);
+
+        let post_rollback_len = std::fs::metadata(&wal_path)
+            .expect("leitura de metadados pós-rollback")
+            .len();
+        assert_eq!(
+            post_rollback_len, pre_append_len,
+            "rollback deve truncar cauda parcial exatamente de volta para pre_append_len"
+        );
+
+        let reopened = WalQuarantineLedgerStore::open(wal_path.clone())
+            .expect("WAL deve reabrir intacto após rollback da cauda parcial");
+        let active = reopened
+            .active_entries_for_instance("node-rollback", now + 10)
+            .expect("consulta pós-rollback deve suceder");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].order_id, "q-rollback-base");
+
         let _ = std::fs::remove_file(&wal_path);
     }
 }

@@ -1615,6 +1615,84 @@ fn mcap_reader_enforces_max_file_bytes_regular_file_and_atomic_write() {
     );
 }
 
+#[test]
+fn mcap_writer_rejects_episode_exceeding_max_file_bytes() {
+    assert_eq!(McapEpisodeWriter::FIXED_TRAILER_BYTES, 115);
+
+    // 1. Limite padrão e clamp fail-closed contra tetos acima de MAX_MCAP_FILE_BYTES.
+    let default_writer =
+        McapEpisodeWriter::new_canonical("ep-max-default").expect("writer padrão válido");
+    assert_eq!(default_writer.max_file_bytes(), MAX_MCAP_FILE_BYTES);
+
+    let clamped_writer =
+        McapEpisodeWriter::with_max_bytes("ep-max-clamp", MAX_MCAP_FILE_BYTES.saturating_add(4096))
+            .expect("writer com clamp válido");
+    assert_eq!(clamped_writer.max_file_bytes(), MAX_MCAP_FILE_BYTES);
+
+    // 2. Limite insuficiente até para cabeçalho inicial + trailer fixo falha fail-closed na construção.
+    let err_too_small_init = McapEpisodeWriter::with_max_bytes("ep-tiny", 64)
+        .err()
+        .expect("limite menor que cabeçalho+trailer deve falhar na construção");
+    assert!(matches!(
+        err_too_small_init,
+        McapReplayError::FileTooLarge { max: 64, .. }
+    ));
+
+    // 3. Mede o tamanho exato de um episódio válido com 1 quadro para testar fronteira exata.
+    let f1 = sample_frame("ep-writer-limit", 1);
+    let f2 = sample_frame("ep-writer-limit", 2);
+    let mut baseline = McapEpisodeWriter::new_canonical("ep-writer-limit").expect("baseline");
+    baseline.record_frame(&f1).expect("gravação baseline");
+    let (one_frame_bytes, one_frame_summary) = baseline.finish().expect("finalização baseline");
+    let exact_one_frame_len = one_frame_bytes.len() as u64;
+
+    // 4. Com limite = exact_one_frame_len - 1, o 1º quadro já é rejeitado fail-closed antes de mutar o buffer.
+    let mut writer_minus_one =
+        McapEpisodeWriter::with_max_bytes("ep-writer-limit", exact_one_frame_len - 1)
+            .expect("construção com limite abaixo de 1 quadro");
+    assert_eq!(
+        writer_minus_one.record_frame(&f1),
+        Err(McapReplayError::FileTooLarge {
+            actual: exact_one_frame_len,
+            max: exact_one_frame_len - 1,
+        })
+    );
+    // Estado permaneceu limpo: nenhum quadro foi gravado, portanto finish() retorna EmptyEpisode.
+    assert_eq!(
+        writer_minus_one.finish(),
+        Err(McapReplayError::EmptyEpisode)
+    );
+
+    // 5. Com limite = exact_one_frame_len, o 1º quadro cabe exatamente, o 2º é rejeitado fail-closed
+    //    e finish() ainda produz um container válido e determinístico dentro do limite.
+    let mut writer_exact =
+        McapEpisodeWriter::with_max_bytes("ep-writer-limit", exact_one_frame_len)
+            .expect("construção com limite exato de 1 quadro");
+    writer_exact
+        .record_frame(&f1)
+        .expect("1º quadro deve caber exatamente no limite");
+    let err_second = writer_exact
+        .record_frame(&f2)
+        .expect_err("2º quadro excede limite e deve falhar fail-closed");
+    assert!(matches!(
+        err_second,
+        McapReplayError::FileTooLarge { actual, max }
+            if max == exact_one_frame_len && actual > exact_one_frame_len
+    ));
+
+    let (bounded_bytes, bounded_summary) = writer_exact
+        .finish()
+        .expect("finish após rejeição do 2º quadro deve permanecer íntegro");
+    assert_eq!(bounded_bytes.len() as u64, exact_one_frame_len);
+    assert_eq!(bounded_summary, one_frame_summary);
+
+    let (replayed, replay_summary) = McapEpisodeReader::from_bytes(bounded_bytes)
+        .replay_frames()
+        .expect("container produzido dentro do limite deve reproduzir integralmente");
+    assert_eq!(replayed, vec![f1]);
+    assert_eq!(replay_summary, one_frame_summary);
+}
+
 fn push_mcap_record(out: &mut Vec<u8>, opcode: u8, body: &[u8]) {
     out.push(opcode);
     out.extend_from_slice(&(body.len() as u64).to_le_bytes());

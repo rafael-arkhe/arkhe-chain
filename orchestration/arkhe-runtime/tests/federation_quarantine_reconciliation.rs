@@ -318,6 +318,7 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: Some(workload_b.clone()),
         trusted_workloads: vec![workload_b],
+        durability_profile: None,
     };
     let coord_b = FederationCoordinator::try_new_production(cfg_b, None)
         .expect("hub-b deve inicializar em modo produção");
@@ -373,6 +374,7 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: Some(workload_a.clone()),
         trusted_workloads: vec![workload_a],
+        durability_profile: None,
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), None)
         .expect("hub-a deve inicializar em modo produção");
@@ -569,6 +571,7 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: Some(workload_c.clone()),
         trusted_workloads: vec![workload_c],
+        durability_profile: None,
     };
     let coord_c = FederationCoordinator::try_new_production(cfg_c, None)
         .expect("hub-c deve inicializar para reconciliação");
@@ -772,6 +775,7 @@ async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_dura
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: Some(workload_b_ct.clone()),
         trusted_workloads: vec![workload_b_ct],
+        durability_profile: None,
     };
     let coord_b = FederationCoordinator::try_new_production(cfg_b.clone(), None)
         .expect("hub-b deve inicializar em modo produção");
@@ -816,6 +820,7 @@ async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_dura
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: Some(workload_a_ct.clone()),
         trusted_workloads: vec![workload_a_ct],
+        durability_profile: None,
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), None)
         .expect("hub-a deve inicializar em modo produção");
@@ -1289,6 +1294,7 @@ async fn quarantine_fanout_reuses_persistent_mtls_pool_and_retries_transient_pee
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
         local_workload_identity: Some(workload_a_retry.clone()),
         trusted_workloads: vec![workload_a_retry],
+        durability_profile: None,
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a, None)
         .expect("hub-a deve inicializar em modo produção");
