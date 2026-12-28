@@ -57,7 +57,9 @@ import {
   hasActiveUsfListFilters,
   reconcileQuarantineRecord,
   resolveNextUsfTabIndex,
+  resolveUsfConnectivityTauState,
   resolveUsfViewId,
+  USF_OFFLINE_HOLD_REASON_CODE,
   simulateAtomicPublish,
   simulateExecutionEscape,
   simulateRpcCrashUnknown,
@@ -6969,6 +6971,152 @@ test('USF P7 (/usf): 6 sub-abas migradas para @radix-ui/react-tabs e :focus-visi
     devCss,
     /\.usf-dag-node:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*outline-offset:\s*2px/,
     'apps/arkhe-intra/app/development.css deve definir .usf-dag-node:focus-visible com outline: 3px solid var(--arkhe-focus-ring) e outline-offset: 2px',
+  );
+});
+
+test('USF P7 conectividade: tabela verdade O(1) de resolveUsfConnectivityTauState degrada VERIFIED -> HOLD offline sem promover estados falhos', () => {
+  assert.equal(USF_OFFLINE_HOLD_REASON_CODE, 'CONEXAO_OFFLINE_DADOS_EM_CACHE');
+
+  // Offline + VERIFIED => degradação fail-closed para HOLD com código explícito
+  const offlineVerified = resolveUsfConnectivityTauState(false, 'VERIFIED');
+  assert.equal(offlineVerified.status, 'HOLD');
+  assert.equal(offlineVerified.reasonCode, 'CONEXAO_OFFLINE_DADOS_EM_CACHE');
+  assert.equal(offlineVerified.isOnline, false);
+  assert.equal(offlineVerified.degradedToHold, true);
+
+  // Online + VERIFIED => mantém VERIFIED sem degradação
+  const onlineVerified = resolveUsfConnectivityTauState(true, 'VERIFIED');
+  assert.equal(onlineVerified.status, 'VERIFIED');
+  assert.equal(onlineVerified.reasonCode, null);
+  assert.equal(onlineVerified.isOnline, true);
+  assert.equal(onlineVerified.degradedToHold, false);
+
+  // Preserva estados não verificados tanto online quanto offline sem nunca promover para VERIFIED
+  const nonVerifiedStatuses = [
+    'EXPIRED',
+    'INVALID',
+    'UNAVAILABLE',
+    'FAIL_CLOSED_EXPIRED',
+    'FAIL_CLOSED_INVALID',
+    'FAIL_CLOSED_MISSING',
+    'HOLD',
+  ];
+  for (const status of nonVerifiedStatuses) {
+    for (const isOnline of [true, false]) {
+      const resolved = resolveUsfConnectivityTauState(isOnline, status);
+      assert.equal(
+        resolved.status,
+        status,
+        `resolveUsfConnectivityTauState(${isOnline}, '${status}') deve preservar '${status}'`,
+      );
+      assert.notEqual(
+        resolved.status,
+        'VERIFIED',
+        `resolveUsfConnectivityTauState(${isOnline}, '${status}') nunca pode promover para VERIFIED`,
+      );
+      assert.equal(resolved.reasonCode, null);
+      assert.equal(resolved.degradedToHold, false);
+      assert.equal(resolved.isOnline, isOnline);
+    }
+  }
+
+  // Valor desconhecido em runtime => fail-closed para UNAVAILABLE
+  const unknownOffline = resolveUsfConnectivityTauState(false, /** @type {any} */ ('UNKNOWN_STATUS'));
+  assert.equal(unknownOffline.status, 'UNAVAILABLE');
+  assert.equal(unknownOffline.reasonCode, null);
+  assert.equal(unknownOffline.degradedToHold, false);
+});
+
+test('PWA manifest (app/manifest.ts), ícones em public/icons/ e degradação offline VERIFIED -> HOLD em /usf', async () => {
+  const manifestPath = join(root, 'app/manifest.ts');
+  assert.equal(
+    existsSync(manifestPath),
+    true,
+    'apps/arkhe-intra/app/manifest.ts deve existir para publicar o manifesto PWA',
+  );
+
+  const manifestSrc = readFileSync(manifestPath, 'utf8');
+  assert.match(
+    manifestSrc,
+    /MetadataRoute\.Manifest/,
+    'apps/arkhe-intra/app/manifest.ts deve tipar o retorno como MetadataRoute.Manifest',
+  );
+
+  const manifestMod = await import(new URL('../app/manifest.ts', import.meta.url));
+  assert.equal(
+    typeof manifestMod.default,
+    'function',
+    'apps/arkhe-intra/app/manifest.ts deve exportar função default manifest()',
+  );
+  const manifestData = manifestMod.default();
+
+  assert.ok(typeof manifestData.name === 'string' && manifestData.name.length > 0, 'manifest.name obrigatório');
+  assert.ok(
+    typeof manifestData.short_name === 'string' && manifestData.short_name.length > 0,
+    'manifest.short_name obrigatório',
+  );
+  assert.equal(manifestData.start_url, '/', 'manifest.start_url deve ser "/"');
+  assert.equal(manifestData.display, 'standalone', 'manifest.display deve ser "standalone"');
+  assert.equal(manifestData.lang, 'pt-BR', 'manifest.lang deve ser "pt-BR"');
+  assert.equal(
+    manifestData.background_color,
+    '#fafafa',
+    'manifest.background_color deve alinhar ao token --surface light (#fafafa)',
+  );
+  assert.equal(
+    manifestData.theme_color,
+    '#004ac6',
+    'manifest.theme_color deve alinhar ao token --surface-core-accent (#004ac6)',
+  );
+
+  assert.ok(Array.isArray(manifestData.icons) && manifestData.icons.length >= 2, 'manifest.icons deve declarar ícones PWA');
+  const iconSizes = new Set(manifestData.icons.map((icon) => icon.sizes));
+  assert.ok(iconSizes.has('192x192'), 'manifest.icons deve incluir ícone 192x192');
+  assert.ok(iconSizes.has('512x512'), 'manifest.icons deve incluir ícone 512x512');
+
+  for (const icon of manifestData.icons) {
+    assert.ok(
+      typeof icon.src === 'string' && icon.src.startsWith('/icons/'),
+      `ícone PWA deve apontar para /icons/: recebido ${icon.src}`,
+    );
+    const diskPath = join(root, 'public', icon.src.replace(/^\/+/, ''));
+    assert.equal(existsSync(diskPath), true, `ícone referenciado no manifesto deve existir em public/: ${icon.src}`);
+    assert.ok(statSync(diskPath).size > 0, `ícone referenciado no manifesto não pode estar vazio: ${icon.src}`);
+  }
+
+  // Integração reativa online/offline e banner role="status" em app/usf/page.tsx
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.ok(
+    usfPageSrc.includes('resolveUsfConnectivityTauState'),
+    'apps/arkhe-intra/app/usf/page.tsx deve consumir resolveUsfConnectivityTauState',
+  );
+  assert.match(
+    usfPageSrc,
+    /addEventListener\(\s*['"]online['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve registrar listener de evento online',
+  );
+  assert.match(
+    usfPageSrc,
+    /addEventListener\(\s*['"]offline['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve registrar listener de evento offline',
+  );
+  assert.match(
+    usfPageSrc,
+    /removeEventListener\(\s*['"]online['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve limpar listener online no cleanup do useEffect',
+  );
+  assert.match(
+    usfPageSrc,
+    /removeEventListener\(\s*['"]offline['"]/,
+    'apps/arkhe-intra/app/usf/page.tsx deve limpar listener offline no cleanup do useEffect',
+  );
+  assert.ok(
+    usfPageSrc.includes('role="status"'),
+    'apps/arkhe-intra/app/usf/page.tsx deve renderizar banner acessível role="status" para estado offline/HOLD',
+  );
+  assert.ok(
+    usfPageSrc.includes('CONEXAO_OFFLINE_DADOS_EM_CACHE') || usfPageSrc.includes('connectivityTauState.reasonCode'),
+    'apps/arkhe-intra/app/usf/page.tsx deve expor o código CONEXAO_OFFLINE_DADOS_EM_CACHE na degradação HOLD',
   );
 });
 
