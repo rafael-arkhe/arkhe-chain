@@ -37,7 +37,7 @@ import {
   UI_ERROR_FALLBACK,
   validateRecoveryPasswordPair,
 } from '../lib/client.ts';
-import { resolveHomeViewState } from '../lib/home-view-state.mjs';
+import { buildHomeMetricCards, resolveHomeViewState } from '../lib/home-view-state.mjs';
 import { canAccessRoute, ROUTE_ACCESS } from '../lib/types.ts';
 import {
   advanceRpcIdempotencyStep,
@@ -5234,6 +5234,98 @@ test('resolveHomeViewState fail-closed under dashboard error', () => {
     homeSrc,
     /dashboard\.isPending\s*\?\s*\(\s*<p\s+className="thinking"/,
     'app/page.tsx não deve manter o ramo aberto dashboard.isPending para a seção de tarefas',
+  );
+});
+
+test('buildHomeMetricCards fail-closed contract across loading, error and ready states', () => {
+  // 1. Estados não-prontos (loading, error, ausente/inválido) falham fechados com interactive=false e value="–"
+  for (const input of [
+    { viewKind: 'loading', documentsCount: 12, publishedCount: 5, tasksCount: 3 },
+    { viewKind: 'error', documentsCount: 12, publishedCount: 5, tasksCount: 3 },
+    { viewKind: undefined, documentsCount: 0, publishedCount: 0, tasksCount: 0 },
+    undefined,
+  ]) {
+    const cards = buildHomeMetricCards(input);
+    assert.equal(cards.length, 3, 'buildHomeMetricCards deve retornar exatamente 3 descriptors');
+    assert.deepEqual(
+      cards.map((card) => ({
+        id: card.id,
+        label: card.label,
+        value: card.value,
+        href: card.href,
+        interactive: card.interactive,
+      })),
+      [
+        { id: 'documents', label: 'DOCUMENTOS', value: '–', href: '/documentos', interactive: false },
+        {
+          id: 'published',
+          label: 'PUBLICADOS',
+          value: '–',
+          href: '/documentos?state=published',
+          interactive: false,
+        },
+        { id: 'tasks', label: 'PARA VOCÊ', value: '–', href: '#minhas-tarefas', interactive: false },
+      ],
+      'estados fora de ready devem retornar interactive=false e value="–" sem zeros forjados',
+    );
+    for (const card of cards) {
+      assert.equal(typeof card.ariaLabel, 'string');
+      assert.ok(card.ariaLabel.length > 0, 'ariaLabel deve ser não-vazio');
+    }
+  }
+
+  // 2. Estado ready retorna 3 cards interativos com valores formatados (incluindo 0 explícito)
+  assert.deepEqual(
+    buildHomeMetricCards({
+      viewKind: 'ready',
+      documentsCount: 14,
+      publishedCount: 6,
+      tasksCount: 0,
+    }),
+    [
+      {
+        id: 'documents',
+        label: 'DOCUMENTOS',
+        value: '14',
+        href: '/documentos',
+        ariaLabel: 'Documentos: 14. Abrir biblioteca de documentos',
+        interactive: true,
+      },
+      {
+        id: 'published',
+        label: 'PUBLICADOS',
+        value: '6',
+        href: '/documentos?state=published',
+        ariaLabel: 'Publicados: 6. Abrir documentos publicados',
+        interactive: true,
+      },
+      {
+        id: 'tasks',
+        label: 'PARA VOCÊ',
+        value: '0',
+        href: '#minhas-tarefas',
+        ariaLabel: 'Para você: 0 ações pendentes. Ir para Minhas tarefas',
+        interactive: true,
+      },
+    ],
+    'estado ready deve retornar descriptors interativos com hrefs canônicos e contagens válidas',
+  );
+
+  // 3. Contadores inválidos em ready não forjam zeros nem NaN
+  const degradedReady = buildHomeMetricCards({
+    viewKind: 'ready',
+    documentsCount: Number.NaN,
+    publishedCount: -2,
+    tasksCount: null,
+  });
+  assert.deepEqual(
+    degradedReady.map((card) => ({ id: card.id, value: card.value, interactive: card.interactive })),
+    [
+      { id: 'documents', value: '–', interactive: true },
+      { id: 'published', value: '–', interactive: true },
+      { id: 'tasks', value: '–', interactive: true },
+    ],
+    'contadores inválidos em ready devem falhar fechados para "–"',
   );
 });
 
