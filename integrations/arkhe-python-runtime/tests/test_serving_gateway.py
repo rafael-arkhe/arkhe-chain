@@ -6009,9 +6009,7 @@ def test_serving_ws_guard_enforces_origin_strict_json_schema_and_metrics() -> No
 
         # 3) Chave JSON duplicada rejeitada fail-closed (1003) em /v1/serving/voice/ws
         with client.websocket_connect("/v1/serving/voice/ws", headers=valid_headers) as ws:
-            ws.send_text(
-                '{"tenant_id":"t-dup","tenant_id":"t-hijack","model":"qwen2.5"}'
-            )
+            ws.send_text('{"tenant_id":"t-dup","tenant_id":"t-hijack","model":"qwen2.5"}')
             err = ws.receive_json()
             assert err["event"] == VoiceEventType.ERROR.value
             assert err["error_code"] == "duplicate_json_key"
@@ -6120,13 +6118,37 @@ def test_serving_ws_guard_enforces_origin_strict_json_schema_and_metrics() -> No
         assert metrics_resp.status_code == 200
         body = metrics_resp.text
         assert "# TYPE arkhe_serving_ws_rejections_total counter" in body
-        assert 'arkhe_serving_ws_rejections_total{route="/v1/serving/ws",reason="origin_denied"} 2' in body
-        assert 'arkhe_serving_ws_rejections_total{route="/v1/serving/ws",reason="duplicate_key"} 1' in body
-        assert 'arkhe_serving_ws_rejections_total{route="/v1/serving/ws",reason="schema_invalid"} 1' in body
-        assert 'arkhe_serving_ws_rejections_total{route="/v1/serving/ws",reason="frame_too_large"} 1' in body
-        assert 'arkhe_serving_ws_rejections_total{route="/v1/serving/voice/ws",reason="origin_denied"} 1' in body
-        assert 'arkhe_serving_ws_rejections_total{route="/v1/serving/voice/ws",reason="duplicate_key"} 1' in body
-        assert 'arkhe_serving_ws_rejections_total{route="/v1/serving/voice/ws",reason="schema_invalid"} 1' in body
-        assert 'arkhe_serving_ws_rejections_total{route="/v1/serving/voice/ws",reason="frame_too_large"} 1' in body
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/ws",reason="origin_denied"} 2'
+            in body
+        )
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/ws",reason="duplicate_key"} 1'
+            in body
+        )
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/ws",reason="schema_invalid"} 1'
+            in body
+        )
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/ws",reason="frame_too_large"} 1'
+            in body
+        )
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/voice/ws",reason="origin_denied"} 1'
+            in body
+        )
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/voice/ws",reason="duplicate_key"} 1'
+            in body
+        )
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/voice/ws",reason="schema_invalid"} 1'
+            in body
+        )
+        assert (
+            'arkhe_serving_ws_rejections_total{route="/v1/serving/voice/ws",reason="frame_too_large"} 1'
+            in body
+        )
 
     asyncio.run(mock_client.aclose())
