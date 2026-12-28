@@ -801,6 +801,107 @@ def check_deployment_hpa_replicas_conflict(deploy_path: Path, hpa_path: Path) ->
     return errors
 
 
+def check_deployment_graceful_shutdown(deploy_path: Path) -> list[str]:
+    """Fail closed if Deployment lacks terminationGracePeriodSeconds >= 15 or verify preStop.sleep."""
+    errors: list[str] = []
+    if not deploy_path.is_file():
+        return [f"missing manifest: {deploy_path.name}"]
+
+    deploy_text = deploy_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        term_match = re.search(
+            r"^\s*terminationGracePeriodSeconds\s*:\s*(\d+)\s*$",
+            deploy_text,
+            flags=re.MULTILINE,
+        )
+        sleep_match = re.search(
+            r"lifecycle:\s*\n\s*preStop:\s*\n\s*sleep:\s*\n\s*seconds:\s*(\d+)",
+            deploy_text,
+            flags=re.MULTILINE,
+        )
+        if not term_match:
+            errors.append(
+                f"{deploy_path.name} PodSpec must declare terminationGracePeriodSeconds >= 15"
+            )
+        if not sleep_match:
+            errors.append(
+                f"{deploy_path.name} container 'verify' must declare lifecycle.preStop.sleep.seconds >= 1"
+            )
+        if term_match and sleep_match:
+            term_val = int(term_match.group(1))
+            sleep_val = int(sleep_match.group(1))
+            if term_val < 15:
+                errors.append(
+                    f"{deploy_path.name} terminationGracePeriodSeconds must be >= 15 (got: {term_val})"
+                )
+            if sleep_val < 1:
+                errors.append(
+                    f"{deploy_path.name} lifecycle.preStop.sleep.seconds must be >= 1 (got: {sleep_val})"
+                )
+            if sleep_val >= term_val:
+                errors.append(
+                    f"{deploy_path.name} lifecycle.preStop.sleep.seconds ({sleep_val}) must be < "
+                    f"terminationGracePeriodSeconds ({term_val})"
+                )
+        return errors
+
+    deploy_docs = [doc for doc in yaml.safe_load_all(deploy_text) if isinstance(doc, dict)]
+    deployments = [doc for doc in deploy_docs if doc.get("kind") == "Deployment"]
+    if not deployments:
+        return [f"{deploy_path.name} missing Deployment document"]
+
+    for doc in deployments:
+        name = doc.get("metadata", {}).get("name", "<unnamed>")
+        pod_spec = doc.get("spec", {}).get("template", {}).get("spec")
+        if not isinstance(pod_spec, dict):
+            errors.append(f"{deploy_path.name} Deployment/{name} missing spec.template.spec")
+            continue
+
+        term_grace = pod_spec.get("terminationGracePeriodSeconds")
+        term_valid = (
+            not isinstance(term_grace, bool) and isinstance(term_grace, int) and term_grace >= 15
+        )
+        if not term_valid:
+            errors.append(
+                f"{deploy_path.name} Deployment/{name} PodSpec must declare "
+                f"terminationGracePeriodSeconds >= 15 (got: {term_grace!r})"
+            )
+
+        containers = pod_spec.get("containers", [])
+        verify_container = next(
+            (c for c in containers if isinstance(c, dict) and c.get("name") == "verify"),
+            None,
+        )
+        if not isinstance(verify_container, dict):
+            errors.append(f"{deploy_path.name} Deployment/{name} missing container 'verify'")
+            continue
+
+        lifecycle = verify_container.get("lifecycle")
+        pre_stop = lifecycle.get("preStop") if isinstance(lifecycle, dict) else None
+        sleep_cfg = pre_stop.get("sleep") if isinstance(pre_stop, dict) else None
+        sleep_secs = sleep_cfg.get("seconds") if isinstance(sleep_cfg, dict) else None
+
+        sleep_valid = (
+            not isinstance(sleep_secs, bool) and isinstance(sleep_secs, int) and sleep_secs >= 1
+        )
+        if not sleep_valid:
+            errors.append(
+                f"{deploy_path.name} Deployment/{name} container 'verify' must declare "
+                f"lifecycle.preStop.sleep.seconds >= 1 (got: {sleep_secs!r})"
+            )
+        elif term_valid and sleep_secs >= term_grace:
+            errors.append(
+                f"{deploy_path.name} Deployment/{name} container 'verify' "
+                f"lifecycle.preStop.sleep.seconds ({sleep_secs}) must be strictly less than "
+                f"terminationGracePeriodSeconds ({term_grace})"
+            )
+
+    return errors
+
+
 def check_pg_dr_rehearsal_and_runbook(
     rehearsal_path: Path | None = None,
     runbook_path: Path | None = None,
@@ -939,6 +1040,7 @@ def main() -> int:
             CLOUD_DIR / "hpa-pdb.yaml",
         )
     )
+    errors.extend(check_deployment_graceful_shutdown(CLOUD_DIR / "deployment.yaml"))
 
     netpol_path = CLOUD_DIR / "networkpolicy.yaml"
     netpol = netpol_path.read_text(encoding="utf-8")
