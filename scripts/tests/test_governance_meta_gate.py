@@ -1048,20 +1048,18 @@ class NistAiRmfMatrixTests(unittest.TestCase):
         )
 
     def test_validate_matrix_file_rejects_f01_strict_json_violations(self) -> None:
-        """Teste consumidor fail-first (F0.1): validate_matrix_file rejeita duplicatas, NFC/NFD, NaN/Infinity/1e309 e surrogates sem importar verify_federation_contract."""
-        self.assertTrue(callable(getattr(nist_rmf, "_loads_strict_matrix_json", None)))
-        script_source = (ROOT / "scripts/check_nist_ai_rmf_matrix.py").read_text(encoding="utf-8")
-        self.assertNotIn("verify_federation_contract", script_source)
-
+        """Teste consumidor fail-first (F0.1): validate_matrix_file rejeita duplicatas, NFC/NFD, NaN/Infinity/1e309/-1e309 e surrogates em chave/valor."""
         matrix_raw = (ROOT / nist_rmf.DEFAULT_MATRIX_REL).read_text(encoding="utf-8")
+        anchor = f'"schema_version": "{nist_rmf.SCHEMA_VERSION}"'
+        self.assertIn(anchor, matrix_raw)
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
 
-            # 1. Chave duplicada de topo (schema_version) -> rejeitada fail-closed
+            # 1a. Chave duplicada de topo (schema_version) -> NIST_MATRIX_JSON_DUPLICATE_KEY
             dup_top_raw = matrix_raw.replace(
-                f'"schema_version": "{nist_rmf.SCHEMA_VERSION}"',
-                (f'"schema_version": "0.0", "schema_version": "{nist_rmf.SCHEMA_VERSION}"'),
+                anchor,
+                f'"schema_version": "0.0", {anchor}',
                 1,
             )
             self.assertNotEqual(dup_top_raw, matrix_raw)
@@ -1070,7 +1068,26 @@ class NistAiRmfMatrixTests(unittest.TestCase):
             v_dup_top = nist_rmf.validate_matrix_file(dup_top_file, ROOT)
             self.assertEqual([v.code for v in v_dup_top], [nist_rmf.ERR_MATRIX_JSON_DUPLICATE_KEY])
 
-            # 2. Chave duplicada crítica aninhada (control_status) -> rejeitada fail-closed
+            # 1b. Chave "status" duplicada -> NIST_MATRIX_JSON_DUPLICATE_KEY e exit code != 0
+            dup_raw = matrix_raw.replace(
+                anchor,
+                f'{anchor}, "status": "PLANNED", "status": "IMPLEMENTED"',
+                1,
+            )
+            self.assertNotEqual(dup_raw, matrix_raw)
+            dup_file = td_path / "dup_status.json"
+            dup_file.write_text(dup_raw, encoding="utf-8")
+            v_dup = nist_rmf.validate_matrix_file(dup_file, ROOT)
+            self.assertEqual(
+                [v.code for v in v_dup],
+                [nist_rmf.ERR_MATRIX_JSON_DUPLICATE_KEY],
+                msg=f"Esperava rejeição fail-closed para chave 'status' duplicada: {v_dup}",
+            )
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_dup = nist_rmf.main(["--root", str(ROOT), "--matrix", str(dup_file)])
+            self.assertNotEqual(rc_dup, 0)
+
+            # 1c. Chave duplicada crítica aninhada (control_status) -> rejeitada fail-closed
             dup_nested_raw = matrix_raw.replace(
                 '"control_status": "IMPLEMENTED"',
                 '"control_status": "PLANNED", "control_status": "IMPLEMENTED"',
@@ -1085,13 +1102,10 @@ class NistAiRmfMatrixTests(unittest.TestCase):
                 [nist_rmf.ERR_MATRIX_JSON_DUPLICATE_KEY],
             )
 
-            # 3. Colisão Unicode NFC vs NFD ("caf\u00e9" vs "cafe\u0301")
+            # 2. Colisão Unicode NFC/NFD ("ref_e\u0301" vs "ref_\u00e9") -> NIST_MATRIX_JSON_NFC_KEY_COLLISION
             nfc_raw = matrix_raw.replace(
-                f'"schema_version": "{nist_rmf.SCHEMA_VERSION}"',
-                (
-                    f'"schema_version": "{nist_rmf.SCHEMA_VERSION}", '
-                    '"caf\\u00e9": 1, "cafe\\u0301": 2'
-                ),
+                anchor,
+                f'{anchor}, "ref_e\\u0301": 1, "ref_\\u00e9": 2',
                 1,
             )
             nfc_file = td_path / "nfc_collision.json"
@@ -1100,16 +1114,17 @@ class NistAiRmfMatrixTests(unittest.TestCase):
             self.assertEqual(
                 [v.code for v in v_nfc],
                 [nist_rmf.ERR_MATRIX_JSON_NFC_KEY_COLLISION],
+                msg=f"Esperava rejeição fail-closed para colisão NFC/NFD: {v_nfc}",
             )
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_nfc = nist_rmf.main(["--root", str(ROOT), "--matrix", str(nfc_file)])
+            self.assertNotEqual(rc_nfc, 0)
 
-            # 4. Constantes numéricas não-finitas (NaN, Infinity, -Infinity) e overflow IEEE-754 (1e309, -1e309)
+            # 3. Constantes não-finitas e overflow IEEE-754 -> NIST_MATRIX_JSON_NON_FINITE_CONSTANT
             for token in ("NaN", "Infinity", "-Infinity", "1e309", "-1e309"):
                 nf_raw = matrix_raw.replace(
-                    f'"schema_version": "{nist_rmf.SCHEMA_VERSION}"',
-                    (
-                        f'"schema_version": "{nist_rmf.SCHEMA_VERSION}", '
-                        f'"_non_finite_probe": {token}'
-                    ),
+                    anchor,
+                    f'{anchor}, "_non_finite_probe": {token}',
                     1,
                 )
                 nf_file = td_path / f"non_finite_{token.replace('-', 'neg_')}.json"
@@ -1120,14 +1135,14 @@ class NistAiRmfMatrixTests(unittest.TestCase):
                     [nist_rmf.ERR_MATRIX_JSON_NON_FINITE_CONSTANT],
                     msg=f"Esperava rejeição fail-closed para {token}: {v_nf}",
                 )
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc_nf = nist_rmf.main(["--root", str(ROOT), "--matrix", str(nf_file)])
+                self.assertNotEqual(rc_nf, 0)
 
-            # 5. Surrogates UTF-16 isolados em valor e em chave (\\ud800) -> ERR_MATRIX_INVALID_JSON
+            # 4. Surrogates UTF-16 isolados em valor e em chave ("\ud800") -> NIST_MATRIX_INVALID_JSON e exit code != 0
             surrogate_val_raw = matrix_raw.replace(
-                f'"schema_version": "{nist_rmf.SCHEMA_VERSION}"',
-                (
-                    f'"schema_version": "{nist_rmf.SCHEMA_VERSION}", '
-                    '"_surrogate_value_probe": "\\ud800"'
-                ),
+                anchor,
+                f'{anchor}, "_surrogate_value_probe": "\\ud800"',
                 1,
             )
             surrogate_val_file = td_path / "surrogate_value.json"
@@ -1138,10 +1153,15 @@ class NistAiRmfMatrixTests(unittest.TestCase):
                 [nist_rmf.ERR_MATRIX_INVALID_JSON],
                 msg=f"Esperava rejeição fail-closed para surrogate em valor: {v_surrogate_val}",
             )
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc_surrogate = nist_rmf.main(
+                    ["--root", str(ROOT), "--matrix", str(surrogate_val_file)]
+                )
+            self.assertNotEqual(rc_surrogate, 0)
 
             surrogate_key_raw = matrix_raw.replace(
-                f'"schema_version": "{nist_rmf.SCHEMA_VERSION}"',
-                (f'"schema_version": "{nist_rmf.SCHEMA_VERSION}", "\\ud800": "surrogate_key"'),
+                anchor,
+                f'{anchor}, "\\ud800": "surrogate_key"',
                 1,
             )
             surrogate_key_file = td_path / "surrogate_key.json"
