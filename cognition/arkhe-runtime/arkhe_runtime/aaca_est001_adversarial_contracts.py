@@ -577,6 +577,19 @@ def build_ev14_adversarial_receipt(
                 f"Identificador adversarial duplicado no recibo EV-14: {item.adv_id.value}.",
                 reason_code="duplicate_adv_id",
             )
+        expected_entry = ADV_CATALOG.get(item.adv_id)
+        if expected_entry is None or item.source_suite != expected_entry.source_suite:
+            expected_suite = expected_entry.source_suite if expected_entry is not None else None
+            raise Ev14ContractError(
+                f"source_suite divergente do catálogo canônico para {item.adv_id.value}: "
+                f"esperado {expected_suite!r}, obtido {item.source_suite!r}.",
+                reason_code=EV14_SOURCE_SUITE_MISMATCH_PREFIX,
+            )
+        if isinstance(item.seed, bool) or not isinstance(item.seed, int) or item.seed != seed:
+            raise Ev14ContractError(
+                f"seed divergente em {item.adv_id.value}: esperado {seed!r}, obtido {item.seed!r}.",
+                reason_code=EV14_SEED_MISMATCH_PREFIX,
+            )
         seen_ids.add(item.adv_id)
 
     passed_count = sum(1 for item in ordered if item.verdict == AdvVerdict.PASS)
@@ -665,9 +678,20 @@ def verify_ev14_adversarial_receipt(
 
     seen_ids: list[AdvTestId] = []
     seen_set: set[AdvTestId] = set()
+    receipt_seed_valid = not isinstance(receipt.seed, bool) and isinstance(receipt.seed, int)
     for item in receipt.results:
         if item.adv_id in seen_set:
             reasons.append(f"ev14_duplicate_adv_id:{item.adv_id.value}")
+        expected_entry = ADV_CATALOG.get(item.adv_id)
+        if expected_entry is None or item.source_suite != expected_entry.source_suite:
+            reasons.append(f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:{item.adv_id.value}")
+        if (
+            not receipt_seed_valid
+            or isinstance(item.seed, bool)
+            or not isinstance(item.seed, int)
+            or item.seed != receipt.seed
+        ):
+            reasons.append(f"{EV14_SEED_MISMATCH_PREFIX}:{item.adv_id.value}")
         if (
             not isinstance(item.evidence_hash, str)
             or len(item.evidence_hash) != 64
