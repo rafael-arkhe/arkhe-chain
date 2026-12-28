@@ -23,9 +23,10 @@ export interface AsyncStatusState {
       role="status"
       aria-live="polite"
       [attr.aria-busy]="mode() === 'loading' ? 'true' : 'false'"
+      [attr.data-loading-state]="mode() === 'loading' ? 'loading' : 'idle'"
       [attr.data-skeleton-mode]="mode()"
       [attr.data-skeleton-variant]="variant()"
-      class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 flex flex-col justify-between gap-4"
+      class="craft-loading-panel rounded-2xl border border-slate-800 bg-slate-900/40 p-5 flex flex-col justify-between gap-4"
       [class]="minHeightClass()"
     >
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
@@ -43,7 +44,7 @@ export interface AsyncStatusState {
           } @else {
             <div
               class="h-3 w-64 max-w-full rounded bg-slate-800/80"
-              [class.motion-safe:animate-pulse]="mode() === 'loading'"
+              [class.craft-skeleton]="mode() === 'loading'"
               aria-hidden="true"
             ></div>
           }
@@ -51,11 +52,11 @@ export interface AsyncStatusState {
         <div class="flex items-center gap-2 shrink-0" aria-hidden="true">
           <div
             class="h-7 w-24 rounded-lg bg-slate-800/80"
-            [class.motion-safe:animate-pulse]="mode() === 'loading'"
+            [class.craft-skeleton]="mode() === 'loading'"
           ></div>
           <div
             class="h-7 w-28 rounded-lg bg-slate-800/60"
-            [class.motion-safe:animate-pulse]="mode() === 'loading'"
+            [class.craft-skeleton]="mode() === 'loading'"
           ></div>
         </div>
       </div>
@@ -67,13 +68,13 @@ export interface AsyncStatusState {
               @for (item of fourBlocks; track item) {
                 <div
                   class="h-14 rounded-xl bg-slate-950/80 border border-slate-800/80"
-                  [class.motion-safe:animate-pulse]="mode() === 'loading'"
+                  [class.craft-skeleton]="mode() === 'loading'"
                 ></div>
               }
             </div>
             <div
               class="flex-1 min-h-[260px] rounded-xl bg-slate-950/80 border border-slate-800/80 p-4 grid grid-cols-8 gap-2 content-start"
-              [class.motion-safe:animate-pulse]="mode() === 'loading'"
+              [class.craft-skeleton]="mode() === 'loading'"
             >
               @for (cell of matrixCells; track cell) {
                 <div class="h-6 rounded bg-slate-800/70"></div>
@@ -85,13 +86,13 @@ export interface AsyncStatusState {
           <div class="space-y-3 flex-1 flex flex-col" aria-hidden="true">
             <div
               class="h-12 rounded-xl bg-slate-950/80 border border-slate-800/80"
-              [class.motion-safe:animate-pulse]="mode() === 'loading'"
+              [class.craft-skeleton]="mode() === 'loading'"
             ></div>
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4 flex-1">
               @for (card of twoBlocks; track card) {
                 <div
                   class="min-h-[220px] rounded-xl bg-slate-950/80 border border-slate-800/80 p-4 space-y-3"
-                  [class.motion-safe:animate-pulse]="mode() === 'loading'"
+                  [class.craft-skeleton]="mode() === 'loading'"
                 >
                   <div class="h-4 w-36 rounded bg-slate-800/80"></div>
                   <div class="h-5 w-48 rounded bg-slate-800/70"></div>
@@ -107,7 +108,7 @@ export interface AsyncStatusState {
               @for (item of fourBlocks; track item) {
                 <div
                   class="h-16 rounded-xl bg-slate-950/80 border border-slate-800/80"
-                  [class.motion-safe:animate-pulse]="mode() === 'loading'"
+                  [class.craft-skeleton]="mode() === 'loading'"
                 ></div>
               }
             </div>
@@ -115,13 +116,13 @@ export interface AsyncStatusState {
               @for (card of twoBlocks; track card) {
                 <div
                   class="h-40 rounded-xl bg-slate-950/80 border border-slate-800/80"
-                  [class.motion-safe:animate-pulse]="mode() === 'loading'"
+                  [class.craft-skeleton]="mode() === 'loading'"
                 ></div>
               }
             </div>
             <div
               class="flex-1 min-h-[220px] rounded-xl bg-slate-950/80 border border-slate-800/80"
-              [class.motion-safe:animate-pulse]="mode() === 'loading'"
+              [class.craft-skeleton]="mode() === 'loading'"
             ></div>
           </div>
         }
@@ -130,7 +131,7 @@ export interface AsyncStatusState {
             @for (widthClass of codeLineWidths; track $index) {
               <div
                 class="h-3.5 rounded bg-slate-800/80"
-                [class]="widthClass + (mode() === 'loading' ? ' motion-safe:animate-pulse' : '')"
+                [class]="widthClass + (mode() === 'loading' ? ' craft-skeleton' : '')"
               ></div>
             }
           </div>
@@ -139,11 +140,11 @@ export interface AsyncStatusState {
           <div class="space-y-3 flex-1 flex flex-col" aria-hidden="true">
             <div
               class="h-10 rounded-xl bg-slate-950/80 border border-slate-800/80"
-              [class.motion-safe:animate-pulse]="mode() === 'loading'"
+              [class.craft-skeleton]="mode() === 'loading'"
             ></div>
             <div
               class="flex-1 min-h-[280px] rounded-xl bg-slate-950/80 border border-slate-800/80 p-4 flex items-end gap-3"
-              [class.motion-safe:animate-pulse]="mode() === 'loading'"
+              [class.craft-skeleton]="mode() === 'loading'"
             >
               @for (barHeight of chartBarHeights; track $index) {
                 <div class="flex-1 rounded-t bg-slate-800/70" [class]="barHeight"></div>

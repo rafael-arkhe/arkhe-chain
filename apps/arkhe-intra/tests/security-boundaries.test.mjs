@@ -1370,5 +1370,96 @@ test('GET /api/usf/snapshot: telemetria viva UsfAcMatrixTelemetryV1 fail-closed 
   }
 });
 
+test('next.config.mjs disables productionBrowserSourceMaps explicitly across all Next.js apps', async () => {
+  const { pathToFileURL } = await import('node:url');
+  const { resolve } = await import('node:path');
+
+  const appsRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+  const targetApps = ['arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech'];
+
+  for (const appName of targetApps) {
+    const configPath = resolve(appsRoot, appName, 'next.config.mjs');
+    const mod = await import(pathToFileURL(configPath).href);
+    const config = typeof mod.default === 'function' ? await mod.default('phase-production-build', {}) : mod.default;
+    assert.strictEqual(
+      config?.productionBrowserSourceMaps,
+      false,
+      `${appName}/next.config.mjs deve declarar explicitamente productionBrowserSourceMaps: false`,
+    );
+  }
+});
+
+test('frontend production directories forbid console.log and console.debug across Next.js apps', async () => {
+  const { existsSync, readdirSync } = await import('node:fs');
+  const { extname, relative, resolve } = await import('node:path');
+
+  const SOURCE_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs']);
+  const FORBIDDEN_CONSOLE_PATTERN = /\bconsole\s*\.\s*(?:log|debug)\s*\(/;
+
+  function findForbiddenConsoleLines(sourceText) {
+    // Remove comentários de bloco preservando quebras de linha para manter números de linha exatos.
+    const withoutBlockComments = sourceText.replace(/\/\*[\s\S]*?\*\//g, match => match.replace(/[^\r\n]/g, ''));
+    const lines = withoutBlockComments.split(/\r?\n/);
+    const hits = [];
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const codeLine = lines[idx].replace(/(^|[^:])\/\/.*$/, '$1');
+      if (FORBIDDEN_CONSOLE_PATTERN.test(codeLine)) {
+        hits.push({ line: idx + 1, text: lines[idx].trim() });
+      }
+    }
+    return hits;
+  }
+
+  // Controles unitários do detector: rejeita console.log/console.debug e permite console.warn/console.error.
+  assert.equal(findForbiddenConsoleLines("console.log('debug payload');").length, 1);
+  assert.equal(findForbiddenConsoleLines("console.debug('trace payload');").length, 1);
+  assert.equal(findForbiddenConsoleLines("console.warn('structured warn');\nconsole.error('structured error');").length, 0);
+
+  function collectSourceFiles(dirPath, out = []) {
+    if (!existsSync(dirPath)) return out;
+    for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === '.next') continue;
+      const fullPath = join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        collectSourceFiles(fullPath, out);
+      } else if (entry.isFile() && SOURCE_EXTENSIONS.has(extname(entry.name))) {
+        out.push(fullPath);
+      }
+    }
+    return out;
+  }
+
+  const appsRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+  const targetApps = ['arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech'];
+  const frontendDirs = ['app', 'src', 'components'];
+  const violations = [];
+
+  for (const appName of targetApps) {
+    const appDir = resolve(appsRoot, appName);
+    const scannedFiles = [];
+    for (const subDir of frontendDirs) {
+      collectSourceFiles(join(appDir, subDir), scannedFiles);
+    }
+    assert.ok(
+      scannedFiles.length > 0,
+      `Nenhum arquivo frontend encontrado em ${appName}/{app,src,components} — verifique os caminhos varridos`,
+    );
+
+    for (const filePath of scannedFiles.sort()) {
+      const content = readFileSync(filePath, 'utf8');
+      for (const hit of findForbiddenConsoleLines(content)) {
+        violations.push(`${relative(appsRoot, filePath)}:${hit.line}: ${hit.text}`);
+      }
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Chamadas proibidas console.log/console.debug encontradas em código frontend de produção:\n${violations.join('\n')}`,
+  );
+});
+
+
 
 
