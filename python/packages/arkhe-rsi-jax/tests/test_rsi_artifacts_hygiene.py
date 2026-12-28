@@ -992,7 +992,7 @@ def test_src_uses_strict_json_loads_and_allow_nan_false():
                     is_canonical_jcs
                     and func.attr == "loads"
                     and id(node) in allowed_strict_loads_nodes
-                    and {"object_pairs_hook", "parse_constant"}.issubset(kw_names)
+                    and {"object_pairs_hook", "parse_constant", "parse_float"}.issubset(kw_names)
                 ):
                     continue
                 violations.append(
