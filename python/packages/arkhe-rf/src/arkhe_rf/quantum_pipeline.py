@@ -49,22 +49,10 @@ try:
 except ImportError:  # pragma: no cover
     QISKIT_AVAILABLE = False
 
-_FEATURE_MAX = np.pi / 2.0  # mapeia embeddings para (-π/2, π/2)
 
-
-def _wrap_transform(emb: np.ndarray, *, scale: float | None = None) -> np.ndarray:
-    """Leva coordenadas PCA para a faixa de fase dos feature maps.
-
-    Quando ``scale`` é fornecido (congelado no ``fit()``), aplica escala fixa
-    independente do lote de inferência.
-    """
-    if scale is None:
-        mx = float(np.max(np.abs(emb))) + 1e-9
-    else:
-        mx = float(scale)
-        if not np.isfinite(mx) or mx <= 0.0:
-            raise ValueError(f"scale deve ser finito e positivo, recebeu {scale!r}")
-    return emb * (_FEATURE_MAX / mx)
+def _wrap_transform(emb: np.ndarray) -> np.ndarray:
+    """Mapeia coordenadas PCA ponto-a-ponto para (-π/2, π/2) sem depender do lote."""
+    return np.arctan(np.asarray(emb, dtype=float))
 
 
 class QuantumKernel:
@@ -80,6 +68,7 @@ class QuantumKernel:
         if not QISKIT_AVAILABLE:
             raise ImportError("qiskit necessário. `pip install 'arkhe-rf[quantum]'`")
         self.seed = int(seed)
+        self._rng = np.random.default_rng(seed)
         self.n_qubits = int(n_qubits)
         self.reps = int(reps)
         # API funcional Qiskit 2.x (a classe ZZFeatureMap é deprecada).
@@ -133,36 +122,31 @@ class QuantumSVMPipeline:
         seed: int = 0,
         svc_c: float = 1.0,
     ):
+        self._rng = np.random.default_rng(seed)
         self.kernel_obj = QuantumKernel(n_qubits=n_qubits, reps=reps, seed=seed)
         self.embed_dim = int(n_qubits)
         self.scaler = StandardScaler()
         self.pca = PCA(n_components=self.embed_dim, random_state=seed)
         self.svc = SVC(kernel="precomputed", C=float(svc_c))
-        self.embed_scale_: float | None = None
         self.train_emb_: np.ndarray | None = None
 
     def _embed(self, X: np.ndarray) -> np.ndarray:
-        if self.embed_scale_ is None:
-            raise RuntimeError("chame .fit() antes de _embed()")
         z = self.scaler.transform(X)
         p = self.pca.transform(z)
-        return _wrap_transform(p, scale=self.embed_scale_)
+        return _wrap_transform(p)
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> QuantumSVMPipeline:
         X = np.atleast_2d(np.asarray(X, dtype=float))
         self.scaler.fit(X)
-        z_train = self.scaler.transform(X)
-        self.pca.fit(z_train)
-        p_train = self.pca.transform(z_train)
-        self.embed_scale_ = float(np.max(np.abs(p_train))) + 1e-9
-        emb = _wrap_transform(p_train, scale=self.embed_scale_)
+        self.pca.fit(self.scaler.transform(X))
+        emb = self._embed(X)
         self.train_emb_ = emb
         K = self.kernel_obj.kernel(emb)
         self.svc.fit(K, np.asarray(y))
         return self
 
     def predict(self, X: np.ndarray) -> np.ndarray:
-        if self.train_emb_ is None or self.embed_scale_ is None:
+        if self.train_emb_ is None:
             raise RuntimeError("chame .fit() antes de predict()")
         emb = self._embed(np.atleast_2d(X))
         K_test = np.array([self.kernel_obj.kernel_row(row, self.train_emb_) for row in emb])

@@ -4749,6 +4749,10 @@ def test_verify_forensic_bundle_rejects_empty_or_invalid_tenant_containment_acti
                         ],
                     ),
                 ),
+                (
+                    "tipo_string",
+                    lambda tc: tc.__setitem__("actions", "enforce_tenant_trace_throttle_l2"),
+                ),
                 ("tipo_invalido", lambda tc: tc.__setitem__("actions", [123])),
             )
 
@@ -4915,7 +4919,7 @@ def test_verify_forensic_bundle_rejects_runtime_halt_target_instance_mismatch() 
 
 
 def test_verify_forensic_bundle_rejects_runtime_halt_planned_only_in_runtime_mode() -> None:
-    """Rejeita runtime_halt.planned_only=True (ou não booleano) em mode='runtime'."""
+    """Rejeita runtime_halt.planned_only != False (True, ausente ou não booleano) em mode='runtime'."""
     assert ir.RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE == "RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME"
 
     soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
@@ -4967,7 +4971,7 @@ def test_verify_forensic_bundle_rejects_runtime_halt_planned_only_in_runtime_mod
         )
         assert dry_res.ok, f"dry-run com planned_only=True deveria passar: {dry_res.findings}"
 
-    # 2. Em mode='runtime', planned_only=True ou não booleano falha no primário e em additional_targets
+    # 2. Em mode='runtime', planned_only != False falha no primário e em additional_targets
     with tempfile.TemporaryDirectory(prefix="arkhe-ir-rh-planned-runtime-") as tmp:
         tmp_path = Path(tmp)
         bundle_dir = tmp_path / "bundle"
@@ -5000,13 +5004,20 @@ def test_verify_forensic_bundle_rejects_runtime_halt_planned_only_in_runtime_mod
                 encoding="utf-8",
             )
 
-        for bad_value in (True, "true", "false", 1):
+        for bad_mutator in (
+            lambda rh: rh.__setitem__("planned_only", True),
+            lambda rh: rh.__setitem__("planned_only", "true"),
+            lambda rh: rh.__setitem__("planned_only", "false"),
+            lambda rh: rh.__setitem__("planned_only", 1),
+            lambda rh: rh.__setitem__("planned_only", 0),
+            lambda rh: rh.pop("planned_only", None),
+        ):
             plan = json.loads(orig_plan)
-            plan["runtime_halt"]["planned_only"] = bad_value
+            bad_mutator(plan["runtime_halt"])
             _rewrite_plan_and_rehash(plan)
             res = ir.verify_forensic_bundle(bundle_dir)
             assert not res.ok, (
-                f"runtime_halt.planned_only={bad_value!r} em mode='runtime' deveria falhar."
+                "runtime_halt.planned_only inválido/ausente em mode='runtime' deveria falhar."
             )
             assert ir.RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE in {f.code for f in res.findings}
             _restore()
@@ -5019,6 +5030,122 @@ def test_verify_forensic_bundle_rejects_runtime_halt_planned_only_in_runtime_mod
             "additional_targets[0].runtime_halt.planned_only=True em mode='runtime' deveria falhar."
         )
         assert ir.RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE in {f.code for f in res.findings}
+        _restore()
+
+
+def test_verify_forensic_bundle_rejects_downgraded_alert_severity_on_mandatory_l5() -> None:
+    """Rejeita alert.severity fora do domínio fechado ou rebaixado em alerta obrigatório TRACE L5."""
+    assert ir.MANDATORY_L5_SEVERITIES == frozenset({"critical", "high", "sev-1", "p0"})
+    assert "p0" in ir.SEVERITY_TO_SEV_LEVEL
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    indicator_rule = soc_rules["ArkheSocIndicatorRemovalDetected"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    multi_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": indicator_rule["alertname"],
+                    "severity": "critical",
+                    "category": indicator_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-l5-sev-primary-1",
+                    "tripwire": "TW5",
+                },
+                "annotations": {"summary": "alvo primario L5 severity"},
+                "startsAt": "2026-12-27T19:30:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "critical",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-l5-sev-secondary-2",
+                    "tripwire": "TW4",
+                },
+                "annotations": {"summary": "alvo secundario L5 severity"},
+                "startsAt": "2026-12-27T19:30:05Z",
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-l5-alert-severity-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            multi_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T19:30:00Z",
+            contained_at="2026-12-27T19:30:20Z",
+        )
+        assert baseline.ok, f"Baseline L5 falhou: {baseline.findings}"
+
+        orig_meta = (bundle_dir / "incident-metadata.json").read_text(encoding="utf-8")
+        orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+        def _restore() -> None:
+            (bundle_dir / "incident-metadata.json").write_text(orig_meta, encoding="utf-8")
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+        def _rewrite_meta_and_rehash(doc: dict[str, Any]) -> None:
+            (bundle_dir / "incident-metadata.json").write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        # 1. Rebaixamento de alert.severity para info/warning mantendo severity_level="SEV-1" -> L5_SEVERITY_FLOOR_VIOLATION
+        for downgraded_sev in ("info", "warning"):
+            meta = json.loads(orig_meta)
+            meta["alert"]["severity"] = downgraded_sev
+            assert meta["alert"]["severity_level"] == "SEV-1"
+            _rewrite_meta_and_rehash(meta)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, (
+                f"Rebaixamento de alert.severity={downgraded_sev!r} em alerta L5 deveria falhar."
+            )
+            assert ir.L5_SEVERITY_FLOOR_VIOLATION_CODE in {f.code for f in res.findings}
+            _restore()
+
+        # 2. Rebaixamento em additional_alerts[0].severity (TW4 obrigatório L5) -> L5_SEVERITY_FLOOR_VIOLATION
+        meta = json.loads(orig_meta)
+        meta["additional_alerts"][0]["severity"] = "warning"
+        _rewrite_meta_and_rehash(meta)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, (
+            "Rebaixamento de additional_alerts[0].severity='warning' em alerta L5 deveria falhar."
+        )
+        assert ir.L5_SEVERITY_FLOOR_VIOLATION_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 3. String arbitrária fora do domínio fechado SEVERITY_TO_SEV_LEVEL -> INCIDENT_METADATA_ALERT_MISSING
+        for arbitrary_sev in ("bogus-severity", "none", "sev-99"):
+            meta = json.loads(orig_meta)
+            meta["alert"]["severity"] = arbitrary_sev
+            _rewrite_meta_and_rehash(meta)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, (
+                f"alert.severity arbitrário ({arbitrary_sev!r}) deveria ser rejeitado."
+            )
+            assert ir.INCIDENT_METADATA_ALERT_MISSING_CODE in {f.code for f in res.findings}
+            _restore()
+
+        # 4. Severidade permitida L5 ('p0') continua aceita
+        meta = json.loads(orig_meta)
+        meta["alert"]["severity"] = "p0"
+        _rewrite_meta_and_rehash(meta)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert res.ok, f"alert.severity='p0' em alerta L5 deveria ser aceita: {res.findings}"
         _restore()
 
 

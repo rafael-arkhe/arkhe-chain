@@ -23,6 +23,8 @@ use arkhe_metacognition::{
     AccessMarker, BroadcastEvent, BroadcastToMetacognition, TauEpistemicStatus, NOISE_THRESHOLD,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -54,7 +56,7 @@ const MAX_VISION_FAULT_RECORDS: usize = 64;
 pub const MCU_RING_CAPACITY: usize = 1024;
 /// Teto explícito de amostras de latência coletadas no tier proprioceptivo (alocação única pré-loop).
 pub const PROPRIO_LATENCY_SAMPLE_CAPACITY: usize = 16_384;
-/// Teto explícito de amostras de latência coletadas no tier de visão (alocação única pré-loop).
+/// Capacidade máxima da janela deslizante circular (`VecDeque`) de amostras de latência do tier de visão.
 pub const VISION_LATENCY_SAMPLE_CAPACITY: usize = 4_096;
 
 /// Perfil explícito de temporização do loop proprioceptivo de 1 kHz.
@@ -881,6 +883,14 @@ impl DualTierPerceptionEngine {
         .join();
     }
 
+    /// Costura determinística de injeção de `PoisonError` em ambos os mutexes internos para
+    /// testes de conformidade fail-closed.
+    #[doc(hidden)]
+    pub fn poison_mutexes_for_conformance_test(&self) {
+        self.poison_latest_point_cloud_mutex_for_test();
+        self.poison_vision_fault_records_mutex_for_test();
+    }
+
     /// Encerra ambas as threads de forma limpa e retorna todas as métricas de latência e taxa.
     pub fn stop(mut self) -> EngineRunMetrics {
         self.shared.running.store(false, Ordering::Release);
@@ -908,10 +918,7 @@ impl DualTierPerceptionEngine {
 
         let duration_s = (duration_ns as f64 / 1_000_000_000.0).max(1e-6);
         let ekf_effective_hz = proprio.cycles as f64 / duration_s;
-        let vision_fault_records = read_vision_fault_records_fail_closed(
-            &self.shared.vision_fault_records,
-            self.shared.clock.now_ns(),
-        );
+        let vision_fault_records = self.vision_fault_records();
 
         EngineRunMetrics {
             duration_ns,
@@ -1183,16 +1190,26 @@ fn run_proprioceptive_loop(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn push_bounded_sample(window: &mut VecDeque<u64>, sample: u64) {
+    if window.len() == VISION_LATENCY_SAMPLE_CAPACITY {
+        let _ = window.pop_front();
+    }
+    window.push_back(sample);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_vision_loop(
     shared: Arc<SharedBusState>,
     config: DualTierConfig,
     pipeline: VisionPipeline,
     mut camera: Box<dyn StereoFrameSource>,
 ) -> VisionThreadReport {
-    // Pré-alocação única com teto explícito `VISION_LATENCY_SAMPLE_CAPACITY` (4.096 amostras),
-    // eliminando crescimento O(T) ilimitado em execuções de longa duração.
-    let mut capture_to_timestamp_ns = Vec::with_capacity(VISION_LATENCY_SAMPLE_CAPACITY);
-    let mut pipeline_latencies_ns = Vec::with_capacity(VISION_LATENCY_SAMPLE_CAPACITY);
+    // Pré-alocação única com janela deslizante circular `VecDeque` de capacidade fixa
+    // `VISION_LATENCY_SAMPLE_CAPACITY` (4.096 amostras), eliminando crescimento O(T) ilimitado
+    // em execuções de longa duração e preservando sempre as amostras mais recentes em O(1).
+    let mut capture_to_timestamp_ns = VecDeque::with_capacity(VISION_LATENCY_SAMPLE_CAPACITY);
+    let mut pipeline_latencies_ns = VecDeque::with_capacity(VISION_LATENCY_SAMPLE_CAPACITY);
     let mut frames_processed = 0u64;
     let period = std::time::Duration::from_millis(config.vision_period_ms);
 
@@ -1206,10 +1223,14 @@ fn run_vision_loop(
                 match pipeline.process_frame_checked(&frame, &shared.clock) {
                     Ok(snapshot) => {
                         shared.vision_bus.publish(&snapshot);
-                        if capture_to_timestamp_ns.len() < VISION_LATENCY_SAMPLE_CAPACITY {
-                            capture_to_timestamp_ns.push(frame.timing.capture_to_timestamp_ns);
-                            pipeline_latencies_ns.push(snapshot.pipeline_latency_ns);
-                        }
+                        push_bounded_sample(
+                            &mut capture_to_timestamp_ns,
+                            frame.timing.capture_to_timestamp_ns,
+                        );
+                        push_bounded_sample(
+                            &mut pipeline_latencies_ns,
+                            snapshot.pipeline_latency_ns,
+                        );
                         frames_processed += 1;
                     }
                     Err(err) => {
@@ -1246,8 +1267,8 @@ fn run_vision_loop(
 
     VisionThreadReport {
         frames_processed,
-        capture_to_timestamp_ns,
-        pipeline_latencies_ns,
+        capture_to_timestamp_ns: Vec::from(capture_to_timestamp_ns),
+        pipeline_latencies_ns: Vec::from(pipeline_latencies_ns),
     }
 }
 

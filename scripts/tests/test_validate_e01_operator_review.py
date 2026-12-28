@@ -271,6 +271,81 @@ def test_cli_exit_codes_for_template_and_malformed_json() -> None:
         assert validator.E01_INVALID_SCHEMA in payload["reason_codes"]
 
 
+def test_partial_favorable_notes_remain_pending_and_not_approved() -> None:
+    """Notas favoráveis em recebimento parcial permanecem pendentes e não aprovam."""
+    partial = _load_template()
+    partial["observations"] = (
+        "Análise inicial favorável ao tutorial: claro e completo; sem decisão formal."
+    )
+    partial["human_record_reference"] = "docs/E01-REVIEW-INTAKE-2026-10-21.md"
+
+    pending_res = validator.validate_operator_review(partial, allow_pending=True)
+    assert pending_res.valid is True
+    assert pending_res.is_pending is True
+    assert pending_res.status == "PENDING_HUMAN_REVIEW"
+    assert pending_res.decision is None
+
+    strict_res = validator.validate_operator_review(partial)
+    assert strict_res.valid is False
+    assert validator.E01_PENDING_NOT_ALLOWED in strict_res.reason_codes
+    assert validator.E01_IMPLICIT_APPROVAL_SUBTEXT in strict_res.reason_codes
+
+
+def test_rejects_invalid_sha256_missing_fields_and_null_references() -> None:
+    """Rejeita SHA-256 inválido, campos obrigatórios ausentes e referências nulas na aprovação."""
+    bad_hash = _make_valid_approved_record()
+    bad_hash["kit_sha256"] = "not-a-valid-sha256"
+    res_hash = validator.validate_operator_review(bad_hash)
+    assert res_hash.valid is False
+    assert validator.E01_INVALID_KIT_SHA256 in res_hash.reason_codes
+
+    missing_field = _make_valid_approved_record()
+    missing_field.pop("human_record_reference")
+    res_missing = validator.validate_operator_review(missing_field)
+    assert res_missing.valid is False
+    assert validator.E01_MISSING_REQUIRED_FIELDS in res_missing.reason_codes
+    assert validator.E01_MISSING_REFERENCES in res_missing.reason_codes
+
+    for ref_field in ("tutorial_reference", "human_record_reference"):
+        null_ref = _make_valid_approved_record()
+        null_ref[ref_field] = None
+        res_ref = validator.validate_operator_review(null_ref)
+        assert res_ref.valid is False
+        assert validator.E01_MISSING_REFERENCES in res_ref.reason_codes
+
+
+def test_rejects_non_bool_flags_informal_decisions_and_status_mismatch() -> None:
+    """Rejeita flags não booleanas, decisão informal em texto livre e contradição status/decisão."""
+    for bad_flag in (0, 1, "false", "true", None):
+        rec_flag = _make_valid_approved_record()
+        rec_flag["independent_review"] = bad_flag
+        res_flag = validator.validate_operator_review(rec_flag)
+        assert res_flag.valid is False
+        assert validator.E01_INVALID_SCHEMA in res_flag.reason_codes
+
+    informal_decision = _make_valid_approved_record()
+    informal_decision["decision"] = "APROVADO"
+    res_informal = validator.validate_operator_review(informal_decision)
+    assert res_informal.valid is False
+    assert validator.E01_INVALID_DECISION in res_informal.reason_codes
+    assert validator.E01_STATUS_DECISION_MISMATCH in res_informal.reason_codes
+
+    pending_with_approve = _load_template()
+    pending_with_approve["decision"] = "APPROVE"
+    res_pending = validator.validate_operator_review(pending_with_approve, allow_pending=True)
+    assert res_pending.valid is False
+    assert validator.E01_STATUS_DECISION_MISMATCH in res_pending.reason_codes
+
+    approved_with_reject = _make_valid_approved_record()
+    approved_with_reject["decision"] = "REJECT"
+    res_mismatch = validator.validate_operator_review(approved_with_reject)
+    assert res_mismatch.valid is False
+    assert validator.E01_STATUS_DECISION_MISMATCH in res_mismatch.reason_codes
+
+    for res in (res_informal, res_pending, res_mismatch):
+        assert set(res.reason_codes).issubset(validator.REJECTION_CODES)
+
+
 def load_tests(
     loader: unittest.TestLoader,
     tests: unittest.TestSuite,
