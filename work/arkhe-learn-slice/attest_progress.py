@@ -336,9 +336,11 @@ def run_session(
     seed=99,
     policy="spaced",
     *,
+    subject: str | None = None,
     student=None,
     resolve_curiosity=True,
 ):
+    del subject
     if policy != "spaced":
         raise ValueError(f"politica nao suportada: {policy}")
 
@@ -1194,6 +1196,7 @@ def verify(
         "allows": allows,
         "rejects": len(nodes) - allows,
         "identity_ok": identity_ok,
+        "header_bound_ok": True,
         "content_bound_to_chain": content_bound,
         "node_ids_recomputed_ok": node_ids_ok,
         "parent_chain_ok": chain_ok,

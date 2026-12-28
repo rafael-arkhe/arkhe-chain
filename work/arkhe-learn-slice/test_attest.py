@@ -579,6 +579,7 @@ def main():
     r = A.verify(ovb, trusted_keys=[trusted_pub])
     check("bundle intacto verifica", r["ok"], f"{r['nodes_verified']} tentativas")
     check("identidade confere", r["identity_ok"])
+    check("cabecalho da sessao selado no no genese confere", r["header_bound_ok"])
     check("mmr_root confere", r["mmr_root_ok"])
     check("node_id recomputa", r["node_ids_recomputed_ok"])
     check("cadeia de pais intacta", r["parent_chain_ok"])
@@ -818,6 +819,7 @@ class TestAttestProgress(unittest.TestCase):
         ovb, trusted_pub = self._build_signed_ovb()
         report = A.verify(ovb, trusted_keys=[trusted_pub])
         self.assertTrue(report["ok"])
+        self.assertTrue(report["header_bound_ok"])
         self.assertTrue(report["calibration_ok"])
         self.assertTrue(report["calibration_recomputed_ok"])
         self.assertTrue(report["attempts_bijection_ok"])
@@ -1135,6 +1137,106 @@ class TestAttestProgress(unittest.TestCase):
         rc2 = A.verify(mut_c2, trusted_keys=[trusted_pub], require_signature=True)
         self.assertFalse(rc2["ok"])
         self.assertFalse(rc2["retention_recomputed_ok"])
+
+    def test_verify_rejects_forged_header_and_attempt_metadata(self):
+        import inspect
+
+        # Garante que canonical_identity(nodes) preserva assinatura de 1 argumento (Rank 2).
+        sig = inspect.signature(A.canonical_identity)
+        self.assertEqual(list(sig.parameters.keys()), ["nodes"])
+
+        ovb, trusted_pub = self._build_signed_ovb()
+        baseline = A.verify(ovb, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertTrue(baseline["ok"], f"baseline deveria verificar: {baseline}")
+        self.assertTrue(baseline["header_bound_ok"])
+
+        # Vetor 1: forjar ou remover subject
+        forged_subject = copy.deepcopy(ovb)
+        forged_subject["subject"] = "aluno:outro:forjado"
+        r_subj = A.verify(forged_subject, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_subj["ok"])
+        self.assertFalse(r_subj["header_bound_ok"])
+
+        missing_subject = copy.deepcopy(ovb)
+        del missing_subject["subject"]
+        r_subj_missing = A.verify(
+            missing_subject, trusted_keys=[trusted_pub], require_signature=True
+        )
+        self.assertFalse(r_subj_missing["ok"])
+        self.assertFalse(r_subj_missing["header_bound_ok"])
+
+        # Vetor 2: forjar exercise_bank_fingerprint e bank_items
+        forged_fp = copy.deepcopy(ovb)
+        forged_fp["exercise_bank_fingerprint"] = "0" * 64
+        r_fp = A.verify(forged_fp, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_fp["ok"])
+        self.assertFalse(r_fp["header_bound_ok"])
+
+        forged_bank_items = copy.deepcopy(ovb)
+        forged_bank_items["bank_items"] = forged_bank_items["bank_items"] + 1
+        r_bi = A.verify(forged_bank_items, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_bi["ok"])
+        self.assertFalse(r_bi["header_bound_ok"])
+
+        # Vetor 3: omitir policy (remove bypass `if policy is not None:`) ou usar politica invalida
+        missing_policy = copy.deepcopy(ovb)
+        del missing_policy["policy"]
+        r_pol_missing = A.verify(missing_policy, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_pol_missing["ok"])
+        self.assertFalse(r_pol_missing["header_bound_ok"])
+        self.assertFalse(r_pol_missing["retention_recomputed_ok"])
+
+        none_policy = copy.deepcopy(ovb)
+        none_policy["policy"] = None
+        r_pol_none = A.verify(none_policy, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_pol_none["ok"])
+        self.assertFalse(r_pol_none["header_bound_ok"])
+        self.assertFalse(r_pol_none["retention_recomputed_ok"])
+
+        # Vetor 4: apagar erro_nomeado em tentativa com erro e verificar simetria de memorization_cue
+        erased_err = copy.deepcopy(ovb)
+        idx_named = next(i for i, a in enumerate(erased_err["attempts"]) if a.get("erro_nomeado"))
+        erased_err["attempts"][idx_named]["erro_nomeado"] = None
+        r_err_none = A.verify(erased_err, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_err_none["ok"])
+        self.assertFalse(r_err_none["attempts_bijection_ok"])
+        self.assertFalse(r_err_none["memorization_cue_bound_ok"])
+
+        empty_err = copy.deepcopy(ovb)
+        empty_err["attempts"][idx_named]["erro_nomeado"] = ""
+        r_err_empty = A.verify(empty_err, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_err_empty["ok"])
+        self.assertFalse(r_err_empty["attempts_bijection_ok"])
+        self.assertFalse(r_err_empty["memorization_cue_bound_ok"])
+
+        # Simetria direta: erro_nomeado vazio/nulo com memorization_cue preenchido deve falhar.
+        fake_cue = {"chunk_cue": "c", "invariant": "i", "minimal_counterexample": "m"}
+        self.assertFalse(
+            A._memorization_cue_bound_valid(
+                {"erro_nomeado": None, "memorization_cue": fake_cue},
+                {
+                    "erro_nomeado": None,
+                    "memorization_cue_hash": A._memorization_cue_hash(fake_cue),
+                },
+            )
+        )
+
+        # Vetor 5: forjar ou remover feynman_gate_reason
+        forged_reason = copy.deepcopy(ovb)
+        forged_reason["attempts"][0]["feynman_gate_reason"] = "motivo_forjado"
+        r_reason = A.verify(forged_reason, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_reason["ok"])
+        self.assertFalse(r_reason["attempts_bijection_ok"])
+        self.assertFalse(r_reason["feynman_bijection_ok"])
+
+        missing_reason = copy.deepcopy(ovb)
+        del missing_reason["attempts"][0]["feynman_gate_reason"]
+        r_reason_missing = A.verify(
+            missing_reason, trusted_keys=[trusted_pub], require_signature=True
+        )
+        self.assertFalse(r_reason_missing["ok"])
+        self.assertFalse(r_reason_missing["attempts_bijection_ok"])
+        self.assertFalse(r_reason_missing["feynman_bijection_ok"])
 
     def test_curriculum_doc_reflects_spaced_scheduler(self):
         text = CURRICULUM_PATH.read_text(encoding="utf-8")
