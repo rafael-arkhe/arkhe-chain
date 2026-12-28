@@ -1230,3 +1230,269 @@ fn test_python_rsi_evidence_bundle_verified_and_bound_to_governance_proposal() {
     );
     assert_eq!(proposal.eval_verdict_hash, expected_digest);
 }
+
+/// Guardrail #1 — Teste consumidor/integração fail-closed para `PipelineMemoryLimits`:
+/// valida `#[serde(deny_unknown_fields)]`, validação fail-closed (`0` e acima do teto absoluto),
+/// evicção FIFO `O(1)` em `peer_telemetry`, teto intra-época em `applied_reputation_proofs`
+/// preservando anti-replay (nunca evicta digests na mesma época), teto intra-época em
+/// `admitted_proposals` e limpeza determinística após `advance_epoch()`.
+#[test]
+fn l4_pipeline_enforces_memory_limits_fail_closed_across_epochs() {
+    use arkhe_ann_spec::{RsiEvidenceBundle, RsiVerificationPolicy};
+    use arkhe_openclaw::{
+        AgentReputationTracker, L4GovernancePipeline, L4PipelineError, PeerTelemetrySample,
+        PipelineMemoryLimits, ProposalScope, ReputationError, ReputationProofKind, ValidatorSet,
+        VerifiedReputationProof, DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        MAX_ALLOWED_ADMITTED_PROPOSALS_PER_EPOCH, MAX_ALLOWED_APPLIED_REPUTATION_PROOFS_PER_EPOCH,
+        MAX_ALLOWED_PEER_TELEMETRY_SAMPLES,
+    };
+    use ed25519_dalek::{SigningKey, VerifyingKey};
+    use std::collections::HashMap;
+
+    // 1. Contrato fechado: JSON com campo desconhecido deve falhar fechado na desserialização.
+    let unknown_field_json = r#"{
+        "max_peer_telemetry_samples": 4,
+        "max_applied_reputation_proofs_per_epoch": 4,
+        "max_admitted_proposals_per_epoch": 4,
+        "unexpected_field": 1
+    }"#;
+    assert!(
+        serde_json::from_str::<PipelineMemoryLimits>(unknown_field_json).is_err(),
+        "PipelineMemoryLimits deve rejeitar campos desconhecidos via deny_unknown_fields"
+    );
+
+    // 2. Validação fail-closed: rejeita 0 e valores acima dos tetos absolutos.
+    for invalid in [
+        PipelineMemoryLimits {
+            max_peer_telemetry_samples: 0,
+            ..PipelineMemoryLimits::default()
+        },
+        PipelineMemoryLimits {
+            max_applied_reputation_proofs_per_epoch: 0,
+            ..PipelineMemoryLimits::default()
+        },
+        PipelineMemoryLimits {
+            max_admitted_proposals_per_epoch: 0,
+            ..PipelineMemoryLimits::default()
+        },
+        PipelineMemoryLimits {
+            max_peer_telemetry_samples: MAX_ALLOWED_PEER_TELEMETRY_SAMPLES + 1,
+            ..PipelineMemoryLimits::default()
+        },
+        PipelineMemoryLimits {
+            max_applied_reputation_proofs_per_epoch: MAX_ALLOWED_APPLIED_REPUTATION_PROOFS_PER_EPOCH
+                + 1,
+            ..PipelineMemoryLimits::default()
+        },
+        PipelineMemoryLimits {
+            max_admitted_proposals_per_epoch: MAX_ALLOWED_ADMITTED_PROPOSALS_PER_EPOCH + 1,
+            ..PipelineMemoryLimits::default()
+        },
+    ] {
+        assert!(
+            matches!(
+                invalid.validate(),
+                Err(L4PipelineError::InvalidMemoryLimits(_))
+            ),
+            "PipelineMemoryLimits::validate deve rejeitar configuração inválida: {invalid:?}"
+        );
+    }
+
+    const REAL_RSI_FIXTURE: &str =
+        include_str!("../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
+    const TRUSTED_PUBKEY_HEX: &str =
+        "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
+    let rsi_bundle: RsiEvidenceBundle =
+        serde_json::from_str(REAL_RSI_FIXTURE).expect("fixture RSI Python válido");
+    let acc_hash = Digest32::from_hex(&rsi_bundle.final_accumulator_hash)
+        .expect("final_accumulator_hash válido");
+
+    let mut validators: HashMap<String, VerifyingKey> = HashMap::new();
+    let mut val_keys = Vec::new();
+    for i in 0..4u64 {
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&(i + 300).to_le_bytes());
+        let sk = SigningKey::from_bytes(&seed);
+        let id = format!("val_{i}");
+        validators.insert(id.clone(), sk.verifying_key());
+        val_keys.push((id, sk));
+    }
+    let validator_set = ValidatorSet::new("arkhe-memory-limits-test", 1, validators, 1)
+        .expect("conjunto de 4 validadores válido");
+    let mut tracker = AgentReputationTracker::new();
+    for pubkey in validator_set.validators().values() {
+        tracker
+            .enroll_validator(*pubkey, DEFAULT_MIN_VALIDATOR_BOND, 0)
+            .expect("inscrição de validador válida");
+        tracker.get_mut(pubkey).unwrap().record_success();
+    }
+
+    let human_sk = SigningKey::from_bytes(&[0x7Au8; 32]);
+    let mut humans = HashMap::new();
+    humans.insert("guardian_0".to_string(), human_sk.verifying_key());
+
+    let rsi_policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+    let limits = PipelineMemoryLimits {
+        max_peer_telemetry_samples: 3,
+        max_applied_reputation_proofs_per_epoch: 2,
+        max_admitted_proposals_per_epoch: 2,
+    };
+
+    let mut pipeline = L4GovernancePipeline::new(
+        validator_set.clone(),
+        tracker,
+        rsi_policy,
+        DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        humans,
+        1,
+    )
+    .expect("pipeline L4 válido")
+    .try_with_memory_limits(limits)
+    .expect("limites de memória válidos");
+    assert_eq!(pipeline.memory_limits(), limits);
+
+    // 3. Evicção FIFO O(1) em peer_telemetry (mantém estritamente as 3 amostras mais recentes).
+    let target_pk = val_keys[0].1.verifying_key().to_bytes();
+    for ts in 1..=5u64 {
+        pipeline.observe_peer_telemetry(PeerTelemetrySample {
+            peer_pubkey: target_pk,
+            epoch: 1,
+            observed_latency_ms: 10 + ts,
+            reported_successes: ts,
+            reported_disputes: 0,
+            observed_at_unix: 1_770_000_000 + ts,
+        });
+    }
+    assert_eq!(
+        pipeline.peer_telemetry().len(),
+        3,
+        "peer_telemetry deve limitar o ring buffer em max_peer_telemetry_samples=3"
+    );
+    let observed_timestamps: Vec<u64> = pipeline
+        .peer_telemetry()
+        .iter()
+        .map(|s| s.observed_at_unix)
+        .collect();
+    assert_eq!(
+        observed_timestamps,
+        vec![1_770_000_003, 1_770_000_004, 1_770_000_005],
+        "evicção FIFO deve descartar as amostras mais antigas (1 e 2) e reter 3, 4 e 5"
+    );
+
+    // 4. Teto intra-época em applied_reputation_proofs (limite = 2) sem evictar provas registradas.
+    let proof_1 = VerifiedReputationProof::sign_and_verify(
+        validator_set.chain_id(),
+        1,
+        target_pk,
+        ReputationProofKind::InferenceSuccess { count: 1 },
+        arkhe_core::hash_blake3(b"mem-limit-proof-1"),
+        1,
+        &human_sk,
+    )
+    .unwrap();
+    let proof_2 = VerifiedReputationProof::sign_and_verify(
+        validator_set.chain_id(),
+        1,
+        target_pk,
+        ReputationProofKind::InferenceSuccess { count: 1 },
+        arkhe_core::hash_blake3(b"mem-limit-proof-2"),
+        2,
+        &human_sk,
+    )
+    .unwrap();
+    let proof_3 = VerifiedReputationProof::sign_and_verify(
+        validator_set.chain_id(),
+        1,
+        target_pk,
+        ReputationProofKind::InferenceSuccess { count: 1 },
+        arkhe_core::hash_blake3(b"mem-limit-proof-3"),
+        3,
+        &human_sk,
+    )
+    .unwrap();
+
+    pipeline.apply_verified_reputation_proof(&proof_1).unwrap();
+    pipeline.apply_verified_reputation_proof(&proof_2).unwrap();
+    assert_eq!(pipeline.applied_reputation_proofs_len(), 2);
+    let successes_at_cap = pipeline
+        .reputation_tracker()
+        .get(&target_pk)
+        .unwrap()
+        .successful_inferences();
+
+    // 3ª prova nova na mesma época deve falhar fechado sem mutar a reputação.
+    assert_eq!(
+        pipeline.apply_verified_reputation_proof(&proof_3),
+        Err(L4PipelineError::ReputationProofCapacityExceeded { limit: 2 })
+    );
+    assert_eq!(
+        pipeline
+            .reputation_tracker()
+            .get(&target_pk)
+            .unwrap()
+            .successful_inferences(),
+        successes_at_cap,
+        "rejeição por capacidade de provas nunca pode mutar AgentReputationTracker"
+    );
+
+    // Replay de proof_1 na mesma época ainda deve falhar com ReplayedReputationProof (nenhum digest evictado).
+    assert_eq!(
+        pipeline.apply_verified_reputation_proof(&proof_1),
+        Err(L4PipelineError::Reputation(
+            ReputationError::ReplayedReputationProof(proof_1.proof_digest())
+        ))
+    );
+
+    // 5. Teto intra-época em admitted_proposals (limite = 2).
+    let make_prop = |idx: u64| {
+        SelfImprovementProposal::new_with_scope(
+            format!("agent-{idx}"),
+            format!("Proposta sob limite de memória #{idx}"),
+            format!("bafk2-mem-limit-{idx}"),
+            acc_hash,
+            1_770_000_100 + idx,
+            ProposalScope::Standard,
+        )
+    };
+    let prop_1 = make_prop(1);
+    let prop_2 = make_prop(2);
+    let prop_3 = make_prop(3);
+
+    pipeline.admit_proposal(&prop_1, &rsi_bundle).unwrap();
+    pipeline.admit_proposal(&prop_2, &rsi_bundle).unwrap();
+    assert_eq!(pipeline.admitted_proposals_len(), 2);
+    assert_eq!(
+        pipeline.admit_proposal(&prop_3, &rsi_bundle),
+        Err(L4PipelineError::AdmittedProposalCapacityExceeded { limit: 2 })
+    );
+    assert!(!pipeline.is_proposal_admitted(&prop_3.proposal_id));
+
+    // 6. Rotação de época limpa applied_reputation_proofs e admitted_proposals, liberando a época 2.
+    let next_vset = pipeline.advance_epoch(1).unwrap().clone();
+    assert_eq!(next_vset.epoch(), 2);
+    assert_eq!(pipeline.applied_reputation_proofs_len(), 0);
+    assert_eq!(pipeline.admitted_proposals_len(), 0);
+    assert!(!pipeline.is_proposal_admitted(&prop_1.proposal_id));
+
+    let proof_epoch2 = VerifiedReputationProof::sign_and_verify(
+        next_vset.chain_id(),
+        2,
+        target_pk,
+        ReputationProofKind::InferenceSuccess { count: 1 },
+        arkhe_core::hash_blake3(b"mem-limit-proof-epoch2"),
+        4,
+        &human_sk,
+    )
+    .unwrap();
+    pipeline
+        .apply_verified_reputation_proof(&proof_epoch2)
+        .expect("época 2 deve aceitar novas provas após limpeza em advance_epoch()");
+    assert_eq!(pipeline.applied_reputation_proofs_len(), 1);
+
+    let prop_epoch2 = make_prop(4);
+    pipeline
+        .admit_proposal(&prop_epoch2, &rsi_bundle)
+        .expect("época 2 deve aceitar novas propostas após limpeza em advance_epoch()");
+    assert_eq!(pipeline.admitted_proposals_len(), 1);
+}

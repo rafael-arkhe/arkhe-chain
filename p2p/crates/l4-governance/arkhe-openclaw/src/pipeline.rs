@@ -24,7 +24,83 @@ use arkhe_ann_spec::{
 use arkhe_core::Digest32;
 use arkhe_crypto::{GatewayTrustPolicy, MlDsa65KeyPair, RsiAdmissionCertificate};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+/// Capacidade padrão de amostras no ring buffer observacional `peer_telemetry`.
+pub const DEFAULT_MAX_PEER_TELEMETRY_SAMPLES: usize = 4_096;
+/// Teto absoluto permitido para `max_peer_telemetry_samples`.
+pub const MAX_ALLOWED_PEER_TELEMETRY_SAMPLES: usize = 65_536;
+
+/// Capacidade padrão intra-época de digests de provas de reputação em `applied_reputation_proofs`.
+pub const DEFAULT_MAX_APPLIED_REPUTATION_PROOFS_PER_EPOCH: usize = 16_384;
+/// Teto absoluto permitido para `max_applied_reputation_proofs_per_epoch`.
+pub const MAX_ALLOWED_APPLIED_REPUTATION_PROOFS_PER_EPOCH: usize = 262_144;
+
+/// Capacidade padrão intra-época de propostas em `admitted_proposals`.
+pub const DEFAULT_MAX_ADMITTED_PROPOSALS_PER_EPOCH: usize = 1_024;
+/// Teto absoluto permitido para `max_admitted_proposals_per_epoch`.
+pub const MAX_ALLOWED_ADMITTED_PROPOSALS_PER_EPOCH: usize = 16_384;
+
+/// Contrato explícito e fail-closed de limites de memória do [`L4GovernancePipeline`].
+///
+/// Rejeita campos desconhecidos na desserialização (`#[serde(deny_unknown_fields)]`) e
+/// qualquer limite nulo (`0`) ou acima dos tetos absolutos configurados pelo protocolo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineMemoryLimits {
+    /// Capacidade máxima do ring buffer FIFO `peer_telemetry` (`O(K_tel)`).
+    pub max_peer_telemetry_samples: usize,
+    /// Capacidade máxima intra-época de digests em `applied_reputation_proofs` (`O(K_proof)`).
+    /// Nunca evicta digests na mesma época para preservar proteção anti-replay; limpa em `advance_epoch()`.
+    pub max_applied_reputation_proofs_per_epoch: usize,
+    /// Capacidade máxima intra-época de propostas em `admitted_proposals` (`O(K_prop)`).
+    pub max_admitted_proposals_per_epoch: usize,
+}
+
+impl Default for PipelineMemoryLimits {
+    fn default() -> Self {
+        Self {
+            max_peer_telemetry_samples: DEFAULT_MAX_PEER_TELEMETRY_SAMPLES,
+            max_applied_reputation_proofs_per_epoch:
+                DEFAULT_MAX_APPLIED_REPUTATION_PROOFS_PER_EPOCH,
+            max_admitted_proposals_per_epoch: DEFAULT_MAX_ADMITTED_PROPOSALS_PER_EPOCH,
+        }
+    }
+}
+
+impl PipelineMemoryLimits {
+    /// Valida fail-closed os limites de memória, rejeitando qualquer campo `0` ou acima dos tetos absolutos.
+    pub fn validate(&self) -> Result<(), L4PipelineError> {
+        if self.max_peer_telemetry_samples == 0
+            || self.max_peer_telemetry_samples > MAX_ALLOWED_PEER_TELEMETRY_SAMPLES
+        {
+            return Err(L4PipelineError::InvalidMemoryLimits(format!(
+                "max_peer_telemetry_samples={} fora do intervalo permitido [1..={}]",
+                self.max_peer_telemetry_samples, MAX_ALLOWED_PEER_TELEMETRY_SAMPLES
+            )));
+        }
+        if self.max_applied_reputation_proofs_per_epoch == 0
+            || self.max_applied_reputation_proofs_per_epoch
+                > MAX_ALLOWED_APPLIED_REPUTATION_PROOFS_PER_EPOCH
+        {
+            return Err(L4PipelineError::InvalidMemoryLimits(format!(
+                "max_applied_reputation_proofs_per_epoch={} fora do intervalo permitido [1..={}]",
+                self.max_applied_reputation_proofs_per_epoch,
+                MAX_ALLOWED_APPLIED_REPUTATION_PROOFS_PER_EPOCH
+            )));
+        }
+        if self.max_admitted_proposals_per_epoch == 0
+            || self.max_admitted_proposals_per_epoch > MAX_ALLOWED_ADMITTED_PROPOSALS_PER_EPOCH
+        {
+            return Err(L4PipelineError::InvalidMemoryLimits(format!(
+                "max_admitted_proposals_per_epoch={} fora do intervalo permitido [1..={}]",
+                self.max_admitted_proposals_per_epoch, MAX_ALLOWED_ADMITTED_PROPOSALS_PER_EPOCH
+            )));
+        }
+        Ok(())
+    }
+}
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum L4PipelineError {
@@ -38,6 +114,12 @@ pub enum L4PipelineError {
     ProposalNotAdmitted(Digest32),
     #[error("certificado de quórum BFT ausente para a proposta {proposal_id} na rodada {round}")]
     MissingQuorumCertificate { proposal_id: Digest32, round: u64 },
+    #[error("limites de memória do pipeline L4 inválidos: {0}")]
+    InvalidMemoryLimits(String),
+    #[error("capacidade de provas de reputação aplicadas na época excedida (limite: {limit})")]
+    ReputationProofCapacityExceeded { limit: usize },
+    #[error("capacidade de propostas admitidas na época excedida (limite: {limit})")]
+    AdmittedProposalCapacityExceeded { limit: usize },
 }
 
 /// Pipeline unificado e stateful de governança L4.
@@ -54,6 +136,7 @@ pub struct L4GovernancePipeline<S: ReplayProtectionStore = InMemoryReplayStore> 
     admitted_proposals: HashMap<Digest32, (SelfImprovementProposal, RsiEvidenceBundle)>,
     applied_reputation_proofs: HashSet<Digest32>,
     peer_telemetry: Vec<PeerTelemetrySample>,
+    memory_limits: PipelineMemoryLimits,
 }
 
 impl L4GovernancePipeline<InMemoryReplayStore> {
@@ -117,7 +200,34 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
             admitted_proposals: HashMap::new(),
             applied_reputation_proofs: HashSet::new(),
             peer_telemetry: Vec::new(),
+            memory_limits: PipelineMemoryLimits::default(),
         })
+    }
+
+    /// Valida e configura [`PipelineMemoryLimits`] no pipeline, falhando fechado com
+    /// [`L4PipelineError::InvalidMemoryLimits`] caso algum campo seja `0` ou exceda o teto absoluto.
+    pub fn try_with_memory_limits(
+        mut self,
+        limits: PipelineMemoryLimits,
+    ) -> Result<Self, L4PipelineError> {
+        limits.validate()?;
+        self.memory_limits = limits;
+        Ok(self)
+    }
+
+    /// Retorna o contrato ativo de [`PipelineMemoryLimits`] do pipeline.
+    pub fn memory_limits(&self) -> PipelineMemoryLimits {
+        self.memory_limits
+    }
+
+    /// Retorna a quantidade de digests de provas de reputação registrados na época atual.
+    pub fn applied_reputation_proofs_len(&self) -> usize {
+        self.applied_reputation_proofs.len()
+    }
+
+    /// Retorna a quantidade de propostas admitidas na época atual.
+    pub fn admitted_proposals_len(&self) -> usize {
+        self.admitted_proposals.len()
     }
 
     /// Configura a política de confiança do L4 Governance Gateway para certificados de admissão.
