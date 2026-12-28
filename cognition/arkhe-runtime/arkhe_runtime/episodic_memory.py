@@ -3447,10 +3447,15 @@ class EpisodicMemoryWormGraphAdapter:
     ) -> ContinuityReplayToken:
         """Emite `ContinuityReplayToken` autenticado com guarda `SelfReferenceEnvelope` (`M5`).
 
-        Contrato fail-closed de anti-ciclo cross-instância (`O(1)` esperado sobre `lineage_instances`):
+        Contrato fail-closed de transição monotônica e anti-ciclo cross-instância (`O(L)`):
+        - Quando `self_reference` explícito é informado, valida a transição monotônica via
+          `validate_monotonic_self_reference_transition` contra o envelope base da âncora
+          (`anchor.self_reference` ou fallback `self._last_self_reference`), rejeitando
+          regressão de `recursion_depth` (`FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION`),
+          reset de prefixo de linhagem (`FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN`)
+          e ciclos cross-instância (`FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE`).
         - Rejeita `target_session_id` já presente no conjunto de instâncias da linhagem
-          (`prev_env.lineage_instances` ou `validated_env.lineage_instances`)
-          lançando `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:...")`.
+          (`baseline_env.lineage_instances` ou `validated_env.lineage_instances`) em `O(1)` esperado.
         """
         if self._last_anchor is None:
             raise PersistenceContinuityError("FAIL_CLOSED:NO_COMMITTED_SNAPSHOT")
@@ -3549,13 +3554,17 @@ class EpisodicMemoryWormGraphAdapter:
     ) -> SnapshotAnchor:
         """Valida `ContinuityReplayToken` e `SelfReferenceEnvelope` (single-use, TTL, MAC, ciclos) e retoma sessão (`M5`).
 
-        Contrato fail-closed de anti-ciclo cross-instância após reinício de processo:
-        - Executa `recover_from_crash()` / leitura da âncora persistida antes do guarda de ciclo,
-          preservando também eventual linhagem em memória pré-recovery.
-        - Verifica `session_id not in frozenset(effective_env.lineage_hashes)` e
-          `token.anchor_hash not in prior_lineage_set` (além do último hash de linhagem) mesmo
-          quando a instância recém-iniciada possui `_last_self_reference is None` antes do recovery,
-          falhando fechado com `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:...")`.
+        Contrato fail-closed de transição monotônica e anti-ciclo cross-instância após reinício:
+        - Executa `recover_from_crash()` antes da validação monotônica, capturando
+          `recovered_self_ref` e preservando eventual `pre_recovery_self_ref` em memória.
+        - Valida `effective_env` via `validate_monotonic_self_reference_transition` contra
+          `recovered_self_ref` e (quando distinto) `pre_recovery_self_ref` com
+          `target_instance_id=session_id`, rejeitando regressão de `recursion_depth`
+          (`FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION`), reset de prefixo de linhagem
+          (`FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN`) e ciclos cross-instância
+          ou `token.anchor_hash` já visitado (`FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE`).
+        - Em caso de falha, restaura atomicamente `self._last_self_reference = pre_recovery_self_ref`
+          sem consumir `token.token_id`.
         """
         expected_mac = self._compute_replay_token_mac(asdict(token))
         if not hmac.compare_digest(token.token_mac, expected_mac):
@@ -3600,14 +3609,13 @@ class EpisodicMemoryWormGraphAdapter:
         recovered = self.recover_from_crash()
         if recovered is None:
             raise PersistenceContinuityError("FAIL_CLOSED:NO_SNAPSHOT_TO_RESUME")
-
         recovered_self_ref = self._last_self_reference
         if effective_env is not None:
             try:
                 validate_cross_instance_handoff_transition(
                     effective_env,
                     baselines=(recovered_self_ref, pre_recovery_self_ref),
-                    target_instance_id=str(session_id),
+                    target_instance_id=str(session_id).strip(),
                     context="resume_session_with_replay_token",
                     max_depth=self._max_self_reference_depth,
                     anchor_hash=token.anchor_hash,
