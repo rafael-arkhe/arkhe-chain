@@ -18,13 +18,16 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes, strict_json_loads
+
+DnsResolver = Callable[[str, int], Iterable[str]]
 
 DEFAULT_HTTP_TIMEOUT_SECS: float = 15.0
 DEFAULT_MAX_RESPONSE_BYTES: int = 2_097_152
@@ -39,11 +42,15 @@ _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
         "instance-data",
     }
 )
-_BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
-    {
-        ipaddress.ip_address("169.254.169.254"),
-        ipaddress.ip_address("fd00:ec2::254"),
-    }
+FORBIDDEN_IP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv4Network("100.64.0.0/10"),  # CGNAT (RFC 6598)
+    ipaddress.IPv4Network("169.254.169.254/32"),  # Cloud IMDSv4
+    ipaddress.IPv4Network("100.100.100.200/32"),  # Alibaba Cloud metadata
+    ipaddress.IPv4Network("0.0.0.0/8"),  # Unspecified / "this" network
+    ipaddress.IPv6Network("fc00::/7"),  # ULA (RFC 4193)
+    ipaddress.IPv6Network("::ffff:0:0/96"),  # IPv4-mapped IPv6
+    ipaddress.IPv6Network("64:ff9b::/96"),  # NAT64 (RFC 6052)
+    ipaddress.IPv6Network("fd00:ec2::254/128"),  # AWS IMDSv2 IPv6
 )
 
 
@@ -121,26 +128,73 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _parse_ip(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    candidate = hostname.split("%", 1)[0]
     try:
-        ip = ipaddress.ip_address(hostname)
+        return ipaddress.ip_address(candidate)
     except ValueError:
         return None
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return ip.ipv4_mapped
-    return ip
 
 
-def validate_egress_url(url: str, *, allow_loopback_http: bool = True) -> str:
-    """Valida URL de egress HTTP/HTTPS em modo fail-closed.
+def _is_forbidden_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_loopback: bool,
+) -> bool:
+    if any(ip.version == net.version and ip in net for net in FORBIDDEN_IP_NETWORKS):
+        return True
+    if ip.is_loopback:
+        return not allow_loopback
+    return (
+        ip.is_private or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved
+    )
+
+
+def _resolve_host_ips(
+    host: str,
+    port: int,
+    resolver: DnsResolver | None,
+) -> tuple[str, ...]:
+    try:
+        if resolver is None:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            raw_ips: Iterable[str] = (str(info[4][0]) for info in infos)
+        else:
+            raw_ips = resolver(host, port)
+        deduped = tuple(dict.fromkeys(str(addr).strip() for addr in raw_ips if str(addr).strip()))
+    except OSError as exc:
+        raise HttpEgressError(
+            f"FAIL_CLOSED: falha na resolução DNS para o destino de egress {host!r}: {exc}"
+        ) from exc
+    if not deduped:
+        raise HttpEgressError(
+            f"FAIL_CLOSED: resolução DNS retornou lista vazia para o destino de egress {host!r}"
+        )
+    return deduped
+
+
+def validate_egress_url(
+    url: str,
+    *,
+    allow_loopback_http: bool = True,
+    resolver: DnsResolver | None = None,
+) -> str:
+    """Valida URL de egress HTTP/HTTPS em modo fail-closed com resolução DNS prévia.
 
     Rejeita:
     - esquemas fora de `http`/`https` (ex.: `file://`, `ftp://`, `gopher://`);
     - caracteres de controle (`\\r`, `\\n`, `\\x00`);
     - credenciais embutidas (`user:pass@host`);
-    - endereços de metadata/link-local (`169.254.169.254`, `169.254.0.0/16`,
-      `[::ffff:169.254.169.254]`, `fe80::/10`, `fd00:ec2::254`, `metadata.google.internal`);
-    - endereços não especificados (`0.0.0.0`, `::`) ou multicast;
-    - `http://` fora de loopback (ou qualquer `http://` quando `allow_loopback_http=False`).
+    - endereços privados (`is_private`: RFC1918 + ULA `fc00::/7`), CGNAT
+      (`100.64.0.0/10`), link-local (`169.254.0.0/16`, `fe80::/10`), não
+      especificados (`0.0.0.0/8`, `::`), multicast, reservados (`is_reserved`),
+      IPv4-mapped IPv6 (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`) e metadados
+      cloud (`169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`,
+      `metadata.google.internal`);
+    - qualquer hostname cuja resolução DNS (`socket.getaddrinfo` ou `resolver`
+      injetado) falhe, retorne lista vazia ou resolva para IP proibido
+      (incluindo DNS rebinding para loopback em host não-loopback);
+    - `http://` fora de loopback (ou qualquer loopback quando
+      `allow_loopback_http=False`).
     """
     if not isinstance(url, str) or not url.strip():
         raise HttpEgressError("FAIL_CLOSED: URL de egress ausente ou vazia")
@@ -161,9 +215,10 @@ def validate_egress_url(url: str, *, allow_loopback_http: bool = True) -> str:
         raise HttpEgressError("FAIL_CLOSED: URL de egress sem hostname válido")
 
     try:
-        _ = parsed.port
+        parsed_port = parsed.port
     except ValueError as exc:
         raise HttpEgressError(f"FAIL_CLOSED: porta inválida na URL de egress: {exc}") from exc
+    port = parsed_port if parsed_port is not None else (443 if scheme == "https" else 80)
 
     host = raw_host.rstrip(".").lower()
     if host in _BLOCKED_METADATA_HOSTS:
@@ -172,19 +227,30 @@ def validate_egress_url(url: str, *, allow_loopback_http: bool = True) -> str:
         )
 
     ip = _parse_ip(host)
-    if ip is not None:
-        if ip in _BLOCKED_METADATA_IPS or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
-            raise HttpEgressError(
-                f"FAIL_CLOSED: endereço IP bloqueado pela política de egress: {raw_host!r}"
-            )
-
-    is_loopback = (
+    is_explicit_loopback = (
         host == "localhost" or host.endswith(".localhost") or (ip is not None and ip.is_loopback)
     )
-    if scheme == "http" and not (allow_loopback_http and is_loopback):
+    if scheme == "http" and not (allow_loopback_http and is_explicit_loopback):
         raise HttpEgressError(
             f"FAIL_CLOSED: HTTP em texto claro fora de loopback é proibido: {raw_host!r}"
         )
+
+    if ip is not None:
+        if _is_forbidden_ip(ip, allow_loopback=allow_loopback_http):
+            raise HttpEgressError(
+                f"FAIL_CLOSED: endereço IP bloqueado pela política de egress: {raw_host!r}"
+            )
+    else:
+        resolved_addrs = _resolve_host_ips(host, port, resolver)
+        allow_loopback_for_host = allow_loopback_http and is_explicit_loopback
+        for addr in resolved_addrs:
+            resolved_ip = _parse_ip(addr)
+            if resolved_ip is None or _is_forbidden_ip(
+                resolved_ip, allow_loopback=allow_loopback_for_host
+            ):
+                raise HttpEgressError(
+                    f"FAIL_CLOSED: DNS para {raw_host!r} resolveu para endereço IP proibido: {addr!r}"
+                )
 
     return url
 
@@ -207,17 +273,18 @@ def fetch_bounded_bytes(
     timeout_secs: float = DEFAULT_HTTP_TIMEOUT_SECS,
     max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     allow_loopback_http: bool = True,
+    resolver: DnsResolver | None = None,
 ) -> tuple[int, bytes]:
-    """Executa requisição HTTP fail-closed e retorna `(status_code, body_bytes)`."""
+    """Executa requisição HTTP fail-closed (sem proxy de ambiente) e retorna `(status_code, body_bytes)`."""
     if not math.isfinite(timeout_secs) or timeout_secs <= 0:
         raise HttpEgressError("FAIL_CLOSED: timeout_secs deve ser finito e positivo")
     if max_bytes <= 0:
         raise HttpEgressError("FAIL_CLOSED: max_bytes deve ser estritamente positivo")
 
     url = request.full_url if isinstance(request, urllib.request.Request) else str(request)
-    validate_egress_url(url, allow_loopback_http=allow_loopback_http)
+    validate_egress_url(url, allow_loopback_http=allow_loopback_http, resolver=resolver)
 
-    opener = urllib.request.build_opener(NoRedirectHandler)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler)
     with opener.open(request, timeout=timeout_secs) as response:
         status = int(getattr(response, "status", 200))
         payload = read_bounded_bytes(response, max_bytes=max_bytes)
@@ -230,6 +297,7 @@ def fetch_bounded_json(
     timeout_secs: float = DEFAULT_HTTP_TIMEOUT_SECS,
     max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     allow_loopback_http: bool = True,
+    resolver: DnsResolver | None = None,
 ) -> Any:
     """Executa requisição HTTP fail-closed e decodifica o corpo JSON sob disciplina F0.1.
 
@@ -242,6 +310,7 @@ def fetch_bounded_json(
         timeout_secs=timeout_secs,
         max_bytes=max_bytes,
         allow_loopback_http=allow_loopback_http,
+        resolver=resolver,
     )
     try:
         return strict_json_loads(raw.decode("utf-8"))
@@ -259,6 +328,7 @@ def post_bounded_json_object(
     timeout_secs: float = DEFAULT_HTTP_TIMEOUT_SECS,
     max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     allow_loopback_http: bool = True,
+    resolver: DnsResolver | None = None,
 ) -> dict[str, Any]:
     """Executa `POST` JSON fail-closed sob disciplina F0.1 e retorna um objeto JSON (`dict`).
 
@@ -267,7 +337,9 @@ def post_bounded_json_object(
     a resposta via `strict_json_loads` (rejeitando chaves duplicadas, colisões NFC
     e constantes não finitas com `HttpEgressError`).
     """
-    validated_url = validate_egress_url(url, allow_loopback_http=allow_loopback_http)
+    validated_url = validate_egress_url(
+        url, allow_loopback_http=allow_loopback_http, resolver=resolver
+    )
     if isinstance(payload, bytes):
         data = payload
     elif isinstance(payload, Mapping):
@@ -299,6 +371,7 @@ def post_bounded_json_object(
             timeout_secs=timeout_secs,
             max_bytes=max_bytes,
             allow_loopback_http=allow_loopback_http,
+            resolver=resolver,
         )
     except urllib.error.HTTPError as exc:
         if exc.fp is not None:

@@ -97,20 +97,11 @@ pub fn load_admission_snapshot_from_path(
     path: &Path,
     expected_root: Option<Digest32>,
 ) -> Result<(StakeAdmissionConfig, ReputationStakeSnapshot), AdmissionLoadError> {
-    let metadata = std::fs::metadata(path).map_err(|source| AdmissionLoadError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if metadata.len() as usize > MAX_ADMISSION_SNAPSHOT_BYTES {
-        return Err(AdmissionLoadError::Decode(format!(
-            "arquivo de snapshot '{}' excede o limite máximo de {MAX_ADMISSION_SNAPSHOT_BYTES} bytes",
-            path.display()
-        )));
-    }
-    let bytes = std::fs::read(path).map_err(|source| AdmissionLoadError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let bytes = arkhe_core::read_regular_file_bounded(path, MAX_ADMISSION_SNAPSHOT_BYTES, false)
+        .map_err(|source| AdmissionLoadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
     let file = AdmissionSnapshotFile::from_bytes(&bytes)?;
 
     file.reputation_snapshot
@@ -809,5 +800,71 @@ mod tests {
             matches!(err, AdmissionLoadError::Decode(ref msg) if msg.contains("chave JSON duplicada")),
             "esperado erro de chave JSON duplicada, obtido {err:?}"
         );
+    }
+
+    #[test]
+    fn test_load_admission_snapshot_rejects_symlink_and_oversized_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-admission-bounded-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tracker = AgentReputationTracker::with_policy(100_000, 1);
+        let rep_snap =
+            ReputationStateSnapshot::from_tracker(&tracker, &HashSet::new()).expect("snapshot");
+        let valid_payload = AdmissionSnapshotFile {
+            reputation_snapshot: rep_snap,
+            validator_registry: None,
+            captured_at_unix_secs: 5_000,
+            expected_reputation_state_root: None,
+            config: None,
+        };
+        let encoded = valid_payload
+            .to_canonical_cbor()
+            .expect("codificar snapshot em CBOR canônico");
+        let valid_path = dir.join("valid.cbor");
+        std::fs::write(&valid_path, &encoded).unwrap();
+
+        // 1. Arquivo acima de MAX_ADMISSION_SNAPSHOT_BYTES deve falhar fechado na leitura limitada.
+        let oversized_path = dir.join("oversized.cbor");
+        let oversized_file = std::fs::File::create(&oversized_path).unwrap();
+        oversized_file
+            .set_len((MAX_ADMISSION_SNAPSHOT_BYTES as u64) + 1)
+            .unwrap();
+        let oversized_err = load_admission_snapshot_from_path(&oversized_path, None)
+            .expect_err("snapshot acima do limite deve ser rejeitado");
+        assert!(
+            matches!(
+                oversized_err,
+                AdmissionLoadError::Io { ref source, .. }
+                    if source.kind() == std::io::ErrorKind::InvalidData
+            ),
+            "esperado AdmissionLoadError::Io(InvalidData), obtido {oversized_err:?}"
+        );
+
+        // 2. Symlink para snapshot válido deve falhar fechado via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_path = dir.join("snapshot-link.cbor");
+            symlink(&valid_path, &sym_path).unwrap();
+            let sym_err = load_admission_snapshot_from_path(&sym_path, None)
+                .expect_err("symlink de snapshot deve ser rejeitado");
+            assert!(
+                matches!(
+                    sym_err,
+                    AdmissionLoadError::Io { ref source, .. }
+                        if source.kind() == std::io::ErrorKind::InvalidInput
+                ),
+                "esperado AdmissionLoadError::Io(InvalidInput), obtido {sym_err:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

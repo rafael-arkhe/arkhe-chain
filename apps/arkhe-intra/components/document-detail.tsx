@@ -32,7 +32,8 @@ import {
 import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 import { computeRevisionDiff } from '@/lib/revision-diff.mjs';
 import type { User, Document, DraftStorageScope, LocalDocumentDraft } from '@/lib/types';
-import { stateNames } from '@/lib/types';
+import { canAccessRoute, stateNames } from '@/lib/types';
+import { buildUsfViewHref } from '@/lib/usf-studio';
 import { PageTitle, Badge, CopyButton, Digest, Notice, QueryPanelState } from './ui';
 import { RevisionComparator } from './revision-comparator';
 import { JsonReceiptFileInput } from './json-receipt-file-input';
@@ -307,6 +308,11 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
           <Download size={16} />
           Exportar evidência
         </a>
+        {receipt && canAccessRoute('/usf', u?.role) ? (
+          <Link className="button secondary" href={buildUsfViewHref('artifacts')}>
+            WORM &amp; Artefatos USF P7
+          </Link>
+        ) : null}
         <Link className="button secondary" href={'/certificados/' + id}>
           <Printer size={16} />
           Laudo A4

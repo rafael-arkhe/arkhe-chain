@@ -5,6 +5,22 @@
  */
 
 /**
+ * @typedef {'documents' | 'published' | 'pending'} HomeMetricKey
+ */
+
+/**
+ * Tabela estática congelada de rotas de drill-down dos 3 cards de `.metrics` na Home.
+ * Complexidade DSA: O(1) tempo e O(1) espaço no lookup de destino.
+ *
+ * @type {Readonly<Record<HomeMetricKey, string>>}
+ */
+export const HOME_METRIC_ROUTES = Object.freeze({
+  documents: '/documentos',
+  published: '/documentos?state=published',
+  pending: '#minhas-tarefas',
+});
+
+/**
  * @typedef {'–' | 'Indisponível' | 'Configurada' | 'Pendente'} HomeRekorLabel
  */
 

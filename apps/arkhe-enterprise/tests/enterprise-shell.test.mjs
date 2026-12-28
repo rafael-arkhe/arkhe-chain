@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2255,10 +2255,12 @@ test('buildEnterpriseMetricCards maps KPI widgets to deterministic coreUrl deep-
     assert.equal(fallbackCards[0].displayValue, '0');
     assert.equal(fallbackCards[1].href, `${DEFAULT_ENTERPRISE_CORE_URL}/documentos?state=published`);
     assert.equal(fallbackCards[1].value, null);
-    assert.equal(fallbackCards[1].displayValue, '—');
+    assert.equal(fallbackCards[1].displayValue, '-');
+    assert.notEqual(fallbackCards[1].displayValue, '—');
     assert.equal(fallbackCards[2].href, `${DEFAULT_ENTERPRISE_CORE_URL}/documentos`);
     assert.equal(fallbackCards[2].value, null);
-    assert.equal(fallbackCards[2].displayValue, '—');
+    assert.equal(fallbackCards[2].displayValue, '-');
+    assert.notEqual(fallbackCards[2].displayValue, '—');
     assert.match(fallbackCards[1].ariaLabel, /indisponível/i);
   }
 
@@ -2350,6 +2352,28 @@ test('EnterpriseDashboard renders clickable KPI drill-down links and CopyButton 
     /\.ent-record-copy:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--arkhe-primary\)/s,
     'enterprise-a11y.css deve estilizar .ent-record-copy:focus-visible com outline acessível',
   );
+  const recordCopyMatch = a11yCss.match(/\.ent-record-copy\s*\{([^}]*)\}/);
+  assert.ok(recordCopyMatch, 'enterprise-a11y.css deve definir a regra .ent-record-copy');
+  const recordCopyBlock = recordCopyMatch[1];
+  const fontSizeMatch = recordCopyBlock.match(/font-size:\s*(\d+(?:\.\d+)?)px\s*;/i);
+  assert.ok(fontSizeMatch, '.ent-record-copy deve declarar font-size em px');
+  assert.ok(
+    Number(fontSizeMatch[1]) >= 13,
+    `.ent-record-copy deve manter font-size >= 13px (SLOP micro_text), encontrado: ${fontSizeMatch[1]}px`,
+  );
+  for (const propMatch of recordCopyBlock.matchAll(/\b(gap|padding)\s*:\s*([^;]+);/gi)) {
+    const propName = propMatch[1];
+    const propValue = propMatch[2];
+    const pxValues = [...propValue.matchAll(/(\d+(?:\.\d+)?)px/gi)].map(m => Number(m[1]));
+    assert.ok(pxValues.length > 0, `.ent-record-copy ${propName} deve usar valores em px`);
+    for (const px of pxValues) {
+      assert.equal(
+        px % 4,
+        0,
+        `.ent-record-copy ${propName} deve respeitar a grade de múltiplos de 4px (SLOP off_scale_spacing), encontrado: ${propValue.trim()}`,
+      );
+    }
+  }
   assert.equal(
     /#[0-9a-fA-F]{3,8}\b/.test(a11yCss),
     false,
@@ -2466,4 +2490,65 @@ test('EnterpriseDashboard exposes CopyButton for recent record digests', async (
     },
   });
   assert.equal(failResult.ok, false);
+});
+
+test('Arkhe Enterprise mantém ratchet zerado (micro_text === 0, off_scale_spacing === 0, em_dashes === 0 e tell_score_raw === 0)', () => {
+  const a11yCss = readFileSync(join(root, 'app/enterprise-a11y.css'), 'utf8');
+  const microTextHits = [...a11yCss.matchAll(/font-size\s*:\s*(\d+(?:\.\d+)?)px/gi)]
+    .filter(match => Number(match[1]) > 0 && Number(match[1]) < 13)
+    .map(match => match[0]);
+  assert.deepEqual(
+    microTextHits,
+    [],
+    `enterprise-a11y.css não pode conter font-size < 13px (encontrado: ${microTextHits.join(', ')})`,
+  );
+
+  const offScaleSpacingHits = [];
+  for (const decl of a11yCss.matchAll(/\b(?:padding|padding-(?:top|right|bottom|left)|gap)\s*:\s*([^;{}]+)/gi)) {
+    const offValues = [...decl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)]
+      .map(match => Number(match[1]))
+      .filter(px => px > 0 && px % 4 !== 0);
+    if (offValues.length > 0) offScaleSpacingHits.push(decl[0].trim());
+  }
+  assert.deepEqual(
+    offScaleSpacingHits,
+    [],
+    `enterprise-a11y.css não pode conter padding/gap fora da grade de 4px (encontrado: ${offScaleSpacingHits.join(', ')})`,
+  );
+
+  for (const relPath of [
+    'lib/onboarding-draft.ts',
+    'components/enterprise-dashboard.tsx',
+    'components/enterprise-onboarding.tsx',
+  ]) {
+    const source = readFileSync(join(root, relPath), 'utf8');
+    assert.equal(
+      source.includes('—'),
+      false,
+      `${relPath} não pode conter travessão U+2014 (em_dashes deve permanecer 0)`,
+    );
+  }
+
+  const baseline = JSON.parse(readFileSync(join(repoRoot, 'packages/tokens/slop_baseline.json'), 'utf8'));
+  const metrics = baseline.targets?.['apps/arkhe-enterprise']?.metrics;
+  assert.ok(metrics, 'slop_baseline.json deve declarar métricas para apps/arkhe-enterprise');
+  assert.equal(metrics.micro_text, 0, 'baseline apps/arkhe-enterprise.micro_text deve estar zerado');
+  assert.equal(metrics.off_scale_spacing, 0, 'baseline apps/arkhe-enterprise.off_scale_spacing deve estar zerado');
+  assert.equal(metrics.em_dashes, 0, 'baseline apps/arkhe-enterprise.em_dashes deve estar zerado');
+
+  const slopGateScript = join(repoRoot, 'packages/tokens/scripts/slop-gate.mjs');
+  const res = spawnSync(
+    process.execPath,
+    [slopGateScript, '--strict', '--skip-build', '--target=apps/arkhe-enterprise'],
+    { cwd: repoRoot, encoding: 'utf8', env: { ...process.env, SLOP_GATE_IN_G0: '1' } },
+  );
+  assert.equal(
+    res.status,
+    0,
+    `slop-gate --strict deve passar em apps/arkhe-enterprise: ${res.stdout}\n${res.stderr}`,
+  );
+  assert.match(res.stdout, /micro_text:\s*0\b/);
+  assert.match(res.stdout, /off_scale_spacing:\s*0\b/);
+  assert.match(res.stdout, /em_dashes:\s*0\b/);
+  assert.match(res.stdout, /tell_score_raw:\s*0\b/);
 });

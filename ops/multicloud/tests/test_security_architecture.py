@@ -2412,7 +2412,7 @@ def test_stride_threat_models_anchor_sb119_to_sb126() -> None:
 
     expected_entries: dict[str, dict[str, str]] = {
         "SB-119": {
-            "ring": "ring-0",
+            "ring": "ring-5",
             "repo": "arkhe-chain",
             "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
             "zero_trust_boundary": "P2P/Consensus & Signers",
@@ -2421,7 +2421,7 @@ def test_stride_threat_models_anchor_sb119_to_sb126() -> None:
             "symbol_kind": "function",
         },
         "SB-120": {
-            "ring": "ring-0",
+            "ring": "ring-5",
             "repo": "arkhe-chain",
             "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
             "zero_trust_boundary": "P2P/Consensus & Signers",
@@ -2441,8 +2441,8 @@ def test_stride_threat_models_anchor_sb119_to_sb126() -> None:
         "SB-122": {
             "ring": "ring-0",
             "repo": "arkhe-chain",
-            "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
-            "zero_trust_boundary": "RAG & Cognition Boundary",
+            "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+            "zero_trust_boundary": "Evidence Plane & WormGraph",
             "path": "kernel/arkhe-kernel/src/photonic_policy.rs",
             "symbol": "PhotonicPolicyBundleView",
             "symbol_kind": "type",

@@ -1218,7 +1218,7 @@
     },
     {
       "id": "SB-119",
-      "ring": "ring-0",
+      "ring": "ring-5",
       "repo": "arkhe-chain",
       "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
       "zero_trust_boundary": "P2P/Consensus & Signers",
@@ -1228,7 +1228,7 @@
     },
     {
       "id": "SB-120",
-      "ring": "ring-0",
+      "ring": "ring-5",
       "repo": "arkhe-chain",
       "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
       "zero_trust_boundary": "P2P/Consensus & Signers",
@@ -1250,8 +1250,8 @@
       "id": "SB-122",
       "ring": "ring-0",
       "repo": "arkhe-chain",
-      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
-      "zero_trust_boundary": "RAG & Cognition Boundary",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
       "path": "kernel/arkhe-kernel/src/photonic_policy.rs",
       "symbol": "PhotonicPolicyBundleView",
       "symbol_kind": "type"
