@@ -644,7 +644,20 @@ class ContainerHardeningTests(unittest.TestCase):
                     "arkhe-federation-dev-password",
                     "0123456789abcdef0123456789abcdef",
                 ),
-                {},
+                {
+                    service_name: {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                    }
+                    for service_name in (
+                        "arkhe-cognition",
+                        "arkhe-lean-verifier",
+                        "arkhe-evidence-anchor",
+                        "arkhe-runtime",
+                        "arkhe-safety-gateway",
+                    )
+                },
                 (),
                 False,
             ),
