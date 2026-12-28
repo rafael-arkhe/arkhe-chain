@@ -223,6 +223,105 @@ async fn http_tcp_and_heartbeat_probes_transition_to_503_when_stale() {
     upstream_handle.abort();
 }
 
+#[tokio::test]
+async fn heartbeat_probe_transitions_to_503_on_oversized_corrupted_and_future_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let hb_path = dir.path().join("worker.heartbeat");
+    std::fs::write(&hb_path, format!("{}\n", unix_now_secs())).unwrap();
+
+    let cfg = AgentConfig {
+        service: "heartbeat-fail-closed-check".into(),
+        listen: "127.0.0.1:0".into(),
+        probe_interval_ms: 100,
+        shutdown_grace_ms: 0,
+        probes: vec![ProbeSpec {
+            name: "worker-heartbeat".into(),
+            scope: ProbeScope::Readiness,
+            timeout_ms: 1000,
+            target: ProbeTarget::Heartbeat {
+                path: hb_path.display().to_string(),
+                max_age_secs: 5,
+                max_future_skew_secs: 5,
+            },
+        }],
+    };
+
+    let (base_url, shutdown_tx, runner_handle, server_handle) = spawn_agent_http(cfg).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Timestamp fresco -> 200 OK.
+    let res = client
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: HealthResponse = serde_json::from_str(&res.text().await.unwrap()).unwrap();
+    assert_eq!(body.status, "ok");
+    assert!(body.checks[0].ok);
+
+    // 2. Arquivo vazio atualizado via touch -> fallback para mtime -> 200 OK.
+    std::fs::write(&hb_path, "").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let res = client
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: HealthResponse = serde_json::from_str(&res.text().await.unwrap()).unwrap();
+    assert_eq!(body.status, "ok");
+    assert!(body.checks[0].ok);
+
+    // 3. Arquivo maior que MAX_HEARTBEAT_FILE_BYTES (mesmo com timestamp valido no prefixo) -> 503.
+    let oversized = format!(
+        "{}{}",
+        unix_now_secs(),
+        " ".repeat(MAX_HEARTBEAT_FILE_BYTES + 1)
+    );
+    std::fs::write(&hb_path, oversized).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let res = client
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+    let body: HealthResponse = serde_json::from_str(&res.text().await.unwrap()).unwrap();
+    assert_eq!(body.status, "not_ready");
+    assert!(!body.checks[0].ok);
+
+    // 4. Conteudo nao-vazio invalido (corrompido) -> 503 (nao pode mascarar com mtime).
+    std::fs::write(&hb_path, "corrupted-not-a-ts").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let res = client
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+    let body: HealthResponse = serde_json::from_str(&res.text().await.unwrap()).unwrap();
+    assert_eq!(body.status, "not_ready");
+    assert!(!body.checks[0].ok);
+
+    // 5. Timestamp futuro alem da tolerancia de NTP -> 503.
+    std::fs::write(&hb_path, format!("{}\n", unix_now_secs() + 600)).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let res = client
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+    let body: HealthResponse = serde_json::from_str(&res.text().await.unwrap()).unwrap();
+    assert_eq!(body.status, "not_ready");
+    assert!(!body.checks[0].ok);
+
+    let _ = shutdown_tx.send(true);
+    let _ = runner_handle.await;
+    server_handle.abort();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_socket_ping_probe_detects_ipc_daemon_availability() {

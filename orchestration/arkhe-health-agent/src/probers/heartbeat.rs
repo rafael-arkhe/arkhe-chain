@@ -108,7 +108,14 @@ impl Prober for HeartbeatProber {
             ));
         }
 
-        let mut buf = Vec::new();
+        if meta.len() > MAX_HEARTBEAT_FILE_BYTES as u64 {
+            return ProbeOutcome::fail(format!(
+                "arquivo de heartbeat {} excedeu limite de {MAX_HEARTBEAT_FILE_BYTES} bytes",
+                self.path
+            ));
+        }
+
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_HEARTBEAT_FILE_BYTES));
         let mut limited = file.take((MAX_HEARTBEAT_FILE_BYTES + 1) as u64);
         if let Err(err) = limited.read_to_end(&mut buf).await {
             return ProbeOutcome::fail(format!(
@@ -203,5 +210,33 @@ mod tests {
             Some(1797033600)
         );
         assert_eq!(parse_heartbeat_timestamp("   "), None);
+    }
+
+    #[tokio::test]
+    async fn rejects_directory_and_invalid_utf8_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_prober = HeartbeatProber::new(
+            "hb-dir".into(),
+            ProbeScope::Readiness,
+            Duration::from_secs(1),
+            dir.path().display().to_string(),
+            5,
+            5,
+        );
+        let dir_outcome = dir_prober.check().await;
+        assert!(!dir_outcome.ok);
+
+        let invalid_utf8_path = dir.path().join("invalid-utf8.heartbeat");
+        std::fs::write(&invalid_utf8_path, [0xff, 0xfe, 0xfd]).unwrap();
+        let utf8_prober = HeartbeatProber::new(
+            "hb-utf8".into(),
+            ProbeScope::Readiness,
+            Duration::from_secs(1),
+            invalid_utf8_path.display().to_string(),
+            5,
+            5,
+        );
+        let utf8_outcome = utf8_prober.check().await;
+        assert!(!utf8_outcome.ok);
     }
 }
