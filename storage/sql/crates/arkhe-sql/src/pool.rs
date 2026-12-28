@@ -105,6 +105,9 @@ const NON_PRODUCTION_MARKERS: &[&str] = &[
     "staging",
     "stage",
     "stg",
+    "homolog",
+    "homologacao",
+    "preprod",
     "dev",
     "development",
     "test",
@@ -157,11 +160,11 @@ fn find_env_marker(value: &str, markers: &[&'static str]) -> Option<&'static str
 ///
 /// Regras:
 /// - `Production` (incluindo `ARKHE_ENV` ausente/desconhecido): rejeita `host`, `database` ou
-///   `username` com marcadores de `staging`/`stage`/`stg`/`dev`/`development`/`test`/`sandbox`
-///   ou endereços locais (`localhost`/`127.0.0.1`/`::1`).
-/// - `Staging`: rejeita `host` ou `database` com marcadores `prod`/`production`.
-/// - `Development`: rejeita `host` ou `database` com marcadores `prod`/`production` e permite
-///   bancos locais e de teste.
+///   `username` com marcadores de `staging`/`stage`/`stg`/`homolog`/`homologacao`/`preprod`/
+///   `dev`/`development`/`test`/`sandbox` ou endereços locais (`localhost`/`127.0.0.1`/`::1`).
+/// - `Staging`: rejeita `host`, `database` ou `username` com marcadores `prod`/`production`.
+/// - `Development`: rejeita `host`, `database` ou `username` com marcadores `prod`/`production` e
+///   permite bancos locais e de teste.
 pub fn validate_database_url_environment(
     env: RuntimeDbEnv,
     database_url: &str,
@@ -200,7 +203,11 @@ pub fn validate_database_url_environment(
             }
         }
         RuntimeDbEnv::Staging | RuntimeDbEnv::Development => {
-            for (component, value) in [("host", host), ("database", database)] {
+            for (component, value) in [
+                ("host", host),
+                ("database", database),
+                ("username", username),
+            ] {
                 if let Some(marker) = find_env_marker(value, PRODUCTION_MARKERS) {
                     return Err(DatabaseUrlEnvError::EnvironmentMismatch {
                         env,
@@ -512,5 +519,119 @@ mod tests {
             "postgres://arkhe_dev:secret@127.0.0.1:5432/arkhe_test",
         )
         .expect("Development deve permitir banco local/de teste");
+    }
+
+    #[test]
+    fn production_env_rejects_homolog_homologacao_and_preprod_markers() {
+        let cases = [
+            (
+                "postgres://arkhe:secret@pg-homolog.arkhe.internal:5432/arkhe",
+                "host",
+                "homolog",
+            ),
+            (
+                "postgres://arkhe:secret@pg.arkhe.internal:5432/arkhe_homologacao",
+                "database",
+                "homologacao",
+            ),
+            (
+                "postgres://arkhe_preprod:secret@pg.arkhe.internal:5432/arkhe",
+                "username",
+                "preprod",
+            ),
+            (
+                "postgres://arkhe:secret@pg-preprod.arkhe.internal:5432/arkhe",
+                "host",
+                "preprod",
+            ),
+            (
+                "postgres://arkhe_homolog:secret@pg.arkhe.internal:5432/arkhe",
+                "username",
+                "homolog",
+            ),
+            (
+                "postgres://arkhe:secret@homologacao.arkhe.internal:5432/arkhe",
+                "host",
+                "homologacao",
+            ),
+        ];
+
+        for (url, expected_component, expected_marker) in cases {
+            let Err(err) = validate_database_url_environment(RuntimeDbEnv::Production, url) else {
+                panic!(
+                    "Production deve rejeitar fail-closed o marcador '{expected_marker}': {url}"
+                );
+            };
+            assert_eq!(
+                err,
+                DatabaseUrlEnvError::EnvironmentMismatch {
+                    env: RuntimeDbEnv::Production,
+                    component: expected_component,
+                    marker: expected_marker,
+                }
+            );
+
+            // Em Staging, URLs de homolog/homologacao/preprod permanecem válidas (sem falso positivo em preprod)
+            if let Err(err) = validate_database_url_environment(RuntimeDbEnv::Staging, url) {
+                panic!(
+                    "Staging deve aceitar URL de homologação/pré-produção válida ({url}): {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn staging_and_development_reject_production_username_fail_closed() {
+        let cases = [
+            (
+                RuntimeDbEnv::Staging,
+                "staging",
+                "postgres://arkhe_prod:secret@pg-staging.arkhe.internal:5432/arkhe_staging",
+                "prod",
+            ),
+            (
+                RuntimeDbEnv::Staging,
+                "homolog",
+                "postgres://production:secret@pg-homolog.arkhe.internal:5432/arkhe_homolog",
+                "production",
+            ),
+            (
+                RuntimeDbEnv::Development,
+                "development",
+                "postgres://arkhe_prod:secret@127.0.0.1:5432/arkhe_dev",
+                "prod",
+            ),
+            (
+                RuntimeDbEnv::Development,
+                "dev",
+                "postgres://arkhe_production:secret@localhost:5432/arkhe_test",
+                "production",
+            ),
+        ];
+
+        for (env, env_raw, url, expected_marker) in cases {
+            let Err(err) = validate_database_url_environment(env, url) else {
+                panic!(
+                    "{env} deve rejeitar fail-closed username com marcador '{expected_marker}': {url}"
+                );
+            };
+            assert_eq!(
+                err,
+                DatabaseUrlEnvError::EnvironmentMismatch {
+                    env,
+                    component: "username",
+                    marker: expected_marker,
+                }
+            );
+
+            let cfg = PgPoolConfig::from_env_with(4, |k| match k {
+                ENV_ARKHE_ENV => Some(env_raw.to_string()),
+                _ => None,
+            });
+            assert!(
+                cfg.connect_options(url).is_err(),
+                "PgPoolConfig::connect_options deve rejeitar username produtivo em ARKHE_ENV={env_raw}: {url}"
+            );
+        }
     }
 }
