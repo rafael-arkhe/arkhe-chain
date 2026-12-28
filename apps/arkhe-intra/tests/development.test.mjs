@@ -18,8 +18,10 @@ test('development boundaries: catalog, source isolation and strict proposals', a
   const architecture = JSON.parse(readFileSync(new URL('../../../config/architecture.json', import.meta.url), 'utf8'));
   assert.equal(architecture.rust_members, undefined);
   assert.deepEqual(catalog().map(row => row.path), deriveRustMembers());
-  const expectedReferenceCount = deriveRustMembers().filter(path => path.startsWith('cognition/')).length;
-  assert.equal(catalog().filter(row => row.boundary === 'reference').length, expectedReferenceCount);
+  const skeletonMembers = new Set(architecture.skeleton_members || []);
+  const expectedReferencePaths = deriveRustMembers().filter(path => path.startsWith('cognition/') && !skeletonMembers.has(path));
+  assert.ok(expectedReferencePaths.length >= 7);
+  assert.deepEqual(catalog().filter(row => row.boundary === 'reference').map(row => row.path), expectedReferencePaths);
   assert.deepEqual(catalog().filter(row => row.boundary === 'skeleton').map(row => row.path), architecture.skeleton_members);
   const skeletonModule = catalog().find(row => row.boundary === 'skeleton');
   if (skeletonModule) {

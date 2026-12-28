@@ -1457,3 +1457,64 @@ test('convergência de tokens em apps/arkhe-intra/app/**: 0 hexes não contratad
     `apps/arkhe-intra deve manter distinct_uncontracted_hex <= 45 (obtido: ${distinctMatch[1]})`,
   );
 });
+
+test('apps/arkhe-enterprise mantém ratchet zerado (micro_text === 0, off_scale_spacing === 0, em_dashes === 0 e tell_score_raw === 0)', () => {
+  const baseline = JSON.parse(readFileSync(join(pkgRoot, 'slop_baseline.json'), 'utf8'));
+  const enterpriseMetrics = baseline.targets?.['apps/arkhe-enterprise']?.metrics;
+  assert.ok(enterpriseMetrics, 'slop_baseline.json deve declarar targets["apps/arkhe-enterprise"].metrics');
+  assert.equal(
+    enterpriseMetrics.micro_text,
+    0,
+    `slop_baseline.json apps/arkhe-enterprise.micro_text deve ser 0 (obtido: ${enterpriseMetrics.micro_text})`,
+  );
+  assert.equal(
+    enterpriseMetrics.off_scale_spacing,
+    0,
+    `slop_baseline.json apps/arkhe-enterprise.off_scale_spacing deve ser 0 (obtido: ${enterpriseMetrics.off_scale_spacing})`,
+  );
+  assert.equal(
+    enterpriseMetrics.em_dashes,
+    0,
+    `slop_baseline.json apps/arkhe-enterprise.em_dashes deve ser 0 (obtido: ${enterpriseMetrics.em_dashes})`,
+  );
+
+  const a11yCss = readFileSync(join(repoRoot, 'apps/arkhe-enterprise/app/enterprise-a11y.css'), 'utf8');
+  const microTextHits = [...a11yCss.matchAll(/font-size\s*:\s*(\d+(?:\.\d+)?)px/gi)]
+    .filter((m) => Number(m[1]) > 0 && Number(m[1]) < 13)
+    .map((m) => m[0]);
+  assert.deepEqual(
+    microTextHits,
+    [],
+    `apps/arkhe-enterprise/app/enterprise-a11y.css deve manter 0 micro-textos (< 13px), encontrado: ${microTextHits.join(', ')}`,
+  );
+
+  const offScaleSpacingHits = [];
+  for (const decl of a11yCss.matchAll(/\b(?:padding|padding-(?:top|right|bottom|left)|gap)\s*:\s*([^;{}]+)/gi)) {
+    const offValues = [...decl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)]
+      .map((m) => Number(m[1]))
+      .filter((px) => px > 0 && px % 4 !== 0);
+    if (offValues.length > 0) offScaleSpacingHits.push(decl[0].trim());
+  }
+  assert.deepEqual(
+    offScaleSpacingHits,
+    [],
+    `apps/arkhe-enterprise/app/enterprise-a11y.css deve manter 0 padding/gap fora da grade de 4px, encontrado: ${offScaleSpacingHits.join(', ')}`,
+  );
+
+  const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
+  const res = spawnSync(
+    process.execPath,
+    [slopGateScript, '--strict', '--skip-build', '--target=apps/arkhe-enterprise'],
+    { cwd: repoRoot, encoding: 'utf8', env: { ...process.env, SLOP_GATE_IN_G0: '1' } },
+  );
+  assert.equal(
+    res.status,
+    0,
+    `slop-gate --strict falhou para apps/arkhe-enterprise: ${res.stdout}\n${res.stderr}`,
+  );
+  assert.match(res.stdout, /micro_text:\s*0\b/, 'apps/arkhe-enterprise deve atingir micro_text: 0');
+  assert.match(res.stdout, /off_scale_spacing:\s*0\b/, 'apps/arkhe-enterprise deve atingir off_scale_spacing: 0');
+  assert.match(res.stdout, /em_dashes:\s*0\b/, 'apps/arkhe-enterprise deve atingir em_dashes: 0');
+  assert.match(res.stdout, /tell_score_raw:\s*0\b/, 'apps/arkhe-enterprise deve atingir tell_score_raw: 0');
+  assert.match(res.stdout, /type_scale_ok:\s*true\b/, 'apps/arkhe-enterprise deve atingir type_scale_ok: true');
+});

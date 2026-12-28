@@ -41,6 +41,7 @@ import {
   type Dashboard,
   type User,
 } from '@/lib/types';
+import { buildUsfViewHref, USF_FREEZE_GATE_STATUS } from '@/lib/usf-studio';
 import {
   ArkheDrawer,
   Badge,
@@ -550,6 +551,9 @@ function AuditTrail() {
       <PageTitle eyebrow="TRANSPARÊNCIA / EVIDÊNCIAS" title="Trilha de auditoria">
         <div className="auditoria-header-actions">
           <Badge verdict={verdict}>Cadeia local</Badge>
+          <Link className="button secondary" href={buildUsfViewHref('artifacts')}>
+            WORM &amp; Artefatos USF P7 ({USF_FREEZE_GATE_STATUS})
+          </Link>
           <button
             ref={exportTriggerRef}
             type="button"

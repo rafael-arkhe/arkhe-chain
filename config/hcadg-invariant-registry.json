@@ -935,7 +935,8 @@
       "positive_test_id": "AC-I64-POS",
       "negative_test_id": "AC-I64-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_x_loop_operations_and_evolution_invariants"
     },
     {
       "invariant_id": "HCADG-I65",
@@ -946,7 +947,8 @@
       "positive_test_id": "AC-I65-POS",
       "negative_test_id": "AC-I65-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_x_loop_operations_and_evolution_invariants"
     },
     {
       "invariant_id": "HCADG-I66",
@@ -957,7 +959,8 @@
       "positive_test_id": "AC-I66-POS",
       "negative_test_id": "AC-I66-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_x_loop_operations_and_evolution_invariants"
     },
     {
       "invariant_id": "HCADG-I67",
@@ -968,7 +971,8 @@
       "positive_test_id": "AC-I67-POS",
       "negative_test_id": "AC-I67-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_x_loop_operations_and_evolution_invariants"
     },
     {
       "invariant_id": "HCADG-I68",
@@ -979,7 +983,8 @@
       "positive_test_id": "AC-I68-POS",
       "negative_test_id": "AC-I68-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_x_loop_operations_and_evolution_invariants"
     },
     {
       "invariant_id": "HCADG-I69",
@@ -990,7 +995,8 @@
       "positive_test_id": "AC-I69-POS",
       "negative_test_id": "AC-I69-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_x_loop_operations_and_evolution_invariants"
     },
     {
       "invariant_id": "HCADG-I70",
@@ -1001,7 +1007,8 @@
       "positive_test_id": "AC-I70-POS",
       "negative_test_id": "AC-I70-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_x_loop_operations_and_evolution_invariants"
     }
   ]
 }
