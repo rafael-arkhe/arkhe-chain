@@ -227,14 +227,12 @@ type CohortLockMap = Arc<Mutex<HashMap<Digest32, Weak<tokio::sync::Mutex<()>>>>>
 
 /// Guard RAII que mantém a referência forte do mutex por coorte e remove a chave
 /// do mapa em `O(1)` no `Drop` assim que o último portador libera o lock.
-#[cfg_attr(not(test), allow(dead_code))]
 struct CohortLockEntry {
     cohort_digest: Digest32,
     locks: CohortLockMap,
     mutex: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl CohortLockEntry {
     fn acquire(locks: &CohortLockMap, cohort_digest: Digest32) -> Self {
         let mutex = {
@@ -288,7 +286,7 @@ struct SchedulerInner {
     retry_delay: Duration,
     max_concurrent_cohorts: usize,
     state: Mutex<SchedulerState>,
-    cohort_locks: Arc<Mutex<HashMap<Digest32, Arc<tokio::sync::Mutex<()>>>>>,
+    cohort_locks: CohortLockMap,
     wake_notify: Notify,
     idle_notify: Notify,
     reconcile_executions: Arc<AtomicU64>,
@@ -306,7 +304,7 @@ impl CoalescedCohortScheduler {
         debounce_window: Duration,
         retry_delay: Duration,
         max_concurrent_cohorts: usize,
-        cohort_locks: Arc<Mutex<HashMap<Digest32, Arc<tokio::sync::Mutex<()>>>>>,
+        cohort_locks: CohortLockMap,
         reconcile_executions: Arc<AtomicU64>,
         reconcile_fn: ReconcileFn,
     ) -> Self {
@@ -359,17 +357,8 @@ impl CoalescedCohortScheduler {
         state.dirty.remove(&cohort_digest);
     }
 
-    fn cohort_lock(&self, cohort_digest: Digest32) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self
-            .inner
-            .cohort_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            locks
-                .entry(cohort_digest)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
+    fn cohort_lock(&self, cohort_digest: Digest32) -> CohortLockEntry {
+        CohortLockEntry::acquire(&self.inner.cohort_locks, cohort_digest)
     }
 
     fn record_execution(&self) {
@@ -663,8 +652,7 @@ impl CalibrationProjectionService {
             ));
         }
 
-        let cohort_locks: Arc<Mutex<HashMap<Digest32, Arc<tokio::sync::Mutex<()>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let cohort_locks: CohortLockMap = Arc::new(Mutex::new(HashMap::new()));
         let reconcile_executions = Arc::new(AtomicU64::new(0));
         let worker_store = Arc::clone(&store);
         let worker_min_samples = config.minimum_samples;
@@ -676,13 +664,7 @@ impl CalibrationProjectionService {
             let locks = Arc::clone(&worker_locks);
             let executions = Arc::clone(&worker_executions);
             Box::pin(async move {
-                let lock = {
-                    let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
-                    Arc::clone(
-                        map.entry(cohort_digest)
-                            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-                    )
-                };
+                let lock = CohortLockEntry::acquire(&locks, cohort_digest);
                 let _guard = lock.lock().await;
                 executions.fetch_add(1, Ordering::Relaxed);
                 reconcile_cohort_store(&store, worker_min_samples, cohort_digest).await?;
@@ -1892,10 +1874,12 @@ mod tests {
         let worker_locks = Arc::clone(&cohort_locks);
         let worker_reconciled = Arc::clone(&reconciled);
 
-        let scheduler = make_test_scheduler(
+        let scheduler = CoalescedCohortScheduler::new(
             Duration::from_millis(5),
             Duration::from_millis(20),
             8,
+            Arc::clone(&cohort_locks),
+            Arc::new(AtomicU64::new(0)),
             Arc::new(move |cohort| {
                 let locks = Arc::clone(&worker_locks);
                 let reconciled = Arc::clone(&worker_reconciled);
@@ -1922,6 +1906,32 @@ mod tests {
             cohort_locks.lock().unwrap().len(),
             0,
             "todos os locks ociosos devem ser podados em O(1) após a reconciliação"
+        );
+
+        // Verifica também o caminho direto `scheduler.cohort_lock` sob contenção concorrente:
+        // a entrada permanece no mapa enquanto houver portadores ativos e é removida no último Drop.
+        let shared_cohort = cohort_digest_for_id("prune-cohort-contended").unwrap();
+        let first = scheduler.cohort_lock(shared_cohort);
+        let second = scheduler.cohort_lock(shared_cohort);
+        assert_eq!(cohort_locks.lock().unwrap().len(), 1);
+        {
+            let _guard = first.lock().await;
+            assert_eq!(cohort_locks.lock().unwrap().len(), 1);
+        }
+        drop(first);
+        assert_eq!(
+            cohort_locks.lock().unwrap().len(),
+            1,
+            "lock ainda possui um portador ativo e não pode ser podado prematuramente"
+        );
+        {
+            let _guard = second.lock().await;
+        }
+        drop(second);
+        assert_eq!(
+            cohort_locks.lock().unwrap().len(),
+            0,
+            "lock deve ser removido imediatamente após o último portador soltar"
         );
 
         scheduler.shutdown().await.unwrap();
