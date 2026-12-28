@@ -93,6 +93,26 @@ function isPlainObject(value) {
 }
 
 /**
+ * Valida fail-closed que o valor é uma string UTF-16 bem-formada (sem surrogates isolados),
+ * impedindo substituição silenciosa por U+FFFD no pipeline `UTF-8 -> NFC -> JCS`.
+ *
+ * @param {unknown} value
+ * @param {string} [context]
+ * @returns {string}
+ */
+export function assertWellFormedUtf8String(value, context = 'canonicalização JCS') {
+  if (typeof value !== 'string') {
+    throw new TypeError(`FAIL_CLOSED: valor não textual rejeitado em ${context}.`);
+  }
+  if (!value.isWellFormed()) {
+    throw new TypeError(
+      `FAIL_CLOSED: string com surrogate UTF-16 isolado (UTF-8 inválido) rejeitada em ${context}.`,
+    );
+  }
+  return value;
+}
+
+/**
  * Valida fail-closed que um objeto plano contém apenas chaves pertencentes ao conjunto
  * fechado `allowedKeys` e não apresenta colisões de chaves após normalização Unicode NFC.
  *
