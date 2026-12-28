@@ -488,3 +488,103 @@ fn pol_g1_concentration_card_fails_closed_on_missing_dimension() {
         })
     );
 }
+
+#[test]
+fn pol_g1_concentration_card_rejects_zero_hhi_or_top_actor_share_bps() {
+    use arkhe_governance::political_economy::{
+        ConcentrationSnapshot, DimensionConcentration, PoliticalEconomyError, PowerDimension,
+        SignedConcentrationCard,
+    };
+    use ed25519_dalek::SigningKey;
+
+    let signing_key = SigningKey::from_bytes(&[77u8; 32]);
+
+    let base_snapshot = ConcentrationSnapshot {
+        snapshot_id: "pol-g1-2026-q4-zero-bps".to_string(),
+        region: "BR".to_string(),
+        sector: "CNAE-6201".to_string(),
+        observed_at_utc: "2026-12-27T12:00:00Z".to_string(),
+        dimensions: vec![
+            DimensionConcentration::from_shares(PowerDimension::Market, &[5_000, 3_000, 2_000])
+                .expect("dimensão Market válida"),
+            DimensionConcentration::from_shares(PowerDimension::Compute, &[7_000, 3_000])
+                .expect("dimensão Compute válida"),
+            DimensionConcentration::from_shares(PowerDimension::Data, &[4_000, 4_000, 2_000])
+                .expect("dimensão Data válida"),
+            DimensionConcentration::from_shares(
+                PowerDimension::BargainingPower,
+                &[6_000, 2_500, 1_500],
+            )
+            .expect("dimensão BargainingPower válida"),
+        ],
+    };
+
+    // 1. Construção direta com hhi_bps == 0 deve falhar fechado em validate() e issue().
+    let mut zero_hhi = base_snapshot.clone();
+    zero_hhi.dimensions[0] = DimensionConcentration {
+        dimension: PowerDimension::Market,
+        hhi_bps: 0,
+        top_actor_share_bps: 5_000,
+        participant_count: 3,
+    };
+    let expected_zero_hhi = PoliticalEconomyError::OutOfRangeBps {
+        field: "market.hhi_bps".to_string(),
+        value: 0,
+    };
+    assert_eq!(zero_hhi.validate(), Err(expected_zero_hhi.clone()));
+    assert_eq!(
+        SignedConcentrationCard::issue(&zero_hhi, "gov-key-v1", &signing_key),
+        Err(expected_zero_hhi)
+    );
+
+    // 2. Construção direta com top_actor_share_bps == 0 deve falhar fechado em validate() e issue().
+    let mut zero_top_share = base_snapshot.clone();
+    zero_top_share.dimensions[1] = DimensionConcentration {
+        dimension: PowerDimension::Compute,
+        hhi_bps: 5_800,
+        top_actor_share_bps: 0,
+        participant_count: 2,
+    };
+    let expected_zero_top = PoliticalEconomyError::OutOfRangeBps {
+        field: "compute.top_actor_share_bps".to_string(),
+        value: 0,
+    };
+    assert_eq!(zero_top_share.validate(), Err(expected_zero_top.clone()));
+    assert_eq!(
+        SignedConcentrationCard::issue(&zero_top_share, "gov-key-v1", &signing_key),
+        Err(expected_zero_top)
+    );
+
+    // 3. Desserialização JSON de DimensionConcentration com hhi_bps == 0 ou top_actor_share_bps == 0.
+    let zero_hhi_dim: DimensionConcentration = serde_json::from_str(
+        r#"{"dimension":"data","hhi_bps":0,"top_actor_share_bps":4000,"participant_count":3}"#,
+    )
+    .expect("JSON de DimensionConcentration com hhi_bps=0 deve desserializar");
+    let mut deser_zero_hhi = base_snapshot.clone();
+    deser_zero_hhi.dimensions[2] = zero_hhi_dim;
+    let expected_deser_hhi = PoliticalEconomyError::OutOfRangeBps {
+        field: "data.hhi_bps".to_string(),
+        value: 0,
+    };
+    assert_eq!(deser_zero_hhi.validate(), Err(expected_deser_hhi.clone()));
+    assert_eq!(
+        SignedConcentrationCard::issue(&deser_zero_hhi, "gov-key-v1", &signing_key),
+        Err(expected_deser_hhi)
+    );
+
+    let zero_top_dim: DimensionConcentration = serde_json::from_str(
+        r#"{"dimension":"bargaining_power","hhi_bps":4450,"top_actor_share_bps":0,"participant_count":3}"#,
+    )
+    .expect("JSON de DimensionConcentration com top_actor_share_bps=0 deve desserializar");
+    let mut deser_zero_top = base_snapshot;
+    deser_zero_top.dimensions[3] = zero_top_dim;
+    let expected_deser_top = PoliticalEconomyError::OutOfRangeBps {
+        field: "bargaining_power.top_actor_share_bps".to_string(),
+        value: 0,
+    };
+    assert_eq!(deser_zero_top.validate(), Err(expected_deser_top.clone()));
+    assert_eq!(
+        SignedConcentrationCard::issue(&deser_zero_top, "gov-key-v1", &signing_key),
+        Err(expected_deser_top)
+    );
+}
