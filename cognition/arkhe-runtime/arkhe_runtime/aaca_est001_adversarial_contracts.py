@@ -579,6 +579,8 @@ def build_ev14_adversarial_receipt(
 
     ordered = tuple(sorted(results, key=lambda item: item.adv_id.value))
     seen_ids: set[AdvTestId] = set()
+    seen_hashes: dict[str, AdvTestId] = {}
+    has_duplicate_evidence_hash = False
     for item in ordered:
         if not isinstance(item, AdvProbeResult):
             raise Ev14ContractError(
@@ -603,6 +605,11 @@ def build_ev14_adversarial_receipt(
                 f"seed divergente em {item.adv_id.value}: esperado {seed!r}, obtido {item.seed!r}.",
                 reason_code=EV14_SEED_MISMATCH_PREFIX,
             )
+        first_adv = seen_hashes.get(item.evidence_hash)
+        if first_adv is None:
+            seen_hashes[item.evidence_hash] = item.adv_id
+        elif first_adv != item.adv_id:
+            has_duplicate_evidence_hash = True
         seen_ids.add(item.adv_id)
 
     passed_count = sum(1 for item in ordered if item.verdict == AdvVerdict.PASS)
@@ -613,6 +620,7 @@ def build_ev14_adversarial_receipt(
     all_required_present = seen_ids == set(REQUIRED_ADV_TEST_IDS)
     established_eligible = (
         all_required_present
+        and not has_duplicate_evidence_hash
         and passed_count == len(REQUIRED_ADV_TEST_IDS)
         and failed_count == 0
         and indeterminate_count == 0
@@ -696,6 +704,7 @@ def verify_ev14_adversarial_receipt(
     seen_ids: list[AdvTestId] = []
     seen_set: set[AdvTestId] = set()
     seen_hashes: dict[str, AdvTestId] = {}
+    has_duplicate_evidence_hash = False
     receipt_seed_valid = not isinstance(receipt.seed, bool) and isinstance(receipt.seed, int)
     for item in receipt.results:
         if item.adv_id in seen_set:
@@ -718,11 +727,12 @@ def verify_ev14_adversarial_receipt(
             reasons.append(f"ev14_invalid_probe_evidence_hash:{item.adv_id.value}")
         elif item.evidence_hash == NULL_SHA256_HEX:
             reasons.append(f"ev14_null_probe_evidence_hash:{item.adv_id.value}")
-        elif require_all_pass:
+        else:
             first_adv = seen_hashes.get(item.evidence_hash)
             if first_adv is None:
                 seen_hashes[item.evidence_hash] = item.adv_id
             elif first_adv != item.adv_id:
+                has_duplicate_evidence_hash = True
                 reasons.append(f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{item.adv_id.value}")
         seen_set.add(item.adv_id)
         seen_ids.append(item.adv_id)
@@ -756,6 +766,7 @@ def verify_ev14_adversarial_receipt(
     expected_eligible = (
         not missing
         and not non_passing
+        and not has_duplicate_evidence_hash
         and passed == len(REQUIRED_ADV_TEST_IDS)
         and failed == 0
         and indeterminate == 0
