@@ -616,10 +616,6 @@ def test_soc_indicator_removal_falco_and_alert_present() -> None:
     )
     expected_paths = {
         "/var/log/arkhe",
-        "*.wal",
-        "*-wal",
-        "*.sqlite-wal",
-        "witness*.db",
         "/var/lib/arkhe/evidence",
         "/var/lib/arkhe/v1",
         "/var/lib/arkhe/h5",
@@ -628,6 +624,23 @@ def test_soc_indicator_removal_falco_and_alert_present() -> None:
     assert expected_paths.issubset(declared_paths), (
         f"Caminhos ausentes em `arkhe_audit_evidence_paths`: {expected_paths - declared_paths}"
     )
+    assert not any("*" in str(item) for item in declared_paths), (
+        f"`arkhe_audit_evidence_paths` não deve conter globs `*` inválidos para `pmatch`: {declared_paths}"
+    )
+
+    macros_by_name = {
+        e["macro"]: str(e.get("condition") or "")
+        for e in falco_entries
+        if isinstance(e, dict) and "macro" in e
+    }
+    assert "arkhe_audit_evidence_path_target" in macros_by_name, (
+        "Macro obrigatória `arkhe_audit_evidence_path_target` ausente em arkhe-runtime-rules.yaml."
+    )
+    path_macro = macros_by_name["arkhe_audit_evidence_path_target"]
+    for req_field in ("fs.path.name", "fs.path.source", "fs.path.target"):
+        assert req_field in path_macro, (
+            f"Campo `{req_field}` ausente na macro `arkhe_audit_evidence_path_target`."
+        )
 
     falco_rule_name = "Arkhe Audit Log or Evidence Tampering"
     assert falco_rule_name in rules_by_name, (
@@ -636,6 +649,17 @@ def test_soc_indicator_removal_falco_and_alert_present() -> None:
     falco_rule = rules_by_name[falco_rule_name]
     assert str(falco_rule.get("priority", "")).upper() == "CRITICAL"
     assert falco_rule.get("enabled") is not False
+    falco_output = str(falco_rule.get("output") or "")
+    for required_output_field in (
+        "file=%fd.name",
+        "path=%fs.path.name",
+        "src=%fs.path.source",
+        "dst=%fs.path.target",
+        "syscall=%evt.type",
+    ):
+        assert required_output_field in falco_output, (
+            f"Campo `{required_output_field}` ausente no `output` da regra Falco `{falco_rule_name}`."
+        )
     falco_tags = set(falco_rule.get("tags") or [])
     for required_tag in (
         "soc",
@@ -765,6 +789,90 @@ def test_soc_indicator_removal_falco_and_alert_present() -> None:
         assert "PROM_SOC_RUNBOOK_SECTION_MISSING" in codes, (
             f"Remover âncora `{alert_name}` do runbook deveria falhar com "
             f"PROM_SOC_RUNBOOK_SECTION_MISSING, obtido: {findings}"
+        )
+
+
+def test_soc_indicator_removal_rejects_fd_only_condition_and_pmatch_globs() -> None:
+    """Garante falha fail-closed ao remover `fs.path.*` ou reintroduzir globs `*` em `pmatch`."""
+    runbooks = ROOT / "ops/runbooks"
+    falco_rule_name = "Arkhe Audit Log or Evidence Tampering"
+
+    # Negativo 1: substituir condição por fd.name-only (sem fs.path.name/source/target)
+    with tempfile.TemporaryDirectory() as tmp:
+        ops_tmp = Path(tmp) / "ops"
+        prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+        runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+        mut_falco_path = prom_copy / "falco/arkhe-runtime-rules.yaml"
+        mut_entries = yaml.safe_load(mut_falco_path.read_text(encoding="utf-8"))
+        for entry in mut_entries:
+            if isinstance(entry, dict) and entry.get("macro") == "arkhe_audit_evidence_path_target":
+                entry["condition"] = "fd.name pmatch (arkhe_audit_evidence_paths)"
+            if isinstance(entry, dict) and entry.get("rule") == falco_rule_name:
+                entry["condition"] = (
+                    "arkhe_container and fd.name pmatch (arkhe_audit_evidence_paths) and "
+                    "evt.type in (unlink, unlinkat, rename, renameat, renameat2, truncate, ftruncate)"
+                )
+        mut_falco_path.write_text(yaml.safe_dump(mut_entries), encoding="utf-8")
+
+        findings = soc.audit_falco_and_prometheus_soc(
+            prom_copy,
+            base=Path(tmp),
+            runbooks_dir=runbooks_copy,
+        )
+        codes = {f.code for f in findings}
+        assert soc.FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING in codes, (
+            "Condição fd.name-only sem `fs.path.*` deveria falhar com "
+            f"{soc.FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING}, obtido: {findings}"
+        )
+
+    # Negativo 2: remover apenas `fs.path.target` da macro de caminho deve falhar fail-closed
+    with tempfile.TemporaryDirectory() as tmp:
+        ops_tmp = Path(tmp) / "ops"
+        prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+        runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+        mut_falco_path = prom_copy / "falco/arkhe-runtime-rules.yaml"
+        mut_entries = yaml.safe_load(mut_falco_path.read_text(encoding="utf-8"))
+        for entry in mut_entries:
+            if isinstance(entry, dict) and entry.get("macro") == "arkhe_audit_evidence_path_target":
+                entry["condition"] = str(entry.get("condition") or "").replace(
+                    "fs.path.target", "fs.path.source"
+                )
+        mut_falco_path.write_text(yaml.safe_dump(mut_entries), encoding="utf-8")
+
+        findings = soc.audit_falco_and_prometheus_soc(
+            prom_copy,
+            base=Path(tmp),
+            runbooks_dir=runbooks_copy,
+        )
+        codes = {f.code for f in findings}
+        assert soc.FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING in codes, (
+            "Remover `fs.path.target` da macro de caminho deveria falhar com "
+            f"{soc.FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING}, obtido: {findings}"
+        )
+
+    # Negativo 3: reintroduzir glob `*` em lista usada por `pmatch` deve falhar fail-closed
+    with tempfile.TemporaryDirectory() as tmp:
+        ops_tmp = Path(tmp) / "ops"
+        prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+        runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+        mut_falco_path = prom_copy / "falco/arkhe-runtime-rules.yaml"
+        mut_entries = yaml.safe_load(mut_falco_path.read_text(encoding="utf-8"))
+        for entry in mut_entries:
+            if isinstance(entry, dict) and entry.get("list") == "arkhe_audit_evidence_paths":
+                items = list(entry.get("items") or [])
+                items.append("*.wal")
+                entry["items"] = items
+        mut_falco_path.write_text(yaml.safe_dump(mut_entries), encoding="utf-8")
+
+        findings = soc.audit_falco_and_prometheus_soc(
+            prom_copy,
+            base=Path(tmp),
+            runbooks_dir=runbooks_copy,
+        )
+        codes = {f.code for f in findings}
+        assert soc.FALCO_PMATCH_GLOB_INVALID in codes, (
+            "Reintroduzir glob `*` em `arkhe_audit_evidence_paths` deveria falhar com "
+            f"{soc.FALCO_PMATCH_GLOB_INVALID}, obtido: {findings}"
         )
 
 
@@ -1018,6 +1126,9 @@ class CloudSecuritySocTests(unittest.TestCase):
 
     def test_soc_indicator_removal_falco_and_alert_present(self) -> None:
         test_soc_indicator_removal_falco_and_alert_present()
+
+    def test_soc_indicator_removal_rejects_fd_only_condition_and_pmatch_globs(self) -> None:
+        test_soc_indicator_removal_rejects_fd_only_condition_and_pmatch_globs()
 
     def test_soc_discovery_falco_and_alert_present(self) -> None:
         test_soc_discovery_falco_and_alert_present()

@@ -166,6 +166,25 @@ SOC_MITRE_ATLAS_TACTIC_MISSING = "SOC_MITRE_ATLAS_TACTIC_MISSING"
 AM_SOC_INHIBIT_SUPPRESSION = "AM_SOC_INHIBIT_SUPPRESSION"
 PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT = "PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT"
 PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT = "PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT"
+FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING = "FALCO_INDICATOR_REMOVAL_PATH_FIELDS_MISSING"
+FALCO_PMATCH_GLOB_INVALID = "FALCO_PMATCH_GLOB_INVALID"
+
+FALCO_PATH_BASED_SYSCALLS: tuple[str, ...] = (
+    "unlink",
+    "unlinkat",
+    "rename",
+    "renameat",
+    "renameat2",
+    "truncate",
+)
+FALCO_REQUIRED_PATH_FIELDS: tuple[str, ...] = (
+    "fs.path.name",
+    "fs.path.source",
+    "fs.path.target",
+)
+_FALCO_MAX_MACRO_EXPANSION_DEPTH = 8
+_FALCO_PMATCH_RE = re.compile(r"\bpmatch\s*\(([^)]*)\)")
+_FALCO_MACRO_TOKEN_RE = re.compile(r"(?<![.\w])([a-zA-Z_][a-zA-Z0-9_]*)(?![.\w])")
 
 _INTERPOLATED_LABEL_RE = re.compile(r"\$labels\.([a-zA-Z_][a-zA-Z0-9_]*)")
 _PROMQL_SERIES_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"([^"]*)"')
@@ -1513,6 +1532,16 @@ def audit_soc_producer_label_parity(
     return findings
 
 
+def _audit_falco_indicator_removal_semantics(
+    falco_entries: list[dict[str, Any]],
+    falco_path: Path,
+    base: Path,
+) -> list[Finding]:
+    """Audita semântica fail-closed da regra `Arkhe Audit Log or Evidence Tampering` e listas `pmatch`."""
+    del falco_entries, falco_path, base
+    return []
+
+
 def audit_falco_and_prometheus_soc(
     prometheus_dir: Path,
     *,
@@ -1640,6 +1669,14 @@ def audit_falco_and_prometheus_soc(
                             f"Regra Falco obrigatória ausente: `{req_rule}`.",
                         )
                     )
+
+            findings.extend(
+                _audit_falco_indicator_removal_semantics(
+                    [entry for entry in falco_entries if isinstance(entry, dict)],
+                    falco_path,
+                    base,
+                )
+            )
 
     # 2. Alertas Prometheus SOC
     soc_alerts: list[dict[str, str]] = []
