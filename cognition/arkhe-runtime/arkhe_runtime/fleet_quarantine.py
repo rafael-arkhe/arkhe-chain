@@ -1562,7 +1562,6 @@ class HumanEscalationWindowTracker:
                     scope_heap = self._pending_heap_by_scope.get(existing.scope)
                     if scope_heap is not None:
                         self._compact_heap_if_needed_locked(scope_pending, scope_heap)
-
             if resolved.suspected_rubber_stamp:
                 self._window_rubber_stamp_counts[resolution_window_id] = (
                     self._window_rubber_stamp_counts.get(resolution_window_id, 0) + 1
@@ -1756,6 +1755,95 @@ def coerce_human_escalation_tracker(
         f"HumanEscalationWindowTracker, recebido {type(budget_or_tracker).__name__}.",
         reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
     )
+
+
+def _format_escalation_telemetry_summary(decision: Any) -> str:
+    """Formata resumo determinístico de telemetria HITL em `O(1)` para mensagens em `HOLD`."""
+    return (
+        f"window={getattr(decision, 'window_escalation_count', '?')}/"
+        f"{getattr(decision, 'max_escalations_per_window', '?')}, "
+        f"pending={getattr(decision, 'pending_review_count', '?')}/"
+        f"{getattr(decision, 'max_pending_reviews', '?')}, "
+        f"oldest_age_ms={getattr(decision, 'oldest_pending_age_ms', '?')}/"
+        f"{getattr(decision, 'review_sla_ms', '?')}, "
+        f"suspected_rubber_stamp_count={getattr(decision, 'suspected_rubber_stamp_count', None)}, "
+        f"reviewer_high_load_count={getattr(decision, 'reviewer_high_load_count', None)}"
+    )
+
+
+def assert_high_autonomy_escalation_decision_clean(
+    decision: Any,
+    *,
+    operation_label: str = "operação de alta autonomia",
+) -> None:
+    """Valida em `O(1)` tempo/espaço que uma decisão HITL de alta autonomia está limpa (`INV-ARKHE-02`).
+
+    Contrato fail-closed único para consumidores de alta autonomia (`ASI-2+` / `C2 >= 2`),
+    incluindo `OperationalGovernanceController._enforce_human_escalation_budget()`,
+    `OperationalGovernanceController.issue_authority_token()` e `AuthorityToken.sign()`:
+    - rejeita decisão ausente ou com `allowed` não-booleano (`HUMAN_ESCALATION_INVALID_BUDGET_CODE`);
+    - rejeita `allowed is False` preservando `decision.reason_code`;
+    - rejeita `suspected_rubber_stamp_count` ou `reviewer_high_load_count` não-inteiro estrito
+      (como `bool`, `float`, `None`) ou negativo (`HUMAN_ESCALATION_INVALID_BUDGET_CODE`);
+    - rejeita `suspected_rubber_stamp_count > 0` (`HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE`);
+    - rejeita `reviewer_high_load_count > 0` (`HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE`).
+    """
+    decision_obj = decision if isinstance(decision, HumanEscalationDecision) else None
+    if decision is None:
+        raise HumanEscalationBudgetError(
+            f"FAIL_CLOSED: {operation_label} bloqueada em HOLD por decisão HITL ausente.",
+            reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            decision=None,
+        )
+    telemetry_summary = _format_escalation_telemetry_summary(decision)
+    allowed = getattr(decision, "allowed", None)
+    if not isinstance(allowed, bool):
+        raise HumanEscalationBudgetError(
+            f"FAIL_CLOSED: {operation_label} bloqueada em HOLD por telemetria HITL inválida "
+            f"(allowed={allowed!r}; {telemetry_summary}).",
+            reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            decision=decision_obj,
+        )
+    if not allowed:
+        raw_reason = getattr(decision, "reason_code", None)
+        resolved_reason = (
+            raw_reason.strip()
+            if isinstance(raw_reason, str) and raw_reason.strip()
+            else HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE
+        )
+        raise HumanEscalationBudgetError(
+            f"{operation_label} bloqueada em HOLD ({telemetry_summary}).",
+            reason_code=resolved_reason,
+            decision=decision_obj,
+        )
+    rubber_stamp_count = getattr(decision, "suspected_rubber_stamp_count", None)
+    high_load_count = getattr(decision, "reviewer_high_load_count", None)
+    if (
+        not _is_strict_int(rubber_stamp_count)
+        or rubber_stamp_count < 0
+        or not _is_strict_int(high_load_count)
+        or high_load_count < 0
+    ):
+        raise HumanEscalationBudgetError(
+            f"{operation_label} bloqueada em HOLD por telemetria HITL inválida "
+            f"({telemetry_summary}).",
+            reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            decision=decision_obj,
+        )
+    if rubber_stamp_count > 0:
+        raise HumanEscalationBudgetError(
+            f"{operation_label} bloqueada em HOLD por rubber-stamping acumulado na janela "
+            f"({telemetry_summary}).",
+            reason_code=HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
+            decision=decision_obj,
+        )
+    if high_load_count > 0:
+        raise HumanEscalationBudgetError(
+            f"{operation_label} bloqueada em HOLD por sobrecarga acumulada de revisor "
+            f"({telemetry_summary}).",
+            reason_code=HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
+            decision=decision_obj,
+        )
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -3094,6 +3182,7 @@ __all__ = [
     "ShadowPromotionRequest",
     "VirtaxKvmExecutionEnvelope",
     "WalFleetEffectLedger",
+    "assert_high_autonomy_escalation_decision_clean",
     "coerce_human_escalation_tracker",
     "validate_eval_deployment_divergence",
     "validate_inner_probe_telemetry",
