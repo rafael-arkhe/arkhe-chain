@@ -1716,8 +1716,98 @@ class OrganicSeoGateVerdict:
 
 def evaluate_organic_funnel_seo_gate(spec: OrganicFunnelSeoSpec) -> OrganicSeoGateVerdict:
     """Avalia de forma fail-closed se uma rota do funil orgânico cumpre SSR, SEO e indexação."""
-    raise NotImplementedError(
-        "Implementação de evaluate_organic_funnel_seo_gate pendente no commit de implementação."
+    if not isinstance(spec, OrganicFunnelSeoSpec):
+        raise GrowthCroGateError(
+            f"spec inválido: esperado OrganicFunnelSeoSpec, recebido {type(spec).__name__}.",
+            reason="invalid_organic_seo_spec",
+            invariant="SEO-G1",
+        )
+
+    if not spec.route:
+        return OrganicSeoGateVerdict(
+            passed=False,
+            status=OrganicSeoGateStatus.REJECTED_INVALID_SPEC,
+            route="",
+            reason="rota obrigatória ausente ou vazia na especificação do funil orgânico",
+            violated_invariants=("SEO-G1",),
+        )
+
+    failures: list[tuple[OrganicSeoGateStatus, str, str]] = []
+    if not spec.ssr_html_present:
+        failures.append(
+            (
+                OrganicSeoGateStatus.REJECTED_PURE_CSR_WITHOUT_SSR,
+                "SEO-SSR",
+                "CSR puro sem HTML pré-renderizado (SSR ausente)",
+            )
+        )
+    if spec.accidental_noindex:
+        failures.append(
+            (
+                OrganicSeoGateStatus.REJECTED_ACCIDENTAL_NOINDEX,
+                "SEO-INDEX",
+                "diretiva noindex acidental bloqueando indexação orgânica",
+            )
+        )
+    if spec.broken_link_count > 0:
+        failures.append(
+            (
+                OrganicSeoGateStatus.REJECTED_BROKEN_LINKS,
+                "SEO-LINKS",
+                f"{spec.broken_link_count} link(s) quebrado(s) detectado(s) na rota '{spec.route}'",
+            )
+        )
+    if not spec.has_og_and_x_cards:
+        failures.append(
+            (
+                OrganicSeoGateStatus.REJECTED_MISSING_SOCIAL_META,
+                "SEO-SOCIAL",
+                "metadados Open Graph e X Cards obrigatórios ausentes",
+            )
+        )
+    if not spec.has_json_ld:
+        failures.append(
+            (
+                OrganicSeoGateStatus.REJECTED_MISSING_JSON_LD,
+                "SEO-JSONLD",
+                "dados estruturados JSON-LD ausentes",
+            )
+        )
+    if not spec.gsc_sitemap_submitted or not spec.bing_sitemap_submitted:
+        missing_engines: list[str] = []
+        if not spec.gsc_sitemap_submitted:
+            missing_engines.append("Google Search Console")
+        if not spec.bing_sitemap_submitted:
+            missing_engines.append("Bing Webmaster Tools")
+        failures.append(
+            (
+                OrganicSeoGateStatus.REJECTED_SITEMAP_NOT_SUBMITTED,
+                "SEO-SITEMAP",
+                f"sitemap.xml não submetido em: {', '.join(missing_engines)}",
+            )
+        )
+
+    if failures:
+        primary_status = failures[0][0]
+        violated = tuple(item[1] for item in failures)
+        reason = "; ".join(item[2] for item in failures)
+        return OrganicSeoGateVerdict(
+            passed=False,
+            status=primary_status,
+            route=spec.route,
+            reason=reason,
+            violated_invariants=violated,
+        )
+
+    return OrganicSeoGateVerdict(
+        passed=True,
+        status=OrganicSeoGateStatus.APPROVED_ORGANIC_SEO_GATE,
+        route=spec.route,
+        reason=(
+            "funil orgânico aprovado em SSR, Open Graph/X Cards, JSON-LD, "
+            "integridade de links e sitemaps GSC/Bing"
+        ),
+        violated_invariants=(),
     )
 
 

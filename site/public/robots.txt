@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://arkhe.chain/sitemap.xml
+Sitemap: https://rafael-arkhe.github.io/arkhe-chain/sitemap.xml
