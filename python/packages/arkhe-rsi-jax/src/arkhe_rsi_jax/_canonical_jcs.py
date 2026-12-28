@@ -157,15 +157,26 @@ def _parse_strict_finite_float(token: str) -> float:
     return value
 
 
-def _normalize_strict_utf8_value(value: Any) -> Any:
-    """Valida UTF-8 estrito (rejeita surrogates isolados) e normaliza strings decodificadas em NFC."""
+def _validate_strict_utf8_tree(value: Any) -> None:
+    """Valida UTF-8 estrito em O(N) tempo / O(D) espaço preservando strings NFD brutas."""
     if isinstance(value, str):
-        return _jcs_normalize_utf8_nfc(value)
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise CanonicalJcsError(
+                f"String inválida em UTF-8 proibida em JCS (RFC 8785): {value!r}",
+                reason="invalid_jcs_utf8_string",
+            ) from exc
+        return
     if isinstance(value, list):
-        return [_normalize_strict_utf8_value(item) for item in value]
+        for item in value:
+            _validate_strict_utf8_tree(item)
+        return
     if isinstance(value, dict):
-        return {key: _normalize_strict_utf8_value(item) for key, item in value.items()}
-    return value
+        for key, item in value.items():
+            if isinstance(key, str):
+                _validate_strict_utf8_tree(key)
+            _validate_strict_utf8_tree(item)
 
 
 def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -186,21 +197,21 @@ def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
                 reason="jcs_nfc_key_collision",
             )
         seen_nfc[normalized_key] = key
-        result[normalized_key] = value
+        result[key] = value
     return result
 
 
 def strict_json_loads(raw: str | bytes | bytearray) -> Any:
     """Decodifica JSON em modo fail-closed (RFC 8259 / RFC 8785 / ``F0-I03``).
 
-    Contrato normativo (F0.1 / F0.2):
-    - Aceita ``str``, ``bytes`` ou ``bytearray`` sob validação UTF-8 estrita, rejeitando
-      *lone surrogates* literais ou escapados (``\\ud800``..``\\udfff``) com
-      ``CanonicalJcsError(reason="invalid_jcs_utf8_string")``;
+    Contrato normativo:
+    - Aceita ``str``, ``bytes`` ou ``bytearray`` (validando UTF-8 estrito na entrada e nos
+      valores string decodificados contra *lone surrogates* ``\\ud800``..``\\udfff`` com
+      ``CanonicalJcsError(reason="invalid_jcs_utf8_string")``, preservando strings NFD
+      brutas na entrada e delegando normalização NFC a ``canonical_jcs_bytes()``);
     - Rejeita constantes numéricas não finitas (``NaN``, ``Infinity``, ``-Infinity``) e
-      *overflow* IEEE-754 (ex.: ``1e309``, ``-1e309``) com
+      literais com *overflow* IEEE-754 (``1e309``, ``-1e309``) via ``parse_float`` com
       ``CanonicalJcsError(reason="invalid_jcs_non_finite_number")``;
-    - Normaliza todas as chaves e valores string decodificados em Unicode NFC;
     - Rejeita chaves duplicadas literais com
       ``CanonicalJcsError(reason="json_duplicate_key")``;
     - Rejeita colisões de chaves após normalização Unicode NFC com
@@ -233,7 +244,8 @@ def strict_json_loads(raw: str | bytes | bytearray) -> Any:
         parse_constant=_reject_json_constant,
         parse_float=_parse_strict_finite_float,
     )
-    return _normalize_strict_utf8_value(parsed)
+    _validate_strict_utf8_tree(parsed)
+    return parsed
 
 
 __all__ = [

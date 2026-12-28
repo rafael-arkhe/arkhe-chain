@@ -25,6 +25,7 @@ import {
   detectDependencyCycles,
   evaluateTemporaryCleanup,
   filterUsfLabs,
+  filterUsfNegVectors,
   filterXcfFindings,
   hasActiveUsfListFilters,
   reconcileQuarantineRecord,
@@ -103,6 +104,7 @@ import {
   Notice,
   PageTitle,
   QueryPanelState,
+  SearchFilterField,
 } from '@/components/ui';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
@@ -345,18 +347,10 @@ function UsfUnifiedStudioContent() {
     () => fsTests.filter(t => fsCatFilter === 'ALL' || t.category === fsCatFilter),
     [fsTests, fsCatFilter],
   );
-  const filteredNegVectors = useMemo(() => {
-    const q = negSearch.trim().toLowerCase();
-    return negVectors.filter(v => {
-      if (negBucketFilter !== 'ALL' && v.bucket !== negBucketFilter) return false;
-      if (!q) return true;
-      return (
-        v.id.toLowerCase().includes(q) ||
-        v.group.toLowerCase().includes(q) ||
-        v.description.toLowerCase().includes(q)
-      );
-    });
-  }, [negVectors, negBucketFilter, negSearch]);
+  const filteredNegVectors = useMemo(
+    () => filterUsfNegVectors(negVectors, negBucketFilter, negSearch),
+    [negVectors, negBucketFilter, negSearch],
+  );
   const fsPassCount = useMemo(() => fsTests.filter(t => t.verdict === 'PASS').length, [fsTests]);
   const negPassCount = useMemo(
     () => negVectors.filter(v => v.verdict === 'PASS').length,
@@ -635,13 +629,16 @@ function UsfUnifiedStudioContent() {
                   ))}
                 </div>
                 <div className="usf-filters">
-                  <input
-                    type="search"
-                    className="usf-search"
-                    aria-label="Pesquisar laboratórios por ID, nome ou escopo"
+                  <SearchFilterField
+                    id="usf-lab-search"
+                    className="api-tokens-search"
+                    ariaLabel="Pesquisar laboratórios por ID, nome ou escopo"
                     placeholder="Buscar por ID, nome ou escopo…"
+                    clearLabel="Limpar busca de laboratórios"
                     value={labSearch}
-                    onChange={event => setLabSearch(event.target.value)}
+                    onChange={setLabSearch}
+                    searchIconSize={16}
+                    clearIconSize={15}
                   />
                   {labFiltersActive ? (
                     <button
@@ -652,6 +649,9 @@ function UsfUnifiedStudioContent() {
                       Limpar filtros
                     </button>
                   ) : null}
+                  <span className="api-tokens-filter-count" aria-live="polite">
+                    Exibindo {filteredLabs.length} de {USF_LABS.length} laboratórios
+                  </span>
                 </div>
               </div>
 
@@ -1956,13 +1956,16 @@ function UsfUnifiedStudioContent() {
                       ))}
                     </div>
                     <div className="usf-filters">
-                      <input
-                        type="search"
-                        className="usf-search"
-                        aria-label="Pesquisar vetores negativos NEG-001 a NEG-035"
+                      <SearchFilterField
+                        id="usf-neg-search"
+                        className="api-tokens-search"
+                        ariaLabel="Pesquisar vetores negativos NEG-001 a NEG-035"
                         placeholder="Buscar NEG-001..035…"
+                        clearLabel="Limpar busca de vetores NEG"
                         value={negSearch}
-                        onChange={event => setNegSearch(event.target.value)}
+                        onChange={setNegSearch}
+                        searchIconSize={16}
+                        clearIconSize={15}
                       />
                       {negFiltersActive ? (
                         <button
@@ -1973,6 +1976,9 @@ function UsfUnifiedStudioContent() {
                           Limpar filtros
                         </button>
                       ) : null}
+                      <span className="api-tokens-filter-count" aria-live="polite">
+                        Exibindo {filteredNegVectors.length} de {negVectors.length} vetores NEG
+                      </span>
                       <button
                         type="button"
                         className="button"
@@ -2166,13 +2172,16 @@ function UsfUnifiedStudioContent() {
                   ))}
                 </div>
                 <div className="usf-filters">
-                  <input
-                    type="search"
-                    className="usf-search"
-                    aria-label="Pesquisar achados XCF por ID, título ou domínio"
+                  <SearchFilterField
+                    id="usf-xcf-search"
+                    className="api-tokens-search"
+                    ariaLabel="Pesquisar achados XCF por ID, título ou domínio"
                     placeholder="Buscar XCF-001..009…"
+                    clearLabel="Limpar busca de achados XCF"
                     value={xcfSearch}
-                    onChange={event => setXcfSearch(event.target.value)}
+                    onChange={setXcfSearch}
+                    searchIconSize={16}
+                    clearIconSize={15}
                   />
                   {xcfFiltersActive ? (
                     <button
@@ -2183,6 +2192,9 @@ function UsfUnifiedStudioContent() {
                       Limpar filtros
                     </button>
                   ) : null}
+                  <span className="api-tokens-filter-count" aria-live="polite">
+                    Exibindo {filteredXcf.length} de {USF_XCF_FINDINGS.length} achados XCF
+                  </span>
                 </div>
               </div>
 
@@ -2580,7 +2592,7 @@ function UsfUnifiedStudioContent() {
                         style={{ width: `${currentRpcEnvelope.barWidthPct}%` }}
                       />
                     </div>
-                    <pre className="usf-pre">
+                    <pre className="usf-pre" tabIndex={0}>
                       {JSON.stringify(currentRpcEnvelope.payload, null, 2)}
                     </pre>
                   </div>
@@ -2795,7 +2807,7 @@ function UsfUnifiedStudioContent() {
                       <li key={fix}>{fix}</li>
                     ))}
                   </ul>
-                  <pre className="usf-pre">{activeXcf.spec}</pre>
+                  <pre className="usf-pre" tabIndex={0}>{activeXcf.spec}</pre>
                 </div>
                 <div>
                   <h3>Testes Obrigatórios Derivados</h3>
@@ -2934,7 +2946,7 @@ function UsfUnifiedStudioContent() {
             description={`Schema canônico de fronteira para ${graphSelectedLab.id}.`}
           >
             <Notice error={!i5Validation.valid}>{i5Validation.reason}</Notice>
-            <pre className="usf-pre">
+            <pre className="usf-pre" tabIndex={0}>
               {JSON.stringify(
                 {
                   component_id: graphSelectedLab.id,
@@ -2958,7 +2970,7 @@ function UsfUnifiedStudioContent() {
             title="Envelope Normativo IPC/RPC (12.1)"
             description="Envelope de execução aceita sob mediação USF-FND-003."
           >
-            <pre className="usf-pre">
+            <pre className="usf-pre" tabIndex={0}>
               {JSON.stringify(USF_RPC_ENVELOPES.exec.payload, null, 2)}
             </pre>
             <CopyButton
@@ -3324,7 +3336,7 @@ function UsfUnifiedStudioContent() {
                   label="Copiar JSON"
                 />
               </div>
-              <pre className="usf-pre">{JSON.stringify(conformanceReport, null, 2)}</pre>
+              <pre className="usf-pre" tabIndex={0}>{JSON.stringify(conformanceReport, null, 2)}</pre>
             </div>
           </SlideOverDialog>
 
@@ -3355,7 +3367,7 @@ function UsfUnifiedStudioContent() {
           >
             <div className="usf-form-stack">
               <CopyButton value={xcfSummaryJson} label="Copiar resumo JSON" />
-              <pre className="usf-pre">{xcfSummaryJson}</pre>
+              <pre className="usf-pre" tabIndex={0}>{xcfSummaryJson}</pre>
             </div>
           </SlideOverDialog>
 
@@ -3367,7 +3379,7 @@ function UsfUnifiedStudioContent() {
             description="Regra formal: Authority(delegate) ⊆ Authority(delegator) · Profundidade máxima = 1."
           >
             <div className="usf-form-stack">
-              <pre className="usf-pre">
+              <pre className="usf-pre" tabIndex={0}>
                 {JSON.stringify(USF_CANONICAL_DELEGATION_GRANT, null, 2)}
               </pre>
               <CopyButton

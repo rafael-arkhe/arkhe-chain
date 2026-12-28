@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import re
 import sys
 import tempfile
 import unittest
@@ -246,6 +247,93 @@ class CheckPtBrLocaleTests(unittest.TestCase):
                 exit_code = locale_guard.main([str(good_mjs)])
             self.assertEqual(exit_code, 0, stderr.getvalue())
             self.assertIn("OK:", stdout.getvalue())
+
+    def test_apps_readmes_sanitization_and_links_contract(self) -> None:
+        target_readmes = (
+            "apps/preflight/README.md",
+            "apps/chladni-dashboard/README.md",
+            "apps/arkhe-custody/README.md",
+            "apps/arkhe-enterprise/README.md",
+        )
+        forbidden_substrings = (
+            "ai.studio/apps/",
+            "ai.google.dev/static/site-assets/",
+            "Executar e implantar sua aplicação do AI Studio",
+            "C:\\Users\\",
+        )
+        forbidden_pt_pt_word = re.compile(r"\b" + "reg" + "ista" + r"\b", re.IGNORECASE)
+        md_link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+
+        for rel in target_readmes:
+            readme_path = ROOT / rel
+            self.assertTrue(readme_path.is_file(), f"README obrigatório ausente: {rel}")
+            content = readme_path.read_text(encoding="utf-8")
+
+            for marker in forbidden_substrings:
+                self.assertNotIn(
+                    marker,
+                    content,
+                    f"Resíduo proibido '{marker}' encontrado em {rel}",
+                )
+            self.assertIsNone(
+                forbidden_pt_pt_word.search(content),
+                f"Termo pt-PT proibido encontrado em {rel}",
+            )
+            for pattern, suggestion in locale_guard.COMPILED_RULES:
+                self.assertIsNone(
+                    pattern.search(content),
+                    f"Termo pt-PT proibido em {rel} (use '{suggestion}')",
+                )
+            for pattern, suggestion in locale_guard.COMPILED_EPISTEMIC_RULES:
+                self.assertIsNone(
+                    pattern.search(content),
+                    f"Termo antropomórfico proibido em {rel} (use '{suggestion}')",
+                )
+
+            in_code_block = False
+            for lineno, line in enumerate(content.splitlines(), start=1):
+                if line.lstrip().startswith("```"):
+                    in_code_block = not in_code_block
+                    continue
+                if in_code_block:
+                    continue
+                for match in md_link_re.finditer(line):
+                    raw_target = match.group(1).strip()
+                    if not raw_target or raw_target.startswith(
+                        ("http://", "https://", "mailto:", "#")
+                    ):
+                        continue
+                    target_no_fragment = raw_target.split("#", 1)[0]
+                    if not target_no_fragment:
+                        continue
+                    resolved = (readme_path.parent / target_no_fragment).resolve()
+                    self.assertTrue(
+                        resolved.exists(),
+                        f"Link relativo quebrado em {rel}:{lineno} -> {raw_target}",
+                    )
+
+        custody_text = (ROOT / "apps/arkhe-custody/README.md").read_text(encoding="utf-8")
+        for token in ("Cargo.toml", "openapi.json", "cargo test -p arkhe-custody"):
+            self.assertIn(
+                token, custody_text, f"Âncora ausente em arkhe-custody/README.md: {token}"
+            )
+
+        enterprise_text = (ROOT / "apps/arkhe-enterprise/README.md").read_text(encoding="utf-8")
+        for token in (
+            "@arkhe/enterprise",
+            "3004",
+            "dev",
+            "build",
+            "typecheck",
+            "test",
+            "test:a11y",
+            "xss:gate",
+        ):
+            self.assertIn(
+                token,
+                enterprise_text,
+                f"Âncora ausente em arkhe-enterprise/README.md: {token}",
+            )
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ Para m = 1e-6 eV a frequência é ~241 MHz, banda VHF; o 8º harmônico
 (~1,93 GHz) cai na faixa operacional do AntSDR.
 """
 
+import math
 from typing import TypedDict
 
 import numpy as np
@@ -21,6 +22,7 @@ __all__ = [
     "DPDMBasebandSignal",
     "DPDMRealSignal",
     "DPDMReference",
+    "DPDMSignalResult",
     "DPDM_MAX_HARMONIC",
 ]
 
@@ -52,6 +54,13 @@ class DPDMBasebandSignal(TypedDict):
     conversion_efficiency: float
     density_perturb: float
     is_saturated: bool
+
+
+class DPDMSignalResult(DPDMRealSignal):
+    """Contrato tipado do sinal sintético gerado por `DPDMReference.generate_signal`."""
+
+    carrier_frequency_hz: float
+    baseband_freq_hz: float | None
 
 
 class DPDMReference:
@@ -139,33 +148,61 @@ class DPDMReference:
         duration_s: float = 10.0,
         fs: float = 250.0,
         density_perturb: float = 0.1,
-    ) -> DPDMRealSignal:
+        baseband_freq_hz: float | None = None,
+        max_harmonic: int = DPDM_MAX_HARMONIC,
+    ) -> DPDMSignalResult:
         """
         Sintetiza o sinal real de conversão DPDM → oscilação + harmônicos.
 
         Exige condição estrita de Nyquist para todas as componentes reais
-        sintetizadas (`DPDM_MAX_HARMONIC * self.frequency_hz < fs / 2`),
-        rejeitando fail-closed com `ValueError` em caso de violação.
+        sintetizadas (`max_harmonic * f_synth < fs / 2`), rejeitando
+        fail-closed com `ValueError` em caso de violação.
 
         Args:
             duration_s: Duração da janela (s).
             fs: Taxa de amostragem (Hz).
             density_perturb: Inomogeneidade de densidade δn/n aplicada.
+            baseband_freq_hz: Frequência explícita em banda-base/IF (Hz) após
+                downconversion SDR. Quando ``None``, sintetiza na frequência
+                física ``self.frequency_hz`` exigindo ``fs > 2 * frequency_hz * max_harmonic``.
+            max_harmonic: Ordem máxima do harmônico sintetizado (padrão ``DPDM_MAX_HARMONIC``).
+
+        Raises:
+            ValueError: Quando ``fs``, ``duration_s``, ``max_harmonic`` ou a
+                frequência de síntese violam o critério de Nyquist.
 
         Returns:
-            Dicionário (`DPDMRealSignal`) com `time`, `signal`, `frequency`,
-            `conversion_efficiency`, `density_perturb` e `is_saturated`.
+            Dicionário ``DPDMSignalResult`` com ``time``, ``signal``, ``frequency``,
+            ``carrier_frequency_hz``, ``baseband_freq_hz``, ``conversion_efficiency``,
+            ``density_perturb`` e flag ``is_saturated``.
         """
         dur, sample_rate, n, perturb = self._validate_sampling_params(duration_s, fs, density_perturb)
-        self._validate_nyquist_real(DPDM_MAX_HARMONIC * self.frequency_hz, sample_rate)
+        if not isinstance(max_harmonic, int) or isinstance(max_harmonic, bool) or max_harmonic < 1:
+            raise ValueError(
+                f"FAIL_CLOSED: ordem máxima max_harmonic inválida ({max_harmonic!r}): exige inteiro >= 1."
+            )
+
+        if baseband_freq_hz is None:
+            synth_freq_hz = self.frequency_hz
+            self._validate_nyquist_real(max_harmonic * synth_freq_hz, sample_rate)
+            recorded_baseband_hz: float | None = None
+        else:
+            bb_hz = float(baseband_freq_hz)
+            if not math.isfinite(bb_hz) or bb_hz <= 0.0:
+                raise ValueError(
+                    f"FAIL_CLOSED: baseband_freq_hz deve ser finito e positivo (recebido: {baseband_freq_hz!r})."
+                )
+            self._validate_nyquist_real(max_harmonic * bb_hz, sample_rate)
+            synth_freq_hz = bb_hz
+            recorded_baseband_hz = bb_hz
 
         t = np.linspace(0.0, dur, n, endpoint=False)
-        base = np.sin(2 * np.pi * self.frequency_hz * t)
+        base = np.sin(2 * np.pi * synth_freq_hz * t)
         conv_eff = self.conversion_efficiency(perturb)
 
         harmonics = np.zeros(n, dtype=np.float64)
-        for harmonic in range(2, DPDM_MAX_HARMONIC + 1):
-            harmonics += (conv_eff / harmonic) * np.sin(2 * np.pi * self.frequency_hz * harmonic * t)
+        for harmonic in range(2, max_harmonic + 1):
+            harmonics += (conv_eff / harmonic) * np.sin(2 * np.pi * synth_freq_hz * harmonic * t)
 
         signal = base + harmonics
         peak = float(np.max(np.abs(signal)))
@@ -176,6 +213,8 @@ class DPDMReference:
             "time": t,
             "signal": signal,
             "frequency": self.frequency_hz,
+            "carrier_frequency_hz": self.frequency_hz,
+            "baseband_freq_hz": recorded_baseband_hz,
             "conversion_efficiency": conv_eff,
             "density_perturb": perturb,
             "is_saturated": conv_eff < 0.5,
@@ -251,7 +290,9 @@ class DPDMReference:
 if __name__ == "__main__":
     dpdm = DPDMReference(mass_ev=1e-6)
     print(f"Massa: {dpdm.mass_ev} eV -> Frequência: {dpdm.frequency_hz / 1e6:.2f} MHz")
-    sig = dpdm.generate_iq_baseband(center_freq_hz=dpdm.frequency_hz - 25.0, duration_s=1.0, fs=250.0)
-    print(f"Deslocamento IQ: {sig['offset_hz']:.2f} Hz @ fs={sig['sample_rate']:.1f} Hz")
+    sig = dpdm.generate_signal(duration_s=1.0, fs=250.0, baseband_freq_hz=10.0)
+    print(f"Banda-base/IF: {sig['baseband_freq_hz']:.2f} Hz")
+    iq_sig = dpdm.generate_iq_baseband(center_freq_hz=dpdm.frequency_hz - 25.0, duration_s=1.0, fs=250.0)
+    print(f"Deslocamento IQ: {iq_sig['offset_hz']:.2f} Hz @ fs={iq_sig['sample_rate']:.1f} Hz")
     print(f"Eficiência de conversão: {sig['conversion_efficiency']:.2f}")
     print(f"Saturado: {sig['is_saturated']}")

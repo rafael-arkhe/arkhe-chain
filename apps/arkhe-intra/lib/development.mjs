@@ -15,7 +15,7 @@ try { configuration = JSON.parse(readFileSync(join(local, 'development.json'), '
 const sourceRoot = resolve(process.env.ARKHE_DEVELOPMENT_ROOT || configuration.sourceRoot || root);
 const sandboxImage = () => process.env.ARKHE_SANDBOX_IMAGE || configuration.image;
 import { db, appendEvent, transaction, runSchemaInitOnce } from './store.mjs';
-import { demand } from './documents.mjs';
+import { demand, Fault } from './documents.mjs';
 import { verifySignature } from './crypto.mjs';
 import { askOllama } from './ollama.mjs';
 import { claimLab, labBusy } from './lab-lock.mjs';
@@ -371,30 +371,56 @@ function parseUsfArchitectureRegistryCrates(rootDir) {
   return crates.sort((a, b) => a.crate_name.localeCompare(b.crate_name));
 }
 
-export function usfRepositorySnapshot(user, rootDir = sourceRoot) {
-  owner(user);
-  const schemaDir = resolve(rootDir, 'schemas/usf');
+function usfFault(status, code, message, extra = {}) {
+  return Object.assign(new Fault(status, message), { code, ...extra });
+}
+
+export function usfRepositorySnapshot(user, rootDir = undefined) {
+  if (user?.role !== 'owner') {
+    throw usfFault(403, 'USF_FORBIDDEN', 'O snapshot USF P7 exige governança (perfil owner).', {
+      reason: 'non_owner',
+    });
+  }
+  const effectiveRoot = rootDir ?? resolve(process.env.ARKHE_DEVELOPMENT_ROOT || configuration.sourceRoot || root);
+  const schemaDir = resolve(effectiveRoot, 'schemas/usf');
   const registryPath = resolve(schemaDir, 'registry.json');
-  demand(fs.existsSync(registryPath), 503, 'Registro schemas/usf/registry.json indisponível.');
-  const rawRegistry = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
-  demand(Array.isArray(rawRegistry.schemas), 503, 'Formato inválido em schemas/usf/registry.json.');
-  demand(
-    rawRegistry.network_fetch_allowed === false,
-    503,
-    'Registro USF deve impor network_fetch_allowed=false.',
-  );
+  if (!fs.existsSync(registryPath)) {
+    throw usfFault(503, 'USF_SNAPSHOT_UNAVAILABLE', 'Registro schemas/usf/registry.json indisponível.');
+  }
+  let rawRegistry;
+  try {
+    rawRegistry = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
+  } catch {
+    throw usfFault(503, 'USF_SNAPSHOT_UNAVAILABLE', 'JSON inválido em schemas/usf/registry.json.');
+  }
+  if (!rawRegistry || typeof rawRegistry !== 'object' || !Array.isArray(rawRegistry.schemas)) {
+    throw usfFault(503, 'USF_SNAPSHOT_UNAVAILABLE', 'Formato inválido em schemas/usf/registry.json.');
+  }
+  if (rawRegistry.network_fetch_allowed !== false) {
+    throw usfFault(
+      503,
+      'USF_SNAPSHOT_UNAVAILABLE',
+      'Registro USF deve impor network_fetch_allowed=false.',
+    );
+  }
 
   const entries = rawRegistry.schemas.map(item => {
     const relFile = String(item.file || '');
     const expectedSha = String(item.sha256 || '');
     const fullPath = resolve(schemaDir, relFile);
-    demand(
-      fullPath.startsWith(schemaDir + (schemaDir.endsWith('/') ? '' : '/')) ||
-        fullPath.startsWith(schemaDir + '\\'),
-      403,
-      'Caminho de schema fora de schemas/usf.',
-    );
-    demand(fs.existsSync(fullPath), 503, `Schema USF ausente: ${relFile}`);
+    if (
+      !(
+        fullPath.startsWith(schemaDir + (schemaDir.endsWith('/') ? '' : '/')) ||
+        fullPath.startsWith(schemaDir + '\\')
+      )
+    ) {
+      throw usfFault(403, 'USF_FORBIDDEN', 'Caminho de schema fora de schemas/usf.', {
+        reason: 'invalid_schema_path',
+      });
+    }
+    if (!fs.existsSync(fullPath)) {
+      throw usfFault(503, 'USF_SNAPSHOT_UNAVAILABLE', `Schema USF ausente: ${relFile}`);
+    }
     const actualSha = `sha256:${sha(fs.readFileSync(fullPath))}`;
     return {
       id: String(item.id || ''),
@@ -407,17 +433,30 @@ export function usfRepositorySnapshot(user, rootDir = sourceRoot) {
     };
   });
   const allVerified = entries.every(entry => entry.verified);
-  demand(allVerified, 503, 'Falha de integridade SHA-256 em schemas/usf/registry.json.');
+  if (!allVerified) {
+    throw usfFault(503, 'USF_SNAPSHOT_UNAVAILABLE', 'Falha de integridade SHA-256 em schemas/usf/registry.json.');
+  }
 
   const rc4Dir = resolve(schemaDir, 'canon_v1_rc4');
   const profilePath = resolve(rc4Dir, 'usf_canon_v1_rc4_normative_profile.json');
   const reconProtoPath = resolve(rc4Dir, 'usf_canon_v1_rc4_reconstructed.proto');
-  demand(fs.existsSync(profilePath), 503, 'Perfil normativo RC4 ausente.');
-  demand(fs.existsSync(reconProtoPath), 503, 'Proto RC4 reconstruído ausente.');
-  const profile = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
+  if (!fs.existsSync(profilePath)) {
+    throw usfFault(503, 'USF_SNAPSHOT_UNAVAILABLE', 'Perfil normativo RC4 ausente.');
+  }
+  if (!fs.existsSync(reconProtoPath)) {
+    throw usfFault(503, 'USF_SNAPSHOT_UNAVAILABLE', 'Proto RC4 reconstruído ausente.');
+  }
+  let profile;
+  try {
+    profile = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
+  } catch {
+    throw usfFault(503, 'USF_SNAPSHOT_UNAVAILABLE', 'JSON inválido no perfil normativo RC4.');
+  }
   const reconSha = sha(fs.readFileSync(reconProtoPath));
   const reconMatches = reconSha === EXPECTED_RC4_RECONSTRUCTED_PROTO_SHA256;
-  demand(reconMatches, 503, 'SHA-256 do proto RC4 reconstruído diverge do esperado.');
+  if (!reconMatches) {
+    throw usfFault(503, 'USF_SNAPSHOT_UNAVAILABLE', 'SHA-256 do proto RC4 reconstruído diverge do esperado.');
+  }
 
   const payload = {
     schema_version: 'usf.p7-repo-snapshot.v1',
@@ -445,7 +484,7 @@ export function usfRepositorySnapshot(user, rootDir = sourceRoot) {
       original_rc4_source_127ed848: 'NOT_RECOVERED',
       freeze_gate: 'NOT_AUTHORIZED',
     },
-    architecture_registry_crates: parseUsfArchitectureRegistryCrates(rootDir),
+    architecture_registry_crates: parseUsfArchitectureRegistryCrates(effectiveRoot),
   };
   return {
     ...payload,
