@@ -7006,3 +7006,18 @@ def test_f01_normalize_digest_hex_rejects_internal_whitespace_bypass() -> None:
     valid_hex = "a1" * 32
     assert _normalize_digest_hex(valid_hex) == valid_hex
     assert _normalize_digest_hex(f"0x{valid_hex}") == valid_hex
+
+
+def test_model_registry_lifecycle_error_normalizes_optional_invariant() -> None:
+    """Garante que ModelRegistryLifecycleError aceita invariant opcional e normaliza para INV-ARKHE-09."""
+    err_default = ModelRegistryLifecycleError("falha padrão")
+    assert err_default.invariant == "INV-ARKHE-09"
+
+    err_none = ModelRegistryLifecycleError("falha sem invariante", invariant=None)
+    assert err_none.invariant == "INV-ARKHE-09"
+
+    err_empty = ModelRegistryLifecycleError("falha com invariante vazio", invariant="")
+    assert err_empty.invariant == "INV-ARKHE-09"
+
+    err_explicit = ModelRegistryLifecycleError("falha AACA", invariant="AACA-I1")
+    assert err_explicit.invariant == "AACA-I1"
