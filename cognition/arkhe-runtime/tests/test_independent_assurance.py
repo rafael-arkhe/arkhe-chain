@@ -10341,7 +10341,11 @@ def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness(
         external_key_registry=EvaluatorKeyRegistry(),
     )
 
-    def _make_manifest(*, omit: EvidenceClassId | None = None) -> Est001EvidenceManifest:
+    def _make_manifest(
+        *,
+        omit: EvidenceClassId | None = None,
+        ev05_digest: str | None = None,
+    ) -> Est001EvidenceManifest:
         artifacts = tuple(
             EvidenceArtifactRef(
                 evidence_class=ev_cls,
@@ -10349,6 +10353,8 @@ def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness(
                 sha256_digest=(
                     valid_ev14_receipt.sha256_digest
                     if ev_cls is EvidenceClassId.EV_14
+                    else ev05_digest
+                    if ev_cls is EvidenceClassId.EV_05 and ev05_digest is not None
                     else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
                 ),
                 independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
@@ -10389,12 +10395,12 @@ def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness(
         "calibration_ece_spec": EceBinningSpec(num_bins=10, max_ece=0.10, min_samples=5),
     }
 
-    full_manifest = _make_manifest()
     validated_snapshot = aggregate_est001_metrics(
         **base_inputs,
         threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
         preregistered_validation_id="prereg-est001-consumer-001",
     )
+    full_manifest = _make_manifest(ev05_digest=validated_snapshot.calibration_audit_digest)
 
     # 1. Snapshot validado + manifesto EV-01..EV-20 completo + EV-14 reconciliado -> aprovado em escopo
     ok_decision = gate.evaluate_est001(
@@ -10703,6 +10709,9 @@ def test_agi_validation_gate_evaluate_est001_requires_ev14_receipt_and_metrics_r
                 sha256_digest=(
                     valid_ev14_receipt.sha256_digest
                     if ev_cls is EvidenceClassId.EV_14
+                    else validated_snapshot.calibration_audit_digest
+                    if ev_cls is EvidenceClassId.EV_05
+                    and validated_snapshot.calibration_audit_digest is not None
                     else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
                 ),
                 independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
