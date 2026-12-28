@@ -17,7 +17,7 @@ import re
 import secrets
 import time
 import urllib.request
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -412,6 +412,67 @@ def deserialize_self_reference_envelope(
             f"FAIL_CLOSED:SELF_REFERENCE_ENVELOPE_VIOLATION:{exc}"
         ) from exc
     return envelope
+
+
+SELF_REFERENCE_CROSS_INSTANCE_CYCLE_CODE = "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE"
+SELF_REFERENCE_DEPTH_REGRESSION_CODE = "FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION"
+SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN_CODE = "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN"
+
+
+def extract_lineage_instance_ids(lineage_hashes: Iterable[str]) -> frozenset[str]:
+    """Extrai conjunto normalizado de chaves de linhagem e prefixos `instance_id` (`O(L)`).
+
+    Para cada entrada `entry` em `lineage_hashes` (`L <= MAX_SELF_REFERENCE_DEPTH + 1`):
+    - inclui a entrada normalizada (`entry.strip()`);
+    - quando `":" in entry`, inclui também o prefixo anterior ao primeiro `":"`
+      (`entry.split(":", 1)[0].strip()`), cobrindo entradas no formato
+      `instance_id:state_fingerprint` emitidas por `AutonomousStateManager.export_snapshot`.
+
+    Complexidade: Tempo `O(L)` (melhor/médio/pior caso), Espaço `O(L)` (no máximo `2L` chaves),
+    viabilizando checagem de ciclo cross-instância em `O(1)` esperado via `frozenset[str]`.
+    """
+    normalized: set[str] = set()
+    for raw_entry in lineage_hashes:
+        entry = str(raw_entry).strip()
+        if not entry:
+            continue
+        normalized.add(entry)
+        if ":" in entry:
+            prefix = entry.split(":", 1)[0].strip()
+            if prefix:
+                normalized.add(prefix)
+    return frozenset(normalized)
+
+
+def validate_monotonic_self_reference_transition(
+    previous: SelfReferenceEnvelope | None,
+    candidate: SelfReferenceEnvelope,
+    *,
+    context: str = "self_reference_transition",
+) -> None:
+    """Valida transição monotônica de `SelfReferenceEnvelope` em modo fail-closed (`O(L)`).
+
+    Quando `previous` está estabelecido:
+    - Exige `candidate.recursion_depth >= previous.recursion_depth` (`O(1)` fast-path); caso
+      contrário lança `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION:...")`.
+    - Exige preservação exata do prefixo `previous.lineage_hashes` em `candidate.lineage_hashes`
+      (`candidate.lineage_hashes[:len(previous.lineage_hashes)] == previous.lineage_hashes`, `O(L)`);
+      caso contrário lança
+      `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN:...")`.
+    """
+    if previous is None:
+        return
+    if candidate.recursion_depth < previous.recursion_depth:
+        raise SelfReferenceContinuityError(
+            f"{SELF_REFERENCE_DEPTH_REGRESSION_CODE}:"
+            f"{context}:candidate={candidate.recursion_depth}<previous={previous.recursion_depth}"
+        )
+    prev_lineage = tuple(previous.lineage_hashes)
+    cand_lineage = tuple(candidate.lineage_hashes)
+    if prev_lineage and cand_lineage[: len(prev_lineage)] != prev_lineage:
+        raise SelfReferenceContinuityError(
+            f"{SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN_CODE}:{context}:lineage_prefix_mismatch"
+        )
 
 
 RETRACTION_PAYLOAD_DOMAIN = b"AKG-WORMGRAPH-RETRACTION-v1:"
@@ -2765,6 +2826,18 @@ class EpisodicMemoryWormGraphAdapter:
             if created_at <= 0:
                 raise PersistenceContinuityError("FAIL_CLOSED:INVALID_TIMESTAMP")
 
+            previous_self_ref: SelfReferenceEnvelope | None = self._last_self_reference
+            if (
+                previous_self_ref is None
+                and self._last_anchor is not None
+                and self._last_anchor.self_reference is not None
+            ):
+                previous_self_ref = deserialize_self_reference_envelope(
+                    self._last_anchor.self_reference,
+                    max_depth=self._max_self_reference_depth,
+                    max_state_depth=self._max_state_depth,
+                )
+
             validated_envelope: SelfReferenceEnvelope | None = None
             serialized_self_ref: dict[str, Any] | None = None
             exported_wm_snapshot: WorkingMemorySnapshot | None = None
@@ -2778,6 +2851,11 @@ class EpisodicMemoryWormGraphAdapter:
                     max_self_reference_depth=self._max_self_reference_depth,
                 )
                 validated_envelope = exported_wm_snapshot.self_reference
+                validate_monotonic_self_reference_transition(
+                    previous_self_ref,
+                    validated_envelope,
+                    context="commit_atomic_snapshot",
+                )
                 serialized_self_ref = serialize_self_reference_envelope(
                     validated_envelope,
                     max_depth=self._max_self_reference_depth,
@@ -2788,16 +2866,17 @@ class EpisodicMemoryWormGraphAdapter:
                     max_depth=self._max_self_reference_depth,
                     max_state_depth=self._max_state_depth,
                 )
+                validate_monotonic_self_reference_transition(
+                    previous_self_ref,
+                    validated_envelope,
+                    context="commit_atomic_snapshot",
+                )
                 serialized_self_ref = serialize_self_reference_envelope(
                     validated_envelope,
                     max_depth=self._max_self_reference_depth,
                 )
-            elif self._last_self_reference is not None or (
-                self._last_anchor is not None and self._last_anchor.self_reference is not None
-            ):
-                raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN"
-                )
+            elif previous_self_ref is not None:
+                raise SelfReferenceContinuityError(SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN_CODE)
 
             leaves = self.leaf_hashes()
             mmr_root = compute_mmr_root(leaves)
@@ -3215,10 +3294,10 @@ class EpisodicMemoryWormGraphAdapter:
     ) -> ContinuityReplayToken:
         """Emite `ContinuityReplayToken` autenticado com guarda `SelfReferenceEnvelope` (`M5`).
 
-        Contrato fail-closed de anti-ciclo cross-instância (`O(L)` sobre `frozenset(lineage_hashes)`):
-        - Rejeita `target_session_id` já presente no conjunto de linhagem
-          (`frozenset(prev_env.lineage_hashes)` ou `frozenset(validated_env.lineage_hashes)`)
-          lançando `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:...")`.
+        Contrato fail-closed de anti-ciclo cross-instância (`O(L)` via `extract_lineage_instance_ids`):
+        - Rejeita `target_session_id` já presente no conjunto normalizado de linhagem
+          (entrada bruta ou prefixo `instance_id` antes de `":"`) lançando
+          `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:...")`.
         """
         if self._last_anchor is None:
             raise PersistenceContinuityError("FAIL_CLOSED:NO_COMMITTED_SNAPSHOT")
@@ -3236,9 +3315,9 @@ class EpisodicMemoryWormGraphAdapter:
                 max_depth=self._max_self_reference_depth,
                 max_state_depth=self._max_state_depth,
             )
-            if target_clean in frozenset(validated_env.lineage_hashes):
+            if target_clean in extract_lineage_instance_ids(validated_env.lineage_hashes):
                 raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
+                    f"{SELF_REFERENCE_CROSS_INSTANCE_CYCLE_CODE}:"
                     f"target_session_already_in_lineage:{target_clean}"
                 )
             serialized_self_ref = serialize_self_reference_envelope(
@@ -3262,9 +3341,9 @@ class EpisodicMemoryWormGraphAdapter:
                 max_depth=self._max_self_reference_depth,
                 max_state_depth=self._max_state_depth,
             )
-            if target_clean in frozenset(prev_env.lineage_hashes):
+            if target_clean in extract_lineage_instance_ids(prev_env.lineage_hashes):
                 raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
+                    f"{SELF_REFERENCE_CROSS_INSTANCE_CYCLE_CODE}:"
                     f"target_session_already_in_lineage:{target_clean}"
                 )
             advanced_env = envelope_cls(
@@ -3369,12 +3448,12 @@ class EpisodicMemoryWormGraphAdapter:
             raise PersistenceContinuityError("FAIL_CLOSED:NO_SNAPSHOT_TO_RESUME")
 
         if effective_env is not None:
-            effective_lineage_set = frozenset(effective_env.lineage_hashes)
-            if str(session_id) in effective_lineage_set:
+            effective_lineage_set = extract_lineage_instance_ids(effective_env.lineage_hashes)
+            if str(session_id).strip() in effective_lineage_set:
                 if pre_recovery_self_ref is not None:
                     self._last_self_reference = pre_recovery_self_ref
                 raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
+                    f"{SELF_REFERENCE_CROSS_INSTANCE_CYCLE_CODE}:"
                     f"session_already_in_lineage:{session_id}"
                 )
             prior_lineage_hashes: set[str] = set()

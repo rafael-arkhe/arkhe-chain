@@ -1659,3 +1659,126 @@ def test_homologation_cli_main_consolidates_real_artifacts_and_writes_valid_mani
                 str(tmp_path / "homologation_out_fail"),
             ]
         )
+
+
+def test_homologation_cli_rejects_forged_adversarial_coverage_report_probe_3a(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1 (Probe 3a): JSON forjado de AdversarialCoverageReport falha fechado na CLI.
+
+    Se a validação de consistência/SHA-256 em ``_load_adversarial_coverage_report_dict()``
+    for removida ou enfraquecida, este teste consumidor falha imediatamente porque
+    ``homologation.main()`` aceitaria o JSON forjado e promoveria ``G11`` para ``TESTED_PASS``.
+    """
+    base_report = evaluate_adversarial_coverage([])
+    base_doc = base_report.to_dict()
+
+    # 1. Probe 3a: 115 casos NOT_STARTED em results_by_id, mas tested_pass_count=115 e sha256='a'*64
+    forged_probe_3a = dict(base_doc)
+    forged_probe_3a.update(
+        {
+            "executed_real_count": 115,
+            "tested_pass_count": 115,
+            "tested_fail_count": 0,
+            "blocked_count": 0,
+            "not_started_count": 0,
+            "priority_pass_count": 12,
+            "passed_ids": list(ADVERSARIAL_CATALOG_IDS),
+            "failed_ids": [],
+            "blocked_ids": [],
+            "not_started_ids": [],
+            "coverage_ratio": 1.0,
+            "report_sha256": "a" * 64,
+        }
+    )
+
+    forged_dir = tmp_path / "probe_3a_dir"
+    forged_dir.mkdir(parents=True, exist_ok=True)
+    forged_file = forged_dir / "adversarial_coverage_report.json"
+    write_atomic_replace(str(forged_file), canonical_bytes(forged_probe_3a))
+    write_v0617_sha256_manifest(str(forged_dir))
+
+    out_dir_artifacts = tmp_path / "probe_3a_out_dir"
+    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_COUNT_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(forged_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dir_artifacts),
+            ]
+        )
+    assert not (out_dir_artifacts / "homologation_matrix_report.json").exists()
+
+    out_dir_flag = tmp_path / "probe_3a_out_flag"
+    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_COUNT_MISMATCH):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(forged_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_dir_flag),
+            ]
+        )
+    assert not (out_dir_flag / "homologation_matrix_report.json").exists()
+
+    # 2. Contagens batem com results_by_id (1 PASS em T-001), mas tuplas passed_ids/not_started_ids divergem
+    one_pass_report = evaluate_adversarial_coverage(
+        [
+            AdversarialExecutionResult(
+                test_id="T-001",
+                state=AdversarialTestState.TESTED_PASS,
+                executed_real=True,
+                used_mocks=False,
+                evidence_sha256=_sha("probe-3a-t001"),
+            )
+        ]
+    )
+    forged_ids_doc = one_pass_report.to_dict()
+    forged_ids_doc["passed_ids"] = ["T-002"]
+    forged_ids_doc["not_started_ids"] = ["T-001", *ADVERSARIAL_CATALOG_IDS[2:]]
+    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_IDS_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_ids_doc)
+
+    # 3. Tuplas e contagens principais batem, mas priority_pass_count foi inflado
+    forged_prio_doc = one_pass_report.to_dict()
+    forged_prio_doc["priority_pass_count"] = 12
+    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_PRIORITY_COUNT_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_prio_doc)
+
+    # 4. Tudo bate exceto coverage_ratio forjado
+    forged_ratio_doc = one_pass_report.to_dict()
+    forged_ratio_doc["coverage_ratio"] = 1.0
+    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_COVERAGE_RATIO_MISMATCH):
+        hom_mod._load_adversarial_coverage_report_dict(forged_ratio_doc)
+
+    # 5. Fronteira epistêmica vazia/inválida falha fechado
+    forged_boundary_doc = one_pass_report.to_dict()
+    forged_boundary_doc["epistemic_boundary"] = "   "
+    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_EPISTEMIC_BOUNDARY_INVALID):
+        hom_mod._load_adversarial_coverage_report_dict(forged_boundary_doc)
+
+    # 6. Todos os campos consistentes com results_by_id, mas report_sha256 adulterado falha fechado na CLI
+    forged_sha_doc = one_pass_report.to_dict()
+    forged_sha_doc["report_sha256"] = "b" * 64
+    forged_sha_file = tmp_path / "forged_sha_adversarial_report.json"
+    write_atomic_replace(str(forged_sha_file), canonical_bytes(forged_sha_doc))
+    with pytest.raises(IntegrityError, match=hom_mod.ADVERSARIAL_REPORT_SHA256_MISMATCH):
+        hom_mod.main(
+            [
+                "--adversarial-coverage",
+                str(forged_sha_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "probe_3a_out_sha"),
+            ]
+        )
+
+    # 7. Relatório autêntico gerado por evaluate_adversarial_coverage() continua sendo aceito
+    valid_loaded = hom_mod._load_adversarial_coverage_report_dict(one_pass_report.to_dict())
+    assert valid_loaded == one_pass_report
