@@ -28,10 +28,6 @@
 - list: arkhe_audit_evidence_paths
   items:
     - /var/log/arkhe
-    - "*.wal"
-    - "*-wal"
-    - "*.sqlite-wal"
-    - "witness*.db"
     - /var/lib/arkhe/evidence
     - /var/lib/arkhe/v1
     - /var/lib/arkhe/h5
@@ -39,7 +35,7 @@
 - macro: arkhe_container
   condition: container.id != host
 
-- macro: arkhe_audit_evidence_target
+- macro: arkhe_audit_evidence_fd_target
   condition: >
     (fd.name pmatch (arkhe_audit_evidence_paths) or
      fd.name startswith /var/log/arkhe or
@@ -50,6 +46,45 @@
      fd.name endswith -wal or
      fd.name endswith .sqlite-wal or
      (fd.name contains witness and fd.name endswith .db))
+
+- macro: arkhe_audit_evidence_arg_path_target
+  condition: >
+    (evt.arg.path pmatch (arkhe_audit_evidence_paths) or
+     evt.arg.path startswith /var/log/arkhe or
+     evt.arg.path startswith /var/lib/arkhe/evidence or
+     evt.arg.path startswith /var/lib/arkhe/v1 or
+     evt.arg.path startswith /var/lib/arkhe/h5 or
+     evt.arg.path endswith .wal or
+     evt.arg.path endswith -wal or
+     evt.arg.path endswith .sqlite-wal or
+     (evt.arg.path contains witness and evt.arg.path endswith .db))
+
+- macro: arkhe_audit_evidence_rename_target
+  condition: >
+    (evt.arg.oldpath pmatch (arkhe_audit_evidence_paths) or
+     evt.arg.oldpath startswith /var/log/arkhe or
+     evt.arg.oldpath startswith /var/lib/arkhe/evidence or
+     evt.arg.oldpath startswith /var/lib/arkhe/v1 or
+     evt.arg.oldpath startswith /var/lib/arkhe/h5 or
+     evt.arg.oldpath endswith .wal or
+     evt.arg.oldpath endswith -wal or
+     evt.arg.oldpath endswith .sqlite-wal or
+     (evt.arg.oldpath contains witness and evt.arg.oldpath endswith .db) or
+     evt.arg.newpath pmatch (arkhe_audit_evidence_paths) or
+     evt.arg.newpath startswith /var/log/arkhe or
+     evt.arg.newpath startswith /var/lib/arkhe/evidence or
+     evt.arg.newpath startswith /var/lib/arkhe/v1 or
+     evt.arg.newpath startswith /var/lib/arkhe/h5 or
+     evt.arg.newpath endswith .wal or
+     evt.arg.newpath endswith -wal or
+     evt.arg.newpath endswith .sqlite-wal or
+     (evt.arg.newpath contains witness and evt.arg.newpath endswith .db))
+
+- macro: arkhe_audit_evidence_target
+  condition: >
+    ((evt.type in (unlink, unlinkat, truncate) and arkhe_audit_evidence_arg_path_target) or
+     (evt.type in (rename, renameat, renameat2) and arkhe_audit_evidence_rename_target) or
+     ((evt.type = ftruncate or open_write) and arkhe_audit_evidence_fd_target))
 
 - rule: Arkhe Terminal Shell in Container
   desc: Detecta execução interativa ou não interativa de shell dentro de container Arkhe.
@@ -70,7 +105,7 @@
   condition: >
     open_read and arkhe_container and
     (fd.name in (arkhe_sensitive_secret_paths) or
-     fd.name pmatch (/var/run/secrets/kubernetes.io/serviceaccount/*, /etc/arkhe/secrets/*, /root/.ssh/*))
+     fd.name pmatch (/var/run/secrets/kubernetes.io/serviceaccount, /etc/arkhe/secrets, /root/.ssh))
   output: >
     Leitura de segredo ou credencial sensível em container Arkhe
     (user=%user.name pod=%k8s.pod.name ns=%k8s.ns.name file=%fd.name proc=%proc.name cmdline=%proc.cmdline)
@@ -126,7 +161,8 @@
   output: >
     Remoção, truncamento ou adulteração de log de auditoria ou evidência detectada em container Arkhe
     (user=%user.name pod=%k8s.pod.name ns=%k8s.ns.name container=%container.name
-    file=%fd.name syscall=%evt.type proc=%proc.name cmdline=%proc.cmdline)
+    file=%fd.name arg_path=%evt.arg.path oldpath=%evt.arg.oldpath newpath=%evt.arg.newpath
+    syscall=%evt.type proc=%proc.name cmdline=%proc.cmdline)
   priority: CRITICAL
   tags: [arkhe, soc, siem, container, mitre_defense_evasion, mitre_atlas_indicator_removal, arkhe_soc]
   enabled: true

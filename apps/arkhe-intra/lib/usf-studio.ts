@@ -1912,6 +1912,272 @@ export function simulateRpcValidation(scenario: UsfRpcValidationScenario): UsfRp
   };
 }
 
+export const SCHEMA_USF_AC_MATRIX_TELEMETRY_V1 = 'usf.telemetry.ac-matrix.v1' as const;
+export const USF_AC_MATRIX_FREEZE_GATE_LABEL = 'Freeze Gate: NOT_AUTHORIZED' as const;
+export const USF_AC_MATRIX_AUTHORITY_NOTICE =
+  'Sem autoridade de segurança · Decisões atribuídas a USF-FND-003' as const;
+export const USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL =
+  'ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED' as const;
+export const DEFAULT_USF_TELEMETRY_MAX_AGE_SECONDS = 900 as const;
+export const MAX_USF_TELEMETRY_MAX_AGE_SECONDS = 86_400 as const;
+export const CANONICAL_USF_AC_GATE_COUNT = 16 as const;
+export const CANONICAL_USF_LAB_COUNT = 25 as const;
+
+export type TelemetryFreshnessStatus =
+  | 'VERIFIED'
+  | 'FAIL_CLOSED_MISSING'
+  | 'FAIL_CLOSED_EXPIRED'
+  | 'FAIL_CLOSED_INVALID';
+
+export type UsfEvidenceVerdict =
+  | 'PASS'
+  | 'FAIL'
+  | 'INCONCLUSIVE'
+  | 'NOT_RUN'
+  | 'BLOCKED'
+  | 'INVALID';
+
+export type UsfEpistemicClaim = 'DECLARED' | 'IMPLEMENTED' | 'VERIFIED';
+
+export type UsfAcGateSpec = {
+  readonly id: string;
+  readonly criterion: string;
+  readonly expected_evidence: string;
+  readonly test_symbol: string;
+};
+
+export const CANONICAL_USF_AC_MATRIX: readonly UsfAcGateSpec[] = Object.freeze([
+  {
+    id: 'AC-01',
+    criterion: '25 laboratórios possuem identidade canônica',
+    expected_evidence: 'Catálogo validado',
+    test_symbol: 'ac_01_twenty_five_labs_have_canonical_identity_and_closed_catalog',
+  },
+  {
+    id: 'AC-02',
+    criterion: 'Todo laboratório tem perfil de execução',
+    expected_evidence: 'Execution Contract',
+    test_symbol: 'ac_02_every_lab_has_authenticated_execution_contract_profile',
+  },
+  {
+    id: 'AC-03',
+    criterion: 'Dependências estão classificadas',
+    expected_evidence: 'Grafo sem ciclos obrigatórios',
+    test_symbol: 'ac_03_dependencies_classified_and_build_cycles_rejected_fail_closed',
+  },
+  {
+    id: 'AC-04',
+    criterion: 'UCC e PC possuem versionamento',
+    expected_evidence: 'Testes de schema',
+    test_symbol: 'ac_04_ucc_and_pc_enforce_versioned_closed_schemas_and_semver',
+  },
+  {
+    id: 'AC-05',
+    criterion: 'Estados de lifecycle são explícitos',
+    expected_evidence: 'Testes de transição',
+    test_symbol: 'ac_05_lifecycle_states_enforce_explicit_transitions_and_anti_regression',
+  },
+  {
+    id: 'AC-06',
+    criterion: 'A UI não é autoridade de segurança',
+    expected_evidence: 'Testes de autorização no backend',
+    test_symbol: 'ac_06_ui_is_not_security_authority_backend_policy_engine_enforces',
+  },
+  {
+    id: 'AC-07',
+    criterion: 'Execução passa pelo broker',
+    expected_evidence: 'Testes de bypass',
+    test_symbol: 'ac_07_execution_passes_exclusively_through_broker_bypass_blocked',
+  },
+  {
+    id: 'AC-08',
+    criterion: 'Artefatos são endereçados por conteúdo',
+    expected_evidence: 'Testes de digest',
+    test_symbol: 'ac_08_artifacts_are_content_addressed_and_tamper_evident',
+  },
+  {
+    id: 'AC-09',
+    criterion: 'Evidências vinculam artefato e ambiente',
+    expected_evidence: 'Testes de obsolescência',
+    test_symbol: 'ac_09_evidences_bind_artifact_and_environment_and_reject_stale_digests',
+  },
+  {
+    id: 'AC-10',
+    criterion: 'Falhas são contidas',
+    expected_evidence: 'Testes de isolamento',
+    test_symbol: 'ac_10_faults_are_contained_across_fs_timeout_and_vm_budgets',
+  },
+  {
+    id: 'AC-11',
+    criterion: 'API distingue falha e negação',
+    expected_evidence: 'Testes de erro',
+    test_symbol: 'ac_11_api_distinguishes_policy_denial_from_operational_failure',
+  },
+  {
+    id: 'AC-12',
+    criterion: 'UI oferece navegação coerente',
+    expected_evidence: 'Testes de interação',
+    test_symbol: 'ac_12_ui_control_plane_navigation_and_settings_flow_are_coherent',
+  },
+  {
+    id: 'AC-13',
+    criterion: 'Operações importantes geram eventos',
+    expected_evidence: 'Testes de auditabilidade',
+    test_symbol: 'ac_13_critical_operations_emit_monotonic_idempotent_worm_audit_events',
+  },
+  {
+    id: 'AC-14',
+    criterion: 'Revogação é propagada',
+    expected_evidence: 'Testes de credenciais e evidências',
+    test_symbol: 'ac_14_revocation_propagates_across_cascade_lc_and_active_mounts',
+  },
+  {
+    id: 'AC-15',
+    criterion: 'MVP tem fluxo ponta a ponta',
+    expected_evidence: 'Relatório de integração',
+    test_symbol: 'ac_15_mvp_end_to_end_pipeline_lab06_to_lab03_to_lab12_verified',
+  },
+  {
+    id: 'AC-16',
+    criterion: 'Reprodução independente é possível',
+    expected_evidence: 'Relatório de terceiro',
+    test_symbol:
+      'ac_16_independent_reproduction_produces_identical_digests_without_auto_generalization',
+  },
+]);
+
+export const CANONICAL_USF_LAB_CATALOG: ReadonlyArray<readonly [string, string]> = Object.freeze([
+  ['LAB-01', 'Operating System'],
+  ['LAB-02', 'Database'],
+  ['LAB-03', 'Virtual Machine'],
+  ['LAB-04', 'Web Server'],
+  ['LAB-05', 'Game Engine'],
+  ['LAB-06', 'Compiler'],
+  ['LAB-07', 'Programming Language'],
+  ['LAB-08', 'Browser'],
+  ['LAB-09', 'Blockchain'],
+  ['LAB-10', 'Encryption Algorithm'],
+  ['LAB-11', 'CPU Emulator'],
+  ['LAB-12', 'File System'],
+  ['LAB-13', 'Container Runtime'],
+  ['LAB-14', 'Package Manager'],
+  ['LAB-15', 'Shell'],
+  ['LAB-16', 'Window Manager'],
+  ['LAB-17', 'GUI Toolkit'],
+  ['LAB-18', 'Text Editor'],
+  ['LAB-19', 'IDE'],
+  ['LAB-20', 'Version Control System'],
+  ['LAB-21', 'Network Protocol'],
+  ['LAB-22', 'OS Kernel in Assembly'],
+  ['LAB-23', 'Scheduler'],
+  ['LAB-24', 'Memory Allocator'],
+  ['LAB-25', 'Hypervisor'],
+]);
+
+export const TELEMETRY_FRESHNESS_LABELS_PT_BR: Readonly<Record<TelemetryFreshnessStatus, string>> =
+  Object.freeze({
+    VERIFIED: 'VERIFICADO',
+    FAIL_CLOSED_MISSING: 'INDISPONIVEL_FAIL_CLOSED (evidência ausente)',
+    FAIL_CLOSED_EXPIRED: 'INDISPONIVEL_FAIL_CLOSED (evidência expirada)',
+    FAIL_CLOSED_INVALID: 'INDISPONIVEL_FAIL_CLOSED (evidência inválida ou corrompida)',
+  });
+
+export type UsfNormativeGatesSnapshot = {
+  readonly freeze_gate: typeof USF_AC_MATRIX_FREEZE_GATE_LABEL;
+  readonly authority_notice: string;
+  readonly policy_authority_ref: typeof USF_POLICY_ENGINE_ID;
+  readonly original_rc4_source_127ed848: typeof USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL;
+};
+
+export type UsfAcGateTelemetryEntry = {
+  readonly ac_id: string;
+  readonly criterion: string;
+  readonly expected_evidence: string;
+  readonly test_symbol: string;
+  readonly verdict: UsfEvidenceVerdict;
+  readonly evidence_digest: string;
+  readonly summary_pt_br: string;
+};
+
+export type UsfLabTelemetryEntry = {
+  readonly lab_id: string;
+  readonly domain: string;
+  readonly implemented: boolean;
+  readonly epistemic_claim: UsfEpistemicClaim;
+  readonly verdict: UsfEvidenceVerdict;
+  readonly probe_digest: string;
+  readonly summary_pt_br: string;
+};
+
+/**
+ * Contrato fechado de telemetria viva da matriz executável `AC-01..AC-16` (`LAB-01..LAB-25`),
+ * produzido por `rafael-arkhe/arkhe-os#407` (`usf.telemetry.ac-matrix.v1`).
+ */
+export type UsfAcMatrixTelemetryV1 = {
+  readonly schema_version: typeof SCHEMA_USF_AC_MATRIX_TELEMETRY_V1;
+  readonly measured_at_utc: string;
+  readonly max_age_seconds: number;
+  readonly status: TelemetryFreshnessStatus;
+  readonly normative_gates: UsfNormativeGatesSnapshot;
+  readonly ac_gates: readonly UsfAcGateTelemetryEntry[];
+  readonly labs: readonly UsfLabTelemetryEntry[];
+  readonly jcs_sha256: string;
+};
+
+export type UsfAcMatrixTelemetrySummary = {
+  readonly total_ac_gates: number;
+  readonly passed_ac_gates: number;
+  readonly total_labs: number;
+  readonly implemented_labs: number;
+  readonly verified_labs: number;
+  readonly declared_or_not_run_labs: number;
+};
+
+export type UsfAcMatrixTelemetrySource = 'env_file' | 'repo_artifact' | 'inline' | 'none';
+
+/**
+ * Resultado da avaliação estritamente fail-closed de frescor e integridade JCS de
+ * `UsfAcMatrixTelemetryV1`. Quando `status !== 'VERIFIED'`, `snapshot` e `summary`
+ * são obrigatoriamente `null`.
+ */
+export type UsfAcMatrixTelemetryEvaluation = {
+  readonly status: TelemetryFreshnessStatus;
+  readonly status_label_pt_br: string;
+  readonly evaluated_at_utc: string;
+  readonly age_seconds: number | null;
+  readonly max_age_seconds: number | null;
+  readonly reason_pt_br: string;
+  readonly source: UsfAcMatrixTelemetrySource;
+  readonly normative_gates: UsfNormativeGatesSnapshot;
+  readonly summary: UsfAcMatrixTelemetrySummary | null;
+  readonly snapshot: UsfAcMatrixTelemetryV1 | null;
+};
+
+export type UsfAcMatrixTelemetryValidator = (
+  rawJson: string | Uint8Array | null | undefined,
+  nowUtc?: string,
+  source?: UsfAcMatrixTelemetrySource,
+) => UsfAcMatrixTelemetryEvaluation;
+
+export function formatTelemetryFreshnessLabelPtBr(status: TelemetryFreshnessStatus): string {
+  return TELEMETRY_FRESHNESS_LABELS_PT_BR[status];
+}
+
+export function isUsfAcMatrixTelemetryVerified(
+  evaluation: UsfAcMatrixTelemetryEvaluation | null | undefined,
+): evaluation is UsfAcMatrixTelemetryEvaluation & {
+  readonly status: 'VERIFIED';
+  readonly summary: UsfAcMatrixTelemetrySummary;
+  readonly snapshot: UsfAcMatrixTelemetryV1;
+} {
+  return Boolean(
+    evaluation &&
+      evaluation.status === 'VERIFIED' &&
+      evaluation.snapshot !== null &&
+      evaluation.summary !== null,
+  );
+}
+
 export type UsfSchemaRegistryItem = {
   readonly id: string;
   readonly file: string;
@@ -1934,7 +2200,8 @@ export type UsfP7RepositorySnapshot = {
   readonly authority_engine: typeof USF_POLICY_ENGINE_ID;
   readonly freeze_gate: typeof USF_FREEZE_GATE_STATUS;
   readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
-  readonly canonical_labs_count: number;
+  readonly canonical_labs_count: number | null;
+  readonly ac_matrix_telemetry: UsfAcMatrixTelemetryEvaluation;
   readonly schema_registry: {
     readonly registry_version: string;
     readonly draft: string;
@@ -2062,7 +2329,8 @@ export type UsfAuditArtifactBundle = {
   readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
   readonly contract_version: typeof USF_CONTRACT_VERSION;
   readonly active_view: UsfViewId;
-  readonly canonical_labs_count: number;
+  readonly canonical_labs_count: number | null;
+  readonly ac_matrix_telemetry_status: TelemetryFreshnessStatus;
   readonly conformance_report: UsfConformanceReport;
   readonly repository_snapshot: UsfP7RepositorySnapshot | null;
 };
@@ -2087,13 +2355,16 @@ export function buildUsfViewHref(view: UsfViewId): string {
 
 /**
  * Constrói o pacote JSON determinístico de auditoria USF P7 para exportação no Arkhe-Intra,
- * preservando estritamente todos os portões normativos ativos.
+ * preservando estritamente todos os portões normativos ativos e o estado fail-closed da
+ * telemetria viva `AC-01..AC-16`.
  */
 export function buildUsfAuditArtifactBundle(input: {
   readonly activeView: UsfViewId;
   readonly conformanceReport: UsfConformanceReport;
   readonly repositorySnapshot: UsfP7RepositorySnapshot | null;
 }): UsfAuditArtifactBundle {
+  const telemetry = input.repositorySnapshot?.ac_matrix_telemetry ?? null;
+  const verifiedSummary = isUsfAcMatrixTelemetryVerified(telemetry) ? telemetry.summary : null;
   return {
     schema: 'usf.p7-audit-artifact.v1',
     ui_authority: USF_NO_SECURITY_AUTHORITY_LABEL,
@@ -2102,7 +2373,8 @@ export function buildUsfAuditArtifactBundle(input: {
     original_rc4_source_127ed848: USF_ORIGINAL_RC4_SOURCE_STATUS,
     contract_version: USF_CONTRACT_VERSION,
     active_view: input.activeView,
-    canonical_labs_count: USF_LABS.length,
+    canonical_labs_count: verifiedSummary ? verifiedSummary.total_labs : null,
+    ac_matrix_telemetry_status: telemetry?.status ?? 'FAIL_CLOSED_MISSING',
     conformance_report: input.conformanceReport,
     repository_snapshot: input.repositorySnapshot,
   };

@@ -1156,5 +1156,184 @@ test('GET /api/usf/snapshot: owner-gated 403, fail-closed 503, rate limit 429 co
   }
 });
 
+test('GET /api/usf/snapshot: telemetria viva UsfAcMatrixTelemetryV1 fail-closed (VERIFIED, FAIL_CLOSED_MISSING, FAIL_CLOSED_EXPIRED, FAIL_CLOSED_INVALID)', async () => {
+  const { existsSync, rmSync, writeFileSync } = await import('node:fs');
+  const credentialsPath = join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json');
+  if (!existsSync(credentialsPath)) {
+    execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/setup.mjs', import.meta.url))], {
+      env: process.env,
+      stdio: 'pipe',
+    });
+  }
+  const { login } = await import('../lib/auth.mjs');
+  const { db } = await import('../lib/store.mjs');
+  const { resetAuthProtection } = await import('../lib/auth-protection.mjs');
+  const { computeUsfAcMatrixJcsSha256, canonicalizeUsfJcs } = await import('../lib/development.mjs');
+  const {
+    CANONICAL_USF_AC_MATRIX,
+    CANONICAL_USF_LAB_CATALOG,
+    SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
+    USF_AC_MATRIX_AUTHORITY_NOTICE,
+    USF_AC_MATRIX_FREEZE_GATE_LABEL,
+    USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL,
+    USF_POLICY_ENGINE_ID,
+  } = await import('../lib/usf-studio.ts');
+
+  db().exec('DELETE FROM login_attempts');
+  const credentials = JSON.parse(readFileSync(credentialsPath));
+  const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
+
+  const telemetryDir = mkdtempSync(join(tmpdir(), 'arkhe-usf-telemetry-'));
+  const prevTelemetryPath = process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH;
+
+  function buildSealedSnapshot(measuredAtUtc, maxAgeSeconds = 900) {
+    const base = {
+      schema_version: SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
+      measured_at_utc: measuredAtUtc,
+      max_age_seconds: maxAgeSeconds,
+      status: 'VERIFIED',
+      normative_gates: {
+        freeze_gate: USF_AC_MATRIX_FREEZE_GATE_LABEL,
+        authority_notice: USF_AC_MATRIX_AUTHORITY_NOTICE,
+        policy_authority_ref: USF_POLICY_ENGINE_ID,
+        original_rc4_source_127ed848: USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL,
+      },
+      ac_gates: CANONICAL_USF_AC_MATRIX.map((spec, idx) => ({
+        ac_id: spec.id,
+        criterion: spec.criterion,
+        expected_evidence: spec.expected_evidence,
+        test_symbol: spec.test_symbol,
+        verdict: 'PASS',
+        evidence_digest: `sha256:${String(idx + 1).padStart(64, 'a')}`,
+        summary_pt_br: `Critério ${spec.id} verificado em sonda determinística.`,
+      })),
+      labs: CANONICAL_USF_LAB_CATALOG.map(([labId, domain], idx) => {
+        const declaredOnly = labId === 'LAB-08' || labId === 'LAB-19';
+        return {
+          lab_id: labId,
+          domain,
+          implemented: !declaredOnly,
+          epistemic_claim: declaredOnly ? 'DECLARED' : 'VERIFIED',
+          verdict: declaredOnly ? 'NOT_RUN' : 'PASS',
+          probe_digest: `sha256:${String(idx + 1).padStart(64, 'b')}`,
+          summary_pt_br: declaredOnly
+            ? `${labId} declarado no catálogo sem execução runtime.`
+            : `${labId} implementado e verificado com sonda determinística.`,
+        };
+      }),
+    };
+    return {
+      ...base,
+      jcs_sha256: computeUsfAcMatrixJcsSha256(base),
+    };
+  }
+
+  try {
+    resetAuthProtection();
+    await withRealIntraHttpServer(async baseUrl => {
+      // 1. FAIL_CLOSED_MISSING: arquivo ausente nunca sintetiza PASS nem 25 labs
+      process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH = join(telemetryDir, 'missing.json');
+      const missingRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.31',
+        },
+      });
+      assert.equal(missingRes.status, 200);
+      const missingBody = await missingRes.json();
+      assert.equal(missingBody.ac_matrix_telemetry.status, 'FAIL_CLOSED_MISSING');
+      assert.equal(missingBody.ac_matrix_telemetry.snapshot, null);
+      assert.equal(missingBody.ac_matrix_telemetry.summary, null);
+      assert.equal(missingBody.canonical_labs_count, null);
+      assert.equal(missingBody.freeze_gate, 'NOT_AUTHORIZED');
+      assert.equal(missingBody.original_rc4_source_127ed848, 'NOT_RECOVERED');
+
+      // 2. VERIFIED: snapshot selado RFC 8785 JCS dentro do TTL
+      const verifiedPath = join(telemetryDir, 'verified.json');
+      const verifiedSnap = buildSealedSnapshot(new Date(Date.now() - 10_000).toISOString(), 900);
+      writeFileSync(verifiedPath, canonicalizeUsfJcs(verifiedSnap));
+      process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH = verifiedPath;
+      const okRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.32',
+        },
+      });
+      assert.equal(okRes.status, 200);
+      const okBody = await okRes.json();
+      assert.equal(okBody.ac_matrix_telemetry.status, 'VERIFIED');
+      assert.equal(okBody.ac_matrix_telemetry.status_label_pt_br, 'VERIFICADO');
+      assert.equal(okBody.canonical_labs_count, 25);
+      assert.equal(okBody.ac_matrix_telemetry.summary.passed_ac_gates, 16);
+      assert.equal(okBody.ac_matrix_telemetry.summary.implemented_labs, 23);
+      assert.equal(okBody.ac_matrix_telemetry.summary.declared_or_not_run_labs, 2);
+      assert.equal(okBody.ac_matrix_telemetry.snapshot.jcs_sha256, verifiedSnap.jcs_sha256);
+
+      // 3. FAIL_CLOSED_EXPIRED: snapshot íntegro porém além do TTL
+      const expiredPath = join(telemetryDir, 'expired.json');
+      const expiredSnap = buildSealedSnapshot(new Date(Date.now() - 3_600_000).toISOString(), 60);
+      writeFileSync(expiredPath, canonicalizeUsfJcs(expiredSnap));
+      process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH = expiredPath;
+      const expiredRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.33',
+        },
+      });
+      assert.equal(expiredRes.status, 200);
+      const expiredBody = await expiredRes.json();
+      assert.equal(expiredBody.ac_matrix_telemetry.status, 'FAIL_CLOSED_EXPIRED');
+      assert.equal(expiredBody.ac_matrix_telemetry.snapshot, null);
+      assert.equal(expiredBody.ac_matrix_telemetry.summary, null);
+      assert.equal(expiredBody.canonical_labs_count, null);
+
+      // 4a. FAIL_CLOSED_INVALID: jcs_sha256 adulterado
+      const tamperedDigestPath = join(telemetryDir, 'tampered-digest.json');
+      const tamperedDigestSnap = {
+        ...verifiedSnap,
+        jcs_sha256: `sha256:${'f'.repeat(64)}`,
+      };
+      writeFileSync(tamperedDigestPath, JSON.stringify(tamperedDigestSnap));
+      process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH = tamperedDigestPath;
+      const tamperedDigestRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.34',
+        },
+      });
+      assert.equal(tamperedDigestRes.status, 200);
+      const tamperedDigestBody = await tamperedDigestRes.json();
+      assert.equal(tamperedDigestBody.ac_matrix_telemetry.status, 'FAIL_CLOSED_INVALID');
+      assert.equal(tamperedDigestBody.ac_matrix_telemetry.snapshot, null);
+      assert.equal(tamperedDigestBody.canonical_labs_count, null);
+
+      // 4b. FAIL_CLOSED_INVALID: campo extra não permitido em schema fechado
+      const extraFieldPath = join(telemetryDir, 'extra-field.json');
+      writeFileSync(
+        extraFieldPath,
+        JSON.stringify({ ...verifiedSnap, unexpected_extra_field: true }),
+      );
+      process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH = extraFieldPath;
+      const extraFieldRes = await fetch(`${baseUrl}/api/usf/snapshot`, {
+        headers: {
+          Cookie: `arkhe_session=${ownerSession.token}`,
+          'X-Forwarded-For': '198.51.100.35',
+        },
+      });
+      assert.equal(extraFieldRes.status, 200);
+      const extraFieldBody = await extraFieldRes.json();
+      assert.equal(extraFieldBody.ac_matrix_telemetry.status, 'FAIL_CLOSED_INVALID');
+      assert.equal(extraFieldBody.ac_matrix_telemetry.snapshot, null);
+      assert.equal(extraFieldBody.canonical_labs_count, null);
+    });
+  } finally {
+    if (prevTelemetryPath === undefined) delete process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH;
+    else process.env.ARKHE_USF_AC_MATRIX_TELEMETRY_PATH = prevTelemetryPath;
+    rmSync(telemetryDir, { recursive: true, force: true });
+    resetAuthProtection();
+  }
+});
+
 
 
