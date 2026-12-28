@@ -41,7 +41,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::Write,
+    io::{BufRead, BufReader, Cursor, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -615,6 +615,12 @@ pub struct LoadedOutbox {
     pub format: OutboxStorageFormat,
     pub wal_record_count: usize,
     pub obsolete_records: usize,
+    /// Digest BLAKE3 encadeado da cauda do WAL (genesis quando vazio ou snapshot legado).
+    pub tail_chain_digest: Digest32,
+    /// `idempotency_key` do último registro válido do WAL, quando presente.
+    pub tail_idempotency_key: Option<String>,
+    /// `fence` do último registro válido do WAL, quando presente.
+    pub tail_fence: Option<u64>,
 }
 
 /// Política de compactação periódica do WAL append-only do [`FileDurableDispatchOutbox`].
@@ -696,8 +702,8 @@ pub enum OutboxWalFaultPoint {
     /// imediatamente antes do `rename` atômico sobre o WAL principal.
     CompactionBeforeRename,
     /// Falha determinística após o `rename` atômico do WAL compactado e `fsync` do
-    /// diretório pai, imediatamente antes de promover a nova âncora principal no
-    /// sidecar `.anchor.json` (limpando `compaction_epoch_candidate`).
+    /// diretório pai, imediatamente antes da promoção atômica de `<wal>.anchor.pending.json`
+    /// para `<wal>.anchor.json` (limpando `compaction_epoch_candidate`, `RD-L3` / `DB-T30`).
     CompactionBeforeAnchorCommit,
     /// Falha determinística imediatamente após o `rename` atômico do WAL compactado,
     /// antes de confirmar o término da compactação ao chamador.
@@ -728,178 +734,198 @@ fn invoke_wal_fault_hook(
     Ok(())
 }
 
-/// Resultado interno da varredura única `O(W)` do WAL no boot/verificação.
-struct SinglePassWalLoad {
+struct LoadedOutboxWithCheckpoints {
     loaded: LoadedOutbox,
-    tail_chain_digest: Digest32,
-    primary_prefix_digest: Option<Digest32>,
-    candidate_prefix_digest: Option<Digest32>,
+    prefix_digests: [Option<Digest32>; 3],
 }
 
-fn load_outbox_entries_from_str_single_pass(
-    raw: &str,
+struct WalStreamingAccumulator {
+    entries: BTreeMap<String, DispatchOutboxEntry>,
+    wal_record_count: usize,
+    obsolete_records: usize,
+    tail_chain_digest: Digest32,
+    tail_idempotency_key: Option<String>,
+    tail_fence: Option<u64>,
+    checkpoint_counts: [Option<usize>; 3],
+    prefix_digests: [Option<Digest32>; 3],
+}
+
+impl WalStreamingAccumulator {
+    fn new(checkpoint_counts: [Option<usize>; 3]) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            wal_record_count: 0,
+            obsolete_records: 0,
+            tail_chain_digest: wal_tail_genesis_digest(),
+            tail_idempotency_key: None,
+            tail_fence: None,
+            checkpoint_counts,
+            prefix_digests: [None, None, None],
+        }
+    }
+
+    fn apply_line(
+        &mut self,
+        trimmed: &str,
+        line_idx: usize,
+        fault_hook: Option<&OutboxWalFaultHook>,
+    ) -> Result<(), DispatchOutboxError> {
+        let record: OutboxWalRecord = serde_json::from_str(trimmed).map_err(|e| {
+            DispatchOutboxError::Storage(format!(
+                "registro WAL NDJSON corrompido na linha {line_idx}: {e}"
+            ))
+        })?;
+        match record {
+            OutboxWalRecord::UpsertEntry {
+                schema_version,
+                entry,
+            } => {
+                if schema_version != OUTBOX_WAL_SCHEMA_VERSION {
+                    return Err(DispatchOutboxError::Storage(format!(
+                        "versão de schema WAL não suportada na linha {line_idx}: esperado {}, recebido {schema_version}",
+                        OUTBOX_WAL_SCHEMA_VERSION
+                    )));
+                }
+                validate_outbox_entry(&entry.idempotency_key, &entry)?;
+                if let Some(existing) = self.entries.get(&entry.idempotency_key) {
+                    if existing.request.intent_digest != entry.request.intent_digest {
+                        return Err(DispatchOutboxError::Storage(format!(
+                            "divergência de intent_digest no WAL na linha {line_idx} para {}",
+                            entry.idempotency_key
+                        )));
+                    }
+                    if entry.fence <= existing.fence {
+                        return Err(DispatchOutboxError::Storage(format!(
+                            "fence não monotônico no WAL na linha {line_idx} para {}: {} <= {}",
+                            entry.idempotency_key, entry.fence, existing.fence
+                        )));
+                    }
+                    self.obsolete_records += 1;
+                }
+                self.tail_chain_digest = chain_wal_record_digest(self.tail_chain_digest, trimmed);
+                self.tail_idempotency_key = Some(entry.idempotency_key.clone());
+                self.tail_fence = Some(entry.fence);
+                self.entries.insert(entry.idempotency_key.clone(), entry);
+                self.wal_record_count += 1;
+                for (idx, target) in self.checkpoint_counts.iter().enumerate() {
+                    if *target == Some(self.wal_record_count) {
+                        self.prefix_digests[idx] = Some(self.tail_chain_digest);
+                    }
+                }
+                invoke_wal_fault_hook(
+                    fault_hook,
+                    OutboxWalFaultPoint::RecoveryAfterRecord {
+                        record_index: self.wal_record_count,
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> LoadedOutboxWithCheckpoints {
+        LoadedOutboxWithCheckpoints {
+            loaded: LoadedOutbox {
+                entries: self.entries,
+                format: OutboxStorageFormat::AppendOnlyWal,
+                wal_record_count: self.wal_record_count,
+                obsolete_records: self.obsolete_records,
+                tail_chain_digest: self.tail_chain_digest,
+                tail_idempotency_key: self.tail_idempotency_key,
+                tail_fence: self.tail_fence,
+            },
+            prefix_digests: self.prefix_digests,
+        }
+    }
+}
+
+fn load_outbox_from_reader_with_checkpoints<R: BufRead>(
+    mut reader: R,
     fault_hook: Option<&OutboxWalFaultHook>,
-    primary_target_count: Option<usize>,
-    candidate_target_count: Option<usize>,
-) -> Result<SinglePassWalLoad, DispatchOutboxError> {
-    if raw.trim().is_empty() {
-        return Ok(SinglePassWalLoad {
+    checkpoint_counts: [Option<usize>; 3],
+) -> Result<LoadedOutboxWithCheckpoints, DispatchOutboxError> {
+    let mut line_buf = String::new();
+    let mut line_idx = 0usize;
+    let mut first_line_raw = None;
+    let mut first_line_idx = 0usize;
+
+    loop {
+        line_buf.clear();
+        let bytes = reader.read_line(&mut line_buf).map_err(|e| {
+            DispatchOutboxError::Storage(format!("falha ao ler arquivo do outbox durável: {e}"))
+        })?;
+        if bytes == 0 {
+            break;
+        }
+        line_idx += 1;
+        if !line_buf.trim().is_empty() {
+            first_line_raw = Some(line_buf.clone());
+            first_line_idx = line_idx;
+            break;
+        }
+    }
+
+    let Some(first_raw) = first_line_raw else {
+        return Ok(LoadedOutboxWithCheckpoints {
             loaded: LoadedOutbox {
                 entries: BTreeMap::new(),
                 format: OutboxStorageFormat::Empty,
                 wal_record_count: 0,
                 obsolete_records: 0,
+                tail_chain_digest: wal_tail_genesis_digest(),
+                tail_idempotency_key: None,
+                tail_fence: None,
             },
-            tail_chain_digest: wal_tail_genesis_digest(),
-            primary_prefix_digest: None,
-            candidate_prefix_digest: None,
+            prefix_digests: [None, None, None],
         });
-    }
+    };
 
-    let first_non_empty = raw
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or_default();
+    if serde_json::from_str::<OutboxWalRecord>(first_raw.trim()).is_ok() {
+        let mut acc = WalStreamingAccumulator::new(checkpoint_counts);
+        acc.apply_line(first_raw.trim(), first_line_idx, fault_hook)?;
 
-    if serde_json::from_str::<OutboxWalRecord>(first_non_empty).is_ok() {
-        let mut entries: BTreeMap<String, DispatchOutboxEntry> = BTreeMap::new();
-        let mut wal_record_count = 0usize;
-        let mut obsolete_records = 0usize;
-        let mut tail_chain_digest = wal_tail_genesis_digest();
-        let mut primary_prefix_digest = None;
-        let mut candidate_prefix_digest = None;
-
-        for (line_idx, line) in raw.lines().enumerate() {
-            let trimmed = line.trim();
+        loop {
+            line_buf.clear();
+            let bytes = reader.read_line(&mut line_buf).map_err(|e| {
+                DispatchOutboxError::Storage(format!("falha ao ler arquivo do outbox durável: {e}"))
+            })?;
+            if bytes == 0 {
+                break;
+            }
+            line_idx += 1;
+            let trimmed = line_buf.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let record: OutboxWalRecord = serde_json::from_str(trimmed).map_err(|e| {
-                DispatchOutboxError::Storage(format!(
-                    "registro WAL NDJSON corrompido na linha {}: {e}",
-                    line_idx + 1
-                ))
-            })?;
-            match record {
-                OutboxWalRecord::UpsertEntry {
-                    schema_version,
-                    entry,
-                } => {
-                    if schema_version != OUTBOX_WAL_SCHEMA_VERSION {
-                        return Err(DispatchOutboxError::Storage(format!(
-                            "versão de schema WAL não suportada na linha {}: esperado {}, recebido {schema_version}",
-                            line_idx + 1,
-                            OUTBOX_WAL_SCHEMA_VERSION
-                        )));
-                    }
-                    validate_outbox_entry(&entry.idempotency_key, &entry)?;
-                    if let Some(existing) = entries.get(&entry.idempotency_key) {
-                        if existing.request.intent_digest != entry.request.intent_digest {
-                            return Err(DispatchOutboxError::Storage(format!(
-                                "divergência de intent_digest no WAL na linha {} para {}",
-                                line_idx + 1,
-                                entry.idempotency_key
-                            )));
-                        }
-                        if entry.fence <= existing.fence {
-                            return Err(DispatchOutboxError::Storage(format!(
-                                "fence não monotônico no WAL na linha {} para {}: {} <= {}",
-                                line_idx + 1,
-                                entry.idempotency_key,
-                                entry.fence,
-                                existing.fence
-                            )));
-                        }
-                        obsolete_records += 1;
-                    }
-                    entries.insert(entry.idempotency_key.clone(), entry);
-                    wal_record_count += 1;
-                    tail_chain_digest = chain_wal_record_digest(tail_chain_digest, trimmed);
-                    if primary_target_count == Some(wal_record_count) {
-                        primary_prefix_digest = Some(tail_chain_digest);
-                    }
-                    if candidate_target_count == Some(wal_record_count) {
-                        candidate_prefix_digest = Some(tail_chain_digest);
-                    }
-                    invoke_wal_fault_hook(
-                        fault_hook,
-                        OutboxWalFaultPoint::RecoveryAfterRecord {
-                            record_index: wal_record_count,
-                        },
-                    )?;
-                }
-            }
+            acc.apply_line(trimmed, line_idx, fault_hook)?;
         }
 
-        return Ok(SinglePassWalLoad {
-            loaded: LoadedOutbox {
-                entries,
-                format: OutboxStorageFormat::AppendOnlyWal,
-                wal_record_count,
-                obsolete_records,
-            },
-            tail_chain_digest,
-            primary_prefix_digest,
-            candidate_prefix_digest,
-        });
+        return Ok(acc.finish());
     }
 
-    let loaded: BTreeMap<String, DispatchOutboxEntry> = serde_json::from_str(raw).map_err(|e| {
-        DispatchOutboxError::Storage(format!("JSON corrompido no outbox durável: {e}"))
+    let mut full_raw = first_raw;
+    reader.read_to_string(&mut full_raw).map_err(|e| {
+        DispatchOutboxError::Storage(format!("falha ao ler arquivo do outbox durável: {e}"))
     })?;
+    let loaded: BTreeMap<String, DispatchOutboxEntry> =
+        serde_json::from_str(&full_raw).map_err(|e| {
+            DispatchOutboxError::Storage(format!("JSON corrompido no outbox durável: {e}"))
+        })?;
     for (key, entry) in &loaded {
         validate_outbox_entry(key, entry)?;
     }
     let count = loaded.len();
-    Ok(SinglePassWalLoad {
+    Ok(LoadedOutboxWithCheckpoints {
         loaded: LoadedOutbox {
             entries: loaded,
             format: OutboxStorageFormat::LegacyJsonSnapshot,
             wal_record_count: count,
             obsolete_records: 0,
-        },
-        tail_chain_digest: wal_tail_genesis_digest(),
-        primary_prefix_digest: None,
-        candidate_prefix_digest: None,
-    })
-}
-
-fn load_outbox_file_single_pass(
-    path: &Path,
-    fault_hook: Option<&OutboxWalFaultHook>,
-    primary_target_count: Option<usize>,
-    candidate_target_count: Option<usize>,
-) -> Result<SinglePassWalLoad, DispatchOutboxError> {
-    if !path.exists() {
-        return Ok(SinglePassWalLoad {
-            loaded: LoadedOutbox {
-                entries: BTreeMap::new(),
-                format: OutboxStorageFormat::Empty,
-                wal_record_count: 0,
-                obsolete_records: 0,
-            },
             tail_chain_digest: wal_tail_genesis_digest(),
-            primary_prefix_digest: None,
-            candidate_prefix_digest: None,
-        });
-    }
-    let raw = fs::read_to_string(path).map_err(|e| {
-        DispatchOutboxError::Storage(format!(
-            "falha ao ler arquivo do outbox durável ({}): {e}",
-            path.display()
-        ))
-    })?;
-    load_outbox_entries_from_str_single_pass(
-        &raw,
-        fault_hook,
-        primary_target_count,
-        candidate_target_count,
-    )
-    .map_err(|err| match err {
-        DispatchOutboxError::Storage(msg) => {
-            DispatchOutboxError::Storage(format!("{msg} ({})", path.display()))
-        }
-        other => other,
+            tail_idempotency_key: None,
+            tail_fence: None,
+        },
+        prefix_digests: [None, None, None],
     })
 }
 
@@ -916,21 +942,62 @@ pub fn load_outbox_entries_from_str_with_fault_hook(
     raw: &str,
     fault_hook: Option<&OutboxWalFaultHook>,
 ) -> Result<LoadedOutbox, DispatchOutboxError> {
-    load_outbox_entries_from_str_single_pass(raw, fault_hook, None, None).map(|s| s.loaded)
+    load_outbox_from_reader_with_checkpoints(
+        Cursor::new(raw.as_bytes()),
+        fault_hook,
+        [None, None, None],
+    )
+    .map(|res| res.loaded)
 }
 
-/// Carrega o arquivo de outbox durável em disco usando [`load_outbox_entries_from_str`].
+fn load_outbox_file_with_checkpoints(
+    path: &Path,
+    fault_hook: Option<&OutboxWalFaultHook>,
+    checkpoint_counts: [Option<usize>; 3],
+) -> Result<LoadedOutboxWithCheckpoints, DispatchOutboxError> {
+    if !path.exists() {
+        return Ok(LoadedOutboxWithCheckpoints {
+            loaded: LoadedOutbox {
+                entries: BTreeMap::new(),
+                format: OutboxStorageFormat::Empty,
+                wal_record_count: 0,
+                obsolete_records: 0,
+                tail_chain_digest: wal_tail_genesis_digest(),
+                tail_idempotency_key: None,
+                tail_fence: None,
+            },
+            prefix_digests: [None, None, None],
+        });
+    }
+    let file = fs::File::open(path).map_err(|e| {
+        DispatchOutboxError::Storage(format!(
+            "falha ao ler arquivo do outbox durável ({}): {e}",
+            path.display()
+        ))
+    })?;
+    let reader = BufReader::new(file);
+    load_outbox_from_reader_with_checkpoints(reader, fault_hook, checkpoint_counts).map_err(|err| {
+        match err {
+            DispatchOutboxError::Storage(msg) => {
+                DispatchOutboxError::Storage(format!("{msg} ({})", path.display()))
+            }
+            other => other,
+        }
+    })
+}
+
+/// Carrega o arquivo de outbox durável em disco usando leitura streaming em passagem única (`O(W)`).
 pub fn load_outbox_file(path: &Path) -> Result<LoadedOutbox, DispatchOutboxError> {
     load_outbox_file_with_fault_hook(path, None)
 }
 
 /// Variante de [`load_outbox_file`] com hook determinístico opcional de injeção
-/// de falha durante o replay de recovery do WAL.
+/// de falha durante o replay de recovery do WAL em passagem única streaming (`O(W)`).
 pub fn load_outbox_file_with_fault_hook(
     path: &Path,
     fault_hook: Option<&OutboxWalFaultHook>,
 ) -> Result<LoadedOutbox, DispatchOutboxError> {
-    load_outbox_file_single_pass(path, fault_hook, None, None).map(|s| s.loaded)
+    load_outbox_file_with_checkpoints(path, fault_hook, [None, None, None]).map(|res| res.loaded)
 }
 
 const DEFAULT_OUTBOX_BLOOM_MIN_BITS: usize = 4096;
@@ -1018,11 +1085,11 @@ fn persist_outbox_wal_tail_anchor_atomic(
             tmp_path.display()
         )));
     }
-    if let Err(e) = tmp_file.sync_data() {
+    if let Err(e) = tmp_file.sync_all() {
         drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
         return Err(DispatchOutboxError::Storage(format!(
-            "falha ao sincronizar (fdatasync) sidecar temporário de âncora ({}): {e}",
+            "falha ao sincronizar (fsync) sidecar temporário de âncora ({}): {e}",
             tmp_path.display()
         )));
     }
@@ -1552,30 +1619,60 @@ impl OutboxWalActor {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
-        fs::rename(&tmp_path, &self.path).map_err(|e| {
+        // Fase 1 (commit crash-safe em 2 fases): grava `<wal>.anchor.pending.json` com
+        // `sync_all()` + `sync_parent_dir()` antes de trocar o WAL principal.
+        let pending_anchor_path = OutboxWalTailAnchor::pending_sidecar_path(&self.path);
+        if let Some(ref compacted_anchor) = compacted_anchor {
+            if let Err(err) =
+                persist_outbox_wal_tail_anchor_atomic(&pending_anchor_path, compacted_anchor)
+            {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+
+        // Fase 2: troca atômica do WAL compactado + fsync do diretório pai.
+        if let Err(e) = fs::rename(&tmp_path, &self.path) {
             let _ = fs::remove_file(&tmp_path);
-            DispatchOutboxError::Storage(format!(
+            if compacted_anchor.is_some() {
+                let _ = fs::remove_file(&pending_anchor_path);
+            }
+            return Err(DispatchOutboxError::Storage(format!(
                 "falha ao renomear atomicamente WAL compactado para {}: {e}",
                 self.path.display()
-            ))
-        })?;
-        sync_parent_dir(&self.path)?;
-        invoke_wal_fault_hook(
-            self.fault_hook.as_ref(),
-            OutboxWalFaultPoint::CompactionBeforeAnchorCommit,
-        )?;
-        if let Some(ref compacted_anchor) = compacted_anchor {
-            persist_outbox_wal_tail_anchor_atomic(&anchor_path, compacted_anchor)?;
+            )));
         }
+        sync_parent_dir(&self.path)?;
+
+        // Atualiza invariantes em memória imediatamente após o rename do WAL para impedir
+        // dessincronização entre memória e disco caso ocorra falha em pontos posteriores.
         self.tail_chain_digest = compacted_digest;
         self.bloom_filter = build_outbox_bloom_filter(&self.entries);
+        self.wal_record_count = self.entries.len();
+        self.obsolete_records = 0;
+
+        // Fase 3: promoção atômica de `<wal>.anchor.pending.json` para `<wal>.anchor.json`
+        // (que também limpa `compaction_epoch_candidate` atomicamente).
+        if compacted_anchor.is_some() {
+            invoke_wal_fault_hook(
+                self.fault_hook.as_ref(),
+                OutboxWalFaultPoint::CompactionBeforeAnchorCommit,
+            )?;
+            fs::rename(&pending_anchor_path, &anchor_path).map_err(|e| {
+                DispatchOutboxError::Storage(format!(
+                    "falha ao promover atomicamente sidecar pendente de âncora '{}' para '{}': {e}",
+                    pending_anchor_path.display(),
+                    anchor_path.display()
+                ))
+            })?;
+            sync_parent_dir(&anchor_path)?;
+        }
+
+        self.file = Some(self.open_append_file()?);
         invoke_wal_fault_hook(
             self.fault_hook.as_ref(),
             OutboxWalFaultPoint::CompactionAfterRename,
         )?;
-        self.file = Some(self.open_append_file()?);
-        self.wal_record_count = self.entries.len();
-        self.obsolete_records = 0;
         Ok(())
     }
 }
@@ -1678,44 +1775,68 @@ impl FileDurableDispatchOutbox {
             .map_err(|e| DispatchOutboxError::Storage(e.to_string()))?;
         let path = path.as_ref().to_path_buf();
         let anchor_path = OutboxWalTailAnchor::sidecar_path(&path);
-        let anchor_opt = if anchor_path.exists() {
-            Some(load_outbox_wal_tail_anchor(&anchor_path)?)
+        let pending_anchor_path = OutboxWalTailAnchor::pending_sidecar_path(&path);
+        let anchor_result = if anchor_path.exists() {
+            Some(load_outbox_wal_tail_anchor(&anchor_path))
         } else {
             None
         };
-        let primary_target_count = anchor_opt.as_ref().map(|a| a.expected_wal_record_count);
-        let candidate_target_count = anchor_opt
-            .as_ref()
-            .and_then(|a| a.compaction_epoch_candidate.as_deref())
-            .map(|c| c.expected_wal_record_count);
-        let single_pass = load_outbox_file_single_pass(
-            &path,
-            fault_hook.as_ref(),
-            primary_target_count,
-            candidate_target_count,
-        )?;
-        let anchor_cleanup_to_persist = match (
-            single_pass.loaded.format,
-            single_pass.loaded.wal_record_count > 0,
-            anchor_opt,
-        ) {
-            (OutboxStorageFormat::AppendOnlyWal, true, None) => {
+        let pending_anchor_result = if pending_anchor_path.exists() {
+            Some(load_outbox_wal_tail_anchor(&pending_anchor_path))
+        } else {
+            None
+        };
+        let checkpoint_counts = [
+            anchor_result
+                .as_ref()
+                .and_then(|res| res.as_ref().ok().map(|a| a.expected_wal_record_count)),
+            anchor_result.as_ref().and_then(|res| {
+                res.as_ref()
+                    .ok()
+                    .and_then(|a| a.compaction_epoch_candidate.as_deref())
+                    .map(|c| c.expected_wal_record_count)
+            }),
+            pending_anchor_result
+                .as_ref()
+                .and_then(|res| res.as_ref().ok().map(|a| a.expected_wal_record_count)),
+        ];
+        // Passagem única streaming O(W): decodifica entradas, calcula digest encadeado da cauda
+        // e captura checkpoints de prefixo sem reler o WAL.
+        let loaded_with_checkpoints =
+            load_outbox_file_with_checkpoints(&path, fault_hook.as_ref(), checkpoint_counts)?;
+        let loaded = loaded_with_checkpoints.loaded;
+        let primary_prefix_digest = loaded_with_checkpoints.prefix_digests[0];
+        let candidate_prefix_digest = loaded_with_checkpoints.prefix_digests[1];
+        let pending_prefix_digest = loaded_with_checkpoints.prefix_digests[2];
+
+        let mut promote_pending_sidecar = false;
+        let mut remove_orphan_pending_sidecar = false;
+        let mut anchor_cleanup_to_persist: Option<OutboxWalTailAnchor> = None;
+
+        if let Some(pending_res) = pending_anchor_result {
+            let pending_anchor = pending_res?;
+            if pending_anchor.compaction_epoch_candidate.is_some() {
                 return Err(DispatchOutboxError::Storage(format!(
-                    "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: sidecar de âncora da cauda '{}' ausente para WAL append-only não vazio '{}' ({} registros)",
-                    anchor_path.display(),
-                    path.display(),
-                    single_pass.loaded.wal_record_count
+                    "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: compaction_epoch_candidate aninhado não é permitido em '{}'",
+                    pending_anchor_path.display()
                 )));
             }
-            (_, _, Some(mut anchor)) => {
+            if verify_single_wal_tail_anchor(&path, &loaded, &pending_anchor, pending_prefix_digest)
+                .is_ok()
+            {
+                // Reconciliação idempotente (RD-L3 / DB-T30): o WAL compactado já está no
+                // caminho principal; conclui o rename pendente para `.anchor.json`.
+                promote_pending_sidecar = true;
+            } else if let Some(anchor_res) = anchor_result {
+                let mut anchor = anchor_res?;
                 let matched = verify_loaded_wal_tail_anchor(
                     &path,
-                    &single_pass.loaded,
+                    &loaded,
                     &anchor,
-                    single_pass.primary_prefix_digest,
-                    single_pass.candidate_prefix_digest,
+                    primary_prefix_digest,
+                    candidate_prefix_digest,
                 )?;
-                match matched {
+                anchor_cleanup_to_persist = match matched {
                     MatchedWalAnchor::CompactionCandidate(mut promoted) => {
                         promoted.compaction_epoch_candidate = None;
                         Some(promoted)
@@ -1725,23 +1846,90 @@ impl FileDurableDispatchOutbox {
                         Some(anchor)
                     }
                     MatchedWalAnchor::Primary => None,
-                }
+                };
+                // Crash ocorreu antes do rename do WAL compactado: remove sidecar pendente órfão.
+                remove_orphan_pending_sidecar = true;
+            } else if loaded.format == OutboxStorageFormat::LegacyJsonSnapshot {
+                // Crash ocorreu durante upgrade de snapshot legado antes do rename do WAL.
+                remove_orphan_pending_sidecar = true;
+            } else {
+                return Err(DispatchOutboxError::Storage(format!(
+                    "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: WAL '{}' não corresponde nem à âncora pendente '{}' nem à âncora confirmada '{}'",
+                    path.display(),
+                    pending_anchor_path.display(),
+                    anchor_path.display()
+                )));
             }
-            (OutboxStorageFormat::Empty | OutboxStorageFormat::LegacyJsonSnapshot, _, None)
-            | (OutboxStorageFormat::AppendOnlyWal, false, None) => None,
-        };
+        } else {
+            match (loaded.format, loaded.wal_record_count > 0, anchor_result) {
+                (OutboxStorageFormat::AppendOnlyWal, true, None) => {
+                    return Err(DispatchOutboxError::Storage(format!(
+                        "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: sidecar de âncora da cauda '{}' ausente para WAL append-only não vazio '{}' ({} registros)",
+                        anchor_path.display(),
+                        path.display(),
+                        loaded.wal_record_count
+                    )));
+                }
+                (_, _, Some(anchor_res)) => {
+                    let mut anchor = anchor_res?;
+                    let matched = verify_loaded_wal_tail_anchor(
+                        &path,
+                        &loaded,
+                        &anchor,
+                        primary_prefix_digest,
+                        candidate_prefix_digest,
+                    )?;
+                    anchor_cleanup_to_persist = match matched {
+                        MatchedWalAnchor::CompactionCandidate(mut promoted) => {
+                            promoted.compaction_epoch_candidate = None;
+                            Some(promoted)
+                        }
+                        MatchedWalAnchor::Primary
+                            if anchor.compaction_epoch_candidate.is_some() =>
+                        {
+                            anchor.compaction_epoch_candidate = None;
+                            Some(anchor)
+                        }
+                        MatchedWalAnchor::Primary => None,
+                    };
+                }
+                (OutboxStorageFormat::Empty | OutboxStorageFormat::LegacyJsonSnapshot, _, None)
+                | (OutboxStorageFormat::AppendOnlyWal, false, None) => {}
+            }
+        }
         invoke_wal_fault_hook(
             fault_hook.as_ref(),
             OutboxWalFaultPoint::RecoveryBeforeReady,
         )?;
-        if let Some(clean_anchor) = anchor_cleanup_to_persist {
-            persist_outbox_wal_tail_anchor_atomic(&anchor_path, &clean_anchor)?;
+        if promote_pending_sidecar {
+            fs::rename(&pending_anchor_path, &anchor_path).map_err(|e| {
+                DispatchOutboxError::Storage(format!(
+                    "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: falha ao promover sidecar pendente '{}' para '{}': {e}",
+                    pending_anchor_path.display(),
+                    anchor_path.display()
+                ))
+            })?;
+            sync_parent_dir(&anchor_path)?;
+        } else {
+            if let Some(clean_anchor) = anchor_cleanup_to_persist {
+                persist_outbox_wal_tail_anchor_atomic(&anchor_path, &clean_anchor)?;
+            }
+            if remove_orphan_pending_sidecar {
+                fs::remove_file(&pending_anchor_path).map_err(|e| {
+                    DispatchOutboxError::Storage(format!(
+                        "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: falha ao remover sidecar pendente órfão '{}': {e}",
+                        pending_anchor_path.display()
+                    ))
+                })?;
+                sync_parent_dir(&pending_anchor_path)?;
+            }
         }
+        let initial_tail_chain_digest = loaded.tail_chain_digest;
         let (sender, receiver) = tokio::sync::mpsc::channel(OUTBOX_ACTOR_CHANNEL_CAPACITY);
         let actor = OutboxWalActor::new(
             path.clone(),
-            single_pass.loaded,
-            single_pass.tail_chain_digest,
+            loaded,
+            initial_tail_chain_digest,
             compaction_config,
             fault_hook,
         );
@@ -2728,6 +2916,15 @@ impl OutboxWalTailAnchor {
         os.push(".anchor.json");
         PathBuf::from(os)
     }
+
+    /// Retorna o caminho determinístico do arquivo sidecar pendente de âncora
+    /// (`<wal>.anchor.pending.json`) usado no protocolo de commit em 2 fases da
+    /// compactação atômica (`RD-L3` / `DB-T30`).
+    pub fn pending_sidecar_path(wal_path: &Path) -> PathBuf {
+        let mut os = wal_path.as_os_str().to_os_string();
+        os.push(".anchor.pending.json");
+        PathBuf::from(os)
+    }
 }
 
 fn wal_tail_genesis_digest() -> Digest32 {
@@ -2751,37 +2948,21 @@ pub fn compute_outbox_wal_tail_anchor(
             "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: WAL append-only vazio ou ausente para cálculo de âncora da cauda"
         )));
     }
-
-    let mut running_digest = wal_tail_genesis_digest();
-    let mut last_key = String::new();
-    let mut last_fence = 0u64;
-    let mut count = 0usize;
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let record: OutboxWalRecord = serde_json::from_str(trimmed).map_err(|e| {
-            DispatchOutboxError::Storage(format!(
-                "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: falha ao decodificar registro WAL: {e}"
-            ))
-        })?;
-        match record {
-            OutboxWalRecord::UpsertEntry { entry, .. } => {
-                running_digest = chain_wal_record_digest(running_digest, trimmed);
-                last_key = entry.idempotency_key;
-                last_fence = entry.fence;
-                count += 1;
-            }
-        }
-    }
-
+    let Some(tail_idempotency_key) = loaded.tail_idempotency_key else {
+        return Err(DispatchOutboxError::Storage(format!(
+            "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: chave da cauda ausente para WAL append-only não vazio"
+        )));
+    };
+    let Some(tail_fence) = loaded.tail_fence else {
+        return Err(DispatchOutboxError::Storage(format!(
+            "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: fence da cauda ausente para WAL append-only não vazio"
+        )));
+    };
     Ok(OutboxWalTailAnchor {
-        expected_wal_record_count: count,
-        tail_idempotency_key: last_key,
-        tail_fence: last_fence,
-        tail_chain_digest: running_digest.to_hex(),
+        expected_wal_record_count: loaded.wal_record_count,
+        tail_idempotency_key,
+        tail_fence,
+        tail_chain_digest: loaded.tail_chain_digest.to_hex(),
         compaction_epoch_candidate: None,
     })
 }
@@ -2836,11 +3017,11 @@ fn verify_single_wal_tail_anchor(
             anchor.expected_wal_record_count
         )));
     };
-    if prefix_digest.to_hex() != anchor.tail_chain_digest {
+    let actual_digest = prefix_digest.to_hex();
+    if actual_digest != anchor.tail_chain_digest {
         return Err(DispatchOutboxError::Storage(format!(
             "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: divergência de digest encadeado na cauda do WAL (esperado {}, obtido {})",
-            anchor.tail_chain_digest,
-            prefix_digest.to_hex()
+            anchor.tail_chain_digest, actual_digest
         )));
     }
 
@@ -2886,7 +3067,7 @@ fn verify_loaded_wal_tail_anchor(
 }
 
 /// Verifica a continuidade da cauda do WAL do outbox em disco contra uma âncora conhecida (`DB-T02`)
-/// em passagem única `O(W)`.
+/// em passagem única streaming `O(W)`.
 ///
 /// Falha fechado com [`ERR_WAL_TAIL_SUPPRESSION`] caso o último registro (ou qualquer prefixo
 /// ancorado) tenha sido suprimido silenciosamente ou adulterado. Novos appends válidos após
@@ -2901,16 +3082,19 @@ pub fn verify_outbox_wal_tail_continuity(
         .compaction_epoch_candidate
         .as_deref()
         .map(|c| c.expected_wal_record_count);
-    let single_pass =
-        load_outbox_file_single_pass(path, None, primary_target_count, candidate_target_count)?;
+    let loaded_with_checkpoints = load_outbox_file_with_checkpoints(
+        path,
+        None,
+        [primary_target_count, candidate_target_count, None],
+    )?;
     verify_loaded_wal_tail_anchor(
         path,
-        &single_pass.loaded,
+        &loaded_with_checkpoints.loaded,
         anchor,
-        single_pass.primary_prefix_digest,
-        single_pass.candidate_prefix_digest,
+        loaded_with_checkpoints.prefix_digests[0],
+        loaded_with_checkpoints.prefix_digests[1],
     )?;
-    Ok(single_pass.loaded)
+    Ok(loaded_with_checkpoints.loaded)
 }
 
 /// Código de erro fail-closed emitido ao detectar corrupção de filtro probabilístico
@@ -3219,117 +3403,138 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    fn sample_request(tag: &str) -> ExternalProviderRequest {
-        let op_hex = Digest32::blake3(b"TEST:OUTBOX:OP:", tag.as_bytes()).to_hex();
-        let intent_hex = Digest32::blake3(b"TEST:OUTBOX:INTENT:", tag.as_bytes()).to_hex();
-        let target_hex = Digest32::blake3(b"TEST:OUTBOX:TARGET:", tag.as_bytes()).to_hex();
-        let params_hex = Digest32::blake3(b"TEST:OUTBOX:PARAMS:", tag.as_bytes()).to_hex();
-        let analysis_hex = Digest32::blake3(b"TEST:OUTBOX:ANALYSIS:", tag.as_bytes()).to_hex();
-        let source_hex = Digest32::blake3(b"TEST:OUTBOX:SOURCE:", tag.as_bytes()).to_hex();
-        let output_hex = Digest32::blake3(b"TEST:OUTBOX:OUTPUT:", tag.as_bytes()).to_hex();
-        ExternalProviderRequest {
-            idempotency_key: op_hex.clone(),
-            intent_digest: intent_hex,
-            operation_id: op_hex,
-            intent_type: "EmitArtifact".to_owned(),
-            target: target_hex,
-            parameters_digest: params_hex,
-            requested_by: "agent-test".to_owned(),
-            analysis_digest: analysis_hex,
-            source_digest: source_hex,
-            output_digest: output_hex,
-            invariant_id: "INV-ARKHE-01".to_owned(),
-            module_id: "mod-test".to_owned(),
-        }
-    }
-
-    fn sample_receipt(tag: &str) -> ExternalProviderReceipt {
-        ExternalProviderReceipt {
-            provider_id: "provider-test".to_owned(),
-            receipt_id: format!("rcpt-{tag}"),
-            status: Some("accepted".to_owned()),
-            raw: json!({ "ok": true }),
-        }
-    }
-
-    fn temp_wal_path(prefix: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "arkhe-{prefix}-{}.wal.ndjson",
+    fn temp_wal_path(label: &str) -> PathBuf {
+        env::temp_dir().join(format!(
+            "arkhe-exec-dispatch-{label}-{}-{}.wal.ndjson",
+            std::process::id(),
             uuid::Uuid::new_v4()
         ))
     }
 
-    fn single_shot_fault(target: OutboxWalFaultPoint) -> OutboxWalFaultHook {
+    fn sample_request(key: &str) -> ExternalProviderRequest {
+        let digest = Digest32::blake3(b"ARKHE:TEST:REQ:v1\0", key.as_bytes()).to_hex();
+        ExternalProviderRequest {
+            intent_digest: digest.clone(),
+            operation_id: key.to_owned(),
+            idempotency_key: key.to_owned(),
+            requested_by: "test-agent".to_owned(),
+            intent_type: "SubmitArtifact".to_owned(),
+            target: digest.clone(),
+            parameters_digest: digest.clone(),
+            analysis_digest: digest.clone(),
+            source_digest: digest.clone(),
+            output_digest: digest,
+            invariant_id: "no_direct_identifier".to_owned(),
+            module_id: "exec_dispatch_tests".to_owned(),
+        }
+    }
+
+    fn sample_receipt(key: &str) -> ExternalProviderReceipt {
+        ExternalProviderReceipt {
+            provider_id: "mock-provider".to_owned(),
+            receipt_id: format!("rcpt-{key}"),
+            status: Some("committed".to_owned()),
+            raw: json!({ "ok": true, "key": key }),
+        }
+    }
+
+    fn single_shot_fault(
+        target: OutboxWalFaultPoint,
+        reason: &'static str,
+    ) -> (OutboxWalFaultHook, Arc<Mutex<Vec<OutboxWalFaultPoint>>>) {
         let fired = Arc::new(AtomicBool::new(false));
-        Arc::new(move |point| {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let hits_clone = Arc::clone(&hits);
+        let hook: OutboxWalFaultHook = Arc::new(move |point| {
             if point == target && !fired.swap(true, Ordering::SeqCst) {
-                Err(format!("falha injetada em {point:?}"))
-            } else {
-                Ok(())
+                hits_clone.lock().unwrap().push(point);
+                return Err(reason.to_owned());
             }
-        })
+            Ok(())
+        });
+        (hook, hits)
     }
 
     #[tokio::test]
     async fn outbox_recovers_idempotently_after_crash_between_compaction_rename_and_anchor_commit()
     {
-        let wal_path = temp_wal_path("compaction-candidate-crash");
+        let wal_path = temp_wal_path("crash-before-anchor-commit");
         let anchor_path = OutboxWalTailAnchor::sidecar_path(&wal_path);
+        let pending_anchor_path = OutboxWalTailAnchor::pending_sidecar_path(&wal_path);
         let compaction = OutboxWalCompactionConfig {
-            min_obsolete_records: 1,
+            min_obsolete_records: 2,
         };
 
-        let outbox = FileDurableDispatchOutbox::open_with_compaction_and_fault_hook(
+        let (fault_hook, fault_hits) = single_shot_fault(
+            OutboxWalFaultPoint::CompactionBeforeAnchorCommit,
+            "crash simulado entre rename do WAL compactado e promoção da âncora final",
+        );
+
+        let outbox = FileDurableDispatchOutbox::open_with_compaction_profile_and_fault_hook(
             &wal_path,
             compaction,
-            Some(single_shot_fault(
-                OutboxWalFaultPoint::CompactionBeforeAnchorCommit,
-            )),
+            DurabilityProfile::SingleNodeDev,
+            Some(fault_hook),
         )
-        .expect("abertura inicial do outbox deve suceder");
+        .expect("abertura inicial do outbox durável deve suceder");
 
-        let req_1 = sample_request("k1");
-        let key_1 = req_1.idempotency_key.clone();
-        let rcpt_1 = sample_receipt("k1");
+        let key_1 = Digest32::blake3(b"ARKHE:TEST:KEY:v1\0", b"k1").to_hex();
+        let key_2 = Digest32::blake3(b"ARKHE:TEST:KEY:v1\0", b"k2").to_hex();
+        let req_1 = sample_request(&key_1);
+        let req_2 = sample_request(&key_2);
 
         outbox
             .begin_execute(&key_1, &req_1)
             .await
-            .expect("begin_execute inicial deve persistir registro 1");
-        let err = outbox
-            .mark_committed(&key_1, &rcpt_1)
+            .expect("begin_execute key_1 deve suceder");
+        outbox
+            .mark_committed(&key_1, &sample_receipt(&key_1))
             .await
-            .expect_err("compactação deve falhar no ponto CompactionBeforeAnchorCommit");
+            .expect("mark_committed key_1 deve suceder");
+        outbox
+            .begin_execute(&key_2, &req_2)
+            .await
+            .expect("begin_execute key_2 deve suceder");
+
+        // Esta transição gera o 2º registro obsoleto e aciona compact_atomic(),
+        // falhando exatamente entre o rename do WAL compactado e a promoção da âncora final.
+        let err = outbox
+            .mark_committed(&key_2, &sample_receipt(&key_2))
+            .await
+            .expect_err("CompactionBeforeAnchorCommit deve falhar fechado antes da promoção");
         assert!(
             matches!(err, DispatchOutboxError::Storage(ref msg) if msg.contains("CompactionBeforeAnchorCommit")),
-            "erro esperado em CompactionBeforeAnchorCommit, obtido: {err:?}"
+            "esperado erro CompactionBeforeAnchorCommit, obtido: {err:?}"
+        );
+        assert_eq!(
+            *fault_hits.lock().unwrap(),
+            vec![OutboxWalFaultPoint::CompactionBeforeAnchorCommit]
         );
         drop(outbox);
 
-        // Após o crash entre o rename do WAL compactado e o commit da âncora:
-        // o WAL já está compactado (1 registro) e o sidecar ainda carrega a âncora
-        // anterior + compaction_epoch_candidate pré-registrado antes do rename.
-        let loaded_after_crash =
-            load_outbox_file(&wal_path).expect("WAL compactado em disco deve ser válido");
-        assert_eq!(
-            loaded_after_crash.format,
-            OutboxStorageFormat::AppendOnlyWal
+        // Estado pós-crash em disco: WAL já compactado (2 registros), .anchor.json ainda com 4
+        // registros pré-compactação + compaction_epoch_candidate pré-registrado, e
+        // .anchor.pending.json presente com a âncora compactada.
+        assert!(
+            pending_anchor_path.exists(),
+            "sidecar .anchor.pending.json deve existir após crash pré-promoção"
         );
-        assert_eq!(loaded_after_crash.wal_record_count, 1);
-        assert_eq!(loaded_after_crash.obsolete_records, 0);
-
-        let staged_anchor =
-            load_outbox_wal_tail_anchor(&anchor_path).expect("sidecar deve existir após crash");
-        assert_eq!(staged_anchor.expected_wal_record_count, 2);
-        let candidate = staged_anchor
+        let stale_anchor = load_outbox_wal_tail_anchor(&anchor_path)
+            .expect("sidecar .anchor.json deve existir após crash");
+        assert_eq!(stale_anchor.expected_wal_record_count, 4);
+        let candidate = stale_anchor
             .compaction_epoch_candidate
             .as_deref()
             .expect("compaction_epoch_candidate deve ter sido gravado antes do rename");
-        assert_eq!(candidate.expected_wal_record_count, 1);
-        assert_eq!(candidate.tail_idempotency_key, key_1);
+        assert_eq!(candidate.expected_wal_record_count, 2);
 
-        // Sem compaction_epoch_candidate, o boot falharia fechado com ERR_WAL_TAIL_SUPPRESSION.
-        let mut anchor_without_candidate = staged_anchor.clone();
+        let expected_compacted_anchor =
+            compute_outbox_wal_tail_anchor(&fs::read_to_string(&wal_path).unwrap())
+                .expect("WAL compactado em disco deve ser válido");
+        assert_eq!(expected_compacted_anchor.expected_wal_record_count, 2);
+
+        // Sem compaction_epoch_candidate, verify_outbox_wal_tail_continuity falha fechado.
+        let mut anchor_without_candidate = stale_anchor.clone();
         anchor_without_candidate.compaction_epoch_candidate = None;
         let without_candidate_err =
             verify_outbox_wal_tail_continuity(&wal_path, &anchor_without_candidate)
@@ -3341,64 +3546,217 @@ mod tests {
             "esperado {ERR_WAL_TAIL_SUPPRESSION}, obtido: {without_candidate_err}"
         );
 
-        // Reabertura real deve recuperar de forma idempotente em passagem única O(W),
-        // promovendo o candidato e limpando compaction_epoch_candidate no sidecar.
-        let reopened = FileDurableDispatchOutbox::open_with_compaction(&wal_path, compaction)
-            .expect("boot deve recuperar idempotentemente via compaction_epoch_candidate");
-        let recovered_entry = reopened
-            .get_entry(&key_1)
-            .await
-            .unwrap()
-            .expect("entrada k1 deve estar presente após recovery");
-        assert_eq!(recovered_entry.state, EffectLedgerState::Commit);
-        assert_eq!(recovered_entry.receipt, Some(rcpt_1));
+        // Reabertura deve reconciliar .anchor.pending.json -> .anchor.json de forma idempotente,
+        // limpando compaction_epoch_candidate e preservando integridade do tail_chain_digest.
+        let reopened = FileDurableDispatchOutbox::open_with_compaction_profile_and_fault_hook(
+            &wal_path,
+            compaction,
+            DurabilityProfile::SingleNodeDev,
+            None,
+        )
+        .expect("reabertura pós-crash deve reconciliar .anchor.pending.json sem ERR_WAL_TAIL_SUPPRESSION");
 
+        assert!(
+            !pending_anchor_path.exists(),
+            "sidecar .anchor.pending.json deve ser promovido e removido no boot"
+        );
         let promoted_anchor = load_outbox_wal_tail_anchor(&anchor_path)
             .expect("sidecar promovido deve existir após boot");
-        assert_eq!(promoted_anchor.expected_wal_record_count, 1);
+        assert_eq!(promoted_anchor, expected_compacted_anchor);
         assert!(
             promoted_anchor.compaction_epoch_candidate.is_none(),
             "compaction_epoch_candidate deve ser limpo após promoção no boot"
         );
+        assert_eq!(
+            reopened.get_entry(&key_1).await.unwrap().unwrap().state,
+            EffectLedgerState::Commit
+        );
+        assert_eq!(
+            reopened.get_entry(&key_2).await.unwrap().unwrap().state,
+            EffectLedgerState::Commit
+        );
 
         // Nova escrita após recovery confirma que tail_chain_digest single-pass está sincronizado.
-        let req_2 = sample_request("k2");
-        let key_2 = req_2.idempotency_key.clone();
+        let key_3 = Digest32::blake3(b"ARKHE:TEST:KEY:v1\0", b"k3").to_hex();
         reopened
-            .begin_execute(&key_2, &req_2)
+            .begin_execute(&key_3, &sample_request(&key_3))
             .await
             .expect("escrita subsequente pós-recovery deve suceder");
         drop(reopened);
 
-        let reopened_again = FileDurableDispatchOutbox::open(&wal_path)
-            .expect("reabertura subsequente após nova escrita deve suceder");
-        assert!(reopened_again.get_entry(&key_2).await.unwrap().is_some());
-        drop(reopened_again);
+        // Cenário adicional 1: sidecar .anchor.pending.json órfão (WAL ainda corresponde a .anchor.json)
+        // deve ser removido com segurança no boot.
+        let orphan_pending = OutboxWalTailAnchor {
+            expected_wal_record_count: 99,
+            tail_idempotency_key: "orphan-key".to_owned(),
+            tail_fence: 99,
+            tail_chain_digest: "00".repeat(32),
+            compaction_epoch_candidate: None,
+        };
+        persist_outbox_wal_tail_anchor_atomic(&pending_anchor_path, &orphan_pending)
+            .expect("gravação de sidecar pendente órfão para teste deve suceder");
+        let reopened_orphan =
+            FileDurableDispatchOutbox::open_with_compaction_profile_and_fault_hook(
+                &wal_path,
+                compaction,
+                DurabilityProfile::SingleNodeDev,
+                None,
+            )
+            .expect(
+                "boot deve limpar sidecar pendente órfão quando WAL corresponde a .anchor.json",
+            );
+        assert!(
+            !pending_anchor_path.exists(),
+            "sidecar pendente órfão deve ser removido no boot"
+        );
+        assert!(reopened_orphan.get_entry(&key_3).await.unwrap().is_some());
+        drop(reopened_orphan);
+
+        // Cenário adicional 2: WAL adulterado que não corresponde nem a .anchor.pending.json
+        // nem a .anchor.json deve falhar fechado com ERR_WAL_TAIL_SUPPRESSION.
+        persist_outbox_wal_tail_anchor_atomic(&pending_anchor_path, &orphan_pending).unwrap();
+        let bad_anchor = OutboxWalTailAnchor {
+            expected_wal_record_count: 88,
+            tail_idempotency_key: "mismatch-key".to_owned(),
+            tail_fence: 88,
+            tail_chain_digest: "ff".repeat(32),
+            compaction_epoch_candidate: None,
+        };
+        persist_outbox_wal_tail_anchor_atomic(&anchor_path, &bad_anchor).unwrap();
+        let mismatch_err = FileDurableDispatchOutbox::open_with_compaction_profile_and_fault_hook(
+            &wal_path,
+            compaction,
+            DurabilityProfile::SingleNodeDev,
+            None,
+        )
+        .expect_err("WAL divergente de ambas as âncoras deve falhar fechado");
+        assert!(
+            matches!(mismatch_err, DispatchOutboxError::Storage(ref msg) if msg.contains(ERR_WAL_TAIL_SUPPRESSION)),
+            "esperado ERR_WAL_TAIL_SUPPRESSION, obtido: {mismatch_err:?}"
+        );
 
         let _ = fs::remove_file(&wal_path);
         let _ = fs::remove_file(&anchor_path);
+        let _ = fs::remove_file(&pending_anchor_path);
+    }
+
+    #[tokio::test]
+    async fn outbox_compaction_after_rename_fault_preserves_in_memory_wal_record_count() {
+        let wal_path = temp_wal_path("after-rename-in-memory-count");
+        let anchor_path = OutboxWalTailAnchor::sidecar_path(&wal_path);
+        let pending_anchor_path = OutboxWalTailAnchor::pending_sidecar_path(&wal_path);
+        let compaction = OutboxWalCompactionConfig {
+            min_obsolete_records: 2,
+        };
+
+        let (fault_hook, fault_hits) = single_shot_fault(
+            OutboxWalFaultPoint::CompactionAfterRename,
+            "falha simulada imediatamente após rename e promoção da âncora",
+        );
+
+        let outbox = FileDurableDispatchOutbox::open_with_compaction_profile_and_fault_hook(
+            &wal_path,
+            compaction,
+            DurabilityProfile::SingleNodeDev,
+            Some(fault_hook),
+        )
+        .expect("abertura inicial do outbox durável deve suceder");
+
+        let key_1 = Digest32::blake3(b"ARKHE:TEST:KEY:v1\0", b"ar-k1").to_hex();
+        let key_2 = Digest32::blake3(b"ARKHE:TEST:KEY:v1\0", b"ar-k2").to_hex();
+        let key_3 = Digest32::blake3(b"ARKHE:TEST:KEY:v1\0", b"ar-k3").to_hex();
+
+        outbox
+            .begin_execute(&key_1, &sample_request(&key_1))
+            .await
+            .unwrap();
+        outbox
+            .mark_committed(&key_1, &sample_receipt(&key_1))
+            .await
+            .unwrap();
+        outbox
+            .begin_execute(&key_2, &sample_request(&key_2))
+            .await
+            .unwrap();
+
+        let err = outbox
+            .mark_committed(&key_2, &sample_receipt(&key_2))
+            .await
+            .expect_err("CompactionAfterRename deve propagar erro determinístico");
+        assert!(
+            matches!(err, DispatchOutboxError::Storage(ref msg) if msg.contains("CompactionAfterRename")),
+            "esperado CompactionAfterRename, obtido: {err:?}"
+        );
+        assert_eq!(
+            *fault_hits.lock().unwrap(),
+            vec![OutboxWalFaultPoint::CompactionAfterRename]
+        );
+
+        // Próximo append_record no MESMO actor vivo não pode usar o wal_record_count antigo (4)
+        // nem corromper .anchor.json: deve gravar expected_wal_record_count = 3 (2 compactados + 1).
+        outbox
+            .begin_execute(&key_3, &sample_request(&key_3))
+            .await
+            .expect("append subsequente no mesmo actor vivo deve suceder");
+        drop(outbox);
+
+        let expected_anchor =
+            compute_outbox_wal_tail_anchor(&fs::read_to_string(&wal_path).unwrap())
+                .expect("WAL em disco deve ser válido após append subsequente");
+        assert_eq!(expected_anchor.expected_wal_record_count, 3);
+        let persisted_anchor: OutboxWalTailAnchor =
+            serde_json::from_str(&fs::read_to_string(&anchor_path).unwrap()).unwrap();
+        assert_eq!(persisted_anchor, expected_anchor);
+
+        // Reabertura limpa sem ERR_WAL_TAIL_SUPPRESSION comprova que .anchor.json permaneceu íntegro.
+        let reopened = FileDurableDispatchOutbox::open_with_compaction_profile_and_fault_hook(
+            &wal_path,
+            compaction,
+            DurabilityProfile::SingleNodeDev,
+            None,
+        )
+        .expect("reabertura após CompactionAfterRename + append subsequente deve suceder");
+        assert_eq!(
+            reopened.get_entry(&key_1).await.unwrap().unwrap().state,
+            EffectLedgerState::Commit
+        );
+        assert_eq!(
+            reopened.get_entry(&key_2).await.unwrap().unwrap().state,
+            EffectLedgerState::Commit
+        );
+        assert_eq!(
+            reopened.get_entry(&key_3).await.unwrap().unwrap().state,
+            EffectLedgerState::Execute
+        );
+
+        let _ = fs::remove_file(&wal_path);
+        let _ = fs::remove_file(&anchor_path);
+        let _ = fs::remove_file(&pending_anchor_path);
     }
 
     #[tokio::test]
     async fn outbox_clears_stale_compaction_candidate_after_crash_before_rename() {
         let wal_path = temp_wal_path("compaction-candidate-before-rename");
         let anchor_path = OutboxWalTailAnchor::sidecar_path(&wal_path);
+        let pending_anchor_path = OutboxWalTailAnchor::pending_sidecar_path(&wal_path);
         let compaction = OutboxWalCompactionConfig {
             min_obsolete_records: 1,
         };
 
+        let (fault_hook, _) = single_shot_fault(
+            OutboxWalFaultPoint::CompactionBeforeRename,
+            "falha injetada em CompactionBeforeRename",
+        );
         let outbox = FileDurableDispatchOutbox::open_with_compaction_and_fault_hook(
             &wal_path,
             compaction,
-            Some(single_shot_fault(
-                OutboxWalFaultPoint::CompactionBeforeRename,
-            )),
+            Some(fault_hook),
         )
         .expect("abertura inicial deve suceder");
 
-        let req_1 = sample_request("pre-rename");
-        let key_1 = req_1.idempotency_key.clone();
-        let rcpt_1 = sample_receipt("pre-rename");
+        let key_1 = Digest32::blake3(b"ARKHE:TEST:KEY:v1\0", b"pre-rename").to_hex();
+        let req_1 = sample_request(&key_1);
+        let rcpt_1 = sample_receipt(&key_1);
 
         outbox.begin_execute(&key_1, &req_1).await.unwrap();
         let err = outbox
@@ -3428,28 +3786,32 @@ mod tests {
 
         let _ = fs::remove_file(&wal_path);
         let _ = fs::remove_file(&anchor_path);
+        let _ = fs::remove_file(&pending_anchor_path);
     }
 
     #[tokio::test]
     async fn outbox_rejects_tampered_wal_and_nested_candidate_fail_closed() {
         let wal_path = temp_wal_path("compaction-candidate-tamper");
         let anchor_path = OutboxWalTailAnchor::sidecar_path(&wal_path);
+        let pending_anchor_path = OutboxWalTailAnchor::pending_sidecar_path(&wal_path);
         let compaction = OutboxWalCompactionConfig {
             min_obsolete_records: 1,
         };
 
+        let (fault_hook, _) = single_shot_fault(
+            OutboxWalFaultPoint::CompactionBeforeAnchorCommit,
+            "falha injetada em CompactionBeforeAnchorCommit",
+        );
         let outbox = FileDurableDispatchOutbox::open_with_compaction_and_fault_hook(
             &wal_path,
             compaction,
-            Some(single_shot_fault(
-                OutboxWalFaultPoint::CompactionBeforeAnchorCommit,
-            )),
+            Some(fault_hook),
         )
         .unwrap();
 
-        let req_1 = sample_request("tamper");
-        let key_1 = req_1.idempotency_key.clone();
-        let rcpt_1 = sample_receipt("tamper");
+        let key_1 = Digest32::blake3(b"ARKHE:TEST:KEY:v1\0", b"tamper").to_hex();
+        let req_1 = sample_request(&key_1);
+        let rcpt_1 = sample_receipt(&key_1);
         outbox.begin_execute(&key_1, &req_1).await.unwrap();
         let _ = outbox.mark_committed(&key_1, &rcpt_1).await.unwrap_err();
         drop(outbox);
@@ -3478,5 +3840,6 @@ mod tests {
 
         let _ = fs::remove_file(&wal_path);
         let _ = fs::remove_file(&anchor_path);
+        let _ = fs::remove_file(&pending_anchor_path);
     }
 }
