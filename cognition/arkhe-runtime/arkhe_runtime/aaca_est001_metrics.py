@@ -15,6 +15,7 @@ Não altera os gates `A-G0..A-G8` nem os SLAs operacionais de runtime.
 
 from __future__ import annotations
 
+import hmac
 import math
 from collections.abc import Sequence
 
@@ -35,6 +36,7 @@ from arkhe_runtime.aaca_est001_metrics_contracts import (
     Est001MetricsAggregatorProtocol,
     Est001MetricsContractError,
     Est001MetricsSnapshot,
+    EvidenceClassId,
     GeneralizationOodRecord,
     LongitudinalRetentionRecord,
     MetricValue,
@@ -459,7 +461,8 @@ def evaluate_est001_gate_readiness(
 
     Fail-closed: rejeita elegibilidade a `ESTABLISHED` caso haja adulteração de digest JCS,
     ausência de qualquer classe em `EV-01..EV-20` (incluindo `EV-05`), qualquer métrica
-    `INDETERMINATE` ou `threshold_status != VALIDATED_PREREGISTERED`.
+    `INDETERMINATE`, ausência ou divergência de vínculo em tempo constante entre
+    `snapshot.calibration_audit_digest` e `EV-05`, ou `threshold_status != VALIDATED_PREREGISTERED`.
     """
     if not isinstance(snapshot, Est001MetricsSnapshot):
         raise Est001MetricsContractError(
@@ -485,6 +488,15 @@ def evaluate_est001_gate_readiness(
     indeterminate = snapshot.indeterminate_metrics
     if indeterminate:
         reasons.append("indeterminate_quantitative_metrics")
+
+    ev05_ref = manifest.get_artifact(EvidenceClassId.EV_05)
+    if snapshot.calibration_audit_digest is None:
+        reasons.append("calibration_audit_digest_missing")
+    elif ev05_ref is not None and not hmac.compare_digest(
+        snapshot.calibration_audit_digest,
+        ev05_ref.sha256_digest,
+    ):
+        reasons.append("ev05_calibration_digest_mismatch")
 
     if snapshot.threshold_status is ThresholdStatus.THRESHOLD_PENDING_VALIDATION:
         reasons.append("threshold_pending_preregistered_validation")
@@ -512,6 +524,11 @@ def evaluate_est001_gate_readiness(
         status = "REJECTED_INCOMPLETE_EVIDENCE_MANIFEST"
     elif "indeterminate_quantitative_metrics" in reasons:
         status = "REJECTED_INDETERMINATE_METRICS"
+    elif (
+        "calibration_audit_digest_missing" in reasons
+        or "ev05_calibration_digest_mismatch" in reasons
+    ):
+        status = "REJECTED_EV05_CALIBRATION_BINDING"
     else:
         status = "REJECTED_THRESHOLD_NOT_VALIDATED"
 
