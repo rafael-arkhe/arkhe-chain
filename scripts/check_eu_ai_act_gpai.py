@@ -119,9 +119,21 @@ REQUIRED_ART_53_1_A_B_FIELDS: tuple[str, ...] = (
     "compute_budget_flops",
     "usage_limits",
     "empirical_evaluation",
+    "provider_deployer_boundary",
+    "downstream_information_package",
     "artifacts",
     "scripts",
     "tests",
+)
+
+REQUIRED_PROVIDER_DEPLOYER_BOUNDARY_FIELDS: tuple[str, ...] = (
+    "provider_responsibilities",
+    "deployer_responsibilities",
+)
+
+REQUIRED_DOWNSTREAM_INFORMATION_PACKAGE_FIELDS: tuple[str, ...] = (
+    "downstream_handoff_artifacts",
+    "update_notification_channel",
 )
 
 REQUIRED_ART_53_1_C_D_FIELDS: tuple[str, ...] = (
@@ -145,9 +157,18 @@ REQUIRED_ART_55_FIELDS: tuple[str, ...] = (
     "ring_0_6",
     "mitre_atlas_redteam",
     "incident_response",
+    "serious_incident_notification",
     "artifacts",
     "scripts",
     "tests",
+)
+
+REQUIRED_SERIOUS_INCIDENT_NOTIFICATION_FIELDS: tuple[str, ...] = (
+    "severity_criteria",
+    "notification_sla_hours",
+    "authority_channel",
+    "downstream_notification_procedure",
+    "last_verified_drill_ref",
 )
 
 REQUIRED_GOVERNANCE_INTEGRATION_FIELDS: tuple[str, ...] = (
@@ -301,6 +322,36 @@ EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
         "art_53_1_a_b_technical_dossier": {
             "type": "object",
             "required": list(REQUIRED_ART_53_1_A_B_FIELDS),
+            "properties": {
+                "provider_deployer_boundary": {
+                    "type": "object",
+                    "required": list(REQUIRED_PROVIDER_DEPLOYER_BOUNDARY_FIELDS),
+                    "properties": {
+                        "provider_responsibilities": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string", "minLength": 1},
+                        },
+                        "deployer_responsibilities": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string", "minLength": 1},
+                        },
+                    },
+                },
+                "downstream_information_package": {
+                    "type": "object",
+                    "required": list(REQUIRED_DOWNSTREAM_INFORMATION_PACKAGE_FIELDS),
+                    "properties": {
+                        "downstream_handoff_artifacts": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string", "minLength": 1},
+                        },
+                        "update_notification_channel": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
         },
         "art_53_1_c_d_training_data_and_copyright": {
             "type": "object",
@@ -325,6 +376,23 @@ EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
         "art_55_systemic_risk_mitigation": {
             "type": "object",
             "required": list(REQUIRED_ART_55_FIELDS),
+            "properties": {
+                "serious_incident_notification": {
+                    "type": "object",
+                    "required": list(REQUIRED_SERIOUS_INCIDENT_NOTIFICATION_FIELDS),
+                    "properties": {
+                        "severity_criteria": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string", "minLength": 1},
+                        },
+                        "notification_sla_hours": {"type": "integer", "minimum": 1},
+                        "authority_channel": {"type": "string", "minLength": 1},
+                        "downstream_notification_procedure": {"type": "string", "minLength": 1},
+                        "last_verified_drill_ref": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
         },
         "governance_integration": {
             "type": "object",
