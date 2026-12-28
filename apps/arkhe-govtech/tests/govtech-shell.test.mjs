@@ -94,6 +94,7 @@ test('standalone GovTech shell uses shared design system topbar and preserves of
   assert.ok(existsSync(resolve(root, 'public/govtech/offline.html')), 'offline verifier HTML must exist');
   assert.ok(existsSync(resolve(root, 'public/govtech/verify.mjs')), 'offline verifier script must exist');
   const middleware = readFileSync(resolve(root, 'middleware.ts'), 'utf8');
+  assert.match(nextConfig, /productionBrowserSourceMaps:\s*false/);
   assert.match(nextConfig, /connect-src 'none'/);
   assert.doesNotMatch(nextConfig, /script-src[^;'"`]*'unsafe-inline'/);
   assert.match(nextConfig, /Reporting-Endpoints/);

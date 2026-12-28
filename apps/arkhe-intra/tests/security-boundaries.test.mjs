@@ -334,6 +334,11 @@ test('DAST HTTP: defensive security headers present on API, error, next.config a
 
   // Validar headers defensivos configurados em next.config.mjs (aplicados a todas as rotas Next.js)
   const { default: nextConfig } = await import('../next.config.mjs');
+  assert.equal(
+    nextConfig.productionBrowserSourceMaps,
+    false,
+    'next.config.mjs deve desabilitar source maps de produção no navegador',
+  );
   const headerRules = await nextConfig.headers();
   const globalRule = headerRules.find(r => r.source === '/:path*');
   assert.ok(globalRule, 'next.config.mjs deve definir regra global /:path*');
