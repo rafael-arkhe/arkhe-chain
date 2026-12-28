@@ -17,13 +17,15 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import posixpath
 import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -32,8 +34,10 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from release_governance_contract import (  # noqa: E402
     DEFAULT_ROOT,
+    ERR_RELEASE_MANIFEST_ARTIFACT_MISSING,
     ERR_RELEASE_MANIFEST_CONTENT_DIGEST_MISMATCH,
     ERR_RELEASE_MANIFEST_SHA256_MISMATCH,
+    ERR_RELEASE_MANIFEST_UNSAFE_PATH,
     LINUX_PACKAGING_BUILD_REL,
     RELEASE_MANIFEST_REL,
     RELEASE_MANIFEST_REPOSITORY,
@@ -44,10 +48,219 @@ from release_governance_contract import (  # noqa: E402
     compute_file_sha256,
     compute_manifest_content_sha256,
     loads_strict_json,
+    validate_release_manifest_contract,
     verify_release_manifest_checksums,
 )
 
 REMEDIATION_COMMAND = "python3 scripts/unified_release_packaging.py --generate --check"
+
+
+class ReleaseManifestPathCheckResult(NamedTuple):
+    """Resultado da verificação O(k) de caminhos alterados contra o manifesto de release."""
+
+    ok: bool
+    matched_paths: tuple[str, ...]
+    checked_artifacts: int
+    error_codes: tuple[str, ...]
+    errors: tuple[str, ...]
+
+
+def _normalize_candidate_path(raw_path: str | Path, *, root: Path) -> str | None:
+    """Normaliza um caminho candidato para formato POSIX relativo à raiz do repositório."""
+    text = str(raw_path).strip().replace("\\", "/")
+    if not text:
+        return None
+
+    candidate = Path(text)
+    if candidate.is_absolute():
+        resolved_root = root.resolve()
+        try:
+            resolved_candidate = candidate.resolve()
+        except OSError:
+            return None
+        if not resolved_candidate.is_relative_to(resolved_root):
+            return None
+        return resolved_candidate.relative_to(resolved_root).as_posix()
+
+    normalized = posixpath.normpath(text)
+    if normalized in ("", ".") or normalized == ".." or normalized.startswith("../"):
+        return None
+    return normalized
+
+
+def collect_tracked_manifest_paths(manifest: dict[str, Any]) -> set[str]:
+    """Indexa em O(F) todos os caminhos (`build_paths` e `artifacts[*].path`) rastreados pelo manifesto."""
+    tracked: set[str] = set()
+    interfaces = manifest.get("interfaces", []) if isinstance(manifest, dict) else []
+    if not isinstance(interfaces, list):
+        return tracked
+    for iface in interfaces:
+        if not isinstance(iface, dict):
+            continue
+        for rel_build in iface.get("build_paths", []):
+            if isinstance(rel_build, str) and rel_build.strip():
+                normalized = posixpath.normpath(rel_build.strip().replace("\\", "/"))
+                if normalized not in ("", "."):
+                    tracked.add(normalized)
+        for art in iface.get("artifacts", []):
+            if not isinstance(art, dict):
+                continue
+            rel_path = art.get("path")
+            if isinstance(rel_path, str) and rel_path.strip():
+                normalized = posixpath.normpath(rel_path.strip().replace("\\", "/"))
+                if normalized not in ("", "."):
+                    tracked.add(normalized)
+    return tracked
+
+
+def _record_path_check_error(
+    error_codes: list[str], errors: list[str], code: str, message: str
+) -> None:
+    if code not in error_codes:
+        error_codes.append(code)
+    errors.append(f"[{code}] {message}")
+
+
+def check_manifest_paths(
+    paths: Iterable[str | Path],
+    manifest: dict[str, Any],
+    *,
+    root: Path = DEFAULT_ROOT,
+) -> ReleaseManifestPathCheckResult:
+    """Verifica em O(F) + O(k) se caminhos alterados tocam artefatos rastreados e valida seus SHA-256."""
+    tracked_paths: set[str] = set()
+    artifacts_by_path: dict[str, list[dict[str, Any]]] = {}
+    interfaces = manifest.get("interfaces", []) if isinstance(manifest, dict) else []
+    if isinstance(interfaces, list):
+        for iface in interfaces:
+            if not isinstance(iface, dict):
+                continue
+            for rel_build in iface.get("build_paths", []):
+                if isinstance(rel_build, str) and rel_build.strip():
+                    normalized = posixpath.normpath(rel_build.strip().replace("\\", "/"))
+                    if normalized not in ("", "."):
+                        tracked_paths.add(normalized)
+            for art in iface.get("artifacts", []):
+                if not isinstance(art, dict):
+                    continue
+                rel_path = art.get("path")
+                if isinstance(rel_path, str) and rel_path.strip():
+                    normalized = posixpath.normpath(rel_path.strip().replace("\\", "/"))
+                    if normalized not in ("", "."):
+                        tracked_paths.add(normalized)
+                        artifacts_by_path.setdefault(normalized, []).append(art)
+
+    resolved_root = root.resolve()
+    matched_set: set[str] = set()
+    manifest_self_touched = False
+    for raw_path in paths:
+        norm = _normalize_candidate_path(raw_path, root=resolved_root)
+        if norm is None:
+            continue
+        if norm == RELEASE_MANIFEST_REL:
+            manifest_self_touched = True
+            matched_set.add(norm)
+        elif norm in tracked_paths:
+            matched_set.add(norm)
+
+    if not matched_set:
+        return ReleaseManifestPathCheckResult(
+            ok=True,
+            matched_paths=(),
+            checked_artifacts=0,
+            error_codes=(),
+            errors=(),
+        )
+
+    matched_sorted = tuple(sorted(matched_set))
+    if manifest_self_touched:
+        full_verification = verify_release_manifest_checksums(
+            manifest, root=resolved_root, require_smoke_pass=True
+        )
+        return ReleaseManifestPathCheckResult(
+            ok=full_verification.ok,
+            matched_paths=matched_sorted,
+            checked_artifacts=full_verification.checked_artifacts,
+            error_codes=full_verification.error_codes,
+            errors=full_verification.errors,
+        )
+
+    contract_result = validate_release_manifest_contract(
+        manifest, root=resolved_root, require_smoke_pass=True
+    )
+    error_codes = list(contract_result.error_codes)
+    errors = list(contract_result.errors)
+    checked_artifacts = 0
+
+    for rel_path in matched_sorted:
+        target = (resolved_root / rel_path).resolve()
+        if not target.is_relative_to(resolved_root):
+            _record_path_check_error(
+                error_codes,
+                errors,
+                ERR_RELEASE_MANIFEST_UNSAFE_PATH,
+                f"Caminho rastreado fora do repositório: {rel_path}",
+            )
+            continue
+
+        artifact_entries = artifacts_by_path.get(rel_path, ())
+        if not artifact_entries:
+            if not target.exists():
+                _record_path_check_error(
+                    error_codes,
+                    errors,
+                    ERR_RELEASE_MANIFEST_ARTIFACT_MISSING,
+                    f"Caminho de build ausente no repositório: {rel_path}",
+                )
+            continue
+
+        if not target.is_file():
+            _record_path_check_error(
+                error_codes,
+                errors,
+                ERR_RELEASE_MANIFEST_ARTIFACT_MISSING,
+                f"Artefato declarado no manifesto não encontrado em disco: {rel_path}",
+            )
+            continue
+
+        actual_sha = compute_file_sha256(target)
+        actual_size = target.stat().st_size
+        for art in artifact_entries:
+            checked_artifacts += 1
+            expected_sha = art.get("sha256")
+            expected_size = art.get("size_bytes")
+            if actual_sha != expected_sha or actual_size != expected_size:
+                _record_path_check_error(
+                    error_codes,
+                    errors,
+                    ERR_RELEASE_MANIFEST_SHA256_MISMATCH,
+                    f"Divergência de integridade em {rel_path}: esperado sha256={expected_sha} "
+                    f"({expected_size} B), obtido sha256={actual_sha} ({actual_size} B).",
+                )
+
+    return ReleaseManifestPathCheckResult(
+        ok=len(errors) == 0,
+        matched_paths=matched_sorted,
+        checked_artifacts=checked_artifacts,
+        error_codes=tuple(error_codes),
+        errors=tuple(errors),
+    )
+
+
+def _load_manifest_strict(manifest_path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Lê e desserializa o manifesto em modo estrito fail-closed."""
+    if not manifest_path.is_file():
+        return None, f"FAIL_CLOSED: manifesto ausente: {manifest_path}"
+    try:
+        loaded = loads_strict_json(manifest_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        detail = str(exc)
+        if not detail.startswith("FAIL_CLOSED:"):
+            detail = f"FAIL_CLOSED: JSON inválido em {manifest_path}: {detail}"
+        return None, detail
+    if not isinstance(loaded, dict):
+        return None, f"FAIL_CLOSED: manifesto deve ser um objeto JSON em {manifest_path}"
+    return loaded, None
 
 
 INTERFACE_SPECS: tuple[dict[str, Any], ...] = (
@@ -579,6 +792,15 @@ def main(argv: list[str] | None = None) -> int:
         "--generate", action="store_true", help="Gera config/release-manifest.json."
     )
     parser.add_argument("--check", action="store_true", help="Valida schema e SHA-256 reais.")
+    parser.add_argument(
+        "--check-paths",
+        nargs="+",
+        metavar="PATH",
+        help=(
+            "Verifica em O(k) se algum dos caminhos alterados é rastreado pelo manifesto "
+            "e valida os checksums SHA-256 correspondentes."
+        ),
+    )
     parser.add_argument("--smoke", action="store_true", help="Executa smoke tests das interfaces.")
     parser.add_argument(
         "--family",
@@ -591,7 +813,7 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = args.root.resolve()
     manifest_path = (args.manifest or (repo_root / RELEASE_MANIFEST_REL)).resolve()
 
-    if not (args.generate or args.check or args.smoke):
+    if not (args.generate or args.check or args.smoke or args.check_paths):
         args.check = True
 
     if args.generate:
@@ -614,16 +836,9 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.check:
-        if not manifest_path.is_file():
-            print(f"FAIL_CLOSED: manifesto ausente: {manifest_path}", file=sys.stderr)
-            return 1
-        try:
-            loaded = loads_strict_json(manifest_path.read_text(encoding="utf-8"))
-        except ValueError as exc:
-            detail = str(exc)
-            if not detail.startswith("FAIL_CLOSED:"):
-                detail = f"FAIL_CLOSED: JSON inválido em {manifest_path}: {detail}"
-            print(detail, file=sys.stderr)
+        loaded, load_error = _load_manifest_strict(manifest_path)
+        if load_error is not None or loaded is None:
+            print(load_error, file=sys.stderr)
             return 1
         verification = verify_release_manifest_checksums(
             loaded, root=repo_root, require_smoke_pass=True
@@ -645,6 +860,38 @@ def main(argv: list[str] | None = None) -> int:
             f"PASS: manifesto único verificado ({len(verification.checked_families)} famílias, "
             f"{verification.checked_artifacts} checksums SHA-256 reais válidos)."
         )
+
+    if args.check_paths:
+        loaded, load_error = _load_manifest_strict(manifest_path)
+        if load_error is not None or loaded is None:
+            print(load_error, file=sys.stderr)
+            return 1
+        path_check = check_manifest_paths(args.check_paths, loaded, root=repo_root)
+        if not path_check.ok:
+            for err in path_check.errors:
+                print(err, file=sys.stderr)
+            if (
+                ERR_RELEASE_MANIFEST_SHA256_MISMATCH in path_check.error_codes
+                or ERR_RELEASE_MANIFEST_CONTENT_DIGEST_MISMATCH in path_check.error_codes
+                or ERR_RELEASE_MANIFEST_ARTIFACT_MISSING in path_check.error_codes
+            ):
+                print(
+                    f"Dica de remediação: execute `{REMEDIATION_COMMAND}` "
+                    f"para ressincronizar {RELEASE_MANIFEST_REL}.",
+                    file=sys.stderr,
+                )
+            return 1
+        if path_check.matched_paths:
+            print(
+                f"PASS: {len(path_check.matched_paths)} caminho(s) rastreado(s) verificado(s) "
+                f"sem drift ({path_check.checked_artifacts} checksum(s) SHA-256 válido(s)): "
+                f"{', '.join(path_check.matched_paths)}."
+            )
+        else:
+            print(
+                f"PASS: nenhum dos {len(args.check_paths)} caminho(s) informado(s) "
+                f"é rastreado por {RELEASE_MANIFEST_REL}."
+            )
 
     if args.smoke:
         families = tuple(args.family) if args.family else None
