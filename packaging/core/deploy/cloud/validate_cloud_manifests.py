@@ -808,8 +808,12 @@ def check_deployment_hpa_replicas_conflict(deploy_path: Path, hpa_path: Path) ->
     return errors
 
 
-def check_hpa_scale_down_stability(hpa_path: Path, min_window_seconds: int = 60) -> list[str]:
-    """Fail closed if any HorizontalPodAutoscaler omits behavior.scaleDown.stabilizationWindowSeconds >= 60."""
+def check_hpa_scale_down_stability(
+    hpa_path: Path,
+    min_window_seconds: int = 60,
+    max_window_seconds: int = 3600,
+) -> list[str]:
+    """Fail closed if any HorizontalPodAutoscaler omits spec.behavior.scaleDown.stabilizationWindowSeconds in [60, 3600]."""
     errors: list[str] = []
     if not hpa_path.is_file():
         return [f"missing manifest: {hpa_path.name}"]
@@ -819,30 +823,51 @@ def check_hpa_scale_down_stability(hpa_path: Path, min_window_seconds: int = 60)
     try:
         import yaml  # type: ignore[import-untyped]
     except ImportError:
-        if "kind: HorizontalPodAutoscaler" not in hpa_text:
+        raw_docs = [doc.strip() for doc in re.split(r"(?m)^---\s*$", hpa_text) if doc.strip()]
+        hpa_raw_docs = [
+            doc
+            for doc in raw_docs
+            if re.search(r"(?m)^\s*kind\s*:\s*HorizontalPodAutoscaler\s*$", doc)
+        ]
+        if not hpa_raw_docs:
             return [f"{hpa_path.name} missing HorizontalPodAutoscaler document"]
-        window_match = re.search(
-            r"behavior:\s*\n\s*scaleDown:\s*\n\s*stabilizationWindowSeconds:\s*(\d+)\s*$",
-            hpa_text,
+
+        window_re = re.compile(
+            r"^(?P<beh_indent>[ ]*)behavior\s*:[ \t]*(?:#[^\n]*)?\n"
+            r"(?:(?P=beh_indent)[ ]+[^\n]*\n|[ \t]*(?:#[^\n]*)?\n)*?"
+            r"(?P<sd_indent>(?P=beh_indent)[ ]+)scaleDown\s*:[ \t]*(?:#[^\n]*)?\n"
+            r"(?:(?P=sd_indent)[ ]+[^\n]*\n|[ \t]*(?:#[^\n]*)?\n)*?"
+            r"(?P=sd_indent)[ ]+stabilizationWindowSeconds\s*:[ \t]*([^\s#]+)",
             flags=re.MULTILINE,
         )
-        if not window_match:
-            errors.append(
-                f"{hpa_path.name} HorizontalPodAutoscaler must declare "
-                f"spec.behavior.scaleDown.stabilizationWindowSeconds >= {min_window_seconds}"
-            )
-        else:
-            window_val = int(window_match.group(1))
-            if window_val < min_window_seconds:
+        for idx, doc_text in enumerate(hpa_raw_docs):
+            match = window_re.search(doc_text)
+            if not match:
                 errors.append(
-                    f"{hpa_path.name} HorizontalPodAutoscaler "
-                    f"spec.behavior.scaleDown.stabilizationWindowSeconds must be >= "
-                    f"{min_window_seconds} (got: {window_val})"
+                    f"{hpa_path.name} HorizontalPodAutoscaler #{idx} must declare "
+                    f"spec.behavior.scaleDown.stabilizationWindowSeconds as an integer in "
+                    f"[{min_window_seconds}, {max_window_seconds}]"
+                )
+                continue
+            raw_val = match.group(match.lastindex or 3).strip()
+            if not re.fullmatch(r"-?\d+", raw_val):
+                errors.append(
+                    f"{hpa_path.name} HorizontalPodAutoscaler #{idx} "
+                    f"spec.behavior.scaleDown.stabilizationWindowSeconds must be an integer in "
+                    f"[{min_window_seconds}, {max_window_seconds}] (got: {raw_val!r})"
+                )
+                continue
+            val = int(raw_val)
+            if val < min_window_seconds or val > max_window_seconds:
+                errors.append(
+                    f"{hpa_path.name} HorizontalPodAutoscaler #{idx} "
+                    f"spec.behavior.scaleDown.stabilizationWindowSeconds must be in "
+                    f"[{min_window_seconds}, {max_window_seconds}] (got: {val})"
                 )
         return errors
 
-    docs = [doc for doc in yaml.safe_load_all(hpa_text) if isinstance(doc, dict)]
-    hpas = [doc for doc in docs if doc.get("kind") == "HorizontalPodAutoscaler"]
+    hpa_docs = [doc for doc in yaml.safe_load_all(hpa_text) if isinstance(doc, dict)]
+    hpas = [doc for doc in hpa_docs if doc.get("kind") == "HorizontalPodAutoscaler"]
     if not hpas:
         return [f"{hpa_path.name} missing HorizontalPodAutoscaler document"]
 
@@ -854,16 +879,17 @@ def check_hpa_scale_down_stability(hpa_path: Path, min_window_seconds: int = 60)
         window = (
             scale_down.get("stabilizationWindowSeconds") if isinstance(scale_down, dict) else None
         )
+
         window_valid = (
             not isinstance(window, bool)
             and isinstance(window, int)
-            and window >= min_window_seconds
+            and min_window_seconds <= window <= max_window_seconds
         )
         if not window_valid:
             errors.append(
                 f"{hpa_path.name} HorizontalPodAutoscaler/{name} must declare "
-                f"spec.behavior.scaleDown.stabilizationWindowSeconds >= {min_window_seconds} "
-                f"(got: {window!r})"
+                f"spec.behavior.scaleDown.stabilizationWindowSeconds as an integer in "
+                f"[{min_window_seconds}, {max_window_seconds}] (got: {window!r})"
             )
 
     return errors

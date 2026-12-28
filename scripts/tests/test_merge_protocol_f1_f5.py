@@ -798,6 +798,91 @@ class TestMergeProtocolF1F5(unittest.TestCase):
         with self.assertRaises(ValueError):
             ag.strict_json_loads('{"x": -Infinity}')
 
+    def test_strict_json_loads_rejects_float_overflow_and_nfc_key_collision(self) -> None:
+        for raw_overflow in ('{"x": 1e309}', '{"x": -1e309}', "[1e1000]"):
+            with self.assertRaises(ValueError, msg=f"deveria rejeitar overflow float: {raw_overflow}"):
+                ag.strict_json_loads(raw_overflow)
+
+        # Colisao NFC <-> NFD em objeto raiz e aninhado deve falhar fechado
+        for raw_collision in (
+            '{"caf\u00e9": 1, "cafe\u0301": 2}',
+            '{"nested": {"caf\u00e9": 1, "cafe\u0301": 2}}',
+        ):
+            with self.assertRaises(ValueError, msg=f"deveria rejeitar colisao NFC: {raw_collision}"):
+                ag.strict_json_loads(raw_collision)
+
+        # Floats finitos validos e chave NFD sem colisao permanecem aceitos
+        parsed = ag.strict_json_loads('{"cafe\u0301": 1.5, "small": 1e-6}')
+        self.assertEqual(parsed, {"caf\u00e9": 1.5, "small": 1e-6})
+
+    def test_canonical_sha256_matches_rfc8785_and_experiment_contract_for_floats_and_rejects_unsafe_int(
+        self,
+    ) -> None:
+        import hashlib
+
+        # Vetores normativos ECMAScript Number::toString / RFC 8785 §3.2.2.3
+        float_vectors: list[tuple[float, str]] = [
+            (1.0, "1"),
+            (100.0, "100"),
+            (1e-7, "1e-7"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (1e-6, "0.000001"),
+            (-0.0, "0"),
+            (0.0, "0"),
+            (-1.0, "-1"),
+            (-1e-7, "-1e-7"),
+            (123.456, "123.456"),
+        ]
+
+        # Paridade direta com arkhe_runtime.experiment_contract quando disponivel no ambiente
+        experiment_contract_sha256 = None
+        runtime_dir = str(REPO_ROOT / "cognition" / "arkhe-runtime")
+        inserted_path = runtime_dir not in sys.path
+        if inserted_path:
+            sys.path.insert(0, runtime_dir)
+        try:
+            from arkhe_runtime.experiment_contract import (  # type: ignore[import-not-found]
+                sha256_jcs_canonical,
+            )
+
+            experiment_contract_sha256 = sha256_jcs_canonical
+        except ImportError:
+            experiment_contract_sha256 = None
+        finally:
+            if inserted_path and runtime_dir in sys.path:
+                sys.path.remove(runtime_dir)
+
+        for val, expected_token in float_vectors:
+            payload = {"v": val, "digest": "ignored"}
+            expected_digest = hashlib.sha256(f'{{"v":{expected_token}}}'.encode()).hexdigest()
+            actual_digest = ag.canonical_sha256(payload, "digest")
+            self.assertEqual(
+                actual_digest,
+                expected_digest,
+                f"divergencia RFC 8785 para float {val!r}: esperado token {expected_token!r}",
+            )
+            if experiment_contract_sha256 is not None:
+                self.assertEqual(
+                    actual_digest,
+                    experiment_contract_sha256({"v": val}),
+                    f"divergencia contra experiment_contract para float {val!r}",
+                )
+
+        # Inteiros nos limites seguros IEEE-754 (±(2^53 - 1)) permanecem validos
+        max_safe = 9_007_199_254_740_991
+        for safe_int in (max_safe, -max_safe):
+            expected_int_digest = hashlib.sha256(f'{{"n":{safe_int}}}'.encode()).hexdigest()
+            self.assertEqual(
+                ag.canonical_sha256({"n": safe_int, "digest": "x"}, "digest"),
+                expected_int_digest,
+            )
+
+        # Inteiros fora da faixa segura IEEE-754 (±2^53) devem falhar fechado
+        for unsafe_int in (max_safe + 1, -(max_safe + 1)):
+            with self.assertRaises(ValueError, msg=f"deveria rejeitar inteiro inseguro {unsafe_int}"):
+                ag.canonical_sha256({"n": unsafe_int, "digest": "x"}, "digest")
+
 
 if __name__ == "__main__":
     unittest.main()
