@@ -164,6 +164,11 @@ REQUIRED_AI_ATLAS_BLINDSPOT_ALERTS: tuple[tuple[str, str], ...] = (
 
 SOC_MITRE_ATLAS_TACTIC_MISSING = "SOC_MITRE_ATLAS_TACTIC_MISSING"
 AM_SOC_INHIBIT_SUPPRESSION = "AM_SOC_INHIBIT_SUPPRESSION"
+PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT = "PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT"
+PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT = "PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT"
+
+_INTERPOLATED_LABEL_RE = re.compile(r"\$labels\.([a-zA-Z_][a-zA-Z0-9_]*)")
+_PROMQL_SERIES_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"([^"]*)"')
 
 REQUIRED_MITRE_ATLAS_TACTICS: tuple[str, ...] = (
     "collection",
@@ -1260,6 +1265,254 @@ def _find_soc_routes(route_obj: dict[str, Any]) -> list[dict[str, Any]]:
     return matched
 
 
+def _extract_interpolated_labels(annotations: Any) -> set[str]:
+    """Extrai nomes de labels interpolados via `$labels.<nome>` nas annotations de um alerta."""
+    if not isinstance(annotations, dict):
+        return set()
+    found: set[str] = set()
+    for val in annotations.values():
+        if isinstance(val, str):
+            found.update(_INTERPOLATED_LABEL_RE.findall(val))
+    return found
+
+
+def _parse_promql_series_labels(series_spec: str) -> dict[str, str]:
+    """Extrai pares `label="valor"` declarados em uma série de `input_series` do promtool."""
+    brace_start = series_spec.find("{")
+    brace_end = series_spec.rfind("}")
+    if brace_start == -1 or brace_end <= brace_start:
+        return {}
+    body = series_spec[brace_start + 1 : brace_end]
+    return {m.group(1): m.group(2) for m in _PROMQL_SERIES_LABEL_RE.finditer(body)}
+
+
+def _audit_soc_interpolated_label_test_parity(
+    found_alert_rules_by_name: dict[str, dict[str, Any]],
+    soc_test_path: Path,
+    base: Path,
+) -> list[Finding]:
+    """Valida paridade entre `$labels.<label>` interpolados e fixtures em `soc-security-rules.test.yml`."""
+    findings: list[Finding] = []
+    if not soc_test_path.is_file():
+        return [
+            Finding(
+                PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT,
+                _rel(soc_test_path, base),
+                "Suíte promtool `ops/prometheus/soc-security-rules.test.yml` ausente para validar paridade de labels interpolados.",
+            )
+        ]
+
+    try:
+        test_doc = strict_yaml_safe_load(soc_test_path, source=_rel(soc_test_path, base))
+    except (OSError, StrictParseError) as exc:
+        return [
+            Finding(
+                PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT,
+                _rel(soc_test_path, base),
+                f"YAML inválido em soc-security-rules.test.yml: {exc}",
+            )
+        ]
+
+    if not isinstance(test_doc, dict) or not isinstance(test_doc.get("tests"), list):
+        return [
+            Finding(
+                PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT,
+                _rel(soc_test_path, base),
+                "soc-security-rules.test.yml deve declarar lista `tests`.",
+            )
+        ]
+
+    positive_cases_by_alert: dict[str, list[tuple[list[dict[str, str]], list[dict[str, Any]]]]] = {}
+    for block in test_doc.get("tests") or []:
+        if not isinstance(block, dict):
+            continue
+        series_label_maps = [
+            _parse_promql_series_labels(str(entry.get("series", "")))
+            for entry in (block.get("input_series") or [])
+            if isinstance(entry, dict)
+        ]
+        for case in block.get("alert_rule_test") or []:
+            if not isinstance(case, dict):
+                continue
+            alert_name = str(case.get("alertname", "")).strip()
+            exp_alerts = case.get("exp_alerts")
+            if alert_name and isinstance(exp_alerts, list) and exp_alerts:
+                positive_cases_by_alert.setdefault(alert_name, []).append(
+                    (series_label_maps, exp_alerts)
+                )
+
+    for alert_name, rule_obj in found_alert_rules_by_name.items():
+        if not isinstance(rule_obj, dict):
+            continue
+        static_labels = {
+            str(k)
+            for k in (rule_obj.get("labels") or {}).keys()
+            if isinstance(rule_obj.get("labels"), dict)
+        }
+        interpolated = _extract_interpolated_labels(rule_obj.get("annotations")) - static_labels
+        if not interpolated:
+            continue
+
+        cases = positive_cases_by_alert.get(alert_name) or []
+        if not cases:
+            findings.append(
+                Finding(
+                    PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT,
+                    _rel(soc_test_path, base),
+                    (
+                        f"Alerta `{alert_name}` interpola labels {sorted(interpolated)} em "
+                        "`annotations`, mas não possui caso positivo com `exp_alerts` em "
+                        "soc-security-rules.test.yml."
+                    ),
+                )
+            )
+            continue
+
+        for label_name in sorted(interpolated):
+            for series_label_maps, exp_alerts in cases:
+                in_input_series = any(
+                    bool(str(lbls.get(label_name, "")).strip()) for lbls in series_label_maps
+                )
+                in_exp_labels = all(
+                    isinstance(exp, dict)
+                    and isinstance(exp.get("exp_labels"), dict)
+                    and bool(str(exp["exp_labels"].get(label_name, "")).strip())
+                    for exp in exp_alerts
+                )
+                if not in_input_series or not in_exp_labels:
+                    findings.append(
+                        Finding(
+                            PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT,
+                            _rel(soc_test_path, base),
+                            (
+                                f"Deriva de paridade de label: alerta `{alert_name}` interpola "
+                                f"`$labels.{label_name}`, mas o fixture em soc-security-rules.test.yml "
+                                "não fornece esse label em `input_series` e `exp_labels`."
+                            ),
+                        )
+                    )
+                    break
+
+    return findings
+
+
+def audit_soc_producer_label_parity(
+    root: Path, *, base: Path | None = None, require_sources: bool | None = None
+) -> list[Finding]:
+    """Audita paridade entre `$labels.tenant_id` em `ArkheSocRagChaffPoisoningSpike` e o produtor Rust."""
+    if yaml is None:
+        raise RuntimeError("PyYAML é obrigatório para auditar paridade de produtor SOC.")
+    base_dir = root if base is None else base
+    findings: list[Finding] = []
+    soc_rules_path = root / "ops/prometheus/soc-security-rules.yml"
+    telemetry_path = root / "apps/arkhe-ask/src/telemetry.rs"
+    retrieval_path = root / "cognition/arkhe-rag/src/retrieval.rs"
+
+    if not soc_rules_path.is_file():
+        return findings
+
+    must_check_sources = (
+        require_sources
+        if require_sources is not None
+        else (
+            root.resolve() == ROOT.resolve()
+            or (root / "apps").exists()
+            or (root / "cognition").exists()
+        )
+    )
+    if not must_check_sources:
+        return findings
+
+    try:
+        soc_doc = strict_yaml_safe_load(soc_rules_path, source=_rel(soc_rules_path, base_dir))
+    except (OSError, StrictParseError):
+        return findings
+
+    chaff_rule: dict[str, Any] | None = None
+    if isinstance(soc_doc, dict):
+        for grp in soc_doc.get("groups") or []:
+            if not isinstance(grp, dict):
+                continue
+            for rule in grp.get("rules") or []:
+                if isinstance(rule, dict) and rule.get("alert") == "ArkheSocRagChaffPoisoningSpike":
+                    chaff_rule = rule
+                    break
+
+    if chaff_rule is None:
+        return findings
+
+    interpolated = _extract_interpolated_labels(chaff_rule.get("annotations"))
+    if "tenant_id" not in interpolated:
+        return findings
+
+    if not telemetry_path.is_file():
+        findings.append(
+            Finding(
+                PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT,
+                _rel(telemetry_path, base_dir),
+                "Produtor `apps/arkhe-ask/src/telemetry.rs` ausente para validar exportação de `tenant_id` em `arkhe_rag_chaff_rejections_total`.",
+            )
+        )
+    else:
+        telemetry_text = telemetry_path.read_text(encoding="utf-8")
+        has_labeled_export = bool(
+            re.search(
+                r'metrics::counter!\s*\(\s*arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL\s*,\s*"tenant_id"\s*=>',
+                telemetry_text,
+                flags=re.DOTALL,
+            )
+        )
+        has_unlabeled_export = bool(
+            re.search(
+                r"metrics::counter!\s*\(\s*arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL\s*\)\s*\.absolute\s*\(",
+                telemetry_text,
+                flags=re.DOTALL,
+            )
+        )
+        if not has_labeled_export or has_unlabeled_export:
+            findings.append(
+                Finding(
+                    PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT,
+                    _rel(telemetry_path, base_dir),
+                    (
+                        "Deriva produtor/alerta: `ArkheSocRagChaffPoisoningSpike` interpola "
+                        "`$labels.tenant_id`, mas `apps/arkhe-ask/src/telemetry.rs` não exporta "
+                        '`arkhe_rag_chaff_rejections_total` com o label `"tenant_id"` '
+                        "(ou mantém emissão sem labels)."
+                    ),
+                )
+            )
+
+    if not retrieval_path.is_file():
+        findings.append(
+            Finding(
+                PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT,
+                _rel(retrieval_path, base_dir),
+                "Módulo `cognition/arkhe-rag/src/retrieval.rs` ausente para validar registro limitado por tenant.",
+            )
+        )
+    else:
+        retrieval_text = retrieval_path.read_text(encoding="utf-8")
+        for required_symbol in (
+            "pub fn rag_chaff_rejections_by_tenant",
+            "pub const MAX_TRACKED_CHAFF_TENANTS",
+            '"__other__"',
+        ):
+            if required_symbol not in retrieval_text:
+                findings.append(
+                    Finding(
+                        PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT,
+                        _rel(retrieval_path, base_dir),
+                        (
+                            "Contrato de cardinalidade anti-chaff incompleto em "
+                            f"`cognition/arkhe-rag/src/retrieval.rs`: símbolo `{required_symbol}` ausente."
+                        ),
+                    )
+                )
+
+    return findings
+
+
 def audit_falco_and_prometheus_soc(
     prometheus_dir: Path,
     *,
@@ -1743,6 +1996,14 @@ def audit_falco_and_prometheus_soc(
                                 ),
                             )
                         )
+
+            findings.extend(
+                _audit_soc_interpolated_label_test_parity(
+                    found_alert_rules_by_name,
+                    prometheus_dir / "soc-security-rules.test.yml",
+                    base,
+                )
+            )
 
     # 3. Wiring no prometheus.yml
     if not prom_path.is_file():
@@ -2311,6 +2572,7 @@ def run_all_checks(root: Path = ROOT, *, run_helm: bool = True) -> list[Finding]
             base=root,
         )
     )
+    findings.extend(audit_soc_producer_label_parity(root, base=root))
     findings.extend(audit_zero_trust_matrix(root, base=root))
     findings.extend(audit_security_boundaries_manifest(root, base=root))
     findings.extend(audit_pr_security_template(root, base=root))

@@ -22,9 +22,10 @@ pub use lgpd_retention::{
     REDACTED_CPF_PLACEHOLDER, REDACTED_EMAIL_PLACEHOLDER, REDACTED_PHONE_PLACEHOLDER,
 };
 pub use retrieval::{
-    from_strict_json_slice, from_strict_json_str, rag_chaff_rejections_total, shannon_entropy_bits,
-    ChaffGuardError, ChaffGuardReport, ChaffRejectionReason, TenantChaffGuard,
-    TenantIngestionPolicy, METRIC_RAG_CHAFF_REJECTIONS_TOTAL,
+    from_strict_json_slice, from_strict_json_str, rag_chaff_rejections_by_tenant,
+    rag_chaff_rejections_total, shannon_entropy_bits, ChaffGuardError, ChaffGuardReport,
+    ChaffRejectionReason, TenantChaffGuard, TenantIngestionPolicy, CHAFF_TENANT_OVERFLOW_BUCKET,
+    CHAFF_TENANT_UNKNOWN_BUCKET, MAX_TRACKED_CHAFF_TENANTS, METRIC_RAG_CHAFF_REJECTIONS_TOTAL,
 };
 
 /// Prefixo padrão para tokens canário sintéticos do ecossistema Arkhe.

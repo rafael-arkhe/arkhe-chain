@@ -648,12 +648,15 @@ def test_portable_validator_rejects_duplicate_nfc_keys_and_non_finite_json_fail_
 
     for bad_vocab in (
         b'{"ok": 0, "overflow": 1e309}',
+        b'{"ok": 0, "overflow_neg": -1e309}',
         b'{"ok": 0, "bad": "\\ud800"}',
+        b'{"\\ud800": 0}',
     ):
         vocab_bad_verdict = validate_portable_artifact(
             bad_vocab, artifact_name="vocab.json", raise_on_failure=False
         )
         assert vocab_bad_verdict.passed is False
+        assert vocab_bad_verdict.reason == "vocab_json_truncated_or_invalid"
 
     for bad_mtok in (
         b'{"version": 1, "tokens": ["a"], "scale": 1e309}',

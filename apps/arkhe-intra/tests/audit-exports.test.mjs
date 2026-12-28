@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
@@ -36,6 +36,16 @@ const {
 
 const origin = 'http://127.0.0.1:3003';
 const cookies = {};
+// Relógio determinístico às 12:00 UTC (fora da janela anômala 00:00–05:59 UTC de auth-security.mjs)
+const DETERMINISTIC_UTC_NOW = Date.UTC(2026, 6, 15, 12, 0, 0);
+
+before(() => {
+  mock.timers.enable({ apis: ['Date'], now: DETERMINISTIC_UTC_NOW });
+});
+
+after(() => {
+  mock.timers.reset();
+});
 
 async function request(pathWithQuery, { method = 'GET', data, user, raw = false } = {}) {
   const [pathOnly] = pathWithQuery.split('?');

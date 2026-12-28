@@ -37,7 +37,11 @@ import {
   UI_ERROR_FALLBACK,
   validateRecoveryPasswordPair,
 } from '../lib/client.ts';
-import { HOME_METRIC_ROUTES, resolveHomeViewState } from '../lib/home-view-state.mjs';
+import {
+  buildHomeMetricCards,
+  HOME_METRIC_ROUTES,
+  resolveHomeViewState,
+} from '../lib/home-view-state.mjs';
 import { canAccessRoute, ROUTE_ACCESS } from '../lib/types.ts';
 import {
   advanceRpcIdempotencyStep,
@@ -48,7 +52,9 @@ import {
   detectDependencyCycles,
   evaluateTemporaryCleanup,
   filterUsfLabs,
+  filterUsfNegVectors,
   filterXcfFindings,
+  hasActiveUsfListFilters,
   reconcileQuarantineRecord,
   resolveUsfViewId,
   simulateAtomicPublish,
@@ -395,6 +401,7 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
     'Revisão base',
     'Inverter revisões',
     'Revisão alvo',
+    'Copiar diff',
     'Unificado',
     'Lado a lado',
     'Somente alterações',
@@ -405,13 +412,17 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
     assert.ok(comparatorSrc.includes(label), `RevisionComparator missing pt-BR label: ${label}`);
   }
 
-  // O(1) Map indexing and O(k) deduplication (no O(k^2) filter+findIndex)
+  // CopyButton on BLAKE3 digests, Copiar diff via formatUnifiedDiffText, and O(1) Map indexing (no O(k^2) findIndex)
+  assert.ok(comparatorSrc.includes('CopyButton'), 'RevisionComparator must use CopyButton for BLAKE3 digests and unified diff');
+  assert.ok(comparatorSrc.includes('value={entry.digest}'), 'VerificationPill must pass full entry.digest to CopyButton');
+  assert.ok(comparatorSrc.includes('formatUnifiedDiffText'), 'RevisionComparator must serialize unified diff via formatUnifiedDiffText');
   assert.ok(comparatorSrc.includes('new Map'), 'RevisionComparator must index revision entries with new Map');
   assert.equal(
     comparatorSrc.includes('.findIndex('),
     false,
     'RevisionComparator must not use O(k^2) filter(findIndex) deduplication',
   );
+  assert.equal(comparatorSrc.includes('comparator-digest-short'), false, 'RevisionComparator must replace static digest <span> with CopyButton');
 
   // Accessible tablist, keyboard navigation, and explicit +/- markers alongside color styling
   assert.ok(comparatorSrc.includes('role="tablist"'), 'RevisionComparator must expose a role="tablist" for layout switching');
@@ -430,8 +441,8 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   );
   assert.match(
     auditoriaCss,
-    /\.comparator-swap-btn:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
-    'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for Inverter revisões button',
+    /\.comparator-swap-btn:focus-visible,\s*\.comparator-copy-diff-btn:focus-visible,\s*\.comparator-digest-copy:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
+    'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for swap, copy diff, and digest CopyButton controls',
   );
 
   const tokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
@@ -5256,7 +5267,7 @@ test('resolveHomeViewState fail-closed under dashboard error', () => {
     'app/page.tsx não deve manter o ramo aberto dashboard.isPending para a seção de tarefas',
   );
 
-  // 7. Contrato HOME_METRIC_ROUTES congelado (O(1)) e consumo fail-closed em .metrics
+  // 7. Contrato HOME_METRIC_ROUTES congelado (O(1)) e consumo fail-closed em .metrics via buildHomeMetricCards
   assert.equal(
     Object.isFrozen(HOME_METRIC_ROUTES),
     true,
@@ -5271,50 +5282,168 @@ test('resolveHomeViewState fail-closed under dashboard error', () => {
     },
     'HOME_METRIC_ROUTES deve mapear os 3 destinos canônicos da Home',
   );
-  assert.match(
-    homeSrc,
-    /import\s*\{[^}]*\bHOME_METRIC_ROUTES\b[^}]*\}\s*from\s*['"]@\/lib\/home-view-state\.mjs['"]/,
-    'app/page.tsx deve importar HOME_METRIC_ROUTES de @/lib/home-view-state.mjs',
-  );
-  const metricsBlockMatch = homeSrc.match(
-    /<div\s+className="metrics">([\s\S]*?)<\/div>\s*<\/div>/,
-  );
-  assert.ok(
-    metricsBlockMatch,
-    'app/page.tsx deve renderizar o bloco .metrics dentro de .welcome',
-  );
-  const metricsTernaryMatch = metricsBlockMatch[1].match(
-    /viewState\.kind\s*===\s*'ready'\s*\?\s*\(([\s\S]*?)\)\s*:\s*\(([\s\S]*?)\)\s*\}/,
-  );
-  assert.ok(
-    metricsTernaryMatch,
-    'bloco .metrics em app/page.tsx deve condicionar os links estritamente a viewState.kind === "ready"',
-  );
-  const [, readyMetricsBranch, nonReadyMetricsBranch] = metricsTernaryMatch;
-  assert.match(
-    readyMetricsBranch,
-    /<Link\b[^>]*href=\{HOME_METRIC_ROUTES\.documents\}[\s\S]*?DOCUMENTOS/,
-    'ramo ready de .metrics deve envolver DOCUMENTOS em <Link href={HOME_METRIC_ROUTES.documents}>',
-  );
-  assert.match(
-    readyMetricsBranch,
-    /<Link\b[^>]*href=\{HOME_METRIC_ROUTES\.published\}[\s\S]*?PUBLICADOS/,
-    'ramo ready de .metrics deve envolver PUBLICADOS em <Link href={HOME_METRIC_ROUTES.published}>',
-  );
-  assert.match(
-    readyMetricsBranch,
-    /<Link\b[^>]*href=\{HOME_METRIC_ROUTES\.pending\}[\s\S]*?PARA VOCÊ/,
-    'ramo ready de .metrics deve envolver PARA VOCÊ em <Link href={HOME_METRIC_ROUTES.pending}>',
-  );
-  assert.equal(
-    nonReadyMetricsBranch.includes('<Link'),
-    false,
-    'bloco .metrics não deve renderizar <Link> fora de viewState.kind === "ready" (fail-closed)',
+  assert.deepEqual(
+    buildHomeMetricCards({
+      viewKind: 'ready',
+      documentsCount: 1,
+      publishedCount: 1,
+      tasksCount: 1,
+    }).map((card) => card.href),
+    [HOME_METRIC_ROUTES.documents, HOME_METRIC_ROUTES.published, HOME_METRIC_ROUTES.pending],
+    'buildHomeMetricCards deve derivar os 3 hrefs diretamente de HOME_METRIC_ROUTES',
   );
   assert.match(
     homeSrc,
-    /<section\s+id="minhas-tarefas"\s+className="panel">/,
+    /<div\s+className="metrics">[\s\S]*?metricCards\.map\([\s\S]*?card\.interactive\s*\?\s*\(\s*<Link[\s\S]*?href=\{card\.href\}[\s\S]*?\)\s*:\s*\(\s*<div/,
+    'bloco .metrics em app/page.tsx deve renderizar <Link> apenas quando card.interactive (ready) e <div> estático fora de ready',
+  );
+  assert.match(
+    homeSrc,
+    /<section\s+className="panel"\s+id="minhas-tarefas">/,
     'app/page.tsx deve declarar id="minhas-tarefas" na seção Minhas tarefas para o destino HOME_METRIC_ROUTES.pending',
+  );
+});
+
+test('buildHomeMetricCards fail-closed contract across loading, error and ready states', () => {
+  // 1. Estados não-prontos (loading, error, ausente/inválido) falham fechados com interactive=false e value="–"
+  for (const input of [
+    { viewKind: 'loading', documentsCount: 12, publishedCount: 5, tasksCount: 3 },
+    { viewKind: 'error', documentsCount: 12, publishedCount: 5, tasksCount: 3 },
+    { viewKind: undefined, documentsCount: 0, publishedCount: 0, tasksCount: 0 },
+    undefined,
+  ]) {
+    const cards = buildHomeMetricCards(input);
+    assert.equal(cards.length, 3, 'buildHomeMetricCards deve retornar exatamente 3 descriptors');
+    assert.deepEqual(
+      cards.map((card) => ({
+        id: card.id,
+        label: card.label,
+        value: card.value,
+        href: card.href,
+        interactive: card.interactive,
+      })),
+      [
+        { id: 'documents', label: 'DOCUMENTOS', value: '–', href: '/documentos', interactive: false },
+        {
+          id: 'published',
+          label: 'PUBLICADOS',
+          value: '–',
+          href: '/documentos?state=published',
+          interactive: false,
+        },
+        { id: 'tasks', label: 'PARA VOCÊ', value: '–', href: '#minhas-tarefas', interactive: false },
+      ],
+      'estados fora de ready devem retornar interactive=false e value="–" sem zeros forjados',
+    );
+    for (const card of cards) {
+      assert.equal(typeof card.ariaLabel, 'string');
+      assert.ok(card.ariaLabel.length > 0, 'ariaLabel deve ser não-vazio');
+    }
+  }
+
+  // 2. Estado ready retorna 3 cards interativos com valores formatados (incluindo 0 explícito)
+  assert.deepEqual(
+    buildHomeMetricCards({
+      viewKind: 'ready',
+      documentsCount: 14,
+      publishedCount: 6,
+      tasksCount: 0,
+    }),
+    [
+      {
+        id: 'documents',
+        label: 'DOCUMENTOS',
+        value: '14',
+        href: '/documentos',
+        ariaLabel: 'Documentos: 14. Abrir biblioteca de documentos',
+        interactive: true,
+      },
+      {
+        id: 'published',
+        label: 'PUBLICADOS',
+        value: '6',
+        href: '/documentos?state=published',
+        ariaLabel: 'Publicados: 6. Abrir documentos publicados',
+        interactive: true,
+      },
+      {
+        id: 'tasks',
+        label: 'PARA VOCÊ',
+        value: '0',
+        href: '#minhas-tarefas',
+        ariaLabel: 'Para você: 0 ações pendentes. Ir para Minhas tarefas',
+        interactive: true,
+      },
+    ],
+    'estado ready deve retornar descriptors interativos com hrefs canônicos e contagens válidas',
+  );
+
+  // 3. Contadores inválidos em ready não forjam zeros nem NaN
+  const degradedReady = buildHomeMetricCards({
+    viewKind: 'ready',
+    documentsCount: Number.NaN,
+    publishedCount: -2,
+    tasksCount: null,
+  });
+  assert.deepEqual(
+    degradedReady.map((card) => ({ id: card.id, value: card.value, interactive: card.interactive })),
+    [
+      { id: 'documents', value: '–', interactive: true },
+      { id: 'published', value: '–', interactive: true },
+      { id: 'tasks', value: '–', interactive: true },
+    ],
+    'contadores inválidos em ready devem falhar fechados para "–"',
+  );
+
+  // 4. Consumidor apps/arkhe-intra/app/page.tsx: importa e consome buildHomeMetricCards com <Link> condicional
+  const homeSrc = readFileSync(join(root, 'app/page.tsx'), 'utf8');
+  assert.match(
+    homeSrc,
+    /import\s*\{[^}]*\bbuildHomeMetricCards\b[^}]*\}\s*from\s*['"]@\/lib\/home-view-state\.mjs['"]/,
+    'app/page.tsx deve importar buildHomeMetricCards de @/lib/home-view-state.mjs',
+  );
+  assert.match(
+    homeSrc,
+    /const\s+metricCards\s*=\s*buildHomeMetricCards\(\s*\{[\s\S]*?viewKind:\s*viewState\.kind[\s\S]*?documentsCount:[\s\S]*?publishedCount[\s\S]*?tasksCount:[\s\S]*?\}\s*\)/,
+    'app/page.tsx deve derivar metricCards via buildHomeMetricCards({ viewKind: viewState.kind, ... })',
+  );
+  assert.match(
+    homeSrc,
+    /card\.interactive\s*\?\s*\(\s*<Link[\s\S]*?href=\{card\.href\}[\s\S]*?className="metric-card metric-card--interactive"[\s\S]*?aria-label=\{card\.ariaLabel\}/,
+    'app/page.tsx deve renderizar <Link> acionável com href e aria-label quando card.interactive for verdadeiro',
+  );
+  assert.match(
+    homeSrc,
+    /<div\s+key=\{card\.id\}\s+className="metric-card metric-card--static">/,
+    'app/page.tsx deve renderizar <div> estático não-interativo (sem aria-label proibido em generic) quando card.interactive for falso',
+  );
+  assert.doesNotMatch(
+    homeSrc,
+    /<span>DOCUMENTOS<\/span>/,
+    'app/page.tsx não deve manter os <div> estáticos inline legados em .metrics',
+  );
+  assert.match(
+    homeSrc,
+    /<section\s+className="panel"\s+id="minhas-tarefas">/,
+    'app/page.tsx deve expor id="minhas-tarefas" para o destino #minhas-tarefas do card PARA VOCÊ',
+  );
+
+  // 5. Estilos acessíveis em apps/arkhe-intra/app/base.css (:hover, :focus-visible e alvo >= 24px)
+  const intraBaseCss = readFileSync(join(root, 'app/base.css'), 'utf8');
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*a\.metric-card:hover\s*\{[^}]*border-color:\s*var\(--arkhe-primary\)/,
+    'app/base.css deve estilizar .metrics > a.metric-card:hover com token contratado de contraste',
+  );
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*a\.metric-card:focus-visible\s*\{[^}]*outline:\s*3px\s+solid\s+var\(--arkhe-focus-ring\)/,
+    'app/base.css deve declarar outline: 3px solid var(--arkhe-focus-ring) em .metrics > a.metric-card:focus-visible',
+  );
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*\.metric-card\s*\{[^}]*min-height:\s*(?:2[4-9]|[3-9]\d)px/,
+    'app/base.css deve garantir alvo mínimo >= 24px em .metrics > .metric-card',
   );
 });
 
@@ -5825,7 +5954,33 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
   assert.equal(USF_RPC_IDEM_STEPS.length, 8, 'Máquina de idempotência deve declarar 8 etapas');
 
   // Filtros e DAG acíclico + detecção de ciclo (Invariante I5)
+  assert.equal(hasActiveUsfListFilters('ALL', ''), false, 'Sem filtro de categoria nem busca deve retornar false');
+  assert.equal(hasActiveUsfListFilters('ALL', '   '), false, 'Busca apenas com espaços não deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('D', ''), true, 'Filtro de categoria diferente de ALL deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('ALL', 'USF-SYS-002'), true, 'Termo de busca preenchido deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('BLOCKER', 'XCF-001'), true, 'Categoria e busca combinadas devem ativar filtros');
   assert.equal(filterUsfLabs(USF_LABS, 'D', '').length, 5, 'Família D deve ter 5 laboratórios');
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'ALL', '').length,
+    35,
+    'filterUsfNegVectors sem filtros deve preservar os 35 vetores NEG',
+  );
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'TRUST_POLICY', '').length,
+    9,
+    'filterUsfNegVectors deve filtrar por bucket TRUST_POLICY (9 vetores)',
+  );
+  assert.deepEqual(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'ALL', '  neg-001  ').map((v) => v.id),
+    ['NEG-001'],
+    'filterUsfNegVectors deve normalizar espaços e maiúsculas no termo de busca',
+  );
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'RPC_ID', 'termo-inexistente-xyz').length,
+    0,
+    'filterUsfNegVectors deve retornar lista vazia quando nenhum vetor corresponde',
+  );
+  assert.equal(hasActiveUsfListFilters('BLOCKER', '  '), true, 'Categoria ativa com busca em branco deve ativar filtros');
   assert.equal(detectDependencyCycles(USF_LABS).hasCycle, false, 'DAG canônico não pode conter ciclos');
   assert.equal(validateInterfaceContractI5('USF-SYS-002', USF_LABS).verdict, 'PASS');
   const cyclicLabs = USF_LABS.map((lab) =>
@@ -5904,10 +6059,16 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
     'SlideOverDialog',
     'ArkheDrawer',
     'CopyButton',
+    'Empty',
+    'SearchFilterField',
     'LiveStatus',
     'Notice',
     'Badge',
     'QueryPanelState',
+    'filterUsfNegVectors',
+    'hasActiveUsfListFilters',
+    'aria-live="polite"',
+    'Limpar filtros',
     'USF_NO_SECURITY_AUTHORITY_LABEL',
     'USF_POLICY_ENGINE_ID',
     'USF_FREEZE_GATE_STATUS',
@@ -5933,6 +6094,26 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
   ]) {
     assert.ok(usfPageSrc.includes(requiredToken), `app/usf/page.tsx deve conter "${requiredToken}"`);
   }
+  assert.doesNotMatch(
+    usfPageSrc,
+    /<input\b[^>]*usf-search/,
+    'app/usf/page.tsx não pode usar <input> cru com classe .usf-search',
+  );
+  assert.equal(
+    usfPageSrc.includes('className="usf-search"'),
+    false,
+    'app/usf/page.tsx deve remover className="usf-search" artesanal',
+  );
+  assert.equal(
+    (usfPageSrc.match(/<SearchFilterField\b/g) || []).length,
+    3,
+    'app/usf/page.tsx deve renderizar 3 SearchFilterField (Laboratórios, Vetores NEG e Achados XCF)',
+  );
+  assert.equal(
+    (usfPageSrc.match(/<Empty\b/g) || []).length,
+    3,
+    'app/usf/page.tsx deve renderizar 3 estados vazios <Empty> com recuperação em 1 clique',
+  );
 });
 
 test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, observabilidade e páginas conectadas', () => {
@@ -6035,6 +6216,17 @@ test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, ob
       `e2e/usf-a11y.spec.mjs deve cobrir "${a11yToken}" em WCAG 2.2 AA`,
     );
   }
+
+  // Sincronização de URL ao clicar nas abas do USF P7 Studio
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.ok(
+    usfPageSrc.includes('useRouter'),
+    'app/usf/page.tsx deve usar useRouter para sincronizar a URL das abas',
+  );
+  assert.ok(
+    usfPageSrc.includes('router.replace(buildUsfViewHref('),
+    'app/usf/page.tsx deve chamar router.replace(buildUsfViewHref(...) ao alternar abas',
+  );
 });
 
 

@@ -5,7 +5,6 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { Suspense, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Search,
   ArrowDownUp,
   Fingerprint,
   Download,
@@ -54,6 +53,7 @@ import {
   Notice,
   PageTitle,
   QueryPanelState,
+  SearchFilterField,
 } from '@/components/ui';
 import { useAnnounce } from '@/components/providers';
 
@@ -140,7 +140,6 @@ function AuditTrail() {
   const searchParams = useSearchParams();
   const announce = useAnnounce();
   const exportTriggerRef = useRef<HTMLButtonElement>(null);
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const {
     status: linkCopyStatus,
     announcement: linkCopyAnnouncement,
@@ -296,7 +295,7 @@ function AuditTrail() {
   const integrity = data?.auditIntegrity ?? dashboard.data?.auditIntegrity;
   const verdict = integrity === undefined ? 'INCONCLUSIVE' : integrity ? 'PASS' : 'FAIL';
   const hasFilters = hasActiveAuditFilters({
-    search: searchInput,
+    searchInput,
     debouncedSearch,
     actor: actorFilter,
     action: actionFilter,
@@ -366,6 +365,14 @@ function AuditTrail() {
     if (actorFilter) return `${countLabel} · ${actorFilter}`;
     return `${countLabel} · todo o período`;
   }, [data?.total, fromDate, toDate, actionFilter, actorFilter]);
+
+  function handleSearchChange(nextValue: string) {
+    setSearchInput(nextValue);
+    if (nextValue.trim() === '') {
+      setDebouncedSearch('');
+      setPage(1);
+    }
+  }
 
   function clearFilters() {
     setSearchInput('');
@@ -595,31 +602,16 @@ function AuditTrail() {
       <div className={drawerOpen ? 'auditoria-split has-drawer' : 'auditoria-split'}>
         <div className="auditoria-primary">
           <section aria-label="Filtros da trilha de auditoria" className="panel auditoria-filter-bar">
-            <div className="auditoria-search">
-              <Search size={16} className="auditoria-search-icon" aria-hidden="true" />
-              <input
-                ref={searchInputRef}
-                aria-label="Buscar evento, recurso ou digest"
-                placeholder="Buscar evento, recurso ou digest..."
-                value={searchInput}
-                onChange={event => setSearchInput(event.target.value)}
-              />
-              {searchInput ? (
-                <button
-                  type="button"
-                  className="auditoria-search-clear clear-filter"
-                  aria-label="Limpar busca"
-                  onClick={() => {
-                    setSearchInput('');
-                    setDebouncedSearch('');
-                    setPage(1);
-                    searchInputRef.current?.focus();
-                  }}
-                >
-                  <X size={16} aria-hidden="true" />
-                </button>
-              ) : null}
-            </div>
+            <SearchFilterField
+              className="auditoria-search"
+              value={searchInput}
+              onChange={handleSearchChange}
+              ariaLabel="Buscar evento, recurso ou digest"
+              placeholder="Buscar evento, recurso ou digest..."
+              clearLabel="Limpar busca da auditoria"
+              searchIconSize={16}
+              clearIconSize={15}
+            />
 
             <label className="auditoria-filter-field">
               <span>Responsável:</span>

@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import math
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -34,6 +35,7 @@ TAU_STATUS_VALUES = (
 )
 ACAL_CONTROL_TRANSITIONS = ("Idle", "Acquire", "Maintain", "Shift", "Contested")
 _VALID_ACAL_CONTROL_TRANSITIONS: frozenset[str] = frozenset(ACAL_CONTROL_TRANSITIONS)
+ACAL_CONTROL_TRANSITIONS_SET: frozenset[str] = _VALID_ACAL_CONTROL_TRANSITIONS
 ACAL_MODELING_SCOPES = ("ProcessDynamics", "StaticParametersOnly")
 ACAL_LESION_MODES = (
     "none",
@@ -177,7 +179,10 @@ def _validate_strict_float(
     raw = data[key] if key in data else default
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ValueError(f"SelfModelSnapshot.{key} deve ser número finito")
-    val = float(raw)
+    try:
+        val = float(raw)
+    except OverflowError as exc:
+        raise ValueError(f"SelfModelSnapshot.{key} excede limite finito de float") from exc
     if not math.isfinite(val):
         raise ValueError(f"SelfModelSnapshot.{key} deve ser número finito")
     if strictly_positive and val <= 0.0:
@@ -392,24 +397,24 @@ class SelfModelSnapshot:
         raw_history = data["longitudinal_history"] if "longitudinal_history" in data else []
         if not isinstance(raw_history, list):
             raise ValueError("SelfModelSnapshot.longitudinal_history deve ser uma lista")
-        restored_history = [SelfModelHistoryEntry.from_dict(item) for item in raw_history]
-        if len(restored_history) > max_history_entries:
-            restored_history = restored_history[-max_history_entries:]
+        history_window: deque[SelfModelHistoryEntry] = deque(maxlen=max_history_entries)
+        for item in raw_history:
+            history_window.append(SelfModelHistoryEntry.from_dict(item))
+        restored_history = list(history_window)
 
         raw_self_mod_history = (
             data["self_modification_history"] if "self_modification_history" in data else []
         )
         if not isinstance(raw_self_mod_history, list):
             raise ValueError("SelfModelSnapshot.self_modification_history deve ser uma lista")
-        validated_self_mod: list[dict[str, Any]] = []
+        self_mod_window: deque[Mapping[str, Any]] = deque(maxlen=max_history_entries)
         for item in raw_self_mod_history:
             if not isinstance(item, Mapping):
                 raise ValueError(
                     "SelfModelSnapshot.self_modification_history deve conter apenas dicionários"
                 )
-            validated_self_mod.append(copy.deepcopy(dict(item)))
-        if len(validated_self_mod) > max_history_entries:
-            validated_self_mod = validated_self_mod[-max_history_entries:]
+            self_mod_window.append(item)
+        validated_self_mod = [copy.deepcopy(dict(item)) for item in self_mod_window]
 
         return cls(
             workspace=tuple(validated_workspace),
@@ -496,6 +501,41 @@ class AcalTelemetryPayload(TypedDict):
     broadcast_event: AcalBroadcastEventPayload
     focus_dwell_steps: int
     focus_transitions_tracked: int
+
+
+class SelfModelStateSnapshot(TypedDict, total=False):
+    """Contrato serializado de snapshot aceito por `SelfModel.restore_state`."""
+
+    workspace: list[Any]
+    attention_schema_active: bool
+    process_self_model_active: bool
+    broadcast_active: bool
+    metacognition_active: bool
+    step_index: int
+    updates_processed: int
+    tracked_focus_id: str | None
+    last_actual_focus_id: str | None
+    tracked_competitors: int
+    estimated_focus_share_bps: float
+    estimated_competition_bps: float
+    focus_dwell_steps: int
+    focus_transitions_tracked: int
+    estimated_transition: str
+    last_process_confidence_bps: int | None
+    noise_threshold: float
+    unregulated_noise_drift: float
+    last_effective_noise: float
+    monitored_events: int
+    access_markers_emitted: int
+    last_observation: AcalProcessObservationPayload | None
+    last_broadcast_event: AcalBroadcastEventPayload | None
+    last_task_domain_id: str | None
+    last_task_schema_digest: str | None
+    observed_task_schemas: dict[str, str]
+    run_index: int
+    max_history_entries: int
+    longitudinal_history: list[dict[str, Any]]
+    self_modification_history: list[dict[str, Any]]
 
 
 @runtime_checkable
@@ -1136,7 +1176,7 @@ class SelfModel:
     def capture_state(self) -> dict[str, Any]:
         return self._to_snapshot().to_dict()
 
-    def restore_state(self, state: dict[str, Any]) -> None:
+    def restore_state(self, state: SelfModelStateSnapshot | Mapping[str, Any]) -> None:
         snapshot = SelfModelSnapshot.from_dict(
             state,
             default_max_history=self.max_history_entries,

@@ -498,3 +498,45 @@ export function computeRevisionDiff(previous, current, options = {}) {
     truncatedToParagraph,
   };
 }
+
+/**
+ * Serializa um `RevisionDiff` em texto unificado (`---` / `+++` / `@@` e linhas `+`/`-`/` `)
+ * de forma determinística em tempo O(L) e espaço O(L).
+ * Falha fechado retornando `''` quando `!diff` ou `diff.hunks.length === 0`.
+ *
+ * @param {RevisionDiff | null | undefined} diff
+ * @param {{ baseRev?: number | string; targetRev?: number | string; documentTitle?: string }} [options]
+ * @returns {string}
+ */
+export function formatUnifiedDiffText(diff, options = {}) {
+  if (!diff || !Array.isArray(diff.hunks) || diff.hunks.length === 0) {
+    return '';
+  }
+
+  const rawTitle = typeof options?.documentTitle === 'string' ? options.documentTitle.trim() : '';
+  const titleLabel = rawTitle.length > 0 ? rawTitle : 'documento';
+  const baseLabel =
+    options?.baseRev !== undefined && options?.baseRev !== null ? `v${options.baseRev}` : 'base';
+  const targetLabel =
+    options?.targetRev !== undefined && options?.targetRev !== null ? `v${options.targetRev}` : 'alvo';
+
+  /** @type {string[]} */
+  const out = [`--- ${titleLabel} (${baseLabel})`, `+++ ${titleLabel} (${targetLabel})`];
+
+  for (const hunk of diff.hunks) {
+    const oldStart = hunk.baseStart ?? hunk.oldStart ?? 0;
+    const oldCount = hunk.baseCount ?? hunk.oldCount ?? 0;
+    const newStart = hunk.targetStart ?? hunk.newStart ?? 0;
+    const newCount = hunk.targetCount ?? hunk.newCount ?? 0;
+    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
+
+    const hunkLines = Array.isArray(hunk.lines) ? hunk.lines : [];
+    for (const line of hunkLines) {
+      const prefix = line.type === 'added' ? '+' : line.type === 'removed' ? '-' : ' ';
+      const text = typeof line.text === 'string' ? line.text : '';
+      out.push(`${prefix}${text}`);
+    }
+  }
+
+  return out.join('\n');
+}

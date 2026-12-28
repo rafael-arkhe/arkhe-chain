@@ -3646,6 +3646,176 @@ def test_recovered_rotated_segment_never_bricks_on_rotation(tmp_path: Path) -> N
     assert legacy_led.verify_chain()["verified"] is True
 
 
+def test_verify_chain_rejects_missing_or_forged_approval_and_sidecar_drift(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1: `verify_chain()` valida fail-closed `approval_record`, `pending_marker` e `manifest_sidecar` em todos os estados da âncora."""
+    work_dir = str(tmp_path / "verify_chain_sidecar_matrix")
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _build_signers_and_trust_store()
+    anc_p = os.path.join(work_dir, "anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+
+    # 1. RESERVED -> falha fechado com I-1: ANCHOR_RESERVED_NOT_INITIALIZED
+    res_p = os.path.join(work_dir, "reserved.jsonl")
+    reserve_new_ledger(res_p, anc, ledger_id="led-reserved")
+    res_led = LedgerV0616(res_p, anc)
+    with pytest.raises(IntegrityError, match="ANCHOR_RESERVED_NOT_INITIALIZED"):
+        res_led.verify_chain()
+
+    # 2. REGISTERED_CLEAN -> baseline passa; qualquer sidecar indevido falha fechado (H-157)
+    clean_p = os.path.join(work_dir, "registered_clean.jsonl")
+    register_new_ledger(clean_p, anc, ledger_id="led-reg-clean")
+    clean_led = LedgerV0616(clean_p, anc)
+    clean_led.transition("rc-0", "H-RC-0", "CREATE", "INIT", signer=signers["orchestrator"])
+    assert clean_led.verify_chain()["verified"] is True
+
+    for unexpected_path in (
+        pending_marker_path(clean_p),
+        manifest_sidecar_path(clean_p),
+        approval_record_path(clean_p),
+    ):
+        Path(unexpected_path).write_text("unexpected-sidecar\n", encoding="utf-8")
+        try:
+            with pytest.raises(IntegrityError, match="UNEXPECTED_SIDECAR_ON_REGISTERED_CLEAN"):
+                clean_led.verify_chain()
+        finally:
+            os.unlink(unexpected_path)
+    assert clean_led.verify_chain()["verified"] is True
+
+    # 3. CLEAN_VERIFIED -> baseline passa; pending_marker ou approval_record indevidos falham fechado (H-157)
+    clean_src_p = os.path.join(work_dir, "clean_src.jsonl")
+    register_new_ledger(clean_src_p, anc, ledger_id="led-clean-src")
+    clean_src_led = LedgerV0616(clean_src_p, anc)
+    clean_src_led.transition("cs-0", "H-CS-0", "CREATE", "INIT", signer=signers["orchestrator"])
+    clean_quar_p = os.path.join(work_dir, "clean_src.quarantine.jsonl")
+    clean_rec_p = os.path.join(work_dir, "clean_verified.jsonl")
+    clean_mf = quarantine_and_recover_segment(
+        clean_src_p, clean_quar_p, clean_rec_p, anc, recovered_ledger_id="led-clean-verified"
+    )
+    assert clean_mf["tail_integrity_failed"] is False
+    clean_rec_led = LedgerV0616(clean_rec_p, anc)
+    assert clean_rec_led.verify_chain()["verified"] is True
+
+    for drift_path in (
+        pending_marker_path(clean_rec_p),
+        approval_record_path(clean_rec_p),
+    ):
+        Path(drift_path).write_text("drift\n", encoding="utf-8")
+        try:
+            with pytest.raises(IntegrityError, match="CLEAN_VERIFIED_SIDECAR_INCONSISTENT"):
+                clean_rec_led.verify_chain()
+        finally:
+            os.unlink(drift_path)
+    assert clean_rec_led.verify_chain()["verified"] is True
+
+    # 4. QUARANTINED_SUPERSEDED -> falha fechado com I-1: LEDGER_QUARANTINED_SUPERSEDED_NOT_WRITABLE
+    with pytest.raises(IntegrityError, match="LEDGER_QUARANTINED_SUPERSEDED_NOT_WRITABLE"):
+        clean_src_led.verify_chain()
+
+    # 5. PENDING -> recuperação com cauda truncada: baseline passa; ausência/drift de marker ou approval indevido falham fechado
+    torn_src_p = os.path.join(work_dir, "torn_src.jsonl")
+    register_new_ledger(torn_src_p, anc, ledger_id="led-torn-src")
+    torn_src_led = LedgerV0616(
+        torn_src_p, anc, max_events_per_segment=2, auto_rotate_segments=False
+    )
+    torn_src_led.transition("ts-0", "H-TS-0", "CREATE", "INIT", signer=signers["orchestrator"])
+    torn_src_led.transition("ts-1", "H-TS-1", "CREATE", "INIT", signer=signers["orchestrator"])
+    torn_src_led.rotate_segment()
+    torn_src_led.transition("ts-2", "H-TS-2", "CREATE", "INIT", signer=signers["orchestrator"])
+    write_append_fsync(torn_src_p, b'{"corrupt_torn_tail_sidecar_test')
+
+    torn_quar_p = os.path.join(work_dir, "torn_src.quarantine.jsonl")
+    rec_p = os.path.join(work_dir, "pending_then_approved.jsonl")
+    rec_mf = quarantine_and_recover_segment(
+        torn_src_p, torn_quar_p, rec_p, anc, recovered_ledger_id="led-pending-approved"
+    )
+    assert rec_mf["tail_integrity_failed"] is True
+    rec_led = LedgerV0616(rec_p, anc)
+
+    # PENDING válido DEVE passar verify_chain()
+    pending_chain = rec_led.verify_chain()
+    assert pending_chain["verified"] is True
+    assert pending_chain["total_event_count"] == 3
+
+    mk_p = pending_marker_path(rec_p)
+    ap_p = approval_record_path(rec_p)
+    orig_mk_bytes = Path(mk_p).read_bytes()
+
+    # PENDING sem pending_marker -> falha fechado (H-157)
+    os.unlink(mk_p)
+    try:
+        with pytest.raises(IntegrityError, match="PENDING_SIDECAR_INCONSISTENT"):
+            rec_led.verify_chain()
+    finally:
+        Path(mk_p).write_bytes(orig_mk_bytes)
+
+    # PENDING com pending_marker adulterado -> falha fechado (H-130)
+    Path(mk_p).write_text("0" * 64 + "\n", encoding="utf-8")
+    try:
+        with pytest.raises(IntegrityError, match="MARKER_MANIFEST_HASH_MISMATCH"):
+            rec_led.verify_chain()
+    finally:
+        Path(mk_p).write_bytes(orig_mk_bytes)
+
+    # PENDING com approval_record indevido -> falha fechado (H-157)
+    Path(ap_p).write_text("{}\n", encoding="utf-8")
+    try:
+        with pytest.raises(IntegrityError, match="PENDING_SIDECAR_INCONSISTENT"):
+            rec_led.verify_chain()
+    finally:
+        os.unlink(ap_p)
+
+    # 6. APPROVED -> aprova recuperação e testa ausência/forja de approval_record e pending_marker residual
+    rec_led.resume_from_recovery(signers["approver"], True)
+    assert rec_led.verify_chain()["verified"] is True
+    orig_ap_bytes = Path(ap_p).read_bytes()
+
+    # APPROVED sem approval_record -> falha fechado (H-157)
+    os.unlink(ap_p)
+    try:
+        with pytest.raises(IntegrityError, match="APPROVED_SIDECAR_INCONSISTENT"):
+            rec_led.verify_chain()
+    finally:
+        Path(ap_p).write_bytes(orig_ap_bytes)
+
+    # APPROVED com approval_record forjado (assinatura adulterada) -> falha fechado
+    forged_ap = json.loads(orig_ap_bytes.decode("utf-8"))
+    forged_ap["signature_ed25519"] = (
+        "0" if forged_ap["signature_ed25519"][0] != "0" else "1"
+    ) + forged_ap["signature_ed25519"][1:]
+    Path(ap_p).write_text(canonical_json(forged_ap) + "\n", encoding="utf-8")
+    try:
+        with pytest.raises(IntegrityError):
+            rec_led.verify_chain()
+    finally:
+        Path(ap_p).write_bytes(orig_ap_bytes)
+
+    # APPROVED com approval_record assinado mas com approval_digest divergente da âncora -> falha fechado (H-165)
+    forged_digest_ap = json.loads(orig_ap_bytes.decode("utf-8"))
+    forged_digest_ap["approval_digest"] = "f" * 64
+    Path(ap_p).write_text(canonical_json(forged_digest_ap) + "\n", encoding="utf-8")
+    try:
+        with pytest.raises(IntegrityError, match="H-165"):
+            rec_led.verify_chain()
+    finally:
+        Path(ap_p).write_bytes(orig_ap_bytes)
+
+    # APPROVED com pending_marker residual -> falha fechado (H-157)
+    Path(mk_p).write_bytes(orig_mk_bytes)
+    try:
+        with pytest.raises(IntegrityError, match="APPROVED_SIDECAR_INCONSISTENT"):
+            rec_led.verify_chain()
+    finally:
+        os.unlink(mk_p)
+
+    # Baseline APPROVED restaurado volta a passar
+    assert rec_led.verify_chain()["verified"] is True
+
+
 if __name__ == "__main__":
     base_dir = os.path.dirname(os.path.abspath(__file__))
     ev_dir = os.path.join(base_dir, "evidence")

@@ -13,6 +13,10 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   `config/release-manifest.json` ou `scripts/unified_release_packaging.py` deixar de casar com
   o regex `files:` do hook `unified-release-manifest-check` em `.pre-commit-config.yaml`,
   `test_precommit_hook_tracks_every_manifest_artifact_path` falha imediatamente.
+- Se o hook `unified-release-manifest-check` em `.pre-commit-config.yaml` deixar de usar
+  `language: system`, omitir `Cargo.toml` raiz no filtro `files:`, ou se a execução real do
+  comando `entry` falhar por drift de SHA-256 em `config/release-manifest.json`,
+  `test_precommit_hook_covers_root_cargo_version_and_executes_entry_cleanly` falha imediatamente.
 - Se `--generate --check --manifest <caminho_externo>` voltar a lançar `ValueError` em
   `relative_to(repo_root)`, `test_generate_and_check_supports_external_manifest_path` falha imediatamente.
 - Se `scripts/unified_release_packaging.py --check` for removido de
@@ -22,6 +26,14 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   `NaN`/`Infinity`) ou a dica de remediação de `[RELEASE_MANIFEST_SHA256_MISMATCH]` forem removidos
   de `scripts/unified_release_packaging.py`,
   `test_check_rejects_duplicate_json_keys_and_non_finite_constants_and_emits_remediation_hint`
+  falha imediatamente.
+- Se `loads_strict_json` for removido de `scripts/release_governance_contract.py` ou duplicado em
+  `scripts/unified_release_packaging.py`,
+  `test_strict_json_parser_centralized_in_release_governance_contract` falha imediatamente.
+- Se qualquer endurecimento fail-closed de `packaging/linux/build.py::verify_linux_packages`
+  (JSON estrito em `SHA256SUMS.json`, inventário fechado, bloqueio de segredos/symlinks ou
+  obrigatoriedade de `dpkg-deb`) for removido ou enfraquecido,
+  `test_verify_linux_packages_fails_closed_on_strict_json_inventory_secrets_symlinks_and_missing_dpkg`
   falha imediatamente.
 - Se a flag `--check-paths` ou a indexação `O(F)` / consulta `O(k)` via `set` de caminhos
   rastreados for removida ou deixar de detectar drift em artefatos alterados,
@@ -44,6 +56,7 @@ import importlib.util
 import io
 import json
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -66,6 +79,7 @@ from release_governance_contract import (  # noqa: E402
     RELEASE_MANIFEST_REL,
     REQUIRED_RELEASE_INTERFACE_FAMILIES,
     UNIFIED_RELEASE_PACKAGING_SCRIPT_REL,
+    loads_strict_json,
     validate_release_manifest_contract,
     verify_release_manifest_checksums,
 )
@@ -385,6 +399,76 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
         )
         self.assertIn(sample_path, mutated_uncovered)
 
+    def test_precommit_hook_covers_root_cargo_version_and_executes_entry_cleanly(self) -> None:
+        """Falha se o hook pre-commit omitir `Cargo.toml` raiz, perder `language: system` ou falhar ao executar `entry`."""
+        hook_fields = _load_precommit_hook_fields(PRECOMMIT_HOOK_ID)
+        self.assertIsNotNone(
+            hook_fields,
+            msg=f"Hook `{PRECOMMIT_HOOK_ID}` não encontrado em `.pre-commit-config.yaml`.",
+        )
+        assert hook_fields is not None
+
+        self.assertEqual(
+            hook_fields.get("language"),
+            "system",
+            msg=f"Hook `{PRECOMMIT_HOOK_ID}` deve declarar `language: system` ({hook_fields!r}).",
+        )
+        self.assertEqual(
+            hook_fields.get("pass_filenames"),
+            "false",
+            msg=f"Hook `{PRECOMMIT_HOOK_ID}` deve declarar `pass_filenames: false` ({hook_fields!r}).",
+        )
+        entry = hook_fields.get("entry", "")
+        self.assertEqual(
+            entry,
+            f"python3 {UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --check",
+            msg=f"Comando `entry` inesperado no hook `{PRECOMMIT_HOOK_ID}`: {entry!r}",
+        )
+
+        files_regex = hook_fields.get("files", "")
+        compiled = re.compile(files_regex)
+        for critical_path in (
+            "Cargo.toml",
+            "packaging/core/sdk/arkhe_sdk.py",
+            "orchestration/arkhe-runtime/openapi.json",
+            "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+            "cognition/arkhe-cognition-sdk/Cargo.toml",
+        ):
+            self.assertIsNotNone(
+                compiled.search(critical_path),
+                msg=(
+                    f"O filtro `files:` do hook `{PRECOMMIT_HOOK_ID}` deve cobrir "
+                    f"`{critical_path}`."
+                ),
+            )
+        self.assertIsNone(
+            compiled.search("packaging/core/crates/untracked-sentinel/Cargo.toml"),
+            msg=(
+                f"O filtro `files:` do hook `{PRECOMMIT_HOOK_ID}` deve ancorar `Cargo.toml` "
+                "na raiz sem capturar manifestos Cargo não rastreados."
+            ),
+        )
+
+        cmd = shlex.split(entry)
+        if cmd and cmd[0] == "python3":
+            cmd[0] = sys.executable
+        proc = subprocess.run(
+            cmd,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=(
+                f"Execução do comando `entry` do hook `{PRECOMMIT_HOOK_ID}` falhou "
+                f"(exit={proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}"
+            ),
+        )
+        self.assertIn("PASS:", proc.stdout)
+
     def test_guardrail_preflight_runs_unified_release_manifest_check(self) -> None:
         """Falha se `guardrail_preflight.py::PREFLIGHT_STEPS` omitir `unified_release_packaging.py --check`."""
         preflight = _import_module("guardrail_preflight", GUARDRAIL_PREFLIGHT_SCRIPT_REL)
@@ -508,6 +592,135 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             mismatch_err_text = mismatch_stderr.getvalue()
             self.assertIn(f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]", mismatch_err_text)
             self.assertIn(expected_remediation_cmd, mismatch_err_text)
+
+    def test_strict_json_parser_centralized_in_release_governance_contract(self) -> None:
+        """Falha se `loads_strict_json` for removido do contrato ou duplicado em unified_release_packaging."""
+        self.assertEqual(loads_strict_json('{"ok": true, "n": 1}'), {"ok": True, "n": 1})
+
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED.*duplicada"):
+            loads_strict_json('{"a": 1, "a": 2}')
+
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED.*duplicada"):
+            loads_strict_json('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(constant=constant):
+                with self.assertRaisesRegex(ValueError, f"FAIL_CLOSED.*{re.escape(constant)}"):
+                    loads_strict_json(f'{{"x": {constant}}}')
+
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        self.assertFalse(
+            hasattr(unified, "_loads_strict_json"),
+            msg="`scripts/unified_release_packaging.py` não deve duplicar `_loads_strict_json`.",
+        )
+        self.assertIs(unified.loads_strict_json, loads_strict_json)
+
+    def test_verify_linux_packages_fails_closed_on_strict_json_inventory_secrets_symlinks_and_missing_dpkg(
+        self,
+    ) -> None:
+        """Falha se `verify_linux_packages` aceitar JSON frouxo, inventário aberto, segredos, symlinks ou ausência de `dpkg-deb`."""
+        linux_build = _import_module("arkhe_linux_build", LINUX_PACKAGING_BUILD_REL)
+
+        def _build_fresh(base: Path) -> Path:
+            out_dir = base / "dist"
+            linux_build.build_linux_packages(
+                version="0.1.0",
+                out_dir=out_dir,
+                source_date_epoch=1760000000,
+            )
+            return out_dir
+
+        # 1. JSON estrito: chave duplicada em SHA256SUMS.json deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            sums_json_path = dist / "SHA256SUMS.json"
+            raw = sums_json_path.read_text(encoding="utf-8")
+            dup_raw = raw.replace(
+                '"architecture": "amd64",',
+                '"architecture": "amd64",\n  "architecture": "amd64",',
+                1,
+            )
+            self.assertNotEqual(dup_raw, raw)
+            sums_json_path.write_text(dup_raw, encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 2. JSON estrito: constantes não finitas (NaN/Infinity/-Infinity) em SHA256SUMS.json devem falhar fechado.
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(non_finite_constant=constant), tempfile.TemporaryDirectory() as tmp:
+                dist = _build_fresh(Path(tmp))
+                sums_json_path = dist / "SHA256SUMS.json"
+                raw = sums_json_path.read_text(encoding="utf-8")
+                bad_raw = re.sub(
+                    r'"source_date_epoch":\s*\d+',
+                    f'"source_date_epoch": {constant}',
+                    raw,
+                    count=1,
+                )
+                sums_json_path.write_text(bad_raw, encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                    linux_build.verify_linux_packages(dist)
+
+        # 3. Inventário fechado: arquivo extra não declarado em dist_dir deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            (dist / "unexpected-extra.bin").write_bytes(b"rogue")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 4. Inventário fechado: entrada extra em SHA256SUMS.json ausente em SHA256SUMS deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            sums_json_path = dist / "SHA256SUMS.json"
+            data = json.loads(sums_json_path.read_text(encoding="utf-8"))
+            data["files"]["ghost.deb"] = "a" * 64
+            sums_json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 5. Inventário fechado: entrada duplicada em SHA256SUMS deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            sums_txt_path = dist / "SHA256SUMS"
+            lines = sums_txt_path.read_text(encoding="utf-8").splitlines()
+            sums_txt_path.write_text("\n".join(lines + [lines[0]]) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 6. Bloqueio de segredos: arquivo proibido (ex.: credentials.json) em dist_dir deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            (dist / "credentials.json").write_text('{"token":"secret"}\n', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 7. Bloqueio de symlinks: symlink em dist_dir (ou no manifesto) deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dist = _build_fresh(tmp_path)
+            outside = tmp_path / "outside.txt"
+            outside.write_text("outside\n", encoding="utf-8")
+            (dist / "link.txt").symlink_to(outside)
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dist = _build_fresh(tmp_path)
+            real_json = tmp_path / "real-sums.json"
+            sums_json_path = dist / "SHA256SUMS.json"
+            real_json.write_text(sums_json_path.read_text(encoding="utf-8"), encoding="utf-8")
+            sums_json_path.unlink()
+            sums_json_path.symlink_to(real_json)
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 8. `dpkg-deb` obrigatório: ausência de `dpkg-deb` deve falhar fechado (não pular validação).
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            with mock.patch.object(linux_build.shutil, "which", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED.*dpkg-deb"):
+                    linux_build.verify_linux_packages(dist)
 
     def test_check_paths_detects_tracked_drift_in_ok_and_ignores_untracked(self) -> None:
         """Falha se `--check-paths` ou o índice O(F)/O(k) via `set` for removido ou não detectar drift."""

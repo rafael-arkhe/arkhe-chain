@@ -249,3 +249,27 @@ deny contains msg if {
 	not container_has_valid_seccomp_profile(entry.container, entry.pod_spec)
 	msg := sprintf("%s/%s container %q deve definir securityContext.seccompProfile.type como RuntimeDefault ou Localhost", [input.kind, input.metadata.name, entry.container.name])
 }
+
+# --- 8. Janela de estabilização de scaleDown em HorizontalPodAutoscaler ---
+
+is_hpa if {
+	input.kind == "HorizontalPodAutoscaler"
+}
+
+hpa_has_valid_scaledown_stabilization(spec) if {
+	is_object(spec)
+	behavior := object.get(spec, "behavior", {})
+	is_object(behavior)
+	scale_down := object.get(behavior, "scaleDown", {})
+	is_object(scale_down)
+	window := object.get(scale_down, "stabilizationWindowSeconds", -1)
+	is_number(window)
+	window >= 60
+	floor(window) == window
+}
+
+deny contains msg if {
+	is_hpa
+	not hpa_has_valid_scaledown_stabilization(object.get(input, "spec", {}))
+	msg := sprintf("HorizontalPodAutoscaler/%s deve definir spec.behavior.scaleDown.stabilizationWindowSeconds >= 60 para evitar flapping de scale-down", [object.get(object.get(input, "metadata", {}), "name", "<sem-nome>")])
+}

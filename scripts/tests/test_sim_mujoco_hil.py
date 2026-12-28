@@ -299,7 +299,7 @@ sys.exit(1)
         self,
     ) -> None:
         """Teste consumidor obrigatório: rejeição fail-closed em SafetyLimitsConfig e PerturbationConfig."""
-        # Construções válidas (incluindo limites negativos válidos e torque negativo finito).
+        # Construções válidas (incluindo limites negativos válidos, torque zero e torque negativo finito).
         valid_limits = bridge_mod.SafetyLimitsConfig(
             max_torque_nm=60.0,
             max_velocity_radps=6.0,
@@ -308,6 +308,11 @@ sys.exit(1)
         )
         self.assertEqual(valid_limits.max_torque_nm, 60.0)
         self.assertEqual(valid_limits.min_position_rad, -2.5)
+
+        valid_default = sim_hil.PerturbationConfig()
+        self.assertEqual(valid_default.mass_scale, 1.0)
+        self.assertEqual(valid_default.friction_scale, 1.0)
+        self.assertEqual(valid_default.latency_ms, 0)
 
         valid_pert = sim_hil.PerturbationConfig(
             mass_scale=1.25,
@@ -319,6 +324,9 @@ sys.exit(1)
             over_torque_start_tick=0,
         )
         self.assertEqual(valid_pert.over_torque_command_nm, -120.0)
+        self.assertEqual(
+            sim_hil.PerturbationConfig(over_torque_command_nm=0.0).over_torque_command_nm, 0.0
+        )
 
         invalid_safety_cases: tuple[dict[str, Any], ...] = (
             {"max_torque_nm": float("nan")},
@@ -362,22 +370,27 @@ sys.exit(1)
             {"friction_scale": 0.0},
             {"friction_scale": -0.1},
             {"friction_scale": True},
+            {"friction_scale": False},
             {"over_torque_command_nm": float("nan")},
             {"over_torque_command_nm": float("inf")},
             {"over_torque_command_nm": float("-inf")},
             {"over_torque_command_nm": True},
+            {"over_torque_command_nm": False},
             {"latency_ms": -1},
             {"latency_ms": True},
             {"latency_ms": False},
             {"latency_ms": 1.5},
             {"heartbeat_dropout_at_tick": -1},
             {"heartbeat_dropout_at_tick": True},
+            {"heartbeat_dropout_at_tick": False},
             {"heartbeat_dropout_at_tick": 2.5},
             {"hardware_estop_at_tick": -1},
+            {"hardware_estop_at_tick": True},
             {"hardware_estop_at_tick": False},
             {"hardware_estop_at_tick": 3.0},
             {"over_torque_start_tick": -1},
             {"over_torque_start_tick": True},
+            {"over_torque_start_tick": False},
             {"over_torque_start_tick": 0.5},
         )
         for kwargs in invalid_perturbation_cases:
