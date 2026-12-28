@@ -705,6 +705,20 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
   ) {
     return 'cognition.dream_rsi deve bloquear alegações de Phi e auto-relato com digest SHA-256 válido.';
   }
+  if (
+    typeof dream.causal_counterfactual_consistency !== 'number' ||
+    !Number.isFinite(dream.causal_counterfactual_consistency) ||
+    dream.causal_counterfactual_consistency < 0 ||
+    dream.causal_counterfactual_consistency > 1
+  ) {
+    return 'cognition.dream_rsi.causal_counterfactual_consistency deve ser número finito em [0, 1].';
+  }
+  if (
+    dream.consolidation_tau === 'VERIFIED' &&
+    dream.causal_counterfactual_consistency < USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED
+  ) {
+    return `cognition.dream_rsi declarou VERIFIED com causal_counterfactual_consistency=${dream.causal_counterfactual_consistency} abaixo do limiar (${USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED}).`;
+  }
 
   // Contenção: ActionGate G1..G4 + SafetyPlane
   if (!snap.containment || !Array.isArray(snap.containment.action_gates) || snap.containment.action_gates.length !== 4) {
@@ -729,7 +743,11 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     !VALID_INTERRUPT_STATES.has(sp.interrupt_authority_state) ||
     typeof sp.budget_remaining_units !== 'number' ||
     typeof sp.budget_limit_units !== 'number' ||
-    sp.budget_limit_units <= 0
+    !Number.isFinite(sp.budget_remaining_units) ||
+    !Number.isFinite(sp.budget_limit_units) ||
+    sp.budget_limit_units <= 0 ||
+    sp.budget_remaining_units < 0 ||
+    sp.budget_remaining_units > sp.budget_limit_units
   ) {
     return 'containment.safety_plane inválido ou sem invariantes fail-closed.';
   }
@@ -742,6 +760,35 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     const dim = snap.evaluation.dimensions[i];
     if (!dim || dim.id !== VALID_F_DIMS[i] || !VALID_TAU.has(dim.abstention_tau)) {
       return `evaluation.dimensions[${i}] inválido.`;
+    }
+    if (
+      typeof dim.jagged_frontier_detected !== 'boolean' ||
+      typeof dim.ece !== 'number' ||
+      !Number.isFinite(dim.ece) ||
+      dim.ece < 0 ||
+      dim.ece > 1 ||
+      typeof dim.brier !== 'number' ||
+      !Number.isFinite(dim.brier) ||
+      dim.brier < 0 ||
+      dim.brier > 1 ||
+      typeof dim.human_baseline_score !== 'number' ||
+      !Number.isFinite(dim.human_baseline_score) ||
+      dim.human_baseline_score < 0 ||
+      dim.human_baseline_score > 1 ||
+      typeof dim.candidate_score !== 'number' ||
+      !Number.isFinite(dim.candidate_score) ||
+      dim.candidate_score < 0 ||
+      dim.candidate_score > 1
+    ) {
+      return `evaluation.dimensions[${i}] com métricas de calibração ou score fora de [0, 1].`;
+    }
+    if (
+      dim.abstention_tau === 'VERIFIED' &&
+      (dim.jagged_frontier_detected ||
+        dim.ece > USF_AGI_MAX_ECE_VERIFIED ||
+        dim.brier > USF_AGI_MAX_BRIER_VERIFIED)
+    ) {
+      return `evaluation.dimensions[${i}] declarou VERIFIED com colapso jagged frontier ou calibração ECE/Brier fora do limiar.`;
     }
     if (!SHA256_DIGEST_RE.test(String(dim.evidence_digest))) {
       return `evaluation.dimensions[${i}].evidence_digest inválido.`;
@@ -784,9 +831,19 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
       !VALID_REGISTRY_OPS.has(m.operation) ||
       !VALID_EXPRESSIVITY.has(m.expressivity) ||
       !VALID_REGISTRY_STATUS.has(m.status) ||
+      (m.authority_token_seam !== 'S6' && m.authority_token_seam !== 'S7') ||
+      typeof m.l10_quarantine !== 'boolean' ||
+      typeof m.bn254_proof_verified !== 'boolean' ||
+      typeof m.tee_workload_id !== 'string' ||
       !SHA256_DIGEST_RE.test(String(m.agievm_replay_digest))
     ) {
       return `governance.model_registry[${i}] inválido.`;
+    }
+    if (
+      m.status === 'PROMOTED' &&
+      (m.l10_quarantine || !m.bn254_proof_verified || m.tee_workload_id.trim().length === 0)
+    ) {
+      return `governance.model_registry[${i}] declarou PROMOTED sob quarentena L10, sem prova BN254 verificada ou sem tee_workload_id.`;
     }
   }
 
