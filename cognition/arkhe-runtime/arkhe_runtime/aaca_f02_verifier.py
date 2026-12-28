@@ -1236,10 +1236,15 @@ class _RefStrictJsonParser:
         if not is_float:
             if token == "-0":
                 return 0
+            fval = float(token)
+            if not math.isfinite(fval):
+                raise ValueError("ERR_B22_P06_NON_FINITE")
             ival = int(token)
-            if abs(ival) > MAX_SAFE_INTEGER:
-                raise ValueError("ERR_B22_P08_UNSAFE_INTEGER")
-            return ival
+            if abs(ival) <= MAX_SAFE_INTEGER:
+                return ival
+            if int(fval) == ival:
+                return fval
+            raise ValueError("ERR_B22_P08_UNSAFE_INTEGER")
         fval = float(token)
         if not math.isfinite(fval):
             raise ValueError("ERR_B22_P06_NON_FINITE")
@@ -1500,7 +1505,10 @@ class PythonReferenceF02Verifier:
         if len(jcs_bytes) > MAX_PAYLOAD_BYTES:
             return CanonicalizationResult(False, None, None, "ERR_B22_P10_MAX_BYTES")
         # P13 idempotence check
-        reparsed = _RefStrictJsonParser(jcs).parse()
+        try:
+            reparsed = _RefStrictJsonParser(jcs).parse()
+        except ValueError:
+            return CanonicalizationResult(False, None, None, "ERR_B22_P13_NON_IDEMPOTENT")
         if _ref_encode_jcs(reparsed) != jcs:
             return CanonicalizationResult(False, None, None, "ERR_B22_P13_NON_IDEMPOTENT")
         return CanonicalizationResult(True, jcs, hashlib.sha256(jcs_bytes).hexdigest(), None)
@@ -1770,7 +1778,7 @@ class PythonReferenceF02Verifier:
             )
         )
 
-        tc170 = self.canonicalize_json_bytes(b'{"unsafe":9007199254740992}')
+        tc170 = self.canonicalize_json_bytes(b'{"unsafe":9007199254740993}')
         out.append(
             VerificationCaseResult(
                 "TC-170",
@@ -2472,13 +2480,18 @@ class IsolatedCleanRoomF02Verifier:
                 raise ValueError("ERR_B22_P05_NUMERIC_DOMAIN")
             return 0 if val == 0.0 else val
 
-        def _check_int(token: str) -> int:
+        def _check_int(token: str) -> int | float:
             if token == "-0":
                 return 0
+            fval = float(token)
+            if not math.isfinite(fval):
+                raise ValueError("ERR_B22_P06_NON_FINITE")
             val = int(token)
-            if abs(val) > MAX_SAFE_INTEGER:
-                raise ValueError("ERR_B22_P08_UNSAFE_INTEGER")
-            return val
+            if abs(val) <= MAX_SAFE_INTEGER:
+                return val
+            if int(fval) == val:
+                return fval
+            raise ValueError("ERR_B22_P08_UNSAFE_INTEGER")
 
         def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             if len(pairs) > MAX_OBJECT_KEYS:
@@ -2570,6 +2583,17 @@ class IsolatedCleanRoomF02Verifier:
         jcs_bytes = jcs_str.encode("utf-8")
         if len(jcs_bytes) > MAX_PAYLOAD_BYTES:
             return CanonicalizationResult(False, None, None, "ERR_B22_P10_MAX_BYTES")
+        # P13 idempotence check: JCS(NFC(JCS(NFC(x)))) == JCS(NFC(x))
+        try:
+            reparsed, end_idx2 = decoder.raw_decode(jcs_str)
+            if jcs_str[end_idx2:]:
+                return CanonicalizationResult(False, None, None, "ERR_B22_P13_NON_IDEMPOTENT")
+            reparsed_norm = _nfc_tree(reparsed)
+            reparsed_jcs = self._cleanroom_jcs_dump(reparsed_norm)
+        except ValueError:
+            return CanonicalizationResult(False, None, None, "ERR_B22_P13_NON_IDEMPOTENT")
+        if reparsed_jcs != jcs_str:
+            return CanonicalizationResult(False, None, None, "ERR_B22_P13_NON_IDEMPOTENT")
         return CanonicalizationResult(True, jcs_str, hashlib.sha256(jcs_bytes).hexdigest(), None)
 
     @staticmethod
@@ -3182,7 +3206,7 @@ class IsolatedCleanRoomF02Verifier:
             "TC-167": (b'{"x":NaN}', False),
             "TC-168": (b'{"a":-0,"b":-0.0,"c":-0e0}', False),
             "TC-169": (b'{"max":9007199254740991,"min":-9007199254740991}', False),
-            "TC-170": (b'{"unsafe":9007199254740992}', False),
+            "TC-170": (b'{"unsafe":9007199254740993}', False),
             "TC-171": (("[" * 33 + "0" + "]" * 33).encode("utf-8"), False),
             "TC-172": (b" " * (MAX_PAYLOAD_BYTES + 1), False),
             "TC-173": (("{" + ",".join(f'"k{i}":{i}' for i in range(1025)) + "}").encode("utf-8"), False),

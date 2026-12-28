@@ -488,15 +488,21 @@ impl<'a> StrictJsonParser<'a> {
             if token == "-0" {
                 return Ok(JsonVal::Int(0));
             }
-            match token.parse::<i64>() {
-                Ok(i) => {
-                    if i.unsigned_abs() > MAX_SAFE_INTEGER as u64 {
-                        return Err("ERR_B22_P08_UNSAFE_INTEGER");
-                    }
+            if let Ok(i) = token.parse::<i64>() {
+                if i.unsigned_abs() <= MAX_SAFE_INTEGER as u64 {
                     return Ok(JsonVal::Int(i));
                 }
-                Err(_) => return Err("ERR_B22_P08_UNSAFE_INTEGER"),
             }
+            let f = token
+                .parse::<f64>()
+                .map_err(|_| "ERR_B22_P05_NUMERIC_DOMAIN")?;
+            if !f.is_finite() {
+                return Err("ERR_B22_P06_NON_FINITE");
+            }
+            if exact_binary64_int_eq(f, token) {
+                return Ok(JsonVal::Float(f));
+            }
+            return Err("ERR_B22_P08_UNSAFE_INTEGER");
         }
 
         let f = token
@@ -513,6 +519,55 @@ impl<'a> StrictJsonParser<'a> {
         }
         Ok(JsonVal::Float(f))
     }
+}
+
+fn exact_binary64_int_eq(f: f64, token: &str) -> bool {
+    if !f.is_finite() {
+        return false;
+    }
+    let abs_token = token.strip_prefix('-').unwrap_or(token);
+    let bits = f.abs().to_bits();
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    if exp_bits == 0 || exp_bits == 0x7ff {
+        return false;
+    }
+    let mantissa: u64 = (1u64 << 52) | (bits & ((1u64 << 52) - 1));
+    let shift = exp_bits - 1023 - 52;
+    if shift < 0 {
+        return false;
+    }
+    const BASE: u64 = 1_000_000_000;
+    let mut limbs: Vec<u32> = Vec::with_capacity(36);
+    let mut m = mantissa;
+    while m > 0 {
+        limbs.push((m % BASE) as u32);
+        m /= BASE;
+    }
+    let mut remaining = shift as u32;
+    while remaining > 0 {
+        let step = remaining.min(29);
+        let factor = 1u64 << step;
+        let mut carry = 0u64;
+        for limb in &mut limbs {
+            let prod = (*limb as u64) * factor + carry;
+            *limb = (prod % BASE) as u32;
+            carry = prod / BASE;
+        }
+        while carry > 0 {
+            limbs.push((carry % BASE) as u32);
+            carry /= BASE;
+        }
+        remaining -= step;
+    }
+    let mut exact = String::with_capacity(limbs.len() * 9);
+    if let Some(&top) = limbs.last() {
+        use std::fmt::Write;
+        let _ = write!(&mut exact, "{top}");
+        for &limb in limbs.iter().rev().skip(1) {
+            let _ = write!(&mut exact, "{limb:09}");
+        }
+    }
+    exact == abs_token
 }
 
 fn utf16_cmp(a: &str, b: &str) -> Ordering {
@@ -2379,8 +2434,8 @@ pub fn execute_normative_matrix_with_backend<B: WalCrashBackend>(
         tc169.canonical_jcs_utf8.unwrap_or_default(),
     ));
 
-    // TC-170: Unsafe integer 2^53 rejected
-    let tc170 = canonicalize_json_bytes(br#"{"unsafe":9007199254740992}"#, false);
+    // TC-170: Unsafe non-exact binary64 integer 2^53 + 1 rejected
+    let tc170 = canonicalize_json_bytes(br#"{"unsafe":9007199254740993}"#, false);
     out.push(make_case(
         "TC-170",
         "B22_B27_CANONICALIZATION",
@@ -3124,6 +3179,58 @@ mod tests {
         assert_eq!(
             res.canonical_jcs_utf8.as_deref(),
             Some(r#"{"a":1,"b":0,"c":0.000001,"d":1e-7,"e":1e+21}"#)
+        );
+    }
+
+    #[test]
+    fn rust_b22_p8_p13_exact_binary64_floats_1e16_to_1e20_idempotent() {
+        for (input, expected) in [
+            (br#"{"v":1e16}"#.as_slice(), r#"{"v":10000000000000000}"#),
+            (
+                br#"{"v":10000000000000000}"#.as_slice(),
+                r#"{"v":10000000000000000}"#,
+            ),
+            (
+                br#"{"v":1e20}"#.as_slice(),
+                r#"{"v":100000000000000000000}"#,
+            ),
+            (
+                br#"{"v":100000000000000000000}"#.as_slice(),
+                r#"{"v":100000000000000000000}"#,
+            ),
+            (
+                br#"{"v":-1e20}"#.as_slice(),
+                r#"{"v":-100000000000000000000}"#,
+            ),
+            (
+                br#"{"v":9007199254740992}"#.as_slice(),
+                r#"{"v":9007199254740992}"#,
+            ),
+        ] {
+            let res = canonicalize_json_bytes(input, false);
+            assert!(res.ok, "falha inesperada para {:?}: {:?}", input, res);
+            assert_eq!(res.canonical_jcs_utf8.as_deref(), Some(expected));
+        }
+
+        for non_exact in [
+            br#"{"v":9007199254740993}"#.as_slice(),
+            br#"{"v":-9007199254740993}"#.as_slice(),
+            br#"{"v":10000000000000001}"#.as_slice(),
+        ] {
+            let res = canonicalize_json_bytes(non_exact, false);
+            assert!(!res.ok);
+            assert_eq!(
+                res.rejection_code.as_deref(),
+                Some("ERR_B22_P08_UNSAFE_INTEGER")
+            );
+        }
+
+        let overflow = format!(r#"{{"v":1{}}}"#, "0".repeat(309));
+        let res_ov = canonicalize_json_bytes(overflow.as_bytes(), false);
+        assert!(!res_ov.ok);
+        assert_eq!(
+            res_ov.rejection_code.as_deref(),
+            Some("ERR_B22_P06_NON_FINITE")
         );
     }
 
