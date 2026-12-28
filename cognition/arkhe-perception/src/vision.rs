@@ -46,6 +46,12 @@ pub const IPC_RESP_HEADER_BYTES: usize = 24;
 pub const IPC_OBSTACLE_BYTES: usize = 24;
 /// Timeout padrão determinístico de leitura IPC do worker GPU (ms).
 pub const DEFAULT_IPC_TIMEOUT_MS: u64 = 100;
+/// Tamanho fixo do bloco de streaming para cálculo de SHA-256 em `O(1)` espaço (64 KiB).
+pub const SHA256_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Limite máximo explícito de tamanho para artefatos TensorRT `.engine` (2 GiB).
+pub const MAX_TENSORRT_ENGINE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Limite máximo explícito de tamanho para modelos ONNX carregados em memória (256 MiB).
+pub const MAX_ONNX_MODEL_BYTES: u64 = 256 * 1024 * 1024;
 /// Caminho canônico único de escalonamento Ring 0–6 v7 para falhas de cadeia de suprimentos de IA.
 /// Inclui `R8` (RFC 3161 Freshness) e `R9` (Policy Validation) antes do fechamento `R3/R4 -> G0`.
 pub const RING6_CANONICAL_ESCALATION_PATH: &str =
@@ -1076,6 +1082,47 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+/// Abre um arquivo regular em modo leitura sem seguir symlinks (`O_NOFOLLOW | O_CLOEXEC` em Unix),
+/// validando `file_type().is_file()` sobre o descritor já aberto (sem TOCTOU) e o teto `max_bytes`.
+#[allow(dead_code)]
+fn open_regular_file_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<(std::fs::File, u64)> {
+    #[cfg(not(unix))]
+    {
+        let sym_meta = std::fs::symlink_metadata(path)?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "symlink rejeitado em modo fail-closed",
+            ));
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+
+    let file = opts.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "caminho não aponta para arquivo regular",
+        ));
+    }
+    let file_len = metadata.len();
+    if file_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("arquivo excede limite máximo de {max_bytes} bytes ({file_len} bytes)"),
+        ));
+    }
+    Ok((file, file_len))
 }
 
 /// Lê um arquivo local e calcula seu digest SHA-256 hexadecimal minúsculo.
