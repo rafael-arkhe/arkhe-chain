@@ -25,6 +25,17 @@ USF_POLICY_ENGINE_ID = "USF-FND-003"
 USF_FREEZE_GATE_STATUS = "NOT_AUTHORIZED"
 ORIGINAL_RC4_SOURCE_127ED848_STATUS = "NOT_RECOVERED"
 USF_P7_BRIDGE_SCHEMA_VERSION = "usf.p7-repo-snapshot.v1"
+USF_P7_CANONICAL_VIEWS: tuple[str, ...] = (
+    "workspace",
+    "dependency-graph",
+    "execution-debugger",
+    "policy-mount",
+    "artifacts-worm",
+    "conformance",
+    "xcf-review",
+    "trust-identity",
+    "ipc-rpc",
+)
 
 
 class ErrorCode(str, Enum):
