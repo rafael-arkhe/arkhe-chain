@@ -509,31 +509,13 @@ impl SemanticInferenceRouter {
         output_digest: Digest32,
         verified: VerifiedInference,
     ) -> Result<RoutedInferenceEnvelope, RoutingError> {
-        let is_root_bound = verified.proof.is_root_bound();
-        let mut state = self.write_state();
-
-        if is_root_bound && state.chain.len() != expected_chain_len {
-            return Err(RoutingError::StaleChainHead {
-                expected_chain_len,
-                actual_chain_len: state.chain.len(),
-            });
-        }
-
-        if let VerifiedProofArtifact::Afir(ref receipt) = verified.proof {
-            if let Some(ref mut guard) = state.replay_guard {
-                let now_secs = (self.clock)();
-                guard.check_and_record(receipt, now_secs)?;
-            }
-        }
-
-        let committed_root = state.chain.append_step(input_digest, output_digest);
-
-        Ok(RoutedInferenceEnvelope {
-            route: verified.route,
-            session_id: verified.session_id,
-            inference_root: committed_root,
-            proof: verified.proof,
-        })
+        let (envelope, _delta) = self.commit_verified_with_delta(
+            expected_chain_len,
+            input_digest,
+            output_digest,
+            verified,
+        )?;
+        Ok(envelope)
     }
 
     fn commit_verified_step(
@@ -546,6 +528,12 @@ impl SemanticInferenceRouter {
         verified_artifact: &VerifiedProofArtifact,
     ) -> Result<Digest32, RoutingError> {
         let mut state = self.write_state();
+
+        if state.chain.len() >= self.max_chain_steps {
+            return Err(RoutingError::ChainCapacityExceeded {
+                max_steps: self.max_chain_steps,
+            });
+        }
 
         if is_root_bound && state.chain.len() != expected_chain_len {
             return Err(RoutingError::StaleChainHead {
@@ -696,17 +684,18 @@ impl SemanticInferenceRouter {
     }
 
     pub fn current_inference_root(&self) -> Digest32 {
-        self.read_state().chain.compute_root()
+        self.read_state().chain.cached_root()
     }
 
     pub fn chain_len(&self) -> usize {
         self.read_state().chain.len()
     }
 
-    /// Captura atomicamente `(inference_root, chain_len)` sob a mesma trava compartilhada de leitura.
+    /// Captura atomicamente `(inference_root, chain_len)` sob a mesma trava compartilhada de leitura
+    /// em `O(log N)` tempo e `O(1)` espaço via fronteira incremental (`cached_root`).
     pub fn chain_snapshot(&self) -> (Digest32, usize) {
         let state = self.read_state();
-        (state.chain.compute_root(), state.chain.len())
+        (state.chain.cached_root(), state.chain.len())
     }
 
     /// Exporta atomicamente a `InferenceChain` e o instantâneo de nonces do `AfirReplayGuard`
@@ -737,9 +726,19 @@ impl SemanticInferenceRouter {
     }
 
     /// Substitui atomicamente `InferenceChain` e `AfirReplayGuard` por `state` em modo
-    /// fail-closed (validando `verify_steps_integrity()` antes de mutar o estado em memória).
-    pub fn replace_persisted_state(&self, state: RouterPersistedState) -> Result<(), RoutingError> {
+    /// fail-closed (validando capacidade `max_chain_steps` e `verify_steps_integrity()` antes de
+    /// mutar o estado em memória e hidratando a fronteira incremental para leituras `O(log N)`).
+    pub fn replace_persisted_state(
+        &self,
+        mut state: RouterPersistedState,
+    ) -> Result<(), RoutingError> {
+        if state.chain.len() > self.max_chain_steps {
+            return Err(RoutingError::ChainCapacityExceeded {
+                max_steps: self.max_chain_steps,
+            });
+        }
         state.chain.verify_steps_integrity()?;
+        state.chain.ensure_frontier();
 
         let mut locked = self.write_state();
         locked.chain = state.chain;
@@ -3109,5 +3108,126 @@ mod tests {
         let nested_err = serde_json::from_value::<RouterPersistedState>(nested_persisted_val)
             .expect_err("RouterPersistedState deve rejeitar campo desconhecido em replay_snapshot");
         assert!(nested_err.to_string().contains("unknown field"));
+    }
+
+    #[tokio::test]
+    async fn commit_verified_with_delta_rollback_and_max_chain_steps_cap() {
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()])
+            .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_TS)
+            .with_max_chain_steps(2);
+        assert_eq!(router.max_chain_steps(), 2);
+        assert_eq!(
+            SemanticInferenceRouter::new().max_chain_steps(),
+            MAX_PERSISTED_CHAIN_STEPS
+        );
+
+        let in0 = arkhe_core::hash_blake3(b"cap-in-0");
+        let out0 = arkhe_core::hash_blake3(b"cap-out-0");
+        let prep0 = router.prepare_verification(in0, out0);
+        let receipt0 = signer
+            .issue_receipt(
+                "sess-delta",
+                1,
+                TEST_TS,
+                [0x11; 16],
+                "bafk2-delta-model",
+                in0,
+                out0,
+                prep0.candidate_root(),
+            )
+            .expect("recibo 0");
+        let verified0 = verify_prepared_async(
+            prep0,
+            "sess-delta",
+            in0,
+            out0,
+            AttestationProof::Afir(receipt0.clone()),
+        )
+        .await
+        .expect("verificação 0");
+
+        let (env0, delta0) = router
+            .commit_verified_with_delta(0, in0, out0, verified0)
+            .expect("commit 0 com delta");
+        assert_eq!(router.chain_snapshot(), (env0.inference_root, 1));
+
+        // Rollback por delta deve reverter passo, raiz e nonce AFiR sem erro.
+        router.rollback_commit(delta0).expect("rollback 0");
+        assert_eq!(router.chain_snapshot(), (Digest32::ZERO, 0));
+        assert!(router
+            .export_persisted_state()
+            .replay_snapshot
+            .sessions
+            .is_empty());
+
+        // Mesmo recibo/nonce pode ser reenviado após rollback e deve efetivar.
+        let env0_retry = router
+            .route_inference("sess-delta", in0, out0, AttestationProof::Afir(receipt0))
+            .expect("reenvio após rollback deve suceder");
+        assert_eq!(env0_retry.inference_root, env0.inference_root);
+        assert_eq!(router.chain_snapshot(), (env0.inference_root, 1));
+
+        // Segundo passo atinge exatamente o teto (2).
+        let in1 = arkhe_core::hash_blake3(b"cap-in-1");
+        let out1 = arkhe_core::hash_blake3(b"cap-out-1");
+        let root1 = router.preview_next_root(in1, out1);
+        let receipt1 = signer
+            .issue_receipt(
+                "sess-delta",
+                2,
+                TEST_TS,
+                [0x22; 16],
+                "bafk2-delta-model",
+                in1,
+                out1,
+                root1,
+            )
+            .expect("recibo 1");
+        let env1 = router
+            .route_inference("sess-delta", in1, out1, AttestationProof::Afir(receipt1))
+            .expect("passo 2 no teto deve suceder");
+        assert_eq!(router.chain_snapshot(), (env1.inference_root, 2));
+
+        // Terceiro passo excede max_chain_steps e deve falhar fechado sem mutar cadeia nem replay_guard.
+        let in2 = arkhe_core::hash_blake3(b"cap-in-2");
+        let out2 = arkhe_core::hash_blake3(b"cap-out-2");
+        let root2 = router.preview_next_root(in2, out2);
+        let receipt2 = signer
+            .issue_receipt(
+                "sess-delta",
+                3,
+                TEST_TS,
+                [0x33; 16],
+                "bafk2-delta-model",
+                in2,
+                out2,
+                root2,
+            )
+            .expect("recibo 2");
+        let err = router
+            .route_inference("sess-delta", in2, out2, AttestationProof::Afir(receipt2))
+            .expect_err("passo acima do teto deve falhar fechado");
+        assert!(matches!(
+            err,
+            RoutingError::ChainCapacityExceeded { max_steps: 2 }
+        ));
+        assert_eq!(router.chain_snapshot(), (env1.inference_root, 2));
+        assert_eq!(
+            router.export_persisted_state().replay_snapshot.sessions["sess-delta"].len(),
+            2
+        );
+
+        // replace_persisted_state também falha fechado se a cadeia exceder max_chain_steps.
+        let exported = router.export_persisted_state();
+        let stricter = SemanticInferenceRouter::new().with_max_chain_steps(1);
+        let restore_err = stricter
+            .replace_persisted_state(exported)
+            .expect_err("restauração acima do teto deve falhar fechado");
+        assert!(matches!(
+            restore_err,
+            RoutingError::ChainCapacityExceeded { max_steps: 1 }
+        ));
     }
 }

@@ -946,4 +946,62 @@ mod tests {
             "InferenceChain deve rejeitar campos desconhecidos (F0.1)"
         );
     }
+
+    #[test]
+    fn test_cached_root_and_pop_last_step_with_frontier_preserve_merkle_parity() {
+        let mut chain = InferenceChain::new();
+        assert_eq!(chain.cached_root(), Digest32::ZERO);
+        assert!(chain.pop_last_step_with_frontier(Vec::new()).is_none());
+
+        // Passo único: append -> cached_root == compute_root -> rollback -> Digest32::ZERO
+        let f0 = chain.snapshot_frontier();
+        let d0 = sample_digest(b"delta-0");
+        let d1 = sample_digest(b"delta-1");
+        let r1 = chain.append_step(d0, d1);
+        assert_eq!(chain.cached_root(), r1);
+        assert_eq!(chain.cached_root(), chain.compute_root());
+        let popped = chain
+            .pop_last_step_with_frontier(f0)
+            .expect("pop do passo 0 deve retornar o nó removido");
+        assert_eq!(popped.step_index(), 0);
+        assert!(chain.is_empty());
+        assert_eq!(chain.cached_root(), Digest32::ZERO);
+        assert_eq!(chain.compute_root(), Digest32::ZERO);
+
+        // Múltiplos tamanhos (incluindo potências de 2 e ímpares): append + rollback + re-append
+        let mut prev = sample_digest(b"seed-delta");
+        for n in 1usize..=33 {
+            let next = sample_digest(format!("step-ok-{n}").as_bytes());
+            let bad_next = sample_digest(format!("step-rollback-{n}").as_bytes());
+
+            let prev_root = chain.cached_root();
+            let prev_frontier = chain.snapshot_frontier();
+
+            let tentative_root = chain.append_step(prev, bad_next);
+            assert_eq!(chain.cached_root(), tentative_root);
+            assert_eq!(chain.cached_root(), chain.compute_root());
+
+            let reverted = chain
+                .pop_last_step_with_frontier(prev_frontier)
+                .expect("rollback deve remover o passo tentativo");
+            assert_eq!(reverted.step_index(), (n - 1) as u64);
+            assert_eq!(chain.len(), n - 1);
+            assert_eq!(chain.cached_root(), prev_root);
+            assert_eq!(chain.cached_root(), chain.compute_root());
+
+            let committed_root = chain.append_step(prev, next);
+            assert_eq!(chain.cached_root(), committed_root);
+            assert_eq!(chain.cached_root(), chain.compute_root());
+            prev = next;
+        }
+
+        // Após desserialização (frontier pulado por serde), cached_root e ensure_frontier mantêm paridade
+        let expected_root = chain.compute_root();
+        let serialized = serde_json::to_string(&chain).expect("serializar chain");
+        let mut restored: InferenceChain =
+            serde_json::from_str(&serialized).expect("desserializar chain");
+        assert_eq!(restored.cached_root(), expected_root);
+        restored.ensure_frontier();
+        assert_eq!(restored.cached_root(), expected_root);
+    }
 }
