@@ -49,6 +49,7 @@ ARKHE_SERVICE_VALUES_AZURE = ROOT / "ops/multicloud/charts/arkhe-service/values-
 ARKHE_SERVICE_WORKLOAD = ROOT / "ops/multicloud/charts/arkhe-service/templates/workload.yaml"
 JOBPLAN_COMPOSE = ROOT / "ops/jobplan/docker-compose.yml"
 ASK_EVENTS_RS = ROOT / "apps/arkhe-ask/src/events.rs"
+ASK_EVENTS_POOL_CONFIG_RS = ROOT / "apps/arkhe-ask/src/events_pool_config.rs"
 ASK_MAIN_RS = ROOT / "apps/arkhe-ask/src/main.rs"
 ASK_PGVECTOR_RS = ROOT / "apps/arkhe-ask/src/providers/pgvector.rs"
 ARKHE_SQL_POOL_RS = ROOT / "storage/sql/crates/arkhe-sql/src/pool.rs"
@@ -1255,6 +1256,10 @@ class InfraManifestTests(unittest.TestCase):
         self.assertNotIn("wal-g", jobplan_services)
 
         # 9. Consumidores Rust/sqlx (arkhe-ask, arkhe-sql, arkhe-custody, arkhe-bugbounty) aplicam statement_cache_capacity(0)
+        self.assertTrue(
+            ASK_EVENTS_POOL_CONFIG_RS.is_file(),
+            f"Configuração de pool do arkhe-ask ausente: {ASK_EVENTS_POOL_CONFIG_RS.relative_to(ROOT)}",
+        )
         events_src = ASK_EVENTS_RS.read_text(encoding="utf-8")
         main_src = ASK_MAIN_RS.read_text(encoding="utf-8")
         pgvector_src = ASK_PGVECTOR_RS.read_text(encoding="utf-8")
