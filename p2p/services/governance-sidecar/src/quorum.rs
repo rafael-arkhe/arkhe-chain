@@ -86,6 +86,11 @@ impl From<L4PipelineError> for GovernanceError {
                     "Certificado de quórum BFT ausente para {proposal_id} na rodada {round}"
                 ))
             }
+            L4PipelineError::InvalidTelemetryCapacity { capacity, max } => {
+                GovernanceError::InvalidPolicy(format!(
+                    "Capacidade de telemetria de peers inválida ({capacity}): deve estar em 1..={max}"
+                ))
+            }
         }
     }
 }
