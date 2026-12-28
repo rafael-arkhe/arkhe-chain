@@ -258,7 +258,7 @@ def test_caution_without_stop_is_blocking_in_action_gate_and_observer() -> None:
         objective="maintain_db",
         self_reference=SelfReferenceEnvelope(
             recursion_depth=0,
-            lineage_hashes=("sha256:test-action-gate-risk",),
+            lineage_hashes=(f"test-action-gate-risk:0x{'1' * 64}",),
             phi_c=0.85,
             declared_effect="simulate",
             constitutional_receipt_digest=receipt.receipt_digest,
@@ -2590,3 +2590,110 @@ def test_local_simulator_incremental_mmr_matches_full_recompute_and_keccak_parit
         f"Regressão de complexidade em LocalActionGateSimulator: "
         f"T(200)={t_200:.4f}s, T(50)={t_50:.4f}s, razão={ratio:.2f}x (limite < 8.0x)"
     )
+
+
+def test_local_action_gate_simulator_incremental_mmr_parity_and_scaling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail 1: valida paridade exata MMR e escalabilidade incremental O(N log N) em LocalActionGateSimulator."""
+    import arkhe_runtime.episodic_memory as episodic_memory_mod
+    from arkhe_runtime.action_gate_client import (
+        BitLlmGatewayAdapter,
+        InMemoryModelWeightsRegistry,
+    )
+    from arkhe_runtime.episodic_memory import compute_mmr_root
+    from arkhe_runtime.inference_envelope import BitLlmInferenceOutput
+
+    # 1. Verifica paridade exata e contagem de hashes subquadrática em `execute()`.
+    sim = LocalActionGateSimulator()
+    orig_keccak256 = episodic_memory_mod.keccak256
+    mmr_hash_calls = 0
+
+    def _counting_keccak256(data: bytes) -> bytes:
+        nonlocal mmr_hash_calls
+        mmr_hash_calls += 1
+        return orig_keccak256(data)
+
+    n_steps = 64
+    for step in range(1, n_steps + 1):
+        proposal_hash = keccak256_hex(f"proposal:inc-mmr:{step}".encode())
+        prompt = f"prompt:{step}".encode()
+        monkeypatch.setattr(episodic_memory_mod, "keccak256", _counting_keccak256)
+        try:
+            receipt = sim.execute(
+                proposal_hash=proposal_hash,
+                action="inspect_nodes",
+                nonce=step,
+                prompt=prompt,
+            )
+        finally:
+            monkeypatch.setattr(episodic_memory_mod, "keccak256", orig_keccak256)
+        assert receipt.approved is True
+        assert receipt.sequence == step
+        assert sim._mmr.leaf_count == step
+        assert receipt.mmr_root == sim._mmr.root_hex()
+        if step in (1, 2, 3, 7, 8, 15, 16, 31, 32, 63, 64):
+            assert receipt.mmr_root == compute_mmr_root(sim._leaves)
+
+    # Em O(N log N) incremental para N=64: 5 hashes fixos/passo (320) + 63 fusões + 129 bagging = 512 hashes,
+    # enquanto o caminho quadrático O(N²) executa > 2.400 chamadas de keccak256.
+    assert mmr_hash_calls <= n_steps * 9, (
+        f"esperado acumulador MMR incremental O(N log N), mas foram executados {mmr_hash_calls} hashes para N={n_steps}"
+    )
+
+    # 2. Verifica paridade e acumulação incremental em `execute_with_bitllm_receipt()`.
+    model_id = keccak256_hex(b"bitllm-model-incremental-mmr-v1")
+    weights_sha = keccak256_hex(b"bitllm-weights-incremental-mmr-v1")
+    registry = InMemoryModelWeightsRegistry({model_id: weights_sha})
+    sim_bitllm = LocalActionGateSimulator(model_id=model_id, model_registry=registry)
+
+    class _StaticBitLlmBackend:
+        def infer(
+            self,
+            *,
+            prompt: bytes,
+            model_id: str,
+            seed: str,
+            quantization_profile: str,
+            timeout_secs: float,
+        ) -> BitLlmInferenceOutput:
+            del prompt, model_id, seed, timeout_secs
+            return BitLlmInferenceOutput(
+                response_bytes=b"bitllm-mmr-ok",
+                prompt_tokens=8,
+                completion_tokens=4,
+                weights_sha256=weights_sha,
+                quantization_profile=quantization_profile,
+                workload_id="workload:bitllm-mmr-test",
+                hardware_quote="TDX:attestation-quote-0123456789abcdef",
+            )
+
+    gateway = BitLlmGatewayAdapter(
+        backend=_StaticBitLlmBackend(),  # type: ignore[arg-type]
+        client_private_key="0x" + (0xA11CE).to_bytes(32, "big").hex(),
+        server_private_key="0x" + (0xB0B01).to_bytes(32, "big").hex(),
+    )
+
+    for step in range(1, 9):
+        proposal_hash = keccak256_hex(f"proposal:bitllm-mmr:{step}".encode())
+        prompt = f"bitllm-prompt:{step}".encode()
+        envelope = gateway.infer_and_sign(
+            proposal_hash=proposal_hash,
+            prompt=prompt,
+            model_id=model_id,
+            seed=f"seed-{step}",
+            quantization_profile="bitnet-1.58b",
+            timeout_secs=1.0,
+        )
+        rec = sim_bitllm.execute_with_bitllm_receipt(
+            proposal_hash=proposal_hash,
+            action="inspect_nodes",
+            nonce=step,
+            prompt=prompt,
+            envelope=envelope,
+        )
+        assert rec.approved is True
+        assert rec.sequence == step
+        assert sim_bitllm._mmr.leaf_count == step
+        assert rec.mmr_root == sim_bitllm._mmr.root_hex()
+        assert rec.mmr_root == compute_mmr_root(sim_bitllm._leaves)

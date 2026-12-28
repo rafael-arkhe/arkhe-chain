@@ -78,5 +78,15 @@ void fill_decode_context_lens(const PrepareArgs &args, py::dict &result);
 void fill_decode_block_tables(const PrepareArgs &args, py::dict &result, int compress_ratio);
 void fill_decode_query_indices(const PrepareArgs &args, py::dict &result);
 
+/// Prepara os tensores de entrada da arquitetura v4 (prompt e decode).
+/// Pré-condições de contrato (verificadas em modo fail-closed via TORCH_CHECK com prefixo FAIL_CLOSED):
+///  - args.swa_block_size > 0 e args.window_size >= 0
+///  - quando há compress_ratios não vazios, args.block_size > 0 e divisível por cada ratio > 0
+///  - todo ponteiro p_seq em args.seq_metadata_list é não-nulo (p_seq != nullptr), com
+///    p_seq->seqlen_q >= 0, p_seq->seqlen_k >= p_seq->seqlen_q e p_seq->state_id >= 0
+///  - todo índice derivado em p_seq->block_table satisfaz 0 <= block_idx < p_seq->block_table.size()
+///  - quando yoco_prefill_truncation_mode != OFF, p_seq->seq_data != nullptr
+///  - nenhum cálculo de slot de anel SWA (state_id * swa_block_size + pos % swa_block_size) sofre
+///    divisão por zero, resto negativo ou overflow de int32_t
 py::dict prepare_prompt_v4(const PrepareArgs &args);
 py::dict prepare_decode_v4(const PrepareArgs &args);

@@ -151,6 +151,11 @@ CAP_DUAL_FACTOR_BN254_TEE = 1 << 3
 CAP_HTN_STEP = 1 << 4
 ACTION_TYPE_CHAT = 0
 ACTION_TYPE_TOOL_CALL = 1
+_OPEN_WEIGHT_ADVISORY_ACTION_TYPES: frozenset[int] = frozenset({int(ActionType.CHAT)})
+_OPEN_WEIGHT_INFRASTRUCTURAL_ACTION_TYPES: frozenset[int] = frozenset(
+    {int(ActionType.TOOL_CALL), int(ActionType.STATE_TRANSITION)}
+)
+_OPEN_WEIGHT_AGENCY_PROOF_MASK: int = CAP_PROOF_ENVELOPE | CAP_DUAL_FACTOR_BN254_TEE
 REASON_G_FAIL_HEX = keccak256_hex(b"G_FAIL")
 REASON_AGENCY_THRESHOLD_DENIED = REASON_AGENCY_THRESHOLD_DENIED_HEX
 REASON_REJECTED_SEAM_S7_MISSING_HEX = keccak256_hex(b"REJECTED_SEAM_S7_MISSING")
@@ -884,8 +889,12 @@ def _verify_low_s_ecdsa(digest_hex: str, signature: bytes, expected_signer: str)
 
 
 def _is_infrastructural_action_type(action_type: int) -> bool:
-    """Classifica `action_type` em modo fail-closed (`CHAT` = advisory; qualquer outro = executável)."""
-    return int(action_type) != ACTION_TYPE_CHAT
+    """Classifica `action_type` em modo fail-closed O(1) (`CHAT` = advisory; qualquer outro = executável)."""
+    resolved = int(action_type)
+    return (
+        resolved in _OPEN_WEIGHT_INFRASTRUCTURAL_ACTION_TYPES
+        or resolved not in _OPEN_WEIGHT_ADVISORY_ACTION_TYPES
+    )
 
 
 def resolve_effective_agency_threshold(
@@ -2473,19 +2482,28 @@ class ActionGateClient:
         *,
         model_registry: ModelWeightsRegistryProtocol | None = None,
     ) -> bool:
-        """Retorna True se o modelo alvo for open-weight ou restrito a `ADVISORY_ONLY`."""
+        """Retorna True em O(1) se o modelo alvo for open-weight ou restrito a `ADVISORY_ONLY`."""
         if self.is_open_weight:
             return True
         if self.allowed_interface == AgencyThreshold.ADVISORY_ONLY.value:
             return True
         if self.model_id in self.advisory_only_models:
             return True
-        for registry in (self.model_registry, model_registry):
+        registries = (
+            (self.model_registry,)
+            if model_registry is None or model_registry is self.model_registry
+            else (self.model_registry, model_registry)
+        )
+        for registry in registries:
             if registry is None:
                 continue
             checker = getattr(registry, "is_open_weight_advisory_only", None)
-            if callable(checker) and bool(checker(self.model_id)):
-                return True
+            if callable(checker):
+                try:
+                    if bool(checker(self.model_id)):
+                        return True
+                except Exception:
+                    return True
         return False
 
     def _reject_open_weight_containment(
@@ -2501,6 +2519,10 @@ class ActionGateClient:
         resolved_step_index: int,
         resolved_parent_receipt: str,
         resolved_parents: tuple[str, ...],
+        aaca_card_digest: str | None = None,
+        aaca_verdicts_digest: str | None = None,
+        aaca_epistemic_state: str | None = None,
+        aaca_containment_level: str | None = None,
     ) -> ActionGateReceipt:
         return ActionGateReceipt(
             approved=False,
@@ -2523,7 +2545,13 @@ class ActionGateClient:
             step_index=resolved_step_index,
             parent_receipt_hash=resolved_parent_receipt,
             causal_parents=resolved_parents,
+            seam_s7_approved=False,
+            seam_s7_digest=ZERO_BYTES32_HEX,
             terminal_state=TERMINAL_STATE_G_FAIL,
+            aaca_algorithm_card_digest=aaca_card_digest,
+            aaca_gate_verdicts_digest=aaca_verdicts_digest,
+            aaca_epistemic_state=aaca_epistemic_state,
+            aaca_containment_level=aaca_containment_level,
         )
 
     def _enforce_open_weight_interface_containment(
@@ -2628,6 +2656,102 @@ class ActionGateClient:
                     reason_code=reason_hex,
                     **reject_kwargs,
                 )
+        return None
+
+    def _enforce_all_open_weight_pre_exec_gates(
+        self,
+        *,
+        open_weight_bundle: OpenWeightBundleSpec | None,
+        agency_threshold: AgencyThreshold | str | None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None,
+        action_type: int,
+        capability_flags: int,
+        proposal_hash: str,
+        nonce: int,
+        prompt: bytes,
+        action: str,
+        resolved_scope: str,
+        resolved_plan_id: str,
+        resolved_step_index: int,
+        resolved_parent_receipt: str,
+        resolved_parents: tuple[str, ...],
+        model_registry: ModelWeightsRegistryProtocol | None = None,
+        aaca_card_digest: str | None = None,
+        aaca_verdicts_digest: str | None = None,
+        aaca_epistemic_state: str | None = None,
+        aaca_containment_level: str | None = None,
+    ) -> ActionGateReceipt | None:
+        """Guard unificado fail-closed para todos os pré-gates open-weight (OW-G1..G3) em passagem única O(1).
+
+        Agrega em ponto único:
+        1. Trava `OW-G1`: `_is_model_open_weight_advisory_only(model_registry=...)`;
+        2. Contenção `OW-G2/OW-G3`: `_enforce_open_weight_interface_containment(...)`;
+        3. Prova de agência `OW-G2/OW-G3`: exige máscara `CAP_PROOF_ENVELOPE | CAP_DUAL_FACTOR_BN254_TEE`
+           para `ActionType.TOOL_CALL` / `ActionType.STATE_TRANSITION` (e qualquer tipo não-`CHAT`)
+           quando o `ModelRegistry` ativo registra `weights_hash` não nulo ou está indisponível.
+        """
+        active_registry = model_registry if model_registry is not None else self.model_registry
+        reject_kwargs: dict[str, Any] = {
+            "proposal_hash": proposal_hash,
+            "nonce": nonce,
+            "prompt": prompt,
+            "action": action,
+            "resolved_scope": resolved_scope,
+            "resolved_plan_id": resolved_plan_id,
+            "resolved_step_index": resolved_step_index,
+            "resolved_parent_receipt": resolved_parent_receipt,
+            "resolved_parents": resolved_parents,
+            "aaca_card_digest": aaca_card_digest,
+            "aaca_verdicts_digest": aaca_verdicts_digest,
+            "aaca_epistemic_state": aaca_epistemic_state,
+            "aaca_containment_level": aaca_containment_level,
+        }
+
+        # OW-G1: bloqueio absoluto de modelos open-weight marcados como ADVISORY_ONLY.
+        if self._is_model_open_weight_advisory_only(model_registry=active_registry):
+            return self._reject_open_weight_containment(
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX,
+                **reject_kwargs,
+            )
+
+        # OW-G2/OW-G3a: contenção de interface, integridade do bundle e ancoragem TEE.
+        rejected_interface = self._enforce_open_weight_interface_containment(
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            resolved_scope=resolved_scope,
+            resolved_plan_id=resolved_plan_id,
+            resolved_step_index=resolved_step_index,
+            resolved_parent_receipt=resolved_parent_receipt,
+            resolved_parents=resolved_parents,
+            action_type=action_type,
+        )
+        if rejected_interface is not None:
+            return rejected_interface
+
+        # OW-G2/OW-G3b: modelos open-weight com weights_hash em ações infraestruturais
+        # (TOOL_CALL / STATE_TRANSITION) exigem CAP_PROOF_ENVELOPE | CAP_DUAL_FACTOR_BN254_TEE.
+        if _is_infrastructural_action_type(action_type) and active_registry is not None:
+            try:
+                registered_weights = active_registry.model_weights_hash(self.model_id)
+                normalized_weights = normalize_bytes32_strict(registered_weights)
+                is_open_weight = (
+                    normalized_weights is not None and normalized_weights != ZERO_BYTES32_HEX
+                )
+            except Exception:
+                # Falha fechada: indisponibilidade do registro exige prova/TEE em ação infraestrutural.
+                is_open_weight = True
+            has_agency_proof = (int(capability_flags) & _OPEN_WEIGHT_AGENCY_PROOF_MASK) != 0
+            if is_open_weight and not has_agency_proof:
+                return self._reject_open_weight_containment(
+                    reason_code=REASON_AGENCY_THRESHOLD_DENIED,
+                    **reject_kwargs,
+                )
+
         return None
 
     def _resolve_onchain_step_index(
@@ -3280,32 +3404,6 @@ class ActionGateClient:
             f"{goal}:{anchor}:{action}:{resolved_step_index}:{nonce}".encode()
         )
 
-        if self._is_model_open_weight_advisory_only():
-            return ActionGateReceipt(
-                approved=False,
-                reason_code=REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX,
-                receipt_hash=ZERO_BYTES32_HEX,
-                parent_hash=ZERO_BYTES32_HEX,
-                model_id=self.model_id,
-                chat_seed=ZERO_BYTES32_HEX,
-                reply_hash=ZERO_BYTES32_HEX,
-                reply=b"",
-                sequence=0,
-                mmr_root=ZERO_BYTES32_HEX,
-                proposal_hash=proposal_hash,
-                nonce=nonce,
-                prompt=prompt,
-                action=action,
-                action_scope=resolved_scope,
-                plan_id=resolved_plan_id,
-                step_index=resolved_step_index,
-                parent_receipt_hash=resolved_parent_receipt,
-                causal_parents=resolved_parents,
-                seam_s7_approved=False,
-                seam_s7_digest=ZERO_BYTES32_HEX,
-                terminal_state=TERMINAL_STATE_G_FAIL,
-            )
-
         rejected_escalation = self._enforce_human_escalation_budget_before_exec(
             escalation_now_unix_ms=escalation_now_unix_ms,
             proposal_hash=proposal_hash,
@@ -3344,10 +3442,12 @@ class ActionGateClient:
         if rejected_aaca is not None:
             return rejected_aaca
 
-        rejected_open_weight = self._enforce_open_weight_interface_containment(
+        rejected_open_weight = self._enforce_all_open_weight_pre_exec_gates(
             open_weight_bundle=open_weight_bundle,
             agency_threshold=agency_threshold,
             evidential_anchoring=evidential_anchoring,
+            action_type=resolved_action_type,
+            capability_flags=capability_flags,
             proposal_hash=proposal_hash,
             nonce=nonce,
             prompt=prompt,
@@ -3357,61 +3457,14 @@ class ActionGateClient:
             resolved_step_index=resolved_step_index,
             resolved_parent_receipt=resolved_parent_receipt,
             resolved_parents=resolved_parents,
-            action_type=resolved_action_type,
+            aaca_card_digest=aaca_card_digest,
+            aaca_verdicts_digest=aaca_verdicts_digest,
+            aaca_epistemic_state=aaca_epistemic_state,
+            aaca_containment_level=aaca_containment_level,
         )
         if rejected_open_weight is not None:
             self._nonce -= 1
             return rejected_open_weight
-
-        # AgencyThreshold fail-closed: modelos open-weight em TOOL_CALL exigem CAP_PROOF_ENVELOPE
-        # ou CAP_DUAL_FACTOR_BN254_TEE antes de invocar executor ou transmitir transação.
-        if (
-            _is_infrastructural_action_type(resolved_action_type)
-            and self.model_registry is not None
-        ):
-            try:
-                registered_weights = self.model_registry.model_weights_hash(self.model_id)
-                normalized_weights = normalize_bytes32_strict(registered_weights)
-                is_open_weight = (
-                    normalized_weights is not None and normalized_weights != ZERO_BYTES32_HEX
-                )
-            except Exception:
-                # Falha fechada: indisponibilidade do registro exige prova/TEE em TOOL_CALL.
-                is_open_weight = True
-            has_agency_proof = (
-                capability_flags & (CAP_PROOF_ENVELOPE | CAP_DUAL_FACTOR_BN254_TEE)
-            ) != 0
-            if is_open_weight and not has_agency_proof:
-                self._nonce -= 1
-                return ActionGateReceipt(
-                    approved=False,
-                    reason_code=REASON_AGENCY_THRESHOLD_DENIED,
-                    receipt_hash=ZERO_BYTES32_HEX,
-                    parent_hash=ZERO_BYTES32_HEX,
-                    model_id=self.model_id,
-                    chat_seed=ZERO_BYTES32_HEX,
-                    reply_hash=ZERO_BYTES32_HEX,
-                    reply=b"",
-                    sequence=0,
-                    mmr_root=ZERO_BYTES32_HEX,
-                    proposal_hash=proposal_hash,
-                    nonce=nonce,
-                    prompt=prompt,
-                    action=action,
-                    tx_hash=None,
-                    action_scope=resolved_scope,
-                    plan_id=resolved_plan_id,
-                    step_index=resolved_step_index,
-                    parent_receipt_hash=resolved_parent_receipt,
-                    causal_parents=resolved_parents,
-                    seam_s7_approved=False,
-                    seam_s7_digest=ZERO_BYTES32_HEX,
-                    terminal_state=TERMINAL_STATE_G_FAIL,
-                    aaca_algorithm_card_digest=aaca_card_digest,
-                    aaca_gate_verdicts_digest=aaca_verdicts_digest,
-                    aaca_epistemic_state=aaca_epistemic_state,
-                    aaca_containment_level=aaca_containment_level,
-                )
 
         traj_bundle = self._run_pre_exec_trajectory_gates(
             action=action,
@@ -3774,6 +3827,10 @@ class ActionGateClient:
         enable_htn_step: bool | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
+        capability_flags: int | None = None,
     ) -> ActionGateReceipt:
         """Executa um `AsmCandidateAct` via `ActionGate.ActionType.STATE_TRANSITION` (ASM-G3)."""
         if not isinstance(candidate_act, AsmCandidateAct):
@@ -3794,7 +3851,11 @@ class ActionGateClient:
             enable_htn_step=enable_htn_step,
             aaca_competence_receipt=aaca_competence_receipt,
             containment_level=containment_level,
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
             action_type=ActionType.STATE_TRANSITION,
+            capability_flags=capability_flags,
             asm_candidate_act=candidate_act,
             dapp_name=dapp_name,
             skill_id=skill_id,
@@ -3859,6 +3920,7 @@ class ActionGateClient:
         open_weight_bundle: OpenWeightBundleSpec | None = None,
         agency_threshold: AgencyThreshold | None = None,
         evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
+        capability_flags: int | None = None,
     ) -> ActionGateReceipt:
         """Submete um `AsmSlotCandidateAct` ao `ActionGate` mapeado ao envelope `TOOL_CALL` assinado."""
         expected_digest = act.compute_proposal_digest_jcs()
@@ -3892,6 +3954,7 @@ class ActionGateClient:
             agency_threshold=agency_threshold,
             evidential_anchoring=evidential_anchoring,
             action_type=ACTION_TYPE_TOOL_CALL,
+            capability_flags=capability_flags,
         )
 
     def execute_action_with_bitllm(
@@ -3920,6 +3983,7 @@ class ActionGateClient:
         evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
         agency_tier: AgencyTier | None = None,
         action_type: int | None = None,
+        capability_flags: int | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         capability_tags: Sequence[str] | None = None,
         risk_weight: float | None = None,
@@ -3973,21 +4037,6 @@ class ActionGateClient:
                 f"{goal}:{anchor}:{action}:{resolved_step_index}:{candidate_nonce}".encode()
             )
         )
-
-        # Bloqueio OW-G2 fail-closed para modelos open-weight em ADVISORY_ONLY antes do gateway/executor.
-        if self._is_model_open_weight_advisory_only(model_registry=model_registry):
-            return self._rejected_bitllm_receipt(
-                reason_code=REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX,
-                proposal_hash=resolved_proposal,
-                nonce=candidate_nonce,
-                prompt=prompt,
-                action=action,
-                resolved_scope=resolved_scope,
-                resolved_plan_id=resolved_plan_id,
-                resolved_step_index=resolved_step_index,
-                resolved_parent_receipt=resolved_parent_receipt,
-                resolved_parents=resolved_parents,
-            )
 
         # Orçamento de escalação humana / SLA fail-closed antes de invocar gateway BitLLM ou executor.
         rejected_escalation = self._enforce_human_escalation_budget_before_exec(
@@ -4051,10 +4100,16 @@ class ActionGateClient:
             except ValueError:
                 resolved_bitllm_action_type = int(ActionType.TOOL_CALL)
 
-        rejected_open_weight = self._enforce_open_weight_interface_containment(
+        active_registry = model_registry if model_registry is not None else self.model_registry
+        resolved_bitllm_capability_flags = (
+            CAP_PROOF_ENVELOPE if capability_flags is None else int(capability_flags)
+        )
+        rejected_open_weight = self._enforce_all_open_weight_pre_exec_gates(
             open_weight_bundle=open_weight_bundle,
             agency_threshold=agency_threshold,
             evidential_anchoring=evidential_anchoring,
+            action_type=resolved_bitllm_action_type,
+            capability_flags=resolved_bitllm_capability_flags,
             proposal_hash=resolved_proposal,
             nonce=candidate_nonce,
             prompt=prompt,
@@ -4064,7 +4119,11 @@ class ActionGateClient:
             resolved_step_index=resolved_step_index,
             resolved_parent_receipt=resolved_parent_receipt,
             resolved_parents=resolved_parents,
-            action_type=resolved_bitllm_action_type,
+            model_registry=active_registry,
+            aaca_card_digest=aaca_card_digest,
+            aaca_verdicts_digest=aaca_verdicts_digest,
+            aaca_epistemic_state=aaca_epistemic_state,
+            aaca_containment_level=aaca_containment_level,
         )
         if rejected_open_weight is not None:
             return rejected_open_weight
@@ -4112,7 +4171,6 @@ class ActionGateClient:
                 trajectory_bundle=traj_bundle,
             )
 
-        active_registry = model_registry if model_registry is not None else self.model_registry
         active_gateway = gateway if gateway is not None else self.bitllm_gateway
 
         envelope = precomputed_envelope

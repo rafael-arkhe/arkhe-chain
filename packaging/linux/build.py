@@ -32,6 +32,9 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_VERSION = "0.1.0"
 DEFAULT_ARCH = "amd64"
 DEFAULT_SOURCE_DATE_EPOCH = 1760000000
+CHECKSUMS_SCHEMA = "arkhe-linux-checksums/v1"
+CHECKSUMS_FILENAMES: frozenset[str] = frozenset({"SHA256SUMS", "SHA256SUMS.json"})
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 FORBIDDEN_SECRET_FILENAMES: frozenset[str] = frozenset(
     {"credentials.json", "accounts.json", "intra.sqlite", ".env.local"}
 )
@@ -358,14 +361,14 @@ def build_linux_packages(
         "\n".join(sums_lines) + "\n", encoding="utf-8", newline="\n"
     )
     sums_json = {
-        "schema": "arkhe-linux-checksums/v1",
+        "schema": CHECKSUMS_SCHEMA,
         "version": version,
         "architecture": arch,
         "source_date_epoch": source_date_epoch,
         "files": {item.name: sha256_file(item) for item in ordered_files},
     }
     (target_dir / "SHA256SUMS.json").write_text(
-        json.dumps(sums_json, indent=2, sort_keys=True) + "\n",
+        json.dumps(sums_json, indent=2, sort_keys=True, allow_nan=False) + "\n",
         encoding="utf-8",
         newline="\n",
     )
@@ -378,22 +381,113 @@ def build_linux_packages(
     }
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Constrói objeto JSON em O(N) tempo/espaço rejeitando chaves duplicadas."""
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada detectada: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_non_finite_json_constant(constant: str) -> Any:
+    """Rejeita constantes JSON não finitas (NaN, Infinity, -Infinity)."""
+    raise ValueError(f"FAIL_CLOSED: constante JSON não finita proibida: {constant!r}")
+
+
+def _loads_strict_json(raw_text: str) -> Any:
+    """Desserializa JSON em modo estrito fail-closed em O(N)."""
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_finite_json_constant,
+    )
+
+
+def _validate_artifact_filename(name: Any) -> str:
+    """Valida nome de artefato plano sem path traversal nem arquivos reservados."""
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in {".", ".."}
+        or name in CHECKSUMS_FILENAMES
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or Path(name).name != name
+    ):
+        raise RuntimeError(f"FAIL_CLOSED: nome de artefato inválido ou path traversal: {name!r}")
+    return name
+
+
+def _validate_sha256_digest(digest: Any, *, label: str) -> str:
+    """Valida digest SHA-256 estritamente em hexadecimal minúsculo (64 caracteres)."""
+    if not isinstance(digest, str) or _SHA256_HEX_RE.fullmatch(digest) is None:
+        raise RuntimeError(f"FAIL_CLOSED: digest SHA-256 inválido em {label}: {digest!r}")
+    return digest
+
+
 def verify_linux_packages(dist_dir: Path) -> dict[str, Any]:
     """Valida em modo fail-closed os artefatos Linux (`.deb`, `.AppImage`) e checksums SHA-256."""
+    if not dist_dir.exists() or dist_dir.is_symlink() or not dist_dir.is_dir():
+        raise RuntimeError(
+            f"FAIL_CLOSED: diretório de saída inválido ou symlink proibido: {dist_dir}"
+        )
     resolved = dist_dir.resolve()
     sums_txt = resolved / "SHA256SUMS"
     sums_json_path = resolved / "SHA256SUMS.json"
+    if sums_txt.is_symlink() or sums_json_path.is_symlink():
+        raise RuntimeError(f"FAIL_CLOSED: symlink proibido em arquivo de checksums em {resolved}")
     if not sums_txt.is_file() or not sums_json_path.is_file():
         raise RuntimeError(f"FAIL_CLOSED: SHA256SUMS ou SHA256SUMS.json ausente em {resolved}")
 
-    sums_json = json.loads(sums_json_path.read_text(encoding="utf-8"))
-    declared_files = sums_json.get("files")
-    if not isinstance(declared_files, dict) or len(declared_files) < 2:
+    # 1. Varredura O(F) do diretório de saída: rejeita symlinks, subdiretórios e entradas não regulares.
+    actual_files: set[str] = set()
+    for entry in resolved.iterdir():
+        if entry.is_symlink():
+            raise RuntimeError(f"FAIL_CLOSED: symlink proibido no diretório de saída: {entry.name}")
+        if entry.is_dir():
+            raise RuntimeError(
+                f"FAIL_CLOSED: subdiretório não permitido no diretório de saída: {entry.name}"
+            )
+        if not entry.is_file():
+            raise RuntimeError(
+                f"FAIL_CLOSED: entrada não regular proibida no diretório de saída: {entry.name}"
+            )
+        if entry.name not in CHECKSUMS_FILENAMES:
+            actual_files.add(entry.name)
+
+    # 2. Bloqueio fail-closed contra arquivos ou material sensível no diretório de saída.
+    _assert_no_secrets(resolved)
+
+    # 3. Parse JSON estrito O(N) e validação de schema/digests em SHA256SUMS.json.
+    try:
+        sums_json = _loads_strict_json(sums_json_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        detail = str(exc)
+        if not detail.startswith("FAIL_CLOSED:"):
+            detail = f"FAIL_CLOSED: SHA256SUMS.json inválido: {detail}"
+        raise RuntimeError(detail) from exc
+
+    if not isinstance(sums_json, dict):
+        raise RuntimeError("FAIL_CLOSED: SHA256SUMS.json deve ser um objeto JSON.")
+    if sums_json.get("schema") != CHECKSUMS_SCHEMA:
+        raise RuntimeError(
+            f"FAIL_CLOSED: schema inválido em SHA256SUMS.json: {sums_json.get('schema')!r}"
+        )
+    raw_declared_files = sums_json.get("files")
+    if not isinstance(raw_declared_files, dict) or len(raw_declared_files) < 2:
         raise RuntimeError("FAIL_CLOSED: SHA256SUMS.json inválido ou incompleto.")
 
-    checked = 0
-    has_deb = False
-    has_appimage = False
+    declared_files: dict[str, str] = {}
+    for raw_name, raw_digest in raw_declared_files.items():
+        name = _validate_artifact_filename(raw_name)
+        digest = _validate_sha256_digest(raw_digest, label=f"SHA256SUMS.json[{name!r}]")
+        declared_files[name] = digest
+
+    # 4. Parse O(F) de SHA256SUMS sem linhas duplicadas e igualdade estrita com SHA256SUMS.json["files"].
+    txt_files: dict[str, str] = {}
     for raw in sums_txt.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line:
@@ -401,35 +495,68 @@ def verify_linux_packages(dist_dir: Path) -> dict[str, Any]:
         parts = line.split("  ", 1)
         if len(parts) != 2:
             raise RuntimeError(f"FAIL_CLOSED: linha malformada em SHA256SUMS: {line!r}")
-        expected_sha, name = parts
-        target = (resolved / name).resolve()
-        if not target.is_relative_to(resolved) or not target.is_file():
+        raw_sha, raw_name = parts
+        expected_sha = _validate_sha256_digest(raw_sha, label=f"SHA256SUMS[{raw_name!r}]")
+        name = _validate_artifact_filename(raw_name)
+        if name in txt_files:
+            raise RuntimeError(f"FAIL_CLOSED: entrada duplicada em SHA256SUMS: {name!r}")
+        txt_files[name] = expected_sha
+
+    if txt_files != declared_files:
+        raise RuntimeError(
+            "FAIL_CLOSED: divergência entre entradas de SHA256SUMS e SHA256SUMS.json['files']."
+        )
+
+    # 5. Igualdade estrita entre arquivos reais no diretório de saída e arquivos declarados.
+    declared_names = set(declared_files.keys())
+    if actual_files != declared_names:
+        extra = sorted(actual_files - declared_names)
+        missing = sorted(declared_names - actual_files)
+        raise RuntimeError(
+            "FAIL_CLOSED: divergência entre arquivos no diretório de saída e SHA256SUMS.json "
+            f"(extras={extra}, ausentes={missing})."
+        )
+
+    # 6. Verificação O(F + B) de SHA-256 e integridade de formato (.deb e .AppImage).
+    checked = 0
+    has_deb = False
+    has_appimage = False
+    for name in sorted(declared_files):
+        expected_sha = declared_files[name]
+        candidate = resolved / name
+        if candidate.is_symlink():
+            raise RuntimeError(f"FAIL_CLOSED: symlink proibido no artefato: {name}")
+        target = candidate.resolve()
+        if target.parent != resolved or not target.is_file():
             raise RuntimeError(f"FAIL_CLOSED: artefato ausente ou fora do diretório: {name}")
         actual_sha = sha256_file(target)
-        if actual_sha != expected_sha or declared_files.get(name) != actual_sha:
+        if actual_sha != expected_sha:
             raise RuntimeError(
                 f"FAIL_CLOSED: divergência de SHA-256 em {name}: esperado {expected_sha}, obtido {actual_sha}"
             )
         if name.endswith(".deb"):
             has_deb = True
             dpkg_deb = shutil.which("dpkg-deb")
-            if dpkg_deb is not None:
-                info = subprocess.run(
-                    [dpkg_deb, "--info", str(target)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
+            if dpkg_deb is None:
+                raise RuntimeError(
+                    "FAIL_CLOSED: dpkg-deb é obrigatório para verificação do pacote .deb."
                 )
-                if info.returncode != 0 or "Package: arkhe" not in info.stdout:
-                    raise RuntimeError(f"FAIL_CLOSED: pacote .deb inválido: {info.stderr}")
-                contents = subprocess.run(
-                    [dpkg_deb, "--contents", str(target)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if contents.returncode != 0 or "usr/bin/arkhe" not in contents.stdout:
-                    raise RuntimeError(f"FAIL_CLOSED: conteúdo .deb incompleto: {contents.stderr}")
+            info = subprocess.run(
+                [dpkg_deb, "--info", str(target)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if info.returncode != 0 or "Package: arkhe" not in info.stdout:
+                raise RuntimeError(f"FAIL_CLOSED: pacote .deb inválido: {info.stderr}")
+            contents = subprocess.run(
+                [dpkg_deb, "--contents", str(target)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if contents.returncode != 0 or "usr/bin/arkhe" not in contents.stdout:
+                raise RuntimeError(f"FAIL_CLOSED: conteúdo .deb incompleto: {contents.stderr}")
         elif name.endswith(".AppImage"):
             has_appimage = True
             mode = target.stat().st_mode

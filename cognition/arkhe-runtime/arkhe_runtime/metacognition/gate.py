@@ -6,7 +6,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..teleology.constraint_engine import VerificationOutcome
@@ -27,11 +27,28 @@ from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
 from .rollback import Checkpoint, CheckpointHandle, RollbackManager
 
 _VALID_SUGGESTED_ACTIONS = frozenset({"continue", "rollback", "halt", "epistemic_hold"})
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_MIN_LINEAGE_HEX_LEN = 8
 MAX_SELF_REFERENCE_DEPTH = 8
 
 
 class SelfReferenceViolationError(ValueError):
     """Erro tipado fail-closed para violações do contrato `SelfReferenceEnvelope`."""
+
+
+def _parse_lineage_entry(entry: Any) -> tuple[str, str] | None:
+    """Extrai `(instance_id, hex_hash)` de uma entrada estrita `<instance_id>:<hex_hash>` em O(1)."""
+    if not isinstance(entry, str) or not entry or entry != entry.strip():
+        return None
+    instance_id, sep, hex_hash = entry.partition(":")
+    if not sep or not instance_id or any(ch.isspace() for ch in instance_id):
+        return None
+    if not hex_hash or ":" in hex_hash or any(ch.isspace() for ch in hex_hash):
+        return None
+    raw_hex = hex_hash[2:] if hex_hash.startswith(("0x", "0X")) else hex_hash
+    if len(raw_hex) < _MIN_LINEAGE_HEX_LEN or not all(ch in _HEX_DIGITS for ch in raw_hex):
+        return None
+    return instance_id, hex_hash
 
 
 def _load_canonical_constitution_anchor() -> Any:
@@ -50,8 +67,9 @@ class SelfReferenceEnvelope:
     """Contrato tipado de auto-referência entre instâncias para o `MetacognitiveGate`.
 
     Carrega a profundidade de recursão (`recursion_depth`), a trilha de hashes de
-    linhagem (`lineage_hashes`), o índice de coerência constitucional (`phi_c`),
-    o efeito declarado (`declared_effect`), o digest do recibo constitucional
+    linhagem no formato estrito `<instance_id>:<hex_hash>` (`lineage_hashes`),
+    o índice de coerência constitucional (`phi_c`), o efeito declarado
+    (`declared_effect`), o digest do recibo constitucional
     (`constitutional_receipt_digest`), o hash da âncora Camada 0
     (`constitution_sha256`) e o escopo alvo (`target_scope`) vinculados
     deterministicamente via `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
@@ -64,6 +82,23 @@ class SelfReferenceEnvelope:
     constitutional_receipt_digest: str
     constitution_sha256: str
     target_scope: str | None = None
+    _lineage_instances: frozenset[str] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.lineage_hashes, (tuple, list)):
+            instances: set[str] = set()
+            for item in self.lineage_hashes:
+                parsed = _parse_lineage_entry(item)
+                if parsed is not None:
+                    instances.add(parsed[0])
+            object.__setattr__(self, "_lineage_instances", frozenset(instances))
+        else:
+            object.__setattr__(self, "_lineage_instances", frozenset())
+
+    @property
+    def lineage_instances(self) -> frozenset[str]:
+        """Conjunto imutável de `instance_id`s extraídos uma única vez via `partition(':')`."""
+        return self._lineage_instances
 
     @property
     def non_predatory_verdict(self) -> VerificationOutcome:
@@ -95,8 +130,11 @@ class SelfReferenceEnvelope:
         - `len(lineage_hashes) >= recursion_depth` quando `recursion_depth > 0`: bloqueio
           fail-closed com `self_reference_lineage_depth_mismatch` (além de
           `self_reference_missing_lineage` quando `lineage_hashes` estiver vazio).
-        - Ausência de pontos fixos degenerados (`self_reference_degenerate_fixed_point`) e
-          ciclos (`self_reference_lineage_cycle`) verificados via tabela hash (`set[str]`).
+        - Formato estrito `<instance_id>:<hex_hash>` em cada entrada (`self_reference_invalid_lineage_format`),
+          rejeitando strings planas ou hashes não-hexadecimais.
+        - Ausência de pontos fixos degenerados (`self_reference_degenerate_fixed_point`),
+          ciclos de entrada (`self_reference_lineage_cycle`) e ciclos cross-instância
+          (`self_reference_cross_instance_cycle`) verificados via tabela hash (`set[str]`).
         """
         if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
             raise SelfReferenceViolationError(
@@ -137,12 +175,21 @@ class SelfReferenceEnvelope:
                 f"len(lineage_hashes)={len(self.lineage_hashes)} < recursion_depth={self.recursion_depth}."
             )
         seen: set[str] = set()
+        closed_instances: set[str] = set()
         previous: str | None = None
+        prev_instance: str | None = None
         for idx, item in enumerate(self.lineage_hashes):
             if not isinstance(item, str) or not item.strip():
                 raise SelfReferenceViolationError(
                     f"self_reference_invalid_lineage_hash: hash inválido no índice {idx}: {item!r}."
                 )
+            parsed = _parse_lineage_entry(item)
+            if parsed is None:
+                raise SelfReferenceViolationError(
+                    "self_reference_invalid_lineage_format: entrada de linhagem deve seguir "
+                    f"'<instance_id>:<hex_hash>' no índice {idx}, obtido {item!r}."
+                )
+            instance_id, _hex_hash = parsed
             if previous is not None and item == previous:
                 raise SelfReferenceViolationError(
                     f"self_reference_degenerate_fixed_point: ponto fixo degenerado detectado "
@@ -153,8 +200,16 @@ class SelfReferenceEnvelope:
                     f"self_reference_lineage_cycle: ciclo de linhagem detectado "
                     f"em lineage_hashes[{idx}]={item!r}."
                 )
+            if prev_instance is not None and instance_id != prev_instance:
+                closed_instances.add(prev_instance)
+            if instance_id in closed_instances:
+                raise SelfReferenceViolationError(
+                    f"self_reference_cross_instance_cycle: instância {instance_id!r} "
+                    f"reaparece na linhagem em lineage_hashes[{idx}]={item!r}."
+                )
             seen.add(item)
             previous = item
+            prev_instance = instance_id
 
         from ..operational_governance import PhiCBoundaryVerdict, evaluate_phi_c_boundary
 
@@ -229,6 +284,69 @@ class SelfReferenceEnvelope:
                 f"{self.constitutional_receipt_digest!r} não corresponde ao recibo "
                 "constitucional PASS vinculado a phi_c, declared_effect, target_scope e constitution_sha256."
             )
+        return VerificationOutcome.PASS
+
+    def validate_transition(
+        self,
+        previous: SelfReferenceEnvelope | None,
+        *,
+        max_depth: int = MAX_SELF_REFERENCE_DEPTH,
+        target_instance_id: str | None = None,
+    ) -> VerificationOutcome:
+        """Valida transição monotônica `previous -> self` em modo fail-closed.
+
+        Complexidade (`L = len(lineage_hashes)`):
+        - Prefixo de linhagem: Tempo `O(L)`, Espaço `O(1)`.
+        - Checagem de ciclo por `target_instance_id`: Tempo `O(1)` esperado via `lineage_instances`
+          (`frozenset[str]`), Espaço `O(1)`.
+        """
+        self.validate(max_depth=max_depth)
+
+        target_clean: str | None = None
+        if target_instance_id is not None:
+            if not isinstance(target_instance_id, str) or not target_instance_id.strip():
+                raise SelfReferenceViolationError(
+                    "self_reference_invalid_target_instance: target_instance_id deve ser str não vazia, "
+                    f"obtido {target_instance_id!r}."
+                )
+            target_clean = target_instance_id.strip()
+            if target_clean in self.lineage_instances:
+                raise SelfReferenceViolationError(
+                    "self_reference_cross_instance_cycle: "
+                    f"target_instance_id={target_clean!r} já presente na linhagem."
+                )
+
+        if previous is None:
+            return VerificationOutcome.PASS
+
+        if not isinstance(previous, SelfReferenceEnvelope):
+            raise SelfReferenceViolationError(
+                "self_reference_invalid_previous_envelope: esperado SelfReferenceEnvelope ou None, "
+                f"obtido {type(previous).__name__}."
+            )
+
+        if target_clean is not None and target_clean in previous.lineage_instances:
+            raise SelfReferenceViolationError(
+                "self_reference_cross_instance_cycle: "
+                f"target_instance_id={target_clean!r} já presente na linhagem anterior."
+            )
+
+        if self.recursion_depth < previous.recursion_depth:
+            raise SelfReferenceViolationError(
+                "self_reference_depth_regression: "
+                f"recursion_depth regrediu de {previous.recursion_depth} para {self.recursion_depth}."
+            )
+
+        prev_len = len(previous.lineage_hashes)
+        if len(self.lineage_hashes) < prev_len or (
+            prev_len > 0 and self.lineage_hashes[:prev_len] != previous.lineage_hashes
+        ):
+            raise SelfReferenceViolationError(
+                "self_reference_lineage_prefix_mismatch: "
+                "lineage_hashes deve preservar integralmente o prefixo da linhagem anterior "
+                f"(anterior={prev_len}, atual={len(self.lineage_hashes)})."
+            )
+
         return VerificationOutcome.PASS
 
 
