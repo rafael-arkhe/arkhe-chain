@@ -203,6 +203,54 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
+  name: arkhe-postgres-pooler-ro-netpol
+  namespace: arkhe-verify-cloud
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/poolerName: arkhe-postgres-pooler-ro
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: arkhe-verify-api
+      ports:
+        - protocol: TCP
+          port: 6432
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9127
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: arkhe-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
   name: arkhe-postgres-cluster-netpol
   namespace: arkhe-verify-cloud
 spec:
@@ -217,6 +265,9 @@ spec:
         - podSelector:
             matchLabels:
               cnpg.io/poolerName: arkhe-postgres-pooler-rw
+        - podSelector:
+            matchLabels:
+              cnpg.io/poolerName: arkhe-postgres-pooler-ro
         - podSelector:
             matchLabels:
               cnpg.io/cluster: arkhe-postgres
