@@ -17,7 +17,7 @@ pub const DEFAULT_DEPTH_MAX_AGE_NS: u64 = DEFAULT_VISION_STALE_THRESHOLD_NS;
 pub const MAX_INVALID_DEPTH_RATIO: f64 = 0.50;
 
 /// Aresta mínima permitida para downsampling por voxel em metros (0,1 mm),
-/// prevenindo explosão de grade e saturação de índices `i32` em `VoxelKey`.
+/// prevenindo explosão de grade e saturação de índices `i64` em `VoxelKey`.
 pub const MIN_VOXEL_SIZE_M: f32 = 1e-4;
 
 /// Parâmetros intrínsecos pinhole para reprojeção 2D -> 3D de mapas de profundidade.
@@ -191,6 +191,9 @@ impl DepthCloudSummary {
 
 impl PointCloud3D {
     /// Constrói um resumo compacto e determinístico para publicação lock-free.
+    ///
+    /// Garante a invariante de finitude de [`DepthCloudSummary::nearest_point_m`],
+    /// retornando `0.0` quando `self.points.is_empty()` (`point_count == 0`).
     pub fn summary(&self) -> DepthCloudSummary {
         let mut nearest_m = f64::INFINITY;
         let mut sx = 0.0f64;
@@ -272,20 +275,23 @@ impl FixedWords<DEPTH_CLOUD_SUMMARY_WORDS> for DepthCloudSummary {
     }
 }
 
-type VoxelKey = (i32, i32, i32);
+type VoxelKey = (i64, i64, i64);
 
-/// Converte uma coordenada métrica em índice discreto de voxel `i32` em modo fail-closed,
-/// rejeitando qualquer overflow ou valor não finito em vez de saturar silenciosamente.
+const MIN_VOXEL_INDEX_F64: f64 = i64::MIN as f64;
+// `(i64::MAX as f64)` arredonda para `2^63`; exigir `< MAX_VOXEL_INDEX_EXCLUSIVE_F64`
+// evita saturação silenciosa na conversão `as i64`.
+const MAX_VOXEL_INDEX_EXCLUSIVE_F64: f64 = i64::MAX as f64;
+
 #[inline]
-fn checked_voxel_coord(coord: f64, voxel_size: f64) -> Result<i32, SensorFusionError> {
-    let scaled = (coord / voxel_size).floor();
-    if !scaled.is_finite() || scaled < f64::from(i32::MIN) || scaled > f64::from(i32::MAX) {
-        return Err(SensorFusionError::OutOfPhysicalBounds {
-            modality: SensorModality::DepthCloud,
-            field: "voxel_key".into(),
-        });
+fn quantize_voxel_axis(coord_m: f64, voxel_size_m: f64) -> Option<i64> {
+    let scaled = (coord_m / voxel_size_m).floor();
+    if !scaled.is_finite()
+        || scaled < MIN_VOXEL_INDEX_F64
+        || scaled >= MAX_VOXEL_INDEX_EXCLUSIVE_F64
+    {
+        return None;
     }
-    Ok(scaled as i32)
+    Some(scaled as i64)
 }
 
 #[derive(Default)]
@@ -371,9 +377,24 @@ impl DepthFrame {
             }
 
             let key: VoxelKey = (
-                checked_voxel_coord(x, voxel_size)?,
-                checked_voxel_coord(y, voxel_size)?,
-                checked_voxel_coord(z, voxel_size)?,
+                quantize_voxel_axis(x, voxel_size).ok_or_else(|| {
+                    SensorFusionError::OutOfPhysicalBounds {
+                        modality: SensorModality::DepthCloud,
+                        field: format!("voxel_key.x[{idx}]"),
+                    }
+                })?,
+                quantize_voxel_axis(y, voxel_size).ok_or_else(|| {
+                    SensorFusionError::OutOfPhysicalBounds {
+                        modality: SensorModality::DepthCloud,
+                        field: format!("voxel_key.y[{idx}]"),
+                    }
+                })?,
+                quantize_voxel_axis(z, voxel_size).ok_or_else(|| {
+                    SensorFusionError::OutOfPhysicalBounds {
+                        modality: SensorModality::DepthCloud,
+                        field: format!("voxel_key.z[{idx}]"),
+                    }
+                })?,
             );
             if voxels.len() >= MAX_DEPTH_CLOUD_POINTS && !voxels.contains_key(&key) {
                 return Err(SensorFusionError::InvalidDimensions {
@@ -625,30 +646,32 @@ mod tests {
         assert!(non_empty_summary.has_points());
         assert_eq!(non_empty_summary.nearest_point_m_checked(), Some(5.0));
 
-        // 3. checked_voxel_coord aceita fronteiras exatas de i32 e rejeita overflow positivo/negativo.
-        assert_eq!(checked_voxel_coord(f64::from(i32::MAX), 1.0), Ok(i32::MAX));
-        assert_eq!(checked_voxel_coord(f64::from(i32::MIN), 1.0), Ok(i32::MIN));
-        assert!(matches!(
-            checked_voxel_coord(f64::from(i32::MAX) + 1.0, 1.0),
-            Err(SensorFusionError::OutOfPhysicalBounds {
-                modality: SensorModality::DepthCloud,
-                ..
-            })
-        ));
-        assert!(matches!(
-            checked_voxel_coord(f64::from(i32::MIN) - 1.0, 1.0),
-            Err(SensorFusionError::OutOfPhysicalBounds {
-                modality: SensorModality::DepthCloud,
-                ..
-            })
-        ));
-        assert!(matches!(
-            checked_voxel_coord(f64::INFINITY, 1.0),
-            Err(SensorFusionError::OutOfPhysicalBounds {
-                modality: SensorModality::DepthCloud,
-                ..
-            })
-        ));
+        // 3. quantize_voxel_axis aceita valores além de i32 e fronteiras seguras de i64,
+        //    rejeitando overflow positivo/negativo e valores não finitos.
+        assert_eq!(
+            quantize_voxel_axis(f64::from(i32::MAX) + 1.0, 1.0),
+            Some(i64::from(i32::MAX) + 1)
+        );
+        assert_eq!(
+            quantize_voxel_axis(f64::from(i32::MIN) - 1.0, 1.0),
+            Some(i64::from(i32::MIN) - 1)
+        );
+        assert_eq!(
+            quantize_voxel_axis(MIN_VOXEL_INDEX_F64, 1.0),
+            Some(i64::MIN)
+        );
+        assert!(quantize_voxel_axis(MAX_VOXEL_INDEX_EXCLUSIVE_F64.next_down(), 1.0).is_some());
+        assert_eq!(
+            quantize_voxel_axis(MAX_VOXEL_INDEX_EXCLUSIVE_F64, 1.0),
+            None
+        );
+        assert_eq!(
+            quantize_voxel_axis(MIN_VOXEL_INDEX_F64.next_down(), 1.0),
+            None
+        );
+        assert_eq!(quantize_voxel_axis(f64::INFINITY, 1.0), None);
+        assert_eq!(quantize_voxel_axis(f64::NEG_INFINITY, 1.0), None);
+        assert_eq!(quantize_voxel_axis(f64::NAN, 1.0), None);
 
         // 4. voxel_size_m abaixo de MIN_VOXEL_SIZE_M falha fechado na validação de configuração.
         let now_ns = 1_000_000_000u64;
@@ -669,8 +692,8 @@ mod tests {
             Err(SensorFusionError::InvalidDepthConfig(_))
         ));
 
-        // 5. Overflow de chave de voxel (positivo e negativo) com voxel_size_m == MIN_VOXEL_SIZE_M
-        //    deve falhar fechado com OutOfPhysicalBounds em vez de saturar silenciosamente em i32::MAX/MIN.
+        // 5. Coordenadas acima de i32::MAX (mas dentro de i64) com voxel_size_m == MIN_VOXEL_SIZE_M
+        //    permanecem em voxels distintos sem saturação, enquanto overflow além de i64 falha fechado.
         let fine_cfg = DepthFilterConfig {
             z_min_m: 0.20,
             z_max_m: 10.0,
@@ -679,14 +702,33 @@ mod tests {
             max_skew_ns: 5_000_000,
             max_invalid_ratio: 0.50,
         };
-        // u=1, cx=0, z=5.0, fx=1e-5 => x = 500_000.0 m => x / 1e-4 = 5e9 > i32::MAX.
-        let positive_overflow_frame = DepthFrame {
+        // u=1, cx=0, z in {4.0, 5.0}, fx=1e-5 => x in {4e5, 5e5} m => x / 1e-4 in {4e9, 5e9} > i32::MAX (cabe em i64).
+        let beyond_i32_frame = DepthFrame {
             frame_id: 101,
             width: 2,
             height: 1,
             captured_at_ns: now_ns - 1_000_000,
             intrinsics: DepthIntrinsics {
                 fx: 1e-5,
+                fy: 500.0,
+                cx: -1.0,
+                cy: 0.0,
+            },
+            depth_m: vec![4.0, 5.0],
+        };
+        let beyond_i32_cloud = beyond_i32_frame
+            .to_point_cloud(now_ns, &fine_cfg)
+            .expect("chaves de voxel > i32::MAX dentro da faixa i64 devem suceder sem saturação");
+        assert_eq!(beyond_i32_cloud.points.len(), 2);
+
+        // u=1, cx=0, z=5.0, fx=1e-20 => x = 5e20 m => x / 1e-4 = 5e24 > i64::MAX.
+        let positive_overflow_frame = DepthFrame {
+            frame_id: 102,
+            width: 2,
+            height: 1,
+            captured_at_ns: now_ns - 1_000_000,
+            intrinsics: DepthIntrinsics {
+                fx: 1e-20,
                 fy: 500.0,
                 cx: 0.0,
                 cy: 0.0,
@@ -701,14 +743,14 @@ mod tests {
             })
         ));
 
-        // u=0, cx=1, z=5.0, fx=1e-5 => x = -500_000.0 m => x / 1e-4 = -5e9 < i32::MIN.
+        // u=0, cx=1, z=5.0, fx=1e-20 => x = -5e20 m => x / 1e-4 = -5e24 < i64::MIN.
         let negative_overflow_frame = DepthFrame {
-            frame_id: 102,
+            frame_id: 103,
             width: 2,
             height: 1,
             captured_at_ns: now_ns - 1_000_000,
             intrinsics: DepthIntrinsics {
-                fx: 1e-5,
+                fx: 1e-20,
                 fy: 500.0,
                 cx: 1.0,
                 cy: 0.0,

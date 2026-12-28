@@ -2006,3 +2006,111 @@ fn test_cached_collateral_and_provenance_binding_reject_unknown_fields() {
         "ProvenanceBinding::from_json deve rejeitar campos desconhecidos"
     );
 }
+
+#[test]
+fn tdx_metadata_rtmr_and_verification_types_reject_unknown_fields() {
+    use arkhe_tee::quote_meta::TdxQuoteMetadata;
+    use arkhe_tee::rtmr::{RtmrBackend, RtmrExtension};
+    use arkhe_tee::verifier::{CollateralDecision, QuoteVerification};
+
+    // 1. TdxQuoteMetadata deve aceitar JSON válido e rejeitar campos desconhecidos.
+    let quote_meta = parse_tdx_quote(&td10_quote(
+        [[0x01u8; 48], [0x02u8; 48], [0x03u8; 48], [0x04u8; 48]],
+        [0xaau8; 48],
+        derive_report_data(b"strict-serde-meta"),
+    ))
+    .expect("parse_tdx_quote");
+    let mut meta_json = serde_json::to_value(&quote_meta).expect("serializa TdxQuoteMetadata");
+    assert!(
+        serde_json::from_value::<TdxQuoteMetadata>(meta_json.clone()).is_ok(),
+        "TdxQuoteMetadata válido deve desserializar normalmente"
+    );
+    meta_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("injected_field".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<TdxQuoteMetadata>(meta_json).is_err(),
+        "TdxQuoteMetadata deve rejeitar campos desconhecidos"
+    );
+
+    // 2. RtmrExtension deve aceitar JSON válido e rejeitar campos desconhecidos.
+    let rtmr_ext = RtmrExtension {
+        index: 2,
+        backend: RtmrBackend::SysfsTsm,
+        submitted: Digest48::from([0x11u8; 48]),
+        expected: Some(Digest48::from([0x22u8; 48])),
+        observed: Some(Digest48::from([0x22u8; 48])),
+        matches_expected: Some(true),
+    };
+    let mut rtmr_json = serde_json::to_value(&rtmr_ext).expect("serializa RtmrExtension");
+    assert!(
+        serde_json::from_value::<RtmrExtension>(rtmr_json.clone()).is_ok(),
+        "RtmrExtension válido deve desserializar normalmente"
+    );
+    rtmr_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("injected_field".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<RtmrExtension>(rtmr_json).is_err(),
+        "RtmrExtension deve rejeitar campos desconhecidos"
+    );
+
+    // 3. CollateralDecision deve aceitar JSON válido e rejeitar campos desconhecidos.
+    let now = 1_700_000_000_000_000u64;
+    let cached = CachedCollateral::new(
+        collateral_with_tcb_info(TCB_INFO_JSON),
+        now,
+        CollateralSource::Pccs {
+            url: "https://pccs.phala.network".into(),
+        },
+    );
+    let decision = select_collateral(Ok(cached), None, TTL, now).expect("select_collateral");
+    let mut decision_json = serde_json::to_value(&decision).expect("serializa CollateralDecision");
+    assert!(
+        serde_json::from_value::<CollateralDecision>(decision_json.clone()).is_ok(),
+        "CollateralDecision válido deve desserializar normalmente"
+    );
+    decision_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("injected_field".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<CollateralDecision>(decision_json).is_err(),
+        "CollateralDecision deve rejeitar campos desconhecidos"
+    );
+
+    // 4. QuoteVerification deve aceitar JSON válido e rejeitar campos desconhecidos.
+    let verification = QuoteVerification {
+        valid: true,
+        report_data: ReportData64::from(derive_report_data(b"strict-serde-verify")),
+        tcb_status: "UpToDate".to_string(),
+        advisory_ids: vec!["INTEL-SA-00001".to_string()],
+        qe_status: "UpToDate".to_string(),
+        platform_status: "UpToDate".to_string(),
+        quote_version: 4,
+        report_kind: TdReportKind::Td10,
+        collateral_source: CollateralSource::Pccs {
+            url: "https://pccs.phala.network".into(),
+        },
+        collateral_age: Duration::from_secs(5),
+        collateral_validity: CollateralValidity::Fresh,
+        degraded: false,
+        verified_at_unix_us: now,
+    };
+    let mut verification_json =
+        serde_json::to_value(&verification).expect("serializa QuoteVerification");
+    assert!(
+        serde_json::from_value::<QuoteVerification>(verification_json.clone()).is_ok(),
+        "QuoteVerification válido deve desserializar normalmente"
+    );
+    verification_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("injected_field".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<QuoteVerification>(verification_json).is_err(),
+        "QuoteVerification deve rejeitar campos desconhecidos"
+    );
+}
