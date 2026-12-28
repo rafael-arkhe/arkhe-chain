@@ -154,4 +154,71 @@ test.describe('USF P7 (/usf) — acessibilidade axe-core WCAG 2.2 AA em modais e
     await page.keyboard.press('Escape');
     await expect(confirmDialog).toHaveCount(0);
   });
+
+  test('6 sub-abas secundárias suportam ArrowRight/ArrowLeft/Home/End, tabIndex móvel, aria-controls -> tabpanel e axe-core WCAG 2.2 AA', async ({ page }) => {
+    const subTabViews = [
+      { view: 'execution', tablistName: 'Abas de inspeção de execução', expectedCount: 2 },
+      { view: 'policy', tablistName: 'Abas do Policy & Mount Manager', expectedCount: 4 },
+      { view: 'artifacts', tablistName: 'Abas de Artefatos e Evidências', expectedCount: 3 },
+      { view: 'conformance', tablistName: 'Abas do Executor de Conformidade', expectedCount: 3 },
+      { view: 'trust', tablistName: 'Abas de Trust e Identidade', expectedCount: 3 },
+      { view: 'rpc', tablistName: 'Abas do Protocolo IPC/RPC', expectedCount: 3 },
+    ];
+
+    await loginAs(page, 'owner', '/usf');
+
+    for (const { view, tablistName, expectedCount } of subTabViews) {
+      await page.goto(`/usf?view=${view}`);
+
+      const tablist = page.getByRole('tablist', { name: tablistName });
+      await expect(tablist).toBeVisible();
+
+      const tabs = tablist.getByRole('tab');
+      await expect(tabs).toHaveCount(expectedCount);
+
+      const assertActiveTabContract = async expectedIndex => {
+        for (let i = 0; i < expectedCount; i += 1) {
+          const tab = tabs.nth(i);
+          if (i === expectedIndex) {
+            await expect(tab).toHaveAttribute('aria-selected', 'true');
+            await expect(tab).toHaveAttribute('tabindex', '0');
+            const controlsId = await tab.getAttribute('aria-controls');
+            expect(controlsId, `${tablistName}[${i}] deve declarar aria-controls`).toBeTruthy();
+            const panel = page.locator(`[id="${controlsId}"][role="tabpanel"]`);
+            await expect(panel).toBeVisible();
+          } else {
+            await expect(tab).toHaveAttribute('aria-selected', 'false');
+            await expect(tab).toHaveAttribute('tabindex', '-1');
+          }
+        }
+      };
+
+      // Estado inicial: aba 0 ativa
+      await assertActiveTabContract(0);
+      await assertNoWcag22AaViolations(page, `/usf?view=${view} (${tablistName} — inicial)`);
+
+      // Foca aba 0 e navega com ArrowRight -> aba 1
+      await tabs.nth(0).focus();
+      await page.keyboard.press('ArrowRight');
+      await assertActiveTabContract(1);
+
+      // End -> última aba
+      await page.keyboard.press('End');
+      await assertActiveTabContract(expectedCount - 1);
+
+      // Home -> primeira aba
+      await page.keyboard.press('Home');
+      await assertActiveTabContract(0);
+
+      // ArrowLeft a partir da primeira aba -> envolve para última aba
+      await page.keyboard.press('ArrowLeft');
+      await assertActiveTabContract(expectedCount - 1);
+
+      await assertNoWcag22AaViolations(page, `/usf?view=${view} (${tablistName} — última aba)`);
+
+      if (process.env.ARKHE_SAVE_SCREENSHOTS === '1' && view === 'policy') {
+        await page.screenshot({ path: '/tmp/usf-subtabs-policy-focus.png', fullPage: false });
+      }
+    }
+  });
 });

@@ -6462,4 +6462,76 @@ test('USF P7 telemetria viva UsfAcMatrixTelemetryV1: RFC 8785 JCS, TTL fail-clos
   }
 });
 
+test('USF P7 (/usf): 6 sub-abas migradas para @radix-ui/react-tabs e :focus-visible em .usf-tab e .usf-dag-node', () => {
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  const devCss = readFileSync(join(root, 'app/development.css'), 'utf8');
+
+  // 1. Ausência total de barras secundárias manuais <div className="usf-filters" role="tablist">
+  assert.equal(
+    /<div\s+className="usf-filters"\s+role="tablist"/.test(usfPageSrc),
+    false,
+    'apps/arkhe-intra/app/usf/page.tsx não deve conter <div className="usf-filters" role="tablist"> manual',
+  );
+
+  // 2. Importação de @radix-ui/react-tabs e uso de Tabs.Root / Tabs.List / Tabs.Trigger / Tabs.Content nas 6 sub-seções
+  assert.ok(
+    usfPageSrc.includes("import * as Tabs from '@radix-ui/react-tabs'"),
+    'apps/arkhe-intra/app/usf/page.tsx deve importar @radix-ui/react-tabs',
+  );
+
+  const expectedSubTabLabels = [
+    'Abas de inspeção de execução',
+    'Abas do Policy & Mount Manager',
+    'Abas de Artefatos e Evidências',
+    'Abas do Executor de Conformidade',
+    'Abas de Trust e Identidade',
+    'Abas do Protocolo IPC/RPC',
+  ];
+
+  for (const label of expectedSubTabLabels) {
+    assert.match(
+      usfPageSrc,
+      new RegExp(`<Tabs\\.List[^>]*aria-label="${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`),
+      `apps/arkhe-intra/app/usf/page.tsx deve renderizar <Tabs.List> para "${label}"`,
+    );
+  }
+
+  assert.ok(
+    (usfPageSrc.match(/<Tabs\.Root\b/g) || []).length >= 6,
+    'apps/arkhe-intra/app/usf/page.tsx deve usar <Tabs.Root> nas 6 sub-seções',
+  );
+  assert.ok(
+    (usfPageSrc.match(/<Tabs\.List\b/g) || []).length >= 6,
+    'apps/arkhe-intra/app/usf/page.tsx deve usar <Tabs.List> nas 6 sub-seções',
+  );
+  assert.ok(
+    (usfPageSrc.match(/<Tabs\.Trigger\b/g) || []).length >= 15,
+    'apps/arkhe-intra/app/usf/page.tsx deve usar <Tabs.Trigger> para todas as sub-abas',
+  );
+  assert.ok(
+    (usfPageSrc.match(/<Tabs\.Content\b/g) || []).length >= 18,
+    'apps/arkhe-intra/app/usf/page.tsx deve usar <Tabs.Content> para todos os 18 sub-painéis',
+  );
+
+  // 3. Preserva a barra principal de 9 visões intacta (sem conflito com PR #3377)
+  assert.match(
+    usfPageSrc,
+    /className="usf-view-tabs"\s+role="tablist"\s+aria-label="Navegação entre as 9 visões do USF P7 Unified Studio"/,
+    'Barra principal de 9 visões deve permanecer intacta',
+  );
+
+  // 4. :focus-visible explícito em .usf-tab e .usf-dag-node em apps/arkhe-intra/app/development.css
+  assert.match(
+    devCss,
+    /\.usf-tab:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*outline-offset:\s*2px/,
+    'apps/arkhe-intra/app/development.css deve definir .usf-tab:focus-visible com outline: 3px solid var(--arkhe-focus-ring) e outline-offset: 2px',
+  );
+  assert.match(
+    devCss,
+    /\.usf-dag-node:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);[^}]*outline-offset:\s*2px/,
+    'apps/arkhe-intra/app/development.css deve definir .usf-dag-node:focus-visible com outline: 3px solid var(--arkhe-focus-ring) e outline-offset: 2px',
+  );
+});
+
+
 
