@@ -25,9 +25,10 @@ use arkhe_metacognition::{
 use arkhe_openclaw::{
     AgentReputationTracker, BftError, BftRoundState, BftVote, GovernanceExecutionPermit,
     GovernanceGateError, HumanQuorumAttestation, HumanQuorumRegistry, L4GovernancePipeline,
-    L4PipelineError, ProposalVerdict, ReplayProtectionStore, SelfImprovementProposal,
-    SignedGovernanceEnvelope, ValidatorSet, DEFAULT_MAX_ATTESTATION_AGE_SECS,
-    DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+    L4PipelineError, PipelineMemoryLimits, ProposalVerdict, ReplayProtectionStore,
+    SelfImprovementProposal, SignedGovernanceEnvelope, ValidatorSet,
+    DEFAULT_MAX_ATTESTATION_AGE_SECS, DEFAULT_MIN_VALIDATOR_BOND,
+    DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,19 @@ impl From<L4PipelineError> for GovernanceError {
             L4PipelineError::MissingQuorumCertificate { proposal_id, round } => {
                 GovernanceError::InvalidProposal(format!(
                     "Certificado de quórum BFT ausente para {proposal_id} na rodada {round}"
+                ))
+            }
+            L4PipelineError::InvalidMemoryLimits(reason) => GovernanceError::InvalidPolicy(
+                format!("Limites de memória do pipeline L4 inválidos: {reason}"),
+            ),
+            L4PipelineError::ReputationProofCapacityExceeded { limit } => {
+                GovernanceError::InvalidProposal(format!(
+                    "Capacidade de provas de reputação aplicadas na época excedida (limite: {limit})"
+                ))
+            }
+            L4PipelineError::AdmittedProposalCapacityExceeded { limit } => {
+                GovernanceError::InvalidProposal(format!(
+                    "Capacidade de propostas admitidas na época excedida (limite: {limit})"
                 ))
             }
             L4PipelineError::InvalidTelemetryCapacity { capacity, max } => {
@@ -453,7 +467,8 @@ impl GovernanceEngine {
             config.human_quorum_threshold,
             replay_store,
         )?
-        .with_gateway_policy(config.gateway_policy.clone());
+        .with_gateway_policy(config.gateway_policy.clone())
+        .try_with_memory_limits(PipelineMemoryLimits::default())?;
 
         let gate = L4GovernanceGate::with_full_policy(
             policy.convergence_bounds,
@@ -2365,5 +2380,26 @@ mod tests {
                 entry.payload
             );
         }
+    }
+
+    #[test]
+    fn governance_engine_propagates_default_pipeline_memory_limits_and_maps_capacity_errors() {
+        let engine = build_minimal_engine();
+        assert_eq!(
+            engine.pipeline().memory_limits(),
+            PipelineMemoryLimits::default()
+        );
+
+        let invalid_err: GovernanceError =
+            L4PipelineError::InvalidMemoryLimits("max_peer_telemetry_samples=0".to_string()).into();
+        assert!(matches!(invalid_err, GovernanceError::InvalidPolicy(_)));
+
+        let proof_cap_err: GovernanceError =
+            L4PipelineError::ReputationProofCapacityExceeded { limit: 2 }.into();
+        assert!(matches!(proof_cap_err, GovernanceError::InvalidProposal(_)));
+
+        let prop_cap_err: GovernanceError =
+            L4PipelineError::AdmittedProposalCapacityExceeded { limit: 2 }.into();
+        assert!(matches!(prop_cap_err, GovernanceError::InvalidProposal(_)));
     }
 }

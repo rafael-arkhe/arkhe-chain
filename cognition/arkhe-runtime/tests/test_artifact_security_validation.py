@@ -567,6 +567,7 @@ def test_artifact_security_validator_rejects_non_finite_and_nfc_colliding_json_f
     assert _is_valid_json_bytes(b'{"a": 1e309}') is False
     assert _is_valid_json_bytes(b'{"a": -1e309}') is False
     assert _is_valid_json_bytes(b'{"a": "\\ud800"}') is False
+    assert _is_valid_json_bytes(b'{"\\ud800": 1}') is False
     assert _is_valid_json_bytes(b'{"a": 1, "a": 2}') is False
     assert _is_valid_json_bytes(b'{"caf\\u00e9": 0, "cafe\\u0301": 1}') is False
     assert _is_valid_json_bytes(b'{"ok": 1}') is True
@@ -595,6 +596,7 @@ def test_artifact_security_validator_rejects_non_finite_and_nfc_colliding_json_f
 
     for bad_keras_cfg, expected_reason in (
         (b'{"class_name": "Sequential", "lr": 1e309}', "non_finite_json_constant"),
+        (b'{"class_name": "Sequential", "lr": -1e309}', "non_finite_json_constant"),
         (b'{"class_name": "Sequential", "note": "\\ud800"}', "invalid_utf8_surrogate"),
     ):
         keras_f01_buf = io.BytesIO()
