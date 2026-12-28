@@ -8,7 +8,7 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-workflow-quality-'));
 const { events, auditIntegrity } = await import('../lib/store.mjs');
 const { allowed, createDocument, updateDocument, challenge, transition, summary } = await import('../lib/documents.mjs');
-const { computeRevisionDiff, MAX_LCS_LINES } = await import('../lib/revision-diff.mjs');
+const { computeRevisionDiff, formatUnifiedDiffText, MAX_LCS_LINES } = await import('../lib/revision-diff.mjs');
 function user(id, role) {
   const key = generateKeyPairSync('ed25519');
   return { id, role, publicKey: key.publicKey.export({ type: 'spki', format: 'pem' }), privateKey: key.privateKey };
@@ -227,6 +227,32 @@ test('revision diff: line hunks, metadata change flags, and paragraph fallback a
   const unchanged = computeRevisionDiff(current, current);
   assert.equal(unchanged.hasChanges, false);
   assert.equal(unchanged.hunks.length, 0);
+
+  // formatUnifiedDiffText: caso com hunks, caso sem alterações e entrada nula fail-closed
+  const unifiedText = formatUnifiedDiffText(diff, {
+    baseRev: 1,
+    targetRev: 2,
+    documentTitle: 'Política de Retenção',
+  });
+  assert.equal(
+    unifiedText,
+    [
+      '--- Política de Retenção (v1)',
+      '+++ Política de Retenção (v2)',
+      '@@ -1,3 +1,4 @@',
+      ' Cláusula 1: Escopo.',
+      '-Cláusula 2: Retenção de 1 ano.',
+      '+Cláusula 2: Retenção de 5 anos.',
+      '+Cláusula 2.1: Auditoria.',
+      ' Cláusula 3: Vigência.',
+    ].join('\n'),
+  );
+  assert.equal(
+    formatUnifiedDiffText(unchanged, { baseRev: 2, targetRev: 2, documentTitle: 'Política de Retenção' }),
+    '',
+  );
+  assert.equal(formatUnifiedDiffText(null, { baseRev: 1, targetRev: 2 }), '');
+  assert.equal(formatUnifiedDiffText(undefined), '');
 
   // > 2000 lines (~44,000 chars <= 50,000 limit) falls back to paragraph-level comparison within strict bounds
   const blockCount = 120;
