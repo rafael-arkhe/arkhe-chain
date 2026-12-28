@@ -342,11 +342,11 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
 
         // 7. Register in-flight preemption handle and persist Dispatched checkpoint.
         let target = PreemptionTarget::Custom(format!("broker-job-{op_hex}-fence-{}", job.fence));
-        let _ = self.kill_switch.register_in_flight(
+        self.kill_switch.register_in_flight(
             job.operation_id,
             target.clone(),
             PreemptionPhase::PostDispatch,
-        );
+        )?;
 
         let dispatched_cp = FencedCheckpoint::new(
             &op_hex,
@@ -371,7 +371,7 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
             res = self.executor.execute(&job, &grants) => Some(res),
             _ = self.kill_switch.notified_preempt() => None,
         };
-        let _ = self.kill_switch.unregister_in_flight(job.operation_id);
+        self.kill_switch.unregister_in_flight(job.operation_id)?;
 
         // 9. Handle outcome: any preemption, kill-switch engagement mid-flight,
         // or post-dispatch error MUST transition to UNCERTAIN (never undone!).

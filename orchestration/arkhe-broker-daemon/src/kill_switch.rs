@@ -93,12 +93,14 @@ pub struct KillSwitchResponse {
     pub error: Option<String>,
 }
 
+type InFlightRegistry = HashMap<Digest32, (PreemptionTarget, PreemptionPhase)>;
+
 /// Thread-safe global kill-switch controller backed by `SqliteDispatchJournal`
 /// and tracking active in-flight executions for immediate preemption.
 pub struct KillSwitchController {
     journal: Mutex<SqliteDispatchJournal>,
     engaged: AtomicBool,
-    in_flight: Mutex<HashMap<Digest32, (PreemptionTarget, PreemptionPhase)>>,
+    in_flight: Mutex<InFlightRegistry>,
     preempt_notify: Notify,
 }
 
@@ -114,12 +116,28 @@ impl KillSwitchController {
         })
     }
 
+    fn lock_journal(&self) -> Result<std::sync::MutexGuard<'_, SqliteDispatchJournal>, String> {
+        self.journal.lock().map_err(|e| {
+            self.engaged.store(true, Ordering::SeqCst);
+            self.preempt_notify.notify_waiters();
+            format!("kill_switch_mutex_poisoned: journal lock poisoned: {e}")
+        })
+    }
+
+    fn lock_in_flight(&self) -> Result<std::sync::MutexGuard<'_, InFlightRegistry>, String> {
+        self.in_flight.lock().map_err(|e| {
+            self.engaged.store(true, Ordering::SeqCst);
+            self.preempt_notify.notify_waiters();
+            format!("kill_switch_mutex_poisoned: in_flight lock poisoned: {e}")
+        })
+    }
+
     /// Fail-closed check invoked before claiming or dispatching work.
     pub fn check(&self) -> Result<(), String> {
         if self.engaged.load(Ordering::SeqCst) {
             return Err("kill_switch_engaged".into());
         }
-        let guard = self.journal.lock().unwrap();
+        let guard = self.lock_journal()?;
         let state = guard.global_kill_switch_state()?;
         if state.engaged {
             self.engaged.store(true, Ordering::SeqCst);
@@ -133,7 +151,12 @@ impl KillSwitchController {
     }
 
     pub fn state(&self) -> Result<GlobalKillSwitchState, String> {
-        self.journal.lock().unwrap().global_kill_switch_state()
+        if self.in_flight.is_poisoned() {
+            self.engaged.store(true, Ordering::SeqCst);
+            self.preempt_notify.notify_waiters();
+            return Err("kill_switch_mutex_poisoned: in_flight lock poisoned".into());
+        }
+        self.lock_journal()?.global_kill_switch_state()
     }
 
     /// Register an active in-flight target so an emergency stop preempts it.
@@ -143,16 +166,13 @@ impl KillSwitchController {
         target: PreemptionTarget,
         phase: PreemptionPhase,
     ) -> Result<(), String> {
-        self.in_flight
-            .lock()
-            .unwrap()
-            .insert(operation_id, (target, phase));
+        self.lock_in_flight()?.insert(operation_id, (target, phase));
         Ok(())
     }
 
     /// Remove a finished operation from the active in-flight registry.
     pub fn unregister_in_flight(&self, operation_id: Digest32) -> Result<(), String> {
-        self.in_flight.lock().unwrap().remove(&operation_id);
+        self.lock_in_flight()?.remove(&operation_id);
         Ok(())
     }
 
@@ -174,17 +194,13 @@ impl KillSwitchController {
     ) -> Result<(GlobalKillSwitchState, Vec<(Digest32, Preemption)>), String> {
         let now_ns = unix_now_ns();
         let state = self
-            .journal
-            .lock()
-            .unwrap()
+            .lock_journal()?
             .engage_global_kill_switch_as(operator, reason, now_ns)?;
         self.engaged.store(true, Ordering::SeqCst);
         self.preempt_notify.notify_waiters();
 
         let targets: Vec<(Digest32, PreemptionTarget, PreemptionPhase)> = self
-            .in_flight
-            .lock()
-            .unwrap()
+            .lock_in_flight()?
             .iter()
             .map(|(op, (t, p))| (*op, t.clone(), *p))
             .collect();
@@ -205,9 +221,7 @@ impl KillSwitchController {
     ) -> Result<GlobalKillSwitchState, String> {
         let now_ns = unix_now_ns();
         let state = self
-            .journal
-            .lock()
-            .unwrap()
+            .lock_journal()?
             .disengage_global_kill_switch_as(operator, reason, now_ns)?;
         self.engaged.store(false, Ordering::SeqCst);
         Ok(state)
