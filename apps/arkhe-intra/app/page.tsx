@@ -8,6 +8,7 @@ import {
   Clock3,
   FileCheck2,
   Fingerprint,
+  Layers,
   ListTodo,
   Scale,
   ScanLine,
@@ -20,6 +21,13 @@ import { api } from '@/lib/client';
 import { HOME_METRIC_ROUTES, resolveHomeViewState } from '@/lib/home-view-state.mjs';
 import type { Dashboard, User } from '@/lib/types';
 import { canAccessRoute, stateNames } from '@/lib/types';
+import {
+  buildUsfViewHref,
+  USF_FREEZE_GATE_STATUS,
+  USF_LABS,
+  USF_POLICY_ENGINE_ID,
+  USF_VIEWS,
+} from '@/lib/usf-studio';
 import { Badge, Empty, LoadingCards, QueryPanelState } from '@/components/ui';
 import { DocumentCard } from '@/components/document-list';
 
@@ -287,6 +295,12 @@ export default function Home() {
                         'Membros, convites em lote, ativações e transições assinadas de papel.',
                         '/equipe',
                       ],
+                      [
+                        Layers,
+                        'USF P7 Studio',
+                        `${USF_LABS.length} laboratórios · ${USF_VIEWS.length} visões · Freeze Gate: ${USF_FREEZE_GATE_STATUS} (${USF_POLICY_ENGINE_ID}).`,
+                        '/usf',
+                      ],
                     ]
                   : []),
                 [
@@ -398,9 +412,14 @@ export default function Home() {
               </div>
             </dl>
             {canAccessRoute('/auditoria', user.data?.role) ? (
-              <Link className="button secondary full" href="/auditoria">
-                Abrir trilha de auditoria
-              </Link>
+              <>
+                <Link className="button secondary full" href="/auditoria">
+                  Abrir trilha de auditoria
+                </Link>
+                <Link className="button secondary full" href={buildUsfViewHref('conformance')}>
+                  Conformidade USF P7 ({USF_FREEZE_GATE_STATUS})
+                </Link>
+              </>
             ) : (
               <Link className="button secondary full" href="/verificar">
                 Verificar evidências offline
