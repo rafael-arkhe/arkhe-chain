@@ -1454,7 +1454,18 @@ def audit_soc_producer_label_parity(
 
     interpolated = _extract_interpolated_labels(chaff_rule.get("annotations"))
     if "tenant_id" not in interpolated:
-        return findings
+        findings.append(
+            Finding(
+                PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT,
+                _rel(soc_rules_path, base_dir),
+                (
+                    "Deriva produtor/alerta: `ArkheSocRagChaffPoisoningSpike` não interpola "
+                    "`$labels.tenant_id` em suas anotações, mas o produtor "
+                    "`apps/arkhe-ask/src/telemetry.rs` emite `arkhe_rag_chaff_rejections_total` "
+                    'com o label `"tenant_id"`.'
+                ),
+            )
+        )
 
     if not telemetry_path.is_file():
         findings.append(
