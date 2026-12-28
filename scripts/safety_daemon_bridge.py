@@ -62,6 +62,21 @@ class SafetyLimitsConfig:
     min_position_rad: float = -2.5
     max_position_rad: float = 2.5
 
+    def __post_init__(self) -> None:
+        max_torque = _require_finite_positive("max_torque_nm", self.max_torque_nm)
+        max_velocity = _require_finite_positive("max_velocity_radps", self.max_velocity_radps)
+        min_pos = _require_finite_float("min_position_rad", self.min_position_rad)
+        max_pos = _require_finite_float("max_position_rad", self.max_position_rad)
+        if min_pos >= max_pos:
+            raise ValueError(
+                f"min_position_rad ({min_pos!r}) deve ser estritamente menor que "
+                f"max_position_rad ({max_pos!r})"
+            )
+        object.__setattr__(self, "max_torque_nm", max_torque)
+        object.__setattr__(self, "max_velocity_radps", max_velocity)
+        object.__setattr__(self, "min_position_rad", min_pos)
+        object.__setattr__(self, "max_position_rad", max_pos)
+
 
 def _reject_non_finite_constant(constant: str) -> Any:
     raise ValueError(f"Constante numérica não finita proibida em JSON (AACA/F0.1): {constant!r}.")
