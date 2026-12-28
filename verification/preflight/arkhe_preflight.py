@@ -208,15 +208,12 @@ def canonical_bytes(obj) -> bytes:
     fallback permissivo `json.dumps` (que diverge de RFC 8785 em floats e ordenação UTF-16).
     """
     normalized = _normalize_nfc(obj)
-    if rfc8785 is not None:
-        return rfc8785.dumps(normalized)
-    return json.dumps(
-        normalized,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
+    if rfc8785 is None:
+        raise RuntimeError(
+            "FAIL_CLOSED: dependência obrigatória `rfc8785` ausente para canonicalização "
+            "RFC 8785 (JCS); instale `rfc8785==0.1.4` (pip install rfc8785==0.1.4)"
+        )
+    return rfc8785.dumps(normalized)
 
 
 def canonical_sha256(obj) -> str:
