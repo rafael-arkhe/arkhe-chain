@@ -354,13 +354,18 @@ def parse_json_strict(raw_json: str | bytes) -> Any:
                 f"Bytes inválidos em UTF-8 rejeitados por USF-CANON-1: {exc}",
                 reason_code="INVALID_JSON",
             ) from exc
-    else:
+    elif isinstance(raw_json, str):
         if raw_json.startswith("\ufeff"):
             raise UsfCanonicalizationError(
                 "BOM UTF-8 não é permitido em USF-CANON-1.",
                 reason_code="UTF8_BOM_FORBIDDEN",
             )
         text = raw_json
+    else:
+        raise UsfCanonicalizationError(
+            f"Entrada JSON deve ser str ou bytes em USF-CANON-1, recebido {type(raw_json).__name__}.",
+            reason_code="INVALID_JSON",
+        )
 
     try:
         return strict_json_loads(text)
