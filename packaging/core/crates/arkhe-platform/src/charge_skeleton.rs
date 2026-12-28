@@ -779,6 +779,7 @@ pub enum ChargeError {
     SettlementMismatch(String),
     PricingGateRejected(String),
     ReceiptIntegrityFailure(String),
+    StateLockPoisoned,
 }
 
 impl fmt::Display for ChargeError {
@@ -845,6 +846,10 @@ impl fmt::Display for ChargeError {
             Self::ReceiptIntegrityFailure(msg) => {
                 write!(f, "FAIL_CLOSED: integridade do recibo V1/H5 violada: {msg}")
             }
+            Self::StateLockPoisoned => write!(
+                f,
+                "FAIL_CLOSED: lock interno de estado de cobrança envenenado (Mutex PoisonError)"
+            ),
         }
     }
 }
@@ -958,11 +963,12 @@ impl SingleUseReplayGuard {
     }
 
     /// Libera uma reserva `InFlight` quando o sink PSP falha antes da liquidação.
-    pub fn release_in_flight(&self, nonce_hex: &str) {
+    pub fn release_in_flight(&self, nonce_hex: &str) -> Result<(), ChargeError> {
         let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(guard.get(nonce_hex), Some(FinalitySinkState::InFlight)) {
             guard.remove(nonce_hex);
         }
+        Ok(())
     }
 
     /// Promove atomicamente `InFlight -> Consumed` após liquidação válida.
@@ -1137,14 +1143,14 @@ impl DeterministicChargeEngine {
         let settlement = match sink.execute_charge(act, token, now_unix) {
             Ok(proof) => proof,
             Err(err) => {
-                self.replay_guard.release_in_flight(&token.nonce_hex);
+                self.replay_guard.release_in_flight(&token.nonce_hex)?;
                 return Err(err);
             }
         };
 
         // 6. Validação fail-closed da prova de liquidação retornada pelo PSP.
         if let Err(err) = validate_settlement_against_act(act, &settlement) {
-            self.replay_guard.release_in_flight(&token.nonce_hex);
+            self.replay_guard.release_in_flight(&token.nonce_hex)?;
             return Err(err);
         }
 

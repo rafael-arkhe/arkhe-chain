@@ -23,6 +23,7 @@ from typing import Any
 CHARGE_RECEIPT_V1_H5_SCHEMA = "arkhe-charge-receipt-v1-h5/v1"
 PRICING_GATE_DECISION_SCHEMA = "arkhe-pricing-gate-decision/v1"
 EXTERNAL_VERDICT_SCHEMA = "arkhe-charge-receipt-verification-verdict/v1"
+MAX_RECEIPT_BYTES = 1_048_576
 
 RING6_CANONICAL_ESCALATION_PATH = "L4 -> RING 6 (R1-R9) [R5->R3/R4, V1/H5->R8, GOV1->R9, R3/R4->G0]"
 V1_H5_RECONCILIATION_ROUTE = "FS -> R6 -> H5 + L5 + V1"
@@ -859,6 +860,41 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
             any("surrogate" in err.lower() for err in cli_verdict["errors"]),
             cli_verdict,
         )
+
+
+class ReceiptInputTooLargeError(ValueError):
+    """Erro fail-closed quando a entrada do recibo excede MAX_RECEIPT_BYTES."""
+
+
+def _read_bounded_bytes(stream: Any, max_bytes: int = MAX_RECEIPT_BYTES) -> bytes:
+    """Lê no máximo `max_bytes + 1` bytes e falha fechado se o limite for excedido."""
+    data = stream.read(max_bytes + 1)
+    if isinstance(data, str):
+        raw_bytes = data.encode("utf-8", errors="surrogatepass")
+    else:
+        raw_bytes = bytes(data)
+    if len(raw_bytes) > max_bytes:
+        raise ReceiptInputTooLargeError(
+            f"entrada excede o limite máximo de {max_bytes} bytes (MAX_RECEIPT_BYTES)"
+        )
+    return raw_bytes
+
+
+def _read_bounded_receipt_input(receipt_path: str, max_bytes: int = MAX_RECEIPT_BYTES) -> str:
+    """Lê recibo via stdin ('-') ou arquivo respeitando estritamente `max_bytes`."""
+    if receipt_path == "-":
+        stream = getattr(sys.stdin, "buffer", None)
+        if stream is not None:
+            return _read_bounded_bytes(stream, max_bytes).decode("utf-8")
+        text = sys.stdin.read(max_bytes + 1)
+        if len(text.encode("utf-8", errors="surrogatepass")) > max_bytes:
+            raise ReceiptInputTooLargeError(
+                f"entrada excede o limite máximo de {max_bytes} bytes (MAX_RECEIPT_BYTES)"
+            )
+        return text
+    path = Path(receipt_path)
+    with path.open("rb") as handle:
+        return _read_bounded_bytes(handle, max_bytes).decode("utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
