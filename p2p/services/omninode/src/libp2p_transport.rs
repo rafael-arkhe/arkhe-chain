@@ -6,7 +6,7 @@
 //! e `BoundedWorkerPool`.
 
 use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -23,16 +23,12 @@ use libp2p_swarm::{self as swarm, NetworkBehaviour, StreamProtocol, Swarm, Swarm
 use libp2p_tcp as tcp;
 use libp2p_yamux as yamux;
 use tokio::sync::{mpsc, oneshot};
-use zeroize::Zeroizing;
 
 use crate::health::OmniNodeHealthMonitor;
 use crate::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer, MAX_REQUEST_BYTES};
 
 /// Protocolo `libp2p` request-response CBOR para chamadas RPC do `omninode`.
 pub const OMNINODE_RPC_PROTOCOL: &str = "/arkhe/omninode/rpc/1.0.0";
-
-/// Tamanho máximo aceito para o arquivo de identidade persistente `libp2p` (64 KiB).
-pub const MAX_LIBP2P_KEYFILE_BYTES: usize = 64 * 1024;
 
 const DEFAULT_RPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -96,104 +92,22 @@ fn build_tcp_swarm<B: NetworkBehaviour>(
     Ok(Swarm::new(transport, behaviour, peer_id, config))
 }
 
+/// Tamanho máximo aceito para arquivo de chave privada persistente `libp2p` (16 KiB).
+pub const MAX_LIBP2P_KEYFILE_BYTES: usize = 16 * 1024;
+
 /// Carrega uma identidade `libp2p` persistente codificada em protobuf a partir de `path`.
 ///
 /// # Contrato de Custódia (fail-closed)
-/// - Abre `path` em descritor único sem seguir *symlinks* (`O_NOFOLLOW | O_NONBLOCK` em Unix),
-///   mapeando `ELOOP` para `io::ErrorKind::InvalidInput`.
-/// - Valida via `fstat` (`file.metadata()`) que o descritor aberto é um arquivo regular
-///   (`io::ErrorKind::InvalidInput`) e, em sistemas Unix, que nenhum bit de grupo ou outros
-///   esteja ativo (`mode & 0o077 == 0`, típico `0600`; caso contrário `io::ErrorKind::PermissionDenied`).
-/// - Impõe o teto [`MAX_LIBP2P_KEYFILE_BYTES`] via `fstat` e leitura limitada com
-///   `file.take(MAX_LIBP2P_KEYFILE_BYTES + 1)` em buffer [`Zeroizing<Vec<u8>>`].
+/// - Abre `path` atomicamente em descritor único com `O_NOFOLLOW | O_NONBLOCK` (via
+///   [`arkhe_core::read_regular_file_bounded`]), rejeitando *symlinks* e entradas não regulares
+///   com `io::ErrorKind::InvalidInput` sem janela TOCTOU.
+/// - Em sistemas Unix, valida no descritor aberto (`fstat`) que nenhum bit de grupo ou outros
+///   esteja ativo (`mode & 0o077 == 0`, típico `0600`); caso contrário, falha fechado com
+///   `io::ErrorKind::PermissionDenied`.
+/// - Limita estritamente a leitura a [`MAX_LIBP2P_KEYFILE_BYTES`] e mantém o material da chave
+///   privada em [`arkhe_core::Zeroizing`], zerando a memória ao sair do escopo.
 pub fn load_persistent_keypair(path: &Path) -> io::Result<Keypair> {
-    #[cfg(not(unix))]
-    {
-        let sym_meta = std::fs::symlink_metadata(path)?;
-        if sym_meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "arquivo de identidade '{}' não pode ser symlink (fail-closed)",
-                    path.display()
-                ),
-            ));
-        }
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-
-    let file = opts.open(path).map_err(|err| {
-        #[cfg(unix)]
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            return io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "arquivo de identidade '{}' não pode ser symlink (fail-closed, O_NOFOLLOW)",
-                    path.display()
-                ),
-            );
-        }
-        err
-    })?;
-
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "arquivo de identidade '{}' deve ser um arquivo regular (fail-closed)",
-                path.display()
-            ),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "permissões {:o} do arquivo de identidade '{}' são permissivas demais (exigido 0600)",
-                    mode,
-                    path.display()
-                ),
-            ));
-        }
-    }
-    if meta.len() > MAX_LIBP2P_KEYFILE_BYTES as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "arquivo de identidade '{}' excede o limite máximo de {MAX_LIBP2P_KEYFILE_BYTES} bytes",
-                path.display()
-            ),
-        ));
-    }
-
-    let cap = usize::try_from(meta.len())
-        .unwrap_or(0)
-        .min(MAX_LIBP2P_KEYFILE_BYTES);
-    let mut bytes = Zeroizing::new(Vec::with_capacity(cap));
-    file.take(MAX_LIBP2P_KEYFILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_LIBP2P_KEYFILE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "arquivo de identidade '{}' excede o limite máximo de {MAX_LIBP2P_KEYFILE_BYTES} bytes",
-                path.display()
-            ),
-        ));
-    }
-
+    let bytes = arkhe_core::read_regular_file_bounded(path, MAX_LIBP2P_KEYFILE_BYTES, true)?;
     Keypair::from_protobuf_encoding(&bytes)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
 }
@@ -221,7 +135,7 @@ pub fn load_or_create_persistent_keypair(path: &Path) -> io::Result<Keypair> {
         }
     }
     let keypair = Keypair::generate_ed25519();
-    let encoded = Zeroizing::new(
+    let encoded = arkhe_core::Zeroizing::new(
         keypair
             .to_protobuf_encoding()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?,
@@ -681,36 +595,48 @@ mod tests {
     }
 
     #[test]
-    fn load_persistent_keypair_rejects_oversize_and_non_regular_fail_closed() {
-        let dir = unique_test_dir("reject-oversize-non-regular");
+    fn test_load_persistent_keypair_rejects_oversized_and_symlink_atomically() {
+        let dir = unique_test_dir("oversized-symlink-atomic");
+        let valid_key_path = dir.join("valid.key");
+        let _ = load_or_create_persistent_keypair(&valid_key_path).expect("criar chave 0600");
 
         // 1. Diretório (não-regular) deve falhar fechado com InvalidInput.
         let dir_err = load_persistent_keypair(&dir)
             .expect_err("diretório não pode ser aceito como arquivo de chave");
         assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
 
-        // 2. Arquivo regular 0600 acima de MAX_LIBP2P_KEYFILE_BYTES deve falhar fechado com InvalidData
-        //    citando o limite de tamanho (sem alocar acima de M + 1).
-        let oversize_path = dir.join("oversize.key");
-        let file = std::fs::File::create(&oversize_path).expect("criar arquivo oversize");
-        file.set_len(MAX_LIBP2P_KEYFILE_BYTES as u64 + 1)
-            .expect("definir tamanho acima de MAX_LIBP2P_KEYFILE_BYTES");
+        // 2. Arquivo de chave acima de MAX_LIBP2P_KEYFILE_BYTES deve falhar fechado mesmo em 0600.
+        let oversized_path = dir.join("oversized.key");
+        let oversized_file = std::fs::File::create(&oversized_path).unwrap();
+        oversized_file
+            .set_len((MAX_LIBP2P_KEYFILE_BYTES as u64) + 1)
+            .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&oversize_path, std::fs::Permissions::from_mode(0o600))
-                .expect("definir permissão 0600");
+            std::fs::set_permissions(&oversized_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
         }
-
-        let oversize_err = load_persistent_keypair(&oversize_path)
-            .expect_err("arquivo de identidade acima do teto deve ser rejeitado");
-        assert_eq!(oversize_err.kind(), io::ErrorKind::InvalidData);
+        let oversized_err = load_persistent_keypair(&oversized_path)
+            .expect_err("arquivo de chave acima do limite deve ser rejeitado");
+        assert_eq!(oversized_err.kind(), io::ErrorKind::InvalidData);
         assert!(
-            oversize_err
+            oversized_err
                 .to_string()
                 .contains(&MAX_LIBP2P_KEYFILE_BYTES.to_string()),
-            "mensagem de erro deve mencionar o limite MAX_LIBP2P_KEYFILE_BYTES, obtido: {oversize_err}"
+            "mensagem de erro deve mencionar o limite MAX_LIBP2P_KEYFILE_BYTES, obtido: {oversized_err}"
         );
+
+        // 3. Symlink para chave válida deve falhar fechado atomicamente via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_path = dir.join("atomic-symlink.key");
+            symlink(&valid_key_path, &sym_path).unwrap();
+            let sym_err = load_persistent_keypair(&sym_path)
+                .expect_err("symlink de chave deve ser rejeitado atomicamente");
+            assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

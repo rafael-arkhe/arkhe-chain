@@ -1511,6 +1511,7 @@ dependencies = [
 name = "arkhe-observability"
 version = "0.1.0"
 dependencies = [
+ "arkhe-governance",
  "axum 0.8.9",
  "http-body-util",
  "metrics",
@@ -1660,9 +1661,11 @@ dependencies = [
  "blake3",
  "ciborium",
  "hex",
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -6192,7 +6195,6 @@ dependencies = [
  "async-trait",
  "ed25519-dalek",
  "hex",
- "libc",
  "opentelemetry",
  "rand 0.8.8",
  "rusqlite",
@@ -8071,7 +8073,6 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "hex",
- "libc",
  "libp2p-connection-limits",
  "libp2p-core",
  "libp2p-identity",
@@ -8088,7 +8089,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "zeroize",
 ]
 
 [[package]]

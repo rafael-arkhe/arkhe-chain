@@ -45,10 +45,6 @@ tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-zeroize = "1"
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [dev-dependencies]
 arkhe-tee = { workspace = true, features = ["tdx"] }

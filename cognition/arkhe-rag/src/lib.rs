@@ -10,6 +10,8 @@ pub mod decoder;
 pub mod lgpd_retention;
 pub mod ncm_harness;
 #[cfg(feature = "cross-encoder-onnx")]
+mod onnx_features;
+#[cfg(feature = "cross-encoder-onnx")]
 pub mod onnx_reranker;
 pub mod retrieval;
 pub mod vq_tokenv;
