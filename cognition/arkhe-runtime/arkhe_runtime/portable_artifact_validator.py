@@ -429,12 +429,14 @@ def _reject_lone_surrogates(value: Any) -> Any:
 
 
 def _strict_json_loads(text: str) -> Any:
-    """Decodifica JSON em modo fail-closed (F0.1/F0.2): bloqueia NaN/Infinity e chaves duplicadas pós-NFC."""
-    return json.loads(
+    """Decodifica JSON em modo fail-closed (F0.1/F0.2): bloqueia NaN/Infinity, overflow IEEE-754, surrogates e chaves duplicadas pós-NFC."""
+    parsed = json.loads(
         text,
         parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_strict_finite_float,
         object_pairs_hook=_reject_duplicate_json_keys,
     )
+    return _reject_lone_surrogates(parsed)
 
 
 # ---------------------------------------------------------------------------

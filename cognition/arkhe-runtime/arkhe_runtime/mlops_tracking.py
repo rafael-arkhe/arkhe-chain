@@ -144,7 +144,7 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
-    """Desserializa JSON estrito em modo fail-closed (rejeita constantes não finitas e chaves duplicadas/NFC)."""
+    """Desserializa JSON estrito em modo fail-closed (F0.1): rejeita não finitos, overflow IEEE-754, surrogates e chaves duplicadas/NFC."""
     if isinstance(raw, (bytes, bytearray)):
         try:
             text = raw.decode("utf-8", errors="strict")
@@ -152,11 +152,13 @@ def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
             raise ValueError(f"FAIL_CLOSED: payload JSON inválido em UTF-8 estrito: {exc}") from exc
     else:
         text = raw
-    return json.loads(
+    parsed = json.loads(
         text,
         object_pairs_hook=_reject_duplicate_json_keys,
         parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_strict_finite_float,
     )
+    return _reject_lone_surrogates(parsed)
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:

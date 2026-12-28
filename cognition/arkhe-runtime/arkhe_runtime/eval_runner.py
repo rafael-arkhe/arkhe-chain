@@ -117,21 +117,39 @@ def _strict_json_loads(raw: str, *, reason: str = "invalid_strict_json") -> Any:
 
     def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
+        seen_nfc: dict[str, str] = {}
         for key, value in pairs:
             if key in result:
                 raise EvaluationReceiptError(
                     f"FAIL_CLOSED: chave JSON duplicada proibida: {key!r}.",
                     reason=reason,
                 )
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise EvaluationReceiptError(
+                    f"FAIL_CLOSED: chave JSON inválida em UTF-8 estrito (surrogate isolado): {exc}.",
+                    reason=reason,
+                ) from exc
+            nfc_key = unicodedata.normalize("NFC", key)
+            if nfc_key in seen_nfc:
+                raise EvaluationReceiptError(
+                    "FAIL_CLOSED: colisão de chaves JSON após normalização NFC: "
+                    f"{seen_nfc[nfc_key]!r} vs {key!r} -> {nfc_key!r}.",
+                    reason=reason,
+                )
+            seen_nfc[nfc_key] = key
             result[key] = value
         return result
 
     try:
-        return json.loads(
+        parsed = json.loads(
             raw,
             parse_constant=_reject_non_finite_constant,
+            parse_float=lambda token: _parse_strict_finite_float(token, reason=reason),
             object_pairs_hook=_reject_duplicate_keys,
         )
+        return _reject_lone_surrogates(parsed, reason=reason)
     except EvaluationReceiptError:
         raise
     except json.JSONDecodeError as exc:
