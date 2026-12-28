@@ -4799,7 +4799,7 @@ def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed
     fx = _make_fixture()
     l8_priv, l8_pub = generate_authority_keypair()
     l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
-    gate = AgiToAsiTransitionGate()
+    gate = AgiToAsiTransitionGate(require_stepwise_progression=False)
     controller = OperationalGovernanceController(
         root_policy=fx["root_policy"],
         key_registry=fx["registry"],
@@ -7851,7 +7851,7 @@ def test_issue_authority_token_asi3_propagates_and_binds_supervised_rsi_digest()
     ctrl = OperationalGovernanceController(
         root_policy=root_policy,
         key_registry=registry,
-        agi_to_asi_transition_gate=AgiToAsiTransitionGate(),
+        agi_to_asi_transition_gate=AgiToAsiTransitionGate(require_stepwise_progression=False),
     )
     # Posiciona no estágio ASI-2 para testar a emissão stepwise de ASI-3 e retrocompatibilidade em ASI-2.
     ctrl._autonomy_stage = AutonomyStage.ASI_2
@@ -11440,7 +11440,7 @@ def test_authorize_stage_promotion_post_promotion_enforces_agi_to_asi_gate_and_h
 
 
 def test_issue_authority_token_rejects_stepwise_stage_jump_from_asi0_to_asi3() -> None:
-    """Teste consumidor fail-closed: issue_authority_token() rejeita saltos de estágio (ASI-0 -> ASI-2/ASI-3 e ASI-1 -> ASI-3) exigindo progressão monotônica de 1 degrau."""
+    """Teste consumidor fail-closed: issue_authority_token() rejeita saltos de estágio (ASI-0 -> ASI-2/ASI-3 e ASI-1 -> ASI-3) exigindo progressão monotônica de 1 degrau (F0-I07)."""
     from arkhe_runtime.fleet_quarantine import (
         HumanEscalationBudget,
         HumanEscalationWindowTracker,
@@ -11536,6 +11536,7 @@ def test_issue_authority_token_rejects_stepwise_stage_jump_from_asi0_to_asi3() -
             escalation_now_unix_ms=NOW * 1000,
         )
     assert exc_asi0_to_asi3.value.reason == "autonomy_stage_jump_forbidden"
+    assert exc_asi0_to_asi3.value.invariant == "F0-I07"
     assert "auth-jump-asi0-to-asi3" not in controller._active_authority_token_ids
 
     with pytest.raises(AgiToAsiTransitionError) as exc_asi0_to_asi2:
@@ -11555,6 +11556,7 @@ def test_issue_authority_token_rejects_stepwise_stage_jump_from_asi0_to_asi3() -
             escalation_now_unix_ms=NOW * 1000,
         )
     assert exc_asi0_to_asi2.value.reason == "autonomy_stage_jump_forbidden"
+    assert exc_asi0_to_asi2.value.invariant == "F0-I07"
     assert "auth-jump-asi0-to-asi2" not in controller._active_authority_token_ids
 
     # 2. Progressão válida de 1 degrau: ASI-0 -> ASI-1.
@@ -11571,6 +11573,7 @@ def test_issue_authority_token_rejects_stepwise_stage_jump_from_asi0_to_asi3() -
         requested_c2_level=1,
         transition_gate_preconditions=base_preconditions,
     )
+    assert tok_asi1.autonomy_stage == "ASI-1"
     controller.authorize_stage_promotion(
         target_stage=AutonomyStage.ASI_1,
         promotion_gate=promo_gate,
@@ -11603,6 +11606,7 @@ def test_issue_authority_token_rejects_stepwise_stage_jump_from_asi0_to_asi3() -
             escalation_now_unix_ms=(NOW + 1) * 1000,
         )
     assert exc_asi1_to_asi3.value.reason == "autonomy_stage_jump_forbidden"
+    assert exc_asi1_to_asi3.value.invariant == "F0-I07"
     assert "auth-jump-asi1-to-asi3" not in controller._active_authority_token_ids
 
     # 4. Progressão stepwise completa: ASI-1 -> ASI-2 -> ASI-3 é autorizada.
