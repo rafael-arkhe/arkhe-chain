@@ -220,6 +220,50 @@ impl InferenceChain {
         Self::fold_frontier(index + 1, &candidate_frontier)
     }
 
+    /// Calcula a raiz Merkle atual em `O(log N)` tempo e `O(1)` espaço dobrando a fronteira
+    /// incremental (`frontier`), reconstruindo-a apenas se a cadeia tiver sido desserializada
+    /// sem hidratação prévia.
+    pub fn cached_root(&self) -> Digest32 {
+        if self.steps.is_empty() {
+            return Digest32::ZERO;
+        }
+        if self.frontier.is_empty() {
+            let frontier = Self::build_frontier(&self.steps);
+            return Self::fold_frontier(self.steps.len() as u64, &frontier);
+        }
+        Self::fold_frontier(self.steps.len() as u64, &self.frontier)
+    }
+
+    /// Hidrata a fronteira incremental caso a cadeia tenha sido desserializada do armazenamento,
+    /// garantindo leituras subsequentes de [`Self::cached_root`] em `O(log N)` tempo e `O(1)` espaço.
+    pub fn ensure_frontier(&mut self) {
+        if self.frontier.is_empty() && !self.steps.is_empty() {
+            self.frontier = Self::build_frontier(&self.steps);
+        }
+    }
+
+    /// Garante a hidratação da fronteira incremental e retorna um clone leve (`O(log N)`)
+    /// para rollback determinístico via [`Self::pop_last_step_with_frontier`].
+    pub fn snapshot_frontier(&mut self) -> Vec<Option<Digest32>> {
+        self.ensure_frontier();
+        self.frontier.clone()
+    }
+
+    /// Remove o último passo inserido e restaura a fronteira incremental anterior em `O(1)` tempo
+    /// (`O(log N)` de estado salvo), evitando clonar ou revalidar toda a cadeia em rollbacks.
+    pub fn pop_last_step_with_frontier(
+        &mut self,
+        previous_frontier: Vec<Option<Digest32>>,
+    ) -> Option<InferenceStepNode> {
+        let popped = self.steps.pop()?;
+        if self.steps.is_empty() {
+            self.frontier.clear();
+        } else {
+            self.frontier = previous_frontier;
+        }
+        Some(popped)
+    }
+
     /// Computes the domain-separated, leaf-count-bound Merkle root by recomputing every leaf
     /// digest from its payload rather than trusting cached `step_hash` fields.
     pub fn compute_root(&self) -> Digest32 {

@@ -83,6 +83,10 @@ pub struct RoutedInferenceEnvelope {
     pub proof: VerifiedProofArtifact,
 }
 
+/// Limite padrão fail-closed de passos persistidos na `InferenceChain` enquanto o schema
+/// SQLite WAL reescreve o blob completo em `omninode_router_state` (`O(min(N, MAX) + S)`).
+pub const MAX_PERSISTED_CHAIN_STEPS: usize = 16_384;
+
 /// Fail-closed errors returned when proof verification or binding checks fail.
 #[derive(Debug, Error)]
 pub enum RoutingError {
@@ -111,8 +115,20 @@ pub enum RoutingError {
         actual_chain_len: usize,
     },
 
+    #[error("Capacidade máxima da InferenceChain persistida excedida (fail-closed): teto de {max_steps} passos")]
+    ChainCapacityExceeded { max_steps: usize },
+
     #[error("Estado persistido da InferenceChain corrompido ou adulterado: {0}")]
     CorruptedPersistedChain(#[from] InferenceChainError),
+}
+
+/// Delta leve (`O(log N)`) capturado no commit em memória para reverter atomicamente
+/// o último passo da `InferenceChain` e o nonce AFiR correspondente sem clonar a cadeia inteira.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitRollbackDelta {
+    previous_frontier: Vec<Option<Digest32>>,
+    expected_len_after_commit: usize,
+    recorded_afir_nonce: Option<(String, [u8; 16])>,
 }
 
 /// Estado persistível do [`SemanticInferenceRouter`] combinando os passos da `InferenceChain`
@@ -183,6 +199,7 @@ pub struct SemanticInferenceRouter {
     zkml_verifier: Arc<ZkmlVerifier>,
     trusted_afir_keys: Arc<[MlDsa65PublicKey]>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    max_chain_steps: usize,
     state: RwLock<RouterState>,
 }
 
@@ -219,6 +236,7 @@ impl SemanticInferenceRouter {
             zkml_verifier: Arc::new(ZkmlVerifier::new()),
             trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
+            max_chain_steps: MAX_PERSISTED_CHAIN_STEPS,
             state: Self::new_state(),
         }
     }
@@ -236,6 +254,7 @@ impl SemanticInferenceRouter {
             zkml_verifier: Arc::new(arkhe_spice_halo2::halo2_zkml_verifier(srs, registry)?),
             trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
+            max_chain_steps: MAX_PERSISTED_CHAIN_STEPS,
             state: Self::new_state(),
         })
     }
@@ -252,6 +271,7 @@ impl SemanticInferenceRouter {
             zkml_verifier: Arc::new(ZkmlVerifier::risc0_stark(allowed_image_ids)),
             trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
+            max_chain_steps: MAX_PERSISTED_CHAIN_STEPS,
             state: Self::new_state(),
         }
     }
@@ -274,6 +294,7 @@ impl SemanticInferenceRouter {
             )?),
             trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
+            max_chain_steps: MAX_PERSISTED_CHAIN_STEPS,
             state: Self::new_state(),
         })
     }
@@ -283,6 +304,7 @@ impl SemanticInferenceRouter {
             zkml_verifier: Arc::new(zkml_verifier),
             trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
+            max_chain_steps: MAX_PERSISTED_CHAIN_STEPS,
             state: Self::new_state(),
         }
     }
@@ -296,8 +318,20 @@ impl SemanticInferenceRouter {
             zkml_verifier: Arc::new(zkml_verifier),
             trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
+            max_chain_steps: MAX_PERSISTED_CHAIN_STEPS,
             state: Self::new_state(),
         }
+    }
+
+    /// Configura o teto explícito fail-closed de passos aceitos na `InferenceChain`.
+    pub fn with_max_chain_steps(mut self, max_steps: usize) -> Self {
+        self.max_chain_steps = max_steps;
+        self
+    }
+
+    /// Retorna o teto explícito fail-closed de passos configurados para a `InferenceChain`.
+    pub fn max_chain_steps(&self) -> usize {
+        self.max_chain_steps
     }
 
     pub fn with_trusted_afir_keys(mut self, trusted_afir_keys: Vec<MlDsa65PublicKey>) -> Self {
@@ -365,6 +399,102 @@ impl SemanticInferenceRouter {
             zkml_verifier: Arc::clone(&self.zkml_verifier),
             trusted_afir_keys: Arc::clone(&self.trusted_afir_keys),
         }
+    }
+
+    /// Confirma atomicamente uma inferência já verificada pela fase 1 ([`verify_prepared_async`])
+    /// e retorna um [`CommitRollbackDelta`] (`O(log N)`) para reversão em memória caso a
+    /// persistência externa falhe, sem clonar a cadeia inteira antes da confirmação.
+    pub fn commit_verified_with_delta(
+        &self,
+        expected_chain_len: usize,
+        input_digest: Digest32,
+        output_digest: Digest32,
+        verified: VerifiedInference,
+    ) -> Result<(RoutedInferenceEnvelope, CommitRollbackDelta), RoutingError> {
+        let is_root_bound = verified.proof.is_root_bound();
+        let mut state = self.write_state();
+
+        if state.chain.len() >= self.max_chain_steps {
+            return Err(RoutingError::ChainCapacityExceeded {
+                max_steps: self.max_chain_steps,
+            });
+        }
+
+        if is_root_bound && state.chain.len() != expected_chain_len {
+            return Err(RoutingError::StaleChainHead {
+                expected_chain_len,
+                actual_chain_len: state.chain.len(),
+            });
+        }
+
+        let previous_frontier = state.chain.snapshot_frontier();
+        let mut recorded_afir_nonce = None;
+        if let VerifiedProofArtifact::Afir(ref receipt) = verified.proof {
+            if let Some(ref mut guard) = state.replay_guard {
+                let now_secs = (self.clock)();
+                guard.check_and_record(receipt, now_secs)?;
+                recorded_afir_nonce = Some((receipt.session_id.clone(), receipt.nonce));
+            }
+        }
+
+        let committed_root = state.chain.append_step(input_digest, output_digest);
+        let delta = CommitRollbackDelta {
+            previous_frontier,
+            expected_len_after_commit: state.chain.len(),
+            recorded_afir_nonce,
+        };
+
+        Ok((
+            RoutedInferenceEnvelope {
+                route: verified.route,
+                session_id: verified.session_id,
+                inference_root: committed_root,
+                proof: verified.proof,
+            },
+            delta,
+        ))
+    }
+
+    /// Reverte atomicamente em memória o último commit efetuado por
+    /// [`Self::commit_verified_with_delta`], restaurando a fronteira em `O(log N)` e removendo o
+    /// nonce AFiR registrado caso a persistência durável falhe.
+    pub fn rollback_commit(&self, delta: CommitRollbackDelta) -> Result<(), RoutingError> {
+        let mut state = self.write_state();
+        if state.chain.len() != delta.expected_len_after_commit {
+            return Err(RoutingError::StaleChainHead {
+                expected_chain_len: delta.expected_len_after_commit,
+                actual_chain_len: state.chain.len(),
+            });
+        }
+
+        if state
+            .chain
+            .pop_last_step_with_frontier(delta.previous_frontier)
+            .is_none()
+        {
+            return Err(RoutingError::CorruptedPersistedChain(
+                InferenceChainError::EmptyChain,
+            ));
+        }
+
+        if let Some((session_id, nonce)) = delta.recorded_afir_nonce {
+            if let Some(existing_guard) = state.replay_guard.as_ref() {
+                let mut snapshot = existing_guard.snapshot();
+                if let Some(nonces) = snapshot.sessions.get_mut(&session_id) {
+                    if let Some(pos) = nonces.iter().rposition(|n| n == &nonce) {
+                        nonces.remove(pos);
+                    }
+                    if nonces.is_empty() {
+                        snapshot.sessions.remove(&session_id);
+                    }
+                }
+                let mut reverted_guard = AfirReplayGuard::new(existing_guard.policy().clone());
+                reverted_guard.merge_snapshot(&snapshot);
+                state.replay_guard = Some(reverted_guard);
+            }
+        }
+
+        Ok(())
     }
 
     /// Confirma atomicamente uma inferência já verificada pela fase 1 ([`verify_prepared_async`]).
