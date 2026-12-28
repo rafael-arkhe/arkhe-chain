@@ -48,7 +48,6 @@ ARKHE_SERVICE_VALUES_AWS = ROOT / "ops/multicloud/charts/arkhe-service/values-aw
 ARKHE_SERVICE_VALUES_AZURE = ROOT / "ops/multicloud/charts/arkhe-service/values-azure.yaml"
 ARKHE_SERVICE_WORKLOAD = ROOT / "ops/multicloud/charts/arkhe-service/templates/workload.yaml"
 JOBPLAN_COMPOSE = ROOT / "ops/jobplan/docker-compose.yml"
-ASK_EVENTS_RS = ROOT / "apps/arkhe-ask/src/events.rs"
 ASK_MAIN_RS = ROOT / "apps/arkhe-ask/src/main.rs"
 ASK_PGVECTOR_RS = ROOT / "apps/arkhe-ask/src/providers/pgvector.rs"
 ARKHE_SQL_POOL_RS = ROOT / "storage/sql/crates/arkhe-sql/src/pool.rs"
@@ -858,6 +857,20 @@ class InfraManifestTests(unittest.TestCase):
         self.assertIn("scripts/check_sql_migrations_zero_downtime.py", multicloud_wf)
         self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", multicloud_wf)
 
+    def test_read_ask_events_sources_deterministic_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            with self.assertRaises(FileNotFoundError):
+                _read_ask_events_sources(tmp_path)
+
+            (tmp_path / "events_z.rs").write_text("// z", encoding="utf-8")
+            (tmp_path / "events.rs").write_text("// root", encoding="utf-8")
+            (tmp_path / "events_a.rs").write_text("// a", encoding="utf-8")
+            (tmp_path / "other.rs").write_text("// ignored", encoding="utf-8")
+
+            combined = _read_ask_events_sources(tmp_path)
+            self.assertEqual(combined, "// root\n// a\n// z")
+
     def test_cnpg_cluster_pitr_and_pooler_contract(self):
         # 1. Manifestos CNPG presentes, sem CRLF e sintaticamente válidos
         for path in (
@@ -1265,7 +1278,7 @@ class InfraManifestTests(unittest.TestCase):
         self.assertNotIn("wal-g", jobplan_services)
 
         # 9. Consumidores Rust/sqlx (arkhe-ask, arkhe-sql, arkhe-custody, arkhe-bugbounty) aplicam statement_cache_capacity(0)
-        events_src = ASK_EVENTS_RS.read_text(encoding="utf-8")
+        events_src = _read_ask_events_sources(ROOT / "apps/arkhe-ask/src")
         main_src = ASK_MAIN_RS.read_text(encoding="utf-8")
         pgvector_src = ASK_PGVECTOR_RS.read_text(encoding="utf-8")
         self.assertIn("DEFAULT_PG_STATEMENT_CACHE_CAPACITY: usize = 0", events_src)
