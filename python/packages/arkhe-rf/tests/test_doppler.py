@@ -29,9 +29,11 @@ def test_leo_orbital_physics():
     # Geometria esférica a ~1,9925 GHz / 550 km: Δf_max ≈ ±46,43 kHz (não 254 kHz!)
     assert 45e3 < est["delta_f_max_hz"] < 48e3
     assert est["delta_f_max_khz"] == pytest.approx(46.43, abs=0.05)
-    # Taxa máxima no zênite ≈ 0,641 kHz/s (consistente com DopplerTracker.slope_min = 500 Hz/s)
+    # Taxa máxima no zênite ≈ 0,641 kHz/s (640,6 Hz/s)
     assert est["doppler_rate_khz_per_s"] == pytest.approx(0.641, abs=0.005)
-    assert est["doppler_rate_hz_per_s"] >= DopplerTracker().slope_min
+    # Coerência direta com a janela padrão de classificação do DopplerTracker
+    tracker = DopplerTracker()
+    assert tracker.slope_min <= est["doppler_rate_hz_per_s"] <= tracker.slope_max
 
 
 @pytest.mark.parametrize(
@@ -39,6 +41,7 @@ def test_leo_orbital_physics():
     [
         (1.9e9, 550.0),
         (1992.5e6, 550.0),
+        (10.0e9, 340.0),
         (10.0e9, 1200.0),
     ],
 )
@@ -96,9 +99,9 @@ def test_estimate_leo_doppler_max_matches_spherical_slant_range_derivatives(
         assert est["doppler_rate_hz_per_s"] >= DopplerTracker().slope_min
 
 
-@pytest.mark.parametrize("bad_altitude_km", [0.0, -10.0])
+@pytest.mark.parametrize("bad_altitude_km", [0.0, -1.0, -10.0, -550.0])
 def test_estimate_leo_doppler_max_rejects_non_positive_altitude(bad_altitude_km: float):
-    with pytest.raises(ValueError, match="altitude_km"):
+    with pytest.raises(ValueError, match="altitude_km deve ser positivo"):
         estimate_leo_doppler_max(1.9e9, bad_altitude_km)
 
 

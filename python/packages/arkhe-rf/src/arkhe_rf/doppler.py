@@ -173,23 +173,23 @@ def estimate_leo_doppler_max(
 
     Args:
         freq_hz: Frequência da portadora em Hz
-        altitude_km: Altitude orbital em km (deve ser estritamente positiva)
+        altitude_km: Altitude orbital em km (deve ser estritamente positiva, ``h > 0``)
 
     Returns:
         Dict com parâmetros Doppler estimados
 
     Raises:
-        ValueError: Se altitude_km <= 0
+        ValueError: Se ``altitude_km <= 0`` (``h <= 0``)
     """
     G = _config.GRAVITATIONAL_CONSTANT  # m³/(kg·s²)
     M_earth = _config.EARTH_MASS_KG  # kg
     R_earth = _config.EARTH_RADIUS_M  # m
     c = _config.SPEED_OF_LIGHT_MS  # m/s
 
-    if altitude_km <= 0:
-        raise ValueError("altitude_km deve ser estritamente positiva para órbita LEO.")
-
     h = altitude_km * 1e3
+    if h <= 0:
+        raise ValueError(f"altitude_km deve ser positivo (h > 0), recebido: {altitude_km}")
+
     r = R_earth + h
     v_orbital = float(np.sqrt(G * M_earth / r))
     spherical_factor = R_earth / r
@@ -198,7 +198,9 @@ def estimate_leo_doppler_max(
     # - No horizonte (elevação 0°), max |ṡ(t)| = (R_earth / r) × v_orbital.
     delta_f_max = spherical_factor * (v_orbital / c) * freq_hz
 
-    # - No zênite (t = 0, distância inclinada s = h), s̈(0) = (R_earth / r) × v_orbital² / h.
+    # - No zênite (t = 0, distância inclinada s = h),
+    #   s(t) = sqrt(R_earth² + r² - 2·R_earth·r·cos(ωt)) com ω = v_orbital / r,
+    #   resultando em s̈(0) = (R_earth / r) × v_orbital² / h.
     doppler_rate = spherical_factor * (v_orbital**2 / (h * c)) * freq_hz
 
     return {
