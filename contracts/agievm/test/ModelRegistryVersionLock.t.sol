@@ -539,4 +539,78 @@ contract ModelRegistryVersionLockTest is Test {
         );
         registry.bindModelArchExpressivityDigest(v1Id, expressivityDigest);
     }
+
+    function test_bind_digest_then_bind_expressivity_same_digest_allows_promote_and_rejects_mismatch() public {
+        bytes32 v1Id = registry.registerModelVersion("arkhe-expr-seq", "1.0.0", address(modelV1), PREREG_HASH);
+        bytes32 v2Id = registry.registerModelVersion("arkhe-expr-seq", "2.0.0", address(modelV2), PREREG_HASH);
+        bytes32 digestV1 = keccak256("arch-g1-g2-nc1-arkhe-expr-seq-1.0.0");
+        bytes32 digestV2 = keccak256("arch-g1-g2-hybrid-arkhe-expr-seq-2.0.0");
+        bytes32 otherDigest = keccak256("arch-g1-g2-mismatched-digest");
+
+        // 1. Vincula apenas o digest arquitetural (estado (UNSPECIFIED, D)) e exige expressividade na promoção.
+        registry.bindModelArchExpressivityDigest(v1Id, digestV1);
+        registry.setRequireExpressivityBeforePromote(true);
+        registry.setGateAdapter(address(this));
+
+        assertEq(uint8(registry.modelExpressivityClass(v1Id)), uint8(ModelRegistry.ExpressivityClass.UNSPECIFIED));
+        assertEq(registry.modelArchExpressivityDigest(v1Id), digestV1);
+
+        // Enquanto a classe permanecer UNSPECIFIED, promote() continua bloqueado fail-closed.
+        vm.expectRevert(ModelRegistry.InvalidExpressivityClass.selector);
+        registry.promote("arkhe-expr-seq", "1.0.0");
+
+        // 2. Divergência de digest a partir de (UNSPECIFIED, D) reverte fail-closed com ModelExpressivityAlreadyBound.
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v1Id));
+        registry.bindModelExpressivity(v1Id, ModelRegistry.ExpressivityClass.NC1, otherDigest);
+
+        // 3. Transição única append-only (UNSPECIFIED, D) -> (NC1, D) com o mesmo digest sucede e libera promote().
+        vm.expectEmit(true, true, true, true, address(registry));
+        emit ModelRegistry.ModelExpressivityBound(v1Id, ModelRegistry.ExpressivityClass.NC1, digestV1);
+        registry.bindModelExpressivity(v1Id, ModelRegistry.ExpressivityClass.NC1, digestV1);
+
+        assertEq(uint8(registry.modelExpressivityClass(v1Id)), uint8(ModelRegistry.ExpressivityClass.NC1));
+        assertEq(registry.modelArchExpressivityDigest(v1Id), digestV1);
+
+        registry.promote("arkhe-expr-seq", "1.0.0");
+        assertEq(registry.activeModelId(), v1Id);
+        assertTrue(registry.getVersionRecord("arkhe-expr-seq", "1.0.0").promoted);
+
+        // 4. Segunda tentativa de alterar a classe ou o digest (ou re-vincular via bindModelExpressivity) reverte.
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v1Id));
+        registry.bindModelExpressivity(v1Id, ModelRegistry.ExpressivityClass.TC0, digestV1);
+
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v1Id));
+        registry.bindModelExpressivity(v1Id, ModelRegistry.ExpressivityClass.NC1, otherDigest);
+
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v1Id));
+        registry.bindModelExpressivity(v1Id, ModelRegistry.ExpressivityClass.NC1, digestV1);
+
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v1Id));
+        registry.promoteWithExpressivity("arkhe-expr-seq", "1.0.0", ModelRegistry.ExpressivityClass.TC0, digestV1);
+
+        // 5. Caminho promoteWithExpressivity direto a partir de (UNSPECIFIED, D2) rejeita digest divergente e sucede com D2.
+        registry.bindModelArchExpressivityDigest(v2Id, digestV2);
+
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v2Id));
+        registry.promoteWithExpressivity(
+            "arkhe-expr-seq", "2.0.0", ModelRegistry.ExpressivityClass.HYBRID_EXPLICIT_STATE, otherDigest
+        );
+
+        vm.expectEmit(true, true, true, true, address(registry));
+        emit ModelRegistry.ModelExpressivityBound(v2Id, ModelRegistry.ExpressivityClass.HYBRID_EXPLICIT_STATE, digestV2);
+        registry.promoteWithExpressivity(
+            "arkhe-expr-seq", "2.0.0", ModelRegistry.ExpressivityClass.HYBRID_EXPLICIT_STATE, digestV2
+        );
+
+        assertEq(registry.activeModelId(), v2Id);
+        assertEq(
+            uint8(registry.modelExpressivityClass(v2Id)), uint8(ModelRegistry.ExpressivityClass.HYBRID_EXPLICIT_STATE)
+        );
+        assertEq(registry.modelArchExpressivityDigest(v2Id), digestV2);
+        assertTrue(registry.getVersionRecord("arkhe-expr-seq", "2.0.0").promoted);
+
+        // Invariante preservado: tentativa posterior de alteração em v2Id também reverte fail-closed.
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelExpressivityAlreadyBound.selector, v2Id));
+        registry.promoteWithExpressivity("arkhe-expr-seq", "2.0.0", ModelRegistry.ExpressivityClass.NC1, digestV2);
+    }
 }
