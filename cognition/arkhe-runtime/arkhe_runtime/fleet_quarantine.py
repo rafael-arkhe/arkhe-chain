@@ -1130,6 +1130,7 @@ class HumanEscalationWindowTracker:
         self._records: dict[str, HumanEscalationRecord] = {}
         self._window_counts: dict[int, int] = {}
         self._reviewer_window_counts: dict[tuple[int, str], int] = {}
+        self._reviewer_cooldown_until_unix_ms: dict[str, int] = {}
         self._last_seen_unix_ms: int | None = None
 
     def _window_telemetry_counts_locked(
@@ -1304,6 +1305,9 @@ class HumanEscalationWindowTracker:
           sem mutar o registro forense original nem contadores de janela.
         - Aplica `min_deliberation_ms` por padrão (`enforcement_mode="ENFORCE"` quando
           `min_deliberation_ms > 0`) com `HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE`.
+        - Quando `post_rejection_cooldown_ms > 0` em modo `"ENFORCE"`, bloqueia novas
+          tentativas do mesmo `reviewer_id` durante a janela pós-rejeição com
+          `HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE`.
         - Aplica o limite unificado `max_resolutions_per_reviewer_per_window` em modo
           `"ENFORCE"` com `HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE`.
         """
@@ -1357,11 +1361,35 @@ class HumanEscalationWindowTracker:
                 )
             deliberation_ms = now_unix_ms - existing.submitted_at_unix_ms
             enforcing = self.budget.enforcement_mode == "ENFORCE"
+            cooldown_until = self._reviewer_cooldown_until_unix_ms.get(cleaned_reviewer)
+            if (
+                enforcing
+                and self.budget.post_rejection_cooldown_ms > 0
+                and cooldown_until is not None
+            ):
+                if now_unix_ms < cooldown_until:
+                    remaining_ms = cooldown_until - now_unix_ms
+                    hold_decision = self._build_resolution_hold_decision_locked(
+                        escalation_id=cleaned_id,
+                        reason_code=HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE,
+                        now_unix_ms=now_unix_ms,
+                    )
+                    raise HumanEscalationBudgetError(
+                        f"FAIL_CLOSED: revisor '{cleaned_reviewer}' em cooldown pós-rejeição "
+                        f"({remaining_ms} ms restantes até {cooldown_until}).",
+                        reason_code=HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE,
+                        decision=hold_decision,
+                    )
+                self._reviewer_cooldown_until_unix_ms.pop(cleaned_reviewer, None)
             if (
                 enforcing
                 and self.budget.min_deliberation_ms > 0
                 and deliberation_ms < self.budget.min_deliberation_ms
             ):
+                if self.budget.post_rejection_cooldown_ms > 0:
+                    self._reviewer_cooldown_until_unix_ms[cleaned_reviewer] = (
+                        now_unix_ms + self.budget.post_rejection_cooldown_ms
+                    )
                 hold_decision = self._build_resolution_hold_decision_locked(
                     escalation_id=cleaned_id,
                     reason_code=HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
