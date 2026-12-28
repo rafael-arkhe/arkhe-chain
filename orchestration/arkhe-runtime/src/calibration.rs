@@ -45,7 +45,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     time::Duration,
 };
@@ -223,6 +223,22 @@ pub struct ProjectionAssessment {
 
 type ReconcileFuture = Pin<Box<dyn Future<Output = Result<(), CalibrationError>> + Send>>;
 type ReconcileFn = Arc<dyn Fn(Digest32) -> ReconcileFuture + Send + Sync>;
+type CohortLockMap = Arc<Mutex<HashMap<Digest32, Weak<tokio::sync::Mutex<()>>>>>;
+
+#[allow(dead_code)]
+fn acquire_cohort_lock(
+    locks: &CohortLockMap,
+    cohort_digest: Digest32,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(&cohort_digest).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let fresh = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(cohort_digest, Arc::downgrade(&fresh));
+    fresh
+}
 
 struct SchedulerState {
     dirty: HashMap<Digest32, tokio::time::Instant>,
@@ -318,6 +334,15 @@ impl CoalescedCohortScheduler {
                 .entry(cohort_digest)
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    #[cfg(test)]
+    fn active_cohort_lock_count(&self) -> usize {
+        self.inner
+            .cohort_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     fn record_execution(&self) {
@@ -1727,6 +1752,82 @@ mod tests {
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn scheduler_prunes_idle_cohort_locks_after_reconciliation() {
+        const COHORT_COUNT: usize = 200;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+
+        let scheduler = Arc::new(make_test_scheduler(
+            Duration::from_millis(1),
+            Duration::from_millis(10),
+            4,
+            Arc::new(move |_cohort| {
+                let calls = Arc::clone(&calls_c);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            }),
+        ));
+
+        for idx in 0..COHORT_COUNT {
+            let cohort = cohort_digest_for_id(&format!("prune-cohort-{idx}")).unwrap();
+            {
+                let lock = scheduler.cohort_lock(cohort);
+                let _guard = lock.lock().await;
+            }
+            scheduler.enqueue(cohort);
+            scheduler
+                .wait_for_idle(Duration::from_secs(2))
+                .await
+                .unwrap();
+        }
+
+        let final_cohort = cohort_digest_for_id("prune-cohort-final").unwrap();
+        {
+            let lock = scheduler.cohort_lock(final_cohort);
+            let _guard = lock.lock().await;
+        }
+        scheduler.enqueue(final_cohort);
+        scheduler
+            .wait_for_idle(Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), COHORT_COUNT + 1);
+        assert!(
+            scheduler.active_cohort_lock_count() <= 1,
+            "expected idle cohort locks to be pruned to <= 1, found {}",
+            scheduler.active_cohort_lock_count()
+        );
+
+        // Concurrent mutual exclusion for the same cohort must remain intact.
+        let shared_cohort = cohort_digest_for_id("prune-cohort-concurrent").unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let sched = Arc::clone(&scheduler);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            handles.push(tokio::spawn(async move {
+                let lock = sched.cohort_lock(shared_cohort);
+                let _guard = lock.lock().await;
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+
+        scheduler.shutdown().await.unwrap();
     }
 
     #[tokio::test]
