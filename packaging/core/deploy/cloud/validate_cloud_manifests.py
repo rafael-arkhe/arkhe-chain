@@ -1935,6 +1935,47 @@ def main() -> int:
                     f"20261201000003_api_keys_rls.sql missing required security invariant: {token}"
                 )
 
+    sql_analytics_path = (
+        CLOUD_DIR / "migrations" / "20261228000012_revenue_analytics_scd2_and_mvs.sql"
+    )
+    if not sql_analytics_path.is_file():
+        errors.append("missing migration: 20261228000012_revenue_analytics_scd2_and_mvs.sql")
+    else:
+        sql_analytics = sql_analytics_path.read_text(encoding="utf-8")
+        for token in [
+            "dim_tenant_subscription_scd2",
+            "fact_billing_revenue_events",
+            "ENABLE ROW LEVEL SECURITY",
+            "FORCE ROW LEVEL SECURITY",
+            "arkhe_assert_tenant()",
+            "arkhe_reject_mutation()",
+            "AFTER INSERT OR UPDATE ON tenant_billing_accounts",
+            "mv_tenant_mrr_monthly",
+            "mv_tenant_retention_cohort_monthly",
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_mv_tenant_mrr_monthly_pk",
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_mv_tenant_retention_cohort_monthly_pk",
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY",
+            "REVOKE ALL ON mv_tenant_mrr_monthly FROM PUBLIC",
+            "REVOKE ALL ON mv_tenant_retention_cohort_monthly FROM PUBLIC",
+            "security_invoker = true",
+            "WHERE tenant_id = arkhe_assert_tenant()",
+            "arkhe_refresh_revenue_analytics_mvs()",
+        ]:
+            if token not in sql_analytics:
+                errors.append(
+                    "20261228000012_revenue_analytics_scd2_and_mvs.sql missing required analytics invariant: "
+                    f"{token}"
+                )
+        sql_analytics_no_comments = re.sub(r"--[^\n]*", "", sql_analytics)
+        if re.search(
+            r"\b(?:FLOAT|FLOAT4|FLOAT8|DOUBLE\s+PRECISION|DOUBLE|REAL)\b",
+            sql_analytics_no_comments,
+            re.IGNORECASE,
+        ):
+            errors.append(
+                "20261228000012_revenue_analytics_scd2_and_mvs.sql must not use FLOAT/DOUBLE/REAL in financial tables"
+            )
+
     migrations_dir = CLOUD_DIR / "migrations"
     errors.extend(check_migration_prefixes(migrations_dir))
     actual_checksums: dict[str, str] = {}
@@ -1952,6 +1993,16 @@ def main() -> int:
             lock_data = {}
         cloud_suite = lock_data.get("suites", {}).get("cloud-billing", {})
         expected_cloud = cloud_suite.get("migrations", {}) if isinstance(cloud_suite, dict) else {}
+        if isinstance(cloud_suite, dict) and cloud_suite:
+            rls_tables = set(cloud_suite.get("rls_tables", []))
+            for required_rls_table in (
+                "dim_tenant_subscription_scd2",
+                "fact_billing_revenue_events",
+            ):
+                if required_rls_table not in rls_tables:
+                    errors.append(
+                        f"config/migrations.lock.json cloud-billing rls_tables missing {required_rls_table}"
+                    )
         for key in sorted(set(actual_checksums) - set(expected_cloud)):
             errors.append(f"unlocked cloud migration file: {CLOUD_MIGRATIONS_REL}/{key}")
         for key in sorted(set(expected_cloud) - set(actual_checksums)):

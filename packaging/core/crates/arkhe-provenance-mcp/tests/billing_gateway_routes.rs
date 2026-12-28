@@ -1679,3 +1679,193 @@ fn test_cobrar_1_real_skeleton_blocks_when_engine_capacity_reached() {
         None
     );
 }
+
+#[test]
+fn test_cloud_billing_analytics_scd2_and_mv_contracts() {
+    use arkhe_provenance_mcp::billing_pg::{
+        BillingRevenueEventInput, TenantMrrMonthlyRow, TenantRetentionCohortMonthlyRow,
+        TenantSubscriptionScd2Row, SQL_INSERT_BILLING_REVENUE_EVENT,
+        SQL_REFRESH_REVENUE_ANALYTICS_MVS, SQL_SELECT_SUBSCRIPTION_SCD2_HISTORY,
+        SQL_SELECT_TENANT_MRR_MONTHLY, SQL_SELECT_TENANT_RETENTION_COHORT_MONTHLY,
+    };
+    use sha2::{Digest, Sha256};
+    use std::path::PathBuf;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../..")
+        .canonicalize()
+        .expect("resolver raiz do repositório arkhe-chain");
+    let mig_name = "20261228000012_revenue_analytics_scd2_and_mvs.sql";
+    let mig_path = repo_root
+        .join("packaging/core/deploy/cloud/migrations")
+        .join(mig_name);
+    let sql_bytes = std::fs::read(&mig_path).expect("ler migração SQL analítica SCD2/MVs");
+    let sql = String::from_utf8(sql_bytes.clone()).expect("SQL deve ser UTF-8 válido");
+
+    // 1. Verificar checksum SHA-256 e registro das tabelas RLS em config/migrations.lock.json.
+    let actual_sha = hex::encode(Sha256::digest(&sql_bytes));
+    let lock_path = repo_root.join("config/migrations.lock.json");
+    let lock_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(&lock_path).expect("ler config/migrations.lock.json"),
+    )
+    .expect("parsear config/migrations.lock.json");
+    let cloud_suite = &lock_json["suites"]["cloud-billing"];
+    assert_eq!(
+        cloud_suite["migrations"][mig_name].as_str(),
+        Some(actual_sha.as_str()),
+        "checksum SHA-256 da migração analítica deve bater com config/migrations.lock.json"
+    );
+    let rls_tables: Vec<&str> = cloud_suite["rls_tables"]
+        .as_array()
+        .expect("cloud-billing.rls_tables deve ser array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        rls_tables.contains(&"dim_tenant_subscription_scd2"),
+        "dim_tenant_subscription_scd2 deve estar em cloud-billing.rls_tables"
+    );
+    assert!(
+        rls_tables.contains(&"fact_billing_revenue_events"),
+        "fact_billing_revenue_events deve estar em cloud-billing.rls_tables"
+    );
+
+    // 2. Validar contrato SCD Type 2, tabela fato append-only, FORCE RLS, MVs e refresh concorrente.
+    for required_clause in [
+        "-- no-transaction",
+        "SET lock_timeout = '5s';",
+        "CREATE TABLE IF NOT EXISTS dim_tenant_subscription_scd2",
+        "scd_id bigserial PRIMARY KEY",
+        "mrr_minor bigint NOT NULL CHECK (mrr_minor >= 0)",
+        "currency text NOT NULL DEFAULT 'BRL' CHECK (char_length(currency) = 3)",
+        "churn_kind text CHECK (churn_kind IN ('voluntary', 'involuntary'))",
+        "valid_from timestamptz NOT NULL DEFAULT clock_timestamp()",
+        "valid_to timestamptz",
+        "is_current boolean NOT NULL DEFAULT true",
+        "WHERE is_current = true",
+        "ALTER TABLE dim_tenant_subscription_scd2 ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE dim_tenant_subscription_scd2 FORCE ROW LEVEL SECURITY",
+        "AFTER INSERT OR UPDATE ON tenant_billing_accounts",
+        "CREATE TABLE IF NOT EXISTS fact_billing_revenue_events",
+        "amount_minor bigint NOT NULL",
+        "event_kind IN ('invoice_paid', 'refund', 'med2_reversal', 'chargeback')",
+        "definition_version text NOT NULL",
+        "ALTER TABLE fact_billing_revenue_events ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE fact_billing_revenue_events FORCE ROW LEVEL SECURITY",
+        "BEFORE UPDATE OR DELETE ON fact_billing_revenue_events",
+        "FOR EACH ROW EXECUTE FUNCTION arkhe_reject_mutation()",
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS mv_tenant_mrr_monthly",
+        "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_mv_tenant_mrr_monthly_pk",
+        "CREATE MATERIALIZED VIEW IF NOT EXISTS mv_tenant_retention_cohort_monthly",
+        "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_mv_tenant_retention_cohort_monthly_pk",
+        "REVOKE ALL ON mv_tenant_mrr_monthly FROM PUBLIC",
+        "REVOKE ALL ON mv_tenant_retention_cohort_monthly FROM PUBLIC",
+        "CREATE OR REPLACE VIEW v_tenant_mrr_monthly",
+        "CREATE OR REPLACE VIEW v_tenant_retention_cohort_monthly",
+        "WITH (security_invoker = true)",
+        "WHERE tenant_id = arkhe_assert_tenant()",
+        "CREATE OR REPLACE FUNCTION arkhe_refresh_revenue_analytics_mvs()",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_tenant_mrr_monthly;",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_tenant_retention_cohort_monthly;",
+    ] {
+        assert!(
+            sql.contains(required_clause),
+            "migração {mig_name} deve conter cláusula obrigatória: {required_clause}"
+        );
+    }
+
+    // 3. Proibir tipos de ponto flutuante (FLOAT/DOUBLE/REAL) no SQL fora de comentários.
+    let sql_without_line_comments: String = sql
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_uppercase();
+    for forbidden in [
+        " DOUBLE ",
+        " DOUBLE\n",
+        " FLOAT ",
+        " FLOAT4 ",
+        " FLOAT8 ",
+        " REAL ",
+        " REAL,",
+        "::FLOAT",
+        "::DOUBLE",
+        "::REAL",
+    ] {
+        assert!(
+            !sql_without_line_comments.contains(forbidden),
+            "migração financeira {mig_name} não pode usar tipo de ponto flutuante ({forbidden})"
+        );
+    }
+
+    // 4. Validar constantes SQL e tipos Rust expostos em billing_pg.rs (centavos i64 + views SECURITY INVOKER).
+    assert!(SQL_SELECT_SUBSCRIPTION_SCD2_HISTORY.contains("FROM dim_tenant_subscription_scd2"));
+    assert!(SQL_INSERT_BILLING_REVENUE_EVENT.contains("INTO fact_billing_revenue_events"));
+    assert!(SQL_SELECT_TENANT_MRR_MONTHLY.contains("FROM v_tenant_mrr_monthly"));
+    assert!(SQL_SELECT_TENANT_RETENTION_COHORT_MONTHLY
+        .contains("FROM v_tenant_retention_cohort_monthly"));
+    assert_eq!(
+        SQL_REFRESH_REVENUE_ANALYTICS_MVS,
+        "SELECT arkhe_refresh_revenue_analytics_mvs()"
+    );
+
+    let now = Utc::now();
+    let scd_row = TenantSubscriptionScd2Row {
+        scd_id: 1,
+        tenant_id: "org-acme-br".to_string(),
+        plan_tier: "pro".to_string(),
+        status: "active".to_string(),
+        mrr_minor: 29_900,
+        currency: "BRL".to_string(),
+        churn_kind: None,
+        valid_from: now,
+        valid_to: None,
+        is_current: true,
+    };
+    let rev_event = BillingRevenueEventInput {
+        tenant_id: "org-acme-br".to_string(),
+        amount_minor: 29_900,
+        currency: "BRL".to_string(),
+        event_kind: "invoice_paid".to_string(),
+        occurred_at: now,
+        stripe_invoice_id: Some("in_acme_001".to_string()),
+        definition_version: "rev-def-v1".to_string(),
+    };
+    let mrr_row = TenantMrrMonthlyRow {
+        tenant_id: "org-acme-br".to_string(),
+        currency: "BRL".to_string(),
+        revenue_month: now,
+        gross_revenue_minor: 29_900,
+        refund_minor: 0,
+        med2_reversal_minor: 0,
+        chargeback_minor: 0,
+        net_revenue_minor: 29_900,
+        event_count: 1,
+    };
+    let cohort_row = TenantRetentionCohortMonthlyRow {
+        tenant_id: "org-acme-br".to_string(),
+        currency: "BRL".to_string(),
+        cohort_month: now,
+        activity_month: now,
+        months_since_cohort: 0,
+        cohort_initial_revenue_minor: 29_900,
+        retained_net_revenue_minor: 29_900,
+        net_retention_bps: 10_000,
+        active_event_count: 1,
+    };
+
+    assert_eq!(serde_json::to_value(&scd_row).unwrap()["mrr_minor"], 29_900);
+    assert_eq!(
+        serde_json::to_value(&rev_event).unwrap()["amount_minor"],
+        29_900
+    );
+    assert_eq!(
+        serde_json::to_value(&mrr_row).unwrap()["net_revenue_minor"],
+        29_900
+    );
+    assert_eq!(
+        serde_json::to_value(&cohort_row).unwrap()["net_retention_bps"],
+        10_000
+    );
+}

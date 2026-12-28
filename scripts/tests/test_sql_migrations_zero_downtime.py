@@ -597,6 +597,8 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
                 linter.RULE_DUPLICATE_INDEX_DEFINITION,
                 linter.RULE_UNKNOWN_ALLOW_PRAGMA,
                 linter.RULE_MISSING_MIGRATIONS_DIR,
+                linter.RULE_FINANCIAL_FLOAT_TYPE,
+                linter.RULE_MV_MISSING_UNIQUE_INDEX,
             }
         )
         self.assertEqual(linter.KNOWN_RULES, expected_rules)
@@ -1147,6 +1149,56 @@ class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
             linter.lint_migration_text("20261228000005_no_fp.sql", no_false_positive_sql),
             [],
         )
+
+    def test_rejects_float_in_financial_table_and_mv_without_unique_index(self) -> None:
+        unsafe_sql = """
+        SET lock_timeout = '5s';
+
+        CREATE TABLE fact_billing_revenue_bad (
+            event_id bigserial PRIMARY KEY,
+            tenant_id text NOT NULL,
+            amount_usd DOUBLE PRECISION NOT NULL
+        );
+
+        CREATE MATERIALIZED VIEW mv_tenant_mrr_without_pk AS
+        SELECT tenant_id, COUNT(*)::bigint AS n
+        FROM fact_billing_revenue_bad
+        GROUP BY tenant_id;
+        """
+        findings = linter.lint_migration_text(
+            "packaging/core/deploy/cloud/migrations/20261228000099_bad_analytics.sql",
+            unsafe_sql,
+        )
+        rules = {f.rule for f in findings}
+        self.assertIn(linter.RULE_FINANCIAL_FLOAT_TYPE, rules)
+        self.assertIn(linter.RULE_MV_MISSING_UNIQUE_INDEX, rules)
+
+    def test_cloud_billing_revenue_analytics_scd2_and_mvs_passes_zero_downtime_gate(self) -> None:
+        mig_path = (
+            ROOT
+            / "packaging"
+            / "core"
+            / "deploy"
+            / "cloud"
+            / "migrations"
+            / "20261228000012_revenue_analytics_scd2_and_mvs.sql"
+        )
+        self.assertTrue(mig_path.is_file(), f"migração analítica ausente: {mig_path}")
+        sql = mig_path.read_text(encoding="utf-8")
+        findings = linter.lint_migration_text(
+            "packaging/core/deploy/cloud/migrations/20261228000012_revenue_analytics_scd2_and_mvs.sql",
+            sql,
+        )
+        self.assertEqual(
+            findings,
+            [],
+            f"20261228000012_revenue_analytics_scd2_and_mvs.sql deve passar sem violações: {findings}",
+        )
+        self.assertIn("dim_tenant_subscription_scd2", sql)
+        self.assertIn("fact_billing_revenue_events", sql)
+        self.assertIn("mv_tenant_mrr_monthly", sql)
+        self.assertIn("mv_tenant_retention_cohort_monthly", sql)
+        self.assertIn("FORCE ROW LEVEL SECURITY", sql)
 
 
 def test_rejects_blocking_index_and_missing_lock_timeout() -> None:
