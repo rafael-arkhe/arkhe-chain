@@ -123,24 +123,30 @@ fn fixture() -> (
         execution_id: "test".into(),
         formal_invariant_proof: None,
     };
+    let mut context = vec![
+        ContextEntry {
+            kind: ContextKind::SourceReport,
+            hash: worker.input_digest,
+        },
+        ContextEntry {
+            kind: ContextKind::AnalysisRecord,
+            hash: worker.digest(),
+        },
+    ];
+    context.extend(agi_test_gate::nominal_inv_arkhe_17_context());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
     let intent = WorkIntent {
         requested_by: "operator".into(),
         intent_type: WorkIntentType::ApproveExpense,
         target: Digest32([3; 32]),
         parameters_digest: worker.output_digest,
-        context: vec![
-            ContextEntry {
-                kind: ContextKind::SourceReport,
-                hash: worker.input_digest,
-            },
-            ContextEntry {
-                kind: ContextKind::AnalysisRecord,
-                hash: worker.digest(),
-            },
-        ],
+        context,
         context_refs: vec![],
         request_identity: RequestIdentity::new(b"action-1"),
-        claimed_created_at: 0,
+        claimed_created_at: now,
     };
     let policy = PolicyBinding {
         policy_id: "local".into(),
@@ -273,21 +279,23 @@ async fn broker_requires_admission_and_never_redispatches_success_or_uncertainty
         let (i, w, policy, mut store, proof, trust) = fixture();
         let calls = Arc::new(AtomicUsize::new(0));
         let mut broker = CapabilityBroker::new(
-            ContainmentGate::with_capability_gate(
+            agi_test_gate::with_nominal_test_boundaries(ContainmentGate::with_capability_gate(
                 Allow,
                 arkhe_gate::Gate {
                     capabilities: vec![arkhe_kernel::capability_for_intent(&i, &policy, u64::MAX)],
                 },
                 arkhe_kernel::kill_switch_model::EStopState::Nominal,
-            )
-            .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
+            )),
             Journal::default(),
             Executor {
                 calls: calls.clone(),
                 fail,
             },
         )
-        .with_agi_metrics(agi_test_gate::valid_agi_metrics());
+        .with_agi_metrics(agi_test_gate::valid_agi_metrics())
+        .with_constitutional_attestation(
+            agi_test_gate::sign_nominal_constitutional_attestation(&i, &w, &policy),
+        );
         let admitted = store.0.take();
         assert!(broker
             .execute(&i, &w, &policy, &store, &proof, &trust)
@@ -512,7 +520,7 @@ async fn signed_policy_dispatch_and_bounded_reconciliation() {
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let probe_calls = Arc::new(AtomicUsize::new(0));
     let mut broker = CapabilityBroker::new(
-        ContainmentGate::with_capability_gate(
+        agi_test_gate::with_nominal_test_boundaries(ContainmentGate::with_capability_gate(
             resolver.clone(),
             arkhe_gate::Gate {
                 capabilities: vec![arkhe_kernel::capability_for_intent(
@@ -522,8 +530,7 @@ async fn signed_policy_dispatch_and_bounded_reconciliation() {
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        )
-        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
+        )),
         FencedJournal::default(),
         ProbingExecutor {
             execute_calls: exec_calls.clone(),
@@ -531,7 +538,10 @@ async fn signed_policy_dispatch_and_bounded_reconciliation() {
             probe_outcome: Some(Ok(UpstreamStatus::Completed(b"probed-receipt".to_vec()))),
         },
     )
-    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics())
+    .with_constitutional_attestation(agi_test_gate::sign_nominal_constitutional_attestation(
+        &intent, &worker, &policy,
+    ));
     assert!(broker
         .execute(&intent, &worker, &policy, &store, &proof, &trust)
         .await
@@ -563,7 +573,7 @@ async fn signed_policy_dispatch_and_bounded_reconciliation() {
     let exec_calls2 = Arc::new(AtomicUsize::new(0));
     let probe_calls2 = Arc::new(AtomicUsize::new(0));
     let mut broker2 = CapabilityBroker::new(
-        ContainmentGate::with_capability_gate(
+        agi_test_gate::with_nominal_test_boundaries(ContainmentGate::with_capability_gate(
             resolver,
             arkhe_gate::Gate {
                 capabilities: vec![arkhe_kernel::capability_for_intent(
@@ -573,8 +583,7 @@ async fn signed_policy_dispatch_and_bounded_reconciliation() {
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        )
-        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
+        )),
         FencedJournal::default(),
         ProbingExecutor {
             execute_calls: exec_calls2.clone(),
@@ -582,7 +591,10 @@ async fn signed_policy_dispatch_and_bounded_reconciliation() {
             probe_outcome: Some(Ok(UpstreamStatus::Indeterminate("upstream timeout".into()))),
         },
     )
-    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics())
+    .with_constitutional_attestation(agi_test_gate::sign_nominal_constitutional_attestation(
+        &intent, &worker, &policy,
+    ));
     assert!(broker2
         .execute(&intent, &worker, &policy, &store, &proof, &trust)
         .await

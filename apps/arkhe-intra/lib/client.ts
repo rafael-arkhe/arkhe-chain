@@ -899,24 +899,28 @@ export type ShellStatusBannerState =
       readonly verdict: 'PASS' | 'FAIL';
       readonly summaryText: string;
       readonly liveMessage: string;
+      readonly rekorText: 'Rekor configurado' | 'Rekor não configurado';
     }
   | {
       readonly kind: 'error';
       readonly verdict: 'INCONCLUSIVE';
       readonly summaryText: 'Falha ao consultar trilha local';
       readonly liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local';
+      readonly rekorText: 'Rekor: indisponível';
     }
   | {
       readonly kind: 'loading';
       readonly verdict: 'INCONCLUSIVE';
       readonly summaryText: 'Consultando…';
       readonly liveMessage: 'Integridade da trilha local: Consultando…';
+      readonly rekorText: 'Rekor: consultando…';
     };
 
 export interface ShellStatusBannerInput {
   readonly data?: {
     readonly auditIntegrity: boolean;
     readonly counts: { readonly events: number };
+    readonly rekorConfigured?: boolean;
   } | null;
   readonly isError: boolean;
 }
@@ -934,6 +938,7 @@ export function resolveShellStatusBannerState({
       verdict,
       summaryText,
       liveMessage: `Integridade da trilha local: ${statusLabel} · ${summaryText}`,
+      rekorText: data.rekorConfigured ? 'Rekor configurado' : 'Rekor não configurado',
     };
   }
   if (isError) {
@@ -942,6 +947,7 @@ export function resolveShellStatusBannerState({
       verdict: 'INCONCLUSIVE',
       summaryText: 'Falha ao consultar trilha local',
       liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
+      rekorText: 'Rekor: indisponível',
     };
   }
   return {
@@ -949,6 +955,7 @@ export function resolveShellStatusBannerState({
     verdict: 'INCONCLUSIVE',
     summaryText: 'Consultando…',
     liveMessage: 'Integridade da trilha local: Consultando…',
+    rekorText: 'Rekor: consultando…',
   };
 }
 
@@ -1024,6 +1031,194 @@ export function resolveHomeDashboardState(query: HomeDashboardStateInput): HomeD
     return 'ready';
   }
   return 'loading';
+}
+
+export const SECURITY_ALERT_SEVERITIES = Object.freeze(['high', 'medium', 'low'] as const);
+
+export type SecurityAlertSeverity = (typeof SECURITY_ALERT_SEVERITIES)[number];
+
+export type SecurityAlertSeverityFilter = 'all' | SecurityAlertSeverity;
+
+export interface SecurityAlertFilterable {
+  readonly id?: string | null;
+  readonly kind?: string | null;
+  readonly severity?: string | null;
+  readonly message?: string | null;
+  readonly detectedAt?: string | null;
+  readonly ip?: string | null;
+  readonly origin?: string | null;
+  readonly email?: string | null;
+  readonly userAgent?: string | null;
+}
+
+export interface SecurityAlertFilterInput {
+  readonly q?: string | null;
+  readonly severity?: string | null;
+}
+
+export interface SecurityAlertSeveritySummary {
+  readonly total: number;
+  readonly high: number;
+  readonly medium: number;
+  readonly low: number;
+}
+
+export const SECURITY_ALERT_KIND_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  consecutive_auth_failures: 'Falhas consecutivas de autenticação',
+  totp_replay_attempt: 'Tentativa de reutilização de código TOTP',
+  new_ip_or_user_agent: 'Novo endereço IP ou dispositivo',
+  anomalous_login_time: 'Login em horário anômalo',
+  anomalous_origin: 'Origem de autenticação não reconhecida',
+});
+
+const SECURITY_ALERT_SEVERITY_LABELS: Readonly<Record<SecurityAlertSeverity, string>> =
+  Object.freeze({
+    high: 'Alta',
+    medium: 'Média',
+    low: 'Baixa',
+  });
+
+const SECURITY_ALERT_SEVERITY_SET: ReadonlySet<string> = new Set(SECURITY_ALERT_SEVERITIES);
+
+function resolveClosedSecurityAlertSeverity(raw: unknown): SecurityAlertSeverityFilter {
+  if (typeof raw === 'string' && SECURITY_ALERT_SEVERITY_SET.has(raw)) {
+    return raw as SecurityAlertSeverity;
+  }
+  return 'all';
+}
+
+function matchesSecurityAlertQuery(alert: SecurityAlertFilterable, needle: string): boolean {
+  const kind = typeof alert.kind === 'string' ? alert.kind : '';
+  const kindLabel = kind ? SECURITY_ALERT_KIND_LABELS[kind] ?? '' : '';
+  const severity = typeof alert.severity === 'string' ? alert.severity : '';
+  const severityLabel = SECURITY_ALERT_SEVERITY_SET.has(severity)
+    ? SECURITY_ALERT_SEVERITY_LABELS[severity as SecurityAlertSeverity]
+    : '';
+  const fields = [
+    kind,
+    kindLabel,
+    severity,
+    severityLabel,
+    alert.message,
+    alert.ip,
+    alert.origin,
+    alert.email,
+    alert.userAgent,
+    alert.detectedAt,
+  ];
+  for (const field of fields) {
+    if (typeof field === 'string' && field.toLowerCase().includes(needle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Filtra alertas de segurança em passagem única O(N), aplicando busca textual
+ * case-insensitive e filtro fechado por severidade com fallback fail-closed para `'all'`.
+ */
+export function filterSecurityAlerts<T extends SecurityAlertFilterable>(
+  alerts: readonly T[] | null | undefined,
+  filters: SecurityAlertFilterInput = {},
+): T[] {
+  if (!Array.isArray(alerts) || alerts.length === 0) {
+    return [];
+  }
+  const severity = resolveClosedSecurityAlertSeverity(filters?.severity);
+  const query = typeof filters?.q === 'string' ? filters.q.trim().toLowerCase() : '';
+  const filtered: T[] = [];
+
+  for (const alert of alerts) {
+    if (!alert || typeof alert !== 'object') continue;
+    if (severity !== 'all' && alert.severity !== severity) continue;
+    if (query && !matchesSecurityAlertQuery(alert, query)) continue;
+    filtered.push(alert);
+  }
+
+  return filtered;
+}
+
+/**
+ * Resume a contagem de alertas por severidade em passagem única O(N).
+ */
+export function summarizeSecurityAlertsBySeverity(
+  alerts: readonly SecurityAlertFilterable[] | null | undefined,
+): SecurityAlertSeveritySummary {
+  let total = 0;
+  let high = 0;
+  let medium = 0;
+  let low = 0;
+
+  if (Array.isArray(alerts)) {
+    for (const alert of alerts) {
+      if (!alert || typeof alert !== 'object') continue;
+      total += 1;
+      if (alert.severity === 'high') {
+        high += 1;
+      } else if (alert.severity === 'medium') {
+        medium += 1;
+      } else if (alert.severity === 'low') {
+        low += 1;
+      }
+    }
+  }
+
+  return { total, high, medium, low };
+}
+
+const SECURITY_CSV_FORMULA_PREFIX_RE = /^(?:[\t\r]|[\s\t\r]*[=+\-@])/;
+
+function sanitizeSecurityAlertCsvCell(value: unknown): string {
+  const raw = value == null ? '' : String(value);
+  const safe = SECURITY_CSV_FORMULA_PREFIX_RE.test(raw) ? `'${raw}` : raw;
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replaceAll('"', '""')}"`;
+  }
+  return safe;
+}
+
+const SECURITY_ALERTS_CSV_HEADER = [
+  'id',
+  'detectedAt',
+  'kind',
+  'severity',
+  'message',
+  'ip',
+  'origin',
+  'email',
+  'userAgent',
+].join(',');
+
+/**
+ * Serializa alertas de segurança em CSV RFC 4180 em tempo O(N) e espaço O(N),
+ * neutralizando células iniciadas por `=`, `+`, `-`, `@`, `\t` ou `\r` contra formula injection.
+ */
+export function formatSecurityAlertsCsv(
+  alerts: readonly SecurityAlertFilterable[] | null | undefined,
+): string {
+  const lines: string[] = [SECURITY_ALERTS_CSV_HEADER];
+  if (Array.isArray(alerts)) {
+    for (const alert of alerts) {
+      if (!alert || typeof alert !== 'object') continue;
+      lines.push(
+        [
+          alert.id ?? '',
+          alert.detectedAt ?? '',
+          alert.kind ?? '',
+          alert.severity ?? '',
+          alert.message ?? '',
+          alert.ip ?? '',
+          alert.origin ?? '',
+          alert.email ?? '',
+          alert.userAgent ?? '',
+        ]
+          .map(sanitizeSecurityAlertCsvCell)
+          .join(','),
+      );
+    }
+  }
+  return lines.join('\n');
 }
 
 

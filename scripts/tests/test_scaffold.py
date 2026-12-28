@@ -294,8 +294,10 @@ class TestScaffoldCliAndTemplates(unittest.TestCase):
         )
         self.assertEqual(cargo_gen_cfg["hooks"]["post"], ["hooks/post-gen.rhai"])
         self.assertTrue((rust_tpl / "hooks" / "post-gen.rhai").is_file())
-        # Cargo.toml do template deve ser TOML válido para não quebrar check_cargo_manifests.py
-        tpl_cargo = tomllib.loads((rust_tpl / "Cargo.toml").read_text(encoding="utf-8"))
+        # Cargo.toml.liquid evita que Cargo 1.96+ falhe ao varrer dependências git com placeholders,
+        # mantendo sintaxe TOML válida para validação estrutural.
+        self.assertFalse((rust_tpl / "Cargo.toml").exists())
+        tpl_cargo = tomllib.loads((rust_tpl / "Cargo.toml.liquid").read_text(encoding="utf-8"))
         self.assertEqual(tpl_cargo["package"]["name"], "{{project-name}}")
         self.assertNotIn("workspace", tpl_cargo)
 

@@ -80,12 +80,16 @@ from arkhe_runtime.independent_assurance import (
     evaluate_s5_permutation_composition,
 )
 from arkhe_runtime.model_artifact_manifest import (
+    ARCH_G2_MIN_IN_CLASS_ACCURACY,
     EXPRESSIVITY_OUT_OF_CLASS,
+    MIN_NON_SOLVABLE_PERMUTATION_GROUP_ORDER,
+    MIN_PERMUTATION_COMPOSITION_SEQUENCE_LENGTH,
     MODEL_ARTIFACT_INVARIANT,
     REASON_HYBRID_EXPLICIT_STATE_REQUIRED,
     REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
     REASON_MISSING_EXPRESSIVITY_CLASS,
     REASON_MISSING_NEGATIVE_BENCHMARK_REPORT,
+    REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED,
     REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS,
     AiArtifactPin,
     AibomDocument,
@@ -95,6 +99,7 @@ from arkhe_runtime.model_artifact_manifest import (
     ModelRegistryLifecycleError,
     NegativeBenchmarkReport,
     PermutationCompositionVerdict,
+    evaluate_permutation_composition_gate,
     sign_model_artifact_manifest,
     verify_model_artifact_manifest,
 )
@@ -6489,3 +6494,313 @@ def test_finetuning_promotion_requires_explicit_permutation_status_and_digest(
     )
     assert promoted.model_id == result.manifest.model_id
     assert promoted.global_agi_validated is False
+
+
+def test_evaluate_permutation_gate_rejects_nc1_out_of_class() -> None:
+    """Teste consumidor ARCH-G2: NC1 com falha em S5 deve ser bloqueado mesmo com claims_permutation_composition=False."""
+    failing_nc1_report = NegativeBenchmarkReport(
+        benchmark_id="s5-nc1-failing-boundary-v1",
+        expressivity_class=ExpressivityClass.NC1,
+        task_family="permutation_composition_s5",
+        permutation_group_order=5,
+        sequence_length=16,
+        measured_accuracy=0.008,
+        chance_baseline=0.008333,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=("s5_permutation_composition_failed_at_chance",),
+    )
+    gate_result = evaluate_permutation_composition_gate(
+        ExpressivityClass.NC1,
+        failing_nc1_report,
+    )
+    assert gate_result.classification is PermutationCompositionVerdict.OUT_OF_CLASS
+    assert gate_result.allowed_for_promotion is False
+    assert gate_result.reason == REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED
+
+
+def test_evaluate_permutation_gate_rejects_tc0_negative_benchmark_without_failure() -> None:
+    """Teste consumidor ARCH-G2: fronteira negativa TC0/TC0_SSM_LINEAR exige falha empírica (measured_accuracy < 1.0)."""
+    for sub_nc1_class in (ExpressivityClass.TC0, ExpressivityClass.TC0_SSM_LINEAR):
+        perfect_tc0_report = NegativeBenchmarkReport(
+            benchmark_id=f"s5-{sub_nc1_class.value.lower()}-no-failure-v1",
+            expressivity_class=sub_nc1_class,
+            task_family="permutation_composition_s5",
+            permutation_group_order=5,
+            sequence_length=16,
+            measured_accuracy=1.0,
+            chance_baseline=0.008333,
+            claims_permutation_composition=False,
+            has_explicit_external_state=False,
+            unresolved_failure_modes=("s5_permutation_composition_depth_gt_2_out_of_tc0",),
+        )
+        with pytest.raises(ModelArtifactManifestError) as exc_info:
+            evaluate_permutation_composition_gate(sub_nc1_class, perfect_tc0_report)
+        assert exc_info.value.reason == REASON_INVALID_NEGATIVE_BENCHMARK_REPORT
+
+
+def test_arch_g2_gate_rejects_solvable_groups_and_trivial_sequence_length() -> None:
+    """Teste consumidor fail-first ARCH-G2: rejeita S_n solúveis (n in {1..4}) e sequence_length == 1."""
+    assert MIN_NON_SOLVABLE_PERMUTATION_GROUP_ORDER == 5
+    assert MIN_PERMUTATION_COMPOSITION_SEQUENCE_LENGTH == 2
+    assert 0.0 < ARCH_G2_MIN_IN_CLASS_ACCURACY < 1.0
+
+    for solvable_order in (1, 2, 3, 4):
+        solvable_report = NegativeBenchmarkReport(
+            benchmark_id=f"s{solvable_order}-solvable-bypass-v1",
+            expressivity_class=ExpressivityClass.TC0,
+            task_family="permutation_composition",
+            permutation_group_order=solvable_order,
+            sequence_length=8,
+            measured_accuracy=0.0083,
+            chance_baseline=0.0083,
+            claims_permutation_composition=False,
+            has_explicit_external_state=False,
+            unresolved_failure_modes=("solvable_group_bypass_attempt",),
+        )
+        with pytest.raises(ModelArtifactManifestError) as exc_order:
+            evaluate_permutation_composition_gate(ExpressivityClass.TC0, solvable_report)
+        assert exc_order.value.reason == REASON_INVALID_NEGATIVE_BENCHMARK_REPORT
+
+    trivial_len_report = NegativeBenchmarkReport(
+        benchmark_id="s5-trivial-length-1-v1",
+        expressivity_class=ExpressivityClass.TC0,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=1,
+        measured_accuracy=0.0083,
+        chance_baseline=0.0083,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=("trivial_length_1_bypass_attempt",),
+    )
+    with pytest.raises(ModelArtifactManifestError) as exc_len:
+        evaluate_permutation_composition_gate(ExpressivityClass.TC0, trivial_len_report)
+    assert exc_len.value.reason == REASON_INVALID_NEGATIVE_BENCHMARK_REPORT
+
+
+def test_arch_g2_gate_rejects_nc1_contradictory_verdict_or_unclaimed_composition() -> None:
+    """Teste consumidor fail-first ARCH-G2: rejeita NC1 com classification=OUT_OF_CLASS ou claims_permutation_composition=False mesmo com accuracy=0.9."""
+    nc1_contradictory_ooc = NegativeBenchmarkReport(
+        benchmark_id="s5-nc1-contradictory-ooc-v1",
+        expressivity_class=ExpressivityClass.NC1,
+        task_family="permutation_composition_s5",
+        permutation_group_order=5,
+        sequence_length=16,
+        measured_accuracy=0.9,
+        chance_baseline=0.008333,
+        claims_permutation_composition=True,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=("nc1_depth_budget_exceeded_above_4096",),
+        classification=PermutationCompositionVerdict.OUT_OF_CLASS,
+    )
+    with pytest.raises(ModelArtifactManifestError) as exc_ooc:
+        evaluate_permutation_composition_gate(ExpressivityClass.NC1, nc1_contradictory_ooc)
+    assert exc_ooc.value.reason == REASON_INVALID_NEGATIVE_BENCHMARK_REPORT
+
+    nc1_unclaimed = NegativeBenchmarkReport(
+        benchmark_id="s5-nc1-unclaimed-v1",
+        expressivity_class=ExpressivityClass.NC1,
+        task_family="permutation_composition_s5",
+        permutation_group_order=5,
+        sequence_length=16,
+        measured_accuracy=0.9,
+        chance_baseline=0.008333,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=("nc1_depth_budget_exceeded_above_4096",),
+    )
+    with pytest.raises(ModelArtifactManifestError) as exc_unclaimed:
+        evaluate_permutation_composition_gate(ExpressivityClass.NC1, nc1_unclaimed)
+    assert exc_unclaimed.value.reason == REASON_INVALID_NEGATIVE_BENCHMARK_REPORT
+
+
+def test_arch_g2_gate_and_registry_reject_silent_overwrite_and_degenerate_chance_baseline() -> None:
+    """Teste consumidor/integração fail-first ARCH-G2 em PretrainingModelRegistry.promote(): bloqueia sobrescrita silenciosa de classification, chance_baseline<=0 e accuracy sub-limiar."""
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-arch-g2-hardened",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-arch-g2-01",
+        seed=20260421,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+
+    hybrid_manifest = sign_model_artifact_manifest(
+        replace(
+            artifact_1b.manifest,
+            model_id="arkhe-arch-g2-hybrid-hardened-1b",
+            architecture=replace(
+                artifact_1b.manifest.architecture,
+                expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+                uses_external_tools=True,
+                uses_external_memory=False,
+            ),
+            expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+            provenance=None,
+        ),
+        private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-arch-g2-01",
+        signed_at=FIXED_NOW + 1,
+    )
+    registry.pin(
+        hybrid_manifest,
+        actor_id="arch-g2-pinner",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW + 2,
+    )
+
+    valid_card, valid_gate_bundle, valid_state, valid_deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex, key_registry, algorithm_id="A21", now=FIXED_NOW + 10
+        )
+    )
+    hybrid_bundle = _make_valid_promotion_bundle(
+        artifact_1b.weights_sha256,
+        shard_report_digest=artifact_1b.manifest.shard_report_digest,
+        mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        algorithm_card=valid_card,
+        derived_epistemic_state=valid_state,
+        epistemic_derivation_digest=valid_deriv_digest,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+    )
+    hybrid_aibom = _make_valid_aibom_document(hybrid_manifest.model_id, artifact_1b.weights_sha256)
+
+    # 1. HYBRID_EXPLICIT_STATE declarando IN_CLASS quando measured_accuracy <= chance_baseline -> bloqueado sem sobrescrita silenciosa
+    hybrid_forged_in_class = NegativeBenchmarkReport(
+        benchmark_id="s5-hybrid-forged-in-class-v1",
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=16,
+        measured_accuracy=0.008,
+        chance_baseline=0.008333,
+        claims_permutation_composition=False,
+        has_explicit_external_state=True,
+        unresolved_failure_modes=("external_tool_timeout_on_s5",),
+        classification=PermutationCompositionVerdict.IN_CLASS,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_forged:
+        registry.promote(
+            hybrid_manifest.model_id,
+            promotion_bundle=hybrid_bundle,
+            actor_id="arch-g2-promoter",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=hybrid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=hybrid_forged_in_class,
+            now=FIXED_NOW + 11,
+        )
+    assert exc_forged.value.reason == REASON_INVALID_NEGATIVE_BENCHMARK_REPORT
+    assert registry.active_model_id is None
+
+    # 2. chance_baseline == 0.0 com measured_accuracy == 0.01 tentando reivindicar IN_CLASS -> bloqueado fail-closed
+    zero_chance_report = NegativeBenchmarkReport(
+        benchmark_id="s5-zero-chance-bypass-v1",
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=16,
+        measured_accuracy=0.01,
+        chance_baseline=0.0,
+        claims_permutation_composition=True,
+        has_explicit_external_state=True,
+        unresolved_failure_modes=("external_tool_timeout_on_s5",),
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_zero_chance:
+        registry.promote(
+            hybrid_manifest.model_id,
+            promotion_bundle=hybrid_bundle,
+            actor_id="arch-g2-promoter",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=hybrid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=zero_chance_report,
+            now=FIXED_NOW + 12,
+        )
+    assert exc_zero_chance.value.reason == REASON_INVALID_NEGATIVE_BENCHMARK_REPORT
+    assert registry.active_model_id is None
+
+    # 3. chance_baseline == 1.0 (degenerado) -> bloqueado fail-closed
+    unit_chance_report = replace(
+        zero_chance_report,
+        benchmark_id="s5-unit-chance-bypass-v1",
+        chance_baseline=1.0,
+        measured_accuracy=1.0,
+    )
+    with pytest.raises(ModelArtifactManifestError) as exc_unit_chance:
+        evaluate_permutation_composition_gate(
+            ExpressivityClass.HYBRID_EXPLICIT_STATE, unit_chance_report
+        )
+    assert exc_unit_chance.value.reason == REASON_INVALID_NEGATIVE_BENCHMARK_REPORT
+
+    # 4. measured_accuracy == 0.01 sobre chance_baseline válido (0.0083) abaixo de ARCH_G2_MIN_IN_CLASS_ACCURACY -> não aprova IN_CLASS
+    sub_threshold_report = NegativeBenchmarkReport(
+        benchmark_id="s5-sub-threshold-in-class-v1",
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=16,
+        measured_accuracy=0.01,
+        chance_baseline=0.0083,
+        claims_permutation_composition=True,
+        has_explicit_external_state=True,
+        unresolved_failure_modes=("external_tool_timeout_on_s5",),
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_sub_threshold:
+        registry.promote(
+            hybrid_manifest.model_id,
+            promotion_bundle=hybrid_bundle,
+            actor_id="arch-g2-promoter",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=hybrid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=sub_threshold_report,
+            now=FIXED_NOW + 13,
+        )
+    assert exc_sub_threshold.value.reason == REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED
+    assert registry.active_model_id is None
+
+    # 5. Grupo solúvel S_4 em PretrainingModelRegistry.promote() -> bloqueado fail-closed
+    solvable_promote_report = NegativeBenchmarkReport(
+        benchmark_id="s4-promote-bypass-v1",
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        task_family="permutation_composition",
+        permutation_group_order=4,
+        sequence_length=16,
+        measured_accuracy=0.94,
+        chance_baseline=0.041667,
+        claims_permutation_composition=True,
+        has_explicit_external_state=True,
+        unresolved_failure_modes=("external_tool_timeout_on_s4",),
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_solvable_promote:
+        registry.promote(
+            hybrid_manifest.model_id,
+            promotion_bundle=hybrid_bundle,
+            actor_id="arch-g2-promoter",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=hybrid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=solvable_promote_report,
+            now=FIXED_NOW + 14,
+        )
+    assert exc_solvable_promote.value.reason == REASON_INVALID_NEGATIVE_BENCHMARK_REPORT
+    assert registry.active_model_id is None

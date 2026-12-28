@@ -171,33 +171,37 @@ export function Shell({ children }: { children: React.ReactNode }) {
   if (publicAccess) return <>{children}</>;
   if (sessionState === 'loading')
     return (
-      <main className="loading" role="status">
-        <span className="spinner" aria-hidden="true" />
-        <strong>Abrindo seu ambiente</strong>
-        <p>Consultando sua sessão e preparando os documentos.</p>
+      <main className="loading">
+        <div role="status" aria-live="polite" aria-atomic="true">
+          <span className="spinner" aria-hidden="true" />
+          <strong>Abrindo seu ambiente</strong>
+          <p>Consultando sua sessão e preparando os documentos.</p>
+        </div>
       </main>
     );
   if (sessionState === 'session_error')
     return (
-      <main className="loading" role="alert" aria-live="assertive" aria-atomic="true">
-        <ShieldCheck size={40} aria-hidden="true" />
-        <h1>Não foi possível verificar sua sessão</h1>
-        <p>{formatUiError(user.error, 'Não foi possível verificar sua sessão agora.')}</p>
-        <button
-          type="button"
-          className="button"
-          disabled={user.isFetching}
-          aria-busy={user.isFetching || undefined}
-          onClick={() => void user.refetch()}
-        >
-          {user.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
-        </button>
+      <main className="loading">
+        <div role="alert" aria-live="assertive" aria-atomic="true">
+          <ShieldCheck size={40} aria-hidden="true" />
+          <h1>Não foi possível verificar sua sessão</h1>
+          <p>{formatUiError(user.error, 'Não foi possível verificar sua sessão agora.')}</p>
+          <button
+            type="button"
+            className="button"
+            disabled={user.isFetching}
+            aria-busy={user.isFetching || undefined}
+            onClick={() => void user.refetch()}
+          >
+            {user.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
+          </button>
+        </div>
       </main>
     );
   if (sessionState === 'unauthenticated' || !user.data)
     return (
       <main className="loading">
-        <ShieldCheck size={40} />
+        <ShieldCheck size={40} aria-hidden="true" />
         <h1>Seu ambiente verificável</h1>
         <p>Entre para acessar documentos e evidências.</p>
         <Link
@@ -329,8 +333,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           </button>
         ) : null}
         <span className="banner-secondary">
-          Rekor {dashboard.data?.rekorConfigured ? 'configurado' : 'não configurado'} · Sem
-          atestação de tenant
+          {bannerState.rekorText} · Sem atestação de tenant
         </span>
       </div>
       <div className="workspace">

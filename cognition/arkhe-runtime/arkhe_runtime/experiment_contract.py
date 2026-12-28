@@ -3022,11 +3022,17 @@ def measure_bpe_tokenizer_fertility(
         if not stripped:
             continue
         try:
-            record = json.loads(stripped)
-        except json.JSONDecodeError as exc:
+            record = strict_json_loads(stripped)
+        except ExperimentContractError as exc:
+            if exc.reason == "invalid_json_syntax":
+                raise ExperimentContractError(
+                    f"Linha {line_no} do corpus congelado não é JSON válido.",
+                    reason="invalid_fertility_corpus",
+                    invariant="F0-I03",
+                ) from exc
             raise ExperimentContractError(
-                f"Linha {line_no} do corpus congelado não é JSON válido.",
-                reason="invalid_fertility_corpus",
+                f"Linha {line_no} do corpus congelado viola disciplina JSON estrita F0.1: {exc}",
+                reason=exc.reason,
                 invariant="F0-I03",
             ) from exc
         if not isinstance(record, Mapping):

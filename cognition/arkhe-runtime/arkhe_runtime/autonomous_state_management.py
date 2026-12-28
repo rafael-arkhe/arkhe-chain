@@ -20,6 +20,7 @@ from __future__ import annotations
 import hmac
 import inspect
 import math
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -978,7 +979,7 @@ class WormGraphAsmStateManager:
 
         receipts: list[AsmTransitionReceipt] = []
         visited: set[str] = {clean_source}
-        queue: list[tuple[str, int]] = []
+        queue: deque[tuple[str, int]] = deque()
         for parent_receipt in source_entry.causal_parents:
             parent_state_id = self._receipt_to_state.get(parent_receipt)
             if parent_state_id and parent_state_id not in visited:
@@ -986,7 +987,7 @@ class WormGraphAsmStateManager:
                 visited.add(parent_state_id)
 
         while queue:
-            target_id, depth = queue.pop(0)
+            target_id, depth = queue.popleft()
             target_entry = self._states[target_id]
             boost = round(delta * (self.retropropagation_decay**depth), 6)
             if boost <= 0.0:
@@ -2293,10 +2294,14 @@ class AutonomousStateController(Protocol):
         *,
         instance_id: str,
         self_reference: SelfReferenceEnvelope | None = None,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
         metadata: Mapping[str, Any] | None = None,
         max_state_depth: int | None = None,
         max_self_reference_depth: int | None = None,
-    ) -> WorkingMemorySnapshot: ...
+    ) -> WorkingMemorySnapshot:
+        """Exporta snapshot fail-closed; exige `self_reference` explícito ou `phi_c` e `declared_effect` (levanta `SelfReferenceContinuityError` se ausentes)."""
+        ...
 
     def restore_snapshot(
         self,
@@ -2568,11 +2573,17 @@ class AutonomousStateManager:
         *,
         instance_id: str,
         self_reference: SelfReferenceEnvelope | None = None,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
         metadata: Mapping[str, Any] | None = None,
         max_state_depth: int | None = None,
         max_self_reference_depth: int | None = None,
     ) -> WorkingMemorySnapshot:
-        """Exporta snapshot fail-closed validado contra ciclos, `MAX_STATE_DEPTH` e `SelfReferenceEnvelope`."""
+        """Exporta snapshot fail-closed validado contra ciclos, `MAX_STATE_DEPTH` e `SelfReferenceEnvelope`.
+
+        Exige `self_reference` explícito ou ambos `phi_c` e `declared_effect` explícitos para
+        emissão fresca de recibo constitucional em cada exportação.
+        """
         from arkhe_runtime.episodic_memory import (
             WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION,
             SelfReferenceContinuityError,
@@ -2580,6 +2591,7 @@ class AutonomousStateManager:
             _load_self_reference_primitives,
             deserialize_self_reference_envelope,
             serialize_self_reference_envelope,
+            validate_monotonic_self_reference_transition,
             validate_state_recursion_guard,
         )
 
@@ -2661,45 +2673,73 @@ class AutonomousStateManager:
                 max_depth=eff_ref_depth,
                 max_state_depth=eff_state_depth,
             )
-        elif self._last_self_reference is not None:
-            prev_env = self._last_self_reference
+        else:
+            if phi_c is None:
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_MISSING_PHI_C:explicit_phi_c_required"
+                )
+            if isinstance(phi_c, bool) or not isinstance(phi_c, (int, float)):
+                raise SelfReferenceContinuityError(
+                    f"FAIL_CLOSED:SELF_REFERENCE_INVALID_PHI_C:{phi_c!r}"
+                )
+            resolved_phi_c = float(phi_c)
+            if not math.isfinite(resolved_phi_c):
+                raise SelfReferenceContinuityError(
+                    f"FAIL_CLOSED:SELF_REFERENCE_INVALID_PHI_C:{phi_c!r}"
+                )
+            if (
+                declared_effect is None
+                or not isinstance(declared_effect, str)
+                or not declared_effect.strip()
+            ):
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_MISSING_DECLARED_EFFECT:"
+                    "explicit_declared_effect_required"
+                )
+            clean_effect = declared_effect.strip()
+
+            from arkhe_runtime.operational_governance import issue_constitutional_receipt
+
+            receipt = issue_constitutional_receipt(
+                phi_c=resolved_phi_c,
+                declared_effect=clean_effect,
+                target_scope=f"asm:{clean_instance}",
+            )
+            if not receipt.is_valid_pass:
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_CONSTITUTIONAL_RECEIPT_REJECTED:"
+                    f"phi_c_verdict={receipt.phi_c_verdict.value}:"
+                    f"non_predatory_verdict={receipt.non_predatory_verdict.value}"
+                )
+
+            if self._last_self_reference is not None:
+                prev_env = self._last_self_reference
+                recursion_depth = prev_env.recursion_depth + 1
+                lineage_hashes = (*prev_env.lineage_hashes, lineage_entry)
+            else:
+                recursion_depth = 0
+                lineage_hashes = (lineage_entry,)
+
             candidate_env = envelope_cls(
-                recursion_depth=prev_env.recursion_depth + 1,
-                lineage_hashes=(*prev_env.lineage_hashes, lineage_entry),
-                phi_c=prev_env.phi_c,
-                declared_effect=prev_env.declared_effect,
-                constitutional_receipt_digest=prev_env.constitutional_receipt_digest,
-                constitution_sha256=prev_env.constitution_sha256,
-                target_scope=prev_env.target_scope,
+                recursion_depth=recursion_depth,
+                lineage_hashes=lineage_hashes,
+                phi_c=resolved_phi_c,
+                declared_effect=clean_effect,
+                constitutional_receipt_digest=receipt.receipt_digest,
+                constitution_sha256=receipt.constitution_sha256,
+                target_scope=receipt.target_scope,
             )
             validated_env = deserialize_self_reference_envelope(
                 candidate_env,
                 max_depth=eff_ref_depth,
                 max_state_depth=eff_state_depth,
             )
-        else:
-            from arkhe_runtime.operational_governance import issue_constitutional_receipt
 
-            receipt = issue_constitutional_receipt(
-                phi_c=0.85,
-                declared_effect="prepare_evidence_bundle",
-                target_scope=f"asm:{clean_instance}",
-            )
-            root_env = envelope_cls(
-                recursion_depth=0,
-                lineage_hashes=(lineage_entry,),
-                phi_c=0.85,
-                declared_effect="prepare_evidence_bundle",
-                constitutional_receipt_digest=receipt.receipt_digest,
-                constitution_sha256=receipt.constitution_sha256,
-                target_scope=receipt.target_scope,
-            )
-            validated_env = deserialize_self_reference_envelope(
-                root_env,
-                max_depth=eff_ref_depth,
-                max_state_depth=eff_state_depth,
-            )
-
+        validate_monotonic_self_reference_transition(
+            self._last_self_reference,
+            validated_env,
+            context="asm_export_snapshot",
+        )
         serialized_env = serialize_self_reference_envelope(
             validated_env,
             max_depth=eff_ref_depth,
@@ -2751,6 +2791,7 @@ class AutonomousStateManager:
             WorkingMemorySnapshot,
             _load_self_reference_primitives,
             deserialize_self_reference_envelope,
+            extract_lineage_instance_ids,
             serialize_self_reference_envelope,
             validate_state_recursion_guard,
         )
@@ -2895,6 +2936,13 @@ class AutonomousStateManager:
                         "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_PREFIX_MISMATCH"
                     )
 
+            lineage_instances = extract_lineage_instance_ids(validated_env.lineage_hashes)
+            if clean_target in lineage_instances:
+                raise SelfReferenceContinuityError(
+                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
+                    f"instance_already_in_lineage:{clean_target}"
+                )
+
             if self._last_self_reference is not None:
                 prior_lineage = set(self._last_self_reference.lineage_hashes)
                 if (
@@ -2904,13 +2952,6 @@ class AutonomousStateManager:
                     raise SelfReferenceContinuityError(
                         "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
                         f"target={clean_target}:reentered_lineage={validated_env.lineage_hashes[-1]}"
-                    )
-                if any(
-                    entry.startswith(f"{clean_target}:") for entry in validated_env.lineage_hashes
-                ):
-                    raise SelfReferenceContinuityError(
-                        "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
-                        f"instance_already_in_lineage:{clean_target}"
                     )
 
             serialized_env = serialize_self_reference_envelope(

@@ -244,6 +244,32 @@ fn compute_nearest_rank_percentile_ms(sorted_samples: &[u64], percentile: usize)
     sorted_samples[idx]
 }
 
+/// Estado unificado e indivisível da cadeia de auditoria correlacionada (`logical_clock` + `last_audit_hash`).
+#[derive(Debug, Clone, Copy, Default)]
+struct AuditChainState {
+    logical_clock: u64,
+    last_audit_hash: [u8; 32],
+}
+
+impl AuditChainState {
+    /// Calcula o próximo candidato `(logical_clock, prev_hash)` sem mutar o estado.
+    /// Falha fechado em overflow (`u64::MAX`) para impedir wrap-around silencioso.
+    fn next_candidate(&self) -> Result<(u64, [u8; 32]), FederationError> {
+        let next_clock = self.logical_clock.checked_add(1).ok_or_else(|| {
+            FederationError::AuditSinkFailed(
+                "FAIL_CLOSED: correlated audit logical_clock overflow (u64::MAX)".into(),
+            )
+        })?;
+        Ok((next_clock, self.last_audit_hash))
+    }
+
+    /// Confirma o avanço atômico de `(logical_clock, last_audit_hash)` somente após persistência bem-sucedida.
+    fn commit(&mut self, clock: u64, digest: [u8; 32]) {
+        self.logical_clock = clock;
+        self.last_audit_hash = digest;
+    }
+}
+
 /// Coordinator executing the 5-layer multi-hub `k-of-n` mTLS gRPC pipeline in fail-closed mode.
 pub struct FederationCoordinator {
     config: FederationConfig,
@@ -256,8 +282,9 @@ pub struct FederationCoordinator {
     max_cross_instance_calibration_divergence_e6: u64,
     effect_profile: EffectProfile,
     quarantine_ledger: Arc<dyn QuarantineLedgerStore>,
-    logical_clock: AtomicU64,
-    last_audit_hash: Mutex<[u8; 32]>,
+    quarantine_controller: Arc<crate::fleet_quarantine::QuarantineController>,
+    audit_chain: tokio::sync::Mutex<AuditChainState>,
+    effect_clock_gate: tokio::sync::Mutex<u64>,
     client_registry: Arc<dyn HubClientRegistry>,
     health_tracker: Arc<dyn HubHealthTracker>,
     hedge_delay: Duration,
@@ -391,6 +418,13 @@ impl FederationCoordinator {
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_COGNITION_HEDGE_DELAY);
 
+        let quarantine_controller = Arc::new(crate::fleet_quarantine::QuarantineController::new(
+            Arc::clone(&quarantine_ledger),
+            config.runtime_signing_key.clone(),
+            config.instance_id.clone(),
+            config.region_id.clone(),
+        ));
+
         Ok(Self {
             config,
             round_counter: AtomicU64::new(1),
@@ -405,8 +439,9 @@ impl FederationCoordinator {
                 DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6,
             effect_profile: EffectProfile::default(),
             quarantine_ledger,
-            logical_clock: AtomicU64::new(0),
-            last_audit_hash: Mutex::new([0u8; 32]),
+            quarantine_controller,
+            audit_chain: tokio::sync::Mutex::new(AuditChainState::default()),
+            effect_clock_gate: tokio::sync::Mutex::new(0),
             client_registry,
             health_tracker,
             hedge_delay,
@@ -625,7 +660,24 @@ impl FederationCoordinator {
         let Some(ref reporter) = self.fleet_ood_reporter else {
             return Ok(None);
         };
-        let policy_id = self.fleet_ood_policy_id.unwrap_or([0u8; 32]);
+        let policy_id = match self.fleet_ood_policy_id {
+            Some(id) if id != [0u8; 32] => id,
+            _ => {
+                let fed_err = FederationError::FleetOodReportFailed {
+                    reason: "FAIL_CLOSED: fleet_ood_policy_id ausente ou nulo ([0u8; 32])".into(),
+                };
+                let _ = self
+                    .emit_correlated_audit(
+                        correlation_id,
+                        "fleet_ood_demotion_report",
+                        ood_evidence_digest,
+                        fed_err.error_code(),
+                        &fed_err.to_string(),
+                    )
+                    .await;
+                return Err(fed_err);
+            }
+        };
         let instance_id = keccak256_bytes(self.config.instance_id.as_bytes());
         match reporter
             .report_fleet_ood_shift(policy_id, instance_id, ood_evidence_digest, epoch)
@@ -689,43 +741,30 @@ impl FederationCoordinator {
         })
     }
 
-    /// Dispara revogação em cascata fail-closed no `SeamS7AuthorityVerifier.sol` para todos os
-    /// tokens L8/S7 ativos quando uma ordem de quarentena L10 ou revogação L9 é aplicada.
-    pub async fn cascade_revoke_seam_s7_authorities(
+    /// Motor paralelo canônico de revogação Seam S7 com teto de SLA fail-closed, ordenação
+    /// determinística (`O(M log M)`), registro de histograma e auditoria correlacionada.
+    async fn execute_parallel_seam_s7_revocations(
         &self,
+        tokens: &[PublishedSeamS7Authority],
         correlation_id: &str,
         trigger_digest: [u8; 32],
+        audit_stage: &str,
         trigger_reason: &str,
     ) -> Result<Vec<String>, FederationError> {
-        let active_tokens = match self.active_seam_s7_authorities() {
-            Ok(tokens) => tokens,
-            Err(err) => {
-                let _ = self
-                    .emit_correlated_audit(
-                        correlation_id,
-                        "seam_s7_cascade_revocation",
-                        trigger_digest,
-                        err.error_code(),
-                        &err.to_string(),
-                    )
-                    .await;
-                return Err(err);
-            }
-        };
-        if active_tokens.is_empty() {
+        if tokens.is_empty() {
             return Ok(Vec::new());
         }
         let Some(ref publisher) = self.seam_s7_publisher else {
             if self.require_seam_s7_publisher {
                 let err = FederationError::SeamS7RevocationFailed {
                     reason: format!(
-                        "strict Seam S7 mode active without publisher during cascade revocation ({trigger_reason})"
+                        "strict Seam S7 mode active without publisher during {audit_stage} ({trigger_reason})"
                     ),
                 };
                 let _ = self
                     .emit_correlated_audit(
                         correlation_id,
-                        "seam_s7_cascade_revocation",
+                        audit_stage,
                         trigger_digest,
                         err.error_code(),
                         &err.to_string(),
@@ -739,7 +778,7 @@ impl FederationCoordinator {
         let started_at = Instant::now();
         let sla_ms = self.config.cascade_revocation_sla_ms;
         let sla_budget = Duration::from_millis(sla_ms);
-        let total_tokens = active_tokens.len();
+        let total_tokens = tokens.len();
 
         if sla_ms == 0 {
             let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -761,7 +800,7 @@ impl FederationCoordinator {
             let _ = self
                 .emit_correlated_audit(
                     correlation_id,
-                    "seam_s7_cascade_revocation",
+                    audit_stage,
                     trigger_digest,
                     err.error_code(),
                     &detail,
@@ -771,7 +810,7 @@ impl FederationCoordinator {
         }
 
         let mut join_set = tokio::task::JoinSet::new();
-        for (idx, token) in active_tokens.iter().cloned().enumerate() {
+        for (idx, token) in tokens.iter().cloned().enumerate() {
             let publisher = Arc::clone(publisher);
             join_set.spawn(async move {
                 let outcome = tokio::time::timeout(
@@ -881,7 +920,7 @@ impl FederationCoordinator {
             let _ = self
                 .emit_correlated_audit(
                     correlation_id,
-                    "seam_s7_cascade_revocation",
+                    audit_stage,
                     trigger_digest,
                     err.error_code(),
                     &detail,
@@ -905,7 +944,7 @@ impl FederationCoordinator {
             let _ = self
                 .emit_correlated_audit(
                     correlation_id,
-                    "seam_s7_cascade_revocation",
+                    audit_stage,
                     trigger_digest,
                     err.error_code(),
                     &detail,
@@ -920,15 +959,42 @@ impl FederationCoordinator {
             revoked_txs.join(",")
         );
         let _ = self
-            .emit_correlated_audit(
-                correlation_id,
-                "seam_s7_cascade_revocation",
-                trigger_digest,
-                "",
-                &detail,
-            )
+            .emit_correlated_audit(correlation_id, audit_stage, trigger_digest, "", &detail)
             .await;
         Ok(revoked_txs)
+    }
+
+    /// Dispara revogação em cascata fail-closed no `SeamS7AuthorityVerifier.sol` para todos os
+    /// tokens L8/S7 ativos quando uma ordem de quarentena L10 ou revogação L9 é aplicada.
+    pub async fn cascade_revoke_seam_s7_authorities(
+        &self,
+        correlation_id: &str,
+        trigger_digest: [u8; 32],
+        trigger_reason: &str,
+    ) -> Result<Vec<String>, FederationError> {
+        let active_tokens = match self.active_seam_s7_authorities() {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                let _ = self
+                    .emit_correlated_audit(
+                        correlation_id,
+                        "seam_s7_cascade_revocation",
+                        trigger_digest,
+                        err.error_code(),
+                        &err.to_string(),
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
+        self.execute_parallel_seam_s7_revocations(
+            &active_tokens,
+            correlation_id,
+            trigger_digest,
+            "seam_s7_cascade_revocation",
+            trigger_reason,
+        )
+        .await
     }
 
     /// Revoga em cascata os tokens L8/S7 vinculados a uma proposta L9 (ou todos os tokens ativos
@@ -963,98 +1029,25 @@ impl FederationCoordinator {
             .into_iter()
             .filter(|t| t.proposal_hash == proposal_hash)
             .collect();
-        if matching.is_empty() {
-            return Ok(Vec::new());
-        }
-        let Some(ref publisher) = self.seam_s7_publisher else {
-            if self.require_seam_s7_publisher {
-                let err = FederationError::SeamS7RevocationFailed {
-                    reason: format!(
-                        "strict Seam S7 mode active without publisher for L9 revocation ({reason})"
-                    ),
-                };
-                let _ = self
-                    .emit_correlated_audit(
-                        &correlation_id,
-                        "seam_s7_l9_revocation",
-                        proposal_hash,
-                        err.error_code(),
-                        &err.to_string(),
-                    )
-                    .await;
-                return Err(err);
-            }
-            return Ok(Vec::new());
-        };
-
-        let mut revoked_txs = Vec::new();
-        let mut errors = Vec::new();
-        for token in &matching {
-            match publisher
-                .revoke_authority_token(
-                    token.proposal_hash,
-                    token.model_id,
-                    token.message_hash,
-                    token.signer_key,
-                )
-                .await
-            {
-                Ok(tx_hash) => {
-                    let revoked_at_unix = current_unix_secs();
-                    if let Err(wal_err) = self.seam_s7_authority_store.record_revoked(
-                        &token.token_id,
-                        revoked_at_unix,
-                        &tx_hash,
-                    ) {
-                        errors.push(format!(
-                            "token={} (WAL revoke persist failed): {wal_err}",
-                            token.token_id
-                        ));
-                    } else {
-                        revoked_txs.push(tx_hash);
-                    }
-                }
-                Err(pub_err) => errors.push(format!("token={}: {pub_err}", token.token_id)),
-            }
-        }
-        if !errors.is_empty() {
-            let err = FederationError::SeamS7RevocationFailed {
-                reason: format!(
-                    "L9 revocation failed for proposal={} ({reason}): {}",
-                    hex::encode(proposal_hash),
-                    errors.join("; ")
-                ),
-            };
-            let _ = self
-                .emit_correlated_audit(
-                    &correlation_id,
-                    "seam_s7_l9_revocation",
-                    proposal_hash,
-                    err.error_code(),
-                    &err.to_string(),
-                )
-                .await;
-            return Err(err);
-        }
-        let _ = self
-            .emit_correlated_audit(
-                &correlation_id,
-                "seam_s7_l9_revocation",
-                proposal_hash,
-                "",
-                &format!(
-                    "revoked_count={};reason={reason};txs={}",
-                    revoked_txs.len(),
-                    revoked_txs.join(",")
-                ),
-            )
-            .await;
-        Ok(revoked_txs)
+        self.execute_parallel_seam_s7_revocations(
+            &matching,
+            &correlation_id,
+            proposal_hash,
+            "seam_s7_l9_revocation",
+            reason,
+        )
+        .await
     }
 
     /// Injeta um [`QuarantineLedgerStore`] durável explícito para o ciclo de vida da quarentena L10.
     #[must_use]
     pub fn with_quarantine_ledger(mut self, ledger: Arc<dyn QuarantineLedgerStore>) -> Self {
+        self.quarantine_controller = Arc::new(crate::fleet_quarantine::QuarantineController::new(
+            Arc::clone(&ledger),
+            self.config.runtime_signing_key.clone(),
+            self.config.instance_id.clone(),
+            self.config.region_id.clone(),
+        ));
         self.quarantine_ledger = ledger;
         self
     }
@@ -1285,16 +1278,12 @@ impl FederationCoordinator {
         quarantine_order_from_snapshot(&entry.order).ok()
     }
 
-    /// Constrói um [`crate::fleet_quarantine::QuarantineController`] acoplado ao
-    /// [`QuarantineLedgerStore`] durável (`EffectLedgerState`) deste coordenador L10.
+    /// Retorna o [`crate::fleet_quarantine::QuarantineController`] compartilhado acoplado ao
+    /// [`QuarantineLedgerStore`] durável (`EffectLedgerState`) deste coordenador L10,
+    /// preservando isolamento de credenciais e snapshots forenses L3 entre chamadas.
     #[must_use]
-    pub fn quarantine_controller(&self) -> crate::fleet_quarantine::QuarantineController {
-        crate::fleet_quarantine::QuarantineController::new(
-            Arc::clone(&self.quarantine_ledger),
-            self.config.runtime_signing_key.clone(),
-            self.config.instance_id.clone(),
-            self.config.region_id.clone(),
-        )
+    pub fn quarantine_controller(&self) -> Arc<crate::fleet_quarantine::QuarantineController> {
+        Arc::clone(&self.quarantine_controller)
     }
 
     /// Gancho consumidor de revogação proveniente do Seam S7 (`authorityRevoked` /
@@ -1310,8 +1299,11 @@ impl FederationCoordinator {
         crate::fleet_quarantine::FleetQuarantineError,
     > {
         use crate::fleet_quarantine::IFleetQuarantine;
-        let controller = self.quarantine_controller();
-        controller.consume_seam_s7_revocation(signal, credentials, forensic_state_digest_hex)
+        self.quarantine_controller.consume_seam_s7_revocation(
+            signal,
+            credentials,
+            forensic_state_digest_hex,
+        )
     }
 
     /// Propaga uma [`NetworkQuarantineOrder`] assinada para um hub par reutilizando o pool mTLS
@@ -1611,6 +1603,7 @@ impl FederationCoordinator {
                         QuarantineLedgerOp::Prepare {
                             order: snapshot,
                             required_peer_hub_ids: Vec::new(),
+                            target_instance_id: None,
                             now_unix,
                         },
                         QuarantineLedgerOp::Transition {
@@ -1787,12 +1780,11 @@ impl FederationCoordinator {
                 .with_fleet_ood_reporter(reporter)
                 .with_fleet_ood_policy_id(fleet_ood.policy_id);
         }
-        coordinator
-            .logical_clock
-            .store(last_clock, Ordering::Release);
-        if let Ok(mut guard) = coordinator.last_audit_hash.lock() {
-            *guard = last_hash;
-        }
+        coordinator.audit_chain = tokio::sync::Mutex::new(AuditChainState {
+            logical_clock: last_clock,
+            last_audit_hash: last_hash,
+        });
+        coordinator.effect_clock_gate = tokio::sync::Mutex::new(last_clock);
         Ok(Arc::new(coordinator))
     }
 
@@ -1860,10 +1852,6 @@ impl FederationCoordinator {
         Ok(Some((local_addr, handle)))
     }
 
-    fn next_logical_clock(&self) -> u64 {
-        self.logical_clock.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
     async fn emit_correlated_audit(
         &self,
         correlation_id: &str,
@@ -1872,16 +1860,14 @@ impl FederationCoordinator {
         error_code: &str,
         detail: &str,
     ) -> Result<(u64, CorrelatedAuditRecord), FederationError> {
-        let clock = self.next_logical_clock();
         let payload_digest = Digest32::blake3(
             b"AKG:FEDERATION:AUDIT-PAYLOAD:v1\0",
             format!("{stage}:{error_code}:{detail}").as_bytes(),
         )
         .0;
-        let prev_hash = *self
-            .last_audit_hash
-            .lock()
-            .map_err(|_| FederationError::AuditSinkFailed("audit hash lock poisoned".into()))?;
+
+        let mut chain = self.audit_chain.lock().await;
+        let (clock, prev_hash) = chain.next_candidate()?;
 
         let mut record = CorrelatedAuditRecord {
             protocol_version: PROTOCOL_VERSION.into(),
@@ -1905,9 +1891,7 @@ impl FederationCoordinator {
             .append_record(record.clone())
             .await
             .map_err(FederationError::AuditSinkFailed)?;
-        if let Ok(mut guard) = self.last_audit_hash.lock() {
-            *guard = digest;
-        }
+        chain.commit(clock, digest);
         Ok((clock, record))
     }
 
@@ -2627,6 +2611,7 @@ impl FederationCoordinator {
                     QuarantineLedgerOp::Prepare {
                         order: snapshot,
                         required_peer_hub_ids: Vec::new(),
+                        target_instance_id: None,
                         now_unix,
                     },
                     QuarantineLedgerOp::Transition {
@@ -2928,6 +2913,50 @@ impl FederationCoordinator {
             }
         };
 
+        let op_class =
+            arkhe_core::enforcement::OperationClass::from_intent_type(&core_intent.intent_type);
+        let enforcer = gate.constitutional_enforcer();
+        if enforcer
+            .required_invariants_for(op_class)
+            .contains(&arkhe_core::ArkheInvariant::InvArkhe17)
+        {
+            let constitutional_ctx = arkhe_core::enforcement::ConstitutionalContext {
+                operation_class: op_class,
+                intent: &core_intent,
+                worker_record: Some(&worker_record),
+                policy_id: policy.policy_id.as_str(),
+                policy_digest: policy.policy_digest,
+                evidence_admitted: true,
+                policy_allowed: true,
+                emergency_stop_active: false,
+                capability_granted: true,
+                now_epoch: Some(now_unix),
+                signals: arkhe_core::enforcement::ConstitutionalSignals {
+                    within_constitutional_envelope: true,
+                    ..arkhe_core::enforcement::ConstitutionalSignals::default()
+                },
+            };
+            if let Err(arkhe_core::enforcement::ConstitutionalVerdict::Denied { reason, .. }) =
+                enforcer.evaluate_invariants(
+                    [arkhe_core::ArkheInvariant::InvArkhe17],
+                    &constitutional_ctx,
+                )
+            {
+                let err = FederationError::ContainmentRejected(reason);
+                self.record_block(
+                    store,
+                    &correlation_id,
+                    intent_digest,
+                    policy.policy_digest,
+                    "containment",
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
+        }
+
         let authorization_ref = match gate.authorize_with_metrics(
             &core_intent,
             Some(&worker_record),
@@ -2952,23 +2981,50 @@ impl FederationCoordinator {
         };
 
         // Layer 4.5: Fail-closed EmergentEffectAggregator check BEFORE Layer 5 execution dispatch.
-        let effect_clock = self.next_logical_clock();
-        let effect_vector = EffectVector {
-            instance_id: self.config.instance_id.clone(),
-            region_id: self.config.region_id.clone(),
-            correlation_id: correlation_id.clone(),
-            logical_clock: effect_clock,
-            intent_digest: intent_digest.to_vec(),
-            risk_cost_e6: self.effect_profile.risk_cost_e6,
-            resource_delta_e6: self.effect_profile.resource_delta_e6,
-            blast_radius_bps: self.effect_profile.blast_radius_bps,
-            effect_domain: intent.intent_type.clone(),
+        let eval_result = {
+            let mut effect_clock_guard = self.effect_clock_gate.lock().await;
+            let effect_clock = match effect_clock_guard.checked_add(1) {
+                Some(clock) => clock,
+                None => {
+                    drop(effect_clock_guard);
+                    let err = FederationError::EmergentInvariantViolated {
+                        reason: "FAIL_CLOSED: emergent effect logical_clock overflow (u64::MAX)"
+                            .into(),
+                    };
+                    self.record_block(
+                        store,
+                        &correlation_id,
+                        intent_digest,
+                        policy.policy_digest,
+                        "emergent_aggregation",
+                        err.error_code(),
+                        &err.to_string(),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+            let effect_vector = EffectVector {
+                instance_id: self.config.instance_id.clone(),
+                region_id: self.config.region_id.clone(),
+                correlation_id: correlation_id.clone(),
+                logical_clock: effect_clock,
+                intent_digest: intent_digest.to_vec(),
+                risk_cost_e6: self.effect_profile.risk_cost_e6,
+                resource_delta_e6: self.effect_profile.resource_delta_e6,
+                blast_radius_bps: self.effect_profile.blast_radius_bps,
+                effect_domain: intent.intent_type.clone(),
+            };
+            let res = self
+                .emergent_aggregator
+                .evaluate_and_reserve(effect_vector)
+                .await;
+            if matches!(&res, Ok(ev) if ev.allowed) {
+                *effect_clock_guard = effect_clock;
+            }
+            res
         };
-        match self
-            .emergent_aggregator
-            .evaluate_and_reserve(effect_vector)
-            .await
-        {
+        match eval_result {
             Ok(ev) if ev.allowed => {}
             Ok(ev) => {
                 let err = FederationError::EmergentInvariantViolated { reason: ev.reason };
@@ -3801,16 +3857,39 @@ fn proto_to_core_intent(msg: &ProtoWorkIntent) -> Result<CoreWorkIntent, String>
     for r in &msg.context_refs {
         context_refs.push(to_digest32(r, "context_refs")?);
     }
-    Ok(CoreWorkIntent {
+    let declared_effect = msg
+        .declared_effect
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let context_cap = usize::from(msg.phi_c.is_some()) + usize::from(declared_effect.is_some());
+    let mut core_intent = CoreWorkIntent {
         requested_by: msg.requested_by.clone(),
         intent_type: parse_intent_type(&msg.intent_type)?,
         target: to_digest32(&msg.target_digest, "target_digest")?,
         parameters_digest: to_digest32(&msg.parameters_digest, "parameters_digest")?,
-        context: vec![],
+        context: Vec::with_capacity(context_cap),
         context_refs,
         request_identity: RequestIdentity(to_digest32(&msg.request_identity, "request_identity")?),
         claimed_created_at: msg.claimed_created_at,
-    })
+    };
+    match (msg.phi_c, declared_effect) {
+        (Some(phi_c), Some(effect)) => {
+            arkhe_kernel::attach_constitutional_signals(&mut core_intent, phi_c, effect);
+        }
+        (Some(phi_c), None) => {
+            core_intent
+                .context
+                .push(arkhe_kernel::phi_c_signal_entry(phi_c));
+        }
+        (None, Some(effect)) => {
+            core_intent
+                .context
+                .push(arkhe_kernel::constitution_effect_signal_entry(effect));
+        }
+        (None, None) => {}
+    }
+    Ok(core_intent)
 }
 
 fn clock_to_claim(clock: Option<&LogicalClock>) -> Option<LogicalClockClaim> {
@@ -3861,6 +3940,8 @@ fn build_verify_bundle(
             signer_public_key: intent.signer_public_key.clone(),
             signature: intent.signature.clone(),
             logical_clock: clock_to_claim(intent.logical_clock.as_ref()),
+            phi_c: intent.phi_c,
+            declared_effect: intent.declared_effect.clone(),
         },
         proposal: CognitiveProposalClaim {
             protocol_version: proposal.protocol_version.clone(),
@@ -4322,6 +4403,43 @@ mod tests {
                 })
             ),
             "CrossValidationAttestation com WorkloadIdentityBinding adulterado pós-assinatura deve falhar"
+        );
+    }
+
+    #[test]
+    fn audit_chain_state_advances_monotonically_and_rejects_u64_max_overflow() {
+        let mut state = AuditChainState::default();
+        let (c1, prev1) = state
+            .next_candidate()
+            .expect("estado inicial deve produzir clock 1");
+        assert_eq!(c1, 1);
+        assert_eq!(prev1, [0u8; 32]);
+
+        // Sem commit, o estado não avança (simula erro de I/O no sink).
+        let (c1_retry, prev1_retry) = state
+            .next_candidate()
+            .expect("sem commit o candidato deve permanecer idêntico");
+        assert_eq!((c1_retry, prev1_retry), (1, [0u8; 32]));
+
+        let digest1 = [0xAA; 32];
+        state.commit(c1, digest1);
+        let (c2, prev2) = state
+            .next_candidate()
+            .expect("após commit o próximo candidato deve encadear digest1");
+        assert_eq!(c2, 2);
+        assert_eq!(prev2, digest1);
+
+        // Overflow em u64::MAX deve falhar fechado.
+        let overflow_state = AuditChainState {
+            logical_clock: u64::MAX,
+            last_audit_hash: [0xFF; 32],
+        };
+        let err = overflow_state
+            .next_candidate()
+            .expect_err("u64::MAX deve falhar fechado em next_candidate");
+        assert!(
+            matches!(err, FederationError::AuditSinkFailed(ref msg) if msg.contains("overflow")),
+            "esperado FederationError::AuditSinkFailed com overflow, obtido: {err:?}"
         );
     }
 }

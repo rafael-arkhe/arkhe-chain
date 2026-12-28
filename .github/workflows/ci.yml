@@ -111,6 +111,7 @@ jobs:
       - run: python scripts/record_gate.py windows-packaging-tests -- python -m unittest discover -s packaging/windows/tests -p 'test_*.py' -v
       - run: python scripts/record_gate.py ci-ignored-tests -- python scripts/check_ci_ignored_tests.py
       - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
+      - run: python scripts/record_gate.py adr-epistemic -- python scripts/check_adr_epistemic.py
       - run: python scripts/record_gate.py telemetry-deps -- python scripts/check_telemetry_deps.py
       - run: python scripts/record_gate.py evm-artifacts -- python scripts/check_evm_artifacts.py
       - run: python scripts/record_gate.py feature-backlog -- python scripts/check_feature_backlog.py
@@ -817,7 +818,7 @@ jobs:
       contents: read
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
@@ -913,7 +914,7 @@ jobs:
       contents: read
     services:
       pgvector:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
         env:
           POSTGRES_DB: arkhe
           POSTGRES_USER: arkhe
@@ -926,7 +927,7 @@ jobs:
           --health-timeout 3s
           --health-retries 12
       kafka:
-        image: apache/kafka:3.9.1
+        image: apache/kafka:3.9.1@sha256:4ceccc577f03f51f6af8dbfda55194d0d892f4fa7913ffbded567ce3895622ed
         env:
           KAFKA_NODE_ID: 1
           KAFKA_PROCESS_ROLES: broker,controller
@@ -981,7 +982,7 @@ jobs:
           GRANT USAGE ON SCHEMA public TO arkhe_ask_app, arkhe_ask_relay, arkhe_ask_custody_worker, arkhe_ask_quarantine_worker;
           SQL
           for topic in "$KAFKA_TEST_TOPIC" "$KAFKA_TRACE_TEST_TOPIC" "$KAFKA_CRASH_TEST_TOPIC"; do
-            docker run --rm --network host apache/kafka:3.9.1 \
+            docker run --rm --network host apache/kafka:3.9.1@sha256:4ceccc577f03f51f6af8dbfda55194d0d892f4fa7913ffbded567ce3895622ed \
               /opt/kafka/bin/kafka-topics.sh \
               --bootstrap-server "$KAFKA_BROKERS" \
               --create --if-not-exists \
@@ -1028,7 +1029,7 @@ jobs:
           - arkhe-ritual
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:

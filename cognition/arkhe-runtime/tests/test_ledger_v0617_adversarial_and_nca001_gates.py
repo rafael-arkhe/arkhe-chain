@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import errno
 import inspect
 import json
 import math
@@ -31,10 +32,14 @@ from unittest import mock
 
 import pytest
 from arkhe_runtime.ledger_v0616 import (
+    ADVERSARIAL_ATTESTATION_DOMAIN_TAG,
     ANCHOR_DEPLOYMENT_SCOPE,
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     ANCHOR_SIGN_DOMAIN,
     APPROVAL_SIGN_DOMAIN,
+    CANONICAL_FAULT_BOUNDARY_IDS,
+    CANONICAL_H173_H184_IDS,
+    CLI_EVIDENCE_EXECUTION_REQUIRED,
     DEFAULT_MAX_JSON_BYTES,
     DEFAULT_MAX_JSON_DEPTH,
     EVENT_ALLOWED_KEYS_BY_KIND,
@@ -54,9 +59,14 @@ from arkhe_runtime.ledger_v0616 import (
     PRINCIPAL_ALREADY_REVOKED,
     PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR,
     PRINCIPAL_REVOKED_REUSE_FORBIDDEN,
+    REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT,
     RESTRICTED_PROMOTION_STATUSES,
+    ROTATION_FAULT_POINTS,
+    ROTATION_INTENT_KEYS,
+    ROTATION_INTENT_SCHEMA,
     SEGMENT_EVENT_LIMIT_EXCEEDED,
     TRUST_STORE_SEALED_ERROR,
+    WITNESS_DIRECTORY_NOT_DISJOINT,
     WITNESS_REQUIRED_FOR_NCA001_CONTROLLED,
     AdjudicationError,
     AnchorAuthorityService,
@@ -78,13 +88,16 @@ from arkhe_runtime.ledger_v0616 import (
     PlatformLockMatrixEvaluatorProtocol,
     PrincipalSigner,
     ProjectionV0616,
+    SignedAdversarialResultsAttestation,
     SignedPlatformAttestation,
     TrustStoreMutationError,
+    V0617ManifestFailureReason,
     V0617ManifestVerificationResult,
     activate_reserved_ledger,
     apply_event_semantic,
     approval_op_journal_path,
     approval_record_path,
+    assert_disjoint_directories,
     assert_safe_path_no_symlinks,
     canonical_bytes,
     canonical_json,
@@ -96,11 +109,16 @@ from arkhe_runtime.ledger_v0616 import (
     recovery_op_journal_path,
     register_new_ledger,
     reserve_new_ledger,
+    rotation_intent_journal_path,
     sha256_bytes,
+    sha256_file,
+    sign_adversarial_results_attestation,
     sign_and_finalize_event,
     sign_platform_attestation,
     strict_json_loads,
     tx_intent_journal_path,
+    validate_rotation_intent_v0617,
+    verify_adversarial_results_attestation,
     verify_platform_attestation,
     verify_signed_nca001_report,
     verify_v0617_sha256_manifest,
@@ -895,11 +913,16 @@ def run_h173_to_h184_battery(
         signers["operator"],
     )
     nfs_ok = True
-    for fs_name in ("nfs", "nfs4"):
+    for fs_name in ("nfs", "nfs4", "cifs", "smb", "smb2", "smb3", "smbfs"):
+        expected_err = (
+            "NFS_UNSUPPORTED_FAIL_CLOSED"
+            if fs_name.startswith("nfs")
+            else "NETWORK_FS_UNSUPPORTED_FAIL_CLOSED"
+        )
         with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value=fs_name):
             if not _expect_err(
-                lambda: cl_mod.assert_not_nfs_filesystem(work_dir),
-                substr="NFS_UNSUPPORTED_FAIL_CLOSED",
+                lambda: cl_mod.assert_local_durable_filesystem(work_dir),
+                substr=expected_err,
             ):
                 nfs_ok = False
     results["H-182"] = (
@@ -1140,6 +1163,47 @@ def test_write_append_fsync_rejects_symlink_and_preserves_victim_file(tmp_path: 
                 write_append_fsync(str(direct_symlink), b'{"injected":"toctou"}\n')
         assert victim.read_bytes() == victim_payload
 
+    # 5. Escape de allowed_root e tradução explícita de ELOOP via os.open + O_NOFOLLOW
+    allowed_root = tmp_path / "allowed_root"
+    allowed_root.mkdir()
+    with pytest.raises(IntegrityError, match="PATH_OUTSIDE_ALLOWED_ROOT"):
+        write_append_fsync(str(victim), b"forged\n", allowed_root=str(allowed_root))
+    assert victim.read_bytes() == victim_payload
+
+    real_target = allowed_root / "toctou.jsonl"
+    observed_flags: list[int] = []
+
+    def _fake_open_eloop(path: str, flags: int, mode: int = 0o777) -> int:
+        observed_flags.append(flags)
+        raise OSError(errno.ELOOP, "Too many levels of symbolic links", path)
+
+    with mock.patch.object(cl_mod.os, "open", side_effect=_fake_open_eloop):
+        with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+            write_append_fsync(str(real_target), b"forged\n", allowed_root=str(allowed_root))
+    assert len(observed_flags) == 1
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if o_nofollow:
+        assert observed_flags[0] & o_nofollow
+
+    # 6. Consumidor real LedgerV0616: substituir o arquivo do ledger por symlink bloqueia append e preserva vítima
+    signers, ts = _make_real_pki()
+    ws = tmp_path / "ledger_ws"
+    ws.mkdir()
+    anc_p = ws / "anchor.json"
+    anc = AnchorAuthorityService(
+        str(anc_p), ts, authority_signer=signers["anchor"], allowed_root=str(ws)
+    )
+    anc.initialize_empty_registry()
+    led_p = ws / "ledger.jsonl"
+    register_new_ledger(str(led_p), anc, ledger_id="led-symlink-guard")
+    led = LedgerV0616(str(led_p), anc)
+    led.transition("c1", "H-SYM", "CREATE", "INIT", signer=signers["orchestrator"])
+    os.unlink(led_p)
+    os.symlink(victim, led_p)
+    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+        led.transition("c2", "H-SYM2", "CREATE", "INIT", signer=signers["orchestrator"])
+    assert victim.read_bytes() == victim_payload
+
 
 def test_kernel_file_lock_rejects_smb_cifs_mount_fail_closed(tmp_path: Path) -> None:
     """Guardrail 1: KernelFileLock e assert_not_nfs_filesystem rejeitam SMB/CIFS e NFS em modo fail-closed."""
@@ -1149,9 +1213,13 @@ def test_kernel_file_lock_rejects_smb_cifs_mount_fail_closed(tmp_path: Path) -> 
         with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value=fs_name):
             with pytest.raises(IntegrityError, match=NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED):
                 cl_mod.assert_not_nfs_filesystem(str(tmp_path))
-            with pytest.raises(IntegrityError, match=NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED):
+            with pytest.raises(IntegrityError) as exc_info:
                 with KernelFileLock(str(lock_path), timeout_sec=0.05):
                     pass
+            msg = str(exc_info.value)
+            assert NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED in msg
+            assert "NETWORK_FS_UNSUPPORTED_FAIL_CLOSED" in msg
+            assert "NOT_ESTABLISHED" in msg
 
     for fs_name in ("nfs", "nfs4"):
         with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value=fs_name):
@@ -1160,7 +1228,14 @@ def test_kernel_file_lock_rejects_smb_cifs_mount_fail_closed(tmp_path: Path) -> 
                     pass
             msg = str(exc_info.value)
             assert NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED in msg
+            assert "NETWORK_FS_UNSUPPORTED_FAIL_CLOSED" in msg
             assert NFS_UNSUPPORTED_FAIL_CLOSED in msg
+            assert "NOT_ESTABLISHED" in msg
+
+    # Filesystem local durável (ext4/xfs) deve adquirir trava normalmente
+    with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value="ext4"):
+        with KernelFileLock(str(lock_path), timeout_sec=0.5) as lk:
+            assert lk.token is not None
 
 
 def test_windows_posix_matrix_rejects_unsigned_attestation_and_forbids_unittest_mock(
@@ -1383,7 +1458,7 @@ def test_windows_posix_matrix_rejects_unsigned_attestation_and_forbids_unittest_
     assert matrix_promoted["windows"] == "EXECUTED_PASS"
     assert matrix_promoted["nfs_negative"] == "PASS"
 
-    # (d) Utilitário CLI emite bundle v0.6.17 com G3=PARTIAL e promotion_status=VERIFIED_IN_SCOPE_ONLY
+    # (d) Utilitário CLI sem --adversarial-results mantém G1/G2/G4 bloqueados e witness em diretório disjunto
     cli_out = tmp_path / "cli_v0617_bundle"
     rc = emit_v0617_evidence_bundle_cli(["--output-dir", str(cli_out), "--cycle-id", "cli01"])
     assert rc == 0
@@ -1391,10 +1466,15 @@ def test_windows_posix_matrix_rejects_unsigned_attestation_and_forbids_unittest_
     manifest_file = cli_out / "MANIFEST.sha256"
     assert report_file.is_file()
     assert manifest_file.is_file()
+    assert not (cli_out / "nca001_monotonic_witness.json").exists()
+    assert (tmp_path / "cli_v0617_bundle_witness" / "nca001_monotonic_witness.json").is_file()
     cli_report = strict_json_loads(report_file.read_text(encoding="utf-8"))
     if os.name == "posix":
         assert cli_report["gates"]["G3"] == "PARTIAL"
-        assert cli_report["promotion_status"] == "VERIFIED_IN_SCOPE_ONLY"
+        assert cli_report["gates"]["G1"] in {"PARTIAL", "FAIL"}
+        assert cli_report["gates"]["G2"] in {"PARTIAL", "FAIL"}
+        assert cli_report["gates"]["G4"] in {"PARTIAL", "FAIL"}
+        assert cli_report["promotion_status"] == "BLOCKED_INCOMPLETE_GATES"
         assert cli_report["can_promote"] is False
     cli_manifest = verify_v0617_sha256_manifest(str(cli_out))
     assert "nca001-gate-report-v0.6.17.json" in cli_manifest
@@ -1523,94 +1603,199 @@ def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
                 )
 
 
+def test_sync_parent_dir_invokes_f_fullfsync_on_darwin(tmp_path: Path) -> None:
+    """Guardrail Mecânico 1 (G9/J): `sync_parent_dir` invoca `fcntl.F_FULLFSYNC` em macOS e `os.fsync` em Linux."""
+    target = tmp_path / "durable_file.jsonl"
+    fake_fullfsync_cmd = 51
+
+    # 1. Em macOS (darwin) com F_FULLFSYNC disponível: chama fcntl.fcntl(fd, F_FULLFSYNC) e não os.fsync
+    fcntl_calls: list[tuple[int, int]] = []
+    fsync_calls: list[int] = []
+    with (
+        mock.patch.object(cl_mod.sys, "platform", "darwin"),
+        mock.patch.object(cl_mod.fcntl, "F_FULLFSYNC", fake_fullfsync_cmd, create=True),
+        mock.patch.object(
+            cl_mod.fcntl,
+            "fcntl",
+            side_effect=lambda fd, cmd: fcntl_calls.append((fd, cmd)) or 0,
+        ),
+        mock.patch.object(cl_mod.os, "fsync", side_effect=lambda fd: fsync_calls.append(fd)),
+    ):
+        cl_mod.sync_parent_dir(str(target))
+
+    assert len(fcntl_calls) == 1
+    assert fcntl_calls[0][1] == fake_fullfsync_cmd
+    assert fsync_calls == []
+
+    # 2. Em Linux: mantém os.fsync(fd) e não invoca fcntl.fcntl
+    fcntl_calls_linux: list[tuple[int, int]] = []
+    fsync_calls_linux: list[int] = []
+    with (
+        mock.patch.object(cl_mod.sys, "platform", "linux"),
+        mock.patch.object(
+            cl_mod.fcntl,
+            "fcntl",
+            side_effect=lambda fd, cmd: fcntl_calls_linux.append((fd, cmd)) or 0,
+        ),
+        mock.patch.object(cl_mod.os, "fsync", side_effect=lambda fd: fsync_calls_linux.append(fd)),
+    ):
+        cl_mod.sync_parent_dir(str(target))
+
+    assert len(fsync_calls_linux) == 1
+    assert fcntl_calls_linux == []
+
+
 def test_verify_v0617_manifest_rejects_parent_traversal_and_symlinks(tmp_path: Path) -> None:
-    """Guardrail Mecânico 1: bloqueia `../`, caminhos absolutos, symlinks, duplicatas e
-    digests fora de `is_hex64`, registrando arquivos extras como `unmanifested_files`/`warnings`."""
+    """Guardrail 1 (G11): rejeita path traversal (`..`), caminhos absolutos e symlinks."""
     outside_file = tmp_path / "outside_secret.txt"
-    outside_file.write_text("segredo-fora-da-raiz\n", encoding="utf-8")
-    outside_hex = sha256_bytes(outside_file.read_bytes())
+    outside_file.write_text("fora da raiz de evidencias\n", encoding="utf-8")
+    outside_hex = sha256_file(str(outside_file))
 
-    evidence_dir = tmp_path / "evidence"
-    evidence_dir.mkdir()
-    ok_file = evidence_dir / "report.json"
-    ok_file.write_text('{"status":"ok"}\n', encoding="utf-8")
-    ok_hex = sha256_bytes(ok_file.read_bytes())
+    # 1. Travessia com segmento `..` escapando da raiz
+    ev_parent = tmp_path / "ev_parent"
+    ev_parent.mkdir()
+    (ev_parent / "MANIFEST.sha256").write_text(
+        f"{outside_hex}  ../outside_secret.txt\n", encoding="utf-8"
+    )
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.PATH_TRAVERSAL.value):
+        verify_v0617_sha256_manifest(str(ev_parent))
 
-    # 1. Manifesto válido retorna V0617ManifestVerificationResult sem arquivos não manifestados
-    write_v0617_sha256_manifest(str(evidence_dir))
-    clean_res = verify_v0617_sha256_manifest(str(evidence_dir))
-    assert isinstance(clean_res, V0617ManifestVerificationResult)
-    assert clean_res["report.json"] == ok_hex
-    assert clean_res.verified_files == {"report.json": ok_hex}
-    assert clean_res.unmanifested_files == ()
-    assert clean_res.warnings == ()
+    # 2. Segmento `..` interno mesmo permanecendo dentro da raiz
+    ev_inner_dotdot = tmp_path / "ev_inner_dotdot"
+    (ev_inner_dotdot / "sub").mkdir(parents=True)
+    inner_file = ev_inner_dotdot / "artifact.json"
+    inner_file.write_text('{"ok":true}\n', encoding="utf-8")
+    inner_hex = sha256_file(str(inner_file))
+    (ev_inner_dotdot / "MANIFEST.sha256").write_text(
+        f"{inner_hex}  sub/../artifact.json\n", encoding="utf-8"
+    )
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.PATH_TRAVERSAL.value):
+        verify_v0617_sha256_manifest(str(ev_inner_dotdot))
 
-    mf_path = evidence_dir / "MANIFEST.sha256"
+    # 3. Caminho absoluto no manifesto
+    ev_abs = tmp_path / "ev_abs"
+    ev_abs.mkdir()
+    (ev_abs / "MANIFEST.sha256").write_text(f"{outside_hex}  {outside_file}\n", encoding="utf-8")
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.PATH_TRAVERSAL.value):
+        verify_v0617_sha256_manifest(str(ev_abs))
 
-    # 2. Path traversal com `../` (escapando da raiz e também interno `sub/../`) deve falhar fechado
-    mf_path.write_text(f"{outside_hex}  ../outside_secret.txt\n", encoding="utf-8")
-    with pytest.raises(IntegrityError, match="V0617_MANIFEST_PARENT_TRAVERSAL"):
-        verify_v0617_sha256_manifest(str(evidence_dir))
+    # 4. Symlink de arquivo listado no manifesto
+    ev_sym_file = tmp_path / "ev_sym_file"
+    ev_sym_file.mkdir()
+    sym_file = ev_sym_file / "linked.txt"
+    os.symlink(outside_file, sym_file)
+    (ev_sym_file / "MANIFEST.sha256").write_text(f"{outside_hex}  linked.txt\n", encoding="utf-8")
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.SYMLINK_REJECTED.value):
+        verify_v0617_sha256_manifest(str(ev_sym_file))
 
-    mf_path.write_text(f"{ok_hex}  sub/../report.json\n", encoding="utf-8")
-    with pytest.raises(IntegrityError, match="V0617_MANIFEST_PARENT_TRAVERSAL"):
-        verify_v0617_sha256_manifest(str(evidence_dir))
+    # 5. Symlink de diretório intermediário listado no manifesto
+    ev_sym_dir = tmp_path / "ev_sym_dir"
+    ev_sym_dir.mkdir()
+    ext_dir = tmp_path / "ext_dir"
+    ext_dir.mkdir()
+    ext_payload = ext_dir / "payload.txt"
+    ext_payload.write_text("payload externo\n", encoding="utf-8")
+    os.symlink(ext_dir, ev_sym_dir / "symdir")
+    (ev_sym_dir / "MANIFEST.sha256").write_text(
+        f"{sha256_file(str(ext_payload))}  symdir/payload.txt\n", encoding="utf-8"
+    )
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.SYMLINK_REJECTED.value):
+        verify_v0617_sha256_manifest(str(ev_sym_dir))
 
-    # 3. Caminho absoluto no manifesto deve falhar fechado
-    mf_path.write_text(f"{outside_hex}  {outside_file}\n", encoding="utf-8")
-    with pytest.raises(IntegrityError, match="V0617_MANIFEST_ABSOLUTE_PATH_REJECTED"):
-        verify_v0617_sha256_manifest(str(evidence_dir))
+    # 6. Symlink não manifestado presente dentro de evidence_root
+    ev_unmanifested_sym = tmp_path / "ev_unmanifested_sym"
+    ev_unmanifested_sym.mkdir()
+    valid_art = ev_unmanifested_sym / "valid.json"
+    valid_art.write_text('{"valid":true}\n', encoding="utf-8")
+    write_v0617_sha256_manifest(str(ev_unmanifested_sym))
+    os.symlink(outside_file, ev_unmanifested_sym / "rogue_link.txt")
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.SYMLINK_REJECTED.value):
+        verify_v0617_sha256_manifest(str(ev_unmanifested_sym))
 
-    # 4. Symlink de arquivo e symlink em diretório ancestral devem falhar fechado
-    file_link = evidence_dir / "linked_report.json"
-    file_link.symlink_to(outside_file)
-    mf_path.write_text(f"{outside_hex}  linked_report.json\n", encoding="utf-8")
-    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
-        verify_v0617_sha256_manifest(str(evidence_dir))
-    file_link.unlink()
 
-    outside_dir = tmp_path / "outside_dir"
-    outside_dir.mkdir()
-    nested_outside = outside_dir / "nested.txt"
-    nested_outside.write_text("fora\n", encoding="utf-8")
-    nested_hex = sha256_bytes(nested_outside.read_bytes())
-    dir_link = evidence_dir / "symdir"
-    dir_link.symlink_to(outside_dir)
-    mf_path.write_text(f"{nested_hex}  symdir/nested.txt\n", encoding="utf-8")
-    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
-        verify_v0617_sha256_manifest(str(evidence_dir))
-    dir_link.unlink()
+def test_verify_v0617_manifest_rejects_unmanifested_extra_files(tmp_path: Path) -> None:
+    """Guardrail 1 (G11): impõe bijeção estrita contra arquivos extras, ausentes e adulterados."""
+    ev_dir = tmp_path / "ev_bijection"
+    nested = ev_dir / "nested"
+    nested.mkdir(parents=True)
+    art1 = ev_dir / "report.json"
+    art2 = nested / "evidence.jsonl"
+    art1.write_text('{"gate":"G11"}\n', encoding="utf-8")
+    art2.write_text('{"seq":1}\n', encoding="utf-8")
 
-    # 5. Entradas duplicadas (exatas e normalizadas `./`) devem falhar fechado
-    mf_path.write_text(
-        f"{ok_hex}  report.json\n{ok_hex}  report.json\n",
+    write_v0617_sha256_manifest(str(ev_dir))
+    verified = verify_v0617_sha256_manifest(str(ev_dir))
+    assert isinstance(verified, V0617ManifestVerificationResult)
+    assert set(verified.keys()) == {"report.json", "nested/evidence.jsonl"}
+    assert verified.unmanifested_files == ()
+    assert verified.warnings == ()
+    assert verified["report.json"] == sha256_file(str(art1))
+    assert verified.to_dict()["unmanifested_files"] == []
+
+    # Arquivo extra regular na raiz falha fechado
+    extra_root = ev_dir / "unmanifested_extra.json"
+    extra_root.write_text('{"rogue":true}\n', encoding="utf-8")
+    with pytest.raises(
+        IntegrityError, match=V0617ManifestFailureReason.UNMANIFESTED_EXTRA_FILE.value
+    ):
+        verify_v0617_sha256_manifest(str(ev_dir))
+    extra_root.unlink()
+
+    # Arquivo extra .lock também falha fechado (sem brecha de extensão excluída)
+    extra_lock = ev_dir / "rogue.lock"
+    extra_lock.write_text("extra lock\n", encoding="utf-8")
+    with pytest.raises(
+        IntegrityError, match=V0617ManifestFailureReason.UNMANIFESTED_EXTRA_FILE.value
+    ):
+        verify_v0617_sha256_manifest(str(ev_dir))
+    extra_lock.unlink()
+
+    # Arquivo ausente listado no manifesto falha fechado com MISSING_FILE
+    art2.unlink()
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.MISSING_FILE.value):
+        verify_v0617_sha256_manifest(str(ev_dir))
+
+    # Restaura art2 e adultera conteúdo de art1 -> falha fechado com DIGEST_MISMATCH
+    art2.write_text('{"seq":1}\n', encoding="utf-8")
+    art1.write_text('{"gate":"TAMPERED"}\n', encoding="utf-8")
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.DIGEST_MISMATCH.value):
+        verify_v0617_sha256_manifest(str(ev_dir))
+
+
+def test_verify_v0617_manifest_rejects_duplicate_entries_and_malformed_hex(tmp_path: Path) -> None:
+    """Guardrail 1 (G11): rejeita entradas duplicadas (exatas ou normalizadas) e digests malformados."""
+    ev_dir = tmp_path / "ev_dup_hex"
+    ev_dir.mkdir()
+    art = ev_dir / "artifact.json"
+    art.write_text('{"ok":true}\n', encoding="utf-8")
+    valid_hex = sha256_file(str(art))
+
+    # 1. Entrada duplicada exata
+    (ev_dir / "MANIFEST.sha256").write_text(
+        f"{valid_hex}  artifact.json\n{valid_hex}  artifact.json\n",
         encoding="utf-8",
     )
-    with pytest.raises(IntegrityError, match="V0617_MANIFEST_DUPLICATE_ENTRY"):
-        verify_v0617_sha256_manifest(str(evidence_dir))
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.DUPLICATE_ENTRY.value):
+        verify_v0617_sha256_manifest(str(ev_dir))
 
-    mf_path.write_text(
-        f"{ok_hex}  report.json\n{ok_hex}  ./report.json\n",
+    # 2. Entrada duplicada via caminho não normalizado (`./artifact.json`)
+    (ev_dir / "MANIFEST.sha256").write_text(
+        f"{valid_hex}  artifact.json\n{valid_hex}  ./artifact.json\n",
         encoding="utf-8",
     )
-    with pytest.raises(IntegrityError, match="V0617_MANIFEST_DUPLICATE_ENTRY"):
-        verify_v0617_sha256_manifest(str(evidence_dir))
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.DUPLICATE_ENTRY.value):
+        verify_v0617_sha256_manifest(str(ev_dir))
 
-    # 6. Digests inválidos fora de `is_hex64` (curto, maiúsculo, não-hex) devem falhar fechado
-    for bad_hex in ("abc123", ok_hex.upper(), "z" * 64):
-        mf_path.write_text(f"{bad_hex}  report.json\n", encoding="utf-8")
-        with pytest.raises(IntegrityError, match="V0617_MANIFEST_INVALID_HEX64"):
-            verify_v0617_sha256_manifest(str(evidence_dir))
-
-    # 7. Arquivo extra não manifestado gera aviso em `unmanifested_files`/`warnings` sem falha dura
-    mf_path.write_text(f"{ok_hex}  report.json\n", encoding="utf-8")
-    extra_file = evidence_dir / "legacy_extra.tmp"
-    extra_file.write_text("arquivo-legado-nao-manifestado\n", encoding="utf-8")
-    warn_res = verify_v0617_sha256_manifest(str(evidence_dir))
-    assert warn_res.verified_files == {"report.json": ok_hex}
-    assert warn_res.unmanifested_files == ("legacy_extra.tmp",)
-    assert warn_res.warnings == ("V0617_MANIFEST_UNMANIFESTED_FILE (legacy_extra.tmp)",)
-    assert warn_res.to_dict()["unmanifested_files"] == ["legacy_extra.tmp"]
+    # 3. Digests que não satisfazem is_hex64 (curto, maiúsculo e caractere não-hex)
+    for bad_hex in ("deadbeef", valid_hex.upper(), "z" * 64):
+        (ev_dir / "MANIFEST.sha256").write_text(
+            f"{bad_hex}  artifact.json\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(
+            IntegrityError, match=V0617ManifestFailureReason.INVALID_SHA256_FORMAT.value
+        ):
+            verify_v0617_sha256_manifest(str(ev_dir))
 
 
 def test_strict_json_loads_rejects_oversized_payload_fail_closed(tmp_path: Path) -> None:
@@ -2230,11 +2415,709 @@ def test_nca001_adapter_rejects_snapshot_rollback_against_monotonic_witness(
             gates={g: NCA001GateStatus.PASS for g in NCA001_GATE_IDS},
             h173_h184_results={c: True for c in H173_H184_CHECK_IDS},
             fault_injection_outcomes={"tx:AFTER_APPEND": FaultRecoveryStatus.CONSISTENT},
-            platform_matrix={"posix": "EXECUTED_PASS", "windows": "EXECUTED_PASS"},
+            platform_matrix={
+                "posix": "EXECUTED_PASS",
+                "windows": "EXECUTED_PASS",
+                "nfs_negative": "PASS",
+            },
             gate_details={g: "PASS" for g in NCA001_GATE_IDS},
             signer=signers["m4_gate"],
             output_dir=nca_ws,
         )
+
+
+def test_cli_rejects_unverified_promotion_and_enforces_disjoint_witness_and_zero_ast_asserts(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1: bloqueia promoção CLI sem H-173..H-184 reais, exige witness disjunto,
+    zero nós `ast.Assert` em `ledger_v0616/*.py` e ausência de constantes duplicadas em `contracts.py`."""
+    signers, ts = _make_real_pki()
+    commit_sha = "a" * 40
+    ts_path = tmp_path / "trust_store.json"
+    ts_path.write_text(canonical_json(ts.to_dict()), encoding="utf-8")
+
+    # Prepara atestação assinada de plataforma externa (Windows em POSIX ou POSIX em Windows)
+    other_os = "nt" if os.name == "posix" else "posix"
+    other_att = sign_platform_attestation(
+        os_name=other_os,
+        platform_info="Windows-11-10.0.22631-SP0" if other_os == "nt" else "Linux-6.8-x86_64",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256="b" * 64,
+        signer=signers["m4_gate"],
+    )
+    other_att_path = tmp_path / f"{other_os}_att.json"
+    other_att_path.write_text(canonical_json(other_att.to_dict()), encoding="utf-8")
+    att_flag = "--windows-attestation" if other_os == "nt" else "--posix-attestation"
+
+    # 1. Mesmo COM atestação externa válida (G3=PASS), omitir --adversarial-results NÃO pode promover
+    out_no_adv = tmp_path / "cli_no_adv"
+    wit_no_adv = tmp_path / "cli_no_adv_witness"
+    rc = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_no_adv),
+            "--witness-dir",
+            str(wit_no_adv),
+            "--cycle-id",
+            "cli_noadv",
+            "--commit-sha",
+            commit_sha,
+            "--trust-store",
+            str(ts_path),
+            att_flag,
+            str(other_att_path),
+        ]
+    )
+    assert rc == 0
+    rep_no_adv = strict_json_loads(
+        (out_no_adv / "nca001-gate-report-v0.6.17.json").read_text(encoding="utf-8")
+    )
+    assert rep_no_adv["gates"]["G3"] == "PASS"
+    assert rep_no_adv["gates"]["G1"] in {"PARTIAL", "FAIL"}
+    assert rep_no_adv["gates"]["G2"] in {"PARTIAL", "FAIL"}
+    assert rep_no_adv["gates"]["G4"] in {"PARTIAL", "FAIL"}
+    assert rep_no_adv["promotion_status"] == EpistemicPromotionStatus.BLOCKED_INCOMPLETE_GATES.value
+    assert rep_no_adv["can_promote"] is False
+    assert all(rep_no_adv["h173_h184_results"][c] is False for c in H173_H184_CHECK_IDS)
+    assert rep_no_adv["fault_injection_outcomes"] == {}
+    assert not (out_no_adv / "nca001_monotonic_witness.json").exists()
+    assert (wit_no_adv / "nca001_monotonic_witness.json").is_file()
+
+    # 2. --adversarial-results incompleto (falta H-184 ou apenas 2 fronteiras de falha) falha fechado
+    bad_missing_h = tmp_path / "bad_missing_h.json"
+    bad_missing_h.write_text(
+        json.dumps(
+            {
+                "h173_h184_results": {c: True for c in H173_H184_CHECK_IDS[:-1]},
+                "fault_injection_outcomes": {
+                    f"f:{i}": "CONSISTENT" for i in range(REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT)
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_bad_h = tmp_path / "cli_bad_h"
+    rc_bad_h = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_bad_h),
+            "--witness-dir",
+            str(tmp_path / "cli_bad_h_w"),
+            "--commit-sha",
+            commit_sha,
+            "--trust-store",
+            str(ts_path),
+            "--adversarial-results",
+            str(bad_missing_h),
+        ]
+    )
+    assert rc_bad_h != 0
+    assert not (out_bad_h / "nca001-gate-report-v0.6.17.json").exists()
+
+    bad_short_faults = tmp_path / "bad_short_faults.json"
+    bad_short_faults.write_text(
+        json.dumps(
+            {
+                "h173_h184_results": {c: True for c in H173_H184_CHECK_IDS},
+                "fault_injection_outcomes": {
+                    "tx:DURING_APPEND_PARTIAL_WRITE": "FAIL_CLOSED",
+                    "recovery:AFTER_ANCHOR_COMMITTED": "CONSISTENT",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_bad_f = tmp_path / "cli_bad_f"
+    rc_bad_f = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_bad_f),
+            "--witness-dir",
+            str(tmp_path / "cli_bad_f_w"),
+            "--commit-sha",
+            commit_sha,
+            "--trust-store",
+            str(ts_path),
+            "--adversarial-results",
+            str(bad_short_faults),
+        ]
+    )
+    assert rc_bad_f != 0
+    assert not (out_bad_f / "nca001-gate-report-v0.6.17.json").exists()
+
+    # 3. --adversarial-results assinado (12 checks + 16 fronteiras canônicas) + atestação válida promove honestamente
+    canonical_faults = {
+        boundary: (
+            FaultRecoveryStatus.FAIL_CLOSED
+            if boundary == "tx:DURING_APPEND_PARTIAL_WRITE"
+            else FaultRecoveryStatus.CONSISTENT
+        )
+        for boundary in sorted(CANONICAL_FAULT_BOUNDARY_IDS)
+    }
+    good_adv_att = sign_adversarial_results_attestation(
+        commit_sha=commit_sha,
+        h173_h184_results={c: True for c in H173_H184_CHECK_IDS},
+        fault_matrix=canonical_faults,
+        signer=signers["m4_gate"],
+    )
+    good_adv = tmp_path / "good_adv.json"
+    good_adv.write_text(canonical_json(good_adv_att.to_dict()), encoding="utf-8")
+    out_good = tmp_path / "cli_good_adv"
+    wit_good = tmp_path / "cli_good_adv_witness"
+    rc_good = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_good),
+            "--witness-dir",
+            str(wit_good),
+            "--cycle-id",
+            "cli_good",
+            "--commit-sha",
+            commit_sha,
+            "--trust-store",
+            str(ts_path),
+            att_flag,
+            str(other_att_path),
+            "--adversarial-results",
+            str(good_adv),
+        ]
+    )
+    assert rc_good == 0
+    rep_good = strict_json_loads(
+        (out_good / "nca001-gate-report-v0.6.17.json").read_text(encoding="utf-8")
+    )
+    assert rep_good["promotion_status"] == EpistemicPromotionStatus.ALL_P0_RESOLVED.value
+    assert rep_good["can_promote"] is True
+    assert frozenset(rep_good["fault_injection_outcomes"].keys()) == CANONICAL_FAULT_BOUNDARY_IDS
+
+    # 4. Disjunção witness vs anchor (mesmo dir, descendente e ancestral devem falhar fechado)
+    overlap_base = tmp_path / "overlap_out"
+    overlap_child = overlap_base / "nested_witness"
+    for bad_witness in (overlap_base, overlap_child, tmp_path):
+        with pytest.raises(IntegrityError, match=WITNESS_DIRECTORY_NOT_DISJOINT):
+            assert_disjoint_directories(str(overlap_base), str(bad_witness))
+        with pytest.raises(IntegrityError, match=WITNESS_DIRECTORY_NOT_DISJOINT):
+            emit_v0617_evidence_bundle_cli(
+                [
+                    "--output-dir",
+                    str(overlap_base),
+                    "--witness-dir",
+                    str(bad_witness),
+                ]
+            )
+
+    # 5. Zero nós ast.Assert em todo ledger_v0616/*.py
+    pkg_dir = Path(inspect.getfile(cl_mod)).resolve().parent
+    assert_locations: list[str] = []
+    for py_file in sorted(pkg_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                assert_locations.append(f"{py_file.name}:{node.lineno}")
+    assert assert_locations == [], f"ast.Assert encontrado em produção: {assert_locations}"
+
+    # 6. Ausência de atribuições top-level duplicadas em contracts.py (DEFAULT_MAX_JSON_BYTES/DEPTH)
+    contracts_file = pkg_dir / "contracts.py"
+    contracts_tree = ast.parse(
+        contracts_file.read_text(encoding="utf-8"), filename=str(contracts_file)
+    )
+    top_level_counts: dict[str, int] = {}
+    for stmt in contracts_tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    top_level_counts[target.id] = top_level_counts.get(target.id, 0) + 1
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            top_level_counts[stmt.target.id] = top_level_counts.get(stmt.target.id, 0) + 1
+    duplicates = {name: cnt for name, cnt in top_level_counts.items() if cnt > 1}
+    assert duplicates == {}, f"Constantes top-level duplicadas em contracts.py: {duplicates}"
+    assert top_level_counts.get("DEFAULT_MAX_JSON_BYTES") == 1
+    assert top_level_counts.get("DEFAULT_MAX_JSON_DEPTH") == 1
+
+
+def _make_canonical_fault_matrix() -> dict[str, FaultRecoveryStatus]:
+    return {
+        boundary: (
+            FaultRecoveryStatus.FAIL_CLOSED
+            if boundary == "tx:DURING_APPEND_PARTIAL_WRITE"
+            else FaultRecoveryStatus.CONSISTENT
+        )
+        for boundary in sorted(CANONICAL_FAULT_BOUNDARY_IDS)
+    }
+
+
+def test_cli_rejects_unsigned_adversarial_results_and_fictitious_boundaries(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1 (consumidor): rejeita JSON não assinado com fake_boundary_0..15,
+    envelope assinado com fronteiras fictícias, commit_sha divergente e chave não confiável."""
+    signers, ts = _make_real_pki()
+    commit_sha = "c" * 40
+    ts_path = tmp_path / "trust_store.json"
+    ts_path.write_text(canonical_json(ts.to_dict()), encoding="utf-8")
+
+    trusted_keys_path = tmp_path / "trusted_keys.json"
+    trusted_keys_path.write_text(
+        canonical_json({signers["m4_gate"].principal_id: signers["m4_gate"].public_key_hex()}),
+        encoding="utf-8",
+    )
+
+    other_os = "nt" if os.name == "posix" else "posix"
+    other_att = sign_platform_attestation(
+        os_name=other_os,
+        platform_info="Windows-11-10.0.22631-SP0" if other_os == "nt" else "Linux-6.8-x86_64",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256="d" * 64,
+        signer=signers["m4_gate"],
+    )
+    other_att_path = tmp_path / f"{other_os}_att.json"
+    other_att_path.write_text(canonical_json(other_att.to_dict()), encoding="utf-8")
+    att_flag = "--windows-attestation" if other_os == "nt" else "--posix-attestation"
+
+    # 1. JSON não assinado contendo fake_boundary_0..15: "CONSISTENT" + atestação de plataforma válida
+    unsigned_fake_path = tmp_path / "unsigned_fake_boundaries.json"
+    unsigned_fake_path.write_text(
+        json.dumps(
+            {
+                "h173_h184_results": {c: True for c in H173_H184_CHECK_IDS},
+                "fault_injection_outcomes": {f"fake_boundary_{i}": "CONSISTENT" for i in range(16)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_unsigned = tmp_path / "cli_unsigned_fake"
+    rc_unsigned = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_unsigned),
+            "--witness-dir",
+            str(tmp_path / "cli_unsigned_fake_witness"),
+            "--cycle-id",
+            "cli_unsigned",
+            "--commit-sha",
+            commit_sha,
+            "--trust-store",
+            str(ts_path),
+            att_flag,
+            str(other_att_path),
+            "--adversarial-results",
+            str(unsigned_fake_path),
+        ]
+    )
+    assert rc_unsigned != 0
+    assert not (out_unsigned / "nca001-gate-report-v0.6.17.json").exists()
+
+    # 2. Envelope com assinatura Ed25519 válida sobre fronteiras fictícias fake_boundary_0..15 DEVE falhar fechado
+    forged_fake_payload = {
+        "schema": "aaca-adversarial-results-attestation-v0.6.17",
+        "policy_version": POLICY_VERSION,
+        "domain_tag": ADVERSARIAL_ATTESTATION_DOMAIN_TAG,
+        "commit_sha": commit_sha,
+        "h173_h184_results": {c: True for c in H173_H184_CHECK_IDS},
+        "fault_matrix": {f"fake_boundary_{i}": "CONSISTENT" for i in range(16)},
+        "signer_key_id": signers["m4_gate"].principal_id,
+        "signer_role": signers["m4_gate"].role,
+    }
+    forged_fake_envelope = {
+        **forged_fake_payload,
+        "signature_hex": signers["m4_gate"].sign_obj(
+            ADVERSARIAL_ATTESTATION_DOMAIN_TAG, forged_fake_payload
+        ),
+    }
+    signed_fake_path = tmp_path / "signed_fake_boundaries.json"
+    signed_fake_path.write_text(canonical_json(forged_fake_envelope), encoding="utf-8")
+    out_signed_fake = tmp_path / "cli_signed_fake"
+    rc_signed_fake = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_signed_fake),
+            "--witness-dir",
+            str(tmp_path / "cli_signed_fake_witness"),
+            "--commit-sha",
+            commit_sha,
+            "--trust-store",
+            str(ts_path),
+            "--trusted-keys",
+            str(trusted_keys_path),
+            att_flag,
+            str(other_att_path),
+            "--adversarial-results",
+            str(signed_fake_path),
+        ]
+    )
+    assert rc_signed_fake != 0
+    assert not (out_signed_fake / "nca001-gate-report-v0.6.17.json").exists()
+
+    # 3. Atestação canônica válida com commit_sha divergente DEVE falhar fechado
+    canonical_att = sign_adversarial_results_attestation(
+        commit_sha=commit_sha,
+        h173_h184_results={c: True for c in H173_H184_CHECK_IDS},
+        fault_matrix=_make_canonical_fault_matrix(),
+        signer=signers["m4_gate"],
+    )
+    assert isinstance(canonical_att, SignedAdversarialResultsAttestation)
+    assert CANONICAL_H173_H184_IDS == frozenset(H173_H184_CHECK_IDS)
+    assert len(CANONICAL_FAULT_BOUNDARY_IDS) == 16
+    canonical_att_path = tmp_path / "canonical_adv_att.json"
+    canonical_att_path.write_text(canonical_json(canonical_att.to_dict()), encoding="utf-8")
+
+    out_wrong_sha = tmp_path / "cli_wrong_sha"
+    rc_wrong_sha = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_wrong_sha),
+            "--witness-dir",
+            str(tmp_path / "cli_wrong_sha_witness"),
+            "--commit-sha",
+            "e" * 40,
+            "--trusted-keys",
+            str(trusted_keys_path),
+            "--adversarial-results",
+            str(canonical_att_path),
+        ]
+    )
+    assert rc_wrong_sha != 0
+    assert not (out_wrong_sha / "nca001-gate-report-v0.6.17.json").exists()
+
+    # 4. Atestação assinada por chave não confiável DEVE falhar fechado
+    rogue_att = sign_adversarial_results_attestation(
+        commit_sha=commit_sha,
+        h173_h184_results={c: True for c in H173_H184_CHECK_IDS},
+        fault_matrix=_make_canonical_fault_matrix(),
+        signer=signers["rogue"],
+    )
+    rogue_att_path = tmp_path / "rogue_adv_att.json"
+    rogue_att_path.write_text(canonical_json(rogue_att.to_dict()), encoding="utf-8")
+    out_rogue = tmp_path / "cli_rogue"
+    rc_rogue = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_rogue),
+            "--witness-dir",
+            str(tmp_path / "cli_rogue_witness"),
+            "--commit-sha",
+            commit_sha,
+            "--trusted-keys",
+            str(trusted_keys_path),
+            "--adversarial-results",
+            str(rogue_att_path),
+        ]
+    )
+    assert rc_rogue != 0
+    assert not (out_rogue / "nca001-gate-report-v0.6.17.json").exists()
+
+    # 5. Verificador direto também rejeita ausência de trust store e aceita atestação válida
+    with pytest.raises(IntegrityError, match=CLI_EVIDENCE_EXECUTION_REQUIRED):
+        verify_adversarial_results_attestation(canonical_att, None, expected_commit_sha=commit_sha)
+    verified = verify_adversarial_results_attestation(
+        canonical_att_path.read_bytes(), ts, expected_commit_sha=commit_sha
+    )
+    assert verified == canonical_att
+
+    # 6. Atestação canônica válida via --trusted-keys (mapa compacto) + atestação de plataforma promove
+    out_valid = tmp_path / "cli_valid_trusted_keys"
+    rc_valid = emit_v0617_evidence_bundle_cli(
+        [
+            "--output-dir",
+            str(out_valid),
+            "--witness-dir",
+            str(tmp_path / "cli_valid_trusted_keys_witness"),
+            "--cycle-id",
+            "cli_tk",
+            "--commit-sha",
+            commit_sha,
+            "--trust-store",
+            str(ts_path),
+            "--trusted-keys",
+            str(trusted_keys_path),
+            att_flag,
+            str(other_att_path),
+            "--adversarial-results",
+            str(canonical_att_path),
+        ]
+    )
+    assert rc_valid == 0
+    rep_valid = strict_json_loads(
+        (out_valid / "nca001-gate-report-v0.6.17.json").read_text(encoding="utf-8")
+    )
+    assert rep_valid["promotion_status"] == EpistemicPromotionStatus.ALL_P0_RESOLVED.value
+    assert rep_valid["can_promote"] is True
+
+
+def test_cli_gate_mapping_g4_g5_g6_semantic_alignment(tmp_path: Path) -> None:
+    """Guardrail #1 (consumidor): valida alinhamento semântico canônico de G4 (H-175 Anti-rollback),
+    G5 (H-174 Autoridade independente) e G6 (H-181 Integridade read-only) sem inversão."""
+    signers, ts = _make_real_pki()
+    commit_sha = "f" * 40
+    ts_path = tmp_path / "trust_store.json"
+    ts_path.write_text(canonical_json(ts.to_dict()), encoding="utf-8")
+
+    other_os = "nt" if os.name == "posix" else "posix"
+    other_att = sign_platform_attestation(
+        os_name=other_os,
+        platform_info="Windows-11-10.0.22631-SP0" if other_os == "nt" else "Linux-6.8-x86_64",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256="1" * 64,
+        signer=signers["m4_gate"],
+    )
+    other_att_path = tmp_path / f"{other_os}_att.json"
+    other_att_path.write_text(canonical_json(other_att.to_dict()), encoding="utf-8")
+    att_flag = "--windows-attestation" if other_os == "nt" else "--posix-attestation"
+
+    scenarios = (
+        ("H-175", "G4", ("G5", "G6")),
+        ("H-174", "G5", ("G4", "G6")),
+        ("H-181", "G6", ("G4", "G5")),
+    )
+    for failing_check, expected_failing_gate, expected_passing_gates in scenarios:
+        h_map = {c: True for c in H173_H184_CHECK_IDS}
+        h_map[failing_check] = False
+        att = sign_adversarial_results_attestation(
+            commit_sha=commit_sha,
+            h173_h184_results=h_map,
+            fault_matrix=_make_canonical_fault_matrix(),
+            signer=signers["m4_gate"],
+        )
+        att_path = tmp_path / f"adv_fail_{failing_check}.json"
+        att_path.write_text(canonical_json(att.to_dict()), encoding="utf-8")
+
+        out_dir = tmp_path / f"cli_out_{failing_check}"
+        wit_dir = tmp_path / f"cli_wit_{failing_check}"
+        rc = emit_v0617_evidence_bundle_cli(
+            [
+                "--output-dir",
+                str(out_dir),
+                "--witness-dir",
+                str(wit_dir),
+                "--cycle-id",
+                f"align_{failing_check.replace('-', '').lower()}",
+                "--commit-sha",
+                commit_sha,
+                "--trust-store",
+                str(ts_path),
+                att_flag,
+                str(other_att_path),
+                "--adversarial-results",
+                str(att_path),
+            ]
+        )
+        assert rc == 0
+        report = strict_json_loads(
+            (out_dir / "nca001-gate-report-v0.6.17.json").read_text(encoding="utf-8")
+        )
+        assert report["gates"][expected_failing_gate] == NCA001GateStatus.FAIL.value
+        for passing_gate in expected_passing_gates:
+            assert report["gates"][passing_gate] == NCA001GateStatus.PASS.value
+        assert report["gates"]["G1"] == NCA001GateStatus.PASS.value
+        assert report["gates"]["G2"] == NCA001GateStatus.PASS.value
+        assert report["gates"]["G3"] == NCA001GateStatus.PASS.value
+        assert report["gates"]["G7"] == NCA001GateStatus.PASS.value
+        assert report["gates"]["G8"] == NCA001GateStatus.PASS.value
+        assert report["can_promote"] is False
+        assert report["promotion_status"] != EpistemicPromotionStatus.ALL_P0_RESOLVED.value
+
+
+def test_ledger_v0616_package_has_zero_ast_assert_nodes(tmp_path: Path) -> None:
+    """Guardrail #1 (V617-I12): garante zero nós `ast.Assert` em `ledger_v0616/*.py`
+    e guarda fail-closed ativa sob `python -O` quando `lk.token is None`."""
+    pkg_dir = Path(inspect.getfile(cl_mod)).resolve().parent
+    py_files = sorted(pkg_dir.glob("*.py"))
+    assert len(py_files) >= 5
+    found_asserts: list[str] = []
+    for py_file in py_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                found_asserts.append(f"{py_file.name}:{node.lineno}")
+    assert found_asserts == [], f"Nós ast.Assert proibidos encontrados: {found_asserts}"
+
+    # Verifica comportamento fail-closed real (sem assert) quando token de trava está ausente
+    class _BrokenTokenLock:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            self.token = None
+
+        def __enter__(self) -> _BrokenTokenLock:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    import arkhe_runtime.ledger_v0616.nca001_adapter as nca_mod
+
+    with mock.patch.object(nca_mod, "KernelFileLock", _BrokenTokenLock):
+        g3_status, matrix, _ = evaluate_platform_lock_matrix(str(tmp_path / "broken_lock_probe"))
+    assert g3_status is NCA001GateStatus.FAIL
+    if os.name == "posix":
+        assert matrix["posix"] == "EXECUTED_FAIL"
+    else:
+        assert matrix["windows"] == "EXECUTED_FAIL"
+
+
+def test_sync_parent_dir_uses_f_fullfsync_on_darwin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1 (G5/G9): valida `fcntl.fcntl(dfd, F_FULLFSYNC)` em `darwin` e fallback `os.fsync`."""
+    target_file = tmp_path / "durable.json"
+    target_file.write_text('{"ok": true}\n', encoding="utf-8")
+
+    # 1. Execução real no SO POSIX corrente (Linux) não quebra e sincroniza o diretório pai
+    cl_mod.sync_parent_dir(str(target_file))
+
+    if os.name != "posix":
+        return
+
+    # 2. Em darwin com F_FULLFSYNC disponível: invoca fcntl.fcntl(dfd, F_FULLFSYNC) e não os.fsync
+    fcntl_calls: list[tuple[int, int]] = []
+    fsync_calls: list[int] = []
+    fake_fullfsync_cmd = 51
+
+    monkeypatch.setattr(cl_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(cl_mod.fcntl, "F_FULLFSYNC", fake_fullfsync_cmd, raising=False)
+    monkeypatch.setattr(
+        cl_mod.fcntl,
+        "fcntl",
+        lambda fd, cmd, *_a: fcntl_calls.append((fd, cmd)) or 0,
+    )
+    monkeypatch.setattr(cl_mod.os, "fsync", lambda fd: fsync_calls.append(fd))
+
+    cl_mod.sync_parent_dir(str(target_file))
+    assert len(fcntl_calls) == 1
+    assert fcntl_calls[0][1] == fake_fullfsync_cmd
+    assert fsync_calls == []
+
+    # 3. Em darwin sem atributo F_FULLFSYNC: fallback explícito para os.fsync(dfd)
+    fcntl_calls.clear()
+    monkeypatch.setattr(cl_mod.fcntl, "F_FULLFSYNC", None, raising=False)
+    cl_mod.sync_parent_dir(str(target_file))
+    assert fcntl_calls == []
+    assert len(fsync_calls) == 1
+
+    # 4. Em Linux POSIX: usa os.fsync(dfd) diretamente sem chamar F_FULLFSYNC
+    fsync_calls.clear()
+    monkeypatch.setattr(cl_mod.sys, "platform", "linux")
+    monkeypatch.setattr(cl_mod.fcntl, "F_FULLFSYNC", fake_fullfsync_cmd, raising=False)
+    cl_mod.sync_parent_dir(str(target_file))
+    assert fcntl_calls == []
+    assert len(fsync_calls) == 1
+
+
+def test_segment_rotation_crash_recovery_reconciles_all_persistence_boundaries(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1: injeção de falha nas 3 fronteiras de `_rotate_segment_unlocked()` falha fechado no meio e reconcilia via `reconcile_in_flight_tx()`."""
+    from arkhe_runtime.ledger_v0616.ledger_v0616 import archived_segment_path
+
+    assert ROTATION_FAULT_POINTS == frozenset(
+        {
+            "AFTER_ROTATION_INTENT",
+            "AFTER_ARCHIVE_WRITTEN",
+            "AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR",
+        }
+    )
+
+    work_dir = str(tmp_path / "rot_crash_matrix")
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _make_real_pki()
+    anc_p = os.path.join(work_dir, "anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+
+    led_p = os.path.join(work_dir, "ledger_rot_faults.jsonl")
+    register_new_ledger(led_p, anc, ledger_id="led-rot-fault-matrix")
+    led = LedgerV0616(led_p, anc, max_events_per_segment=4, auto_rotate_segments=False)
+    for idx in range(4):
+        led.transition(f"rf-{idx}", f"H-RF-{idx}", "CREATE", "INIT", signer=signers["orchestrator"])
+
+    rot_p = rotation_intent_journal_path(led_p)
+    arch0_p = archived_segment_path(led_p, 0)
+    pre_audit = led.verify_writable_state()
+    assert pre_audit["event_count"] == 4
+
+    # 1. Fronteira AFTER_ROTATION_INTENT: journal gravado antes do arquivo arquivado
+    with pytest.raises(FaultInjectedError, match="AFTER_ROTATION_INTENT"):
+        led.rotate_segment(fault_at="AFTER_ROTATION_INTENT")
+    assert os.path.isfile(rot_p)
+    assert not os.path.lexists(arch0_p)
+    rot_doc = strict_json_loads(Path(rot_p).read_text(encoding="utf-8"))
+    assert rot_doc["schema"] == ROTATION_INTENT_SCHEMA
+    assert set(rot_doc.keys()) == ROTATION_INTENT_KEYS
+    validate_rotation_intent_v0617(rot_doc)
+
+    # Estado intermediário deve falhar fechado em leitura, escrita e verify_chain
+    cold = LedgerV0616(led_p, anc, max_events_per_segment=4, auto_rotate_segments=False)
+    with pytest.raises(IntegrityError, match="UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE"):
+        cold.verify_writable_state()
+    with pytest.raises(IntegrityError, match="UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE"):
+        cold.verify_integrity_read_only()
+    with pytest.raises(IntegrityError, match="UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE"):
+        cold.verify_chain()
+
+    rec1 = cold.reconcile_in_flight_tx()
+    assert rec1["status"] == "ROLLED_BACK_ROTATION_INTENT"
+    assert rec1["segment_id"] == 0
+    assert not os.path.lexists(rot_p)
+    assert cold.verify_writable_state()["event_count"] == 4
+    assert cold.verify_chain()["segment_count"] == 1
+
+    # 2. Fronteira AFTER_ARCHIVE_WRITTEN: arquivo arquivado gravado, segmento ativo intacto pré-rotação
+    with pytest.raises(FaultInjectedError, match="AFTER_ARCHIVE_WRITTEN"):
+        cold.rotate_segment(fault_at="AFTER_ARCHIVE_WRITTEN")
+    assert os.path.isfile(rot_p)
+    assert os.path.isfile(arch0_p)
+    with pytest.raises(IntegrityError, match="UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE"):
+        cold.verify_writable_state()
+
+    rec2 = cold.reconcile_in_flight_tx()
+    assert rec2["status"] == "ROLLED_BACK_ROTATION_INTENT"
+    assert rec2["segment_id"] == 0
+    assert not os.path.lexists(rot_p)
+    assert not os.path.lexists(arch0_p)
+    assert cold.verify_writable_state()["event_count"] == 4
+    assert cold.verify_chain()["segment_count"] == 1
+
+    # 3. Fronteira AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR: arquivo arquivado + segmento ativo com checkpoint, âncora ainda pré-rotação
+    with pytest.raises(FaultInjectedError, match="AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR"):
+        cold.rotate_segment(fault_at="AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR")
+    assert os.path.isfile(rot_p)
+    assert os.path.isfile(arch0_p)
+    with pytest.raises(IntegrityError, match="UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE"):
+        cold.verify_writable_state()
+    with pytest.raises(IntegrityError, match="UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE"):
+        cold.verify_chain()
+
+    rec3 = cold.reconcile_in_flight_tx()
+    assert rec3["status"] == "COMMITTED_ROTATION_INTENT"
+    assert rec3["segment_id"] == 1
+    assert rec3["head_digest"] == pre_audit["head_digest"]
+    assert not os.path.lexists(rot_p)
+    assert os.path.isfile(arch0_p)
+
+    # Após reconciliação idempotente, cadeia e escrita subsequente funcionam normalmente
+    chain = cold.verify_chain()
+    assert chain["verified"] is True
+    assert chain["segment_count"] == 2
+    assert chain["active_segment_id"] == 1
+    assert chain["total_event_count"] == 4
+
+    cold.transition("rf-4", "H-RF-4", "CREATE", "INIT", signer=signers["orchestrator"])
+    assert cold.verify_writable_state()["event_count"] == 5
+    assert cold.verify_chain()["total_event_count"] == 5
+
+    # 4. Journal de rotação corrompido falha fechado
+    Path(rot_p).write_text('{"schema": "bad"}\n', encoding="utf-8")
+    with pytest.raises(IntegrityError, match="ROTATION_INTENT_CORRUPT_FAIL_CLOSED"):
+        cold.reconcile_in_flight_tx()
+    os.unlink(rot_p)
+    assert cold.reconcile_in_flight_tx()["status"] == "NO_IN_FLIGHT_TX"
 
 
 def run_v0617_evidence_bundle(output_dir: str) -> dict[str, Any]:

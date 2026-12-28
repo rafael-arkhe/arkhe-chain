@@ -14,12 +14,11 @@
 use arkhe_core::decision::Decision;
 use arkhe_core::work::WorkIntent;
 use arkhe_core::Digest32;
-use arkhe_ethercat_bus::sim_to_real::SimToRealHarness;
 use arkhe_ethercat_bus::{
-    ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, JointCommand, JointId,
-    MujocoCpuBaselineBackend, OperationMode, PhysicsEngineKind, SceneDescriptor, SimContractError,
-    SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput, DOF_COUNT,
-    SIM_CONTROL_BUDGET_US,
+    ActuatorMap, ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile,
+    JointCommand, JointId, JointPhysicsState33Dof, MujocoCpuBaselineBackend, OperationMode,
+    PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClockMode, SimFaultReason,
+    SimPhysicsBackend, SimStepInput, SimToRealHarness, DOF_COUNT, SIM_CONTROL_BUDGET_US,
 };
 use arkhe_governance::event_policy::{Resolution, RuleAction};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
@@ -432,20 +431,26 @@ fn sim_to_real_consumer_fails_without_containment_gate_or_1khz_budget() {
 /// Backend stub mínimo validando que o contrato `SimPhysicsBackend` aceita
 /// estágios Isaac Sim / OpenUSD herdando todos os guardrails fail-closed.
 struct IsaacSimUsdContractAdapter {
+    actuator_map: ActuatorMap,
     scene: SceneDescriptor,
-    state: [SimJointState; DOF_COUNT],
+    state: JointPhysicsState33Dof,
 }
 
 impl IsaacSimUsdContractAdapter {
     fn new() -> Self {
         Self {
+            actuator_map: ActuatorMap::humanoid_33dof(),
             scene: SceneDescriptor::canonical_isaac_usd_33dof("usd://arkhe/humanoid_33dof_v1.usd"),
-            state: [SimJointState::default(); DOF_COUNT],
+            state: JointPhysicsState33Dof::default(),
         }
     }
 }
 
 impl SimPhysicsBackend for IsaacSimUsdContractAdapter {
+    fn backend_name(&self) -> &'static str {
+        "isaac-sim-usd-contract-adapter"
+    }
+
     fn engine_kind(&self) -> PhysicsEngineKind {
         PhysicsEngineKind::IsaacSimUsd
     }
@@ -454,12 +459,16 @@ impl SimPhysicsBackend for IsaacSimUsdContractAdapter {
         &self.scene
     }
 
+    fn actuator_map(&self) -> &ActuatorMap {
+        &self.actuator_map
+    }
+
     fn reset(
         &mut self,
         perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError> {
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
         perturbation.validate()?;
-        self.state = [SimJointState::default(); DOF_COUNT];
+        self.state = JointPhysicsState33Dof::default();
         Ok(self.state)
     }
 
@@ -467,20 +476,21 @@ impl SimPhysicsBackend for IsaacSimUsdContractAdapter {
         &mut self,
         dt_s: f64,
         torques_nm: &[f64; DOF_COUNT],
+        _passive_brake_engaged: bool,
         perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError> {
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
         perturbation.validate()?;
-        for i in 0..DOF_COUNT {
-            let acc = torques_nm[i] / (0.3 * perturbation.mass_scale);
-            self.state[i].velocity_rad_s += acc * dt_s;
-            self.state[i].position_rad += self.state[i].velocity_rad_s * dt_s;
-            self.state[i].applied_torque_nm = torques_nm[i];
+        for (i, &tau) in torques_nm.iter().enumerate() {
+            let acc = tau / (0.3 * perturbation.mass_scale);
+            self.state.velocities_rad_s[i] += acc * dt_s;
+            self.state.positions_rad[i] += self.state.velocities_rad_s[i] * dt_s;
         }
+        self.state.applied_torques_nm.copy_from_slice(torques_nm);
         Ok(self.state)
     }
 
-    fn current_state(&self) -> [SimJointState; DOF_COUNT] {
-        self.state
+    fn physics_state(&self) -> &JointPhysicsState33Dof {
+        &self.state
     }
 }
 
@@ -508,4 +518,185 @@ fn sim_to_real_isaac_sim_usd_contract_extensibility() {
     let vetoed = harness.step(&build_step_input(1, 9.0));
     assert!(vetoed.safe_stop_engaged);
     assert_eq!(vetoed.applied_torques_nm, [0.0; DOF_COUNT]);
+}
+
+/// Wrapper determinístico que injeta carga real de CPU/tempo de parede em cada passo
+/// físico (> 1000 µs) para provar que `SimClockMode::DeterministicInjected` não sofre
+/// não-determinismo por `Instant::now()`, enquanto `SimClockMode::RealtimeMonotonic`
+/// aplica corte fail-closed sobre o atraso real de parede.
+struct CpuLoadBackendWrapper {
+    inner: MujocoCpuBaselineBackend,
+    simulated_wall_load: std::time::Duration,
+}
+
+impl CpuLoadBackendWrapper {
+    fn new(simulated_wall_load: std::time::Duration) -> Self {
+        Self {
+            inner: MujocoCpuBaselineBackend::new(),
+            simulated_wall_load,
+        }
+    }
+}
+
+impl SimPhysicsBackend for CpuLoadBackendWrapper {
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+
+    fn engine_kind(&self) -> PhysicsEngineKind {
+        self.inner.engine_kind()
+    }
+
+    fn scene_descriptor(&self) -> &SceneDescriptor {
+        self.inner.scene_descriptor()
+    }
+
+    fn actuator_map(&self) -> &ActuatorMap {
+        self.inner.actuator_map()
+    }
+
+    fn reset(
+        &mut self,
+        perturbation: &DomainPerturbationProfile,
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
+        self.inner.reset(perturbation)
+    }
+
+    fn step_physics(
+        &mut self,
+        dt_s: f64,
+        torques_nm: &[f64; DOF_COUNT],
+        passive_brake_engaged: bool,
+        perturbation: &DomainPerturbationProfile,
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
+        let spin_start = std::time::Instant::now();
+        while spin_start.elapsed() < self.simulated_wall_load {
+            std::hint::spin_loop();
+        }
+        self.inner
+            .step_physics(dt_s, torques_nm, passive_brake_engaged, perturbation)
+    }
+
+    fn physics_state(&self) -> &JointPhysicsState33Dof {
+        self.inner.physics_state()
+    }
+}
+
+/// Teste consumidor obrigatório: falha se `Instant::now()` voltar a contaminar a decisão
+/// fail-closed no modo determinístico ou se o corte fail-closed por orçamento injetado /
+/// tempo real monotônico for removido.
+#[test]
+fn sim_to_real_rejects_injected_budget_overrun_deterministically_under_cpu_load() {
+    let cpu_load = std::time::Duration::from_micros(SIM_CONTROL_BUDGET_US + 600);
+    let inputs: Vec<SimStepInput> = (0..8).map(|i| build_step_input(i, 11.0)).collect();
+
+    // 1. No modo DeterministicInjected com latência lógica dentro do orçamento (250 µs),
+    //    carga real de CPU > 1000 µs NÃO altera state_digest, trajectory_digest nem dispara
+    //    falso estouro; wall_us fica restrito à telemetria observacional.
+    let mut within_budget_profile = DomainPerturbationProfile::nominal(0xC0DE_1000);
+    within_budget_profile.injected_step_latency_us = 250;
+
+    let mut fast_harness = SimToRealHarness::new(
+        MujocoCpuBaselineBackend::new(),
+        KernelContainmentGateAdapter::nominal(),
+        within_budget_profile,
+    )
+    .expect("harness rápido deve inicializar");
+    assert_eq!(
+        fast_harness.clock_mode(),
+        SimClockMode::DeterministicInjected
+    );
+    let (fast_out, fast_sum) = fast_harness.run_trajectory(&inputs);
+
+    let mut loaded_harness = SimToRealHarness::new_with_clock_mode(
+        CpuLoadBackendWrapper::new(cpu_load),
+        KernelContainmentGateAdapter::nominal(),
+        within_budget_profile,
+        SimClockMode::DeterministicInjected,
+    )
+    .expect("harness sob carga de CPU deve inicializar");
+    let (loaded_out, loaded_sum) = loaded_harness.run_trajectory(&inputs);
+
+    assert_eq!(fast_sum.trajectory_digest, loaded_sum.trajectory_digest);
+    assert_eq!(fast_sum.final_state_digest, loaded_sum.final_state_digest);
+    assert_eq!(loaded_sum.budget_violations, 0);
+    assert_eq!(loaded_sum.safe_stop_steps, 0);
+    assert_eq!(loaded_sum.max_latency_us, 250);
+    assert_eq!(loaded_sum.p99_latency_us, 250);
+    assert!(
+        loaded_sum.max_observed_wall_latency_us > SIM_CONTROL_BUDGET_US,
+        "telemetria observacional wall_us deve registrar a carga real de CPU ({} µs > {SIM_CONTROL_BUDGET_US} µs)",
+        loaded_sum.max_observed_wall_latency_us
+    );
+    for (a, b) in fast_out.iter().zip(loaded_out.iter()) {
+        assert_eq!(a.state_digest, b.state_digest);
+        assert_eq!(a.effective_latency_us, 250);
+        assert_eq!(b.effective_latency_us, 250);
+        assert!(b.within_1khz_budget);
+    }
+
+    // 2. Com latência lógica injetada > 1000 µs, o corte fail-closed ocorre de forma
+    //    bit-a-bit idêntica tanto sem carga quanto sob carga real de CPU.
+    let mut overrun_profile = DomainPerturbationProfile::nominal(0xC0DE_1000);
+    overrun_profile.injected_step_latency_us = SIM_CONTROL_BUDGET_US + 1;
+
+    let mut fast_overrun = SimToRealHarness::new_with_clock_mode(
+        MujocoCpuBaselineBackend::new(),
+        KernelContainmentGateAdapter::nominal(),
+        overrun_profile,
+        SimClockMode::DeterministicInjected,
+    )
+    .unwrap();
+    let mut loaded_overrun = SimToRealHarness::new_with_clock_mode(
+        CpuLoadBackendWrapper::new(cpu_load),
+        KernelContainmentGateAdapter::nominal(),
+        overrun_profile,
+        SimClockMode::DeterministicInjected,
+    )
+    .unwrap();
+
+    let fast_rej = fast_overrun.step(&inputs[0]);
+    let loaded_rej = loaded_overrun.step(&inputs[0]);
+
+    assert!(fast_rej.safe_stop_engaged);
+    assert!(loaded_rej.safe_stop_engaged);
+    assert!(!loaded_rej.within_1khz_budget);
+    assert_eq!(loaded_rej.applied_torques_nm, [0.0; DOF_COUNT]);
+    assert_eq!(loaded_rej.effective_latency_us, SIM_CONTROL_BUDGET_US + 1);
+    assert_eq!(
+        loaded_rej.fail_closed_fault,
+        Some(SimFaultReason::ControlBudgetExceeded {
+            measured_us: SIM_CONTROL_BUDGET_US + 1,
+            budget_us: SIM_CONTROL_BUDGET_US,
+        })
+    );
+    assert_eq!(fast_rej.state_digest, loaded_rej.state_digest);
+    assert!(
+        loaded_overrun.last_observed_wall_latency_us() > SIM_CONTROL_BUDGET_US,
+        "telemetria observacional deve preservar o tempo de parede medido mesmo em safe stop"
+    );
+
+    // 3. No modo RealtimeMonotonic, a mesma carga real > 1000 µs deve acionar
+    //    corte fail-closed mesmo com injected_step_latency_us == 0.
+    let mut realtime_harness = SimToRealHarness::new_with_clock_mode(
+        CpuLoadBackendWrapper::new(cpu_load),
+        KernelContainmentGateAdapter::nominal(),
+        DomainPerturbationProfile::nominal(0xC0DE_1000),
+        SimClockMode::RealtimeMonotonic,
+    )
+    .unwrap();
+    let rt_out = realtime_harness.step(&inputs[0]);
+    assert!(
+        rt_out.safe_stop_engaged,
+        "modo RealtimeMonotonic deve falhar fechado quando wall_us excede 1000 µs"
+    );
+    assert!(!rt_out.within_1khz_budget);
+    assert_eq!(rt_out.applied_torques_nm, [0.0; DOF_COUNT]);
+    assert!(matches!(
+        rt_out.fail_closed_fault,
+        Some(SimFaultReason::ControlBudgetExceeded {
+            measured_us,
+            budget_us: SIM_CONTROL_BUDGET_US,
+        }) if measured_us > SIM_CONTROL_BUDGET_US
+    ));
 }

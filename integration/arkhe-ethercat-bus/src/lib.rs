@@ -7,13 +7,11 @@ pub use arkhe_ethercat_types::{actuators, barrier, cia402, ipc, sdo, telemetry};
 
 pub mod daemon;
 pub mod master;
-pub mod mcap_export;
-pub mod mcap_foxglove;
 pub mod mcap_ros2;
 pub mod ring;
+#[cfg(feature = "ros2-signed-commands")]
 pub mod ros2_bridge;
 pub mod safety_mcu;
-pub mod sim_harness;
 pub mod sim_to_real;
 
 pub use actuators::{
@@ -21,9 +19,14 @@ pub use actuators::{
     SafetyViolation, DOF_COUNT, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
 };
 pub use arkhe_ethercat_types::sim_to_real::{
-    ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, PhysicsEngineKind,
-    SceneDescriptor, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend,
-    SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
+    ContainmentGateHook, ContainmentVetoVerdict, DeterministicSimClock, DomainPerturbationProfile,
+    DomainRandomizationConfig, GroundContactState, IntegratorKind, JointPhysicsState33Dof,
+    PassThroughContainmentGate, PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock,
+    SimClockMode, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput,
+    SimStepOutput, SimStepTelemetry, SimToRealVerdict, SystemMonotonicClock, CONTROL_BUDGET_P99_NS,
+    DEFAULT_MJCF_MODEL_PATH, DEFAULT_MUJOCO_RUNNER_SCRIPT, MAX_BUS_DELAY_CYCLES,
+    MAX_GROUND_FRICTION, MAX_MASS_SCALE, MIN_GROUND_FRICTION, MIN_MASS_SCALE, NOMINAL_GRAVITY_MPS2,
+    NOMINAL_PELVIS_HEIGHT_M, NOMINAL_SIM_DT_S, SIM_CONTROL_BUDGET_US,
 };
 #[cfg(feature = "sim-test-only")]
 pub use barrier::SimulatedFsoePlcBridge;
@@ -43,33 +46,13 @@ pub use ipc::{
     PreemptionSummary, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
 pub use master::{EtherCatMaster, MasterError};
-pub use mcap_export::{
-    build_imu_message, build_joint_states_message, build_safety_state_message, crc32_ieee,
-    decode_mcap_v0, DecodedMcapChannel, DecodedMcapMessage, DecodedMcapRecording,
-    DecodedMcapSchema, FoxgloveImuMessage, FoxgloveJointStatesMessage, FoxgloveQuaternion,
-    FoxgloveTimestamp, FoxgloveVector3, McapExportError, McapFinalizeSummary,
-    McapTelemetryRecorder, ProprioceptiveImuSnapshot, SafetyPlaneStateMessage,
-    SafetyPlaneTelemetryState, TelemetryRecorder, TelemetrySampleBundle, SCHEMA_ARKHE_SAFETY_STATE,
-    SCHEMA_FOXGLOVE_IMU, SCHEMA_FOXGLOVE_JOINT_STATES, TOPIC_IMU, TOPIC_JOINT_STATES,
-    TOPIC_SAFETY_STATE,
-};
-pub use mcap_foxglove::{
-    canonical_foxglove_schemas, read_mcap_recording, validate_bus_telemetry_snapshot,
-    DecodedMcapMessage as FoxgloveDecodedMcapMessage, FoxgloveSchemaSpec, McapChannelRecord,
-    McapExportError as FoxgloveMcapExportError, McapHeaderInfo, McapRecording, McapSchemaRecord,
-    McapStatisticsRecord, McapTelemetryWriter, ProprioceptiveTelemetryRecord, RecordingStats,
-    SafetyJointLimitSnapshot, SafetyPlane33DofSnapshot,
-    TelemetryRecorder as OfflineTelemetryRecorder, BUS_TELEMETRY_SCHEMA_JSON,
-    CHANNEL_ID_BUS_TELEMETRY, CHANNEL_ID_PROPRIOCEPTIVE, CHANNEL_ID_SAFETY_PLANE,
-    FOXGLOVE_MESSAGE_ENCODING_JSON, FOXGLOVE_SCHEMA_ENCODING_JSONSCHEMA, MCAP_LIBRARY,
-    MCAP_PROFILE, PROPRIOCEPTIVE_SCHEMA_JSON, SAFETY_PLANE_SCHEMA_JSON, SCHEMA_ID_BUS_TELEMETRY,
-    SCHEMA_ID_PROPRIOCEPTIVE, SCHEMA_ID_SAFETY_PLANE, SCHEMA_NAME_BUS_TELEMETRY,
-    SCHEMA_NAME_PROPRIOCEPTIVE, SCHEMA_NAME_SAFETY_PLANE, TOPIC_BUS_TELEMETRY,
-    TOPIC_PROPRIOCEPTIVE_STATE, TOPIC_SAFETY_PLANE_33DOF,
-};
 pub use mcap_ros2::{
-    read_telemetry_frame_from_seqlock, BoundedReadOnlyRos2Bridge, InMemoryRos2ReadOnlySink,
-    McapEpisodeReader, McapEpisodeWriter,
+    build_imu_message, build_joint_states_message, build_safety_state_message,
+    canonical_foxglove_schemas, crc32_ieee, read_telemetry_frame_from_seqlock,
+    validate_bus_snapshot_for_export, BoundedReadOnlyRos2Bridge, FoxgloveImuMessage,
+    FoxgloveJointStatesMessage, FoxgloveQuaternion, FoxgloveTimestamp, FoxgloveVector3,
+    InMemoryRos2ReadOnlySink, McapEpisodeReader, McapEpisodeWriter, ProprioceptiveImuSnapshot,
+    SafetyPlaneStateMessage, SafetyPlaneTelemetryState, TelemetrySampleBundle,
 };
 #[cfg(any(test, feature = "sim-test-only"))]
 pub use ring::InMemoryRedundantRing;
@@ -83,10 +66,12 @@ pub use ring::{
     DEFAULT_PDU_TIMEOUT_US, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
     LOWER_RING_WKC, UPPER_RING_WKC, WKC_PER_SLAVE,
 };
+#[cfg(feature = "ros2-signed-commands")]
 pub use ros2_bridge::{
     compute_ros2_command_intent_digest, AuthorizedCommand, BridgeRejectReason,
-    FailClosedRos2Bridge, IncomingRos2Command, Ros2BridgeBoundary, Ros2PublishedFrame,
-    Ros2TelemetryPayload, Ros2TfTransform, Ros2Topic, MAX_ROS2_COMMAND_AGE_NS,
+    FailClosedRos2Bridge, IncomingRos2Command, Ros2BridgeBoundary, Ros2BridgeConfig,
+    Ros2PublishedFrame, Ros2TelemetryPayload, Ros2TfTransform, Ros2Topic,
+    DEFAULT_ROS2_NONCE_TTL_MS, MAX_ACTIVE_ROS2_NONCES, MAX_ROS2_COMMAND_AGE_NS,
     ROS2_COMMAND_INTENT_DOMAIN, TOPIC_TF,
 };
 pub use safety_mcu::{
@@ -96,23 +81,18 @@ pub use safety_mcu::{
 pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
 };
-#[cfg(feature = "mujoco-bridge")]
-pub use sim_harness::MujocoMjcfBackend;
-pub use sim_harness::{
-    Deterministic33DofBackend, DomainRandomizationConfig, GroundContactState, IntegratorKind,
-    JointPhysicsState33Dof, PhysicsBackend33Dof, SimBackendError, SimStepTelemetry,
-    SimToRealHarness, SimToRealVerdict, CONTROL_BUDGET_P99_NS, DEFAULT_MJCF_MODEL_PATH,
-    DEFAULT_MUJOCO_RUNNER_SCRIPT, NOMINAL_SIM_DT_S,
-};
 pub use sim_to_real::{
-    MujocoCpuBaselineBackend, SimRunSummary, SimToRealHarness as ContainmentSimToRealHarness,
+    Deterministic33DofBackend, MujocoCpuBaselineBackend, MujocoMjcfBackend, SimRunSummary,
+    SimToRealHarness,
 };
 pub use telemetry::{
     BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter, McapChannelSchema,
-    McapReplayError, McapReplaySummary, NonBlockingBusMailbox, ReadOnlyRos2Bridge,
+    McapReadPolicy, McapReplayError, McapReplaySummary, NonBlockingBusMailbox, ReadOnlyRos2Bridge,
     RoboticsTelemetryFrame, Ros2BridgeDirection, Ros2BridgeError, Ros2BridgeMetrics,
     Ros2PublishedMessage, Ros2ReadOnlySink, RtTelemetryState, TelemetrySeqlock,
     DEFAULT_FOXGLOVE_SCHEMA_NAME, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EVIDENCE_RING_CAPACITY,
-    MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES, MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
-    NOMINAL_CYCLE_PERIOD_US,
+    MAX_JITTER_BUDGET_NS, MAX_MCAP_FILE_BYTES, MAX_TRANSPORT_KIND_BYTES, MCAP_MAGIC,
+    MCAP_MESSAGE_ENCODING_JSON, MCAP_PROFILE_ROBOTICS, MCAP_SCHEMA_ENCODING_JSONSCHEMA,
+    NOMINAL_CYCLE_PERIOD_US, SCHEMA_ARKHE_SAFETY_STATE, SCHEMA_FOXGLOVE_IMU,
+    SCHEMA_FOXGLOVE_JOINT_STATES, TOPIC_IMU, TOPIC_JOINT_STATES, TOPIC_SAFETY_STATE,
 };

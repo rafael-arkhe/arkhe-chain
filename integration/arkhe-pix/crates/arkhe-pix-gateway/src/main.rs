@@ -586,6 +586,7 @@ fn main() -> Result<()> {
             channel_certificate_sha256: certpic_fp,
             server_ca_certs_pem: psp_server_ca_bytes,
             timeout,
+            allow_loopback: false,
         })
         .context("initialize mTLS PSP transport")?,
     );

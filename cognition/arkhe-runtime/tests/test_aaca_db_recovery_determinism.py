@@ -610,3 +610,102 @@ def test_db_t30_entrypoint_and_v6_audit_helper_enforce_3_of_3_levels_fail_closed
     tampered_ok, tampered_reasons = audit_recovery_determinism_report_v6(tampered)
     assert tampered_ok is False
     assert "V6_CANONICAL_DIGEST_MISMATCH" in tampered_reasons
+
+
+def test_recovery_preserves_order_and_scales_linearly_on_large_wal() -> None:
+    """Comprova ordem determinística, digest JCS/SHA-256 e ausência de regressão quadrática em 5.000 entradas WAL."""
+
+    class _CountingStr(str):
+        comparisons: int = 0
+
+        def __eq__(self, other: object) -> bool:
+            type(self).comparisons += 1
+            return super().__eq__(other)
+
+        def __hash__(self) -> int:
+            return super().__hash__()
+
+    wal_entries: list[WalEntry] = []
+    expected_committed: list[str] = []
+    expected_discarded_set: set[str] = set()
+    seq = 1
+
+    # 1. Commits pré-checkpoint (<= 500), incluindo duplicatas para validar deduplicação determinística
+    for idx in range(400):
+        tx_id = _CountingStr(f"tx-pre-{idx:04d}")
+        wal_entries.append(WalEntry(seq=seq, tx_id=tx_id, op=WalRecordOp.COMMIT, commit_seq=seq))
+        expected_committed.append(str(tx_id))
+        seq += 1
+    for idx in range(100):
+        tx_id = _CountingStr(f"tx-pre-{idx:04d}")
+        wal_entries.append(WalEntry(seq=seq, tx_id=tx_id, op=WalRecordOp.COMMIT, commit_seq=100))
+        seq += 1
+
+    checkpoint_seq = 500
+
+    # 2. Commits pós-checkpoint em espaço limitado de chaves (1.500 PUT + 1.500 COMMIT = 3.000 entradas)
+    for idx in range(1_500):
+        tx_id = _CountingStr(f"tx-post-{idx:04d}")
+        slot_key = f"slot:{idx % 8}"
+        wal_entries.append(
+            WalEntry(seq=seq, tx_id=tx_id, op=WalRecordOp.PUT, key=slot_key, value=idx)
+        )
+        seq += 1
+        wal_entries.append(WalEntry(seq=seq, tx_id=tx_id, op=WalRecordOp.COMMIT, commit_seq=seq))
+        expected_committed.append(str(tx_id))
+        seq += 1
+
+    # 3. Transações abortadas (1.000 entradas, incluindo 100 ABORTs duplicados)
+    for idx in range(900):
+        tx_id = _CountingStr(f"tx-abort-{idx:04d}")
+        wal_entries.append(WalEntry(seq=seq, tx_id=tx_id, op=WalRecordOp.ABORT))
+        expected_discarded_set.add(str(tx_id))
+        seq += 1
+    for idx in range(100):
+        tx_id = _CountingStr(f"tx-abort-{idx:04d}")
+        wal_entries.append(WalEntry(seq=seq, tx_id=tx_id, op=WalRecordOp.ABORT))
+        seq += 1
+
+    # 4. Transações em voo sem COMMIT/ABORT (500 entradas -> descartadas em ordem ordenada)
+    for idx in range(500):
+        tx_id = _CountingStr(f"tx-inflight-{idx:04d}")
+        wal_entries.append(
+            WalEntry(seq=seq, tx_id=tx_id, op=WalRecordOp.PUT, key="slot:inflight", value=idx)
+        )
+        expected_discarded_set.add(str(tx_id))
+        seq += 1
+
+    assert len(wal_entries) == 5_000
+
+    crash_state = CrashState(
+        crash_id="crash-db-t30-scale-5000",
+        checkpoint_seq=checkpoint_seq,
+        checkpoint_kv=(("slot:0", -1),),
+        wal_entries=tuple(wal_entries),
+        o0_i19_envelopes=(),
+        o0_i20_envelopes=(),
+        commit_receipts=(),
+        effect_ledger_records=(),
+        captured_at_utc="2026-12-27T12:00:00Z",
+    )
+
+    engine = DeterministicWalRecoveryEngine()
+    _CountingStr.comparisons = 0
+    out_first = engine.recover(crash_state, authority=PassiveRecoveryAuthority())
+    comparisons_first = _CountingStr.comparisons
+
+    out_second = engine.recover(crash_state, authority=PassiveRecoveryAuthority())
+
+    assert out_first.logical_state.committed_tx_ids == tuple(expected_committed)
+    assert out_first.logical_state.discarded_tx_ids == tuple(sorted(expected_discarded_set))
+    assert out_first.logical_state == out_second.logical_state
+    assert "slot:inflight" not in out_first.logical_state.kv_mapping()
+    assert aema_p30_primitives.jcs_canonicalize_aema(
+        out_first.logical_state.to_dict()
+    ) == aema_p30_primitives.jcs_canonicalize_aema(out_second.logical_state.to_dict())
+
+    # Lookups O(1) por set mantêm comparações de igualdade estritamente lineares (O(W) << O(W * T))
+    assert comparisons_first <= len(wal_entries) * 4, (
+        f"Regressão quadrática detectada em recover(): {comparisons_first} comparações "
+        f"para {len(wal_entries)} entradas WAL"
+    )

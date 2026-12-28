@@ -14,6 +14,47 @@ export type EpistemicTauState =
   | 'INDETERMINATE'
   | 'NAO_DEMONSTRADO';
 
+/**
+ * Rótulos canônicos `τ` definidos em `governance/ptbr-glossary.v1.json::epistemicClarity.canonicalTauLabels`.
+ */
+export const CANONICAL_TAU_LABELS = Object.freeze([
+  'CONFIRMADO',
+  'REPORTADO',
+  'DERIVADO',
+  'HIPÓTESE',
+  'NÃO ENCONTRADO',
+] as const);
+
+export type CanonicalTauLabel = (typeof CANONICAL_TAU_LABELS)[number];
+
+/**
+ * Aviso canônico de escopo epistêmico C2PA (`origem ≠ veracidade`) em `pt-BR`.
+ * Consumido tanto pela aba C2PA quanto pelos exportadores JSON, CSV e impressão.
+ */
+export const C2PA_EPISTEMIC_SCOPE_NOTICE =
+  'Escopo epistêmico C2PA: um manifesto C2PA comprova origem criptográfica e integridade pós-assinatura, não veracidade factual do conteúdo (origem ≠ veracidade). A ausência de manifesto indica apenas falta de evidência C2PA embutida, não adulteração comprovada.' as const;
+
+export interface EpistemicExportMetadata {
+  readonly epistemicState: EpistemicTauState;
+  readonly canonicalTauLabel: CanonicalTauLabel;
+  readonly shortBadgePtBr: string;
+  readonly descriptionPtBr: string;
+  readonly c2paScopeNotice: string;
+}
+
+/**
+ * Ponte semiótica fail-closed entre `EpistemicTauState` e a taxonomia canônica `τ`,
+ * espelhando `rafael-arkhe/arkhe/arkhe-ui/src/cockpit/epistemic-tau.ts`.
+ */
+export const EPISTEMIC_STATE_TO_CANONICAL_TAU: Readonly<
+  Record<EpistemicTauState, CanonicalTauLabel>
+> = Object.freeze({
+  VERIFICADO: 'CONFIRMADO',
+  HOLD: 'HIPÓTESE',
+  INDETERMINATE: 'HIPÓTESE',
+  NAO_DEMONSTRADO: 'NÃO ENCONTRADO',
+});
+
 export type EpistemicTauSourceKind =
   | 'preflight_runtime'
   | 'preflight_worker_error'
@@ -34,6 +75,7 @@ export interface EpistemicTauWcagColors {
 
 export interface EpistemicTauDescriptor {
   readonly state: EpistemicTauState;
+  readonly canonicalTauLabel: CanonicalTauLabel;
   readonly labelPtBr: string;
   readonly shortBadgePtBr: string;
   readonly descriptionPtBr: string;
@@ -133,41 +175,45 @@ export const EPISTEMIC_TAU_WCAG_PALETTE: Readonly<Record<EpistemicTauState, Epis
 export const EPISTEMIC_TAU_DESCRIPTORS: Readonly<Record<EpistemicTauState, EpistemicTauDescriptor>> = {
   VERIFICADO: {
     state: 'VERIFICADO',
-    labelPtBr: 'VERIFICADO',
-    shortBadgePtBr: 'τ = VERIFICADO',
+    canonicalTauLabel: EPISTEMIC_STATE_TO_CANONICAL_TAU.VERIFICADO,
+    labelPtBr: EPISTEMIC_STATE_TO_CANONICAL_TAU.VERIFICADO,
+    shortBadgePtBr: 'τ = CONFIRMADO',
     descriptionPtBr:
       'Todos os invariantes obrigatórios e portões criptográficos foram validados com evidência verificável.',
-    ariaAnnouncementPrefixPtBr: 'Estado epistêmico tau: VERIFICADO.',
+    ariaAnnouncementPrefixPtBr: 'Estado epistêmico tau: CONFIRMADO.',
     tone: 'verified',
     wcagColors: EPISTEMIC_TAU_WCAG_PALETTE.VERIFICADO,
   },
   HOLD: {
     state: 'HOLD',
-    labelPtBr: 'HOLD',
-    shortBadgePtBr: 'τ = HOLD',
+    canonicalTauLabel: EPISTEMIC_STATE_TO_CANONICAL_TAU.HOLD,
+    labelPtBr: EPISTEMIC_STATE_TO_CANONICAL_TAU.HOLD,
+    shortBadgePtBr: 'τ = HIPÓTESE',
     descriptionPtBr:
-      'Falha impeditiva ou bloqueio de portão de release detectado. Liberação retida em modo fail-closed.',
-    ariaAnnouncementPrefixPtBr: 'Estado epistêmico tau: HOLD.',
+      'Retido: falha impeditiva ou bloqueio de portão de release detectado. Liberação retida em modo fail-closed.',
+    ariaAnnouncementPrefixPtBr: 'Estado epistêmico tau: HIPÓTESE.',
     tone: 'hold',
     wcagColors: EPISTEMIC_TAU_WCAG_PALETTE.HOLD,
   },
   INDETERMINATE: {
     state: 'INDETERMINATE',
-    labelPtBr: 'INDETERMINATE',
-    shortBadgePtBr: 'τ = INDETERMINATE',
+    canonicalTauLabel: EPISTEMIC_STATE_TO_CANONICAL_TAU.INDETERMINATE,
+    labelPtBr: EPISTEMIC_STATE_TO_CANONICAL_TAU.INDETERMINATE,
+    shortBadgePtBr: 'τ = HIPÓTESE',
     descriptionPtBr:
-      'Verificação em andamento, erro de execução ou evidência parcial com pendências externas sem conclusão definitiva.',
-    ariaAnnouncementPrefixPtBr: 'Estado epistêmico tau: INDETERMINATE.',
+      'Indeterminado: verificação em andamento, erro de execução ou evidência parcial com pendências externas sem conclusão definitiva.',
+    ariaAnnouncementPrefixPtBr: 'Estado epistêmico tau: HIPÓTESE.',
     tone: 'indeterminate',
     wcagColors: EPISTEMIC_TAU_WCAG_PALETTE.INDETERMINATE,
   },
   NAO_DEMONSTRADO: {
     state: 'NAO_DEMONSTRADO',
-    labelPtBr: 'NÃO DEMONSTRADO',
-    shortBadgePtBr: 'τ = NÃO DEMONSTRADO',
+    canonicalTauLabel: EPISTEMIC_STATE_TO_CANONICAL_TAU.NAO_DEMONSTRADO,
+    labelPtBr: EPISTEMIC_STATE_TO_CANONICAL_TAU.NAO_DEMONSTRADO,
+    shortBadgePtBr: 'τ = NÃO ENCONTRADO',
     descriptionPtBr:
       'Nenhuma evidência criptográfica verificada foi produzida para o artefato atual.',
-    ariaAnnouncementPrefixPtBr: 'Estado epistêmico tau: NÃO DEMONSTRADO.',
+    ariaAnnouncementPrefixPtBr: 'Estado epistêmico tau: NÃO ENCONTRADO.',
     tone: 'not_demonstrated',
     wcagColors: EPISTEMIC_TAU_WCAG_PALETTE.NAO_DEMONSTRADO,
   },

@@ -2,8 +2,20 @@
 
 import { useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ShieldCheck } from 'lucide-react';
-import { api, formatUiError, resolveTotpSectionState } from '@/lib/client';
+import { Download, ShieldCheck } from 'lucide-react';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
+import {
+  SECURITY_ALERT_KIND_LABELS,
+  SECURITY_ALERT_SEVERITIES,
+  api,
+  filterSecurityAlerts,
+  formatSecurityAlertsCsv,
+  formatUiError,
+  resolveTotpSectionState,
+  summarizeSecurityAlertsBySeverity,
+  type SecurityAlertSeverityFilter,
+} from '@/lib/client';
+import { encodeTotpQrSvgPath } from '@/lib/totp-qr';
 import type {
   SuspiciousActivityAlert,
   TotpSetupPayload,
@@ -14,6 +26,7 @@ import {
   Empty,
   Notice,
   QueryPanelState,
+  SearchFilterField,
 } from '@/components/ui';
 
 export interface AccountSecurityPanelProps {
@@ -35,14 +48,6 @@ export type TotpQueryStateSnapshot = {
   readonly isPending: boolean;
   readonly isError: boolean;
   readonly data?: Pick<TotpStatus, 'enabled'> | null;
-};
-
-const ALERT_KIND_LABELS: Readonly<Record<string, string>> = {
-  consecutive_auth_failures: 'Falhas consecutivas de autenticação',
-  totp_replay_attempt: 'Tentativa de reutilização de código TOTP',
-  new_ip_or_user_agent: 'Novo endereço IP ou dispositivo',
-  anomalous_login_time: 'Login em horário anômalo',
-  anomalous_origin: 'Origem de autenticação não reconhecida',
 };
 
 function alertSeverityLabel(severity: SuspiciousActivityAlert['severity']) {
@@ -117,6 +122,40 @@ export function AccountSecurityPanel({
   const [securityBusy, setSecurityBusy] = useState(false);
   const [securityError, setSecurityError] = useState('');
   const [securitySuccess, setSecuritySuccess] = useState('');
+  const [alertQuery, setAlertQuery] = useState('');
+  const [alertSeverity, setAlertSeverity] = useState<SecurityAlertSeverityFilter>('all');
+  const [alertsExportStatus, setAlertsExportStatus] = useState('');
+
+  const allAlerts = securityAlerts.data?.alerts ?? [];
+  const alertSeveritySummary = summarizeSecurityAlertsBySeverity(allAlerts);
+  const filteredAlerts = filterSecurityAlerts(allAlerts, {
+    q: alertQuery,
+    severity: alertSeverity,
+  });
+  const hasActiveAlertFilters = alertQuery.trim().length > 0 || alertSeverity !== 'all';
+
+  function clearAlertFilters() {
+    setAlertQuery('');
+    setAlertSeverity('all');
+  }
+
+  function handleExportAlertsCsv() {
+    if (filteredAlerts.length === 0) return;
+    const csv = formatSecurityAlertsCsv(filteredAlerts);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const downloaded = triggerBlobDownload(
+      `\uFEFF${csv}`,
+      'text/csv;charset=utf-8;',
+      `alertas-seguranca-${stamp}.csv`,
+    );
+    if (downloaded) {
+      setAlertsExportStatus(
+        `CSV exportado com ${filteredAlerts.length} ${filteredAlerts.length === 1 ? 'alerta' : 'alertas'}.`,
+      );
+    } else {
+      setAlertsExportStatus('Não foi possível exportar o CSV de alertas neste ambiente.');
+    }
+  }
 
   const totpState = resolveTotpSectionState({
     isPending: totpStatus.isPending,
@@ -128,6 +167,7 @@ export function AccountSecurityPanel({
     isError: Boolean(totpStatus.error),
     data: totpStatus.data,
   });
+  const totpQr = totpSetup ? encodeTotpQrSvgPath(totpSetup.otpauthUri) : null;
 
   async function refreshSecurity() {
     await Promise.all([
@@ -264,6 +304,41 @@ export function AccountSecurityPanel({
                 </div>
               ) : (
                 <form onSubmit={enableTotp} className="totp-stack">
+                  {totpQr?.ok ? (
+                    <div className="totp-qr-block">
+                      <p>
+                        <strong>Escaneie o QR code no aplicativo autenticador:</strong>
+                      </p>
+                      <div className="totp-qr-frame">
+                        <svg
+                          className="totp-qr-svg"
+                          role="img"
+                          aria-label="QR code para configuração 2FA (TOTP)"
+                          viewBox={`0 0 ${totpQr.viewBoxSize} ${totpQr.viewBoxSize}`}
+                          shapeRendering="crispEdges"
+                        >
+                          <rect
+                            className="totp-qr-bg"
+                            x={0}
+                            y={0}
+                            width={totpQr.viewBoxSize}
+                            height={totpQr.viewBoxSize}
+                          />
+                          <path className="totp-qr-modules" d={totpQr.pathData} />
+                        </svg>
+                      </div>
+                      <p className="field-hint">
+                        Gerado localmente no navegador, sem chamadas externas. Se preferir, copie a
+                        chave Base32 ou a URI abaixo.
+                      </p>
+                    </div>
+                  ) : (
+                    <Notice error>
+                      {totpQr?.reason === 'payload_too_long'
+                        ? 'Não foi possível gerar o QR code local porque a URI otpauth:// excede o limite de 512 bytes. Utilize a chave secreta Base32 ou a URI abaixo para configurar manualmente.'
+                        : 'Não foi possível gerar o QR code local porque a URI otpauth:// recebida é inválida. Utilize a chave secreta Base32 abaixo ou reinicie a configuração.'}
+                    </Notice>
+                  )}
                   <div>
                     <p>
                       <strong>Chave secreta Base32 (exibida apenas uma vez):</strong>
@@ -352,42 +427,154 @@ export function AccountSecurityPanel({
           onRetry={() => void securityAlerts.refetch()}
           retryDisabled={securityAlerts.isFetching}
         >
-          {securityAlerts.data?.alerts.length ? (
-            <div className="table-wrap directory-table-wrap">
-              <table className="directory-table">
-                <thead>
-                  <tr>
-                    <th scope="col">Evento</th>
-                    <th scope="col">Severidade</th>
-                    <th scope="col">Descrição</th>
-                    <th scope="col">Origem / IP</th>
-                    <th scope="col">Data</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {securityAlerts.data.alerts.map(alert => (
-                    <tr key={alert.id}>
-                      <td>{ALERT_KIND_LABELS[alert.kind] || alert.kind}</td>
-                      <td>
-                        <span className={alertSeverityClass(alert.severity)}>
-                          {alertSeverityLabel(alert.severity)}
-                        </span>
-                      </td>
-                      <td>{alert.message}</td>
-                      <td>{alert.ip || alert.origin || '–'}</td>
-                      <td>
-                        {new Date(alert.detectedAt).toLocaleString('pt-BR', {
-                          day: '2-digit',
-                          month: '2-digit',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+          {allAlerts.length ? (
+            <>
+              <div
+                className="api-tokens-toolbar"
+                role="search"
+                aria-label="Filtrar alertas de segurança"
+              >
+                <div className="api-tokens-toolbar-controls">
+                  <SearchFilterField
+                    id="security-alerts-search"
+                    name="securityAlertsSearch"
+                    className="api-tokens-search"
+                    value={alertQuery}
+                    onChange={setAlertQuery}
+                    placeholder="Buscar por evento, descrição, IP ou origem"
+                    ariaLabel="Buscar alertas de segurança"
+                    clearLabel="Limpar busca de alertas"
+                    searchIconSize={16}
+                    clearIconSize={15}
+                  />
+                  <label className="api-tokens-filter-field">
+                    <span className="api-tokens-filter-label">Severidade</span>
+                    <select
+                      aria-label="Filtrar alertas por severidade"
+                      value={alertSeverity}
+                      onChange={event => {
+                        const value = event.target.value;
+                        const isClosedSeverity = (
+                          SECURITY_ALERT_SEVERITIES as readonly string[]
+                        ).includes(value);
+                        setAlertSeverity(
+                          isClosedSeverity ? (value as SecurityAlertSeverityFilter) : 'all',
+                        );
+                      }}
+                    >
+                      <option value="all">Todas ({alertSeveritySummary.total})</option>
+                      <option value="high">Alta ({alertSeveritySummary.high})</option>
+                      <option value="medium">Média ({alertSeveritySummary.medium})</option>
+                      <option value="low">Baixa ({alertSeveritySummary.low})</option>
+                    </select>
+                  </label>
+                  {hasActiveAlertFilters ? (
+                    <button
+                      type="button"
+                      className="button secondary api-tokens-clear-btn"
+                      onClick={clearAlertFilters}
+                    >
+                      Limpar filtros
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="button secondary api-tokens-clear-btn"
+                    disabled={filteredAlerts.length === 0}
+                    onClick={handleExportAlertsCsv}
+                  >
+                    <Download size={14} aria-hidden="true" />
+                    Exportar CSV
+                  </button>
+                </div>
+                <span className="api-tokens-filter-count" aria-live="polite">
+                  Exibindo {filteredAlerts.length} de {allAlerts.length}{' '}
+                  {allAlerts.length === 1 ? 'alerta' : 'alertas'}
+                </span>
+              </div>
+              <p className="field-hint" role="status" aria-live="polite">
+                {alertsExportStatus}
+              </p>
+              {filteredAlerts.length === 0 ? (
+                <div className="api-tokens-filtered-empty">
+                  <Empty title="Nenhum alerta corresponde aos filtros">
+                    <p>
+                      Ajuste a busca textual ou a severidade selecionada para visualizar outros
+                      alertas de segurança.
+                    </p>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={clearAlertFilters}
+                    >
+                      Limpar filtros
+                    </button>
+                  </Empty>
+                </div>
+              ) : (
+                <div className="table-wrap directory-table-wrap">
+                  <table className="directory-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Evento</th>
+                        <th scope="col">Severidade</th>
+                        <th scope="col">Descrição</th>
+                        <th scope="col">Origem / IP</th>
+                        <th scope="col">Data</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredAlerts.map(alert => {
+                        const kindLabel = SECURITY_ALERT_KIND_LABELS[alert.kind] || alert.kind;
+                        const sourceValue = alert.ip || alert.origin;
+                        return (
+                          <tr key={alert.id}>
+                            <td>{kindLabel}</td>
+                            <td>
+                              <span className={alertSeverityClass(alert.severity)}>
+                                {alertSeverityLabel(alert.severity)}
+                              </span>
+                            </td>
+                            <td>{alert.message}</td>
+                            <td>
+                              {sourceValue ? (
+                                <span className="nonce-id-cell">
+                                  <code>{sourceValue}</code>
+                                  <CopyButton
+                                    value={sourceValue}
+                                    ariaLabel={`Copiar origem/IP do alerta ${kindLabel} (${sourceValue})`}
+                                    title="Copiar origem/IP"
+                                    copiedAnnouncement={`Origem/IP ${sourceValue} copiada para a área de transferência.`}
+                                    failedAnnouncement="Não foi possível copiar a origem/IP. Confira a permissão do navegador."
+                                    className="nonce-copy-btn"
+                                    iconSize={13}
+                                    onCopyError={() =>
+                                      setSecurityError(
+                                        'Não foi possível copiar a origem/IP. Confira a permissão do navegador.',
+                                      )
+                                    }
+                                  />
+                                </span>
+                              ) : (
+                                '–'
+                              )}
+                            </td>
+                            <td>
+                              {new Date(alert.detectedAt).toLocaleString('pt-BR', {
+                                day: '2-digit',
+                                month: '2-digit',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
           ) : (
             <Empty title="Nenhuma atividade suspeita registrada">
               Falhas consecutivas, tentativas de reutilização de código 2FA e acessos de novos

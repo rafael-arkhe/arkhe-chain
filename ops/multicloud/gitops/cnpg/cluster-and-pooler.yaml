@@ -20,9 +20,13 @@ spec:
     podAntiAffinityType: required
   postgresql:
     parameters:
+      ssl: "on"
+      log_connections: "on"
+      log_disconnections: "on"
       max_connections: "200"
       shared_buffers: "256MB"
       effective_cache_size: "768MB"
+      wal_level: "replica"
       archive_timeout: "60s"
       log_min_duration_statement: "250ms"
   backup:
@@ -33,9 +37,11 @@ spec:
         inheritFromIAMRole: true
       wal:
         compression: gzip
+        encryption: AES256
         maxParallel: 4
       data:
         compression: gzip
+        encryption: AES256
         jobs: 2
 ---
 apiVersion: postgresql.cnpg.io/v1
@@ -77,6 +83,9 @@ spec:
       ignore_startup_parameters: "extra_float_digits,options"
   template:
     spec:
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
@@ -90,6 +99,8 @@ spec:
             runAsNonRoot: true
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
             capabilities:
               drop:
                 - ALL

@@ -6,7 +6,7 @@ license.workspace = true
 default-run = "arkhe-runtime"
 
 [dependencies]
-arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-core = { path = "../../kernel/arkhe-core", features = ["egress"] }
 arkhe-onchain-client = { path = "onchain-client" }
 arkhe-attestation-daemon = { path = "../arkhe-attestation-daemon" }
 arkhe-lease-distributor = { path = "../arkhe-lease-distributor" }
@@ -52,6 +52,8 @@ clap.workspace = true
 arkhe-telemetry = { workspace = true, features = ["http"] }
 uuid.workspace = true
 reqwest.workspace = true
+url.workspace = true
+unicode-normalization = "0.1"
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 opentelemetry.workspace = true

@@ -280,6 +280,70 @@ pub const MCAP_PROFILE_ROBOTICS: &str = "arkhe-robotics-mcap-v1";
 pub const DEFAULT_FOXGLOVE_TELEMETRY_TOPIC: &str = "/arkhe/robotics/telemetry_frame";
 /// Nome canônico do schema Foxglove/MCAP para [`RoboticsTelemetryFrame`].
 pub const DEFAULT_FOXGLOVE_SCHEMA_NAME: &str = "arkhe.robotics.TelemetryFrame.v1";
+/// Tópico canônico de estado das 33 juntas (`foxglove.JointStates`).
+pub const TOPIC_JOINT_STATES: &str = "/joint_states";
+/// Tópico canônico de telemetria inercial/proprioceptiva (`foxglove.Imu`).
+pub const TOPIC_IMU: &str = "/imu";
+/// Tópico canônico do estado do plano de segurança (`/arkhe/safety_state`).
+pub const TOPIC_SAFETY_STATE: &str = "/arkhe/safety_state";
+/// Nome do schema Foxglove para estados articulares.
+pub const SCHEMA_FOXGLOVE_JOINT_STATES: &str = "foxglove.JointStates";
+/// Nome do schema Foxglove para telemetria IMU.
+pub const SCHEMA_FOXGLOVE_IMU: &str = "foxglove.Imu";
+/// Nome do schema Arkhe para o estado do plano de segurança de 33 DOF.
+pub const SCHEMA_ARKHE_SAFETY_STATE: &str = "arkhe.SafetyPlaneState";
+/// Codificação de schema utilizada nos registros `Schema` MCAP v0.
+pub const MCAP_SCHEMA_ENCODING_JSONSCHEMA: &str = "jsonschema";
+/// Codificação de mensagem utilizada nos registros `Channel` MCAP v0.
+pub const MCAP_MESSAGE_ENCODING_JSON: &str = "json";
+/// Limite máximo padrão de tamanho (64 MiB) para leitura fail-closed de arquivos MCAP v0.
+pub const MAX_MCAP_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Política de verificação de integridade CRC-32 na leitura de containers MCAP v0.
+///
+/// O padrão canônico é [`McapReadPolicy::Strict`] (fail-closed): qualquer campo CRC-32
+/// zerado (`0x00000000`) em `DataEnd` ou `Footer` é rejeitado.
+/// [`McapReadPolicy::LegacyOptionalCrc`] destina-se exclusivamente à auditoria explícita
+/// de gravações MCAP geradas por gravadores externos de terceiros que emitem CRC=0,
+/// sinalizando `unverified_crc: true` em [`McapReplaySummary`] e mantendo todas as demais
+/// proteções (JSON F0.1, arquivo regular e limite [`MAX_MCAP_FILE_BYTES`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum McapReadPolicy {
+    /// Política padrão fail-closed: exige CRC-32 IEEE-802.3 diferente de zero e válido.
+    #[default]
+    Strict,
+    /// Política explícita de auditoria legada: permite CRC-32 = 0 emitindo `unverified_crc: true`.
+    LegacyOptionalCrc,
+}
+
+impl BusTelemetrySnapshot {
+    /// Valida fail-closed que todos os campos contínuos de telemetria articular são finitos (sem NaN/Inf).
+    pub fn validate_finite(&self) -> Result<(), McapReplayError> {
+        for joint in &self.joints {
+            if !joint.position_rad.is_finite() {
+                return Err(McapReplayError::NonFiniteTelemetry {
+                    field: "joints[].position_rad",
+                });
+            }
+            if !joint.velocity_rad_s.is_finite() {
+                return Err(McapReplayError::NonFiniteTelemetry {
+                    field: "joints[].velocity_rad_s",
+                });
+            }
+            if !joint.torque_nm.is_finite() {
+                return Err(McapReplayError::NonFiniteTelemetry {
+                    field: "joints[].torque_nm",
+                });
+            }
+            if !joint.temperature_c.is_finite() {
+                return Err(McapReplayError::NonFiniteTelemetry {
+                    field: "joints[].temperature_c",
+                });
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Quadro canônico de telemetria robótica determinística gravado em MCAP/Foxglove
 /// e exposto em modo estritamente somente-leitura pela ponte ROS 2.
@@ -362,8 +426,8 @@ impl McapChannelSchema {
             channel_id: 1,
             topic: DEFAULT_FOXGLOVE_TELEMETRY_TOPIC.to_string(),
             schema_name: DEFAULT_FOXGLOVE_SCHEMA_NAME.to_string(),
-            schema_encoding: "jsonschema".to_string(),
-            message_encoding: "json".to_string(),
+            schema_encoding: MCAP_SCHEMA_ENCODING_JSONSCHEMA.to_string(),
+            message_encoding: MCAP_MESSAGE_ENCODING_JSON.to_string(),
             schema_data: concat!(
                 r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","#,
                 r#""title":"RoboticsTelemetryFrame","type":"object","#,
@@ -379,6 +443,107 @@ impl McapChannelSchema {
             )
             .to_string(),
         }
+    }
+
+    /// Retorna o esquema canônico Foxglove para o tópico `/joint_states`.
+    pub fn canonical_joint_states() -> Self {
+        Self {
+            schema_id: 2,
+            channel_id: 2,
+            topic: TOPIC_JOINT_STATES.to_string(),
+            schema_name: SCHEMA_FOXGLOVE_JOINT_STATES.to_string(),
+            schema_encoding: MCAP_SCHEMA_ENCODING_JSONSCHEMA.to_string(),
+            message_encoding: MCAP_MESSAGE_ENCODING_JSON.to_string(),
+            schema_data: concat!(
+                r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","#,
+                r#""title":"foxglove.JointStates","type":"object","#,
+                r#""required":["timestamp","cycle_seq","names","positions","velocities","efforts"],"#,
+                r#""properties":{"#,
+                r#""timestamp":{"type":"object"},"#,
+                r#""cycle_seq":{"type":"integer"},"#,
+                r#""names":{"type":"array","items":{"type":"string"}},"#,
+                r#""positions":{"type":"array","items":{"type":"number"}},"#,
+                r#""velocities":{"type":"array","items":{"type":"number"}},"#,
+                r#""efforts":{"type":"array","items":{"type":"number"}},"#,
+                r#""temperatures_c":{"type":"array","items":{"type":"number"}},"#,
+                r#""error_codes":{"type":"array","items":{"type":"integer"}}"#,
+                r#"}}"#
+            )
+            .to_string(),
+        }
+    }
+
+    /// Retorna o esquema canônico Foxglove para o tópico `/imu`.
+    pub fn canonical_imu() -> Self {
+        Self {
+            schema_id: 3,
+            channel_id: 3,
+            topic: TOPIC_IMU.to_string(),
+            schema_name: SCHEMA_FOXGLOVE_IMU.to_string(),
+            schema_encoding: MCAP_SCHEMA_ENCODING_JSONSCHEMA.to_string(),
+            message_encoding: MCAP_MESSAGE_ENCODING_JSON.to_string(),
+            schema_data: concat!(
+                r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","#,
+                r#""title":"foxglove.Imu","type":"object","#,
+                r#""required":["timestamp","frame_id","sequence","orientation","linear_velocity_mps","accel_norm_mps2"],"#,
+                r#""properties":{"#,
+                r#""timestamp":{"type":"object"},"#,
+                r#""frame_id":{"type":"string"},"#,
+                r#""sequence":{"type":"integer"},"#,
+                r#""orientation":{"type":"object"},"#,
+                r#""linear_velocity_mps":{"type":"object"},"#,
+                r#""accel_norm_mps2":{"type":"number"},"#,
+                r#""roll_rad":{"type":"number"},"#,
+                r#""pitch_rad":{"type":"number"},"#,
+                r#""yaw_rad":{"type":"number"},"#,
+                r#""covariance_trace":{"type":"number"},"#,
+                r#""flags":{"type":"integer"}"#,
+                r#"}}"#
+            )
+            .to_string(),
+        }
+    }
+
+    /// Retorna o esquema canônico Arkhe para o tópico `/arkhe/safety_state`.
+    pub fn canonical_safety_state() -> Self {
+        Self {
+            schema_id: 4,
+            channel_id: 4,
+            topic: TOPIC_SAFETY_STATE.to_string(),
+            schema_name: SCHEMA_ARKHE_SAFETY_STATE.to_string(),
+            schema_encoding: MCAP_SCHEMA_ENCODING_JSONSCHEMA.to_string(),
+            message_encoding: MCAP_MESSAGE_ENCODING_JSON.to_string(),
+            schema_data: concat!(
+                r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","#,
+                r#""title":"arkhe.SafetyPlaneState","type":"object","#,
+                r#""required":["timestamp","cycle_seq","watchdog_stage","estop_active","wkc_errors"],"#,
+                r#""properties":{"#,
+                r#""timestamp":{"type":"object"},"#,
+                r#""cycle_seq":{"type":"integer"},"#,
+                r#""watchdog_stage":{"type":"string"},"#,
+                r#""estop_active":{"type":"boolean"},"#,
+                r#""de_energized_latched":{"type":"boolean"},"#,
+                r#""audit_ring_full_latched":{"type":"boolean"},"#,
+                r#""authority_violations":{"type":"integer"},"#,
+                r#""clamp_activations":{"type":"integer"},"#,
+                r#""wkc_errors":{"type":"integer"},"#,
+                r#""reconciled_wkc":{"type":"integer"},"#,
+                r#""expected_wkc":{"type":"integer"},"#,
+                r#""energized":{"type":"boolean"},"#,
+                r#""barrier_permitted":{"type":"boolean"}"#,
+                r#"}}"#
+            )
+            .to_string(),
+        }
+    }
+
+    /// Retorna os 3 schemas Foxglove/Arkhe canônicos (`/joint_states`, `/imu`, `/arkhe/safety_state`).
+    pub fn canonical_foxglove_schemas() -> [Self; 3] {
+        [
+            Self::canonical_joint_states(),
+            Self::canonical_imu(),
+            Self::canonical_safety_state(),
+        ]
     }
 }
 
@@ -397,6 +562,10 @@ pub struct McapReplaySummary {
     pub frames_digest_blake3: [u8; 32],
     /// Digest BLAKE3 determinístico sobre o fluxo completo de bytes do container MCAP.
     pub container_digest_blake3: [u8; 32],
+    /// Indica integridade CRC-32 degradada: `true` somente quando o replay sob
+    /// [`McapReadPolicy::LegacyOptionalCrc`] encontrou ao menos um campo CRC-32 zerado (`0`).
+    #[serde(default)]
+    pub unverified_crc: bool,
 }
 
 /// Erros fail-closed de gravação e replay determinístico MCAP/Foxglove.
@@ -426,6 +595,16 @@ pub enum McapReplayError {
     EmptyEpisode,
     #[error("schema/canal MCAP inválido: {0}")]
     InvalidSchema(String),
+    #[error("telemetria não finita (NaN/Inf) rejeitada fail-closed no campo {field}")]
+    NonFiniteTelemetry { field: &'static str },
+    #[error("CRC-32 IEEE-802.3 ausente ou zerado na seção MCAP {section} (fail-closed)")]
+    MissingChecksum { section: &'static str },
+    #[error("chave JSON duplicada detectada no payload MCAP (violação AACA F0.1): {0}")]
+    DuplicateJsonKey(String),
+    #[error("arquivo MCAP excede o limite máximo de {max} bytes (observado >= {actual} bytes)")]
+    FileTooLarge { actual: u64, max: u64 },
+    #[error("caminho MCAP não aponta para um arquivo regular (fail-closed)")]
+    NonRegularFile,
 }
 
 /// Contrato de gravador determinístico de episódios robóticos em formato MCAP/Foxglove.
@@ -534,4 +713,82 @@ pub trait ReadOnlyRos2Bridge: Send + Sync {
 
     /// Rejeita fail-closed qualquer tentativa de publicar comando/escrita de volta aos atuadores.
     fn reject_actuator_write(&self, topic: &str, payload: &[u8]) -> Result<(), Ros2BridgeError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actuators::ActuatorGroup;
+    use crate::ring::{GroupRingCycleReport, RingHealth};
+
+    fn sample_snapshot() -> BusTelemetrySnapshot {
+        let ring = RingCycleReport {
+            cycle_seq: 1,
+            primary_wkc: 99,
+            secondary_wkc: 99,
+            reconciled_wkc: 99,
+            expected_wkc: 99,
+            health: RingHealth::Healthy,
+            bidirectional_active: false,
+            dc_offset_ns: 0,
+            upper: GroupRingCycleReport::initial(ActuatorGroup::UpperBody),
+            lower: GroupRingCycleReport::initial(ActuatorGroup::LowerBody),
+        };
+        BusTelemetrySnapshot {
+            cycle_seq: 1,
+            transport_mode: TransportMode::InMemorySimulation,
+            upper_dof_count: 18,
+            lower_dof_count: 15,
+            energized: true,
+            barrier_permitted: true,
+            transport_kind: "in-memory-simulation".to_string(),
+            hardware_connected: false,
+            watchdog_stage: "NOMINAL".to_string(),
+            ring,
+            upper_ring: ring,
+            lower_ring: ring,
+            last_cycle_duration_ns: 10_000,
+            max_jitter_ns: 1_000,
+            joints: JointId::ALL
+                .iter()
+                .map(|&id| JointFeedback::initial(id))
+                .collect(),
+            fault_events_recorded: 0,
+            pending_reconciliations: 0,
+        }
+    }
+
+    #[test]
+    fn canonical_foxglove_topics_and_schemas_match_contract() {
+        let schemas = McapChannelSchema::canonical_foxglove_schemas();
+        assert_eq!(schemas[0].topic, TOPIC_JOINT_STATES);
+        assert_eq!(schemas[0].schema_name, SCHEMA_FOXGLOVE_JOINT_STATES);
+        assert_eq!(schemas[1].topic, TOPIC_IMU);
+        assert_eq!(schemas[1].schema_name, SCHEMA_FOXGLOVE_IMU);
+        assert_eq!(schemas[2].topic, TOPIC_SAFETY_STATE);
+        assert_eq!(schemas[2].schema_name, SCHEMA_ARKHE_SAFETY_STATE);
+    }
+
+    #[test]
+    fn bus_telemetry_snapshot_validate_finite_rejects_nan_and_inf() {
+        let mut snap = sample_snapshot();
+        assert!(snap.validate_finite().is_ok());
+
+        snap.joints[0].position_rad = f32::NAN;
+        assert_eq!(
+            snap.validate_finite(),
+            Err(McapReplayError::NonFiniteTelemetry {
+                field: "joints[].position_rad"
+            })
+        );
+
+        let mut snap_inf = sample_snapshot();
+        snap_inf.joints[3].torque_nm = f32::INFINITY;
+        assert_eq!(
+            snap_inf.validate_finite(),
+            Err(McapReplayError::NonFiniteTelemetry {
+                field: "joints[].torque_nm"
+            })
+        );
+    }
 }

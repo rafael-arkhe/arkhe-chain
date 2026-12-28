@@ -26,7 +26,9 @@ plus carried-over H-143, H-156, H-160, and frozen invariants I-1..I-5):
 
 import copy
 import os
+import re
 import uuid
+from dataclasses import dataclass
 
 from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
@@ -49,6 +51,7 @@ from .contracts import (
     RECOVERY_OP_PHASE_ORDER,
     RECOVERY_OP_SCHEMA,
     RETENTION_ENUM,
+    ROTATION_INTENT_SCHEMA,
     SEGMENT_EVENT_LIMIT_EXCEEDED,
     SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR,
     TX_INTENT_SCHEMA,
@@ -58,6 +61,7 @@ from .contracts import (
     classify_quarantined_superseded_variant_v0617,
     validate_approval_op_v0617,
     validate_recovery_op_v0617,
+    validate_rotation_intent_v0617,
     validate_tx_intent_v0617,
 )
 from .crypto_and_locks_v0616 import (
@@ -206,6 +210,413 @@ APPROVAL_KEYS = frozenset(
 )
 
 
+V0617_SEGMENT_CHAIN_MISMATCH = "V0617_SEGMENT_CHAIN_MISMATCH"
+V0617_SEGMENT_ROLLBACK = "V0617_SEGMENT_ROLLBACK"
+SEGMENT_CHECKPOINT_SCHEMA = "aaca-segment-checkpoint-v0.6.17"
+SEGMENT_CHECKPOINT_SIGN_DOMAIN = "AACA-SEGMENT-CHECKPOINT-v0.6.17"
+SEGMENT_CHECKPOINT_RECORD_KIND = "SEGMENT_CHECKPOINT"
+
+SEGMENT_CHECKPOINT_RECORD_KEYS = frozenset(
+    {
+        "record_kind",
+        "schema",
+        "policy_version",
+        "ledger_id",
+        "segment_id",
+        "prev_segment_head_digest",
+        "prev_segment_file_sha256",
+        "base_sequence",
+        "state_digest",
+        "anchor_epoch",
+        "projection_state",
+        "authority_principal_id",
+        "authority_role",
+        "signature_ed25519",
+    }
+)
+
+
+@dataclass(frozen=True)
+class SegmentCheckpoint:
+    """Cabeçalho imutável e assinado que encadeia segmentos sequenciais do LedgerV0616.
+
+    Preserva a continuidade causal entre o segmento anterior arquivado e o novo
+    segmento ativo, vinculando `segment_id`, `prev_segment_head_digest`,
+    `base_sequence`, `state_digest` e `anchor_epoch` sob assinatura Ed25519 da
+    autoridade de âncora.
+    """
+
+    segment_id: int
+    prev_segment_head_digest: str
+    base_sequence: int
+    state_digest: str
+    anchor_epoch: int
+    ledger_id: str
+    prev_segment_file_sha256: str
+    authority_principal_id: str
+    authority_role: str
+    signature_ed25519: str
+    schema: str = SEGMENT_CHECKPOINT_SCHEMA
+    policy_version: str = POLICY_VERSION
+    record_kind: str = SEGMENT_CHECKPOINT_RECORD_KIND
+
+    def to_signable_dict(self) -> dict[str, object]:
+        """Retorna o corpo canônico assinado pela autoridade de âncora."""
+        return {
+            "record_kind": self.record_kind,
+            "schema": self.schema,
+            "policy_version": self.policy_version,
+            "ledger_id": self.ledger_id,
+            "segment_id": self.segment_id,
+            "prev_segment_head_digest": self.prev_segment_head_digest,
+            "prev_segment_file_sha256": self.prev_segment_file_sha256,
+            "base_sequence": self.base_sequence,
+            "state_digest": self.state_digest,
+            "anchor_epoch": self.anchor_epoch,
+            "authority_principal_id": self.authority_principal_id,
+            "authority_role": self.authority_role,
+        }
+
+    def to_dict(self) -> dict[str, object]:
+        """Retorna a representação canônica completa do checkpoint (sem `projection_state`)."""
+        return {
+            **self.to_signable_dict(),
+            "signature_ed25519": self.signature_ed25519,
+        }
+
+
+def archived_segment_path(p: str, segment_id: int) -> str:
+    """Retorna o caminho determinístico de um segmento arquivado pelo seu `segment_id`."""
+    if not is_nonneg_int(segment_id):
+        raise IntegrityError(f"{V0617_SEGMENT_CHAIN_MISMATCH}: INVALID_SEGMENT_ID ({segment_id!r})")
+    return f"{p}.seg.{segment_id:06d}.jsonl"
+
+
+_PROJECTION_STATE_KEYS = frozenset(
+    {
+        "evidence",
+        "ev_by_h",
+        "ev_set_ver",
+        "receipts",
+        "versions",
+        "latest_version",
+        "ep_counter",
+        "dependencies",
+        "open_investigations",
+    }
+)
+
+
+def _serialize_projection_state(proj: ProjectionV0616) -> dict[str, object]:
+    """Serializa de forma canônica o estado semântico acumulado de `ProjectionV0616`."""
+    return {
+        "evidence": {k: proj.evidence[k] for k in sorted(proj.evidence)},
+        "ev_by_h": {k: list(proj.ev_by_h[k]) for k in sorted(proj.ev_by_h)},
+        "ev_set_ver": {k: proj.ev_set_ver[k] for k in sorted(proj.ev_set_ver)},
+        "receipts": {k: proj.receipts[k] for k in sorted(proj.receipts)},
+        "versions": [
+            [h_id, ver, proj.versions[(h_id, ver)]] for h_id, ver in sorted(proj.versions.keys())
+        ],
+        "latest_version": {k: proj.latest_version[k] for k in sorted(proj.latest_version)},
+        "ep_counter": {k: proj.ep_counter[k] for k in sorted(proj.ep_counter)},
+        "dependencies": {k: sorted(proj.dependencies[k]) for k in sorted(proj.dependencies)},
+        "open_investigations": {
+            k: proj.open_investigations[k] for k in sorted(proj.open_investigations)
+        },
+    }
+
+
+def _deserialize_projection_state(state: object) -> ProjectionV0616:
+    """Reconstrói `ProjectionV0616` a partir de `projection_state` validando schema fechado."""
+    if not isinstance(state, dict) or set(state.keys()) != _PROJECTION_STATE_KEYS:
+        raise IntegrityError(f"{V0617_SEGMENT_CHAIN_MISMATCH}: MALFORMED_PROJECTION_STATE_KEYS")
+    proj = ProjectionV0616()
+    if (
+        not isinstance(state["evidence"], dict)
+        or not isinstance(state["ev_by_h"], dict)
+        or not isinstance(state["ev_set_ver"], dict)
+        or not isinstance(state["receipts"], dict)
+        or not isinstance(state["versions"], list)
+        or not isinstance(state["latest_version"], dict)
+        or not isinstance(state["ep_counter"], dict)
+        or not isinstance(state["dependencies"], dict)
+        or not isinstance(state["open_investigations"], dict)
+    ):
+        raise IntegrityError(f"{V0617_SEGMENT_CHAIN_MISMATCH}: MALFORMED_PROJECTION_STATE_TYPES")
+
+    proj.evidence = copy.deepcopy(state["evidence"])
+    proj.ev_by_h = {str(k): list(v) for k, v in state["ev_by_h"].items()}
+    proj.ev_set_ver = {str(k): int(v) for k, v in state["ev_set_ver"].items()}
+    proj.receipts = copy.deepcopy(state["receipts"])
+    for item in state["versions"]:
+        if (
+            not isinstance(item, list)
+            or len(item) != 3
+            or not isinstance(item[0], str)
+            or not is_pos_int(item[1])
+            or not isinstance(item[2], dict)
+        ):
+            raise IntegrityError(
+                f"{V0617_SEGMENT_CHAIN_MISMATCH}: MALFORMED_PROJECTION_VERSION_ENTRY"
+            )
+        proj.versions[(item[0], item[1])] = copy.deepcopy(item[2])
+    proj.latest_version = {str(k): int(v) for k, v in state["latest_version"].items()}
+    proj.ep_counter = {str(k): int(v) for k, v in state["ep_counter"].items()}
+    proj.dependencies = {str(k): set(v) for k, v in state["dependencies"].items()}
+    proj.open_investigations = {str(k): str(v) for k, v in state["open_investigations"].items()}
+    return proj
+
+
+def _checkpoint_to_record(
+    cp: SegmentCheckpoint, projection_state: dict[str, object]
+) -> dict[str, object]:
+    """Serializa `SegmentCheckpoint` e `projection_state` para a linha de cabeçalho do segmento."""
+    return {
+        **cp.to_dict(),
+        "projection_state": projection_state,
+    }
+
+
+def _segment_head_digest(proj: ProjectionV0616, checkpoint: SegmentCheckpoint | None) -> str:
+    """Retorna o head digest acumulado considerando eventual `SegmentCheckpoint` de cabeçalho."""
+    if proj.events:
+        return proj.events[-1]["event_digest"]
+    if checkpoint is not None:
+        return checkpoint.prev_segment_head_digest
+    return "GENESIS"
+
+
+def _segment_total_event_count(proj: ProjectionV0616, checkpoint: SegmentCheckpoint | None) -> int:
+    """Retorna a contagem acumulada de eventos considerando `base_sequence` do checkpoint."""
+    base = checkpoint.base_sequence if checkpoint is not None else 0
+    return base + len(proj.events)
+
+
+def _is_checkpoint_header_candidate(obj: object) -> bool:
+    """Identifica se o primeiro registro JSONL de um segmento é um cabeçalho de checkpoint."""
+    if not isinstance(obj, dict):
+        return False
+    return (
+        obj.get("record_kind") == SEGMENT_CHECKPOINT_RECORD_KIND
+        or obj.get("schema") == SEGMENT_CHECKPOINT_SCHEMA
+        or "prev_segment_head_digest" in obj
+        or "anchor_epoch" in obj
+    )
+
+
+def _parse_and_verify_segment_checkpoint(
+    raw_obj: object,
+    trust_store: AuthorityTrustStore,
+    expected_ledger_id: str | None = None,
+) -> tuple[SegmentCheckpoint, ProjectionV0616]:
+    """Valida schema fechado, `state_digest` e assinatura Ed25519 de um `SegmentCheckpoint`."""
+    if not isinstance(raw_obj, dict) or set(raw_obj.keys()) != SEGMENT_CHECKPOINT_RECORD_KEYS:
+        raise IntegrityError(f"{V0617_SEGMENT_CHAIN_MISMATCH}: MALFORMED_CHECKPOINT_KEYS")
+    if (
+        raw_obj["record_kind"] != SEGMENT_CHECKPOINT_RECORD_KIND
+        or raw_obj["schema"] != SEGMENT_CHECKPOINT_SCHEMA
+        or raw_obj["policy_version"] != POLICY_VERSION
+    ):
+        raise IntegrityError(
+            f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_SCHEMA_OR_POLICY_MISMATCH"
+        )
+    try:
+        ledger_id = validate_identifier(raw_obj["ledger_id"], "ledger_id")
+    except IntegrityError as exc:
+        raise IntegrityError(
+            f"{V0617_SEGMENT_CHAIN_MISMATCH}: INVALID_CHECKPOINT_LEDGER_ID"
+        ) from exc
+    if expected_ledger_id is not None and ledger_id != expected_ledger_id:
+        raise IntegrityError(
+            f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_LEDGER_ID_MISMATCH "
+            f"({ledger_id} != {expected_ledger_id})"
+        )
+    segment_id = raw_obj["segment_id"]
+    base_sequence = raw_obj["base_sequence"]
+    anchor_epoch = raw_obj["anchor_epoch"]
+    if not is_pos_int(segment_id):
+        raise IntegrityError(
+            f"{V0617_SEGMENT_ROLLBACK}: INVALID_CHECKPOINT_SEGMENT_ID ({segment_id!r})"
+        )
+    if not is_pos_int(base_sequence):
+        raise IntegrityError(
+            f"{V0617_SEGMENT_ROLLBACK}: INVALID_CHECKPOINT_BASE_SEQUENCE ({base_sequence!r})"
+        )
+    if not is_pos_int(anchor_epoch):
+        raise IntegrityError(
+            f"{V0617_SEGMENT_ROLLBACK}: INVALID_CHECKPOINT_ANCHOR_EPOCH ({anchor_epoch!r})"
+        )
+    prev_head = raw_obj["prev_segment_head_digest"]
+    prev_file_sha = raw_obj["prev_segment_file_sha256"]
+    state_digest = raw_obj["state_digest"]
+    if not is_hex64(prev_head) or not is_hex64(prev_file_sha) or not is_hex64(state_digest):
+        raise IntegrityError(f"{V0617_SEGMENT_CHAIN_MISMATCH}: INVALID_CHECKPOINT_DIGEST_FORMAT")
+
+    proj_state = raw_obj["projection_state"]
+    proj = _deserialize_projection_state(proj_state)
+    if sha256_json(proj_state) != state_digest:
+        raise IntegrityError(f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_STATE_DIGEST_MISMATCH")
+
+    authority_principal_id = raw_obj["authority_principal_id"]
+    authority_role = raw_obj["authority_role"]
+    signature_hex = raw_obj["signature_ed25519"]
+    if (
+        not isinstance(authority_principal_id, str)
+        or not isinstance(authority_role, str)
+        or not isinstance(signature_hex, str)
+    ):
+        raise IntegrityError(f"{V0617_SEGMENT_CHAIN_MISMATCH}: INVALID_CHECKPOINT_SIGNER_FIELDS")
+
+    cp = SegmentCheckpoint(
+        segment_id=segment_id,
+        prev_segment_head_digest=prev_head,
+        base_sequence=base_sequence,
+        state_digest=state_digest,
+        anchor_epoch=anchor_epoch,
+        ledger_id=ledger_id,
+        prev_segment_file_sha256=prev_file_sha,
+        authority_principal_id=authority_principal_id,
+        authority_role=authority_role,
+        signature_ed25519=signature_hex,
+    )
+    try:
+        trust_store.verify_action_signature_at_epoch(
+            operation="SIGN_ANCHOR_REGISTRY",
+            principal_id=cp.authority_principal_id,
+            claimed_role=cp.authority_role,
+            domain_tag=SEGMENT_CHECKPOINT_SIGN_DOMAIN,
+            signed_payload=cp.to_signable_dict(),
+            signature_hex=cp.signature_ed25519,
+            anchor_seq=cp.anchor_epoch,
+        )
+    except (IntegrityError, AdjudicationError) as exc:
+        raise IntegrityError(
+            f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_SIGNATURE_INVALID ({exc})"
+        ) from exc
+    return cp, proj
+
+
+def _discover_archived_segments(
+    persist_path: str, allowed_root: str | None
+) -> list[tuple[int, str]]:
+    """Lista segmentos arquivados contíguos `0..M-1` de forma determinística e sem symlinks."""
+    parent = os.path.dirname(os.path.abspath(persist_path))
+    base = os.path.basename(persist_path)
+    if not os.path.isdir(parent):
+        return []
+    pattern = re.compile(rf"^{re.escape(base)}\.seg\.(\d{{6}})\.jsonl$")
+    found: list[tuple[int, str]] = []
+    for name in os.listdir(parent):
+        match = pattern.match(name)
+        if match is not None:
+            seg_id = int(match.group(1))
+            seg_path = os.path.join(parent, name)
+            found.append((seg_id, seg_path))
+    found.sort(key=lambda item: item[0])
+    for expected_id, (seg_id, seg_path) in enumerate(found):
+        if seg_id != expected_id:
+            raise IntegrityError(
+                f"{V0617_SEGMENT_CHAIN_MISMATCH}: ARCHIVED_SEGMENT_SEQUENCE_GAP "
+                f"(expected={expected_id}, got={seg_id})"
+            )
+        assert_safe_path_no_symlinks(seg_path, allowed_root, "archived_segment_path")
+    return found
+
+
+def _replay_segment_file(
+    path: str,
+    trust_store: AuthorityTrustStore,
+    expected_ledger_id: str | None = None,
+    require_checkpoint: bool = False,
+) -> tuple[ProjectionV0616, bytes, SegmentCheckpoint | None]:
+    """Executa replay estrito de um arquivo de segmento com suporte opcional a `SegmentCheckpoint`."""
+    if not os.path.exists(path):
+        if require_checkpoint:
+            raise IntegrityError(
+                f"{V0617_SEGMENT_CHAIN_MISMATCH}: MISSING_SEGMENT_FILE_WITH_CHECKPOINT"
+            )
+        return ProjectionV0616(), b"", None
+    with open(path, "rb") as f:
+        raw_bytes = f.read()
+    if not raw_bytes:
+        if require_checkpoint:
+            raise IntegrityError(
+                f"{V0617_SEGMENT_CHAIN_MISMATCH}: EMPTY_ROTATED_SEGMENT_MISSING_CHECKPOINT"
+            )
+        return ProjectionV0616(), b"", None
+
+    lines = raw_bytes.splitlines(keepends=True)
+    first_line = lines[0]
+    if not first_line.endswith(b"\n"):
+        if require_checkpoint:
+            raise IntegrityError(
+                f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_MISSING_TRAILING_NEWLINE"
+            )
+        raise IntegrityError("MISSING_TRAILING_NEWLINE line=1")
+    first_str = first_line.decode("utf-8").strip()
+    if not first_str:
+        if require_checkpoint:
+            raise IntegrityError(f"{V0617_SEGMENT_CHAIN_MISMATCH}: EMPTY_CHECKPOINT_LINE")
+        raise IntegrityError("EMPTY_LINE_FORBIDDEN line=1")
+    try:
+        first_obj = strict_json_loads(first_str)
+    except IntegrityError as exc:
+        if require_checkpoint:
+            raise IntegrityError(
+                f"{V0617_SEGMENT_CHAIN_MISMATCH}: INVALID_CHECKPOINT_JSON ({exc})"
+            ) from exc
+        raise IntegrityError(f"INVALID_JSON_ON_REPLAY line=1 ({exc})") from exc
+
+    if not _is_checkpoint_header_candidate(first_obj):
+        if require_checkpoint:
+            raise IntegrityError(
+                f"{V0617_SEGMENT_CHAIN_MISMATCH}: MISSING_SEGMENT_CHECKPOINT_HEADER"
+            )
+        proj, full_raw = replay_v0616(path, trust_store)
+        return proj, full_raw, None
+
+    cp, proj = _parse_and_verify_segment_checkpoint(
+        first_obj, trust_store, expected_ledger_id=expected_ledger_id
+    )
+    expected_prev = cp.prev_segment_head_digest
+    for offset, raw_line in enumerate(lines[1:], start=1):
+        lineno = offset + 1
+        if not raw_line.endswith(b"\n"):
+            raise IntegrityError(f"MISSING_TRAILING_NEWLINE line={lineno}")
+        s = raw_line.decode("utf-8").strip()
+        if not s:
+            raise IntegrityError(f"EMPTY_LINE_FORBIDDEN line={lineno}")
+        try:
+            ev = strict_json_loads(s)
+        except IntegrityError as exc:
+            raise IntegrityError(f"INVALID_JSON_ON_REPLAY line={lineno} ({exc})") from exc
+        expected_prev = apply_event_semantic(
+            proj, ev, expected_prev, trust_store, anchor_seq=cp.base_sequence + offset
+        )
+    return proj, raw_bytes, cp
+
+
+def _read_segment_checkpoint_header_only(
+    path: str,
+    trust_store: AuthorityTrustStore,
+    expected_ledger_id: str | None = None,
+) -> SegmentCheckpoint | None:
+    """Lê e verifica apenas a primeira linha de checkpoint de um segmento arquivado em O(1)."""
+    with open(path, "rb") as f:
+        first_line = f.readline()
+    if not first_line:
+        return None
+    if not first_line.endswith(b"\n"):
+        raise IntegrityError(f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_MISSING_TRAILING_NEWLINE")
+    first_obj = strict_json_loads(first_line.decode("utf-8").strip())
+    if not _is_checkpoint_header_candidate(first_obj):
+        return None
+    cp, _ = _parse_and_verify_segment_checkpoint(
+        first_obj, trust_store, expected_ledger_id=expected_ledger_id
+    )
+    return cp
+
+
 def pending_marker_path(p: str) -> str:
     return p + ".pending_recovery"
 
@@ -230,6 +641,10 @@ def tx_intent_journal_path(p: str) -> str:
     return p + ".tx_intent.json"
 
 
+def rotation_intent_journal_path(p: str) -> str:
+    return p + ".rotation_intent.json"
+
+
 def all_sidecar_paths(p: str) -> tuple[str, ...]:
     return (
         pending_marker_path(p),
@@ -238,6 +653,7 @@ def all_sidecar_paths(p: str) -> tuple[str, ...]:
         recovery_op_journal_path(p),
         approval_op_journal_path(p),
         tx_intent_journal_path(p),
+        rotation_intent_journal_path(p),
     )
 
 
@@ -1060,6 +1476,84 @@ class AnchorAuthorityService:
 
         return self._mutate_under_lock(mutate)
 
+    def get_registry_epoch(self) -> int:
+        """Retorna o `registry_epoch` verificado atual do registro de âncoras."""
+        with KernelFileLock(self.lock_path, self.lock_timeout_sec):
+            doc = self.load_verified_unlocked()
+            return int(doc["registry_epoch"])
+
+    def commit_segment_rotation(
+        self,
+        ledger_path: str,
+        expected_prev_head: str,
+        expected_prev_count: int,
+        expected_prev_file_sha: str,
+        checkpoint: SegmentCheckpoint,
+        new_file_sha256: str,
+    ) -> dict:
+        """Registra na âncora a rotação atômica de segmento com `SegmentCheckpoint` assinado."""
+        key = self._canon_key(ledger_path)
+        if not isinstance(checkpoint, SegmentCheckpoint):
+            raise IntegrityError(
+                f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_MUST_BE_SEGMENT_CHECKPOINT"
+            )
+        if not is_hex64(new_file_sha256) or not is_hex64(expected_prev_file_sha):
+            raise IntegrityError(f"{V0617_SEGMENT_CHAIN_MISMATCH}: INVALID_ROTATION_FILE_SHA256")
+        _validate_head_vs_count(expected_prev_head, expected_prev_count, "expected_prev")
+        if (
+            checkpoint.prev_segment_head_digest != expected_prev_head
+            or checkpoint.base_sequence != expected_prev_count
+            or checkpoint.prev_segment_file_sha256 != expected_prev_file_sha
+        ):
+            raise IntegrityError(
+                f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_PRECONDITION_MISMATCH"
+            )
+        try:
+            self.trust_store.verify_action_signature_at_epoch(
+                operation="SIGN_ANCHOR_REGISTRY",
+                principal_id=checkpoint.authority_principal_id,
+                claimed_role=checkpoint.authority_role,
+                domain_tag=SEGMENT_CHECKPOINT_SIGN_DOMAIN,
+                signed_payload=checkpoint.to_signable_dict(),
+                signature_hex=checkpoint.signature_ed25519,
+                anchor_seq=checkpoint.anchor_epoch,
+            )
+        except (IntegrityError, AdjudicationError) as exc:
+            raise IntegrityError(
+                f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_SIGNATURE_INVALID ({exc})"
+            ) from exc
+
+        def mutate(entries: dict[str, dict]) -> dict:
+            cur = entries.get(key)
+            if cur is None:
+                raise IntegrityError("ANCHOR_ENTRY_MISSING_FOR_LEDGER")
+            if cur["status"] not in {"REGISTERED_CLEAN", "CLEAN_VERIFIED", "APPROVED"}:
+                raise IntegrityError(f"ANCHOR_STATE_NOT_WRITABLE ({cur['status']})")
+            if cur["ledger_id"] != checkpoint.ledger_id:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_LEDGER_ID_MISMATCH"
+                )
+            # Verificação idempotente para reconciliação pós-crash de rotação
+            if (
+                cur["current_head_digest"] == expected_prev_head
+                and cur["current_event_count"] == expected_prev_count
+                and cur["current_file_sha256"] == new_file_sha256
+            ):
+                return copy.deepcopy(cur)
+            if (
+                cur["current_head_digest"] != expected_prev_head
+                or cur["current_event_count"] != expected_prev_count
+                or cur["current_file_sha256"] != expected_prev_file_sha
+            ):
+                raise IntegrityError("H-167: ANCHOR_HEAD_PRECONDITION_MISMATCH")
+            nxt = copy.deepcopy(cur)
+            nxt["entry_epoch"] = cur["entry_epoch"] + 1
+            nxt["current_file_sha256"] = new_file_sha256
+            entries[key] = nxt
+            return copy.deepcopy(nxt)
+
+        return self._mutate_under_lock(mutate)
+
 
 # ---------------------------------------------------------------------------
 # Ledger Lifecycle Initialization Helpers
@@ -1136,12 +1630,14 @@ def _validate_source_recovery_preconditions(
             f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: INVALID_ANCHORED_SHA256"
         )
 
-    # Semantic prefix extraction (rejecting blank lines & normalizing final '\n')
+    # Semantic prefix extraction (rejecting blank lines, supporting SegmentCheckpoint header & normalizing final '\n')
     proj = ProjectionV0616()
+    checkpoint: SegmentCheckpoint | None = None
     expected_prev = "GENESIS"
     valid_lines: list[bytes] = []
     corrupt_tail_bytes = b""
     stop_reason: str | None = None
+    expected_cp_ledger_id = src_entry["ledger_id"] if src_status == "REGISTERED_CLEAN" else None
     lines = orig_bytes.splitlines(keepends=True)
     for idx, raw_line in enumerate(lines):
         try:
@@ -1149,9 +1645,18 @@ def _validate_source_recovery_preconditions(
             if not s:
                 raise IntegrityError(f"EMPTY_LINE_IN_SOURCE line={idx + 1}")
             ev = strict_json_loads(s)
+            if idx == 0 and _is_checkpoint_header_candidate(ev):
+                checkpoint, proj = _parse_and_verify_segment_checkpoint(
+                    ev, trust_store, expected_ledger_id=expected_cp_ledger_id
+                )
+                expected_prev = checkpoint.prev_segment_head_digest
+                norm_line = raw_line if raw_line.endswith(b"\n") else (raw_line + b"\n")
+                valid_lines.append(norm_line)
+                continue
+            base_seq = checkpoint.base_sequence if checkpoint is not None else 0
             cand = copy.deepcopy(proj)
             expected_prev = apply_event_semantic(
-                cand, ev, expected_prev, trust_store, anchor_seq=idx + 1
+                cand, ev, expected_prev, trust_store, anchor_seq=base_seq + len(proj.events) + 1
             )
             proj = cand
             norm_line = raw_line if raw_line.endswith(b"\n") else (raw_line + b"\n")
@@ -1163,7 +1668,7 @@ def _validate_source_recovery_preconditions(
             break
 
     tail_failed = stop_reason is not None
-    valid_count = len(valid_lines)
+    valid_count = _segment_total_event_count(proj, checkpoint)
 
     if orig_sha == anchored_sha:
         if tail_failed or valid_count != anchored_count or expected_prev != anchored_head:
@@ -1196,14 +1701,28 @@ def _validate_source_recovery_preconditions(
             f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: "
             f"VALID_PREFIX_BELOW_ANCHOR ({valid_count} < {anchored_count})"
         )
-    anchored_prefix_bytes = b"".join(lines[:anchored_count])
+    if checkpoint is not None:
+        anchored_in_segment = anchored_count - checkpoint.base_sequence
+        if anchored_in_segment < 0:
+            raise IntegrityError(
+                f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: "
+                f"CHECKPOINT_BASE_SEQUENCE_EXCEEDS_ANCHOR ({checkpoint.base_sequence} > {anchored_count})"
+            )
+        anchored_prefix_bytes = b"".join(lines[: 1 + anchored_in_segment])
+        head_at_anchor = (
+            checkpoint.prev_segment_head_digest
+            if anchored_in_segment == 0
+            else proj.events[anchored_in_segment - 1]["event_digest"]
+        )
+    else:
+        anchored_prefix_bytes = b"".join(lines[:anchored_count])
+        head_at_anchor = (
+            "GENESIS" if anchored_count == 0 else proj.events[anchored_count - 1]["event_digest"]
+        )
     if sha256_bytes(anchored_prefix_bytes) != anchored_sha:
         raise IntegrityError(
             f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: ANCHORED_PREFIX_SHA256_MISMATCH"
         )
-    head_at_anchor = (
-        "GENESIS" if anchored_count == 0 else proj.events[anchored_count - 1]["event_digest"]
-    )
     if head_at_anchor != anchored_head:
         raise IntegrityError(
             f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: ANCHORED_HEAD_DIGEST_MISMATCH"
@@ -1423,7 +1942,7 @@ def quarantine_and_recover_segment(
             "recovered_path": rec_abs,
             "recovered_sha256": rec_sha,
             "last_valid_event_digest": expected_prev,
-            "valid_events_recovered": len(valid_lines),
+            "valid_events_recovered": precond.valid_prefix_event_count,
             "corrupt_tail_bytes_len": len(corrupt_tail_bytes) if tail_failed else 0,
             "verified_by_recovery_procedure": True,
             "tail_integrity_failed": tail_failed,
@@ -1460,10 +1979,10 @@ def quarantine_and_recover_segment(
                 and rec_ent["ledger_id"] == rec_lid
                 and rec_ent["snapshot_recovered_sha256"] == rec_sha
                 and rec_ent["snapshot_head_digest"] == expected_prev
-                and rec_ent["snapshot_event_count"] == len(valid_lines)
+                and rec_ent["snapshot_event_count"] == precond.valid_prefix_event_count
                 and rec_ent["current_file_sha256"] == rec_sha
                 and rec_ent["current_head_digest"] == expected_prev
-                and rec_ent["current_event_count"] == len(valid_lines)
+                and rec_ent["current_event_count"] == precond.valid_prefix_event_count
                 and rec_ent["expected_original_path"] == src_abs
                 and rec_ent["expected_quarantine_path"] == quar_abs
                 and rec_ent["approval_digest"] is None
@@ -1593,9 +2112,12 @@ class LedgerV0616:
         anchor_service: AnchorAuthorityService,
         lock_timeout_sec: float = 5.0,
         max_events_per_segment: int = MAX_EVENTS_PER_SEGMENT,
+        auto_rotate_segments: bool = False,
     ):
         if not is_pos_int(max_events_per_segment):
             raise IntegrityError(f"INVALID_MAX_EVENTS_PER_SEGMENT ({max_events_per_segment!r})")
+        if not isinstance(auto_rotate_segments, bool):
+            raise IntegrityError(f"INVALID_AUTO_ROTATE_SEGMENTS ({auto_rotate_segments!r})")
         self.anchor_service = anchor_service
         self.trust_store = anchor_service.trust_store
         self.allowed_root = anchor_service.allowed_root
@@ -1605,21 +2127,64 @@ class LedgerV0616:
         self.lock_path = self.persist_path + ".lock"
         self.lock_timeout_sec = lock_timeout_sec
         self.max_events_per_segment = max_events_per_segment
+        self.auto_rotate_segments = auto_rotate_segments
+        self._active_segment_event_index: dict[str, dict] = {}
+        self._cached_projection: ProjectionV0616 | None = None
+        self._cached_checkpoint: SegmentCheckpoint | None = None
+        self._cached_file_sha256: str | None = None
+        self._cached_head_digest: str | None = None
+        self._cached_event_count: int | None = None
+        self._cached_archived_count: int | None = None
+        self._cached_trust_store_digest: str | None = None
+
+    def _invalidate_active_segment_cache(self) -> None:
+        """Invalida o cache em memória do segmento ativo (fail-closed)."""
+        self._cached_projection = None
+        self._cached_checkpoint = None
+        self._cached_file_sha256 = None
+        self._cached_head_digest = None
+        self._cached_event_count = None
+        self._cached_archived_count = None
+        self._cached_trust_store_digest = None
+        self._active_segment_event_index.clear()
+
+    def _update_active_segment_cache(
+        self,
+        proj: ProjectionV0616,
+        checkpoint: SegmentCheckpoint | None,
+        file_sha256: str,
+        head_digest: str,
+        event_count: int,
+        archived_count: int,
+    ) -> None:
+        """Atualiza o cache em memória do segmento ativo e o índice `dict` por `event_id`."""
+        self._cached_projection = proj
+        self._cached_checkpoint = checkpoint
+        self._cached_file_sha256 = file_sha256
+        self._cached_head_digest = head_digest
+        self._cached_event_count = event_count
+        self._cached_archived_count = archived_count
+        self._cached_trust_store_digest = self.trust_store.trust_store_digest()
+        self._active_segment_event_index = dict(proj.event_by_id)
 
     # -----------------------------------------------------------------------
     # Gate & Lineage Continuity Verification (I-1, I-2, I-3 / H-165, H-166, H-167)
     # -----------------------------------------------------------------------
 
-    def _verify_writable_and_replay_unlocked(self) -> tuple[dict, ProjectionV0616, bytes]:
+    def _verify_writable_and_replay_unlocked(
+        self,
+        *,
+        allow_cache: bool = True,
+    ) -> tuple[dict, ProjectionV0616, bytes, SegmentCheckpoint | None]:
         """
-        Executes inside `KernelFileLock(self.lock_path)`.
+        Executa sob `KernelFileLock(self.lock_path)`.
         Enforces:
           1. Zero incomplete operation journals (`.recovery_op.json`, `.approval_op.json`, `.tx_intent.json`).
           2. Signed Anchor Registry integrity across ALL entries (H-166) and mandatory entry for this ledger.
           3. Exhaustive state <-> sidecars coherence matrix (I-1 / H-157).
           4. Exact `anchor.approval_digest == sidecar.approval_digest` + Ed25519 signature check (I-2 / H-165).
-          5. Full semantic replay (`replay_v0616`) + prefix byte/head derivation from immutable
-             `snapshot_*` + exact match against monotonic `current_*` commitment (I-3 / H-167).
+          5. Replay do segmento ativo (com verificação de `SegmentCheckpoint` e anti-rollback) ou
+             reaproveitamento do cache em memória validado por SHA-256 do arquivo ativo e compromisso da âncora.
         """
         assert_safe_path_no_symlinks(self.persist_path, self.allowed_root, "persist_path")
 
@@ -1629,6 +2194,8 @@ class LedgerV0616:
             raise IntegrityError("H-168: INCOMPLETE_APPROVAL_OP_JOURNAL_FAIL_CLOSED")
         if os.path.lexists(tx_intent_journal_path(self.persist_path)):
             raise IntegrityError("H-168: UNCOMMITTED_TX_INTENT_NEEDS_RECONCILE")
+        if os.path.lexists(rotation_intent_journal_path(self.persist_path)):
+            raise IntegrityError("H-168: UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE")
 
         anchor_entry = self.anchor_service.get_entry(self.persist_path)
         if anchor_entry is None:
@@ -1647,6 +2214,7 @@ class LedgerV0616:
         if st == "PENDING":
             raise IntegrityError("I-1: ANCHOR_PENDING_NOT_WRITABLE")
 
+        mf: dict | None = None
         if st == "REGISTERED_CLEAN":
             if mk_ex or mf_ex or ap_ex:
                 raise IntegrityError("H-157: UNEXPECTED_SIDECAR_ON_REGISTERED_CLEAN")
@@ -1680,33 +2248,150 @@ class LedgerV0616:
         if not os.path.isfile(self.persist_path):
             raise IntegrityError("LEDGER_FILE_MISSING")
 
-        proj, raw_bytes = replay_v0616(self.persist_path, self.trust_store)
+        archived = _discover_archived_segments(self.persist_path, self.allowed_root)
+        expected_active_seg_id = len(archived)
+
+        if allow_cache and self._cached_projection is not None:
+            with open(self.persist_path, "rb") as f:
+                disk_bytes = f.read()
+            disk_sha = sha256_bytes(disk_bytes)
+            if (
+                disk_sha == self._cached_file_sha256
+                and disk_sha == anchor_entry["current_file_sha256"]
+                and self._cached_head_digest == anchor_entry["current_head_digest"]
+                and self._cached_event_count == anchor_entry["current_event_count"]
+                and self._cached_archived_count == expected_active_seg_id
+                and self._cached_trust_store_digest == self.trust_store.trust_store_digest()
+            ):
+                return anchor_entry, self._cached_projection, disk_bytes, self._cached_checkpoint
+
+        expected_cp_ledger_id = (
+            None
+            if (st in {"CLEAN_VERIFIED", "APPROVED"} and expected_active_seg_id == 0)
+            else anchor_entry["ledger_id"]
+        )
+        proj, raw_bytes, checkpoint = _replay_segment_file(
+            self.persist_path,
+            self.trust_store,
+            expected_ledger_id=expected_cp_ledger_id,
+            require_checkpoint=(expected_active_seg_id > 0),
+        )
+        if expected_active_seg_id == 0 and checkpoint is not None:
+            if st not in {"CLEAN_VERIFIED", "APPROVED"} or mf is None:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_CHAIN_MISMATCH}: UNEXPECTED_CHECKPOINT_WITHOUT_ARCHIVED_SEGMENTS"
+                )
+            if checkpoint.ledger_id not in {anchor_entry["ledger_id"], mf["source_ledger_id"]}:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_LEDGER_ID_MISMATCH "
+                    f"({checkpoint.ledger_id} != {anchor_entry['ledger_id']})"
+                )
+            current_registry_epoch = self.anchor_service.get_registry_epoch()
+            if checkpoint.anchor_epoch > current_registry_epoch:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_ROLLBACK}: CHECKPOINT_ANCHOR_EPOCH_AHEAD_OF_REGISTRY "
+                    f"({checkpoint.anchor_epoch} > {current_registry_epoch})"
+                )
+        elif checkpoint is not None:
+            if checkpoint.segment_id < expected_active_seg_id:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_ROLLBACK}: SEGMENT_ID_ROLLBACK "
+                    f"(checkpoint={checkpoint.segment_id} < expected={expected_active_seg_id})"
+                )
+            if checkpoint.segment_id != expected_active_seg_id:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_CHAIN_MISMATCH}: SEGMENT_ID_MISMATCH "
+                    f"(checkpoint={checkpoint.segment_id} != expected={expected_active_seg_id})"
+                )
+            current_registry_epoch = self.anchor_service.get_registry_epoch()
+            if checkpoint.anchor_epoch > current_registry_epoch:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_ROLLBACK}: CHECKPOINT_ANCHOR_EPOCH_AHEAD_OF_REGISTRY "
+                    f"({checkpoint.anchor_epoch} > {current_registry_epoch})"
+                )
+            prev_seg_id, prev_seg_path = archived[-1]
+            if sha256_file(prev_seg_path) != checkpoint.prev_segment_file_sha256:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_CHAIN_MISMATCH}: PREV_SEGMENT_FILE_SHA256_MISMATCH"
+                )
+            if prev_seg_id >= 1:
+                prev_cp = _read_segment_checkpoint_header_only(
+                    prev_seg_path, self.trust_store, expected_ledger_id=anchor_entry["ledger_id"]
+                )
+                if prev_cp is None:
+                    raise IntegrityError(
+                        f"{V0617_SEGMENT_CHAIN_MISMATCH}: PREV_ARCHIVED_SEGMENT_MISSING_CHECKPOINT"
+                    )
+                if checkpoint.anchor_epoch <= prev_cp.anchor_epoch:
+                    raise IntegrityError(
+                        f"{V0617_SEGMENT_ROLLBACK}: CHECKPOINT_ANCHOR_EPOCH_ROLLBACK "
+                        f"({checkpoint.anchor_epoch} <= {prev_cp.anchor_epoch})"
+                    )
+                if checkpoint.base_sequence <= prev_cp.base_sequence:
+                    raise IntegrityError(
+                        f"{V0617_SEGMENT_ROLLBACK}: CHECKPOINT_BASE_SEQUENCE_ROLLBACK "
+                        f"({checkpoint.base_sequence} <= {prev_cp.base_sequence})"
+                    )
+
         actual_sha = sha256_bytes(raw_bytes)
-        actual_head = proj.head_digest()
-        actual_count = len(proj.events)
+        actual_head = _segment_head_digest(proj, checkpoint)
+        actual_count = _segment_total_event_count(proj, checkpoint)
 
         # H-167 / I-3: Verify historical prefix derives byte-for-byte & head-for-head from approved snapshot!
         if st in {"CLEAN_VERIFIED", "APPROVED"}:
             snap_n = anchor_entry["snapshot_event_count"]
             if actual_count < snap_n:
                 raise IntegrityError("H-167: LEDGER_TRUNCATED_BELOW_APPROVED_SNAPSHOT")
-            lines = raw_bytes.splitlines(keepends=True)
-            prefix_bytes = b"".join(lines[:snap_n])
-            if sha256_bytes(prefix_bytes) != anchor_entry["snapshot_recovered_sha256"]:
-                raise IntegrityError("H-167: SNAPSHOT_PREFIX_BYTES_DIVERGED")
-            head_at_snap = "GENESIS" if snap_n == 0 else proj.events[snap_n - 1]["event_digest"]
-            if head_at_snap != anchor_entry["snapshot_head_digest"]:
-                raise IntegrityError("H-167: SNAPSHOT_HEAD_DIGEST_DIVERGED")
+            if checkpoint is None:
+                lines = raw_bytes.splitlines(keepends=True)
+                prefix_bytes = b"".join(lines[:snap_n])
+                if sha256_bytes(prefix_bytes) != anchor_entry["snapshot_recovered_sha256"]:
+                    raise IntegrityError("H-167: SNAPSHOT_PREFIX_BYTES_DIVERGED")
+                head_at_snap = "GENESIS" if snap_n == 0 else proj.events[snap_n - 1]["event_digest"]
+                if head_at_snap != anchor_entry["snapshot_head_digest"]:
+                    raise IntegrityError("H-167: SNAPSHOT_HEAD_DIGEST_DIVERGED")
+            elif expected_active_seg_id == 0:
+                snap_in_seg = snap_n - checkpoint.base_sequence
+                if snap_in_seg < 0:
+                    raise IntegrityError("H-167: LEDGER_TRUNCATED_BELOW_APPROVED_SNAPSHOT")
+                lines = raw_bytes.splitlines(keepends=True)
+                prefix_bytes = b"".join(lines[: 1 + snap_in_seg])
+                if sha256_bytes(prefix_bytes) != anchor_entry["snapshot_recovered_sha256"]:
+                    raise IntegrityError("H-167: SNAPSHOT_PREFIX_BYTES_DIVERGED")
+                head_at_snap = (
+                    checkpoint.prev_segment_head_digest
+                    if snap_in_seg == 0
+                    else proj.events[snap_in_seg - 1]["event_digest"]
+                )
+                if head_at_snap != anchor_entry["snapshot_head_digest"]:
+                    raise IntegrityError("H-167: SNAPSHOT_HEAD_DIGEST_DIVERGED")
 
         # H-167 / I-3: Verify current ledger matches Anchor Authority's monotonic head commitment!
+        if checkpoint is not None and actual_count < anchor_entry["current_event_count"]:
+            raise IntegrityError(
+                f"{V0617_SEGMENT_ROLLBACK}: ACTIVE_SEGMENT_COUNT_BELOW_ANCHOR "
+                f"({actual_count} < {anchor_entry['current_event_count']})"
+            )
         if (
             actual_sha != anchor_entry["current_file_sha256"]
             or actual_head != anchor_entry["current_head_digest"]
             or actual_count != anchor_entry["current_event_count"]
         ):
+            if checkpoint is not None:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_CHAIN_MISMATCH}: ACTIVE_SEGMENT_ANCHOR_COMMITMENT_MISMATCH"
+                )
             raise IntegrityError("H-167: UNAUTHORIZED_EXTERNAL_LEDGER_MUTATION_OR_ROLLBACK")
 
-        return anchor_entry, proj, raw_bytes
+        self._update_active_segment_cache(
+            proj=proj,
+            checkpoint=checkpoint,
+            file_sha256=actual_sha,
+            head_digest=actual_head,
+            event_count=actual_count,
+            archived_count=expected_active_seg_id,
+        )
+        return anchor_entry, proj, raw_bytes, checkpoint
 
     def _load_and_check_manifest_against_anchor(
         self, mf_path: str, anchor_entry: dict
@@ -1742,6 +2427,8 @@ class LedgerV0616:
             raise IntegrityError("H-168: INCOMPLETE_APPROVAL_OP_JOURNAL_FAIL_CLOSED")
         if os.path.lexists(tx_intent_journal_path(self.persist_path)):
             raise IntegrityError("H-168: UNCOMMITTED_TX_INTENT_NEEDS_RECONCILE")
+        if os.path.lexists(rotation_intent_journal_path(self.persist_path)):
+            raise IntegrityError("H-168: UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE")
 
         anchor_entry = self.anchor_service.get_entry(self.persist_path)
         if anchor_entry is None:
@@ -1749,14 +2436,16 @@ class LedgerV0616:
         st = anchor_entry["status"]
 
         if st in {"REGISTERED_CLEAN", "CLEAN_VERIFIED", "APPROVED"}:
-            ent, proj, raw_bytes = self._verify_writable_and_replay_unlocked()
+            ent, proj, raw_bytes, checkpoint = self._verify_writable_and_replay_unlocked(
+                allow_cache=False
+            )
             return {
                 "verified": True,
                 "ledger_id": ent["ledger_id"],
                 "anchor_status": ent["status"],
                 "writable": True,
-                "event_count": len(proj.events),
-                "head_digest": proj.head_digest(),
+                "event_count": _segment_total_event_count(proj, checkpoint),
+                "head_digest": _segment_head_digest(proj, checkpoint),
                 "file_sha256": sha256_bytes(raw_bytes),
             }
 
@@ -1803,10 +2492,21 @@ class LedgerV0616:
                     raise IntegrityError("H-130: MARKER_MANIFEST_HASH_MISMATCH")
             if not os.path.isfile(self.persist_path):
                 raise IntegrityError("LEDGER_FILE_MISSING")
-            proj, raw_bytes = replay_v0616(self.persist_path, self.trust_store)
+            proj, raw_bytes, checkpoint = _replay_segment_file(
+                self.persist_path,
+                self.trust_store,
+                expected_ledger_id=None,
+            )
+            if checkpoint is not None and checkpoint.ledger_id not in {
+                anchor_entry["ledger_id"],
+                mf["source_ledger_id"],
+            }:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_LEDGER_ID_MISMATCH"
+                )
             actual_sha = sha256_bytes(raw_bytes)
-            actual_head = proj.head_digest()
-            actual_count = len(proj.events)
+            actual_head = _segment_head_digest(proj, checkpoint)
+            actual_count = _segment_total_event_count(proj, checkpoint)
             if (
                 actual_sha != anchor_entry["current_file_sha256"]
                 or actual_head != anchor_entry["current_head_digest"]
@@ -1833,20 +2533,339 @@ class LedgerV0616:
     def verify_writable_state(self) -> dict:
         """P1-06: Verificação estrita de prontidão de escrita (isolada para caminho de mutação)."""
         with KernelFileLock(self.lock_path, self.lock_timeout_sec):
-            ent, proj, raw_bytes = self._verify_writable_and_replay_unlocked()
+            ent, proj, raw_bytes, checkpoint = self._verify_writable_and_replay_unlocked(
+                allow_cache=False
+            )
             return {
                 "verified": True,
                 "ledger_id": ent["ledger_id"],
                 "anchor_status": ent["status"],
                 "writable": True,
-                "event_count": len(proj.events),
-                "head_digest": proj.head_digest(),
+                "event_count": _segment_total_event_count(proj, checkpoint),
+                "head_digest": _segment_head_digest(proj, checkpoint),
                 "file_sha256": sha256_bytes(raw_bytes),
             }
 
     def verify_ledger_integrity(self) -> dict:
         """Fachada compatível delegando para `verify_writable_state()`."""
         return self.verify_writable_state()
+
+    def _rotate_segment_unlocked(
+        self,
+        anchor_entry: dict,
+        proj: ProjectionV0616,
+        raw_bytes: bytes,
+        current_checkpoint: SegmentCheckpoint | None,
+        *,
+        fault_at: str | None = None,
+    ) -> tuple[SegmentCheckpoint, dict, ProjectionV0616, bytes]:
+        """Executa rotação determinística do segmento ativo sob `KernelFileLock(self.lock_path)`."""
+        authority_signer = self.anchor_service.authority_signer
+        if authority_signer is None:
+            raise AdjudicationError("ANCHOR_SIGNER_REQUIRED_FOR_MUTATION")
+        if len(proj.events) == 0:
+            raise IntegrityError(f"{V0617_SEGMENT_CHAIN_MISMATCH}: CANNOT_ROTATE_EMPTY_SEGMENT")
+
+        prev_segment_id = 0 if current_checkpoint is None else current_checkpoint.segment_id
+        next_segment_id = prev_segment_id + 1
+        prev_head = _segment_head_digest(proj, current_checkpoint)
+        base_sequence = _segment_total_event_count(proj, current_checkpoint)
+        prev_file_sha = sha256_bytes(raw_bytes)
+        anchor_epoch = self.anchor_service.get_registry_epoch()
+
+        if current_checkpoint is not None and anchor_epoch <= current_checkpoint.anchor_epoch:
+            raise IntegrityError(
+                f"{V0617_SEGMENT_ROLLBACK}: NON_MONOTONIC_ANCHOR_EPOCH_ON_ROTATION "
+                f"({anchor_epoch} <= {current_checkpoint.anchor_epoch})"
+            )
+
+        projection_state = _serialize_projection_state(proj)
+        state_digest = sha256_json(projection_state)
+
+        unsigned_cp = SegmentCheckpoint(
+            segment_id=next_segment_id,
+            prev_segment_head_digest=prev_head,
+            base_sequence=base_sequence,
+            state_digest=state_digest,
+            anchor_epoch=anchor_epoch,
+            ledger_id=anchor_entry["ledger_id"],
+            prev_segment_file_sha256=prev_file_sha,
+            authority_principal_id=authority_signer.principal_id,
+            authority_role=authority_signer.role,
+            signature_ed25519="",
+        )
+        sig_hex = authority_signer.sign_obj(
+            SEGMENT_CHECKPOINT_SIGN_DOMAIN, unsigned_cp.to_signable_dict()
+        )
+        checkpoint = SegmentCheckpoint(
+            segment_id=next_segment_id,
+            prev_segment_head_digest=prev_head,
+            base_sequence=base_sequence,
+            state_digest=state_digest,
+            anchor_epoch=anchor_epoch,
+            ledger_id=anchor_entry["ledger_id"],
+            prev_segment_file_sha256=prev_file_sha,
+            authority_principal_id=authority_signer.principal_id,
+            authority_role=authority_signer.role,
+            signature_ed25519=sig_hex,
+        )
+        self.trust_store.verify_action_signature(
+            operation="SIGN_ANCHOR_REGISTRY",
+            principal_id=checkpoint.authority_principal_id,
+            claimed_role=checkpoint.authority_role,
+            domain_tag=SEGMENT_CHECKPOINT_SIGN_DOMAIN,
+            signed_payload=checkpoint.to_signable_dict(),
+            signature_hex=checkpoint.signature_ed25519,
+        )
+
+        checkpoint_record = _checkpoint_to_record(checkpoint, projection_state)
+        checkpoint_line_bytes = (canonical_json(checkpoint_record) + "\n").encode("utf-8")
+        new_file_sha = sha256_bytes(checkpoint_line_bytes)
+
+        archive_path = assert_safe_path_no_symlinks(
+            archived_segment_path(self.persist_path, prev_segment_id),
+            self.allowed_root,
+            "archived_segment_path",
+        )
+        rot_p = assert_safe_path_no_symlinks(
+            rotation_intent_journal_path(self.persist_path),
+            self.allowed_root,
+            "rotation_intent_journal",
+        )
+        rot_intent = {
+            "schema": ROTATION_INTENT_SCHEMA,
+            "ledger_id": anchor_entry["ledger_id"],
+            "prev_segment_id": prev_segment_id,
+            "next_segment_id": next_segment_id,
+            "prev_head_digest": prev_head,
+            "prev_event_count": base_sequence,
+            "prev_file_sha256": prev_file_sha,
+            "archive_path": archive_path,
+            "new_file_sha256": new_file_sha,
+            "checkpoint": checkpoint.to_dict(),
+        }
+        validate_rotation_intent_v0617(rot_intent)
+
+        try:
+            # Fase 1: grava journal de intenção de rotação fail-closed
+            write_atomic_exclusive_link(rot_p, canonical_bytes(rot_intent))
+            _maybe_fault(fault_at, "AFTER_ROTATION_INTENT")
+
+            # Fase 2: arquivamento exclusivo (temp -> fsync -> os.link -> sync_parent_dir)
+            try:
+                write_atomic_exclusive_link(archive_path, raw_bytes)
+            except FileExistsError as exc:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_ROLLBACK}: ARCHIVED_SEGMENT_ALREADY_EXISTS ({archive_path})"
+                ) from exc
+            _maybe_fault(fault_at, "AFTER_ARCHIVE_WRITTEN")
+
+            # Fase 3: substituição atômica do segmento ativo pelo cabeçalho assinado
+            write_atomic_replace(self.persist_path, checkpoint_line_bytes)
+            _maybe_fault(fault_at, "AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR")
+
+            # Fase 4: confirmação na âncora e remoção do journal somente após commit
+            new_anchor_entry = self.anchor_service.commit_segment_rotation(
+                ledger_path=self.persist_path,
+                expected_prev_head=prev_head,
+                expected_prev_count=base_sequence,
+                expected_prev_file_sha=prev_file_sha,
+                checkpoint=checkpoint,
+                new_file_sha256=new_file_sha,
+            )
+            unlink_and_sync(rot_p)
+        except Exception:
+            self._invalidate_active_segment_cache()
+            raise
+
+        proj.events.clear()
+        proj.event_by_id.clear()
+        self._update_active_segment_cache(
+            proj=proj,
+            checkpoint=checkpoint,
+            file_sha256=new_file_sha,
+            head_digest=prev_head,
+            event_count=base_sequence,
+            archived_count=next_segment_id,
+        )
+        return checkpoint, new_anchor_entry, proj, checkpoint_line_bytes
+
+    def rotate_segment(self, fault_at: str | None = None) -> SegmentCheckpoint:
+        """Executa rotação determinística do segmento ativo emitindo `SegmentCheckpoint` assinado."""
+        with KernelFileLock(self.lock_path, self.lock_timeout_sec):
+            anchor_entry, proj, raw_bytes, current_checkpoint = (
+                self._verify_writable_and_replay_unlocked(allow_cache=True)
+            )
+            checkpoint, _, _, _ = self._rotate_segment_unlocked(
+                anchor_entry, proj, raw_bytes, current_checkpoint, fault_at=fault_at
+            )
+            return checkpoint
+
+    def verify_chain(self) -> dict:
+        """Valida toda a cadeia de segmentos arquivados, checkpoints assinados e segmento ativo."""
+        with KernelFileLock(self.lock_path, self.lock_timeout_sec):
+            self._invalidate_active_segment_cache()
+            assert_safe_path_no_symlinks(self.persist_path, self.allowed_root, "persist_path")
+            if os.path.lexists(recovery_op_journal_path(self.persist_path)):
+                raise IntegrityError("H-168: INCOMPLETE_RECOVERY_OP_JOURNAL_FAIL_CLOSED")
+            if os.path.lexists(approval_op_journal_path(self.persist_path)):
+                raise IntegrityError("H-168: INCOMPLETE_APPROVAL_OP_JOURNAL_FAIL_CLOSED")
+            if os.path.lexists(tx_intent_journal_path(self.persist_path)):
+                raise IntegrityError("H-168: UNCOMMITTED_TX_INTENT_NEEDS_RECONCILE")
+            if os.path.lexists(rotation_intent_journal_path(self.persist_path)):
+                raise IntegrityError("H-168: UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE")
+
+            anchor_entry = self.anchor_service.get_entry(self.persist_path)
+            if anchor_entry is None:
+                raise IntegrityError("H-145: ANCHOR_ENTRY_MISSING_FOR_LEDGER")
+            if not os.path.isfile(self.persist_path):
+                raise IntegrityError("LEDGER_FILE_MISSING")
+
+            current_registry_epoch = self.anchor_service.get_registry_epoch()
+            archived = _discover_archived_segments(self.persist_path, self.allowed_root)
+            segment_paths = [seg_path for _, seg_path in archived] + [self.persist_path]
+
+            seen_event_ids: set[str] = set()
+            verified_checkpoints: list[SegmentCheckpoint] = []
+            prev_head = "GENESIS"
+            prev_count = 0
+            prev_file_sha: str | None = None
+            prev_state_digest: str | None = None
+            prev_anchor_epoch = 0
+
+            last_proj = ProjectionV0616()
+            last_raw_bytes = b""
+            last_cp: SegmentCheckpoint | None = None
+
+            for seg_idx, seg_path in enumerate(segment_paths):
+                proj, raw_bytes, cp = _replay_segment_file(
+                    seg_path,
+                    self.trust_store,
+                    expected_ledger_id=anchor_entry["ledger_id"],
+                    require_checkpoint=(seg_idx > 0),
+                )
+                if seg_idx == 0:
+                    if cp is not None:
+                        raise IntegrityError(
+                            f"{V0617_SEGMENT_CHAIN_MISMATCH}: SEGMENT_0_MUST_NOT_HAVE_CHECKPOINT"
+                        )
+                    if anchor_entry["status"] in {"CLEAN_VERIFIED", "APPROVED"}:
+                        snap_n = anchor_entry["snapshot_event_count"]
+                        if len(proj.events) < snap_n:
+                            raise IntegrityError("H-167: LEDGER_TRUNCATED_BELOW_APPROVED_SNAPSHOT")
+                        lines = raw_bytes.splitlines(keepends=True)
+                        if (
+                            sha256_bytes(b"".join(lines[:snap_n]))
+                            != anchor_entry["snapshot_recovered_sha256"]
+                        ):
+                            raise IntegrityError("H-167: SNAPSHOT_PREFIX_BYTES_DIVERGED")
+                        head_at_snap = (
+                            "GENESIS" if snap_n == 0 else proj.events[snap_n - 1]["event_digest"]
+                        )
+                        if head_at_snap != anchor_entry["snapshot_head_digest"]:
+                            raise IntegrityError("H-167: SNAPSHOT_HEAD_DIGEST_DIVERGED")
+                else:
+                    if cp is None:
+                        raise IntegrityError(
+                            f"{V0617_SEGMENT_CHAIN_MISMATCH}: MISSING_SEGMENT_CHECKPOINT ({seg_idx})"
+                        )
+                    if cp.segment_id < seg_idx:
+                        raise IntegrityError(
+                            f"{V0617_SEGMENT_ROLLBACK}: SEGMENT_ID_ROLLBACK "
+                            f"(checkpoint={cp.segment_id} < expected={seg_idx})"
+                        )
+                    if cp.segment_id != seg_idx:
+                        raise IntegrityError(
+                            f"{V0617_SEGMENT_CHAIN_MISMATCH}: SEGMENT_ID_MISMATCH "
+                            f"(checkpoint={cp.segment_id} != expected={seg_idx})"
+                        )
+                    if cp.anchor_epoch <= prev_anchor_epoch:
+                        raise IntegrityError(
+                            f"{V0617_SEGMENT_ROLLBACK}: CHECKPOINT_ANCHOR_EPOCH_ROLLBACK "
+                            f"({cp.anchor_epoch} <= {prev_anchor_epoch})"
+                        )
+                    if cp.anchor_epoch > current_registry_epoch:
+                        raise IntegrityError(
+                            f"{V0617_SEGMENT_ROLLBACK}: CHECKPOINT_ANCHOR_EPOCH_AHEAD_OF_REGISTRY "
+                            f"({cp.anchor_epoch} > {current_registry_epoch})"
+                        )
+                    if cp.base_sequence < prev_count:
+                        raise IntegrityError(
+                            f"{V0617_SEGMENT_ROLLBACK}: CHECKPOINT_BASE_SEQUENCE_ROLLBACK "
+                            f"({cp.base_sequence} < {prev_count})"
+                        )
+                    if cp.base_sequence != prev_count:
+                        raise IntegrityError(
+                            f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_BASE_SEQUENCE_MISMATCH "
+                            f"({cp.base_sequence} != {prev_count})"
+                        )
+                    if cp.prev_segment_head_digest != prev_head:
+                        raise IntegrityError(
+                            f"{V0617_SEGMENT_CHAIN_MISMATCH}: PREV_SEGMENT_HEAD_DIGEST_MISMATCH"
+                        )
+                    if cp.prev_segment_file_sha256 != prev_file_sha:
+                        raise IntegrityError(
+                            f"{V0617_SEGMENT_CHAIN_MISMATCH}: PREV_SEGMENT_FILE_SHA256_MISMATCH"
+                        )
+                    if cp.state_digest != prev_state_digest:
+                        raise IntegrityError(
+                            f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_STATE_DIGEST_CHAIN_MISMATCH"
+                        )
+                    verified_checkpoints.append(cp)
+                    prev_anchor_epoch = cp.anchor_epoch
+
+                for ev in proj.events:
+                    eid = ev["event_id"]
+                    if eid in seen_event_ids:
+                        raise IntegrityError(
+                            f"{V0617_SEGMENT_CHAIN_MISMATCH}: DUPLICATE_EVENT_ID_ACROSS_SEGMENTS ({eid})"
+                        )
+                    seen_event_ids.add(eid)
+
+                prev_head = _segment_head_digest(proj, cp)
+                prev_count = _segment_total_event_count(proj, cp)
+                prev_file_sha = sha256_bytes(raw_bytes)
+                prev_state_digest = sha256_json(_serialize_projection_state(proj))
+                last_proj = proj
+                last_raw_bytes = raw_bytes
+                last_cp = cp
+
+            actual_sha = sha256_bytes(last_raw_bytes)
+            if last_cp is not None and prev_count < anchor_entry["current_event_count"]:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_ROLLBACK}: ACTIVE_SEGMENT_COUNT_BELOW_ANCHOR "
+                    f"({prev_count} < {anchor_entry['current_event_count']})"
+                )
+            if (
+                actual_sha != anchor_entry["current_file_sha256"]
+                or prev_head != anchor_entry["current_head_digest"]
+                or prev_count != anchor_entry["current_event_count"]
+            ):
+                if last_cp is not None:
+                    raise IntegrityError(
+                        f"{V0617_SEGMENT_CHAIN_MISMATCH}: ACTIVE_SEGMENT_ANCHOR_COMMITMENT_MISMATCH"
+                    )
+                raise IntegrityError("H-167: UNAUTHORIZED_EXTERNAL_LEDGER_MUTATION_OR_ROLLBACK")
+
+            self._update_active_segment_cache(
+                proj=last_proj,
+                checkpoint=last_cp,
+                file_sha256=actual_sha,
+                head_digest=prev_head,
+                event_count=prev_count,
+                archived_count=len(archived),
+            )
+            return {
+                "verified": True,
+                "ledger_id": anchor_entry["ledger_id"],
+                "segment_count": len(segment_paths),
+                "active_segment_id": len(archived),
+                "active_segment_event_count": len(last_proj.events),
+                "total_event_count": prev_count,
+                "head_digest": prev_head,
+                "active_file_sha256": actual_sha,
+                "checkpoints": [cp.to_dict() for cp in verified_checkpoints],
+            }
 
     # -----------------------------------------------------------------------
     # Phased Resumable Recovery Approval (P1-03, H-165, H-168)
@@ -1866,6 +2885,7 @@ class LedgerV0616:
         if approved is not True:
             raise IntegrityError("RECOVERY_NOT_APPROVED")
         with KernelFileLock(self.lock_path, self.lock_timeout_sec):
+            self._invalidate_active_segment_cache()
             if os.path.lexists(recovery_op_journal_path(self.persist_path)):
                 raise IntegrityError("CANNOT_APPROVE_INCOMPLETE_RECOVERY_OP")
 
@@ -1929,17 +2949,40 @@ class LedgerV0616:
                     raise IntegrityError(
                         f"{APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH}: LEDGER_FILE_MISSING"
                     )
-                proj, raw_bytes = replay_v0616(self.persist_path, self.trust_store)
-                actual_file_sha256 = sha256_bytes(raw_bytes)
-                actual_head = proj.head_digest()
-                actual_event_count = len(proj.events)
-                snap_n = anchor_entry["snapshot_event_count"]
-                prefix_bytes = b"".join(raw_bytes.splitlines(keepends=True)[:snap_n])
-                head_at_snap = (
-                    ("GENESIS" if snap_n == 0 else proj.events[snap_n - 1]["event_digest"])
-                    if actual_event_count >= snap_n
-                    else None
+                proj, raw_bytes, checkpoint = _replay_segment_file(
+                    self.persist_path,
+                    self.trust_store,
+                    expected_ledger_id=None,
                 )
+                if checkpoint is not None and checkpoint.ledger_id not in {
+                    anchor_entry["ledger_id"],
+                    mf["source_ledger_id"],
+                }:
+                    raise IntegrityError(
+                        f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_LEDGER_ID_MISMATCH"
+                    )
+                actual_file_sha256 = sha256_bytes(raw_bytes)
+                actual_head = _segment_head_digest(proj, checkpoint)
+                actual_event_count = _segment_total_event_count(proj, checkpoint)
+                snap_n = anchor_entry["snapshot_event_count"]
+                raw_lines = raw_bytes.splitlines(keepends=True)
+                if checkpoint is not None:
+                    snap_in_seg = snap_n - checkpoint.base_sequence
+                    if snap_in_seg < 0 or actual_event_count < snap_n:
+                        raise IntegrityError(APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH)
+                    prefix_bytes = b"".join(raw_lines[: 1 + snap_in_seg])
+                    head_at_snap = (
+                        checkpoint.prev_segment_head_digest
+                        if snap_in_seg == 0
+                        else proj.events[snap_in_seg - 1]["event_digest"]
+                    )
+                else:
+                    prefix_bytes = b"".join(raw_lines[:snap_n])
+                    head_at_snap = (
+                        ("GENESIS" if snap_n == 0 else proj.events[snap_n - 1]["event_digest"])
+                        if actual_event_count >= snap_n
+                        else None
+                    )
                 if (
                     actual_event_count < snap_n
                     or sha256_bytes(prefix_bytes) != mf["recovered_sha256"]
@@ -1982,10 +3025,21 @@ class LedgerV0616:
                 or sha256_file(self.persist_path) != mf["recovered_sha256"]
             ):
                 raise IntegrityError("RECOVERED_FILE_SHA256_MISMATCH")
-            proj, _ = replay_v0616(self.persist_path, self.trust_store)
+            proj, _, checkpoint = _replay_segment_file(
+                self.persist_path,
+                self.trust_store,
+                expected_ledger_id=None,
+            )
+            if checkpoint is not None and checkpoint.ledger_id not in {
+                anchor_entry["ledger_id"],
+                mf["source_ledger_id"],
+            }:
+                raise IntegrityError(
+                    f"{V0617_SEGMENT_CHAIN_MISMATCH}: CHECKPOINT_LEDGER_ID_MISMATCH"
+                )
             if (
-                proj.head_digest() != mf["last_valid_event_digest"]
-                or len(proj.events) != mf["valid_events_recovered"]
+                _segment_head_digest(proj, checkpoint) != mf["last_valid_event_digest"]
+                or _segment_total_event_count(proj, checkpoint) != mf["valid_events_recovered"]
             ):
                 raise IntegrityError("REPLAY_LINEAGE_COUNT_OR_HEAD_MISMATCH")
 
@@ -2113,15 +3167,121 @@ class LedgerV0616:
 
     def reconcile_in_flight_tx(self) -> dict:
         """
-        H-168: Reconciles an interrupted `_run_tx()` when `.tx_intent.json` exists:
-          - If event was NOT appended (disk == prev_*): rolls back unused intent safely.
-          - If exact signed event WAS appended (disk == new_*): advances anchor to new_* and clears intent.
-          - If anchor ALREADY advanced to new_*: clears intent.
+        H-168: Reconciles an interrupted `_rotate_segment_unlocked()` (`.rotation_intent.json`)
+        or `_run_tx()` (`.tx_intent.json`):
+          - If `.rotation_intent.json` exists: rolls back cleanly when `persist_path` is intact
+            at pre-rotation state (removing orphan archive if identical), or idempotently commits
+            `commit_segment_rotation()` when archive and active segment reflect the signed checkpoint.
+          - If `.tx_intent.json` exists: rolls back unappended intent, or advances anchor to new_*.
           - If disk has partial/corrupt bytes matching neither: fails closed for quarantine recovery!
         """
         with KernelFileLock(self.lock_path, self.lock_timeout_sec):
+            self._invalidate_active_segment_cache()
+            rot_p = rotation_intent_journal_path(self.persist_path)
             tx_p = tx_intent_journal_path(self.persist_path)
-            if not os.path.lexists(tx_p):
+            rot_exists = os.path.lexists(rot_p)
+            tx_exists = os.path.lexists(tx_p)
+
+            if rot_exists and tx_exists:
+                raise IntegrityError("CONFLICTING_ROTATION_AND_TX_INTENT_JOURNALS")
+
+            if rot_exists:
+                assert_safe_path_no_symlinks(rot_p, self.allowed_root, "rotation_intent_journal")
+                try:
+                    with open(rot_p, encoding="utf-8") as rf:
+                        raw_rot = strict_json_loads(rf.read())
+                except (IntegrityError, UnicodeDecodeError, OSError) as exc:
+                    raise IntegrityError(
+                        f"ROTATION_INTENT_CORRUPT_FAIL_CLOSED (CORRUPT_ROTATION_INTENT_JOURNAL): {exc}"
+                    ) from exc
+                rot_intent = validate_rotation_intent_v0617(raw_rot)
+
+                anchor_entry = self.anchor_service.get_entry(self.persist_path)
+                if anchor_entry is None:
+                    raise IntegrityError("ANCHOR_ENTRY_MISSING_FOR_LEDGER")
+                if rot_intent["ledger_id"] != anchor_entry["ledger_id"]:
+                    raise IntegrityError(
+                        f"{V0617_SEGMENT_CHAIN_MISMATCH}: ROTATION_INTENT_LEDGER_ID_MISMATCH"
+                    )
+
+                expected_archive_p = assert_safe_path_no_symlinks(
+                    archived_segment_path(self.persist_path, rot_intent["prev_segment_id"]),
+                    self.allowed_root,
+                    "archived_segment_path",
+                )
+                if os.path.normcase(rot_intent["archive_path"]) != os.path.normcase(
+                    expected_archive_p
+                ):
+                    raise IntegrityError(
+                        f"{V0617_SEGMENT_CHAIN_MISMATCH}: ROTATION_INTENT_ARCHIVE_PATH_MISMATCH"
+                    )
+
+                try:
+                    proj, raw_bytes, checkpoint = _replay_segment_file(
+                        self.persist_path,
+                        self.trust_store,
+                        expected_ledger_id=anchor_entry["ledger_id"],
+                    )
+                except IntegrityError as exc:
+                    raise IntegrityError(
+                        f"ROTATION_CORRUPT_TAIL_REQUIRES_QUARANTINE_RECOVERY ({exc})"
+                    ) from exc
+
+                disk_sha = sha256_bytes(raw_bytes)
+                disk_head = _segment_head_digest(proj, checkpoint)
+                disk_cnt = _segment_total_event_count(proj, checkpoint)
+
+                # Caso 1: Rollback limpo — segmento ativo e âncora intactos no estado pré-rotação
+                if (
+                    disk_sha == rot_intent["prev_file_sha256"]
+                    and disk_head == rot_intent["prev_head_digest"]
+                    and disk_cnt == rot_intent["prev_event_count"]
+                    and anchor_entry["current_file_sha256"] == rot_intent["prev_file_sha256"]
+                    and anchor_entry["current_head_digest"] == rot_intent["prev_head_digest"]
+                    and anchor_entry["current_event_count"] == rot_intent["prev_event_count"]
+                ):
+                    if os.path.lexists(expected_archive_p):
+                        if (
+                            not os.path.isfile(expected_archive_p)
+                            or sha256_file(expected_archive_p) != rot_intent["prev_file_sha256"]
+                        ):
+                            raise IntegrityError("ROTATION_ARCHIVE_SHA256_MISMATCH_ON_ROLLBACK")
+                        unlink_and_sync(expected_archive_p)
+                    unlink_and_sync(rot_p)
+                    return {
+                        "status": "ROLLED_BACK_ROTATION_INTENT",
+                        "head_digest": disk_head,
+                        "segment_id": rot_intent["prev_segment_id"],
+                    }
+
+                # Caso 2: Commit idempotente — arquivo arquivado e segmento ativo refletem checkpoint assinado
+                if (
+                    disk_sha == rot_intent["new_file_sha256"]
+                    and disk_head == rot_intent["prev_head_digest"]
+                    and disk_cnt == rot_intent["prev_event_count"]
+                    and checkpoint is not None
+                    and checkpoint.to_dict() == rot_intent["checkpoint"]
+                    and os.path.isfile(expected_archive_p)
+                    and sha256_file(expected_archive_p) == rot_intent["prev_file_sha256"]
+                ):
+                    self.anchor_service.commit_segment_rotation(
+                        ledger_path=self.persist_path,
+                        expected_prev_head=rot_intent["prev_head_digest"],
+                        expected_prev_count=rot_intent["prev_event_count"],
+                        expected_prev_file_sha=rot_intent["prev_file_sha256"],
+                        checkpoint=checkpoint,
+                        new_file_sha256=disk_sha,
+                    )
+                    unlink_and_sync(rot_p)
+                    return {
+                        "status": "COMMITTED_ROTATION_INTENT",
+                        "head_digest": disk_head,
+                        "segment_id": checkpoint.segment_id,
+                    }
+
+                raise IntegrityError("ROTATION_DIVERGENT_STATE_REQUIRES_QUARANTINE_RECOVERY")
+
+            if not tx_exists:
                 return {"status": "NO_IN_FLIGHT_TX"}
             assert_safe_path_no_symlinks(tx_p, self.allowed_root, "tx_intent_journal")
             try:
@@ -2138,15 +3298,19 @@ class LedgerV0616:
                 raise IntegrityError("ANCHOR_ENTRY_MISSING_FOR_LEDGER")
 
             try:
-                proj, raw_bytes = replay_v0616(self.persist_path, self.trust_store)
+                proj, raw_bytes, checkpoint = _replay_segment_file(
+                    self.persist_path,
+                    self.trust_store,
+                    expected_ledger_id=anchor_entry["ledger_id"],
+                )
             except IntegrityError as exc:
                 raise IntegrityError(
                     f"TX_CORRUPT_TAIL_REQUIRES_QUARANTINE_RECOVERY ({exc})"
                 ) from exc
 
             disk_sha = sha256_bytes(raw_bytes)
-            disk_head = proj.head_digest()
-            disk_cnt = len(proj.events)
+            disk_head = _segment_head_digest(proj, checkpoint)
+            disk_cnt = _segment_total_event_count(proj, checkpoint)
 
             # Case 1 (P1-01): Crash happened BEFORE any bytes were appended to disk — full triple required
             if (
@@ -2189,28 +3353,41 @@ class LedgerV0616:
         fault_at: str | None = None,
     ) -> dict:
         with KernelFileLock(self.lock_path, self.lock_timeout_sec):
-            anchor_entry, proj, raw_bytes = self._verify_writable_and_replay_unlocked()
-            prev_head = proj.head_digest()
-            prev_count = len(proj.events)
-            # Teto operacional K1–K24: cada transição executa replay integral O(N),
-            # produzindo custo acumulado O(N²) sem rotação de segmento ou checkpoint.
-            if prev_count >= self.max_events_per_segment:
-                raise IntegrityError(
-                    f"{SEGMENT_EVENT_LIMIT_EXCEEDED} "
-                    f"(event_count={prev_count} >= max_events_per_segment={self.max_events_per_segment}; "
-                    "rotacao_de_segmento_ou_checkpoint_obrigatoria)"
+            anchor_entry, proj, raw_bytes, current_checkpoint = (
+                self._verify_writable_and_replay_unlocked(allow_cache=True)
+            )
+            active_count = len(proj.events)
+            # Teto operacional K1–K24: impõe rotação de segmento antes de exceder
+            # `max_events_per_segment`, eliminando replay O(N) / custo acumulado O(N²).
+            if active_count >= self.max_events_per_segment:
+                if not self.auto_rotate_segments:
+                    raise IntegrityError(
+                        f"{SEGMENT_EVENT_LIMIT_EXCEEDED} "
+                        f"(event_count={active_count} >= max_events_per_segment={self.max_events_per_segment}; "
+                        "rotacao_de_segmento_ou_checkpoint_obrigatoria)"
+                    )
+                current_checkpoint, anchor_entry, proj, raw_bytes = self._rotate_segment_unlocked(
+                    anchor_entry, proj, raw_bytes, current_checkpoint, fault_at=fault_at
                 )
+
+            prev_head = _segment_head_digest(proj, current_checkpoint)
+            prev_count = _segment_total_event_count(proj, current_checkpoint)
             prev_sha = sha256_bytes(raw_bytes)
 
             ev_core = build_fn(proj)
             ev = sign_and_finalize_event(ev_core, prev_head, signer)
 
-            # Validate candidate projection semantically BEFORE writing any bytes
-            cand = copy.deepcopy(proj)
-            apply_event_semantic(cand, ev, prev_head, self.trust_store)
+            # Validação semântica antes de gravar qualquer byte em disco; em caso de
+            # rejeição, invalida o cache em memória para manter isolamento fail-closed.
+            try:
+                apply_event_semantic(proj, ev, prev_head, self.trust_store)
+            except Exception:
+                self._invalidate_active_segment_cache()
+                raise
 
             line_bytes = (canonical_json(ev) + "\n").encode("utf-8")
-            new_file_sha = sha256_bytes(raw_bytes + line_bytes)
+            new_raw_bytes = raw_bytes + line_bytes
+            new_file_sha = sha256_bytes(new_raw_bytes)
 
             # Phase 1: Record TX intent
             tx_p = tx_intent_journal_path(self.persist_path)
@@ -2224,31 +3401,46 @@ class LedgerV0616:
                 "new_file_sha256": new_file_sha,
                 "signed_event": ev,
             }
-            write_atomic_exclusive_link(tx_p, canonical_bytes(intent))
-            _maybe_fault(fault_at, "AFTER_TX_INTENT")
+            try:
+                write_atomic_exclusive_link(tx_p, canonical_bytes(intent))
+                _maybe_fault(fault_at, "AFTER_TX_INTENT")
 
-            # Phase 2: Append to JSONL ledger
-            write_append_fsync(
-                self.persist_path,
-                line_bytes,
-                inject_partial_write=(fault_at == "DURING_APPEND_PARTIAL_WRITE"),
-                inject_fsync_error=(fault_at == "DURING_APPEND_FSYNC_ERROR"),
+                # Phase 2: Append to JSONL ledger
+                write_append_fsync(
+                    self.persist_path,
+                    line_bytes,
+                    inject_partial_write=(fault_at == "DURING_APPEND_PARTIAL_WRITE"),
+                    inject_fsync_error=(fault_at == "DURING_APPEND_FSYNC_ERROR"),
+                    allowed_root=self.allowed_root,
+                )
+                _maybe_fault(fault_at, "AFTER_EVENT_APPENDED")
+
+                # Phase 3: Advance monotonic head commitment in Anchor Authority
+                self.anchor_service.commit_head_advance(
+                    ledger_path=self.persist_path,
+                    expected_prev_head=prev_head,
+                    expected_prev_count=prev_count,
+                    expected_prev_file_sha=prev_sha,
+                    new_event=ev,
+                    new_file_sha256=new_file_sha,
+                )
+                _maybe_fault(fault_at, "AFTER_ANCHOR_HEAD_UPDATED")
+
+                # Phase 4: Clear TX intent
+                unlink_and_sync(tx_p)
+            except Exception:
+                self._invalidate_active_segment_cache()
+                raise
+
+            archived_count = 0 if current_checkpoint is None else current_checkpoint.segment_id
+            self._update_active_segment_cache(
+                proj=proj,
+                checkpoint=current_checkpoint,
+                file_sha256=new_file_sha,
+                head_digest=ev["event_digest"],
+                event_count=prev_count + 1,
+                archived_count=archived_count,
             )
-            _maybe_fault(fault_at, "AFTER_EVENT_APPENDED")
-
-            # Phase 3: Advance monotonic head commitment in Anchor Authority
-            self.anchor_service.commit_head_advance(
-                ledger_path=self.persist_path,
-                expected_prev_head=prev_head,
-                expected_prev_count=prev_count,
-                expected_prev_file_sha=prev_sha,
-                new_event=ev,
-                new_file_sha256=new_file_sha,
-            )
-            _maybe_fault(fault_at, "AFTER_ANCHOR_HEAD_UPDATED")
-
-            # Phase 4: Clear TX intent
-            unlink_and_sync(tx_p)
             return ev
 
     # -----------------------------------------------------------------------

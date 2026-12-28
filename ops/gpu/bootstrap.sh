@@ -67,10 +67,43 @@ if [[ -n "${ARKHE_MODEL_PATH:-}" ]]; then
   echo "[arkhe-gpu] SHA-256 do modelo confirmado: ${ACTUAL_SHA}"
 fi
 
-# 6. Executar probe de ambiente e gravar relatorio JSON
+# 6. Sondar toolchain CUDA/Triton/Nsight no host (opcional em imagem runtime)
+echo "[arkhe-gpu] Sondando toolchain CUDA/Triton/Nsight no host:"
+for tool in nvcc ncu nsys; do
+  if command -v "${tool}" >/dev/null 2>&1; then
+    TOOL_PATH="$(command -v "${tool}")"
+    TOOL_VER="$("${tool}" --version 2>&1 | tail -n 1 || true)"
+    echo "[arkhe-gpu]   ${tool}: disponivel (${TOOL_PATH}) ${TOOL_VER}"
+  else
+    echo "[arkhe-gpu]   ${tool}: ausente no host"
+  fi
+done
+TRITON_STATUS="$(python3 -c '
+import importlib.metadata, importlib.util
+spec = importlib.util.find_spec("triton")
+if spec is None:
+    print("ausente")
+else:
+    try:
+        ver = importlib.metadata.version("triton")
+    except importlib.metadata.PackageNotFoundError:
+        ver = "versao-desconhecida"
+    print(f"disponivel ({ver})")
+' 2>/dev/null || echo "indisponivel")"
+echo "[arkhe-gpu]   triton: ${TRITON_STATUS}"
+
+# 7. Executar probe de ambiente (e validar perfil Nsight externo se informado)
 PROBE_DIR="${OUTPUT_DIR}/probe-$(date -u +%Y%m%dT%H%M%SZ)"
-python3 "${REPO_ROOT}/ops/gpu/run_gpu_validation.py" \
-  --mode probe \
-  --output-dir "${PROBE_DIR}"
+PROBE_ARGS=(--mode probe --output-dir "${PROBE_DIR}")
+if [[ -n "${ARKHE_NSIGHT_PROFILE_PATH:-}" ]]; then
+  if [[ ! -f "${ARKHE_NSIGHT_PROFILE_PATH}" ]]; then
+    echo "[arkhe-gpu] ERRO: ARKHE_NSIGHT_PROFILE_PATH nao existe: ${ARKHE_NSIGHT_PROFILE_PATH}" >&2
+    exit 1
+  fi
+  echo "[arkhe-gpu] Validando perfil Nsight externo: ${ARKHE_NSIGHT_PROFILE_PATH}"
+  PROBE_ARGS+=(--nsight-profile "${ARKHE_NSIGHT_PROFILE_PATH}")
+fi
+
+python3 "${REPO_ROOT}/ops/gpu/run_gpu_validation.py" "${PROBE_ARGS[@]}"
 
 echo "[arkhe-gpu] Bootstrap concluido. Probe salvo em: ${PROBE_DIR}"

@@ -11,7 +11,6 @@ import base64
 import binascii
 import hashlib
 import hmac
-import json
 import struct
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -20,13 +19,16 @@ from typing import Any
 from arkhe_runtime.episodic_memory import (
     ZERO_BYTES32_HEX,
     AnchoredReceipt,
+    _normalize_hex32,
     compute_mmr_root,
+    keccak256,
 )
 from arkhe_runtime.eval_receipt import canonical_json_bytes, sha256_canonical
 from arkhe_runtime.experiment_contract import (
     EXPERIMENT_CONTRACT_SCHEMA_VERSION,
     ExperimentContractError,
     ExperimentManifest,
+    strict_json_loads,
 )
 from arkhe_runtime.rvf_rvqs_contract import (
     DEFAULT_OFFLINE_WASM_MANIFEST_PATH,
@@ -64,6 +66,45 @@ _REQUIRED_F1_MANIFEST_KEYS: tuple[str, ...] = (
     "model",
     "prompt_config",
     "schema_version",
+)
+
+_ALLOWED_RVF_ROOT_KEYS: frozenset[str] = frozenset(
+    {
+        "afir_mmr_receipts",
+        "container_digest",
+        "container_id",
+        "created_at",
+        "f1_manifest",
+        "f1_manifest_digest",
+        "format",
+        "metadata",
+        "mmr_root",
+        "schema_version",
+        "wasm_verifier",
+    }
+)
+
+_ALLOWED_AFIR_RECEIPT_KEYS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "mmr_root",
+        "parent_hash",
+        "payload_digest",
+        "receipt_hash",
+        "sequence",
+        "signature_scheme",
+    }
+)
+
+_ALLOWED_WASM_VERIFIER_KEYS: frozenset[str] = frozenset(
+    {
+        "abi_version",
+        "artifact_path",
+        "sha256",
+        "trusted_base_sha256",
+        "wasm_base64",
+        "wasm_size_bytes",
+    }
 )
 
 
@@ -210,7 +251,9 @@ def validate_afir_mmr_section(
             "Seção de recibos AFiR/MMR vazia no contêiner .rvf.",
             code=RvfRvqsErrorCode.MISSING_AFIR_MMR_RECEIPTS,
         )
-    seen_hashes: list[str] = []
+    peaks: dict[int, bytes] = {}
+    max_height = 0
+    running_root = ZERO_BYTES32_HEX
     previous_receipt_hash: str | None = None
     previous_sequence: int | None = None
     for idx, entry in enumerate(receipts):
@@ -234,8 +277,24 @@ def validate_afir_mmr_section(
                 f"(índice={idx}, esperado={previous_receipt_hash}, obtido={entry.parent_hash}).",
                 code=RvfRvqsErrorCode.INVALID_AFIR_MMR_RECEIPT,
             )
-        seen_hashes.append(entry.receipt_hash)
-        running_root = compute_mmr_root(seen_hashes)
+        node = bytes.fromhex(_normalize_hex32(entry.receipt_hash)[2:])
+        height = 0
+        leaf_idx = idx
+        while (leaf_idx & 1) == 1:
+            left_peak = peaks.pop(height)
+            node = keccak256(left_peak + node)
+            leaf_idx >>= 1
+            height += 1
+        peaks[height] = node
+        if height > max_height:
+            max_height = height
+
+        root_bytes = b""
+        for h in range(max_height, -1, -1):
+            peak = peaks.get(h)
+            if peak is not None:
+                root_bytes = peak if not root_bytes else keccak256(root_bytes + peak)
+        running_root = "0x" + (root_bytes.hex() if root_bytes else ("00" * 32))
         if not hmac.compare_digest(entry.mmr_root, running_root):
             raise RvfRvqsContractError(
                 "Raiz MMR divergente no recibo AFiR/MMR "
@@ -246,7 +305,7 @@ def validate_afir_mmr_section(
         previous_receipt_hash = entry.receipt_hash
         previous_sequence = entry.sequence
 
-    recomputed_root = compute_mmr_root(seen_hashes)
+    recomputed_root = running_root
     normalized_expected = expected_mmr_root.strip().lower()
     if not normalized_expected.startswith("0x"):
         normalized_expected = "0x" + normalized_expected
@@ -369,6 +428,13 @@ def _parse_afir_mmr_entries(raw_entries: Any) -> tuple[RvfAfirMmrReceiptEntry, .
                 f"Recibo AFiR/MMR no índice {idx} deve ser objeto JSON.",
                 code=RvfRvqsErrorCode.INVALID_AFIR_MMR_RECEIPT,
             )
+        unknown_keys = sorted(set(item) - _ALLOWED_AFIR_RECEIPT_KEYS)
+        if unknown_keys:
+            raise RvfRvqsContractError(
+                f"Chaves desconhecidas no recibo AFiR/MMR no índice {idx}: {unknown_keys}.",
+                code=RvfRvqsErrorCode.INVALID_AFIR_MMR_RECEIPT,
+                details={"index": idx, "unknown_keys": unknown_keys},
+            )
         entries.append(
             RvfAfirMmrReceiptEntry(
                 receipt_hash=item.get("receipt_hash"),  # type: ignore[arg-type]
@@ -388,6 +454,13 @@ def _parse_wasm_verifier_section(raw_wasm: Any) -> RvfWasmVerifierSection:
         raise RvfRvqsContractError(
             "Seção obrigatória 'wasm_verifier' ausente no contêiner .rvf.",
             code=RvfRvqsErrorCode.MISSING_WASM_VERIFIER,
+        )
+    unknown_keys = sorted(set(raw_wasm) - _ALLOWED_WASM_VERIFIER_KEYS)
+    if unknown_keys:
+        raise RvfRvqsContractError(
+            f"Chaves desconhecidas na seção wasm_verifier: {unknown_keys}.",
+            code=RvfRvqsErrorCode.INVALID_WASM_BINARY,
+            details={"unknown_keys": unknown_keys},
         )
     raw_b64 = raw_wasm.get("wasm_base64")
     if not isinstance(raw_b64, str) or not raw_b64:
@@ -441,10 +514,10 @@ def unpack_rvf(
         )
     try:
         decoded_text = data.decode("utf-8", errors="strict")
-        parsed = json.loads(decoded_text)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = strict_json_loads(decoded_text)
+    except (UnicodeDecodeError, ExperimentContractError, ValueError) as exc:
         raise RvfRvqsContractError(
-            f"Contêiner .rvf não é JSON UTF-8 válido: {exc}",
+            f"Contêiner .rvf não é JSON UTF-8 estrito válido: {exc}",
             code=RvfRvqsErrorCode.INVALID_CONTAINER_ENCODING,
         ) from exc
     if not isinstance(parsed, dict):
@@ -461,6 +534,13 @@ def unpack_rvf(
         raise RvfRvqsContractError(
             f"schema_version .rvf não suportada: {parsed.get('schema_version')!r}.",
             code=RvfRvqsErrorCode.UNSUPPORTED_SCHEMA_VERSION,
+        )
+    unknown_root_keys = sorted(set(parsed) - _ALLOWED_RVF_ROOT_KEYS)
+    if unknown_root_keys:
+        raise RvfRvqsContractError(
+            f"Chaves desconhecidas na raiz do contêiner .rvf: {unknown_root_keys}.",
+            code=RvfRvqsErrorCode.INVALID_CONTAINER_ENCODING,
+            details={"unknown_keys": unknown_root_keys},
         )
 
     f1_manifest = parsed.get("f1_manifest")
@@ -655,8 +735,8 @@ def load_offline_wasm_verifier(
 
     if manifest_path is not None and manifest_path.exists():
         try:
-            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            manifest_data = strict_json_loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ExperimentContractError, ValueError) as exc:
             raise RvfRvqsContractError(
                 f"Falha ao ler manifesto SHA-256 do verificador .wasm '{manifest_path}': {exc}",
                 code=RvfRvqsErrorCode.WASM_DIGEST_MISMATCH,

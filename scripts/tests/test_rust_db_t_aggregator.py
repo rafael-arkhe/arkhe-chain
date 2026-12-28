@@ -21,20 +21,19 @@ import rust_db_t_aggregator as agg  # noqa: E402
 MAPPED_FILES: tuple[str, ...] = (
     "orchestration/arkhe-attestation-daemon/tests/wal_durability_recovery.rs",
     "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
-    "apps/arkhe-ask/tests/crash_recovery.rs",
-    "evidence/arkhe-wormgraph/src/fencing.rs",
     "evidence/arkhe-wormgraph/src/retention.rs",
     "orchestration/arkhe-runtime/tests/http_auth_fencing_replay.rs",
+    "evidence/arkhe-wormgraph/src/anchor.rs",
 )
 
 EXPECTED_MAPPED_PROTOCOLS: list[str] = [
     "DB-T02",
     "DB-T03",
-    "DB-T08",
+    "DB-T04",
     "DB-T12",
-    "DB-T13",
     "DB-T14b",
     "DB-T15",
+    "DB-T20",
     "DB-T21",
     "DB-T23",
     "DB-T26",
@@ -49,6 +48,10 @@ def _copy_real_fixture_repo(dest: Path) -> Path:
     manifest_dst = dest / agg.DEFAULT_MANIFEST_REL
     manifest_dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(manifest_src, manifest_dst)
+    spec_src = ROOT / agg.DEFAULT_CANONICAL_SPEC_REL
+    spec_dst = dest / agg.DEFAULT_CANONICAL_SPEC_REL
+    spec_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(spec_src, spec_dst)
     for rel in MAPPED_FILES:
         src = ROOT / rel
         dst = dest / rel
@@ -114,7 +117,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertIsNotNone(doc)
         self.assertIsNotNone(digest)
         assert doc is not None
-        self.assertEqual(doc["schema_version"], "1.2")
+        self.assertEqual(doc["schema_version"], "1.3")
 
         all_ids = [entry["protocol_id"] for entry in doc["protocols"]]
         self.assertIn("DB-T14b", all_ids)
@@ -129,6 +132,8 @@ class RustDbTAggregatorTests(unittest.TestCase):
         ]
         self.assertEqual(mapped_ids, EXPECTED_MAPPED_PROTOCOLS)
         self.assertEqual(len(not_run_ids), 19)
+        for unmapped_id in ("DB-T08", "DB-T13"):
+            self.assertIn(unmapped_id, not_run_ids)
 
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -137,7 +142,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(rc, 0, msg=stderr.getvalue())
         report = json.loads(stdout.getvalue())
         self.assertEqual(report["status"], "PASS")
-        self.assertEqual(report["schema_version"], "1.2")
+        self.assertEqual(report["schema_version"], "1.3")
         self.assertEqual(report["summary"]["total_protocols"], 32)
         self.assertEqual(report["summary"]["mapped_protocols"], 13)
         self.assertEqual(report["summary"]["unmapped_protocols"], 19)
@@ -145,9 +150,45 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(report["summary"]["failure_injection_coverage"], 0.0)
 
         by_id = {entry["protocol_id"]: entry for entry in report["protocols"]}
-        self.assertEqual(by_id["DB-T08"]["test_kind"], "lib")
+        self.assertEqual(by_id["DB-T02"]["test_kind"], "integration")
+        self.assertEqual(by_id["DB-T02"]["invariant_ids"], ["DB-ASI-I02", "DB-ASI-I03"])
+        self.assertEqual(by_id["DB-T02"]["threat_id"], "TM-DB-02")
         self.assertEqual(
-            by_id["DB-T08"]["tests"][0]["command"],
+            [t["name"] for t in by_id["DB-T02"]["tests"]],
+            [
+                "outbox_wal_tail_suppression_is_detected_fail_closed",
+                "outbox_reopen_detects_wal_tail_suppression_via_persisted_anchor",
+            ],
+        )
+        self.assertEqual(by_id["DB-T04"]["test_kind"], "integration")
+        self.assertEqual(by_id["DB-T04"]["invariant_ids"], ["DB-ASI-I01", "DB-ASI-I03"])
+        self.assertEqual(by_id["DB-T04"]["threat_id"], "TM-DB-01")
+        self.assertEqual(
+            [t["name"] for t in by_id["DB-T04"]["tests"]],
+            [
+                "exec_dispatch_wal_actor_loads_legacy_json_snapshot_upgrades_atomically_and_rejects_corrupt_wal"
+            ],
+        )
+        self.assertEqual(by_id["DB-T12"]["test_kind"], "integration")
+        self.assertEqual(by_id["DB-T12"]["invariant_ids"], ["DB-ASI-I07", "DB-ASI-I09"])
+        self.assertEqual(by_id["DB-T12"]["threat_id"], "TM-DB-09")
+        self.assertEqual(
+            by_id["DB-T12"]["tests"][0]["name"],
+            "rejects_stale_fencing_epoch_and_replayed_mutating_token",
+        )
+        self.assertEqual(by_id["DB-T14b"]["test_kind"], "integration")
+        self.assertEqual(by_id["DB-T14b"]["invariant_ids"], ["DB-ASI-I14"])
+        self.assertEqual(by_id["DB-T14b"]["threat_id"], "TM-DB-11")
+        self.assertEqual(
+            [t["name"] for t in by_id["DB-T14b"]["tests"]],
+            [
+                "probabilistic_filter_corruption_triggers_err_db_asi_filter_corruption_and_authoritative_fallback",
+                "outbox_lookup_uses_checksummed_bloom_filter_with_authoritative_fallback",
+            ],
+        )
+        self.assertEqual(by_id["DB-T15"]["test_kind"], "lib")
+        self.assertEqual(
+            by_id["DB-T15"]["tests"][0]["command"],
             [
                 "cargo",
                 "test",
@@ -155,38 +196,56 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "-p",
                 "arkhe-wormgraph",
                 "--lib",
-                "fencing::tests::control_ctx_promote_enforces_serializable_isolation",
+                "retention::tests::safe_reclaim_watermark_enforces_monotonic_tuple_and_anchored_ceiling",
                 "--",
                 "--exact",
             ],
         )
-        self.assertEqual(by_id["DB-T02"]["test_kind"], "integration")
+        self.assertEqual(by_id["DB-T20"]["test_kind"], "integration")
+        self.assertEqual(by_id["DB-T20"]["invariant_ids"], ["DB-ASI-I07", "DB-ASI-I09"])
+        self.assertEqual(by_id["DB-T20"]["threat_id"], "TM-DB-09")
         self.assertEqual(
-            by_id["DB-T02"]["tests"][0]["name"],
-            "outbox_wal_tail_suppression_is_detected_fail_closed",
-        )
-        self.assertEqual(by_id["DB-T12"]["test_kind"], "integration")
-        self.assertEqual(
-            by_id["DB-T12"]["tests"][0]["name"],
-            "rejects_stale_fencing_epoch_and_replayed_mutating_token",
-        )
-        self.assertEqual(by_id["DB-T14b"]["test_kind"], "integration")
-        self.assertEqual(
-            by_id["DB-T14b"]["tests"][0]["name"],
-            "probabilistic_filter_corruption_triggers_err_db_asi_filter_corruption_and_authoritative_fallback",
-        )
-        self.assertEqual(by_id["DB-T15"]["test_kind"], "lib")
-        self.assertEqual(
-            [t["name"] for t in by_id["DB-T15"]["tests"]],
-            [
-                "retention::tests::safe_reclaim_watermark_enforces_monotonic_tuple_and_anchored_ceiling"
-            ],
+            [t["name"] for t in by_id["DB-T20"]["tests"]],
+            ["exec_dispatch_happy_path_commits_and_replays_idempotently_without_duplicate_http"],
         )
         self.assertEqual(by_id["DB-T21"]["test_kind"], "lib")
         self.assertEqual(
             [t["name"] for t in by_id["DB-T21"]["tests"]],
             [
                 "retention::tests::retention_policy_vacuum_reclaim_uses_only_logical_tuple_never_wall_clock"
+            ],
+        )
+        self.assertEqual(by_id["DB-T23"]["test_kind"], "lib")
+        self.assertEqual(by_id["DB-T23"]["invariant_ids"], ["DB-ASI-I13", "DB-ASI-I15"])
+        self.assertEqual(by_id["DB-T23"]["threat_id"], "TM-DB-18")
+        self.assertEqual(
+            [t["name"] for t in by_id["DB-T23"]["tests"]],
+            [
+                "anchor::tests::signed_checkpoint_accepts_exact_binding",
+                "anchor::tests::signed_checkpoint_rejects_tampered_root",
+            ],
+        )
+        self.assertEqual(
+            by_id["DB-T23"]["tests"][0]["command"],
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "arkhe-wormgraph",
+                "--lib",
+                "anchor::tests::signed_checkpoint_accepts_exact_binding",
+                "--",
+                "--exact",
+            ],
+        )
+        self.assertEqual(by_id["DB-T29"]["test_kind"], "integration")
+        self.assertEqual(by_id["DB-T29"]["invariant_ids"], ["DB-ASI-I13", "DB-ASI-I07"])
+        self.assertEqual(by_id["DB-T29"]["threat_id"], "TM-DB-17")
+        self.assertEqual(
+            [t["name"] for t in by_id["DB-T29"]["tests"]],
+            [
+                "exec_dispatch_marks_reconciliation_required_on_ambiguous_http_500_and_blocks_duplicate_retry"
             ],
         )
         self.assertEqual(by_id["DB-T30"]["test_kind"], "integration")
@@ -239,24 +298,24 @@ class RustDbTAggregatorTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn(agg.ERR_MAPPED_TEST_MISSING, stderr.getvalue())
 
-        # Caso 2: remoção completa de um arquivo de teste Rust mapeado (DB-T29)
+        # Caso 2: remoção completa de um arquivo de teste Rust mapeado (DB-T12)
         with (
             self.subTest(case="mapped_rust_test_file_removed"),
             tempfile.TemporaryDirectory() as td,
         ):
             repo = _copy_real_fixture_repo(Path(td))
-            (repo / MAPPED_FILES[2]).unlink()
+            (repo / MAPPED_FILES[3]).unlink()
 
             report = agg.collect_results(repo, run_cargo=False)
             self.assertEqual(report["status"], "FAIL")
             self.assertTrue(
                 any(
-                    v["protocol_id"] == "DB-T29" and v["code"] == agg.ERR_MAPPED_FILE_MISSING
+                    v["protocol_id"] == "DB-T12" and v["code"] == agg.ERR_MAPPED_FILE_MISSING
                     for v in report["violations"]
                 )
             )
 
-        # Caso 3: remoção do atributo #[tokio::test] mantendo a função como helper morto (DB-T13)
+        # Caso 3: remoção do atributo #[tokio::test] mantendo a função como helper morto (DB-T02)
         with (
             self.subTest(case="mapped_test_attribute_removed"),
             tempfile.TemporaryDirectory() as td,
@@ -265,14 +324,13 @@ class RustDbTAggregatorTests(unittest.TestCase):
             outbox_file = repo / MAPPED_FILES[1]
             original = outbox_file.read_text(encoding="utf-8")
             target_block = (
-                "#[tokio::test]\n"
-                "async fn exec_dispatch_marks_reconciliation_required_on_ambiguous_http_500_and_blocks_duplicate_retry("
+                "#[tokio::test]\nasync fn outbox_wal_tail_suppression_is_detected_fail_closed("
             )
             self.assertIn(target_block, original)
             outbox_file.write_text(
                 original.replace(
                     target_block,
-                    "async fn exec_dispatch_marks_reconciliation_required_on_ambiguous_http_500_and_blocks_duplicate_retry(",
+                    "async fn outbox_wal_tail_suppression_is_detected_fail_closed(",
                 ),
                 encoding="utf-8",
             )
@@ -280,7 +338,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
             _, _, violations = agg.validate_manifest(repo)
             self.assertTrue(
                 any(
-                    v.protocol_id == "DB-T13" and v.code == agg.ERR_MAPPED_TEST_MISSING
+                    v.protocol_id == "DB-T02" and v.code == agg.ERR_MAPPED_TEST_MISSING
                     for v in violations
                 )
             )
@@ -297,14 +355,14 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 include_ignored=False,
                 runner=_stub_cargo_runner(
                     missing_functions={
-                        "exec_dispatch_happy_path_commits_and_replays_idempotently_without_duplicate_http"
+                        "test_outbox_crash_mid_recovery_keeps_readyz_blocked_and_converges"
                     }
                 ),
             )
             self.assertEqual(report["status"], "FAIL")
             self.assertEqual(report["summary"]["failed_protocols"], 1)
             by_id = {entry["protocol_id"]: entry for entry in report["protocols"]}
-            self.assertEqual(by_id["DB-T23"]["execution_status"], "FAILED")
+            self.assertEqual(by_id["DB-T30"]["execution_status"], "FAILED")
 
         # Caso 5: remoção de DB-T14b ou reintrodução do ID inválido DB-T32 falha fechado
         with (
@@ -338,9 +396,14 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T02",),
             ),
             (
-                "evidence/arkhe-wormgraph/src/fencing.rs",
-                "control_ctx_promote_enforces_serializable_isolation",
-                ("DB-T08",),
+                "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+                "outbox_reopen_detects_wal_tail_suppression_via_persisted_anchor",
+                ("DB-T02",),
+            ),
+            (
+                "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+                "exec_dispatch_wal_actor_loads_legacy_json_snapshot_upgrades_atomically_and_rejects_corrupt_wal",
+                ("DB-T04",),
             ),
             (
                 "orchestration/arkhe-runtime/tests/http_auth_fencing_replay.rs",
@@ -353,14 +416,34 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T14b",),
             ),
             (
+                "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+                "outbox_lookup_uses_checksummed_bloom_filter_with_authoritative_fallback",
+                ("DB-T14b",),
+            ),
+            (
                 "evidence/arkhe-wormgraph/src/retention.rs",
                 "safe_reclaim_watermark_enforces_monotonic_tuple_and_anchored_ceiling",
                 ("DB-T15",),
             ),
             (
+                "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+                "exec_dispatch_happy_path_commits_and_replays_idempotently_without_duplicate_http",
+                ("DB-T20",),
+            ),
+            (
                 "evidence/arkhe-wormgraph/src/retention.rs",
                 "retention_policy_vacuum_reclaim_uses_only_logical_tuple_never_wall_clock",
                 ("DB-T21",),
+            ),
+            (
+                "evidence/arkhe-wormgraph/src/anchor.rs",
+                "signed_checkpoint_accepts_exact_binding",
+                ("DB-T23",),
+            ),
+            (
+                "evidence/arkhe-wormgraph/src/anchor.rs",
+                "signed_checkpoint_rejects_tampered_root",
+                ("DB-T23",),
             ),
             (
                 "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
@@ -371,6 +454,11 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
                 "durability_profile_replicated_control_plane_rejects_local_wal_for_f3_in_outbox_and_federation",
                 ("DB-T27",),
+            ),
+            (
+                "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+                "exec_dispatch_marks_reconciliation_required_on_ambiguous_http_500_and_blocks_duplicate_retry",
+                ("DB-T29",),
             ),
             (
                 "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
@@ -408,7 +496,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = _copy_real_fixture_repo(Path(td))
 
-            # Sem --include-ignored: 12 protocolos passam; DB-T29 fica IGNORED (12/32 = 37.5%)
+            # Execução padrão no manifesto reconciliado: 13 protocolos passam (13/32 = 40.625%)
             cmds_default: list[list[str]] = []
             report_default = agg.collect_results(
                 repo,
@@ -421,18 +509,13 @@ class RustDbTAggregatorTests(unittest.TestCase):
             self.assertEqual(summary_default["total_protocols"], 32)
             self.assertEqual(summary_default["mapped_protocols"], 13)
             self.assertEqual(summary_default["unmapped_protocols"], 19)
-            self.assertEqual(summary_default["passed_protocols"], 12)
+            self.assertEqual(summary_default["passed_protocols"], 13)
             self.assertEqual(summary_default["failed_protocols"], 0)
-            self.assertEqual(summary_default["ignored_protocols"], 1)
+            self.assertEqual(summary_default["ignored_protocols"], 0)
             self.assertEqual(summary_default["not_run_protocols"], 19)
             self.assertEqual(summary_default["mapped_coverage"], round(13 / 32, 6))
-            self.assertEqual(summary_default["failure_injection_coverage"], round(12 / 32, 6))
-            by_id_default = {entry["protocol_id"]: entry for entry in report_default["protocols"]}
-            self.assertEqual(by_id_default["DB-T29"]["execution_status"], "IGNORED")
-            self.assertEqual(
-                by_id_default["DB-T29"]["external_dependencies"], ["postgres", "kafka"]
-            )
-            self.assertEqual(len(cmds_default), 19)
+            self.assertEqual(summary_default["failure_injection_coverage"], round(13 / 32, 6))
+            self.assertEqual(len(cmds_default), 18)
             lib_cmds = [cmd for cmd in cmds_default if "--lib" in cmd]
             self.assertEqual(len(lib_cmds), 4)
             for cmd in lib_cmds:
@@ -440,30 +523,11 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 self.assertEqual(cmd[5], "--lib")
                 self.assertEqual(cmd[7:], ["--", "--exact"])
 
-            # Com --include-ignored: todos os 13 passam (13/32 = 40.625%) e DB-T29 recebe --ignored
-            cmds_all: list[list[str]] = []
-            report_all = agg.collect_results(
-                repo,
-                run_cargo=True,
-                include_ignored=True,
-                runner=_stub_cargo_runner(recorded_commands=cmds_all),
-            )
-            self.assertEqual(report_all["status"], "PASS")
-            summary_all = report_all["summary"]
-            self.assertEqual(summary_all["passed_protocols"], 13)
-            self.assertEqual(summary_all["ignored_protocols"], 0)
-            self.assertEqual(summary_all["not_run_protocols"], 19)
-            self.assertEqual(summary_all["failure_injection_coverage"], round(13 / 32, 6))
-            self.assertEqual(len(cmds_all), 20)
-            crash_cmds = [cmd for cmd in cmds_all if "crash_recovery" in cmd]
-            self.assertEqual(len(crash_cmds), 1)
-            self.assertIn("--ignored", crash_cmds[0])
-
             # Falha em um teste mapeado marca protocolo como FAILED e reduz cobertura
             report_fail = agg.collect_results(
                 repo,
                 run_cargo=True,
-                include_ignored=True,
+                include_ignored=False,
                 runner=_stub_cargo_runner(
                     failing_functions={"durability_policy_fails_closed_when_pragmas_are_relaxed"}
                 ),
@@ -474,6 +538,51 @@ class RustDbTAggregatorTests(unittest.TestCase):
             self.assertEqual(
                 report_fail["summary"]["failure_injection_coverage"], round(12 / 32, 6)
             )
+
+            # Cenário com teste #[ignore] sintético (DB-T12): IGNORED sem --include-ignored e
+            # PASSED com --include-ignored recebendo flag --ignored
+            http_auth_file = repo / MAPPED_FILES[3]
+            original_rs = http_auth_file.read_text(encoding="utf-8")
+            http_auth_file.write_text(
+                original_rs.replace(
+                    "#[tokio::test]\nasync fn rejects_stale_fencing_epoch_and_replayed_mutating_token(",
+                    "#[tokio::test]\n#[ignore]\nasync fn rejects_stale_fencing_epoch_and_replayed_mutating_token(",
+                ),
+                encoding="utf-8",
+            )
+            manifest_path = repo / agg.DEFAULT_MANIFEST_REL
+            doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for entry in doc["protocols"]:
+                if entry["protocol_id"] == "DB-T12":
+                    entry["cargo_test"]["requires_ignored"] = True
+                    entry["cargo_test"]["external_dependencies"] = ["http-service"]
+            manifest_path.write_text(json.dumps(doc), encoding="utf-8")
+
+            report_ignored = agg.collect_results(
+                repo,
+                run_cargo=True,
+                include_ignored=False,
+                runner=_stub_cargo_runner(),
+            )
+            self.assertEqual(report_ignored["status"], "PASS")
+            self.assertEqual(report_ignored["summary"]["passed_protocols"], 12)
+            self.assertEqual(report_ignored["summary"]["ignored_protocols"], 1)
+            by_id_ignored = {entry["protocol_id"]: entry for entry in report_ignored["protocols"]}
+            self.assertEqual(by_id_ignored["DB-T12"]["execution_status"], "IGNORED")
+
+            cmds_all: list[list[str]] = []
+            report_all = agg.collect_results(
+                repo,
+                run_cargo=True,
+                include_ignored=True,
+                runner=_stub_cargo_runner(recorded_commands=cmds_all),
+            )
+            self.assertEqual(report_all["status"], "PASS")
+            self.assertEqual(report_all["summary"]["passed_protocols"], 13)
+            self.assertEqual(report_all["summary"]["ignored_protocols"], 0)
+            auth_cmds = [cmd for cmd in cmds_all if "http_auth_fencing_replay" in cmd]
+            self.assertEqual(len(auth_cmds), 1)
+            self.assertIn("--ignored", auth_cmds[0])
 
     def test_manifest_rejects_protocol_gaps_path_traversal_and_ignore_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -515,13 +624,13 @@ class RustDbTAggregatorTests(unittest.TestCase):
             with self.subTest(case="requires_ignored_drift"):
                 broken = json.loads(json.dumps(base_doc))
                 for entry in broken["protocols"]:
-                    if entry["protocol_id"] == "DB-T29":
-                        entry["cargo_test"]["requires_ignored"] = False
+                    if entry["protocol_id"] == "DB-T02":
+                        entry["cargo_test"]["requires_ignored"] = True
                 manifest_path.write_text(json.dumps(broken), encoding="utf-8")
                 _, _, violations = agg.validate_manifest(repo)
                 self.assertTrue(
                     any(
-                        v.protocol_id == "DB-T29" and v.code == agg.ERR_IGNORED_MISMATCH
+                        v.protocol_id == "DB-T02" and v.code == agg.ERR_IGNORED_MISMATCH
                         for v in violations
                     )
                 )
@@ -530,13 +639,13 @@ class RustDbTAggregatorTests(unittest.TestCase):
             with self.subTest(case="invalid_test_kind"):
                 broken = json.loads(json.dumps(base_doc))
                 for entry in broken["protocols"]:
-                    if entry["protocol_id"] == "DB-T08":
+                    if entry["protocol_id"] == "DB-T15":
                         entry["cargo_test"]["test_kind"] = "bin"
                 manifest_path.write_text(json.dumps(broken), encoding="utf-8")
                 _, _, violations = agg.validate_manifest(repo)
                 self.assertTrue(
                     any(
-                        v.protocol_id == "DB-T08" and v.code == agg.ERR_SCHEMA_VIOLATION
+                        v.protocol_id == "DB-T15" and v.code == agg.ERR_SCHEMA_VIOLATION
                         for v in violations
                     )
                 )
@@ -544,13 +653,13 @@ class RustDbTAggregatorTests(unittest.TestCase):
             with self.subTest(case="lib_with_non_null_test_target"):
                 broken = json.loads(json.dumps(base_doc))
                 for entry in broken["protocols"]:
-                    if entry["protocol_id"] == "DB-T08":
-                        entry["cargo_test"]["test_target"] = "fencing"
+                    if entry["protocol_id"] == "DB-T15":
+                        entry["cargo_test"]["test_target"] = "retention"
                 manifest_path.write_text(json.dumps(broken), encoding="utf-8")
                 _, _, violations = agg.validate_manifest(repo)
                 self.assertTrue(
                     any(
-                        v.protocol_id == "DB-T08" and v.code == agg.ERR_SCHEMA_VIOLATION
+                        v.protocol_id == "DB-T15" and v.code == agg.ERR_SCHEMA_VIOLATION
                         for v in violations
                     )
                 )
@@ -567,6 +676,8 @@ class RustDbTAggregatorTests(unittest.TestCase):
                     if entry["protocol_id"] == "DB-T11":
                         entry["status"] = "MAPPED"
                         entry["phase"] = "phase-2-rust-reuse"
+                        entry["invariant_ids"] = ["DB-ASI-I06", "DB-ASI-I08"]
+                        entry["threat_id"] = "TM-DB-08"
                         entry["cargo_test"] = json.loads(json.dumps(db_t26_cfg))
                         entry.pop("reason", None)
                 manifest_path.write_text(json.dumps(broken), encoding="utf-8")
@@ -602,6 +713,151 @@ class RustDbTAggregatorTests(unittest.TestCase):
                         "Esperada rejeição ERR_DUPLICATE_RUST_TEST_MAPPING para função "
                         f"duplicada em DB-T02; obtido: {violations}"
                     ),
+                )
+
+    def test_rejects_semantic_invariant_or_threat_mismatch_against_canonical_spec(self) -> None:
+        """Teste consumidor obrigatório (Guardrail #1): falha fechado com ERR_SEMANTIC_SPEC_MISMATCH
+        quando invariant_ids ou threat_id de um protocolo MAPPED divergirem da tabela canônica.
+        """
+        expectations = agg.load_canonical_protocol_expectations(
+            ROOT / agg.DEFAULT_CANONICAL_SPEC_REL
+        )
+        self.assertEqual(len(expectations), 32)
+        self.assertEqual(set(expectations.keys()), set(agg.EXPECTED_PROTOCOL_IDS))
+        self.assertEqual(
+            expectations["DB-T02"],
+            (frozenset({"DB-ASI-I02", "DB-ASI-I03"}), "TM-DB-02"),
+        )
+        self.assertEqual(
+            expectations["DB-T04"],
+            (frozenset({"DB-ASI-I01", "DB-ASI-I03"}), "TM-DB-01"),
+        )
+        self.assertEqual(
+            expectations["DB-T20"],
+            (frozenset({"DB-ASI-I07", "DB-ASI-I09"}), "TM-DB-09"),
+        )
+        self.assertEqual(
+            expectations["DB-T23"],
+            (frozenset({"DB-ASI-I13", "DB-ASI-I15"}), "TM-DB-18"),
+        )
+        self.assertEqual(
+            expectations["DB-T29"],
+            (frozenset({"DB-ASI-I13", "DB-ASI-I07"}), "TM-DB-17"),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_real_fixture_repo(Path(td))
+            manifest_path = repo / agg.DEFAULT_MANIFEST_REL
+            base_doc: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+            # Caso 1: invariant_ids divergente da tabela canônica -> ERR_SEMANTIC_SPEC_MISMATCH
+            with self.subTest(case="invariant_ids_mismatch"):
+                broken = json.loads(json.dumps(base_doc))
+                for entry in broken["protocols"]:
+                    if entry["protocol_id"] == "DB-T02":
+                        entry["invariant_ids"] = ["DB-ASI-I01"]
+                manifest_path.write_text(json.dumps(broken), encoding="utf-8")
+                _, _, violations = agg.validate_manifest(repo)
+                self.assertTrue(
+                    any(
+                        v.protocol_id == "DB-T02" and v.code == agg.ERR_SEMANTIC_SPEC_MISMATCH
+                        for v in violations
+                    ),
+                    msg=(
+                        "Esperada violação ERR_SEMANTIC_SPEC_MISMATCH para invariant_ids "
+                        f"divergente em DB-T02; obtido: {violations}"
+                    ),
+                )
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    rc = agg.main(["--repo-root", str(repo), "--validate-only"])
+                self.assertEqual(rc, 1)
+                self.assertIn(agg.ERR_SEMANTIC_SPEC_MISMATCH, stderr.getvalue())
+
+            # Caso 2: threat_id divergente da tabela canônica -> ERR_SEMANTIC_SPEC_MISMATCH
+            with self.subTest(case="threat_id_mismatch"):
+                broken = json.loads(json.dumps(base_doc))
+                for entry in broken["protocols"]:
+                    if entry["protocol_id"] == "DB-T26":
+                        entry["threat_id"] = "TM-DB-01"
+                manifest_path.write_text(json.dumps(broken), encoding="utf-8")
+                _, _, violations = agg.validate_manifest(repo)
+                self.assertTrue(
+                    any(
+                        v.protocol_id == "DB-T26" and v.code == agg.ERR_SEMANTIC_SPEC_MISMATCH
+                        for v in violations
+                    ),
+                    msg=(
+                        "Esperada violação ERR_SEMANTIC_SPEC_MISMATCH para threat_id "
+                        f"divergente em DB-T26; obtido: {violations}"
+                    ),
+                )
+
+            # Caso 2b: desalinhamento semântico nos protocolos recém-mapeados (DB-T04, DB-T20, DB-T23, DB-T29)
+            for proto_id, field, bad_value in (
+                ("DB-T04", "invariant_ids", ["DB-ASI-I01"]),
+                ("DB-T20", "threat_id", "TM-DB-01"),
+                ("DB-T23", "invariant_ids", ["DB-ASI-I13"]),
+                ("DB-T29", "threat_id", "TM-DB-01"),
+            ):
+                with self.subTest(case=f"semantic_mismatch_{proto_id}_{field}"):
+                    broken = json.loads(json.dumps(base_doc))
+                    for entry in broken["protocols"]:
+                        if entry["protocol_id"] == proto_id:
+                            entry[field] = bad_value
+                    manifest_path.write_text(json.dumps(broken), encoding="utf-8")
+                    _, _, violations = agg.validate_manifest(repo)
+                    self.assertTrue(
+                        any(
+                            v.protocol_id == proto_id and v.code == agg.ERR_SEMANTIC_SPEC_MISMATCH
+                            for v in violations
+                        ),
+                        msg=(
+                            f"Esperada violação ERR_SEMANTIC_SPEC_MISMATCH para {field} "
+                            f"divergente em {proto_id}; obtido: {violations}"
+                        ),
+                    )
+
+            # Caso 3: ausência de invariant_ids ou threat_id em entrada MAPPED -> ERR_SCHEMA_VIOLATION
+            with self.subTest(case="missing_invariant_ids_on_mapped"):
+                broken = json.loads(json.dumps(base_doc))
+                for entry in broken["protocols"]:
+                    if entry["protocol_id"] == "DB-T03":
+                        entry.pop("invariant_ids", None)
+                manifest_path.write_text(json.dumps(broken), encoding="utf-8")
+                _, _, violations = agg.validate_manifest(repo)
+                self.assertTrue(
+                    any(
+                        v.protocol_id == "DB-T03" and v.code == agg.ERR_SCHEMA_VIOLATION
+                        for v in violations
+                    )
+                )
+
+            with self.subTest(case="missing_threat_id_on_mapped"):
+                broken = json.loads(json.dumps(base_doc))
+                for entry in broken["protocols"]:
+                    if entry["protocol_id"] == "DB-T03":
+                        entry.pop("threat_id", None)
+                manifest_path.write_text(json.dumps(broken), encoding="utf-8")
+                _, _, violations = agg.validate_manifest(repo)
+                self.assertTrue(
+                    any(
+                        v.protocol_id == "DB-T03" and v.code == agg.ERR_SCHEMA_VIOLATION
+                        for v in violations
+                    )
+                )
+
+            # Caso 4: ausência da especificação canônica falha fechado com ERR_SEMANTIC_SPEC_MISMATCH
+            with self.subTest(case="missing_canonical_spec_fails_closed"):
+                manifest_path.write_text(json.dumps(base_doc), encoding="utf-8")
+                (repo / agg.DEFAULT_CANONICAL_SPEC_REL).unlink()
+                _, _, violations = agg.validate_manifest(repo)
+                self.assertTrue(
+                    any(
+                        v.protocol_id == "SPEC" and v.code == agg.ERR_SEMANTIC_SPEC_MISMATCH
+                        for v in violations
+                    )
                 )
 
 

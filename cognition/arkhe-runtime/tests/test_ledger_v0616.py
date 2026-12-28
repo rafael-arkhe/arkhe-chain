@@ -26,8 +26,10 @@ import multiprocessing
 import os
 import platform
 import shutil
+import statistics
 import sys
 import tempfile
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -71,10 +73,14 @@ from arkhe_runtime.ledger_v0616.domain_semantics_v0616 import (
     sign_and_finalize_event,
 )
 from arkhe_runtime.ledger_v0616.ledger_v0616 import (
+    V0617_SEGMENT_CHAIN_MISMATCH,
+    V0617_SEGMENT_ROLLBACK,
     AnchorAuthorityService,
     LedgerV0616,
+    SegmentCheckpoint,
     activate_reserved_ledger,
     approval_record_path,
+    archived_segment_path,
     manifest_sidecar_path,
     pending_marker_path,
     quarantine_and_recover_segment,
@@ -3060,6 +3066,312 @@ def test_strict_json_loads_rejects_deeply_nested_payload_fail_closed(tmp_path: P
     nested_jsonl.write_text(_nested_dict(DEFAULT_MAX_JSON_DEPTH + 1) + "\n", encoding="utf-8")
     with pytest.raises(IntegrityError, match="JSON_MAX_DEPTH_EXCEEDED"):
         replay_v0616(str(nested_jsonl), ts)
+
+
+def test_segment_rotation_preserves_causal_chain_and_bounds_per_write_latency(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1: valida rotação em 120 eventos (K=32), cadeia íntegra e razão last10/first10 < 1.35."""
+    work_dir = str(tmp_path / "seg_rot_perf")
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _build_signers_and_trust_store()
+    anc_p = os.path.join(work_dir, "anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+
+    led_p = os.path.join(work_dir, "ledger_rotated.jsonl")
+    register_new_ledger(led_p, anc, ledger_id="led-rot-perf-120")
+    led = LedgerV0616(
+        led_p,
+        anc,
+        max_events_per_segment=32,
+        auto_rotate_segments=True,
+    )
+
+    total_events = 120
+    latencies_ms: list[float] = []
+
+    # Evento 0: cria evidência na hipótese H-CROSS no segmento 0 para validar continuidade entre segmentos
+    t0 = time.perf_counter()
+    led.register_evidence(
+        eid="EV-CROSS-0",
+        h_id="H-CROSS",
+        polarity="SUPPORT",
+        raw_content="evidencia-segmento-0",
+        signer=signers["observer"],
+        event_id="ev-rot-0",
+    )
+    latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    for idx in range(1, total_events):
+        t_start = time.perf_counter()
+        if idx == 40:
+            # No segmento 1 (após rotação em 32), adjudica evidência registrada no segmento 0
+            led.adjudicate_evidence(
+                event_id=f"ev-rot-{idx}",
+                eid="EV-CROSS-0",
+                qualification_status="QUALIFIED",
+                adjudication_status="ACCEPTED",
+                signer=signers["adjudicator"],
+            )
+        else:
+            led.transition(
+                event_id=f"ev-rot-{idx}",
+                h_id=f"H-ROT-{idx}",
+                ttype="CREATE",
+                reason_code="INIT",
+                signer=signers["orchestrator"],
+            )
+        latencies_ms.append((time.perf_counter() - t_start) * 1000.0)
+
+    assert len(latencies_ms) == total_events
+    # Verifica rotação determinística em K=32: segmentos arquivados 0, 1, 2 e segmento ativo 3 (24 eventos)
+    for seg_id in (0, 1, 2):
+        assert os.path.isfile(archived_segment_path(led_p, seg_id))
+    assert len(led._active_segment_event_index) == 24
+
+    # Verifica cadeia completa em instância fria (sem cache em memória)
+    cold_led = LedgerV0616(led_p, anc, max_events_per_segment=32, auto_rotate_segments=True)
+    chain = cold_led.verify_chain()
+    assert chain["verified"] is True
+    assert chain["ledger_id"] == "led-rot-perf-120"
+    assert chain["segment_count"] == 4
+    assert chain["active_segment_id"] == 3
+    assert chain["active_segment_event_count"] == 24
+    assert chain["total_event_count"] == total_events
+    checkpoints = chain["checkpoints"]
+    assert len(checkpoints) == 3
+    assert [cp["segment_id"] for cp in checkpoints] == [1, 2, 3]
+    assert [cp["base_sequence"] for cp in checkpoints] == [32, 64, 96]
+    assert (
+        checkpoints[0]["anchor_epoch"]
+        < checkpoints[1]["anchor_epoch"]
+        < checkpoints[2]["anchor_epoch"]
+    )
+
+    # Verifica estabilidade de latência (O(1) amortizado; sem regressão quadrática O(N²))
+    first10 = statistics.median(latencies_ms[:10])
+    last10 = statistics.median(latencies_ms[-10:])
+    ratio = last10 / first10
+    assert ratio < 1.35, (
+        f"Razão de latência last10/first10 excedeu o limite: {ratio:.3f} >= 1.35 "
+        f"(first10={first10:.3f}ms, last10={last10:.3f}ms)"
+    )
+
+    # Verifica também chamada explícita a rotate_segment() em ledger sem auto-rotação
+    manual_p = os.path.join(work_dir, "ledger_manual_rot.jsonl")
+    register_new_ledger(manual_p, anc, ledger_id="led-manual-rot")
+    manual_led = LedgerV0616(manual_p, anc, max_events_per_segment=4, auto_rotate_segments=False)
+    for idx in range(4):
+        manual_led.transition(
+            f"man-{idx}", f"H-MAN-{idx}", "CREATE", "INIT", signer=signers["orchestrator"]
+        )
+    cp_manual = manual_led.rotate_segment()
+    assert isinstance(cp_manual, SegmentCheckpoint)
+    assert cp_manual.segment_id == 1
+    assert cp_manual.base_sequence == 4
+    manual_led.transition("man-4", "H-MAN-4", "CREATE", "INIT", signer=signers["orchestrator"])
+    manual_chain = LedgerV0616(manual_p, anc, max_events_per_segment=4).verify_chain()
+    assert manual_chain["verified"] is True
+    assert manual_chain["total_event_count"] == 5
+    assert manual_chain["segment_count"] == 2
+
+
+def test_tampered_segment_checkpoint_fails_closed_on_replay(tmp_path: Path) -> None:
+    """Guardrail #1: adulteração ou rollback em `SegmentCheckpoint` falha fechado no replay e em `verify_chain()`."""
+    work_dir = str(tmp_path / "seg_rot_tamper")
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _build_signers_and_trust_store()
+    anc_p = os.path.join(work_dir, "anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+
+    led_p = os.path.join(work_dir, "ledger_tamper.jsonl")
+    register_new_ledger(led_p, anc, ledger_id="led-rot-tamper")
+    led = LedgerV0616(led_p, anc, max_events_per_segment=8, auto_rotate_segments=True)
+
+    for idx in range(20):
+        led.transition(
+            event_id=f"ev-tmp-{idx}",
+            h_id=f"H-TMP-{idx}",
+            ttype="CREATE",
+            reason_code="INIT",
+            signer=signers["orchestrator"],
+        )
+
+    assert led.verify_chain()["segment_count"] == 3
+    original_active_bytes = Path(led_p).read_bytes()
+    orig_lines = original_active_bytes.splitlines(keepends=True)
+    orig_header = json.loads(orig_lines[0].decode("utf-8"))
+    tail_bytes = b"".join(orig_lines[1:])
+
+    # 1. Adulteração de `state_digest` no cabeçalho -> V0617_SEGMENT_CHAIN_MISMATCH
+    tampered_state = copy.deepcopy(orig_header)
+    tampered_state["state_digest"] = ("0" if orig_header["state_digest"][0] != "0" else "1") + (
+        orig_header["state_digest"][1:]
+    )
+    Path(led_p).write_bytes((canonical_json(tampered_state) + "\n").encode("utf-8") + tail_bytes)
+    fresh = LedgerV0616(led_p, anc, max_events_per_segment=8, auto_rotate_segments=True)
+    with pytest.raises(IntegrityError, match=V0617_SEGMENT_CHAIN_MISMATCH):
+        fresh.verify_writable_state()
+    with pytest.raises(IntegrityError, match=V0617_SEGMENT_CHAIN_MISMATCH):
+        fresh.verify_chain()
+
+    # 2. Adulteração de `prev_segment_head_digest` no cabeçalho -> V0617_SEGMENT_CHAIN_MISMATCH
+    tampered_head = copy.deepcopy(orig_header)
+    tampered_head["prev_segment_head_digest"] = "a" * 64
+    Path(led_p).write_bytes((canonical_json(tampered_head) + "\n").encode("utf-8") + tail_bytes)
+    with pytest.raises(IntegrityError, match=V0617_SEGMENT_CHAIN_MISMATCH):
+        fresh.verify_writable_state()
+    with pytest.raises(IntegrityError, match=V0617_SEGMENT_CHAIN_MISMATCH):
+        fresh.verify_chain()
+
+    # 3. Adulteração de assinatura Ed25519 no cabeçalho -> V0617_SEGMENT_CHAIN_MISMATCH
+    tampered_sig = copy.deepcopy(orig_header)
+    sig_hex = orig_header["signature_ed25519"]
+    tampered_sig["signature_ed25519"] = ("0" if sig_hex[0] != "0" else "1") + sig_hex[1:]
+    Path(led_p).write_bytes((canonical_json(tampered_sig) + "\n").encode("utf-8") + tail_bytes)
+    with pytest.raises(IntegrityError, match=V0617_SEGMENT_CHAIN_MISMATCH):
+        fresh.verify_writable_state()
+    with pytest.raises(IntegrityError, match=V0617_SEGMENT_CHAIN_MISMATCH):
+        fresh.verify_chain()
+
+    # 4. Rollback real: substitui o segmento ativo (seg 2) pelo segmento arquivado anterior (seg 1, validamente assinado) -> V0617_SEGMENT_ROLLBACK
+    seg1_bytes = Path(archived_segment_path(led_p, 1)).read_bytes()
+    Path(led_p).write_bytes(seg1_bytes)
+    with pytest.raises(IntegrityError, match=V0617_SEGMENT_ROLLBACK):
+        fresh.verify_writable_state()
+    with pytest.raises(IntegrityError, match=V0617_SEGMENT_ROLLBACK):
+        fresh.verify_chain()
+
+    # 5. Rollback de `anchor_epoch` inválido (0) no cabeçalho -> V0617_SEGMENT_ROLLBACK
+    tampered_epoch = copy.deepcopy(orig_header)
+    tampered_epoch["anchor_epoch"] = 0
+    Path(led_p).write_bytes((canonical_json(tampered_epoch) + "\n").encode("utf-8") + tail_bytes)
+    with pytest.raises(IntegrityError, match=V0617_SEGMENT_ROLLBACK):
+        fresh.verify_writable_state()
+    with pytest.raises(IntegrityError, match=V0617_SEGMENT_ROLLBACK):
+        fresh.verify_chain()
+
+    # Restaura arquivo original e confirma que integridade volta a passar
+    Path(led_p).write_bytes(original_active_bytes)
+    assert fresh.verify_chain()["verified"] is True
+
+
+def test_quarantine_and_recover_rotated_segment_with_torn_tail_and_approved_resume(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1: quarentena, recuperação, auditoria read-only e retomada APPROVED de segmento rotacionado com SegmentCheckpoint e cauda corrompida."""
+    work_dir = str(tmp_path / "rot_quarantine_resume")
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _build_signers_and_trust_store()
+    anc_p = os.path.join(work_dir, "anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+
+    # Caso 1: segmento rotacionado com eventos pós-checkpoint + cauda truncada
+    orig_p = os.path.join(work_dir, "rotated_primary.jsonl")
+    register_new_ledger(orig_p, anc, ledger_id="led-rot-orig")
+    led = LedgerV0616(orig_p, anc, max_events_per_segment=4, auto_rotate_segments=False)
+    for idx in range(4):
+        led.transition(f"r0-{idx}", f"H-R0-{idx}", "CREATE", "INIT", signer=signers["orchestrator"])
+    cp = led.rotate_segment()
+    assert cp.segment_id == 1
+    assert cp.base_sequence == 4
+
+    led.register_evidence(
+        "ev-rot-1", "H-R0-0", "SUPPORT", "obs-seg-1", signer=signers["observer"], event_id="r1-0"
+    )
+    led.adjudicate_evidence(
+        "r1-1", "ev-rot-1", "QUALIFIED", "ACCEPTED", signer=signers["adjudicator"]
+    )
+    pre_corrupt_audit = led.verify_ledger_integrity()
+    assert pre_corrupt_audit["event_count"] == 6
+    expected_head = pre_corrupt_audit["head_digest"]
+
+    # Injeta cauda truncada (torn tail) no segmento ativo rotacionado
+    write_append_fsync(orig_p, b'{"corrupted_torn_tail_after_checkpoint')
+
+    quar_p = os.path.join(work_dir, "rotated_primary.quarantine.jsonl")
+    rec_p = os.path.join(work_dir, "rotated_recovered.jsonl")
+    manifest = quarantine_and_recover_segment(
+        orig_p, quar_p, rec_p, anc, recovered_ledger_id="led-rot-recovered"
+    )
+    assert manifest["tail_integrity_failed"] is True
+    assert manifest["valid_events_recovered"] == 6
+    assert manifest["last_valid_event_digest"] == expected_head
+
+    # Verifica que a linha 0 preservada no segmento recuperado é o cabeçalho SegmentCheckpoint
+    rec_lines = Path(rec_p).read_bytes().splitlines(keepends=True)
+    assert len(rec_lines) == 3  # 1 linha de SegmentCheckpoint + 2 eventos do segmento ativo
+    header_obj = json.loads(rec_lines[0].decode("utf-8"))
+    assert header_obj["record_kind"] == "SEGMENT_CHECKPOINT"
+    assert header_obj["base_sequence"] == 4
+
+    # Auditoria somente-leitura no estado PENDING deve validar SegmentCheckpoint e total_count=6
+    rec_led = LedgerV0616(rec_p, anc)
+    pending_audit = rec_led.verify_integrity_read_only()
+    assert pending_audit["verified"] is True
+    assert pending_audit["anchor_status"] == "PENDING"
+    assert pending_audit["writable"] is False
+    assert pending_audit["event_count"] == 6
+    assert pending_audit["head_digest"] == expected_head
+
+    # Aprovação via resume_from_recovery (Branch B: PENDING -> APPROVED)
+    approval = rec_led.resume_from_recovery(signers["approver"], True)
+    assert approval["approved"] is True
+    assert approval["snapshot_event_count"] == 6
+
+    # Retomada idempotente no estado APPROVED (Branch A)
+    idem = rec_led.resume_from_recovery(signers["approver"], True)
+    assert idem["status"] == "IDEMPOTENT_RESUME_COMPLETED"
+    assert idem["approval_digest"] == approval["approval_digest"]
+
+    # Escrita subsequente no ledger recuperado e auditorias read-only + writable
+    rec_led.issue_m4_receipt("rc-rot-1", "H-R0-0", signer=signers["m4_gate"], event_id="r1-2")
+    ro_after = rec_led.verify_integrity_read_only()
+    wr_after = rec_led.verify_writable_state()
+    assert ro_after["verified"] is True
+    assert ro_after["anchor_status"] == "APPROVED"
+    assert ro_after["event_count"] == 7
+    assert wr_after["verified"] is True
+    assert wr_after["event_count"] == 7
+
+    # Caso 2: segmento recém-rotacionado (0 eventos pós-checkpoint) + cauda truncada
+    orig2_p = os.path.join(work_dir, "rotated_empty_post_cp.jsonl")
+    register_new_ledger(orig2_p, anc, ledger_id="led-rot-orig-2")
+    led2 = LedgerV0616(orig2_p, anc, max_events_per_segment=4, auto_rotate_segments=False)
+    for idx in range(4):
+        led2.transition(
+            f"z0-{idx}", f"H-Z0-{idx}", "CREATE", "INIT", signer=signers["orchestrator"]
+        )
+    cp2 = led2.rotate_segment()
+    assert cp2.base_sequence == 4
+    write_append_fsync(orig2_p, b'{"torn_tail_zero_post_cp')
+
+    quar2_p = os.path.join(work_dir, "rotated_empty_post_cp.quarantine.jsonl")
+    rec2_p = os.path.join(work_dir, "rotated_empty_post_cp.recovered.jsonl")
+    mf2 = quarantine_and_recover_segment(
+        orig2_p, quar2_p, rec2_p, anc, recovered_ledger_id="led-rot-rec-2"
+    )
+    assert mf2["tail_integrity_failed"] is True
+    assert mf2["valid_events_recovered"] == 4
+    assert mf2["last_valid_event_digest"] == cp2.prev_segment_head_digest
+
+    rec2_led = LedgerV0616(rec2_p, anc)
+    assert rec2_led.verify_integrity_read_only()["event_count"] == 4
+    rec2_led.resume_from_recovery(signers["approver"], True)
+    assert rec2_led.resume_from_recovery(signers["approver"], True)["status"] == (
+        "IDEMPOTENT_RESUME_COMPLETED"
+    )
+    rec2_led.transition("z1-0", "H-Z1-0", "CREATE", "INIT", signer=signers["orchestrator"])
+    assert rec2_led.verify_writable_state()["event_count"] == 5
 
 
 if __name__ == "__main__":

@@ -1,4 +1,6 @@
 [template]
+# `cargo-generate` >= 0.20 remove automaticamente o sufixo `.liquid` de `Cargo.toml.liquid`
+# ao gerar o crate, evitando que o Cargo 1.96+ escaneie placeholders em dependências git.
 cargo_generate_version = ">=0.20.0"
 ignore = ["hooks"]
 

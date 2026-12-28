@@ -725,10 +725,15 @@ impl PyWindingAccumulatorState {
             .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))
     }
 
+    /// Desserializa um estado `WindingAccumulatorState` a partir de JSON estrito (AACA F0.1).
+    ///
+    /// Falha fechado com `AnnVerificationError` (`[Serialization]`) diante de chaves JSON
+    /// duplicadas, colisões Unicode NFC ou *trailing bytes*.
     #[staticmethod]
     fn from_json(payload: &str) -> PyResult<Self> {
-        let inner: RustWindingAccumulatorState = serde_json::from_str(payload)
-            .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+        let inner: RustWindingAccumulatorState =
+            arkhe_core::from_strict_json_slice(payload.as_bytes())
+                .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
         Ok(Self { inner })
     }
 
@@ -739,6 +744,10 @@ impl PyWindingAccumulatorState {
 
 /// Verify a canonical `arkhe.rsi.step_delta.v2` JSON bundle using Rust `arkhe-ann-spec`
 /// against a mandatory non-empty `trusted_pubkeys` BIP-340 Nostr publisher allowlist.
+///
+/// Contrato AACA F0.1 (fail-closed): desserializa `bundle_json` via
+/// `arkhe_core::from_strict_json_slice`, rejeitando chaves duplicadas, colisões Unicode NFC
+/// e *trailing bytes* com `AnnVerificationError` (`[Serialization]`).
 ///
 /// Returns the verified `final_accumulator_hash` hex string on success, or raises
 /// `AnnVerificationError` / `ConvergenceViolationError` with structured `[Variant] step=N: reason`
@@ -757,7 +766,7 @@ fn verify_rsi_evidence_bundle_json(
     policy_ceiling: Option<PyConvergenceBounds>,
     max_grad_norm_fp: u64,
 ) -> PyResult<String> {
-    let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
+    let bundle: RsiEvidenceBundle = arkhe_core::from_strict_json_slice(bundle_json.as_bytes())
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     let ceiling = policy_ceiling.map(|b| b.inner).unwrap_or_default();
     let acc = rust_verify_rsi_evidence_bundle_with_policy(
@@ -773,6 +782,10 @@ fn verify_rsi_evidence_bundle_json(
 /// Verifica um envelope RSI assinado com Ed25519 (`arkhe.rsi.evidence_envelope.v2` ou `v3`)
 /// em modo fail-closed via `arkhe_rsi_verifier::CanonicalRsiVerifier`, validando raízes de
 /// confiança Ed25519, chaves públicas Nostr BIP-340 e limites de convergência em ponto fixo.
+///
+/// Contrato AACA F0.1 (fail-closed): desserializa `envelope_json` via
+/// `arkhe_core::from_strict_json_slice`, rejeitando chaves duplicadas, colisões Unicode NFC
+/// e *trailing bytes* com `AnnVerificationError` (`[Serialization]`).
 #[pyfunction]
 #[pyo3(signature = (
     envelope_json,
@@ -789,8 +802,9 @@ fn verify_rsi_evidence_envelope_json(
     policy_ceiling: Option<PyConvergenceBounds>,
     max_grad_norm_fp: u64,
 ) -> PyResult<String> {
-    let envelope: SignedRsiEvidenceEnvelope = serde_json::from_str(envelope_json)
-        .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+    let envelope: SignedRsiEvidenceEnvelope =
+        arkhe_core::from_strict_json_slice(envelope_json.as_bytes())
+            .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     let mut trust_roots = Vec::with_capacity(trusted_ed25519_pubkeys.len());
     for pk_hex in &trusted_ed25519_pubkeys {
         let trimmed = pk_hex.trim();
@@ -917,6 +931,10 @@ struct CanonicalGateLeasePayload<'a> {
 }
 
 /// Verify an Ed25519-signed `GateDecisionLease` JSON object issued by the Rust `governance-sidecar`.
+///
+/// Contrato AACA F0.1 (fail-closed): desserializa `lease_json` via
+/// `arkhe_core::from_strict_json_slice`, rejeitando chaves duplicadas, colisões Unicode NFC
+/// e *trailing bytes* com `AnnVerificationError` (`[Serialization]`).
 #[pyfunction]
 #[pyo3(signature = (
     lease_json,
@@ -943,7 +961,7 @@ fn verify_gate_decision_lease(
         AnnVerificationError::new_err(format!("[InvalidDigest] invalid Ed25519 key: {e}"))
     })?;
 
-    let lease: RawGateDecisionLease = serde_json::from_str(lease_json)
+    let lease: RawGateDecisionLease = arkhe_core::from_strict_json_slice(lease_json.as_bytes())
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
 
     if !lease.decision.allowed {
@@ -1000,6 +1018,12 @@ fn verify_gate_decision_lease(
     Ok(true)
 }
 
+/// Verifica um pacote JSON `arkhe.rsi.step_delta.v2` com política explícita e retorna o
+/// `PyWindingAccumulatorState` verificado.
+///
+/// Contrato AACA F0.1 (fail-closed): desserializa `bundle_json` via
+/// `arkhe_core::from_strict_json_slice`, rejeitando chaves duplicadas, colisões Unicode NFC
+/// e *trailing bytes* com `AnnVerificationError` (`[Serialization]`).
 #[pyfunction]
 #[pyo3(signature = (
     bundle_json,
@@ -1014,7 +1038,7 @@ fn verify_rsi_evidence_bundle_with_policy(
     policy_ceiling: Option<PyConvergenceBounds>,
     max_grad_norm_fp: u64,
 ) -> PyResult<PyWindingAccumulatorState> {
-    let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
+    let bundle: RsiEvidenceBundle = arkhe_core::from_strict_json_slice(bundle_json.as_bytes())
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     let ceiling = policy_ceiling.map(|b| b.inner).unwrap_or_default();
     let state = rust_verify_rsi_evidence_bundle_with_policy(
@@ -1069,9 +1093,13 @@ fn acal_schema_error_to_py(err: AcalSchemaError) -> PyErr {
 
 /// Valida um envelope JSON `acal-ipc/v2` usando o mesmo `AcalTelemetryIpc::validate`
 /// empregado pelo `AcalMonitorService` no runtime Rust.
+///
+/// Contrato AACA F0.1 (fail-closed): desserializa `telemetry_json` via
+/// `arkhe_core::from_strict_json_slice`, rejeitando chaves duplicadas, colisões Unicode NFC
+/// e *trailing bytes* com `AnnVerificationError` (`[Serialization]`).
 #[pyfunction]
 fn validate_acal_telemetry_ipc(py: Python<'_>, telemetry_json: &str) -> PyResult<Py<PyDict>> {
-    let telemetry: AcalTelemetryIpc = serde_json::from_str(telemetry_json)
+    let telemetry: AcalTelemetryIpc = arkhe_core::from_strict_json_slice(telemetry_json.as_bytes())
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     telemetry.validate().map_err(acal_schema_error_to_py)?;
 
@@ -1105,6 +1133,8 @@ fn validate_acal_telemetry_ipc(py: Python<'_>, telemetry_json: &str) -> PyResult
 /// sobre predições binárias resolvidas `(predicted_bps, observed)`.
 ///
 /// Falha fechado (`AnnVerificationError` / `ConvergenceViolationError`) quando:
+/// - O payload `telemetry_json` viola AACA F0.1 (chaves JSON duplicadas, colisões Unicode NFC
+///   ou *trailing bytes*, rejeitados via `arkhe_core::from_strict_json_slice`);
 /// - O envelope `acal-ipc/v2` viola versão, proveniência ou disciplina `τ` (ex.: `CONFIRMADO`
 ///   sem atestação de hardware);
 /// - Qualquer predição excede `10_000` bps ou a coorte/amostragem é inválida;
@@ -1134,7 +1164,7 @@ fn verify_acal_rsi_calibration(
     max_ece_bps: Option<u16>,
     max_brier_ppm: Option<u32>,
 ) -> PyResult<Py<PyDict>> {
-    let telemetry: AcalTelemetryIpc = serde_json::from_str(telemetry_json)
+    let telemetry: AcalTelemetryIpc = arkhe_core::from_strict_json_slice(telemetry_json.as_bytes())
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     telemetry.validate().map_err(acal_schema_error_to_py)?;
 
@@ -1559,5 +1589,258 @@ mod tests {
         )
         .expect_err("action placeholder inválido deve falhar fechado");
         assert!(err_action.to_string().contains("[Serialization]"));
+    }
+
+    #[test]
+    fn test_ann_py_entrypoints_reject_duplicate_json_keys() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        pyo3::prepare_freethreaded_python();
+
+        const REAL_RSI_FIXTURE: &str =
+            include_str!("../../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
+        const TRUSTED_NOSTR_PUBKEY_HEX: &str =
+            "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
+
+        let assert_dup_rejected = |label: &str, err: PyErr| {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("[Serialization]") && msg.contains("duplicada"),
+                "{label}: esperado erro estrito [Serialization] por chave duplicada, obtido: {msg}"
+            );
+        };
+
+        // 1. PyWindingAccumulatorState::from_json
+        let valid_state = PyWindingAccumulatorState {
+            inner: RustWindingAccumulatorState::try_new(100, 16, RustConvergenceBounds::default())
+                .expect("estado acumulador válido"),
+        };
+        let state_json = valid_state.to_json().expect("serializar acumulador");
+        assert!(PyWindingAccumulatorState::from_json(&state_json).is_ok());
+        let dup_state_json = state_json.replacen(
+            "\"quasi_periodic_modulus\":100",
+            "\"quasi_periodic_modulus\":999,\"quasi_periodic_modulus\":100",
+            1,
+        );
+        assert_ne!(dup_state_json, state_json);
+        assert_dup_rejected(
+            "PyWindingAccumulatorState::from_json",
+            PyWindingAccumulatorState::from_json(&dup_state_json)
+                .expect_err("from_json deve rejeitar chave duplicada"),
+        );
+
+        // 2 e 3. verify_rsi_evidence_bundle_json & verify_rsi_evidence_bundle_with_policy
+        let bundle_obj: RsiEvidenceBundle =
+            arkhe_core::from_strict_json_slice(REAL_RSI_FIXTURE.as_bytes())
+                .expect("fixture RSI válido");
+        let compact_bundle_json =
+            serde_json::to_string(&bundle_obj).expect("serializar fixture RSI");
+        let dim_needle = format!("\"dim\":{}", bundle_obj.dim);
+        let dim_dup = format!("\"dim\":999,\"dim\":{}", bundle_obj.dim);
+        let dup_bundle_json = compact_bundle_json.replacen(&dim_needle, &dim_dup, 1);
+        assert_ne!(dup_bundle_json, compact_bundle_json);
+
+        let trusted_nostr = vec![TRUSTED_NOSTR_PUBKEY_HEX.to_string()];
+        assert_dup_rejected(
+            "verify_rsi_evidence_bundle_json",
+            verify_rsi_evidence_bundle_json(
+                &dup_bundle_json,
+                trusted_nostr.clone(),
+                None,
+                DEFAULT_MAX_GRAD_NORM_FP,
+            )
+            .expect_err("verify_rsi_evidence_bundle_json deve rejeitar chave duplicada"),
+        );
+        assert_dup_rejected(
+            "verify_rsi_evidence_bundle_with_policy",
+            verify_rsi_evidence_bundle_with_policy(
+                &dup_bundle_json,
+                trusted_nostr.clone(),
+                None,
+                DEFAULT_MAX_GRAD_NORM_FP,
+            )
+            .expect_err("verify_rsi_evidence_bundle_with_policy deve rejeitar chave duplicada"),
+        );
+
+        // 4. verify_rsi_evidence_envelope_json
+        let env_signing_key = SigningKey::from_bytes(&[0x55; 32]);
+        let env_pubkey_hex = hex::encode(env_signing_key.verifying_key().to_bytes());
+        let envelope = SignedRsiEvidenceEnvelope::sign(bundle_obj, &env_signing_key)
+            .expect("assinar envelope RSI");
+        let envelope_json = serde_json::to_string(&envelope).expect("serializar envelope");
+        let env_schema_needle = format!("\"schema_version\":\"{}\"", envelope.schema_version);
+        let env_schema_dup = format!(
+            "\"schema_version\":\"forged\",\"schema_version\":\"{}\"",
+            envelope.schema_version
+        );
+        let dup_envelope_json = envelope_json.replacen(&env_schema_needle, &env_schema_dup, 1);
+        assert_ne!(dup_envelope_json, envelope_json);
+        assert_dup_rejected(
+            "verify_rsi_evidence_envelope_json",
+            verify_rsi_evidence_envelope_json(
+                &dup_envelope_json,
+                vec![env_pubkey_hex],
+                trusted_nostr,
+                None,
+                DEFAULT_MAX_GRAD_NORM_FP,
+            )
+            .expect_err("verify_rsi_evidence_envelope_json deve rejeitar chave duplicada"),
+        );
+
+        // 5. verify_gate_decision_lease
+        let lease_key = SigningKey::from_bytes(&[0x66; 32]);
+        let lease_pk_hex = hex::encode(lease_key.verifying_key().to_bytes());
+        let checkpoint_digest = "a".repeat(64);
+        let evidence_hash = "b".repeat(64);
+        let ledger_entry_hash = "c".repeat(64);
+        let issued_at = 1_700_000_000u64;
+        let expires_at = issued_at + 300;
+        let lease_payload = CanonicalGateLeasePayload {
+            action: "continue",
+            allowed: true,
+            checkpoint_digest: &checkpoint_digest,
+            evidence_hash: &evidence_hash,
+            expires_at,
+            issued_at,
+            lease_id: "lease-dup-test",
+            ledger_entry_hash: &ledger_entry_hash,
+            runtime_id: "arkhe-ann-py-test",
+        };
+        let canonical = serde_json::to_vec(&lease_payload).unwrap();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"ARKHE:GOVERNANCE:GATE_LEASE:v1:");
+        hasher.update(&canonical);
+        let sig_hex = hex::encode(lease_key.sign(hasher.finalize().as_bytes()).to_bytes());
+        let lease_json = serde_json::json!({
+            "lease_id": "lease-dup-test",
+            "runtime_id": "arkhe-ann-py-test",
+            "checkpoint_digest": checkpoint_digest,
+            "evidence_hash": evidence_hash,
+            "decision": {
+                "allowed": true,
+                "action": "continue",
+                "reason": "ok"
+            },
+            "issued_at": issued_at,
+            "expires_at": expires_at,
+            "ledger_entry_hash": ledger_entry_hash,
+            "sidecar_pubkey_hex": lease_pk_hex,
+            "signature_hex": sig_hex,
+        })
+        .to_string();
+        assert!(verify_gate_decision_lease(
+            &lease_json,
+            &lease_pk_hex,
+            Some(&checkpoint_digest),
+            Some(issued_at + 10),
+        )
+        .unwrap());
+        let dup_lease_json = lease_json.replacen(
+            "\"lease_id\":\"lease-dup-test\"",
+            "\"lease_id\":\"spoof\",\"lease_id\":\"lease-dup-test\"",
+            1,
+        );
+        assert_ne!(dup_lease_json, lease_json);
+        assert_dup_rejected(
+            "verify_gate_decision_lease",
+            verify_gate_decision_lease(
+                &dup_lease_json,
+                &lease_pk_hex,
+                Some(&checkpoint_digest),
+                Some(issued_at + 10),
+            )
+            .expect_err("verify_gate_decision_lease deve rejeitar chave duplicada"),
+        );
+
+        // 6 e 7. validate_acal_telemetry_ipc & verify_acal_rsi_calibration
+        let acal_json = serde_json::json!({
+            "schema_version": ACAL_IPC_SCHEMA_VERSION,
+            "provenance": "in_memory_simulation",
+            "tau_status": "DERIVADO",
+            "modeling_scope": "ProcessDynamics",
+            "observation": {
+                "step_index": 0,
+                "competing_signals": [{
+                    "signal_id": "sig-1",
+                    "label": "anchor",
+                    "salience_bps": 7500,
+                    "noise_level": 0.08
+                }],
+                "attended_focus_id": "sig-1",
+                "actual_focus_share_bps": 10000,
+                "actual_competition_bps": 0,
+                "actual_transition": "Acquire",
+                "first_order_task_succeeded": true
+            },
+            "self_report": {
+                "modeling_scope": "ProcessDynamics",
+                "reported_focus_id": "sig-1",
+                "reported_focus_share_bps": 10000,
+                "reported_competition_bps": 0,
+                "reported_transition": "Acquire",
+                "process_confidence_bps": 8500,
+                "schema_active": true,
+                "process_model_active": true,
+                "reported_dwell_steps": 1
+            },
+            "broadcast_event": {
+                "broadcast_id": "sig-1",
+                "source_module": "arkhe-runtime-python",
+                "salience_bps": 7500,
+                "noise_level": 0.08,
+                "effective_noise": 0.04,
+                "calibrated_confidence_bps": 7000,
+                "broadcast_active": true,
+                "metacognition_active": true
+            },
+            "focus_dwell_steps": 1,
+            "focus_transitions_tracked": 0
+        })
+        .to_string();
+        let dup_acal_json = acal_json.replacen(
+            &format!("\"schema_version\":\"{ACAL_IPC_SCHEMA_VERSION}\""),
+            &format!(
+                "\"schema_version\":\"spoof\",\"schema_version\":\"{ACAL_IPC_SCHEMA_VERSION}\""
+            ),
+            1,
+        );
+        assert_ne!(dup_acal_json, acal_json);
+
+        Python::with_gil(|py| {
+            assert!(validate_acal_telemetry_ipc(py, &acal_json).is_ok());
+            assert_dup_rejected(
+                "validate_acal_telemetry_ipc",
+                validate_acal_telemetry_ipc(py, &dup_acal_json)
+                    .expect_err("validate_acal_telemetry_ipc deve rejeitar chave duplicada"),
+            );
+
+            assert!(verify_acal_rsi_calibration(
+                py,
+                &acal_json,
+                vec![(8_000, true)],
+                "arkhe-rsi-jax/dream-rsi/v1",
+                1,
+                None,
+                0,
+                None,
+                None,
+            )
+            .is_ok());
+            assert_dup_rejected(
+                "verify_acal_rsi_calibration",
+                verify_acal_rsi_calibration(
+                    py,
+                    &dup_acal_json,
+                    vec![(8_000, true)],
+                    "arkhe-rsi-jax/dream-rsi/v1",
+                    1,
+                    None,
+                    0,
+                    None,
+                    None,
+                )
+                .expect_err("verify_acal_rsi_calibration deve rejeitar chave duplicada"),
+            );
+        });
     }
 }

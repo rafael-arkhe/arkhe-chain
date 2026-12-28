@@ -12,7 +12,10 @@ use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::mandate::{mandate_within_constitution, Ceilings, Constitution, Mandate, MandateError};
+use crate::mandate::{
+    mandate_within_constitution, validate_jurisdictions, Ceilings, Constitution, Mandate,
+    MandateError,
+};
 use crate::policy_bundle::{PolicyBundleError, SignaturePolicy, SignedPolicyBundle, TrustStore};
 use crate::PolicyBinding;
 
@@ -76,6 +79,8 @@ pub enum AuthoritySnapshotError {
     Expired,
     /// Política exige trust store não vazio.
     TrustStoreRequired,
+    /// Falha de frescor do `TrustStore` (`revocation_epoch` obsoleto ou `snapshot_ttl_seconds` expirado).
+    TrustStoreFreshness(PolicyBundleError),
     /// Chave de desenvolvimento proibida em produção.
     DevKeyForbiddenInProduction,
     /// Snapshot sem assinatura Ed25519 sob postura `SignaturePolicy::Required`.
@@ -84,6 +89,8 @@ pub enum AuthoritySnapshotError {
     UnknownSignerKey(String),
     /// Assinatura Ed25519 inválida ou malformada.
     InvalidSignature,
+    /// Jurisdição alvo da intenção não pertence às jurisdições autorizadas pelo snapshot.
+    JurisdictionNotPermitted(String),
 }
 
 /// Snapshot canônico e assinado da autoridade raiz da Camada 0 (SSOT Rust ↔ Python).
@@ -105,6 +112,8 @@ pub struct GovernanceAuthoritySnapshot {
     pub reserved_decisions: Vec<String>,
     /// Tetos financeiros efetivos (nunca superiores aos da `Constitution`).
     pub ceilings: Ceilings,
+    /// Jurisdições ISO-3166-1 alpha-2 efetivamente autorizadas (sempre subconjunto não vazio da `Constitution` e do `Mandate`).
+    pub jurisdictions: Vec<String>,
     /// Época monotônica persistida do `GlobalKillSwitch` no instante da emissão.
     pub kill_switch_epoch: u64,
     /// Estado do `GlobalKillSwitch` no instante da emissão.
@@ -135,6 +144,7 @@ impl CanonicalEncode for GovernanceAuthoritySnapshot {
             "allowed_effects": self.allowed_effects,
             "reserved_decisions": self.reserved_decisions,
             "ceilings": self.ceilings,
+            "jurisdictions": self.jurisdictions,
             "kill_switch_epoch": self.kill_switch_epoch,
             "kill_switch_engaged": self.kill_switch_engaged,
             "issuer": self.issuer,
@@ -154,6 +164,7 @@ pub fn compute_authority_policy_digest(
     allowed_effects: &[String],
     reserved_decisions: &[String],
     ceilings: &Ceilings,
+    jurisdictions: &[String],
     kill_switch_epoch: u64,
     kill_switch_engaged: bool,
     session_identity: Option<&SessionIdentityBinding>,
@@ -162,12 +173,16 @@ pub fn compute_authority_policy_digest(
     sorted_effects.sort();
     let mut sorted_reserved = reserved_decisions.to_vec();
     sorted_reserved.sort();
+    let mut sorted_jurisdictions = jurisdictions.to_vec();
+    sorted_jurisdictions.sort();
+    sorted_jurisdictions.dedup();
     let payload = json!({
         "constitution_digest": constitution_digest,
         "mandate_digest": mandate_digest,
         "allowed_effects": sorted_effects,
         "reserved_decisions": sorted_reserved,
         "ceilings": ceilings,
+        "jurisdictions": sorted_jurisdictions,
         "kill_switch_epoch": kill_switch_epoch,
         "kill_switch_engaged": kill_switch_engaged,
         "session_identity": session_identity,
@@ -270,12 +285,17 @@ impl GovernanceAuthoritySnapshot {
             return Err(AuthoritySnapshotError::MalformedWindow);
         }
 
+        let mut jurisdictions = mandate.jurisdictions;
+        jurisdictions.sort();
+        jurisdictions.dedup();
+
         let policy_digest = compute_authority_policy_digest(
             &constitution_digest,
             &mandate_digest,
             &mandate.effects,
             &constitution.reserved,
             &mandate.ceilings,
+            &jurisdictions,
             ks_status.epoch,
             ks_status.engaged,
             session_identity.as_ref(),
@@ -291,6 +311,7 @@ impl GovernanceAuthoritySnapshot {
             allowed_effects: mandate.effects,
             reserved_decisions: constitution.reserved,
             ceilings: mandate.ceilings,
+            jurisdictions,
             kill_switch_epoch: ks_status.epoch,
             kill_switch_engaged: ks_status.engaged,
             issuer: issuer.to_owned(),
@@ -306,16 +327,38 @@ impl GovernanceAuthoritySnapshot {
     }
 
     /// Verifica integridade estrutural, digests, janela temporal, identidade e assinatura Ed25519
-    /// sem exigir `kill_switch_engaged == false` (útil para inspeção de snapshots revogados).
+    /// sem exigir `kill_switch_engaged == false` (útil para inspeção de snapshots revogados),
+    /// delegando o piso de `revocation_epoch` para `trust_store.min_revocation_epoch()`.
     pub fn verify_integrity(
         &self,
         trust_store: &TrustStore,
         signature_policy: SignaturePolicy,
         now: i64,
     ) -> Result<PolicyBinding, AuthoritySnapshotError> {
+        self.verify_integrity_with_revocation_epoch(
+            trust_store,
+            trust_store.min_revocation_epoch(),
+            signature_policy,
+            now,
+        )
+    }
+
+    /// Verifica integridade estrutural, frescor do `TrustStore` contra `min_revocation_epoch`,
+    /// digests, janela temporal, identidade e assinatura Ed25519 sem exigir
+    /// `kill_switch_engaged == false`.
+    pub fn verify_integrity_with_revocation_epoch(
+        &self,
+        trust_store: &TrustStore,
+        min_revocation_epoch: u64,
+        signature_policy: SignaturePolicy,
+        now: i64,
+    ) -> Result<PolicyBinding, AuthoritySnapshotError> {
         if signature_policy == SignaturePolicy::Required && trust_store.is_empty() {
             return Err(AuthoritySnapshotError::TrustStoreRequired);
         }
+        trust_store
+            .check_freshness(min_revocation_epoch, now)
+            .map_err(AuthoritySnapshotError::TrustStoreFreshness)?;
         if signature_policy == SignaturePolicy::Required
             && self.key_id.contains("NOT-FOR-PRODUCTION")
         {
@@ -339,6 +382,8 @@ impl GovernanceAuthoritySnapshot {
                 ));
             }
         }
+        validate_jurisdictions(&self.jurisdictions)
+            .map_err(AuthoritySnapshotError::MandateContainment)?;
         if self.issued_at >= self.expires_at {
             return Err(AuthoritySnapshotError::MalformedWindow);
         }
@@ -359,6 +404,7 @@ impl GovernanceAuthoritySnapshot {
             &self.allowed_effects,
             &self.reserved_decisions,
             &self.ceilings,
+            &self.jurisdictions,
             self.kill_switch_epoch,
             self.kill_switch_engaged,
             self.session_identity.as_ref(),
@@ -417,17 +463,27 @@ impl GovernanceAuthoritySnapshot {
         Ok(binding)
     }
 
-    /// Verifica o snapshot e valida o vínculo imutável de identidade entre `WorkloadIdentity`,
-    /// `SessionIdentityBinding` e `WorkIntent`.
+    /// Verifica o snapshot, a jurisdição alvo e o vínculo imutável de identidade entre
+    /// `WorkloadIdentity`, `SessionIdentityBinding` e `WorkIntent`.
     pub fn verify_for_intent(
         &self,
         intent: &WorkIntent,
         workload: &WorkloadIdentity,
+        jurisdiction: &str,
         trust_store: &TrustStore,
         signature_policy: SignaturePolicy,
         now: i64,
     ) -> Result<PolicyBinding, AuthoritySnapshotError> {
         let policy_binding = self.verify(trust_store, signature_policy, now)?;
+        if !self
+            .jurisdictions
+            .iter()
+            .any(|permitted| permitted == jurisdiction)
+        {
+            return Err(AuthoritySnapshotError::JurisdictionNotPermitted(
+                jurisdiction.to_owned(),
+            ));
+        }
         let Some(ref session_binding) = self.session_identity else {
             return Err(AuthoritySnapshotError::InvalidWorkloadIdentity(
                 WorkloadIdentityError::MissingSessionIdentityBinding,

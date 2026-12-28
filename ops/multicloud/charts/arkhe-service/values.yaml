@@ -32,6 +32,7 @@ topologySpread:
 resources:
   requests: { cpu: 100m, memory: 128Mi }
   limits: { cpu: "1", memory: 512Mi }
+tmpSizeLimit: "128Mi"
 ingress:
   enabled: false
   annotations: {}
@@ -56,6 +57,7 @@ healthSidecar:
   dbSecretKey: "ARKHE_HEALTH_DATABASE_URL"
   sharedRunVolume: true
   sharedRunMountPath: /run/arkhe
+  sharedRunSizeLimit: "16Mi"
   # Quando verdadeiro, omite sondas HTTP diretas no container principal (ideal para daemons Unix-IPC/P2P).
   nonHttpService: false
   probeConfig: ""

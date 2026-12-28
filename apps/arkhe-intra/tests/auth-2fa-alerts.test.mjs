@@ -23,6 +23,10 @@ const {
   registerSuspiciousActivitySink,
   clearSuspiciousActivitySinks,
   sanitizeAlertMetadata,
+  SECURITY_ALERT_SEVERITIES,
+  filterSecurityAlerts,
+  summarizeSecurityAlertsBySeverity,
+  formatSecurityAlertsCsv,
 } = await import('../lib/auth-security.mjs');
 const { login } = await import('../lib/auth.mjs');
 const { handle } = await import('../lib/http.mjs');
@@ -418,6 +422,129 @@ test('UI de login e credenciais expõe fluxos 2FA e alertas em pt-BR sem sinks i
   assert.equal(securityPanelSrc.includes('dangerouslySetInnerHTML'), false);
 });
 
+test('test_totp_setup_renders_local_fail_closed_qr_svg', async () => {
+  const { encodeTotpQrSvgPath, TOTP_QR_MAX_BYTES, TOTP_QR_QUIET_ZONE } = await import(
+    '../lib/totp-qr.ts'
+  );
+  assert.equal(TOTP_QR_MAX_BYTES, 512);
+  assert.equal(TOTP_QR_QUIET_ZONE, 4);
+
+  // (a) Geração determinística de matriz válida para otpauth://totp/... produzida por beginTotpSetup
+  db().exec('DELETE FROM account_totp;');
+  const setup = beginTotpSetup({ id: 'qr-test-user', email: 'author@arkhe.local' });
+  const first = encodeTotpQrSvgPath(setup.otpauthUri);
+  const second = encodeTotpQrSvgPath(setup.otpauthUri);
+
+  assert.equal(first.ok, true, 'URI otpauth://totp/ produzida por beginTotpSetup deve gerar QR válido');
+  assert.equal(second.ok, true);
+  assert.equal(first.version >= 1 && first.version <= 18, true);
+  assert.equal(first.size, 17 + 4 * first.version);
+  assert.equal(first.quietZone, 4);
+  assert.equal(first.viewBoxSize, first.size + 8);
+  assert.equal(first.modules instanceof Uint8Array, true);
+  assert.equal(first.modules.length, first.size * first.size);
+  assert.deepEqual(first.modules, second.modules, 'matriz QR deve ser determinística');
+  assert.equal(first.pathData, second.pathData, 'path SVG deve ser determinístico');
+  assert.ok(first.pathData.length > 0, 'path SVG consolidado não deve ser vazio');
+  assert.match(
+    first.pathData,
+    /^[Mhvz0-9\s-]+$/,
+    'path SVG deve conter apenas comandos vetoriais seguros sem markup HTML',
+  );
+
+  // Verifica padrões localizadores 7x7 nos 3 cantos (top-left, top-right, bottom-left)
+  const at = (r, c) => first.modules[r * first.size + c];
+  for (const [originR, originC] of [
+    [0, 0],
+    [0, first.size - 7],
+    [first.size - 7, 0],
+  ]) {
+    for (let dr = 0; dr < 7; dr += 1) {
+      for (let dc = 0; dc < 7; dc += 1) {
+        const isBorder = dr === 0 || dr === 6 || dc === 0 || dc === 6;
+        const isCenter = dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4;
+        const expected = isBorder || isCenter ? 1 : 0;
+        assert.equal(
+          at(originR + dr, originC + dc),
+          expected,
+          `padrão localizador inválido em (${originR + dr}, ${originC + dc})`,
+        );
+      }
+    }
+  }
+  // Módulo escuro fixo (4*V + 9, 8) e padrão de temporização alternado na linha/coluna 6
+  assert.equal(at(4 * first.version + 9, 8), 1, 'módulo escuro fixo obrigatório ausente');
+  for (let i = 8; i < first.size - 8; i += 1) {
+    assert.equal(at(6, i), i % 2 === 0 ? 1 : 0, `timing pattern horizontal inválido na coluna ${i}`);
+    assert.equal(at(i, 6), i % 2 === 0 ? 1 : 0, `timing pattern vertical inválido na linha ${i}`);
+  }
+
+  // (b) Rejeição fail-closed de URIs fora do contrato e payloads > 512 bytes
+  assert.deepEqual(encodeTotpQrSvgPath('http://example.com/?secret=JBSWY3DPEHPK3PXP'), {
+    ok: false,
+    reason: 'invalid_uri',
+  });
+  assert.deepEqual(encodeTotpQrSvgPath('javascript:alert(1)?secret=JBSWY3DPEHPK3PXP'), {
+    ok: false,
+    reason: 'invalid_uri',
+  });
+  assert.deepEqual(encodeTotpQrSvgPath('otpauth://hotp/Arkhe:user?secret=JBSWY3DPEHPK3PXP'), {
+    ok: false,
+    reason: 'invalid_uri',
+  });
+  assert.deepEqual(encodeTotpQrSvgPath('otpauth://totp/Arkhe:user?secret='), {
+    ok: false,
+    reason: 'invalid_uri',
+  });
+  assert.deepEqual(encodeTotpQrSvgPath('otpauth://totp/Arkhe:user?issuer=Arkhe'), {
+    ok: false,
+    reason: 'invalid_uri',
+  });
+  const oversizedUri = `otpauth://totp/Arkhe:user@arkhe.local?secret=${'A'.repeat(500)}`;
+  assert.ok(Buffer.byteLength(oversizedUri, 'utf8') > 512);
+  assert.deepEqual(encodeTotpQrSvgPath(oversizedUri), {
+    ok: false,
+    reason: 'payload_too_long',
+  });
+
+  // (c) Renderização declarativa de <svg> acessível e ausência de dangerouslySetInnerHTML / hex hardcoded
+  const securityPanelSrc = readFileSync(
+    fileURLToPath(new URL('../components/account-security-panel.tsx', import.meta.url)),
+    'utf8',
+  );
+  assert.ok(
+    securityPanelSrc.includes('encodeTotpQrSvgPath'),
+    'account-security-panel.tsx deve consumir encodeTotpQrSvgPath',
+  );
+  assert.ok(
+    securityPanelSrc.includes('<svg') &&
+      securityPanelSrc.includes('role="img"') &&
+      securityPanelSrc.includes('aria-label="QR code para configuração 2FA (TOTP)"'),
+    'account-security-panel.tsx deve renderizar <svg role="img" aria-label="QR code para configuração 2FA (TOTP)">',
+  );
+  assert.ok(
+    securityPanelSrc.includes('<path') && securityPanelSrc.includes('totpQr.pathData'),
+    'account-security-panel.tsx deve consolidar módulos escuros em um único <path>',
+  );
+  assert.equal(securityPanelSrc.includes('dangerouslySetInnerHTML'), false);
+
+  const credentialsCss = readFileSync(
+    fileURLToPath(new URL('../app/credentials.css', import.meta.url)),
+    'utf8',
+  );
+  const qrCssLines = credentialsCss
+    .split('\n')
+    .filter(line => line.includes('.totp-qr-'));
+  assert.ok(qrCssLines.length > 0, 'credentials.css deve estilizar o bloco .totp-qr-*');
+  for (const line of qrCssLines) {
+    assert.equal(
+      /#[0-9a-f]{3,8}\b/i.test(line),
+      false,
+      `credentials.css não deve usar hex hardcoded nas regras .totp-qr-*: ${line}`,
+    );
+  }
+});
+
 test('consumer_lgpd_retention_purges_expired_login_history_and_security_alerts_after_real_login_flow', async () => {
   clearSuspiciousActivitySinks();
   db().exec('DELETE FROM login_attempts; DELETE FROM security_alerts; DELETE FROM auth_login_history; DELETE FROM account_totp;');
@@ -475,4 +602,179 @@ test('consumer_lgpd_retention_purges_expired_login_history_and_security_alerts_a
     'alertas expirados (> 90 dias) não devem permanecer após expurgo LGPD',
   );
   assert.equal(auditIntegrity(), true, 'trilha de auditoria encadeada deve permanecer íntegra após expurgo LGPD');
+});
+
+test('test_security_alerts_panel_filters_csv_export_and_ip_copy', () => {
+  // 1. Contrato fechado de severidades
+  assert.deepEqual([...SECURITY_ALERT_SEVERITIES], ['high', 'medium', 'low']);
+  assert.equal(Object.isFrozen(SECURITY_ALERT_SEVERITIES), true);
+
+  const sampleAlerts = [
+    {
+      id: 'alert-high-1',
+      kind: 'totp_replay_attempt',
+      severity: 'high',
+      userId: 'u-1',
+      email: 'owner@arkhe.local',
+      message: "=CMD|'/C calc'!A0",
+      detectedAt: '2026-12-27T10:00:00.000Z',
+      ip: '203.0.113.10',
+      userAgent: 'SuspiciousBot/1.0',
+      origin: 'https://evil.example',
+      metadata: {},
+    },
+    {
+      id: 'alert-medium-1',
+      kind: 'new_ip_or_user_agent',
+      severity: 'medium',
+      userId: 'u-1',
+      email: 'owner@arkhe.local',
+      message: '+SUM(1,2) novo acesso com "aspas", vírgula',
+      detectedAt: '2026-12-27T11:00:00.000Z',
+      ip: '198.51.100.42',
+      userAgent: 'ArkheBrowser/2.0',
+      origin: 'http://127.0.0.1:3003',
+      metadata: {},
+    },
+    {
+      id: 'alert-low-1',
+      kind: 'anomalous_login_time',
+      severity: 'low',
+      userId: 'u-1',
+      email: 'owner@arkhe.local',
+      message: 'Login autenticado em horário anômalo (03h UTC).',
+      detectedAt: '2026-12-27T03:15:00.000Z',
+      ip: null,
+      userAgent: 'ArkheBrowser/2.0',
+      origin: '\t@HYPERLINK("http://evil.example")',
+      metadata: {},
+    },
+    {
+      id: 'alert-low-2',
+      kind: 'anomalous_origin',
+      severity: 'low',
+      userId: 'u-1',
+      email: 'owner@arkhe.local',
+      message: '-2+3 tentativa com prefixo negativo',
+      detectedAt: '2026-12-27T04:00:00.000Z',
+      ip: '\r=1+1',
+      userAgent: 'ArkheBrowser/2.0',
+      origin: 'https://untrusted.example',
+      metadata: {},
+    },
+  ];
+
+  // 2. Resumo em passagem única O(N) por severidade
+  assert.deepEqual(summarizeSecurityAlertsBySeverity(sampleAlerts), {
+    total: 4,
+    high: 1,
+    medium: 1,
+    low: 2,
+  });
+  assert.deepEqual(summarizeSecurityAlertsBySeverity([]), {
+    total: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+  });
+
+  // 3. Filtragem por severidade, busca livre e fallback fail-closed de severidade inválida para 'all'
+  assert.deepEqual(
+    filterSecurityAlerts(sampleAlerts, { severity: 'high' }).map(a => a.id),
+    ['alert-high-1'],
+  );
+  assert.deepEqual(
+    filterSecurityAlerts(sampleAlerts, { severity: 'medium' }).map(a => a.id),
+    ['alert-medium-1'],
+  );
+  assert.deepEqual(
+    filterSecurityAlerts(sampleAlerts, { severity: 'low' }).map(a => a.id),
+    ['alert-low-1', 'alert-low-2'],
+  );
+  assert.deepEqual(
+    filterSecurityAlerts(sampleAlerts, { q: '198.51.100.42' }).map(a => a.id),
+    ['alert-medium-1'],
+  );
+  assert.deepEqual(
+    filterSecurityAlerts(sampleAlerts, { q: 'horário anômalo', severity: 'low' }).map(a => a.id),
+    ['alert-low-1'],
+  );
+  assert.equal(
+    filterSecurityAlerts(sampleAlerts, { severity: 'critical-invalid' }).length,
+    sampleAlerts.length,
+    'severidade inválida deve cair em fallback fail-closed para all',
+  );
+  assert.equal(
+    filterSecurityAlerts(sampleAlerts, { severity: 'HIGH' }).length,
+    sampleAlerts.length,
+    'severidade fora do conjunto fechado deve cair em fallback fail-closed para all',
+  );
+
+  // 4. Serialização CSV sanitizada contra formula injection (RFC 4180 + prefixo ')
+  const csv = formatSecurityAlertsCsv(sampleAlerts);
+  const csvLines = csv.split('\n');
+  assert.equal(csvLines[0], 'id,detectedAt,kind,severity,message,ip,origin,email,userAgent');
+  assert.equal(csvLines.length, 5);
+  assert.ok(
+    csvLines[1].includes("'=CMD|'/C calc'!A0"),
+    'payload =CMD deve ser neutralizado com prefixo apóstrofo antes do escape CSV',
+  );
+  assert.equal(
+    csvLines[1].includes(",=CMD|'/C calc'!A0"),
+    false,
+    'célula maliciosa nunca pode começar diretamente com =',
+  );
+  assert.ok(
+    csvLines[2].includes(`"'+SUM(1,2) novo acesso com ""aspas"", vírgula"`),
+    'célula com + e aspas/vírgula deve receber prefixo apóstrofo e escape RFC 4180',
+  );
+  assert.ok(
+    csvLines[3].includes(`"'\t@HYPERLINK(""http://evil.example"")"`),
+    'célula iniciada por tab/@ deve ser neutralizada com apóstrofo',
+  );
+  assert.ok(
+    csvLines[4].includes("'-2+3 tentativa com prefixo negativo") &&
+      csvLines[4].includes(`"'\r=1+1"`),
+    'células iniciadas por - e \\r devem ser neutralizadas com apóstrofo',
+  );
+
+  // 5. Contrato consumidor em AccountSecurityPanel (falha imediatamente se controles forem removidos)
+  const securityPanelSrc = readFileSync(
+    fileURLToPath(new URL('../components/account-security-panel.tsx', import.meta.url)),
+    'utf8',
+  );
+  assert.ok(
+    securityPanelSrc.includes('filterSecurityAlerts'),
+    'account-security-panel.tsx deve consumir filterSecurityAlerts',
+  );
+  assert.ok(
+    securityPanelSrc.includes('summarizeSecurityAlertsBySeverity'),
+    'account-security-panel.tsx deve consumir summarizeSecurityAlertsBySeverity',
+  );
+  assert.ok(
+    securityPanelSrc.includes('formatSecurityAlertsCsv'),
+    'account-security-panel.tsx deve consumir formatSecurityAlertsCsv',
+  );
+  assert.ok(
+    securityPanelSrc.includes('SearchFilterField'),
+    'account-security-panel.tsx deve reutilizar SearchFilterField',
+  );
+  assert.ok(
+    securityPanelSrc.includes('CopyButton') &&
+      securityPanelSrc.includes('Copiar origem/IP do alerta'),
+    'account-security-panel.tsx deve renderizar CopyButton com aria-label descritivo na coluna Origem / IP',
+  );
+  assert.ok(
+    securityPanelSrc.includes('@arkhe/offline-web-policy/blob-download') &&
+      securityPanelSrc.includes('triggerBlobDownload'),
+    'account-security-panel.tsx deve exportar CSV via triggerBlobDownload compartilhado',
+  );
+  assert.ok(
+    securityPanelSrc.includes('Limpar filtros'),
+    'account-security-panel.tsx deve expor botão Limpar filtros no estado filtrado',
+  );
+  assert.ok(
+    securityPanelSrc.includes('aria-live="polite"'),
+    'account-security-panel.tsx deve fornecer feedback acessível aria-live="polite" ao exportar CSV',
+  );
 });

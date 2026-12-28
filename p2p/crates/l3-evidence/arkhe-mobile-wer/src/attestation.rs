@@ -11,6 +11,7 @@ use x509_cert::Certificate;
 pub const KEYMINT_ATTESTATION_OID: &str = "1.3.6.1.4.1.11129.2.1.17";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttestationData {
     pub attestation_blob: Vec<u8>,
     pub verified_boot_state: String, // e.g., "VERIFIED_GREEN"
@@ -20,6 +21,7 @@ pub struct AttestationData {
 
 /// Política de verificação da cadeia X.509 KeyMint / Titan M2.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TitanM2Policy {
     /// Certificados raiz confiáveis em formato X.509 DER. Lista vazia falha de forma fechada.
     pub trusted_root_certs_der: Vec<Vec<u8>>,
@@ -53,6 +55,7 @@ impl Default for TitanM2Policy {
 
 /// Metadados extraídos e verificados de uma cadeia X.509 KeyMint / Titan M2.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifiedTitanM2Attestation {
     pub attestation_challenge: Vec<u8>,
     pub verified_boot_state: String,

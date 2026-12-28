@@ -93,6 +93,7 @@ pub enum SiblingSide {
 
 /// Single step in an [`InferenceInclusionProof`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MerkleProofStep {
     pub sibling: Digest32,
     pub side: SiblingSide,
@@ -100,6 +101,7 @@ pub struct MerkleProofStep {
 
 /// Merkle inclusion proof binding a step at `step_index` into a tree of `leaf_count` steps.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InferenceInclusionProof {
     pub step_index: u64,
     pub leaf_count: u64,
@@ -107,6 +109,7 @@ pub struct InferenceInclusionProof {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InferenceStepNode {
     step_index: u64,
     input_digest: Digest32,
@@ -149,14 +152,30 @@ impl InferenceStepNode {
 }
 
 /// Append-only Merkle tree for SPICE Inference Chain.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InferenceChain {
     steps: Vec<InferenceStepNode>,
+    /// Fronteira incremental de subárvores completas (tamanho `<= ceil(log2(N + 1))`),
+    /// reconstruída sob demanda apenas após desserialização.
+    #[serde(skip)]
+    frontier: Vec<Option<Digest32>>,
 }
+
+impl PartialEq for InferenceChain {
+    fn eq(&self, other: &Self) -> bool {
+        self.steps == other.steps
+    }
+}
+
+impl Eq for InferenceChain {}
 
 impl InferenceChain {
     pub fn new() -> Self {
-        Self { steps: Vec::new() }
+        Self {
+            steps: Vec::new(),
+            frontier: Vec::new(),
+        }
     }
 
     pub fn steps(&self) -> &[InferenceStepNode] {
@@ -176,10 +195,15 @@ impl InferenceChain {
     }
 
     pub fn append_step(&mut self, input_digest: Digest32, output_digest: Digest32) -> Digest32 {
+        if self.frontier.is_empty() && !self.steps.is_empty() {
+            self.frontier = Self::build_frontier(&self.steps);
+        }
         let index = self.steps.len() as u64;
         let node = InferenceStepNode::new(index, input_digest, output_digest);
+        let leaf_hash = node.step_hash;
         self.steps.push(node);
-        self.compute_root()
+        Self::push_frontier(&mut self.frontier, leaf_hash);
+        Self::fold_frontier(self.steps.len() as u64, &self.frontier)
     }
 
     /// Computes the candidate Merkle root that would result from appending
@@ -187,10 +211,13 @@ impl InferenceChain {
     pub fn preview_append_root(&self, input_digest: Digest32, output_digest: Digest32) -> Digest32 {
         let index = self.steps.len() as u64;
         let candidate_hash = compute_leaf_hash(index, &input_digest, &output_digest);
-        let mut hashes: Vec<Digest32> = Vec::with_capacity(self.steps.len() + 1);
-        hashes.extend(self.steps.iter().map(InferenceStepNode::recompute_hash));
-        hashes.push(candidate_hash);
-        Self::compute_root_from_hashes(hashes)
+        let mut candidate_frontier = if self.frontier.is_empty() && !self.steps.is_empty() {
+            Self::build_frontier(&self.steps)
+        } else {
+            self.frontier.clone()
+        };
+        Self::push_frontier(&mut candidate_frontier, candidate_hash);
+        Self::fold_frontier(index + 1, &candidate_frontier)
     }
 
     /// Computes the domain-separated, leaf-count-bound Merkle root by recomputing every leaf
@@ -408,6 +435,41 @@ impl InferenceChain {
             }
         }
         Ok(())
+    }
+
+    fn build_frontier(steps: &[InferenceStepNode]) -> Vec<Option<Digest32>> {
+        let mut frontier = Vec::new();
+        for step in steps {
+            Self::push_frontier(&mut frontier, step.recompute_hash());
+        }
+        frontier
+    }
+
+    fn push_frontier(frontier: &mut Vec<Option<Digest32>>, mut carry: Digest32) {
+        for slot in frontier.iter_mut() {
+            if let Some(left) = slot.take() {
+                carry = compute_internal_hash(&left, &carry);
+            } else {
+                *slot = Some(carry);
+                return;
+            }
+        }
+        frontier.push(Some(carry));
+    }
+
+    fn fold_frontier(leaf_count: u64, frontier: &[Option<Digest32>]) -> Digest32 {
+        if leaf_count == 0 {
+            return Digest32::ZERO;
+        }
+        let mut acc: Option<Digest32> = None;
+        for peak in frontier.iter().flatten() {
+            acc = Some(match acc {
+                None => *peak,
+                Some(right) => compute_internal_hash(peak, &right),
+            });
+        }
+        let merkle_root = acc.unwrap_or(Digest32::ZERO);
+        finalize_root(leaf_count, &merkle_root)
     }
 
     fn compute_root_from_hashes(mut current_hashes: Vec<Digest32>) -> Digest32 {
@@ -749,6 +811,95 @@ mod tests {
         assert_eq!(
             InferenceChain::verify_inclusion_proof(&empty_proof, &step0, &root),
             Err(InferenceChainError::EmptyChain)
+        );
+    }
+
+    #[test]
+    fn test_inference_chain_incremental_root_matches_full_recompute_and_rejects_unknown_fields() {
+        let mut chain = InferenceChain::new();
+        let mut prev = sample_digest(b"genesis-step");
+
+        for n in 1usize..=257 {
+            let next = sample_digest(format!("inference-step-{n}").as_bytes());
+            let preview_root = chain.preview_append_root(prev, next);
+            assert_eq!(chain.len(), n - 1, "preview não deve mutar a cadeia");
+
+            let append_root = chain.append_step(prev, next);
+            let full_recompute_root = chain.compute_root();
+            assert_eq!(preview_root, append_root, "preview divergiu em N={n}");
+            assert_eq!(
+                append_root, full_recompute_root,
+                "append_step divergiu de compute_root em N={n}"
+            );
+            assert!(chain.verify_chain(&append_root).is_ok());
+            prev = next;
+        }
+
+        // Roundtrip serde: fronteira reconstruída sob demanda mantém paridade em preview e append
+        let serialized = serde_json::to_string(&chain).expect("serializar InferenceChain");
+        let mut restored: InferenceChain =
+            serde_json::from_str(&serialized).expect("desserializar InferenceChain");
+        assert_eq!(restored, chain);
+        let next_after_restore = sample_digest(b"inference-step-258");
+        let preview_restored = restored.preview_append_root(prev, next_after_restore);
+        assert_eq!(restored.len(), 257);
+        let append_restored = restored.append_step(prev, next_after_restore);
+        assert_eq!(preview_restored, append_restored);
+        assert_eq!(append_restored, restored.compute_root());
+        assert!(restored.verify_chain(&append_restored).is_ok());
+
+        let next_after_second = sample_digest(b"inference-step-259");
+        let preview_second = restored.preview_append_root(next_after_restore, next_after_second);
+        let append_second = restored.append_step(next_after_restore, next_after_second);
+        assert_eq!(preview_second, append_second);
+        assert_eq!(append_second, restored.compute_root());
+
+        // F0.1: rejeição de campos desconhecidos nos 4 structs da InferenceChain
+        let proof = restored
+            .generate_inclusion_proof(0)
+            .expect("gerar prova de inclusão");
+        let step0 = restored.get(0).expect("passo 0");
+
+        let mut proof_step_json =
+            serde_json::to_value(proof.siblings[0]).expect("serializar MerkleProofStep");
+        proof_step_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        assert!(
+            serde_json::from_value::<MerkleProofStep>(proof_step_json).is_err(),
+            "MerkleProofStep deve rejeitar campos desconhecidos (F0.1)"
+        );
+
+        let mut proof_json =
+            serde_json::to_value(&proof).expect("serializar InferenceInclusionProof");
+        proof_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!(1));
+        assert!(
+            serde_json::from_value::<InferenceInclusionProof>(proof_json).is_err(),
+            "InferenceInclusionProof deve rejeitar campos desconhecidos (F0.1)"
+        );
+
+        let mut step_json = serde_json::to_value(step0).expect("serializar InferenceStepNode");
+        step_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!("extra"));
+        assert!(
+            serde_json::from_value::<InferenceStepNode>(step_json).is_err(),
+            "InferenceStepNode deve rejeitar campos desconhecidos (F0.1)"
+        );
+
+        let mut chain_json = serde_json::to_value(&restored).expect("serializar InferenceChain");
+        chain_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!(42));
+        assert!(
+            serde_json::from_value::<InferenceChain>(chain_json).is_err(),
+            "InferenceChain deve rejeitar campos desconhecidos (F0.1)"
         );
     }
 }

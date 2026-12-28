@@ -183,6 +183,8 @@ pub struct OmniNodeServer {
     commit_mutex: Arc<AsyncMutex<()>>,
     config: OmniNodeConfig,
     verification_semaphore: Arc<Semaphore>,
+    #[cfg(feature = "risc0-prover")]
+    inference_proof_dispatcher: Option<Arc<crate::zk_prover::InferenceProofDispatcher>>,
 }
 
 impl OmniNodeServer {
@@ -257,7 +259,27 @@ impl OmniNodeServer {
             commit_mutex: Arc::new(AsyncMutex::new(())),
             config,
             verification_semaphore,
+            #[cfg(feature = "risc0-prover")]
+            inference_proof_dispatcher: None,
         }
+    }
+
+    /// Injeta opcionalmente o despachante assíncrono RISC Zero 3.1.0 de provas de inferência.
+    #[cfg(feature = "risc0-prover")]
+    pub fn with_inference_proof_dispatcher(
+        mut self,
+        dispatcher: Option<Arc<crate::zk_prover::InferenceProofDispatcher>>,
+    ) -> Self {
+        self.inference_proof_dispatcher = dispatcher;
+        self
+    }
+
+    /// Retorna o despachante assíncrono RISC Zero 3.1.0 de provas de inferência, se configurado.
+    #[cfg(feature = "risc0-prover")]
+    pub fn inference_proof_dispatcher(
+        &self,
+    ) -> Option<&Arc<crate::zk_prover::InferenceProofDispatcher>> {
+        self.inference_proof_dispatcher.as_ref()
     }
 
     /// Retorna o `PeerId` persistente deste `OmniNodeServer`.
@@ -456,6 +478,25 @@ impl OmniNodeServer {
                             "falha fail-closed ao persistir estado do roteador no SQLite WAL: {err}"
                         ),
                     };
+                }
+
+                #[cfg(feature = "risc0-prover")]
+                if let (
+                    Some(dispatcher),
+                    arkhe_inference_router::VerifiedProofArtifact::Afir(receipt),
+                ) = (&self.inference_proof_dispatcher, &envelope.proof)
+                {
+                    if let Err(err) = dispatcher
+                        .try_enqueue_routed_inference(&envelope, &receipt.model_weights_cid)
+                    {
+                        tracing::warn!(
+                            service = "omninode",
+                            session_id = %envelope.session_id,
+                            inference_root = %envelope.inference_root.to_hex(),
+                            error = %err,
+                            "Falha ao enfileirar prova RISC Zero de inferência AFiR v2"
+                        );
+                    }
                 }
 
                 OmniNodeResponse::Routed { envelope }
@@ -1483,5 +1524,151 @@ mod tests {
             resp_err.to_string().contains("unknown field"),
             "erro de OmniNodeResponse deve citar unknown field: {resp_err}"
         );
+    }
+
+    #[cfg(feature = "risc0-prover")]
+    #[tokio::test]
+    async fn inference_receipt_dispatches_zk_proof_when_configured() {
+        use crate::zk_prover::{
+            InferenceProofBackend, InferenceProofDispatcher, PreflightBackedRisc0Backend,
+            ProverDispatchError, RISC0_GROTH16_SELECTOR,
+        };
+        use arkhe_afir::AfirSigner;
+        use arkhe_crypto::MlDsa65KeyPair;
+        use std::time::Duration;
+
+        struct BlockingInferenceBackend {
+            gate: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl InferenceProofBackend for BlockingInferenceBackend {
+            fn image_id(&self) -> [u8; 32] {
+                arkhe_zkvm_prover::PINNED_GUEST_IMAGE_ID
+            }
+
+            async fn prove_inference_claim(
+                &self,
+                input: arkhe_zkvm_prover::InferenceClaimInput,
+            ) -> Result<arkhe_zkvm_prover::ProofOutput, arkhe_zkvm_prover::ProverError>
+            {
+                self.gate.notified().await;
+                PreflightBackedRisc0Backend::new(RISC0_GROTH16_SELECTOR)
+                    .prove_inference_claim(input)
+                    .await
+            }
+        }
+
+        let kp = MlDsa65KeyPair::generate();
+        let trusted_pk = kp.public.clone();
+        let signer = AfirSigner::new(kp);
+        let router = SemanticInferenceRouter::new().with_trusted_afir_keys(vec![trusted_pk]);
+
+        let backend: Arc<dyn InferenceProofBackend> =
+            Arc::new(PreflightBackedRisc0Backend::new(RISC0_GROTH16_SELECTOR));
+        let dispatcher = Arc::new(
+            InferenceProofDispatcher::new_with_capacity(backend, 31_337, [0x77u8; 20], 4)
+                .expect("inference dispatcher"),
+        );
+
+        let identity = Keypair::generate_ed25519();
+        let listen_addr: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
+        let server = OmniNodeServer::with_router(
+            ChunkStorage::new(),
+            listen_addr,
+            identity,
+            router,
+            Arc::new(PeerAllowlist::empty()),
+        )
+        .with_inference_proof_dispatcher(Some(Arc::clone(&dispatcher)));
+
+        let in_d = arkhe_core::hash_blake3(b"zk-prompt");
+        let out_d = arkhe_core::hash_blake3(b"zk-completion");
+        let next_root = match server
+            .handle_request(OmniNodeRequest::PreviewNextRoot {
+                input_digest: in_d,
+                output_digest: out_d,
+            })
+            .await
+        {
+            OmniNodeResponse::NextRoot { inference_root, .. } => inference_root,
+            other => panic!("esperado NextRoot, obtido: {other:?}"),
+        };
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let receipt = signer
+            .issue_receipt(
+                "sess-zk-dispatch",
+                1,
+                now_secs,
+                [0x55u8; 16],
+                "bafk2-llama3-zk",
+                in_d,
+                out_d,
+                next_root,
+            )
+            .expect("emitir recibo AFiR v2");
+
+        let resp = server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-zk-dispatch".to_string(),
+                input_digest: in_d,
+                output_digest: out_d,
+                proof: AttestationProof::Afir(receipt),
+            })
+            .await;
+        let envelope = match resp {
+            OmniNodeResponse::Routed { envelope } => envelope,
+            other => panic!("RouteInference com AFiR v2 válido deve rotear, obtido: {other:?}"),
+        };
+
+        // Falha imediatamente se InferenceProofDispatcher deixar de ser chamado após validação AFiR v2.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while dispatcher.metrics_snapshot().proved < 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "InferenceProofDispatcher não provou o recibo AFiR v2 a tempo: {:?}",
+                dispatcher.metrics_snapshot()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let snap = dispatcher.metrics_snapshot();
+        assert_eq!(snap.enqueued, 1);
+        assert_eq!(snap.proved, 1);
+        assert_eq!(snap.dropped_backpressure, 0);
+
+        // Backpressure O(1): fila de capacidade 1 bloqueada deve retornar QueueFull sem bloquear.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let blocking = Arc::new(
+            InferenceProofDispatcher::new_with_capacity(
+                Arc::new(BlockingInferenceBackend {
+                    gate: Arc::clone(&gate),
+                }),
+                31_337,
+                [0x77u8; 20],
+                1,
+            )
+            .expect("blocking dispatcher"),
+        );
+        let mut saw_queue_full = false;
+        for _ in 0..8 {
+            match blocking.try_enqueue_routed_inference(&envelope, "bafk2-llama3-zk") {
+                Ok(()) => {}
+                Err(ProverDispatchError::QueueFull { capacity: 1 }) => {
+                    saw_queue_full = true;
+                    break;
+                }
+                Err(other) => panic!("erro inesperado de backpressure: {other:?}"),
+            }
+        }
+        assert!(
+            saw_queue_full,
+            "fila limitada de capacidade 1 deve retornar QueueFull"
+        );
+        assert!(blocking.metrics_snapshot().dropped_backpressure >= 1);
+        gate.notify_waiters();
     }
 }

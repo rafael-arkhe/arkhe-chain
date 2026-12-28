@@ -4684,7 +4684,7 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
   // 1. Contrato executável do helper puro resolveShellStatusBannerState (3 estados mutuamente exclusivos)
   assert.deepEqual(
     resolveShellStatusBannerState({
-      data: { auditIntegrity: true, counts: { events: 42 } },
+      data: { auditIntegrity: true, counts: { events: 42 }, rekorConfigured: true },
       isError: false,
     }),
     {
@@ -4692,12 +4692,13 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'PASS',
       summaryText: '42 eventos registrados',
       liveMessage: 'Integridade da trilha local: Aprovado · 42 eventos registrados',
+      rekorText: 'Rekor configurado',
     },
     'dashboard.data com auditIntegrity=true deve resolver estado ready/PASS',
   );
   assert.deepEqual(
     resolveShellStatusBannerState({
-      data: { auditIntegrity: false, counts: { events: 7 } },
+      data: { auditIntegrity: false, counts: { events: 7 }, rekorConfigured: false },
       isError: false,
     }),
     {
@@ -4705,6 +4706,7 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'FAIL',
       summaryText: '7 eventos registrados',
       liveMessage: 'Integridade da trilha local: Reprovado · 7 eventos registrados',
+      rekorText: 'Rekor não configurado',
     },
     'dashboard.data com auditIntegrity=false deve resolver estado ready/FAIL',
   );
@@ -4718,6 +4720,7 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'INCONCLUSIVE',
       summaryText: 'Falha ao consultar trilha local',
       liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
+      rekorText: 'Rekor: indisponível',
     },
     'dashboard.isError=true sem data deve resolver estado error/INCONCLUSIVE sem ficar preso em Consultando…',
   );
@@ -4731,6 +4734,7 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'INCONCLUSIVE',
       summaryText: 'Consultando…',
       liveMessage: 'Integridade da trilha local: Consultando…',
+      rekorText: 'Rekor: consultando…',
     },
     'sem data e sem erro deve resolver estado loading/INCONCLUSIVE',
   );
@@ -4928,6 +4932,113 @@ test('governance access state distinguishes pending, session_error, forbidden, a
       `${route} (${file}) deve preservar o aviso de acesso restrito à governança no estado forbidden`,
     );
   }
+});
+
+test('credenciais page gates owner governance section via resolveGovernanceAccessState with loading and session_error retry', () => {
+  const src = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+
+  // 1. Reutiliza resolveGovernanceAccessState(user) e elimina colapso silencioso de user.isPending/user.error em owner = false
+  assert.match(
+    src,
+    /import\s*\{[^}]*\bresolveGovernanceAccessState\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/credenciais/page.tsx deve importar resolveGovernanceAccessState de @/lib/client',
+  );
+  assert.equal(
+    /const\s+owner\s*=\s*user\.data\?\.role\s*===\s*'owner'/.test(src),
+    false,
+    'app/credenciais/page.tsx não deve manter o colapso legado const owner = user.data?.role === "owner"',
+  );
+  assert.match(
+    src,
+    /const\s+accessState\s*=\s*resolveGovernanceAccessState\(\s*user\s*\);/,
+    'app/credenciais/page.tsx deve derivar accessState via resolveGovernanceAccessState(user)',
+  );
+  assert.match(
+    src,
+    /const\s+owner\s*=\s*accessState\s*===\s*'ready';/,
+    'app/credenciais/page.tsx deve derivar owner a partir de accessState === "ready"',
+  );
+  assert.match(
+    src,
+    /const\s+overview\s*=\s*useQuery\(\{[\s\S]*?queryKey:\s*\['credentials'\][\s\S]*?enabled:\s*accessState\s*===\s*'ready'/,
+    'app/credenciais/page.tsx deve habilitar overview apenas quando accessState === "ready"',
+  );
+
+  // 2. Preserva carregamento independente de current e AccountSecurityPanel e omite Exportar confiança v2 fora de ready
+  assert.match(
+    src,
+    /\{owner\s*\?\s*\(\s*<a[^>]*href="\/api\/credentials\/trust"[^>]*>[\s\S]*?Exportar confiança v2[\s\S]*?<\/a>\s*\)\s*:\s*null\}/,
+    'botão Exportar confiança v2 deve permanecer restrito ao estado ready (owner)',
+  );
+  assert.match(
+    src,
+    /<QueryPanelState[\s\S]*?isPending=\{current\.isPending\}[\s\S]*?<AccountSecurityPanel\s*\/>/,
+    'app/credenciais/page.tsx deve preservar o carregamento independente de current e <AccountSecurityPanel />',
+  );
+
+  // 3. Elimina ternário ambíguo {owner ? (...) : (<section className="panel credential-help">...)} na seção de governança
+  assert.equal(
+    /\{owner\s*\?\s*\(\s*<>/.test(src),
+    false,
+    'app/credenciais/page.tsx não deve manter o ternário ambíguo {owner ? (<>...) : (...)} na seção de governança',
+  );
+
+  // 4. Despacho explícito de 4 estados: loading, session_error, forbidden e ready
+  const loadingBranchMatch = src.match(
+    /accessState\s*===\s*'loading'\s*\?\s*\(([\s\S]*?)\)\s*:\s*accessState\s*===\s*'session_error'/,
+  );
+  assert.ok(
+    loadingBranchMatch,
+    'app/credenciais/page.tsx deve tratar explicitamente accessState === "loading" antes de session_error',
+  );
+  assert.match(
+    loadingBranchMatch[1],
+    /<LoadingCards\s*\/>/,
+    'estado loading em /credenciais deve renderizar <LoadingCards />',
+  );
+
+  const sessionErrorBranchMatch = src.match(
+    /accessState\s*===\s*'session_error'\s*\?\s*\(([\s\S]*?)\)\s*:\s*accessState\s*===\s*'forbidden'/,
+  );
+  assert.ok(
+    sessionErrorBranchMatch,
+    'app/credenciais/page.tsx deve tratar explicitamente accessState === "session_error" antes de forbidden',
+  );
+  assert.match(
+    sessionErrorBranchMatch[1],
+    /<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError(?:\s|=\s*\{true\})[\s\S]*?error=\{user\.error\}[\s\S]*?errorMessage="Não foi possível verificar suas permissões de governança\."[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[\s\S]*?retryDisabled=\{user\.isFetching\}[\s\S]*?\/>/,
+    'estado session_error em /credenciais deve renderizar <QueryPanelState /> com erro de governança e retry via user.refetch()',
+  );
+  assert.equal(
+    sessionErrorBranchMatch[1].includes('credential-help'),
+    false,
+    'estado session_error não deve renderizar o cartão .credential-help de não-governança',
+  );
+
+  const forbiddenBranchMatch = src.match(
+    /accessState\s*===\s*'forbidden'\s*\?\s*\(([\s\S]*?)\)\s*:\s*(?:accessState\s*===\s*'ready'\s*\?\s*)?\(/,
+  );
+  assert.ok(
+    forbiddenBranchMatch,
+    'app/credenciais/page.tsx deve tratar explicitamente accessState === "forbidden" para o cartão .credential-help',
+  );
+  assert.match(
+    forbiddenBranchMatch[1],
+    /<section\s+className="panel credential-help">[\s\S]*?Seu papel acompanha sua identidade\./,
+    'estado forbidden em /credenciais deve renderizar exclusivamente o cartão .credential-help ("Seu papel acompanha sua identidade.")',
+  );
+  assert.equal(
+    forbiddenBranchMatch[1].includes('<AccountManagement'),
+    false,
+    'estado forbidden não deve montar AccountManagement',
+  );
+
+  // 5. Estado ready monta AccountManagement, convites e solicitações de ativação
+  assert.match(
+    src,
+    /accessState\s*===\s*'forbidden'[\s\S]*?<AccountManagement[\s\S]*?Convites emitidos[\s\S]*?Solicitações de ativação/,
+    'estado ready em /credenciais deve montar AccountManagement, convites emitidos e solicitações de ativação',
+  );
 });
 
 test('DocumentDetail exibe aviso de erro com retry inline quando query native-draft falha', () => {
@@ -5279,13 +5390,31 @@ test('shell bootstrap state distinguishes 401 unauthenticated from 5xx session_e
     'unauthenticated',
     'erro com status 401 deve resolver unauthenticated',
   );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(401, 'Expirada'),
+      data: { id: 'cached-user', name: 'Ana', role: 'owner' },
+    }),
+    'unauthenticated',
+    'ApiError(401) deve prevalecer sobre cache anterior',
+  );
   for (const operationalError of [
     new ApiError(500, 'Erro interno do servidor'),
     new ApiError(502, 'Bad Gateway'),
     new ApiError(503, 'Serviço indisponível'),
+    new ApiError(504, 'Gateway Timeout'),
     new ApiError(429, 'Muitas requisições'),
+    new ApiError(403, 'Sem permissão'),
     new TypeError('Failed to fetch'),
+    { status: '401', message: 'string status' },
+    null,
   ]) {
+    const label =
+      operationalError && typeof operationalError === 'object' && 'message' in operationalError
+        ? String(operationalError.message)
+        : String(operationalError);
     assert.equal(
       resolveSessionBootstrapState({
         isPending: false,
@@ -5294,7 +5423,7 @@ test('shell bootstrap state distinguishes 401 unauthenticated from 5xx session_e
         data: undefined,
       }),
       'session_error',
-      `erro operacional/rede (${operationalError.message}) deve resolver session_error`,
+      `erro operacional/rede (${label}) deve resolver session_error`,
     );
   }
   assert.equal(
@@ -5364,6 +5493,106 @@ test('shell bootstrap state distinguishes 401 unauthenticated from 5xx session_e
     errorBranch,
     /<button[^>]*type="button"[^>]*disabled=\{user\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
     'painel session_error deve expor botão Tentar novamente desabilitado durante user.isFetching chamando user.refetch()',
+  );
+
+  // 3. Conformidade WCAG 2.2 SC 4.1.2 / 1.3.1 e W3C ARIA in HTML (#el-main):
+  // <main> não permite sobrescrita de role=; live regions devem ficar em filho interno e ícones decorativos com aria-hidden="true".
+  assert.doesNotMatch(
+    shellSrc,
+    /<main\b[^>]*\brole\s*=/i,
+    'components/shell.tsx não deve sobrescrever role= diretamente em <main> (W3C ARIA in HTML #el-main)',
+  );
+
+  const loadingBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'loading'\s*\)\s*(?:\{\s*)?return\s*\(([\s\S]*?)\);/,
+  );
+  assert.ok(loadingBranchMatch, 'components/shell.tsx deve tratar explicitamente sessionState === "loading"');
+  const loadingBranch = loadingBranchMatch[1];
+  assert.match(
+    loadingBranch,
+    /<main\s+className="loading">\s*<div\s+role="status"\s+aria-live="polite"\s+aria-atomic="true">/,
+    'ramo loading de shell.tsx deve manter <main className="loading"> com filho interno role="status" aria-live="polite" aria-atomic="true"',
+  );
+  assert.match(
+    errorBranch,
+    /<main\s+className="loading">\s*<div\s+role="alert"\s+aria-live="assertive"\s+aria-atomic="true">/,
+    'ramo session_error de shell.tsx deve manter <main className="loading"> com filho interno role="alert" aria-live="assertive" aria-atomic="true"',
+  );
+
+  const unauthBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\|\|\s*!user\.data\s*\)\s*(?:\{\s*)?return\s*\(([\s\S]*?)\);/,
+  );
+  assert.ok(unauthBranchMatch, 'components/shell.tsx deve tratar explicitamente sessionState === "unauthenticated"');
+  assert.match(
+    unauthBranchMatch[1],
+    /<ShieldCheck\s+size=\{40\}\s+aria-hidden="true"\s*\/>/,
+    'ramo unauthenticated de shell.tsx deve marcar <ShieldCheck size={40} /> decorativo com aria-hidden="true"',
+  );
+});
+
+test('Certificate normaliza query.error via formatUiError sem renderizar alerta vazio em Error("   ")', () => {
+  const fallback = 'Não foi possível emitir o laudo.';
+  assert.equal(formatUiError(new Error('   '), fallback), fallback);
+  assert.equal(formatUiError(new Error(''), fallback), fallback);
+  assert.equal(formatUiError(new Error('  Falha ao verificar documento  '), fallback), 'Falha ao verificar documento');
+  assert.equal(formatUiError(null, fallback), fallback);
+
+  const certSrc = readFileSync(join(root, 'components/certificate.tsx'), 'utf8');
+
+  assert.match(
+    certSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/certificate.tsx deve importar formatUiError de @/lib/client',
+  );
+  assert.equal(
+    certSrc.includes('query.error?.message'),
+    false,
+    'components/certificate.tsx não deve renderizar query.error?.message cru',
+  );
+  assert.match(
+    certSrc,
+    /formatUiError\(\s*query\.error\s*,\s*'Não foi possível emitir o laudo\.'\s*\)/,
+    'components/certificate.tsx deve normalizar query.error via formatUiError(query.error, fallback)',
+  );
+});
+
+test('Shell status-banner não afirma Rekor não configurado em loading ou error', () => {
+  assert.equal(
+    resolveShellStatusBannerState({ data: undefined, isError: false }).rekorText,
+    'Rekor: consultando…',
+    'estado loading deve derivar rekorText explícito "Rekor: consultando…"',
+  );
+  assert.equal(
+    resolveShellStatusBannerState({ data: undefined, isError: true }).rekorText,
+    'Rekor: indisponível',
+    'estado error deve derivar rekorText explícito "Rekor: indisponível"',
+  );
+  assert.equal(
+    resolveShellStatusBannerState({
+      data: { auditIntegrity: true, counts: { events: 1 }, rekorConfigured: true },
+      isError: false,
+    }).rekorText,
+    'Rekor configurado',
+    'estado ready com rekorConfigured=true deve derivar "Rekor configurado"',
+  );
+  assert.equal(
+    resolveShellStatusBannerState({
+      data: { auditIntegrity: true, counts: { events: 1 }, rekorConfigured: false },
+      isError: false,
+    }).rekorText,
+    'Rekor não configurado',
+    'estado ready com rekorConfigured=false deve derivar "Rekor não configurado"',
+  );
+
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.equal(
+    shellSrc.includes('dashboard.data?.rekorConfigured ?'),
+    false,
+    'components/shell.tsx não deve usar ternário booleano inseguro dashboard.data?.rekorConfigured ?',
+  );
+  assert.ok(
+    shellSrc.includes('{bannerState.rekorText}'),
+    'components/shell.tsx deve renderizar {bannerState.rekorText} derivado do contrato fechado',
   );
 });
 

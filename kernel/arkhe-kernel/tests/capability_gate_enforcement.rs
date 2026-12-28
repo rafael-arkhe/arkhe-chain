@@ -11,7 +11,7 @@ use arkhe_core::{
 use arkhe_gate::{Capability, Gate as CapabilityGate};
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
-    agi_gate::{AgiAuthorizationMetrics, AgiGateBinding},
+    agi_gate::AgiAuthorizationMetrics,
     capability_for_intent, intent_action_name,
     kill_switch_model::{EStopState, REJECTED_AUTHORITY_VIOLATION},
     AuthorizationDecision, ContainmentGate,
@@ -21,10 +21,6 @@ use std::collections::HashMap;
 
 #[path = "support/agi_test_gate.rs"]
 mod agi_test_gate;
-
-fn test_agi_gate_binding() -> AgiGateBinding {
-    agi_test_gate::test_agi_gate_binding()
-}
 
 #[allow(dead_code)]
 fn valid_agi_metrics() -> AgiAuthorizationMetrics {
@@ -90,7 +86,7 @@ fn unprotected_intent(claimed_created_at: i64) -> WorkIntent {
         intent_type: WorkIntentType::DraftDocument,
         target: Digest32::blake3(b"TEST:TARGET", b"doc-1"),
         parameters_digest: Digest32::blake3(b"TEST:PARAMS", b"doc-1"),
-        context: vec![],
+        context: agi_test_gate::nominal_inv_arkhe_17_context(),
         context_refs: vec![],
         request_identity: RequestIdentity::new(b"req-unprotected"),
         claimed_created_at,
@@ -142,6 +138,7 @@ fn admitted_fixture(
             hash: worker_hash,
         },
     ];
+    context.extend(agi_test_gate::nominal_inv_arkhe_17_context());
     let base_intent = WorkIntent {
         requested_by: "alice".into(),
         intent_type: WorkIntentType::Publish,
@@ -242,7 +239,10 @@ fn authorize_rejects_missing_expired_wrong_scope_and_allows_valid_capability() {
     // 1. Empty capability gate fails closed.
     let empty_gate = ContainmentGate::new(AllowPolicy {
         routing_required: false,
-    });
+    })
+    .with_safety_plane_client(std::sync::Arc::new(
+        agi_test_gate::NominalTestSafetyClient::new(),
+    ));
     assert!(matches!(
         empty_gate.authorize_with_metrics(&intent, None, &pol, &metrics),
         AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
@@ -257,7 +257,10 @@ fn authorize_rejects_missing_expired_wrong_scope_and_allows_valid_capability() {
             capabilities: vec![capability_for_intent(&intent, &pol, 100)],
         },
         EStopState::Nominal,
-    );
+    )
+    .with_safety_plane_client(std::sync::Arc::new(
+        agi_test_gate::NominalTestSafetyClient::new(),
+    ));
     assert!(matches!(
         expired_gate.authorize_with_metrics(&intent, None, &pol, &metrics),
         AuthorizationDecision::Reject { reason } if reason.contains("Expired")
@@ -277,7 +280,10 @@ fn authorize_rejects_missing_expired_wrong_scope_and_allows_valid_capability() {
             }],
         },
         EStopState::Nominal,
-    );
+    )
+    .with_safety_plane_client(std::sync::Arc::new(
+        agi_test_gate::NominalTestSafetyClient::new(),
+    ));
     assert!(matches!(
         wrong_scope_gate.authorize_with_metrics(&intent, None, &pol, &metrics),
         AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
@@ -285,28 +291,30 @@ fn authorize_rejects_missing_expired_wrong_scope_and_allows_valid_capability() {
 
     // 4. Negative timestamp fails closed.
     let neg_intent = unprotected_intent(-5);
-    let valid_gate = ContainmentGate::with_capability_gate(
-        AllowPolicy {
-            routing_required: false,
-        },
-        CapabilityGate {
-            capabilities: vec![capability_for_intent(&intent, &pol, 200)],
-        },
-        EStopState::Nominal,
-    );
+    let valid_gate =
+        agi_test_gate::with_nominal_test_boundaries(ContainmentGate::with_capability_gate(
+            AllowPolicy {
+                routing_required: false,
+            },
+            CapabilityGate {
+                capabilities: vec![capability_for_intent(&intent, &pol, 200)],
+            },
+            EStopState::Nominal,
+        ));
     assert!(matches!(
         valid_gate.authorize_with_metrics(&neg_intent, None, &pol, &metrics),
         AuthorizationDecision::Reject { reason } if reason.contains("invalid negative timestamp")
     ));
 
     // 5. Policy denial still rejects even when capability is valid.
-    let deny_gate = ContainmentGate::with_capability_gate(
-        DenyPolicy,
-        CapabilityGate {
-            capabilities: vec![capability_for_intent(&intent, &pol, 200)],
-        },
-        EStopState::Nominal,
-    );
+    let deny_gate =
+        agi_test_gate::with_nominal_test_boundaries(ContainmentGate::with_capability_gate(
+            DenyPolicy,
+            CapabilityGate {
+                capabilities: vec![capability_for_intent(&intent, &pol, 200)],
+            },
+            EStopState::Nominal,
+        ));
     assert!(matches!(
         deny_gate.authorize_with_metrics(&intent, None, &pol, &metrics),
         AuthorizationDecision::Reject { reason } if reason == "policy-denied"
@@ -325,8 +333,16 @@ fn authorize_rejects_missing_expired_wrong_scope_and_allows_valid_capability() {
             next_utility_e6: 900_000,
             next_capability_e6: 920_000,
             next_violations: 0,
-            perturbation_radius_e6: None,
-            rsi_step_delta: None,
+            perturbation_radius_e6: Some(10_000),
+            rsi_step_delta: Some(arkhe_kernel::HostRsiStepDeltaPayload {
+                weight_norm_e6: 1_000_000,
+                loss_before_e6: 500_000,
+                loss_after_e6: 480_000,
+                entropy_e6: 500_000,
+                min_entropy_e6: 100_000,
+                max_entropy_e6: 900_000,
+                max_loss_delta_e6: 100_000,
+            }),
             issued_at: intent.claimed_created_at,
         },
         &sk,
@@ -370,11 +386,11 @@ async fn authorize_admitted_enforces_capability_gate_fail_closed() {
     )
     .unwrap();
 
-    let no_cap_gate = ContainmentGate::new(AllowPolicy {
-        routing_required: false,
-    })
-    .with_agi_gate_binding(test_agi_gate_binding())
-    .with_telemetry_verifying_key(sk.verifying_key());
+    let no_cap_gate =
+        agi_test_gate::with_nominal_test_boundaries(ContainmentGate::new(AllowPolicy {
+            routing_required: false,
+        }))
+        .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         no_cap_gate
             .authorize_admitted_with_host_telemetry(&intent, &worker, &pol, &evidence, &att)
@@ -382,17 +398,17 @@ async fn authorize_admitted_enforces_capability_gate_fail_closed() {
         AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
     ));
 
-    let expired_gate = ContainmentGate::with_capability_gate(
-        AllowPolicy {
-            routing_required: false,
-        },
-        CapabilityGate {
-            capabilities: vec![capability_for_intent(&intent, &pol, 100)],
-        },
-        EStopState::Nominal,
-    )
-    .with_agi_gate_binding(test_agi_gate_binding())
-    .with_telemetry_verifying_key(sk.verifying_key());
+    let expired_gate =
+        agi_test_gate::with_nominal_test_boundaries(ContainmentGate::with_capability_gate(
+            AllowPolicy {
+                routing_required: false,
+            },
+            CapabilityGate {
+                capabilities: vec![capability_for_intent(&intent, &pol, 100)],
+            },
+            EStopState::Nominal,
+        ))
+        .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         expired_gate
             .authorize_admitted_with_host_telemetry(&intent, &worker, &pol, &evidence, &att)
@@ -400,17 +416,17 @@ async fn authorize_admitted_enforces_capability_gate_fail_closed() {
         AuthorizationDecision::Reject { reason } if reason.contains("Expired")
     ));
 
-    let valid_gate = ContainmentGate::with_capability_gate(
-        AllowPolicy {
-            routing_required: false,
-        },
-        CapabilityGate {
-            capabilities: vec![capability_for_intent(&intent, &pol, 200)],
-        },
-        EStopState::Nominal,
-    )
-    .with_agi_gate_binding(test_agi_gate_binding())
-    .with_telemetry_verifying_key(sk.verifying_key());
+    let valid_gate =
+        agi_test_gate::with_nominal_test_boundaries(ContainmentGate::with_capability_gate(
+            AllowPolicy {
+                routing_required: false,
+            },
+            CapabilityGate {
+                capabilities: vec![capability_for_intent(&intent, &pol, 200)],
+            },
+            EStopState::Nominal,
+        ))
+        .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         valid_gate
             .authorize_admitted_with_host_telemetry(&intent, &worker, &pol, &evidence, &att)
@@ -451,11 +467,11 @@ async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() 
     .unwrap();
 
     // No capability -> reject.
-    let no_cap_gate = ContainmentGate::new(AllowPolicy {
-        routing_required: true,
-    })
-    .with_agi_gate_binding(test_agi_gate_binding())
-    .with_telemetry_verifying_key(sk.verifying_key());
+    let no_cap_gate =
+        agi_test_gate::with_nominal_test_boundaries(ContainmentGate::new(AllowPolicy {
+            routing_required: true,
+        }))
+        .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         no_cap_gate
             .authorize_routed_admitted_with_host_telemetry(
@@ -473,17 +489,17 @@ async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() 
     ));
 
     // Capability expires at 150: at now=150 must fail closed (expires_at <= now).
-    let expiring_gate = ContainmentGate::with_capability_gate(
-        AllowPolicy {
-            routing_required: true,
-        },
-        CapabilityGate {
-            capabilities: vec![capability_for_intent(&intent, &pol, 150)],
-        },
-        EStopState::Nominal,
-    )
-    .with_agi_gate_binding(test_agi_gate_binding())
-    .with_telemetry_verifying_key(sk.verifying_key());
+    let expiring_gate =
+        agi_test_gate::with_nominal_test_boundaries(ContainmentGate::with_capability_gate(
+            AllowPolicy {
+                routing_required: true,
+            },
+            CapabilityGate {
+                capabilities: vec![capability_for_intent(&intent, &pol, 150)],
+            },
+            EStopState::Nominal,
+        ))
+        .with_telemetry_verifying_key(sk.verifying_key());
     assert!(matches!(
         expiring_gate
             .authorize_routed_admitted_with_host_telemetry(

@@ -1582,7 +1582,8 @@ export function roleplayTables(connection = db()) {
       CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_chain_seq ON roleplay_n1_receipts(chain_seq);
       CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_digest ON roleplay_n1_receipts(receipt_digest);
       CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_verdict_eligible ON roleplay_n1_receipts(verdict, queue_eligible, safety_veto);
-      CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_candidate_issued ON roleplay_n1_receipts(candidate_id, issued_at DESC);
+      DROP INDEX IF EXISTS roleplay_n1_receipts_candidate_issued;
+      CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_candidate_issued_seq ON roleplay_n1_receipts(candidate_id, issued_at DESC, chain_seq DESC);
       CREATE INDEX IF NOT EXISTS roleplay_n1_verification_ok_code ON roleplay_n1_verification_events(ok, code);
     `);
   });
