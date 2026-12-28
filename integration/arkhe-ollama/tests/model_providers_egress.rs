@@ -1305,19 +1305,21 @@ async fn remote_transport_blocks_metadata_dns_via_safe_egress_resolver() {
     );
 
     // 2. Em modo estrito (allow_loopback = false), SafeEgressResolver bloqueia até servidor
-    //    local ativo em 127.0.0.1 sem realizar nenhuma requisição ao destino (prova determinística
-    //    de que o SafeEgressResolver está acoplado no cliente reqwest).
+    //    local ativo via hostname `localhost` sem realizar nenhuma requisição ao destino (prova
+    //    determinística de que o SafeEgressResolver está acoplado no cliente reqwest).
     let (local_base, state, handle) = start_local_server().await;
-    let strict_transport = ReqwestHttpTransport::with_loopback_policy(Duration::from_secs(5), false)
-        .expect("transporte estrito deve inicializar");
+    let localhost_base = local_base.replacen("http://127.0.0.1:", "http://localhost:", 1);
+    let strict_transport =
+        ReqwestHttpTransport::with_loopback_policy(Duration::from_secs(5), false)
+            .expect("transporte estrito deve inicializar");
     let strict_err = strict_transport
         .post_json(HttpRequest {
-            url: format!("{local_base}/openai/v1/chat/completions"),
+            url: format!("{localhost_base}/openai/v1/chat/completions"),
             headers: Vec::new(),
             body: json!({}),
         })
         .await
-        .expect_err("transporte estrito deve bloquear loopback via SafeEgressResolver");
+        .expect_err("transporte estrito deve bloquear localhost via SafeEgressResolver");
     assert!(
         matches!(strict_err, HttpTransportError::Transport(_)),
         "esperado HttpTransportError::Transport em modo estrito, obteve {strict_err:?}"

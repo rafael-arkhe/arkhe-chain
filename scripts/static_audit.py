@@ -31,14 +31,13 @@ EXCLUDED_RUST_DIRS: frozenset[str] = frozenset(
 # (`arkhe-custody/src/service.rs`, `arkhe-anchor-gateway/src/witness.rs`,
 # `arkhe-ritual/src/anchor_gateway.rs`, `arkhe-p2p/src/transport.rs`,
 # `arkhe-runtime-client/src/http_egress.rs`, `arkhe-runtime-client/src/lib.rs`,
-# `arkhe-provenance-mcp/src/billing_stripe.rs`, `arkhe-license-issuer/src/main.rs`)
+# `arkhe-provenance-mcp/src/billing_stripe.rs`, `arkhe-license-issuer/src/main.rs`,
+# `arkhe-ollama/src/lib.rs`, `arkhe-ollama/src/providers.rs`)
 # são estritamente proibidos.
 LEGACY_UNMIGRATED_HTTP_CLIENT_ALLOWLIST: frozenset[str] = frozenset(
     {
         "apps/arkhe-ask/src/providers/local_serving.rs",
         "evidence/arkhe-wormgraph/src/evm_anchor.rs",
-        "integration/arkhe-ollama/src/lib.rs",
-        "integration/arkhe-ollama/src/providers.rs",
         "kernel/arkhe-chain/src/ethereum.rs",
         "orchestration/arkhe-health-agent/src/probers/http.rs",
         "orchestration/arkhe-heartbeat-bridge/src/lib.rs",
