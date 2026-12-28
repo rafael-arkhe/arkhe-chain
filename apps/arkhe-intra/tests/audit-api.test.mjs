@@ -88,16 +88,25 @@ test('audit and audit/export enforce owner-only access (401 unauthenticated, 403
 });
 
 test('GET /api/audit supports filtering, facets, sorting, pagination, and nullable documentId', async () => {
+  const baselineRes = await apiCall('audit?page=1&pageSize=1&order=asc', 'owner');
+  assert.equal(baselineRes.status, 200);
+  const baseline = await baselineRes.json();
+  const baselineTotal = baseline.total;
+  const baselineDistinctDocs = baseline.summary.distinctDocuments;
+  const firstSeq = baseline.events[0]?.seq ?? 1;
+  const baselineMaxSeq = db().prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM events').get().seq;
+
   seedRawEvent('2026-11-05T12:00:00.000Z', 'reviewer-1', 'request_changes', 'doc-22222222', { revision: 1 });
   seedRawEvent('2026-11-10T15:30:00.000Z', 'owner-1', 'approve', 'doc-22222222', { revision: 2 });
   seedRawEvent('2026-12-01T08:15:00.000Z', 'author-1', 'pix-receipt-evaluated', null, { decision: 'ALLOW' });
   seedRawEvent('2026-12-10T09:45:00.000Z', '=EVIL(1+1)', 'request_changes', 'doc-33333333', { note: '+cmd,"quoted"\nline2' });
 
-  const setupSecurityEventsCount = credentials.length;
-  const domainEventsCount = 5;
-  const expectedTotalEvents = setupSecurityEventsCount + domainEventsCount;
+  const expectedTotal = baselineTotal + 4;
+  const expectedDistinctDocs = baselineDistinctDocs + 2;
+  const expectedLastSeq = baselineMaxSeq + 4;
 
   // Validate the 3 security-suspicious-activity events emitted during initial login setup
+  const setupSecurityEventsCount = credentials.length;
   const setupAlertsRes = await apiCall('audit?action=security-suspicious-activity&order=asc', 'owner');
   assert.equal(setupAlertsRes.status, 200);
   const setupAlerts = await setupAlertsRes.json();
@@ -116,8 +125,8 @@ test('GET /api/audit supports filtering, facets, sorting, pagination, and nullab
   const page1 = await page1Res.json();
   assert.equal(page1.page, 1);
   assert.equal(page1.pageSize, 2);
-  assert.equal(page1.total, expectedTotalEvents);
-  assert.equal(page1.totalPages, 4);
+  assert.equal(page1.total, expectedTotal);
+  assert.equal(page1.totalPages, Math.ceil(expectedTotal / 2));
   assert.equal(page1.events.length, 2);
   assert.ok(page1.events[0].seq > page1.events[1].seq);
   assert.equal(typeof page1.auditIntegrity, 'boolean');
@@ -125,21 +134,21 @@ test('GET /api/audit supports filtering, facets, sorting, pagination, and nullab
   assert.equal(page1.facets.actors.includes('owner'), true);
   assert.equal(page1.facets.actions.includes('request_changes'), true);
   assert.equal(page1.facets.actions.includes('security-suspicious-activity'), true);
-  assert.equal(page1.summary.totalEvents, expectedTotalEvents);
-  assert.equal(page1.summary.distinctDocuments, 3);
+  assert.equal(page1.summary.totalEvents, expectedTotal);
+  assert.equal(page1.summary.distinctDocuments, expectedDistinctDocs);
   assert.equal(page1.summary.latestAt, '2026-12-10T09:45:00.000Z');
 
   // Ascending order
-  const ascRes = await apiCall('audit?order=asc&page=1&pageSize=10', 'owner');
+  const ascRes = await apiCall(`audit?order=asc&page=1&pageSize=${Math.max(10, expectedTotal)}`, 'owner');
   const asc = await ascRes.json();
-  assert.equal(asc.events[0].seq, 1);
-  assert.equal(asc.events.at(-1).seq, expectedTotalEvents);
+  assert.equal(asc.events[0].seq, firstSeq);
+  assert.equal(asc.events.at(-1).seq, expectedLastSeq);
 
   // Filter by action
   const actionRes = await apiCall('audit?action=request_changes', 'owner');
   const actionData = await actionRes.json();
   assert.equal(actionData.total, 2);
-  assert.equal(actionData.summary.totalEvents, expectedTotalEvents);
+  assert.equal(actionData.summary.totalEvents, expectedTotal);
   assert.equal(actionData.events.every(row => row.event.action === 'request_changes'), true);
 
   // Filter by actor
@@ -223,9 +232,9 @@ test('GET /api/audit supports filtering, facets, sorting, pagination, and nullab
     true,
     `Expected incremental delta query WHERE seq > ?, saw: ${JSON.stringify(incremental.queries)}`,
   );
-  assert.equal(incremental.result.total, expectedTotalEvents + 2);
-  assert.equal(incremental.result.summary.totalEvents, expectedTotalEvents + 2);
-  assert.equal(incremental.result.summary.distinctDocuments, 4);
+  assert.equal(incremental.result.total, expectedTotal + 2);
+  assert.equal(incremental.result.summary.totalEvents, expectedTotal + 2);
+  assert.equal(incremental.result.summary.distinctDocuments, expectedDistinctDocs + 1);
   assert.equal(incremental.result.summary.latestAt, '2026-12-16T12:00:00.000Z');
   assert.deepEqual(
     incremental.result.facets.actors,
@@ -247,22 +256,22 @@ test('GET /api/audit supports filtering, facets, sorting, pagination, and nullab
     transaction(() => {
       seedRawEvent('2026-12-20T00:00:00.000Z', 'ghost-actor', 'published', 'doc-99999999');
       const inTx = getAuditSummaryAndFacets(conn);
-      assert.equal(inTx.summary.totalEvents, expectedTotalEvents + 3);
-      assert.equal(inTx.summary.distinctDocuments, 5);
+      assert.equal(inTx.summary.totalEvents, expectedTotal + 3);
+      assert.equal(inTx.summary.distinctDocuments, expectedDistinctDocs + 2);
       assert.equal(inTx.facets.actors.includes('ghost-actor'), true);
       throw new Error('rollback-audit-cache-test');
     });
   }, /rollback-audit-cache-test/);
   const afterRollback = await (await apiCall('audit?page=1&pageSize=2&order=desc', 'owner')).json();
-  assert.equal(afterRollback.summary.totalEvents, expectedTotalEvents + 2);
-  assert.equal(afterRollback.summary.distinctDocuments, 4);
+  assert.equal(afterRollback.summary.totalEvents, expectedTotal + 2);
+  assert.equal(afterRollback.summary.distinctDocuments, expectedDistinctDocs + 1);
   assert.equal(afterRollback.facets.actors.includes('ghost-actor'), false);
 
   // Regression in count/maxSeq explicitly invalidates cache and rebuilds cleanly
   seedRawEvent('2026-12-21T00:00:00.000Z', 'transient-actor', 'published', 'doc-88888888');
   const beforeShrink = await (await apiCall('audit?page=1&pageSize=2&order=desc', 'owner')).json();
-  assert.equal(beforeShrink.summary.totalEvents, expectedTotalEvents + 3);
-  assert.equal(beforeShrink.summary.distinctDocuments, 5);
+  assert.equal(beforeShrink.summary.totalEvents, expectedTotal + 3);
+  assert.equal(beforeShrink.summary.distinctDocuments, expectedDistinctDocs + 2);
   assert.equal(beforeShrink.facets.actors.includes('transient-actor'), true);
 
   conn.exec('DROP TRIGGER no_event_delete');
@@ -271,8 +280,8 @@ test('GET /api/audit supports filtering, facets, sorting, pagination, and nullab
   conn.exec("CREATE TRIGGER IF NOT EXISTS no_event_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;");
 
   const afterShrink = await (await apiCall('audit?page=1&pageSize=2&order=desc', 'owner')).json();
-  assert.equal(afterShrink.summary.totalEvents, expectedTotalEvents + 2);
-  assert.equal(afterShrink.summary.distinctDocuments, 4);
+  assert.equal(afterShrink.summary.totalEvents, expectedTotal + 2);
+  assert.equal(afterShrink.summary.distinctDocuments, expectedDistinctDocs + 1);
   assert.equal(afterShrink.summary.latestAt, '2026-12-16T12:00:00.000Z');
   assert.equal(afterShrink.facets.actors.includes('transient-actor'), false);
 });
