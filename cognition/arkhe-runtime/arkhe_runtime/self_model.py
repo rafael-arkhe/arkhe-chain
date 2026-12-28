@@ -1056,65 +1056,39 @@ class SelfModel:
             "self_modification_history": copy.deepcopy(self._self_modification_history),
         }
 
-    def restore_state(self, state: dict[str, Any]) -> None:
-        self.workspace = copy.deepcopy(state.get("workspace", []))
-        self.attention_schema_active = bool(state.get("attention_schema_active", True))
-        self.process_self_model_active = bool(state.get("process_self_model_active", True))
-        self.broadcast_active = bool(state.get("broadcast_active", True))
-        self.metacognition_active = bool(state.get("metacognition_active", True))
-        self.step_index = int(state.get("step_index", 0))
-        self.updates_processed = int(state.get("updates_processed", 0))
-        self.tracked_focus_id = state.get("tracked_focus_id")
-        self.last_actual_focus_id = state.get("last_actual_focus_id")
-        self.tracked_competitors = int(state.get("tracked_competitors", 0))
-        self.estimated_focus_share_bps = float(state.get("estimated_focus_share_bps", 0.0))
-        self.estimated_competition_bps = float(state.get("estimated_competition_bps", 0.0))
-        self.focus_dwell_steps = int(state.get("focus_dwell_steps", 0))
-        self.focus_transitions_tracked = int(state.get("focus_transitions_tracked", 0))
-        self.estimated_transition = str(state.get("estimated_transition", "Idle"))
-        raw_conf = state.get("last_process_confidence_bps")
-        self.last_process_confidence_bps = None if raw_conf is None else int(raw_conf)
-        self.noise_threshold = float(state.get("noise_threshold", DERIVED_NOISE_THRESHOLD))
-        self.unregulated_noise_drift = float(state.get("unregulated_noise_drift", 0.0))
-        self.last_effective_noise = float(state.get("last_effective_noise", 0.0))
-        self.monitored_events = int(state.get("monitored_events", 0))
-        self.access_markers_emitted = int(state.get("access_markers_emitted", 0))
-        self._last_observation = copy.deepcopy(state.get("last_observation"))
-        self._last_broadcast_event = copy.deepcopy(state.get("last_broadcast_event"))
-        self.last_task_domain_id = state.get("last_task_domain_id")
-        self.last_task_schema_digest = state.get("last_task_schema_digest")
-        raw_schemas = state.get("observed_task_schemas")
-        self.observed_task_schemas = (
-            {str(k): str(v) for k, v in raw_schemas.items()}
-            if isinstance(raw_schemas, dict)
-            else {}
-        )
-        raw_run_index = state.get("run_index", 0)
-        if (
-            isinstance(raw_run_index, bool)
-            or not isinstance(raw_run_index, int)
-            or raw_run_index < 0
-        ):
-            raise ValueError("run_index restaurado deve ser inteiro >= 0")
-        self.run_index = raw_run_index
+    def restore_state(self, state: SelfModelStateSnapshot | dict[str, Any]) -> None:
+        # Fase 1 (fail-closed): valida e materializa todos os campos em staging antes de mutar `self`.
+        validated = _validate_self_model_state(state, self.max_history_entries)
 
-        raw_limit = state.get("max_history_entries", self.max_history_entries)
-        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
-            raise ValueError("max_history_entries restaurado deve ser inteiro >= 1")
-        self.max_history_entries = raw_limit
-
-        raw_history = state.get("longitudinal_history", [])
-        if not isinstance(raw_history, list):
-            raise ValueError("longitudinal_history restaurado deve ser uma lista")
-        restored_history = [SelfModelHistoryEntry.from_dict(item) for item in raw_history]
-        if len(restored_history) > self.max_history_entries:
-            restored_history = restored_history[-self.max_history_entries :]
-        self._history = restored_history
-
-        raw_self_mod_history = state.get("self_modification_history", [])
-        if not isinstance(raw_self_mod_history, list):
-            raise ValueError("self_modification_history restaurado deve ser uma lista")
-        self._self_modification_history = [
-            copy.deepcopy(item) for item in raw_self_mod_history[-self.max_history_entries :]
-        ]
+        # Fase 2 (commit atômico): somente após 100% das validações passarem sem exceção.
+        self.workspace = validated.workspace
+        self.attention_schema_active = validated.attention_schema_active
+        self.process_self_model_active = validated.process_self_model_active
+        self.broadcast_active = validated.broadcast_active
+        self.metacognition_active = validated.metacognition_active
+        self.step_index = validated.step_index
+        self.updates_processed = validated.updates_processed
+        self.tracked_focus_id = validated.tracked_focus_id
+        self.last_actual_focus_id = validated.last_actual_focus_id
+        self.tracked_competitors = validated.tracked_competitors
+        self.estimated_focus_share_bps = validated.estimated_focus_share_bps
+        self.estimated_competition_bps = validated.estimated_competition_bps
+        self.focus_dwell_steps = validated.focus_dwell_steps
+        self.focus_transitions_tracked = validated.focus_transitions_tracked
+        self.estimated_transition = validated.estimated_transition
+        self.last_process_confidence_bps = validated.last_process_confidence_bps
+        self.noise_threshold = validated.noise_threshold
+        self.unregulated_noise_drift = validated.unregulated_noise_drift
+        self.last_effective_noise = validated.last_effective_noise
+        self.monitored_events = validated.monitored_events
+        self.access_markers_emitted = validated.access_markers_emitted
+        self._last_observation = validated.last_observation
+        self._last_broadcast_event = validated.last_broadcast_event
+        self.last_task_domain_id = validated.last_task_domain_id
+        self.last_task_schema_digest = validated.last_task_schema_digest
+        self.observed_task_schemas = validated.observed_task_schemas
+        self.run_index = validated.run_index
+        self.max_history_entries = validated.max_history_entries
+        self._history = validated.history
+        self._self_modification_history = validated.self_modification_history
         self._pending_run_increment = True
