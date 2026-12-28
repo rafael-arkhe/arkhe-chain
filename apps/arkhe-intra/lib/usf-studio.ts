@@ -1454,6 +1454,14 @@ export const USF_RPC_CRITERIA: readonly UsfRpcCriterion[] = [
 ] as const;
 
 /**
+ * Indica em tempo/espaço constantes se há filtro de categoria ativo (diferente de 'ALL')
+ * ou termo de busca não vazio nas listagens do USF Studio.
+ */
+export function hasActiveUsfListFilters(categoryFilter: string, search: string): boolean {
+  return categoryFilter !== 'ALL' || /\S/.test(search);
+}
+
+/**
  * Filtra os 25 laboratórios canônicos por família (A–F ou ALL) e termo de busca.
  */
 export function filterUsfLabs(
