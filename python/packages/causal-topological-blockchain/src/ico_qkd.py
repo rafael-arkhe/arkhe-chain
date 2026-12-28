@@ -45,13 +45,19 @@ class ICOQKDProtocol:
     """
 
     def __init__(
-        self, n_qubits: int = 500, p_detect_honest: float = 0.001, p_detect_eve: float = 0.15
+        self,
+        n_qubits: int = 500,
+        p_detect_honest: float = 0.001,
+        p_detect_eve: float = 0.15,
+        seed: int | None = None,
     ):
         self.n_qubits = n_qubits
         self.p_detect_honest = p_detect_honest
         self.p_detect_eve = p_detect_eve
         self.detection_threshold = 1
         self.n_detected_total = 0
+        self.seed = seed
+        self._rng = np.random.default_rng(seed)
 
     def calibrate_threshold(self, alpha: float = 0.01) -> int:
         """Calibra k tal que P(Bin(n, p_honest) >= k) <= alpha."""
@@ -82,49 +88,71 @@ class ICOQKDProtocol:
 
         return alpha, beta
 
-    def _detection_probability(self, has_eve: bool, eve_strength: float = 0.3) -> float:
+    def _detection_probability(
+        self, has_eve: bool, eve_strength: float = 0.3, phase_control: float = 0.0
+    ) -> float:
         """
-        Probabilidade de detecção baseada na visibilidade.
+        Probabilidade de detecção derivada da interferência do quantum switch:
 
-        Sem Eve: V = 1 → p_det = p_detect_honest (ruído do switch)
-        Com Eve: V = 1 - eve_strength → p_det = (1 - V) / 2
+            p_det = (1 - (1 - 2 * p_detect_honest) * 2 * Re(α* β)) / 2
+
+        Garante p_det ∈ [p_detect_honest, 1.0].
         """
-        if not has_eve:
-            return self.p_detect_honest
-        V = max(0.0, 1.0 - eve_strength)
-        return (1.0 - V) / 2.0
+        eve_perturbation = (
+            float(np.clip(eve_strength, 0.0, 1.0)) * (np.pi / 2.0) if has_eve else 0.0
+        )
+        alpha, beta = self._quantum_switch_amplitude(phase_control, eve_perturbation)
+        interference = float(2.0 * np.real(np.conj(alpha) * beta))
+        baseline_visibility = 1.0 - 2.0 * self.p_detect_honest
+        p_det = (1.0 - baseline_visibility * interference) / 2.0
+        return float(np.clip(p_det, self.p_detect_honest, 1.0))
 
     def run_session(
-        self, has_eve: bool = False, eve_intercept_prob: float = 0.0, eve_strength: float = 0.3
+        self,
+        has_eve: bool = False,
+        eve_intercept_prob: float = 0.0,
+        eve_strength: float = 0.3,
+        seed: int | None = None,
+        phase_control: float = 0.0,
     ) -> ICOQKDResult:
         """
-        Executa uma sessão de QKD-ICO.
+        Executa uma sessão de QKD-ICO com gerador aleatório isolado.
 
         Args:
             has_eve: se True, Eve está presente
             eve_intercept_prob: fração de qubits interceptados
-            eve_strength: força da perturbação de fase de Eve
+            eve_strength: força normalizada da perturbação de fase de Eve em [0, 1]
+            seed: semente opcional para reprodutibilidade determinística isolada
+            phase_control: fase de controle do quantum switch (radianos)
         """
+        rng = np.random.default_rng(seed) if seed is not None else self._rng
+        p_det_honest = self._detection_probability(False, 0.0, phase_control=phase_control)
+        p_det_eve = (
+            self._detection_probability(True, eve_strength, phase_control=phase_control)
+            if has_eve
+            else p_det_honest
+        )
+
         control_measurements = []
         key_bits = []
         n_detected = 0
 
-        for i in range(self.n_qubits):
+        for _ in range(self.n_qubits):
             # Eve intercepta?
-            if has_eve and np.random.random() < eve_intercept_prob:
-                p_det = self._detection_probability(True, eve_strength)
+            if has_eve and rng.random() < eve_intercept_prob:
+                p_det = p_det_eve
             else:
-                p_det = self.p_detect_honest
+                p_det = p_det_honest
 
             # Detecção?
-            if np.random.random() < p_det:
+            if rng.random() < p_det:
                 control_measurements.append(1)
                 n_detected += 1
             else:
                 control_measurements.append(0)
 
             # Bit de chave (simulado)
-            key_bits.append(np.random.randint(0, 2))
+            key_bits.append(int(rng.integers(0, 2)))
 
         self.n_detected_total = n_detected
         session_aborted = n_detected >= self.detection_threshold
