@@ -1327,7 +1327,7 @@ def validate_record_semantic(
             allowed_hf_domains = set(schema["$defs"]["human_factors_domain_id"]["enum"])
             if not any(did in allowed_hf_domains for did in record["domain_ids"]):
                 raise ValueError(
-                    "human_factors_context exige ao menos um dominio vinculado em H15, H50 ou H73-H80"
+                    "human_factors_context exige ao menos um dominio vinculado em H15, H50 ou H73-H88"
                 )
             if "linked_domain_ids" in hfc:
                 linked = hfc["linked_domain_ids"]
@@ -2296,7 +2296,7 @@ class TestHcadgContract(unittest.TestCase):
             hfc_def["required"],
             ["affective_load", "relational_attachment_risk", "neurobiological_constraint"],
         )
-        expected_linked_domains = [
+        legacy_linked_domains = [
             "H15",
             "H50",
             "H73",
@@ -2308,9 +2308,15 @@ class TestHcadgContract(unittest.TestCase):
             "H79",
             "H80",
         ]
+        expected_linked_domains = [*legacy_linked_domains, *FAMILY_K_DOMAIN_IDS]
         self.assertEqual(
             self.schema["$defs"]["human_factors_domain_id"]["enum"], expected_linked_domains
         )
+        schema_text = SCHEMA_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("H01-H80", schema_text)
+        self.assertNotIn("H01-H80", hfc_def["description"])
+        self.assertIn("H73-H88", hfc_def["description"])
+        self.assertIn("H01-H88", hfc_def["description"])
 
         # Retrocompatibilidade: registro sem human_factors_context e com human_factors_context=None
         legacy = make_valid_record()
@@ -2321,8 +2327,8 @@ class TestHcadgContract(unittest.TestCase):
         null_ctx["human_phenomenon"]["human_factors_context"] = None
         validate_record_semantic(null_ctx, self.schema)
 
-        # Positivos: H73-H80, H15 e H50 com valores controlados
-        for domain_id in expected_linked_domains:
+        # Positivos: H15, H50 e H73-H80 com valores controlados
+        for domain_id in legacy_linked_domains:
             rec = make_valid_record()
             rec["gap_id"] = f"GAP-{domain_id}-0001"
             rec["domain_ids"] = [domain_id]
@@ -2333,6 +2339,17 @@ class TestHcadgContract(unittest.TestCase):
                 "linked_domain_ids": [domain_id],
             }
             validate_record_semantic(rec, self.schema)
+
+        # Positivos: Família K (H81-H88) com human_factors_context preenchido
+        for domain_id in FAMILY_K_DOMAIN_IDS:
+            rec_k = make_valid_family_k_record(domain_id)
+            rec_k["human_phenomenon"]["human_factors_context"] = {
+                "affective_load": "MODERATE",
+                "relational_attachment_risk": "HIGH",
+                "neurobiological_constraint": "AROUSAL_REGULATION",
+                "linked_domain_ids": [domain_id],
+            }
+            validate_record_semantic(rec_k, self.schema)
 
         # Positivo sem linked_domain_ids opcional em H75
         rec_minimal_hfc = make_valid_record()
@@ -2390,19 +2407,20 @@ class TestHcadgContract(unittest.TestCase):
         with self.assertRaises(Exception):
             validate_record_semantic(bad_type_hfc, self.schema)
 
-        # Negativo: human_factors_context em dominio nao vinculado (fora de H15, H50, H73-H80)
-        bad_unlinked_domain = make_valid_record()
-        bad_unlinked_domain["domain_ids"] = ["H01"]
-        bad_unlinked_domain["human_phenomenon"]["human_factors_context"] = {
-            "affective_load": "LOW",
-            "relational_attachment_risk": "NONE",
-            "neurobiological_constraint": "SENSORY_MOTOR_LIMIT",
-        }
-        with self.assertRaises(Exception):
-            validate_record_semantic(bad_unlinked_domain, self.schema)
+        # Negativo: human_factors_context em dominio nao vinculado (fora de H15, H50, H73-H88)
+        for unlinked_domain_id in ("H01", "H02"):
+            bad_unlinked_domain = make_valid_record()
+            bad_unlinked_domain["domain_ids"] = [unlinked_domain_id]
+            bad_unlinked_domain["human_phenomenon"]["human_factors_context"] = {
+                "affective_load": "LOW",
+                "relational_attachment_risk": "NONE",
+                "neurobiological_constraint": "SENSORY_MOTOR_LIMIT",
+            }
+            with self.assertRaises(Exception):
+                validate_record_semantic(bad_unlinked_domain, self.schema)
 
         # Negativos: linked_domain_ids invalido (fora da lista vinculada, vazio ou duplicado)
-        for bad_linked in (["H01"], ["H81"], [], ["H75", "H75"]):
+        for bad_linked in (["H01"], ["H02"], [], ["H75", "H75"]):
             bad_linked_rec = make_valid_record()
             bad_linked_rec["domain_ids"] = ["H80"]
             bad_linked_rec["human_phenomenon"]["human_factors_context"] = {
