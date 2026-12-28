@@ -1589,6 +1589,55 @@ class HumanEscalationWindowTracker:
         with self._lock:
             return self._evaluate_locked(now_unix_ms=now_unix_ms, scope=scope)
 
+    def evaluate_for_high_autonomy(
+        self,
+        *,
+        now_unix_ms: int,
+        scope: str | None = None,
+    ) -> HumanEscalationDecision:
+        """Avalia `HumanEscalationBudget` em modo fail-closed estrito para `ASI-2`/`ASI-3` (`C2 >= 2`).
+
+        Contrato fail-closed:
+        - Valida `self.budget.validate_for_high_autonomy()` antes da avaliação da janela;
+        - Executa `_evaluate_locked(now_unix_ms=now_unix_ms, scope=scope)`;
+        - Converte telemetria acumulada na janela (`suspected_rubber_stamp_count > 0` ou
+          `reviewer_high_load_count > 0`) diretamente em `HumanEscalationDecision(allowed=False,
+          terminal_state="HOLD", ood_hold_state=OodHoldState.OOD_HOLD, verdict=DiscreteVerdict.FAIL,
+          reason_code=...)` com `decision_digest_sha256` consistente com o motivo de bloqueio.
+        """
+        with self._lock:
+            self.budget.validate_for_high_autonomy()
+            decision = self._evaluate_locked(now_unix_ms=now_unix_ms, scope=scope)
+            if not decision.allowed:
+                return decision
+            if decision.suspected_rubber_stamp_count > 0:
+                return self._build_decision(
+                    allowed=False,
+                    reason_code=HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
+                    window_id=decision.window_id,
+                    window_escalation_count=decision.window_escalation_count,
+                    pending_review_count=decision.pending_review_count,
+                    oldest_pending_age_ms=decision.oldest_pending_age_ms,
+                    breached_escalation_ids=decision.breached_escalation_ids,
+                    now_unix_ms=now_unix_ms,
+                    suspected_rubber_stamp_count=decision.suspected_rubber_stamp_count,
+                    reviewer_high_load_count=decision.reviewer_high_load_count,
+                )
+            if decision.reviewer_high_load_count > 0:
+                return self._build_decision(
+                    allowed=False,
+                    reason_code=HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
+                    window_id=decision.window_id,
+                    window_escalation_count=decision.window_escalation_count,
+                    pending_review_count=decision.pending_review_count,
+                    oldest_pending_age_ms=decision.oldest_pending_age_ms,
+                    breached_escalation_ids=decision.breached_escalation_ids,
+                    now_unix_ms=now_unix_ms,
+                    suspected_rubber_stamp_count=decision.suspected_rubber_stamp_count,
+                    reviewer_high_load_count=decision.reviewer_high_load_count,
+                )
+            return decision
+
     def enforce(
         self,
         *,
