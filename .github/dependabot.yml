@@ -4,7 +4,72 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     groups:
       github-actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      cargo-weekly:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      pip-weekly:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      npm-weekly:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "docker"
+    directories:
+      - "/.devcontainer"
+      - "/apps/arkhe-ask"
+      - "/apps/arkhe-intra"
+      - "/deploy/federation"
+      - "/integration/arkhe-crm-bridge/receipt-receiver/deploy"
+      - "/kernel/arkhe-chain/testnet/docker"
+      - "/ops/gpu"
+      - "/ops/health-agent"
+      - "/ops/mcp"
+      - "/ops/runtime"
+      - "/ops/solana-swap-firewall"
+      - "/packaging/core/deploy"
+      - "/python/packages/quadratic-agi"
+      - "/testnet/docker"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      docker-weekly:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "gomod"
+    directory: "/evidence/aaca-evidence-api"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      gomod-weekly:
         patterns:
           - "*"
