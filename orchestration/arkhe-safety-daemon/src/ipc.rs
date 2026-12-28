@@ -1797,33 +1797,58 @@ impl SafetyPlaneEngine {
                 // Immediately invalidate host-local shared-memory lease before active-stop ramp
                 // so co-located processes fail closed without waiting for the next block.
                 self.invalidate_local_lease(&format!("local_estop:{reason}"));
-                let _ = self
+                let quick_stop_hw_err = self
                     .hardware_driver
-                    .command_stop(HardwareStopCommand::QuickStop, &reason);
-                let active_stop_result = match (
-                    self.hardware_driver.fsoe_bridge(),
-                    self.hardware_driver.safety_layer(),
-                ) {
-                    (Some(bridge), Some(safety_layer)) => self.active_stop.monitor_active_stop(
-                        inner.safety_state,
-                        bridge.as_ref(),
-                        safety_layer,
-                        &*self.clock,
-                    ),
-                    _ => Err(ActiveStopError::SafetyLayerUnavailable),
+                    .command_stop(HardwareStopCommand::QuickStop, &reason)
+                    .err();
+                let active_stop_result = if let Some(hw_err) = quick_stop_hw_err {
+                    Err(ActiveStopError::CommandAckFailed {
+                        command: arkhe_safety_core::FsoeCommand::QuickStop,
+                        reason: hw_err,
+                    })
+                } else {
+                    match (
+                        self.hardware_driver.fsoe_bridge(),
+                        self.hardware_driver.safety_layer(),
+                    ) {
+                        (Some(bridge), Some(safety_layer)) => self.active_stop.monitor_active_stop(
+                            inner.safety_state,
+                            bridge.as_ref(),
+                            safety_layer,
+                            &*self.clock,
+                        ),
+                        _ => Err(ActiveStopError::SafetyLayerUnavailable),
+                    }
                 };
 
                 let (ok, audit_code, response_telemetry, err_msg) = match active_stop_result {
                     Ok((final_state, telemetry)) => {
-                        inner.safety_state = final_state;
                         if final_state == EStopState::DeEnergized {
-                            inner.watchdog_stage = WatchdogStage::DeEnergized;
-                            let _ = self
+                            match self
                                 .hardware_driver
-                                .command_stop(HardwareStopCommand::SafeTorqueOff, &reason);
+                                .command_stop(HardwareStopCommand::SafeTorqueOff, &reason)
+                            {
+                                Ok(()) => {
+                                    inner.safety_state = final_state;
+                                    inner.watchdog_stage = WatchdogStage::DeEnergized;
+                                    inner.last_active_stop = Some(telemetry.clone());
+                                    (true, "OK".to_string(), Some(telemetry), None)
+                                }
+                                Err(hw_err) => {
+                                    inner.safety_state = EStopState::StablePosture;
+                                    let err = ActiveStopError::CommandAckFailed {
+                                        command: arkhe_safety_core::FsoeCommand::SafeTorqueOff,
+                                        reason: hw_err,
+                                    };
+                                    let code = err.audit_code().to_string();
+                                    (false, code, Some(telemetry), Some(err.to_string()))
+                                }
+                            }
+                        } else {
+                            inner.safety_state = final_state;
+                            inner.last_active_stop = Some(telemetry.clone());
+                            (true, "OK".to_string(), Some(telemetry), None)
                         }
-                        inner.last_active_stop = Some(telemetry.clone());
-                        (true, "OK".to_string(), Some(telemetry), None)
                     }
                     Err(err) => {
                         inner.safety_state = match decide_estop_transition(

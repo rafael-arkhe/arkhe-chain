@@ -1623,9 +1623,7 @@ impl SafetyLayer {
         now_us: u64,
     ) -> Result<SafetyAdmitReceipt, SafetyVerifyError> {
         // Step 0: Authenticate FSoE frame from certified Safety PLC.
-        if !frame.verify_mac(&self.plc_auth_key) {
-            return Err(SafetyVerifyError::UnauthenticatedFsoeFrame);
-        }
+        self.verify_frame_mac(frame)?;
 
         // Step 1: Validate physical hardware E-stop and SBC holding brake state.
         if frame.estop_state == HardwareEStopState::Tripped {
@@ -1637,42 +1635,11 @@ impl SafetyLayer {
             });
         }
 
-        // Steps 2..5: Dual-channel ADR-001 validation, cross-check, divergence, and limits.
-        self.verify_frame_joints(frame)?;
+        // Steps 2..5: Dual-channel integrity, cross-check, divergence, and joint limits.
+        self.verify_dual_channel_integrity(frame, true)?;
 
         // Step 6: Reject stale or future-skewed samples exceeding MAX_SAMPLE_AGE_US (TOCTOU).
-        if frame.plc_timestamp_us > now_us {
-            return Err(SafetyVerifyError::StaleSampleToctou {
-                joint_index: 0xFF,
-                age_us: u64::MAX,
-                max_age_us: self.max_sample_age_us,
-            });
-        }
-        let frame_age_us = now_us - frame.plc_timestamp_us;
-        if frame_age_us > self.max_sample_age_us {
-            return Err(SafetyVerifyError::StaleSampleToctou {
-                joint_index: 0xFF,
-                age_us: frame_age_us,
-                max_age_us: self.max_sample_age_us,
-            });
-        }
-        for (idx, joint) in frame.joints.iter().enumerate() {
-            if joint.sample_timestamp_us > now_us {
-                return Err(SafetyVerifyError::StaleSampleToctou {
-                    joint_index: idx as u8,
-                    age_us: u64::MAX,
-                    max_age_us: self.max_sample_age_us,
-                });
-            }
-            let age_us = now_us - joint.sample_timestamp_us;
-            if age_us > self.max_sample_age_us {
-                return Err(SafetyVerifyError::StaleSampleToctou {
-                    joint_index: idx as u8,
-                    age_us,
-                    max_age_us: self.max_sample_age_us,
-                });
-            }
-        }
+        self.verify_toctou_window(frame, now_us)?;
 
         // Step 7: Compute deterministic receipt_hash over physical readings before releasing ADMIT.
         let receipt_hash = frame.compute_physical_receipt_hash();
@@ -1686,33 +1653,41 @@ impl SafetyLayer {
         })
     }
 
-    /// Validação estrita fail-closed de um frame FSoE durante parada ativa (`ActiveStop`).
-    ///
-    /// Diferente de [`Self::verify`] (admissão nominal de atuação), durante a parada ativa o
-    /// E-stop físico pode estar acionado (`Tripped`) e o freio SBC pode estar engajado (`Engaged`)
-    /// ou ainda em transição (`Released`), mas `SbcBrakeState::Fault` continua bloqueado.
-    ///
-    /// Sequência obrigatória fail-closed:
-    /// 0. Autenticar o MAC do frame FSoE com `plc_auth_key`.
-    /// 1. Rejeitar `SbcBrakeState::Fault`.
-    /// 2. Validar canal primário, canal secundário independente (ADR-001), cruzamento de sinais,
-    ///    tolerância de divergência, finitude e `SafetyLimits` imutáveis em todas as 33 juntas.
+    /// Verifica um quadro FSoE durante monitoramento de parada ativa (`ActiveStop`, CG-5/CG-6)
+    /// em modo estritamente fail-closed:
+    /// - autentica o MAC do quadro contra `plc_auth_key`;
+    /// - rejeita falha explícita do freio (`SbcBrakeState::Fault`), sem rejeitar
+    ///   `SbcBrakeState::Engaged` nem `HardwareEStopState::Tripped` (esperados em `ActiveStop`);
+    /// - valida integridade, independência e finitude dual-channel ADR-001 (torque, posição e velocidade);
+    /// - valida a janela TOCTOU (`max_sample_age_us`) para o quadro e todas as 33 juntas.
     pub fn verify_active_stop_frame(
         &self,
         frame: &FsoeSafetyFrame,
+        now_us: u64,
     ) -> Result<(), SafetyVerifyError> {
+        self.verify_frame_mac(frame)?;
+        if frame.sbc_brake == SbcBrakeState::Fault {
+            return Err(SafetyVerifyError::SbcBrakeNotReleased {
+                state: frame.sbc_brake,
+            });
+        }
+        self.verify_dual_channel_integrity(frame, false)?;
+        self.verify_toctou_window(frame, now_us)?;
+        Ok(())
+    }
+
+    fn verify_frame_mac(&self, frame: &FsoeSafetyFrame) -> Result<(), SafetyVerifyError> {
         if !frame.verify_mac(&self.plc_auth_key) {
             return Err(SafetyVerifyError::UnauthenticatedFsoeFrame);
         }
-        if frame.sbc_brake == SbcBrakeState::Fault {
-            return Err(SafetyVerifyError::SbcBrakeNotReleased {
-                state: SbcBrakeState::Fault,
-            });
-        }
-        self.verify_frame_joints(frame)
+        Ok(())
     }
 
-    fn verify_frame_joints(&self, frame: &FsoeSafetyFrame) -> Result<(), SafetyVerifyError> {
+    fn verify_dual_channel_integrity(
+        &self,
+        frame: &FsoeSafetyFrame,
+        enforce_joint_limits: bool,
+    ) -> Result<(), SafetyVerifyError> {
         // Step 2: Validate primary torque channel for all 33 joints (ADR-001).
         for (idx, joint) in frame.joints.iter().enumerate() {
             let expected_primary = joint.topology.expected_primary_channel();
@@ -1776,7 +1751,7 @@ impl SafetyLayer {
             }
         }
 
-        // Step 5: Check divergence tolerance and immutable per-joint SafetyLimits.
+        // Step 5: Check divergence tolerance, kinematic finitude, and optional per-joint SafetyLimits.
         if !self.max_divergence_nm.is_finite() || self.max_divergence_nm < 0.0 {
             return Err(SafetyVerifyError::DivergenceToleranceExceeded {
                 joint_index: 0,
@@ -1793,17 +1768,62 @@ impl SafetyLayer {
                     max_divergence_nm: self.max_divergence_nm,
                 });
             }
-            let lim = self.joint_limits[idx];
-            if !joint.position_rad.is_finite()
-                || !joint.velocity_radps.is_finite()
-                || joint.primary.torque_nm.abs() > lim.max_torque_nm()
-                || joint.secondary.torque_nm.abs() > lim.max_torque_nm()
-                || joint.velocity_radps.abs() > lim.max_velocity_radps()
-                || joint.position_rad < lim.min_position_rad()
-                || joint.position_rad > lim.max_position_rad()
-            {
+            if !joint.position_rad.is_finite() || !joint.velocity_radps.is_finite() {
                 return Err(SafetyVerifyError::JointLimitExceeded {
                     joint_index: idx as u8,
+                });
+            }
+            if enforce_joint_limits {
+                let lim = self.joint_limits[idx];
+                if joint.primary.torque_nm.abs() > lim.max_torque_nm()
+                    || joint.secondary.torque_nm.abs() > lim.max_torque_nm()
+                    || joint.velocity_radps.abs() > lim.max_velocity_radps()
+                    || joint.position_rad < lim.min_position_rad()
+                    || joint.position_rad > lim.max_position_rad()
+                {
+                    return Err(SafetyVerifyError::JointLimitExceeded {
+                        joint_index: idx as u8,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_toctou_window(
+        &self,
+        frame: &FsoeSafetyFrame,
+        now_us: u64,
+    ) -> Result<(), SafetyVerifyError> {
+        if frame.plc_timestamp_us > now_us {
+            return Err(SafetyVerifyError::StaleSampleToctou {
+                joint_index: 0xFF,
+                age_us: u64::MAX,
+                max_age_us: self.max_sample_age_us,
+            });
+        }
+        let frame_age_us = now_us - frame.plc_timestamp_us;
+        if frame_age_us > self.max_sample_age_us {
+            return Err(SafetyVerifyError::StaleSampleToctou {
+                joint_index: 0xFF,
+                age_us: frame_age_us,
+                max_age_us: self.max_sample_age_us,
+            });
+        }
+        for (idx, joint) in frame.joints.iter().enumerate() {
+            if joint.sample_timestamp_us > now_us {
+                return Err(SafetyVerifyError::StaleSampleToctou {
+                    joint_index: idx as u8,
+                    age_us: u64::MAX,
+                    max_age_us: self.max_sample_age_us,
+                });
+            }
+            let age_us = now_us - joint.sample_timestamp_us;
+            if age_us > self.max_sample_age_us {
+                return Err(SafetyVerifyError::StaleSampleToctou {
+                    joint_index: idx as u8,
+                    age_us,
+                    max_age_us: self.max_sample_age_us,
                 });
             }
         }
@@ -2801,16 +2821,17 @@ mod tests {
     fn verify_active_stop_frame_enforces_mac_sbc_fault_and_dual_channel_integrity() {
         let plc_key = [0xABu8; 32];
         let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
+        let now_us = 10_000;
         let joints = core::array::from_fn(|idx| {
             if idx < UPPER_DOF_COUNT {
-                DualChannelJointSample::nominal_qdd(idx as u8, 12.0, 12.1, 0.0, 0.02, 10_000)
+                DualChannelJointSample::nominal_qdd(idx as u8, 12.0, 12.1, 0.0, 0.02, now_us)
             } else {
-                DualChannelJointSample::nominal_sea(idx as u8, 15.0, 15.1, 0.0, 0.02, 10_000)
+                DualChannelJointSample::nominal_sea(idx as u8, 15.0, 15.1, 0.0, 0.02, now_us)
             }
         });
         let mut frame = FsoeSafetyFrame {
             frame_seq: 1,
-            plc_timestamp_us: 10_000,
+            plc_timestamp_us: now_us,
             estop_state: HardwareEStopState::Tripped,
             sbc_brake: SbcBrakeState::Engaged,
             joints,
@@ -2819,13 +2840,13 @@ mod tests {
         frame.authenticate_in_place(&plc_key);
 
         // Frame autenticado com E-stop acionado e freio SBC engajado é aceito em parada ativa.
-        assert_eq!(layer.verify_active_stop_frame(&frame), Ok(()));
+        assert_eq!(layer.verify_active_stop_frame(&frame, now_us), Ok(()));
 
         // MAC adulterado deve falhar fechado.
         let mut forged = frame;
         forged.plc_mac[0] ^= 0xFF;
         assert_eq!(
-            layer.verify_active_stop_frame(&forged),
+            layer.verify_active_stop_frame(&forged, now_us),
             Err(SafetyVerifyError::UnauthenticatedFsoeFrame)
         );
 
@@ -2834,7 +2855,7 @@ mod tests {
         fault_sbc.sbc_brake = SbcBrakeState::Fault;
         fault_sbc.authenticate_in_place(&plc_key);
         assert_eq!(
-            layer.verify_active_stop_frame(&fault_sbc),
+            layer.verify_active_stop_frame(&fault_sbc, now_us),
             Err(SafetyVerifyError::SbcBrakeNotReleased {
                 state: SbcBrakeState::Fault,
             })
@@ -2845,8 +2866,66 @@ mod tests {
         nan_vel.joints[3].velocity_radps = f64::NAN;
         nan_vel.authenticate_in_place(&plc_key);
         assert_eq!(
-            layer.verify_active_stop_frame(&nan_vel),
+            layer.verify_active_stop_frame(&nan_vel, now_us),
             Err(SafetyVerifyError::JointLimitExceeded { joint_index: 3 })
+        );
+    }
+
+    #[test]
+    fn verify_active_stop_frame_accepts_engaged_and_tripped_but_fails_closed_on_faults() {
+        let plc_key = [0xA5u8; 32];
+        let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
+        let now_us = 50_000;
+
+        let mut frame = build_valid_fsoe_frame(now_us - 200);
+        frame.estop_state = HardwareEStopState::Tripped;
+        frame.sbc_brake = SbcBrakeState::Engaged;
+        frame.authenticate_in_place(&plc_key);
+        assert!(
+            layer.verify_active_stop_frame(&frame, now_us).is_ok(),
+            "quadro autenticado com E-Stop Tripped e SBC Engaged deve ser aceito em ActiveStop"
+        );
+
+        // MAC inválido falha fechado
+        let mut bad_mac = frame;
+        bad_mac.plc_mac[0] ^= 0xFF;
+        assert_eq!(
+            layer.verify_active_stop_frame(&bad_mac, now_us),
+            Err(SafetyVerifyError::UnauthenticatedFsoeFrame)
+        );
+
+        // Janela TOCTOU expirada falha fechado
+        assert!(matches!(
+            layer.verify_active_stop_frame(&frame, now_us + MAX_SAMPLE_AGE_US + 1),
+            Err(SafetyVerifyError::StaleSampleToctou { .. })
+        ));
+
+        // Torque NaN/Infinity falha fechado mesmo reautenticado
+        let mut nan_frame = frame;
+        nan_frame.joints[3].primary.torque_nm = f64::NAN;
+        nan_frame.authenticate_in_place(&plc_key);
+        assert_eq!(
+            layer.verify_active_stop_frame(&nan_frame, now_us),
+            Err(SafetyVerifyError::PrimaryChannelFault { joint_index: 3 })
+        );
+
+        let mut inf_frame = frame;
+        inf_frame.joints[4].secondary.torque_nm = f64::INFINITY;
+        inf_frame.authenticate_in_place(&plc_key);
+        assert_eq!(
+            layer.verify_active_stop_frame(&inf_frame, now_us),
+            Err(SafetyVerifyError::SecondaryChannelFault { joint_index: 4 })
+        );
+
+        // SbcBrakeState::Fault falha fechado
+        let mut fault_brake = frame;
+        fault_brake.sbc_brake = SbcBrakeState::Fault;
+        fault_brake.authenticate_in_place(&plc_key);
+        assert_eq!(
+            layer.verify_active_stop_frame(&fault_brake, now_us),
+            Err(SafetyVerifyError::SbcBrakeNotReleased {
+                state: SbcBrakeState::Fault
+            })
         );
     }
 }

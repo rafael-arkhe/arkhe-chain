@@ -79,13 +79,10 @@ def _is_non_empty_trimmed(value: object) -> bool:
 
 
 def _is_sha256_hex(value: object) -> bool:
+    """Valida digest SHA-256 (regra F0.1): exatamente 64 hex ASCII minúsculos, sem whitespace interno."""
     if not isinstance(value, str) or len(value) != 64:
         return False
-    try:
-        bytes.fromhex(value)
-    except ValueError:
-        return False
-    return True
+    return all(ch in "0123456789abcdef" for ch in value)
 
 
 def _is_27b_4bit_profile(model_profile: str) -> bool:

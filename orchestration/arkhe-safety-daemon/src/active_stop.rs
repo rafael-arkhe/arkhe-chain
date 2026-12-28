@@ -13,7 +13,14 @@ use arkhe_safety_core::{
     FsoeBridgeError, FsoeCommand, FsoePlcBridge, SafetyLayer, SafetyVerifyError, SbcBrakeState,
     DOF_COUNT, WATCHDOG_DE_ENERGIZED_MS,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn deserialize_fail_closed_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::INFINITY))
+}
 
 /// Erro tipado fail-closed retornado por [`ActiveStopController::monitor_active_stop`].
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -101,7 +108,9 @@ pub struct ActiveStopTelemetry {
     pub transition_latency_us: u64,
     pub transition_latency_ms: f64,
     pub within_500ms_budget: bool,
+    #[serde(deserialize_with = "deserialize_fail_closed_f64")]
     pub peak_stabilizing_torque_nm: f64,
+    #[serde(deserialize_with = "deserialize_fail_closed_f64")]
     pub final_max_velocity_rad_s: f64,
     pub control_steps: u64,
     pub state_sequence: Vec<EStopState>,
@@ -113,6 +122,14 @@ pub struct ActiveStopTelemetry {
     pub fsoe_frames_processed: u64,
     #[serde(default)]
     pub watchdog_2s_triggered: bool,
+    #[serde(default)]
+    pub fsoe_frames_rejected: u64,
+    #[serde(default)]
+    pub last_frame_rejection: Option<String>,
+    #[serde(default)]
+    pub quick_stop_command_error: Option<String>,
+    #[serde(default)]
+    pub sto_command_error: Option<String>,
 }
 
 pub struct ActiveStopController {
@@ -165,7 +182,8 @@ impl ActiveStopController {
                     other => ActiveStopError::FsoePollFailed { error: other },
                 })?;
 
-                Self::verify_active_stop_frame_strict(&frame, safety_layer, fsoe_bridge)?;
+                let now_us = clock.now_ns() / 1_000;
+                Self::verify_active_stop_frame_strict(&frame, now_us, safety_layer, fsoe_bridge)?;
 
                 fsoe_frames_processed = fsoe_frames_processed.saturating_add(1);
                 let mut frame_max_v: f64 = 0.0;
@@ -265,6 +283,10 @@ impl ActiveStopController {
             monitored_joints: DOF_COUNT,
             fsoe_frames_processed,
             watchdog_2s_triggered,
+            fsoe_frames_rejected: 0,
+            last_frame_rejection: None,
+            quick_stop_command_error: None,
+            sto_command_error: None,
         };
         Ok((state, telemetry))
     }
@@ -293,10 +315,11 @@ impl ActiveStopController {
 
     fn verify_active_stop_frame_strict(
         frame: &arkhe_safety_core::FsoeSafetyFrame,
+        now_us: u64,
         safety_layer: &SafetyLayer,
         fsoe_bridge: &dyn FsoePlcBridge,
     ) -> Result<(), ActiveStopError> {
-        if let Err(err) = safety_layer.verify_active_stop_frame(frame) {
+        if let Err(err) = safety_layer.verify_active_stop_frame(frame, now_us) {
             return match err {
                 SafetyVerifyError::UnauthenticatedFsoeFrame => {
                     Err(ActiveStopError::UnauthenticatedFrame)

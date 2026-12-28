@@ -112,6 +112,7 @@ from arkhe_runtime.pretraining_pipeline import (
     SCALE_TIER_BLUEPRINTS,
     PretrainingModelRegistry,
     PretrainingStageArtifact,
+    _normalize_digest_hex,
     run_pretraining_ladder_10m_to_1b,
 )
 
@@ -6906,3 +6907,25 @@ def test_arch_g1_rejects_empty_hybrid_explicit_state_and_passport_disguise() -> 
     )
     parsed_hybrid = parse_model_passport_dict(valid_hybrid_dict)
     assert validate_model_passport(parsed_hybrid) == parsed_hybrid
+
+
+def test_f01_normalize_digest_hex_rejects_internal_whitespace_bypass() -> None:
+    """Regra F0.1: _normalize_digest_hex deve rejeitar espaços/tabs/newlines internos (bypass bytes.fromhex)."""
+    malformed_digests: tuple[object, ...] = (
+        "aa" + (" " * 60) + "bb",
+        "0xaa" + (" " * 60) + "bb",
+        "aa" + ("\t" * 60) + "bb",
+        "aa" + ("\n" * 60) + "bb",
+        "aa" + ("\r" * 60) + "bb",
+        "0x" + ("0" * 64),
+        "0" * 64,
+        123,
+        None,
+    )
+    for bad_digest in malformed_digests:
+        assert _normalize_digest_hex(bad_digest) is None
+
+    # Controle positivo: 64 caracteres hexadecimais válidos (com ou sem prefixo 0x)
+    valid_hex = "a1" * 32
+    assert _normalize_digest_hex(valid_hex) == valid_hex
+    assert _normalize_digest_hex(f"0x{valid_hex}") == valid_hex

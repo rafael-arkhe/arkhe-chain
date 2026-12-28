@@ -95,7 +95,6 @@ _ARKHE_CHAIN_PROBED_PATHS: tuple[str, ...] = (
     "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
     "cognition/arkhe-runtime/arkhe_runtime/portable_artifact_validator.py",
     "scripts/verify_federation_contract.py",
-    "cognition/arkhe-runtime/arkhe_runtime/social.py",
     "cognition/arkhe-runtime/arkhe_runtime/political_economy_observatory.py",
     "governance/arkhe-governance/src/plural_deliberation.rs",
     "governance/arkhe-governance/tests/plural_deliberation_coalition.rs",
@@ -159,6 +158,30 @@ _NEW_PROBE_MUTATION_CASES: tuple[tuple[str, str, str, str], ...] = (
         "safe-core-monorepo/crates/arkhe-web3-security/contracts/src/FederatedIdentityVerifier.sol",
         "verifyAndRecordEasAttestation",
     ),
+    (
+        "P-04",
+        "arkhe-chain",
+        "governance/arkhe-governance/src/plural_deliberation.rs",
+        "SignedPluralDeliberationAttestation",
+    ),
+    (
+        "P-04",
+        "arkhe",
+        "arkhe-monorepo/packages/arkhe-reputation/src/governance.rs",
+        "compute_bridging_metrics",
+    ),
+    (
+        "P-04",
+        "arkhe",
+        "arkhe-monorepo/packages/arkhe-reputation/src/bridging.rs",
+        "evaluate_bridging",
+    ),
+    (
+        "P-04",
+        "arkhe",
+        "arkhe-allo/src/DataCoalitionRoyaltyTreasury.sol",
+        "IPluralDeliberationVerifier",
+    ),
 )
 
 
@@ -192,6 +215,26 @@ def _create_isolated_4repo_workspace(base_dir: Path) -> tuple[Path, Path, Path, 
             "contract DataCoalitionTreasuryTest {\n"
             "    function testCanonicalDigestMatchesRustGoldenVector() public {}\n"
             "}\n"
+        ),
+        "arkhe-allo/src/DataCoalitionRoyaltyTreasury.sol": (
+            'import {IPluralDeliberationVerifier} from "./DataCoalitionTreasury.sol";\n'
+            "contract DataCoalitionRoyaltyTreasury {\n"
+            "    IPluralDeliberationVerifier public immutable verifier;\n"
+            "    function anchorBridgingApproval() external {}\n"
+            "}\n"
+        ),
+        "arkhe-monorepo/packages/arkhe-reputation/src/governance.rs": (
+            "pub struct PluralDeliberationAttestation;\n"
+            "pub fn compute_bridging_metrics() {}\n"
+            "pub fn compute_dissent_log_hash() {}\n"
+        ),
+        "arkhe-monorepo/packages/arkhe-reputation/src/bridging.rs": (
+            "pub trait BridgingEvaluator { fn evaluate_bridging(&self); }\n"
+            "pub struct BridgingPolicy;\n"
+            "pub struct DeliberationOutcome;\n"
+        ),
+        "arkhe-monorepo/packages/arkhe-reputation/tests/bridging_integration.rs": (
+            "fn polarizing_majority_fails_bridging_while_cross_group_statement_passes_and_preserves_dissent() {}\n"
         ),
         "arkhe-monorepo/packages/identity/src/sovereignty.rs": (
             "pub struct SocialRecoveryPolicy;\n"
@@ -475,10 +518,10 @@ def test_isolated_4repo_workspace_reaches_48_of_48_and_fails_closed_without_arkh
 
     items_by_id = {item.item_id: item for domain in full_report.domains for item in domain.items}
     assert items_by_id["O-06"].status == ItemEvidenceStatus.VERIFIED
-    for wired_id in ("E-01", "F-03", "O-05", "P-01", "P-02", "P-03", "P-06"):
+    for wired_id in ("E-01", "F-03", "O-05", "P-01", "P-02", "P-03", "P-04", "P-06"):
         assert items_by_id[wired_id].status == ItemEvidenceStatus.VERIFIED
 
-    # Sem checkout irmão de rafael-arkhe/arkhe, P-01..P-03 e P-06 não podem ser mascarados como VERIFIED
+    # Sem checkout irmão de rafael-arkhe/arkhe, P-01..P-04 e P-06 não podem ser mascarados como VERIFIED
     no_arkhe_dir = tmp_path / "standalone_only"
     standalone_chain = no_arkhe_dir / "arkhe-chain"
     shutil.copytree(chain_root, standalone_chain)
@@ -490,7 +533,7 @@ def test_isolated_4repo_workspace_reaches_48_of_48_and_fails_closed_without_arkh
     standalone_items = {
         item.item_id: item for domain in partial_report.domains for item in domain.items
     }
-    for cross_repo_p in ("P-01", "P-02", "P-03", "P-06"):
+    for cross_repo_p in ("P-01", "P-02", "P-03", "P-04", "P-06"):
         assert standalone_items[cross_repo_p].status == ItemEvidenceStatus.MISSING
     assert partial_report.verified_items < 48
     assert standalone_items["O-06"].status == ItemEvidenceStatus.BLOCKED_FAIL_CLOSED

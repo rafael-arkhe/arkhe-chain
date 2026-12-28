@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -579,6 +581,234 @@ class ReleaseGatesTests(unittest.TestCase):
                 msg=dup_errors,
             )
 
+    def test_verify_release_workflow_enforces_pre_push_trivy_image_gate(self) -> None:
+        workflow_path = ROOT / rg.ARKHE_VERIFY_RELEASE_WORKFLOW_REL
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+        expected_trivy_uses = "aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25"
+
+        try:
+            import yaml  # type: ignore[import-untyped]
+        except ModuleNotFoundError:
+            yaml = None
+
+        if yaml is not None:
+            parsed = yaml.safe_load(workflow_text)
+            docker_job = parsed.get("jobs", {}).get("docker-image", {})
+            steps = docker_job.get("steps", [])
+        else:
+            # Fallback stdlib determinístico para runners `python -m unittest` sem PyYAML.
+            job_match = re.search(
+                r"^  docker-image:\n(?P<body>(?:^(?:    .*|\s*)\n)*)",
+                workflow_text,
+                flags=re.MULTILINE,
+            )
+            self.assertIsNotNone(
+                job_match, msg="Job docker-image ausente em arkhe-verify-release.yml"
+            )
+            assert job_match is not None
+            body = job_match.group("body")
+            steps_match = re.search(
+                r"^    steps:\n(?P<steps>(?:^(?:      .*|\s*)\n)*)",
+                body,
+                flags=re.MULTILINE,
+            )
+            self.assertIsNotNone(steps_match, msg="Bloco steps ausente em jobs.docker-image")
+            assert steps_match is not None
+            steps = []
+            current: dict[str, object] | None = None
+            in_with = False
+            for raw_line in steps_match.group("steps").splitlines():
+                if raw_line.startswith("      - "):
+                    if current is not None:
+                        steps.append(current)
+                    current = {}
+                    in_with = False
+                    entry = raw_line[len("      - ") :].strip()
+                    if ":" in entry:
+                        k, v = entry.split(":", 1)
+                        current[k.strip()] = v.strip().split(" #", 1)[0].strip().strip("'\"")
+                elif (
+                    current is not None
+                    and raw_line.startswith("        ")
+                    and not raw_line.startswith("          ")
+                ):
+                    entry = raw_line.strip()
+                    if entry == "with:":
+                        in_with = True
+                        current["with"] = {}
+                    elif ":" in entry and not entry.startswith("#"):
+                        in_with = False
+                        k, v = entry.split(":", 1)
+                        current[k.strip()] = v.strip().split(" #", 1)[0].strip().strip("'\"")
+                elif current is not None and in_with and raw_line.startswith("          "):
+                    entry = raw_line.strip()
+                    if ":" in entry and not entry.startswith("#"):
+                        k, v = entry.split(":", 1)
+                        val_raw = v.strip().split(" #", 1)[0].strip().strip("'\"")
+                        val: object = (
+                            True if val_raw == "true" else False if val_raw == "false" else val_raw
+                        )
+                        with_map = current.setdefault("with", {})
+                        assert isinstance(with_map, dict)
+                        with_map[k.strip()] = val
+            if current is not None:
+                steps.append(current)
+
+        build_idx = next(
+            (
+                i
+                for i, s in enumerate(steps)
+                if isinstance(s, dict)
+                and (
+                    "arkhe-provenance-mcp:local" in str(s.get("name", ""))
+                    or "docker build -f packaging/core/deploy/Dockerfile" in str(s.get("run", ""))
+                )
+            ),
+            None,
+        )
+        trivy_idx = next(
+            (
+                i
+                for i, s in enumerate(steps)
+                if isinstance(s, dict) and str(s.get("uses", "")).strip() == expected_trivy_uses
+            ),
+            None,
+        )
+        login_idx = next(
+            (
+                i
+                for i, s in enumerate(steps)
+                if isinstance(s, dict) and str(s.get("uses", "")).startswith("docker/login-action@")
+            ),
+            None,
+        )
+        publish_idx = next(
+            (i for i, s in enumerate(steps) if isinstance(s, dict) and s.get("id") == "publish"),
+            None,
+        )
+
+        self.assertIsNotNone(build_idx, msg="Step de build local da imagem ausente em docker-image")
+        self.assertIsNotNone(
+            trivy_idx,
+            msg=(
+                "arkhe-verify-release.yml deve executar step pré-push com "
+                f"`{expected_trivy_uses}` no job docker-image."
+            ),
+        )
+        self.assertIsNotNone(login_idx, msg="Step docker/login-action ausente em docker-image")
+        self.assertIsNotNone(publish_idx, msg="Step id: publish ausente em docker-image")
+        assert build_idx is not None and trivy_idx is not None
+        assert login_idx is not None and publish_idx is not None
+
+        self.assertGreater(
+            trivy_idx,
+            build_idx,
+            msg="Varredura Trivy deve executar após o build local de arkhe-provenance-mcp:local.",
+        )
+        self.assertLess(
+            trivy_idx,
+            login_idx,
+            msg="Varredura Trivy deve executar antes do login no GHCR.",
+        )
+        self.assertLess(
+            trivy_idx,
+            publish_idx,
+            msg="Varredura Trivy deve bloquear antes do push no GHCR e da assinatura Cosign.",
+        )
+
+        trivy_step = steps[trivy_idx]
+        self.assertIsInstance(trivy_step, dict)
+        trivy_with = trivy_step.get("with", {})
+        self.assertIsInstance(trivy_with, dict)
+        self.assertEqual(trivy_with.get("scan-type"), "image")
+        self.assertEqual(trivy_with.get("image-ref"), "arkhe-provenance-mcp:local")
+        scanners = {
+            token.strip()
+            for token in str(trivy_with.get("scanners", "")).split(",")
+            if token.strip()
+        }
+        self.assertTrue(
+            {"vuln", "secret"}.issubset(scanners),
+            msg=f"Trivy scanners deve incluir vuln e secret, obtido: {trivy_with.get('scanners')!r}",
+        )
+        severities = {
+            token.strip()
+            for token in str(trivy_with.get("severity", "")).split(",")
+            if token.strip()
+        }
+        self.assertTrue(
+            {"HIGH", "CRITICAL"}.issubset(severities),
+            msg=f"Trivy severity deve incluir HIGH e CRITICAL, obtido: {trivy_with.get('severity')!r}",
+        )
+        self.assertIs(
+            trivy_with.get("ignore-unfixed"),
+            True,
+            msg=f"Trivy deve definir ignore-unfixed: true, obtido: {trivy_with.get('ignore-unfixed')!r}",
+        )
+        self.assertEqual(
+            str(trivy_with.get("exit-code")),
+            "1",
+            msg=f"Trivy deve falhar fechado com exit-code: '1', obtido: {trivy_with.get('exit-code')!r}",
+        )
+
+    def test_provenance_mcp_dockerfile_uses_distroless_nonroot(self) -> None:
+        dockerfile_path = ROOT / "packaging/core/deploy/Dockerfile"
+        content = dockerfile_path.read_text(encoding="utf-8")
+        lines = [
+            line.strip()
+            for line in content.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        from_lines = [line for line in lines if line.upper().startswith("FROM ")]
+        self.assertGreaterEqual(
+            len(from_lines),
+            2,
+            msg=f"packaging/core/deploy/Dockerfile deve ser multi-estágio (builder + distroless): {from_lines}",
+        )
+        self.assertRegex(
+            from_lines[0],
+            r"^FROM\s+(?:docker\.io/library/)?rust:\S+\s+AS\s+build$",
+            msg=f"Estágio builder inesperado em packaging/core/deploy/Dockerfile: {from_lines[0]!r}",
+        )
+        self.assertEqual(
+            from_lines[-1],
+            "FROM gcr.io/distroless/cc-debian12:nonroot",
+            msg=(
+                "Estágio final de packaging/core/deploy/Dockerfile deve usar "
+                f"`FROM gcr.io/distroless/cc-debian12:nonroot`, obtido: {from_lines[-1]!r}"
+            ),
+        )
+        self.assertNotIn(
+            "debian:bookworm-slim",
+            content,
+            msg="packaging/core/deploy/Dockerfile não pode mais usar debian:bookworm-slim no runtime.",
+        )
+        self.assertIn(
+            "COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt",
+            content,
+            msg="Estágio distroless deve copiar os certificados CA do builder.",
+        )
+        self.assertIn(
+            "USER nonroot:nonroot",
+            lines,
+            msg="Estágio distroless deve declarar explicitamente `USER nonroot:nonroot`.",
+        )
+        self.assertNotIn(
+            "USER root",
+            lines,
+            msg="packaging/core/deploy/Dockerfile não pode executar como root.",
+        )
+        self.assertNotIn(
+            "CMD-SHELL",
+            content,
+            msg="Imagem distroless sem shell não pode declarar HEALTHCHECK baseado em CMD-SHELL.",
+        )
+        self.assertIn(
+            'ENTRYPOINT ["/usr/local/bin/arkhe-provenance-mcp"]',
+            lines,
+            msg="ENTRYPOINT deve usar forma exec com caminho absoluto `/usr/local/bin/arkhe-provenance-mcp`.",
+        )
+
     def test_cognitive_m1_m4_bundles_require_valid_acal_attestation_to_close_gates(self) -> None:
         import base64
 
@@ -1114,6 +1344,137 @@ class ReleaseGatesTests(unittest.TestCase):
                     "excluindo test_*release_*.py."
                 ),
             )
+
+    def test_verify_release_workflow_enforces_pre_push_trivy_image_gate(self) -> None:
+        workflow_path = ROOT / rg.ARKHE_VERIFY_RELEASE_WORKFLOW_REL
+        workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(workflow, dict)
+
+        jobs = workflow.get("jobs", {})
+        self.assertIn("docker-image", jobs)
+        steps = jobs["docker-image"].get("steps", [])
+        self.assertIsInstance(steps, list)
+
+        build_idx = next(
+            (
+                idx
+                for idx, step in enumerate(steps)
+                if "docker build" in str(step.get("run", ""))
+                and "arkhe-provenance-mcp:local" in str(step.get("run", ""))
+            ),
+            None,
+        )
+        smoke_idx = next(
+            (
+                idx
+                for idx, step in enumerate(steps)
+                if "docker compose -p arkhe-verify-ci up" in str(step.get("run", ""))
+            ),
+            None,
+        )
+        trivy_idx = next(
+            (
+                idx
+                for idx, step in enumerate(steps)
+                if str(step.get("uses", "")).startswith("aquasecurity/trivy-action@")
+            ),
+            None,
+        )
+        login_idx = next(
+            (
+                idx
+                for idx, step in enumerate(steps)
+                if str(step.get("uses", "")).startswith("docker/login-action@")
+            ),
+            None,
+        )
+        push_idx = next(
+            (
+                idx
+                for idx, step in enumerate(steps)
+                if step.get("id") == "publish" or "docker push" in str(step.get("run", ""))
+            ),
+            None,
+        )
+
+        self.assertIsNotNone(
+            build_idx, msg="docker-image deve construir arkhe-provenance-mcp:local"
+        )
+        self.assertIsNotNone(smoke_idx, msg="docker-image deve executar smoke test compose local")
+        self.assertIsNotNone(
+            trivy_idx,
+            msg=(
+                "docker-image em arkhe-verify-release.yml deve conter step "
+                "aquasecurity/trivy-action@<sha> antes do push GHCR/Cosign"
+            ),
+        )
+        self.assertIsNotNone(login_idx, msg="docker-image deve conter login no GHCR")
+        self.assertIsNotNone(push_idx, msg="docker-image deve conter step de push no GHCR")
+
+        self.assertLess(build_idx, smoke_idx)
+        self.assertLess(
+            smoke_idx,
+            trivy_idx,
+            msg="varredura Trivy deve executar após o build e smoke test local da imagem",
+        )
+        self.assertLess(
+            trivy_idx,
+            login_idx,
+            msg="varredura Trivy fail-closed deve preceder o login no GHCR",
+        )
+        self.assertLess(
+            login_idx,
+            push_idx,
+            msg="login no GHCR deve preceder o push da imagem",
+        )
+
+        trivy_step = steps[trivy_idx]
+        trivy_uses = str(trivy_step.get("uses", ""))
+        self.assertRegex(
+            trivy_uses,
+            r"^aquasecurity/trivy-action@[0-9a-f]{40}$",
+            msg=f"aquasecurity/trivy-action deve estar fixado por commit SHA de 40 hex, obtido {trivy_uses!r}",
+        )
+        self.assertNotEqual(
+            trivy_step.get("continue-on-error"),
+            True,
+            msg="step Trivy pré-push deve ser fail-closed (sem continue-on-error: true)",
+        )
+
+        trivy_with = trivy_step.get("with", {})
+        self.assertIsInstance(trivy_with, dict)
+        self.assertEqual(trivy_with.get("scan-type"), "image")
+        self.assertEqual(trivy_with.get("image-ref"), "arkhe-provenance-mcp:local")
+
+        scanners = {
+            item.strip() for item in str(trivy_with.get("scanners", "")).split(",") if item.strip()
+        }
+        self.assertTrue(
+            {"vuln", "secret"}.issubset(scanners),
+            msg=f"scanners do Trivy deve incluir vuln e secret, obtido {trivy_with.get('scanners')!r}",
+        )
+
+        severities = {
+            item.strip().upper()
+            for item in str(trivy_with.get("severity", "")).split(",")
+            if item.strip()
+        }
+        self.assertTrue(
+            {"HIGH", "CRITICAL"}.issubset(severities),
+            msg=f"severity do Trivy deve incluir HIGH e CRITICAL, obtido {trivy_with.get('severity')!r}",
+        )
+        self.assertIs(trivy_with.get("ignore-unfixed"), True)
+        self.assertEqual(str(trivy_with.get("exit-code", "")), "1")
+
+        sign_job = jobs.get("sign-and-attest-release", {})
+        sign_needs = sign_job.get("needs", [])
+        if isinstance(sign_needs, str):
+            sign_needs = [sign_needs]
+        self.assertIn(
+            "docker-image",
+            sign_needs,
+            msg="sign-and-attest-release deve depender de docker-image para bloquear assinatura Cosign sem Trivy",
+        )
 
 
 if __name__ == "__main__":

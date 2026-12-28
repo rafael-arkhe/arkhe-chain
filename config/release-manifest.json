@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "a799d95c04450faca7503011ca268d42ab19d1c210ff40b0b56143b1aea92c10"
+    "manifest_content_sha256": "6337dfdf8c39f8cd9183d63a67f26ad714c8e261db7c171a0cccfc8b74c1d008"
   },
   "interfaces": [
     {
@@ -198,8 +198,8 @@
           "id": "core-onprem-dockerfile",
           "path": "packaging/core/deploy/Dockerfile",
           "kind": "dockerfile",
-          "sha256": "cb56d60c668eafbdbf53b00d9ee40978a5468253639b912dbbc6336ab01ef8fb",
-          "size_bytes": 314
+          "sha256": "3538beb2ca88a4dba8693693fd60ec271046138dc8b3105ee5ca997e3a144c66",
+          "size_bytes": 552
         },
         {
           "id": "federation-compose",

@@ -16,7 +16,9 @@ use arkhe_safety_daemon::{
         send_ipc_command, serve_unix_socket, CapabilityCheckResult, CapabilitySpec,
         SafetyIpcCommand, SafetyPlaneConfig, SafetyPlaneEngine,
     },
-    watchdog::{MockMonotonicClock, SystemMonotonicClock, WatchdogLevel, WatchdogThresholds},
+    watchdog::{
+        MockMonotonicClock, MonotonicClock, SystemMonotonicClock, WatchdogLevel, WatchdogThresholds,
+    },
 };
 use ed25519_dalek::SigningKey;
 use std::{
@@ -301,11 +303,59 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
         arkhe_safety_core::SafetyLimits::default(),
         plc_key,
     );
+    struct LivePlcClockBridge<'a> {
+        inner: arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge,
+        plc_key: [u8; 32],
+        clock: &'a SystemMonotonicClock,
+    }
+    impl arkhe_safety_core::FsoePlcBridge for LivePlcClockBridge<'_> {
+        fn send_safety_command(
+            &self,
+            command: arkhe_safety_core::FsoeCommand,
+            reason_code: u16,
+        ) -> Result<arkhe_safety_core::FsoeAck, arkhe_safety_core::FsoeBridgeError> {
+            self.inner.send_safety_command(command, reason_code)
+        }
+        fn poll_fsoe_frame(
+            &self,
+        ) -> Result<arkhe_safety_core::FsoeSafetyFrame, arkhe_safety_core::FsoeBridgeError>
+        {
+            let mut frame = self.inner.poll_fsoe_frame()?;
+            let now_us = self.clock.now_ns() / 1_000;
+            frame.plc_timestamp_us = now_us;
+            for j in &mut frame.joints {
+                j.sample_timestamp_us = now_us;
+            }
+            frame.authenticate_in_place(&self.plc_key);
+            Ok(frame)
+        }
+        fn last_plc_ack(&self) -> Option<arkhe_safety_core::FsoeAck> {
+            self.inner.last_plc_ack()
+        }
+        fn is_sto_confirmed(&self) -> bool {
+            self.inner.is_sto_confirmed()
+        }
+        fn is_quick_stop_confirmed(&self) -> bool {
+            self.inner.is_quick_stop_confirmed()
+        }
+        fn hardware_estop_state(&self) -> arkhe_safety_core::HardwareEStopState {
+            self.inner.hardware_estop_state()
+        }
+        fn sbc_brake_state(&self) -> arkhe_safety_core::SbcBrakeState {
+            self.inner.sbc_brake_state()
+        }
+        fn request_operator_reset(
+            &self,
+        ) -> Result<arkhe_safety_core::FsoeAck, arkhe_safety_core::FsoeBridgeError> {
+            self.inner.request_operator_reset()
+        }
+    }
     let mut latencies_ms = Vec::with_capacity(1000);
     for run in 0..1000 {
         let peak_load = run % 2 == 1;
-        let bridge = arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge::new(plc_key, 10_000);
-        bridge.update_frame_with(true, |frame| {
+        let now_us = clock.now_ns() / 1_000;
+        let inner = arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge::new(plc_key, now_us);
+        inner.update_frame_with(true, |frame| {
             frame.sbc_brake = arkhe_safety_core::SbcBrakeState::Engaged;
             for j in &mut frame.joints {
                 j.velocity_radps = 0.02;
@@ -314,6 +364,11 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
                 j.secondary.torque_nm = tau + 0.1;
             }
         });
+        let bridge = LivePlcClockBridge {
+            inner,
+            plc_key,
+            clock: &clock,
+        };
         let (final_state, telemetry) = ctrl
             .monitor_active_stop(EStopState::Nominal, &bridge, &safety_layer, &clock)
             .expect("parada ativa nominal deve retornar Ok");
@@ -343,13 +398,13 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
 }
 
 /// CG-5 & CG-6 (fail-closed): `monitor_active_stop` NUNCA silencia falhas FSoE/STO,
-/// frames não autenticados, divergência/falha SBC ou telemetria não finita.
+/// frames não autenticados/expirados, divergência/falha SBC ou telemetria não finita.
 #[test]
 fn cg5_cg6_active_stop_fails_closed_with_typed_errors_on_plc_fault_or_divergence() {
     use arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge;
     use arkhe_safety_core::{
         FsoeAck, FsoeBridgeError, FsoeCommand, FsoePlcBridge, FsoeSafetyFrame, HardwareEStopState,
-        SafetyLayer, SafetyLimits, SbcBrakeState,
+        SafetyLayer, SafetyLimits, SafetyVerifyError, SbcBrakeState, MAX_SAMPLE_AGE_US,
     };
 
     struct StoRejectingBridge {
@@ -399,12 +454,13 @@ fn cg5_cg6_active_stop_fails_closed_with_typed_errors_on_plc_fault_or_divergence
     }
 
     let plc_key = [0x5Au8; 32];
-    let clock = MockMonotonicClock::new(10_000_000);
+    let now_us = 250_000u64;
+    let clock = MockMonotonicClock::new(now_us * 1_000);
     let ctrl = ActiveStopController::new(ActiveStopConfig::default());
     let safety_layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
 
-    // 1. Frame FSoE não autenticado (MAC adulterado / sem reautenticação) -> UnauthenticatedFrame.
-    let unauth_bridge = SimulatedFsoePlcBridge::new(plc_key, 10_000);
+    // 1a. Frame FSoE não autenticado (MAC adulterado / sem reautenticação) -> UnauthenticatedFrame.
+    let unauth_bridge = SimulatedFsoePlcBridge::new(plc_key, now_us);
     unauth_bridge.update_frame_with(false, |frame| {
         frame.sbc_brake = SbcBrakeState::Engaged;
         frame.plc_mac[0] ^= 0xAA;
@@ -414,8 +470,20 @@ fn cg5_cg6_active_stop_fails_closed_with_typed_errors_on_plc_fault_or_divergence
         Err(ActiveStopError::UnauthenticatedFrame)
     ));
 
+    // 1b. Frame FSoE com timestamp expirado (> MAX_SAMPLE_AGE_US) -> SafetyLayerRejected(StaleSampleToctou).
+    let stale_bridge = SimulatedFsoePlcBridge::new(plc_key, now_us - MAX_SAMPLE_AGE_US - 1);
+    stale_bridge.update_frame_with(true, |frame| {
+        frame.sbc_brake = SbcBrakeState::Engaged;
+    });
+    assert!(matches!(
+        ctrl.monitor_active_stop(EStopState::Nominal, &stale_bridge, &safety_layer, &clock),
+        Err(ActiveStopError::SafetyLayerRejected {
+            error: SafetyVerifyError::StaleSampleToctou { .. }
+        })
+    ));
+
     // 2. Divergência SBC: frame reporta Released enquanto a ponte reporta Engaged após QuickStop -> SbcMismatch.
-    let mismatch_bridge = SimulatedFsoePlcBridge::new(plc_key, 10_000);
+    let mismatch_bridge = SimulatedFsoePlcBridge::new(plc_key, now_us);
     mismatch_bridge.update_frame_with(true, |frame| {
         frame.sbc_brake = SbcBrakeState::Released;
         for j in &mut frame.joints {
@@ -431,7 +499,7 @@ fn cg5_cg6_active_stop_fails_closed_with_typed_errors_on_plc_fault_or_divergence
     ));
 
     // 2b. Falha física SBC no frame -> SbcMismatch.
-    let fault_sbc_bridge = SimulatedFsoePlcBridge::new(plc_key, 10_000);
+    let fault_sbc_bridge = SimulatedFsoePlcBridge::new(plc_key, now_us);
     fault_sbc_bridge.update_frame_with(true, |frame| {
         frame.sbc_brake = SbcBrakeState::Fault;
     });
@@ -449,7 +517,7 @@ fn cg5_cg6_active_stop_fails_closed_with_typed_errors_on_plc_fault_or_divergence
     ));
 
     // 3. Telemetria não finita (NaN em velocidade e Infinity em torque) -> NonFiniteTelemetry.
-    let nan_vel_bridge = SimulatedFsoePlcBridge::new(plc_key, 10_000);
+    let nan_vel_bridge = SimulatedFsoePlcBridge::new(plc_key, now_us);
     nan_vel_bridge.update_frame_with(true, |frame| {
         frame.sbc_brake = SbcBrakeState::Engaged;
         frame.joints[2].velocity_radps = f64::NAN;
@@ -459,7 +527,7 @@ fn cg5_cg6_active_stop_fails_closed_with_typed_errors_on_plc_fault_or_divergence
         Err(ActiveStopError::NonFiniteTelemetry { joint_index: 2 })
     ));
 
-    let inf_torque_bridge = SimulatedFsoePlcBridge::new(plc_key, 10_000);
+    let inf_torque_bridge = SimulatedFsoePlcBridge::new(plc_key, now_us);
     inf_torque_bridge.update_frame_with(true, |frame| {
         frame.sbc_brake = SbcBrakeState::Engaged;
         frame.joints[5].primary.torque_nm = f64::INFINITY;
@@ -475,7 +543,7 @@ fn cg5_cg6_active_stop_fails_closed_with_typed_errors_on_plc_fault_or_divergence
     ));
 
     // 4. Falha de confirmação ACK em QuickStop -> CommandAckFailed.
-    let reject_ack_bridge = SimulatedFsoePlcBridge::new(plc_key, 10_000);
+    let reject_ack_bridge = SimulatedFsoePlcBridge::new(plc_key, now_us);
     reject_ack_bridge.set_reject_acks(true);
     assert!(matches!(
         ctrl.monitor_active_stop(
@@ -491,7 +559,7 @@ fn cg5_cg6_active_stop_fails_closed_with_typed_errors_on_plc_fault_or_divergence
     ));
 
     // 4b. Falha de confirmação ACK em SafeTorqueOff após estabilização -> CommandAckFailed.
-    let inner_settled = SimulatedFsoePlcBridge::new(plc_key, 10_000);
+    let inner_settled = SimulatedFsoePlcBridge::new(plc_key, now_us);
     inner_settled.update_frame_with(true, |frame| {
         frame.sbc_brake = SbcBrakeState::Engaged;
         for j in &mut frame.joints {
@@ -525,15 +593,22 @@ fn cg5_cg6_ipc_trigger_estop_emits_explicit_audit_code_on_active_stop_error() {
     use arkhe_safety_core::{SafetyLayer, SafetyLimits, SbcBrakeState};
 
     let uid = current_uid();
-    let clock = Arc::new(MockMonotonicClock::new(10_000_000));
+    let now_us = 10_000u64;
+    let clock = Arc::new(MockMonotonicClock::new(now_us * 1_000));
     let (key, journal, _writer, dir) = spawn_test_audit_journal("cg5-ipc-err", 0x61);
 
-    // Usa chave distinta de 0x42 para provar que `ipc.rs` consome o SafetyLayer do driver.
+    // Assina o frame com a antiga chave hardcoded [0x42; 32] enquanto o driver usa [0xC3; 32]
+    // para provar que `ipc.rs` consome o SafetyLayer do driver e rejeita a chave antiga.
+    let forged_key = [0x42u8; 32];
     let custom_plc_key = [0xC3u8; 32];
-    let bridge = Arc::new(SimulatedFsoePlcBridge::new(custom_plc_key, 10_000));
-    bridge.update_frame_with(false, |frame| {
+    let bridge = Arc::new(SimulatedFsoePlcBridge::new(forged_key, now_us));
+    bridge.update_frame_with(true, |frame| {
         frame.sbc_brake = SbcBrakeState::Engaged;
-        frame.plc_mac[0] ^= 0xFF;
+        for j in &mut frame.joints {
+            j.velocity_radps = 0.01;
+            j.primary.torque_nm = 10.0;
+            j.secondary.torque_nm = 10.1;
+        }
     });
     let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), custom_plc_key);
     let driver = Arc::new(EtherCatHardwareEStopAdapter::with_fsoe_bridge(
