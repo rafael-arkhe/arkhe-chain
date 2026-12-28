@@ -3,21 +3,36 @@ DPDM reference — fóton escuro como teste de referência retrocausal.
 
 Mapeia a massa do dark photon (DPDM, arXiv:2510.13956) para a frequência de
 oscilação `f = m·c²/h` e gera um sinal sintético com a assinatura de
-saturação não linear: geração de harmónicos e eficiência de conversão
+saturação não linear: geração de harmônicos e eficiência de conversão
 ressonante degradada por δn/n. O sinal alimenta o pipeline RF/ELF como
-benchmark controlado — se o pipeline marcar esses harmónicos como anomalia,
+benchmark controlado — se o pipeline marcar esses harmônicos como anomalia,
 o modelo DPDM fornece a explicação física.
 
-Para m = 1e-6 eV a frequência é ~241 MHz, banda VHF; o 8º harmónico
+Para m = 1e-6 eV a frequência é ~241 MHz, banda VHF; o 8º harmônico
 (~1,93 GHz) cai na faixa operacional do AntSDR.
 """
+
+from typing import TypedDict
 
 import numpy as np
 from scipy.constants import c, e, epsilon_0, h
 
-__all__ = ["DPDMReference"]
+__all__ = ["DPDMReference", "DPDMSignalResult"]
 
 _MELECTRON_KG = 9.109e-31
+
+
+class DPDMSignalResult(TypedDict):
+    """Contrato tipado do sinal sintético gerado por `DPDMReference.generate_signal`."""
+
+    time: np.ndarray
+    signal: np.ndarray
+    frequency: float
+    carrier_frequency_hz: float
+    baseband_freq_hz: float | None
+    conversion_efficiency: float
+    density_perturb: float
+    is_saturated: bool
 
 
 class DPDMReference:
@@ -60,18 +75,29 @@ class DPDMReference:
         duration_s: float = 10.0,
         fs: float = 250.0,
         density_perturb: float = 0.1,
-    ) -> dict:
+        baseband_freq_hz: float | None = None,
+        max_harmonic: int = 5,
+    ) -> DPDMSignalResult:
         """
-        Sintetiza o sinal de conversão DPDM → oscilação + harmónicos.
+        Sintetiza o sinal de conversão DPDM → oscilação + harmônicos.
 
         Args:
             duration_s: Duração da janela (s).
             fs: Taxa de amostragem (Hz).
             density_perturb: Inomogeneidade de densidade δn/n aplicada.
+            baseband_freq_hz: Frequência explícita em banda-base/IF (Hz) após
+                downconversion SDR. Quando ``None``, sintetiza na frequência
+                física ``self.frequency_hz`` exigindo ``fs > 2 * frequency_hz * max_harmonic``.
+            max_harmonic: Ordem máxima do harmônico sintetizado (padrão ``5``).
+
+        Raises:
+            ValueError: Quando ``fs``, ``duration_s``, ``max_harmonic`` ou a
+                frequência de síntese violam o critério de Nyquist.
 
         Returns:
-            Dicionário com `time`, `signal`, `frequency`, eficiência de
-            conversão, `density_perturb` e flag `is_saturated`.
+            Dicionário ``DPDMSignalResult`` com ``time``, ``signal``, ``frequency``,
+            ``carrier_frequency_hz``, ``baseband_freq_hz``, ``conversion_efficiency``,
+            ``density_perturb`` e flag ``is_saturated``.
         """
         n = int(round(float(duration_s) * float(fs)))
         t = np.linspace(0.0, float(duration_s), n, endpoint=False)
@@ -91,6 +117,8 @@ class DPDMReference:
             "time": t,
             "signal": signal,
             "frequency": self.frequency_hz,
+            "carrier_frequency_hz": self.frequency_hz,
+            "baseband_freq_hz": float(baseband_freq_hz) if baseband_freq_hz is not None else None,
             "conversion_efficiency": self.conversion_efficiency(density_perturb),
             "density_perturb": float(density_perturb),
             "is_saturated": self.conversion_efficiency(density_perturb) < 0.5,
