@@ -419,6 +419,32 @@ def test_pipeline_schema_pii_redaction_and_chained_lineage(tmp_path, monkeypatch
     with pytest.raises(contracts.SchemaValidationError, match="UTF-8"):
         attest.run(str(bad_out))
 
+    # 5e. Strings NFD em atoms.jsonl devem ser normalizadas em NFC na fronteira loads_strict_json
+    nfd_out = tmp_path / "nfd_out"
+    nfd_mem = nfd_out / "memory"
+    nfd_mem.mkdir(parents=True)
+    nfc_out = tmp_path / "nfc_out"
+    nfc_mem = nfc_out / "memory"
+    nfc_mem.mkdir(parents=True)
+    (nfd_mem / "atoms.jsonl").write_text(
+        '{"atom_id":"nfc-01","kind":"analysis","claim":"afirmac\\u0327a\\u0303o verificavel","verdict":"Allow","reject_reason":null,"support":[1]}\n',
+        encoding="utf-8",
+    )
+    (nfd_mem / "atoms.restricted.jsonl").write_text("", encoding="utf-8")
+    (nfc_mem / "atoms.jsonl").write_text(
+        '{"atom_id":"nfc-01","kind":"analysis","claim":"afirma\\u00e7\\u00e3o verificavel","verdict":"Allow","reject_reason":null,"support":[1]}\n',
+        encoding="utf-8",
+    )
+    (nfc_mem / "atoms.restricted.jsonl").write_text("", encoding="utf-8")
+
+    nfd_identity = attest.run(str(nfd_out))
+    nfc_identity = attest.run(str(nfc_out))
+    assert nfd_identity["agent_identity"] == nfc_identity["agent_identity"]
+    nfd_ovb = contracts.loads_strict_json(
+        (nfd_out / "attest" / "ovb.json").read_text(encoding="utf-8")
+    )
+    assert nfd_ovb["wormgraph_nodes"][0]["content"] == "afirma\u00e7\u00e3o verificavel"
+
 
 def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
     """Falha se qualquer from_dict() aceitar chaves desconhecidas/placeholders ou perder NFC/JCS."""
@@ -536,6 +562,14 @@ def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
     assert decoded_nfc == {
         "caf\u00e9": "normaliza\u00e7\u00e3o",
         "itens": ["caf\u00e9", {"texto": "vers\u00e3o"}],
+    }
+    normalized_loaded = contracts.loads_strict_json(
+        '{"claim": "cafe\\u0301", "nested": ["normalizac\\u0327a\\u0303o", {"k": "a\\u0303"}], "salience": 0.75}'
+    )
+    assert normalized_loaded == {
+        "claim": "caf\u00e9",
+        "nested": ["normaliza\u00e7\u00e3o", {"k": "\u00e3"}],
+        "salience": 0.75,
     }
     for bad_num in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(contracts.SchemaValidationError, match="não finito"):
