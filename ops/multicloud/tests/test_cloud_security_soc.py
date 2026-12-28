@@ -492,7 +492,7 @@ def test_soc_ai_atlas_scrape_and_alertmanager_tenant_grouping() -> None:
     promtool_test_doc = yaml.safe_load(
         (PROMETHEUS / "soc-security-rules.test.yml").read_text(encoding="utf-8")
     )
-    chaff_series_found = False
+    chaff_series_exprs: list[str] = []
     chaff_exp_alert_found = False
     for test_block in promtool_test_doc.get("tests") or []:
         if not isinstance(test_block, dict):
@@ -502,7 +502,7 @@ def test_soc_ai_atlas_scrape_and_alertmanager_tenant_grouping() -> None:
                 continue
             series_expr = str(item.get("series") or "")
             if series_expr.startswith("arkhe_rag_chaff_rejections_total"):
-                chaff_series_found = True
+                chaff_series_exprs.append(series_expr)
                 assert "tenant_id=" in series_expr, (
                     "Fixture promtool de `arkhe_rag_chaff_rejections_total` deve declarar "
                     f"label `tenant_id` compatível com o produtor Rust: {series_expr}"
@@ -536,8 +536,13 @@ def test_soc_ai_atlas_scrape_and_alertmanager_tenant_grouping() -> None:
                 assert exp_annotations.get("description") == chaff_description.replace(
                     "{{ $labels.tenant_id }}", "tenant-abuse"
                 )
-    assert chaff_series_found, (
-        "Série `arkhe_rag_chaff_rejections_total` ausente em ops/prometheus/soc-security-rules.test.yml."
+    assert any('tenant_id="tenant-abuse"' in expr for expr in chaff_series_exprs), (
+        'Fixture positivo `arkhe_rag_chaff_rejections_total{tenant_id="tenant-abuse"}` '
+        "ausente em ops/prometheus/soc-security-rules.test.yml."
+    )
+    assert any('tenant_id="tenant-normal"' in expr for expr in chaff_series_exprs), (
+        'Fixture negativo `arkhe_rag_chaff_rejections_total{tenant_id="tenant-normal"}` '
+        "ausente em ops/prometheus/soc-security-rules.test.yml."
     )
     assert chaff_exp_alert_found, (
         "Caso positivo de `ArkheSocRagChaffPoisoningSpike` ausente em "
@@ -1813,7 +1818,7 @@ def test_soc_interpolated_labels_and_rag_chaff_producer_parity() -> None:
 
     runbooks = ROOT / "ops/runbooks"
 
-    # Negativo 1: remover `instance` da série de `arkhe_rag_chaff_rejections_total` em
+    # Negativo 1: remover `tenant_id` da série de `arkhe_rag_chaff_rejections_total` em
     # soc-security-rules.test.yml deve falhar fail-closed com PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT.
     with tempfile.TemporaryDirectory() as tmp:
         ops_tmp = Path(tmp) / "ops"
@@ -1821,7 +1826,7 @@ def test_soc_interpolated_labels_and_rag_chaff_producer_parity() -> None:
         runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
         test_path = prom_copy / "soc-security-rules.test.yml"
         mut_test = test_path.read_text(encoding="utf-8").replace(
-            'arkhe_rag_chaff_rejections_total{instance="arkhe-ask:3000"}',
+            'arkhe_rag_chaff_rejections_total{tenant_id="tenant-abuse"}',
             "arkhe_rag_chaff_rejections_total",
         )
         mut_doc = yaml.safe_load(mut_test)
@@ -1830,7 +1835,7 @@ def test_soc_interpolated_labels_and_rag_chaff_producer_parity() -> None:
                 if case.get("alertname") == "ArkheSocRagChaffPoisoningSpike":
                     for exp in case.get("exp_alerts") or []:
                         if isinstance(exp, dict) and isinstance(exp.get("exp_labels"), dict):
-                            exp["exp_labels"].pop("instance", None)
+                            exp["exp_labels"].pop("tenant_id", None)
         test_path.write_text(yaml.safe_dump(mut_doc), encoding="utf-8")
 
         findings = soc.audit_falco_and_prometheus_soc(
@@ -1840,13 +1845,12 @@ def test_soc_interpolated_labels_and_rag_chaff_producer_parity() -> None:
         )
         codes = {f.code for f in findings}
         assert soc.PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT in codes, (
-            "Remover `instance` do fixture de `ArkheSocRagChaffPoisoningSpike` deveria falhar com "
+            "Remover `tenant_id` do fixture de `ArkheSocRagChaffPoisoningSpike` deveria falhar com "
             f"{soc.PROM_SOC_INTERPOLATED_LABEL_TEST_DRIFT}, obtido: {findings}"
         )
 
     # Negativo 2: reverter apps/arkhe-ask/src/telemetry.rs para emissão sem label `tenant_id`
-    # deve falhar fail-closed com PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT mesmo com o alerta
-    # ancorado em `{{ $labels.instance }}`.
+    # deve falhar fail-closed com PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT.
     with tempfile.TemporaryDirectory() as tmp:
         tmp_root = Path(tmp)
         (tmp_root / "ops/prometheus").mkdir(parents=True, exist_ok=True)
@@ -1906,6 +1910,51 @@ def test_soc_interpolated_labels_and_rag_chaff_producer_parity() -> None:
         assert soc.PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT in codes, (
             "Remover `MAX_TRACKED_CHAFF_TENANTS` de `retrieval.rs` deveria falhar com "
             f"{soc.PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT}, obtido: {findings}"
+        )
+
+    # Negativo 4: omitir `$labels.tenant_id` nas anotações de `ArkheSocRagChaffPoisoningSpike`
+    # enquanto o produtor Rust exige `tenant_id` deve falhar fail-closed com
+    # PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT (sem retorno antecipado silencioso).
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        (tmp_root / "ops/prometheus").mkdir(parents=True, exist_ok=True)
+        mut_rules_doc = yaml.safe_load(
+            (PROMETHEUS / "soc-security-rules.yml").read_text(encoding="utf-8")
+        )
+        for grp in mut_rules_doc.get("groups") or []:
+            if not isinstance(grp, dict):
+                continue
+            for rule in grp.get("rules") or []:
+                if isinstance(rule, dict) and rule.get("alert") == "ArkheSocRagChaffPoisoningSpike":
+                    annotations = rule.get("annotations") or {}
+                    annotations["summary"] = (
+                        "Pico de rejeições anti-chaff / RAG Poisoning ({{ $labels.instance }})"
+                    )
+                    annotations["description"] = (
+                        "O contador arkhe_rag_chaff_rejections_total registrou >=10 rejeições "
+                        "fail-closed de chaff/duplicação em 5 minutos."
+                    )
+                    rule["annotations"] = annotations
+        (tmp_root / "ops/prometheus/soc-security-rules.yml").write_text(
+            yaml.safe_dump(mut_rules_doc, sort_keys=False),
+            encoding="utf-8",
+        )
+        (tmp_root / "apps/arkhe-ask/src").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(
+            ROOT / "apps/arkhe-ask/src/telemetry.rs",
+            tmp_root / "apps/arkhe-ask/src/telemetry.rs",
+        )
+        (tmp_root / "cognition/arkhe-rag/src").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(
+            ROOT / "cognition/arkhe-rag/src/retrieval.rs",
+            tmp_root / "cognition/arkhe-rag/src/retrieval.rs",
+        )
+
+        findings = soc.audit_soc_producer_label_parity(tmp_root, base=tmp_root)
+        codes = {f.code for f in findings}
+        assert soc.PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT in codes, (
+            "Omitir `$labels.tenant_id` em `ArkheSocRagChaffPoisoningSpike` deveria falhar "
+            f"fail-closed com {soc.PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT}, obtido: {findings}"
         )
 
 
