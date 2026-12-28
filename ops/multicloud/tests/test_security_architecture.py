@@ -2341,5 +2341,64 @@ def test_security_boundaries_manifest_covers_sb111_to_sb118() -> None:
                 )
 
 
+def test_stride_manifest_sb099_anchors_persistent_risk_ledger() -> None:
+    """Contrato fail-first de SB-099: exige queue.rs::PersistentRiskLedger e rejeita símbolo obsoleto."""
+    manifest_path = ROOT / stride.SECURITY_BOUNDARIES_MANIFEST_REL_PATH
+    manifest = strict_json_loads(
+        manifest_path.read_text(encoding="utf-8"),
+        source=stride.SECURITY_BOUNDARIES_MANIFEST_REL_PATH,
+    )
+    boundaries_by_id = {
+        entry["id"]: entry for entry in manifest.get("boundaries", []) if isinstance(entry, dict)
+    }
+    sb099 = boundaries_by_id.get("SB-099")
+    assert sb099 is not None, "Manifesto deve conter a fronteira obrigatória `SB-099`."
+    assert sb099 == {
+        "id": "SB-099",
+        "ring": "ring-2",
+        "repo": "arkhe-chain",
+        "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+        "zero_trust_boundary": "RAG & Cognition Boundary",
+        "path": "orchestration/arkhe-broker-daemon/src/queue.rs",
+        "symbol": "PersistentRiskLedger",
+        "symbol_kind": "type",
+    }
+
+    expected_ref = "orchestration/arkhe-broker-daemon/src/queue.rs::PersistentRiskLedger"
+    obsolete_ref = "orchestration/arkhe-broker-daemon/src/ap2_payment.rs::ChannelRiskBudget"
+
+    threat_model_text = (ROOT / "docs/security/THREAT-MODEL-API-RAG-HTTP.md").read_text(
+        encoding="utf-8"
+    )
+    assert expected_ref in threat_model_text, (
+        f"THREAT-MODEL-API-RAG-HTTP.md deve referenciar `{expected_ref}` em API-T-03."
+    )
+    assert obsolete_ref not in threat_model_text, (
+        f"THREAT-MODEL-API-RAG-HTTP.md não deve conter a referência obsoleta `{obsolete_ref}`."
+    )
+
+    matrix_text = (ROOT / soc.ZERO_TRUST_MATRIX_REL_PATH).read_text(encoding="utf-8")
+    boundary_rows = _extract_zero_trust_matrix_boundary_rows(matrix_text)
+    rag_row = boundary_rows.get("RAG & Cognition Boundary", "")
+    assert expected_ref in rag_row, (
+        f"ZERO-TRUST-PKI-PQC-MATRIX.md (`RAG & Cognition Boundary`) deve referenciar `{expected_ref}`."
+    )
+    assert obsolete_ref not in rag_row, (
+        f"ZERO-TRUST-PKI-PQC-MATRIX.md não deve conter a referência obsoleta `{obsolete_ref}`."
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = _stage_real_repo_with_mutated_file(
+            Path(tmp),
+            "orchestration/arkhe-broker-daemon/src/queue.rs",
+            "PersistentRiskLedger",
+        )
+        findings = stride.audit_stride_threat_models(repo)
+        assert stride.STRIDE_SYMBOL_NOT_FOUND in {f.code for f in findings}, (
+            "Remover `PersistentRiskLedger` de `queue.rs` deveria emitir "
+            f"{stride.STRIDE_SYMBOL_NOT_FOUND}, obtido: {findings}"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
