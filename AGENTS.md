@@ -35,7 +35,7 @@ pre-commit run --all-files
 
 ### Manifesto Determinístico Softspace2 (`SOFTSPACE2-MANIFEST.sha256`)
 
-Qualquer edição em `cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py` ou nos módulos `cognition/arkhe-runtime/arkhe_runtime/softspace2_*.py` (e demais arquivos escopados em `SOFTSPACE2_SCOPED_FILES`) exige resselagem determinística de `docs/contracts/SOFTSPACE2-MANIFEST.sha256` antes do commit:
+Qualquer edição em `cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py`, nos módulos `cognition/arkhe-runtime/arkhe_runtime/softspace2_*.py`, em `evidence/arkhe-wormgraph/src/akg_mmr.rs` ou em `formal/spec/Softspace2KvLifecycle.{tla,cfg}` (e demais arquivos escopados em `SOFTSPACE2_SCOPED_FILES`) exige resselagem determinística de `docs/contracts/SOFTSPACE2-MANIFEST.sha256` antes do commit:
 
 ```bash
 python3 scripts/source_manifest.py --scope softspace2 --write
