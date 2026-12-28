@@ -1086,8 +1086,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Abre um arquivo regular em modo leitura sem seguir symlinks (`O_NOFOLLOW | O_CLOEXEC` em Unix),
 /// validando `file_type().is_file()` sobre o descritor já aberto (sem TOCTOU) e o teto `max_bytes`.
-#[allow(dead_code)]
-fn open_regular_file_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<(std::fs::File, u64)> {
+fn open_regular_file_nofollow(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<(std::fs::File, u64)> {
     #[cfg(not(unix))]
     {
         let sym_meta = std::fs::symlink_metadata(path)?;
@@ -1125,15 +1127,47 @@ fn open_regular_file_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<(s
     Ok((file, file_len))
 }
 
-/// Lê um arquivo local e calcula seu digest SHA-256 hexadecimal minúsculo.
+/// Lê um arquivo regular local em streaming (blocos fixos de 64 KiB, `O(1)` espaço auxiliar,
+/// sem seguir symlinks e com teto `MAX_TENSORRT_ENGINE_BYTES`) e calcula seu SHA-256 hexadecimal.
 pub fn compute_file_sha256_hex(path: &Path) -> Result<String, VisionBackendError> {
-    let bytes = std::fs::read(path).map_err(|err| {
-        VisionBackendError::HardwareUnavailable(format!(
-            "FAIL_CLOSED: falha ao ler artefato TensorRT '{}': {err} ({RING6_CANONICAL_ESCALATION_PATH})",
-            path.display()
-        ))
-    })?;
-    Ok(sha256_hex(&bytes))
+    let (mut file, _) =
+        open_regular_file_nofollow(path, MAX_TENSORRT_ENGINE_BYTES).map_err(|err| {
+            VisionBackendError::HardwareUnavailable(format!(
+                "FAIL_CLOSED: falha ao abrir artefato TensorRT '{}': {err} ({RING6_CANONICAL_ESCALATION_PATH})",
+                path.display()
+            ))
+        })?;
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; SHA256_STREAM_CHUNK_BYTES];
+    let mut total_bytes: u64 = 0;
+    loop {
+        let read_len = match std::io::Read::read(&mut file, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(VisionBackendError::HardwareUnavailable(format!(
+                    "FAIL_CLOSED: falha ao ler artefato TensorRT '{}': {err} ({RING6_CANONICAL_ESCALATION_PATH})",
+                    path.display()
+                )));
+            }
+        };
+        total_bytes = total_bytes.saturating_add(read_len as u64);
+        if total_bytes > MAX_TENSORRT_ENGINE_BYTES {
+            return Err(VisionBackendError::HardwareUnavailable(format!(
+                "FAIL_CLOSED: artefato TensorRT '{}' excedeu o limite máximo de {MAX_TENSORRT_ENGINE_BYTES} bytes durante a leitura ({RING6_CANONICAL_ESCALATION_PATH})",
+                path.display()
+            )));
+        }
+        hasher.update(&chunk[..read_len]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
 }
 
 /// Configuração do backend TensorRT YOLOv8 + GPU stereo para Jetson Orin HIL.
@@ -1942,10 +1976,30 @@ impl OnnxYolov8StereoBackend {
         Self::from_onnx_bytes(Self::EMBEDDED_FIXTURE_ONNX, true)
     }
 
-    /// Carrega um modelo ONNX YOLOv8 externo a partir de disco.
+    /// Carrega um modelo ONNX YOLOv8 externo a partir de disco com proteção `O_NOFOLLOW` e teto `MAX_ONNX_MODEL_BYTES`.
     pub fn from_onnx_path(path: &std::path::Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path)
-            .map_err(|err| format!("falha ao ler modelo ONNX em {}: {err}", path.display()))?;
+        let (file, file_len) =
+            open_regular_file_nofollow(path, MAX_ONNX_MODEL_BYTES).map_err(|err| {
+                format!(
+                    "FAIL_CLOSED: falha ao abrir modelo ONNX em {}: {err}",
+                    path.display()
+                )
+            })?;
+        let initial_cap = usize::try_from(file_len.min(MAX_ONNX_MODEL_BYTES)).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        let mut bounded = std::io::Read::take(file, MAX_ONNX_MODEL_BYTES.saturating_add(1));
+        std::io::Read::read_to_end(&mut bounded, &mut bytes).map_err(|err| {
+            format!(
+                "FAIL_CLOSED: falha ao ler modelo ONNX em {}: {err}",
+                path.display()
+            )
+        })?;
+        if (bytes.len() as u64) > MAX_ONNX_MODEL_BYTES {
+            return Err(format!(
+                "FAIL_CLOSED: modelo ONNX em {} excede o limite máximo de {MAX_ONNX_MODEL_BYTES} bytes",
+                path.display()
+            ));
+        }
         Self::from_onnx_bytes(&bytes, false)
     }
 
