@@ -17,7 +17,7 @@ import {
   Users,
 } from 'lucide-react';
 import { api } from '@/lib/client';
-import { resolveHomeViewState } from '@/lib/home-view-state.mjs';
+import { HOME_METRIC_ROUTES, resolveHomeViewState } from '@/lib/home-view-state.mjs';
 import type { Dashboard, User } from '@/lib/types';
 import { canAccessRoute, stateNames } from '@/lib/types';
 import { Badge, Empty, LoadingCards, QueryPanelState } from '@/components/ui';
@@ -112,21 +112,43 @@ export default function Home() {
           </p>
         </div>
         <div className="metrics">
-          <div>
-            <span>DOCUMENTOS</span>
-            <strong>{data?.counts.documents ?? '–'}</strong>
-            <small>No repositório</small>
-          </div>
-          <div>
-            <span>PUBLICADOS</span>
-            <strong className="text-primary">{data?.counts.published ?? '–'}</strong>
-            <small>Com recibo verificado</small>
-          </div>
-          <div>
-            <span>PARA VOCÊ</span>
-            <strong>{data?.counts.pending ?? '–'}</strong>
-            <small>Ações pendentes</small>
-          </div>
+          {viewState.kind === 'ready' ? (
+            <>
+              <Link href={HOME_METRIC_ROUTES.documents}>
+                <span>DOCUMENTOS</span>
+                <strong>{data?.counts.documents ?? '–'}</strong>
+                <small>No repositório</small>
+              </Link>
+              <Link href={HOME_METRIC_ROUTES.published}>
+                <span>PUBLICADOS</span>
+                <strong className="text-primary">{data?.counts.published ?? '–'}</strong>
+                <small>Com recibo verificado</small>
+              </Link>
+              <Link href={HOME_METRIC_ROUTES.pending}>
+                <span>PARA VOCÊ</span>
+                <strong>{data?.counts.pending ?? '–'}</strong>
+                <small>Ações pendentes</small>
+              </Link>
+            </>
+          ) : (
+            <>
+              <div>
+                <span>DOCUMENTOS</span>
+                <strong>–</strong>
+                <small>No repositório</small>
+              </div>
+              <div>
+                <span>PUBLICADOS</span>
+                <strong className="text-primary">–</strong>
+                <small>Com recibo verificado</small>
+              </div>
+              <div>
+                <span>PARA VOCÊ</span>
+                <strong>–</strong>
+                <small>Ações pendentes</small>
+              </div>
+            </>
+          )}
         </div>
       </div>
 
@@ -311,7 +333,7 @@ export default function Home() {
         </div>
 
         <aside className="right-column">
-          <section className="panel">
+          <section id="minhas-tarefas" className="panel">
             <div className="section-heading">
               <h2>
                 <ListTodo size={21} />
