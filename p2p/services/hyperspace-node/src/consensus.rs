@@ -167,6 +167,13 @@ pub trait ConsensusStateStore: Send + Sync {
         }
         Ok(())
     }
+    /// Remove atomicamente um bloco DAG ainda não confirmado e a raiz ancorada associada
+    /// (caso o `block_hash` coincida) em uma única transação SQLite `BEGIN IMMEDIATE`.
+    fn delete_uncommitted_anchor(
+        &self,
+        block_hash: &Digest32,
+        root: &AnchoredRootEntry,
+    ) -> Result<(), ConsensusStateError>;
     fn health_check(&self) -> Result<(), ConsensusStateError>;
 }
 
@@ -693,6 +700,64 @@ impl ConsensusStateStore for SqliteConsensusStateStore {
                         )
                         .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
                     }
+                }
+            }
+
+            tx.commit()
+                .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+            Ok(())
+        })();
+
+        self.record_health(&result);
+        result
+    }
+
+    fn delete_uncommitted_anchor(
+        &self,
+        block_hash: &Digest32,
+        root: &AnchoredRootEntry,
+    ) -> Result<(), ConsensusStateError> {
+        let result = (|| -> Result<(), ConsensusStateError> {
+            let mut conn = self
+                .conn
+                .lock()
+                .map_err(|_| ConsensusStateError::LockPoisoned)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+
+            tx.execute(
+                "DELETE FROM dag_blocks WHERE block_hash = ?1",
+                params![block_hash.as_bytes().as_slice()],
+            )
+            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+
+            match root {
+                AnchoredRootEntry::Afir {
+                    inference_root,
+                    block_hash: root_block_hash,
+                } => {
+                    tx.execute(
+                        "DELETE FROM anchored_afir_roots WHERE inference_root = ?1 AND block_hash = ?2",
+                        params![
+                            inference_root.as_bytes().as_slice(),
+                            root_block_hash.as_bytes().as_slice()
+                        ],
+                    )
+                    .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+                }
+                AnchoredRootEntry::Mmr {
+                    bagged_peak_hash,
+                    block_hash: root_block_hash,
+                } => {
+                    tx.execute(
+                        "DELETE FROM anchored_mmr_roots WHERE bagged_peak_hash = ?1 AND block_hash = ?2",
+                        params![
+                            bagged_peak_hash.as_bytes().as_slice(),
+                            root_block_hash.as_bytes().as_slice()
+                        ],
+                    )
+                    .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
                 }
             }
 
@@ -3885,6 +3950,7 @@ mod tests {
         engine.add_trusted_afir_key(afir_kp.public.clone()).unwrap();
         let now = MysticetiConsensusEngine::now_unix_secs();
         let receipt = make_afir_receipt(afir_kp, "sess-quorum-fail", 1, 0x77, b"quorum-fail-root");
+        let inference_root = receipt.inference_root;
         let msg = HyperspaceMessage::SubmitAfirAnchor {
             receipt: Box::new(receipt),
         };
@@ -3907,6 +3973,55 @@ mod tests {
                 "SubmitAfirAnchor sem quórum disponível deve retornar Rejected (fail-closed), obteve: {other:?}"
             ),
         }
+
+        // Guardrail fail-first: após rejeição por ausência de quórum BFT, memória, QueryStatus e SQLite
+        // não podem reter o bloco DAG nem a raiz AFiR como ancorada.
+        assert!(
+            !engine.is_afir_root_anchored(&inference_root).unwrap(),
+            "raiz AFiR rejeitada por falta de quórum não pode permanecer ancorada em memória"
+        );
+        assert_eq!(
+            engine.current_round().unwrap(),
+            0,
+            "current_round deve retornar a 0 após rollback de ancoragem sem quórum"
+        );
+
+        let status_frame = sign_frame(
+            "client-quorum",
+            &client_sk,
+            serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap(),
+            now,
+        );
+        let status_resp = engine.process_authenticated_frame(&status_frame, now).await;
+        match status_resp {
+            HyperspaceResponse::Status {
+                current_round,
+                finalized_blocks,
+                anchored_afir_roots,
+                anchored_mmr_roots,
+                ..
+            } => {
+                assert_eq!(current_round, 0);
+                assert_eq!(finalized_blocks, 0);
+                assert_eq!(anchored_afir_roots, 0);
+                assert_eq!(anchored_mmr_roots, 0);
+            }
+            other => panic!("esperava HyperspaceResponse::Status limpo, obteve: {other:?}"),
+        }
+
+        let snapshot = engine.state_store.load_snapshot().unwrap();
+        assert!(
+            snapshot.dag_blocks.is_empty(),
+            "snapshot SQLite não pode conter blocos DAG sem quórum"
+        );
+        assert!(
+            snapshot.anchored_afir_roots.is_empty(),
+            "snapshot SQLite não pode conter raízes AFiR sem quórum"
+        );
+        assert!(
+            snapshot.anchored_mmr_roots.is_empty(),
+            "snapshot SQLite não pode conter raízes MMR sem quórum"
+        );
     }
 
     #[tokio::test]
@@ -4317,6 +4432,13 @@ mod tests {
                 }
                 self.inner.persist_frame_atomic(batch)
             }
+            fn delete_uncommitted_anchor(
+                &self,
+                block_hash: &Digest32,
+                root: &AnchoredRootEntry,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.delete_uncommitted_anchor(block_hash, root)
+            }
             fn health_check(&self) -> Result<(), ConsensusStateError> {
                 self.inner.health_check()
             }
@@ -4543,6 +4665,13 @@ mod tests {
                     "falha simulada de disco".into(),
                 ))
             }
+            fn delete_uncommitted_anchor(
+                &self,
+                block_hash: &Digest32,
+                root: &AnchoredRootEntry,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.delete_uncommitted_anchor(block_hash, root)
+            }
             fn health_check(&self) -> Result<(), ConsensusStateError> {
                 self.inner.health_check()
             }
@@ -4570,6 +4699,7 @@ mod tests {
         engine.add_trusted_afir_key(afir_pk).unwrap();
 
         let now = MysticetiConsensusEngine::now_unix_secs();
+        let inference_root = arkhe_core::hash_blake3(b"root-fail");
         let r = afir_signer
             .issue_receipt(
                 "sess-fail",
@@ -4579,7 +4709,7 @@ mod tests {
                 "bafk2-fail",
                 arkhe_core::hash_blake3(b"in-fail"),
                 arkhe_core::hash_blake3(b"out-fail"),
-                arkhe_core::hash_blake3(b"root-fail"),
+                inference_root,
             )
             .unwrap();
         let frame = sign_frame(
@@ -4600,6 +4730,241 @@ mod tests {
             !engine.is_state_store_healthy(),
             "falha em persist_frame_atomic deve marcar state_store como indisponível"
         );
+
+        // Guardrail fail-first: falha de persistência atômica não pode deixar bloco fantasma no DAG,
+        // avanço de rodada, raiz ancorada em memória ou registro parcial no SQLite.
+        assert!(
+            !engine.is_afir_root_anchored(&inference_root).unwrap(),
+            "raiz AFiR cuja persistência falhou não pode constar como ancorada"
+        );
+        assert_eq!(
+            engine.current_round().unwrap(),
+            0,
+            "current_round deve permanecer 0 após rollback de falha em persist_frame_atomic"
+        );
+
+        let status_frame = sign_frame(
+            "client-fail",
+            &client_sk,
+            serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap(),
+            now,
+        );
+        let status_resp = engine.process_authenticated_frame(&status_frame, now).await;
+        match status_resp {
+            HyperspaceResponse::Status {
+                current_round,
+                finalized_blocks,
+                anchored_afir_roots,
+                anchored_mmr_roots,
+                ..
+            } => {
+                assert_eq!(current_round, 0);
+                assert_eq!(finalized_blocks, 0);
+                assert_eq!(anchored_afir_roots, 0);
+                assert_eq!(anchored_mmr_roots, 0);
+            }
+            other => panic!("esperava HyperspaceResponse::Status limpo, obteve: {other:?}"),
+        }
+
+        let snapshot = engine.state_store.load_snapshot().unwrap();
+        assert!(
+            snapshot.dag_blocks.is_empty(),
+            "snapshot SQLite deve permanecer vazio após falha em persist_frame_atomic"
+        );
+        assert!(
+            snapshot.anchored_afir_roots.is_empty(),
+            "snapshot SQLite não deve conter raízes AFiR após falha em persist_frame_atomic"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dag_block_broadcast_persist_failure_rolls_back_dag_state() {
+        struct FailingBroadcastStore {
+            inner: SqliteConsensusStateStore,
+        }
+
+        impl ConsensusStateStore for FailingBroadcastStore {
+            fn load_snapshot(&self) -> Result<ConsensusStateSnapshot, ConsensusStateError> {
+                self.inner.load_snapshot()
+            }
+            fn save_committee(
+                &self,
+                committee: &BTreeMap<String, MlDsa65PublicKey>,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.save_committee(committee)
+            }
+            fn append_dag_block(&self, block: &DagBlock) -> Result<(), ConsensusStateError> {
+                self.inner.append_dag_block(block)
+            }
+            fn record_replay_entry(
+                &self,
+                sender: [u8; 32],
+                message_id: [u8; 32],
+                timestamp_secs: u64,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner
+                    .record_replay_entry(sender, message_id, timestamp_secs)
+            }
+            fn prune_replay_entries(&self, cutoff_secs: u64) -> Result<usize, ConsensusStateError> {
+                self.inner.prune_replay_entries(cutoff_secs)
+            }
+            fn put_anchored_afir_root(
+                &self,
+                inference_root: Digest32,
+                block_hash: Digest32,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner
+                    .put_anchored_afir_root(inference_root, block_hash)
+            }
+            fn put_anchored_mmr_root(
+                &self,
+                bagged_peak_hash: Digest32,
+                block_hash: Digest32,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner
+                    .put_anchored_mmr_root(bagged_peak_hash, block_hash)
+            }
+            fn put_admitted_proposal(
+                &self,
+                proposal: &SelfImprovementProposal,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.put_admitted_proposal(proposal)
+            }
+            fn persist_frame_atomic(
+                &self,
+                _batch: FramePersistenceBatch,
+            ) -> Result<(), ConsensusStateError> {
+                Err(ConsensusStateError::Persistence(
+                    "falha simulada de disco em DagBlockBroadcast".into(),
+                ))
+            }
+            fn delete_uncommitted_anchor(
+                &self,
+                block_hash: &Digest32,
+                root: &AnchoredRootEntry,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.delete_uncommitted_anchor(block_hash, root)
+            }
+            fn health_check(&self) -> Result<(), ConsensusStateError> {
+                self.inner.health_check()
+            }
+        }
+
+        let local_pqc = MlDsa65KeyPair::generate();
+        let peer_pqc = MlDsa65KeyPair::generate();
+        let mut committee = BTreeMap::new();
+        committee.insert("val-bcast-local".to_string(), local_pqc.public.clone());
+        committee.insert("val-bcast-peer".to_string(), peer_pqc.public.clone());
+
+        let inner = SqliteConsensusStateStore::in_memory().unwrap();
+        inner.save_committee(&committee).unwrap();
+        let store = Arc::new(FailingBroadcastStore { inner });
+
+        let engine = MysticetiConsensusEngine::with_state_store_and_key_provider(
+            "val-bcast-local".into(),
+            SigningKey::generate(&mut OsRng),
+            AfirReplayPolicy::default(),
+            None,
+            store,
+            Arc::new(crate::keystore::StaticValidatorKeyProvider::from_keypair(
+                &local_pqc,
+            )),
+        )
+        .expect("engine com FailingBroadcastStore");
+
+        let peer_sk = SigningKey::generate(&mut OsRng);
+        engine
+            .add_peer(PeerEndpoint {
+                node_id: "val-bcast-peer".into(),
+                addr: "127.0.0.1:1".parse().unwrap(),
+                pubkey: peer_sk.verifying_key().to_bytes(),
+            })
+            .unwrap();
+        let afir_kp = MlDsa65KeyPair::generate();
+        engine.add_trusted_afir_key(afir_kp.public.clone()).unwrap();
+
+        let now = MysticetiConsensusEngine::now_unix_secs();
+        let receipt = make_afir_receipt(afir_kp, "sess-bcast-fail", 1, 0x55, b"bcast-fail-root");
+        let inference_root = receipt.inference_root;
+        let anchor = AnchorPayload::AfirReceipt(Box::new(receipt));
+        let payload_bytes = serde_json::to_vec(&anchor).unwrap();
+        let block = DagBlock::new_signed(
+            1,
+            "val-bcast-peer".into(),
+            vec![],
+            &payload_bytes,
+            &peer_pqc,
+        );
+        let block_hash = block.block_hash;
+
+        let msg = HyperspaceMessage::DagBlockBroadcast {
+            block,
+            anchor,
+            replay_snapshot: AfirReplaySnapshot::default(),
+        };
+        let frame = sign_frame(
+            "val-bcast-peer",
+            &peer_sk,
+            serde_json::to_vec(&msg).unwrap(),
+            now,
+        );
+
+        let resp = engine.process_authenticated_frame(&frame, now).await;
+        match resp {
+            HyperspaceResponse::Rejected { reason } => {
+                assert!(
+                    reason.contains("falha simulada de disco em DagBlockBroadcast"),
+                    "esperava erro de persistência simulado, obteve: {reason}"
+                );
+            }
+            other => panic!(
+                "falha de persistência em DagBlockBroadcast deve retornar Rejected, obteve {other:?}"
+            ),
+        }
+        assert!(!engine.is_state_store_healthy());
+        assert!(!engine.is_afir_root_anchored(&inference_root).unwrap());
+        assert_eq!(engine.current_round().unwrap(), 0);
+        assert!(
+            !engine.dag.lock().unwrap().blocks.contains_key(&block_hash),
+            "bloco DAG não persistido em DagBlockBroadcast deve sofrer rollback em memória"
+        );
+        let snapshot = engine.state_store.load_snapshot().unwrap();
+        assert!(snapshot.dag_blocks.is_empty());
+        assert!(snapshot.anchored_afir_roots.is_empty());
+    }
+
+    #[test]
+    fn test_sqlite_delete_uncommitted_anchor_removes_block_and_matching_root() {
+        let store = SqliteConsensusStateStore::in_memory().unwrap();
+        let kp = MlDsa65KeyPair::generate();
+        let block = DagBlock::new_signed(1, "val-del".into(), vec![], b"payload-del", &kp);
+        let block_hash = block.block_hash;
+        let inference_root = arkhe_core::hash_blake3(b"afir-del");
+        let root = AnchoredRootEntry::Afir {
+            inference_root,
+            block_hash,
+        };
+
+        store
+            .persist_frame_atomic(FramePersistenceBatch {
+                replay_entry: None,
+                dag_block: Some(block),
+                anchored_root: Some(root.clone()),
+            })
+            .unwrap();
+
+        let before = store.load_snapshot().unwrap();
+        assert_eq!(before.dag_blocks.len(), 1);
+        assert_eq!(
+            before.anchored_afir_roots.get(&inference_root),
+            Some(&block_hash)
+        );
+
+        store.delete_uncommitted_anchor(&block_hash, &root).unwrap();
+
+        let after = store.load_snapshot().unwrap();
+        assert!(after.dag_blocks.is_empty());
+        assert!(after.anchored_afir_roots.is_empty());
     }
 
     #[test]
@@ -4753,6 +5118,15 @@ mod tests {
                 proposal: &SelfImprovementProposal,
             ) -> Result<(), ConsensusStateError> {
                 self.inner.put_admitted_proposal(proposal)
+            }
+
+            fn delete_uncommitted_anchor(
+                &self,
+                block_hash: &Digest32,
+                root: &AnchoredRootEntry,
+            ) -> Result<(), ConsensusStateError> {
+                self.assert_offloaded_and_locks_released("delete_uncommitted_anchor");
+                self.inner.delete_uncommitted_anchor(block_hash, root)
             }
 
             fn health_check(&self) -> Result<(), ConsensusStateError> {
