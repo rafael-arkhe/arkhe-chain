@@ -382,32 +382,33 @@ mod tests {
 
     #[test]
     fn safe_reclaim_watermark_rejects_unknown_json_fields() {
-        let valid_pos: LogicalCommitPosition =
-            serde_json::from_str(r#"{"protocol_epoch":2,"commit_seq":42}"#)
-                .expect("JSON válido de LogicalCommitPosition deve deserializar");
-        assert_eq!(valid_pos, LogicalCommitPosition::new(2, 42).unwrap());
+        // Controle positivo: round-trip JSON canônico sucede para ambas as structs.
+        let pos = LogicalCommitPosition::new(3, 77).unwrap();
+        let pos_json = serde_json::to_string(&pos).unwrap();
+        let parsed_pos: LogicalCommitPosition = serde_json::from_str(&pos_json).unwrap();
+        assert_eq!(parsed_pos, pos);
 
-        let valid_wm: SafeReclaimWatermark =
-            serde_json::from_str(r#"{"protocol_epoch":2,"commit_seq":42}"#)
-                .expect("JSON válido de SafeReclaimWatermark deve deserializar");
-        assert_eq!(valid_wm.position(), valid_pos);
+        let wm = SafeReclaimWatermark::new(3, 77).unwrap();
+        let wm_json = serde_json::to_string(&wm).unwrap();
+        let parsed_wm: SafeReclaimWatermark = serde_json::from_str(&wm_json).unwrap();
+        assert_eq!(parsed_wm, wm);
 
-        let pos_err = serde_json::from_str::<LogicalCommitPosition>(
-            r#"{"protocol_epoch":2,"commit_seq":42,"injected":true}"#,
-        )
-        .expect_err("LogicalCommitPosition deve rejeitar campo JSON desconhecido");
+        // Smuggling F0.1: campo desconhecido em LogicalCommitPosition deve falhar fechado.
+        let smuggled_pos = r#"{"protocol_epoch":3,"commit_seq":77,"wall_clock_unix":1700000000}"#;
+        let pos_err = serde_json::from_str::<LogicalCommitPosition>(smuggled_pos)
+            .expect_err("LogicalCommitPosition deve rejeitar campo JSON desconhecido");
         assert!(
             pos_err.to_string().contains("unknown field"),
-            "erro inesperado para LogicalCommitPosition: {pos_err}"
+            "erro esperado de campo desconhecido em LogicalCommitPosition, recebido: {pos_err}"
         );
 
-        let wm_err = serde_json::from_str::<SafeReclaimWatermark>(
-            r#"{"protocol_epoch":2,"commit_seq":42,"injected":true}"#,
-        )
-        .expect_err("SafeReclaimWatermark deve rejeitar campo JSON desconhecido");
+        // Smuggling F0.1: campo desconhecido em SafeReclaimWatermark deve falhar fechado.
+        let smuggled_wm = r#"{"protocol_epoch":3,"commit_seq":77,"bypass_retention":true}"#;
+        let wm_err = serde_json::from_str::<SafeReclaimWatermark>(smuggled_wm)
+            .expect_err("SafeReclaimWatermark deve rejeitar campo JSON desconhecido");
         assert!(
             wm_err.to_string().contains("unknown field"),
-            "erro inesperado para SafeReclaimWatermark: {wm_err}"
+            "erro esperado de campo desconhecido em SafeReclaimWatermark, recebido: {wm_err}"
         );
     }
 }
