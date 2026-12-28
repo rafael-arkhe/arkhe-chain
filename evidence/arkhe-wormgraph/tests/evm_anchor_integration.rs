@@ -359,3 +359,141 @@ async fn live_anvil_json_rpc_anchor_and_verify_roundtrip() {
         .expect_err("tampered root must be rejected against live Anvil contract");
     assert!(err.0.contains("mmr_root mismatch"));
 }
+
+fn assert_rejects_unknown_field<T>(valid: &T, label: &str)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let mut value =
+        serde_json::to_value(valid).unwrap_or_else(|e| panic!("falha ao serializar {label}: {e}"));
+    let roundtrip: T = serde_json::from_value(value.clone())
+        .unwrap_or_else(|e| panic!("JSON válido de {label} deve deserializar: {e}"));
+    assert_eq!(roundtrip, *valid, "roundtrip JSON divergente para {label}");
+
+    value
+        .as_object_mut()
+        .unwrap_or_else(|| panic!("{label} deve serializar como objeto JSON"))
+        .insert(
+            "injected_unknown_field".to_string(),
+            serde_json::json!(true),
+        );
+
+    let err = serde_json::from_value::<T>(value).expect_err(&format!(
+        "{label} deve rejeitar campo JSON desconhecido (F0.1)"
+    ));
+    assert!(
+        err.to_string().contains("unknown field"),
+        "erro inesperado para {label}: {err}"
+    );
+}
+
+#[test]
+fn anchor_and_identity_types_reject_unknown_fields() {
+    use arkhe_wormgraph::anchor::EvmAnchorConfig;
+    use arkhe_wormgraph::cosmwasm_anchor::{
+        AxelarTrustBounds, CosmWasmAnchorConfig, CosmWasmAnchorState, CosmWasmAnchoredReceipt,
+        ExpectedJunoReceipt,
+    };
+    use arkhe_wormgraph::identity::{IdentityNode, SocialProof, SocialProvider, ThurinRecord};
+
+    let trust_bounds = AxelarTrustBounds::canonical("axelar-dojo-1");
+    assert_rejects_unknown_field(&trust_bounds, "AxelarTrustBounds");
+
+    let cosmwasm_cfg = CosmWasmAnchorConfig::new(
+        "https://lcd.juno.example",
+        "juno-1",
+        "juno1contract000000000000000000000000000000",
+        "axelar-dojo-1",
+    )
+    .expect("CosmWasmAnchorConfig válido");
+    assert_rejects_unknown_field(&cosmwasm_cfg, "CosmWasmAnchorConfig");
+
+    let cosmwasm_receipt = CosmWasmAnchoredReceipt {
+        source_chain: "arbitrum".to_string(),
+        receipt_hash: "0x1111".to_string(),
+        parent_hash: "0x0000".to_string(),
+        sequence: 1,
+        mmr_root: "0x2222".to_string(),
+        emitter_address: "0x3333".to_string(),
+        timestamp: 1_700_000_000,
+        anchored_at: 1_700_000_010,
+        signature: "0x4444".to_string(),
+        model_id: Some("model-v1".to_string()),
+        chat_seed: Some("seed-1".to_string()),
+        axelar_source_address: Some("0x5555".to_string()),
+    };
+    assert_rejects_unknown_field(&cosmwasm_receipt, "CosmWasmAnchoredReceipt");
+
+    let cosmwasm_state = CosmWasmAnchorState {
+        sequence: 7,
+        latest_receipt_hash: "0xaaaa".to_string(),
+        mmr_root: "0xbbbb".to_string(),
+        max_peak_height: 3,
+    };
+    assert_rejects_unknown_field(&cosmwasm_state, "CosmWasmAnchorState");
+
+    let expected_juno = ExpectedJunoReceipt {
+        source_chain: "arbitrum".to_string(),
+        receipt_hash: "0x1111".to_string(),
+        expected_parent_hash: Some("0x0000".to_string()),
+        expected_sequence: Some(1),
+        expected_mmr_root: Some("0x2222".to_string()),
+    };
+    assert_rejects_unknown_field(&expected_juno, "ExpectedJunoReceipt");
+
+    let evm_cfg = EvmAnchorConfig {
+        rpc_url: "http://127.0.0.1:8545".to_string(),
+        contract_address: [0x11; 20],
+        submitter_address: Some([0x22; 20]),
+        chain_id: Some(31337),
+        poll_interval_ms: 100,
+        max_receipt_polls: 10,
+    };
+    assert_rejects_unknown_field(&evm_cfg, "EvmAnchorConfig");
+
+    let onchain_record = OnChainCheckpointRecord {
+        leaf_count: 5,
+        mmr_size: 8,
+        mmr_root: leaf(0x01),
+        profile_digest: leaf(0x02),
+        covered_up_to: leaf(0x03),
+        action_gate_receipt_hash: leaf(0x04),
+        anchored_at: 1_700_000_000,
+        submitter: [0x33; 20],
+    };
+    assert_rejects_unknown_field(&onchain_record, "OnChainCheckpointRecord");
+
+    let evm_submission = EvmAnchorSubmission {
+        tx_hash: format!("0x{:064x}", 1u64),
+        block_number: Some(42),
+        newly_anchored: true,
+    };
+    assert_rejects_unknown_field(&evm_submission, "EvmAnchorSubmission");
+
+    let social_proof = SocialProof {
+        provider: SocialProvider::GitHub,
+        account_id: "github:arkhe-dev".to_string(),
+        bidirectional_digest: leaf(0x10),
+    };
+    assert_rejects_unknown_field(&social_proof, "SocialProof");
+
+    let thurin_record = ThurinRecord {
+        name: "thurin.security".to_string(),
+        value_digest: leaf(0x20),
+    };
+    assert_rejects_unknown_field(&thurin_record, "ThurinRecord");
+
+    let identity_node = IdentityNode {
+        key_fingerprint: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        ethereum_address: "0x1111111111111111111111111111111111111111".to_string(),
+        registry_index: 0,
+        armored_key_digest: leaf(0x30),
+        social_proofs: vec![social_proof],
+        records: vec![thurin_record],
+        verified_at: 1_700_000_000,
+        proof_digest: leaf(0x40),
+        verifier_public_key: [0x55; 32],
+        verifier_signature: [0x66; 64],
+    };
+    assert_rejects_unknown_field(&identity_node, "IdentityNode");
+}

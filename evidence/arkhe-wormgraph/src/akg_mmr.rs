@@ -32,6 +32,7 @@ pub struct AuditNode {
 /// referenciando `target_record_hash` e preservando a integridade das provas de inclusão
 /// e consistência M-para-N.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetractionEvent {
     pub record_hash: [u8; 32],
     pub target_record_hash: [u8; 32],

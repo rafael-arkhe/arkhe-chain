@@ -211,3 +211,36 @@ fn rejects_retroactive_leaf_mutation_and_chains_retraction_event() {
     verify_consistency_proof_checked(&root_after_retraction, &root_5, &consistency_4_to_5)
         .expect("prova de consistência 4 -> 5 deve passar");
 }
+
+#[test]
+fn retraction_event_rejects_unknown_fields() {
+    let valid = RetractionEvent {
+        record_hash: [0x11; 32],
+        target_record_hash: [0x22; 32],
+        target_leaf_index: 1,
+        retraction_leaf_index: 3,
+        parent_hash: [0x33; 32],
+        reason: "retratacao auditavel F0.1".to_string(),
+        timestamp: 4_000,
+    };
+
+    let mut value = serde_json::to_value(&valid).expect("serialização de RetractionEvent");
+    let decoded: RetractionEvent =
+        serde_json::from_value(value.clone()).expect("JSON válido de RetractionEvent");
+    assert_eq!(decoded, valid);
+
+    value
+        .as_object_mut()
+        .expect("RetractionEvent deve serializar como objeto JSON")
+        .insert(
+            "injected_unknown_field".to_string(),
+            serde_json::json!(true),
+        );
+
+    let err = serde_json::from_value::<RetractionEvent>(value)
+        .expect_err("RetractionEvent deve rejeitar campo JSON desconhecido (F0.1)");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "erro inesperado para RetractionEvent: {err}"
+    );
+}

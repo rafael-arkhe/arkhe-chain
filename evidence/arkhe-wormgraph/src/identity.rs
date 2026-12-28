@@ -53,6 +53,7 @@ impl SocialProvider {
 /// `bidirectional_digest` covers the notation line on the key AND the
 /// platform line naming the fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SocialProof {
     pub provider: SocialProvider,
     /// e.g. "github:user", "dns:example.com", "farcaster:0xhash"
@@ -64,6 +65,7 @@ pub struct SocialProof {
 /// thurin.successor, thurin.canary, thurin.affiliation, thurin.releases...).
 /// Records are declarations by the claim owner; they carry no enforcement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThurinRecord {
     pub name: String,
     pub value_digest: Digest32,
@@ -74,6 +76,7 @@ pub struct ThurinRecord {
 /// Unsigned projection excludes `verifier_signature` (canonical.rs doctrine:
 /// hashes identify content, admission establishes provenance).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IdentityNode {
     /// v4 (40 hex) or v6 (64 hex) PGP fingerprint claimed on-chain.
     pub key_fingerprint: String,
