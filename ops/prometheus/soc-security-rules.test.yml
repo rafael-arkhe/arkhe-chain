@@ -463,7 +463,7 @@ tests:
               mitre_atlas_tactic: impact
             exp_annotations:
               summary: "Pico de rejeições anti-chaff / RAG Poisoning no tenant tenant-abuse (arkhe-ask:3000)"
-              description: "O contador arkhe_rag_chaff_rejections_total registrou >=10 rejeições fail-closed de chaff/duplicação em 5 minutos para o tenant tenant-abuse. Auditar os lotes bloqueados e preservar trilha imutável FS -> H5 + V1."
+              description: "O contador arkhe_rag_chaff_rejections_total registrou >=10 rejeições fail-closed de chaff/duplicação em 5 minutos para o tenant tenant-abuse. Auditar os lotes de ingestão bloqueados e preservar trilha imutável FS -> H5 + V1."
               runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocRagChaffPoisoningSpike"
               mttd_slo: "15m"
               mttr_slo: "2h"

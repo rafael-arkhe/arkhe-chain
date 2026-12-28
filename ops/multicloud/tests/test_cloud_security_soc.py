@@ -460,9 +460,9 @@ def test_soc_ai_atlas_scrape_and_alertmanager_tenant_grouping() -> None:
         )
 
     # Contrato do produtor: arkhe_rag_chaff_rejections_total (arkhe-ask) emite `tenant_id`
-    # e o scrape Prometheus adiciona `instance="arkhe-ask:3000"`.
-    # ArkheSocRagChaffPoisoningSpike deve interpolar ambos os labels reais em produção e
-    # refletir esses mesmos labels nos fixtures promtool.
+    # (com teto MAX_TRACKED_CHAFF_TENANTS + "__other__") e o scrape Prometheus adiciona
+    # `instance="arkhe-ask:3000"`. ArkheSocRagChaffPoisoningSpike deve interpolar ambos os
+    # labels reais em produção e refletir esses mesmos labels nos fixtures promtool.
     assert "ArkheSocRagChaffPoisoningSpike" in alerts_by_name, (
         "Alerta obrigatório `ArkheSocRagChaffPoisoningSpike` ausente em soc-security-rules.yml."
     )
@@ -481,6 +481,10 @@ def test_soc_ai_atlas_scrape_and_alertmanager_tenant_grouping() -> None:
     assert "{{ $labels.tenant_id }}" in chaff_description, (
         "Anotação `description` de `ArkheSocRagChaffPoisoningSpike` deve citar "
         "`{{ $labels.tenant_id }}` para triagem imediata por tenant."
+    )
+    assert "FS -> H5 + V1" in chaff_description, (
+        "Anotação `description` de `ArkheSocRagChaffPoisoningSpike` deve referenciar "
+        "a trilha imutável `FS -> H5 + V1`."
     )
 
     promtool_test_doc = yaml.safe_load(
@@ -1867,7 +1871,8 @@ def test_soc_interpolated_labels_and_rag_chaff_producer_parity() -> None:
         )
 
     # Negativo 2: reverter apps/arkhe-ask/src/telemetry.rs para emissão sem label `tenant_id`
-    # deve falhar fail-closed com PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT.
+    # deve falhar fail-closed com PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT mesmo com o alerta
+    # ancorado em `{{ $labels.instance }}`.
     with tempfile.TemporaryDirectory() as tmp:
         tmp_root = Path(tmp)
         (tmp_root / "ops/prometheus").mkdir(parents=True, exist_ok=True)
@@ -1938,6 +1943,37 @@ def test_soc_interpolated_labels_and_rag_chaff_producer_parity() -> None:
             "Remover `$labels.tenant_id` das anotações de `ArkheSocRagChaffPoisoningSpike` "
             f"deveria falhar fail-closed com {soc.PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT}, "
             f"obtido: {findings}"
+        )
+
+    # Negativo 4: remover o limite de cardinalidade em cognition/arkhe-rag/src/retrieval.rs
+    # deve falhar fail-closed com PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        (tmp_root / "ops/prometheus").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(
+            PROMETHEUS / "soc-security-rules.yml",
+            tmp_root / "ops/prometheus/soc-security-rules.yml",
+        )
+        (tmp_root / "apps/arkhe-ask/src").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(
+            ROOT / "apps/arkhe-ask/src/telemetry.rs",
+            tmp_root / "apps/arkhe-ask/src/telemetry.rs",
+        )
+        (tmp_root / "cognition/arkhe-rag/src").mkdir(parents=True, exist_ok=True)
+        retrieval_mut = (
+            (ROOT / "cognition/arkhe-rag/src/retrieval.rs")
+            .read_text(encoding="utf-8")
+            .replace("pub const MAX_TRACKED_CHAFF_TENANTS", "const REMOVED_LIMIT")
+        )
+        (tmp_root / "cognition/arkhe-rag/src/retrieval.rs").write_text(
+            retrieval_mut, encoding="utf-8"
+        )
+
+        findings = soc.audit_soc_producer_label_parity(tmp_root, base=tmp_root)
+        codes = {f.code for f in findings}
+        assert soc.PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT in codes, (
+            "Remover `MAX_TRACKED_CHAFF_TENANTS` de `retrieval.rs` deveria falhar com "
+            f"{soc.PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT}, obtido: {findings}"
         )
 
 

@@ -72,19 +72,14 @@ class TestOciosoAgiBatteryV2(unittest.TestCase):
                     self.assertEqual(hashlib.sha256(canon).hexdigest(), seed_sha)
                     rec["seed_sha256"] = seed_sha
 
-    def test_f01_strict_json_rejects_overflow_nfc_and_surrogates_in_local_and_embedded_parsers(
-        self,
-    ) -> None:
-        """Teste fail-first (AACA/F0.1): parse_strict_json delega ao helper compartilhado e _strict_loads embutido rejeita os 5 vetores F0.1."""
-        for removed_helper in ("_reject_non_finite_constant", "_reject_duplicate_keys"):
-            self.assertFalse(
-                hasattr(v2, removed_helper),
-                f"helper JSON F0.1 duplicado ainda presente em build_ocioso_agi_battery_v2.py: {removed_helper}",
-            )
+    def test_parse_strict_json_and_embedded_strict_loads_reject_f01_vectors(self) -> None:
+        """Teste consumidor fail-first (F0.1): parse_strict_json e _strict_loads embutido permanecem stdlib-only e rejeitam vetores F0.1."""
+        mod_source = MOD_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("verify_federation_contract", mod_source)
 
-        # Extrai os imports de topo e a função _strict_loads diretamente do código gerado por render_v2_source()
-        source = v2.render_v2_source()
-        tree = ast.parse(source)
+        rendered = v2.render_v2_source()
+        self.assertNotIn("verify_federation_contract", rendered)
+        tree = ast.parse(rendered)
         extracted_nodes: list[ast.stmt] = [
             node
             for node in tree.body
@@ -93,33 +88,41 @@ class TestOciosoAgiBatteryV2(unittest.TestCase):
         ]
         self.assertTrue(
             any(isinstance(n, ast.FunctionDef) and n.name == "_strict_loads" for n in extracted_nodes),
-            "funcao _strict_loads nao encontrada em render_v2_source()",
+            "_strict_loads nao encontrado em render_v2_source()",
         )
-        ns: dict[str, object] = {}
-        exec(compile(ast.Module(body=extracted_nodes, type_ignores=[]), "<render_v2_source>", "exec"), ns)
-        embedded_strict_loads = ns["_strict_loads"]
+        isolated_ns: dict[str, object] = {}
+        exec(compile(ast.Module(body=extracted_nodes, type_ignores=[]), "<render_v2_source>", "exec"), isolated_ns)
+        embedded_strict_loads = isolated_ns["_strict_loads"]
         assert callable(embedded_strict_loads)
 
-        # Sanity check positivo no parser embutido
-        self.assertEqual(embedded_strict_loads('{"ok": true, "n": 42}'), {"ok": True, "n": 42})
-
-        f01_vectors = (
-            ("overflow_pos", '{"price_brl": 1e309}', "nao finito"),
-            ("overflow_neg", '{"price_brl": -1e309}', "nao finito"),
-            ("nfc_collision", '{"caf\\u00e9": 1, "cafe\\u0301": 2}', "NFC"),
-            ("surrogate_key", '{"\\ud800": 1}', "UTF-8"),
-            ("surrogate_value", '{"status": "\\ud800"}', "UTF-8"),
+        parsers = (
+            ("parse_strict_json", v2.parse_strict_json),
+            ("embedded._strict_loads", embedded_strict_loads),
         )
-        for label, raw_payload, expected_fragment in f01_vectors:
-            with self.subTest(entrypoint="parse_strict_json", vector=label):
-                with self.assertRaises(ValueError) as ctx:
-                    v2.parse_strict_json(raw_payload)
-                self.assertIn(expected_fragment, str(ctx.exception))
-
-            with self.subTest(entrypoint="embedded_strict_loads", vector=label):
-                with self.assertRaises(ValueError) as emb_ctx:
-                    embedded_strict_loads(raw_payload)
-                self.assertIn(expected_fragment, str(emb_ctx.exception))
+        f01_vectors = (
+            ('{"price_brl": NaN}', "nao finito"),
+            ('{"price_brl": Infinity}', "nao finito"),
+            ('{"price_brl": -Infinity}', "nao finito"),
+            ('{"price_brl": 1e309}', "nao finito"),
+            ('{"price_brl": -1e309}', "nao finito"),
+            ('{"a": 1, "a": 2}', "duplicada"),
+            ('{"caf\\u00e9": 1, "cafe\\u0301": 2}', "NFC"),
+            ('{"\\ud800": 1}', "UTF-8"),
+            ('{"status": "\\ud800"}', "UTF-8"),
+            ('{"fixtures": [{"status": "\\ud800"}]}', "UTF-8"),
+            ('{"status": "\ud800"}', "UTF-8"),
+        )
+        for parser_name, parser_fn in parsers:
+            valid = parser_fn('{"caf\\u00e9": 1.25, "fixtures": [{"ok": true}]}')
+            self.assertEqual(valid, {"café": 1.25, "fixtures": [{"ok": True}]})
+            for raw, expected_msg in f01_vectors:
+                with self.subTest(parser=parser_name, payload=raw):
+                    with self.assertRaises(ValueError) as ctx:
+                        parser_fn(raw)
+                    self.assertIn(expected_msg, str(ctx.exception))
+            with self.subTest(parser=parser_name, payload="non-str"):
+                with self.assertRaises(ValueError):
+                    parser_fn(123)
 
 
 if __name__ == "__main__":

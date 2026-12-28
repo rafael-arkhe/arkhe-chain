@@ -1410,7 +1410,7 @@ def _audit_soc_interpolated_label_test_parity(
 def audit_soc_producer_label_parity(
     root: Path, *, base: Path | None = None, require_sources: bool | None = None
 ) -> list[Finding]:
-    """Audita paridade entre `$labels.tenant_id` em `ArkheSocRagChaffPoisoningSpike` e o produtor Rust."""
+    """Audita paridade do produtor Rust e contrato de cardinalidade de `arkhe_rag_chaff_rejections_total`."""
     if yaml is None:
         raise RuntimeError("PyYAML é obrigatório para auditar paridade de produtor SOC.")
     base_dir = root if base is None else base
@@ -1466,7 +1466,6 @@ def audit_soc_producer_label_parity(
                 ),
             )
         )
-
     if not telemetry_path.is_file():
         findings.append(
             Finding(
@@ -1497,8 +1496,8 @@ def audit_soc_producer_label_parity(
                     PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT,
                     _rel(telemetry_path, base_dir),
                     (
-                        "Deriva produtor/alerta: `ArkheSocRagChaffPoisoningSpike` interpola "
-                        "`$labels.tenant_id`, mas `apps/arkhe-ask/src/telemetry.rs` não exporta "
+                        "Deriva de contrato produtor/alerta (`ArkheSocRagChaffPoisoningSpike`): "
+                        "`apps/arkhe-ask/src/telemetry.rs` não exporta "
                         '`arkhe_rag_chaff_rejections_total` com o label `"tenant_id"` '
                         "(ou mantém emissão sem labels)."
                     ),
