@@ -1439,8 +1439,23 @@ test('convergência de tokens em apps/arkhe-intra/app/**: 0 hexes não contratad
     0,
     `slop_baseline.json apps/arkhe-intra.em_dashes deve ser 0 (obtido: ${intraMetrics.em_dashes})`,
   );
+  assert.equal(
+    intraMetrics.micro_text,
+    0,
+    `slop_baseline.json apps/arkhe-intra.micro_text deve ser 0 (obtido: ${intraMetrics.micro_text})`,
+  );
+  assert.equal(
+    intraMetrics.off_scale_spacing,
+    0,
+    `slop_baseline.json apps/arkhe-intra.off_scale_spacing deve ser 0 (obtido: ${intraMetrics.off_scale_spacing})`,
+  );
+  assert.equal(
+    intraMetrics.radius_scales_max,
+    0,
+    `slop_baseline.json apps/arkhe-intra.radius_scales_max deve ser 0 (obtido: ${intraMetrics.radius_scales_max})`,
+  );
 
-  // 5. Confirma slop-gate --strict com tell_score_raw: 0 e distinct_uncontracted_hex <= 45
+  // 5. Confirma slop-gate --strict com tell_score_raw: 0, micro_text: 0, off_scale_spacing: 0, radius_scales_max: 0 e distinct_uncontracted_hex <= 45
   const slopGateScript = join(pkgRoot, 'scripts/slop-gate.mjs');
   const res = spawnSync(
     process.execPath,
@@ -1448,6 +1463,10 @@ test('convergência de tokens em apps/arkhe-intra/app/**: 0 hexes não contratad
     { cwd: repoRoot, encoding: 'utf8', env: { ...process.env, SLOP_GATE_IN_G0: '1' } },
   );
   assert.equal(res.status, 0, `slop-gate --strict falhou para apps/arkhe-intra: ${res.stdout}\n${res.stderr}`);
+  assert.match(res.stdout, /micro_text:\s*0\b/, 'apps/arkhe-intra deve atingir micro_text: 0');
+  assert.match(res.stdout, /off_scale_spacing:\s*0\b/, 'apps/arkhe-intra deve atingir off_scale_spacing: 0');
+  assert.match(res.stdout, /radius_scales_max:\s*0\b/, 'apps/arkhe-intra deve atingir radius_scales_max: 0');
+  assert.match(res.stdout, /type_scale_ok:\s*true\b/, 'apps/arkhe-intra deve atingir type_scale_ok: true');
   assert.match(res.stdout, /tell_score_raw:\s*0\b/, 'apps/arkhe-intra deve atingir tell_score_raw: 0');
   assert.match(res.stdout, /em_dashes:\s*0\b/, 'apps/arkhe-intra deve atingir em_dashes: 0');
   const distinctMatch = res.stdout.match(/distinct_uncontracted_hex:\s*(\d+)/);

@@ -6848,7 +6848,7 @@ test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos 
   const digestCompactMatch = baseCss.match(/\.digest-compact\s+\.digest\s*\{([^}]+)\}/);
   assert.ok(
     digestCompactMatch,
-    'app/base.css deve declarar o bloco .digest-compact .digest',
+    'app/base.css deve declarar o bloco CSS .digest-compact .digest',
   );
   const digestCompactBody = digestCompactMatch[1];
   for (const fontDecl of digestCompactBody.matchAll(/font-size\s*:\s*([^;]+)/gi)) {
@@ -6861,7 +6861,7 @@ test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos 
     }
   }
   for (const spacingDecl of digestCompactBody.matchAll(
-    /\b(?:padding(?:-(?:top|right|bottom|left))?|gap)\s*:\s*([^;]+)/gi,
+    /\b(?:padding(?:-(?:top|right|bottom|left))?|gap|margin(?:-(?:top|right|bottom|left))?)\s*:\s*([^;]+)/gi,
   )) {
     for (const pxMatch of spacingDecl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)) {
       const px = Number(pxMatch[1]);
