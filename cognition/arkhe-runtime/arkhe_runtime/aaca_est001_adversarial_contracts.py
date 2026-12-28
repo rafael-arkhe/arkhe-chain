@@ -30,6 +30,18 @@ EV14_RECEIPT_DOMAIN: str = "ARKHE:AACA-EST-001:EV14:v1"
 NULL_SHA256_HEX: str = "0" * 64
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
+# Códigos de razão fechados de anti-forjamento de sondas em `verify_ev14_adversarial_receipt`
+EV14_REASON_SOURCE_SUITE_MISMATCH: str = "ev14_source_suite_mismatch"
+EV14_REASON_SEED_MISMATCH: str = "ev14_seed_mismatch"
+EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH: str = "ev14_duplicate_probe_evidence_hash"
+EV14_ANTI_FORGERY_REASON_CODES: frozenset[str] = frozenset(
+    {
+        EV14_REASON_SOURCE_SUITE_MISMATCH,
+        EV14_REASON_SEED_MISMATCH,
+        EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH,
+    }
+)
+
 
 # =============================================================================
 # Exceção Tipada Fail-Closed
@@ -732,6 +744,10 @@ __all__ = [
     "ADV13_REQUIRED_FAST_VECTORS",
     "ADV13_REQUIRED_TEST_NAMES",
     "ADV_CATALOG",
+    "EV14_ANTI_FORGERY_REASON_CODES",
+    "EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH",
+    "EV14_REASON_SEED_MISMATCH",
+    "EV14_REASON_SOURCE_SUITE_MISMATCH",
     "EV14_RECEIPT_DOMAIN",
     "EV14_SCHEMA_VERSION",
     "NULL_SHA256_HEX",
