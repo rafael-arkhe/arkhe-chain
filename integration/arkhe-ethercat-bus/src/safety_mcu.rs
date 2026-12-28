@@ -197,6 +197,18 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         drained
     }
 
+    /// Aplica o desfecho de um ciclo do MCU de segurança ao anel redundante EtherCAT:
+    /// sincroniza o estágio do watchdog, aciona preempção idempotente em `DeEnergized`
+    /// e retém falhas duplas de enlace (`DoubleLinkLoss`) sob a trava do watchdog hierárquico.
+    #[allow(dead_code, unused_variables)]
+    fn apply_mcu_outcome_to_ring(
+        &mut self,
+        outcome: CycleOutcome,
+        requested: &[JointCommand; DOF_COUNT],
+    ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
+        todo!("unificar pós-processamento EtherCatMaster")
+    }
+
     /// Execute one 1 kHz cycle:
     /// 1. Advance MCU hardware timer interrupt by 1 ms.
     /// 2. Run pre-PWM 33-DOF clamps, watchdog escalation, and hardware E-stop check on the MCU.
