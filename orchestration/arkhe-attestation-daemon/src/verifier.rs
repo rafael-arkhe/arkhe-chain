@@ -442,7 +442,7 @@ impl IsolatedAttestationService {
         ocsp_envelope.validate(now_epoch)?;
 
         // 1c. Validar ModelAttestation (base_model_sha256, adaptadores Ed25519 e memory_patch_guard).
-        self.validate_model_attestation(req)?;
+        let model_attestation_digest = self.validate_model_attestation(req)?;
 
         // 1d. Validar ComputeMeteringReceipt (COMP-G1..G3), vínculo cruzado com model_digest
         //     e avaliar alerta WINDOW_CLOSING (COMP-G4).
@@ -541,16 +541,24 @@ impl IsolatedAttestationService {
             issued_at: now_epoch,
             expires_at,
             compute_receipt_digest,
+            model_attestation_digest,
         };
         let signed = SignedConstitutionalAttestation::sign(payload, &self.signing_key)
             .map_err(|err| VerifierError::Signing(err.to_string()))?;
         Ok((signed, window_closing_alert))
     }
 
-    fn validate_model_attestation(&self, req: &AttestationRequest) -> Result<(), VerifierError> {
+    fn validate_model_attestation(
+        &self,
+        req: &AttestationRequest,
+    ) -> Result<Option<Digest32>, VerifierError> {
         self.model_attestation_policy
             .verify_optional(req.model_attestation.as_ref())
-            .map_err(|err| VerifierError::ModelAttestationRejected(err.to_string()))
+            .map_err(|err| VerifierError::ModelAttestationRejected(err.to_string()))?;
+        Ok(req
+            .model_attestation
+            .as_ref()
+            .map(|att| Digest32(att.digest().to_array())))
     }
 
     /// Valida `ComputeMeteringReceipt` (`COMP-G1..G4`) e impõe vínculo cruzado fail-closed de

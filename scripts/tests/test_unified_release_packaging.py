@@ -46,10 +46,23 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   `test_verify_linux_packages_rejects_symlinks_traversal_extra_and_secret_files`,
   `test_verify_linux_packages_requires_strict_parity_between_sums_txt_and_json` e
   `test_verify_linux_packages_fails_closed_when_dpkg_deb_unavailable` falham imediatamente.
+- Se `loads_strict_json` em `scripts/release_governance_contract.py` perder a delegação canônica
+  para `verify_federation_contract.loads_strict_json`, o `parse_float` finito `O(1)`
+  (`1e309`/`-1e309`/`1e1000`) ou a validação iterativa pós-decode `O(N)` contra surrogates UTF-8
+  (`\ud800`/`\udfff`),
+  `test_strict_json_rejects_overflow_and_surrogates_in_parser_and_manifest_verification` falha
+  imediatamente.
+- Se `_matches_json_type` perder `math.isfinite()` para valores `number` em
+  `validate_gate0_payload_v2()`, `test_validate_gate0_payload_v2_rejects_non_finite_floats` falha
+  imediatamente.
+- Se `scripts/release_governance_contract.py` mantiver chamadas `json.loads(...)`/`json.load(...)`
+  nuas (incluindo os 6 loaders de schema),
+  `test_release_governance_contract_ast_forbids_bare_json_loads` falha imediatamente.
 """
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import copy
 import importlib.util
@@ -69,17 +82,22 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import release_governance_contract  # noqa: E402
+import verify_federation_contract  # noqa: E402
 from release_governance_contract import (  # noqa: E402
     ERR_RELEASE_MANIFEST_CONTENT_DIGEST_MISMATCH,
     ERR_RELEASE_MANIFEST_MISSING_INTERFACE_FAMILY,
     ERR_RELEASE_MANIFEST_SHA256_INVALID,
     ERR_RELEASE_MANIFEST_SHA256_MISMATCH,
     ERR_RELEASE_MANIFEST_SHA256_VALIDATION_DISABLED,
+    GATE0_V2_SCHEMA_REL,
     LINUX_PACKAGING_BUILD_REL,
     RELEASE_MANIFEST_REL,
     REQUIRED_RELEASE_INTERFACE_FAMILIES,
     UNIFIED_RELEASE_PACKAGING_SCRIPT_REL,
+    load_gate0_v2_schema,
     loads_strict_json,
+    validate_gate0_payload_v2,
     validate_release_manifest_contract,
     verify_release_manifest_checksums,
 )
@@ -600,7 +618,7 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "FAIL_CLOSED.*duplicada"):
             loads_strict_json('{"a": 1, "a": 2}')
 
-        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED.*duplicada"):
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED.*colisão.*NFC"):
             loads_strict_json('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
 
         for constant in ("NaN", "Infinity", "-Infinity"):
@@ -608,12 +626,213 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"FAIL_CLOSED.*{re.escape(constant)}"):
                     loads_strict_json(f'{{"x": {constant}}}')
 
+        self.assertIs(
+            loads_strict_json,
+            verify_federation_contract.loads_strict_json,
+            msg=(
+                "`scripts/release_governance_contract.py` deve delegar `loads_strict_json` "
+                "diretamente a `verify_federation_contract.loads_strict_json` (AACA/F0.1)."
+            ),
+        )
+        for duplicate_helper in (
+            "_reject_duplicate_json_keys",
+            "_reject_non_finite_json_constant",
+        ):
+            self.assertFalse(
+                hasattr(release_governance_contract, duplicate_helper),
+                msg=(
+                    f"`scripts/release_governance_contract.py` não deve manter cópia paralela "
+                    f"`{duplicate_helper}`."
+                ),
+            )
+
         unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
         self.assertFalse(
             hasattr(unified, "_loads_strict_json"),
             msg="`scripts/unified_release_packaging.py` não deve duplicar `_loads_strict_json`.",
         )
         self.assertIs(unified.loads_strict_json, loads_strict_json)
+
+    def test_strict_json_rejects_overflow_and_surrogates_in_parser_and_manifest_verification(
+        self,
+    ) -> None:
+        """Falha se `loads_strict_json` ou a verificação do manifesto aceitar overflow IEEE-754 ou surrogates."""
+        for literal in ("1e309", "-1e309", "1e1000"):
+            with self.subTest(overflow_literal=literal):
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    loads_strict_json(f'{{"value": {literal}}}')
+
+        for label, payload in (
+            ("dict_value_high", '{"msg": "\\ud800"}'),
+            ("dict_value_low", '{"msg": "\\udfff"}'),
+            ("nested_list", '{"items": [{"nested": ["ok", "\\udc00"]}]}'),
+            ("dict_key", '{"\\ud800": 1}'),
+            ("root_string", '"\\ud800"'),
+        ):
+            with self.subTest(surrogate_case=label):
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    loads_strict_json(payload)
+
+        # Par substituto válido (`\ud83d\ude00` -> 😀) e floats finitos permanecem aceitos.
+        self.assertEqual(
+            loads_strict_json('{"emoji": "\\ud83d\\ude00", "score": 0.25}'),
+            {"emoji": "\U0001f600", "score": 0.25},
+        )
+
+        # Validação iterativa O(N) em payload profundamente aninhado sem RecursionError.
+        depth = 400
+        nested_payload = "[" * depth + '"\\ud800"' + "]" * depth
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+            loads_strict_json(nested_payload)
+
+        # Loader de schema migrado deve herdar o mesmo bloqueio fail-closed.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            schema_file = tmp_root / GATE0_V2_SCHEMA_REL
+            schema_file.parent.mkdir(parents=True, exist_ok=True)
+            schema_file.write_text('{"type": "object", "x": 1e309}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                load_gate0_v2_schema(tmp_root)
+
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            base_manifest = tmp_path / "valid-release-manifest.json"
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                gen_rc = unified.main(["--generate", "--manifest", str(base_manifest)])
+            self.assertEqual(gen_rc, 0)
+            valid_raw = base_manifest.read_text(encoding="utf-8")
+
+            for literal in ("1e309", "-1e309"):
+                with self.subTest(manifest_overflow=literal):
+                    bad_raw = re.sub(
+                        r'"artifact_count":\s*\d+',
+                        f'"artifact_count": {literal}',
+                        valid_raw,
+                        count=1,
+                    )
+                    self.assertIn(f'"artifact_count": {literal}', bad_raw)
+                    bad_manifest = tmp_path / f"overflow-{literal}.json"
+                    bad_manifest.write_text(bad_raw, encoding="utf-8")
+                    stderr_buf = io.StringIO()
+                    with (
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(stderr_buf),
+                    ):
+                        rc = unified.main(["--check", "--manifest", str(bad_manifest)])
+                    self.assertEqual(
+                        rc,
+                        1,
+                        msg=f"Manifesto com overflow IEEE-754 ({literal}) deve ser rejeitado.",
+                    )
+                    self.assertIn("FAIL_CLOSED", stderr_buf.getvalue())
+
+            for surrogate_escape in ("\\ud800", "\\udfff"):
+                with self.subTest(manifest_surrogate=surrogate_escape):
+                    bad_raw = valid_raw.replace(
+                        '"schema": "arkhe-release-manifest/v1"',
+                        f'"schema": "arkhe-release-manifest/v1-{surrogate_escape}"',
+                        1,
+                    )
+                    self.assertIn(surrogate_escape, bad_raw)
+                    bad_manifest = tmp_path / f"surrogate-{surrogate_escape[2:]}.json"
+                    bad_manifest.write_text(bad_raw, encoding="utf-8")
+                    stderr_buf = io.StringIO()
+                    with (
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(stderr_buf),
+                    ):
+                        rc = unified.main(["--check", "--manifest", str(bad_manifest)])
+                    self.assertEqual(
+                        rc,
+                        1,
+                        msg=f"Manifesto com escape surrogate ({surrogate_escape}) deve ser rejeitado.",
+                    )
+                    self.assertIn("FAIL_CLOSED", stderr_buf.getvalue())
+
+    def test_validate_gate0_payload_v2_rejects_non_finite_floats(self) -> None:
+        """Falha se `_matches_json_type` / `validate_gate0_payload_v2` aceitar `inf`, `-inf` ou `nan`."""
+        number_schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["score"],
+            "properties": {
+                "score": {"type": "number"},
+            },
+        }
+        self.assertEqual(validate_gate0_payload_v2({"score": 0.5}, schema=number_schema), [])
+        self.assertEqual(validate_gate0_payload_v2({"score": 42}, schema=number_schema), [])
+        self.assertEqual(validate_gate0_payload_v2({"score": 10**400}, schema=number_schema), [])
+        self.assertTrue(validate_gate0_payload_v2({"score": True}, schema=number_schema))
+
+        for bad_float in (float("inf"), float("-inf"), float("nan")):
+            with self.subTest(bad_float=bad_float):
+                errors = validate_gate0_payload_v2({"score": bad_float}, schema=number_schema)
+                self.assertTrue(
+                    errors,
+                    msg=f"`validate_gate0_payload_v2` deve rejeitar float não finito: {bad_float!r}",
+                )
+
+    def test_release_governance_contract_ast_forbids_bare_json_loads(self) -> None:
+        """Guarda AST: proíbe chamadas diretas a `json.loads`/`json.load` em `scripts/release_governance_contract.py`."""
+
+        def _find_json_load_calls(source: str, label: str) -> list[str]:
+            tree = ast.parse(source, filename=label)
+            json_aliases: set[str] = set()
+            direct_load_aliases: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "json":
+                            json_aliases.add(alias.asname or alias.name)
+                elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                    for alias in node.names:
+                        if alias.name in ("loads", "load"):
+                            direct_load_aliases.add(alias.asname or alias.name)
+
+            hits: list[str] = []
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr in ("loads", "load")
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in json_aliases
+                ):
+                    hits.append(f"{label}:{node.lineno}")
+                elif isinstance(func, ast.Name) and func.id in direct_load_aliases:
+                    hits.append(f"{label}:{node.lineno}")
+            return hits
+
+        # Anti-vacuidade: o detector AST deve sinalizar `json.loads` e `from json import loads`.
+        self.assertEqual(
+            _find_json_load_calls("import json\nx = json.loads('{}')\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_json_load_calls("from json import loads as jl\nx = jl('{}')\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+
+        contract_path = ROOT / RELEASE_GOVERNANCE_CONTRACT_REL
+        violations = _find_json_load_calls(
+            contract_path.read_text(encoding="utf-8"),
+            RELEASE_GOVERNANCE_CONTRACT_REL,
+        )
+        self.assertEqual(
+            violations,
+            [],
+            msg=(
+                "Chamadas diretas a `json.loads`/`json.load` proibidas em "
+                f"`{RELEASE_GOVERNANCE_CONTRACT_REL}` (use `loads_strict_json` canônico): "
+                f"{violations}"
+            ),
+        )
 
     def test_verify_linux_packages_fails_closed_on_strict_json_inventory_secrets_symlinks_and_missing_dpkg(
         self,
