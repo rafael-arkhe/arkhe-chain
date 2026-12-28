@@ -82,6 +82,8 @@ struct SequenceData {
     int get_prompt_len() const { return prompt_len; }
     int get_output_len() const { return get_len() - prompt_len; }
     const std::vector<int> &get_token_ids() const { return token_ids; }
+    /// Retorna o último token da sequência.
+    /// Pré-condição: `!token_ids.empty()` (falha fail-closed via `TORCH_CHECK`).
     int get_last_token_id() const { return token_ids.back(); }
 
     std::vector<int> token_ids;
@@ -288,6 +290,8 @@ public:
         input.compressed_tokens.token_ids.reserve(input.compressed_tokens.token_ids.size() + generation.stopping.max_tokens);
     }
 
+    /// Calcula o número de blocos de KV cache necessários para a sequência.
+    /// Pré-condição: `cache.block_size > 0` (falha fail-closed via `TORCH_CHECK_GT`).
     int get_num_blocks() const {
         return (get_len() + schedule.total_inflight_tokens + get_nextn_len() + cache.block_size - 1) / cache.block_size;
     }

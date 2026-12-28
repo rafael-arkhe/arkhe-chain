@@ -6,6 +6,11 @@
 
 #include "sequence.hpp"
 
+/// Atualiza e acumula os prompt logprobs por sequência.
+/// Pré-condições:
+/// - `seq_metadata_list.size() == prompt_logprobs.size()`
+/// - `seq_metadata_list[i] != nullptr` sempre que `prompt_logprobs[i].has_value()`
+///   (falha fail-closed via `TORCH_CHECK`).
 inline std::vector<std::vector<double>> update_prompt_logprobs(
     const std::vector<SequenceMetadata *> &seq_metadata_list, const std::vector<std::optional<std::vector<double>>> &prompt_logprobs) {
     TORCH_CHECK(seq_metadata_list.size() == prompt_logprobs.size());
