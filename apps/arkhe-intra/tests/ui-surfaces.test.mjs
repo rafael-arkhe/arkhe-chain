@@ -6190,6 +6190,33 @@ test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, ob
     assert.ok(src.includes(token), `${relPath} deve conectar-se ao USF P7 Studio via ${token}`);
   }
 
+  // Contratos tipados de erro (403/429/503), auditoria estruturada e cobertura axe-core WCAG 2.2 AA
+  const usfStudioSrc = readFileSync(join(root, 'lib/usf-studio.ts'), 'utf8');
+  for (const contractToken of [
+    'export type UsfApiErrorPayload',
+    'export type UsfAuditDeniedEvent',
+    'USF_API_ERROR_CODES',
+    'USF_AUDIT_DENIED_ACTION',
+    'USF_MODAL_EXPORT_A11Y_SPEC',
+    'USF_FORBIDDEN',
+    'USF_RATE_LIMITED',
+    'USF_SNAPSHOT_UNAVAILABLE',
+  ]) {
+    assert.ok(usfStudioSrc.includes(contractToken), `lib/usf-studio.ts deve exportar contrato "${contractToken}"`);
+  }
+  const auditLabelsSrc = readFileSync(join(root, 'lib/audit-labels.mjs'), 'utf8');
+  assert.ok(
+    auditLabelsSrc.includes('usf_snapshot_access_denied'),
+    'lib/audit-labels.mjs deve definir rótulo pt-BR para usf_snapshot_access_denied',
+  );
+  const usfA11ySpecSrc = readFileSync(join(root, 'e2e/usf-a11y.spec.mjs'), 'utf8');
+  for (const a11yToken of ['wcag22aa', 'AxeBuilder', 'Freeze Gate', 'Prévia ConformanceReport', 'Exportar JSON']) {
+    assert.ok(
+      usfA11ySpecSrc.includes(a11yToken),
+      `e2e/usf-a11y.spec.mjs deve cobrir "${a11yToken}" em WCAG 2.2 AA`,
+    );
+  }
+
   // Sincronização de URL ao clicar nas abas do USF P7 Studio
   const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
   assert.ok(

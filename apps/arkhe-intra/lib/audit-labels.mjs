@@ -58,6 +58,9 @@ export const AUDIT_ACTION_LABELS = Object.freeze({
   development_rejected: 'Proposta rejeitada',
   preview_admitted: 'Prévia admitida',
 
+  // USF P7
+  usf_snapshot_access_denied: 'Acesso negado ao snapshot USF P7',
+
   // Evaluations
   evaluation_baseline_frozen: 'Baseline congelado',
   evaluation_baseline_measured: 'Baseline medido',
