@@ -3597,6 +3597,16 @@ class InfraManifestTests(unittest.TestCase):
             barman.get("s3Credentials", {}).get("inheritFromIAMRole") is True,
             "postgres-ha.yaml deve configurar s3Credentials.inheritFromIAMRole: true",
         )
+        self.assertEqual(
+            barman.get("wal", {}).get("encryption"),
+            "AES256",
+            "postgres-ha.yaml deve configurar barmanObjectStore.wal.encryption: AES256",
+        )
+        self.assertEqual(
+            barman.get("data", {}).get("encryption"),
+            "AES256",
+            "postgres-ha.yaml deve configurar barmanObjectStore.data.encryption: AES256",
+        )
 
         sched = by_kind["ScheduledBackup"]
         self.assertEqual(
@@ -3853,6 +3863,52 @@ class InfraManifestTests(unittest.TestCase):
                 self.assertTrue(
                     any("seccompProfile" in e for e in errs),
                     f"Esperado erro ao omitir seccompProfile do Pooler, obtido: {errs}",
+                )
+
+            with self.subTest("wal_missing_encryption_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if d.get("kind") == "Cluster":
+                        (
+                            d.get("spec", {})
+                            .get("backup", {})
+                            .get("barmanObjectStore", {})
+                            .get("wal", {})
+                            .pop("encryption", None)
+                        )
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-wal-enc.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("wal.encryption" in e for e in errs),
+                    f"Esperado erro ao omitir barmanObjectStore.wal.encryption, obtido: {errs}",
+                )
+
+            with self.subTest("data_missing_encryption_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if d.get("kind") == "Cluster":
+                        (
+                            d.get("spec", {})
+                            .get("backup", {})
+                            .get("barmanObjectStore", {})
+                            .get("data", {})
+                            .pop("encryption", None)
+                        )
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-data-enc.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("data.encryption" in e for e in errs),
+                    f"Esperado erro ao omitir barmanObjectStore.data.encryption, obtido: {errs}",
                 )
 
         # 5. validate_cloud_manifests.py executa sem falhas

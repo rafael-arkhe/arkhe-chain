@@ -232,6 +232,10 @@ pub fn citation_error_json(err: &CitationError) -> serde_json::Value {
             "entailment_score": entailment_score,
             "contradiction_score": contradiction_score,
         }),
+        CitationError::SuspiciousUnicodeObfuscation { codepoint } => serde_json::json!({
+            "error": "suspicious_unicode_obfuscation",
+            "codepoint": codepoint,
+        }),
     }
 }
 
