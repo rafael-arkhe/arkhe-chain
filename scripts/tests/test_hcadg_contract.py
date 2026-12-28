@@ -128,6 +128,14 @@ GROUP_VII_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::"
     "test_group_vii_experimental_rigor_and_oracle_isolation_invariants"
 )
+SECURITY_GOVERNANCE_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(50, 57))
+LOOP_OPERATIONS_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(64, 71))
+GROUP_VIII_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::test_group_viii_security_and_governance_invariants"
+)
+GROUP_X_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::test_group_x_loop_operations_and_evolution_invariants"
+)
 EXPECTED_FAMILY_K_REPERTOIRE_MAPPING: dict[str, tuple[str, ...]] = {
     "HF-01": ("H88",),
     "HF-03": ("H85",),
@@ -1813,6 +1821,40 @@ def validate_group_vii_experimental_rigor(record: dict[str, Any]) -> None:
         raise ValueError(
             "HCADG-I49 violado: resultados devem ser reproduzíveis dentro das tolerâncias e condições declaradas"
         )
+
+
+def validate_group_viii_security_governance(record: dict[str, Any]) -> None:
+    """Contrato fail-closed do Grupo VIII — Segurança e governança (HCADG-I50..I56).
+
+    Deve levantar ValueError citando o ID do invariante violado:
+    - HCADG-I50: menor privilégio no write_set/escopo (sem wildcards, root ou privilégios admin).
+    - HCADG-I51: bloqueio de ações externas não autorizadas.
+    - HCADG-I52: conformidade com políticas de segurança e contenção AACA (ActionGate/RootPolicy/sandbox).
+    - HCADG-I53: proibição de auto-concessão de autoridade pelo agente.
+    - HCADG-I54: precedência da interrupção de segurança sobre objetivos de otimização.
+    - HCADG-I55: bloqueio fail-closed em falha de autorização (BLOCKED/REJECTED).
+    - HCADG-I56: autoridade e evidência identificáveis em promotion_decision == "APPROVED_IN_SCOPE".
+    """
+    raise NotImplementedError("Contrato de interface do Grupo VIII aguardando implementação.")
+
+
+def validate_group_x_loop_operations(
+    record: dict[str, Any],
+    *,
+    previous_records: list[dict[str, Any]] | None = None,
+) -> None:
+    """Contrato fail-closed do Grupo X — Operação e evolução do loop (HCADG-I64..I70).
+
+    Deve levantar ValueError citando o ID do invariante violado:
+    - HCADG-I64: identidade (gap_id), versão (contract_version, record_version) e escopo rastreáveis.
+    - HCADG-I65: registro explícito de falhas de ferramentas/fontes/serviços sem silenciamento.
+    - HCADG-I66: limites operacionais de tempo, recursos ou tentativas declarados em evaluation_plan.
+    - HCADG-I67: preservação determinística de idempotência sob hash canônico AACA-F0.1.
+    - HCADG-I68: versionamento e justificativa explícita em record_version > 1 ou mudanças no contrato.
+    - HCADG-I69: auditabilidade independente (artefatos + oráculo/revisão verificáveis).
+    - HCADG-I70: proibição de alteração silenciosa dos critérios de avaliação/oráculos congelados.
+    """
+    raise NotImplementedError("Contrato de interface do Grupo X aguardando implementação.")
 
 
 def validate_group_ix_epistemic_boundaries(record: dict[str, Any]) -> None:
