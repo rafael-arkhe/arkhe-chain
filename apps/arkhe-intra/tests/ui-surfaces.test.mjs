@@ -37,17 +37,24 @@ import {
   UI_ERROR_FALLBACK,
   validateRecoveryPasswordPair,
 } from '../lib/client.ts';
-import { buildHomeMetricCards, resolveHomeViewState } from '../lib/home-view-state.mjs';
+import {
+  buildHomeMetricCards,
+  HOME_METRIC_ROUTES,
+  resolveHomeViewState,
+} from '../lib/home-view-state.mjs';
 import { canAccessRoute, ROUTE_ACCESS } from '../lib/types.ts';
 import {
   advanceRpcIdempotencyStep,
   buildConformanceReport,
+  buildUsfAuditArtifactBundle,
+  buildUsfViewHref,
   buildXcfReviewSummaryJson,
   detectDependencyCycles,
   evaluateTemporaryCleanup,
   filterUsfLabs,
   filterXcfFindings,
   reconcileQuarantineRecord,
+  resolveUsfViewId,
   simulateAtomicPublish,
   simulateExecutionEscape,
   simulateRpcCrashUnknown,
@@ -65,6 +72,8 @@ import {
   USF_LOGICAL_HIERARCHY,
   USF_NEG_VECTORS,
   USF_NO_SECURITY_AUTHORITY_LABEL,
+  USF_ORIGINAL_RC4_SOURCE_STATUS,
+  USF_P7_BRIDGE_SCHEMA_VERSION,
   USF_POLICY_ENGINE_ID,
   USF_PRINCIPALS,
   USF_RPC_CRITERIA,
@@ -76,6 +85,7 @@ import {
   USF_XCF_FINDINGS,
   validateInterfaceContractI5,
 } from '../lib/usf-studio.ts';
+import { usfRepositorySnapshot } from '../lib/development.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -387,6 +397,7 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   for (const label of [
     'Comparador de revisões',
     'Revisão base',
+    'Inverter revisões',
     'Revisão alvo',
     'Unificado',
     'Lado a lado',
@@ -397,6 +408,14 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   ]) {
     assert.ok(comparatorSrc.includes(label), `RevisionComparator missing pt-BR label: ${label}`);
   }
+
+  // O(1) Map indexing and O(k) deduplication (no O(k^2) filter+findIndex)
+  assert.ok(comparatorSrc.includes('new Map'), 'RevisionComparator must index revision entries with new Map');
+  assert.equal(
+    comparatorSrc.includes('.findIndex('),
+    false,
+    'RevisionComparator must not use O(k^2) filter(findIndex) deduplication',
+  );
 
   // Accessible tablist, keyboard navigation, and explicit +/- markers alongside color styling
   assert.ok(comparatorSrc.includes('role="tablist"'), 'RevisionComparator must expose a role="tablist" for layout switching');
@@ -412,6 +431,11 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
     auditoriaCss,
     /\.comparator-select-field select:focus-visible,\s*\.comparator-layout-tabs button:focus-visible,\s*\.comparator-changed-only input:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
     'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for RevisionComparator controls',
+  );
+  assert.match(
+    auditoriaCss,
+    /\.comparator-swap-btn:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
+    'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for Inverter revisões button',
   );
 
   const tokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
@@ -5235,6 +5259,42 @@ test('resolveHomeViewState fail-closed under dashboard error', () => {
     /dashboard\.isPending\s*\?\s*\(\s*<p\s+className="thinking"/,
     'app/page.tsx não deve manter o ramo aberto dashboard.isPending para a seção de tarefas',
   );
+
+  // 7. Contrato HOME_METRIC_ROUTES congelado (O(1)) e consumo fail-closed em .metrics via buildHomeMetricCards
+  assert.equal(
+    Object.isFrozen(HOME_METRIC_ROUTES),
+    true,
+    'HOME_METRIC_ROUTES deve ser congelado via Object.freeze',
+  );
+  assert.deepEqual(
+    HOME_METRIC_ROUTES,
+    {
+      documents: '/documentos',
+      published: '/documentos?state=published',
+      pending: '#minhas-tarefas',
+    },
+    'HOME_METRIC_ROUTES deve mapear os 3 destinos canônicos da Home',
+  );
+  assert.deepEqual(
+    buildHomeMetricCards({
+      viewKind: 'ready',
+      documentsCount: 1,
+      publishedCount: 1,
+      tasksCount: 1,
+    }).map((card) => card.href),
+    [HOME_METRIC_ROUTES.documents, HOME_METRIC_ROUTES.published, HOME_METRIC_ROUTES.pending],
+    'buildHomeMetricCards deve derivar os 3 hrefs diretamente de HOME_METRIC_ROUTES',
+  );
+  assert.match(
+    homeSrc,
+    /<div\s+className="metrics">[\s\S]*?metricCards\.map\([\s\S]*?card\.interactive\s*\?\s*\(\s*<Link[\s\S]*?href=\{card\.href\}[\s\S]*?\)\s*:\s*\(\s*<div/,
+    'bloco .metrics em app/page.tsx deve renderizar <Link> apenas quando card.interactive (ready) e <div> estático fora de ready',
+  );
+  assert.match(
+    homeSrc,
+    /<section\s+className="panel"\s+id="minhas-tarefas">/,
+    'app/page.tsx deve declarar id="minhas-tarefas" na seção Minhas tarefas para o destino HOME_METRIC_ROUTES.pending',
+  );
 });
 
 test('buildHomeMetricCards fail-closed contract across loading, error and ready states', () => {
@@ -5988,8 +6048,87 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
     'Simular Rotação / Revogação',
     'Erros & Critérios (RPC-001..016)',
     'Simular Validação RPC',
+    'usf/snapshot',
+    'resolveUsfViewId',
+    'buildUsfAuditArtifactBundle',
+    'ORIGINAL_RC4_SOURCE_127ED848',
   ]) {
     assert.ok(usfPageSrc.includes(requiredToken), `app/usf/page.tsx deve conter "${requiredToken}"`);
+  }
+});
+
+test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, observabilidade e páginas conectadas', () => {
+  // Deep-link fail-closed e pacote de auditoria determinístico
+  assert.equal(resolveUsfViewId('conformance'), 'conformance');
+  assert.equal(resolveUsfViewId('ARTIFACTS'), 'artifacts');
+  assert.equal(resolveUsfViewId('invalida'), 'workspace');
+  assert.equal(resolveUsfViewId(null), 'workspace');
+  assert.equal(buildUsfViewHref('workspace'), '/usf');
+  assert.equal(buildUsfViewHref('trust'), '/usf?view=trust');
+
+  // Snapshot real de schemas/usf/, canon_v1_rc4 e architecture-registry.toml (acesso owner)
+  const payload = usfRepositorySnapshot({ role: 'owner', id: 'owner-1' }, repoRoot);
+  assert.equal(payload.schema_version, USF_P7_BRIDGE_SCHEMA_VERSION);
+  assert.equal(payload.ui_authority, USF_NO_SECURITY_AUTHORITY_LABEL);
+  assert.equal(payload.authority_engine, USF_POLICY_ENGINE_ID);
+  assert.equal(payload.freeze_gate, 'NOT_AUTHORIZED');
+  assert.equal(payload.original_rc4_source_127ed848, USF_ORIGINAL_RC4_SOURCE_STATUS);
+  assert.equal(payload.canonical_labs_count, 25);
+  assert.equal(payload.schema_registry.all_digests_verified, true);
+  assert.equal(payload.schema_registry.total_schemas, 10);
+  assert.equal(payload.rc4_canon.message_count, 40);
+  assert.equal(payload.rc4_canon.enum_count, 19);
+  assert.equal(payload.rc4_canon.reconstructed_proto_matches_expected, true);
+  assert.equal(payload.rc4_canon.original_rc4_source_127ed848, 'NOT_RECOVERED');
+  assert.equal(payload.rc4_canon.freeze_gate, 'NOT_AUTHORIZED');
+  assert.ok(
+    payload.architecture_registry_crates.some((c) => c.crate_name === 'usf-contracts'),
+    'Snapshot deve incluir crate usf-contracts do architecture-registry.toml',
+  );
+  assert.match(payload.snapshot_digest, /^sha256:[0-9a-f]{64}$/);
+
+  // Fail-closed para papéis não-owner
+  assert.throws(
+    () => usfRepositorySnapshot({ role: 'author', id: 'author-1' }, repoRoot),
+    (err) => err?.status === 403,
+  );
+
+  // Pacote determinístico de auditoria preserva todos os portões normativos
+  const report = buildConformanceReport('USF-C4-SECURITY', USF_FS_TESTS, USF_NEG_VECTORS);
+  const bundle = buildUsfAuditArtifactBundle({
+    activeView: 'conformance',
+    conformanceReport: report,
+    repositorySnapshot: payload,
+  });
+  assert.equal(bundle.schema, 'usf.p7-audit-artifact.v1');
+  assert.equal(bundle.ui_authority, USF_NO_SECURITY_AUTHORITY_LABEL);
+  assert.equal(bundle.authority_engine, USF_POLICY_ENGINE_ID);
+  assert.equal(bundle.freeze_gate, 'NOT_AUTHORIZED');
+  assert.equal(bundle.original_rc4_source_127ed848, 'NOT_RECOVERED');
+  assert.equal(bundle.repository_snapshot?.snapshot_digest, payload.snapshot_digest);
+
+  // Wiring de rota HTTP e telemetria
+  const httpSrc = readFileSync(join(root, 'lib/http.mjs'), 'utf8');
+  assert.ok(httpSrc.includes("path === 'usf/snapshot'"), 'http.mjs deve expor GET /api/usf/snapshot');
+  assert.ok(httpSrc.includes('usfRepositorySnapshot'), 'http.mjs deve delegar para usfRepositorySnapshot');
+  const obsSrc = readFileSync(join(root, 'lib/observability.mjs'), 'utf8');
+  assert.ok(obsSrc.includes("'usf/snapshot'"), 'observability.mjs deve monitorar endpoint usf/snapshot');
+
+  // Conexões cruzadas reais em páginas, componentes, sitemap e rodapé (sem alterar status-banner)
+  const checks = [
+    ['app/page.tsx', "buildUsfViewHref('conformance')"],
+    ['app/auditoria/page.tsx', "buildUsfViewHref('artifacts')"],
+    ['app/verificar/page.tsx', "buildUsfViewHref('conformance')"],
+    ['app/desenvolvimento/page.tsx', "buildUsfViewHref('graph')"],
+    ['app/avaliacoes/page.tsx', "buildUsfViewHref('conformance')"],
+    ['app/credenciais/page.tsx', "buildUsfViewHref('trust')"],
+    ['components/document-detail.tsx', "buildUsfViewHref('artifacts')"],
+    ['app/sitemap.ts', '${BASE_URL}/usf'],
+    ['components/shell.tsx', 'href="/usf"'],
+  ];
+  for (const [relPath, token] of checks) {
+    const src = readFileSync(join(root, relPath), 'utf8');
+    assert.ok(src.includes(token), `${relPath} deve conectar-se ao USF P7 Studio via ${token}`);
   }
 });
 

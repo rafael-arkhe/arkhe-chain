@@ -13,28 +13,48 @@ Executa o fluxo completo especificado na seção §11.2 da arquitetura USF v0.1:
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import struct
+import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
 from usf_mvp.contracts import (
+    CANONICAL_LABS,
+    ORIGINAL_RC4_SOURCE_127ED848_STATUS,
+    USF_FREEZE_GATE_STATUS,
+    USF_NO_SECURITY_AUTHORITY_LABEL,
+    USF_P7_BRIDGE_SCHEMA_VERSION,
+    USF_POLICY_ENGINE_ID,
     ComponentDeclaration,
     ComponentLifecycleState,
     ComponentPolicy,
     DependencySpec,
     DependencyType,
+    ErrorCode,
     EvidenceStatus,
     ExecutionContract,
     PortContract,
     ResourceQuota,
+    UsfError,
+    UsfP7RepositorySnapshot,
+    UsfRc4CanonStatus,
+    canonical_digest,
+    verify_usf_schema_registry_digests,
 )
 from usf_mvp.labs.lab02_database import WalDatabase
 from usf_mvp.labs.lab06_compiler import Lab06Compiler
 from usf_mvp.labs.lab11_cpu_emulator import Lab11CpuEmulator
 from usf_mvp.platform import FoundryPlatform
+from usf_mvp.rc4_canon_validator import (
+    EXPECTED_RECONSTRUCTED_PROTO_SHA256,
+    load_rc4_normative_profile,
+)
 
 DEFAULT_MVP_PROGRAM = """
 // Programa de referência MVP F5: exercita 32-bit little-endian, RAM e registradores
@@ -282,7 +302,152 @@ def run_mvp_f5_triad(workdir: Path | str) -> dict[str, Any]:
     }
 
 
-def main() -> None:
+def load_usf_architecture_registry_crates(repo_root: Path) -> tuple[dict[str, str], ...]:
+    """Lê referências USF (`usf-contracts`, `arkhe-usf`) em `architecture-registry.toml`."""
+    registry_path = repo_root / "architecture-registry.toml"
+    if not registry_path.is_file():
+        return ()
+    data = tomllib.loads(registry_path.read_text(encoding="utf-8"))
+    found: list[dict[str, str]] = []
+    for section_name in ("reserved_crates", "domain_crates"):
+        section = data.get(section_name, {})
+        if not isinstance(section, dict):
+            continue
+        for crate_name in sorted(section):
+            if "usf" not in crate_name.lower():
+                continue
+            meta = section[crate_name]
+            if not isinstance(meta, dict):
+                continue
+            found.append(
+                {
+                    "crate_name": crate_name,
+                    "canonical_path": str(meta.get("canonical_path", "")),
+                    "layer": str(meta.get("layer", section_name)),
+                }
+            )
+    return tuple(found)
+
+
+def build_usf_p7_repository_snapshot(repo_root: Path | None = None) -> UsfP7RepositorySnapshot:
+    """Constrói ponte JSON determinística USF P7 conectando schemas, RC4 e registry.
+
+    Fail-closed: rejeita divergência de digest em `schemas/usf/registry.json` ou no
+    `.proto` reconstruído `usf_canon_v1_rc4_reconstructed.proto`, mantendo estritamente
+    `Freeze Gate: NOT_AUTHORIZED`, `Sem autoridade de segurança`, `USF-FND-003` e
+    `ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED`.
+    """
+    root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
+    schema_dir = root / "schemas" / "usf"
+    rc4_dir = schema_dir / "canon_v1_rc4"
+
+    registry_snapshot = verify_usf_schema_registry_digests(schema_dir)
+    rc4_profile = load_rc4_normative_profile(rc4_dir)
+
+    recon_proto = rc4_dir / "usf_canon_v1_rc4_reconstructed.proto"
+    if not recon_proto.is_file():
+        raise UsfError(
+            ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
+            f"Proto RC4 reconstruído ausente: {recon_proto}",
+        )
+    recon_sha = hashlib.sha256(recon_proto.read_bytes()).hexdigest()
+    recon_matches = recon_sha == EXPECTED_RECONSTRUCTED_PROTO_SHA256
+    if not recon_matches:
+        raise UsfError(
+            ErrorCode.ARTIFACT_INTEGRITY_FAILURE,
+            f"SHA-256 do proto RC4 reconstruído diverge: esperado {EXPECTED_RECONSTRUCTED_PROTO_SHA256}, obtido {recon_sha}.",
+        )
+
+    rc4_status = UsfRc4CanonStatus(
+        profile_version=str(rc4_profile.raw.get("profile_version", "usf.canon.v1.rc4")),
+        message_count=len(rc4_profile.messages),
+        enum_count=len(rc4_profile.enums),
+        reconstructed_proto_sha256=recon_sha,
+        reconstructed_proto_matches_expected=True,
+        original_rc4_source_127ed848=ORIGINAL_RC4_SOURCE_127ED848_STATUS,
+        freeze_gate=USF_FREEZE_GATE_STATUS,
+    )
+    labs = tuple(
+        {"lab_id": entry.lab_id, "name": entry.name, "class": entry.lab_class}
+        for entry in CANONICAL_LABS.values()
+    )
+    arch_crates = load_usf_architecture_registry_crates(root)
+
+    body_for_digest = {
+        "schema_version": USF_P7_BRIDGE_SCHEMA_VERSION,
+        "ui_authority": USF_NO_SECURITY_AUTHORITY_LABEL,
+        "authority_engine": USF_POLICY_ENGINE_ID,
+        "freeze_gate": USF_FREEZE_GATE_STATUS,
+        "original_rc4_source_127ed848": ORIGINAL_RC4_SOURCE_127ED848_STATUS,
+        "canonical_labs_count": len(labs),
+        "canonical_labs": list(labs),
+        "schema_registry": registry_snapshot.to_dict(),
+        "rc4_canon": rc4_status.to_dict(),
+        "architecture_registry_crates": list(arch_crates),
+    }
+    digest = canonical_digest(body_for_digest)
+    return UsfP7RepositorySnapshot(
+        schema_version=USF_P7_BRIDGE_SCHEMA_VERSION,
+        ui_authority=USF_NO_SECURITY_AUTHORITY_LABEL,
+        authority_engine=USF_POLICY_ENGINE_ID,
+        freeze_gate=USF_FREEZE_GATE_STATUS,
+        original_rc4_source_127ed848=ORIGINAL_RC4_SOURCE_127ED848_STATUS,
+        canonical_labs_count=len(labs),
+        canonical_labs=labs,
+        schema_registry=registry_snapshot,
+        rc4_canon=rc4_status,
+        architecture_registry_crates=arch_crates,
+        snapshot_digest=digest,
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Orquestrador USF MVP F5 e ponte determinística USF P7."
+    )
+    parser.add_argument(
+        "--export-p7-snapshot",
+        action="store_true",
+        help="Exporta snapshot JSON determinístico USF P7 (schemas, RC4 e architecture-registry).",
+    )
+    parser.add_argument(
+        "--verify-p7",
+        action="store_true",
+        help="Verifica fail-closed a integridade USF P7 (schemas, RC4 e tríade F5).",
+    )
+    args = parser.parse_args(argv)
+
+    if args.export_p7_snapshot:
+        snapshot = build_usf_p7_repository_snapshot()
+        print(json.dumps(snapshot.to_dict(), indent=2, ensure_ascii=False))
+        return
+
+    if args.verify_p7:
+        snapshot = build_usf_p7_repository_snapshot()
+        with tempfile.TemporaryDirectory(prefix="usf_mvp_f5_") as tmp:
+            triad_report = run_mvp_f5_triad(Path(tmp))
+        if triad_report.get("status") != "PASS":
+            print(
+                json.dumps({"status": "FAIL", "triad": triad_report}, indent=2, ensure_ascii=False),
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        summary = {
+            "status": "PASS",
+            "schema_version": snapshot.schema_version,
+            "ui_authority": snapshot.ui_authority,
+            "authority_engine": snapshot.authority_engine,
+            "freeze_gate": snapshot.freeze_gate,
+            "original_rc4_source_127ed848": snapshot.original_rc4_source_127ed848,
+            "schemas_verified": len(snapshot.schema_registry.entries),
+            "rc4_messages": snapshot.rc4_canon.message_count,
+            "rc4_enums": snapshot.rc4_canon.enum_count,
+            "snapshot_digest": snapshot.snapshot_digest,
+            "triad_status": triad_report["status"],
+        }
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return
+
     with tempfile.TemporaryDirectory(prefix="usf_mvp_f5_") as tmp:
         report = run_mvp_f5_triad(Path(tmp))
         print(json.dumps(report, indent=2, ensure_ascii=False))

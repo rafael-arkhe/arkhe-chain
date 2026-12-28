@@ -5,6 +5,22 @@
  */
 
 /**
+ * @typedef {'documents' | 'published' | 'pending'} HomeMetricKey
+ */
+
+/**
+ * Tabela estática congelada de rotas de drill-down dos 3 cards de `.metrics` na Home.
+ * Complexidade DSA: O(1) tempo e O(1) espaço no lookup de destino.
+ *
+ * @type {Readonly<Record<HomeMetricKey, string>>}
+ */
+export const HOME_METRIC_ROUTES = Object.freeze({
+  documents: '/documentos',
+  published: '/documentos?state=published',
+  pending: '#minhas-tarefas',
+});
+
+/**
  * @typedef {'–' | 'Indisponível' | 'Configurada' | 'Pendente'} HomeRekorLabel
  */
 
@@ -97,7 +113,7 @@ export function buildHomeMetricCards(input = {}) {
       id: 'documents',
       label: 'DOCUMENTOS',
       value: documentsValue,
-      href: '/documentos',
+      href: HOME_METRIC_ROUTES.documents,
       ariaLabel: interactive
         ? `Documentos: ${documentsValue}. Abrir biblioteca de documentos`
         : `Documentos: ${inactiveStatus}`,
@@ -107,7 +123,7 @@ export function buildHomeMetricCards(input = {}) {
       id: 'published',
       label: 'PUBLICADOS',
       value: publishedValue,
-      href: '/documentos?state=published',
+      href: HOME_METRIC_ROUTES.published,
       ariaLabel: interactive
         ? `Publicados: ${publishedValue}. Abrir documentos publicados`
         : `Publicados: ${inactiveStatus}`,
@@ -117,7 +133,7 @@ export function buildHomeMetricCards(input = {}) {
       id: 'tasks',
       label: 'PARA VOCÊ',
       value: tasksValue,
-      href: '#minhas-tarefas',
+      href: HOME_METRIC_ROUTES.pending,
       ariaLabel: interactive
         ? `Para você: ${tasksValue} ações pendentes. Ir para Minhas tarefas`
         : `Para você: ${inactiveStatus}`,

@@ -138,3 +138,42 @@ def test_declared_capability_is_not_verified_and_ui_cannot_bypass_policy(tmp_pat
             evidence_id="non-existent",
         )
     assert exc.value.code in {ErrorCode.POLICY_DENIED, ErrorCode.EVIDENCE_INVALID}
+
+    # Snapshot P7 somente-leitura preserva portões normativos sem autoridade de segurança
+    snapshot = platform.ui_gateway.export_p7_snapshot()
+    assert snapshot["ui_authority"] == "Sem autoridade de segurança"
+    assert snapshot["authority_engine"] == "USF-FND-003"
+    assert snapshot["freeze_gate"] == "NOT_AUTHORIZED"
+    assert snapshot["original_rc4_source_127ed848"] == "NOT_RECOVERED"
+    assert snapshot["canonical_labs_count"] == 25
+    assert snapshot["components_count"] == 1
+    assert snapshot["event_ledger"]["chain_valid"] is True
+    assert snapshot["snapshot_digest"].startswith("sha256:")
+
+
+def test_usf_schema_registry_digests_verified_and_fail_closed_on_tamper(tmp_path: Path) -> None:
+    """Conecta python/usf_mvp a schemas/usf/registry.json e falha fechado em adulteração."""
+    from usf_mvp.contracts import (
+        default_usf_schema_dir,
+        verify_usf_schema_registry_digests,
+    )
+
+    real_snapshot = verify_usf_schema_registry_digests(default_usf_schema_dir())
+    assert real_snapshot.network_fetch_allowed is False
+    assert real_snapshot.all_digests_verified is True
+    assert real_snapshot.contract_schema_count == 9
+    assert len(real_snapshot.entries) == 10
+
+    # Cópia isolada com 1 byte adulterado deve falhar com ARTIFACT_INTEGRITY_FAILURE
+    src_dir = default_usf_schema_dir()
+    tampered_dir = tmp_path / "schemas_usf"
+    tampered_dir.mkdir(parents=True)
+    for item in src_dir.iterdir():
+        if item.is_file():
+            (tampered_dir / item.name).write_bytes(item.read_bytes())
+    target_schema = tampered_dir / "usf.common.v1.schema.json"
+    target_schema.write_bytes(target_schema.read_bytes() + b"\n")
+
+    with pytest.raises(UsfError) as exc:
+        verify_usf_schema_registry_digests(tampered_dir)
+    assert exc.value.code == ErrorCode.ARTIFACT_INTEGRITY_FAILURE
