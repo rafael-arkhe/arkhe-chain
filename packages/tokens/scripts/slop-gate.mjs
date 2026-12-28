@@ -179,6 +179,7 @@ function auditTarget(targetSpec, shared) {
   const radiusByFile = {};
   let transitionAllHits = 0;
   let layoutAnimHits = 0;
+  let backdropBlurHits = 0;
   let reducedMotionOk = false;
   let interactiveDivHits = 0;
   let focusRemovedHits = 0;
@@ -205,6 +206,10 @@ function auditTarget(targetSpec, shared) {
     }
 
     for (const m of text.matchAll(/font-size\s*:\s*(\d+(?:\.\d+)?)px/gi)) {
+      const sz = Number(m[1]);
+      if (sz > 0 && sz < MIN_UI_FONT_PX) microTextHits++;
+    }
+    for (const m of text.matchAll(/(?<![a-z0-9_-])font\s*:\s*(?:[a-z0-9-]+\s+)*(\d+(?:\.\d+)?)px\b/gi)) {
       const sz = Number(m[1]);
       if (sz > 0 && sz < MIN_UI_FONT_PX) microTextHits++;
     }
@@ -253,6 +258,14 @@ function auditTarget(targetSpec, shared) {
       transitionAllHits++;
       notes.push(`D5 ${r}: Tailwind transition-all banned`);
     }
+    for (const m of text.matchAll(/\banimate-(?:pulse|bounce)\b/g)) {
+      layoutAnimHits++;
+      notes.push(`D5 ${r}: SLOP-I17 ${m[0]} banned`);
+    }
+    for (const _m of text.matchAll(/\bbackdrop-blur-md\b/g)) {
+      backdropBlurHits++;
+      notes.push(`D3 ${r}: backdrop-blur-md glassmorphism banned`);
+    }
     for (const _m of text.matchAll(/<(?:div|span)\b[^>]*\bonClick\s*=/g)) {
       interactiveDivHits++;
       notes.push(`D6 ${r}: interactive div/span with onClick`);
@@ -298,6 +311,7 @@ function auditTarget(targetSpec, shared) {
     off_scale_spacing: offScaleSpacing,
     transition_all: transitionAllHits,
     layout_animations: layoutAnimHits,
+    backdrop_blur: backdropBlurHits,
     interactive_divs: interactiveDivHits,
     focus_removed: focusRemovedHits,
     competing_libs: competingLibs,
@@ -315,6 +329,7 @@ function auditTarget(targetSpec, shared) {
     gradient_text: current.gradient_text * 8,
     transition_all: current.transition_all * 8,
     layout_animations: current.layout_animations * 8,
+    backdrop_blur: current.backdrop_blur * 6,
     interactive_divs: current.interactive_divs * 10,
     focus_removed: current.focus_removed * 10,
     sparkles: current.sparkles * 4,
@@ -336,7 +351,10 @@ function auditTarget(targetSpec, shared) {
 
   if (baselineEntry) {
     for (const [k, v] of Object.entries(current)) {
-      const b = baselineEntry.metrics?.[k];
+      const rawBaseline = baselineEntry.metrics?.[k];
+      const b = typeof rawBaseline === 'number'
+        ? rawBaseline
+        : (k === 'backdrop_blur' ? 0 : undefined);
       if (typeof b === 'number') {
         if (v > b) regressions.push({ metric: k, baseline: b, current: v });
         else if (v < b) improvements.push({ metric: k, baseline: b, current: v });
@@ -371,6 +389,9 @@ function auditTarget(targetSpec, shared) {
       failures.push({ gate: 'G1', code: 'REJECTED_TOKEN_VIOLATION', detail: `dtcg_semantic=${current.dtcg_banned_semantic_refs}, app=${current.app_banned_palette_hits}` });
     }
     if (current.gradient_text > 0) failures.push({ gate: 'G2', code: 'REJECTED_READABILITY', detail: `gradientText=${current.gradient_text}` });
+    if (current.backdrop_blur > 0) {
+      failures.push({ gate: 'G3', code: 'REJECTED_STRUCTURE_SLOP', detail: `backdropBlur=${current.backdrop_blur}` });
+    }
     if (current.transition_all > 0 || current.layout_animations > 0) {
       failures.push({ gate: 'G4', code: 'REJECTED_MOTION_VIOLATION', detail: `transitionAll=${current.transition_all}, layoutAnim=${current.layout_animations}` });
     }
@@ -413,7 +434,7 @@ function auditTarget(targetSpec, shared) {
     `    tokens: { contracted_hex_count: ${allowedHex.size}, dtcg_banned_palette_inventory: ${current.dtcg_banned_palette_inventory}, dtcg_banned_semantic_refs: ${current.dtcg_banned_semantic_refs}, app_banned_palette_hits: ${current.app_banned_palette_hits}, hardcoded: ${current.hardcoded}, distinct_uncontracted_hex: ${current.distinct_uncontracted_hex} }`,
     `    typography: { micro_text: ${current.micro_text}, dim_text: ${current.dim_text}, gradient_text: ${current.gradient_text}, type_scale_ok: ${current.micro_text === 0} }`,
     `    color: { dtcg_default_palette: ${current.dtcg_banned_semantic_refs > 0}, app_default_palette: ${current.app_banned_palette_hits > 0}, contrast_failures: 0 }`,
-    `    layout: { radius_scales_max: ${current.radius_scales_max}, shape_lock_limit: ${MAX_RADIUS_SCALES}, off_scale_spacing: ${current.off_scale_spacing}, nested_cards: 0 }`,
+    `    layout: { radius_scales_max: ${current.radius_scales_max}, shape_lock_limit: ${MAX_RADIUS_SCALES}, off_scale_spacing: ${current.off_scale_spacing}, nested_cards: 0, backdrop_blur: ${current.backdrop_blur} }`,
     `    motion: { transition_all: ${current.transition_all}, layout_animations: ${current.layout_animations}, reduced_motion_ok: ${reducedMotionOk} }`,
     `    a11y: { p0_violations: ${current.interactive_divs + current.focus_removed}, interactive_divs: ${current.interactive_divs}, focus_removed: ${current.focus_removed} }`,
     `    ownership: { dtcg_registry_present: true, dtcg_inventory_hex: ${JSON.stringify(dtcgInventory)}, dtcg_semantic_refs: ${JSON.stringify(dtcgSemanticRefs)} }`,

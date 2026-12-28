@@ -213,6 +213,7 @@ test('Arkhe Enterprise onboarding and representation move focus instead of dropp
 test('Arkhe Enterprise enforces XSS-Gate dynamic CSP and Trusted Types Report-Only exclusively in middleware.ts', () => {
   const nextConfig = readFileSync(join(root, 'next.config.mjs'), 'utf8');
   const middleware = readFileSync(join(root, 'middleware.ts'), 'utf8');
+  assert.match(nextConfig, /productionBrowserSourceMaps:\s*false/);
   assert.doesNotMatch(nextConfig, /key:\s*['"]Content-Security-Policy['"]/);
   assert.doesNotMatch(nextConfig, /key:\s*['"]Content-Security-Policy-Report-Only['"]/);
   assert.match(nextConfig, /Reporting-Endpoints/);

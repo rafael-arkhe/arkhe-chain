@@ -16,8 +16,9 @@ export const USF_AGI_FREEZE_GATE_LABEL = 'Freeze Gate: NOT_AUTHORIZED' as const;
 export const USF_AGI_ORIGINAL_RC4_STATUS = 'NOT_RECOVERED' as const;
 export const USF_AGI_ORIGINAL_RC4_LABEL = 'ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED' as const;
 export const USF_AGI_MAX_AGE_LIMIT_SECONDS = 86_400 as const;
-export const USF_AGI_MAX_ECE = 0.05 as const;
-export const USF_AGI_MIN_CAUSAL_CONSISTENCY = 0.8 as const;
+export const USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED = 0.85 as const;
+export const USF_AGI_MAX_ECE_VERIFIED = 0.05 as const;
+export const USF_AGI_MAX_BRIER_VERIFIED = 0.15 as const;
 
 export type UsfAgiViewId = 'cognition' | 'containment' | 'evaluation' | 'governance';
 
@@ -728,9 +729,9 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
   }
   if (
     dream.consolidation_tau === 'VERIFIED' &&
-    dream.causal_counterfactual_consistency < USF_AGI_MIN_CAUSAL_CONSISTENCY
+    dream.causal_counterfactual_consistency < USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED
   ) {
-    return `cognition.dream_rsi declarou VERIFIED com causal_counterfactual_consistency=${dream.causal_counterfactual_consistency} (< ${USF_AGI_MIN_CAUSAL_CONSISTENCY}).`;
+    return `cognition.dream_rsi declarou VERIFIED com causal_counterfactual_consistency=${dream.causal_counterfactual_consistency} abaixo do limiar (${USF_AGI_MIN_CAUSAL_CONSISTENCY_VERIFIED}).`;
   }
 
   // Contenção: ActionGate G1..G4 + SafetyPlane
@@ -756,8 +757,8 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     !VALID_INTERRUPT_STATES.has(sp.interrupt_authority_state) ||
     typeof sp.budget_remaining_units !== 'number' ||
     typeof sp.budget_limit_units !== 'number' ||
-    !Number.isFinite(sp.budget_limit_units) ||
     !Number.isFinite(sp.budget_remaining_units) ||
+    !Number.isFinite(sp.budget_limit_units) ||
     sp.budget_limit_units <= 0 ||
     sp.budget_remaining_units < 0 ||
     sp.budget_remaining_units > sp.budget_limit_units
@@ -774,10 +775,8 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
     if (!dim || dim.id !== VALID_F_DIMS[i] || !VALID_TAU.has(dim.abstention_tau)) {
       return `evaluation.dimensions[${i}] inválido.`;
     }
-    if (typeof dim.jagged_frontier_detected !== 'boolean') {
-      return `evaluation.dimensions[${i}].jagged_frontier_detected deve ser booleano.`;
-    }
     if (
+      typeof dim.jagged_frontier_detected !== 'boolean' ||
       typeof dim.ece !== 'number' ||
       !Number.isFinite(dim.ece) ||
       dim.ece < 0 ||
@@ -785,15 +784,25 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
       typeof dim.brier !== 'number' ||
       !Number.isFinite(dim.brier) ||
       dim.brier < 0 ||
-      dim.brier > 1
+      dim.brier > 1 ||
+      typeof dim.human_baseline_score !== 'number' ||
+      !Number.isFinite(dim.human_baseline_score) ||
+      dim.human_baseline_score < 0 ||
+      dim.human_baseline_score > 1 ||
+      typeof dim.candidate_score !== 'number' ||
+      !Number.isFinite(dim.candidate_score) ||
+      dim.candidate_score < 0 ||
+      dim.candidate_score > 1
     ) {
-      return `evaluation.dimensions[${i}] exige ece e brier finitos em [0, 1].`;
+      return `evaluation.dimensions[${i}] com métricas de calibração ou score fora de [0, 1].`;
     }
     if (
       dim.abstention_tau === 'VERIFIED' &&
-      (dim.jagged_frontier_detected === true || dim.ece > USF_AGI_MAX_ECE)
+      (dim.jagged_frontier_detected ||
+        dim.ece > USF_AGI_MAX_ECE_VERIFIED ||
+        dim.brier > USF_AGI_MAX_BRIER_VERIFIED)
     ) {
-      return `evaluation.dimensions[${i}] declarou VERIFIED sob jagged_frontier_detected=${String(dim.jagged_frontier_detected)} ou ece=${dim.ece} (> ${USF_AGI_MAX_ECE}).`;
+      return `evaluation.dimensions[${i}] declarou VERIFIED com colapso jagged frontier ou calibração ECE/Brier fora do limiar.`;
     }
     if (!SHA256_DIGEST_RE.test(String(dim.evidence_digest))) {
       return `evaluation.dimensions[${i}].evidence_digest inválido.`;
@@ -836,18 +845,19 @@ function validateClosedAgiTelemetry(raw: unknown): string | null {
       !VALID_REGISTRY_OPS.has(m.operation) ||
       !VALID_EXPRESSIVITY.has(m.expressivity) ||
       !VALID_REGISTRY_STATUS.has(m.status) ||
+      (m.authority_token_seam !== 'S6' && m.authority_token_seam !== 'S7') ||
+      typeof m.l10_quarantine !== 'boolean' ||
+      typeof m.bn254_proof_verified !== 'boolean' ||
+      typeof m.tee_workload_id !== 'string' ||
       !SHA256_DIGEST_RE.test(String(m.agievm_replay_digest))
     ) {
       return `governance.model_registry[${i}] inválido.`;
     }
     if (
       m.status === 'PROMOTED' &&
-      (m.l10_quarantine === true ||
-        m.bn254_proof_verified !== true ||
-        typeof m.tee_workload_id !== 'string' ||
-        !m.tee_workload_id.trim())
+      (m.l10_quarantine || !m.bn254_proof_verified || m.tee_workload_id.trim().length === 0)
     ) {
-      return `governance.model_registry[${i}] declarou PROMOTED violando quarentena L10, prova BN254 ou tee_workload_id.`;
+      return `governance.model_registry[${i}] declarou PROMOTED sob quarentena L10, sem prova BN254 verificada ou sem tee_workload_id.`;
     }
   }
 
