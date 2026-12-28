@@ -86,6 +86,10 @@ pub const CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA: &str =
 pub const WALKING_SKELETON_AMOUNT_MINOR: i64 = 100;
 /// Moeda canônica do Walking Skeleton "Cobrar R$ 1,00".
 pub const WALKING_SKELETON_CURRENCY: &str = "BRL";
+/// Teto padrão de nonces `SINGLE_USE` mantidos em memória por [`SingleUseReplayGuard`].
+pub const DEFAULT_MAX_SINGLE_USE_NONCES: usize = 65_536;
+/// Teto padrão de recibos selados mantidos em memória no diário `V1` de [`DeterministicChargeEngine`].
+pub const DEFAULT_MAX_V1_JOURNAL_ENTRIES: usize = 65_536;
 
 /// Caminho canônico de escalonamento Ring 0–6 v7.
 pub const RING6_CANONICAL_ESCALATION_PATH: &str =
@@ -779,6 +783,13 @@ pub enum ChargeError {
     SettlementMismatch(String),
     PricingGateRejected(String),
     ReceiptIntegrityFailure(String),
+    StateLockPoisoned {
+        component: &'static str,
+    },
+    CapacityLimitExceeded {
+        component: &'static str,
+        max_entries: usize,
+    },
 }
 
 impl fmt::Display for ChargeError {
@@ -844,6 +855,21 @@ impl fmt::Display for ChargeError {
             }
             Self::ReceiptIntegrityFailure(msg) => {
                 write!(f, "FAIL_CLOSED: integridade do recibo V1/H5 violada: {msg}")
+            }
+            Self::StateLockPoisoned { component } => {
+                write!(
+                    f,
+                    "FAIL_CLOSED: lock de estado envenenado em '{component}'"
+                )
+            }
+            Self::CapacityLimitExceeded {
+                component,
+                max_entries,
+            } => {
+                write!(
+                    f,
+                    "FAIL_CLOSED: limite de capacidade excedido em '{component}' (max_entries={max_entries})"
+                )
             }
         }
     }
@@ -930,14 +956,34 @@ fn is_valid_pix_e2e_id(s: &str) -> bool {
 /// - Reserva `InFlight` antes de invocar o sink PSP (bloqueando concorrência);
 /// - Em falha do sink PSP, libera `InFlight` deixando o token não consumido;
 /// - Em sucesso, promove atomicamente para `Consumed` bloqueando qualquer replay.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SingleUseReplayGuard {
     states: Mutex<HashMap<String, FinalitySinkState>>,
+    max_entries: usize,
+}
+
+impl Default for SingleUseReplayGuard {
+    fn default() -> Self {
+        Self::with_max_entries(DEFAULT_MAX_SINGLE_USE_NONCES)
+    }
 }
 
 impl SingleUseReplayGuard {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Cria um guarda `SINGLE_USE` com teto determinístico explícito de entradas em memória.
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            states: Mutex::new(HashMap::new()),
+            max_entries,
+        }
+    }
+
+    /// Retorna o teto máximo de nonces `SINGLE_USE` configurados para este guarda.
+    pub const fn max_entries(&self) -> usize {
+        self.max_entries
     }
 
     /// Reserva atomicamente o nonce em estado `InFlight` antes do efeito no PSP.
@@ -982,6 +1028,20 @@ impl SingleUseReplayGuard {
         }
     }
 
+    /// Consulta o estado atual de um nonce no canal `H5 <-> FS` em modo *fail-closed*.
+    pub fn state_of_checked(
+        &self,
+        nonce_hex: &str,
+    ) -> Result<Option<FinalitySinkState>, ChargeError> {
+        let guard = self
+            .states
+            .lock()
+            .map_err(|_| ChargeError::StateLockPoisoned {
+                component: "SingleUseReplayGuard",
+            })?;
+        Ok(guard.get(nonce_hex).copied())
+    }
+
     /// Consulta o estado atual de um nonce no canal `H5 <-> FS`.
     pub fn state_of(&self, nonce_hex: &str) -> Option<FinalitySinkState> {
         let guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -1020,6 +1080,7 @@ pub struct DeterministicChargeEngine {
     pricing_config: Option<PricingBootConfig>,
     replay_guard: SingleUseReplayGuard,
     v1_journal: Mutex<Vec<ChargeReceiptV1H5>>,
+    max_v1_journal_entries: usize,
 }
 
 impl DeterministicChargeEngine {
@@ -1030,7 +1091,24 @@ impl DeterministicChargeEngine {
             pricing_config: None,
             replay_guard: SingleUseReplayGuard::new(),
             v1_journal: Mutex::new(Vec::new()),
+            max_v1_journal_entries: DEFAULT_MAX_V1_JOURNAL_ENTRIES,
         }
+    }
+
+    /// Configura tetos determinísticos explícitos para o guarda `SINGLE_USE` e para o diário `V1`.
+    pub fn with_capacity_limits(
+        mut self,
+        max_single_use_nonces: usize,
+        max_v1_journal_entries: usize,
+    ) -> Self {
+        self.replay_guard.max_entries = max_single_use_nonces;
+        self.max_v1_journal_entries = max_v1_journal_entries;
+        self
+    }
+
+    /// Retorna o teto máximo de entradas configurado para o diário `V1`.
+    pub const fn max_v1_journal_entries(&self) -> usize {
+        self.max_v1_journal_entries
     }
 
     /// Associa uma configuração de boot `PricingBootConfig` (`saas_governance`) ao motor.
@@ -1039,12 +1117,31 @@ impl DeterministicChargeEngine {
         self
     }
 
+    /// Retorna uma cópia imutável do diário `V1` de recibos selados em modo *fail-closed*.
+    pub fn v1_journal_checked(&self) -> Result<Vec<ChargeReceiptV1H5>, ChargeError> {
+        let guard = self
+            .v1_journal
+            .lock()
+            .map_err(|_| ChargeError::StateLockPoisoned {
+                component: "DeterministicChargeEngine::v1_journal",
+            })?;
+        Ok(guard.clone())
+    }
+
     /// Retorna uma cópia imutável do diário `V1` de recibos selados.
     pub fn v1_journal(&self) -> Vec<ChargeReceiptV1H5> {
         self.v1_journal
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Consulta o estado `H5 <-> FS` de um nonce `SINGLE_USE` em modo *fail-closed*.
+    pub fn single_use_state_checked(
+        &self,
+        nonce_hex: &str,
+    ) -> Result<Option<FinalitySinkState>, ChargeError> {
+        self.replay_guard.state_of_checked(nonce_hex)
     }
 
     /// Consulta o estado `H5 <-> FS` de um nonce `SINGLE_USE`.

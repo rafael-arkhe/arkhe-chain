@@ -23,6 +23,7 @@ from typing import Any
 CHARGE_RECEIPT_V1_H5_SCHEMA = "arkhe-charge-receipt-v1-h5/v1"
 PRICING_GATE_DECISION_SCHEMA = "arkhe-pricing-gate-decision/v1"
 EXTERNAL_VERDICT_SCHEMA = "arkhe-charge-receipt-verification-verdict/v1"
+MAX_RECEIPT_BYTES = 1_048_576
 
 RING6_CANONICAL_ESCALATION_PATH = "L4 -> RING 6 (R1-R9) [R5->R3/R4, V1/H5->R8, GOV1->R9, R3/R4->G0]"
 V1_H5_RECONCILIATION_ROUTE = "FS -> R6 -> H5 + L5 + V1"
@@ -859,6 +860,39 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
             any("surrogate" in err.lower() for err in cli_verdict["errors"]),
             cli_verdict,
         )
+
+
+def _read_bounded_utf8_stream(stream: Any, max_bytes: int = MAX_RECEIPT_BYTES) -> str:
+    """Lê UTF-8 de um stream com teto rígido de bytes (fail-closed ao exceder max_bytes)."""
+    if max_bytes <= 0:
+        raise ValueError(f"limite máximo de bytes inválido: {max_bytes}")
+    buffer = getattr(stream, "buffer", None)
+    if buffer is not None:
+        raw_bytes = buffer.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"payload excede o limite máximo de {max_bytes} bytes")
+        return raw_bytes.decode("utf-8")
+
+    chunk = stream.read(max_bytes + 1)
+    if isinstance(chunk, bytes):
+        if len(chunk) > max_bytes:
+            raise ValueError(f"payload excede o limite máximo de {max_bytes} bytes")
+        return chunk.decode("utf-8")
+
+    if len(chunk) > max_bytes or len(chunk.encode("utf-8", errors="surrogatepass")) > max_bytes:
+        raise ValueError(f"payload excede o limite máximo de {max_bytes} bytes")
+    return chunk
+
+
+def _read_bounded_utf8_file(path: Path, max_bytes: int = MAX_RECEIPT_BYTES) -> str:
+    """Lê UTF-8 de um arquivo regular com teto rígido de bytes (fail-closed ao exceder max_bytes)."""
+    if max_bytes <= 0:
+        raise ValueError(f"limite máximo de bytes inválido: {max_bytes}")
+    with path.open("rb") as handle:
+        raw_bytes = handle.read(max_bytes + 1)
+    if len(raw_bytes) > max_bytes:
+        raise ValueError(f"payload excede o limite máximo de {max_bytes} bytes")
+    return raw_bytes.decode("utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
