@@ -614,7 +614,14 @@ def main():
         nd["timestamp"],
         nd["content"],
     )["node_id"]
-    t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
+    t["agent_identity"] = A.canonical_identity(
+        t["wormgraph_nodes"],
+        bundle_version=t["bundle_version"],
+        subject=t["subject"],
+        policy=t["policy"],
+        exercise_bank_fingerprint=t["exercise_bank_fingerprint"],
+        bank_items=t["bank_items"],
+    )
     r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check(
@@ -637,7 +644,14 @@ def main():
     print("\nviolacao 3: apagar uma tentativa ruim")
     t = copy.deepcopy(ovb)
     t["wormgraph_nodes"] = [nd for nd in t["wormgraph_nodes"] if nd["verdict"] == "Allow"]
-    t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
+    t["agent_identity"] = A.canonical_identity(
+        t["wormgraph_nodes"],
+        bundle_version=t["bundle_version"],
+        subject=t["subject"],
+        policy=t["policy"],
+        exercise_bank_fingerprint=t["exercise_bank_fingerprint"],
+        bank_items=t["bank_items"],
+    )
     r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check("  cadeia de pais quebra", not r["parent_chain_ok"])
@@ -646,7 +660,14 @@ def main():
     t = copy.deepcopy(ovb)
     n = t["wormgraph_nodes"]
     n[2], n[9] = n[9], n[2]
-    t["agent_identity"] = A.canonical_identity(n)
+    t["agent_identity"] = A.canonical_identity(
+        n,
+        bundle_version=t["bundle_version"],
+        subject=t["subject"],
+        policy=t["policy"],
+        exercise_bank_fingerprint=t["exercise_bank_fingerprint"],
+        bank_items=t["bank_items"],
+    )
     r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
 
@@ -761,7 +782,14 @@ def main():
     for x in t["wormgraph_nodes"]:
         new_tree.append(x["node_id"].encode("utf-8"))
     t["mmr_root"] = new_tree.root_hex()
-    t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
+    t["agent_identity"] = A.canonical_identity(
+        t["wormgraph_nodes"],
+        bundle_version=t["bundle_version"],
+        subject=t["subject"],
+        policy=t["policy"],
+        exercise_bank_fingerprint=t["exercise_bank_fingerprint"],
+        bank_items=t["bank_items"],
+    )
     t["trust_root_id"] = "rekor:dryrun:" + A.h(t["mmr_root"])
     t["calibration_summary"] = A.calibration(t["attempts"])
     t["signatures"] = [A.h(f"selfsig|{t['agent_identity']}")]
@@ -1135,6 +1163,101 @@ class TestAttestProgress(unittest.TestCase):
         rc2 = A.verify(mut_c2, trusted_keys=[trusted_pub], require_signature=True)
         self.assertFalse(rc2["ok"])
         self.assertFalse(rc2["retention_recomputed_ok"])
+
+    def test_verify_rejects_forged_header_and_attempt_metadata(self):
+        self.assertEqual(A.SUPPORTED_POLICIES, ("spaced",))
+        ovb, trusted_pub = self._build_signed_ovb()
+        baseline = A.verify(ovb, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertTrue(baseline["ok"], f"baseline deveria verificar: {baseline}")
+
+        # 1. Reatribuicao de ovb["subject"] sem re-assinatura
+        mut_subject = copy.deepcopy(ovb)
+        mut_subject["subject"] = "aluno:forjado:outro"
+        r_subject = A.verify(mut_subject, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_subject["ok"])
+        self.assertFalse(r_subject["identity_ok"])
+        self.assertFalse(r_subject["signature_ok"])
+
+        empty_subject = copy.deepcopy(ovb)
+        empty_subject["subject"] = "   "
+        r_empty_subject = A.verify(
+            empty_subject, trusted_keys=[trusted_pub], require_signature=True
+        )
+        self.assertFalse(r_empty_subject["ok"])
+
+        # 2. Forjamento de ovb["exercise_bank_fingerprint"] e ovb["bank_items"]
+        mut_fp = copy.deepcopy(ovb)
+        mut_fp["exercise_bank_fingerprint"] = "0" * 64
+        r_fp = A.verify(mut_fp, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_fp["ok"])
+        self.assertFalse(r_fp["identity_ok"])
+        self.assertFalse(r_fp["signature_ok"])
+
+        bad_fp = copy.deepcopy(ovb)
+        bad_fp["exercise_bank_fingerprint"] = "not-a-hex64"
+        r_bad_fp = A.verify(bad_fp, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_bad_fp["ok"])
+
+        mut_bank_items = copy.deepcopy(ovb)
+        mut_bank_items["bank_items"] = ovb["bank_items"] + 1
+        r_bank_items = A.verify(mut_bank_items, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_bank_items["ok"])
+        self.assertFalse(r_bank_items["identity_ok"])
+        self.assertFalse(r_bank_items["signature_ok"])
+
+        bad_bank_items = copy.deepcopy(ovb)
+        bad_bank_items["bank_items"] = 0
+        r_bad_bank_items = A.verify(
+            bad_bank_items, trusted_keys=[trusted_pub], require_signature=True
+        )
+        self.assertFalse(r_bad_bank_items["ok"])
+
+        bool_bank_items = copy.deepcopy(ovb)
+        bool_bank_items["bank_items"] = True
+        r_bool_bank_items = A.verify(
+            bool_bank_items, trusted_keys=[trusted_pub], require_signature=True
+        )
+        self.assertFalse(r_bool_bank_items["ok"])
+
+        # 3. Omissao de ovb["policy"] (bypass em _retention_matches)
+        mut_no_policy = copy.deepcopy(ovb)
+        del mut_no_policy["policy"]
+        r_no_policy = A.verify(mut_no_policy, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_no_policy["ok"])
+        self.assertFalse(r_no_policy["retention_recomputed_ok"])
+
+        # 4. Apagamento/troca de attempts[i]["erro_nomeado"] (incluindo "" com cue != None)
+        idx_err = next(
+            i
+            for i, a in enumerate(ovb["attempts"])
+            if a.get("erro_nomeado") and a.get("memorization_cue") is not None
+        )
+        mut_err_empty = copy.deepcopy(ovb)
+        mut_err_empty["attempts"][idx_err]["erro_nomeado"] = ""
+        r_err_empty = A.verify(mut_err_empty, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_err_empty["ok"])
+        self.assertFalse(r_err_empty["attempts_bijection_ok"])
+        self.assertFalse(r_err_empty["memorization_cue_bound_ok"])
+
+        mut_err_none = copy.deepcopy(ovb)
+        mut_err_none["attempts"][idx_err]["erro_nomeado"] = None
+        r_err_none = A.verify(mut_err_none, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_err_none["ok"])
+        self.assertFalse(r_err_none["attempts_bijection_ok"])
+        self.assertFalse(r_err_none["memorization_cue_bound_ok"])
+
+        mut_err_swap = copy.deepcopy(ovb)
+        mut_err_swap["attempts"][idx_err]["erro_nomeado"] = "erro_forjado_sem_reassinatura"
+        r_err_swap = A.verify(mut_err_swap, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_err_swap["ok"])
+        self.assertFalse(r_err_swap["attempts_bijection_ok"])
+
+        # 5. Forjamento de attempts[i]["feynman_gate_reason"]
+        mut_reason = copy.deepcopy(ovb)
+        mut_reason["attempts"][0]["feynman_gate_reason"] = "motivo_forjado"
+        r_reason = A.verify(mut_reason, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(r_reason["ok"])
+        self.assertFalse(r_reason["attempts_bijection_ok"])
 
     def test_curriculum_doc_reflects_spaced_scheduler(self):
         text = CURRICULUM_PATH.read_text(encoding="utf-8")
