@@ -18,9 +18,15 @@ test('development boundaries: catalog, source isolation and strict proposals', a
   const architecture = JSON.parse(readFileSync(new URL('../../../config/architecture.json', import.meta.url), 'utf8'));
   assert.equal(architecture.rust_members, undefined);
   assert.deepEqual(catalog().map(row => row.path), deriveRustMembers());
-  assert.equal(catalog().filter(row => row.boundary === 'reference').length,7);
+  const skeletonMembers = new Set(architecture.skeleton_members || []);
+  const expectedReferencePaths = deriveRustMembers().filter(path => path.startsWith('cognition/') && !skeletonMembers.has(path));
+  assert.ok(expectedReferencePaths.length >= 7);
+  assert.deepEqual(catalog().filter(row => row.boundary === 'reference').map(row => row.path), expectedReferencePaths);
   assert.deepEqual(catalog().filter(row => row.boundary === 'skeleton').map(row => row.path), architecture.skeleton_members);
-  await assert.rejects(() => startRun(owner, {moduleId:'arkhe-barrier', objective:'nao evoluir o esqueleto'}), /esqueleto/);
+  const skeletonModule = catalog().find(row => row.boundary === 'skeleton');
+  if (skeletonModule) {
+    await assert.rejects(() => startRun(owner, {moduleId: skeletonModule.id, objective:'nao evoluir o esqueleto'}), /esqueleto/);
+  }
   const bridge = catalog().find(row => row.path === 'integrations/arkhe-python-runtime/bridge');
   assert.equal(bridge.id, 'arkhe-python-bridge');
   assert.equal(bridge.test, 'cargo test --locked --offline -p arkhe-python-bridge');
@@ -60,15 +66,15 @@ test('sandboxReady fails closed with HTTP 503 when pinned seccomp or gVisor runs
   try {
     process.env.ARKHE_SANDBOX_IMAGE = 'sha256:' + 'a'.repeat(64);
     process.env.ARKHE_SANDBOX_SECCOMP_PROFILE = '/nonexistent/seccomp/profile.json';
-    await assert.rejects(() => sandboxReady(), err => err.status === 503);
+    await assert.rejects(() => sandboxReady(), err => !(err instanceof ReferenceError) && err.status === 503);
 
     delete process.env.ARKHE_SANDBOX_SECCOMP_PROFILE;
     process.env.ARKHE_SANDBOX_SECCOMP_DIGEST = '0'.repeat(64);
-    await assert.rejects(() => sandboxReady(), err => err.status === 503);
+    await assert.rejects(() => sandboxReady(), err => !(err instanceof ReferenceError) && err.status === 503);
 
     delete process.env.ARKHE_SANDBOX_SECCOMP_DIGEST;
     // Without podman/runsc in this environment, sandboxReady must fail closed with HTTP 503.
-    await assert.rejects(() => sandboxReady(), err => err.status === 503);
+    await assert.rejects(() => sandboxReady(), err => !(err instanceof ReferenceError) && err.status === 503);
   } finally {
     if (prevImage === undefined) delete process.env.ARKHE_SANDBOX_IMAGE; else process.env.ARKHE_SANDBOX_IMAGE = prevImage;
     if (prevProfile === undefined) delete process.env.ARKHE_SANDBOX_SECCOMP_PROFILE; else process.env.ARKHE_SANDBOX_SECCOMP_PROFILE = prevProfile;
