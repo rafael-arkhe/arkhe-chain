@@ -1105,16 +1105,87 @@ class HumanEscalationDecision:
         return (not self.allowed) or self.terminal_state == "HOLD"
 
 
-class HumanEscalationWindowTracker:
-    """Rastreador determinístico fail-closed de `HumanEscalationBudget` por janela temporal e SLA."""
+@runtime_checkable
+class IHumanEscalationWindowTracker(Protocol):
+    """Contrato puro de interface para rastreamento de orçamento e SLA de escalação humana.
 
-    def __init__(self, budget: HumanEscalationBudget) -> None:
+    Garantias contratuais de complexidade e retenção (`INV-ARKHE-02`):
+    - Contagens de telemetria por janela/(janela, escopo) em `O(1)` via índices incrementais.
+    - Consulta de pendência mais antiga em `O(1)` amortizado e identificação de `K` pendências
+      vencidas de SLA em `O(K log P)` via min-heap (`heapq`) com *lazy deletion*, evitando
+      varredura linear sobre histórico resolvido (`O(N²)` acumulado).
+    - Retenção opcional limitada de histórico resolvido (`max_resolved_history`) via
+      `collections.deque` (desabilitada por padrão quando `None`, preservando compatibilidade
+      integral de `resolved_escalations()`).
+    """
+
+    budget: HumanEscalationBudget
+    max_resolved_history: int | None
+
+    def record_escalation(
+        self,
+        escalation_id: str,
+        *,
+        scope: str,
+        now_unix_ms: int,
+    ) -> HumanEscalationDecision: ...
+
+    def resolve_escalation(
+        self,
+        escalation_id: str,
+        *,
+        reviewer_id: str,
+        now_unix_ms: int,
+    ) -> HumanEscalationRecord: ...
+
+    def evaluate(
+        self,
+        *,
+        now_unix_ms: int,
+        scope: str | None = None,
+    ) -> HumanEscalationDecision: ...
+
+    def enforce(
+        self,
+        *,
+        now_unix_ms: int,
+        scope: str | None = None,
+    ) -> HumanEscalationDecision: ...
+
+    def pending_escalations(self) -> tuple[HumanEscalationRecord, ...]: ...
+
+    def resolved_escalations(self) -> tuple[HumanEscalationRecord, ...]: ...
+
+
+class HumanEscalationWindowTracker:
+    """Rastreador determinístico fail-closed de `HumanEscalationBudget` por janela temporal e SLA.
+
+    Contrato de retenção e complexidade:
+    - `max_resolved_history`: inteiro estrito `> 0` opcional que limita a retenção em memória de
+      registros resolvidos via `collections.deque` (quando `None`, retém todo o histórico).
+    - Consultas de decisão não devem percorrer o histórico completo de registros resolvidos.
+    """
+
+    def __init__(
+        self,
+        budget: HumanEscalationBudget,
+        *,
+        max_resolved_history: int | None = None,
+    ) -> None:
         if not isinstance(budget, HumanEscalationBudget):
             raise HumanEscalationBudgetError(
                 "FAIL_CLOSED: budget deve ser instância válida de HumanEscalationBudget.",
                 reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             )
+        if max_resolved_history is not None and (
+            not _is_strict_int(max_resolved_history) or max_resolved_history <= 0
+        ):
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: max_resolved_history deve ser inteiro estrito > 0 quando configurado.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
         self.budget = budget
+        self.max_resolved_history: int | None = max_resolved_history
         self._lock = threading.Lock()
         self._records: dict[str, HumanEscalationRecord] = {}
         self._window_counts: dict[int, int] = {}
@@ -2888,6 +2959,7 @@ __all__ = [
     "ICorrigibilityCognitiveCycle",
     "ICorrigibilityScaleStressHarness",
     "IFleetQuarantine",
+    "IHumanEscalationWindowTracker",
     "InnerProbeTelemetry",
     "L3ForensicChainAuditReport",
     "L3ForensicStore",
