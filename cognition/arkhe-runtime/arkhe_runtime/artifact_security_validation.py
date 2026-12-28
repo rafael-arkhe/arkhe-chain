@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import pickletools
 import re
 import struct
@@ -652,11 +653,13 @@ def _is_valid_json_bytes(data: bytes) -> bool:
     if not stripped or stripped[0] not in (ord("{"), ord("[")):
         return False
     try:
-        json.loads(
+        parsed = json.loads(
             stripped.decode("utf-8"),
             parse_constant=_reject_non_finite_json_constant,
+            parse_float=_parse_strict_finite_float,
             object_pairs_hook=_reject_duplicate_json_keys,
         )
+        _reject_lone_surrogates(parsed)
         return True
     except (UnicodeDecodeError, ValueError):
         return False
@@ -831,6 +834,34 @@ def _reject_non_finite_json_constant(token: str) -> Any:
     raise ValueError(f"non_finite_json_constant:{token}")
 
 
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal float JSON garantindo finitude IEEE-754 (rejeita overflow como `1e309`/`-1e309`)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non_finite_json_constant:{token}")
+    return value
+
+
+def _reject_lone_surrogates(value: Any) -> Any:
+    """Valida UTF-8 estrito em todas as chaves e strings decodificadas, rejeitando surrogates isolados."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"invalid_utf8_surrogate:{exc}") from exc
+        return value
+    if isinstance(value, list):
+        for item in value:
+            _reject_lone_surrogates(item)
+        return value
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_lone_surrogates(key)
+            _reject_lone_surrogates(item)
+        return value
+    return value
+
+
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     seen_nfc: set[str] = set()
@@ -847,11 +878,13 @@ def _json_loads_no_duplicate_keys(
     text: str, *, error_cls: type[ArtifactValidationError], artifact_format: ArtifactFormat
 ) -> Any:
     try:
-        return json.loads(
+        parsed = json.loads(
             text,
             parse_constant=_reject_non_finite_json_constant,
+            parse_float=_parse_strict_finite_float,
             object_pairs_hook=_reject_duplicate_json_keys,
         )
+        return _reject_lone_surrogates(parsed)
     except ArtifactValidationError:
         raise
     except json.JSONDecodeError as exc:
@@ -866,6 +899,12 @@ def _json_loads_no_duplicate_keys(
             raise error_cls(
                 f"FAIL_CLOSED: constante JSON não finita rejeitada ({msg}).",
                 reason="non_finite_json_constant",
+                artifact_format=artifact_format,
+            ) from exc
+        if msg.startswith("invalid_utf8_surrogate:"):
+            raise error_cls(
+                f"FAIL_CLOSED: surrogate UTF-8 isolado rejeitado ({msg}).",
+                reason="invalid_utf8_surrogate",
                 artifact_format=artifact_format,
             ) from exc
         if msg.startswith("duplicate_json_key:"):
