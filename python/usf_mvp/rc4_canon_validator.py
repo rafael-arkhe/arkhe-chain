@@ -2278,3 +2278,39 @@ def reconcile_against_authoritative_proto(
 
     result["wire_compatible_with_reconstructed"] = wire_ok
     return result
+
+
+__all__ = [
+    "DOMAIN_SEP_CHECKPOINT",
+    "DOMAIN_SEP_EVIDENCE_ID",
+    "DOMAIN_SEP_SIGNATURE_PREFIX",
+    "EXPECTED_RECONSTRUCTED_PROTO_SHA256",
+    "HEX_LOWER_RE",
+    "IDENTIFIER_SET_REPEATED_FIELDS",
+    "JSON_SAFE_UINT_MAX",
+    "OCI_SHA256_RE",
+    "REPORTED_UNRECOVERED_SOURCE_SHA256",
+    "SCALAR_TYPES",
+    "TERMINAL_VERIFIED_DOMAIN_STATES",
+    "UINT32_MAX",
+    "UINT64_MAX",
+    "VARINT_SCALAR_TYPES",
+    "EnumSpec",
+    "FieldSpec",
+    "MessageSpec",
+    "NonceLedgerGuard",
+    "Rc4NormativeProfile",
+    "Rc4ValidationError",
+    "StrictProtoWireCodec",
+    "UsfCanon1Rc4Projector",
+    "UsfRc4SemanticGateVerifier",
+    "default_rc4_schema_dir",
+    "load_rc4_normative_profile",
+    "reconcile_against_authoritative_proto",
+    "require_rc4",
+    "serialize_rfc8785_jcs",
+    "sha256_bytes",
+    "sha256_hex",
+    "validate_strict_nfc",
+    "verify_schema_and_protoc_parity",
+]
