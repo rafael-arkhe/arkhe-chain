@@ -104,6 +104,13 @@ class TestCanonicalizationAndDigest:
             canonicalize_content({"x": float("nan")}, CanonicalizationMode.UTF8_NFC_RFC8785_JCS)
         assert exc_nan.value.error_code == "ERR_NON_FINITE_FLOAT"
 
+    def test_canonicalize_content_rejects_lone_surrogate_with_canonicalization_error(self) -> None:
+        """Surrogate UTF-16 isolado em JSON JCS deve levantar `CanonicalizationError` (nunca `UnicodeEncodeError`)."""
+        for payload in ('{"a": "\\ud800"}', b'{"a": "\\ud800"}'):
+            with pytest.raises(CanonicalizationError) as exc_surrogate:
+                canonicalize_content(payload, CanonicalizationMode.UTF8_NFC_RFC8785_JCS)
+            assert exc_surrogate.value.error_code == "ERR_INVALID_UTF8"
+
 
 class TestImmutableArtifactStore:
     def test_store_satisfies_protocol_and_preserves_immutability(self) -> None:
