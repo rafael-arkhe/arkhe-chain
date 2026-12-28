@@ -1647,6 +1647,170 @@ def validate_instrumentation_evolution(
         )
 
 
+class OrganicSeoGateStatus(str, Enum):
+    """Status fail-closed do portão de aquisição orgânica e SEO técnico (SSR/indexação)."""
+
+    APPROVED_ORGANIC_SEO_GATE = "APPROVED_ORGANIC_SEO_GATE"
+    REJECTED_INVALID_SPEC = "REJECTED_INVALID_SPEC"
+    REJECTED_PURE_CSR_WITHOUT_SSR = "REJECTED_PURE_CSR_WITHOUT_SSR"
+    REJECTED_MISSING_SOCIAL_META = "REJECTED_MISSING_SOCIAL_META"
+    REJECTED_MISSING_JSON_LD = "REJECTED_MISSING_JSON_LD"
+    REJECTED_BROKEN_LINKS = "REJECTED_BROKEN_LINKS"
+    REJECTED_ACCIDENTAL_NOINDEX = "REJECTED_ACCIDENTAL_NOINDEX"
+    REJECTED_SITEMAP_NOT_SUBMITTED = "REJECTED_SITEMAP_NOT_SUBMITTED"
+
+
+@dataclass(frozen=True)
+class OrganicFunnelSeoSpec:
+    """Contrato imutável de verificação SEO/SSR do funil de aquisição orgânica."""
+
+    route: str
+    ssr_html_present: bool
+    has_og_and_x_cards: bool
+    has_json_ld: bool
+    broken_link_count: int
+    accidental_noindex: bool
+    gsc_sitemap_submitted: bool
+    bing_sitemap_submitted: bool
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.route, str):
+            raise GrowthCroGateError(
+                "Campo 'route' deve ser string.",
+                reason="invalid_route",
+                invariant="SEO-G1",
+            )
+        for field_name in (
+            "ssr_html_present",
+            "has_og_and_x_cards",
+            "has_json_ld",
+            "accidental_noindex",
+            "gsc_sitemap_submitted",
+            "bing_sitemap_submitted",
+        ):
+            if not isinstance(getattr(self, field_name), bool):
+                raise GrowthCroGateError(
+                    f"Campo '{field_name}' deve ser booleano explícito.",
+                    reason=f"invalid_{field_name}",
+                    invariant="SEO-G1",
+                )
+        _require_int(
+            self.broken_link_count,
+            "broken_link_count",
+            min_value=0,
+            invariant="SEO-G1",
+        )
+        object.__setattr__(self, "route", self.route.strip())
+
+
+@dataclass(frozen=True)
+class OrganicSeoGateVerdict:
+    """Veredito fail-closed do portão de aquisição orgânica e SEO técnico."""
+
+    passed: bool
+    status: OrganicSeoGateStatus
+    route: str
+    reason: str
+    violated_invariants: tuple[str, ...] = ()
+
+
+def evaluate_organic_funnel_seo_gate(spec: OrganicFunnelSeoSpec) -> OrganicSeoGateVerdict:
+    """Avalia de forma fail-closed se uma rota do funil orgânico cumpre SSR, SEO e indexação."""
+    if not isinstance(spec, OrganicFunnelSeoSpec):
+        raise GrowthCroGateError(
+            f"spec inválido: esperado OrganicFunnelSeoSpec, recebido {type(spec).__name__}.",
+            reason="invalid_organic_seo_spec",
+            invariant="SEO-G1",
+        )
+
+    if not spec.route:
+        return OrganicSeoGateVerdict(
+            passed=False,
+            status=OrganicSeoGateStatus.REJECTED_INVALID_SPEC,
+            route="",
+            reason="rota obrigatória ausente ou vazia na especificação do funil orgânico",
+            violated_invariants=("SEO-G1",),
+        )
+
+    failures: list[tuple[OrganicSeoGateStatus, str, str]] = []
+    if not spec.ssr_html_present:
+        failures.append(
+            (
+                OrganicSeoGateStatus.REJECTED_PURE_CSR_WITHOUT_SSR,
+                "SEO-SSR",
+                "CSR puro sem HTML pré-renderizado (SSR ausente)",
+            )
+        )
+    if spec.accidental_noindex:
+        failures.append(
+            (
+                OrganicSeoGateStatus.REJECTED_ACCIDENTAL_NOINDEX,
+                "SEO-INDEX",
+                "diretiva noindex acidental bloqueando indexação orgânica",
+            )
+        )
+    if spec.broken_link_count > 0:
+        failures.append(
+            (
+                OrganicSeoGateStatus.REJECTED_BROKEN_LINKS,
+                "SEO-LINKS",
+                f"{spec.broken_link_count} link(s) quebrado(s) detectado(s) na rota '{spec.route}'",
+            )
+        )
+    if not spec.has_og_and_x_cards:
+        failures.append(
+            (
+                OrganicSeoGateStatus.REJECTED_MISSING_SOCIAL_META,
+                "SEO-SOCIAL",
+                "metadados Open Graph e X Cards obrigatórios ausentes",
+            )
+        )
+    if not spec.has_json_ld:
+        failures.append(
+            (
+                OrganicSeoGateStatus.REJECTED_MISSING_JSON_LD,
+                "SEO-JSONLD",
+                "dados estruturados JSON-LD ausentes",
+            )
+        )
+    if not spec.gsc_sitemap_submitted or not spec.bing_sitemap_submitted:
+        missing_engines: list[str] = []
+        if not spec.gsc_sitemap_submitted:
+            missing_engines.append("Google Search Console")
+        if not spec.bing_sitemap_submitted:
+            missing_engines.append("Bing Webmaster Tools")
+        failures.append(
+            (
+                OrganicSeoGateStatus.REJECTED_SITEMAP_NOT_SUBMITTED,
+                "SEO-SITEMAP",
+                f"sitemap.xml não submetido em: {', '.join(missing_engines)}",
+            )
+        )
+
+    if failures:
+        primary_status = failures[0][0]
+        violated = tuple(item[1] for item in failures)
+        reason = "; ".join(item[2] for item in failures)
+        return OrganicSeoGateVerdict(
+            passed=False,
+            status=primary_status,
+            route=spec.route,
+            reason=reason,
+            violated_invariants=violated,
+        )
+
+    return OrganicSeoGateVerdict(
+        passed=True,
+        status=OrganicSeoGateStatus.APPROVED_ORGANIC_SEO_GATE,
+        route=spec.route,
+        reason=(
+            "funil orgânico aprovado em SSR, Open Graph/X Cards, JSON-LD, "
+            "integridade de links e sitemaps GSC/Bing"
+        ),
+        violated_invariants=(),
+    )
+
+
 __all__ = [
     "CANONICAL_UTM_ALLOWED_KEYS",
     "CAPI_EVENT_ID_DOMAIN",
@@ -1671,6 +1835,9 @@ __all__ = [
     "GtmMotion",
     "GtmMotionDeclaration",
     "MvpKillCriteriaSpec",
+    "OrganicFunnelSeoSpec",
+    "OrganicSeoGateStatus",
+    "OrganicSeoGateVerdict",
     "PmfDiscoveryGate",
     "PmfGateEvidence",
     "PmfGateStatus",
@@ -1682,6 +1849,7 @@ __all__ = [
     "VersionedInstrumentationSpec",
     "compute_fixed_horizon_sample_size",
     "compute_z_scores_from_alpha_power",
+    "evaluate_organic_funnel_seo_gate",
     "get_revenue_gate_descriptor",
     "validate_discovery_icp",
     "validate_gtm_motion_declaration",
