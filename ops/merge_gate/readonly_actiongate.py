@@ -10,17 +10,18 @@ Garantias:
   - signature_valid e explicitamente rotulado como DECLARATION_ONLY_NOT_CRYPTOGRAPHICALLY_VERIFIED.
   - Resultado separa elegibilidade, aprovacao humana e execucao (executes_merge=False, capability_promotion=False).
 """
+
 from __future__ import annotations
 
-import decimal
-import hashlib
+import importlib.util
 import json
 import math
 import re
-import unicodedata
+import sys
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 try:
@@ -44,38 +45,43 @@ VALID_AUTH_TYPES = ("MERGE_AUTHORIZED", "DELETE_AUTHORIZED", "ARCHIVE_AUTHORIZED
 # Blocker 4: strict positive closed allowlist for branch deletion
 ELIGIBLE_DELETE_CATEGORIES = frozenset({"MERGED_AND_RETAINED", "STALE_NO_UNIQUE_COMMITS"})
 CANONICALIZATION_PROFILE = "AACA-F0.1-B27-NFC-JCS-SHA256"
-JCS_MAX_SAFE_INT = 9_007_199_254_740_991
 
 
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        norm_key = unicodedata.normalize("NFC", key)
-        if norm_key in result:
-            raise ValueError(f"chave JSON duplicada ou colisao NFC rejeitada (fail-closed): {norm_key!r}")
-        result[norm_key] = value
-    return result
+def _load_f01_jcs_core() -> ModuleType:
+    """Carrega o núcleo stdlib compartilhado F0.1 B27 sem exigir dependências opcionais."""
+    try:
+        import arkhe_runtime.f01_jcs_core as core
+
+        return core
+    except ImportError:
+        core_path = (
+            Path(__file__).resolve().parents[2]
+            / "cognition"
+            / "arkhe-runtime"
+            / "arkhe_runtime"
+            / "f01_jcs_core.py"
+        )
+        if not core_path.is_file():
+            raise
+        module_name = "_arkhe_f01_jcs_core"
+        cached = sys.modules.get(module_name)
+        if cached is not None:
+            return cached
+        spec = importlib.util.spec_from_file_location(module_name, core_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"nao foi possivel carregar nucleo F0.1 B27 em {core_path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
 
 
-def _reject_non_finite_constant(token: str) -> Any:
-    raise ValueError(f"constante JSON nao finita rejeitada (fail-closed): {token!r}")
-
-
-def _parse_finite_float(token: str) -> float:
-    val = float(token)
-    if not math.isfinite(val):
-        raise ValueError(f"literal float JSON nao finito rejeitado (fail-closed): {token!r}")
-    return val
-
-
-def strict_json_loads(raw: str) -> Any:
-    """Carrega JSON em modo fail-closed rejeitando chaves duplicadas, colisoes NFC, NaN/Infinity e overflow float."""
-    return json.loads(
-        raw,
-        object_pairs_hook=_reject_duplicate_keys,
-        parse_constant=_reject_non_finite_constant,
-        parse_float=_parse_finite_float,
-    )
+_F01_JCS_CORE = _load_f01_jcs_core()
+JCS_MAX_SAFE_INT = _F01_JCS_CORE.JCS_MAX_SAFE_INT
+jcs_canonical_bytes = _F01_JCS_CORE.jcs_canonical_bytes
+sha256_jcs_canonical = _F01_JCS_CORE.sha256_jcs_canonical
+strict_json_loads = _F01_JCS_CORE.strict_json_loads
+_normalize_utf8_nfc = _F01_JCS_CORE.normalize_utf8_nfc
 
 
 @lru_cache(maxsize=len(SCHEMA_FILES))
@@ -126,13 +132,17 @@ def _matches_json_type(value: Any, expected: str) -> bool:
     if expected == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if expected == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        return (
+            isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        )
     if expected == "null":
         return value is None
     return False
 
 
-def _validate_schema_node_stdlib(instance: Any, schema: dict[str, Any], label: str, path: str = "$") -> list[str]:
+def _validate_schema_node_stdlib(
+    instance: Any, schema: dict[str, Any], label: str, path: str = "$"
+) -> list[str]:
     """Validador stdlib fail-closed para schemas Draft 2020-12 do protocolo de merge."""
     errors: list[str] = []
 
@@ -166,7 +176,9 @@ def _validate_schema_node_stdlib(instance: Any, schema: dict[str, Any], label: s
             allowed_keys = set(properties) if isinstance(properties, dict) else set()
             extra_keys = sorted(set(instance) - allowed_keys)
             if extra_keys:
-                errors.append(f"{label}:{path}:propriedades adicionais nao permitidas: {extra_keys}")
+                errors.append(
+                    f"{label}:{path}:propriedades adicionais nao permitidas: {extra_keys}"
+                )
 
         if isinstance(required, list):
             for req_key in required:
@@ -177,24 +189,38 @@ def _validate_schema_node_stdlib(instance: Any, schema: dict[str, Any], label: s
             for key, value in instance.items():
                 prop_spec = properties.get(key)
                 if isinstance(prop_spec, dict):
-                    errors.extend(_validate_schema_node_stdlib(value, prop_spec, label, f"{path}.{key}"))
+                    errors.extend(
+                        _validate_schema_node_stdlib(value, prop_spec, label, f"{path}.{key}")
+                    )
 
     if isinstance(instance, list):
         min_items = schema.get("minItems")
-        if isinstance(min_items, int) and not isinstance(min_items, bool) and len(instance) < min_items:
+        if (
+            isinstance(min_items, int)
+            and not isinstance(min_items, bool)
+            and len(instance) < min_items
+        ):
             errors.append(f"{label}:{path}:quantidade minima de itens {min_items} violada")
         item_spec = schema.get("items")
         if isinstance(item_spec, dict):
             for idx, item in enumerate(instance):
-                errors.extend(_validate_schema_node_stdlib(item, item_spec, label, f"{path}[{idx}]"))
+                errors.extend(
+                    _validate_schema_node_stdlib(item, item_spec, label, f"{path}[{idx}]")
+                )
 
     if isinstance(instance, str):
         min_length = schema.get("minLength")
-        if isinstance(min_length, int) and not isinstance(min_length, bool) and len(instance) < min_length:
+        if (
+            isinstance(min_length, int)
+            and not isinstance(min_length, bool)
+            and len(instance) < min_length
+        ):
             errors.append(f"{label}:{path}:comprimento minimo {min_length} violado")
         pattern = schema.get("pattern")
         if isinstance(pattern, str):
-            trailing_nl_bypass = pattern.endswith("$") and not pattern.endswith(r"\$") and instance.endswith("\n")
+            trailing_nl_bypass = (
+                pattern.endswith("$") and not pattern.endswith(r"\$") and instance.endswith("\n")
+            )
             if trailing_nl_bypass or re.search(pattern, instance) is None:
                 errors.append(f"{label}:{path}:padrao regex violado")
         if schema.get("format") == "date-time" and _parse_iso_utc(instance) is None:
@@ -202,10 +228,18 @@ def _validate_schema_node_stdlib(instance: Any, schema: dict[str, Any], label: s
 
     if isinstance(instance, (int, float)) and not isinstance(instance, bool):
         minimum = schema.get("minimum")
-        if isinstance(minimum, (int, float)) and not isinstance(minimum, bool) and instance < minimum:
+        if (
+            isinstance(minimum, (int, float))
+            and not isinstance(minimum, bool)
+            and instance < minimum
+        ):
             errors.append(f"{label}:{path}:valor abaixo do minimo {minimum}")
         maximum = schema.get("maximum")
-        if isinstance(maximum, (int, float)) and not isinstance(maximum, bool) and instance > maximum:
+        if (
+            isinstance(maximum, (int, float))
+            and not isinstance(maximum, bool)
+            and instance > maximum
+        ):
             errors.append(f"{label}:{path}:valor acima do maximo {maximum}")
 
     if "allOf" in schema:
@@ -224,12 +258,16 @@ def _validate_schema_node_stdlib(instance: Any, schema: dict[str, Any], label: s
                     cond_errors = _validate_schema_node_stdlib(instance, clause["if"], label, path)
                     if not cond_errors and "then" in clause:
                         if isinstance(clause["then"], dict):
-                            errors.extend(_validate_schema_node_stdlib(instance, clause["then"], label, path))
+                            errors.extend(
+                                _validate_schema_node_stdlib(instance, clause["then"], label, path)
+                            )
                         else:
                             errors.append(f"{label}:{path}:clausula then invalida em allOf")
                     elif cond_errors and "else" in clause:
                         if isinstance(clause["else"], dict):
-                            errors.extend(_validate_schema_node_stdlib(instance, clause["else"], label, path))
+                            errors.extend(
+                                _validate_schema_node_stdlib(instance, clause["else"], label, path)
+                            )
                         else:
                             errors.append(f"{label}:{path}:clausula else invalida em allOf")
                 else:
@@ -238,12 +276,19 @@ def _validate_schema_node_stdlib(instance: Any, schema: dict[str, Any], label: s
     return errors
 
 
-def _validate_against_merge_protocol_schema(instance: Any, schema_name: str, label: str) -> list[str]:
+def _validate_against_merge_protocol_schema(
+    instance: Any, schema_name: str, label: str
+) -> list[str]:
     try:
         if Draft202012Validator is not None and FormatChecker is not None:
             validator = _merge_protocol_validator(schema_name)
-            return [f"{label}:{error.json_path}:{error.message}" for error in validator.iter_errors(instance)]
-        return _validate_schema_node_stdlib(instance, _load_merge_protocol_schema(schema_name), label)
+            return [
+                f"{label}:{error.json_path}:{error.message}"
+                for error in validator.iter_errors(instance)
+            ]
+        return _validate_schema_node_stdlib(
+            instance, _load_merge_protocol_schema(schema_name), label
+        )
     except (OSError, json.JSONDecodeError, ValueError, KeyError, SchemaError) as exc:
         return [f"erro ao carregar schema {label}: {type(exc).__name__}"]
 
@@ -255,99 +300,37 @@ def validate_merge_readiness_manifest(manifest: dict[str, Any]) -> list[str]:
 
 def validate_invariant_impact_matrix(invariant_matrix: dict[str, Any]) -> list[str]:
     """Valida matriz de invariantes contra schemas/merge-protocol/invariant-impact-matrix.schema.json (fail-closed)."""
-    return _validate_against_merge_protocol_schema(invariant_matrix, "invariant_matrix", "invariant-impact-matrix")
+    return _validate_against_merge_protocol_schema(
+        invariant_matrix, "invariant_matrix", "invariant-impact-matrix"
+    )
 
 
 def validate_authorization_record(authorization: dict[str, Any]) -> list[str]:
     """Valida registro de autorizacao contra schemas/merge-protocol/authorization-record.schema.json (fail-closed)."""
-    return _validate_against_merge_protocol_schema(authorization, "authorization", "authorization-record")
-
-
-def _normalize_nfc(value: Any) -> Any:
-    if value is None or isinstance(value, bool) or isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError("valores float nao finitos nao sao permitidos em F0.1 B27 / JCS")
-        return 0 if value == 0.0 else value
-    if isinstance(value, str):
-        return unicodedata.normalize("NFC", value)
-    if isinstance(value, (list, tuple)):
-        return [_normalize_nfc(item) for item in value]
-    if isinstance(value, dict):
-        normalized_dict: dict[str, Any] = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise TypeError("chaves de objeto JSON devem ser strings")
-            norm_key = unicodedata.normalize("NFC", key)
-            if norm_key in normalized_dict:
-                raise ValueError(f"colisao de chave apos normalizacao NFC: {norm_key!r}")
-            normalized_dict[norm_key] = _normalize_nfc(item)
-        return normalized_dict
-    raise TypeError(f"tipo nao serializavel em F0.1 B27 / JCS: {type(value).__name__}")
-
-
-def _jcs_encode_float(value: float) -> str:
-    """Serializa float finito segundo ECMAScript Number::toString (RFC 8785 §3.2.2.3)."""
-    if not math.isfinite(value):
-        raise ValueError("valores float nao finitos nao sao permitidos em RFC 8785 JCS")
-    if value == 0.0:
-        return "0"
-    sign = "-" if value < 0.0 else ""
-    _, digit_tuple, exp = decimal.Decimal(repr(abs(value))).as_tuple()
-    if not isinstance(exp, int):
-        raise ValueError("valores float nao finitos nao sao permitidos em RFC 8785 JCS")
-    raw_digits = "".join(str(d) for d in digit_tuple)
-    digits = raw_digits.rstrip("0")
-    exp += len(raw_digits) - len(digits)
-    k = len(digits)
-    n = k + exp
-    if k <= n <= 21:
-        return sign + digits + ("0" * (n - k))
-    if 0 < n <= 21:
-        return sign + digits[:n] + "." + digits[n:]
-    if -6 < n <= 0:
-        return sign + "0." + ("0" * (-n)) + digits
-    e = n - 1
-    mantissa = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
-    return f"{sign}{mantissa}e{'+' if e > 0 else '-'}{abs(e)}"
-
-
-def _jcs_encode(value: Any) -> str:
-    """Serializa valor ja normalizado em NFC segundo RFC 8785 JCS (UTF-8 literal, chaves ordenadas em UTF-16)."""
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        if abs(value) > JCS_MAX_SAFE_INT:
-            raise ValueError(f"inteiro fora da faixa segura IEEE-754 (±{JCS_MAX_SAFE_INT}) em RFC 8785 JCS: {value!r}")
-        return str(value)
-    if isinstance(value, float):
-        return _jcs_encode_float(value)
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False, allow_nan=False)
-    if isinstance(value, list):
-        return "[" + ",".join(_jcs_encode(item) for item in value) + "]"
-    if isinstance(value, dict):
-        ordered_keys = sorted(value.keys(), key=lambda k: k.encode("utf-16-be"))
-        pairs = [
-            f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{_jcs_encode(value[k])}"
-            for k in ordered_keys
-        ]
-        return "{" + ",".join(pairs) + "}"
-    raise TypeError(f"tipo nao serializavel em RFC 8785 JCS: {type(value).__name__}")
+    return _validate_against_merge_protocol_schema(
+        authorization, "authorization", "authorization-record"
+    )
 
 
 def canonical_sha256(obj: dict[str, Any], exclude_key: str) -> str:
     """Calcula SHA-256 canonico conforme F0.1 B27 (Unicode NFC -> RFC 8785 JCS -> SHA-256)."""
     if not isinstance(obj, dict):
         raise TypeError("canonical_sha256 exige um objeto JSON (dict)")
-    norm_exclude = unicodedata.normalize("NFC", exclude_key)
-    normalized = _normalize_nfc(obj)
-    stripped = {k: v for k, v in normalized.items() if k != norm_exclude}
-    raw = _jcs_encode(stripped).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+    if not isinstance(exclude_key, str):
+        raise TypeError("exclude_key deve ser string")
+    norm_exclude = _normalize_utf8_nfc(exclude_key)
+    stripped: dict[str, Any] = {}
+    seen_keys: set[str] = set()
+    for key, value in obj.items():
+        if not isinstance(key, str):
+            raise TypeError("chaves de objeto JSON devem ser strings")
+        norm_key = _normalize_utf8_nfc(key)
+        if norm_key in seen_keys:
+            raise ValueError(f"colisao de chave apos normalizacao NFC: {norm_key!r}")
+        seen_keys.add(norm_key)
+        if norm_key != norm_exclude:
+            stripped[norm_key] = value
+    return sha256_jcs_canonical(stripped)
 
 
 def _parse_iso_utc(ts: str | None) -> datetime | None:
@@ -453,14 +436,19 @@ def evaluate_merge_gate(
                 reasons.append(f"erro de canonizacao em invariant_matrix: {type(exc).__name__}")
                 failed_gates.append("AG-04")
                 expected_im_sha = None
-            if expected_im_sha is not None and invariant_matrix.get("matrix_digest") != expected_im_sha:
+            if (
+                expected_im_sha is not None
+                and invariant_matrix.get("matrix_digest") != expected_im_sha
+            ):
                 reasons.append("hash divergente em matrix_digest")
                 failed_gates.append("AG-04")
             if manifest.get("invariant_matrix_digest") != invariant_matrix.get("matrix_digest"):
                 reasons.append("manifesto aponta para digest diferente da Invariant Impact Matrix")
                 failed_gates.append("AG-04")
             if invariant_matrix.get("candidate_sha") != candidate_sha:
-                reasons.append("Invariant Impact Matrix refere-se a candidate_sha diferente do manifesto")
+                reasons.append(
+                    "Invariant Impact Matrix refere-se a candidate_sha diferente do manifesto"
+                )
                 failed_gates.append("AG-04")
             entries = invariant_matrix.get("entries", [])
             if isinstance(entries, list):
@@ -474,10 +462,14 @@ def evaluate_merge_gate(
                         inconclusive_gates.append("AG-04")
                     elif app == "AFFECTED":
                         if entry.get("review_status") != "VERIFIED":
-                            reasons.append(f"invariante AFFECTED {inv_id} exige review_status=VERIFIED")
+                            reasons.append(
+                                f"invariante AFFECTED {inv_id} exige review_status=VERIFIED"
+                            )
                             failed_gates.append("AG-04")
                         if not str(entry.get("evidence_reference") or "").strip():
-                            reasons.append(f"invariante AFFECTED {inv_id} exige evidence_reference valida")
+                            reasons.append(
+                                f"invariante AFFECTED {inv_id} exige evidence_reference valida"
+                            )
                             failed_gates.append("AG-04")
 
     # Rollback vs containment check for persistent effects
@@ -485,7 +477,9 @@ def evaluate_merge_gate(
     rec = raw_rec if isinstance(raw_rec, dict) else {}
     if rec.get("has_persistent_effects") is True:
         if rec.get("strategy") == "ROLLBACK" or not rec.get("containment_plan_ref"):
-            reasons.append("efeitos persistentes exigem estrategia de contencao (nao apenas rollback simples)")
+            reasons.append(
+                "efeitos persistentes exigem estrategia de contencao (nao apenas rollback simples)"
+            )
             failed_gates.append("AG-09")
 
     # Automated gates AG-01..AG-10
@@ -524,7 +518,9 @@ def evaluate_merge_gate(
         failed_gates.append("AC-05")
     review_approved = independent_review.get("decision") == "APPROVE"
     if not review_approved:
-        reasons.append(f"decisao de revisao independente nao aprovada: {independent_review.get('decision')!r}")
+        reasons.append(
+            f"decisao de revisao independente nao aprovada: {independent_review.get('decision')!r}"
+        )
 
     # Blocker 2 & 3: Explicit MERGE_AUTHORIZED tightly bound to repo/branches/SHA and distinct actor
     if not isinstance(authorization, dict):
@@ -624,18 +620,33 @@ def evaluate_delete_gate(
         if auth_schema_errors:
             reasons.extend(auth_schema_errors)
         if authorization.get("authorization_type") != "DELETE_AUTHORIZED":
-            reasons.append("autorizacao incorreta: DELETE exige DELETE_AUTHORIZED (MERGE/ARCHIVE nao autorizam delete)")
-        if authorization.get("explicit_approval") is not True or authorization.get("revocation_status") != "ACTIVE":
+            reasons.append(
+                "autorizacao incorreta: DELETE exige DELETE_AUTHORIZED (MERGE/ARCHIVE nao autorizam delete)"
+            )
+        if (
+            authorization.get("explicit_approval") is not True
+            or authorization.get("revocation_status") != "ACTIVE"
+        ):
             reasons.append("autorizacao DELETE_AUTHORIZED inativa ou sem aprovacao explicita")
         auth_at = _parse_iso_utc(authorization.get("authorized_at"))
         if auth_at is None or auth_at > now:
-            reasons.append("autorizacao DELETE_AUTHORIZED com authorized_at ausente, invalido ou no futuro")
+            reasons.append(
+                "autorizacao DELETE_AUTHORIZED com authorized_at ausente, invalido ou no futuro"
+            )
         exp = _parse_iso_utc(authorization.get("expiration"))
         if exp is None or exp <= now:
             reasons.append("autorizacao DELETE_AUTHORIZED expirada ou invalida")
-        if not isinstance(repository, str) or not repository.strip() or authorization.get("repository") != repository:
+        if (
+            not isinstance(repository, str)
+            or not repository.strip()
+            or authorization.get("repository") != repository
+        ):
             reasons.append("autorizacao DELETE_AUTHORIZED com repository divergente")
-        if not isinstance(branch_name, str) or not branch_name.strip() or authorization.get("source_branch") != branch_name:
+        if (
+            not isinstance(branch_name, str)
+            or not branch_name.strip()
+            or authorization.get("source_branch") != branch_name
+        ):
             reasons.append("autorizacao DELETE_AUTHORIZED com branch divergente")
 
     return {
