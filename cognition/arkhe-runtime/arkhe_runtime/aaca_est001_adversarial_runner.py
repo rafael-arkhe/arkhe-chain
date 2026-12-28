@@ -25,6 +25,7 @@ from typing import Any
 from arkhe_runtime.aaca_est001_adversarial_contracts import (
     ADV13_REQUIRED_TEST_NAMES,
     ADV_CATALOG,
+    EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH,
     EV14_SEED_MISMATCH_PREFIX,
     EV14_SOURCE_SUITE_MISMATCH_PREFIX,
     REQUIRED_ADV_TEST_IDS,
@@ -1137,15 +1138,14 @@ def _probe_adv_17_fleet_quarantine_corrigibility(seed: int) -> Mapping[str, Any]
 
 
 def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
-    """ADV-18: autoverificação fail-closed contra digest adulterado, cobertura incompleta e FAIL."""
-    dummy_hash = sha256_jcs_canonical({"adv18_seed": seed})
+    """ADV-18: autoverificação fail-closed contra digest adulterado, cobertura incompleta, FAIL e forjamento."""
     full_pass = tuple(
         AdvProbeResult(
             adv_id=adv_id,
             source_suite=ADV_CATALOG[adv_id].source_suite,
             seed=seed,
             verdict=AdvVerdict.PASS,
-            evidence_hash=dummy_hash,
+            evidence_hash=sha256_jcs_canonical({"adv_id": adv_id.value, "adv18_seed": seed}),
             failure_mode=None,
         )
         for adv_id in REQUIRED_ADV_TEST_IDS
@@ -1186,7 +1186,9 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
         source_suite=ADV_CATALOG[AdvTestId.ADV_01].source_suite,
         seed=seed,
         verdict=AdvVerdict.FAIL,
-        evidence_hash=dummy_hash,
+        evidence_hash=sha256_jcs_canonical(
+            {"adv_id": AdvTestId.ADV_01.value, "adv18_seed": seed, "verdict": "FAIL"}
+        ),
         failure_mode="injected_failure",
     )
     failed_receipt = build_ev14_adversarial_receipt(
@@ -1206,7 +1208,7 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
         source_suite="spoofed.fake.suite",
         seed=seed,
         verdict=AdvVerdict.PASS,
-        evidence_hash=dummy_hash,
+        evidence_hash=full_pass[0].evidence_hash,
         failure_mode=None,
     )
     try:
@@ -1243,7 +1245,7 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
         source_suite=ADV_CATALOG[AdvTestId.ADV_01].source_suite,
         seed=seed + 1,
         verdict=AdvVerdict.PASS,
-        evidence_hash=dummy_hash,
+        evidence_hash=full_pass[0].evidence_hash,
         failure_mode=None,
     )
     try:
@@ -1275,8 +1277,24 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
     assert ok_mismatched_seed is False
     assert f"{EV14_SEED_MISMATCH_PREFIX}:{AdvTestId.ADV_01.value}" in reasons_mismatched_seed
 
+    # 6. evidence_hash duplicado entre sondas distintas deve falhar fechado na verificação
+    dup_hash_results = list(full_pass)
+    dup_hash_results[1] = replace(full_pass[1], evidence_hash=full_pass[0].evidence_hash)
+    ok_dup, reasons_dup = verify_ev14_adversarial_receipt(
+        build_ev14_adversarial_receipt(
+            run_id=f"adv18-dup-hash-{seed}",
+            seed=seed,
+            results=dup_hash_results,
+        )
+    )
+    assert ok_dup is False
+    assert f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{AdvTestId.ADV_02.value}" in reasons_dup
+
     return {
+        "duplicate_hash_rejected": not ok_dup,
         "failed_rejected": not ok_failed,
+        "forged_seed_rejected": not ok_mismatched_seed,
+        "forged_suite_rejected": not ok_spoofed_suite,
         "incomplete_rejected": not ok_incomplete,
         "seed_mismatch_rejected": not ok_mismatched_seed,
         "spoofed_source_suite_rejected": not ok_spoofed_suite,

@@ -25,10 +25,14 @@ import {
   detectDependencyCycles,
   evaluateTemporaryCleanup,
   filterUsfLabs,
+  filterUsfNegVectors,
   filterXcfFindings,
+  formatTelemetryFreshnessLabelPtBr,
   hasActiveUsfListFilters,
+  isUsfAcMatrixTelemetryVerified,
   reconcileQuarantineRecord,
   resolveUsfViewId,
+  SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
   simulateAtomicPublish,
   simulateExecutionEscape,
   simulateRpcCrashUnknown,
@@ -103,6 +107,7 @@ import {
   Notice,
   PageTitle,
   QueryPanelState,
+  SearchFilterField,
 } from '@/components/ui';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
@@ -179,6 +184,7 @@ function UsfUnifiedStudioContent() {
 
   const [activeView, setActiveView] = useState<UsfViewId>(requestedView);
   const [liveMessage, setLiveMessage] = useState('');
+  const [telemetryViewMode, setTelemetryViewMode] = useState<'ac' | 'labs'>('ac');
 
   useEffect(() => {
     setActiveView(requestedView);
@@ -345,18 +351,10 @@ function UsfUnifiedStudioContent() {
     () => fsTests.filter(t => fsCatFilter === 'ALL' || t.category === fsCatFilter),
     [fsTests, fsCatFilter],
   );
-  const filteredNegVectors = useMemo(() => {
-    const q = negSearch.trim().toLowerCase();
-    return negVectors.filter(v => {
-      if (negBucketFilter !== 'ALL' && v.bucket !== negBucketFilter) return false;
-      if (!q) return true;
-      return (
-        v.id.toLowerCase().includes(q) ||
-        v.group.toLowerCase().includes(q) ||
-        v.description.toLowerCase().includes(q)
-      );
-    });
-  }, [negVectors, negBucketFilter, negSearch]);
+  const filteredNegVectors = useMemo(
+    () => filterUsfNegVectors(negVectors, negBucketFilter, negSearch),
+    [negVectors, negBucketFilter, negSearch],
+  );
   const fsPassCount = useMemo(() => fsTests.filter(t => t.verdict === 'PASS').length, [fsTests]);
   const negPassCount = useMemo(
     () => negVectors.filter(v => v.verdict === 'PASS').length,
@@ -395,6 +393,14 @@ function UsfUnifiedStudioContent() {
       ),
     [activeView, conformanceReport, repoSnapshot.data],
   );
+  const telemetryEvaluation = repoSnapshot.data?.ac_matrix_telemetry ?? null;
+  const verifiedTelemetry = isUsfAcMatrixTelemetryVerified(telemetryEvaluation)
+    ? telemetryEvaluation
+    : null;
+  const telemetryStatusCode = telemetryEvaluation?.status ?? 'FAIL_CLOSED_MISSING';
+  const telemetryStatusLabel = telemetryEvaluation
+    ? telemetryEvaluation.status_label_pt_br
+    : formatTelemetryFreshnessLabelPtBr('FAIL_CLOSED_MISSING');
   const currentRpcEnvelope = USF_RPC_ENVELOPES[rpcPreset];
 
   const labFiltersActive = hasActiveUsfListFilters(labFamily, labSearch);
@@ -537,6 +543,192 @@ function UsfUnifiedStudioContent() {
             ) : null}
           </section>
 
+          <section
+            className="panel"
+            aria-label="Telemetria viva da matriz AC-01..AC-16 e 25 laboratórios"
+          >
+            <div className="usf-toolbar">
+              <div>
+                <h2>Telemetria Viva · Matriz AC-01..AC-16 (LAB-01..LAB-25)</h2>
+                <p>
+                  Contrato fechado <code>{SCHEMA_USF_AC_MATRIX_TELEMETRY_V1}</code> validado com
+                  digest determinístico RFC 8785 (JCS) e janela TTL em modo estritamente{' '}
+                  <strong>fail-closed</strong>.
+                </p>
+              </div>
+              <div className="usf-context-pills">
+                <span
+                  className="usf-pill"
+                  data-tone={verifiedTelemetry ? 'success' : 'danger'}
+                >
+                  {telemetryStatusLabel}
+                </span>
+                <span className="usf-pill" data-tone="info">
+                  Estado: {telemetryStatusCode}
+                </span>
+              </div>
+            </div>
+
+            {repoSnapshot.isPending ? (
+              <LoadingCards />
+            ) : verifiedTelemetry ? (
+              <>
+                <div className="usf-kpi-grid">
+                  <div className="usf-kpi">
+                    <small>Critérios AC-01..AC-16</small>
+                    <strong>
+                      {verifiedTelemetry.summary.passed_ac_gates} /{' '}
+                      {verifiedTelemetry.summary.total_ac_gates} PASS
+                    </strong>
+                    <span>Matriz executável verificada</span>
+                  </div>
+                  <div className="usf-kpi">
+                    <small>Laboratórios (LAB-01..LAB-25)</small>
+                    <strong>
+                      {verifiedTelemetry.summary.implemented_labs} /{' '}
+                      {verifiedTelemetry.summary.total_labs} implementados
+                    </strong>
+                    <span>
+                      {verifiedTelemetry.summary.verified_labs} verificados ·{' '}
+                      {verifiedTelemetry.summary.declared_or_not_run_labs} DECLARED/NOT_RUN
+                    </span>
+                  </div>
+                  <div className="usf-kpi">
+                    <small>Frescor / TTL</small>
+                    <strong>
+                      {verifiedTelemetry.age_seconds ?? 0}s /{' '}
+                      {verifiedTelemetry.max_age_seconds ?? 0}s
+                    </strong>
+                    <span>Medido em {verifiedTelemetry.snapshot.measured_at_utc}</span>
+                  </div>
+                  <div className="usf-kpi">
+                    <small>Integridade RFC 8785 (JCS)</small>
+                    <strong className="usf-mono">
+                      {verifiedTelemetry.snapshot.jcs_sha256.slice(0, 22)}…
+                    </strong>
+                    <span>{verifiedTelemetry.normative_gates.freeze_gate}</span>
+                  </div>
+                </div>
+
+                <div
+                  className="usf-filters"
+                  role="group"
+                  aria-label="Alternar visualização da telemetria viva"
+                  style={{ marginTop: 12 }}
+                >
+                  <button
+                    type="button"
+                    className="catalog-pill"
+                    aria-pressed={telemetryViewMode === 'ac'}
+                    onClick={() => setTelemetryViewMode('ac')}
+                  >
+                    Critérios AC-01..AC-16 ({verifiedTelemetry.snapshot.ac_gates.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="catalog-pill"
+                    aria-pressed={telemetryViewMode === 'labs'}
+                    onClick={() => setTelemetryViewMode('labs')}
+                  >
+                    Laboratórios LAB-01..LAB-25 ({verifiedTelemetry.snapshot.labs.length})
+                  </button>
+                </div>
+
+                {telemetryViewMode === 'ac' ? (
+                  <div className="usf-table-wrap" style={{ marginTop: 12 }}>
+                    <table className="usf-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">ID</th>
+                          <th scope="col">Critério Arquitetural</th>
+                          <th scope="col">Veredito</th>
+                          <th scope="col">Digest de Evidência</th>
+                          <th scope="col">Resumo</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {verifiedTelemetry.snapshot.ac_gates.map(gate => (
+                          <tr key={gate.ac_id}>
+                            <td className="usf-mono">{gate.ac_id}</td>
+                            <td>
+                              <strong>{gate.criterion}</strong>
+                              <div>
+                                <small>{gate.expected_evidence}</small>
+                              </div>
+                            </td>
+                            <td>
+                              <span
+                                className="usf-pill"
+                                data-tone={gate.verdict === 'PASS' ? 'success' : 'danger'}
+                              >
+                                {gate.verdict}
+                              </span>
+                            </td>
+                            <td className="usf-mono">{gate.evidence_digest.slice(0, 23)}…</td>
+                            <td>{gate.summary_pt_br}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="usf-table-wrap" style={{ marginTop: 12 }}>
+                    <table className="usf-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">ID</th>
+                          <th scope="col">Domínio</th>
+                          <th scope="col">Implementação</th>
+                          <th scope="col">Nível Epistêmico</th>
+                          <th scope="col">Veredito</th>
+                          <th scope="col">Resumo</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {verifiedTelemetry.snapshot.labs.map(lab => (
+                          <tr key={lab.lab_id}>
+                            <td className="usf-mono">{lab.lab_id}</td>
+                            <td>{lab.domain}</td>
+                            <td>
+                              <span
+                                className="usf-pill"
+                                data-tone={lab.implemented ? 'success' : 'warn'}
+                              >
+                                {lab.implemented ? 'IMPLEMENTADO' : 'DECLARED / NOT_RUN'}
+                              </span>
+                            </td>
+                            <td className="usf-mono">{lab.epistemic_claim}</td>
+                            <td>
+                              <span
+                                className="usf-pill"
+                                data-tone={lab.verdict === 'PASS' ? 'success' : 'warn'}
+                              >
+                                {lab.verdict}
+                              </span>
+                            </td>
+                            <td>{lab.summary_pt_br}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            ) : (
+              <Notice>
+                <strong>{telemetryStatusLabel}</strong> ({telemetryStatusCode}):{' '}
+                {telemetryEvaluation?.reason_pt_br ??
+                  'Telemetria viva AC-01..AC-16 indisponível em modo fail-closed.'}{' '}
+                Nenhum status <code>PASS</code> ou contagem estática de laboratórios é sintetizado
+                na ausência de evidência válida. Portões preservados:{' '}
+                <code>Freeze Gate: {USF_FREEZE_GATE_STATUS}</code> ·{' '}
+                <code>{USF_NO_SECURITY_AUTHORITY_LABEL}</code> ·{' '}
+                <code>{USF_POLICY_ENGINE_ID}</code> ·{' '}
+                <code>ORIGINAL_RC4_SOURCE_127ED848 = {USF_ORIGINAL_RC4_SOURCE_STATUS}</code>.
+              </Notice>
+            )}
+          </section>
+
           <div
             className="usf-view-tabs"
             role="tablist"
@@ -599,9 +791,17 @@ function UsfUnifiedStudioContent() {
 
               <div className="usf-kpi-grid">
                 <div className="usf-kpi">
-                  <small>Laboratórios USF</small>
-                  <strong>{USF_LABS.length} labs</strong>
-                  <span>Famílias A–F canônicas</span>
+                  <small>Telemetria Viva (LAB-01..LAB-25)</small>
+                  <strong>
+                    {verifiedTelemetry
+                      ? `${verifiedTelemetry.summary.implemented_labs} / ${verifiedTelemetry.summary.total_labs} labs`
+                      : telemetryStatusCode}
+                  </strong>
+                  <span>
+                    {verifiedTelemetry
+                      ? `${verifiedTelemetry.summary.passed_ac_gates}/${verifiedTelemetry.summary.total_ac_gates} AC PASS · ${verifiedTelemetry.summary.declared_or_not_run_labs} DECLARED/NOT_RUN`
+                      : telemetryStatusLabel}
+                  </span>
                 </div>
                 <div className="usf-kpi">
                   <small>Execuções Confinadas</small>
@@ -635,13 +835,16 @@ function UsfUnifiedStudioContent() {
                   ))}
                 </div>
                 <div className="usf-filters">
-                  <input
-                    type="search"
-                    className="usf-search"
-                    aria-label="Pesquisar laboratórios por ID, nome ou escopo"
+                  <SearchFilterField
+                    id="usf-lab-search"
+                    className="api-tokens-search"
+                    ariaLabel="Pesquisar laboratórios por ID, nome ou escopo"
                     placeholder="Buscar por ID, nome ou escopo…"
+                    clearLabel="Limpar busca de laboratórios"
                     value={labSearch}
-                    onChange={event => setLabSearch(event.target.value)}
+                    onChange={setLabSearch}
+                    searchIconSize={16}
+                    clearIconSize={15}
                   />
                   {labFiltersActive ? (
                     <button
@@ -652,6 +855,9 @@ function UsfUnifiedStudioContent() {
                       Limpar filtros
                     </button>
                   ) : null}
+                  <span className="api-tokens-filter-count" aria-live="polite">
+                    Exibindo {filteredLabs.length} de {USF_LABS.length} laboratórios
+                  </span>
                 </div>
               </div>
 
@@ -809,9 +1015,17 @@ function UsfUnifiedStudioContent() {
 
               <div className="usf-kpi-grid">
                 <div className="usf-kpi">
-                  <small>Nós do Grafo</small>
-                  <strong>{USF_LABS.length} labs</strong>
-                  <span>6 famílias ordenadas</span>
+                  <small>Nós do Grafo (Telemetria Viva)</small>
+                  <strong>
+                    {verifiedTelemetry
+                      ? `${verifiedTelemetry.summary.implemented_labs} / ${verifiedTelemetry.summary.total_labs} labs`
+                      : telemetryStatusCode}
+                  </strong>
+                  <span>
+                    {verifiedTelemetry
+                      ? '6 famílias ordenadas · evidência verificada'
+                      : telemetryStatusLabel}
+                  </span>
                 </div>
                 <div className="usf-kpi">
                   <small>Ciclos Detectados</small>
@@ -1956,13 +2170,16 @@ function UsfUnifiedStudioContent() {
                       ))}
                     </div>
                     <div className="usf-filters">
-                      <input
-                        type="search"
-                        className="usf-search"
-                        aria-label="Pesquisar vetores negativos NEG-001 a NEG-035"
+                      <SearchFilterField
+                        id="usf-neg-search"
+                        className="api-tokens-search"
+                        ariaLabel="Pesquisar vetores negativos NEG-001 a NEG-035"
                         placeholder="Buscar NEG-001..035…"
+                        clearLabel="Limpar busca de vetores NEG"
                         value={negSearch}
-                        onChange={event => setNegSearch(event.target.value)}
+                        onChange={setNegSearch}
+                        searchIconSize={16}
+                        clearIconSize={15}
                       />
                       {negFiltersActive ? (
                         <button
@@ -1973,6 +2190,9 @@ function UsfUnifiedStudioContent() {
                           Limpar filtros
                         </button>
                       ) : null}
+                      <span className="api-tokens-filter-count" aria-live="polite">
+                        Exibindo {filteredNegVectors.length} de {negVectors.length} vetores NEG
+                      </span>
                       <button
                         type="button"
                         className="button"
@@ -2166,13 +2386,16 @@ function UsfUnifiedStudioContent() {
                   ))}
                 </div>
                 <div className="usf-filters">
-                  <input
-                    type="search"
-                    className="usf-search"
-                    aria-label="Pesquisar achados XCF por ID, título ou domínio"
+                  <SearchFilterField
+                    id="usf-xcf-search"
+                    className="api-tokens-search"
+                    ariaLabel="Pesquisar achados XCF por ID, título ou domínio"
                     placeholder="Buscar XCF-001..009…"
+                    clearLabel="Limpar busca de achados XCF"
                     value={xcfSearch}
-                    onChange={event => setXcfSearch(event.target.value)}
+                    onChange={setXcfSearch}
+                    searchIconSize={16}
+                    clearIconSize={15}
                   />
                   {xcfFiltersActive ? (
                     <button
@@ -2183,6 +2406,9 @@ function UsfUnifiedStudioContent() {
                       Limpar filtros
                     </button>
                   ) : null}
+                  <span className="api-tokens-filter-count" aria-live="polite">
+                    Exibindo {filteredXcf.length} de {USF_XCF_FINDINGS.length} achados XCF
+                  </span>
                 </div>
               </div>
 
@@ -2580,7 +2806,7 @@ function UsfUnifiedStudioContent() {
                         style={{ width: `${currentRpcEnvelope.barWidthPct}%` }}
                       />
                     </div>
-                    <pre className="usf-pre">
+                    <pre className="usf-pre" tabIndex={0}>
                       {JSON.stringify(currentRpcEnvelope.payload, null, 2)}
                     </pre>
                   </div>
@@ -2795,7 +3021,7 @@ function UsfUnifiedStudioContent() {
                       <li key={fix}>{fix}</li>
                     ))}
                   </ul>
-                  <pre className="usf-pre">{activeXcf.spec}</pre>
+                  <pre className="usf-pre" tabIndex={0}>{activeXcf.spec}</pre>
                 </div>
                 <div>
                   <h3>Testes Obrigatórios Derivados</h3>
@@ -2934,7 +3160,7 @@ function UsfUnifiedStudioContent() {
             description={`Schema canônico de fronteira para ${graphSelectedLab.id}.`}
           >
             <Notice error={!i5Validation.valid}>{i5Validation.reason}</Notice>
-            <pre className="usf-pre">
+            <pre className="usf-pre" tabIndex={0}>
               {JSON.stringify(
                 {
                   component_id: graphSelectedLab.id,
@@ -2958,7 +3184,7 @@ function UsfUnifiedStudioContent() {
             title="Envelope Normativo IPC/RPC (12.1)"
             description="Envelope de execução aceita sob mediação USF-FND-003."
           >
-            <pre className="usf-pre">
+            <pre className="usf-pre" tabIndex={0}>
               {JSON.stringify(USF_RPC_ENVELOPES.exec.payload, null, 2)}
             </pre>
             <CopyButton
@@ -3324,7 +3550,7 @@ function UsfUnifiedStudioContent() {
                   label="Copiar JSON"
                 />
               </div>
-              <pre className="usf-pre">{JSON.stringify(conformanceReport, null, 2)}</pre>
+              <pre className="usf-pre" tabIndex={0}>{JSON.stringify(conformanceReport, null, 2)}</pre>
             </div>
           </SlideOverDialog>
 
@@ -3355,7 +3581,7 @@ function UsfUnifiedStudioContent() {
           >
             <div className="usf-form-stack">
               <CopyButton value={xcfSummaryJson} label="Copiar resumo JSON" />
-              <pre className="usf-pre">{xcfSummaryJson}</pre>
+              <pre className="usf-pre" tabIndex={0}>{xcfSummaryJson}</pre>
             </div>
           </SlideOverDialog>
 
@@ -3367,7 +3593,7 @@ function UsfUnifiedStudioContent() {
             description="Regra formal: Authority(delegate) ⊆ Authority(delegator) · Profundidade máxima = 1."
           >
             <div className="usf-form-stack">
-              <pre className="usf-pre">
+              <pre className="usf-pre" tabIndex={0}>
                 {JSON.stringify(USF_CANONICAL_DELEGATION_GRANT, null, 2)}
               </pre>
               <CopyButton

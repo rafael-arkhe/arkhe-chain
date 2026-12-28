@@ -43,7 +43,11 @@ Compila os headers e fontes C++20 reais (`csrc/tensor_boundary_utils.hpp`, `csrc
   (quando `max_ngram_size > 0`), `seqlen_q < 0`, overflow `int32_t` em `total_q`,
   `SequenceData::get_last_token_id()` em vetor vazio, `Sequence::get_num_blocks()` com
   `block_size <= 0`, `update_prompt_logprobs()` com `seq_metadata == nullptr` e
-  `encode_compressed` com `n == 0`, tabela vazia, `table.shape(0) < 0` ou `table.shape(0) > INT32_MAX`.
+  `encode_compressed` com `n == 0`, tabela vazia, `table.shape(0) < 0` ou `table.shape(0) > INT32_MAX`;
+- `csrc/engine/flops_estimator.hpp` (`FlopsEstimator`) valida fail-closed `n_layer >= 0`,
+  `0 <= n_prefill_layer <= n_layer`, comprimento `>= n_layer` nos 12 vetores por camada,
+  `ratio > 0` sempre que `packed`/`local_index`/`add_pairs`/`kproj_coefs` forem usados e
+  `index_candidate_block_size[i] > 0` quando `index_candidate_blocks[i] > 0`, sob ASAN/UBSAN.
 """
 
 from __future__ import annotations
@@ -5777,3 +5781,409 @@ def test_sequence_and_process_output_fail_closed(tmp_path: Path) -> None:
     assert res_run.returncode == 0, (
         f"Harness sequence/process_output/pybind_sequence (ASan+UBSan) falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
     )
+
+
+_FLOPS_TORCH_EXTENSION_H = r"""
+#pragma once
+
+#include <cstdint>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace deepinfer_flops_stub {
+
+template <typename... Args>
+inline std::string format_check_msg(Args &&...args) {
+    std::ostringstream oss;
+    (oss << ... << std::forward<Args>(args));
+    return oss.str();
+}
+
+} // namespace deepinfer_flops_stub
+
+#define TORCH_CHECK(cond, ...)                                                                     \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            throw std::runtime_error(::deepinfer_flops_stub::format_check_msg(__VA_ARGS__));       \
+        }                                                                                          \
+    } while (0)
+
+#define TORCH_CHECK_GT(a, b) TORCH_CHECK((a) > (b), "FAIL_CLOSED: TORCH_CHECK_GT failed: ", (a), " <= ", (b))
+
+namespace pybind11 {
+
+struct dict;
+
+struct object {
+    bool none_ = false;
+    std::unordered_map<std::string, int> int_attrs_;
+    std::unordered_map<std::string, bool> bool_attrs_;
+    std::unordered_map<std::string, std::vector<int>> vec_int_attrs_;
+    std::unordered_map<std::string, std::vector<bool>> vec_bool_attrs_;
+    std::unordered_map<std::string, object> obj_attrs_;
+
+    int scalar_int_ = 0;
+    bool scalar_bool_ = false;
+    std::vector<int> vec_int_val_;
+    std::vector<bool> vec_bool_val_;
+    bool is_dict_ = false;
+
+    object() = default;
+    explicit object(bool is_none) : none_(is_none) {}
+
+    bool is_none() const { return none_; }
+
+    object attr(const char *name) const {
+        std::string key(name);
+        if (auto it = obj_attrs_.find(key); it != obj_attrs_.end()) {
+            return it->second;
+        }
+        object res(false);
+        if (auto it = int_attrs_.find(key); it != int_attrs_.end()) {
+            res.scalar_int_ = it->second;
+            return res;
+        }
+        if (auto it = bool_attrs_.find(key); it != bool_attrs_.end()) {
+            res.scalar_bool_ = it->second;
+            return res;
+        }
+        if (auto it = vec_int_attrs_.find(key); it != vec_int_attrs_.end()) {
+            res.vec_int_val_ = it->second;
+            return res;
+        }
+        if (auto it = vec_bool_attrs_.find(key); it != vec_bool_attrs_.end()) {
+            res.vec_bool_val_ = it->second;
+            return res;
+        }
+        throw std::runtime_error("missing attribute in stub: " + key);
+    }
+
+    template <typename T>
+    T cast() const;
+};
+
+struct dict : object {
+    std::unordered_map<std::string, object> entries_;
+
+    dict() : object(false) { is_dict_ = true; }
+
+    bool empty() const { return entries_.empty(); }
+
+    object operator[](const char *key) const {
+        auto it = entries_.find(key);
+        if (it == entries_.end()) {
+            throw std::runtime_error(std::string("missing dict key in stub: ") + key);
+        }
+        return it->second;
+    }
+};
+
+template <typename T>
+inline T object::cast() const {
+    if constexpr (std::is_same_v<T, int>) {
+        return scalar_int_;
+    } else if constexpr (std::is_same_v<T, bool>) {
+        return scalar_bool_;
+    } else if constexpr (std::is_same_v<T, std::vector<int>>) {
+        return vec_int_val_;
+    } else if constexpr (std::is_same_v<T, std::vector<bool>>) {
+        return vec_bool_val_;
+    } else if constexpr (std::is_same_v<T, dict>) {
+        dict d;
+        for (const auto &[k, v] : vec_int_attrs_) {
+            object item(false);
+            item.vec_int_val_ = v;
+            d.entries_[k] = std::move(item);
+        }
+        return d;
+    } else {
+        return T{};
+    }
+}
+
+inline object none() { return object(true); }
+
+} // namespace pybind11
+
+namespace py = pybind11;
+"""
+
+_FLOPS_HARNESS_CPP = r"""
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "engine/flops_estimator.hpp"
+
+static py::object make_valid_metadata(int n_layer = 2, int n_prefill_layer = 1) {
+    py::object shared(false);
+    shared.vec_int_attrs_["index_candidate_blocks"] = std::vector<int>{4, 0};
+    shared.vec_int_attrs_["index_candidate_block_size"] = std::vector<int>{2, 0};
+    shared.vec_bool_attrs_["is_kv_source_list"] = std::vector<bool>{true, true};
+    shared.vec_bool_attrs_["is_index_source_list"] = std::vector<bool>{true, false};
+    shared.vec_bool_attrs_["is_index_k_source_list"] = std::vector<bool>{true, false};
+
+    py::object engram(false);
+    engram.vec_int_attrs_["n_embed_per_ngram"] = std::vector<int>{16, 16};
+    engram.vec_int_attrs_["engram_layer_ids"] = std::vector<int>{0};
+
+    py::object meta(false);
+    meta.int_attrs_["n_layer"] = n_layer;
+    meta.int_attrs_["n_prefill_layer"] = n_prefill_layer;
+    meta.int_attrs_["n_embed"] = 64;
+    meta.int_attrs_["vocab_size"] = 256;
+    meta.bool_attrs_["fp8_mlp"] = true;
+    meta.int_attrs_["moe_intermediate_size"] = 128;
+    meta.int_attrs_["moe_top_k"] = 2;
+    meta.int_attrs_["n_shared_experts"] = 1;
+    meta.int_attrs_["n_routed_experts"] = 4;
+    meta.bool_attrs_["hc_enabled"] = true;
+    meta.int_attrs_["hc_mult"] = 2;
+    meta.bool_attrs_["hc_shifted"] = false;
+    meta.bool_attrs_["engram_fp8_proj"] = true;
+    meta.int_attrs_["n_head"] = 4;
+    meta.int_attrs_["q_lora_rank"] = 32;
+    meta.int_attrs_["q_head_dim"] = 16;
+    meta.int_attrs_["o_head_dim"] = 16;
+    meta.int_attrs_["n_wv_group"] = 4;
+    meta.bool_attrs_["fp8_attn"] = true;
+    meta.bool_attrs_["indexer_use_fp4"] = false;
+    meta.int_attrs_["window_size"] = 8;
+
+    meta.vec_int_attrs_["kv_compress_ratio_list"] = std::vector<int>{2, 4};
+    meta.vec_int_attrs_["topk_tokens"] = std::vector<int>{16, 0};
+    meta.vec_int_attrs_["index_attn_num_heads"] = std::vector<int>{2, 2};
+    meta.vec_int_attrs_["index_attn_head_dim"] = std::vector<int>{8, 8};
+    meta.vec_bool_attrs_["has_packed_kv_list"] = std::vector<bool>{true, true};
+    meta.vec_bool_attrs_["use_swa_list"] = std::vector<bool>{true, true};
+    meta.vec_bool_attrs_["indexer_use_kproj_list"] = std::vector<bool>{true, false};
+
+    meta.obj_attrs_["shared_layer_metadata"] = shared;
+    meta.obj_attrs_["engram_cfg"] = engram;
+    return meta;
+}
+
+static void expect_fail_closed(const std::string &label, const std::function<void()> &fn) {
+    bool threw = false;
+    std::string msg;
+    try {
+        fn();
+    } catch (const std::runtime_error &e) {
+        threw = true;
+        msg = e.what();
+    }
+    if (!threw) {
+        std::cerr << "EXPECTED FAIL_CLOSED exception for " << label << " but succeeded\n";
+        std::exit(1);
+    }
+    if (msg.find("FAIL_CLOSED") == std::string::npos) {
+        std::cerr << "EXPECTED FAIL_CLOSED prefix for " << label << ", got: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+int main() {
+    // 1. None metadata / shared_layer_metadata.
+    expect_fail_closed("metadata is None", [] { FlopsEstimator est(py::none()); (void)est; });
+    {
+        auto m = make_valid_metadata();
+        m.obj_attrs_["shared_layer_metadata"] = py::none();
+        expect_fail_closed("shared_layer_metadata is None", [&] { FlopsEstimator est(m); (void)est; });
+    }
+
+    // 2. Layer bounds: n_layer < 0, n_prefill_layer < 0, n_prefill_layer > n_layer.
+    {
+        auto m = make_valid_metadata(-1, 0);
+        expect_fail_closed("n_layer < 0", [&] { FlopsEstimator est(m); (void)est; });
+    }
+    {
+        auto m = make_valid_metadata(2, -1);
+        expect_fail_closed("n_prefill_layer < 0", [&] { FlopsEstimator est(m); (void)est; });
+    }
+    {
+        auto m = make_valid_metadata(2, 3);
+        expect_fail_closed("n_prefill_layer > n_layer", [&] { FlopsEstimator est(m); (void)est; });
+    }
+
+    // 3. Every one of the 12 per-layer metadata vectors shorter than n_layer must fail closed without OOB.
+    const std::vector<std::string> meta_int_vecs = {
+        "kv_compress_ratio_list", "topk_tokens", "index_attn_num_heads", "index_attn_head_dim"};
+    for (const auto &key : meta_int_vecs) {
+        auto m = make_valid_metadata(2, 1);
+        m.vec_int_attrs_[key].resize(1);
+        expect_fail_closed("short metadata." + key, [&] { FlopsEstimator est(m); (void)est; });
+    }
+
+    const std::vector<std::string> meta_bool_vecs = {
+        "has_packed_kv_list", "use_swa_list", "indexer_use_kproj_list"};
+    for (const auto &key : meta_bool_vecs) {
+        auto m = make_valid_metadata(2, 1);
+        m.vec_bool_attrs_[key].resize(1);
+        expect_fail_closed("short metadata." + key, [&] { FlopsEstimator est(m); (void)est; });
+    }
+
+    const std::vector<std::string> shared_int_vecs = {
+        "index_candidate_blocks", "index_candidate_block_size"};
+    for (const auto &key : shared_int_vecs) {
+        auto m = make_valid_metadata(2, 1);
+        m.obj_attrs_["shared_layer_metadata"].vec_int_attrs_[key].resize(1);
+        expect_fail_closed("short shared_layer_metadata." + key, [&] { FlopsEstimator est(m); (void)est; });
+    }
+
+    const std::vector<std::string> shared_bool_vecs = {
+        "is_kv_source_list", "is_index_source_list", "is_index_k_source_list"};
+    for (const auto &key : shared_bool_vecs) {
+        auto m = make_valid_metadata(2, 1);
+        m.obj_attrs_["shared_layer_metadata"].vec_bool_attrs_[key].resize(1);
+        expect_fail_closed("short shared_layer_metadata." + key, [&] { FlopsEstimator est(m); (void)est; });
+    }
+
+    // 4. ratio <= 0 when packed[i] is true.
+    for (int bad_ratio : {0, -2}) {
+        auto m = make_valid_metadata(2, 1);
+        m.vec_int_attrs_["kv_compress_ratio_list"][0] = bad_ratio;
+        expect_fail_closed("packed ratio=" + std::to_string(bad_ratio), [&] { FlopsEstimator est(m); (void)est; });
+    }
+
+    // 5. ratio == 0 with local_index == true (packed[i] == false):
+    //    (a) kproj_coefs[ratio] path, (b) candidate_blocks > 0 path, (c) uncapped local_index path.
+    {
+        auto m = make_valid_metadata(2, 1);
+        m.vec_bool_attrs_["has_packed_kv_list"][0] = false;
+        expect_fail_closed("local_index with packed=false (kproj+candidate_blocks)", [&] {
+            FlopsEstimator est(m);
+            (void)est.calc_flops(4, 12, true, 12, 0);
+        });
+    }
+    {
+        auto m = make_valid_metadata(2, 1);
+        m.vec_bool_attrs_["has_packed_kv_list"][0] = false;
+        m.obj_attrs_["shared_layer_metadata"].vec_bool_attrs_["is_index_k_source_list"][0] = false;
+        expect_fail_closed("local_index with packed=false (candidate_blocks)", [&] {
+            FlopsEstimator est(m);
+            (void)est.calc_flops(4, 12, true, 12, 0);
+        });
+    }
+    {
+        auto m = make_valid_metadata(2, 1);
+        m.vec_bool_attrs_["has_packed_kv_list"][0] = false;
+        m.obj_attrs_["shared_layer_metadata"].vec_bool_attrs_["is_index_k_source_list"][0] = false;
+        m.obj_attrs_["shared_layer_metadata"].vec_int_attrs_["index_candidate_blocks"][0] = 0;
+        m.obj_attrs_["shared_layer_metadata"].vec_int_attrs_["index_candidate_block_size"][0] = 0;
+        expect_fail_closed("local_index with packed=false (uncapped add_pairs)", [&] {
+            FlopsEstimator est(m);
+            (void)est.calc_flops(4, 12, true, 12, 0);
+        });
+    }
+
+    // 6. candidate_sizes[i] <= 0 when candidate_blocks[i] > 0 (both local_index true and false).
+    for (int bad_size : {0, -4}) {
+        auto m = make_valid_metadata(2, 1);
+        m.obj_attrs_["shared_layer_metadata"].vec_int_attrs_["index_candidate_block_size"][0] = bad_size;
+        expect_fail_closed("local_index candidate_size=" + std::to_string(bad_size), [&] {
+            FlopsEstimator est(m);
+            (void)est.calc_flops(4, 12, true, 12, 0);
+        });
+
+        auto m2 = make_valid_metadata(2, 1);
+        m2.obj_attrs_["shared_layer_metadata"].vec_int_attrs_["index_candidate_blocks"][1] = 2;
+        m2.obj_attrs_["shared_layer_metadata"].vec_int_attrs_["index_candidate_block_size"][1] = bad_size;
+        expect_fail_closed("non-local_index candidate_size=" + std::to_string(bad_size), [&] {
+            FlopsEstimator est(m2);
+            (void)est;
+        });
+    }
+
+    // 7. Positive controls: valid 2-layer metadata across off/mask/compact and prefill/decode, plus n_layer == 0.
+    {
+        auto m = make_valid_metadata(2, 1);
+        FlopsEstimator est_off(m, "off", 2);
+        FlopsEstimator est_mask(m, "mask", 2);
+        FlopsEstimator est_compact(m, "compact", 2);
+
+        const auto [attn_off, total_off] = est_off.calc_flops(4, 12, true, 12, 0);
+        const auto [attn_mask, total_mask] = est_mask.calc_flops(4, 12, true, 12, 0);
+        const auto [attn_compact, total_compact] = est_compact.calc_flops(4, 12, true, 12, 0);
+        const auto [attn_dec, total_dec] = est_compact.calc_flops(2, 14, false, 14, 0);
+
+        if (attn_off <= 0 || total_off <= attn_off) {
+            std::cerr << "positive prefill off returned invalid FLOPs\n";
+            return 1;
+        }
+        if (attn_mask <= 0 || total_mask <= attn_mask || attn_mask > attn_off) {
+            std::cerr << "positive prefill mask returned invalid FLOPs\n";
+            return 1;
+        }
+        if (attn_compact <= 0 || total_compact <= attn_compact || total_compact > total_off) {
+            std::cerr << "positive prefill compact returned invalid FLOPs\n";
+            return 1;
+        }
+        if (attn_dec <= 0 || total_dec <= attn_dec) {
+            std::cerr << "positive decode returned invalid FLOPs\n";
+            return 1;
+        }
+    }
+    {
+        auto m_zero = make_valid_metadata(0, 0);
+        FlopsEstimator est_zero(m_zero, "off", 0);
+        const auto [attn_z, total_z] = est_zero.calc_flops(1, 1, true, 1, 0);
+        if (attn_z != 0 || total_z <= 0) {
+            std::cerr << "positive n_layer=0 returned unexpected FLOPs\n";
+            return 1;
+        }
+    }
+
+    return 0;
+}
+"""
+
+
+def test_flops_estimator_metadata_bounds_and_zero_ratio(tmp_path: Path) -> None:
+    """Compila `csrc/engine/flops_estimator.hpp` real com `-fsanitize=address,undefined`.
+
+    Valida rejeição fail-closed para vetor mais curto que `n_layer`, `n_prefill_layer > n_layer`,
+    `ratio == 0` com `local_index == true`, `candidate_sizes[i] == 0` e controle positivo.
+    """
+    compiler = _find_cxx_compiler()
+    stub_inc = tmp_path / "stubs"
+    (stub_inc / "torch").mkdir(parents=True)
+    (stub_inc / "pybind11").mkdir(parents=True)
+
+    (stub_inc / "torch" / "extension.h").write_text(_FLOPS_TORCH_EXTENSION_H, encoding="utf-8")
+    (stub_inc / "pybind11" / "pybind11.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+
+    harness = tmp_path / "flops_estimator_harness.cpp"
+    harness.write_text(_FLOPS_HARNESS_CPP, encoding="utf-8")
+    binary = tmp_path / "flops_estimator_harness"
+
+    cmd = [
+        compiler,
+        "-std=c++20",
+        "-O1",
+        "-g",
+        "-fsanitize=address,undefined",
+        "-fno-omit-frame-pointer",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-I",
+        str(stub_inc),
+        "-I",
+        str(_CSRC_DIR),
+        str(harness),
+        "-o",
+        str(binary),
+    ]
+    res_compile = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert res_compile.returncode == 0, f"Falha ao compilar flops_estimator.hpp com ASAN/UBSAN:\n{res_compile.stderr}"
+
+    res_run = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
+    assert res_run.returncode == 0, f"Harness FlopsEstimator ASAN/UBSAN falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"

@@ -2530,85 +2530,240 @@ def test_human_escalation_rumination_warning_near_sla(tmp_path: Path) -> None:
 def test_escalation_tracker_incremental_indices_match_full_history_and_avoid_quadratic_scan(
     tmp_path: Path,
 ) -> None:
-    """Guardrail #1: valida equivalência exata dos índices incrementais após 5.000 resoluções e ausência de scan O(R)."""
-    window_duration_ms = 60_000
-    budget = HumanEscalationBudget(
-        window_duration_ms=window_duration_ms,
-        max_escalations_per_window=10_000,
-        review_sla_ms=30_000,
-        max_pending_reviews=16,
-        min_deliberation_ms=500,
+    """Guardrail #1 (teste consumidor/integração): índices incrementais O(1), min-heap SLA e retenção deque.
+
+    Falha imediatamente se as estruturas incrementais (`_pending_records`, min-heap `heapq` com
+    *lazy deletion* e retenção opcional via `collections.deque`) forem removidas ou revertidas
+    para varreduras lineares sobre o histórico completo de registros.
+    """
+    from collections import deque
+
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationRecord,
+        IHumanEscalationWindowTracker,
+    )
+
+    # 1. Contrato fail-closed para max_resolved_history.
+    base_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=5_000,
+        review_sla_ms=5_000,
+        min_deliberation_ms=2_000,
         max_resolutions_per_reviewer_per_window=2,
         enforcement_mode="OBSERVE",
     )
-    tracker = HumanEscalationWindowTracker(budget)
-    controller = _make_l10_controller(tmp_path, tracker)
+    for bad_retention in (0, -5, True, 2.5):
+        with pytest.raises(HumanEscalationBudgetError) as exc_ret:
+            HumanEscalationWindowTracker(
+                base_budget,
+                max_resolved_history=bad_retention,  # type: ignore[arg-type]
+            )
+        assert exc_ret.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
 
-    scopes = ("scope:alpha", "scope:beta")
-    total_resolved = 5_000
-    now_ms = 1_000_000
-
-    # Popula 5.000 resoluções históricas atravessando múltiplas janelas e escopos,
-    # exercitando tanto suspected_rubber_stamp=True quanto reviewer_high_load=True.
-    for idx in range(total_resolved):
-        scope = scopes[idx % len(scopes)]
-        esc_id = f"esc-hist-{idx:05d}"
-        if idx > 0 and idx % 250 == 0:
-            now_ms += window_duration_ms
-        else:
-            now_ms += 10
-        submitted_ms = now_ms
-        tracker.record_escalation(esc_id, scope=scope, now_unix_ms=submitted_ms)
-        # Alterna deliberações rápidas (< 500ms -> rubber stamp) e normais (>= 500ms).
-        deliberation = 100 if (idx % 3 == 0) else 600
-        now_ms = submitted_ms + deliberation
-        reviewer = "rev-hot" if (idx % 4 != 0) else f"rev-alt-{idx % 10}"
-        tracker.resolve_escalation(esc_id, reviewer_id=reviewer, now_unix_ms=now_ms)
-
-    # Mantém 3 escalações pendentes ativas na janela corrente (2 em scope:alpha, 1 em scope:beta).
-    pending_specs = (
-        ("esc-pend-1", "scope:alpha", now_ms + 1_000),
-        ("esc-pend-2", "scope:beta", now_ms + 2_000),
-        ("esc-pend-3", "scope:alpha", now_ms + 3_000),
+    # 2. Equivalência exata contra oráculo de histórico completo (múltiplos escopos, janelas,
+    #    telemetria OBSERVE de rubber-stamp/high-load e SLA com múltiplos vencidos).
+    tracker = HumanEscalationWindowTracker(base_budget)
+    assert isinstance(tracker, IHumanEscalationWindowTracker)
+    assert tracker.max_resolved_history is None
+    assert not hasattr(tracker, "_records"), (
+        "HumanEscalationWindowTracker não deve depender de dicionário monolítico _records "
+        "que induz varredura linear O(R) sob lock."
     )
-    for esc_id, scope, ts_ms in pending_specs:
-        controller.record_human_escalation(esc_id, scope=scope, now_unix_ms=ts_ms)
-    eval_now_ms = now_ms + 4_000
-    eval_window_id = eval_now_ms // window_duration_ms
+    assert isinstance(tracker._resolved_history, deque)
 
-    # Referência de histórico completo a partir de tracker._records (auditoria forense preservada).
-    all_records = tuple(tracker._records.values())
-    assert len(all_records) == total_resolved + len(pending_specs)
-    assert len(tracker.resolved_escalations()) == total_resolved
+    oracle_records: dict[str, HumanEscalationRecord] = {}
 
-    def _reference_counts(scope_filter: str | None) -> tuple[int, int, int, int]:
-        pending = [
-            rec
-            for rec in all_records
-            if (not rec.is_resolved) and (scope_filter is None or rec.scope == scope_filter)
-        ]
-        oldest_age = max((eval_now_ms - rec.submitted_at_unix_ms for rec in pending), default=0)
-        rubber = sum(
+    def _assert_matches_full_history(now_ms: int, scope: str | None = None) -> None:
+        decision = tracker.evaluate(now_unix_ms=now_ms, scope=scope)
+        window_id = now_ms // base_budget.window_duration_ms
+        expected_window_count = sum(
             1
-            for rec in all_records
+            for rec in oracle_records.values()
+            if (rec.submitted_at_unix_ms // base_budget.window_duration_ms) == window_id
+        )
+        expected_pending = [
+            rec
+            for rec in oracle_records.values()
+            if (not rec.is_resolved) and (scope is None or rec.scope == scope)
+        ]
+        expected_oldest = max(
+            (now_ms - rec.submitted_at_unix_ms for rec in expected_pending),
+            default=0,
+        )
+        expected_breached = tuple(
+            sorted(
+                rec.escalation_id
+                for rec in expected_pending
+                if (now_ms - rec.submitted_at_unix_ms) > base_budget.review_sla_ms
+            )
+        )
+        expected_rs = sum(
+            1
+            for rec in oracle_records.values()
             if rec.is_resolved
             and rec.resolved_at_unix_ms is not None
-            and (rec.resolved_at_unix_ms // window_duration_ms) == eval_window_id
-            and (scope_filter is None or rec.scope == scope_filter)
+            and (scope is None or rec.scope == scope)
+            and (rec.resolved_at_unix_ms // base_budget.window_duration_ms) == window_id
             and rec.suspected_rubber_stamp
         )
-        high_load = sum(
+        expected_hl = sum(
             1
-            for rec in all_records
+            for rec in oracle_records.values()
             if rec.is_resolved
             and rec.resolved_at_unix_ms is not None
-            and (rec.resolved_at_unix_ms // window_duration_ms) == eval_window_id
-            and (scope_filter is None or rec.scope == scope_filter)
+            and (scope is None or rec.scope == scope)
+            and (rec.resolved_at_unix_ms // base_budget.window_duration_ms) == window_id
             and rec.reviewer_high_load
         )
-        return len(pending), oldest_age, rubber, high_load
+        assert decision.window_id == window_id
+        assert decision.window_escalation_count == expected_window_count
+        assert decision.pending_review_count == len(expected_pending)
+        assert decision.oldest_pending_age_ms == expected_oldest
+        assert decision.breached_escalation_ids == expected_breached
+        assert decision.suspected_rubber_stamp_count == expected_rs
+        assert decision.reviewer_high_load_count == expected_hl
 
-    # Instrumenta tracker._records para detectar qualquer scan linear O(R) em .values()/__iter__().
+    # Janela 2 (120_000..179_999): mistura de escopos, rubber-stamp (delib < 2000 ms) e high-load (> 2 resoluções).
+    events = [
+        ("esc-w2-1", "scope:alpha", 120_000, 120_500, "rev-1"),  # rubber-stamp (500ms), load=1
+        ("esc-w2-2", "scope:alpha", 121_000, 124_000, "rev-1"),  # normal (3000ms), load=2
+        ("esc-w2-3", "scope:beta", 125_000, 125_200, "rev-1"),  # rubber-stamp + high-load (load=3)
+        ("esc-w2-4", "scope:beta", 126_000, 129_000, "rev-2"),  # normal, rev-2 load=1
+    ]
+    for esc_id, scope, sub_ms, res_ms, reviewer in events:
+        tracker.record_escalation(esc_id, scope=scope, now_unix_ms=sub_ms)
+        oracle_records[esc_id] = HumanEscalationRecord(
+            escalation_id=esc_id,
+            scope=scope,
+            submitted_at_unix_ms=sub_ms,
+        )
+        _assert_matches_full_history(sub_ms, scope=None)
+        _assert_matches_full_history(sub_ms, scope=scope)
+
+        resolved = tracker.resolve_escalation(esc_id, reviewer_id=reviewer, now_unix_ms=res_ms)
+        oracle_records[esc_id] = resolved
+        _assert_matches_full_history(res_ms, scope=None)
+        _assert_matches_full_history(res_ms, scope="scope:alpha")
+        _assert_matches_full_history(res_ms, scope="scope:beta")
+
+    # Pendentes com vencimento escalonado de SLA (min-heap deve retornar apenas vencidos e preservar idempotência).
+    pending_specs = [
+        ("esc-pend-a", "scope:alpha", 130_000),
+        ("esc-pend-b", "scope:beta", 131_000),
+        ("esc-pend-c", "scope:alpha", 136_000),
+    ]
+    for esc_id, scope, sub_ms in pending_specs:
+        tracker.record_escalation(esc_id, scope=scope, now_unix_ms=sub_ms)
+        oracle_records[esc_id] = HumanEscalationRecord(
+            escalation_id=esc_id,
+            scope=scope,
+            submitted_at_unix_ms=sub_ms,
+        )
+
+    # Em 136_500: esc-pend-a (6500ms) e esc-pend-b (5500ms) estão vencidos; esc-pend-c (500ms) não.
+    for _ in range(
+        2
+    ):  # Verifica idempotência da reinserção no min-heap entre avaliações repetidas.
+        _assert_matches_full_history(136_500, scope=None)
+        _assert_matches_full_history(136_500, scope="scope:alpha")
+        _assert_matches_full_history(136_500, scope="scope:beta")
+        _assert_matches_full_history(136_500, scope="scope:unknown")
+
+    d_breach_1 = tracker.evaluate(now_unix_ms=136_500)
+    d_breach_2 = tracker.evaluate(now_unix_ms=136_500)
+    assert d_breach_1.reason_code == HUMAN_ESCALATION_SLA_EXCEEDED_CODE
+    assert d_breach_1.breached_escalation_ids == ("esc-pend-a", "esc-pend-b")
+    assert d_breach_1.decision_digest_sha256 == d_breach_2.decision_digest_sha256
+
+    # Resolve um pendente vencido e confirma lazy deletion no heap global e por escopo.
+    oracle_records["esc-pend-a"] = tracker.resolve_escalation(
+        "esc-pend-a", reviewer_id="rev-3", now_unix_ms=137_000
+    )
+    _assert_matches_full_history(137_000, scope=None)
+    _assert_matches_full_history(137_000, scope="scope:alpha")
+    _assert_matches_full_history(137_000, scope="scope:beta")
+
+    # Compatibilidade padrão: todos os resolvidos permanecem em resolved_escalations().
+    assert len(tracker.resolved_escalations()) == 5
+    assert len(tracker.pending_escalations()) == 2
+
+    # 3. Retenção opcional limitada via deque + integração consumidora (L10 + ActionGate) sem varredura quadrática.
+    daemon_budget = HumanEscalationBudget(
+        window_duration_ms=10_000_000,
+        max_escalations_per_window=5_000,
+        review_sla_ms=5_000,
+        min_deliberation_ms=1_000,
+        max_resolutions_per_reviewer_per_window=2,
+        enforcement_mode="OBSERVE",
+    )
+    daemon_tracker = HumanEscalationWindowTracker(daemon_budget, max_resolved_history=5)
+    controller = _make_l10_controller(tmp_path, daemon_tracker)
+    client = ActionGateClient(
+        executor=lambda h, a, n, p: LocalActionGateSimulator(
+            human_escalation_budget=daemon_tracker
+        ).execute(h, a, n, p, escalation_now_unix_ms=current_ts["ms"]),
+        human_escalation_budget=daemon_tracker,
+    )
+
+    # Mantém 1 pendente antigo aberto para exercitar compactação amortizada do min-heap durante 150 resoluções.
+    current_ts = {"ms": 1_000_000}
+    controller.record_human_escalation(
+        "esc-anchor-open", scope="fleet:daemon", now_unix_ms=1_000_000
+    )
+
+    total_resolved = 150
+    for idx in range(total_resolved):
+        sub_ms = 1_000_000 + (idx + 1) * 10
+        res_ms = sub_ms + 5  # < min_deliberation_ms -> suspected_rubber_stamp=True em modo OBSERVE
+        esc_id = f"esc-burst-{idx:04d}"
+        controller.record_human_escalation(esc_id, scope="fleet:daemon", now_unix_ms=sub_ms)
+        controller.resolve_human_escalation(esc_id, reviewer_id="rev-daemon", now_unix_ms=res_ms)
+
+    current_ts["ms"] = 1_002_000
+    # Retenção limitada em 5 registros mais recentes, mas contadores incrementais da janela permanecem exatos.
+    retained = daemon_tracker.resolved_escalations()
+    assert len(retained) == 5
+    assert [rec.escalation_id for rec in retained] == [
+        f"esc-burst-{idx:04d}" for idx in range(total_resolved - 5, total_resolved)
+    ]
+    assert len(daemon_tracker._pending_heap) <= 4 * len(daemon_tracker._pending_records) + 64
+
+    d_daemon = controller.evaluate_human_escalation_budget(now_unix_ms=current_ts["ms"])
+    assert d_daemon.allowed is True
+    assert d_daemon.window_escalation_count == total_resolved + 1
+    assert d_daemon.pending_review_count == 1
+    assert d_daemon.oldest_pending_age_ms == 2_000
+    assert d_daemon.suspected_rubber_stamp_count == total_resolved
+    assert d_daemon.reviewer_high_load_count == total_resolved - 2
+
+    receipt_ok = client.execute_action(
+        action="read_telemetry",
+        goal="check_daemon_budget",
+        anchor="anchor-daemon-ok",
+        telemetry={"resolved": total_resolved},
+        step_index=0,
+        escalation_now_unix_ms=current_ts["ms"],
+    )
+    assert receipt_ok.approved is True
+    assert receipt_ok.terminal_state == TERMINAL_STATE_E_EXEC
+
+    # Estoura SLA do pendente âncora -> ActionGate transiciona fail-closed para HOLD.
+    current_ts["ms"] = 1_005_001
+    receipt_hold = client.execute_action(
+        action="execute_transfer",
+        goal="blocked_by_sla",
+        anchor="anchor-daemon-hold",
+        telemetry={"resolved": total_resolved},
+        step_index=1,
+        escalation_now_unix_ms=current_ts["ms"],
+    )
+    assert receipt_hold.approved is False
+    assert receipt_hold.terminal_state == TERMINAL_STATE_HOLD
+    assert receipt_hold.reason_code == REASON_REJECTED_HUMAN_ESCALATION_SLA_EXCEEDED_HEX
+    assert client.last_human_escalation_decision is not None
+    assert client.last_human_escalation_decision.breached_escalation_ids == ("esc-anchor-open",)
+
+    # 4. Invariante determinístico: 0 scans completos sobre _resolved_records durante evaluate/record/duplicate-resolve.
     class _ScanCountingDict(dict[str, Any]):
         def __init__(self, initial: dict[str, Any]) -> None:
             super().__init__(initial)
@@ -2626,53 +2781,17 @@ def test_escalation_tracker_incremental_indices_match_full_history_and_avoid_qua
             self.full_scan_calls += 1
             return super().__iter__()
 
-    counting_records = _ScanCountingDict(tracker._records)
-    tracker._records = counting_records  # type: ignore[assignment]
-
-    # 1. Equivalência exata com scope=None, escopos existentes e escopo inexistente, sem scan O(R).
+    counting_resolved = _ScanCountingDict(tracker._resolved_records)
+    tracker._resolved_records = counting_resolved  # type: ignore[assignment]
     for scope_filter in (None, "scope:alpha", "scope:beta", "scope:unknown"):
-        expected_pending, expected_oldest, expected_rubber, expected_high = _reference_counts(
-            scope_filter
-        )
-        decision = tracker.evaluate(now_unix_ms=eval_now_ms, scope=scope_filter)
-        assert decision.pending_review_count == expected_pending
-        assert decision.oldest_pending_age_ms == expected_oldest
-        assert decision.suspected_rubber_stamp_count == expected_rubber
-        assert decision.reviewer_high_load_count == expected_high
-
-    # Verifica também via consumidor L10 (QuarantineController) e pending_escalations().
-    l10_decision = controller.evaluate_human_escalation_budget(now_unix_ms=eval_now_ms)
-    exp_p, exp_old, exp_rub, exp_hi = _reference_counts(None)
-    assert l10_decision.pending_review_count == exp_p
-    assert l10_decision.oldest_pending_age_ms == exp_old
-    assert l10_decision.suspected_rubber_stamp_count == exp_rub
-    assert l10_decision.reviewer_high_load_count == exp_hi
-    assert exp_rub > 0
-    assert exp_hi > 0
-    assert tuple(rec.escalation_id for rec in tracker.pending_escalations()) == (
-        "esc-pend-1",
-        "esc-pend-2",
-        "esc-pend-3",
-    )
-
-    # 2. Novo record_escalation() e caminho de rejeição (_build_resolution_hold_decision_locked)
-    # também não podem varrer self._records em O(R).
-    d_new = tracker.record_escalation(
-        "esc-pend-4", scope="scope:beta", now_unix_ms=eval_now_ms + 100
-    )
-    assert d_new.pending_review_count == 4
+        tracker.evaluate(now_unix_ms=137_100, scope=scope_filter)
+    tracker.record_escalation("esc-pend-d", scope="scope:beta", now_unix_ms=137_200)
     with pytest.raises(HumanEscalationBudgetError) as exc_dup:
-        tracker.resolve_escalation(
-            "esc-hist-00000", reviewer_id="rev-dup", now_unix_ms=eval_now_ms + 200
-        )
+        tracker.resolve_escalation("esc-w2-1", reviewer_id="rev-dup", now_unix_ms=137_300)
     assert exc_dup.value.reason_code == HUMAN_ESCALATION_ALREADY_RESOLVED_CODE
     assert exc_dup.value.decision is not None
-    assert exc_dup.value.decision.pending_review_count == 4
-    assert exc_dup.value.decision.suspected_rubber_stamp_count == exp_rub
-    assert exc_dup.value.decision.reviewer_high_load_count == exp_hi
-
-    # Invariante determinístico: 0 scans completos sobre self._records durante todas as operações acima.
-    assert counting_records.full_scan_calls == 0
+    assert exc_dup.value.decision.pending_review_count == 3
+    assert counting_resolved.full_scan_calls == 0
 
 
 def test_issue_authority_token_and_sign_reject_accumulated_rubber_stamp_and_fatigue_fail_closed() -> (

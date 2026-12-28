@@ -298,6 +298,36 @@ test('account_recovery_requests pending query uses partial index account_recover
 
 test('retention and recovery queries use B-tree indexes without SCAN or USE TEMP B-TREE', () => {
   const connection = db();
+  const partialIndexContracts = [
+    {
+      name: 'account_recovery_grants_unconsumed_target',
+      table: 'account_recovery_grants',
+      predicate: /\bWHERE\s+consumed\s*=\s*0\b/i,
+    },
+    {
+      name: 'credential_requests_approved',
+      table: 'credential_requests',
+      predicate: /\bWHERE\s+status\s*=\s*'approved'/i,
+    },
+    {
+      name: 'account_recovery_requests_non_pending',
+      table: 'account_recovery_requests',
+      predicate: /\bWHERE\s+status\s*!=\s*'pending'/i,
+    },
+  ];
+
+  for (const { name, table, predicate } of partialIndexContracts) {
+    const row = connection
+      .prepare("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name=? AND name=?")
+      .get(table, name);
+    assert.ok(row?.sql, `expected partial index ${name} on ${table}`);
+    assert.match(
+      row.sql,
+      predicate,
+      `expected ${name} to be a partial index matching ${predicate}, got: ${row.sql}`,
+    );
+  }
+
   const cases = [
     {
       label: 'auth_login_history retention purge',
@@ -324,20 +354,20 @@ test('retention and recovery queries use B-tree indexes without SCAN or USE TEMP
       params: [],
     },
     {
-      label: 'sessions delete by user_id',
+      label: 'sessions revoke by user_id',
       indexName: 'sessions_user',
-      sql: 'DELETE FROM sessions WHERE user_id = ?',
+      sql: 'DELETE FROM sessions WHERE user_id=?',
       params: ['author-a'],
     },
     {
-      label: 'account_recovery_grants invalidate unconsumed grants by target_id',
-      indexName: 'account_recovery_grants_target',
-      sql: 'UPDATE account_recovery_grants SET expires = 0 WHERE target_id = ? AND consumed = 0',
+      label: 'account_recovery_grants invalidate unconsumed by target_id',
+      indexName: 'account_recovery_grants_unconsumed_target',
+      sql: 'UPDATE account_recovery_grants SET expires=0 WHERE target_id=? AND consumed=0',
       params: ['author-a'],
     },
     {
-      label: 'enrolled_accounts join approved credential_requests',
-      indexName: 'credential_requests_status_ts',
+      label: 'auth enrolled accounts join approved credential_requests',
+      indexName: 'credential_requests_approved',
       sql: "SELECT a.value,r.approval_statement,r.approval_signature,r.reviewed_at,r.reviewed_by FROM enrolled_accounts a JOIN credential_requests r ON r.id=a.id WHERE r.status='approved'",
       params: [],
     },
@@ -353,19 +383,41 @@ test('retention and recovery queries use B-tree indexes without SCAN or USE TEMP
       sql: "DELETE FROM account_recovery_requests WHERE (status < 'pending' OR status > 'pending') AND (NOT EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id) OR EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id AND g.expires <= ?))",
       params: [Date.now()],
     },
+    {
+      label: 'account_recovery_requests non-pending retention purge',
+      indexName: 'account_recovery_requests_non_pending',
+      allowPartialCoveringIndexScan: true,
+      sql: "DELETE FROM account_recovery_requests WHERE status != 'pending' AND (NOT EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id) OR EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id AND g.expires <= ?))",
+      params: [Date.now()],
+    },
   ];
 
-  for (const { label, indexName, sql, params } of cases) {
+  for (const { label, indexName, sql, params, allowPartialCoveringIndexScan = false } of cases) {
     const plan = connection
       .prepare(`EXPLAIN QUERY PLAN ${sql}`)
       .all(...params)
       .map(row => row.detail)
       .join('\n');
-    assert.equal(
-      /\bSCAN\b/.test(plan),
-      false,
-      `expected ${label} to avoid table SCAN, got:\n${plan}`,
-    );
+    if (allowPartialCoveringIndexScan) {
+      const hasFullTableScan = plan
+        .split('\n')
+        .some(line => /\bSCAN\b/.test(line) && !/\bUSING\s+(?:COVERING\s+)?INDEX\b/.test(line));
+      assert.equal(
+        hasFullTableScan,
+        false,
+        `expected ${label} to avoid full table SCAN, got:\n${plan}`,
+      );
+      assert.ok(
+        plan.includes(`USING COVERING INDEX ${indexName}`),
+        `expected ${label} to use covering partial index ${indexName}, got:\n${plan}`,
+      );
+    } else {
+      assert.equal(
+        /\bSCAN\b/.test(plan),
+        false,
+        `expected ${label} to avoid table SCAN, got:\n${plan}`,
+      );
+    }
     assert.equal(
       plan.includes('USE TEMP B-TREE'),
       false,

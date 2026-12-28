@@ -196,25 +196,26 @@ export function buildAuditQueryParams(state = {}) {
   return params;
 }
 
-function hasNonEmptyFilterValue(value) {
+function hasNonEmptyAuditFilterValue(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
 /**
  * Indica em O(1) tempo e O(1) espaço se há ao menos um filtro ativo na trilha de auditoria.
- * Considera busca imediata (`search` / `q`), busca estabilizada (`debouncedSearch`),
+ * Considera busca imediata (`searchInput` / `search` / `q`), busca estabilizada (`debouncedSearch`),
  * responsável (`actor`), ação (`action`) e limites de data (`from` / `to`).
  */
-export function hasActiveAuditFilters(filters = {}) {
-  if (!filters || typeof filters !== 'object') return false;
+export function hasActiveAuditFilters(state = {}) {
+  if (!state || typeof state !== 'object') return false;
   return (
-    hasNonEmptyFilterValue(filters.q) ||
-    hasNonEmptyFilterValue(filters.search) ||
-    hasNonEmptyFilterValue(filters.debouncedSearch) ||
-    hasNonEmptyFilterValue(filters.actor) ||
-    hasNonEmptyFilterValue(filters.action) ||
-    hasNonEmptyFilterValue(filters.from) ||
-    hasNonEmptyFilterValue(filters.to)
+    hasNonEmptyAuditFilterValue(state.searchInput) ||
+    hasNonEmptyAuditFilterValue(state.search) ||
+    hasNonEmptyAuditFilterValue(state.q) ||
+    hasNonEmptyAuditFilterValue(state.debouncedSearch) ||
+    hasNonEmptyAuditFilterValue(state.actor) ||
+    hasNonEmptyAuditFilterValue(state.action) ||
+    hasNonEmptyAuditFilterValue(state.from) ||
+    hasNonEmptyAuditFilterValue(state.to)
   );
 }
 
