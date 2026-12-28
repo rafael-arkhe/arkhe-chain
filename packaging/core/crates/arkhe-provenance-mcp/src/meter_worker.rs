@@ -1832,4 +1832,135 @@ mod tests {
             "missing failed alerts metric in prometheus output:\n{prom}"
         );
     }
+
+    #[tokio::test]
+    async fn deliver_once_ignores_env_proxy_and_delivers_directly_to_validated_addr() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct ProxyEnvGuard {
+            saved: Vec<(&'static str, Option<String>)>,
+        }
+
+        impl ProxyEnvGuard {
+            fn set(proxy_url: &str) -> Self {
+                let proxy_keys = [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ];
+                let no_proxy_keys = ["NO_PROXY", "no_proxy"];
+                let mut saved = Vec::with_capacity(proxy_keys.len() + no_proxy_keys.len());
+                for &k in &proxy_keys {
+                    saved.push((k, std::env::var(k).ok()));
+                    std::env::set_var(k, proxy_url);
+                }
+                for &k in &no_proxy_keys {
+                    saved.push((k, std::env::var(k).ok()));
+                    std::env::remove_var(k);
+                }
+                Self { saved }
+            }
+        }
+
+        impl Drop for ProxyEnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in &self.saved {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        static PROXY_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _env_lock = PROXY_ENV_LOCK.lock().await;
+
+        let trap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_addr = trap_listener.local_addr().unwrap();
+        let trap_hits = Arc::new(AtomicUsize::new(0));
+        let trap_hits_bg = Arc::clone(&trap_hits);
+        let trap_task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = trap_listener.accept().await {
+                trap_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntrap",
+                    )
+                    .await;
+            }
+        });
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_sigs = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let target_hits_bg = Arc::clone(&target_hits);
+        let target_sigs_bg = Arc::clone(&target_sigs);
+        let app = Router::new().route(
+            "/hook",
+            post(move |headers: HeaderMap| {
+                let target_hits = Arc::clone(&target_hits_bg);
+                let target_sigs = Arc::clone(&target_sigs_bg);
+                async move {
+                    target_hits.fetch_add(1, Ordering::SeqCst);
+                    let sig = headers
+                        .get("x-arkhe-signature")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    target_sigs.lock().unwrap().push(sig);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_task = tokio::spawn(async move {
+            axum::serve(target_listener, app).await.unwrap();
+        });
+
+        let _proxy_env = ProxyEnvGuard::set(&format!("http://{trap_addr}"));
+
+        let notifier = HttpWebhookAlertNotifier::new(RetryPolicy {
+            max_attempts: 1,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(5),
+        })
+        .with_signing_secret(Some("whsec_proxy_bypass_guard".to_string()))
+        .with_allow_private_addrs_for_testing(true);
+
+        let target_url = format!("http://{target_addr}/hook");
+        let notif = sample_notification("webhook", &target_url);
+        let body = serde_json::to_vec(&notif).unwrap();
+
+        notifier
+            .deliver_once(&target_url, &notif, &body)
+            .await
+            .expect(
+                "deliver_once deve entregar diretamente ao endereço validado ignorando HTTP_PROXY",
+            );
+
+        assert_eq!(
+            trap_hits.load(Ordering::SeqCst),
+            0,
+            "listener armadilha de HTTP_PROXY não pode receber nenhuma conexão do webhook"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            1,
+            "destino validado deve receber exatamente 1 entrega direta do webhook"
+        );
+        let sigs = target_sigs.lock().unwrap();
+        assert_eq!(sigs.len(), 1);
+        let sig = sigs[0]
+            .as_deref()
+            .expect("cabeçalho X-Arkhe-Signature deve estar presente na entrega direta");
+        assert!(sig.starts_with("t=") && sig.contains(",v1="), "sig={sig}");
+
+        trap_task.abort();
+        target_task.abort();
+    }
 }
