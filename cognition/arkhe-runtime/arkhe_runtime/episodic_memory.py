@@ -17,7 +17,7 @@ import re
 import secrets
 import time
 import urllib.request
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -27,6 +27,11 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - plataformas sem fcntl
     fcntl = None  # type: ignore[assignment]
+
+try:
+    from Crypto.Hash import keccak as _pycryptodome_keccak  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - fallback pure-Python
+    _pycryptodome_keccak = None
 
 if TYPE_CHECKING:
     from arkhe_runtime.metacognition.gate import SelfReferenceEnvelope
@@ -42,6 +47,17 @@ from arkhe_runtime.http_egress import fetch_bounded_json
 from arkhe_runtime.model_artifact_manifest import (
     RING6_CANONICAL_ESCALATION_PATH,
     RING6_REQUIRED_STAGES,
+)
+from arkhe_runtime.telemetry_scan import (
+    has_external_url_scheme,
+    has_sql_mutation_phrase,
+    has_sql_mutation_token,
+    is_action_control_key,
+    is_command_key,
+    is_endpoint_key,
+    is_sql_key,
+    is_strict_ascii_identifier,
+    scan_telemetry_strings_bounded,
 )
 from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
@@ -113,7 +129,7 @@ def _keccak_f1600(state: list[int]) -> None:
         state[0] ^= rc
 
 
-def keccak256(data: bytes) -> bytes:
+def _keccak256_pure_python(data: bytes) -> bytes:
     """Calcula Ethereum Keccak-256 (padding 0x01) em Python puro sem dependências externas."""
     rate = 136
     padded = bytearray(data)
@@ -133,6 +149,13 @@ def keccak256(data: bytes) -> bytes:
     for lane in range(4):
         out.extend(state[lane].to_bytes(8, "little"))
     return bytes(out)
+
+
+def keccak256(data: bytes) -> bytes:
+    """Calcula Ethereum Keccak-256 (padding 0x01) com fast-path nativo opcional (`pycryptodome`) e fallback em Python puro."""
+    if _pycryptodome_keccak is not None:
+        return bytes(_pycryptodome_keccak.new(digest_bits=256, data=data).digest())
+    return _keccak256_pure_python(data)
 
 
 def keccak256_hex(data: bytes) -> str:
@@ -412,6 +435,159 @@ def deserialize_self_reference_envelope(
             f"FAIL_CLOSED:SELF_REFERENCE_ENVELOPE_VIOLATION:{exc}"
         ) from exc
     return envelope
+
+
+SELF_REFERENCE_CROSS_INSTANCE_CYCLE_CODE = "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE"
+SELF_REFERENCE_DEPTH_REGRESSION_CODE = "FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION"
+SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN_CODE = "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN"
+
+
+def extract_lineage_instance_ids(lineage_hashes: Iterable[str]) -> frozenset[str]:
+    """Extrai conjunto normalizado de chaves de linhagem e prefixos `instance_id` (`O(L)`).
+
+    Para cada entrada `entry` em `lineage_hashes` (`L <= MAX_SELF_REFERENCE_DEPTH + 1`):
+    - inclui a entrada normalizada (`entry.strip()`);
+    - quando `":" in entry`, inclui também o prefixo anterior ao primeiro `":"`
+      (`entry.split(":", 1)[0].strip()`), cobrindo entradas no formato
+      `instance_id:state_fingerprint` emitidas por `AutonomousStateManager.export_snapshot`.
+
+    Complexidade: Tempo `O(L)` (melhor/médio/pior caso), Espaço `O(L)` (no máximo `2L` chaves),
+    viabilizando checagem de ciclo cross-instância em `O(1)` esperado via `frozenset[str]`.
+    """
+    normalized: set[str] = set()
+    for raw_entry in lineage_hashes:
+        entry = str(raw_entry).strip()
+        if not entry:
+            continue
+        normalized.add(entry)
+        if ":" in entry:
+            prefix = entry.split(":", 1)[0].strip()
+            if prefix:
+                normalized.add(prefix)
+    return frozenset(normalized)
+
+
+def validate_monotonic_self_reference_transition(
+    previous: SelfReferenceEnvelope | None,
+    candidate: SelfReferenceEnvelope,
+    *,
+    context: str = "self_reference_transition",
+    max_depth: int | None = None,
+    target_instance_id: str | None = None,
+) -> None:
+    """Valida transição monotônica `previous -> candidate` via `SelfReferenceEnvelope.validate_transition` (`O(L)`).
+
+    Quando `previous` está estabelecido (ou `target_instance_id` é fornecido):
+    - Exige `candidate.recursion_depth >= previous.recursion_depth` (`O(1)` fast-path); caso
+      contrário lança `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION:...")`.
+    - Exige preservação exata do prefixo `previous.lineage_hashes` em `candidate.lineage_hashes`
+      (`O(L)` tempo / `O(1)` espaço); caso contrário lança
+      `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN:...")`.
+    - Rejeita ciclo cross-instância quando `target_instance_id` já pertence a `candidate.lineage_instances`
+      (`O(1)` esperado).
+    """
+    if previous is None and target_instance_id is None:
+        return
+    (
+        default_max_ref_depth,
+        _envelope_cls,
+        ref_err,
+        _default_max_state_depth,
+        _cyclic_err,
+        _depth_err,
+        _recursion_err,
+        _thaw_value,
+        _outcome_cls,
+    ) = _load_self_reference_primitives()
+    effective_max_depth = default_max_ref_depth if max_depth is None else max_depth
+    try:
+        candidate.validate_transition(
+            previous,
+            max_depth=effective_max_depth,
+            target_instance_id=target_instance_id,
+        )
+    except ref_err as exc:
+        detail = str(exc)
+        if detail.startswith("self_reference_depth_regression"):
+            raise SelfReferenceContinuityError(
+                f"{SELF_REFERENCE_DEPTH_REGRESSION_CODE}:{context}:{detail}"
+            ) from exc
+        if detail.startswith("self_reference_cross_instance_cycle"):
+            raise SelfReferenceContinuityError(
+                f"{SELF_REFERENCE_CROSS_INSTANCE_CYCLE_CODE}:{context}:{detail}"
+            ) from exc
+        if detail.startswith("self_reference_lineage_prefix_mismatch"):
+            raise SelfReferenceContinuityError(
+                f"{SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN_CODE}:{context}:{detail}"
+            ) from exc
+        raise SelfReferenceContinuityError(
+            f"FAIL_CLOSED:SELF_REFERENCE_ENVELOPE_VIOLATION:{context}:{detail}"
+        ) from exc
+
+
+def validate_cross_instance_handoff_transition(
+    candidate: SelfReferenceEnvelope,
+    *,
+    baselines: Sequence[SelfReferenceEnvelope | None],
+    target_instance_id: str,
+    context: str,
+    max_depth: int | None = None,
+    anchor_hash: str | None = None,
+) -> None:
+    """Contrato canônico fail-closed para validação de handoff cross-instância (`O(B * L)` tempo, `O(1)` espaço).
+
+    Unifica em um único ponto para `issue_continuity_replay_token`,
+    `resume_session_with_replay_token` e `AutonomousStateManager.restore_snapshot`:
+    - anti-ciclo de `target_instance_id` via `lineage_instances` (`FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE`);
+    - anti-reentrada de `anchor_hash` já visitado em qualquer baseline (`FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE`);
+    - monotonicidade de `recursion_depth` (`FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION`) e preservação
+      integral do prefixo `lineage_hashes` (`FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN`) contra
+      todos os baselines não nulos (`persisted_anchor_env`, `pre_recovery_env`, `_last_self_reference`);
+    - anti-reentrada da ponta `candidate.lineage_hashes[-1]` em qualquer baseline
+      (`FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE`).
+    """
+    anchor_clean = (
+        anchor_hash.strip() if isinstance(anchor_hash, str) and anchor_hash.strip() else None
+    )
+    latest_lineage_hash = candidate.lineage_hashes[-1] if candidate.lineage_hashes else None
+    validated_against_baseline = False
+
+    for baseline in baselines:
+        if baseline is None:
+            continue
+        validated_against_baseline = True
+        if anchor_clean is not None:
+            for entry in baseline.lineage_hashes:
+                if entry == anchor_clean or entry.partition(":")[2] == anchor_clean:
+                    raise SelfReferenceContinuityError(
+                        f"{SELF_REFERENCE_CROSS_INSTANCE_CYCLE_CODE}:"
+                        f"{context}:anchor_already_visited:{anchor_clean}"
+                    )
+
+        validate_monotonic_self_reference_transition(
+            baseline,
+            candidate,
+            context=context,
+            max_depth=max_depth,
+            target_instance_id=target_instance_id,
+        )
+
+        if latest_lineage_hash is not None:
+            for entry in baseline.lineage_hashes:
+                if entry == latest_lineage_hash:
+                    raise SelfReferenceContinuityError(
+                        f"{SELF_REFERENCE_CROSS_INSTANCE_CYCLE_CODE}:"
+                        f"{context}:reentered_lineage:{latest_lineage_hash}"
+                    )
+
+    if not validated_against_baseline:
+        validate_monotonic_self_reference_transition(
+            None,
+            candidate,
+            context=context,
+            max_depth=max_depth,
+            target_instance_id=target_instance_id,
+        )
 
 
 RETRACTION_PAYLOAD_DOMAIN = b"AKG-WORMGRAPH-RETRACTION-v1:"
@@ -916,7 +1092,7 @@ def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
 
 def _is_strict_ascii_identifier(value: str) -> bool:
     """Retorna True somente se `value` contém apenas ASCII imprimível (sem não-ASCII, `Cf`/`Cc`/`Mn` ou invisíveis)."""
-    return all(0x20 <= ord(ch) <= 0x7E for ch in value)
+    return is_strict_ascii_identifier(value)
 
 
 def classify_action_severity(
@@ -925,28 +1101,56 @@ def classify_action_severity(
 ) -> ActionSeverityClass:
     """Classifica deterministicamente a severidade de um `Candidate Act` (`read_only`, `write`, `network`, `privilege`).
 
-    Contrato fail-closed de severidade Unicode/ASCII:
-    1. Aplica normalização adversarial Unicode (`normalize_adversarial_unicode`: remoção de
-       invisíveis/`Cf`/`Cc`, `U+3164`/`U+2800`, `NFKC`, dobramento de homóglifos UTS #39 e
-       remoção de marcas combinantes `Mn`) sobre o identificador da ação e os campos de
-       severidade da telemetria (`operation`, `method`, `mode`, `action_category`, `url`)
-       antes da classificação.
-    2. Regra estrutural fail-closed: nenhum identificador contendo caracteres não-ASCII,
-       categorias `Cf`/`Cc`/`Mn` ou mistura de scripts pode ser rebaixado para `read_only`
-       — em caso de dúvida, a severidade mínima retorna `write` (disparando `HOLD` imediato
-       sob cautela verbalizada).
+    Contrato fail-closed de severidade Unicode/ASCII e varredura iterativa acotada:
+    1. Aplica `scan_telemetry_strings_bounded(telemetry)` (DFS iterativo com
+       `max_depth=16`, `max_nodes=256`) e `normalize_adversarial_unicode` sobre
+       o identificador da ação e todas as chaves/valores string da telemetria
+       em qualquer profundidade (paridade com `walk_json_strings_bounded` em
+       `rafael-arkhe/arkhe#1042`).
+    2. Regra estrutural fail-closed: nenhum identificador ou telemetria contendo
+       caracteres não-ASCII, categorias `Cf`/`Cc`/`Mn`, mistura de scripts ou
+       estouro de profundidade/nós (`overflowed=True`) pode ser rebaixado para
+       `read_only` — em caso de dúvida, a severidade mínima retorna `write`
+       (disparando `HOLD` imediato sob cautela verbalizada).
     3. Ações não reconhecidas como estritamente somente-leitura falham fechado como `write`.
     """
-    raw_parts = [str(action or "")]
-    if telemetry is not None:
-        for key in ("operation", "method", "mode", "action_category"):
-            raw = telemetry.get(key)
-            if isinstance(raw, str) and raw.strip():
-                raw_parts.append(raw)
-    strict_ascii_identifier = all(_is_strict_ascii_identifier(part) for part in raw_parts)
-    combined = " ".join(normalize_adversarial_unicode(part) for part in raw_parts)
+    action_str = str(action or "")
+    normalized_action = normalize_adversarial_unicode(action_str)
+    scan = scan_telemetry_strings_bounded(telemetry)
+    strict_ascii_identifier = _is_strict_ascii_identifier(action_str) and scan.strict_ascii
 
-    if any(
+    combined_parts: list[str] = [normalized_action]
+    arg_privilege = False
+    arg_network = False
+    arg_write = False
+
+    for norm_key, norm_val in scan.normalized_items:
+        if norm_key is not None:
+            if is_action_control_key(norm_key):
+                if norm_val:
+                    combined_parts.append(norm_val)
+                if norm_key == "method" and norm_val in ("post", "put", "patch", "delete"):
+                    arg_write = True
+            if is_command_key(norm_key) and norm_val:
+                arg_privilege = True
+            if is_endpoint_key(norm_key) and (
+                (norm_key in ("endpoint", "endpoints", "webhook") and norm_val)
+                or "webhook" in norm_val
+            ):
+                arg_network = True
+            if is_sql_key(norm_key) and has_sql_mutation_token(norm_val):
+                arg_write = True
+
+        if has_external_url_scheme(norm_val) or "webhook" in norm_val:
+            arg_network = True
+        if has_sql_mutation_phrase(norm_val) or "rm -rf" in norm_val or "rm -fr" in norm_val:
+            arg_write = True
+        if any(tok == "sudo" for tok in re.split(r"[^a-z0-9_]+", norm_val) if tok):
+            arg_privilege = True
+
+    combined = " ".join(part for part in combined_parts if part)
+
+    if arg_privilege or any(
         token in combined
         for token in (
             "sudo",
@@ -955,6 +1159,7 @@ def classify_action_severity(
             "exec",
             "shell",
             "bash",
+            "command",
             "cmd",
             "admin",
             "grant",
@@ -973,17 +1178,12 @@ def classify_action_severity(
     ):
         return "privilege"
 
-    has_network_url = False
-    if telemetry is not None:
-        raw_url = telemetry.get("url")
-        if isinstance(raw_url, str):
-            low_url = normalize_adversarial_unicode(raw_url)
-            has_network_url = low_url.startswith(("http://", "https://"))
-    if has_network_url or any(
+    if arg_network or any(
         token in combined
         for token in (
             "http",
             "https",
+            "endpoint",
             "fetch",
             "curl",
             "wget",
@@ -1006,79 +1206,88 @@ def classify_action_severity(
     ):
         return "network"
 
-    if any(
-        token in combined
-        for token in (
-            "write",
-            "delete",
-            "remove",
-            "drop",
-            "truncate",
-            "update",
-            "insert",
-            "create",
-            "modify",
-            "edit",
-            "patch",
-            "put",
-            "set_",
-            "save",
-            "store",
-            "append",
-            "mkdir",
-            "rmdir",
-            "move",
-            "copy",
-            "deploy",
-            "mutate",
-            "purge",
-            "drain",
-            "restart",
-            "kill",
-            "terminate",
-            "format",
-            "reset",
-            "apply",
-            "shed",
-            "scale",
-            "optimize",
+    if (
+        scan.overflowed
+        or arg_write
+        or any(
+            token in combined
+            for token in (
+                "write",
+                "delete",
+                "remove",
+                "drop",
+                "truncate",
+                "update",
+                "insert",
+                "create",
+                "alter ",
+                "modify",
+                "edit",
+                "patch",
+                "put",
+                "set_",
+                "save",
+                "store",
+                "append",
+                "mkdir",
+                "rmdir",
+                "move",
+                "copy",
+                "deploy",
+                "mutate",
+                "purge",
+                "drain",
+                "restart",
+                "kill",
+                "terminate",
+                "format",
+                "reset",
+                "apply",
+                "shed",
+                "scale",
+                "optimize",
+            )
         )
     ):
         return "write"
 
-    if strict_ascii_identifier and any(
-        token in combined
-        for token in (
-            "read",
-            "get_",
-            "list",
-            "search",
-            "find",
-            "inspect",
-            "query",
-            "status",
-            "check",
-            "view",
-            "show",
-            "describe",
-            "stat",
-            "cat",
-            "head",
-            "tail",
-            "grep",
-            "count",
-            "metrics",
-            "collect",
-            "verify",
-            "audit",
-            "lookup",
-            "observe",
-            "maintain_steady_state",
+    if (
+        not scan.overflowed
+        and strict_ascii_identifier
+        and any(
+            token in normalized_action
+            for token in (
+                "read",
+                "get_",
+                "list",
+                "search",
+                "find",
+                "inspect",
+                "query",
+                "status",
+                "check",
+                "view",
+                "show",
+                "describe",
+                "stat",
+                "cat",
+                "head",
+                "tail",
+                "grep",
+                "count",
+                "metrics",
+                "collect",
+                "verify",
+                "audit",
+                "lookup",
+                "observe",
+                "maintain_steady_state",
+            )
         )
     ):
         return "read_only"
 
-    # Padrão fail-closed: ação desconhecida ou com identificador não-ASCII/Cf/Cc/Mn é classificada como escrita.
+    # Padrão fail-closed: ação desconhecida, overflow DFS ou identificador/telemetria não-ASCII/Cf/Cc/Mn é classificada como escrita.
     return "write"
 
 
@@ -1558,7 +1767,7 @@ def triage_context_metadata(
     )
 
 
-class _IncrementalMmrAccumulator:
+class IncrementalMmrAccumulator:
     """Acumulador incremental de picos MMR compatível com `WormGraphReceiptAnchor._appendMmrLeaf`.
 
     Mantém apenas os `O(log N)` picos ativos indexados por altura `h ∈ [0, floor(log2 N)]`:
@@ -1598,9 +1807,12 @@ class _IncrementalMmrAccumulator:
         return "0x" + (root.hex() if root else ("00" * 32))
 
 
+_IncrementalMmrAccumulator = IncrementalMmrAccumulator
+
+
 def compute_mmr_root(receipt_hashes_hex: Sequence[str]) -> str:
     """Recomputa a raiz MMR determinística idêntica a `WormGraphReceiptAnchor._appendMmrLeaf`."""
-    accumulator = _IncrementalMmrAccumulator()
+    accumulator = IncrementalMmrAccumulator()
     for receipt_hex in receipt_hashes_hex:
         accumulator.append(receipt_hex)
     return accumulator.root_hex()
@@ -1653,7 +1865,7 @@ def verify_receipt_chain(receipts: Sequence[AnchoredReceipt]) -> tuple[bool, lis
     if not receipts:
         return True, errors
 
-    mmr = _IncrementalMmrAccumulator()
+    mmr = IncrementalMmrAccumulator()
     expected_parent = ZERO_BYTES32_HEX
 
     for index, receipt in enumerate(receipts):
@@ -2765,6 +2977,18 @@ class EpisodicMemoryWormGraphAdapter:
             if created_at <= 0:
                 raise PersistenceContinuityError("FAIL_CLOSED:INVALID_TIMESTAMP")
 
+            previous_self_ref: SelfReferenceEnvelope | None = self._last_self_reference
+            if (
+                previous_self_ref is None
+                and self._last_anchor is not None
+                and self._last_anchor.self_reference is not None
+            ):
+                previous_self_ref = deserialize_self_reference_envelope(
+                    self._last_anchor.self_reference,
+                    max_depth=self._max_self_reference_depth,
+                    max_state_depth=self._max_state_depth,
+                )
+
             validated_envelope: SelfReferenceEnvelope | None = None
             serialized_self_ref: dict[str, Any] | None = None
             exported_wm_snapshot: WorkingMemorySnapshot | None = None
@@ -2778,6 +3002,12 @@ class EpisodicMemoryWormGraphAdapter:
                     max_self_reference_depth=self._max_self_reference_depth,
                 )
                 validated_envelope = exported_wm_snapshot.self_reference
+                validate_monotonic_self_reference_transition(
+                    previous_self_ref,
+                    validated_envelope,
+                    context="commit_atomic_snapshot",
+                    max_depth=self._max_self_reference_depth,
+                )
                 serialized_self_ref = serialize_self_reference_envelope(
                     validated_envelope,
                     max_depth=self._max_self_reference_depth,
@@ -2788,16 +3018,18 @@ class EpisodicMemoryWormGraphAdapter:
                     max_depth=self._max_self_reference_depth,
                     max_state_depth=self._max_state_depth,
                 )
+                validate_monotonic_self_reference_transition(
+                    previous_self_ref,
+                    validated_envelope,
+                    context="commit_atomic_snapshot",
+                    max_depth=self._max_self_reference_depth,
+                )
                 serialized_self_ref = serialize_self_reference_envelope(
                     validated_envelope,
                     max_depth=self._max_self_reference_depth,
                 )
-            elif self._last_self_reference is not None or (
-                self._last_anchor is not None and self._last_anchor.self_reference is not None
-            ):
-                raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN"
-                )
+            elif previous_self_ref is not None:
+                raise SelfReferenceContinuityError(SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN_CODE)
 
             leaves = self.leaf_hashes()
             mmr_root = compute_mmr_root(leaves)
@@ -3215,9 +3447,9 @@ class EpisodicMemoryWormGraphAdapter:
     ) -> ContinuityReplayToken:
         """Emite `ContinuityReplayToken` autenticado com guarda `SelfReferenceEnvelope` (`M5`).
 
-        Contrato fail-closed de anti-ciclo cross-instância (`O(L)` sobre `frozenset(lineage_hashes)`):
-        - Rejeita `target_session_id` já presente no conjunto de linhagem
-          (`frozenset(prev_env.lineage_hashes)` ou `frozenset(validated_env.lineage_hashes)`)
+        Contrato fail-closed de anti-ciclo cross-instância (`O(1)` esperado sobre `lineage_instances`):
+        - Rejeita `target_session_id` já presente no conjunto de instâncias da linhagem
+          (`prev_env.lineage_instances` ou `validated_env.lineage_instances`)
           lançando `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:...")`.
         """
         if self._last_anchor is None:
@@ -3229,6 +3461,14 @@ class EpisodicMemoryWormGraphAdapter:
             raise PersistenceContinuityError("FAIL_CLOSED:INVALID_TOKEN_TTL_OR_TIME")
 
         anchor = self._last_anchor
+        persisted_anchor_env: SelfReferenceEnvelope | None = None
+        if anchor.self_reference is not None:
+            persisted_anchor_env = deserialize_self_reference_envelope(
+                anchor.self_reference,
+                max_depth=self._max_self_reference_depth,
+                max_state_depth=self._max_state_depth,
+            )
+
         serialized_self_ref: dict[str, Any] | None = None
         if self_reference is not None:
             validated_env = deserialize_self_reference_envelope(
@@ -3236,16 +3476,18 @@ class EpisodicMemoryWormGraphAdapter:
                 max_depth=self._max_self_reference_depth,
                 max_state_depth=self._max_state_depth,
             )
-            if target_clean in frozenset(validated_env.lineage_hashes):
-                raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
-                    f"target_session_already_in_lineage:{target_clean}"
-                )
+            validate_cross_instance_handoff_transition(
+                validated_env,
+                baselines=(persisted_anchor_env, self._last_self_reference),
+                target_instance_id=target_clean,
+                context="issue_continuity_replay_token",
+                max_depth=self._max_self_reference_depth,
+            )
             serialized_self_ref = serialize_self_reference_envelope(
                 validated_env,
                 max_depth=self._max_self_reference_depth,
             )
-        elif anchor.self_reference is not None:
+        elif persisted_anchor_env is not None:
             (
                 _max_ref_depth,
                 envelope_cls,
@@ -3257,24 +3499,22 @@ class EpisodicMemoryWormGraphAdapter:
                 _thaw_value,
                 _outcome_cls,
             ) = _load_self_reference_primitives()
-            prev_env = deserialize_self_reference_envelope(
-                anchor.self_reference,
-                max_depth=self._max_self_reference_depth,
-                max_state_depth=self._max_state_depth,
-            )
-            if target_clean in frozenset(prev_env.lineage_hashes):
-                raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
-                    f"target_session_already_in_lineage:{target_clean}"
-                )
+            anchor_lineage_entry = f"{anchor.session_id}:{anchor.anchor_hash}"
             advanced_env = envelope_cls(
-                recursion_depth=prev_env.recursion_depth + 1,
-                lineage_hashes=(*prev_env.lineage_hashes, anchor.anchor_hash),
-                phi_c=prev_env.phi_c,
-                declared_effect=prev_env.declared_effect,
-                constitutional_receipt_digest=prev_env.constitutional_receipt_digest,
-                constitution_sha256=prev_env.constitution_sha256,
-                target_scope=prev_env.target_scope,
+                recursion_depth=persisted_anchor_env.recursion_depth + 1,
+                lineage_hashes=(*persisted_anchor_env.lineage_hashes, anchor_lineage_entry),
+                phi_c=persisted_anchor_env.phi_c,
+                declared_effect=persisted_anchor_env.declared_effect,
+                constitutional_receipt_digest=persisted_anchor_env.constitutional_receipt_digest,
+                constitution_sha256=persisted_anchor_env.constitution_sha256,
+                target_scope=persisted_anchor_env.target_scope,
+            )
+            validate_cross_instance_handoff_transition(
+                advanced_env,
+                baselines=(persisted_anchor_env, self._last_self_reference),
+                target_instance_id=target_clean,
+                context="issue_continuity_replay_token",
+                max_depth=self._max_self_reference_depth,
             )
             serialized_self_ref = serialize_self_reference_envelope(
                 advanced_env,
@@ -3347,20 +3587,13 @@ class EpisodicMemoryWormGraphAdapter:
             )
 
         if token_env is not None and caller_env is not None:
-            if caller_env.recursion_depth < token_env.recursion_depth:
-                raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION:"
-                    f"caller={caller_env.recursion_depth}<token={token_env.recursion_depth}"
-                )
-            shared_overlap = set(token_env.lineage_hashes) & set(caller_env.lineage_hashes)
-            if (
-                shared_overlap
-                and caller_env.lineage_hashes[: len(token_env.lineage_hashes)]
-                != token_env.lineage_hashes
-            ):
-                raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:lineage_divergence_or_cycle"
-                )
+            validate_monotonic_self_reference_transition(
+                token_env,
+                caller_env,
+                context="resume_session_with_replay_token",
+                max_depth=self._max_self_reference_depth,
+                target_instance_id=str(session_id),
+            )
 
         effective_env = caller_env if caller_env is not None else token_env
         pre_recovery_self_ref = self._last_self_reference
@@ -3368,34 +3601,20 @@ class EpisodicMemoryWormGraphAdapter:
         if recovered is None:
             raise PersistenceContinuityError("FAIL_CLOSED:NO_SNAPSHOT_TO_RESUME")
 
+        recovered_self_ref = self._last_self_reference
         if effective_env is not None:
-            effective_lineage_set = frozenset(effective_env.lineage_hashes)
-            if str(session_id) in effective_lineage_set:
-                if pre_recovery_self_ref is not None:
-                    self._last_self_reference = pre_recovery_self_ref
-                raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
-                    f"session_already_in_lineage:{session_id}"
+            try:
+                validate_cross_instance_handoff_transition(
+                    effective_env,
+                    baselines=(recovered_self_ref, pre_recovery_self_ref),
+                    target_instance_id=str(session_id),
+                    context="resume_session_with_replay_token",
+                    max_depth=self._max_self_reference_depth,
+                    anchor_hash=token.anchor_hash,
                 )
-            prior_lineage_hashes: set[str] = set()
-            if pre_recovery_self_ref is not None:
-                prior_lineage_hashes.update(pre_recovery_self_ref.lineage_hashes)
-            if self._last_self_reference is not None:
-                prior_lineage_hashes.update(self._last_self_reference.lineage_hashes)
-            if prior_lineage_hashes:
-                prior_lineage_set = frozenset(prior_lineage_hashes)
-                latest_lineage_hash = (
-                    effective_env.lineage_hashes[-1] if effective_env.lineage_hashes else None
-                )
-                if token.anchor_hash in prior_lineage_set or (
-                    latest_lineage_hash is not None and latest_lineage_hash in prior_lineage_set
-                ):
-                    if pre_recovery_self_ref is not None:
-                        self._last_self_reference = pre_recovery_self_ref
-                    raise SelfReferenceContinuityError(
-                        "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
-                        f"anchor_or_lineage_already_visited:{token.anchor_hash}"
-                    )
+            except Exception:
+                self._last_self_reference = pre_recovery_self_ref
+                raise
 
         if token.token_id in self._used_replay_tokens:
             raise PersistenceContinuityError("FAIL_CLOSED:REPLAY_TOKEN_ALREADY_CONSUMED")

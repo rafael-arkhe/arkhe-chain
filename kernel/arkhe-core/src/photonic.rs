@@ -116,6 +116,15 @@ pub const MAX_DESCRIPTOR_FRESHNESS_WINDOW_SECS: u64 =
 /// Segundos em 24 horas para normalização determinística de `PHOT-I12` (`pre-FEC BER`).
 pub const PHOT_I12_SECONDS_PER_DAY: u128 = 86_400;
 
+/// Teto máximo padrão de entradas no cache anti-replay fotônico (`handle_id` e `nonce`) por `policy_epoch`.
+pub const MAX_PHOTONIC_REPLAY_ENTRIES: usize = 16_384;
+
+/// Teto máximo padrão de registros de evidência fotônica `V1`/`H5` retidos em memória no `ContainmentGate`.
+pub const MAX_PHOTONIC_EVIDENCE_RECORDS: usize = 4_096;
+
+/// Teto máximo padrão de escalonamentos Ring 6 fotônicos retidos em memória no `ContainmentGate`.
+pub const MAX_PHOTONIC_RING6_ESCALATIONS: usize = 1_024;
+
 /// Caminho canônico de escalonamento para desvios TFLN em Ring 6 (nunca ajuste silencioso).
 pub const RING6_PHOTONIC_ESCALATION_PATH: &str = "L4 -> RING 6 (R1-R9)";
 
@@ -264,9 +273,9 @@ pub struct PhotonicPolicyRules {
     /// Época lógica da política fotônica sincronizada no runtime (`>= 1`).
     pub policy_epoch: u64,
     /// Allowlist de tenants autorizados a finalizar execuções fotônicas.
-    pub allowed_tenants: Vec<String>,
+    pub allowed_tenants: BTreeSet<String>,
     /// Allowlist de classes de dados autorizadas pela política fotônica.
-    pub allowed_data_classes: Vec<String>,
+    pub allowed_data_classes: BTreeSet<String>,
     /// Limite máximo de potência óptica/elétrica permitido em miliwatts (`> 0`).
     pub power_bound_mw: u32,
     /// Limite máximo de temperatura operacional permitido em graus Celsius.
@@ -277,7 +286,7 @@ pub struct PhotonicPolicyRules {
     pub max_freshness_secs: i64,
     /// Dispositivos explicitamente revogados nesta época de política.
     #[serde(default)]
-    pub revoked_device_ids: Vec<String>,
+    pub revoked_device_ids: BTreeSet<String>,
 }
 
 impl PhotonicPolicyRules {
@@ -707,7 +716,7 @@ pub struct PhotonicPolicyEnvelope {
     pub max_freshness_window_ns: u64,
     pub allowed_routes: BTreeSet<String>,
     pub allowed_tenants: BTreeSet<String>,
-    pub allowed_data_classes: Vec<String>,
+    pub allowed_data_classes: BTreeSet<String>,
     pub allowed_ietf_profiles: Vec<PhotonicIetfProfile>,
     pub max_power_bound_mw: u32,
     pub max_thermal_bound_c: i32,
@@ -1270,6 +1279,37 @@ mod tests {
             "unexpected": true
         });
         assert!(PhotonicPolicyRules::from_value(unknown_field).is_err());
+    }
+
+    #[test]
+    fn photonic_policy_rules_btreeset_preserves_canonical_sorted_json() {
+        let unsorted = json!({
+            "schema": PHOTONIC_POLICY_SCHEMA,
+            "policy_epoch": 5,
+            "allowed_tenants": ["tenant-zeta", "tenant-alpha", "tenant-alpha"],
+            "allowed_data_classes": ["tensor-egress", "confidential"],
+            "power_bound_mw": 300,
+            "thermal_bound_c": 70,
+            "allowed_ietf_profiles": ["IETF-205"],
+            "max_freshness_secs": 10,
+            "revoked_device_ids": ["dev-z", "dev-a", "dev-z"]
+        });
+        let parsed = PhotonicPolicyRules::from_value(unsorted).expect("regras válidas");
+        assert!(parsed.allowed_tenants.contains("tenant-alpha"));
+        assert!(parsed.allowed_tenants.contains("tenant-zeta"));
+        assert!(parsed.allowed_data_classes.contains("confidential"));
+        assert!(parsed.revoked_device_ids.contains("dev-a"));
+
+        let serialized = serde_json::to_value(&parsed).expect("serializar PhotonicPolicyRules");
+        assert_eq!(
+            serialized["allowed_tenants"],
+            json!(["tenant-alpha", "tenant-zeta"])
+        );
+        assert_eq!(
+            serialized["allowed_data_classes"],
+            json!(["confidential", "tensor-egress"])
+        );
+        assert_eq!(serialized["revoked_device_ids"], json!(["dev-a", "dev-z"]));
     }
 
     fn sample_act() -> OpticalCandidateAct {
