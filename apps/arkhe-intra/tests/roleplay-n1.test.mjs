@@ -914,6 +914,11 @@ test('test_roleplay_observability_metrics_and_sqlite_indexes', async () => {
     .all('cand-roleplay-n1')
     .map(row => row.detail)
     .join('\n');
+  assert.equal(
+    /\bSCAN\b/.test(candidatePlan),
+    false,
+    `consulta mais recente por candidate_id não deve executar SCAN:\n${candidatePlan}`,
+  );
   assert.ok(
     candidatePlan.includes('SEARCH roleplay_n1_receipts USING INDEX roleplay_n1_receipts_candidate_issued_seq'),
     `esperava uso do índice roleplay_n1_receipts_candidate_issued_seq, obteve:\n${candidatePlan}`,
