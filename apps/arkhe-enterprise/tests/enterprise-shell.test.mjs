@@ -2552,3 +2552,57 @@ test('Arkhe Enterprise mantém ratchet zerado (micro_text === 0, off_scale_spaci
   assert.match(res.stdout, /em_dashes:\s*0\b/);
   assert.match(res.stdout, /tell_score_raw:\s*0\b/);
 });
+
+test('Contrato SEO: todas as rotas em sitemap.ts de arkhe-enterprise possuem metadata própria com canonical autorreferente e title <= 60 chars', () => {
+  const sitemapSrc = readFileSync(join(root, 'app/sitemap.ts'), 'utf8');
+  const sitemapRoutes = [...sitemapSrc.matchAll(/\$\{BASE_URL\}(\/[^`'"\s}]*)/g)].map(m => m[1]);
+  assert.ok(sitemapRoutes.length >= 2, 'app/sitemap.ts deve declarar rotas indexáveis');
+
+  function extractRouteMetadataSource(routePath) {
+    const dir = routePath === '/' ? join(root, 'app') : join(root, 'app', routePath.slice(1));
+    const candidates = [join(dir, 'page.tsx'), join(dir, 'layout.tsx')].filter(p => existsSync(p));
+    for (const candidate of candidates) {
+      const src = readFileSync(candidate, 'utf8');
+      if (/export\s+const\s+metadata\b/.test(src)) {
+        return { file: candidate, src };
+      }
+    }
+    return null;
+  }
+
+  for (const routePath of sitemapRoutes) {
+    const meta = extractRouteMetadataSource(routePath);
+    assert.ok(meta, `Rota ${routePath} de sitemap.ts deve exportar metadata própria em page.tsx ou layout.tsx`);
+
+    const canonicalMatch = meta.src.match(/alternates\s*:\s*\{\s*canonical\s*:\s*['"]([^'"]+)['"]/);
+    assert.ok(canonicalMatch, `Rota ${routePath} (${meta.file}) deve declarar alternates.canonical`);
+    const canonical = canonicalMatch[1];
+    assert.equal(
+      canonical,
+      routePath,
+      `Rota ${routePath} (${meta.file}) deve declarar alternates.canonical autorreferente igual a '${routePath}', obtido '${canonical}'`,
+    );
+    if (routePath !== '/') {
+      assert.notEqual(
+        canonical,
+        '/',
+        `Sub-rota ${routePath} (${meta.file}) não pode reutilizar canonical '/'`,
+      );
+    }
+
+    const stringTitleMatch = meta.src.match(/\btitle\s*:\s*['"]([^'"]+)['"]/);
+    const objectTitleMatch = meta.src.match(/\btitle\s*:\s*\{[^}]*\bdefault\s*:\s*['"]([^'"]+)['"]/s);
+    const resolvedTitle = stringTitleMatch?.[1] ?? objectTitleMatch?.[1] ?? '';
+    assert.ok(resolvedTitle.length > 0, `Rota ${routePath} (${meta.file}) deve declarar title não vazio`);
+    assert.ok(
+      resolvedTitle.length <= 60,
+      `Rota ${routePath} (${meta.file}) deve manter title <= 60 chars (atual: ${resolvedTitle.length}: "${resolvedTitle}")`,
+    );
+
+    assert.match(
+      meta.src,
+      /\bdescription\s*:\s*['"][^'"]+['"]/,
+      `Rota ${routePath} (${meta.file}) deve declarar description específica`,
+    );
+  }
+});
