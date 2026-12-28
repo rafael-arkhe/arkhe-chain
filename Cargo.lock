@@ -2165,6 +2165,7 @@ dependencies = [
  "hex",
  "libc",
  "opentelemetry",
+ "opentelemetry_sdk",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
