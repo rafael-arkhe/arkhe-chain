@@ -83,7 +83,10 @@ struct SequenceData {
     int get_output_len() const { return get_len() - prompt_len; }
     const std::vector<int> &get_token_ids() const { return token_ids; }
     /// Pré-condição de contrato (fail-closed): !token_ids.empty().
-    int get_last_token_id() const { return token_ids.back(); }
+    int get_last_token_id() const {
+        TORCH_CHECK(!token_ids.empty(), "FAIL_CLOSED: SequenceData::get_last_token_id requires non-empty token_ids");
+        return token_ids.back();
+    }
 
     std::vector<int> token_ids;
     int prompt_len{0};
@@ -291,6 +294,7 @@ public:
 
     /// Pré-condição de contrato (fail-closed): cache.block_size > 0.
     int get_num_blocks() const {
+        TORCH_CHECK(cache.block_size > 0, "FAIL_CLOSED: Sequence::get_num_blocks requires block_size > 0, got ", cache.block_size);
         return (get_len() + schedule.total_inflight_tokens + get_nextn_len() + cache.block_size - 1) / cache.block_size;
     }
 

@@ -25,6 +25,7 @@ inline std::vector<std::vector<double>> update_prompt_logprobs(
         }
         auto &prompt_logprobs_ = prompt_logprobs[i].value();
         auto &seq_metadata = seq_metadata_list[i];
+        TORCH_CHECK(seq_metadata != nullptr, "FAIL_CLOSED: update_prompt_logprobs received null SequenceMetadata pointer at index ", i);
         if (seq_metadata->prompt_logprobs == std::nullopt) {
             seq_metadata->prompt_logprobs = prompt_logprobs_;
         } else {
