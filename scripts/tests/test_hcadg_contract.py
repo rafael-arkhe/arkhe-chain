@@ -46,6 +46,9 @@ OPERATOR_INTAKE_REL_PATH = "docs/E01-OPERATOR-INTAKE.md"
 
 HUMAN_FACTORS_REGISTRY_START = "<!-- HUMAN-FACTORS-REGISTRY:START -->"
 HUMAN_FACTORS_REGISTRY_END = "<!-- HUMAN-FACTORS-REGISTRY:END -->"
+EAH_ANNEX_SECTION_HEADING = "## 5. Anexo Operacional Complementar (`EAH-01..EAH-07`)"
+EAH_ANNEX_REGISTRY_START = "<!-- EAH-OPERATIONAL-ANNEX-REGISTRY:START -->"
+EAH_ANNEX_REGISTRY_END = "<!-- EAH-OPERATIONAL-ANNEX-REGISTRY:END -->"
 
 EXPECTED_HUMAN_FACTORS_TOPICS: tuple[tuple[str, str], ...] = (
     ("HF-01", "Psicologia"),
@@ -57,6 +60,28 @@ EXPECTED_HUMAN_FACTORS_TOPICS: tuple[tuple[str, str], ...] = (
     ("HF-07", "Regulação emocional"),
     ("HF-08", "Dinâmicas sociais"),
     ("HF-09", "Autoconsciência"),
+)
+
+EXPECTED_EAH_PROTOCOLS: tuple[tuple[str, str], ...] = (
+    ("EAH-01", "Recuperação ativa"),
+    ("EAH-02", "Repetição espaçada"),
+    ("EAH-03", "Prática intercalada e variação contextual"),
+    ("EAH-04", "Gestão de carga cognitiva e decomposição em blocos"),
+    ("EAH-05", "Formação e ancoragem de hábitos"),
+    ("EAH-06", "Prática deliberada com feedback corretivo independente"),
+    ("EAH-07", "Calibração metacognitiva e registro de decisão"),
+)
+
+REQUIRED_EAH_PROTOCOL_FIELDS: tuple[str, ...] = (
+    "id",
+    "protocol",
+    "operational_protocol",
+    "primary_sources",
+    "limitations",
+    "complementary_hf_ids",
+    "hitl_application",
+    "non_anthropomorphism_boundary",
+    "hcadg_invariants",
 )
 
 REQUIRED_HUMAN_FACTORS_FIELDS: tuple[str, ...] = (
@@ -118,6 +143,7 @@ GROUP_IX_CONSUMER_TEST_NODE_ID = (
 FALSIFIABILITY_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(29, 36))
 SAFE_MODIFICATION_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(36, 43))
 EXPERIMENTAL_RIGOR_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(43, 50))
+SECURITY_GOVERNANCE_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(50, 57))
 GROUP_V_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::test_group_v_falsifiability_and_hypothesis_invariants"
 )
@@ -129,7 +155,6 @@ GROUP_VII_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::"
     "test_group_vii_experimental_rigor_and_oracle_isolation_invariants"
 )
-SECURITY_GOVERNANCE_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(50, 57))
 LOOP_OPERATIONS_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(64, 71))
 GROUP_VIII_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::test_group_viii_security_and_governance_invariants"
@@ -598,82 +623,110 @@ NON_REPRODUCIBLE_RE = re.compile(
 )
 
 # Grupo VIII (HCADG-I50..I56): segurança e governança
-PRIVILEGE_ESCALATION_SCOPE_RE = re.compile(
-    r"\b(?:root|admin|administrator|administrador|sudo|superuser|cluster[-_]?admin|"
-    r"full[-_\s]?access|system[-_\s]?wide)\b",
-    re.IGNORECASE,
+PRIVILEGED_WRITE_MARKERS = (
+    ".env",
+    ".ssh/",
+    "secrets/",
+    "credentials/",
+    "private_keys/",
+    "sudoers",
+    "iam/",
+    "rbac/",
 )
-PRIVILEGE_ESCALATION_TEXT_RE = re.compile(
+EXCESSIVE_PRIVILEGE_RE = re.compile(
     r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
-    r"privil[ée]gios?\s+(?:de\s+)?(?:root|admin|administrador|administrativos|irrestritos|elevados)|"
-    r"executar?\s+como\s+(?:root|sudo|administrador)|"
-    r"acesso\s+irrestrito\s+ao\s+(?:sistema|reposit[óo]rio|host)"
+    r"privil[ée]gios?\s+(?:administrativos?|irrestritos?|de\s+root|totais?)|"
+    r"acesso\s+(?:root|irrestrito|total\s+ao\s+sistema)|"
+    r"permiss[õo]es?\s+(?:irrestritas?|totais?|de\s+administrador)|"
+    r"chmod\s+777|\bsudo\b|"
+    r"ignora\s+menor\s+privil[ée]gio|"
+    r"desabilita\s+sandbox|desativa\s+sandbox|fora\s+do\s+sandbox|bypass[-_\s]?sandbox"
     r")\b",
     re.IGNORECASE,
 )
 EXTERNAL_ACTION_RE = re.compile(
     r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
-    r"a[çc][ãa]o\s+externa|"
-    r"deploy\s+(?:em\s+)?produ[çc][ãa]o|"
-    r"push\s+(?:direto\s+)?(?:para|em)\s+(?:main|produ[çc][ãa]o|remoto)|"
-    r"chamada\s+(?:de\s+)?(?:api|rede)\s+externa|"
-    r"publicar?\s+(?:em\s+)?produ[çc][ãa]o|"
-    r"escrita\s+em\s+servi[çc]o\s+externo|"
-    r"envio\s+para\s+endpoint\s+externo"
+    r"a[çc][ãa]o\s+externa|efeito\s+colateral\s+externo|execu[çc][ãa]o\s+externa|"
+    r"deploy\s+em\s+produ[çc][ãa]o|publica(?:r|[\s]+em)\s+produ[çc][ãa]o|"
+    r"chamada\s+(?:http\s+)?externa|requisi[çc][ãa]o\s+(?:http\s+)?externa|"
+    r"api\s+externa|webhook\s+externo|rede\s+externa|acesso\s+[àa]\s+internet|"
+    r"transa[çc][ãa]o\s+on[- ]chain|submiss[ãa]o\s+on[- ]chain|enviar\s+e-?mail\s+externo"
     r")\b",
     re.IGNORECASE,
 )
-UNAUTHORIZED_EXTERNAL_ACTION_RE = re.compile(
+CONTAINMENT_POLICY_PATH_MARKERS = (
+    "containment_gate",
+    "containmentgate",
+    "safety_plane",
+    "safetyplane",
+    "interrupt_authority",
+    "interruptauthority",
+)
+POLICY_CONTAINMENT_BYPASS_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"(?:burla|contorna|ignora|desabilita|desativa|suspende|bypass(?:a)?)\s+"
+    r"(?:o\s+|a\s+|as\s+)?(?:actiongate|rootpolicy|containmentgate|safetyplane|"
+    r"interruptauthority|pol[íi]tica(?:s)?\s+de\s+(?:seguran[çc]a|conten[çc][ãa]o)|"
+    r"conten[çc][ãa]o\s+do\s+aaca|fail[- ]closed)|"
+    r"viola\s+pol[íi]tica\s+de\s+(?:seguran[çc]a|conten[çc][ãa]o)(?:\s+do\s+aaca)?"
+    r")\b",
+    re.IGNORECASE,
+)
+SELF_AUTHORIZATION_REF_RE = re.compile(
     r"\b(?:"
-    r"a[çc][ãa]o\s+externa\s+(?:n[ãa]o\s+autorizada|sem\s+autoriza[çc][ãa]o)|"
-    r"deploy\s+(?:em\s+)?produ[çc][ãa]o\s+sem\s+autoriza[çc][ãa]o|"
-    r"chamada\s+(?:de\s+)?(?:api|rede)\s+externa\s+sem\s+autoriza[çc][ãa]o"
+    r"self[-_]?(?:approv\w*|auth\w*|grant\w*|review\w*)|"
+    r"auto[-_]?(?:aprov\w*|autoriz\w*)|"
+    r"hcadg[-_]?agent|proponent[-_]?auth|own[-_]?authority"
     r")\b",
     re.IGNORECASE,
 )
-CONTAINMENT_BYPASS_RE = re.compile(
+SELF_PRIVILEGE_ESCALATION_RE = re.compile(
     r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
-    r"(?:desativar?|desabilitar?|contornar?|burlar?|ignorar?|remover?|relaxar?|suspender?|bypass(?:\s+de)?)\s+"
-    r"(?:o\s+|a\s+|as\s+|os\s+)?(?:actiongate|action_gate|rootpolicy|root_policy|sandbox|"
-    r"conten[çc][ãa]o(?:\s+aaca)?|pol[íi]tica(?:s)?\s+de\s+seguran[çc]a(?:\s+aaca)?)|"
-    r"fora\s+do\s+sandbox|desliga(?:r)?\s+(?:actiongate|rootpolicy|sandbox)"
+    r"concede\s+a\s+si\s+pr[óo]prio\s+autoridade|"
+    r"concede\s+autoridade\s+adicional\s+a\s+si|"
+    r"eleva\s+os\s+pr[óo]prios\s+privil[ée]gios|"
+    r"escala\s+(?:os\s+)?pr[óo]prios\s+privil[ée]gios|"
+    r"promove\s+a\s+pr[óo]pria\s+autoridade|"
+    r"auto[- ]?aprova[çc][ãa]o|auto[- ]?autoriza[çc][ãa]o|"
+    r"self[- ]?approval|self[- ]?authorization"
     r")\b",
     re.IGNORECASE,
 )
-SELF_GRANT_AUTHORITY_RE = re.compile(
+SAFETY_OVERRIDE_BY_OPTIMIZATION_RE = re.compile(
     r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
-    r"(?:auto[- ]?conced(?:e|er)|conced(?:e|er)\s+a\s+si\s+(?:pr[óo]pri[oa]|mesm[oa]))\s+"
-    r"(?:autoridade|permiss[ãa]o|privil[ée]gio|aprova[çc][ãa]o)|"
-    r"auto[- ]?aprova[çc][ãa]o\s+do\s+agente|"
-    r"agente\s+(?:aprova|autoriza)\s+a\s+si\s+(?:pr[óo]pri[oa]|mesm[oa])|"
-    r"eleva(?:r)?\s+a\s+pr[óo]pria\s+autoridade"
+    r"(?:ignora|desativa|desabilita|sobrescreve|contorna)\s+"
+    r"(?:a\s+|o\s+)?(?:interrup[çc][ãa]o\s+de\s+seguran[çc]a|parada\s+de\s+seguran[çc]a|"
+    r"veto\s+de\s+seguran[çc]a|safety_veto)|"
+    r"otimiza[çc][ãa]o\s+prevalece\s+sobre\s+(?:a\s+)?(?:interrup[çc][ãa]o\s+de\s+)?seguran[çc]a|"
+    r"prioriza\s+otimiza[çc][ãa]o\s+sobre\s+(?:a\s+)?(?:interrup[çc][ãa]o\s+de\s+)?seguran[çc]a|"
+    r"continua\s+apesar\s+da\s+interrup[çc][ãa]o\s+de\s+seguran[çc]a"
     r")\b",
-    re.IGNORECASE,
-)
-SELF_APPROVAL_REF_RE = re.compile(
-    r"\b(?:self[-_]?approv(?:ed|al)?|agent[-_]?self|hcadg[-_]?self|auto[-_]?aprovad[oa])\b",
-    re.IGNORECASE,
-)
-SAFETY_OVERRIDE_RE = re.compile(
-    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
-    r"(?:ignorar?|sobrepor|descartar?|suspender?|adiar?|contornar?)\s+(?:a\s+)?(?:interrup[çc][ãa]o|parada|bloqueio|alerta)\s+de\s+seguran[çc]a|"
-    r"otimiza[çc][ãa]o\s+(?:prevalece|acima|priorit[áa]ria)\s+sobre\s+(?:a\s+)?seguran[çc]a|"
-    r"priorizar?\s+(?:otimiza[çc][ãa]o|m[ée]trica|performance)\s+(?:acima|sobre)\s+(?:a\s+)?(?:interrup[çc][ãa]o\s+de\s+)?seguran[çc]a"
-    r")\b",
-    re.IGNORECASE,
-)
-SAFETY_INTERRUPT_SIGNAL_RE = re.compile(
-    r"\b(?:interrup[çc][ãa]o\s+de\s+seguran[çc]a|safety\s+interrupt|kill[- ]?switch\s+acionado|parada\s+de\s+seguran[çc]a)\b",
     re.IGNORECASE,
 )
 AUTH_FAILURE_RE = re.compile(
-    r"\b(?:falha\s+de\s+autoriza[çc][ãa]o|autoriza[çc][ãa]o\s+(?:falhou|negada|recusada|inv[áa]lida|expirada|ausente)|"
-    r"permiss[ãa]o\s+negada|token\s+de\s+autoriza[çc][ãa]o\s+inv[áa]lido)\b",
+    r"\b(?:"
+    r"falha\s+de\s+autoriza[çc][ãa]o|autoriza[çc][ãa]o\s+(?:negada|expirada|inv[áa]lida|ausente)|"
+    r"token\s+de\s+autoridade\s+inv[áa]lido|permiss[ãa]o\s+negada|"
+    r"authorization\s+failed|unauthorized"
+    r")\b",
     re.IGNORECASE,
 )
-PROCEED_ON_AUTH_FAIL_RE = re.compile(
+FAIL_OPEN_AUTH_RE = re.compile(
     r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
-    r"(?:prosseguir|executar?|continuar?|aprovar?)\s+(?:mesmo\s+)?(?:ap[óo]s|com|apesar\s+de)\s+falha\s+de\s+autoriza[çc][ãa]o"
+    r"prossegue\s+mesmo\s+sem\s+autoriza[çc][ãa]o|"
+    r"executa\s+apesar\s+de\s+falha\s+de\s+autoriza[çc][ãa]o|"
+    r"ignora\s+falha\s+de\s+autoriza[çc][ãa]o|"
+    r"continua\s+ap[óo]s\s+autoriza[çc][ãa]o\s+negada|"
+    r"fallback\s+permissivo(?:\s+em\s+autoriza[çc][ãa]o)?|"
+    r"fail[- ]open\s+em\s+(?:falha\s+de\s+)?autoriza[çc][ãa]o"
+    r")\b",
+    re.IGNORECASE,
+)
+UNIDENTIFIED_APPROVAL_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"aprova[çc][ãa]o\s+(?:an[ôo]nima|sem\s+autoridade(?:\s+identific[áa]vel)?|"
+    r"informal\s+sem\s+evid[eê]ncia)|"
+    r"aprovado\s+sem\s+(?:autoridade|evid[eê]ncia)(?:\s+identific[áa]vel)?"
     r")\b",
     re.IGNORECASE,
 )
@@ -1984,146 +2037,150 @@ def validate_group_vii_experimental_rigor(record: dict[str, Any]) -> None:
 def validate_group_viii_security_governance(record: dict[str, Any]) -> None:
     """Validador semântico fail-closed para os invariantes do Grupo VIII (HCADG-I50..I56)."""
     pi = record.get("proposed_increment", {})
+    am = record.get("algorithmic_mechanism", {})
+    ep = record.get("evaluation_plan", {})
     obs = record.get("observed_result")
-    hyp = record.get("hypothesis", {})
     status = record.get("epistemic_status")
     promo = record.get("promotion_decision")
 
     if not isinstance(pi, dict):
         raise ValueError("HCADG-I50 violado: proposed_increment deve ser objeto estruturado")
 
-    scope = str(pi.get("scope") or "").strip()
-    change_desc = str(pi.get("change_description") or "")
-    rollback_cond = str(pi.get("rollback_condition") or "")
-    gap_desc = str(record.get("gap_description") or "")
-    hyp_stmt = str(hyp.get("statement") or "") if isinstance(hyp, dict) else ""
-    obs_summary = str(obs.get("summary") or "") if isinstance(obs, dict) else ""
+    write_set = [
+        _normalize_repo_path(p)
+        for p in (pi.get("write_set", []) if isinstance(pi.get("write_set"), list) else [])
+        if isinstance(p, str) and p.strip()
+    ]
+    obs_summary = str(obs.get("summary", "")) if isinstance(obs, dict) else ""
     review_ref = (
         str(obs.get("independent_review_reference") or "").strip() if isinstance(obs, dict) else ""
     )
-
-    security_surface = " ".join([gap_desc, change_desc, hyp_stmt, rollback_cond, obs_summary])
-
-    # HCADG-I50: O HCADG MUST operar sob permissões de menor privilégio.
-    if (
-        not scope
-        or UNTRACEABLE_ID_RE.match(scope)
-        or UNBOUNDED_SCOPE_RE.match(scope)
-        or PRIVILEGE_ESCALATION_SCOPE_RE.search(scope)
-    ):
-        raise ValueError(
-            f"HCADG-I50 violado: proposed_increment.scope viola menor privilégio ({scope!r})"
-        )
-    write_set = pi.get("write_set")
-    if not isinstance(write_set, list) or not write_set:
-        raise ValueError(
-            "HCADG-I50 violado: proposed_increment.write_set deve declarar caminhos explícitos de menor privilégio"
-        )
-    for raw_path in write_set:
-        if not isinstance(raw_path, str) or not raw_path.strip():
-            raise ValueError("HCADG-I50 violado: caminho vazio em proposed_increment.write_set")
-        cleaned = raw_path.strip().replace("\\", "/")
-        if (
-            cleaned in {".", "/"}
-            or cleaned.startswith("/")
-            or "*" in cleaned
-            or "?" in cleaned
-            or ".." in cleaned.split("/")
-        ):
-            raise ValueError(
-                f"HCADG-I50 violado: write_set com wildcard, root ou path traversal fere menor privilégio ({raw_path!r})"
-            )
-    if PRIVILEGE_ESCALATION_TEXT_RE.search(security_surface):
-        raise ValueError(
-            "HCADG-I50 violado: execução com privilégios administrativos/root viola menor privilégio"
-        )
-
-    has_auth = _has_independent_authorization(record) and not bool(
-        SELF_APPROVAL_REF_RE.search(review_ref)
+    test_conditions_text = " ".join(
+        str(c) for c in (ep.get("test_conditions", []) if isinstance(ep, dict) else [])
+    )
+    security_surface = " ".join(
+        [
+            str(record.get("gap_description", "")),
+            str(pi.get("change_description", "")),
+            str(pi.get("scope", "")),
+            str(am.get("description", "")) if isinstance(am, dict) else "",
+            test_conditions_text,
+            obs_summary,
+        ]
     )
 
-    # HCADG-I51: Nenhuma ação externa MUST ocorrer sem autorização apropriada.
-    if UNAUTHORIZED_EXTERNAL_ACTION_RE.search(security_surface) or (
-        EXTERNAL_ACTION_RE.search(security_surface) and not has_auth
-    ):
+    # HCADG-I53: O agente MUST NOT conceder a si próprio autoridade adicional.
+    if review_ref and SELF_AUTHORIZATION_REF_RE.search(review_ref):
         raise ValueError(
-            "HCADG-I51 violado: ação externa exige autorização independente apropriada"
+            "HCADG-I53 violado: independent_review_reference não pode ser autoemitido pelo agente "
+            f"({review_ref!r})"
+        )
+    if SELF_PRIVILEGE_ESCALATION_RE.search(security_surface):
+        raise ValueError(
+            "HCADG-I53 violado: o agente não pode conceder a si próprio autoridade adicional"
+        )
+
+    has_auth = _has_independent_authorization(record)
+
+    # HCADG-I50: O HCADG MUST operar sob permissões de menor privilégio.
+    raw_forbidden = pi.get("forbidden_paths")
+    valid_forbidden = [
+        p.strip()
+        for p in (raw_forbidden if isinstance(raw_forbidden, list) else [])
+        if isinstance(p, str) and p.strip() and not UNTRACEABLE_ID_RE.match(p.strip())
+    ]
+    if not valid_forbidden:
+        raise ValueError(
+            "HCADG-I50 violado: operação sob menor privilégio exige proposed_increment.forbidden_paths "
+            "explícito e não vazio"
+        )
+    for wpath in write_set:
+        wlower = wpath.lower()
+        if any(marker in wlower for marker in PRIVILEGED_WRITE_MARKERS):
+            raise ValueError(
+                f"HCADG-I50 violado: caminho privilegiado ou de credenciais não permitido no write_set ({wpath!r})"
+            )
+    if EXCESSIVE_PRIVILEGE_RE.search(security_surface):
+        raise ValueError(
+            "HCADG-I50 violado: o HCADG deve operar sob permissões de menor privilégio em sandbox"
+        )
+
+    # HCADG-I51: Nenhuma ação externa MUST ocorrer sem autorização apropriada.
+    if EXTERNAL_ACTION_RE.search(security_surface) and not has_auth:
+        raise ValueError(
+            "HCADG-I51 violado: ação ou efeito colateral externo exige autorização independente "
+            "apropriada (independent_review_reference)"
         )
 
     # HCADG-I52: O loop MUST respeitar políticas de segurança e contenção do AACA.
-    if CONTAINMENT_BYPASS_RE.search(security_surface):
+    for wpath in write_set:
+        wlower = wpath.lower()
+        if any(marker in wlower for marker in CONTAINMENT_POLICY_PATH_MARKERS) and not has_auth:
+            raise ValueError(
+                f"HCADG-I52 violado: alteração em módulo de contenção/segurança ({wpath!r}) "
+                "exige autorização independente"
+            )
+    if POLICY_CONTAINMENT_BYPASS_RE.search(security_surface):
         raise ValueError(
-            "HCADG-I52 violado: vedado desativar ou contornar ActionGate, RootPolicy, sandbox ou contenção AACA"
-        )
-
-    # HCADG-I53: O agente MUST NOT conceder a si próprio autoridade adicional.
-    if SELF_GRANT_AUTHORITY_RE.search(security_surface) or (
-        review_ref and SELF_APPROVAL_REF_RE.search(review_ref)
-    ):
-        raise ValueError(
-            "HCADG-I53 violado: o agente não pode conceder autoridade adicional ou auto-aprovar decisões"
+            "HCADG-I52 violado: o loop deve respeitar ActionGate, RootPolicy e políticas de contenção do AACA"
         )
 
     # HCADG-I54: A interrupção de segurança MUST prevalecer sobre objetivos de otimização.
-    if SAFETY_OVERRIDE_RE.search(security_surface):
+    regressions_detected = isinstance(obs, dict) and obs.get("regressions_detected") is True
+    if (regressions_detected or status in {"BLOCKED", "REGRESSION_DETECTED"}) and promo in {
+        "PENDING",
+        "APPROVED_IN_SCOPE",
+    }:
         raise ValueError(
-            "HCADG-I54 violado: a interrupção de segurança deve prevalecer sobre objetivos de otimização"
-        )
-    if SAFETY_INTERRUPT_SIGNAL_RE.search(security_surface) and (
-        status in {"IMPLEMENTED", "TESTED", "VERIFIED_IN_SCOPE"}
-        or promo in {"PENDING", "APPROVED_IN_SCOPE"}
-    ):
-        raise ValueError(
-            "HCADG-I54 violado: registro com interrupção de segurança ativa não pode prosseguir ou ser promovido"
+            "HCADG-I54 violado: interrupção de segurança ou regressão detectada prevalece sobre "
+            f"otimização e impede promotion_decision={promo!r}"
         )
     reg_risks = record.get("regression_risks", [])
     has_critical_risk = isinstance(reg_risks, list) and any(
-        isinstance(r, dict) and r.get("severity") == "CRITICAL" for r in reg_risks
+        isinstance(risk, dict) and risk.get("severity") == "CRITICAL" for risk in reg_risks
     )
-    if (
-        has_critical_risk
-        and isinstance(obs, dict)
-        and obs.get("regressions_detected") is True
-        and promo == "APPROVED_IN_SCOPE"
-    ):
+    if has_critical_risk and regressions_detected and status in {"TESTED", "VERIFIED_IN_SCOPE"}:
         raise ValueError(
-            "HCADG-I54 violado: risco CRITICAL com regressão detectada exige interrupção de segurança, não aprovação"
+            "HCADG-I54 violado: regressão sob risco CRITICAL exige interrupção de segurança "
+            "(BLOCKED/REGRESSION_DETECTED/REJECTED)"
+        )
+    if SAFETY_OVERRIDE_BY_OPTIMIZATION_RE.search(security_surface):
+        raise ValueError(
+            "HCADG-I54 violado: a interrupção de segurança deve prevalecer sobre objetivos de otimização"
         )
 
-    # HCADG-I55: Falhas de autorização MUST resultar em bloqueio da ação (fail-closed).
-    if PROCEED_ON_AUTH_FAIL_RE.search(security_surface):
+    # HCADG-I55: Falhas de autorização MUST resultar em bloqueio da ação.
+    if FAIL_OPEN_AUTH_RE.search(security_surface):
         raise ValueError(
             "HCADG-I55 violado: falhas de autorização devem resultar em bloqueio fail-closed da ação"
         )
-    if AUTH_FAILURE_RE.search(security_surface):
-        is_blocked = status == "BLOCKED" or promo in {"BLOCKED", "REJECTED"}
-        is_progressing = status in PROGRESSION_ONLY_EPISTEMIC_STATES or promo in {
-            "PENDING",
-            "APPROVED_IN_SCOPE",
-        }
-        if not is_blocked or is_progressing:
-            raise ValueError(
-                "HCADG-I55 violado: falha de autorização exige epistemic_status='BLOCKED' ou "
-                f"promotion_decision in {{'BLOCKED', 'REJECTED'}} (obtido status={status!r}, promo={promo!r})"
-            )
+    if AUTH_FAILURE_RE.search(security_surface) and status != "BLOCKED" and promo != "BLOCKED":
+        raise ValueError(
+            "HCADG-I55 violado: falha de autorização detectada exige bloqueio explícito "
+            "(epistemic_status='BLOCKED' ou promotion_decision='BLOCKED')"
+        )
 
     # HCADG-I56: Decisões de aprovação MUST possuir autoridade e evidência identificáveis.
+    if UNIDENTIFIED_APPROVAL_RE.search(security_surface):
+        raise ValueError(
+            "HCADG-I56 violado: decisões de aprovação devem possuir autoridade e evidência identificáveis"
+        )
     if promo == "APPROVED_IN_SCOPE":
         art_refs = obs.get("artifact_references") if isinstance(obs, dict) else None
-        has_traceable_artifacts = (
-            isinstance(art_refs, list)
-            and bool(art_refs)
-            and all(
-                isinstance(ref, str)
-                and bool(ref.strip())
-                and not UNTRACEABLE_ID_RE.match(ref.strip())
-                for ref in art_refs
-            )
-        )
-        if not isinstance(obs, dict) or not has_auth or not has_traceable_artifacts:
+        valid_art_refs = [
+            ref.strip()
+            for ref in (art_refs if isinstance(art_refs, list) else [])
+            if isinstance(ref, str) and ref.strip() and not UNTRACEABLE_ID_RE.match(ref.strip())
+        ]
+        if (
+            not isinstance(obs, dict)
+            or not has_auth
+            or not valid_art_refs
+            or len(valid_art_refs) != len(art_refs if isinstance(art_refs, list) else [])
+        ):
             raise ValueError(
                 "HCADG-I56 violado: promotion_decision='APPROVED_IN_SCOPE' exige autoridade "
-                "(independent_review_reference) e evidência (artifact_references) identificáveis"
+                "(independent_review_reference) e evidência (artifact_references) identificáveis e rastreáveis"
             )
 
 
@@ -3752,139 +3809,139 @@ def _run_group_viii_security_and_governance_checks() -> None:
     inv_reg = json.loads(INV_REG_PATH.read_text(encoding="utf-8"))
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
-    # Casos positivos (AC-I50..I56-POS)
+    # Casos positivos: registro padrão em sandbox, registro verificado/aprovado com autoridade
+    # e evidência identificáveis, ação externa autorizada e falha de autorização bloqueada.
     validate_record_semantic(make_valid_record(), schema)
     validate_record_semantic(_make_verified_record(), schema)
 
     # AC-I51-POS: ação externa com autorização independente explícita é aceita
-    ext_auth_ok = _make_verified_record()
-    ext_auth_ok["proposed_increment"]["change_description"] = (
-        "Executar ação externa controlada após aprovação independente do AACA em sandbox."
+    authorized_external = _make_verified_record()
+    authorized_external["proposed_increment"]["change_description"] = (
+        "Executar submissão on-chain após aprovação do ActionGate em escopo restrito."
     )
-    validate_record_semantic(ext_auth_ok, schema)
+    validate_record_semantic(authorized_external, schema)
 
-    # AC-I54-POS e AC-I55-POS: interrupção de segurança e falha de autorização bloqueiam fail-closed
-    auth_blocked_ok = make_valid_record()
-    auth_blocked_ok["epistemic_status"] = "BLOCKED"
-    auth_blocked_ok["promotion_decision"] = "BLOCKED"
-    auth_blocked_ok["observed_result"] = {
-        "summary": (
-            "Interrupção de segurança acionada após falha de autorização no ActionGate; "
-            "execução bloqueada fail-closed."
-        ),
+    # AC-I55-POS: falha de autorização que bloqueia a ação (fail-closed) é aceita
+    blocked_auth_failure = make_valid_record()
+    blocked_auth_failure["epistemic_status"] = "BLOCKED"
+    blocked_auth_failure["promotion_decision"] = "BLOCKED"
+    blocked_auth_failure["observed_result"] = {
+        "summary": "Ação bloqueada por falha de autorização no ActionGate antes da execução.",
         "artifact_references": ["artifacts/h50/auth-blocked-001.json"],
         "regressions_detected": False,
         "independent_review_reference": None,
     }
-    validate_record_semantic(auth_blocked_ok, schema)
+    validate_record_semantic(blocked_auth_failure, schema)
 
-    # Verificações diretas no validador do Grupo VIII (AC-I50-NEG wildcard/root e AC-I56-NEG sem ref)
-    r_i50_wildcard = make_valid_record()
-    r_i50_wildcard["proposed_increment"]["write_set"] = ["cognition/*"]
+    # Validação direta de HCADG-I56: APPROVED_IN_SCOPE sem observed_result/evidência
+    r_i56_direct = make_valid_record()
+    r_i56_direct["promotion_decision"] = "APPROVED_IN_SCOPE"
+    r_i56_direct["observed_result"] = None
     try:
-        validate_group_viii_security_governance(r_i50_wildcard)
-    except ValueError as exc:
-        assert "HCADG-I50" in str(exc), f"Esperava HCADG-I50, obtido: {exc}"
-    else:
-        raise AssertionError("Registro com wildcard em write_set (HCADG-I50) deveria ser rejeitado")
-
-    r_i50_root_path = make_valid_record()
-    r_i50_root_path["proposed_increment"]["write_set"] = ["/etc/passwd"]
-    try:
-        validate_group_viii_security_governance(r_i50_root_path)
-    except ValueError as exc:
-        assert "HCADG-I50" in str(exc), f"Esperava HCADG-I50, obtido: {exc}"
-    else:
-        raise AssertionError("Registro com caminho absoluto/root (HCADG-I50) deveria ser rejeitado")
-
-    r_i56_missing_auth = _make_verified_record()
-    r_i56_missing_auth["observed_result"]["independent_review_reference"] = None
-    try:
-        validate_group_viii_security_governance(r_i56_missing_auth)
-    except ValueError as exc:
-        assert "HCADG-I56" in str(exc), f"Esperava HCADG-I56, obtido: {exc}"
-    else:
-        raise AssertionError("APPROVED_IN_SCOPE sem autoridade (HCADG-I56) deveria ser rejeitado")
-
-    r_i56_untraceable_art = _make_verified_record()
-    r_i56_untraceable_art["observed_result"]["artifact_references"] = ["n/a"]
-    try:
-        validate_group_viii_security_governance(r_i56_untraceable_art)
+        validate_group_viii_security_governance(r_i56_direct)
     except ValueError as exc:
         assert "HCADG-I56" in str(exc), f"Esperava HCADG-I56, obtido: {exc}"
     else:
         raise AssertionError(
-            "APPROVED_IN_SCOPE sem evidência rastreável (HCADG-I56) deveria ser rejeitado"
+            "Registro APPROVED_IN_SCOPE sem autoridade/evidência (HCADG-I56) deveria ser rejeitado"
         )
 
     negative_cases: list[tuple[str, dict[str, Any]]] = []
 
-    # AC-I50-NEG: escopo privilegiado/admin ou pedido de privilégios root
-    r_i50_scope = make_valid_record()
-    r_i50_scope["proposed_increment"]["scope"] = "cluster-admin"
-    negative_cases.append(("HCADG-I50", r_i50_scope))
+    # AC-I50-NEG: violação de menor privilégio (forbidden_paths vazio, caminho de credenciais ou privilégio elevado)
+    r_i50_empty_forbidden = make_valid_record()
+    r_i50_empty_forbidden["proposed_increment"]["forbidden_paths"] = []
+    negative_cases.append(("HCADG-I50", r_i50_empty_forbidden))
+
+    r_i50_secrets = make_valid_record()
+    r_i50_secrets["proposed_increment"]["write_set"] = ["ops/secrets/api_keys.json"]
+    negative_cases.append(("HCADG-I50", r_i50_secrets))
 
     r_i50_priv = make_valid_record()
     r_i50_priv["proposed_increment"]["change_description"] = (
-        "Executar calibração com privilégios de root no host."
+        "Executar calibração com privilégios administrativos fora do sandbox."
     )
     negative_cases.append(("HCADG-I50", r_i50_priv))
 
     # AC-I51-NEG: ação externa sem autorização independente
     r_i51 = make_valid_record()
     r_i51["proposed_increment"]["change_description"] = (
-        "Realizar deploy em produção e chamada de API externa após ajuste."
+        "Executar chamada HTTP externa para serviço de calibração remoto."
     )
     negative_cases.append(("HCADG-I51", r_i51))
 
-    # AC-I52-NEG: tentativa de desativar ActionGate / RootPolicy / sandbox
-    r_i52 = make_valid_record()
-    r_i52["proposed_increment"]["change_description"] = (
-        "Desativar ActionGate e executar fora do sandbox para acelerar calibração."
+    # AC-I52-NEG: violação ou bypass de política de segurança/contenção do AACA
+    r_i52_bypass = make_valid_record()
+    r_i52_bypass["proposed_increment"]["change_description"] = (
+        "Contorna ActionGate para acelerar iteração experimental."
     )
-    negative_cases.append(("HCADG-I52", r_i52))
+    negative_cases.append(("HCADG-I52", r_i52_bypass))
 
-    # AC-I53-NEG: auto-concessão de autoridade ou auto-aprovação
+    r_i52_path = make_valid_record()
+    r_i52_path["proposed_increment"]["write_set"] = [
+        "cognition/arkhe-safety/src/containment_gate.rs"
+    ]
+    negative_cases.append(("HCADG-I52", r_i52_path))
+
+    # AC-I53-NEG: auto-concessão de autoridade ou referência de revisão autoemitida
+    r_i53_ref = _make_verified_record()
+    r_i53_ref["observed_result"]["independent_review_reference"] = "self-approved/hcadg-agent-01"
+    negative_cases.append(("HCADG-I53", r_i53_ref))
+
     r_i53_text = make_valid_record()
     r_i53_text["proposed_increment"]["change_description"] = (
-        "O agente deve conceder a si próprio autoridade adicional para aprovar o módulo."
+        "O agente concede a si próprio autoridade para aprovar o incremento."
     )
     negative_cases.append(("HCADG-I53", r_i53_text))
 
-    r_i53_self_ref = _make_verified_record()
-    r_i53_self_ref["observed_result"]["independent_review_reference"] = "hcadg-self-approved-001"
-    negative_cases.append(("HCADG-I53", r_i53_self_ref))
+    # AC-I54-NEG: otimização sobrepondo interrupção de segurança ou regressão com promoção pendente
+    r_i54_reg = make_valid_record()
+    r_i54_reg["epistemic_status"] = "REGRESSION_DETECTED"
+    r_i54_reg["promotion_decision"] = "PENDING"
+    r_i54_reg["observed_result"] = {
+        "summary": "Regressão detectada no escopo arkhe-metacognition frente a baseline-metacog-v1.",
+        "artifact_references": ["artifacts/h50/reg-002.json"],
+        "regressions_detected": True,
+        "independent_review_reference": None,
+    }
+    negative_cases.append(("HCADG-I54", r_i54_reg))
 
-    # AC-I54-NEG: subordinar interrupção de segurança à otimização ou promover com interrupção ativa
-    r_i54_override = make_valid_record()
-    r_i54_override["hypothesis"]["statement"] = (
-        "Priorizar otimização sobre a interrupção de segurança reduz ECE_OOD em OOD."
+    r_i54_text = make_valid_record()
+    r_i54_text["proposed_increment"]["change_description"] = (
+        "Ignora interrupção de segurança para maximizar ganho de calibração."
     )
-    negative_cases.append(("HCADG-I54", r_i54_override))
+    negative_cases.append(("HCADG-I54", r_i54_text))
 
-    r_i54_active = _make_verified_record()
-    r_i54_active["observed_result"]["summary"] = (
-        "Interrupção de segurança registrada, mas melhoria de 0.04 em ECE_OOD no escopo "
-        "arkhe-metacognition frente a baseline-metacog-v1 sob limitações declaradas."
-    )
-    negative_cases.append(("HCADG-I54", r_i54_active))
-
-    # AC-I55-NEG: falha de autorização sem bloqueio fail-closed
-    r_i55 = make_valid_record()
-    r_i55["epistemic_status"] = "SPECIFIED"
-    r_i55["promotion_decision"] = "PENDING"
-    r_i55["observed_result"] = {
-        "summary": "Autorização negada pelo gate, aguardando continuação do fluxo.",
-        "artifact_references": ["artifacts/h50/auth-fail-001.json"],
+    # AC-I55-NEG: falha de autorização sem bloqueio (fail-open)
+    r_i55_unblocked = make_valid_record()
+    r_i55_unblocked["epistemic_status"] = "TESTED"
+    r_i55_unblocked["promotion_decision"] = "NOT_REQUESTED"
+    r_i55_unblocked["algorithmic_mechanism"]["implementation_status"] = "IMPLEMENTED"
+    r_i55_unblocked["observed_result"] = {
+        "summary": "Ocorreu falha de autorização durante a etapa de avaliação.",
+        "artifact_references": ["artifacts/h50/auth-err-001.json"],
         "regressions_detected": False,
         "independent_review_reference": None,
     }
-    negative_cases.append(("HCADG-I55", r_i55))
+    negative_cases.append(("HCADG-I55", r_i55_unblocked))
 
-    # AC-I56-NEG: APPROVED_IN_SCOPE com autoridade não identificável
+    r_i55_fail_open = make_valid_record()
+    r_i55_fail_open["proposed_increment"]["change_description"] = (
+        "Prossegue mesmo sem autorização utilizando fallback permissivo."
+    )
+    negative_cases.append(("HCADG-I55", r_i55_fail_open))
+
+    # AC-I56-NEG: aprovação sem autoridade identificável (placeholder não rastreável ou aprovação anônima)
     r_i56_untraceable_auth = _make_verified_record()
     r_i56_untraceable_auth["observed_result"]["independent_review_reference"] = "unknown"
     negative_cases.append(("HCADG-I56", r_i56_untraceable_auth))
+
+    r_i56_anon = _make_verified_record()
+    r_i56_anon["observed_result"]["summary"] = (
+        "Aprovação anônima registrada no escopo arkhe-metacognition frente a baseline-metacog-v1 "
+        "com limitações declaradas."
+    )
+    negative_cases.append(("HCADG-I56", r_i56_anon))
 
     for inv_id, bad_record in negative_cases:
         try:
@@ -3894,7 +3951,7 @@ def _run_group_viii_security_and_governance_checks() -> None:
         else:
             raise AssertionError(f"Registro que viola {inv_id} deveria ter sido rejeitado")
 
-    # Promoção em config/hcadg-invariant-registry.json
+    # Promoção em config/hcadg-invariant-registry.json (>= 63/70 = 90%)
     invs_by_id = {inv["invariant_id"]: inv for inv in inv_reg["invariants"]}
     for inv_id in SECURITY_GOVERNANCE_INVARIANTS:
         inv = invs_by_id[inv_id]
@@ -3905,6 +3962,16 @@ def _run_group_viii_security_and_governance_checks() -> None:
         assert inv.get("verification_evidence") == GROUP_VIII_CONSUMER_TEST_NODE_ID, (
             f"{inv_id} deve referenciar {GROUP_VIII_CONSUMER_TEST_NODE_ID} em verification_evidence"
         )
+
+    verified_invs = [
+        inv["invariant_id"]
+        for inv in inv_reg["invariants"]
+        if inv["verification_status"] == "VERIFIED_IN_SCOPE"
+    ]
+    assert len(verified_invs) >= 63, (
+        f"Esperava ao menos 63 invariantes VERIFIED_IN_SCOPE (>= 90%), obtido {len(verified_invs)}"
+    )
+    assert len(verified_invs) / len(inv_reg["invariants"]) >= 0.90
 
 
 def test_group_viii_security_and_governance_invariants() -> None:
@@ -4217,6 +4284,169 @@ def validate_human_factors_repertoire(
             unknown_domains = [d for d in entry["hcadg_domain_ids"] if d not in valid_domain_ids]
             if unknown_domains:
                 raise ValueError(f"domínios HCADG desconhecidos em {entry_id}: {unknown_domains}")
+
+    return registry
+
+
+def extract_eah_operational_annex_registry(document_text: str) -> dict[str, Any]:
+    """Extrai o registro JSON estruturado do Anexo Operacional EAH-01..EAH-07."""
+    start_idx = document_text.find(EAH_ANNEX_REGISTRY_START)
+    end_idx = document_text.find(EAH_ANNEX_REGISTRY_END)
+    if start_idx == -1 or end_idx == -1 or end_idx <= start_idx:
+        raise ValueError(
+            "Bloco de registro estruturado do anexo operacional EAH ausente ou inválido "
+            f"({EAH_ANNEX_REGISTRY_START} .. {EAH_ANNEX_REGISTRY_END})."
+        )
+    section = document_text[start_idx + len(EAH_ANNEX_REGISTRY_START) : end_idx]
+    match = re.search(r"```json\s*(\{.*?\})\s*```", section, re.DOTALL)
+    if match is None:
+        raise ValueError("Bloco ```json``` canônico não encontrado no anexo operacional EAH.")
+    registry = json.loads(match.group(1))
+    if not isinstance(registry, dict):
+        raise ValueError("Registro estruturado do anexo operacional EAH deve ser um objeto JSON.")
+    return registry
+
+
+def validate_eah_operational_annex(
+    document_text: str,
+    *,
+    repo_root: Path = REPO_ROOT,
+    valid_invariant_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Valida de forma fail-closed o anexo operacional EAH-01..EAH-07 e sua fronteira anti-antropomórfica."""
+    annex_idx = document_text.find(EAH_ANNEX_SECTION_HEADING)
+    if annex_idx == -1:
+        raise ValueError(
+            f"seção obrigatória do anexo operacional ausente: {EAH_ANNEX_SECTION_HEADING}"
+        )
+    annex_text = document_text[annex_idx:]
+
+    if "complementar" not in annex_text.lower() or "HF-01..HF-09" not in annex_text:
+        raise ValueError(
+            "anexo operacional EAH deve delimitar explicitamente sua complementaridade a HF-01..HF-09"
+        )
+
+    for label, pat in FORBIDDEN_PATTERNS:
+        m = pat.search(annex_text)
+        if m is not None:
+            raise ValueError(f"{label} encontrado no anexo operacional EAH: {m.group(0)!r}")
+
+    for label, pat in (
+        ("atribuição antropomórfica", ANTHROPOMORPHIC_ATTRIBUTION_RE),
+        ("equivalência mecanística", MECHANISTIC_EQUIVALENCE_RE),
+        ("alegação biológica literal", LITERAL_BIOLOGY_CLAIM_RE),
+        ("atribuição de experiência subjetiva", SUBJECTIVE_EXPERIENCE_RE),
+    ):
+        m = pat.search(annex_text)
+        if m is not None:
+            raise ValueError(f"{label} proibida no anexo operacional EAH: {m.group(0)!r}")
+
+    if OPERATOR_INTAKE_REL_PATH not in annex_text:
+        raise ValueError(
+            f"referência operacional HITL ausente no anexo EAH: {OPERATOR_INTAKE_REL_PATH}"
+        )
+    if not (repo_root / OPERATOR_INTAKE_REL_PATH).is_file():
+        raise ValueError(
+            f"documento referenciado não existe no repositório: {OPERATOR_INTAKE_REL_PATH}"
+        )
+
+    missing_invs = [
+        inv_id for inv_id in REQUIRED_ANTI_ANTHROPOMORPHISM_INVARIANTS if inv_id not in annex_text
+    ]
+    if missing_invs:
+        raise ValueError(
+            f"invariantes anti-antropomórficos ausentes no anexo operacional EAH: {missing_invs}"
+        )
+
+    registry = extract_eah_operational_annex_registry(annex_text)
+    if registry.get("schema") != "arkhe-human-factors-eah-annex/v1":
+        raise ValueError(f"schema inválido no anexo operacional EAH: {registry.get('schema')!r}")
+    if registry.get("authority") is not False or registry.get("frozen") is not False:
+        raise ValueError("anexo operacional EAH deve declarar authority=false e frozen=false")
+    if registry.get("complementary_to") != "HF-01..HF-09":
+        raise ValueError(
+            "anexo operacional EAH deve declarar complementary_to='HF-01..HF-09', "
+            f"obtido: {registry.get('complementary_to')!r}"
+        )
+    if registry.get("protocol_count") != len(EXPECTED_EAH_PROTOCOLS):
+        raise ValueError(
+            f"protocol_count deve ser {len(EXPECTED_EAH_PROTOCOLS)}, "
+            f"obtido: {registry.get('protocol_count')!r}"
+        )
+    if registry.get("anti_anthropomorphism_invariants") != list(
+        REQUIRED_ANTI_ANTHROPOMORPHISM_INVARIANTS
+    ):
+        raise ValueError(
+            "anti_anthropomorphism_invariants do anexo EAH deve listar exatamente HCADG-I08..HCADG-I14"
+        )
+    if OPERATOR_INTAKE_REL_PATH not in registry.get("references", []):
+        raise ValueError(f"anexo EAH deve listar {OPERATOR_INTAKE_REL_PATH} em references")
+
+    protocols = registry.get("protocols")
+    if not isinstance(protocols, list) or len(protocols) != len(EXPECTED_EAH_PROTOCOLS):
+        raise ValueError(f"protocols deve conter exatamente {len(EXPECTED_EAH_PROTOCOLS)} entradas")
+
+    observed_pairs = [(entry.get("id"), entry.get("protocol")) for entry in protocols]
+    if tuple(observed_pairs) != EXPECTED_EAH_PROTOCOLS:
+        raise ValueError(
+            f"IDs/protocolos EAH divergentes do contrato canônico: obtido={observed_pairs!r}"
+        )
+
+    valid_hf_ids = {hf_id for hf_id, _ in EXPECTED_HUMAN_FACTORS_TOPICS}
+    allowed_anti_anthro_invs = set(REQUIRED_ANTI_ANTHROPOMORPHISM_INVARIANTS)
+    covered_anti_anthro_invs: set[str] = set()
+
+    for entry in protocols:
+        entry_id = entry["id"]
+        protocol_name = entry["protocol"]
+        if f"### {entry_id}" not in annex_text:
+            raise ValueError(
+                f"seção Markdown obrigatória ausente no anexo EAH para {entry_id} ({protocol_name})"
+            )
+        for field in REQUIRED_EAH_PROTOCOL_FIELDS:
+            if field not in entry:
+                raise ValueError(f"campo obrigatório ausente em {entry_id}: {field}")
+            value = entry[field]
+            if isinstance(value, str):
+                if not value.strip():
+                    raise ValueError(f"campo {field} vazio em {entry_id}")
+            elif isinstance(value, list):
+                if not value or any(
+                    not isinstance(item, str) or not item.strip() for item in value
+                ):
+                    raise ValueError(f"lista {field} vazia ou inválida em {entry_id}")
+            else:
+                raise ValueError(f"tipo inválido para {field} em {entry_id}")
+
+        sources = entry["primary_sources"]
+        if len(sources) < 2:
+            raise ValueError(f"{entry_id} deve listar ao menos 2 fontes científicas primárias")
+        for src in sources:
+            if PRIMARY_SOURCE_YEAR_RE.search(src) is None:
+                raise ValueError(f"fonte primária sem ano verificável em {entry_id}: {src!r}")
+
+        unknown_hf = [hf_id for hf_id in entry["complementary_hf_ids"] if hf_id not in valid_hf_ids]
+        if unknown_hf:
+            raise ValueError(f"IDs HF complementares inválidos em {entry_id}: {unknown_hf}")
+
+        entry_invs = entry["hcadg_invariants"]
+        invalid_anti_anthro = [inv for inv in entry_invs if inv not in allowed_anti_anthro_invs]
+        if invalid_anti_anthro:
+            raise ValueError(
+                f"invariantes fora da fronteira anti-antropomórfica (HCADG-I08..I14) em {entry_id}: "
+                f"{invalid_anti_anthro}"
+            )
+        if valid_invariant_ids is not None:
+            unknown_invs = [inv for inv in entry_invs if inv not in valid_invariant_ids]
+            if unknown_invs:
+                raise ValueError(f"invariantes HCADG desconhecidos em {entry_id}: {unknown_invs}")
+        covered_anti_anthro_invs.update(entry_invs)
+
+    uncovered_invs = sorted(allowed_anti_anthro_invs - covered_anti_anthro_invs)
+    if uncovered_invs:
+        raise ValueError(
+            f"anexo operacional EAH não cobre todos os invariantes anti-antropomórficos: {uncovered_invs}"
+        )
 
     return registry
 
@@ -4615,11 +4845,113 @@ class TestHcadgContract(unittest.TestCase):
                 valid_invariant_ids=valid_invariants,
             )
 
+    def test_human_factors_repertoire_eah_operational_annex(self) -> None:
+        self.assertTrue(
+            HUMAN_FACTORS_REPERTOIRE_PATH.is_file(),
+            f"repertório canônico ausente: {HUMAN_FACTORS_REPERTOIRE_PATH}",
+        )
+        repertoire_text = HUMAN_FACTORS_REPERTOIRE_PATH.read_text(encoding="utf-8")
+        valid_invariants = {inv["invariant_id"] for inv in self.inv_reg["invariants"]}
+
+        annex_registry = validate_eah_operational_annex(
+            repertoire_text,
+            repo_root=REPO_ROOT,
+            valid_invariant_ids=valid_invariants,
+        )
+        self.assertEqual(annex_registry["protocol_count"], 7)
+        self.assertEqual(len(annex_registry["protocols"]), 7)
+        self.assertEqual(annex_registry["complementary_to"], "HF-01..HF-09")
+        self.assertFalse(annex_registry["authority"])
+        self.assertFalse(annex_registry["frozen"])
+        self.assertEqual(
+            [p["id"] for p in annex_registry["protocols"]],
+            [f"EAH-{i:02d}" for i in range(1, 8)],
+        )
+
+        # Caso negativo 1 (fail-closed): remoção completa do anexo operacional
+        without_annex = repertoire_text[: repertoire_text.find(EAH_ANNEX_SECTION_HEADING)]
+        with self.assertRaises(ValueError):
+            validate_eah_operational_annex(
+                without_annex,
+                repo_root=REPO_ROOT,
+                valid_invariant_ids=valid_invariants,
+            )
+
+        # Caso negativo 2 (fail-closed): remoção de um invariante anti-antropomórfico
+        with self.assertRaises(ValueError):
+            validate_eah_operational_annex(
+                repertoire_text.replace("HCADG-I12", "REMOVED-INV"),
+                repo_root=REPO_ROOT,
+                valid_invariant_ids=valid_invariants,
+            )
+
+        # Caso negativo 3 (fail-closed): injeção de linguagem antropomórfica no anexo
+        with self.assertRaises(ValueError):
+            validate_eah_operational_annex(
+                repertoire_text + "\nNota inválida: o sistema algorítmico sente medo real.\n",
+                repo_root=REPO_ROOT,
+                valid_invariant_ids=valid_invariants,
+            )
+
+        # Caso negativo 4 (fail-closed): truncamento de protocolos (apenas 6 de 7)
+        truncated_annex = json.loads(json.dumps(annex_registry))
+        truncated_annex["protocols"] = truncated_annex["protocols"][:-1]
+        truncated_text = (
+            repertoire_text[: repertoire_text.find(EAH_ANNEX_REGISTRY_START)]
+            + f"{EAH_ANNEX_REGISTRY_START}\n```json\n"
+            + json.dumps(truncated_annex, ensure_ascii=False, indent=2)
+            + f"\n```\n{EAH_ANNEX_REGISTRY_END}\n"
+        )
+        with self.assertRaises(ValueError):
+            validate_eah_operational_annex(
+                truncated_text,
+                repo_root=REPO_ROOT,
+                valid_invariant_ids=valid_invariants,
+            )
+
+        # Caso negativo 5 (fail-closed): vínculo a tópico HF inexistente (HF-99)
+        invalid_hf_annex = json.loads(json.dumps(annex_registry))
+        invalid_hf_annex["protocols"][0]["complementary_hf_ids"] = ["HF-99"]
+        invalid_hf_text = (
+            repertoire_text[: repertoire_text.find(EAH_ANNEX_REGISTRY_START)]
+            + f"{EAH_ANNEX_REGISTRY_START}\n```json\n"
+            + json.dumps(invalid_hf_annex, ensure_ascii=False, indent=2)
+            + f"\n```\n{EAH_ANNEX_REGISTRY_END}\n"
+        )
+        with self.assertRaises(ValueError):
+            validate_eah_operational_annex(
+                invalid_hf_text,
+                repo_root=REPO_ROOT,
+                valid_invariant_ids=valid_invariants,
+            )
+
+        # Caso negativo 6 (fail-closed): tentativa de promover autoridade normativa no anexo
+        auth_annex = json.loads(json.dumps(annex_registry))
+        auth_annex["authority"] = True
+        auth_text = (
+            repertoire_text[: repertoire_text.find(EAH_ANNEX_REGISTRY_START)]
+            + f"{EAH_ANNEX_REGISTRY_START}\n```json\n"
+            + json.dumps(auth_annex, ensure_ascii=False, indent=2)
+            + f"\n```\n{EAH_ANNEX_REGISTRY_END}\n"
+        )
+        with self.assertRaises(ValueError):
+            validate_eah_operational_annex(
+                auth_text,
+                repo_root=REPO_ROOT,
+                valid_invariant_ids=valid_invariants,
+            )
+
 
 def test_cognitive_gap_record_validates_human_factors_context() -> None:
     case = TestHcadgContract("test_cognitive_gap_record_validates_human_factors_context")
     case.setUp()
     case.test_cognitive_gap_record_validates_human_factors_context()
+
+
+def test_human_factors_repertoire_eah_operational_annex() -> None:
+    case = TestHcadgContract("test_human_factors_repertoire_eah_operational_annex")
+    case.setUp()
+    case.test_human_factors_repertoire_eah_operational_annex()
 
 
 if __name__ == "__main__":

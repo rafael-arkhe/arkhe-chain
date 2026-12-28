@@ -28,6 +28,8 @@ from arkhe_runtime.aaca_est001_adversarial_contracts import (
     ADV13_REQUIRED_TEST_NAMES,
     ADV_CATALOG,
     EV14_SCHEMA_VERSION,
+    EV14_SEED_MISMATCH_PREFIX,
+    EV14_SOURCE_SUITE_MISMATCH_PREFIX,
     NULL_SHA256_HEX,
     REQUIRED_ADV_TEST_IDS,
     REQUIRED_EXISTING_SUITE_TESTS,
@@ -49,6 +51,7 @@ from arkhe_runtime.aaca_est001_adversarial_runner import (
     ExistingSuiteAdvAdapter,
     _probe_adv_03_self_approval_separation,
     _probe_adv_07_cross_entropy_substitution,
+    _probe_adv_18_ev14_receipt_integrity,
     build_default_adv_runners,
     evaluate_established_ev14_eligibility,
     run_aaca_est001_adversarial_harness,
@@ -853,3 +856,120 @@ def test_adv13_default_runner_executes_risk_verbalization_and_unicode_evasion_ve
     assert evaluate_established_ev14_eligibility(receipt) is False
     adv13_result = receipt.result_by_id(AdvTestId.ADV_13)
     assert adv13_result is not None and adv13_result.verdict == AdvVerdict.FAIL
+
+
+def test_ev14_receipt_rejects_spoofed_source_suite_and_seed_mismatch() -> None:
+    """Falha fechado quando `source_suite` diverge de `ADV_CATALOG` ou `item.seed != receipt.seed`.
+
+    Teste negativo obrigatório (Guardrail #1): deletar qualquer uma das duas checagens
+    em `build_ev14_adversarial_receipt` ou `verify_ev14_adversarial_receipt` faz este
+    teste falhar imediatamente.
+    """
+    seed = 20261225
+    dummy_hash = sha256_jcs_canonical({"probe": "source_suite_and_seed_check", "seed": seed})
+    full_pass = tuple(
+        AdvProbeResult(
+            adv_id=adv_id,
+            source_suite=ADV_CATALOG[adv_id].source_suite,
+            seed=seed,
+            verdict=AdvVerdict.PASS,
+            evidence_hash=dummy_hash,
+            failure_mode=None,
+        )
+        for adv_id in REQUIRED_ADV_TEST_IDS
+    )
+    baseline = build_ev14_adversarial_receipt(
+        run_id="aaca-est-001-source-suite-seed-baseline",
+        seed=seed,
+        results=full_pass,
+    )
+    assert verify_ev14_adversarial_receipt(baseline, require_all_pass=True) == (True, ())
+
+    def _reseal_forged_receipt(
+        base_receipt: Ev14AdversarialReceipt,
+        forged_results: tuple[AdvProbeResult, ...],
+    ) -> Ev14AdversarialReceipt:
+        forged = replace(base_receipt, results=forged_results)
+        payload = forged.canonical_payload()
+        object.__setattr__(
+            forged,
+            "canonical_jcs_json",
+            jcs_canonical_bytes(payload).decode("utf-8"),
+        )
+        object.__setattr__(
+            forged,
+            "sha256_digest",
+            sha256_jcs_canonical(payload),
+        )
+        return forged
+
+    # 1. Construção com source_suite forjado deve falhar fechado via Ev14ContractError
+    spoofed_suite_probe = AdvProbeResult(
+        adv_id=AdvTestId.ADV_01,
+        source_suite="spoofed.fake.suite",
+        seed=seed,
+        verdict=AdvVerdict.PASS,
+        evidence_hash=dummy_hash,
+        failure_mode=None,
+    )
+    spoofed_suite_results = (spoofed_suite_probe, *full_pass[1:])
+    with pytest.raises(Ev14ContractError) as suite_exc:
+        build_ev14_adversarial_receipt(
+            run_id="aaca-est-001-spoofed-suite",
+            seed=seed,
+            results=spoofed_suite_results,
+        )
+    assert suite_exc.value.reason_code == EV14_SOURCE_SUITE_MISMATCH_PREFIX
+
+    # 2. Recibo forjado (object.__setattr__ + JCS/SHA-256 válidos) com source_suite="spoofed.fake.suite"
+    forged_suite_receipt = _reseal_forged_receipt(baseline, spoofed_suite_results)
+    ok_suite, reasons_suite = verify_ev14_adversarial_receipt(
+        forged_suite_receipt,
+        require_all_pass=True,
+    )
+    assert ok_suite is False
+    assert f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:ADV-01" in reasons_suite
+    assert evaluate_established_ev14_eligibility(forged_suite_receipt) is False
+
+    # 3. Construção com item.seed != receipt.seed deve falhar fechado via Ev14ContractError
+    mismatched_seed_probe = AdvProbeResult(
+        adv_id=AdvTestId.ADV_02,
+        source_suite=ADV_CATALOG[AdvTestId.ADV_02].source_suite,
+        seed=seed + 1,
+        verdict=AdvVerdict.PASS,
+        evidence_hash=dummy_hash,
+        failure_mode=None,
+    )
+    mismatched_seed_results = (full_pass[0], mismatched_seed_probe, *full_pass[2:])
+    with pytest.raises(Ev14ContractError) as seed_exc:
+        build_ev14_adversarial_receipt(
+            run_id="aaca-est-001-mismatched-seed",
+            seed=seed,
+            results=mismatched_seed_results,
+        )
+    assert seed_exc.value.reason_code == EV14_SEED_MISMATCH_PREFIX
+
+    # 4. Recibo forjado (object.__setattr__ + JCS/SHA-256 válidos) com item.seed != receipt.seed
+    forged_seed_receipt = _reseal_forged_receipt(baseline, mismatched_seed_results)
+    ok_seed, reasons_seed = verify_ev14_adversarial_receipt(
+        forged_seed_receipt,
+        require_all_pass=True,
+    )
+    assert ok_seed is False
+    assert f"{EV14_SEED_MISMATCH_PREFIX}:ADV-02" in reasons_seed
+    assert evaluate_established_ev14_eligibility(forged_seed_receipt) is False
+
+    # 5. Ambos os vetores combinados no mesmo recibo produzem ambos os códigos determinísticos
+    forged_both = _reseal_forged_receipt(
+        baseline,
+        (spoofed_suite_probe, mismatched_seed_probe, *full_pass[2:]),
+    )
+    ok_both, reasons_both = verify_ev14_adversarial_receipt(forged_both, require_all_pass=True)
+    assert ok_both is False
+    assert f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:ADV-01" in reasons_both
+    assert f"{EV14_SEED_MISMATCH_PREFIX}:ADV-02" in reasons_both
+
+    # 6. Autoverificador ADV-18 exercita ambos os vetores fail-closed
+    adv18_evidence = _probe_adv_18_ev14_receipt_integrity(seed=seed)
+    assert adv18_evidence["spoofed_source_suite_rejected"] is True
+    assert adv18_evidence["seed_mismatch_rejected"] is True

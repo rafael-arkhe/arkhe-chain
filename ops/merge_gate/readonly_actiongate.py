@@ -12,6 +12,7 @@ Garantias:
 """
 from __future__ import annotations
 
+import decimal
 import hashlib
 import json
 import math
@@ -43,14 +44,16 @@ VALID_AUTH_TYPES = ("MERGE_AUTHORIZED", "DELETE_AUTHORIZED", "ARCHIVE_AUTHORIZED
 # Blocker 4: strict positive closed allowlist for branch deletion
 ELIGIBLE_DELETE_CATEGORIES = frozenset({"MERGED_AND_RETAINED", "STALE_NO_UNIQUE_COMMITS"})
 CANONICALIZATION_PROFILE = "AACA-F0.1-B27-NFC-JCS-SHA256"
+JCS_MAX_SAFE_INT = 9_007_199_254_740_991
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
-        if key in result:
-            raise ValueError(f"chave JSON duplicada rejeitada (fail-closed): {key!r}")
-        result[key] = value
+        norm_key = unicodedata.normalize("NFC", key)
+        if norm_key in result:
+            raise ValueError(f"chave JSON duplicada ou colisao NFC rejeitada (fail-closed): {norm_key!r}")
+        result[norm_key] = value
     return result
 
 
@@ -58,12 +61,20 @@ def _reject_non_finite_constant(token: str) -> Any:
     raise ValueError(f"constante JSON nao finita rejeitada (fail-closed): {token!r}")
 
 
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"literal float JSON nao finito rejeitado (fail-closed): {token!r}")
+    return val
+
+
 def strict_json_loads(raw: str) -> Any:
-    """Carrega JSON em modo fail-closed rejeitando chaves duplicadas e NaN/Infinity."""
+    """Carrega JSON em modo fail-closed rejeitando chaves duplicadas, colisoes NFC, NaN/Infinity e overflow float."""
     return json.loads(
         raw,
         object_pairs_hook=_reject_duplicate_keys,
         parse_constant=_reject_non_finite_constant,
+        parse_float=_parse_finite_float,
     )
 
 
@@ -276,6 +287,32 @@ def _normalize_nfc(value: Any) -> Any:
     raise TypeError(f"tipo nao serializavel em F0.1 B27 / JCS: {type(value).__name__}")
 
 
+def _jcs_encode_float(value: float) -> str:
+    """Serializa float finito segundo ECMAScript Number::toString (RFC 8785 §3.2.2.3)."""
+    if not math.isfinite(value):
+        raise ValueError("valores float nao finitos nao sao permitidos em RFC 8785 JCS")
+    if value == 0.0:
+        return "0"
+    sign = "-" if value < 0.0 else ""
+    _, digit_tuple, exp = decimal.Decimal(repr(abs(value))).as_tuple()
+    if not isinstance(exp, int):
+        raise ValueError("valores float nao finitos nao sao permitidos em RFC 8785 JCS")
+    raw_digits = "".join(str(d) for d in digit_tuple)
+    digits = raw_digits.rstrip("0")
+    exp += len(raw_digits) - len(digits)
+    k = len(digits)
+    n = k + exp
+    if k <= n <= 21:
+        return sign + digits + ("0" * (n - k))
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + ("0" * (-n)) + digits
+    e = n - 1
+    mantissa = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
+    return f"{sign}{mantissa}e{'+' if e > 0 else '-'}{abs(e)}"
+
+
 def _jcs_encode(value: Any) -> str:
     """Serializa valor ja normalizado em NFC segundo RFC 8785 JCS (UTF-8 literal, chaves ordenadas em UTF-16)."""
     if value is None:
@@ -283,11 +320,11 @@ def _jcs_encode(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
+        if abs(value) > JCS_MAX_SAFE_INT:
+            raise ValueError(f"inteiro fora da faixa segura IEEE-754 (±{JCS_MAX_SAFE_INT}) em RFC 8785 JCS: {value!r}")
         return str(value)
     if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError("valores float nao finitos nao sao permitidos em RFC 8785 JCS")
-        return "0" if value == 0.0 else json.dumps(value, allow_nan=False)
+        return _jcs_encode_float(value)
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False, allow_nan=False)
     if isinstance(value, list):
