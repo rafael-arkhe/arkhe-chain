@@ -1,7 +1,15 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeftRight, Columns2, FileDiff, Rows3, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  Columns2,
+  FileDiff,
+  Rows3,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldQuestion,
+} from 'lucide-react';
 import type {
   Document,
   RevisionComparatorEntry,
@@ -11,10 +19,11 @@ import {
   canonicalDocumentBytes,
   collectUniqueRevisions,
   computeRevisionDiff,
+  formatUnifiedDiffText,
   resolveRevisionPair,
   swapRevisionSelection,
 } from '@/lib/revision-diff.mjs';
-import { Badge, Notice } from './ui';
+import { Badge, CopyButton, Notice } from './ui';
 
 type DiffLayout = 'unified' | 'split';
 
@@ -109,9 +118,16 @@ function VerificationPill({
         <Icon size={14} aria-hidden="true" />
         {statusText}
       </Badge>
-      <span className="mono comparator-digest-short" title={entry.digest}>
-        {entry.digest.slice(0, 12)}…
-      </span>
+      <CopyButton
+        value={entry.digest}
+        label={`${entry.digest.slice(0, 12)}…`}
+        copiedLabel="Digest copiado"
+        className="comparator-digest-copy mono"
+        title={`Copiar digest BLAKE3 completo da revisão v${entry.revision}: ${entry.digest}`}
+        ariaLabel={`Copiar digest BLAKE3 da revisão v${entry.revision} (${label})`}
+        copiedAnnouncement={`Digest BLAKE3 da revisão v${entry.revision} copiado para a área de transferência.`}
+        failedAnnouncement={`Não foi possível copiar o digest BLAKE3 da revisão v${entry.revision}.`}
+      />
     </div>
   );
 }
@@ -191,6 +207,16 @@ export function RevisionComparator({ document }: { document: Document }) {
     });
   }, [baseEntry, targetEntry, changedOnly]);
 
+  const unifiedDiffText = useMemo(
+    () =>
+      formatUnifiedDiffText(diff, {
+        baseRev: baseEntry?.revision,
+        targetRev: targetEntry?.revision,
+        documentTitle: document.title,
+      }),
+    [diff, baseEntry?.revision, targetEntry?.revision, document.title],
+  );
+
   if (entries.length < 2 || !baseEntry || !targetEntry) return null;
 
   function handleSwapRevisions() {
@@ -253,10 +279,10 @@ export function RevisionComparator({ document }: { document: Document }) {
 
           <button
             type="button"
-            className="comparator-swap-btn"
+            className="button secondary comparator-swap-btn"
             onClick={handleSwapRevisions}
             disabled={effectiveBaseRev === effectiveTargetRev}
-            title="Inverter revisão base e revisão alvo"
+            title={`Inverter revisões (v${effectiveTargetRev} como base e v${effectiveBaseRev} como alvo)`}
           >
             <ArrowLeftRight size={15} aria-hidden="true" />
             Inverter revisões
@@ -321,6 +347,22 @@ export function RevisionComparator({ document }: { document: Document }) {
             />
             Somente alterações
           </label>
+
+          <CopyButton
+            value={unifiedDiffText}
+            label="Copiar diff"
+            copiedLabel="Diff copiado"
+            className="button secondary comparator-copy-diff-btn"
+            disabled={!unifiedDiffText}
+            title={
+              unifiedDiffText
+                ? `Copiar diff unificado entre v${baseEntry.revision} e v${targetEntry.revision}`
+                : 'Nenhuma alteração de corpo disponível para copiar'
+            }
+            ariaLabel={`Copiar diff unificado entre v${baseEntry.revision} e v${targetEntry.revision}`}
+            copiedAnnouncement={`Diff unificado entre v${baseEntry.revision} e v${targetEntry.revision} copiado para a área de transferência.`}
+            failedAnnouncement="Não foi possível copiar o diff unificado."
+          />
         </div>
       </div>
 
