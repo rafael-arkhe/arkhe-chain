@@ -1733,6 +1733,7 @@ dependencies = [
  "arkhe-cognition-sdk",
  "arkhe-metacognition",
  "arkhe-perception-posix",
+ "libc",
  "llguidance",
  "serde",
  "serde_json",

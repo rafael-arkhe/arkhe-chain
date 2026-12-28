@@ -951,8 +951,8 @@ fn compute_file_sha256_hex_rejeita_symlink_e_diretorio_fail_closed() {
     let dir_err = compute_file_sha256_hex(&sub_dir)
         .expect_err("diretório deve ser rejeitado fail-closed em compute_file_sha256_hex");
     assert!(
-        matches!(dir_err, VisionBackendError::HardwareUnavailable(_)),
-        "esperado HardwareUnavailable para diretório, obtido: {dir_err:?}"
+        matches!(dir_err, VisionBackendError::HardwareUnavailable(ref msg) if msg.contains("FAIL_CLOSED")),
+        "esperado HardwareUnavailable com FAIL_CLOSED para diretório, obtido: {dir_err:?}"
     );
 
     // 3. Symlink apontando para arquivo regular válido deve ser rejeitado fail-closed (`O_NOFOLLOW`).
@@ -963,8 +963,8 @@ fn compute_file_sha256_hex_rejeita_symlink_e_diretorio_fail_closed() {
         let sym_err = compute_file_sha256_hex(&symlink_path)
             .expect_err("symlink deve ser rejeitado fail-closed por O_NOFOLLOW");
         assert!(
-            matches!(sym_err, VisionBackendError::HardwareUnavailable(_)),
-            "esperado HardwareUnavailable para symlink, obtido: {sym_err:?}"
+            matches!(sym_err, VisionBackendError::HardwareUnavailable(ref msg) if msg.contains("FAIL_CLOSED")),
+            "esperado HardwareUnavailable com FAIL_CLOSED para symlink, obtido: {sym_err:?}"
         );
     }
 
@@ -979,10 +979,51 @@ fn compute_file_sha256_hex_rejeita_symlink_e_diretorio_fail_closed() {
     let oversized_err = compute_file_sha256_hex(&oversized_path)
         .expect_err("arquivo acima de MAX_TENSORRT_ENGINE_BYTES deve falhar fechado");
     assert!(
-        matches!(oversized_err, VisionBackendError::HardwareUnavailable(_)),
-        "esperado HardwareUnavailable para arquivo acima do teto, obtido: {oversized_err:?}"
+        matches!(oversized_err, VisionBackendError::HardwareUnavailable(ref msg) if msg.contains("FAIL_CLOSED")),
+        "esperado HardwareUnavailable com FAIL_CLOSED para arquivo acima do teto, obtido: {oversized_err:?}"
     );
 
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
+
+#[cfg(feature = "real-vision")]
+#[test]
+fn onnx_backend_rejeita_symlink_fail_closed() {
+    use arkhe_perception::OnnxYolov8StereoBackend;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NOFOLLOW_ONNX_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique_id = NOFOLLOW_ONNX_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let test_dir = std::env::temp_dir().join(format!(
+        "arkhe-perception-onnx-nofollow-{}-{unique_id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&test_dir).expect("criar diretório temporário");
+
+    let target_onnx = test_dir.join("target_model.onnx");
+    std::fs::write(&target_onnx, b"not-a-valid-onnx-payload").expect("gravar alvo ONNX");
+
+    // Diretório deve ser rejeitado fail-closed antes do parser ONNX.
+    let dir_err = OnnxYolov8StereoBackend::from_onnx_path(&test_dir)
+        .expect_err("diretório deve ser rejeitado fail-closed em from_onnx_path");
+    assert!(
+        dir_err.contains("FAIL_CLOSED"),
+        "esperado erro FAIL_CLOSED para diretório ONNX, obtido: {dir_err}"
+    );
+
+    // Symlink deve ser rejeitado fail-closed via O_NOFOLLOW antes da leitura.
+    #[cfg(unix)]
+    {
+        let symlink_onnx = test_dir.join("linked_model.onnx");
+        std::os::unix::fs::symlink(&target_onnx, &symlink_onnx)
+            .expect("criar symlink ONNX de teste");
+        let sym_err = OnnxYolov8StereoBackend::from_onnx_path(&symlink_onnx)
+            .expect_err("symlink deve ser rejeitado fail-closed em from_onnx_path");
+        assert!(
+            sym_err.contains("FAIL_CLOSED"),
+            "esperado erro FAIL_CLOSED para symlink ONNX, obtido: {sym_err}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&test_dir);
 }
 
