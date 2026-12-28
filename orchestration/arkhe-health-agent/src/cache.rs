@@ -7,6 +7,9 @@ use std::{
 };
 use tokio::{sync::watch, task::JoinSet};
 
+/// Mensagem padrao emitida em modo *fail-closed* quando uma tarefa de sonda e abortada por panic ou cancelamento.
+pub const PROBE_ABORTED_DETAIL: &str = "sonda abortada por panic/cancelamento";
+
 /// Fotografia em cache do ultimo ciclo de sondagem.
 #[derive(Debug, Clone)]
 pub struct ProbeSnapshot {

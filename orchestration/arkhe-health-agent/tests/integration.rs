@@ -1,5 +1,5 @@
 use arkhe_health_agent::{
-    cache::spawn_probe_runner,
+    cache::{spawn_probe_runner, PROBE_ABORTED_DETAIL},
     config::{AgentConfig, ProbeScope, ProbeSpec, ProbeTarget},
     probers::{
         build_probers, ProbeOutcome, Prober, MAX_HTTP_PROBE_BODY_BYTES,
@@ -733,4 +733,89 @@ async fn unix_probe_rejects_oversized_response_fail_closed() {
     let _ = runner_handle.await;
     server_handle.abort();
     ipc_handle.abort();
+}
+
+struct PanickingProber;
+
+#[async_trait]
+impl Prober for PanickingProber {
+    fn name(&self) -> &str {
+        "panicking-probe"
+    }
+
+    fn kind(&self) -> &'static str {
+        "custom"
+    }
+
+    fn scope(&self) -> ProbeScope {
+        ProbeScope::Both
+    }
+
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(1)
+    }
+
+    async fn check(&self) -> ProbeOutcome {
+        panic!("falha simulada na sonda")
+    }
+}
+
+#[tokio::test]
+async fn panicking_probe_transitions_readyz_and_healthz_to_503_fail_closed() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let probers: Vec<Arc<dyn Prober>> = vec![
+        Arc::new(PanickingProber),
+        Arc::new(CountingProber {
+            calls: Arc::clone(&calls),
+        }),
+    ];
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (snapshot_rx, runner_handle) =
+        spawn_probe_runner(probers, Duration::from_secs(10), shutdown_rx).await;
+
+    let app = router(AppState {
+        service: "panic-fail-closed-service".into(),
+        snapshot_rx,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // /readyz deve falhar fechado (HTTP 503) preservando a ordem deterministica dos slots.
+    let ready = client
+        .get(format!("http://{addr}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), 503);
+    let ready_body: HealthResponse = serde_json::from_str(&ready.text().await.unwrap()).unwrap();
+    assert_eq!(ready_body.status, "not_ready");
+    assert_eq!(ready_body.checks.len(), 2);
+    assert_eq!(ready_body.checks[0].name, "panicking-probe");
+    assert!(!ready_body.checks[0].ok);
+    assert_eq!(ready_body.checks[0].detail, PROBE_ABORTED_DETAIL);
+    assert_eq!(ready_body.checks[1].name, "counting-probe");
+    assert!(ready_body.checks[1].ok);
+
+    // /healthz tambem deve falhar fechado (HTTP 503) com a sonda abortada em checks[0].
+    let live = client
+        .get(format!("http://{addr}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live.status(), 503);
+    let live_body: HealthResponse = serde_json::from_str(&live.text().await.unwrap()).unwrap();
+    assert_eq!(live_body.status, "unhealthy");
+    assert_eq!(live_body.checks.len(), 1);
+    assert_eq!(live_body.checks[0].name, "panicking-probe");
+    assert!(!live_body.checks[0].ok);
+    assert_eq!(live_body.checks[0].detail, PROBE_ABORTED_DETAIL);
+
+    let _ = shutdown_tx.send(true);
+    let _ = runner_handle.await;
+    server_handle.abort();
 }
