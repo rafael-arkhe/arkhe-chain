@@ -5961,12 +5961,35 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
     'Erros & Critérios (RPC-001..016)',
     'Simular Validação RPC',
     'usf/snapshot',
+    'useRouter',
+    'buildUsfViewHref',
     'resolveUsfViewId',
+    'resolveNextUsfTabIndex',
+    'tabIndex={activeView === view.id ? 0 : -1}',
+    'onKeyDown',
+    'USF_VIEW_BY_ID',
+    'USF_LAB_BY_ID',
+    'USF_XCF_BY_ID',
     'buildUsfAuditArtifactBundle',
     'ORIGINAL_RC4_SOURCE_127ED848',
   ]) {
     assert.ok(usfPageSrc.includes(requiredToken), `app/usf/page.tsx deve conter "${requiredToken}"`);
   }
+  assert.equal(
+    usfPageSrc.includes('USF_VIEWS.find('),
+    false,
+    'app/usf/page.tsx não deve usar lookup linear USF_VIEWS.find(); usar USF_VIEW_BY_ID',
+  );
+  assert.equal(
+    usfPageSrc.includes('USF_LABS.find('),
+    false,
+    'app/usf/page.tsx não deve usar lookup linear USF_LABS.find(); usar USF_LAB_BY_ID',
+  );
+  assert.equal(
+    usfPageSrc.includes('USF_XCF_FINDINGS.find('),
+    false,
+    'app/usf/page.tsx não deve usar lookup linear USF_XCF_FINDINGS.find(); usar USF_XCF_BY_ID',
+  );
 });
 
 test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, observabilidade e páginas conectadas', () => {

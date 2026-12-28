@@ -1,7 +1,7 @@
 'use client';
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import {
   Download,
@@ -20,12 +20,14 @@ import {
   advanceRpcIdempotencyStep,
   buildConformanceReport,
   buildUsfAuditArtifactBundle,
+  buildUsfViewHref,
   buildXcfReviewSummaryJson,
   detectDependencyCycles,
   evaluateTemporaryCleanup,
   filterUsfLabs,
   filterXcfFindings,
   reconcileQuarantineRecord,
+  resolveNextUsfTabIndex,
   resolveUsfViewId,
   simulateAtomicPublish,
   simulateExecutionEscape,
@@ -47,6 +49,7 @@ import {
   USF_INITIAL_QUARANTINE,
   USF_INITIAL_SYSCALL_TRACE,
   USF_INITIAL_WORM_RECORDS,
+  USF_LAB_BY_ID,
   USF_LABS,
   USF_LOGICAL_HIERARCHY,
   USF_NEG_VECTORS,
@@ -65,7 +68,9 @@ import {
   USF_RPC_TRANSFER_CONTRACT,
   USF_TRUST_CRITERIA,
   USF_TRUST_DOMAINS,
+  USF_VIEW_BY_ID,
   USF_VIEWS,
+  USF_XCF_BY_ID,
   USF_XCF_FINDINGS,
   validateInterfaceContractI5,
   type UsfArtifactRecord,
@@ -163,6 +168,7 @@ const LAB_FAMILIES: ReadonlyArray<{ code: UsfFamilyCode; title: string }> = [
 ];
 
 function UsfUnifiedStudioContent() {
+  const router = useRouter();
   const searchParams = useSearchParams();
   const requestedView = resolveUsfViewId(searchParams.get('view'));
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
@@ -175,10 +181,18 @@ function UsfUnifiedStudioContent() {
 
   const [activeView, setActiveView] = useState<UsfViewId>(requestedView);
   const [liveMessage, setLiveMessage] = useState('');
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     setActiveView(requestedView);
   }, [requestedView]);
+
+  function selectView(viewId: UsfViewId) {
+    setActiveView(viewId);
+    router.replace(buildUsfViewHref(viewId), { scroll: false });
+    const title = USF_VIEW_BY_ID.get(viewId)?.title ?? viewId;
+    setLiveMessage(`Visão alterada para ${title}.`);
+  }
 
   // Visão 1: Workspace (25 Labs)
   const [labFamily, setLabFamily] = useState<UsfFamilyCode | 'ALL'>('ALL');
@@ -317,15 +331,9 @@ function UsfUnifiedStudioContent() {
     () => filterUsfLabs(USF_LABS, labFamily, labSearch),
     [labFamily, labSearch],
   );
-  const selectedLab = useMemo(
-    () => USF_LABS.find(l => l.id === selectedLabId) ?? USF_LABS[0],
-    [selectedLabId],
-  );
+  const selectedLab = USF_LAB_BY_ID.get(selectedLabId) ?? USF_LABS[0];
   const cycleStatus = useMemo(() => detectDependencyCycles(USF_LABS), []);
-  const graphSelectedLab = useMemo(
-    () => USF_LABS.find(l => l.id === graphSelectedId) ?? USF_LABS[5],
-    [graphSelectedId],
-  );
+  const graphSelectedLab = USF_LAB_BY_ID.get(graphSelectedId) ?? USF_LABS[5];
   const filteredFhs = useMemo(
     () => USF_FHS_MATRIX.filter(item => fhsFilter === 'ALL' || item.category === fhsFilter),
     [fhsFilter],
@@ -366,18 +374,12 @@ function UsfUnifiedStudioContent() {
     () => filterXcfFindings(USF_XCF_FINDINGS, xcfSeverity, xcfSearch),
     [xcfSeverity, xcfSearch],
   );
-  const activeXcf = useMemo(
-    () => USF_XCF_FINDINGS.find(f => f.id === xcfSelectedId) ?? null,
-    [xcfSelectedId],
-  );
+  const activeXcf = (xcfSelectedId ? USF_XCF_BY_ID.get(xcfSelectedId) : undefined) ?? null;
   const xcfSummaryJson = useMemo(
     () => buildXcfReviewSummaryJson(USF_XCF_FINDINGS, xcfReviewedIds),
     [xcfReviewedIds],
   );
-  const currentViewMeta = useMemo(
-    () => USF_VIEWS.find(v => v.id === activeView) ?? USF_VIEWS[0],
-    [activeView],
-  );
+  const currentViewMeta = USF_VIEW_BY_ID.get(activeView) ?? USF_VIEWS[0];
   const auditBundleJson = useMemo(
     () =>
       JSON.stringify(
@@ -516,18 +518,26 @@ function UsfUnifiedStudioContent() {
             role="tablist"
             aria-label="Navegação entre as 9 visões do USF P7 Unified Studio"
           >
-            {USF_VIEWS.map(view => (
+            {USF_VIEWS.map((view, idx) => (
               <button
                 key={view.id}
+                ref={el => {
+                  tabRefs.current[idx] = el;
+                }}
                 type="button"
                 role="tab"
                 id={`usf-tab-${view.id}`}
+                tabIndex={activeView === view.id ? 0 : -1}
                 aria-selected={activeView === view.id}
                 aria-controls={`usf-panel-${view.id}`}
                 className="usf-tab"
-                onClick={() => {
-                  setActiveView(view.id);
-                  setLiveMessage(`Visão alterada para ${view.title}.`);
+                onClick={() => selectView(view.id)}
+                onKeyDown={event => {
+                  const nextIdx = resolveNextUsfTabIndex(idx, event.key, USF_VIEWS.length);
+                  if (nextIdx === null) return;
+                  event.preventDefault();
+                  selectView(USF_VIEWS[nextIdx].id);
+                  tabRefs.current[nextIdx]?.focus();
                 }}
               >
                 {view.shortLabel}
