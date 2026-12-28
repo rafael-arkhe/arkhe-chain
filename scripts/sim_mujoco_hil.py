@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 from collections import deque
 from dataclasses import asdict, dataclass, field
@@ -37,6 +36,9 @@ try:
         REPO_ROOT,
         SafetyDaemonBridge,
         SafetyLimitsConfig,
+        _require_finite_float,
+        _require_finite_positive,
+        _require_non_negative_int,
         parse_strict_json_object,
         resolve_safety_daemon_binary,
     )
@@ -57,6 +59,9 @@ except ModuleNotFoundError:
         REPO_ROOT,
         SafetyDaemonBridge,
         SafetyLimitsConfig,
+        _require_finite_float,
+        _require_finite_positive,
+        _require_non_negative_int,
         parse_strict_json_object,
         resolve_safety_daemon_binary,
     )
@@ -138,23 +143,6 @@ CANONICAL_JOINT_IDS: tuple[str, ...] = (
 DOF_COUNT = len(CANONICAL_JOINT_IDS)
 
 
-def _validate_positive_finite_float(name: str, value: float) -> None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError(f"{name} deve ser um número finito > 0.0, recebido {value!r}")
-    if value <= 0.0:
-        raise ValueError(f"{name} deve ser > 0.0, recebido {value!r}")
-
-
-def _validate_finite_float(name: str, value: float) -> None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError(f"{name} deve ser um número finito, recebido {value!r}")
-
-
-def _validate_non_negative_int(name: str, value: int) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(f"{name} deve ser um inteiro >= 0, recebido {value!r}")
-
-
 @dataclass(frozen=True)
 class PerturbationConfig:
     """Perturbações Sim-to-Real de massa, atrito, latência e falhas injetadas."""
@@ -168,16 +156,26 @@ class PerturbationConfig:
     over_torque_start_tick: int = 0
 
     def __post_init__(self) -> None:
-        _validate_positive_finite_float("mass_scale", self.mass_scale)
-        _validate_positive_finite_float("friction_scale", self.friction_scale)
-        _validate_non_negative_int("latency_ms", self.latency_ms)
+        mass_scale = _require_finite_positive("mass_scale", self.mass_scale)
+        friction_scale = _require_finite_positive("friction_scale", self.friction_scale)
+        latency_ms = _require_non_negative_int("latency_ms", self.latency_ms)
         if self.heartbeat_dropout_at_tick is not None:
-            _validate_non_negative_int("heartbeat_dropout_at_tick", self.heartbeat_dropout_at_tick)
+            _require_non_negative_int("heartbeat_dropout_at_tick", self.heartbeat_dropout_at_tick)
         if self.hardware_estop_at_tick is not None:
-            _validate_non_negative_int("hardware_estop_at_tick", self.hardware_estop_at_tick)
-        if self.over_torque_command_nm is not None:
-            _validate_finite_float("over_torque_command_nm", self.over_torque_command_nm)
-        _validate_non_negative_int("over_torque_start_tick", self.over_torque_start_tick)
+            _require_non_negative_int("hardware_estop_at_tick", self.hardware_estop_at_tick)
+        over_torque = (
+            _require_finite_float("over_torque_command_nm", self.over_torque_command_nm)
+            if self.over_torque_command_nm is not None
+            else None
+        )
+        over_torque_start_tick = _require_non_negative_int(
+            "over_torque_start_tick", self.over_torque_start_tick
+        )
+        object.__setattr__(self, "mass_scale", mass_scale)
+        object.__setattr__(self, "friction_scale", friction_scale)
+        object.__setattr__(self, "latency_ms", latency_ms)
+        object.__setattr__(self, "over_torque_command_nm", over_torque)
+        object.__setattr__(self, "over_torque_start_tick", over_torque_start_tick)
 
 
 @dataclass

@@ -62,6 +62,21 @@ class SafetyLimitsConfig:
     min_position_rad: float = -2.5
     max_position_rad: float = 2.5
 
+    def __post_init__(self) -> None:
+        max_torque = _require_finite_positive("max_torque_nm", self.max_torque_nm)
+        max_velocity = _require_finite_positive("max_velocity_radps", self.max_velocity_radps)
+        min_pos = _require_finite_float("min_position_rad", self.min_position_rad)
+        max_pos = _require_finite_float("max_position_rad", self.max_position_rad)
+        if min_pos >= max_pos:
+            raise ValueError(
+                f"min_position_rad ({min_pos!r}) deve ser estritamente menor que "
+                f"max_position_rad ({max_pos!r})"
+            )
+        object.__setattr__(self, "max_torque_nm", max_torque)
+        object.__setattr__(self, "max_velocity_radps", max_velocity)
+        object.__setattr__(self, "min_position_rad", min_pos)
+        object.__setattr__(self, "max_position_rad", max_pos)
+
 
 def _reject_non_finite_constant(constant: str) -> Any:
     raise ValueError(f"Constante numérica não finita proibida em JSON (AACA/F0.1): {constant!r}.")
@@ -209,12 +224,26 @@ def resolve_safety_daemon_binary(
     return built
 
 
-def _validate_positive_float(name: str, value: float) -> float:
+def _require_finite_float(name: str, value: float) -> float:
+    """Garante em O(1) que `value` é um número finito (`int`/`float`) e não `bool`."""
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError(f"{name} deve ser um número finito positivo, recebido {value!r}")
-    if value <= 0.0:
-        raise ValueError(f"{name} deve ser > 0.0, recebido {value!r}")
+        raise ValueError(f"{name} deve ser um número finito, recebido {value!r}")
     return float(value)
+
+
+def _require_finite_positive(name: str, value: float) -> float:
+    """Garante em O(1) que `value` é um número finito estritamente positivo (`> 0.0`)."""
+    num = _require_finite_float(name, value)
+    if num <= 0.0:
+        raise ValueError(f"{name} deve ser > 0.0, recebido {value!r}")
+    return num
+
+
+def _require_non_negative_int(name: str, value: int) -> int:
+    """Garante em O(1) que `value` é um inteiro não negativo (`>= 0`) e não `bool`."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} deve ser um inteiro >= 0, recebido {value!r}")
+    return value
 
 
 def _validate_positive_int(name: str, value: int) -> int:
@@ -241,10 +270,10 @@ class SafetyDaemonBridge:
         self._limits = limits or SafetyLimitsConfig()
         effective_timeout = step_timeout_s if step_timeout_s is not None else step_timeout_secs
         timeout_name = "step_timeout_s" if step_timeout_s is not None else "step_timeout_secs"
-        self._step_timeout_secs = _validate_positive_float(timeout_name, effective_timeout)
+        self._step_timeout_secs = _require_finite_positive(timeout_name, effective_timeout)
         self._max_response_bytes = _validate_positive_int("max_response_bytes", max_response_bytes)
         self._max_stderr_bytes = _validate_positive_int("max_stderr_bytes", max_stderr_bytes)
-        self._stderr_read_timeout_secs = _validate_positive_float(
+        self._stderr_read_timeout_secs = _require_finite_positive(
             "stderr_read_timeout_secs", stderr_read_timeout_secs
         )
         self._proc: subprocess.Popen[bytes] | None = None

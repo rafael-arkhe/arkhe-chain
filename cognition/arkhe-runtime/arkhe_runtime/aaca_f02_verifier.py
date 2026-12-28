@@ -1500,7 +1500,10 @@ class PythonReferenceF02Verifier:
         if len(jcs_bytes) > MAX_PAYLOAD_BYTES:
             return CanonicalizationResult(False, None, None, "ERR_B22_P10_MAX_BYTES")
         # P13 idempotence check
-        reparsed = _RefStrictJsonParser(jcs).parse()
+        try:
+            reparsed = _RefStrictJsonParser(jcs).parse()
+        except ValueError:
+            return CanonicalizationResult(False, None, None, "ERR_B22_P13_NON_IDEMPOTENT")
         if _ref_encode_jcs(reparsed) != jcs:
             return CanonicalizationResult(False, None, None, "ERR_B22_P13_NON_IDEMPOTENT")
         return CanonicalizationResult(True, jcs, hashlib.sha256(jcs_bytes).hexdigest(), None)
@@ -2570,6 +2573,16 @@ class IsolatedCleanRoomF02Verifier:
         jcs_bytes = jcs_str.encode("utf-8")
         if len(jcs_bytes) > MAX_PAYLOAD_BYTES:
             return CanonicalizationResult(False, None, None, "ERR_B22_P10_MAX_BYTES")
+        # P13 idempotence check: JCS(NFC(JCS(NFC(x)))) == JCS(NFC(x))
+        try:
+            reparsed, re_end_idx = decoder.raw_decode(jcs_str)
+            if jcs_str[re_end_idx:].strip(" \t\r\n"):
+                return CanonicalizationResult(False, None, None, "ERR_B22_P13_NON_IDEMPOTENT")
+            renormalized = _nfc_tree(reparsed)
+        except ValueError:
+            return CanonicalizationResult(False, None, None, "ERR_B22_P13_NON_IDEMPOTENT")
+        if self._cleanroom_jcs_dump(renormalized) != jcs_str:
+            return CanonicalizationResult(False, None, None, "ERR_B22_P13_NON_IDEMPOTENT")
         return CanonicalizationResult(True, jcs_str, hashlib.sha256(jcs_bytes).hexdigest(), None)
 
     @staticmethod

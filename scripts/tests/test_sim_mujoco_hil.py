@@ -295,39 +295,80 @@ sys.exit(1)
         with self.assertRaises(ValueError):
             bridge_mod.SafetyDaemonBridge(dummy, max_stderr_bytes=True)  # type: ignore[arg-type]
 
-    def test_perturbation_config_rejects_non_finite_and_invalid_ticks(self) -> None:
+    def test_safety_limits_and_perturbation_config_reject_non_finite_and_invalid_bounds(
+        self,
+    ) -> None:
+        """Teste consumidor obrigatório: rejeição fail-closed em SafetyLimitsConfig e PerturbationConfig."""
+        # Construções válidas (incluindo limites negativos válidos, torque zero e torque negativo finito).
+        valid_limits = bridge_mod.SafetyLimitsConfig(
+            max_torque_nm=60.0,
+            max_velocity_radps=6.0,
+            min_position_rad=-2.5,
+            max_position_rad=-0.5,
+        )
+        self.assertEqual(valid_limits.max_torque_nm, 60.0)
+        self.assertEqual(valid_limits.min_position_rad, -2.5)
+
         valid_default = sim_hil.PerturbationConfig()
         self.assertEqual(valid_default.mass_scale, 1.0)
         self.assertEqual(valid_default.friction_scale, 1.0)
         self.assertEqual(valid_default.latency_ms, 0)
 
-        valid_custom = sim_hil.PerturbationConfig(
+        valid_pert = sim_hil.PerturbationConfig(
             mass_scale=1.25,
             friction_scale=0.5,
-            latency_ms=4,
+            latency_ms=0,
             heartbeat_dropout_at_tick=0,
             hardware_estop_at_tick=10,
             over_torque_command_nm=-120.0,
             over_torque_start_tick=0,
         )
-        self.assertEqual(valid_custom.over_torque_command_nm, -120.0)
+        self.assertEqual(valid_pert.over_torque_command_nm, -120.0)
         self.assertEqual(
             sim_hil.PerturbationConfig(over_torque_command_nm=0.0).over_torque_command_nm, 0.0
         )
 
-        invalid_kwargs_cases: tuple[dict[str, Any], ...] = (
+        invalid_safety_cases: tuple[dict[str, Any], ...] = (
+            {"max_torque_nm": float("nan")},
+            {"max_torque_nm": float("inf")},
+            {"max_torque_nm": float("-inf")},
+            {"max_torque_nm": 0.0},
+            {"max_torque_nm": -10.0},
+            {"max_torque_nm": True},
+            {"max_torque_nm": False},
+            {"max_velocity_radps": float("nan")},
+            {"max_velocity_radps": float("inf")},
+            {"max_velocity_radps": float("-inf")},
+            {"max_velocity_radps": 0.0},
+            {"max_velocity_radps": -1.0},
+            {"max_velocity_radps": True},
+            {"min_position_rad": float("nan")},
+            {"min_position_rad": float("-inf")},
+            {"min_position_rad": True},
+            {"max_position_rad": float("nan")},
+            {"max_position_rad": float("inf")},
+            {"max_position_rad": False},
+            {"min_position_rad": 1.0, "max_position_rad": 1.0},
+            {"min_position_rad": 2.0, "max_position_rad": -2.0},
+        )
+        for kwargs in invalid_safety_cases:
+            with self.subTest(safety_limits=kwargs):
+                with self.assertRaises(ValueError):
+                    bridge_mod.SafetyLimitsConfig(**kwargs)
+
+        invalid_perturbation_cases: tuple[dict[str, Any], ...] = (
             {"mass_scale": float("nan")},
             {"mass_scale": float("inf")},
             {"mass_scale": float("-inf")},
             {"mass_scale": 0.0},
-            {"mass_scale": -1.0},
+            {"mass_scale": -0.5},
             {"mass_scale": True},
             {"mass_scale": False},
             {"friction_scale": float("nan")},
             {"friction_scale": float("inf")},
             {"friction_scale": float("-inf")},
             {"friction_scale": 0.0},
-            {"friction_scale": -0.5},
+            {"friction_scale": -0.1},
             {"friction_scale": True},
             {"friction_scale": False},
             {"over_torque_command_nm": float("nan")},
@@ -346,14 +387,14 @@ sys.exit(1)
             {"hardware_estop_at_tick": -1},
             {"hardware_estop_at_tick": True},
             {"hardware_estop_at_tick": False},
-            {"hardware_estop_at_tick": 3.5},
+            {"hardware_estop_at_tick": 3.0},
             {"over_torque_start_tick": -1},
             {"over_torque_start_tick": True},
             {"over_torque_start_tick": False},
             {"over_torque_start_tick": 0.5},
         )
-        for kwargs in invalid_kwargs_cases:
-            with self.subTest(kwargs=kwargs):
+        for kwargs in invalid_perturbation_cases:
+            with self.subTest(perturbation=kwargs):
                 with self.assertRaises(ValueError):
                     sim_hil.PerturbationConfig(**kwargs)
 

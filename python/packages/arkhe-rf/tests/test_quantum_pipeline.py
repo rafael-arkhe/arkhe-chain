@@ -101,3 +101,44 @@ def test_compare_accepts_rf_elf_shape():
     y = (X[:, 0] + X[:, 87] > 0).astype(int)
     rep = compare_quantum_classical(X, y, n_qubits=4, seed=9)
     assert rep["n_qubits"] == 4
+
+
+def test_qkm_predict_invariant_batch_vs_singleton():
+    """Predição em lote e singleton devem ser idênticas com embed_scale_ congelado no fit()."""
+    X_tr, y_tr = _labeled_binary(n=24, dim=6, seed=0)
+    X_te, _ = _labeled_binary(n=8, dim=6, seed=99)
+
+    q = QuantumSVMPipeline(n_qubits=4, reps=1, seed=0)
+    q.fit(X_tr, y_tr)
+
+    assert q.embed_scale_ is not None
+    assert q.embed_scale_ > 0.0
+    assert q.train_emb_ is not None
+
+    pred_batch = q.predict(X_tr)
+    pred_single = np.array([q.predict(X_tr[i : i + 1])[0] for i in range(len(X_tr))])
+    assert np.array_equal(pred_batch, pred_single)
+
+    self_kernel = q.kernel_obj.kernel_row(q._embed(X_tr[:1])[0], q.train_emb_[:1])[0]
+    assert np.isclose(self_kernel, 1.0, atol=1e-9)
+
+    pred_te_batch = q.predict(X_te)
+    pred_te_single = np.array([q.predict(X_te[i : i + 1])[0] for i in range(len(X_te))])
+    assert np.array_equal(pred_te_batch, pred_te_single)
+
+
+def test_quantum_classes_do_not_mutate_global_numpy_rng():
+    """Instanciar classes quânticas não pode mutar o estado global legado do NumPy RNG."""
+    np.random.seed(12345)
+    state_before = np.random.get_state()
+
+    QuantumKernel(n_qubits=4, reps=1, seed=0)
+    QuantumSVMPipeline(n_qubits=4, reps=1, seed=0)
+    v1 = VQClassifier(n_qubits=3, reps=1, seed=42)
+    v2 = VQClassifier(n_qubits=3, reps=1, seed=42)
+
+    state_after = np.random.get_state()
+    assert state_before[0] == state_after[0]
+    assert np.array_equal(state_before[1], state_after[1])
+    assert state_before[2:] == state_after[2:]
+    assert np.array_equal(v1.theta_, v2.theta_)
