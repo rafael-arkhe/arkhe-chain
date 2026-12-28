@@ -291,6 +291,16 @@ pub enum VerifierError {
     Ledger(#[from] LedgerError),
 }
 
+/// Resultado completo emitido pelo verificador isolado, contendo o pacote constitucional
+/// assinado, o resumo canônico opcional da [`ModelAttestation`] validada e o eventual alerta
+/// [`WindowClosingAlert`] (`COMP-G4`).
+#[derive(Debug, Clone)]
+pub struct AttestationEmission {
+    pub attestation: SignedConstitutionalAttestation,
+    pub model_attestation_digest: Option<Digest32>,
+    pub window_closing_alert: Option<WindowClosingAlert>,
+}
+
 /// Serviço verificador constitucional e AGI isolado fora do processo.
 ///
 /// Detém exclusivamente a chave privada Ed25519, o razão durável `CommittedFormalState`
@@ -396,7 +406,8 @@ impl IsolatedAttestationService {
         &self,
         req: &AttestationRequest,
     ) -> Result<SignedConstitutionalAttestation, VerifierError> {
-        self.attest_with_compute_alert(req).map(|(att, _)| att)
+        self.attest_with_metadata(req)
+            .map(|emission| emission.attestation)
     }
 
     /// Executa a verificação independente completa e retorna tanto o pacote assinado
@@ -406,6 +417,17 @@ impl IsolatedAttestationService {
         &self,
         req: &AttestationRequest,
     ) -> Result<(SignedConstitutionalAttestation, Option<WindowClosingAlert>), VerifierError> {
+        self.attest_with_metadata(req)
+            .map(|emission| (emission.attestation, emission.window_closing_alert))
+    }
+
+    /// Executa a verificação independente completa e retorna o [`AttestationEmission`]
+    /// contendo o pacote assinado, o `model_attestation_digest` opcional persistido no
+    /// ledger atômico e o eventual alerta `WINDOW_CLOSING` (`COMP-G4`).
+    pub fn attest_with_metadata(
+        &self,
+        req: &AttestationRequest,
+    ) -> Result<AttestationEmission, VerifierError> {
         let now_epoch = req.now_epoch.unwrap_or_else(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -517,15 +539,17 @@ impl IsolatedAttestationService {
             violations: telemetry.next_violations,
             committed_at: now_epoch,
         };
-        self.ledger.commit_attestation_atomically(
-            &req.scope,
-            operation_id,
-            req.intent.request_identity.0,
-            intent_digest,
-            now_epoch,
-            expires_at,
-            next_persisted,
-        )?;
+        self.ledger
+            .commit_attestation_with_model_digest_atomically(
+                &req.scope,
+                operation_id,
+                req.intent.request_identity.0,
+                intent_digest,
+                now_epoch,
+                expires_at,
+                next_persisted,
+                model_attestation_digest,
+            )?;
 
         // 8. Assinar o pacote curto de atestação com a chave privada Ed25519 isolada.
         let payload = ConstitutionalAttestationPayload {
@@ -545,7 +569,11 @@ impl IsolatedAttestationService {
         };
         let signed = SignedConstitutionalAttestation::sign(payload, &self.signing_key)
             .map_err(|err| VerifierError::Signing(err.to_string()))?;
-        Ok((signed, window_closing_alert))
+        Ok(AttestationEmission {
+            attestation: signed,
+            model_attestation_digest,
+            window_closing_alert,
+        })
     }
 
     fn validate_model_attestation(

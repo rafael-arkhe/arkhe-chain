@@ -1972,3 +1972,279 @@ async fn ipc_attest_binds_model_attestation_digest_in_signed_constitutional_payl
         .expect("task do servidor 2")
         .expect("encerramento gracioso do servidor 2");
 }
+
+#[tokio::test]
+async fn ipc_and_ledger_expose_and_persist_model_attestation_digest_atomically() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("model_digest_ipc.sqlite");
+    let socket_path = tmp.path().join("model_digest_ipc.sock");
+    let expected_model = digest_byte(0x4b);
+    let signer = SigningKey::from_bytes(&[0x66u8; 32]);
+    let service = build_service_with_expected_model(&db_path, expected_model);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let sock_srv = socket_path.clone();
+    let svc_srv = Arc::clone(&service);
+    let server = tokio::spawn(async move {
+        serve_unix_socket_with_shutdown(
+            &sock_srv,
+            svc_srv,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    wait_for_socket(&socket_path).await;
+
+    // 1. Controle positivo com ModelAttestation completo (incluindo adaptador assinado e AACA):
+    //    a resposta IPC e o registro no ledger atômico devem conter
+    //    `model_attestation_digest == Some(att.digest())` junto ao `intent_digest` / `operation_id`.
+    let mut att = valid_model_attestation(expected_model, &signer);
+    att.aaca_binding = Some(AacaModelBinding {
+        epistemic_state: AacaEpistemicState::FormallyVerified,
+        formal_proof: Some(AacaFormalProofRef {
+            property_id: "INV-ARKHE-18".into(),
+            assumptions_digest: digest_byte(0x12),
+            artifact_hash: expected_model,
+            proof_digest: digest_byte(0x34),
+            contains_sorry: false,
+        }),
+    });
+    let expected_att_digest = Digest32(*att.digest().as_bytes());
+
+    let ok_req = build_request_with_model(b"ipc-model-digest-ok", 1_000, 1_015, Some(att));
+    let expected_op_id = ok_req.intent.operation_id();
+    let expected_intent_digest = ok_req.intent.digest();
+    let ok_header = build_valid_third_party_header(&ok_req);
+    let ok_policy = ok_req.policy.policy_digest;
+    let ok_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(ok_req),
+            third_party_header: Some(ok_header),
+            policy_version_digest: ok_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para ModelAttestation válido");
+
+    assert!(ok_resp.ok, "erro inesperado: {:?}", ok_resp.error);
+    assert_eq!(
+        ok_resp.model_attestation_digest,
+        Some(expected_att_digest),
+        "envelope IPC deve expor model_attestation_digest == Some(att.digest())"
+    );
+
+    let ledger_entry = service
+        .ledger()
+        .replay_journal_entry(expected_op_id)
+        .expect("consultar replay_journal no ledger ativo")
+        .expect("registro do replay_journal deve existir após emissão");
+    assert_eq!(ledger_entry.operation_id, expected_op_id);
+    assert_eq!(ledger_entry.intent_digest, expected_intent_digest);
+    assert_eq!(
+        ledger_entry.model_attestation_digest,
+        Some(expected_att_digest),
+        "ledger atômico deve persistir model_attestation_digest == Some(att.digest()) junto ao intent_digest/operation_id"
+    );
+
+    // 2. Controle negativo fail-closed: rejeição de ModelAttestation não expõe digest
+    //    nem grava entrada no ledger.
+    let bad_req = build_request_with_model(
+        b"ipc-model-digest-rejected",
+        1_000,
+        1_016,
+        Some(valid_model_attestation(digest_byte(0xee), &signer)),
+    );
+    let bad_op_id = bad_req.intent.operation_id();
+    let bad_header = build_valid_third_party_header(&bad_req);
+    let bad_policy = bad_req.policy.policy_digest;
+    let bad_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(bad_req),
+            third_party_header: Some(bad_header),
+            policy_version_digest: bad_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para ModelAttestation inválido");
+    assert!(!bad_resp.ok);
+    assert_eq!(
+        bad_resp.error_code,
+        Some(AttestationIpcErrorCode::ModelAttestationRejected)
+    );
+    assert!(
+        bad_resp.model_attestation_digest.is_none(),
+        "resposta fail-closed nunca deve expor model_attestation_digest"
+    );
+    assert!(
+        service
+            .ledger()
+            .replay_journal_entry(bad_op_id)
+            .expect("consultar replay_journal para operação rejeitada")
+            .is_none(),
+        "operação rejeitada não deve criar registro no replay_journal"
+    );
+
+    let _ = shutdown_tx.send(());
+    server
+        .await
+        .expect("task do servidor")
+        .expect("encerramento gracioso");
+
+    // Reabrir o banco SQLite de forma independente confirma durabilidade em disco.
+    let reopened = AttestationLedger::open(&db_path).expect("reabrir ledger SQLite em disco");
+    let reopened_entry = reopened
+        .replay_journal_entry(expected_op_id)
+        .expect("consultar replay_journal após reabertura")
+        .expect("entrada persistida deve sobreviver à reabertura");
+    assert_eq!(reopened_entry.intent_digest, expected_intent_digest);
+    assert_eq!(
+        reopened_entry.model_attestation_digest,
+        Some(expected_att_digest)
+    );
+
+    // 3. Sem ModelAttestation (quando política não exige --expected-model-digest):
+    //    resposta IPC e ledger registram model_attestation_digest == None.
+    let db_no_model = tmp.path().join("no_model_digest.sqlite");
+    let socket_no_model = tmp.path().join("no_model_digest.sock");
+    let ledger_no_model = AttestationLedger::open(&db_no_model).expect("abrir ledger sem modelo");
+    ledger_no_model
+        .seed_genesis_if_empty(
+            "default",
+            PersistedFormalState {
+                state: AttestedAgiState {
+                    safety_e6: 920_000,
+                    utility_e6: 860_000,
+                    capability_e6: 500_000,
+                },
+                violations: 0,
+                committed_at: 1_000,
+            },
+        )
+        .expect("semear gênese");
+    let service_no_model = Arc::new(
+        IsolatedAttestationService::new(
+            SigningKey::from_bytes(&[0x43u8; 32]),
+            ledger_no_model,
+            DEFAULT_WINDOW_SECS,
+        )
+        .with_agi_gate(AgiGateBinding::embedded_wasm()),
+    );
+    let (tx_2, rx_2) = oneshot::channel::<()>();
+    let sock_srv_2 = socket_no_model.clone();
+    let svc_srv_2 = Arc::clone(&service_no_model);
+    let server_2 = tokio::spawn(async move {
+        serve_unix_socket_with_shutdown(
+            &sock_srv_2,
+            svc_srv_2,
+            async move {
+                let _ = rx_2.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+    wait_for_socket(&socket_no_model).await;
+
+    let none_req = build_request_with_model(b"ipc-model-digest-none", 1_000, 1_015, None);
+    let none_op_id = none_req.intent.operation_id();
+    let none_intent_digest = none_req.intent.digest();
+    let none_header = build_valid_third_party_header(&none_req);
+    let none_policy = none_req.policy.policy_digest;
+    let none_resp = send_ipc_command(
+        &socket_no_model,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(none_req),
+            third_party_header: Some(none_header),
+            policy_version_digest: none_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC sem ModelAttestation");
+    assert!(none_resp.ok, "erro inesperado: {:?}", none_resp.error);
+    assert_eq!(none_resp.model_attestation_digest, None);
+
+    let none_entry = service_no_model
+        .ledger()
+        .replay_journal_entry(none_op_id)
+        .expect("consultar replay_journal sem modelo")
+        .expect("registro deve existir sem ModelAttestation");
+    assert_eq!(none_entry.intent_digest, none_intent_digest);
+    assert_eq!(none_entry.model_attestation_digest, None);
+
+    let _ = tx_2.send(());
+    server_2
+        .await
+        .expect("task do servidor 2")
+        .expect("encerramento gracioso 2");
+
+    // 4. Migração retrocompatível: banco SQLite legado sem coluna `model_attestation_digest`
+    //    em `replay_journal` deve ser migrado automaticamente na abertura do `AttestationLedger`.
+    let legacy_db = tmp.path().join("legacy_replay_journal.sqlite");
+    let legacy_op = Digest32::blake3(b"LEGACY:OP", b"legacy-1");
+    let legacy_req_id = Digest32::blake3(b"LEGACY:REQ", b"legacy-1");
+    let legacy_intent = Digest32::blake3(b"LEGACY:INTENT", b"legacy-1");
+    {
+        let conn = rusqlite::Connection::open(&legacy_db).expect("criar banco legado");
+        conn.execute_batch(
+            "CREATE TABLE replay_journal (
+                 operation_id TEXT PRIMARY KEY,
+                 request_identity TEXT NOT NULL,
+                 intent_digest TEXT NOT NULL,
+                 issued_at INTEGER NOT NULL,
+                 expires_at INTEGER NOT NULL
+             );",
+        )
+        .expect("criar tabela legada");
+        conn.execute(
+            "INSERT INTO replay_journal (operation_id, request_identity, intent_digest, issued_at, expires_at)
+             VALUES (?1, ?2, ?3, 1000, 1300)",
+            rusqlite::params![legacy_op.to_hex(), legacy_req_id.to_hex(), legacy_intent.to_hex()],
+        )
+        .expect("inserir linha legada");
+    }
+    let migrated = AttestationLedger::open(&legacy_db).expect("migrar banco legado ao abrir");
+    let legacy_entry = migrated
+        .replay_journal_entry(legacy_op)
+        .expect("ler linha legada")
+        .expect("linha legada deve permanecer acessível");
+    assert_eq!(legacy_entry.intent_digest, legacy_intent);
+    assert_eq!(legacy_entry.model_attestation_digest, None);
+
+    let new_op = Digest32::blake3(b"LEGACY:OP", b"post-migration");
+    let new_intent = Digest32::blake3(b"LEGACY:INTENT", b"post-migration");
+    migrated
+        .commit_attestation_with_model_digest_atomically(
+            "default",
+            new_op,
+            Digest32::blake3(b"LEGACY:REQ", b"post-migration"),
+            new_intent,
+            1_100,
+            1_400,
+            PersistedFormalState {
+                state: AttestedAgiState {
+                    safety_e6: 920_000,
+                    utility_e6: 860_000,
+                    capability_e6: 500_000,
+                },
+                violations: 0,
+                committed_at: 1_100,
+            },
+            Some(expected_att_digest),
+        )
+        .expect("gravar digest em banco migrado");
+    let post_entry = migrated
+        .replay_journal_entry(new_op)
+        .expect("consultar entrada pós-migração")
+        .expect("entrada pós-migração deve existir");
+    assert_eq!(post_entry.intent_digest, new_intent);
+    assert_eq!(
+        post_entry.model_attestation_digest,
+        Some(expected_att_digest)
+    );
+}

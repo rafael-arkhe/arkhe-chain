@@ -692,148 +692,218 @@ async fn evidential_service_open_rejects_tampered_mmr_root_leaf_index_or_pending
     use arkhe_core::{WorkloadAttestationKind, WorkloadIdentity};
     use arkhe_wormgraph::WormGraph;
 
+    async fn assert_reopen_wal_err(
+        db_path: &Path,
+        anchor_path: &Path,
+        key_path: &Path,
+        label: &str,
+    ) {
+        let key = EvidentialSigningKey::load_or_create(key_path).expect("carregar chave ML-DSA-65");
+        let store = Arc::new(FileAnchorStore::new(anchor_path.to_path_buf()));
+        let err = match Box::pin(EvidentialService::open(db_path, key, store)).await {
+            Ok(_) => panic!("reabertura com {label} deve falhar fechado"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, EvidentialError::WalSqlite(_)) && err.to_string().contains("FAIL_CLOSED"),
+            "esperado EvidentialError::WalSqlite com FAIL_CLOSED para {label}, obtido: {err:?}"
+        );
+    }
+
     let tmp = tempfile::tempdir().expect("criar diretório temporário");
-    let db_path = tmp.path().join("evidential_tamper.sqlite");
-    let key_path = tmp.path().join("evidential_tamper.mldsa65");
-    let anchor_path = tmp.path().join("evidential_tamper.anchor.jsonl");
+    let db_path = tmp.path().join("evidential_wal_tamper.sqlite");
+    let anchor_path = tmp.path().join("evidential_wal_tamper.anchor.jsonl");
+    let key_path = tmp.path().join("evidential_wal_tamper.mldsa65.key");
+    let signing_key =
+        EvidentialSigningKey::load_or_create(&key_path).expect("criar chave ML-DSA-65");
+    let expected_pk_hex = hex::encode(signing_key.public_key_bytes());
 
     let wi = WorkloadIdentity::new(
-        "spiffe://arkhe.local/ns/evidential/sa/tamper-check".to_string(),
-        make_digest(b"EV:WI:BIN", b"tamper-check"),
-        Some(make_digest(b"EV:WI:MODEL", b"tamper-check")),
+        "spiffe://arkhe.local/ns/evidential/sa/wal-tamper-test".to_string(),
+        make_digest(b"EV:TAMPER:BIN", b"bin-0"),
+        Some(make_digest(b"EV:TAMPER:MODEL", b"model-0")),
         WorkloadAttestationKind::Tee,
-        make_digest(b"EV:WI:QUOTE", b"tamper-check"),
+        make_digest(b"EV:TAMPER:QUOTE", b"quote-0"),
     )
     .expect("WorkloadIdentity válida");
 
+    let env_0 = WormGraph::build_canonical_envelope(
+        "WalTamperTest",
+        make_digest(b"EV:TAMPER:SUBJ", b"0"),
+        make_digest(b"EV:TAMPER:PAY", b"0"),
+        None,
+        vec![],
+    );
     let env_1 = WormGraph::build_canonical_envelope(
-        "evidential.wal.check",
-        make_digest(b"EV:SUBJECT", b"subject-1"),
-        make_digest(b"EV:PAYLOAD", b"record-1"),
+        "WalTamperTest",
+        make_digest(b"EV:TAMPER:SUBJ", b"1"),
+        make_digest(b"EV:TAMPER:PAY", b"1"),
         None,
-        Vec::new(),
-    );
-    let env_2 = WormGraph::build_canonical_envelope(
-        "evidential.wal.check",
-        make_digest(b"EV:SUBJECT", b"subject-2"),
-        make_digest(b"EV:PAYLOAD", b"record-2"),
-        None,
-        vec![env_1.record_hash],
+        vec![env_0.record_hash],
     );
 
-    {
-        let key = EvidentialSigningKey::load_or_create(&key_path)
-            .expect("gerar chave ML-DSA-65 de teste");
-        let anchor = Arc::new(FileAnchorStore::new(anchor_path.clone()));
-        let service = EvidentialService::open(&db_path, key, anchor)
-            .await
-            .expect("abrir EvidentialService inicial");
-        let r1 = service
-            .append(env_1.clone(), Some(wi.clone()))
-            .await
-            .expect("persistir registro evidencial 1");
-        let r2 = service
-            .append(env_2.clone(), Some(wi.clone()))
-            .await
-            .expect("persistir registro evidencial 2");
-        assert_eq!(r1.leaf_index, 0);
-        assert_eq!(r2.leaf_index, 1);
-    }
+    let anchor_store = Arc::new(FileAnchorStore::new(anchor_path.clone()));
+    let service = Box::pin(EvidentialService::open(&db_path, signing_key, anchor_store))
+        .await
+        .expect("abrir EvidentialService com WAL durável");
 
-    let raw_conn = Connection::open(&db_path).expect("abrir SQLite evidencial direto");
-    let (seq_2, orig_record_hash, orig_mmr_root, orig_leaf_index, orig_anchor_ref): (
+    let receipt_0 = Box::pin(service.append(env_0.clone(), Some(wi.clone())))
+        .await
+        .expect("persistir envelope 0");
+    let receipt_1 = Box::pin(service.append(env_1.clone(), Some(wi.clone())))
+        .await
+        .expect("persistir envelope 1");
+    assert_eq!(receipt_0.leaf_index, 0);
+    assert_eq!(receipt_1.leaf_index, 1);
+    assert_eq!(
+        receipt_0.public_key_hex, expected_pk_hex,
+        "recibo inicial deve usar chave ML-DSA-65 esperada"
+    );
+    drop(service);
+
+    let raw_conn = Connection::open(&db_path).expect("abrir conexão SQLite direta");
+    let (seq_id, orig_record_hash, orig_mmr_root, orig_leaf_index, orig_anchor_ref, orig_wi_json): (
         i64,
         String,
         String,
         i64,
+        String,
         String,
     ) = raw_conn
         .query_row(
-            "SELECT seq, record_hash, mmr_root, leaf_index, anchor_ref FROM evidential_records ORDER BY seq DESC LIMIT 1",
+            "SELECT seq, record_hash, mmr_root, leaf_index, anchor_ref, workload_identity_json \
+             FROM evidential_records ORDER BY seq DESC LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
-        .expect("ler segunda linha persistida");
+        .expect("ler metadados originais da última linha");
 
-    let expect_open_wal_err = |case: &'static str| {
-        let db_path = db_path.clone();
-        let key_path = key_path.clone();
-        let anchor_path = anchor_path.clone();
-        Box::pin(async move {
-            let key = EvidentialSigningKey::load_or_create(&key_path).expect("recarregar chave");
-            let anchor = Arc::new(FileAnchorStore::new(anchor_path));
-            let err = match EvidentialService::open(&db_path, key, anchor).await {
-                Ok(_) => panic!("{case} deve falhar fechado na abertura"),
-                Err(err) => err,
-            };
-            assert!(
-                matches!(err, EvidentialError::WalSqlite(_)),
-                "esperado EvidentialError::WalSqlite para {case}, obtido: {err:?}"
-            );
-        })
+    let flip_first_hex = |hex_str: &str| -> String {
+        let mut bytes = hex_str.as_bytes().to_vec();
+        bytes[0] = if bytes[0] == b'0' { b'1' } else { b'0' };
+        String::from_utf8(bytes).expect("hex válido")
+    };
+    let flipped_root = flip_first_hex(&orig_mmr_root);
+    let flipped_record_hash = flip_first_hex(&orig_record_hash);
+
+    let restore_row = |conn: &Connection| {
+        conn.execute(
+            "UPDATE evidential_records \
+             SET record_hash = ?1, mmr_root = ?2, leaf_index = ?3, anchor_ref = ?4, workload_identity_json = ?5 \
+             WHERE seq = ?6",
+            rusqlite::params![
+                orig_record_hash,
+                orig_mmr_root,
+                orig_leaf_index,
+                orig_anchor_ref,
+                orig_wi_json,
+                seq_id
+            ],
+        )
+        .expect("restaurar metadados originais");
     };
 
-    // 1. Bit-flip em mmr_root deve falhar fechado com EvidentialError::WalSqlite.
-    let mut flipped_root = orig_mmr_root.clone().into_bytes();
-    flipped_root[0] = if flipped_root[0] == b'0' { b'1' } else { b'0' };
-    let flipped_root = String::from_utf8(flipped_root).expect("hex válido");
-    raw_conn
-        .execute(
+    let tamper_cases: [(&str, &str, String); 7] = [
+        (
+            "mmr_root adulterado",
             "UPDATE evidential_records SET mmr_root = ?1 WHERE seq = ?2",
-            rusqlite::params![flipped_root, seq_2],
-        )
-        .expect("injetar bit-flip em mmr_root");
-    expect_open_wal_err("bit-flip em mmr_root").await;
-
-    // 2. Restaura mmr_root e injeta leaf_index = -1.
-    raw_conn
-        .execute(
-            "UPDATE evidential_records SET mmr_root = ?1, leaf_index = -1 WHERE seq = ?2",
-            rusqlite::params![orig_mmr_root, seq_2],
-        )
-        .expect("injetar leaf_index negativo");
-    expect_open_wal_err("leaf_index = -1").await;
-
-    // 3. Restaura leaf_index e injeta anchor_ref = 'PENDING_ANCHOR'.
-    raw_conn
-        .execute(
-            "UPDATE evidential_records SET leaf_index = ?1, anchor_ref = 'PENDING_ANCHOR' WHERE seq = ?2",
-            rusqlite::params![orig_leaf_index, seq_2],
-        )
-        .expect("injetar PENDING_ANCHOR");
-    expect_open_wal_err("anchor_ref = 'PENDING_ANCHOR'").await;
-
-    // 4. Restaura anchor_ref e injeta divergência em record_hash.
-    let mut flipped_rec = orig_record_hash.clone().into_bytes();
-    flipped_rec[0] = if flipped_rec[0] == b'0' { b'1' } else { b'0' };
-    let flipped_rec = String::from_utf8(flipped_rec).expect("hex válido");
-    raw_conn
-        .execute(
-            "UPDATE evidential_records SET anchor_ref = ?1, record_hash = ?2 WHERE seq = ?3",
-            rusqlite::params![orig_anchor_ref, flipped_rec, seq_2],
-        )
-        .expect("injetar divergência em record_hash");
-    expect_open_wal_err("record_hash divergente").await;
-
-    // 5. Restaura record_hash original e comprova que a reabertura volta a passar.
-    raw_conn
-        .execute(
+            flipped_root,
+        ),
+        (
+            "leaf_index negativo",
+            "UPDATE evidential_records SET leaf_index = CAST(?1 AS INTEGER) WHERE seq = ?2",
+            "-1".to_string(),
+        ),
+        (
+            "leaf_index fora de sequência",
+            "UPDATE evidential_records SET leaf_index = CAST(?1 AS INTEGER) WHERE seq = ?2",
+            "99".to_string(),
+        ),
+        (
+            "anchor_ref PENDING_ANCHOR",
+            "UPDATE evidential_records SET anchor_ref = ?1 WHERE seq = ?2",
+            "PENDING_ANCHOR".to_string(),
+        ),
+        (
+            "anchor_ref vazio",
+            "UPDATE evidential_records SET anchor_ref = ?1 WHERE seq = ?2",
+            String::new(),
+        ),
+        (
+            "record_hash divergente",
             "UPDATE evidential_records SET record_hash = ?1 WHERE seq = ?2",
-            rusqlite::params![orig_record_hash, seq_2],
-        )
-        .expect("restaurar record_hash original");
-    drop(raw_conn);
+            flipped_record_hash,
+        ),
+        (
+            "workload_identity_json corrompido",
+            "UPDATE evidential_records SET workload_identity_json = ?1 WHERE seq = ?2",
+            "{corrompido".to_string(),
+        ),
+    ];
 
-    let reopened_len = Box::pin(async {
-        let key = EvidentialSigningKey::load_or_create(&key_path).expect("recarregar chave");
-        let anchor = Arc::new(FileAnchorStore::new(anchor_path));
-        let reopened = EvidentialService::open(&db_path, key, anchor)
+    for (label, sql, value) in &tamper_cases {
+        raw_conn
+            .execute(sql, rusqlite::params![value, seq_id])
+            .expect("injetar adulteração no SQLite WAL");
+        Box::pin(assert_reopen_wal_err(
+            &db_path,
+            &anchor_path,
+            &key_path,
+            label,
+        ))
+        .await;
+        restore_row(&raw_conn);
+    }
+
+    let recovered = Box::pin(EvidentialService::open(
+        &db_path,
+        EvidentialSigningKey::load_or_create(&key_path).expect("carregar chave de recuperação"),
+        Arc::new(FileAnchorStore::new(anchor_path.clone())),
+    ))
+    .await
+    .expect("reabertura após restauração dos metadados deve passar");
+
+    // Adulteração em runtime de leaf_index negativo ou PENDING_ANCHOR deve falhar fechado
+    // no retry idempotente (execute_load_persisted_meta_blocking), impedindo assinatura ML-DSA-65.
+    let runtime_tamper_cases = [
+        (
+            "leaf_index negativo no retry",
+            "UPDATE evidential_records SET leaf_index = -1 WHERE seq = ?1",
+        ),
+        (
+            "PENDING_ANCHOR no retry",
+            "UPDATE evidential_records SET anchor_ref = 'PENDING_ANCHOR' WHERE seq = ?1",
+        ),
+    ];
+    for (label, sql) in runtime_tamper_cases {
+        raw_conn
+            .execute(sql, rusqlite::params![seq_id])
+            .expect("injetar adulteração em runtime");
+        let retry_err = Box::pin(recovered.append(env_1.clone(), Some(wi.clone())))
             .await
-            .expect("reabertura após restauração do WAL íntegro deve passar");
-        reopened.mmr_state().await.1
-    })
-    .await;
-    assert_eq!(reopened_len, 2);
+            .expect_err("retry idempotente com metadados adulterados deve falhar fechado");
+        assert!(
+            matches!(retry_err, EvidentialError::WalSqlite(_))
+                && retry_err.to_string().contains("FAIL_CLOSED"),
+            "esperado WalSqlite FAIL_CLOSED para {label}, obtido: {retry_err:?}"
+        );
+        restore_row(&raw_conn);
+    }
+
+    let retry_ok = Box::pin(recovered.append(env_1, Some(wi)))
+        .await
+        .expect("retry idempotente após restauração deve emitir recibo válido");
+    assert_eq!(retry_ok.leaf_index, 1);
+    assert_eq!(retry_ok.mmr_root, receipt_1.mmr_root);
 }
 
 #[test]

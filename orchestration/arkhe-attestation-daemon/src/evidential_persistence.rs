@@ -759,6 +759,13 @@ fn execute_persist_append_blocking(
         }
     };
 
+    if anchor_ref.trim().is_empty() || anchor_ref.trim() == "PENDING_ANCHOR" {
+        let _ = tx.rollback();
+        return Err(EvidentialError::WalSqlite(format!(
+            "anchor_ref inválido ou pendente retornado pela persistência de âncora ('{anchor_ref}')"
+        )));
+    }
+
     tx.execute(
         "UPDATE evidential_records SET anchor_ref = ?1 WHERE record_hash = ?2",
         params![anchor_ref, payload.record_hex],
@@ -790,6 +797,11 @@ fn execute_load_persisted_meta_blocking(
     let root_arr: [u8; 32] = root_bytes
         .try_into()
         .map_err(|_| EvidentialError::WalSqlite("mmr_root deve ter 32 bytes".into()))?;
+    if anchor_ref.trim().is_empty() || anchor_ref.trim() == "PENDING_ANCHOR" {
+        return Err(EvidentialError::WalSqlite(format!(
+            "anchor_ref inválido ou pendente no WAL evidencial ('{anchor_ref}')"
+        )));
+    }
     let workload_identity: WorkloadIdentity = serde_json::from_str(&wi_json).map_err(|e| {
         EvidentialError::WalSqlite(format!("WorkloadIdentity corrompida no WAL: {e}"))
     })?;
@@ -799,12 +811,6 @@ fn execute_load_persisted_meta_blocking(
     let leaf_index = usize::try_from(leaf_idx).map_err(|_| {
         EvidentialError::WalSqlite(format!("leaf_index inválido no WAL evidencial: {leaf_idx}"))
     })?;
-    if anchor_ref.trim().is_empty() || anchor_ref == "PENDING_ANCHOR" {
-        return Err(EvidentialError::WalSqlite(format!(
-            "anchor_ref inválido ou pendente no WAL evidencial para record_hash={}",
-            record_hash.to_hex()
-        )));
-    }
     Ok((
         Digest32(root_arr),
         leaf_index,

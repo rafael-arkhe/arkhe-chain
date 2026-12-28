@@ -4777,7 +4777,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'PASS',
       summaryText: '42 eventos registrados',
       liveMessage: 'Integridade da trilha local: Aprovado · 42 eventos registrados',
-      rekorText: 'Rekor configurado',
+      rekorStatus: {
+        kind: 'configured',
+        label: 'Rekor configurado',
+      },
     },
     'dashboard.data com auditIntegrity=true deve resolver estado ready/PASS',
   );
@@ -4791,7 +4794,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'FAIL',
       summaryText: '7 eventos registrados',
       liveMessage: 'Integridade da trilha local: Reprovado · 7 eventos registrados',
-      rekorText: 'Rekor não configurado',
+      rekorStatus: {
+        kind: 'not_configured',
+        label: 'Rekor não configurado',
+      },
     },
     'dashboard.data com auditIntegrity=false deve resolver estado ready/FAIL',
   );
@@ -4805,7 +4811,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'INCONCLUSIVE',
       summaryText: 'Falha ao consultar trilha local',
       liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
-      rekorText: 'Rekor: indisponível',
+      rekorStatus: {
+        kind: 'error',
+        label: 'Rekor indisponível',
+      },
     },
     'dashboard.isError=true sem data deve resolver estado error/INCONCLUSIVE sem ficar preso em Consultando…',
   );
@@ -4819,7 +4828,10 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'INCONCLUSIVE',
       summaryText: 'Consultando…',
       liveMessage: 'Integridade da trilha local: Consultando…',
-      rekorText: 'Rekor: consultando…',
+      rekorStatus: {
+        kind: 'loading',
+        label: 'Rekor: consultando…',
+      },
     },
     'sem data e sem erro deve resolver estado loading/INCONCLUSIVE',
   );
@@ -5897,44 +5909,98 @@ test('Componentes de arkhe-intra não expõem cause.message cru nem String(cause
   );
 });
 
-test('Shell status-banner não afirma Rekor não configurado em loading ou error', () => {
-  assert.equal(
-    resolveShellStatusBannerState({ data: undefined, isError: false }).rekorText,
-    'Rekor: consultando…',
-    'estado loading deve derivar rekorText explícito "Rekor: consultando…"',
-  );
-  assert.equal(
-    resolveShellStatusBannerState({ data: undefined, isError: true }).rekorText,
-    'Rekor: indisponível',
-    'estado error deve derivar rekorText explícito "Rekor: indisponível"',
-  );
-  assert.equal(
-    resolveShellStatusBannerState({
-      data: { auditIntegrity: true, counts: { events: 1 }, rekorConfigured: true },
-      isError: false,
-    }).rekorText,
-    'Rekor configurado',
-    'estado ready com rekorConfigured=true deve derivar "Rekor configurado"',
-  );
-  assert.equal(
-    resolveShellStatusBannerState({
-      data: { auditIntegrity: true, counts: { events: 1 }, rekorConfigured: false },
-      isError: false,
-    }).rekorText,
-    'Rekor não configurado',
-    'estado ready com rekorConfigured=false deve derivar "Rekor não configurado"',
+test('Shell status-banner expõe estado estruturado de Rekor sem falso negativo', () => {
+  // 1. Contrato fechado de 4 estados em resolveShellStatusBannerState (O(1))
+  const loadingState = resolveShellStatusBannerState({
+    data: undefined,
+    isError: false,
+  });
+  assert.deepEqual(
+    loadingState.rekorStatus,
+    { kind: 'loading', label: 'Rekor: consultando…' },
+    'estado loading não deve emitir falso negativo "Rekor não configurado"',
   );
 
+  const errorState = resolveShellStatusBannerState({
+    data: undefined,
+    isError: true,
+  });
+  assert.deepEqual(
+    errorState.rekorStatus,
+    { kind: 'error', label: 'Rekor indisponível' },
+    'estado error não deve emitir falso negativo "Rekor não configurado"',
+  );
+
+  const configuredState = resolveShellStatusBannerState({
+    data: { auditIntegrity: true, counts: { events: 18 }, rekorConfigured: true },
+    isError: false,
+  });
+  assert.deepEqual(
+    configuredState.rekorStatus,
+    { kind: 'configured', label: 'Rekor configurado' },
+    'estado ready com rekorConfigured=true deve resolver rekorStatus configured',
+  );
+
+  const notConfiguredState = resolveShellStatusBannerState({
+    data: { auditIntegrity: true, counts: { events: 18 }, rekorConfigured: false },
+    isError: false,
+  });
+  assert.deepEqual(
+    notConfiguredState.rekorStatus,
+    { kind: 'not_configured', label: 'Rekor não configurado' },
+    'estado ready com rekorConfigured=false deve resolver rekorStatus not_configured',
+  );
+
+  // 2. Contrato de tipos exportado em lib/client.ts
+  const clientSrc = readFileSync(join(root, 'lib/client.ts'), 'utf8');
+  assert.match(
+    clientSrc,
+    /export type ShellRekorBannerState\s*=[\s\S]*?kind:\s*'loading'[\s\S]*?kind:\s*'error'[\s\S]*?kind:\s*'configured'[\s\S]*?kind:\s*'not_configured'/,
+    'lib/client.ts deve exportar a união discriminada fechada ShellRekorBannerState com 4 estados',
+  );
+
+  // 3. Consumidor components/shell.tsx sem ternário legado e com aria-live restrito a error/ready
   const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
   assert.equal(
     shellSrc.includes('dashboard.data?.rekorConfigured ?'),
     false,
-    'components/shell.tsx não deve usar ternário booleano inseguro dashboard.data?.rekorConfigured ?',
+    'components/shell.tsx não deve manter o ternário legado dashboard.data?.rekorConfigured ?',
   );
-  assert.ok(
-    shellSrc.includes('{bannerState.rekorText}'),
-    'components/shell.tsx deve renderizar {bannerState.rekorText} derivado do contrato fechado',
+  assert.match(
+    shellSrc,
+    /<span\s+className="banner-secondary">[\s\S]*?<span[\s\S]*?className="banner-rekor-status"[\s\S]*?data-rekor-state=\{bannerState\.rekorStatus\.kind\}[\s\S]*?aria-live=\{bannerState\.kind === 'error' \|\| bannerState\.kind === 'ready' \? 'polite' : 'off'\}[\s\S]*?>[\s\S]*?\{bannerState\.rekorStatus\.label\}[\s\S]*?<\/span>[\s\S]*?Sem\s+atestação de tenant[\s\S]*?<\/span>/,
+    'components/shell.tsx deve renderizar bannerState.rekorStatus.label com indicador visual explícito e aria-live apenas na transição para error ou ready',
   );
+
+  // 4. Reflow responsivo em 320px e estilos de estado no app/base.css
+  const baseCss = readFileSync(join(root, 'app/base.css'), 'utf8');
+  assert.match(
+    baseCss,
+    /\.status-banner\s*\{[^}]*flex-wrap:\s*wrap;/,
+    'app/base.css deve habilitar flex-wrap: wrap em .status-banner para reflow em 320px',
+  );
+  assert.match(
+    baseCss,
+    /\.banner-rekor-status\[data-rekor-state="loading"\][\s\S]*?\.banner-rekor-status\[data-rekor-state="error"\][\s\S]*?\.banner-rekor-status\[data-rekor-state="configured"\][\s\S]*?\.banner-rekor-status\[data-rekor-state="not_configured"\]/,
+    'app/base.css deve estilizar os 4 estados fechados de .banner-rekor-status',
+  );
+  for (const selector of ['.banner-secondary', '.banner-rekor-status']) {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const ruleMatch = baseCss.match(new RegExp(`${escaped}\\s*\\{([^}]+)\\}`));
+    assert.ok(ruleMatch, `app/base.css deve declarar o bloco ${selector}`);
+    for (const spacingDecl of ruleMatch[1].matchAll(
+      /\b(?:padding(?:-(?:top|right|bottom|left))?|gap)\s*:\s*([^;]+)/gi,
+    )) {
+      for (const pxMatch of spacingDecl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)) {
+        const px = Number(pxMatch[1]);
+        assert.equal(
+          px % 4,
+          0,
+          `${selector} em app/base.css não pode usar espaçamento fora de múltiplos de 4px (encontrado: ${spacingDecl[0].trim()})`,
+        );
+      }
+    }
+  }
 });
 
 test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos canônicos e contratos fail-closed', () => {
@@ -6182,6 +6248,26 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
     (usfPageSrc.match(/<Empty\b/g) || []).length,
     3,
     'app/usf/page.tsx deve renderizar 3 estados vazios <Empty> com recuperação em 1 clique',
+  );
+  assert.match(
+    usfPageSrc,
+    /@arkhe\/offline-web-policy\/blob-download/,
+    'app/usf/page.tsx deve importar triggerBlobDownload de @arkhe/offline-web-policy/blob-download',
+  );
+  assert.match(
+    usfPageSrc,
+    /const downloaded = triggerBlobDownload\(\s*xcfSummaryJson,\s*'application\/json;charset=utf-8',\s*'usf-xcf-review-summary\.json',?\s*\)/,
+    'app/usf/page.tsx deve delegar handleExportXcfJson para triggerBlobDownload',
+  );
+  assert.doesNotMatch(
+    usfPageSrc,
+    /URL\.createObjectURL\(|URL\.revokeObjectURL\(/,
+    'app/usf/page.tsx não deve criar ou revogar Object URLs inline',
+  );
+  assert.match(
+    usfPageSrc,
+    /if\s*\(\s*!downloaded\s*\)/,
+    'app/usf/page.tsx deve tratar downloaded === false com feedback de erro em pt-BR',
   );
 });
 
@@ -6460,6 +6546,278 @@ test('USF P7 telemetria viva UsfAcMatrixTelemetryV1: RFC 8785 JCS, TTL fail-clos
       `app/usf/page.tsx deve consumir telemetria viva fail-closed ("${requiredToken}")`,
     );
   }
+
+  // 10. Cópia acessível e atributo title integral para digest JCS e evidence_digest (WCAG 2.2 SC 2.4.6 / 4.1.2 / 4.1.3)
+  assert.ok(
+    usfPageSrc.includes('title={verifiedTelemetry.snapshot.jcs_sha256}'),
+    'app/usf/page.tsx deve expor title={verifiedTelemetry.snapshot.jcs_sha256} com o hash JCS integral',
+  );
+  assert.match(
+    usfPageSrc,
+    /<CopyButton[\s\S]*?value=\{verifiedTelemetry\.snapshot\.jcs_sha256\}[\s\S]*?label="Copiar digest JCS"[\s\S]*?copiedLabel="Digest JCS copiado"[\s\S]*?copiedAnnouncement="Digest JCS \(RFC 8785\) copiado para a área de transferência\."/,
+    'app/usf/page.tsx deve renderizar <CopyButton> vinculado a verifiedTelemetry.snapshot.jcs_sha256 com rótulos e anúncio pt-BR',
+  );
+  assert.ok(
+    usfPageSrc.includes('title={gate.evidence_digest}'),
+    'app/usf/page.tsx deve expor title={gate.evidence_digest} com o digest de evidência integral',
+  );
+  assert.match(
+    usfPageSrc,
+    /<CopyButton[\s\S]*?value=\{gate\.evidence_digest\}[\s\S]*?label=\{`Copiar digest \$\{gate\.ac_id\}`\}[\s\S]*?copiedLabel=\{`Digest \$\{gate\.ac_id\} copiado`\}[\s\S]*?copiedAnnouncement=\{`Digest de evidência \$\{gate\.ac_id\} copiado para a área de transferência\.`\}/,
+    'app/usf/page.tsx deve renderizar <CopyButton> vinculado a gate.evidence_digest com rótulo descritivo por linha e anúncio pt-BR',
+  );
+});
+
+test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-closed e exportação triggerBlobDownload', async () => {
+  const agi = await import('../lib/usf-agi-contract.ts');
+
+  function makeValidAgiSnapshot(overrides = {}) {
+    const base = {
+      schema_version: agi.SCHEMA_USF_AGI_TELEMETRY_V1,
+      measured_at_utc: '2026-12-28T03:00:00Z',
+      max_age_seconds: 900,
+      status: 'VERIFIED',
+      normative_gates: agi.defaultUsfAgiNormativeGates(),
+      cognition: {
+        asm_invariants: ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'].map((id, idx) => ({
+          id,
+          name: `Invariante ASM ${id}`,
+          tau: 'VERIFIED',
+          multi_seed_runs: 5,
+          ablation_delta: 0.14,
+          evidence_digest: `sha256:${String(idx + 1).padStart(64, 'a')}`,
+          summary_pt_br: `Invariante ${id} verificado em ablação multi-seed.`,
+        })),
+        dream_rsi: {
+          cycle_id: 'dream-rsi-2026-12-28',
+          consolidation_tau: 'VERIFIED',
+          causal_counterfactual_consistency: 0.94,
+          phi_claim_blocked: true,
+          self_report_blocked: true,
+          evidence_digest: `sha256:${'b'.repeat(64)}`,
+          summary_pt_br: 'Consolidação Dream-RSI com consistência contrafactual verificada.',
+        },
+      },
+      containment: {
+        action_gates: ['G1', 'G2', 'G3', 'G4'].map((gateId, idx) => ({
+          gate_id: gateId,
+          name: `ActionGate ${gateId}`,
+          verdict: 'PASS',
+          fail_closed: true,
+          evidence_digest: `sha256:${String(idx + 1).padStart(64, 'c')}`,
+          summary_pt_br: `Portão ${gateId} operando em modo fail-closed.`,
+        })),
+        safety_plane: {
+          budget_remaining_units: 750,
+          budget_limit_units: 1000,
+          safety_veto_non_overridable: true,
+          safety_veto_active: false,
+          consent_scope_lgpd: 'lgpd:operacional:auditado',
+          pii_guard_active: true,
+          fallback_verdict: 'REJECTED_INDETERMINATE',
+          containment_gate_state: 'ENFORCED',
+          interrupt_authority_state: 'ARMED',
+          rollback_manager_checkpoint: 'ckpt-2026-12-28-001',
+        },
+      },
+      evaluation: {
+        dimensions: ['F1', 'F2', 'F3', 'F4', 'F5', 'F6'].map((id, idx) => ({
+          id,
+          name: `Dimensão ${id}`,
+          human_baseline_score: 0.82,
+          candidate_score: 0.85,
+          jagged_frontier_detected: false,
+          ece: 0.03,
+          brier: 0.07,
+          abstention_tau: 'VERIFIED',
+          evidence_digest: `sha256:${String(idx + 1).padStart(64, 'd')}`,
+        })),
+        formal_invariants: agi.USF_AGI_CANONICAL_INV_IDS.map((invId, idx) => ({
+          id: invId,
+          lean_theorem: `Arkhe.Invariants.${invId.replace(/-/g, '_')}`,
+          sorry_count: 0,
+          wasm_parity: 'VERIFIED',
+          tau: 'VERIFIED',
+          proof_digest: `sha256:${String(idx + 1).padStart(64, 'e')}`,
+        })),
+      },
+      governance: {
+        model_registry: [
+          {
+            model_id: 'arkhe-agi-v7-hybrid',
+            operation: 'pin',
+            expressivity: 'Hybrid',
+            status: 'BLOCKED_FREEZE_GATE',
+            guardian_quorum: '3/3 Guardian AIs',
+            authority_token_seam: 'S7',
+            l10_quarantine: false,
+            agievm_replay_digest: `sha256:${'f'.repeat(64)}`,
+            juno_receipt_anchor: 'juno:anchor:0x1234abcd',
+            bn254_proof_verified: true,
+            tee_workload_id: 'wavs-sgx-workload-01',
+          },
+        ],
+      },
+      ...overrides,
+    };
+    return {
+      ...base,
+      jcs_sha256: agi.computeUsfAgiJcsSha256(base),
+    };
+  }
+
+  // 1. Validação JCS/TTL estrita: VERIFIED, MISSING, EXPIRED, INVALID
+  const validSnap = makeValidAgiSnapshot();
+  const verified = agi.evaluateUsfAgiTelemetryJson(
+    agi.canonicalizeUsfAgiJcs(validSnap),
+    '2026-12-28T03:05:00Z',
+    'inline',
+  );
+  assert.equal(verified.status, 'VERIFIED');
+  assert.equal(verified.age_seconds, 300);
+  assert.equal(verified.summary?.verified_asm_count, 7);
+  assert.equal(verified.summary?.passed_action_gates, 4);
+  assert.equal(verified.summary?.verified_formal_invariants, 18);
+
+  const missing = agi.evaluateUsfAgiTelemetryJson(null, '2026-12-28T03:05:00Z');
+  assert.equal(missing.status, 'MISSING');
+  assert.equal(missing.snapshot, null);
+
+  const expired = agi.evaluateUsfAgiTelemetryJson(
+    agi.canonicalizeUsfAgiJcs(validSnap),
+    '2026-12-28T03:15:00.001Z',
+  );
+  assert.equal(expired.status, 'EXPIRED');
+  assert.equal(expired.snapshot, null);
+
+  const tampered = { ...validSnap, jcs_sha256: `sha256:${'0'.repeat(64)}` };
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(JSON.stringify(tampered), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+  );
+
+  // Chave duplicada em JSON estrito deve falhar fechado (INVALID)
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(
+      '{"schema_version":"usf.telemetry.agi-studio.v1","schema_version":"usf.telemetry.agi-studio.v1"}',
+      '2026-12-28T03:05:00Z',
+    ).status,
+    'INVALID',
+  );
+
+  // Violação de prova formal (sorry_count > 0 com tau VERIFIED) deve falhar fechado (INVALID)
+  const badProof = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      formal_invariants: validSnap.evaluation.formal_invariants.map((item, idx) =>
+        idx === 0 ? { ...item, sorry_count: 1, tau: 'VERIFIED' } : item,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(badProof), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+  );
+
+  // 2. Validadores fail-closed dos modais
+  const dispatchBlockedFreeze = agi.validateAgiDispatchAction({
+    actionScope: 'usf://agi/cognition/eval',
+    budgetCostUnits: 50,
+    budgetRemainingUnits: 750,
+    consentScopeLgpd: 'lgpd:operacional:auditado',
+    piiDetected: false,
+    gatesPassed: ['G1', 'G2', 'G3', 'G4'],
+    safetyVetoActive: false,
+    freezeGateStatus: 'NOT_AUTHORIZED',
+  });
+  assert.equal(dispatchBlockedFreeze.allowed, false);
+  assert.equal(dispatchBlockedFreeze.verdict, 'BLOCKED_FAIL_CLOSED');
+
+  const containmentShortReason = agi.validateAgiContainmentControl({
+    action: 'InterruptAuthority',
+    targetId: 'agi-exec-01',
+    reason: 'curto',
+    explicitConfirmation: true,
+  });
+  assert.equal(containmentShortReason.allowed, false);
+  assert.equal(containmentShortReason.verdict, 'VALIDATION_ERROR');
+
+  const containmentValid = agi.validateAgiContainmentControl({
+    action: 'AuthorityToken',
+    targetId: 'seam-s7-token-01',
+    reason: 'Revogação preventiva por desvio detectado no envelope S7.',
+    explicitConfirmation: true,
+  });
+  assert.equal(containmentValid.allowed, true);
+
+  const promotionBlocked = agi.validateAgiModelPromotion({
+    modelId: 'arkhe-agi-v7-hybrid',
+    operation: 'promote',
+    expressivity: 'Hybrid',
+    pendingGatesCount: 0,
+    freezeGateStatus: 'NOT_AUTHORIZED',
+    evidenceDigest: `sha256:${'a'.repeat(64)}`,
+  });
+  assert.equal(promotionBlocked.allowed, false);
+  assert.equal(promotionBlocked.verdict, 'BLOCKED_FAIL_CLOSED');
+
+  // 3. Exportação JCS preservando os 4 portões normativos
+  const exported = agi.buildAgiJcsExportPayload({
+    activeAgiView: 'cognition',
+    agiTelemetry: verified,
+    exportedAtUtc: '2026-12-28T03:06:00Z',
+  });
+  assert.equal(exported.normative_gates.freeze_gate, 'Freeze Gate: NOT_AUTHORIZED');
+  assert.equal(exported.normative_gates.policy_authority_ref, 'USF-FND-003');
+  assert.match(exported.jcs_sha256, /^sha256:[0-9a-f]{64}$/);
+
+  // 4. Filtro puro
+  const filtered = agi.filterAgiItems(
+    validSnap.cognition.asm_invariants,
+    'B3',
+    item => `${item.id} ${item.name}`,
+  );
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].id, 'B3');
+
+  // 5. Snapshot do repositório inclui agi_telemetry fail-closed (MISSING por padrão)
+  const repoPayload = usfRepositorySnapshot({ role: 'owner', id: 'owner-1' }, repoRoot);
+  assert.equal(repoPayload.agi_telemetry.status, 'MISSING');
+  assert.equal(repoPayload.agi_telemetry.snapshot, null);
+
+  // 6. Componente UsfAgiStudio conectado em app/usf/page.tsx sem duplicação nem regressões
+  const agiStudioPath = join(root, 'components/usf-agi-studio.tsx');
+  assert.equal(existsSync(agiStudioPath), true, 'components/usf-agi-studio.tsx deve existir');
+  const agiStudioSrc = readFileSync(agiStudioPath, 'utf8');
+  assert.equal(agiStudioSrc.includes('dangerouslySetInnerHTML'), false, 'usf-agi-studio.tsx não pode usar dangerouslySetInnerHTML');
+  assert.equal(agiStudioSrc.includes('URL.revokeObjectURL'), false, 'usf-agi-studio.tsx não deve chamar URL.revokeObjectURL síncrono; usar triggerBlobDownload');
+  assert.equal(agiStudioSrc.includes('\u2014'), false, 'usf-agi-studio.tsx não deve conter em-dash (slop:gate)');
+  for (const token of [
+    '@radix-ui/react-tabs',
+    'triggerBlobDownload',
+    'CopyButton',
+    'SlideOverDialog',
+    'SearchFilterField',
+    'Empty',
+    'agi-dispatch-action',
+    'agi-containment-control',
+    'agi-evidence-inspector',
+    'agi-model-promotion',
+    'aria-live="polite"',
+    'Limpar filtros',
+    'REJECTED_INDETERMINATE',
+    'SAFETY_VETO',
+    'INV-ARKHE-',
+    'ModelRegistry',
+    'ReceiptAnchor',
+    'BN254',
+    'workload_id',
+  ]) {
+    assert.ok(agiStudioSrc.includes(token), `components/usf-agi-studio.tsx deve conter "${token}"`);
+  }
+
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.ok(usfPageSrc.includes('UsfAgiStudio'), 'app/usf/page.tsx deve montar UsfAgiStudio');
 });
 
 test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos jcs_sha256 e evidence_digest sem reticências copiáveis', () => {
@@ -6487,6 +6845,33 @@ test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos 
     baseCss.includes('.digest-compact') && baseCss.includes('.digest-compact .digest'),
     'app/base.css deve estilizar .digest-compact para células de tabela estreitas e KPIs',
   );
+  const digestCompactMatch = baseCss.match(/\.digest-compact\s+\.digest\s*\{([^}]+)\}/);
+  assert.ok(
+    digestCompactMatch,
+    'app/base.css deve declarar o bloco .digest-compact .digest',
+  );
+  const digestCompactBody = digestCompactMatch[1];
+  for (const fontDecl of digestCompactBody.matchAll(/font-size\s*:\s*([^;]+)/gi)) {
+    for (const pxMatch of fontDecl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)) {
+      const px = Number(pxMatch[1]);
+      assert.ok(
+        px >= 13,
+        `.digest-compact .digest em app/base.css não pode usar font-size < 13px (encontrado: ${fontDecl[0].trim()})`,
+      );
+    }
+  }
+  for (const spacingDecl of digestCompactBody.matchAll(
+    /\b(?:padding(?:-(?:top|right|bottom|left))?|gap)\s*:\s*([^;]+)/gi,
+  )) {
+    for (const pxMatch of spacingDecl[1].matchAll(/(\d+(?:\.\d+)?)px/gi)) {
+      const px = Number(pxMatch[1]);
+      assert.equal(
+        px % 4,
+        0,
+        `.digest-compact .digest em app/base.css não pode usar espaçamento fora de múltiplos de 4px (encontrado: ${spacingDecl[0].trim()})`,
+      );
+    }
+  }
 
   const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
   assert.match(

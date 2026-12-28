@@ -72,6 +72,8 @@ export const AUDIT_ACTION_LABELS = Object.freeze({
   evaluation_cycle_measured: 'Capacidades comparadas',
   evaluation_promote: 'Candidato promovido no estudo',
   evaluation_rollback: 'Rollback do estudo',
+
+  // Roleplay N1
   roleplay_n1_manifest_registered: 'Manifesto de roleplay N1 registrado',
   roleplay_n1_receipt_issued: 'Recibo de roleplay N1 emitido',
 });

@@ -31,10 +31,11 @@ Compila os headers e fontes C++20 reais (`csrc/tensor_boundary_utils.hpp`, `csrc
   destrutor, rejeição fail-closed em handle `0`/movido antes de qualquer `reinterpret_cast`/chamada
   CUDA, holder `std::unique_ptr` em `pybind.cpp` e retenção de `graph_owner_` em
   `EventRecordNodeHandle`;
-- `Lockable` (`csrc/utils/lockable.hpp`) e `BlockManagerMutexAcquire` (`csrc/engine/block_manager.hpp`)
-  garantem rollback de `state_manager` quando o segundo lock (`block_manager->lock()`) lança exceção,
-  destrutor `~BlockManagerMutexAcquire() noexcept` via `unlock_nothrow()` sem `std::terminate` mesmo
-  sob erro de `pthread_mutex_unlock`, e ausência de `abort()` em `clock_gettime`;
+- `csrc/utils/lockable.hpp` e `csrc/engine/block_manager.hpp` (`Lockable`, `BlockManager` e
+  `BlockManagerMutexAcquire`) migram para `std::timed_mutex` (`try_lock_for(20s)`) +
+  `std::unique_lock<std::timed_mutex>`, garantindo rollback RAII em exceção no construtor,
+  destrutor `noexcept`, rejeição fail-closed com GIL retido e remoção de `pthread_mutex_t`/
+  `clock_gettime`/`abort()`;
 - `prepare_tensor_input_v4.cpp` (`prepare_prompt_v4` e `prepare_decode_v4`) rejeita fail-closed
   `p_seq == nullptr`, `block_table` fora dos limites (prompt e decode), `swa_block_size <= 0`,
   `state_id < 0`, `window_size < 0`, `block_size <= 0` e `seq_data == nullptr` no modo YoCo;
@@ -374,6 +375,7 @@ struct CopyCall {
 };
 
 inline std::vector<CopyCall> g_copy_calls;
+inline int g_py_gil_held = 0;
 
 inline void reset_copy_calls() { g_copy_calls.clear(); }
 
@@ -393,7 +395,7 @@ inline void reset_copy_calls() { g_copy_calls.clear(); }
 #define TORCH_CHECK_LT(a, b) TORCH_CHECK((a) < (b), "TORCH_CHECK_LT failed")
 #define TORCH_CHECK_LE(a, b) TORCH_CHECK((a) <= (b), "TORCH_CHECK_LE failed")
 
-inline int PyGILState_Check() { return 0; }
+inline int PyGILState_Check() { return ::deepinfer_engine_stub::g_py_gil_held; }
 
 namespace c10 {
 
@@ -4244,13 +4246,15 @@ def test_prepare_v4_zos_and_block_load_plan_boundaries(tmp_path: Path) -> None:
     )
 
 
-_BLOCK_MANAGER_EXCEPTION_SAFETY_HARNESS_CPP = r"""
-#include <cerrno>
+_LOCKABLE_RAII_HARNESS_CPP = r"""
+#include <chrono>
+#include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <sys/time.h>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -4261,126 +4265,238 @@ namespace py = pybind11;
 
 #include "engine/block_manager.hpp"
 
-static_assert(
-    noexcept(std::declval<BlockManager &>().unlock_nothrow()),
-    "BlockManager::unlock_nothrow() deve ser noexcept");
-static_assert(
-    std::is_nothrow_destructible_v<BlockManagerMutexAcquire>,
-    "~BlockManagerMutexAcquire() deve ser noexcept");
+static_assert(std::is_nothrow_destructible_v<BlockManagerMutexAcquire>,
+    "BlockManagerMutexAcquire destructor must be noexcept");
+static_assert(!std::is_copy_constructible_v<BlockManagerMutexAcquire>,
+    "BlockManagerMutexAcquire must not be copy-constructible");
+static_assert(!std::is_copy_assignable_v<BlockManagerMutexAcquire>,
+    "BlockManagerMutexAcquire must not be copy-assignable");
+static_assert(!std::is_move_constructible_v<BlockManagerMutexAcquire>,
+    "BlockManagerMutexAcquire must not be move-constructible");
+static_assert(!std::is_move_assignable_v<BlockManagerMutexAcquire>,
+    "BlockManagerMutexAcquire must not be move-assignable");
+static_assert(noexcept(std::declval<BlockManager &>().unlock()),
+    "BlockManager::unlock() must be noexcept");
+static_assert(std::is_same_v<decltype(std::declval<BlockManager &>().acquire_lock()), std::unique_lock<std::timed_mutex>>,
+    "BlockManager::acquire_lock() must return std::unique_lock<std::timed_mutex>");
+static_assert(deepinfer::Lockable::kDefaultLockTimeout == std::chrono::seconds(20),
+    "Lockable default timeout must remain 20s");
+
+static void expect_fail_closed(const std::string &label, const std::function<void()> &fn) {
+    bool threw = false;
+    std::string msg;
+    try {
+        fn();
+    } catch (const std::runtime_error &e) {
+        threw = true;
+        msg = e.what();
+    }
+    if (!threw) {
+        std::cerr << "EXPECTED FAIL_CLOSED exception for " << label << " but succeeded\n";
+        std::exit(1);
+    }
+    if (msg.find("FAIL_CLOSED") == std::string::npos) {
+        std::cerr << "EXPECTED FAIL_CLOSED prefix for " << label << ", got: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+static bool can_acquire_from_other_thread(const std::shared_ptr<BlockManager> &mgr, std::chrono::milliseconds timeout) {
+    bool acquired = false;
+    std::thread probe([&] {
+        try {
+            auto guard = mgr->acquire_lock(timeout);
+            acquired = guard.owns_lock();
+        } catch (const std::runtime_error &) {
+            acquired = false;
+        }
+    });
+    probe.join();
+    return acquired;
+}
 
 int main() {
     auto block_manager = std::make_shared<BlockManager>(8);
-    auto state_manager = std::make_shared<BlockManager>(4);
-    std::shared_ptr<BlockManager> null_manager;
+    auto state_manager = std::make_shared<BlockManager>(8);
 
-    // 1. Caminho positivo: aquisicao e liberacao normal (com e sem state_manager).
-    {
-        BlockManagerMutexAcquire guard(block_manager, state_manager);
-        (void)guard;
-    }
-    if (block_manager->unlock_nothrow() != EPERM || state_manager->unlock_nothrow() != EPERM) {
-        std::cerr << "Esperava ambos os mutexes liberados apos saida normal de escopo\n";
+    // 1. Default timeout is 20s; negative timeout fails closed.
+    if (block_manager->lock_timeout() != std::chrono::seconds(20)) {
+        std::cerr << "unexpected default lock_timeout\n";
         return 1;
     }
-    {
-        BlockManagerMutexAcquire guard_no_state(block_manager, null_manager);
-        (void)guard_no_state;
-    }
-    if (block_manager->unlock_nothrow() != EPERM) {
-        std::cerr << "Esperava block_manager liberado quando state_manager e nulo\n";
-        return 1;
-    }
-
-    // 2. Rollback quando o 2o lock (block_manager->lock()) falha com excecao:
-    //    Com PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP, manter block_manager travado na mesma thread
-    //    faz block_manager->lock() retornar EDEADLK e lancar std::runtime_error imediatamente.
-    //    state_manager DEVE ser liberado no catch (...) sem vazar o lock nem causar deadlock.
-    block_manager->lock();
-    bool second_lock_threw = false;
-    try {
-        BlockManagerMutexAcquire guard(block_manager, state_manager);
-        (void)guard;
-    } catch (const std::runtime_error &) {
-        second_lock_threw = true;
-    }
-    if (!second_lock_threw) {
-        std::cerr << "Esperava std::runtime_error ao falhar o 2o lock (block_manager->lock())\n";
-        block_manager->unlock_nothrow();
-        return 1;
-    }
-
-    // Verifica que state_manager nao ficou travado (mesma thread e outra thread conseguem adquirir).
-    if (state_manager->unlock_nothrow() != EPERM) {
-        std::cerr << "Vazamento de lock: state_manager permaneceu travado apos falha em block_manager->lock()\n";
-        block_manager->unlock_nothrow();
-        return 1;
-    }
-    bool peer_acquired_state = false;
-    std::thread peer([&]() {
-        state_manager->lock();
-        peer_acquired_state = true;
-        state_manager->unlock();
+    expect_fail_closed("negative lock_timeout", [&] {
+        block_manager->set_lock_timeout(std::chrono::milliseconds(-1));
     });
-    peer.join();
-    if (!peer_acquired_state) {
-        std::cerr << "Thread auxiliar nao conseguiu adquirir state_manager apos rollback\n";
-        block_manager->unlock_nothrow();
+
+    block_manager->set_lock_timeout(std::chrono::milliseconds(50));
+    state_manager->set_lock_timeout(std::chrono::milliseconds(50));
+
+    // 2. RAII rollback: when block_manager is contended and times out, state_manager
+    //    must be automatically unlocked before the exception propagates.
+    {
+        std::promise<void> bm_locked;
+        std::promise<void> release_bm;
+        auto bm_locked_fut = bm_locked.get_future();
+        auto release_bm_fut = release_bm.get_future();
+
+        std::thread holder([&] {
+            auto hold_guard = block_manager->acquire_lock();
+            bm_locked.set_value();
+            release_bm_fut.wait();
+        });
+        bm_locked_fut.wait();
+
+        expect_fail_closed("BlockManagerMutexAcquire contended block_manager timeout", [&] {
+            BlockManagerMutexAcquire guard(block_manager, state_manager);
+            (void)guard;
+        });
+
+        // While holder STILL owns block_manager, state_manager MUST be free (rollback succeeded).
+        if (!can_acquire_from_other_thread(state_manager, std::chrono::milliseconds(50))) {
+            std::cerr << "state_manager remained locked after BlockManagerMutexAcquire constructor exception!\n";
+            release_bm.set_value();
+            holder.join();
+            return 1;
+        }
+
+        release_bm.set_value();
+        holder.join();
+    }
+
+    // 3. RAII rollback on null block_manager and aliased managers.
+    {
+        std::shared_ptr<BlockManager> null_bm;
+        expect_fail_closed("BlockManagerMutexAcquire null block_manager", [&] {
+            BlockManagerMutexAcquire guard(null_bm, state_manager);
+            (void)guard;
+        });
+        if (!can_acquire_from_other_thread(state_manager, std::chrono::milliseconds(50))) {
+            std::cerr << "state_manager leaked after null block_manager rejection!\n";
+            return 1;
+        }
+
+        expect_fail_closed("BlockManagerMutexAcquire aliased managers", [&] {
+            BlockManagerMutexAcquire guard(state_manager, state_manager);
+            (void)guard;
+        });
+        if (!can_acquire_from_other_thread(state_manager, std::chrono::milliseconds(50))) {
+            std::cerr << "state_manager leaked after aliased manager rejection!\n";
+            return 1;
+        }
+    }
+
+    // 4. GIL held rejection is fail-closed and leaves both mutexes unlocked.
+    deepinfer_engine_stub::g_py_gil_held = 1;
+    expect_fail_closed("acquire_lock with GIL held", [&] { (void)block_manager->acquire_lock(); });
+    expect_fail_closed("BlockManagerMutexAcquire with GIL held", [&] {
+        BlockManagerMutexAcquire guard(block_manager, state_manager);
+        (void)guard;
+    });
+    deepinfer_engine_stub::g_py_gil_held = 0;
+    if (!can_acquire_from_other_thread(state_manager, std::chrono::milliseconds(50)) ||
+        !can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(50))) {
+        std::cerr << "mutexes remained locked after GIL-held rejection!\n";
+        return 1;
+    }
+
+    // 5. Active mutual exclusion during BlockManagerMutexAcquire scope and clean release on scope exit.
+    {
+        BlockManagerMutexAcquire guard(block_manager, state_manager);
+        if (can_acquire_from_other_thread(state_manager, std::chrono::milliseconds(20))) {
+            std::cerr << "state_manager was not actually locked by BlockManagerMutexAcquire!\n";
+            return 1;
+        }
+        if (can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(20))) {
+            std::cerr << "block_manager was not actually locked by BlockManagerMutexAcquire!\n";
+            return 1;
+        }
+    }
+    if (!can_acquire_from_other_thread(state_manager, std::chrono::milliseconds(50)) ||
+        !can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(50))) {
+        std::cerr << "mutexes were not released when BlockManagerMutexAcquire exited scope!\n";
+        return 1;
+    }
+
+    // 6. Single-lock mode (state_manager == nullptr).
+    {
+        std::shared_ptr<BlockManager> null_state;
+        BlockManagerMutexAcquire guard(block_manager, null_state);
+        if (can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(20))) {
+            std::cerr << "block_manager was not locked in single-lock mode!\n";
+            return 1;
+        }
+    }
+    if (!can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(50))) {
+        std::cerr << "block_manager was not released after single-lock scope exit!\n";
+        return 1;
+    }
+
+    // 7. BlockManager::reset() exception safety: throwing inside blocks.reset() must release the lock.
+    auto allocated = block_manager->allocate_nolock(1);
+    bool reset_threw = false;
+    try {
+        block_manager->reset();
+    } catch (const std::runtime_error &) {
+        reset_threw = true;
+    }
+    if (!reset_threw) {
+        std::cerr << "expected BlockManager::reset() to throw while blocks are allocated\n";
+        return 1;
+    }
+    if (!can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(50))) {
+        std::cerr << "BlockManager::reset() leaked mutex on exception!\n";
+        return 1;
+    }
+    block_manager->free_blocks(allocated);
+    block_manager->reset();
+
+    // 8. Manual lock()/unlock() compatibility for Python bindings.
+    block_manager->lock();
+    if (can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(20))) {
+        std::cerr << "BlockManager::lock() did not hold mutex!\n";
         return 1;
     }
     block_manager->unlock();
-
-    // 3. Rollback quando block_manager e nulo: state_manager deve ser liberado sem vazamento.
-    bool null_bm_threw = false;
-    try {
-        BlockManagerMutexAcquire guard(null_manager, state_manager);
-        (void)guard;
-    } catch (const std::runtime_error &) {
-        null_bm_threw = true;
-    }
-    if (!null_bm_threw || state_manager->unlock_nothrow() != EPERM) {
-        std::cerr << "Esperava excecao e liberacao de state_manager quando block_manager e nulo\n";
+    if (!can_acquire_from_other_thread(block_manager, std::chrono::milliseconds(50))) {
+        std::cerr << "BlockManager::unlock() did not release mutex!\n";
         return 1;
     }
-
-    // 4. Destrutor noexcept quando pthread_mutex_unlock retorna erro (EPERM):
-    //    Desbloquear manualmente antes do fim do escopo forca pthread_mutex_unlock a retornar EPERM
-    //    no destrutor. Antes da correcao isso disparava TORCH_CHECK -> std::terminate().
-    {
-        BlockManagerMutexAcquire guard(block_manager, state_manager);
-        block_manager->unlock();
-        state_manager->unlock();
-    }
-
-    // Confirma que ambos os mutexes permanecem utilizaveis apos o destrutor noexcept registrar o erro.
-    {
-        BlockManagerMutexAcquire guard_after(block_manager, state_manager);
-        (void)guard_after;
-    }
-
     return 0;
 }
 """
 
 
-def test_block_manager_mutex_acquire_exception_safety(tmp_path: Path) -> None:
-    """Compila `lockable.hpp` e `block_manager.hpp` reais com ASan/UBSan e valida exception safety.
+def test_block_manager_timed_mutex_raii_rollback(tmp_path: Path) -> None:
+    """Compila e executa `lockable.hpp` e `block_manager.hpp` reais com ASan/UBSan validando `std::timed_mutex` e rollback RAII.
 
-    Valida rollback de `state_manager` quando o 2o lock (`block_manager->lock()`) falha com excecao,
-    destrutor `~BlockManagerMutexAcquire() noexcept` sob erro de `pthread_mutex_unlock` (`EPERM`)
-    sem `std::terminate()`, e remocao de `abort()` em `Lockable::lock_()`.
+    Falha imediatamente se `Lockable` reintroduzir `pthread_mutex_t`/`clock_gettime`/`abort()` ou se
+    `BlockManagerMutexAcquire` vazar `state_manager` em exceção no construtor ou perder destrutor `noexcept`.
     """
+    lockable_src = (_CSRC_DIR / "utils" / "lockable.hpp").read_text(encoding="utf-8")
+    assert "std::timed_mutex" in lockable_src
+    assert "std::unique_lock<std::timed_mutex>" in lockable_src
+    assert "try_lock_for" in lockable_src
+    for forbidden in (
+        "pthread_mutex_t",
+        "PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP",
+        "pthread_mutex_clocklock",
+        "clock_gettime",
+        "abort(",
+    ):
+        assert forbidden not in lockable_src, f"Símbolo legado proibido encontrado em lockable.hpp: {forbidden}"
     compiler = _find_cxx_compiler()
     stub_inc = tmp_path / "stubs"
     (stub_inc / "torch").mkdir(parents=True)
     (stub_inc / "pybind11").mkdir(parents=True)
 
     (stub_inc / "torch" / "extension.h").write_text(_ENGINE_TORCH_EXTENSION_H, encoding="utf-8")
+    (stub_inc / "torch" / "torch.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
     (stub_inc / "pybind11" / "pybind11.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
     (stub_inc / "pybind11" / "numpy.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
 
-    harness = tmp_path / "block_manager_exception_safety_harness.cpp"
-    harness.write_text(_BLOCK_MANAGER_EXCEPTION_SAFETY_HARNESS_CPP, encoding="utf-8")
-    binary = tmp_path / "block_manager_exception_safety_harness"
+    harness = tmp_path / "lockable_raii_harness.cpp"
+    harness.write_text(_LOCKABLE_RAII_HARNESS_CPP, encoding="utf-8")
+    binary = tmp_path / "lockable_raii_harness"
 
     cmd = [
         compiler,
@@ -4405,14 +4521,9 @@ def test_block_manager_mutex_acquire_exception_safety(tmp_path: Path) -> None:
     assert res_compile.returncode == 0, f"Falha ao compilar lockable.hpp/block_manager.hpp com ASan/UBSan:\n{res_compile.stderr}"
 
     res_run = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
-    assert res_run.returncode == 0, f"Harness BlockManagerMutexAcquire falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
-    assert "BlockManagerMutexAcquire destructor failed to unlock block_manager" in res_run.stderr
-    assert "BlockManagerMutexAcquire destructor failed to unlock state_manager" in res_run.stderr
-
-    lockable_src = (_CSRC_DIR / "utils" / "lockable.hpp").read_text(encoding="utf-8")
-    assert "abort()" not in lockable_src
-    assert "TORCH_CHECK(clock_gettime(" in lockable_src
-    assert "int unlock_nothrow_() noexcept" in lockable_src
+    assert res_run.returncode == 0, (
+        f"Harness lockable/BlockManagerMutexAcquire falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
+    )
 
 
 _SCHEDULER_OUTPUTS_CAPSULE_HARNESS_CPP = r"""

@@ -1,6 +1,7 @@
 'use client';
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { useRouter, useSearchParams } from 'next/navigation';
 import * as Tabs from '@radix-ui/react-tabs';
 import { useQuery } from '@tanstack/react-query';
@@ -118,6 +119,11 @@ import {
 } from '@/components/ui';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
+
+const UsfAgiStudio = dynamic(
+  () => import('@/components/usf-agi-studio').then(mod => mod.UsfAgiStudio),
+  { loading: () => <LoadingCards /> },
+);
 
 type PolicyInspector = {
   subtitle: string;
@@ -313,6 +319,7 @@ function UsfUnifiedStudioContent() {
   const [xcfReviewedIds, setXcfReviewedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [xcfBlockersModalOpen, setXcfBlockersModalOpen] = useState(false);
   const [xcfTestsModalOpen, setXcfTestsModalOpen] = useState(false);
+  const [xcfExportError, setXcfExportError] = useState<string | null>(null);
   const xcfReturnFocusRef = useRef<HTMLButtonElement | null>(null);
 
   // Visão 8: Auditoria de Trust & Identidade
@@ -451,11 +458,13 @@ function UsfUnifiedStudioContent() {
       'usf-xcf-review-summary.json',
     );
     if (!downloaded) {
-      setLiveMessage(
-        'Não foi possível exportar o resumo JSON da revisão XCF-001..009 neste ambiente.',
-      );
+      const errorMessage =
+        'Não foi possível exportar o resumo JSON da revisão XCF-001..009 neste ambiente.';
+      setXcfExportError(errorMessage);
+      setLiveMessage(errorMessage);
       return;
     }
+    setXcfExportError(null);
     setLiveMessage('Resumo JSON da revisão XCF-001..009 exportado.');
   }
 
@@ -610,7 +619,24 @@ function UsfUnifiedStudioContent() {
                   </div>
                   <div className="usf-kpi">
                     <small>Integridade RFC 8785 (JCS)</small>
-                    <Digest value={verifiedTelemetry.snapshot.jcs_sha256} compact />
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                      }}
+                      title={verifiedTelemetry.snapshot.jcs_sha256}
+                    >
+                      <Digest value={verifiedTelemetry.snapshot.jcs_sha256} compact />
+                      <CopyButton
+                        value={verifiedTelemetry.snapshot.jcs_sha256}
+                        label="Copiar digest JCS"
+                        copiedLabel="Digest JCS copiado"
+                        copiedAnnouncement="Digest JCS (RFC 8785) copiado para a área de transferência."
+                        failedAnnouncement="Não foi possível copiar o digest JCS. Confira a permissão do navegador."
+                      />
+                    </div>
                     <span>{verifiedTelemetry.normative_gates.freeze_gate}</span>
                   </div>
                 </div>
@@ -670,7 +696,24 @@ function UsfUnifiedStudioContent() {
                               </span>
                             </td>
                             <td className="usf-mono">
-                              <Digest value={gate.evidence_digest} compact />
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                  flexWrap: 'wrap',
+                                }}
+                                title={gate.evidence_digest}
+                              >
+                                <Digest value={gate.evidence_digest} compact />
+                                <CopyButton
+                                  value={gate.evidence_digest}
+                                  label={`Copiar digest ${gate.ac_id}`}
+                                  copiedLabel={`Digest ${gate.ac_id} copiado`}
+                                  copiedAnnouncement={`Digest de evidência ${gate.ac_id} copiado para a área de transferência.`}
+                                  failedAnnouncement={`Não foi possível copiar o digest de evidência ${gate.ac_id}. Confira a permissão do navegador.`}
+                                />
+                              </div>
                             </td>
                             <td>{gate.summary_pt_br}</td>
                           </tr>
@@ -2325,6 +2368,8 @@ function UsfUnifiedStudioContent() {
                 </div>
               </div>
 
+              {xcfExportError ? <Notice error>{xcfExportError}</Notice> : null}
+
               <div className="usf-kpi-grid">
                 <div className="usf-kpi">
                   <small>Veredicto da Revisão</small>
@@ -3029,6 +3074,11 @@ function UsfUnifiedStudioContent() {
               </>
             ) : null}
           </ArkheDrawer>
+
+          <UsfAgiStudio
+            agiTelemetry={repoSnapshot.data?.agi_telemetry ?? null}
+            repositorySnapshot={repoSnapshot.data ?? null}
+          />
 
           {/* ================================================================
               MODAIS ACESSÍVEIS (SlideOverDialog & ConfirmDialog)

@@ -19,6 +19,7 @@ import { demand, Fault } from './documents.mjs';
 import { verifySignature } from './crypto.mjs';
 import { askOllama } from './ollama.mjs';
 import { claimLab, labBusy } from './lab-lock.mjs';
+import { evaluateUsfAgiTelemetryJson } from './usf-agi-contract.ts';
 const execute = promisify(execFile);
 const sha = value => createHash('sha256').update(value).digest('hex');
 const now = () => new Date().toISOString();
@@ -1261,6 +1262,31 @@ export function usfRepositorySnapshot(user, rootDir = undefined, options = {}) {
   }
 
   const acMatrixTelemetry = resolveUsfAcMatrixTelemetry(effectiveRoot, options);
+  const agiTelemetry = (() => {
+    const evalNow = typeof options?.nowUtc === 'string' ? options.nowUtc : now();
+    if (options?.agiTelemetryJson !== undefined) {
+      return evaluateUsfAgiTelemetryJson(options.agiTelemetryJson, evalNow, 'inline');
+    }
+    const configuredAgiPath =
+      typeof options?.agiTelemetryPath === 'string' && options.agiTelemetryPath.trim()
+        ? options.agiTelemetryPath.trim()
+        : typeof process.env.ARKHE_USF_AGI_TELEMETRY_PATH === 'string' &&
+            process.env.ARKHE_USF_AGI_TELEMETRY_PATH.trim()
+          ? process.env.ARKHE_USF_AGI_TELEMETRY_PATH.trim()
+          : null;
+    const candidatePath = configuredAgiPath
+      ? resolve(effectiveRoot, configuredAgiPath)
+      : resolve(effectiveRoot, 'schemas/usf/agi_telemetry.v1.json');
+    const source = configuredAgiPath ? 'env_file' : 'repo_artifact';
+    if (!fs.existsSync(candidatePath)) {
+      return evaluateUsfAgiTelemetryJson(null, evalNow, configuredAgiPath ? 'env_file' : 'none');
+    }
+    try {
+      return evaluateUsfAgiTelemetryJson(fs.readFileSync(candidatePath), evalNow, source);
+    } catch {
+      return evaluateUsfAgiTelemetryJson('{invalid', evalNow, source);
+    }
+  })();
 
   const payload = {
     schema_version: 'usf.p7-repo-snapshot.v1',
@@ -1270,6 +1296,7 @@ export function usfRepositorySnapshot(user, rootDir = undefined, options = {}) {
     original_rc4_source_127ed848: 'NOT_RECOVERED',
     canonical_labs_count: acMatrixTelemetry.summary?.total_labs ?? null,
     ac_matrix_telemetry: acMatrixTelemetry,
+    agi_telemetry: agiTelemetry,
     schema_registry: {
       registry_version: String(rawRegistry.registry_version || ''),
       draft: String(rawRegistry.draft || ''),

@@ -49,6 +49,8 @@ pub const MAX_CONTROL_SLOTS_PER_TICK: usize = 8;
 // - `SLOT_WRITING -> SLOT_PENDING`: produtor publica payload e `is_step_action` (`store Release`).
 // - `SLOT_PENDING -> SLOT_PROCESSING`: consumidor único RT reivindica slot (`CAS AcqRel/Relaxed`).
 // - `SLOT_PENDING -> SLOT_FREE`: produtor cancela por timeout/fechamento (`CAS AcqRel/Acquire`).
+// - `SLOT_PROCESSING -> SLOT_PENDING`: consumidor RT devolve `StepAction` se `max_step_actions`
+//   estiver saturado após eventual corrida ABA em `is_step_action` (`CAS Release/Acquire`).
 // - `SLOT_PROCESSING -> SLOT_DONE`: consumidor RT publica resposta (`CAS Release/Acquire`).
 // - `SLOT_PROCESSING -> SLOT_ABANDONED`: produtor abandona por timeout/fechamento (`CAS AcqRel/Acquire`).
 // - `SLOT_ABANDONED -> SLOT_FREE`: consumidor RT recicla exclusivamente via `CAS Release/Relaxed`
@@ -218,9 +220,14 @@ pub(crate) struct FixedIpcCommandPool {
 // SAFETY: O acesso exclusivo aos campos `UnsafeCell` de cada `CommandSlot` é estritamente
 // sincronizado pela máquina de estados fechada `state` (`Acquire`/`Release`):
 // - Produtor IPC detém acesso exclusivo durante `SLOT_WRITING` e `SLOT_DONE`.
-// - Consumidor único RT detém acesso exclusivo durante `SLOT_PROCESSING` (e recicla
-//   `SLOT_ABANDONED -> SLOT_FREE` exclusivamente via CAS sem descartar `auth_staging`).
-// - A inspeção de orçamento de `StepAction` em `SLOT_PENDING` lê apenas `is_step_action` (atômico).
+// - Consumidor único RT detém acesso exclusivo durante `SLOT_PROCESSING`, somente após
+//   vencer `compare_exchange(SLOT_PENDING, SLOT_PROCESSING)` (e recicla `SLOT_ABANDONED ->
+//   SLOT_FREE` exclusivamente via CAS sem descartar `auth_staging`).
+// - A inspeção rápida de orçamento de `StepAction` em `SLOT_PENDING` lê apenas `is_step_action`
+//   (atômico); se ocorrer corrida ABA após o CAS, o RT devolve o slot via `CAS(SLOT_PROCESSING,
+//   SLOT_PENDING)` (ou recicla `SLOT_ABANDONED -> SLOT_FREE` via CAS se o produtor abandonou).
+// - Cancelamento/abandono no produtor (`cancel_or_collect_slot`) usa CAS estrito, nunca `swap`
+//   incondicional, preservando a consistência da devolução reversível.
 unsafe impl Send for FixedIpcCommandPool {}
 unsafe impl Sync for FixedIpcCommandPool {}
 
@@ -470,14 +477,41 @@ impl FixedIpcCommandPool {
             }
 
             // SAFETY: Consumidor único RT detém acesso exclusivo durante `SLOT_PROCESSING`.
-            let (cmd, auth_ref, cause_str) = unsafe {
-                let cmd = *slot.command.get();
+            let cmd = unsafe { *slot.command.get() };
+            if matches!(cmd, RtCommand::StepAction { .. }) && step_actions >= max_step_actions {
+                if let Err(actual) = slot.state.compare_exchange(
+                    SLOT_PROCESSING,
+                    SLOT_PENDING,
+                    Ordering::Release,
+                    Ordering::Acquire,
+                ) {
+                    debug_assert_eq!(
+                        actual, SLOT_ABANDONED,
+                        "estado inesperado ao devolver StepAction para SLOT_PENDING: {actual}"
+                    );
+                    // Produtor marcou `SLOT_ABANDONED` por timeout ou fechamento durante a inspeção.
+                    let recycled = slot.state.compare_exchange(
+                        SLOT_ABANDONED,
+                        SLOT_FREE,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
+                    debug_assert!(
+                        recycled.is_ok(),
+                        "falha ao reciclar SLOT_ABANDONED -> SLOT_FREE via CAS: {recycled:?}"
+                    );
+                }
+                continue;
+            }
+
+            // SAFETY: Consumidor único RT detém acesso exclusivo durante `SLOT_PROCESSING`.
+            let (auth_ref, cause_str) = unsafe {
                 let auth_ref = (*slot.auth_staging.get()).as_deref();
                 let len = (*slot.cause_len.get()).min(PREEMPTION_CAUSE_MAX_BYTES);
                 let cause_slice =
                     std::slice::from_raw_parts(slot.cause_buf.get().cast::<u8>(), len);
                 let cause_str = std::str::from_utf8(cause_slice).unwrap_or("ipc-preempt");
-                (cmd, auth_ref, cause_str)
+                (auth_ref, cause_str)
             };
 
             if matches!(cmd, RtCommand::StepAction { .. }) {
@@ -1808,6 +1842,122 @@ mod tests {
         stop.store(true, Ordering::Release);
         rt_sim.join().unwrap();
         assert_eq!(pool.busy_slots(), 0);
+    }
+
+    #[test]
+    fn fixed_ipc_command_pool_timeout_and_step_budget_never_leaks_slots() {
+        let pool = Arc::new(FixedIpcCommandPool::new());
+        let frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Actuate33Dof,
+            sequence: 1,
+            intent_digest: [0x22; 32],
+            proceed_token: None,
+        };
+        let cmds = [JointCommand::default(); DOF_COUNT];
+
+        // Fase 1: consumidor com orçamento de StepAction = 0 força devolução reversível
+        // `SLOT_PROCESSING -> SLOT_PENDING` enquanto produtores concorrentes sofrem timeout.
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_rt = Arc::clone(&stop);
+        let pool_rt = Arc::clone(&pool);
+        let rt_thread = thread::spawn(move || {
+            let mut cursor = 0usize;
+            let mut tick = 0u64;
+            while !stop_rt.load(Ordering::Acquire) {
+                // Alterna entre orçamento 0 (força devolução de todo StepAction) e orçamento 1.
+                let step_budget = if tick.is_multiple_of(3) {
+                    0
+                } else {
+                    MAX_STEP_ACTIONS_PER_TICK
+                };
+                let _ = pool_rt.drain_bounded(
+                    &mut cursor,
+                    MAX_CONTROL_SLOTS_PER_TICK,
+                    step_budget,
+                    |_, _, _| RtReply::Ok,
+                );
+                tick = tick.wrapping_add(1);
+                thread::yield_now();
+            }
+            // Dreno final para liberar qualquer slot ainda em `SLOT_PROCESSING`/`SLOT_ABANDONED`.
+            let _ = pool_rt.drain_bounded(
+                &mut cursor,
+                IPC_COMMAND_POOL_SLOTS,
+                IPC_COMMAND_POOL_SLOTS,
+                |_, _, _| RtReply::Ok,
+            );
+        });
+
+        let mut producers = Vec::new();
+        for worker in 0..8usize {
+            let p = Arc::clone(&pool);
+            producers.push(thread::spawn(move || {
+                for iter in 0..120usize {
+                    let cmd = if (worker + iter).is_multiple_of(2) {
+                        RtCommand::StepAction {
+                            frame,
+                            commands: cmds,
+                        }
+                    } else {
+                        RtCommand::Heartbeat
+                    };
+                    let timeout = Duration::from_micros(50 + ((iter % 5) as u64) * 50);
+                    match p.submit_and_wait(cmd, None, None, timeout) {
+                        Ok(RtReply::Ok) | Err("rt_timeout") => {}
+                        other => panic!("resultado inesperado sob contenção de timeout: {other:?}"),
+                    }
+                }
+            }));
+        }
+
+        for h in producers {
+            h.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        rt_thread.join().unwrap();
+
+        // Todos os 64 slots devem retornar a `SLOT_FREE` (zero vazamento em `SLOT_ABANDONED`).
+        for (idx, slot) in pool.slots.iter().enumerate() {
+            assert_eq!(
+                slot.state.load(Ordering::Acquire),
+                SLOT_FREE,
+                "slot {idx} vazou após timeouts concorrentes e saturação de orçamento StepAction"
+            );
+        }
+
+        // Fase 2: reutiliza mais de 2x a capacidade do pool após a contenção.
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let stop2_rt = Arc::clone(&stop2);
+        let pool2_rt = Arc::clone(&pool);
+        let rt_thread2 = thread::spawn(move || {
+            let mut cursor = 0usize;
+            while !stop2_rt.load(Ordering::Acquire) {
+                let n = pool2_rt.drain_bounded(
+                    &mut cursor,
+                    MAX_CONTROL_SLOTS_PER_TICK,
+                    MAX_STEP_ACTIONS_PER_TICK,
+                    |_, _, _| RtReply::Reconciled,
+                );
+                if n == 0 {
+                    thread::sleep(Duration::from_micros(50));
+                }
+            }
+        });
+
+        for _ in 0..(IPC_COMMAND_POOL_SLOTS * 2) {
+            let reply = pool
+                .submit_and_wait(
+                    RtCommand::AcknowledgeReconciliation,
+                    None,
+                    None,
+                    Duration::from_secs(2),
+                )
+                .expect("pool não pode vazar slots após contenção de timeout");
+            assert!(matches!(reply, RtReply::Reconciled));
+        }
+
+        stop2.store(true, Ordering::Release);
+        rt_thread2.join().unwrap();
     }
 
     #[test]

@@ -32,5 +32,6 @@ tracing.workspace = true
 x509-parser = "0.16"
 
 [dev-dependencies]
+arkhe-supervisor = { workspace = true, features = ["http"] }
 http-body-util = "0.1"
 rcgen = "0.14"

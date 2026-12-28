@@ -573,7 +573,7 @@ impl EvidentialService {
         }
         let io_envelope = EvidentialIoEnvelope::default();
         let db_path_owned = db_path.to_path_buf();
-        let (conn, persisted_envelopes) = tokio::task::spawn_blocking(move || {
+        let (conn, persisted_rows) = tokio::task::spawn_blocking(move || {
             if let Some(parent) = db_path_owned.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent).map_err(|e| {
@@ -671,7 +671,7 @@ impl EvidentialService {
                     workload_identity.validate().map_err(|e| {
                         EvidentialError::WalSqlite(format!("WorkloadIdentity inválida no WAL: {e}"))
                     })?;
-                    if anchor_ref.trim().is_empty() || anchor_ref == "PENDING_ANCHOR" {
+                    if anchor_ref.trim().is_empty() || anchor_ref.trim() == "PENDING_ANCHOR" {
                         return Err(EvidentialError::WalSqlite(format!(
                             "anchor_ref inválido ou pendente no WAL evidencial (leaf_index={leaf_index})"
                         )));
@@ -690,7 +690,7 @@ impl EvidentialService {
         .map_err(|_| EvidentialError::PersistenceActorUnavailable)??;
 
         let graph = WormGraph::new();
-        for (expected_leaf_index, row) in persisted_envelopes.into_iter().enumerate() {
+        for (expected_leaf_index, row) in persisted_rows.into_iter().enumerate() {
             if row.leaf_index != expected_leaf_index {
                 return Err(EvidentialError::WalSqlite(format!(
                     "leaf_index divergente na reidratação do WAL evidencial (esperado={expected_leaf_index}, armazenado={})",

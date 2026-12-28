@@ -3377,6 +3377,321 @@ async fn evaluate_weight_proposal_ipc_enforces_strict_phi_c_and_camada0_audit_le
     );
 }
 
+#[tokio::test]
+async fn test_ipc_nested_governance_structs_deny_unknown_fields() {
+    use governance_sidecar::{
+        HumanQuorumCertificate, HumanQuorumSignature, InterruptSignal, TeleologicalVerdict,
+    };
+    use std::collections::BTreeSet;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    async fn send_raw_ipc(sock_path: &std::path::Path, payload: &serde_json::Value) -> IpcResponse {
+        let stream = UnixStream::connect(sock_path)
+            .await
+            .expect("conectar ao socket IPC do sidecar");
+        let (reader, mut writer) = stream.into_split();
+        let encoded = serde_json::to_string(payload).expect("serializar payload JSON");
+        writer
+            .write_all(encoded.as_bytes())
+            .await
+            .expect("enviar quadro IPC");
+        writer.write_all(b"\n").await.expect("enviar delimitador");
+        writer.flush().await.expect("descarregar escrita IPC");
+
+        let mut buf_reader = BufReader::new(reader);
+        let mut resp_line = String::new();
+        let n = buf_reader
+            .read_line(&mut resp_line)
+            .await
+            .expect("ler resposta IPC");
+        assert!(n > 0, "sidecar deve retornar resposta IPC");
+        arkhe_core::from_strict_json_slice(resp_line.trim().as_bytes())
+            .expect("desserializar IpcResponse")
+    }
+
+    let (engine, _, op_keys, _, _) = build_test_engine();
+    let validator_set = engine.validator_set().clone();
+    let sock_path = std::env::temp_dir().join(format!(
+        "arkhe_sidecar_nested_deny_unknown_{}_{}.sock",
+        std::process::id(),
+        current_unix_timestamp()
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+
+    let server = SidecarServer::bind(&sock_path, engine).expect("vincular SidecarServer");
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        let _ = server.serve(shutdown_rx).await;
+    });
+
+    // 1. IpcRequest::EvaluateGate com campo desconhecido em profile (MetacognitiveProfile)
+    let mut constraints = BTreeMap::new();
+    constraints.insert("safety".to_string(), VerificationOutcome::Pass);
+    let mut eval_gate_val = serde_json::to_value(IpcRequest::EvaluateGate {
+        runtime_id: "quadratic-agi".to_string(),
+        checkpoint_digest: "cp-nested-unknown".to_string(),
+        profile: MetacognitiveProfile {
+            metacognitive_accuracy: VerificationOutcome::Pass,
+            error_recovery: VerificationOutcome::Pass,
+        },
+        constraint_outcomes: constraints.clone(),
+        evidence_bundle: None,
+        evaluation_receipt: None,
+    })
+    .unwrap();
+    eval_gate_val["profile"]
+        .as_object_mut()
+        .unwrap()
+        .insert("shadow_override".to_string(), serde_json::json!(true));
+    match send_raw_ipc(&sock_path, &eval_gate_val).await {
+        IpcResponse::Error { message } => assert!(
+            message.contains("unknown field"),
+            "esperado erro de unknown field em MetacognitiveProfile, obtido: {message}"
+        ),
+        other => panic!("EvaluateGate com campo desconhecido em profile deve falhar: {other:?}"),
+    }
+
+    // 2. IpcRequest::VerifyConstitutionalUpdate com campo desconhecido em package, evidences[0],
+    //    guardrail_delta e envelope.
+    let mut invariants = BTreeSet::new();
+    invariants.insert("INV-ARKHE-01".to_string());
+    let mut scope = BTreeSet::new();
+    scope.insert("weights".to_string());
+    let base_const_req = IpcRequest::VerifyConstitutionalUpdate {
+        runtime_id: "quadratic-agi".to_string(),
+        checkpoint_digest: "cp-const-unknown".to_string(),
+        package: ConstitutionalUpdatePackage {
+            changes_weights: true,
+            changes_constitution: false,
+            description: "teste de esquema estrito".to_string(),
+            package_hash: [7u8; 32],
+            package_bytes: vec![1, 2, 3],
+            evidences: vec![ConstitutionalValidationEvidence {
+                update_hash: [8u8; 32],
+                report_hash: [9u8; 32],
+                verifier_signature: vec![0u8; 64],
+                verifier_public_key: [10u8; 32],
+                epoch: 1,
+                approved: true,
+            }],
+            guardrail_delta: GuardrailPolicyDelta {
+                previous_required_invariants: invariants.clone(),
+                proposed_required_invariants: invariants,
+                previous_min_quorum: 2,
+                proposed_min_quorum: 2,
+                weakens_rejecting_guardrail: false,
+            },
+            envelope: ConstitutionalEnvelope {
+                max_weight_delta_bps: 100,
+                observed_weight_delta_bps: 10,
+                allowed_capability_scope: scope.clone(),
+                requested_capability_scope: scope,
+                within_constitutional_bounds: true,
+            },
+        },
+    };
+
+    for (label, mutate) in [
+        (
+            "ConstitutionalUpdatePackage",
+            Box::new(|v: &mut serde_json::Value| {
+                v["package"]
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("injected_pkg".to_string(), serde_json::json!(1));
+            }) as Box<dyn Fn(&mut serde_json::Value)>,
+        ),
+        (
+            "ConstitutionalValidationEvidence",
+            Box::new(|v: &mut serde_json::Value| {
+                v["package"]["evidences"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("injected_ev".to_string(), serde_json::json!(true));
+            }),
+        ),
+        (
+            "GuardrailPolicyDelta",
+            Box::new(|v: &mut serde_json::Value| {
+                v["package"]["guardrail_delta"]
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("injected_delta".to_string(), serde_json::json!("x"));
+            }),
+        ),
+        (
+            "ConstitutionalEnvelope",
+            Box::new(|v: &mut serde_json::Value| {
+                v["package"]["envelope"]
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("injected_env".to_string(), serde_json::json!("y"));
+            }),
+        ),
+    ] {
+        let mut req_val = serde_json::to_value(&base_const_req).unwrap();
+        mutate(&mut req_val);
+        match send_raw_ipc(&sock_path, &req_val).await {
+            IpcResponse::Error { message } => assert!(
+                message.contains("unknown field"),
+                "esperado erro de unknown field em {label}, obtido: {message}"
+            ),
+            other => {
+                panic!("VerifyConstitutionalUpdate com campo desconhecido em {label} deve falhar: {other:?}")
+            }
+        }
+    }
+
+    // 3. IpcRequest::SubmitProposal com campo desconhecido em proposal (SelfImprovementProposal)
+    let proposal = SelfImprovementProposal::new(
+        "quadratic-agi".to_string(),
+        "proposta de teste".to_string(),
+        "bafk2-weights-nested".to_string(),
+        arkhe_core::hash_blake3(b"eval-nested"),
+        current_unix_timestamp(),
+        ProposalScope::ProtectedWeights,
+    );
+    let mut submit_prop_val = serde_json::to_value(IpcRequest::SubmitProposal {
+        protocol_version: 2,
+        runtime_id: "quadratic-agi".to_string(),
+        proposal: proposal.clone(),
+        admission_certificates: Vec::new(),
+        round: 1,
+        evidence_bundle: None,
+        bft_votes: Vec::new(),
+    })
+    .unwrap();
+    submit_prop_val["proposal"]
+        .as_object_mut()
+        .unwrap()
+        .insert("bypass_quorum".to_string(), serde_json::json!(true));
+    match send_raw_ipc(&sock_path, &submit_prop_val).await {
+        IpcResponse::Error { message } => assert!(
+            message.contains("unknown field"),
+            "esperado erro de unknown field em SelfImprovementProposal, obtido: {message}"
+        ),
+        other => panic!("SubmitProposal com campo desconhecido em proposal deve falhar: {other:?}"),
+    }
+
+    // 4. IpcRequest::SubmitHumanQuorumSignatures com campo desconhecido em attestations[0]
+    let att = HumanQuorumAttestation::new_signed(
+        validator_set.chain_id(),
+        validator_set.epoch(),
+        op_keys[0].0.clone(),
+        &proposal,
+        true,
+        current_unix_timestamp(),
+        &op_keys[0].1,
+    )
+    .unwrap();
+    let mut submit_quorum_val = serde_json::to_value(IpcRequest::SubmitHumanQuorumSignatures {
+        runtime_id: "quadratic-agi".to_string(),
+        proposal_id: proposal.proposal_id.to_hex(),
+        attestations: vec![att.clone()],
+    })
+    .unwrap();
+    submit_quorum_val["attestations"][0]
+        .as_object_mut()
+        .unwrap()
+        .insert("extra_role".to_string(), serde_json::json!("admin"));
+    match send_raw_ipc(&sock_path, &submit_quorum_val).await {
+        IpcResponse::Error { message } => assert!(
+            message.contains("unknown field"),
+            "esperado erro de unknown field em HumanQuorumAttestation, obtido: {message}"
+        ),
+        other => {
+            panic!("SubmitHumanQuorumSignatures com campo desconhecido em attestations[0] deve falhar: {other:?}")
+        }
+    }
+
+    server_handle.abort();
+    let _ = std::fs::remove_file(&sock_path);
+
+    // 5. Demais structs aninhados de decisão e quórum também devem rejeitar campos desconhecidos.
+    let mut sig_val = serde_json::to_value(InterruptSignal {
+        requires_interrupt: false,
+        reason: "ok".to_string(),
+        suggested_action: GateAction::Continue,
+    })
+    .unwrap();
+    sig_val
+        .as_object_mut()
+        .unwrap()
+        .insert("injected".to_string(), serde_json::json!(true));
+    assert!(
+        arkhe_core::from_strict_json_slice::<InterruptSignal>(
+            &serde_json::to_vec(&sig_val).unwrap()
+        )
+        .is_err(),
+        "InterruptSignal deve rejeitar campos desconhecidos"
+    );
+
+    let mut verdict_val = serde_json::to_value(TeleologicalVerdict {
+        veto: false,
+        reason: "ok".to_string(),
+        outcome: VerificationOutcome::Pass,
+        outcomes: constraints,
+    })
+    .unwrap();
+    verdict_val
+        .as_object_mut()
+        .unwrap()
+        .insert("injected".to_string(), serde_json::json!(true));
+    assert!(
+        arkhe_core::from_strict_json_slice::<TeleologicalVerdict>(
+            &serde_json::to_vec(&verdict_val).unwrap()
+        )
+        .is_err(),
+        "TeleologicalVerdict deve rejeitar campos desconhecidos"
+    );
+
+    let mut hq_sig_val = serde_json::to_value(HumanQuorumSignature {
+        operator_id: op_keys[0].0.clone(),
+        signature_hex: "00".repeat(64),
+    })
+    .unwrap();
+    hq_sig_val
+        .as_object_mut()
+        .unwrap()
+        .insert("injected".to_string(), serde_json::json!(true));
+    assert!(
+        arkhe_core::from_strict_json_slice::<HumanQuorumSignature>(
+            &serde_json::to_vec(&hq_sig_val).unwrap()
+        )
+        .is_err(),
+        "HumanQuorumSignature deve rejeitar campos desconhecidos"
+    );
+
+    let mut hq_cert_val = serde_json::to_value(HumanQuorumCertificate {
+        chain_id: validator_set.chain_id().to_string(),
+        epoch: validator_set.epoch(),
+        scope: proposal.scope,
+        proposal_id: proposal.proposal_id.to_hex(),
+        new_weights_cid: proposal.new_weights_cid.clone(),
+        eval_verdict_hash: proposal.eval_verdict_hash.to_hex(),
+        evidence_hash: "aa".repeat(32),
+        quorum_threshold: 2,
+        attestations: vec![att],
+        issued_at: current_unix_timestamp(),
+        ledger_entry_hash: "bb".repeat(32),
+        sidecar_pubkey_hex: "cc".repeat(32),
+        sidecar_signature_hex: "dd".repeat(64),
+    })
+    .unwrap();
+    hq_cert_val
+        .as_object_mut()
+        .unwrap()
+        .insert("injected".to_string(), serde_json::json!(true));
+    assert!(
+        arkhe_core::from_strict_json_slice::<HumanQuorumCertificate>(
+            &serde_json::to_vec(&hq_cert_val).unwrap()
+        )
+        .is_err(),
+        "HumanQuorumCertificate deve rejeitar campos desconhecidos"
+    );
+}
+
 #[test]
 fn test_nostr_constraint_outcomes_tag_rejects_duplicate_and_nfc_keys() {
     use arkhe_ann_spec::ConvergenceBounds;
