@@ -7146,17 +7146,17 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     false,
     'components/usf-agi-studio.tsx deve remover o helper legado toneForTau',
   );
-  for (const rawExpr of [
-    '{item.tau}',
-    '{dim.abstention_tau}',
-    '{inv.tau}',
-    '{inv.wasm_parity}',
-    '{activeEvidenceRecord.tau}',
+  for (const rawPattern of [
+    />\s*\{item\.tau\}\s*</,
+    />\s*\{dim\.abstention_tau\}\s*</,
+    />\s*\{inv\.tau\}\s*</,
+    />\s*\{inv\.wasm_parity\}\s*</,
+    />\s*\{activeEvidenceRecord\.tau\}\s*</,
   ]) {
     assert.equal(
-      agiStudioSrc.includes(rawExpr),
+      rawPattern.test(agiStudioSrc),
       false,
-      `components/usf-agi-studio.tsx não deve renderizar ${rawExpr} cru em inglês`,
+      `components/usf-agi-studio.tsx não deve renderizar ${rawPattern} cru em inglês`,
     );
   }
 });

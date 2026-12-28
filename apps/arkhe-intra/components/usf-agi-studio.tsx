@@ -17,6 +17,7 @@ import {
   defaultUsfAgiNormativeGates,
   filterAgiItems,
   isUsfAgiTelemetryVerified,
+  mapUsfAgiTauToCanonical,
   SCHEMA_USF_AGI_TELEMETRY_V1,
   USF_AGI_FREEZE_GATE_LABEL,
   USF_AGI_FREEZE_GATE_STATUS,
@@ -46,6 +47,7 @@ import {
   LiveStatus,
   Notice,
   SearchFilterField,
+  TauBadge,
 } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 
@@ -78,11 +80,11 @@ const DEFAULT_EVIDENCE_COPY_FEEDBACK: CopyFeedbackState = {
 };
 
 const TAU_FILTERS: ReadonlyArray<readonly [UsfAgiTauLabel | 'ALL', string]> = [
-  ['ALL', 'Todos os status tau'],
-  ['VERIFIED', 'VERIFIED'],
-  ['HOLD', 'HOLD'],
-  ['EXPIRED', 'EXPIRED'],
-  ['INVALID', 'INVALID'],
+  ['ALL', 'Todos os status τ'],
+  ['VERIFIED', mapUsfAgiTauToCanonical('VERIFIED')],
+  ['HOLD', mapUsfAgiTauToCanonical('HOLD')],
+  ['EXPIRED', `${mapUsfAgiTauToCanonical('EXPIRED')} (expirado)`],
+  ['INVALID', `${mapUsfAgiTauToCanonical('INVALID')} (inválido)`],
 ];
 
 const EXPRESSIVITY_FILTERS: ReadonlyArray<readonly [UsfAgiExpressivityClass | 'ALL', string]> = [
@@ -92,10 +94,12 @@ const EXPRESSIVITY_FILTERS: ReadonlyArray<readonly [UsfAgiExpressivityClass | 'A
   ['Hybrid', 'Hybrid'],
 ];
 
-function toneForTau(tau: UsfAgiTauLabel | 'MISSING'): 'success' | 'warn' | 'danger' {
-  if (tau === 'VERIFIED') return 'success';
-  if (tau === 'HOLD') return 'warn';
-  return 'danger';
+function UsfAgiTauPill({ code }: { readonly code: UsfAgiTauLabel | 'MISSING' }) {
+  return (
+    <span data-tau-code={code}>
+      <TauBadge tau={mapUsfAgiTauToCanonical(code)} />
+    </span>
+  );
 }
 
 export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioProps) {
@@ -169,7 +173,8 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
     return filterAgiItems(
       byTau,
       asmQuery,
-      item => `${item.id} ${item.name} ${item.tau} ${item.summary_pt_br}`,
+      item =>
+        `${item.id} ${item.name} ${item.tau} ${mapUsfAgiTauToCanonical(item.tau)} ${item.summary_pt_br}`,
     );
   }, [asmItems, asmQuery, asmTauFilter]);
 
@@ -188,7 +193,8 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
       filterAgiItems(
         evalDimensions,
         evalQuery,
-        dim => `${dim.id} ${dim.name} ${dim.abstention_tau}`,
+        dim =>
+          `${dim.id} ${dim.name} ${dim.abstention_tau} ${mapUsfAgiTauToCanonical(dim.abstention_tau)}`,
       ),
     [evalDimensions, evalQuery],
   );
@@ -198,7 +204,8 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
       filterAgiItems(
         formalInvariants,
         invQuery,
-        inv => `${inv.id} ${inv.lean_theorem} ${inv.wasm_parity} ${inv.tau}`,
+        inv =>
+          `${inv.id} ${inv.lean_theorem} ${inv.wasm_parity} ${mapUsfAgiTauToCanonical(inv.wasm_parity)} ${inv.tau} ${mapUsfAgiTauToCanonical(inv.tau)}`,
       ),
     [formalInvariants, invQuery],
   );
@@ -470,20 +477,24 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
               <small>Invariantes ASM (B1-B7)</small>
               <strong>
                 {verified
-                  ? `${verified.summary.verified_asm_count} / ${verified.summary.total_asm_count} VERIFIED`
+                  ? `${verified.summary.verified_asm_count} / ${verified.summary.total_asm_count} ${mapUsfAgiTauToCanonical('VERIFIED')}`
                   : 'INDISPONÍVEL'}
               </strong>
               <span>Evidência multi-seed ACAL obrigatória</span>
             </div>
             <div className="usf-kpi">
               <small>Ciclo Dream-RSI</small>
-              <strong>{dreamRsi ? dreamRsi.consolidation_tau : telemetryStatus}</strong>
+              <strong>
+                <UsfAgiTauPill code={dreamRsi ? dreamRsi.consolidation_tau : telemetryStatus} />
+              </strong>
               <span>{dreamRsi ? dreamRsi.cycle_id : 'Sem consolidação verificada'}</span>
             </div>
             <div className="usf-kpi">
               <small>Consistência Causal / Contrafactual</small>
               <strong>
-                {dreamRsi ? `${Math.round(dreamRsi.causal_counterfactual_consistency * 100)}%` : 'HOLD'}
+                {dreamRsi
+                  ? `${Math.round(dreamRsi.causal_counterfactual_consistency * 100)}%`
+                  : mapUsfAgiTauToCanonical('HOLD')}
               </strong>
               <span>Validação estrutural por episódio</span>
             </div>
@@ -501,6 +512,7 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
                   key={code}
                   type="button"
                   className="catalog-pill"
+                  data-tau-code={code}
                   aria-pressed={asmTauFilter === code}
                   onClick={() => setAsmTauFilter(code)}
                 >
@@ -578,9 +590,7 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
                         </div>
                       </td>
                       <td>
-                        <span className="usf-pill" data-tone={toneForTau(item.tau)}>
-                          {item.tau}
-                        </span>
+                        <UsfAgiTauPill code={item.tau} />
                       </td>
                       <td className="usf-mono">{item.multi_seed_runs}</td>
                       <td className="usf-mono">{item.ablation_delta.toFixed(3)}</td>
@@ -759,7 +769,9 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
             <div className="usf-kpi">
               <small>Detecção Jagged Frontier</small>
               <strong>
-                {verified ? `${verified.summary.jagged_frontier_alerts} alerta(s)` : 'HOLD'}
+                {verified
+                  ? `${verified.summary.jagged_frontier_alerts} alerta(s)`
+                  : mapUsfAgiTauToCanonical('HOLD')}
               </strong>
               <span>Queda elementar bloqueia paridade</span>
             </div>
@@ -768,7 +780,7 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
               <strong>
                 {evalDimensions.length > 0
                   ? `ECE ${evalDimensions[0].ece.toFixed(3)} · Brier ${evalDimensions[0].brier.toFixed(3)}`
-                  : 'HOLD'}
+                  : mapUsfAgiTauToCanonical('HOLD')}
               </strong>
               <span>Abstenção calibrada obrigatória</span>
             </div>
@@ -856,9 +868,7 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
                         {dim.ece.toFixed(3)} / {dim.brier.toFixed(3)}
                       </td>
                       <td>
-                        <span className="usf-pill" data-tone={toneForTau(dim.abstention_tau)}>
-                          {dim.abstention_tau}
-                        </span>
+                        <UsfAgiTauPill code={dim.abstention_tau} />
                       </td>
                     </tr>
                   ))}
@@ -927,14 +937,10 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
                       <td className="usf-mono">{inv.lean_theorem}</td>
                       <td className="usf-mono">{inv.sorry_count}</td>
                       <td>
-                        <span className="usf-pill" data-tone={toneForTau(inv.wasm_parity)}>
-                          {inv.wasm_parity}
-                        </span>
+                        <UsfAgiTauPill code={inv.wasm_parity} />
                       </td>
                       <td>
-                        <span className="usf-pill" data-tone={toneForTau(inv.tau)}>
-                          {inv.tau}
-                        </span>
+                        <UsfAgiTauPill code={inv.tau} />
                       </td>
                       <td>
                         <button
@@ -1091,8 +1097,11 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
                       <td className="usf-mono">
                         <div>{m.juno_receipt_anchor}</div>
                         <small>
-                          BN254: {m.bn254_proof_verified ? 'VERIFIED' : 'HOLD'} ·{' '}
-                          {m.tee_workload_id}
+                          BN254:{' '}
+                          {m.bn254_proof_verified
+                            ? mapUsfAgiTauToCanonical('VERIFIED')
+                            : mapUsfAgiTauToCanonical('HOLD')}{' '}
+                          · {m.tee_workload_id}
                         </small>
                       </td>
                       <td>
@@ -1314,9 +1323,7 @@ export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioP
             <div>
               <dt>Disciplina tau</dt>
               <dd>
-                <span className="usf-pill" data-tone={toneForTau(activeEvidenceRecord.tau)}>
-                  {activeEvidenceRecord.tau}
-                </span>
+                <UsfAgiTauPill code={activeEvidenceRecord.tau} />
               </dd>
             </div>
             <div>
