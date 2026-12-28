@@ -5210,5 +5210,275 @@ def test_verify_bundle_rejects_empty_network_policy_name() -> None:
         _restore()
 
 
+def test_host_endpoint_isolation_for_privilege_escalation_and_binary_write() -> None:
+    """Exige kubectl cordon + taint em quarantine-plan.json e containment_actions para SEV-1 de host."""
+    assert ir.AlertTargetScope.HOST_ENDPOINT.value == "host_endpoint"
+    assert ir.QUARANTINE_PLAN_SCHEMA_VERSION == "1.2.0"
+    assert {"1.0.0", "1.1.0", "1.2.0"}.issubset(ir.SUPPORTED_QUARANTINE_PLAN_SCHEMA_VERSIONS)
+    assert {
+        "ArkheSocFalcoPrivilegeEscalation",
+        "ArkheSocFalcoSystemBinaryWrite",
+        "ArkheSocFalcoExporterDown",
+    }.issubset(ir.HOST_ISOLATION_ALERTNAMES)
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    expected_taint = f"{ir.HOST_QUARANTINE_TAINT_KEY}={ir.HOST_QUARANTINE_TAINT_VALUE}"
+    assert expected_taint == "arkhe.io/endpoint-quarantine=true:NoSchedule"
+
+    for alertname, node_name in (
+        ("ArkheSocFalcoPrivilegeEscalation", "ip-10-0-1-42.ec2.internal"),
+        ("ArkheSocFalcoSystemBinaryWrite", "aks-nodepool1-12345678-vmss000000"),
+    ):
+        rule = soc_rules[alertname]
+        webhook = _build_alertmanager_webhook(
+            rule,
+            namespace="arkhe-prod",
+            pod="arkhe-api-7d9f8c6b4-host1",
+            starts_at="2026-12-28T10:00:05Z",
+        )
+        webhook["alerts"][0]["labels"]["k8s_node_name"] = node_name
+
+        expected_cordon = ["kubectl", "cordon", node_name]
+        expected_taint_cmd = [
+            "kubectl",
+            "taint",
+            "nodes",
+            node_name,
+            expected_taint,
+            "--overwrite",
+        ]
+
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-host-{alertname}-") as tmp:
+            bundle_dir = Path(tmp) / "bundle"
+            _, verification = ir.execute_incident_response(
+                webhook,
+                mode="dry-run",
+                output_dir=bundle_dir,
+                detected_at="2026-12-28T10:00:00Z",
+                contained_at="2026-12-28T10:00:18Z",
+            )
+            assert verification.ok, f"Falha para {alertname}: {verification.findings}"
+
+            plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+            assert plan["schema_version"] == "1.2.0"
+            assert plan["target"]["node_name"] == node_name
+            host_iso = plan.get("host_isolation")
+            assert isinstance(host_iso, dict), f"host_isolation ausente para {alertname}"
+            assert host_iso["node_name"] == node_name
+            assert host_iso["cordon_command"] == expected_cordon
+            assert host_iso["taint_command"] == expected_taint_cmd
+            assert host_iso["taint"] == expected_taint
+            assert host_iso["preserve_forensics_before_drain"] is True
+            assert host_iso["applied"] is False
+            assert expected_cordon in plan["commands"]
+            assert expected_taint_cmd in plan["commands"]
+
+            actions = plan["containment_actions"]
+            assert any(
+                a.get("action") == "cordon_host_node"
+                and a.get("node_name") == node_name
+                and a.get("command") == expected_cordon
+                and a.get("preserve_forensics_before_drain") is True
+                for a in actions
+            ), f"Ação cordon_host_node ausente em containment_actions: {actions}"
+            assert any(
+                a.get("action") == "taint_host_node_quarantine"
+                and a.get("node_name") == node_name
+                and a.get("taint") == expected_taint
+                and a.get("command") == expected_taint_cmd
+                and a.get("preserve_forensics_before_drain") is True
+                for a in actions
+            ), f"Ação taint_host_node_quarantine ausente em containment_actions: {actions}"
+
+    # Escopo host_endpoint puro (ArkheSocFalcoExporterDown com k8s_node_name em --mode kubernetes)
+    exporter_rule = soc_rules["ArkheSocFalcoExporterDown"]
+    host_only_node = "worker-node-07.cluster.local"
+    host_only_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": exporter_rule["alertname"],
+                    "severity": exporter_rule["severity"],
+                    "category": exporter_rule["category"],
+                    "k8s_node_name": host_only_node,
+                    "soc": "true",
+                    "siem": "falco",
+                },
+                "annotations": {
+                    "summary": exporter_rule.get("summary", ""),
+                    "description": exporter_rule.get("description", ""),
+                },
+                "startsAt": "2026-12-28T10:10:05Z",
+            }
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-host-k8s-") as tmp:
+        tmp_path = Path(tmp)
+        bundle_dir = tmp_path / "bundle-k8s"
+        executed_cmds: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            executed_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        orig_which = ir.shutil.which
+        orig_run = ir.subprocess.run
+        try:
+            ir.shutil.which = lambda name: (
+                "/usr/bin/kubectl" if name == "kubectl" else orig_which(name)
+            )  # type: ignore[assignment]
+            ir.subprocess.run = _fake_run  # type: ignore[assignment]
+            _, verification = ir.execute_incident_response(
+                host_only_webhook,
+                mode="kubernetes",
+                output_dir=bundle_dir,
+                detected_at="2026-12-28T10:10:00Z",
+                contained_at="2026-12-28T10:10:15Z",
+            )
+        finally:
+            ir.shutil.which = orig_which
+            ir.subprocess.run = orig_run
+
+        assert verification.ok, (
+            f"Falha em modo kubernetes para host_endpoint: {verification.findings}"
+        )
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert plan["target_scope"] == ir.AlertTargetScope.HOST_ENDPOINT.value
+        assert plan["host_isolation"]["applied"] is True
+        assert plan["host_isolation"]["node_name"] == host_only_node
+        assert ["/usr/bin/kubectl", "cordon", host_only_node] in executed_cmds
+        assert [
+            "/usr/bin/kubectl",
+            "taint",
+            "nodes",
+            host_only_node,
+            expected_taint,
+            "--overwrite",
+        ] in executed_cmds
+
+    # Negativo fail-closed: nomes de nó inválidos (injeção / fora de RFC 1123) são rejeitados no parse
+    for bad_node in ("-bad-start", "UPPER_NODE", "node;rm -rf /", "node..double", "a" * 64):
+        bad_webhook = json.loads(json.dumps(host_only_webhook))
+        bad_webhook["alerts"][0]["labels"]["k8s_node_name"] = bad_node
+        try:
+            ir.parse_alert_payload(bad_webhook, mode="dry-run")
+        except ValueError as exc:
+            assert ir.HOST_NODE_NAME_INVALID in str(exc)
+        else:
+            raise AssertionError(
+                f"parse_alert_payload deveria rejeitar k8s_node_name inválido {bad_node!r}."
+            )
+
+
+def test_verify_bundle_fails_closed_when_host_isolation_missing_or_tampered() -> None:
+    """Prova rejeição fail-closed em verify_forensic_bundle() se host_isolation for omitido ou adulterado."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    rule = soc_rules["ArkheSocFalcoPrivilegeEscalation"]
+    node_name = "worker-node-01.arkhe.internal"
+    webhook = _build_alertmanager_webhook(
+        rule,
+        namespace="arkhe-prod",
+        pod="arkhe-api-7d9f8c6b4-priv1",
+        starts_at="2026-12-28T11:00:05Z",
+    )
+    webhook["alerts"][0]["labels"]["k8s_node_name"] = node_name
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-host-tamper-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-28T11:00:00Z",
+            contained_at="2026-12-28T11:00:20Z",
+        )
+        assert baseline.ok, f"Baseline host isolation falhou: {baseline.findings}"
+
+        orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+        orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+        def _restore() -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+        def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        # 1. Remover host_isolation -> HOST_ISOLATION_MISSING
+        plan = json.loads(orig_plan)
+        plan.pop("host_isolation", None)
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.HOST_ISOLATION_MISSING in {f.code for f in res.findings}
+        _restore()
+
+        # 2. Adulterar taint -> HOST_ISOLATION_INVALID
+        plan = json.loads(orig_plan)
+        plan["host_isolation"]["taint"] = "arkhe.io/weak=false:PreferNoSchedule"
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.HOST_ISOLATION_INVALID in {f.code for f in res.findings}
+        _restore()
+
+        # 3. Adulterar preserve_forensics_before_drain para False -> HOST_ISOLATION_INVALID
+        plan = json.loads(orig_plan)
+        plan["host_isolation"]["preserve_forensics_before_drain"] = False
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.HOST_ISOLATION_INVALID in {f.code for f in res.findings}
+        _restore()
+
+        # 4. Adulterar cordon_command -> HOST_ISOLATION_INVALID
+        plan = json.loads(orig_plan)
+        plan["host_isolation"]["cordon_command"] = ["kubectl", "uncordon", node_name]
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.HOST_ISOLATION_INVALID in {f.code for f in res.findings}
+        _restore()
+
+        # 5. Adulterar applied=True em mode='dry-run' -> HOST_ISOLATION_INVALID
+        plan = json.loads(orig_plan)
+        plan["host_isolation"]["applied"] = True
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.HOST_ISOLATION_INVALID in {f.code for f in res.findings}
+        _restore()
+
+        # 6. Nome de nó inválido em host_isolation -> HOST_NODE_NAME_INVALID
+        plan = json.loads(orig_plan)
+        plan["host_isolation"]["node_name"] = "INVALID_NODE;id"
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.HOST_NODE_NAME_INVALID in {f.code for f in res.findings}
+        _restore()
+
+        # 7. Chave desconhecida em host_isolation (F0.1 fechado) -> FORENSIC_UNKNOWN_FIELD
+        plan = json.loads(orig_plan)
+        plan["host_isolation"]["bypass_drain"] = True
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore()
+
+
 if __name__ == "__main__":
     unittest.main()

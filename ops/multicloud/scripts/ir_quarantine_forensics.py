@@ -50,14 +50,29 @@ from strict_io import (  # noqa: E402
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_RECOVERY_DRILL_SCRIPT = ROOT / "scripts/security_recovery_drill.py"
 SCHEMA_VERSION = "1.0.0"
-QUARANTINE_PLAN_SCHEMA_VERSION = "1.1.0"
+QUARANTINE_PLAN_SCHEMA_VERSION = "1.2.0"
 SUPPORTED_QUARANTINE_PLAN_SCHEMA_VERSIONS: frozenset[str] = frozenset(
-    {SCHEMA_VERSION, QUARANTINE_PLAN_SCHEMA_VERSION}
+    {SCHEMA_VERSION, "1.1.0", QUARANTINE_PLAN_SCHEMA_VERSION}
 )
 QUARANTINE_LABEL_KEY = "arkhe.io/quarantine"
 QUARANTINE_LABEL_VALUE = "true"
 SERVICE_SELECTOR_LABEL_KEY = "app.kubernetes.io/name"
 QUARANTINED_APP_LABEL_KEY = "arkhe.io/quarantined-app"
+HOST_ISOLATION_ALERTNAMES: frozenset[str] = frozenset(
+    {
+        "ArkheSocFalcoPrivilegeEscalation",
+        "ArkheSocFalcoSystemBinaryWrite",
+        "ArkheSocFalcoExporterDown",
+    }
+)
+HOST_QUARANTINE_TAINT_KEY = "arkhe.io/endpoint-quarantine"
+HOST_QUARANTINE_TAINT_VALUE = "true:NoSchedule"
+HOST_ISOLATION_MISSING = "HOST_ISOLATION_MISSING"
+HOST_ISOLATION_MISSING_CODE = HOST_ISOLATION_MISSING
+HOST_ISOLATION_INVALID = "HOST_ISOLATION_INVALID"
+HOST_ISOLATION_INVALID_CODE = HOST_ISOLATION_INVALID
+HOST_NODE_NAME_INVALID = "HOST_NODE_NAME_INVALID"
+HOST_NODE_NAME_INVALID_CODE = HOST_NODE_NAME_INVALID
 SHA256SUMS_FILENAME = "SHA256SUMS.json"
 AUDIT_ANCHOR_FS_H5_V1 = "FS -> H5 + V1"
 MANDATORY_L5_ALERTNAMES: frozenset[str] = frozenset(
@@ -171,6 +186,7 @@ ALERT_META_ALLOWED_KEYS: frozenset[str] = frozenset(
         "tenant_id",
         "k8s_ns_name",
         "k8s_pod_name",
+        "k8s_node_name",
         "startsAt",
         "summary",
         "description",
@@ -191,6 +207,7 @@ QUARANTINE_PLAN_ALLOWED_KEYS: frozenset[str] = frozenset(
         "network_policy",
         "commands",
         "containment_actions",
+        "host_isolation",
         "runtime_halt",
         "tenant_containment",
         "additional_targets",
@@ -213,6 +230,7 @@ QUARANTINE_PLAN_ADDITIONAL_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
         "network_policy",
         "commands",
         "containment_actions",
+        "host_isolation",
         "runtime_halt",
         "tenant_containment",
         "trace_level",
@@ -225,8 +243,19 @@ QUARANTINE_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
         "scope",
         "namespace",
         "pod",
+        "node_name",
         "instance",
         "tenant_id",
+    }
+)
+HOST_ISOLATION_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "node_name",
+        "cordon_command",
+        "taint_command",
+        "taint",
+        "preserve_forensics_before_drain",
+        "applied",
     }
 )
 QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -245,6 +274,9 @@ QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
         "label",
         "removed_label",
         "quarantined_app_label",
+        "node_name",
+        "taint",
+        "preserve_forensics_before_drain",
     }
 )
 QUARANTINE_NETWORK_POLICY_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -376,9 +408,10 @@ _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 class AlertTargetScope(str, Enum):
-    """Escopo normalizado do alvo de um alerta SOC/IR (pod Kubernetes, instância ou tenant)."""
+    """Escopo normalizado do alvo de um alerta SOC/IR (pod Kubernetes, host/nó, instância ou tenant)."""
 
     KUBERNETES_POD = "kubernetes_pod"
+    HOST_ENDPOINT = "host_endpoint"
     RUNTIME_INSTANCE = "runtime_instance"
     TENANT = "tenant"
 
@@ -542,6 +575,7 @@ class AlertContext:
     decision: str = ""
     tenant_id: str = ""
     tripwire: str = ""
+    k8s_node_name: str = ""
     firing_alerts_count: int = 1
     resolved_alerts_ignored: int = 0
     suppressed_alerts_count: int = 0
@@ -578,6 +612,8 @@ class AlertContext:
             payload["decision"] = self.decision
         if self.tripwire:
             payload["tripwire"] = self.tripwire
+        if self.k8s_node_name:
+            payload["k8s_node_name"] = self.k8s_node_name
         return payload
 
 

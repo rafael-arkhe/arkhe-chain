@@ -1976,5 +1976,74 @@ def test_soc_interpolated_labels_and_rag_chaff_producer_parity() -> None:
         )
 
 
+def test_check_cloud_security_soc_enforces_endpoint_isolation_coverage() -> None:
+    """Valida auditoria do 15º controle SOC (Endpoint Isolation) em check_cloud_security_soc.py."""
+    assert hasattr(soc, "audit_endpoint_isolation_coverage"), (
+        "check_cloud_security_soc.py deve expor audit_endpoint_isolation_coverage()."
+    )
+    assert soc.audit_endpoint_isolation_coverage(ROOT, base=ROOT) == []
+
+    ir_script_src = ROOT / "ops/multicloud/scripts/ir_quarantine_forensics.py"
+    ir_playbook_src = ROOT / "ops/runbooks/ir-playbooks.md"
+
+    # Negativo 1: remover um alerta SEV-1 de HOST_ISOLATION_ALERTNAMES deve falhar fail-closed
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        (tmp_root / "ops/multicloud/scripts").mkdir(parents=True, exist_ok=True)
+        (tmp_root / "ops/runbooks").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ir_playbook_src, tmp_root / "ops/runbooks/ir-playbooks.md")
+        mutated_script = ir_script_src.read_text(encoding="utf-8").replace(
+            '"ArkheSocFalcoSystemBinaryWrite"',
+            '"ArkheSocRemovedAlert"',
+        )
+        (tmp_root / "ops/multicloud/scripts/ir_quarantine_forensics.py").write_text(
+            mutated_script, encoding="utf-8"
+        )
+
+        findings = soc.audit_endpoint_isolation_coverage(tmp_root, base=tmp_root)
+        codes = {f.code for f in findings}
+        assert soc.SOC_ENDPOINT_ISOLATION_ALERT_UNCOVERED in codes, (
+            "Remover ArkheSocFalcoSystemBinaryWrite de HOST_ISOLATION_ALERTNAMES deveria falhar "
+            f"com {soc.SOC_ENDPOINT_ISOLATION_ALERT_UNCOVERED}, obtido: {findings}"
+        )
+
+    # Negativo 2: remover primitivas executáveis de taint/cordon em ir_quarantine_forensics.py deve falhar
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        (tmp_root / "ops/multicloud/scripts").mkdir(parents=True, exist_ok=True)
+        (tmp_root / "ops/runbooks").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ir_playbook_src, tmp_root / "ops/runbooks/ir-playbooks.md")
+        mutated_script = ir_script_src.read_text(encoding="utf-8").replace(
+            '"kubectl", "cordon"',
+            '"echo", "noop-cordon"',
+        )
+        (tmp_root / "ops/multicloud/scripts/ir_quarantine_forensics.py").write_text(
+            mutated_script, encoding="utf-8"
+        )
+
+        findings = soc.audit_endpoint_isolation_coverage(tmp_root, base=tmp_root)
+        codes = {f.code for f in findings}
+        assert soc.SOC_ENDPOINT_ISOLATION_CONTRACT_DRIFT in codes, (
+            "Remover comando executável kubectl cordon deveria falhar com "
+            f"{soc.SOC_ENDPOINT_ISOLATION_CONTRACT_DRIFT}, obtido: {findings}"
+        )
+
+    # Negativo 3: remover referência a cordon no playbook SEV-1 deve falhar fail-closed
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        (tmp_root / "ops/multicloud/scripts").mkdir(parents=True, exist_ok=True)
+        (tmp_root / "ops/runbooks").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ir_script_src, tmp_root / "ops/multicloud/scripts/ir_quarantine_forensics.py")
+        mutated_playbook = ir_playbook_src.read_text(encoding="utf-8").replace("cordon", "ignorar")
+        (tmp_root / "ops/runbooks/ir-playbooks.md").write_text(mutated_playbook, encoding="utf-8")
+
+        findings = soc.audit_endpoint_isolation_coverage(tmp_root, base=tmp_root)
+        codes = {f.code for f in findings}
+        assert soc.SOC_ENDPOINT_ISOLATION_PLAYBOOK_MISSING in codes, (
+            "Remover instrução de cordon nos playbooks SEV-1 deveria falhar com "
+            f"{soc.SOC_ENDPOINT_ISOLATION_PLAYBOOK_MISSING}, obtido: {findings}"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
