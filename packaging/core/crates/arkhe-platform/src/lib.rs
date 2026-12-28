@@ -859,15 +859,22 @@ fn meter_index_registry() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<MeterInde
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn meter_index_for_dir(dir: &Path) -> anyhow::Result<Arc<Mutex<MeterIndex>>> {
+fn meter_index_for_dir_in(
+    registry_mutex: &Mutex<HashMap<PathBuf, Arc<Mutex<MeterIndex>>>>,
+    dir: &Path,
+) -> anyhow::Result<Arc<Mutex<MeterIndex>>> {
     let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let mut registry = meter_index_registry()
+    let mut registry = registry_mutex
         .lock()
-        .map_err(|_| anyhow::anyhow!("meter_index_registry_lock_poisoned"))?;
+        .map_err(|_| anyhow::anyhow!("meter index registry mutex poisoned (fail-closed)"))?;
     Ok(registry
         .entry(key)
         .or_insert_with(|| Arc::new(Mutex::new(MeterIndex::default())))
         .clone())
+}
+
+fn meter_index_for_dir(dir: &Path) -> anyhow::Result<Arc<Mutex<MeterIndex>>> {
+    meter_index_for_dir_in(meter_index_registry(), dir)
 }
 
 /// Registra um evento de medição em `events.jsonl` com idempotência e persistência durável
@@ -888,7 +895,7 @@ pub fn record(dir: &Path, event: &MeterEvent) -> anyhow::Result<MeterOutcome> {
     let dir_index = meter_index_for_dir(dir)?;
     let mut index = dir_index
         .lock()
-        .map_err(|_| anyhow::anyhow!("meter_index_lock_poisoned"))?;
+        .map_err(|_| anyhow::anyhow!("meter index mutex poisoned (fail-closed)"))?;
     index.sync_from_disk(&path)?;
     if let Some((prior_seat, prior_receipt_id)) = index.keys.get(&event.idempotency_key) {
         if prior_seat != &event.seat || prior_receipt_id != &event.receipt_id {
@@ -1994,28 +2001,51 @@ mod tests {
     }
 
     #[test]
-    fn record_returns_error_instead_of_panicking_when_meter_index_mutex_is_poisoned() {
-        let dir = unique_temp_dir("poisoned-meter-index");
+    fn meter_index_for_dir_in_fails_closed_on_poisoned_registry_mutex() {
+        let dir = unique_temp_dir("poison-registry");
         fs::create_dir_all(&dir).unwrap();
-        let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-
-        // Obtém e envenena apenas o mutex isolado deste diretório temporário.
-        let dir_index = meter_index_for_dir(&dir).unwrap();
-        let poisoned = Arc::clone(&dir_index);
-        let handle = std::thread::spawn(move || {
-            let _guard = poisoned.lock().unwrap();
-            panic!("envenenamento intencional do mutex de MeterIndex para teste");
+        let registry: Mutex<HashMap<PathBuf, Arc<Mutex<MeterIndex>>>> = Mutex::new(HashMap::new());
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _guard = registry.lock().unwrap();
+                    panic!("simulated panic while holding meter index registry lock");
+                })
+                .join();
         });
-        assert!(handle.join().is_err());
 
-        let ev = event("k-poisoned-meter");
+        let err = meter_index_for_dir_in(&registry, &dir).unwrap_err();
+        assert!(
+            err.to_string().contains("poisoned"),
+            "esperava erro de mutex envenenado em meter_index_for_dir_in, recebeu: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_fails_closed_on_poisoned_dir_meter_index_mutex() {
+        let dir = unique_temp_dir("poison-dir-index");
+        fs::create_dir_all(&dir).unwrap();
+        let dir_index = meter_index_for_dir(&dir).unwrap();
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _guard = dir_index.lock().unwrap();
+                    panic!("simulated panic while holding per-dir meter index lock");
+                })
+                .join();
+        });
+
+        let ev = event("k-poison-1");
         let err = record(&dir, &ev).unwrap_err();
         assert!(
-            err.to_string().contains("meter_index_lock_poisoned"),
-            "esperava erro explícito meter_index_lock_poisoned, obtido: {err}"
+            err.to_string().contains("poisoned"),
+            "esperava erro de mutex envenenado em record(), recebeu: {err}"
         );
-
-        meter_index_registry().lock().unwrap().remove(&canonical);
+        let canonical = fs::canonicalize(&dir).unwrap();
+        let _ = meter_index_registry()
+            .lock()
+            .map(|mut reg| reg.remove(&canonical));
         let _ = fs::remove_dir_all(&dir);
     }
 }
