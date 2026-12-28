@@ -1223,32 +1223,34 @@ async fn handle_connection(
                                 err,
                             )
                         } else {
-                            match service.attest_with_compute_alert(&request) {
-                                Ok((attestation, _))
-                                    if attestation.payload.policy_digest != active_digest =>
+                            match service.attest_with_metadata(&request) {
+                                Ok(emission)
+                                    if emission.attestation.payload.policy_digest
+                                        != active_digest =>
                                 {
                                     AttestationIpcResponse::fail_closed(
                                         AttestationIpcErrorCode::PolicyVersionMismatch,
                                         format!(
                                             "FAIL_CLOSED: policy_digest assinado diverge da política vigente: esperado={}, assinado={}",
                                             active_digest.to_hex(),
-                                            attestation.payload.policy_digest.to_hex()
+                                            emission.attestation.payload.policy_digest.to_hex()
                                         ),
                                     )
                                 }
-                                Ok((attestation, window_closing_alert)) => match persistence
-                                    .persist_durable_attestation(&attestation, active_digest)
-                                {
+                                Ok(emission) => match persistence.persist_durable_attestation(
+                                    &emission.attestation,
+                                    active_digest,
+                                ) {
                                     Ok(proof) => AttestationIpcResponse {
                                         ok: true,
                                         verifying_key_hex: Some(hex::encode(
                                             service.verifying_key().to_bytes(),
                                         )),
                                         policy_version_digest: Some(active_digest),
-                                        model_attestation_digest: None,
-                                        attestation: Some(attestation),
+                                        model_attestation_digest: emission.model_attestation_digest,
+                                        attestation: Some(emission.attestation),
                                         persistence_proof: Some(proof),
-                                        window_closing_alert,
+                                        window_closing_alert: emission.window_closing_alert,
                                         health: None,
                                         error_code: None,
                                         error: None,

@@ -52,7 +52,7 @@ pub use ledger::{
     SqliteDurabilityPolicy, SqliteDurabilitySnapshot,
 };
 pub use verifier::{
-    AttestationIdentity, AttestationRequest, CoiDeclaration, IsolatedAttestationService,
-    OcspFreshnessEnvelope, OcspRevocationStatus, VerifiedHostTelemetry, VerifierError,
-    DEFAULT_PERTURBATION_RADIUS_E6, DEFAULT_WINDOW_SECS,
+    AttestationEmission, AttestationIdentity, AttestationRequest, CoiDeclaration,
+    IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus, VerifiedHostTelemetry,
+    VerifierError, DEFAULT_PERTURBATION_RADIUS_E6, DEFAULT_WINDOW_SECS,
 };
