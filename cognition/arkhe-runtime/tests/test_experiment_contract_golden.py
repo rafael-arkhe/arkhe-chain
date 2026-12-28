@@ -214,12 +214,18 @@ def test_strict_json_loads_f01_contract_fail_closed() -> None:
     assert parsed == {nfc_key: [1, 2.5, True, None, "ok"]}
     assert ec.strict_json_loads("[1, 2, 3]") == [1, 2, 3]
 
-    # 2. Constantes não finitas (NaN, Infinity, -Infinity) devem falhar fechado
+    # 2. Constantes não finitas (NaN, Infinity, -Infinity) e overflow IEEE-754 (1e309, -1e309) devem falhar fechado
     for bad_const in ("NaN", "Infinity", "-Infinity"):
         with pytest.raises(ExperimentContractError) as exc_nf:
             ec.strict_json_loads(f'{{"drift": {bad_const}}}')
         assert exc_nf.value.reason == "invalid_jcs_non_finite_number"
         assert exc_nf.value.invariant == "F0-I03"
+
+    for overflow_payload in ('{"x": 1e309}', '{"x": -1e309}'):
+        with pytest.raises(ExperimentContractError) as exc_ovf:
+            ec.strict_json_loads(overflow_payload)
+        assert exc_ovf.value.reason == "invalid_jcs_non_finite_number"
+        assert exc_ovf.value.invariant == "F0-I03"
 
     # 3. Chaves duplicadas exatas (topo e aninhadas) devem falhar fechado
     for dup_payload in (
