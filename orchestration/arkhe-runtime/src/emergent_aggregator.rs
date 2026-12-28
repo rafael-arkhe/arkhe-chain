@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -18,6 +18,9 @@ use std::{
     },
 };
 use tokio::sync::{mpsc, oneshot};
+
+/// Limite padrão de instâncias distintas rastreadas simultaneamente no agregador emergente L10.
+pub const DEFAULT_MAX_TRACKED_INSTANCES: usize = 4_096;
 
 /// Policy budget governing aggregate emergent effects across fleet instances in a causal window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +33,8 @@ pub struct EmergentPolicyBudget {
     pub max_blast_radius_bps: u32,
     /// Maximum tolerated logical clock regression / skew before failing closed.
     pub max_clock_skew: u64,
+    /// Número máximo de instâncias distintas rastreadas simultaneamente (mínimo fail-closed `1`).
+    pub max_tracked_instances: usize,
 }
 
 impl Default for EmergentPolicyBudget {
@@ -39,6 +44,7 @@ impl Default for EmergentPolicyBudget {
             max_resource_e6: 1_000_000,
             max_blast_radius_bps: 10_000,
             max_clock_skew: 64,
+            max_tracked_instances: DEFAULT_MAX_TRACKED_INSTANCES,
         }
     }
 }
@@ -93,6 +99,20 @@ impl EmergentPolicyBudget {
                     format!("FAIL_CLOSED: invalid ARKHE_EMERGENT_MAX_CLOCK_SKEW: {e}")
                 })?;
                 budget.max_clock_skew = parsed;
+            }
+        }
+        if let Ok(raw) = std::env::var("ARKHE_EMERGENT_MAX_TRACKED_INSTANCES") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let parsed = trimmed.parse::<usize>().map_err(|e| {
+                    format!("FAIL_CLOSED: invalid ARKHE_EMERGENT_MAX_TRACKED_INSTANCES: {e}")
+                })?;
+                if parsed == 0 {
+                    return Err(
+                        "FAIL_CLOSED: ARKHE_EMERGENT_MAX_TRACKED_INSTANCES must be > 0".into(),
+                    );
+                }
+                budget.max_tracked_instances = parsed;
             }
         }
         Ok(budget)
@@ -643,6 +663,28 @@ struct AggregatorState {
     max_observed_clock: u64,
     last_clock_by_instance: HashMap<String, u64>,
     contributing_instances: BTreeSet<String>,
+    tracked_order: VecDeque<String>,
+}
+
+fn collect_contributing_with_candidate(
+    existing: &BTreeSet<String>,
+    candidate: &str,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(existing.len() + usize::from(!existing.contains(candidate)));
+    let mut inserted = false;
+    for id in existing {
+        if !inserted && candidate < id.as_str() {
+            out.push(candidate.to_owned());
+            inserted = true;
+        } else if id.as_str() == candidate {
+            inserted = true;
+        }
+        out.push(id.clone());
+    }
+    if !inserted {
+        out.push(candidate.to_owned());
+    }
+    out
 }
 
 /// Fail-closed multi-instance emergent effect aggregator shared across fleet coordinators.
@@ -654,7 +696,8 @@ pub struct FleetEmergentEffectAggregator {
 
 impl FleetEmergentEffectAggregator {
     #[must_use]
-    pub fn new(budget: EmergentPolicyBudget) -> Self {
+    pub fn new(mut budget: EmergentPolicyBudget) -> Self {
+        budget.max_tracked_instances = budget.max_tracked_instances.max(1);
         Self {
             budget,
             state: Mutex::new(AggregatorState::default()),
@@ -716,22 +759,10 @@ impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
             || next_resource > self.budget.max_resource_e6
             || next_blast > self.budget.max_blast_radius_bps
         {
-            let mut contributing_instances =
-                Vec::with_capacity(st.contributing_instances.len() + 1);
-            let mut inserted = false;
-            for existing in &st.contributing_instances {
-                if !inserted && effect.instance_id.as_str() <= existing.as_str() {
-                    if effect.instance_id.as_str() < existing.as_str() {
-                        contributing_instances.push(effect.instance_id.clone());
-                    }
-                    inserted = true;
-                }
-                contributing_instances.push(existing.clone());
-            }
-            if !inserted {
-                contributing_instances.push(effect.instance_id);
-            }
-
+            let contributing_instances = collect_contributing_with_candidate(
+                &st.contributing_instances,
+                &effect.instance_id,
+            );
             return Ok(EmergentInvariantVerdict {
                 allowed: false,
                 reason: format!(
@@ -754,8 +785,17 @@ impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
         st.aggregate_resource_e6 = next_resource;
         st.aggregate_blast_radius_bps = next_blast;
         st.max_observed_clock = st.max_observed_clock.max(effect.logical_clock);
-        if !st.contributing_instances.contains(&effect.instance_id) {
+        if !st.last_clock_by_instance.contains_key(&effect.instance_id) {
+            while st.contributing_instances.len() >= self.budget.max_tracked_instances {
+                if let Some(evicted) = st.tracked_order.pop_front() {
+                    st.contributing_instances.remove(&evicted);
+                    st.last_clock_by_instance.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
             st.contributing_instances.insert(effect.instance_id.clone());
+            st.tracked_order.push_back(effect.instance_id.clone());
         }
         st.last_clock_by_instance
             .insert(effect.instance_id, effect.logical_clock);
@@ -1067,6 +1107,7 @@ mod tests {
             max_resource_e6: 100,
             max_blast_radius_bps: 100,
             max_clock_skew: 10,
+            ..EmergentPolicyBudget::default()
         });
 
         let make_effect = |instance_id: &str, logical_clock: u64, risk_cost_e6: u64| EffectVector {

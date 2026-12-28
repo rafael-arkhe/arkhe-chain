@@ -162,6 +162,12 @@ REQUIRED_CLOSING_EVIDENCE_FIELDS: tuple[str, ...] = (
     "summary",
 )
 
+# Códigos canônicos de bloqueio para amarração uniforme ao commit alvo (expected_commit_sha):
+# - ``EVIDENCE_COMMIT_SHA_MISMATCH:<evidence_id>`` para ``EvidenceRecord`` em ``G0–G12``
+#   (incluindo todos os pré-requisitos ``G0–G11``).
+# - ``G11_BENCHMARK_COMMIT_SHA_MISMATCH`` para ``BenchmarkK1K24Report`` em ``G11``.
+EVIDENCE_COMMIT_SHA_MISMATCH_PREFIX = "EVIDENCE_COMMIT_SHA_MISMATCH"
+G11_BENCHMARK_COMMIT_SHA_MISMATCH_CODE = "G11_BENCHMARK_COMMIT_SHA_MISMATCH"
 
 # ---------------------------------------------------------------------------
 # Enums fechados (disciplina epistêmica estrita)
@@ -1783,8 +1789,15 @@ def _validate_evidence_record(record: EvidenceRecord) -> tuple[list[str], bool]:
 def _aggregate_gate_evidence(
     gate_id: GateId,
     records: Sequence[EvidenceRecord],
+    *,
+    expected_commit_sha: str | None = None,
 ) -> tuple[ChecklistItemState, tuple[str, ...], tuple[str, ...], list[str]]:
-    """Agrega evidências de um único gate em O(len(records))."""
+    """Agrega evidências de um único gate em O(len(records)).
+
+    Quando ``expected_commit_sha`` é informado, exige ``rec.commit_sha == expected_commit_sha``
+    em ``O(1)`` por registro, registrando ``EVIDENCE_COMMIT_SHA_MISMATCH:<evidence_id>`` e
+    rebaixando o gate para ``BLOCKED`` (preservando ``TESTED_FAIL`` caso já tenha falhado).
+    """
     evidence_ids: list[str] = []
     artifact_shas: list[str] = []
     reasons: list[str] = []
@@ -1803,6 +1816,10 @@ def _aggregate_gate_evidence(
         rec_reasons, can_close = _validate_evidence_record(rec)
         if rec_reasons:
             reasons.extend(rec_reasons)
+            has_block = True
+
+        if expected_commit_sha is not None and rec.commit_sha != expected_commit_sha:
+            reasons.append(f"{EVIDENCE_COMMIT_SHA_MISMATCH_PREFIX}:{rec.evidence_id or '<sem_id>'}")
             has_block = True
 
         if rec.claimed_state is ChecklistItemState.TESTED_FAIL:
@@ -2252,16 +2269,24 @@ def _evaluate_g11_adversarial_report(
 def _evaluate_g11_benchmark_report(
     effective_state: ChecklistItemState,
     benchmark_report: BenchmarkK1K24Report,
+    *,
+    expected_commit_sha: str | None = None,
 ) -> tuple[ChecklistItemState, list[str], list[str]]:
     """Aplica regras contratuais fail-closed da bateria ``K1–K24`` sobre o gate ``G11``.
 
     Rebaixa ``G11`` para ``TESTED_FAIL`` sempre que ``quadratic_regression_detected`` for
-    ``True`` ou ``not all_passed``, em tempo ``O(K)`` (``K=24``).
+    ``True`` ou ``not all_passed``, em tempo ``O(K)`` (``K=24``). Quando
+    ``expected_commit_sha`` é informado e diverge de ``benchmark_report.commit_sha``,
+    rebaixa ``G11`` para ``BLOCKED`` (preservando ``TESTED_FAIL`` se já falhou) com
+    o código ``G11_BENCHMARK_COMMIT_SHA_MISMATCH``.
     """
     reasons: list[str] = []
     details: list[str] = []
     state = effective_state
 
+    commit_mismatch = (
+        expected_commit_sha is not None and benchmark_report.commit_sha != expected_commit_sha
+    )
     failed_case_ids = [case.case_id for case in benchmark_report.cases if not case.passed]
     if benchmark_report.quadratic_regression_detected or not benchmark_report.all_passed:
         state = ChecklistItemState.TESTED_FAIL
@@ -2279,10 +2304,19 @@ def _evaluate_g11_benchmark_report(
                 )
             elif not benchmark_report.quadratic_regression_detected:
                 details.append("Bateria K1–K24 reprovada fail-closed em G11.")
-    else:
+    elif not commit_mismatch:
         details.append(
             "Bateria de benchmarks e anti-DoS K1–K24 aprovada em G11 "
             "(24/24 casos aprovados, sem regressão quadrática)."
+        )
+
+    if commit_mismatch:
+        if state is not ChecklistItemState.TESTED_FAIL:
+            state = ChecklistItemState.BLOCKED
+        reasons.append(G11_BENCHMARK_COMMIT_SHA_MISMATCH_CODE)
+        details.append(
+            "Bateria K1–K24 bloqueada em G11 por divergência de commit_sha "
+            f"(esperado={expected_commit_sha}, recebido={benchmark_report.commit_sha})."
         )
 
     return state, reasons, details
@@ -2315,9 +2349,12 @@ def evaluate_homologation_matrix(
     """Avalia deterministicamente a matriz de homologação ``G0–G12`` em tempo ``O(G + E + P + K)``.
 
     Rejeita evidência declarada sem ``artifact_sha256`` válido, bloqueia fechamento
-    sem qualquer campo obrigatório, impõe ``NFS/SMB = NOT_ESTABLISHED``, exige as 4
-    plataformas em ``G9`` (ingerindo ``platform_probes`` fail-closed), bloqueia ``G8``
-    quando ``MANIFEST.sha256`` contiver arquivos não manifestados ou falhar, exige
+    sem qualquer campo obrigatório, impõe amarração uniforme ao ``expected_commit_sha``
+    em ``G0–G12`` (emitindo ``EVIDENCE_COMMIT_SHA_MISMATCH:<evidence_id>`` para
+    ``EvidenceRecord`` divergentes e ``G11_BENCHMARK_COMMIT_SHA_MISMATCH`` para
+    ``BenchmarkK1K24Report`` divergente em ``G11``), impõe ``NFS/SMB = NOT_ESTABLISHED``,
+    exige as 4 plataformas em ``G9`` (ingerindo ``platform_probes`` fail-closed), bloqueia
+    ``G8`` quando ``MANIFEST.sha256`` contiver arquivos não manifestados ou falhar, exige
     ``115/115`` sem falhas em ``G11`` quando ``adversarial_report`` for fornecido,
     reprova ``G11`` em caso de falha ou regressão quadrática em ``benchmark_report``,
     bloqueia auto-aprovação em ``G12`` e preserva ``agi_status == "NOT_DEMONSTRATED"``.
@@ -2385,7 +2422,11 @@ def evaluate_homologation_matrix(
 
     for gid in PREREQUISITE_GATE_IDS:
         desc = GATE_CATALOG[gid]
-        base_state, ev_ids, art_shas, reasons = _aggregate_gate_evidence(gid, evidence_by_gate[gid])
+        base_state, ev_ids, art_shas, reasons = _aggregate_gate_evidence(
+            gid,
+            evidence_by_gate[gid],
+            expected_commit_sha=expected_commit_sha,
+        )
         effective_state = base_state
         detail_parts: list[str] = []
 
@@ -2460,7 +2501,9 @@ def evaluate_homologation_matrix(
         # Integração real de G11 com BenchmarkK1K24Report (K1–K24)
         if gid is GateId.G11 and benchmark_report is not None:
             effective_state, g11_bench_reasons, g11_bench_details = _evaluate_g11_benchmark_report(
-                effective_state, benchmark_report
+                effective_state,
+                benchmark_report,
+                expected_commit_sha=expected_commit_sha,
             )
             reasons.extend(g11_bench_reasons)
             detail_parts.extend(g11_bench_details)
@@ -2512,7 +2555,9 @@ def evaluate_homologation_matrix(
     # 4. Avaliação fail-closed de G12 (exige G0–G11 em TESTED_PASS + aprovação independente)
     g12_desc = GATE_CATALOG[GateId.G12]
     g12_base_state, g12_ev_ids, g12_shas, g12_reasons = _aggregate_gate_evidence(
-        GateId.G12, evidence_by_gate[GateId.G12]
+        GateId.G12,
+        evidence_by_gate[GateId.G12],
+        expected_commit_sha=expected_commit_sha,
     )
     non_passing_prereqs = [
         gid
@@ -3139,6 +3184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     matrix_report = evaluate_homologation_matrix(
         evidence,
         g12_approval=None,
+        expected_commit_sha=args.commit_sha,
         adversarial_report=adversarial_report,
         manifest_verification=manifest_verification,
         benchmark_report=benchmark_report,

@@ -24,6 +24,16 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_DIR = str(REPO_ROOT / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import (  # noqa: E402
+    STRICT_JSON_REASON_NON_FINITE,
+    StrictJsonF01Error,
+    loads_strict_json,
+)
+
 ORACLE_PATH = REPO_ROOT / "ops" / "gpu" / "copresence_oracle.py"
 FIXTURES_PATH = REPO_ROOT / "eval" / "fixtures" / "actiongate_l2_copresence_v1.json"
 MAX_OCIOSO_CMD_LEN = 8000
@@ -187,25 +197,19 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _reject_non_finite_constant(value: str) -> Any:
-    raise ValueError(f"valor JSON nao finito: {value}")
-
-
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError(f"chave JSON duplicada: {key!r}")
-        obj[key] = value
-    return obj
-
-
 def parse_strict_json(raw: str) -> Any:
-    return json.loads(
-        raw,
-        parse_constant=_reject_non_finite_constant,
-        object_pairs_hook=_reject_duplicate_keys,
-    )
+    """Desserializa JSON em modo estrito fail-closed AACA/F0.1, emitindo `ValueError`.
+
+    Rejeita constantes não-finitas (`NaN`, `Infinity`, `-Infinity`), overflow IEEE-754
+    (`1e309`, `-1e309`), chaves duplicadas e colisões Unicode NFC/NFD, bem como
+    surrogates escapados (`\\uD800`..`\\uDFFF`) em chaves ou valores.
+    """
+    try:
+        return loads_strict_json(raw)
+    except StrictJsonF01Error as exc:
+        if exc.reason == STRICT_JSON_REASON_NON_FINITE:
+            raise ValueError(f"valor JSON nao finito: {exc}") from exc
+        raise ValueError(f"JSON invalido (F0.1): {exc}") from exc
 
 
 def render_v2_source() -> str:
@@ -224,7 +228,7 @@ def render_v2_source() -> str:
     fixtures_lit = json.dumps(fixtures_text)
 
     return f'''
-import hashlib, json, math, platform, time
+import hashlib, json, math, platform, time, unicodedata
 
 t0_all = time.perf_counter()
 
@@ -237,18 +241,42 @@ oracle_ns = {{}}
 exec(oracle_src, oracle_ns)
 evaluate_copresence = oracle_ns["evaluate_copresence"]
 def _strict_loads(raw_text):
-    def _bad_const(val):
-        raise ValueError(f"valor JSON nao finito: {{val}}")
+    def _u8(s):
+        try:
+            s.encode("utf-8")
+        except (AttributeError, UnicodeEncodeError) as e:
+            raise ValueError("UTF-8 invalido") from e
 
-    def _no_dups(pairs):
-        obj = {{}}
+    def _bad(v):
+        raise ValueError(f"valor JSON nao finito: {{v}}")
+
+    def _flt(t):
+        v = float(t)
+        return v if math.isfinite(v) else _bad(t)
+
+    def _dups(pairs):
+        obj, seen = {{}}, set()
         for k, v in pairs:
-            if k in obj:
-                raise ValueError(f"chave JSON duplicada: {{k!r}}")
+            _u8(k)
+            nk = unicodedata.normalize("NFC", k)
+            if k in obj or nk in seen:
+                raise ValueError(f"chave JSON duplicada/NFC: {{k!r}}")
+            seen.add(nk)
             obj[k] = v
         return obj
 
-    return json.loads(raw_text, parse_constant=_bad_const, object_pairs_hook=_no_dups)
+    _u8(raw_text)
+    out = json.loads(raw_text, parse_constant=_bad, parse_float=_flt, object_pairs_hook=_dups)
+    st = [out]
+    while st:
+        c = st.pop()
+        if isinstance(c, str):
+            _u8(c)
+        elif isinstance(c, dict):
+            st.extend(c.values())
+        elif isinstance(c, list):
+            st.extend(c)
+    return out
 
 
 bundle = _strict_loads(fixtures_txt)

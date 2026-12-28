@@ -4,10 +4,13 @@
 use arkhe_federation_proto::{HubClientRegistry, MtlsMaterials};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
+
+/// Limite padrão de hubs distintos rastreados simultaneamente no [`EwmaHubHealthTracker`].
+pub const DEFAULT_MAX_TRACKED_HUBS: usize = 1_024;
 
 /// Configuração de pontuação EWMA e circuit-breaker por hub regional.
 #[derive(Debug, Clone, Copy)]
@@ -20,6 +23,8 @@ pub struct HubHealthConfig {
     pub failure_threshold: u32,
     /// Duração de abertura do circuit-breaker antes de permitir nova tentativa (half-open).
     pub circuit_open_duration: Duration,
+    /// Número máximo de hubs distintos rastreados simultaneamente (mínimo `1`).
+    pub max_tracked_hubs: usize,
 }
 
 impl Default for HubHealthConfig {
@@ -29,6 +34,7 @@ impl Default for HubHealthConfig {
             initial_latency_ms: 50.0,
             failure_threshold: 3,
             circuit_open_duration: Duration::from_secs(15),
+            max_tracked_hubs: DEFAULT_MAX_TRACKED_HUBS,
         }
     }
 }
@@ -120,10 +126,41 @@ impl HubHealthEntry {
     }
 }
 
+#[derive(Debug, Default)]
+struct HubHealthState {
+    entries: HashMap<String, HubHealthEntry>,
+    insertion_order: VecDeque<String>,
+}
+
+impl HubHealthState {
+    fn get_or_insert_bounded(
+        &mut self,
+        hub_id: &str,
+        initial_latency_ms: f64,
+        max_tracked_hubs: usize,
+    ) -> &mut HubHealthEntry {
+        if !self.entries.contains_key(hub_id) {
+            while self.entries.len() >= max_tracked_hubs {
+                if let Some(evicted) = self.insertion_order.pop_front() {
+                    self.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            self.insertion_order.push_back(hub_id.to_string());
+            self.entries
+                .insert(hub_id.to_string(), HubHealthEntry::new(initial_latency_ms));
+        }
+        self.entries
+            .get_mut(hub_id)
+            .expect("hub_id must exist after bounded insert")
+    }
+}
+
 /// Rastreador de saúde de hubs baseado em latência EWMA e circuit-breaker por falhas consecutivas.
 pub struct EwmaHubHealthTracker {
     config: HubHealthConfig,
-    entries: RwLock<HashMap<String, HubHealthEntry>>,
+    state: RwLock<HubHealthState>,
 }
 
 impl EwmaHubHealthTracker {
@@ -132,25 +169,24 @@ impl EwmaHubHealthTracker {
     pub fn new(mut config: HubHealthConfig) -> Self {
         config.ewma_alpha = config.ewma_alpha.clamp(0.01, 1.0);
         config.failure_threshold = config.failure_threshold.max(1);
+        config.max_tracked_hubs = config.max_tracked_hubs.max(1);
         if config.initial_latency_ms <= 0.0 || !config.initial_latency_ms.is_finite() {
             config.initial_latency_ms = 50.0;
         }
         Self {
             config,
-            entries: RwLock::new(HashMap::new()),
+            state: RwLock::new(HubHealthState::default()),
         }
     }
 
-    /// Envenena deliberadamente o `RwLock` interno para testes de semântica `fail-closed`.
+    /// Envenena o `RwLock` interno em uma thread dedicada apenas para testes de invariante fail-closed.
     #[doc(hidden)]
     pub fn poison_lock_for_test(&self) {
         std::thread::scope(|s| {
             let _ = s
                 .spawn(|| {
-                    let _guard = self.entries.write().expect("write lock entries");
-                    panic!(
-                        "envenenamento intencional de EwmaHubHealthTracker para teste fail-closed"
-                    );
+                    let _g = self.state.write().unwrap();
+                    panic!("simulated poison on EwmaHubHealthTracker state");
                 })
                 .join();
         });
@@ -166,10 +202,12 @@ impl Default for EwmaHubHealthTracker {
 impl HubHealthTracker for EwmaHubHealthTracker {
     fn record_success(&self, hub_id: &str, latency: Duration) {
         let sample_ms = latency.as_secs_f64() * 1_000.0;
-        if let Ok(mut map) = self.entries.write() {
-            let entry = map
-                .entry(hub_id.to_string())
-                .or_insert_with(|| HubHealthEntry::new(self.config.initial_latency_ms));
+        if let Ok(mut state) = self.state.write() {
+            let entry = state.get_or_insert_bounded(
+                hub_id,
+                self.config.initial_latency_ms,
+                self.config.max_tracked_hubs,
+            );
             entry.update_ewma(self.config.ewma_alpha, sample_ms);
             entry.consecutive_failures = 0;
             entry.total_successes = entry.total_successes.saturating_add(1);
@@ -180,10 +218,12 @@ impl HubHealthTracker for EwmaHubHealthTracker {
     fn record_failure(&self, hub_id: &str, latency: Duration) {
         let sample_ms = (latency.as_secs_f64() * 1_000.0).max(self.config.initial_latency_ms * 4.0);
         let now = Instant::now();
-        if let Ok(mut map) = self.entries.write() {
-            let entry = map
-                .entry(hub_id.to_string())
-                .or_insert_with(|| HubHealthEntry::new(self.config.initial_latency_ms));
+        if let Ok(mut state) = self.state.write() {
+            let entry = state.get_or_insert_bounded(
+                hub_id,
+                self.config.initial_latency_ms,
+                self.config.max_tracked_hubs,
+            );
             entry.update_ewma(self.config.ewma_alpha, sample_ms);
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
             entry.total_failures = entry.total_failures.saturating_add(1);
@@ -195,21 +235,27 @@ impl HubHealthTracker for EwmaHubHealthTracker {
 
     fn is_circuit_open(&self, hub_id: &str) -> bool {
         let now = Instant::now();
-        match self.entries.read() {
-            Ok(map) => map.get(hub_id).is_some_and(|entry| entry.is_open_at(now)),
-            Err(_) => true,
-        }
+        self.state
+            .read()
+            .map(|state| {
+                state
+                    .entries
+                    .get(hub_id)
+                    .is_some_and(|entry| entry.is_open_at(now))
+            })
+            .unwrap_or(true)
     }
 
     fn rank_hub_indices(&self, hub_ids: &[&str]) -> Vec<usize> {
         let now = Instant::now();
-        let guard = self.entries.read();
+        let guard = self.state.read();
         let mut scored: Vec<(bool, f64, usize)> = hub_ids
             .iter()
             .enumerate()
             .map(|(idx, hub_id)| {
                 let (open, score) = match &guard {
-                    Ok(map) => map
+                    Ok(state) => state
+                        .entries
                         .get(*hub_id)
                         .map(|entry| (entry.is_open_at(now), entry.ewma_latency_ms))
                         .unwrap_or((false, self.config.initial_latency_ms)),
@@ -230,9 +276,9 @@ impl HubHealthTracker for EwmaHubHealthTracker {
 
     fn snapshot(&self, hub_id: &str) -> HubHealthSnapshot {
         let now = Instant::now();
-        match self.entries.read() {
-            Ok(map) => {
-                if let Some(entry) = map.get(hub_id) {
+        match self.state.read() {
+            Ok(state) => {
+                if let Some(entry) = state.entries.get(hub_id) {
                     return HubHealthSnapshot {
                         hub_id: hub_id.to_string(),
                         ewma_latency_ms: entry.ewma_latency_ms,
@@ -264,10 +310,11 @@ impl HubHealthTracker for EwmaHubHealthTracker {
 
     fn all_snapshots(&self) -> Vec<HubHealthSnapshot> {
         let now = Instant::now();
-        let Ok(map) = self.entries.read() else {
+        let Ok(state) = self.state.read() else {
             return Vec::new();
         };
-        let mut out: Vec<HubHealthSnapshot> = map
+        let mut out: Vec<HubHealthSnapshot> = state
+            .entries
             .iter()
             .map(|(hub_id, entry)| HubHealthSnapshot {
                 hub_id: hub_id.clone(),
@@ -340,6 +387,7 @@ mod tests {
             initial_latency_ms: 50.0,
             failure_threshold: 2,
             circuit_open_duration: Duration::from_millis(25),
+            ..HubHealthConfig::default()
         });
         let hubs = ["hub-0", "hub-1"];
 
