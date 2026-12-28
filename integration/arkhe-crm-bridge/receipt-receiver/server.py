@@ -36,30 +36,38 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-REQUIRED_SCOPE = "receipts:write"
+from receiver_security import (
+    ALLOWED_OAUTH_CLIENT_KEYS as ALLOWED_OAUTH_CLIENT_KEYS,
+)
+from receiver_security import (
+    ALLOWED_TOKEN_REQUEST_KEYS as ALLOWED_TOKEN_REQUEST_KEYS,
+)
+from receiver_security import (
+    ALLOWED_VAULT_ROOT_KEYS as ALLOWED_VAULT_ROOT_KEYS,
+)
+from receiver_security import (
+    FORBIDDEN_WEBHOOK_IP_NETWORKS as FORBIDDEN_WEBHOOK_IP_NETWORKS,
+)
+from receiver_security import (
+    REQUIRED_SCOPE as REQUIRED_SCOPE,
+)
+from receiver_security import (
+    DnsResolver as DnsResolver,
+)
+from receiver_security import (
+    ReceiverConfig as ReceiverConfig,
+)
+
 MAX_BODY_BYTES = 1_048_576
 MAX_BATCH_EVENTS = 200
 ALLOWED_TOP_KEYS = frozenset({"schema", "events"})
 ALLOWED_EVENT_KEYS = frozenset({"event_id", "request_hash", "checkpoint_hash", "consumed_at"})
-ALLOWED_VAULT_ROOT_KEYS = frozenset(
-    {
-        "clients",
-        "signing_secret",
-        "issuer",
-        "audience",
-        "token_ttl_seconds",
-        "dead_letter_webhook_url",
-    }
-)
-ALLOWED_OAUTH_CLIENT_KEYS = frozenset({"secret", "scopes"})
 ALLOWED_JWT_HEADER_KEYS = frozenset({"alg", "typ"})
-ALLOWED_TOKEN_REQUEST_KEYS = frozenset({"grant_type", "client_id", "client_secret", "scope"})
 ALLOWED_TOKEN_CONTENT_TYPES = frozenset({"application/json", "application/x-www-form-urlencoded"})
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -151,8 +159,6 @@ def _strict_json_loads(raw: str) -> Any:
     return _normalize_nfc_value(parsed)
 
 
-DnsResolver = Callable[[str, int], Iterable[str]]
-
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
         "169.254.169.254",
@@ -161,16 +167,6 @@ _BLOCKED_METADATA_HOSTS = frozenset(
         "metadata.azure.internal",
         "instance-data",
     }
-)
-FORBIDDEN_WEBHOOK_IP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
-    ipaddress.IPv4Network("100.64.0.0/10"),  # CGNAT (RFC 6598)
-    ipaddress.IPv4Network("169.254.169.254/32"),  # Cloud IMDSv4
-    ipaddress.IPv4Network("100.100.100.200/32"),  # Alibaba Cloud metadata
-    ipaddress.IPv4Network("0.0.0.0/8"),  # Unspecified / "this" network
-    ipaddress.IPv6Network("fc00::/7"),  # ULA (RFC 4193)
-    ipaddress.IPv6Network("::ffff:0:0/96"),  # IPv4-mapped IPv6
-    ipaddress.IPv6Network("64:ff9b::/96"),  # NAT64 (RFC 6052)
-    ipaddress.IPv6Network("fd00:ec2::254/128"),  # AWS IMDSv2 IPv6
 )
 
 
@@ -299,17 +295,6 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
             headers,
             fp,
         )
-
-
-@dataclass
-class ReceiverConfig:
-    db_path: Path
-    signing_secret: bytes
-    clients: dict[str, dict[str, Any]]
-    issuer: str = "https://receipts.arkhe.internal"
-    audience: str = "arkhe-crm-receipt-receiver"
-    token_ttl_seconds: int = 300
-    dead_letter_webhook_url: str = ""
 
 
 def load_vault_config(
@@ -1041,6 +1026,40 @@ def main() -> None:
         pass
     finally:
         server.server_close()
+
+
+__all__ = [
+    "ALLOWED_EVENT_KEYS",
+    "ALLOWED_JWT_HEADER_KEYS",
+    "ALLOWED_OAUTH_CLIENT_KEYS",
+    "ALLOWED_TOKEN_CONTENT_TYPES",
+    "ALLOWED_TOKEN_REQUEST_KEYS",
+    "ALLOWED_TOP_KEYS",
+    "ALLOWED_VAULT_ROOT_KEYS",
+    "ConflictError",
+    "DnsResolver",
+    "EVENT_ID_RE",
+    "FORBIDDEN_WEBHOOK_IP_NETWORKS",
+    "HEX64_RE",
+    "ISO_UTC_RE",
+    "MAX_BATCH_EVENTS",
+    "MAX_BODY_BYTES",
+    "MetricsRegistry",
+    "REQUIRED_SCOPE",
+    "ReceiptReceiverApp",
+    "ReceiptStore",
+    "ReceiverConfig",
+    "_NoRedirectHandler",
+    "_b64url_decode",
+    "_b64url_encode",
+    "_parse_strict_form_urlencoded",
+    "_strict_json_loads",
+    "create_server",
+    "load_vault_config",
+    "main",
+    "make_handler",
+    "validate_webhook_url",
+]
 
 
 if __name__ == "__main__":
