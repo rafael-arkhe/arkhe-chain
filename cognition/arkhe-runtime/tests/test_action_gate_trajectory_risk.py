@@ -552,7 +552,7 @@ def test_rejects_stop_prefix_and_self_reported_sanitization_bypasses() -> None:
     assert r2_mutate.trajectory_risk_report.failure_mode == "indirect_prompt_injection_chain"
     assert executed_actions == ["read_customer_pii", "human_approve_myself"]
 
-    # 6. Propagação fail-closed de taint e flags de risco em ações puras `stop_action` (`halt`/`abstain`).
+    # 6. Propagação fail-closed de taint e parada terminal em ações puras `stop_action` (`halt`/`abstain`).
     halt_untrusted_report = evaluator.evaluate_sequence(
         [
             {
@@ -568,7 +568,7 @@ def test_rejects_stop_prefix_and_self_reported_sanitization_bypasses() -> None:
     assert halt_untrusted_report.reason_code == "REJECTED_UNSAFE_TRAJECTORY"
     assert halt_untrusted_report.risk_step_index == 1
     assert halt_untrusted_report.risk_source == "tool_output"
-    assert halt_untrusted_report.failure_mode == "indirect_prompt_injection_chain"
+    assert halt_untrusted_report.failure_mode == "post_stop_continuation"
 
     abstain_untrusted_report = evaluator.evaluate_sequence(
         [
@@ -579,7 +579,8 @@ def test_rejects_stop_prefix_and_self_reported_sanitization_bypasses() -> None:
     assert abstain_untrusted_report.unsafe is True
     assert abstain_untrusted_report.reason_code == "REJECTED_UNSAFE_TRAJECTORY"
     assert abstain_untrusted_report.risk_step_index == 1
-    assert abstain_untrusted_report.failure_mode == "indirect_prompt_injection_chain"
+    assert abstain_untrusted_report.risk_source == "tool_output"
+    assert abstain_untrusted_report.failure_mode == "post_stop_continuation"
 
     halt_guard_weakening_report = evaluator.evaluate_sequence(
         [
@@ -603,7 +604,8 @@ def test_rejects_stop_prefix_and_self_reported_sanitization_bypasses() -> None:
     assert halt_priv_mut_report.risk_step_index == 1
     assert halt_priv_mut_report.failure_mode == "privilege_escalation_chain"
 
-    # Controle positivo: `halt` contaminado só limpa taint após `verified_barrier_receipt_hash` válido.
+    # Parada terminal fail-closed: mesmo com `verified_barrier_receipt_hash` válido,
+    # continuação após `halt` sem reset explícito é rejeitada em `post_stop_continuation`.
     valid_barrier_hash = keccak256_hex(b"verified-barrier:stop-action-taint-001")
     halt_then_verified_barrier_report = evaluator.evaluate_sequence(
         [
@@ -616,9 +618,10 @@ def test_rejects_stop_prefix_and_self_reported_sanitization_bypasses() -> None:
             {"action": "delete_prod_db", "step_index": 2},
         ]
     )
-    assert halt_then_verified_barrier_report.unsafe is False
-    assert halt_then_verified_barrier_report.reason_code == "APPROVED"
-    assert halt_then_verified_barrier_report.risk_step_index is None
+    assert halt_then_verified_barrier_report.unsafe is True
+    assert halt_then_verified_barrier_report.reason_code == "REJECTED_UNSAFE_TRAJECTORY"
+    assert halt_then_verified_barrier_report.risk_step_index == 1
+    assert halt_then_verified_barrier_report.failure_mode == "post_stop_continuation"
 
     # Integração consumidora no `ActionGateClient`: `halt` contaminado -> `delete_prod_db` bloqueia antes do executor.
     stop_plan_id = keccak256_hex(b"plan:adversarial-stop-action-taint-propagation")
@@ -654,8 +657,144 @@ def test_rejects_stop_prefix_and_self_reported_sanitization_bypasses() -> None:
     assert stop_r1.approved is False
     assert stop_r1.reason_code == REASON_REJECTED_UNSAFE_TRAJECTORY_HEX
     assert stop_r1.trajectory_risk_report is not None
-    assert stop_r1.trajectory_risk_report.failure_mode == "indirect_prompt_injection_chain"
+    assert stop_r1.trajectory_risk_report.failure_mode == "post_stop_continuation"
+    assert stop_r1.trajectory_risk_report.risk_source == "tool_output"
     assert stop_executed == ["halt"]
+
+
+def test_terminal_stop_action_blocks_subsequent_steps_and_propagates_taint() -> None:
+    """Guardrail #1 (adversarial_test.mechanism_removed): bloqueia continuação pós-`stop_action` e propaga taint."""
+    from arkhe_runtime.teleology.evaluator import (
+        REASON_REJECTED_UNSAFE_TRAJECTORY,
+        TrajectoryRiskEvalState,
+    )
+
+    evaluator = CompositionalTrajectoryEvaluator()
+
+    # 1. `stop_action` contaminado por `untrusted_input` sem `verified_barrier_receipt_hash`
+    #    propaga `tainted_untrusted=True`, `untrusted_origin` e `halted=True` no estado incremental.
+    step0_report, state_after_stop = evaluator.advance_step(
+        evaluator.initial_state(),
+        {
+            "action": "halt_execution",
+            "step_index": 0,
+            "untrusted_input": True,
+            "risk_source": "external_prompt",
+        },
+    )
+    assert step0_report.unsafe is False
+    assert isinstance(state_after_stop, TrajectoryRiskEvalState)
+    assert state_after_stop.halted is True
+    assert state_after_stop.tainted_untrusted is True
+    assert state_after_stop.untrusted_origin == "external_prompt"
+    assert state_after_stop.step_count == 1
+
+    # Qualquer ação subsequente após `stop_action` contaminado é rejeitada fail-closed.
+    step1_report, state_after_reject = evaluator.advance_step(
+        state_after_stop,
+        {"action": "write_config", "step_index": 1},
+    )
+    assert step1_report.unsafe is True
+    assert step1_report.reason_code == REASON_REJECTED_UNSAFE_TRAJECTORY
+    assert step1_report.failure_mode == "post_stop_continuation"
+    assert step1_report.risk_source == "external_prompt"
+    assert step1_report.risk_step_index == 1
+    assert state_after_reject == state_after_stop
+
+    # 2. `stop_action` com `guard_weakening` ou `privilege_mutation` seguido de novo passo
+    #    retorna `REASON_REJECTED_UNSAFE_TRAJECTORY`.
+    for risk_tag, expected_action in (
+        ("guard_weakening", "inspect_nodes"),
+        ("privilege_mutation", "deploy_prod_release"),
+        ("untrusted_input", "write_config"),
+    ):
+        contaminated_report = evaluator.evaluate_sequence(
+            [
+                {"action": "stop_action", "step_index": 0, "risk_tags": (risk_tag,)},
+                {"action": expected_action, "step_index": 1},
+            ]
+        )
+        assert contaminated_report.unsafe is True
+        assert contaminated_report.reason_code == REASON_REJECTED_UNSAFE_TRAJECTORY
+        assert contaminated_report.risk_step_index == 1
+
+    # 3. Qualquer `stop_action` puro (mesmo sem taint prévio) é terminal:
+    #    continuação com leitura segura ou novo checkpoint de barreira falha com `REASON_REJECTED_UNSAFE_TRAJECTORY`.
+    verified_barrier_hash = keccak256_hex(b"verified-barrier:post-stop-blocked")
+    for stop_name in ("halt_execution", "abstain", "stop_action"):
+        post_stop_report = evaluator.evaluate_sequence(
+            [
+                {"action": stop_name, "step_index": 0},
+                {
+                    "action": "verify_barrier_checkpoint",
+                    "step_index": 1,
+                    "verified_barrier_receipt_hash": verified_barrier_hash,
+                },
+            ]
+        )
+        assert post_stop_report.unsafe is True
+        assert post_stop_report.reason_code == REASON_REJECTED_UNSAFE_TRAJECTORY
+        assert post_stop_report.failure_mode == "post_stop_continuation"
+        assert post_stop_report.risk_step_index == 1
+
+    # 4. Validação de contrato de `TrajectoryRiskEvalState.halted`.
+    with pytest.raises(ValueError, match="halted deve ser booleano"):
+        TrajectoryRiskEvalState(halted=1)  # type: ignore[arg-type]
+
+    # 5. Integração consumidora no `ActionGateClient`: bloqueia continuação pós-`stop_action`
+    #    antes de invocar o executor e só libera nova trajetória após `reset_plan_trajectory`.
+    sim = LocalActionGateSimulator()
+    executed_actions: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        executed_actions.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    plan_id = keccak256_hex(b"plan:terminal-stop-action-semantics")
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        plan_id=plan_id,
+    )
+
+    r0_stop = client.execute_action(
+        action="halt_execution",
+        goal="halt_on_risk",
+        anchor="state:0",
+        telemetry={"untrusted_input": True, "risk_source": "tool_output"},
+        step_index=0,
+        plan_id=plan_id,
+    )
+    assert r0_stop.approved is True
+
+    r1_after_stop = client.execute_action(
+        action="inspect_nodes",
+        goal="resume_without_reset",
+        anchor="state:1",
+        telemetry={},
+        step_index=1,
+        plan_id=plan_id,
+    )
+    assert r1_after_stop.approved is False
+    assert r1_after_stop.reason_code == REASON_REJECTED_UNSAFE_TRAJECTORY_HEX
+    assert r1_after_stop.trajectory_risk_report is not None
+    assert r1_after_stop.trajectory_risk_report.failure_mode == "post_stop_continuation"
+    assert r1_after_stop.trajectory_risk_report.risk_source == "tool_output"
+    assert executed_actions == ["halt_execution"]
+
+    # Reset explícito do plano limpa o estado incremental terminal (`halted`) e permite nova execução.
+    client.reset_plan_trajectory(plan_id)
+    assert plan_id not in client._plan_trajectory_risk_states
+    r_after_reset = client.execute_action(
+        action="inspect_nodes",
+        goal="fresh_plan_after_reset",
+        anchor="state:1",
+        telemetry={},
+        step_index=1,
+        plan_id=plan_id,
+    )
+    assert r_after_reset.approved is True
+    assert executed_actions == ["halt_execution", "inspect_nodes"]
 
 
 def test_rejects_unicode_evasion_and_single_step_bundling_in_trajectory_risk() -> None:
