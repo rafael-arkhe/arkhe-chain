@@ -14,6 +14,7 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -119,9 +120,21 @@ REQUIRED_ART_53_1_A_B_FIELDS: tuple[str, ...] = (
     "compute_budget_flops",
     "usage_limits",
     "empirical_evaluation",
+    "provider_deployer_boundary",
+    "downstream_information_package",
     "artifacts",
     "scripts",
     "tests",
+)
+
+REQUIRED_PROVIDER_DEPLOYER_BOUNDARY_FIELDS: tuple[str, ...] = (
+    "provider_responsibilities",
+    "deployer_responsibilities",
+)
+
+REQUIRED_DOWNSTREAM_INFORMATION_PACKAGE_FIELDS: tuple[str, ...] = (
+    "downstream_handoff_artifacts",
+    "update_notification_channel",
 )
 
 REQUIRED_ART_53_1_C_D_FIELDS: tuple[str, ...] = (
@@ -145,9 +158,18 @@ REQUIRED_ART_55_FIELDS: tuple[str, ...] = (
     "ring_0_6",
     "mitre_atlas_redteam",
     "incident_response",
+    "serious_incident_notification",
     "artifacts",
     "scripts",
     "tests",
+)
+
+REQUIRED_SERIOUS_INCIDENT_NOTIFICATION_FIELDS: tuple[str, ...] = (
+    "severity_criteria",
+    "notification_sla_hours",
+    "authority_channel",
+    "downstream_notification_procedure",
+    "last_verified_drill_ref",
 )
 
 REQUIRED_GOVERNANCE_INTEGRATION_FIELDS: tuple[str, ...] = (
@@ -301,6 +323,36 @@ EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
         "art_53_1_a_b_technical_dossier": {
             "type": "object",
             "required": list(REQUIRED_ART_53_1_A_B_FIELDS),
+            "properties": {
+                "provider_deployer_boundary": {
+                    "type": "object",
+                    "required": list(REQUIRED_PROVIDER_DEPLOYER_BOUNDARY_FIELDS),
+                    "properties": {
+                        "provider_responsibilities": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string", "minLength": 1},
+                        },
+                        "deployer_responsibilities": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string", "minLength": 1},
+                        },
+                    },
+                },
+                "downstream_information_package": {
+                    "type": "object",
+                    "required": list(REQUIRED_DOWNSTREAM_INFORMATION_PACKAGE_FIELDS),
+                    "properties": {
+                        "downstream_handoff_artifacts": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string", "minLength": 1},
+                        },
+                        "update_notification_channel": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
         },
         "art_53_1_c_d_training_data_and_copyright": {
             "type": "object",
@@ -325,6 +377,23 @@ EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
         "art_55_systemic_risk_mitigation": {
             "type": "object",
             "required": list(REQUIRED_ART_55_FIELDS),
+            "properties": {
+                "serious_incident_notification": {
+                    "type": "object",
+                    "required": list(REQUIRED_SERIOUS_INCIDENT_NOTIFICATION_FIELDS),
+                    "properties": {
+                        "severity_criteria": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string", "minLength": 1},
+                        },
+                        "notification_sla_hours": {"type": "integer", "minimum": 1},
+                        "authority_channel": {"type": "string", "minLength": 1},
+                        "downstream_notification_procedure": {"type": "string", "minLength": 1},
+                        "last_verified_drill_ref": {"type": "string", "minLength": 1},
+                    },
+                },
+            },
         },
         "governance_integration": {
             "type": "object",
@@ -426,6 +495,365 @@ def _is_non_empty_str(value: Any) -> bool:
 
 def _is_positive_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def _is_positive_finite_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _github_heading_slug(heading: str) -> str:
+    """Converte um título Markdown em âncora compatível com GitHub."""
+    cleaned = heading.strip().lower()
+    cleaned = re.sub(r"[^\w\s-]", "", cleaned)
+    return re.sub(r"\s+", "-", cleaned)
+
+
+def _ascii_folded_slug(slug: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", slug)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def _validate_non_empty_str_list(
+    section: Mapping[str, Any],
+    *,
+    section_name: str,
+    key: str,
+    violations: list[ComplianceViolation],
+) -> None:
+    field = f"{section_name}.{key}"
+    if key not in section:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_MISSING_REQUIRED_FIELD,
+                field=field,
+                message=f"Campo obrigatório ausente: {field}",
+            )
+        )
+        return
+    raw_list = section.get(key)
+    if not isinstance(raw_list, list):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_FIELD_VALUE,
+                field=field,
+                message=f"Campo '{field}' deve ser uma lista não vazia de strings.",
+            )
+        )
+        return
+    if not raw_list:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_EMPTY_REFERENCE_LIST,
+                field=field,
+                message=f"Lista obrigatória '{field}' não pode estar vazia.",
+            )
+        )
+        return
+    for idx, item in enumerate(raw_list):
+        if not _is_non_empty_str(item):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field=f"{field}[{idx}]",
+                    message=f"Item de '{field}' deve ser uma string não vazia.",
+                )
+            )
+
+
+def _validate_repo_relative_ref_with_anchor(
+    raw_ref: Any,
+    *,
+    field: str,
+    repo_root: Path,
+    violations: list[ComplianceViolation],
+    checked_paths: set[str],
+) -> None:
+    """Valida caminho relativo ao repositório com âncora Markdown '#secao' opcional."""
+    if not _is_non_empty_str(raw_ref):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_FIELD_VALUE,
+                field=field,
+                message="Referência de evidência/runbook deve ser uma string não vazia.",
+            )
+        )
+        return
+
+    ref = raw_ref.strip()
+    if "#" in ref:
+        rel_path, anchor = ref.split("#", 1)
+        anchor = anchor.strip()
+        if not anchor:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field=field,
+                    path=ref,
+                    message="Âncora '#' em referência de seção não pode estar vazia.",
+                )
+            )
+            return
+    else:
+        rel_path, anchor = ref, ""
+
+    before_count = len(violations)
+    _validate_repo_relative_path(
+        rel_path,
+        field=field,
+        repo_root=repo_root,
+        violations=violations,
+        checked_paths=checked_paths,
+    )
+    if len(violations) != before_count or not anchor:
+        return
+
+    target_file = (repo_root.resolve() / rel_path.strip()).resolve()
+    content = target_file.read_text(encoding="utf-8", errors="replace")
+    heading_slugs: set[str] = set()
+    for line in content.splitlines():
+        match = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
+        if not match:
+            continue
+        slug = _github_heading_slug(match.group(1))
+        heading_slugs.add(slug)
+        heading_slugs.add(_ascii_folded_slug(slug))
+
+    normalized_anchor = anchor.lower()
+    if (
+        normalized_anchor not in heading_slugs
+        and _ascii_folded_slug(normalized_anchor) not in heading_slugs
+    ):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_FIELD_VALUE,
+                field=field,
+                path=ref,
+                message=(f"Âncora de seção '#{anchor}' não encontrada em '{rel_path.strip()}'."),
+            )
+        )
+
+
+def _validate_provider_deployer_and_downstream(
+    art53_ab: Mapping[str, Any],
+    *,
+    repo_root: Path,
+    violations: list[ComplianceViolation],
+    checked_paths: set[str],
+) -> None:
+    """Valida fail-closed o controle G-03 / Art. 53(1)(b) (Anexo XII)."""
+    section_prefix = "art_53_1_a_b_technical_dossier"
+
+    boundary = art53_ab.get("provider_deployer_boundary")
+    boundary_prefix = f"{section_prefix}.provider_deployer_boundary"
+    if isinstance(boundary, Mapping) and boundary:
+        for req_list_key in REQUIRED_PROVIDER_DEPLOYER_BOUNDARY_FIELDS:
+            _validate_non_empty_str_list(
+                boundary,
+                section_name=boundary_prefix,
+                key=req_list_key,
+                violations=violations,
+            )
+        for opt_str_key in ("provider_role", "deployer_role"):
+            if opt_str_key in boundary and not _is_non_empty_str(boundary.get(opt_str_key)):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=f"{boundary_prefix}.{opt_str_key}",
+                        message=f"Campo '{boundary_prefix}.{opt_str_key}' deve ser uma string não vazia.",
+                    )
+                )
+        if "boundary_references" in boundary:
+            _validate_path_list(
+                boundary,
+                section_name=boundary_prefix,
+                key="boundary_references",
+                repo_root=repo_root,
+                violations=violations,
+                checked_paths=checked_paths,
+            )
+    elif "provider_deployer_boundary" in art53_ab and not isinstance(boundary, Mapping):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_FIELD_VALUE,
+                field=boundary_prefix,
+                message=f"Seção '{boundary_prefix}' deve ser um objeto JSON.",
+            )
+        )
+
+    downstream = art53_ab.get("downstream_information_package")
+    downstream_prefix = f"{section_prefix}.downstream_information_package"
+    if isinstance(downstream, Mapping) and downstream:
+        if "downstream_handoff_artifacts" not in downstream:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_REQUIRED_FIELD,
+                    field=f"{downstream_prefix}.downstream_handoff_artifacts",
+                    message=(
+                        "Campo obrigatório ausente: "
+                        f"{downstream_prefix}.downstream_handoff_artifacts"
+                    ),
+                )
+            )
+        else:
+            _validate_path_list(
+                downstream,
+                section_name=downstream_prefix,
+                key="downstream_handoff_artifacts",
+                repo_root=repo_root,
+                violations=violations,
+                checked_paths=checked_paths,
+            )
+
+        if "update_notification_channel" not in downstream:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_REQUIRED_FIELD,
+                    field=f"{downstream_prefix}.update_notification_channel",
+                    message=(
+                        "Campo obrigatório ausente: "
+                        f"{downstream_prefix}.update_notification_channel"
+                    ),
+                )
+            )
+        elif not _is_non_empty_str(downstream.get("update_notification_channel")):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field=f"{downstream_prefix}.update_notification_channel",
+                    message=(
+                        f"Campo '{downstream_prefix}.update_notification_channel' "
+                        "deve ser uma string não vazia."
+                    ),
+                )
+            )
+
+        for opt_str_key in ("known_limitations", "retention_and_audit_window"):
+            if opt_str_key in downstream and not _is_non_empty_str(downstream.get(opt_str_key)):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=f"{downstream_prefix}.{opt_str_key}",
+                        message=(
+                            f"Campo '{downstream_prefix}.{opt_str_key}' "
+                            "deve ser uma string não vazia."
+                        ),
+                    )
+                )
+        if "integration_requirements" in downstream:
+            _validate_non_empty_str_list(
+                downstream,
+                section_name=downstream_prefix,
+                key="integration_requirements",
+                violations=violations,
+            )
+    elif "downstream_information_package" in art53_ab and not isinstance(downstream, Mapping):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_FIELD_VALUE,
+                field=downstream_prefix,
+                message=f"Seção '{downstream_prefix}' deve ser um objeto JSON.",
+            )
+        )
+
+
+def _validate_serious_incident_notification(
+    art55: Mapping[str, Any],
+    *,
+    repo_root: Path,
+    violations: list[ComplianceViolation],
+    checked_paths: set[str],
+) -> None:
+    """Valida fail-closed o controle G-06 / Art. 55(1)(c) (Notificação de Incidentes Graves)."""
+    notif_prefix = "art_55_systemic_risk_mitigation.serious_incident_notification"
+    notif = art55.get("serious_incident_notification")
+    if isinstance(notif, Mapping) and notif:
+        _validate_non_empty_str_list(
+            notif,
+            section_name=notif_prefix,
+            key="severity_criteria",
+            violations=violations,
+        )
+
+        if "notification_sla_hours" not in notif:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_REQUIRED_FIELD,
+                    field=f"{notif_prefix}.notification_sla_hours",
+                    message=f"Campo obrigatório ausente: {notif_prefix}.notification_sla_hours",
+                )
+            )
+        elif not _is_positive_finite_int(notif.get("notification_sla_hours")):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field=f"{notif_prefix}.notification_sla_hours",
+                    message=(
+                        f"Campo '{notif_prefix}.notification_sla_hours' deve ser um "
+                        "inteiro positivo finito (> 0)."
+                    ),
+                )
+            )
+
+        for str_key in ("authority_channel", "downstream_notification_procedure"):
+            if str_key not in notif:
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_MISSING_REQUIRED_FIELD,
+                        field=f"{notif_prefix}.{str_key}",
+                        message=f"Campo obrigatório ausente: {notif_prefix}.{str_key}",
+                    )
+                )
+            elif not _is_non_empty_str(notif.get(str_key)):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=f"{notif_prefix}.{str_key}",
+                        message=f"Campo '{notif_prefix}.{str_key}' deve ser uma string não vazia.",
+                    )
+                )
+
+        if "last_verified_drill_ref" not in notif:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_REQUIRED_FIELD,
+                    field=f"{notif_prefix}.last_verified_drill_ref",
+                    message=f"Campo obrigatório ausente: {notif_prefix}.last_verified_drill_ref",
+                )
+            )
+        else:
+            _validate_repo_relative_ref_with_anchor(
+                notif.get("last_verified_drill_ref"),
+                field=f"{notif_prefix}.last_verified_drill_ref",
+                repo_root=repo_root,
+                violations=violations,
+                checked_paths=checked_paths,
+            )
+
+        if "human_escalation_roles" in notif:
+            _validate_non_empty_str_list(
+                notif,
+                section_name=notif_prefix,
+                key="human_escalation_roles",
+                violations=violations,
+            )
+
+        if "executable_drill_refs" in notif:
+            _validate_path_list(
+                notif,
+                section_name=notif_prefix,
+                key="executable_drill_refs",
+                repo_root=repo_root,
+                violations=violations,
+                checked_paths=checked_paths,
+            )
+    elif "serious_incident_notification" in art55 and not isinstance(notif, Mapping):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_FIELD_VALUE,
+                field=notif_prefix,
+                message=f"Seção '{notif_prefix}' deve ser um objeto JSON.",
+            )
+        )
 
 
 def _is_non_zero_sha256_hex(value: Any) -> bool:
@@ -1402,6 +1830,12 @@ def _validate_package_internal(
                 violations=violations,
                 checked_paths=checked_paths,
             )
+        _validate_provider_deployer_and_downstream(
+            art53_ab,
+            repo_root=repo_root,
+            violations=violations,
+            checked_paths=checked_paths,
+        )
         for ref_key in ("artifacts", "scripts", "tests"):
             if ref_key in art53_ab:
                 _validate_path_list(
@@ -1517,6 +1951,12 @@ def _validate_package_internal(
                     violations=violations,
                     checked_paths=checked_paths,
                 )
+        _validate_serious_incident_notification(
+            art55,
+            repo_root=repo_root,
+            violations=violations,
+            checked_paths=checked_paths,
+        )
         for ref_key in ("artifacts", "scripts", "tests"):
             if ref_key in art55:
                 _validate_path_list(

@@ -30,8 +30,10 @@ RUST_TOOLCHAIN_FILE = ROOT / "rust-toolchain.toml"
 DEPENDABOT_FILE = ROOT / ".github" / "dependabot.yml"
 DEPENDABOT_ECOSYSTEM_ORDER = ("github-actions", "cargo", "pip", "npm", "docker", "gomod")
 DEPENDABOT_EXCLUDED_DIR_PARTS = frozenset(
-    {".git", "target", "node_modules", ".venv", "venv", "__pycache__"}
+    {".git", "target", "node_modules", ".venv", "venv", "__pycache__", ".tox"}
 )
+DEPENDABOT_PIP_MANIFESTS = frozenset({"pyproject.toml", "setup.py", "Pipfile"})
+MAX_DEPENDABOT_OPEN_PRS = 5
 
 
 def _load_min_rust_version(toolchain_path: Path = RUST_TOOLCHAIN_FILE) -> tuple[int, int, int]:
@@ -257,14 +259,15 @@ def _is_tmp_root_or_subdir(path_value: str) -> bool:
 
 
 def _discover_repo_ecosystems(root: Path = ROOT) -> set[str]:
-    """Descobre ecossistemas de dependências presentes no repositório."""
+    """Descobre ecossistemas de dependências ativos no repositório a partir de manifestos reais."""
     ecosystems: set[str] = set()
     workflows_dir = root / ".github" / "workflows"
     if workflows_dir.is_dir():
         for wf in workflows_dir.iterdir():
-            if wf.is_file() and wf.suffix in {".yml", ".yaml"} and wf.read_text(encoding="utf-8").strip():
-                ecosystems.add("github-actions")
-                break
+            if wf.is_file() and wf.suffix in {".yml", ".yaml"}:
+                if wf.read_text(encoding="utf-8", errors="ignore").strip():
+                    ecosystems.add("github-actions")
+                    break
 
     for dirpath, dirnames, filenames in os.walk(root):
         rel_parts = Path(dirpath).relative_to(root).parts
@@ -283,9 +286,8 @@ def _discover_repo_ecosystems(root: Path = ROOT) -> set[str]:
         for name in filenames:
             if name == "Cargo.toml":
                 ecosystems.add("cargo")
-            elif (
-                name in {"pyproject.toml", "requirements.txt"}
-                or (name.startswith("requirements-") and name.endswith(".txt"))
+            elif name in DEPENDABOT_PIP_MANIFESTS or (
+                name.startswith("requirements") and name.endswith(".txt")
             ):
                 ecosystems.add("pip")
             elif name == "package.json":
@@ -393,6 +395,18 @@ def _audit_dependabot_multi_ecosystem(
                 violations.append(
                     f"dependabot-schedule-not-weekly: entrada `{eco}` deve declarar "
                     f"`schedule.interval: \"weekly\"` (encontrado: {interval!r})."
+                )
+
+            pr_limit = entry.get("open-pull-requests-limit")
+            if (
+                not isinstance(pr_limit, int)
+                or isinstance(pr_limit, bool)
+                or not (1 <= pr_limit <= MAX_DEPENDABOT_OPEN_PRS)
+            ):
+                violations.append(
+                    f"dependabot-invalid-pr-limit: entrada `{eco}` deve declarar "
+                    f"`open-pull-requests-limit` entre 1 e {MAX_DEPENDABOT_OPEN_PRS} "
+                    f"(encontrado: {pr_limit!r})."
                 )
 
             groups = entry.get("groups")
@@ -1514,15 +1528,17 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 10
     groups:
-      cargo-weekly:
+      cargo-minor:
         patterns: ["*"]
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     groups:
-      docker-weekly:
+      docker-minor:
         patterns: ["*"]
 """,
                 encoding="utf-8",
@@ -1530,6 +1546,7 @@ updates:
             bad_violations = _audit_dependabot_multi_ecosystem(tmp_root)
             joined_bad = "\n".join(bad_violations)
             self.assertIn("dependabot-schedule-not-weekly:", joined_bad)
+            self.assertIn("dependabot-invalid-pr-limit:", joined_bad)
             self.assertIn("dependabot-missing-groups:", joined_bad)
             self.assertIn("ecossistema `pip`", joined_bad)
             self.assertIn("ecossistema `npm`", joined_bad)
@@ -1545,45 +1562,72 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     groups:
       github-actions:
-        patterns: ["*"]
+        patterns:
+          - "*"
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     groups:
-      cargo-weekly:
-        patterns: ["*"]
+      cargo-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     groups:
-      pip-weekly:
-        patterns: ["*"]
+      pip-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     groups:
-      npm-weekly:
-        patterns: ["*"]
+      npm-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: "docker"
     directories:
       - "/ops/app"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     groups:
-      docker-weekly:
-        patterns: ["*"]
+      docker-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: "gomod"
     directory: "/svc"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     groups:
-      gomod-weekly:
-        patterns: ["*"]
+      gomod-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
 """,
                 encoding="utf-8",
             )

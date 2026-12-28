@@ -250,7 +250,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
         [announcement]="verdictAnnouncement() ?? ''">
         @if (verificationReport(); as rep) {
           <div
-            class="rounded-2xl p-6 border transition-all"
+            class="rounded-2xl p-6 border transition-colors"
             [class.bg-emerald-950/20]="rep.overallStatus === 'PASS'"
             [class.border-emerald-500/40]="rep.overallStatus === 'PASS'"
             [class.bg-rose-950/20]="rep.overallStatus === 'FAIL'"
@@ -372,7 +372,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
               type="button"
               [arkheToggleButton]="selectedScenarioId() === scn.id"
               (click)="selectScenario.emit(scn.id)"
-              class="text-left p-3.5 rounded-xl border transition-all cursor-pointer relative"
+              class="text-left p-3.5 rounded-xl border transition-colors cursor-pointer relative"
               [class.bg-cyan-950/20]="selectedScenarioId() === scn.id"
               [class.border-cyan-500]="selectedScenarioId() === scn.id"
               [class.bg-slate-950/40]="selectedScenarioId() !== scn.id"

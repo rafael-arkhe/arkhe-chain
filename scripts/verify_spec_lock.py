@@ -63,11 +63,47 @@ def _reject_non_finite_json_constant(token: str) -> NoReturn:
     raise ValueError(f"FAIL_CLOSED: constante JSON não-finita proibida (AACA/F0.1): {token}")
 
 
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal numérico JSON em `float` O(1), rejeitando overflow IEEE-754 para não-finito."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(
+            "FAIL_CLOSED: literal numérico JSON não-finito (overflow IEEE-754) "
+            f"proibido (AACA/F0.1): {token!r}"
+        )
+    return value
+
+
+def _validate_decoded_json_utf8_iterative(root: Any) -> None:
+    """Valida iterativamente em O(N) que todas as strings decodificadas são UTF-8 válidas (sem surrogates)."""
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "FAIL_CLOSED: string JSON decodificada com surrogate/UTF-8 inválido "
+                    "proibida (AACA/F0.1)"
+                ) from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Rejeita em modo fail-closed chaves duplicadas (incluindo colisões pós-NFC)."""
+    """Rejeita em modo fail-closed chaves duplicadas (incluindo colisões pós-NFC) e UTF-8 inválido."""
     result: dict[str, Any] = {}
     seen_nfc: set[str] = set()
     for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: chave JSON com surrogate/UTF-8 inválido proibida (AACA/F0.1)"
+            ) from exc
         nfc_key = unicodedata.normalize("NFC", key)
         if key in result or nfc_key in seen_nfc:
             raise ValueError(f"FAIL_CLOSED: chave JSON duplicada proibida (AACA/F0.1): {key!r}")
@@ -77,12 +113,21 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def load_strict_json(raw: str) -> Any:
-    """Parser JSON fail-closed (AACA/F0.1): rejeita NaN/Infinity e chaves duplicadas."""
-    return json.loads(
+    """Parser JSON fail-closed autônomo (AACA/F0.1): rejeita não-finitos, surrogates e chaves duplicadas."""
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida (AACA/F0.1)"
+        ) from exc
+    parsed = json.loads(
         raw,
         parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_strict_finite_float,
         object_pairs_hook=_reject_duplicate_json_keys,
     )
+    _validate_decoded_json_utf8_iterative(parsed)
+    return parsed
 
 
 def _validate_allowed_keys(
