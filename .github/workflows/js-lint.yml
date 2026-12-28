@@ -147,8 +147,8 @@ jobs:
           cache: pnpm
       - name: Install locked dependencies for @arkhe/enterprise
         run: pnpm install --frozen-lockfile --filter @arkhe/enterprise... --filter @arkhe/intra...
-      - name: Run TypeScript typecheck and unit tests (@arkhe/enterprise)
-        run: pnpm --filter @arkhe/enterprise typecheck && pnpm --filter @arkhe/enterprise test
+      - name: Run ESLint, TypeScript typecheck and unit tests (@arkhe/enterprise)
+        run: pnpm --filter @arkhe/enterprise run lint && pnpm --filter @arkhe/enterprise typecheck && pnpm --filter @arkhe/enterprise test
       - name: Build workspace prerequisites and @arkhe/enterprise
         run: |
           pnpm --filter @arkhe/tokens build
@@ -218,8 +218,8 @@ jobs:
           cache: pnpm
       - name: Install locked dependencies for @arkhe/govtech
         run: pnpm install --frozen-lockfile --filter @arkhe/govtech... --filter @arkhe/intra...
-      - name: Run TypeScript typecheck and unit tests (@arkhe/govtech)
-        run: pnpm --filter @arkhe/govtech typecheck && pnpm --filter @arkhe/govtech test
+      - name: Run ESLint, TypeScript typecheck and unit tests (@arkhe/govtech)
+        run: pnpm --filter @arkhe/govtech run lint && pnpm --filter @arkhe/govtech typecheck && pnpm --filter @arkhe/govtech test
       - name: Build workspace prerequisites and @arkhe/govtech
         run: |
           pnpm --filter @arkhe/tokens build
@@ -262,8 +262,8 @@ jobs:
           cache: pnpm
       - name: Install locked dependencies for @arkhe/intra
         run: pnpm install --frozen-lockfile --filter @arkhe/tokens... --filter @arkhe/intra...
-      - name: Run TypeScript typecheck (@arkhe/intra)
-        run: pnpm --filter @arkhe/intra typecheck
+      - name: Run ESLint and TypeScript typecheck (@arkhe/intra)
+        run: pnpm --filter @arkhe/intra run lint && pnpm --filter @arkhe/intra typecheck
       - name: Build workspace prerequisites and @arkhe/intra
         run: |
           pnpm --filter @arkhe/tokens build

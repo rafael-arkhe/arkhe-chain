@@ -384,6 +384,7 @@ export function UsfAgiStudio({
                   ? 'warn'
                   : 'danger'
             }
+            data-testid="usf-agi-freshness-pill"
           >
             {effectiveTelemetryLabel}
           </span>

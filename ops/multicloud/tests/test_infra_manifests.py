@@ -872,6 +872,154 @@ class InfraManifestTests(unittest.TestCase):
             combined = _read_ask_events_sources(tmp_path)
             self.assertEqual(combined, "// root\n// a\n// z")
 
+    def _assert_cnpg_poolers_hardened(
+        self,
+        manifest_path: Path,
+        expected_namespace: str,
+        expected_cluster_name: str,
+    ) -> dict[str, dict]:
+        docs = [
+            doc
+            for doc in yaml.safe_load_all(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict)
+        ]
+        pooler_docs = [doc for doc in docs if doc.get("kind") == "Pooler"]
+        expected_poolers = (
+            ("arkhe-postgres-pooler-rw", "rw"),
+            ("arkhe-postgres-pooler-ro", "ro"),
+        )
+        self.assertEqual(
+            len(pooler_docs),
+            len(expected_poolers),
+            f"{manifest_path.relative_to(ROOT)} deve declarar exatamente 2 Poolers CNPG (rw e ro)",
+        )
+        poolers_by_name = {doc.get("metadata", {}).get("name"): doc for doc in pooler_docs}
+        self.assertEqual(
+            set(poolers_by_name.keys()),
+            {name for name, _ in expected_poolers},
+            f"{manifest_path.relative_to(ROOT)} deve declarar Poolers arkhe-postgres-pooler-rw e arkhe-postgres-pooler-ro",
+        )
+        for pooler_name, expected_type in expected_poolers:
+            pooler = poolers_by_name[pooler_name]
+            self.assertEqual(pooler.get("apiVersion"), "postgresql.cnpg.io/v1")
+            self.assertEqual(
+                pooler.get("metadata", {}).get("namespace"),
+                expected_namespace,
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve usar namespace {expected_namespace!r}",
+            )
+            pooler_spec = pooler.get("spec", {})
+            self.assertEqual(
+                pooler_spec.get("cluster", {}).get("name"),
+                expected_cluster_name,
+            )
+            self.assertGreaterEqual(pooler_spec.get("instances", 0), 2)
+            self.assertEqual(
+                pooler_spec.get("type"),
+                expected_type,
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve definir spec.type={expected_type!r}",
+            )
+            pgbouncer = pooler_spec.get("pgbouncer", {})
+            self.assertEqual(pgbouncer.get("poolMode"), "transaction")
+            pgb_params = pgbouncer.get("parameters", {})
+            self.assertIn("max_client_conn", pgb_params)
+            self.assertIn("default_pool_size", pgb_params)
+            self.assertEqual(str(pgb_params.get("reserve_pool_size", "")).strip(), "5")
+            ignore_params = {
+                item.strip()
+                for item in str(pgb_params.get("ignore_startup_parameters", "")).split(",")
+                if item.strip()
+            }
+            self.assertTrue(
+                {"extra_float_digits", "options"}.issubset(ignore_params),
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve ignorar extra_float_digits e options em ignore_startup_parameters (obtido: {ignore_params!r})",
+            )
+            pooler_pod_spec = pooler_spec.get("template", {}).get("spec", {})
+            zone_spread = [
+                c
+                for c in pooler_pod_spec.get("topologySpreadConstraints", [])
+                if isinstance(c, dict) and c.get("topologyKey") == "topology.kubernetes.io/zone"
+            ]
+            self.assertEqual(
+                len(zone_spread),
+                1,
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve declarar topologySpreadConstraints por zona",
+            )
+            self.assertEqual(zone_spread[0].get("maxSkew"), 1)
+            self.assertEqual(
+                zone_spread[0].get("whenUnsatisfiable"),
+                "DoNotSchedule",
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve exigir whenUnsatisfiable=DoNotSchedule",
+            )
+            self.assertEqual(
+                zone_spread[0].get("labelSelector", {}).get("matchLabels"),
+                {"cnpg.io/poolerName": pooler_name},
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve espalhar pods pelo label cnpg.io/poolerName={pooler_name!r}",
+            )
+            pooler_pod_seccomp = (
+                pooler_pod_spec.get("securityContext", {}).get("seccompProfile", {}).get("type")
+            )
+            pooler_containers = pooler_pod_spec.get("containers", [])
+            self.assertGreater(
+                len(pooler_containers),
+                0,
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve declarar spec.template.spec.containers com pgbouncer endurecido",
+            )
+            pgbouncer_containers = [
+                c for c in pooler_containers if isinstance(c, dict) and c.get("name") == "pgbouncer"
+            ]
+            self.assertEqual(
+                len(pgbouncer_containers),
+                1,
+                f"Pooler/{pooler_name} em {manifest_path.relative_to(ROOT)} deve declarar container pgbouncer",
+            )
+            for container in pooler_containers:
+                sc = container.get("securityContext", {})
+                self.assertIs(
+                    sc.get("runAsNonRoot"),
+                    True,
+                    f"Pooler/{pooler_name} container {container.get('name')!r} deve definir securityContext.runAsNonRoot: true",
+                )
+                self.assertIs(
+                    sc.get("allowPrivilegeEscalation"),
+                    False,
+                    f"Pooler/{pooler_name} container {container.get('name')!r} deve definir securityContext.allowPrivilegeEscalation: false",
+                )
+                self.assertIs(
+                    sc.get("readOnlyRootFilesystem"),
+                    True,
+                    f"Pooler/{pooler_name} container {container.get('name')!r} deve definir securityContext.readOnlyRootFilesystem: true",
+                )
+                drops = [str(c).upper() for c in sc.get("capabilities", {}).get("drop", [])]
+                self.assertIn(
+                    "ALL",
+                    drops,
+                    f"Pooler/{pooler_name} container {container.get('name')!r} deve descartar todas as capabilities (capabilities.drop: [ALL])",
+                )
+                effective_seccomp = sc.get("seccompProfile", {}).get("type") or pooler_pod_seccomp
+                self.assertEqual(
+                    effective_seccomp,
+                    "RuntimeDefault",
+                    f"Pooler/{pooler_name} container {container.get('name')!r} deve definir seccompProfile.type: RuntimeDefault",
+                )
+        return poolers_by_name
+
+    def test_cnpg_rw_and_ro_poolers_hardened_contract(self):
+        cloud_pg_ha = ROOT / "packaging/core/deploy/cloud/postgres-ha.yaml"
+        for manifest_path, expected_ns in (
+            (CNPG_MANIFESTS, "arkhe-system"),
+            (cloud_pg_ha, "arkhe-verify-cloud"),
+        ):
+            self.assertTrue(
+                manifest_path.is_file(),
+                f"Manifesto CNPG ausente: {manifest_path.relative_to(ROOT)}",
+            )
+            self.assertNotIn(
+                b"\r\n",
+                manifest_path.read_bytes(),
+                f"Manifesto CNPG contém CRLF: {manifest_path.relative_to(ROOT)}",
+            )
+            self._assert_cnpg_poolers_hardened(manifest_path, expected_ns, "arkhe-postgres")
+
     def test_cnpg_cluster_pitr_and_pooler_contract(self):
         # 1. Manifestos CNPG presentes, sem CRLF e sintaticamente válidos
         for path in (
@@ -972,71 +1120,15 @@ class InfraManifestTests(unittest.TestCase):
             cluster.get("metadata", {}).get("name"),
         )
 
-        # 4. Pooler CNPG com PgBouncer em poolMode: transaction e securityContext endurecido
-        pooler = by_kind["Pooler"]
-        self.assertEqual(pooler.get("apiVersion"), "postgresql.cnpg.io/v1")
-        pooler_spec = pooler.get("spec", {})
-        self.assertEqual(
-            pooler_spec.get("cluster", {}).get("name"),
+        # 4. Poolers CNPG (rw e ro) com PgBouncer em poolMode: transaction e securityContext endurecido
+        poolers_by_name = self._assert_cnpg_poolers_hardened(
+            CNPG_MANIFESTS,
+            "arkhe-system",
             cluster.get("metadata", {}).get("name"),
         )
-        self.assertEqual(pooler_spec.get("type"), "rw")
-        pgbouncer = pooler_spec.get("pgbouncer", {})
-        self.assertEqual(pgbouncer.get("poolMode"), "transaction")
-        pgb_params = pgbouncer.get("parameters", {})
-        self.assertIn("max_client_conn", pgb_params)
-        self.assertIn("default_pool_size", pgb_params)
-        ignore_params = {
-            item.strip()
-            for item in str(pgb_params.get("ignore_startup_parameters", "")).split(",")
-            if item.strip()
-        }
-        self.assertTrue(
-            {"extra_float_digits", "options"}.issubset(ignore_params),
-            f"Pooler CNPG deve ignorar extra_float_digits e options em ignore_startup_parameters (obtido: {ignore_params!r})",
-        )
-        pooler_pod_spec = pooler_spec.get("template", {}).get("spec", {})
-        pooler_pod_seccomp = (
-            pooler_pod_spec.get("securityContext", {}).get("seccompProfile", {}).get("type")
-        )
-        pooler_containers = pooler_pod_spec.get("containers", [])
-        self.assertGreater(
-            len(pooler_containers),
-            0,
-            "Pooler CNPG deve declarar spec.template.spec.containers com pgbouncer endurecido",
-        )
-        for container in pooler_containers:
-            sc = container.get("securityContext", {})
-            self.assertIs(
-                sc.get("runAsNonRoot"),
-                True,
-                f"Pooler CNPG container {container.get('name')!r} deve definir securityContext.runAsNonRoot: true",
-            )
-            self.assertIs(
-                sc.get("allowPrivilegeEscalation"),
-                False,
-                f"Pooler CNPG container {container.get('name')!r} deve definir securityContext.allowPrivilegeEscalation: false",
-            )
-            self.assertIs(
-                sc.get("readOnlyRootFilesystem"),
-                True,
-                f"Pooler CNPG container {container.get('name')!r} deve definir securityContext.readOnlyRootFilesystem: true",
-            )
-            drops = [str(c).upper() for c in sc.get("capabilities", {}).get("drop", [])]
-            self.assertIn(
-                "ALL",
-                drops,
-                f"Pooler CNPG container {container.get('name')!r} deve descartar todas as capabilities (capabilities.drop: [ALL])",
-            )
-            effective_seccomp = sc.get("seccompProfile", {}).get("type") or pooler_pod_seccomp
-            self.assertEqual(
-                effective_seccomp,
-                "RuntimeDefault",
-                f"Pooler CNPG container {container.get('name')!r} deve definir seccompProfile.type: RuntimeDefault",
-            )
 
         # 4b. Manifesto cloud packaging/core/deploy/cloud/postgres-ha.yaml endurecido (digest @sha256:,
-        # podAntiAffinityType: required, topologySpreadConstraints zonal e securityContext no pgbouncer)
+        # podAntiAffinityType: required, topologySpreadConstraints zonal e securityContext nos poolers rw e ro)
         cloud_pg_ha = ROOT / "packaging/core/deploy/cloud/postgres-ha.yaml"
         self.assertTrue(
             cloud_pg_ha.is_file(), "packaging/core/deploy/cloud/postgres-ha.yaml ausente"
@@ -1062,87 +1154,10 @@ class InfraManifestTests(unittest.TestCase):
             "required",
             "postgres-ha.yaml Cluster deve definir affinity.podAntiAffinityType: required",
         )
-        cloud_pooler_pod = (
-            cloud_pg_by_kind["Pooler"].get("spec", {}).get("template", {}).get("spec", {})
-        )
-        cloud_spreads = cloud_pooler_pod.get("topologySpreadConstraints", [])
-        self.assertTrue(
-            any(
-                s.get("topologyKey") == "topology.kubernetes.io/zone"
-                and s.get("whenUnsatisfiable") == "DoNotSchedule"
-                and s.get("maxSkew") == 1
-                and s.get("labelSelector", {}).get("matchLabels", {}).get("cnpg.io/poolerName")
-                == "arkhe-postgres-pooler-rw"
-                for s in cloud_spreads
-            ),
-            "postgres-ha.yaml Pooler deve declarar topologySpreadConstraints zonal (maxSkew: 1, DoNotSchedule)",
-        )
-        cloud_pooler_pod_seccomp = (
-            cloud_pooler_pod.get("securityContext", {}).get("seccompProfile", {}).get("type")
-        )
-        cloud_pooler_containers = cloud_pooler_pod.get("containers", [])
-        self.assertGreater(len(cloud_pooler_containers), 0)
-        for container in cloud_pooler_containers:
-            sc = container.get("securityContext", {})
-            self.assertIs(
-                sc.get("runAsNonRoot"),
-                True,
-                f"postgres-ha.yaml Pooler container {container.get('name')!r} deve definir runAsNonRoot: true",
-            )
-            self.assertIs(
-                sc.get("allowPrivilegeEscalation"),
-                False,
-                f"postgres-ha.yaml Pooler container {container.get('name')!r} deve definir allowPrivilegeEscalation: false",
-            )
-            self.assertIs(
-                sc.get("readOnlyRootFilesystem"),
-                True,
-                f"postgres-ha.yaml Pooler container {container.get('name')!r} deve definir readOnlyRootFilesystem: true",
-            )
-            drops = [str(c).upper() for c in sc.get("capabilities", {}).get("drop", [])]
-            self.assertIn(
-                "ALL",
-                drops,
-                f"postgres-ha.yaml Pooler container {container.get('name')!r} deve descartar capabilities [ALL]",
-            )
-            effective_cloud_seccomp = (
-                sc.get("seccompProfile", {}).get("type") or cloud_pooler_pod_seccomp
-            )
-            self.assertEqual(
-                effective_cloud_seccomp,
-                "RuntimeDefault",
-                f"postgres-ha.yaml Pooler container {container.get('name')!r} deve definir seccompProfile.type: RuntimeDefault",
-            )
-
-        pooler_containers = pooler_spec.get("template", {}).get("spec", {}).get("containers", [])
-        pgbouncer_containers = [
-            c for c in pooler_containers if isinstance(c, dict) and c.get("name") == "pgbouncer"
-        ]
-        self.assertEqual(
-            len(pgbouncer_containers),
-            1,
-            "Pooler CNPG em cluster-and-pooler.yaml deve declarar container pgbouncer",
-        )
-        pgbouncer_sc = pgbouncer_containers[0].get("securityContext", {})
-        self.assertIs(
-            pgbouncer_sc.get("runAsNonRoot"),
-            True,
-            "Pooler pgbouncer em cluster-and-pooler.yaml deve exigir securityContext.runAsNonRoot=true",
-        )
-        self.assertIs(
-            pgbouncer_sc.get("allowPrivilegeEscalation"),
-            False,
-            "Pooler pgbouncer em cluster-and-pooler.yaml deve exigir securityContext.allowPrivilegeEscalation=false",
-        )
-        self.assertIs(
-            pgbouncer_sc.get("readOnlyRootFilesystem"),
-            True,
-            "Pooler pgbouncer em cluster-and-pooler.yaml deve exigir securityContext.readOnlyRootFilesystem=true",
-        )
-        self.assertIn(
-            "ALL",
-            [str(c).upper() for c in pgbouncer_sc.get("capabilities", {}).get("drop", [])],
-            "Pooler pgbouncer em cluster-and-pooler.yaml deve descartar capabilities.drop: [ALL]",
+        self._assert_cnpg_poolers_hardened(
+            cloud_pg_ha,
+            "arkhe-verify-cloud",
+            cloud_pg_by_kind["Cluster"].get("metadata", {}).get("name"),
         )
 
         # 5. Overlay Azure Blob PITR via azureCredentials
@@ -1358,29 +1373,34 @@ class InfraManifestTests(unittest.TestCase):
             "Cluster CNPG em cluster-and-pooler.yaml deve exigir podAntiAffinityType=required",
         )
 
-        pooler_spread = (
-            pooler_spec.get("template", {}).get("spec", {}).get("topologySpreadConstraints", [])
-        )
-        pooler_zone_spread = [
-            c
-            for c in pooler_spread
-            if isinstance(c, dict) and c.get("topologyKey") == "topology.kubernetes.io/zone"
-        ]
-        self.assertEqual(
-            len(pooler_zone_spread),
-            1,
-            "Pooler CNPG em cluster-and-pooler.yaml deve declarar topologySpreadConstraints por zona",
-        )
-        self.assertEqual(pooler_zone_spread[0].get("maxSkew"), 1)
-        self.assertEqual(
-            pooler_zone_spread[0].get("whenUnsatisfiable"),
-            "DoNotSchedule",
-            "Pooler CNPG em cluster-and-pooler.yaml deve exigir whenUnsatisfiable=DoNotSchedule",
-        )
-        self.assertEqual(
-            pooler_zone_spread[0].get("labelSelector", {}).get("matchLabels"),
-            {"cnpg.io/poolerName": "arkhe-postgres-pooler-rw"},
-        )
+        for pooler_name in ("arkhe-postgres-pooler-rw", "arkhe-postgres-pooler-ro"):
+            pooler_spread = (
+                poolers_by_name[pooler_name]
+                .get("spec", {})
+                .get("template", {})
+                .get("spec", {})
+                .get("topologySpreadConstraints", [])
+            )
+            pooler_zone_spread = [
+                c
+                for c in pooler_spread
+                if isinstance(c, dict) and c.get("topologyKey") == "topology.kubernetes.io/zone"
+            ]
+            self.assertEqual(
+                len(pooler_zone_spread),
+                1,
+                f"Pooler/{pooler_name} CNPG em cluster-and-pooler.yaml deve declarar topologySpreadConstraints por zona",
+            )
+            self.assertEqual(pooler_zone_spread[0].get("maxSkew"), 1)
+            self.assertEqual(
+                pooler_zone_spread[0].get("whenUnsatisfiable"),
+                "DoNotSchedule",
+                f"Pooler/{pooler_name} CNPG em cluster-and-pooler.yaml deve exigir whenUnsatisfiable=DoNotSchedule",
+            )
+            self.assertEqual(
+                pooler_zone_spread[0].get("labelSelector", {}).get("matchLabels"),
+                {"cnpg.io/poolerName": pooler_name},
+            )
 
         # 11b. Endurecimento equivalente em packaging/core/deploy/cloud/postgres-ha.yaml
         cloud_pg_ha = ROOT / "packaging/core/deploy/cloud/postgres-ha.yaml"
@@ -1416,59 +1436,10 @@ class InfraManifestTests(unittest.TestCase):
             "required",
             "Cluster CNPG em postgres-ha.yaml deve exigir podAntiAffinityType=required",
         )
-        cloud_pooler_pod_spec = (
-            cloud_pg_by_kind["Pooler"].get("spec", {}).get("template", {}).get("spec", {})
-        )
-        cloud_pooler_zone_spread = [
-            c
-            for c in cloud_pooler_pod_spec.get("topologySpreadConstraints", [])
-            if isinstance(c, dict) and c.get("topologyKey") == "topology.kubernetes.io/zone"
-        ]
-        self.assertEqual(
-            len(cloud_pooler_zone_spread),
-            1,
-            "Pooler CNPG em postgres-ha.yaml deve declarar topologySpreadConstraints por zona",
-        )
-        self.assertEqual(cloud_pooler_zone_spread[0].get("maxSkew"), 1)
-        self.assertEqual(
-            cloud_pooler_zone_spread[0].get("whenUnsatisfiable"),
-            "DoNotSchedule",
-            "Pooler CNPG em postgres-ha.yaml deve exigir whenUnsatisfiable=DoNotSchedule",
-        )
-        self.assertEqual(
-            cloud_pooler_zone_spread[0].get("labelSelector", {}).get("matchLabels"),
-            {"cnpg.io/poolerName": "arkhe-postgres-pooler-rw"},
-        )
-        cloud_pgb_containers = [
-            c
-            for c in cloud_pooler_pod_spec.get("containers", [])
-            if isinstance(c, dict) and c.get("name") == "pgbouncer"
-        ]
-        self.assertEqual(
-            len(cloud_pgb_containers),
-            1,
-            "Pooler CNPG em postgres-ha.yaml deve declarar container pgbouncer",
-        )
-        cloud_pgb_sc = cloud_pgb_containers[0].get("securityContext", {})
-        self.assertIs(
-            cloud_pgb_sc.get("runAsNonRoot"),
-            True,
-            "Pooler pgbouncer em postgres-ha.yaml deve exigir securityContext.runAsNonRoot=true",
-        )
-        self.assertIs(
-            cloud_pgb_sc.get("allowPrivilegeEscalation"),
-            False,
-            "Pooler pgbouncer em postgres-ha.yaml deve exigir securityContext.allowPrivilegeEscalation=false",
-        )
-        self.assertIs(
-            cloud_pgb_sc.get("readOnlyRootFilesystem"),
-            True,
-            "Pooler pgbouncer em postgres-ha.yaml deve exigir securityContext.readOnlyRootFilesystem=true",
-        )
-        self.assertIn(
-            "ALL",
-            [str(c).upper() for c in cloud_pgb_sc.get("capabilities", {}).get("drop", [])],
-            "Pooler pgbouncer em postgres-ha.yaml deve descartar capabilities.drop: [ALL]",
+        self._assert_cnpg_poolers_hardened(
+            cloud_pg_ha,
+            "arkhe-verify-cloud",
+            cloud_pg_by_kind["Cluster"].get("metadata", {}).get("name"),
         )
 
         # 12. Chart arkhe-service: DoNotSchedule em AWS/Azure e ScheduleAnyway no default/dev
@@ -4156,47 +4127,20 @@ class InfraManifestTests(unittest.TestCase):
             cluster.get("metadata", {}).get("name"),
         )
 
-        pooler = by_kind["Pooler"]
-        self.assertEqual(pooler.get("apiVersion"), "postgresql.cnpg.io/v1")
-        self.assertEqual(pooler.get("metadata", {}).get("name"), "arkhe-postgres-pooler-rw")
-        pooler_spec = pooler.get("spec", {})
-        self.assertEqual(pooler_spec.get("cluster", {}).get("name"), "arkhe-postgres")
-        self.assertEqual(pooler_spec.get("type"), "rw")
-        self.assertGreaterEqual(pooler_spec.get("instances", 0), 2)
-        pgbouncer = pooler_spec.get("pgbouncer", {})
-        self.assertEqual(pgbouncer.get("poolMode"), "transaction")
-        pgb_params = pgbouncer.get("parameters", {})
-        self.assertEqual(str(pgb_params.get("max_client_conn")), "1000")
-        self.assertEqual(str(pgb_params.get("default_pool_size")), "25")
-        ignore_params = {
-            item.strip()
-            for item in str(pgb_params.get("ignore_startup_parameters", "")).split(",")
-            if item.strip()
-        }
-        self.assertTrue(
-            {"extra_float_digits", "options"}.issubset(ignore_params),
-            f"Pooler deve ignorar extra_float_digits e options, obtido: {ignore_params}",
+        poolers_by_name = self._assert_cnpg_poolers_hardened(
+            pg_ha_path,
+            "arkhe-verify-cloud",
+            "arkhe-postgres",
         )
-        pooler_pod_spec = pooler_spec.get("template", {}).get("spec", {})
-        pooler_pod_seccomp = (
-            pooler_pod_spec.get("securityContext", {}).get("seccompProfile", {}).get("type")
-        )
-        pooler_containers = pooler_pod_spec.get("containers", [])
-        self.assertGreater(
-            len(pooler_containers),
-            0,
-            "postgres-ha.yaml Pooler deve declarar container pgbouncer endurecido",
-        )
-        for container in pooler_containers:
-            effective_seccomp = (
-                container.get("securityContext", {}).get("seccompProfile", {}).get("type")
-                or pooler_pod_seccomp
+        for pooler_name in ("arkhe-postgres-pooler-rw", "arkhe-postgres-pooler-ro"):
+            pgb_params = (
+                poolers_by_name[pooler_name]
+                .get("spec", {})
+                .get("pgbouncer", {})
+                .get("parameters", {})
             )
-            self.assertEqual(
-                effective_seccomp,
-                "RuntimeDefault",
-                f"postgres-ha.yaml Pooler container {container.get('name')!r} deve definir seccompProfile.type: RuntimeDefault",
-            )
+            self.assertEqual(str(pgb_params.get("max_client_conn")), "1000")
+            self.assertEqual(str(pgb_params.get("default_pool_size")), "25")
 
         # 2. deployment.yaml conecta ao Pooler na porta 6432 com ARKHE_PG_TRANSACTION_POOLING=true
         deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
@@ -4626,6 +4570,69 @@ class InfraManifestTests(unittest.TestCase):
                 self.assertTrue(
                     any("seccompProfile" in e for e in errs),
                     f"Esperado erro ao omitir seccompProfile do Pooler, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_missing_ro_pooler_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                    and not (
+                        d.get("kind") == "Pooler"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-pooler-ro"
+                    )
+                ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-ro-pooler.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("arkhe-postgres-pooler-ro" in e for e in errs),
+                    f"Esperado erro ao remover Pooler/arkhe-postgres-pooler-ro, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_ro_pooler_wrong_type_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if (
+                        d.get("kind") == "Pooler"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-pooler-ro"
+                    ):
+                        d["spec"]["type"] = "rw"
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-ro-wrong-type.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("arkhe-postgres-pooler-ro" in e and "spec.type" in e for e in errs),
+                    f"Esperado erro ao alterar spec.type de arkhe-postgres-pooler-ro para rw, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_ro_pooler_wrong_spread_selector_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if (
+                        d.get("kind") == "Pooler"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-pooler-ro"
+                    ):
+                        d["spec"]["template"]["spec"]["topologySpreadConstraints"][0][
+                            "labelSelector"
+                        ]["matchLabels"]["cnpg.io/poolerName"] = "arkhe-postgres-pooler-rw"
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-ro-wrong-spread.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any(
+                        "arkhe-postgres-pooler-ro" in e and "topologySpreadConstraints" in e
+                        for e in errs
+                    ),
+                    f"Esperado erro ao apontar topologySpreadConstraints de ro para rw, obtido: {errs}",
                 )
 
             with self.subTest("cluster_s3_missing_wal_encryption_fails"):
