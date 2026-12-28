@@ -12,6 +12,7 @@ import './editor-drafts.css';
 import { Providers } from '@/components/providers';
 import { Shell } from '@/components/shell';
 import { resolveSearchVerificationMetadata } from '@/lib/public-landing';
+import { StaticJsonLd, type StaticJsonLdDocument } from '@/components/static-json-ld';
 
 const INTRA_BASE_URL =
   process.env.ARKHE_INTRA_ORIGIN ||
@@ -19,6 +20,16 @@ const INTRA_BASE_URL =
   'https://intra.arkhe.chain';
 
 const SEARCH_VERIFICATION = resolveSearchVerificationMetadata();
+
+const INTRA_JSON_LD: StaticJsonLdDocument = Object.freeze({
+  '@context': 'https://schema.org',
+  '@type': 'WebApplication',
+  name: 'Arkhe-Intra',
+  description: 'Documentos, assinaturas e evidências em um workplace verificável.',
+  url: 'https://intra.arkhe.chain/',
+  applicationCategory: 'BusinessApplication',
+  inLanguage: 'pt-BR',
+});
 
 export const metadata: Metadata = {
   metadataBase: new URL(INTRA_BASE_URL),
@@ -47,6 +58,7 @@ export default async function RootLayout({ children }: Readonly<{ children: Reac
   return (
     <html lang="pt-BR" data-theme="light" data-surface="core">
       <body>
+        <StaticJsonLd data={INTRA_JSON_LD} />
         <Providers>
           <Shell>{children}</Shell>
         </Providers>

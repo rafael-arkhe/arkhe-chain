@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { auditSeoOnPage, checkHtmlApp, checkNextApp } from '../scripts/check-seo-onpage.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -19,6 +21,7 @@ const NEXT_APPS = [
       'app/documentos/page.tsx',
       'app/juridico/page.tsx',
       'app/login/page.tsx',
+      'app/usf/layout.tsx',
       'app/verificar/page.tsx',
     ],
     requireAwaitHeaders: true,
@@ -35,6 +38,7 @@ const NEXT_APPS = [
     subRoutes: [
       'app/page.tsx',
       'app/onboarding/page.tsx',
+      'app/perfis/layout.tsx',
       'app/recibos/page.tsx',
     ],
     requireAwaitHeaders: false,
@@ -278,7 +282,7 @@ test('landing pública consolidada em apps/arkhe-intra/app/arkhe-chain (Vite CSR
     'landing pública /arkhe-chain deve ser Server Component SSR (sem diretiva "use client")',
   );
   assert.match(landingSrc, /export\s+const\s+metadata\b/, 'landing /arkhe-chain deve exportar metadata');
-  assert.match(landingSrc, /canonical\s*:\s*PUBLIC_LANDING_ROUTE/, 'landing /arkhe-chain deve declarar canonical');
+  assert.match(landingSrc, /canonical\s*:\s*['"]\/arkhe-chain['"]/, 'landing /arkhe-chain deve declarar canonical');
   assert.match(landingSrc, /robots\s*:\s*\{\s*index\s*:\s*true\s*,\s*follow\s*:\s*true\s*\}/, 'landing /arkhe-chain deve permitir indexação sem noindex');
 });
 
@@ -382,3 +386,84 @@ for (const app of NEXT_APPS) {
     }
   });
 }
+
+test('scripts/check-seo-onpage.mjs aprova todos os 5 apps web do repositório (CLI e API)', () => {
+  const result = auditSeoOnPage(ROOT_DIR);
+  assert.equal(result.appsChecked, 5, 'Deve auditar exatamente 5 apps web (site/ consolidado em arkhe-intra)');
+  assert.deepEqual(
+    result.violations,
+    [],
+    `Violações de SEO on-page detectadas: ${JSON.stringify(result.violations, null, 2)}`,
+  );
+  assert.equal(result.ok, true);
+
+  const cli = spawnSync(process.execPath, [path.join(ROOT_DIR, 'scripts', 'check-seo-onpage.mjs')], {
+    cwd: ROOT_DIR,
+    encoding: 'utf8',
+  });
+  assert.equal(
+    cli.status,
+    0,
+    `scripts/check-seo-onpage.mjs falhou via CLI: ${cli.stderr || cli.stdout}`,
+  );
+});
+
+test('scripts/check-seo-onpage.mjs falha fechado em título > 60 chars, JSON-LD ausente e rota de sitemap sem metadata', () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'seo-onpage-neg-'));
+  try {
+    // 1) App HTML com título > 60 chars e sem JSON-LD
+    const htmlDir = path.join(tmpDir, 'html-app');
+    mkdirSync(path.join(htmlDir, 'public'), { recursive: true });
+    writeFileSync(
+      path.join(htmlDir, 'index.html'),
+      `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${'A'.repeat(75)}</title><meta name="description" content="Descrição válida com tamanho suficiente para SEO on-page."><link rel="canonical" href="https://example.arkhe.chain/"><meta property="og:title" content="T"><meta property="og:description" content="D"><meta property="og:type" content="website"><meta name="twitter:card" content="summary"></head><body></body></html>`,
+      'utf8',
+    );
+    writeFileSync(
+      path.join(htmlDir, 'public', 'robots.txt'),
+      'User-agent: *\nSitemap: https://example.arkhe.chain/sitemap.xml\n',
+      'utf8',
+    );
+    writeFileSync(
+      path.join(htmlDir, 'public', 'sitemap.xml'),
+      '<urlset><url><loc>https://example.arkhe.chain/</loc></url></urlset>\n',
+      'utf8',
+    );
+    const htmlRes = checkHtmlApp({
+      name: 'synthetic-html',
+      indexHtmlPath: path.join(htmlDir, 'index.html'),
+      robotsPath: path.join(htmlDir, 'public', 'robots.txt'),
+      sitemapPath: path.join(htmlDir, 'public', 'sitemap.xml'),
+      rootDir: tmpDir,
+    });
+    assert.equal(htmlRes.ok, false);
+    assert.ok(htmlRes.violations.some((v) => v.code === 'SEO_TITLE_TOO_LONG'));
+    assert.ok(htmlRes.violations.some((v) => v.code === 'SEO_MISSING_JSONLD'));
+
+    // 2) App Next.js com rota no sitemap sem metadata e sem StaticJsonLd
+    const nextDir = path.join(tmpDir, 'next-app');
+    mkdirSync(path.join(nextDir, 'app', 'sem-meta'), { recursive: true });
+    writeFileSync(
+      path.join(nextDir, 'app', 'layout.tsx'),
+      `export const metadata = { metadataBase: new URL('https://x.arkhe.chain'), title: { default: 'App', template: '%s | App' }, description: 'Descrição válida com mais de trinta caracteres para SEO.', alternates: { canonical: '/' }, openGraph: {}, twitter: {} };\nexport default function L({ children }) { return <html lang="pt-BR"><body>{children}</body></html>; }\n`,
+      'utf8',
+    );
+    writeFileSync(path.join(nextDir, 'app', 'robots.ts'), 'export default function robots() { return {}; }\n', 'utf8');
+    writeFileSync(
+      path.join(nextDir, 'app', 'sitemap.ts'),
+      'export default function sitemap() { return [{ url: `${BASE_URL}/sem-meta` }]; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      path.join(nextDir, 'app', 'sem-meta', 'page.tsx'),
+      "'use client';\nexport default function P() { return <main />; }\n",
+      'utf8',
+    );
+    const nextRes = checkNextApp({ name: 'synthetic-next', appDir: nextDir, rootDir: tmpDir });
+    assert.equal(nextRes.ok, false);
+    assert.ok(nextRes.violations.some((v) => v.code === 'SEO_MISSING_STATIC_JSONLD'));
+    assert.ok(nextRes.violations.some((v) => v.code === 'SEO_SITEMAP_ROUTE_MISSING_METADATA'));
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

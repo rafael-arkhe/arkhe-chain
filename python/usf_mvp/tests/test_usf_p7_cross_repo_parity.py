@@ -30,15 +30,26 @@ from usf_mvp.contracts import (
     UsfError,
 )
 from usf_mvp.cross_repo_parity import (
+    AGI_VERIFIABLE_CHECKLIST_BY_ID,
+    AGI_VERIFIABLE_CHECKLIST_CATALOG,
+    AGI_VERIFIABLE_CHECKLIST_ITEM_IDS,
+    AGI_VERIFIABLE_DOMAIN_NAMES,
+    AGI_VERIFIABLE_DOMAINS,
+    AGI_VERIFIABLE_ITEMS_BY_DOMAIN,
     QUADRATIC_AGI_VIEW_ID_MAP,
+    USF_FREEZE_GATE_O06_AUTHORIZED_STATUS,
+    USF_FREEZE_GATE_O06_BLOCKED_STATUS,
     USF_P7_OUT_OF_SCOPE_REPOS,
+    ChecklistItemEvidence,
     CrossRepoParitySpec,
     ParityErrorCode,
     RepoContractProjection,
     build_ssot_cross_repo_parity_spec,
     canonical_jcs_digest,
+    evaluate_freeze_gate_o06,
     load_projection_from_json,
     verify_cross_repo_parity,
+    verify_workspace_cross_repo_parity,
 )
 from usf_mvp.mvp_runner import main as mvp_runner_main
 
@@ -343,3 +354,198 @@ def test_verify_usf_p7_cli_detects_missing_or_divergent_contract(
     assert exc_qagi.value.code == 1
     err_qagi = json.loads(capsys.readouterr().err)
     assert any(d["code"] == ParityErrorCode.NORMATIVE_GATE_DRIFT.value for d in err_qagi["drifts"])
+
+
+def _make_full_o06_evidences() -> tuple[ChecklistItemEvidence, ...]:
+    """Constrói evidências independentes válidas para todos os 48 itens (`F-01..O-06`)."""
+    return tuple(
+        ChecklistItemEvidence(
+            item_id=item.item_id,
+            domain=item.domain,
+            status="VERIFIED",
+            verifier_id="usf://verifier/INDEPENDENT/auditor-v1",
+            producer_id="usf://runtime/PRODUCER/executor-v1",
+            evidence_digest=canonical_jcs_digest(
+                {"item_id": item.item_id, "domain": item.domain, "status": "VERIFIED"}
+            ),
+            independent_verified=True,
+        )
+        for item in AGI_VERIFIABLE_CHECKLIST_CATALOG
+    )
+
+
+def test_verifiable_checklist_catalog_48_items_8_domains() -> None:
+    """Valida integridade estrutural do catálogo canônico de 48 itens / 8 domínios (`F-01..O-06`)."""
+    spec = build_ssot_cross_repo_parity_spec()
+    assert AGI_VERIFIABLE_DOMAINS == ("F", "E", "V", "R", "S", "G", "P", "O")
+    assert len(AGI_VERIFIABLE_DOMAINS) == 8
+    assert set(AGI_VERIFIABLE_DOMAIN_NAMES.keys()) == set(AGI_VERIFIABLE_DOMAINS)
+    assert len(AGI_VERIFIABLE_CHECKLIST_CATALOG) == 48
+    assert len(AGI_VERIFIABLE_CHECKLIST_BY_ID) == 48
+    assert len(AGI_VERIFIABLE_CHECKLIST_ITEM_IDS) == 48
+    assert AGI_VERIFIABLE_CHECKLIST_ITEM_IDS[0] == "F-01"
+    assert AGI_VERIFIABLE_CHECKLIST_ITEM_IDS[-1] == "O-06"
+    assert spec.verifiable_domains == AGI_VERIFIABLE_DOMAINS
+    assert spec.verifiable_checklist_ids == AGI_VERIFIABLE_CHECKLIST_ITEM_IDS
+
+    for domain in AGI_VERIFIABLE_DOMAINS:
+        expected_ids = tuple(f"{domain}-0{idx}" for idx in range(1, 7))
+        assert AGI_VERIFIABLE_ITEMS_BY_DOMAIN[domain] == expected_ids
+
+
+def test_freeze_gate_o06_fail_closed_invariants(tmp_path: Path) -> None:
+    """Trava O-06 permanece FREEZE_NOT_AUTHORIZED sem 48 evidências independentes e teste negativo."""
+    # 1. Sem evidências -> FREEZE_NOT_AUTHORIZED e erro fail-closed
+    empty_report = evaluate_freeze_gate_o06(())
+    assert empty_report.gate_id == "O-06"
+    assert empty_report.authorized is False
+    assert empty_report.freeze_status == USF_FREEZE_GATE_O06_BLOCKED_STATUS
+    assert empty_report.missing_domains == AGI_VERIFIABLE_DOMAINS
+    assert len(empty_report.missing_item_ids) == 48
+    with pytest.raises(UsfError) as exc_empty:
+        evaluate_freeze_gate_o06((), fail_closed=True)
+    assert exc_empty.value.code == ErrorCode.POLICY_DENIED
+    assert exc_empty.value.details.get("parity_code") == (
+        ParityErrorCode.FREEZE_GATE_O06_BLOCKED.value
+    )
+
+    full_evidences = _make_full_o06_evidences()
+
+    # 2. 48 evidências válidas sem confirmação do teste negativo de remoção -> bloqueado
+    no_neg_report = evaluate_freeze_gate_o06(
+        full_evidences,
+        negative_domain_removal_test_passed=False,
+    )
+    assert no_neg_report.authorized is False
+    assert no_neg_report.freeze_status == USF_FREEZE_GATE_O06_BLOCKED_STATUS
+    assert any(err.code == ParityErrorCode.FREEZE_GATE_O06_BLOCKED for err in no_neg_report.errors)
+
+    # 3. Auto-atestação (V-02), digest inválido, status != VERIFIED, não independente, duplicado e desconhecido
+    bad_variants = (
+        replace(full_evidences[0], verifier_id=full_evidences[0].producer_id),
+        replace(full_evidences[0], independent_verified=False),
+        replace(full_evidences[0], evidence_digest="sha256:invalido"),
+        replace(full_evidences[0], status="DECLARED"),
+    )
+    for bad_ev in bad_variants:
+        mutated = (bad_ev, *full_evidences[1:])
+        bad_report = evaluate_freeze_gate_o06(
+            mutated,
+            negative_domain_removal_test_passed=True,
+        )
+        assert bad_report.authorized is False
+        assert bad_report.freeze_status == USF_FREEZE_GATE_O06_BLOCKED_STATUS
+        assert "F-01" in bad_report.invalid_item_ids
+        assert any(
+            err.code == ParityErrorCode.CHECKLIST_EVIDENCE_INVALID for err in bad_report.errors
+        )
+
+    dup_report = evaluate_freeze_gate_o06(
+        (*full_evidences, full_evidences[0]),
+        negative_domain_removal_test_passed=True,
+    )
+    assert dup_report.authorized is False
+    assert "F-01" in dup_report.invalid_item_ids
+
+    unknown_ev = replace(full_evidences[0], item_id="Z-99", domain="Z")
+    unknown_report = evaluate_freeze_gate_o06(
+        (*full_evidences, unknown_ev),
+        negative_domain_removal_test_passed=True,
+    )
+    assert unknown_report.authorized is False
+    assert "Z-99" in unknown_report.invalid_item_ids
+
+    # 4. 48 evidências independentes válidas + teste negativo confirmado -> FREEZE_AUTHORIZED
+    ok_report = evaluate_freeze_gate_o06(
+        full_evidences,
+        negative_domain_removal_test_passed=True,
+        fail_closed=True,
+    )
+    assert ok_report.authorized is True
+    assert ok_report.freeze_status == USF_FREEZE_GATE_O06_AUTHORIZED_STATUS
+    assert ok_report.verified_domains == AGI_VERIFIABLE_DOMAINS
+    assert ok_report.missing_domains == ()
+    assert len(ok_report.verified_item_ids) == 48
+    assert ok_report.jcs_digest.startswith("sha256:")
+
+    # 5. Integração com verify_workspace_cross_repo_parity(enforce_freeze_gate_o06=True)
+    spec = build_ssot_cross_repo_parity_spec()
+    arkhe_root, arkhe_os_root, qagi_root = _create_mock_sibling_repos(tmp_path / "o06_ws", spec)
+    with pytest.raises(UsfError) as exc_ws_blocked:
+        verify_workspace_cross_repo_parity(
+            arkhe_root=arkhe_root,
+            arkhe_os_root=arkhe_os_root,
+            quadratic_agi_root=qagi_root,
+            checklist_evidences=full_evidences[:-1],
+            enforce_freeze_gate_o06=True,
+            negative_domain_removal_test_passed=True,
+        )
+    assert exc_ws_blocked.value.code == ErrorCode.POLICY_DENIED
+
+    ws_report = verify_workspace_cross_repo_parity(
+        arkhe_root=arkhe_root,
+        arkhe_os_root=arkhe_os_root,
+        quadratic_agi_root=qagi_root,
+        checklist_evidences=full_evidences,
+        enforce_freeze_gate_o06=True,
+        negative_domain_removal_test_passed=True,
+    )
+    assert ws_report.passed is True
+
+
+@pytest.mark.parametrize("removed_domain", AGI_VERIFIABLE_DOMAINS)
+def test_freeze_gate_o06_fails_closed_when_any_domain_removed(removed_domain: str) -> None:
+    """Teste negativo parametrizado O-06: remover qualquer um dos 8 domínios falha fechado."""
+    full_evidences = _make_full_o06_evidences()
+    expected_removed_items = set(AGI_VERIFIABLE_ITEMS_BY_DOMAIN[removed_domain])
+
+    # Cenário A: remoção das evidências do domínio
+    evidences_without_domain = tuple(ev for ev in full_evidences if ev.domain != removed_domain)
+    report_missing_ev = evaluate_freeze_gate_o06(
+        evidences_without_domain,
+        negative_domain_removal_test_passed=True,
+    )
+    assert report_missing_ev.authorized is False
+    assert report_missing_ev.freeze_status == USF_FREEZE_GATE_O06_BLOCKED_STATUS
+    assert removed_domain in report_missing_ev.missing_domains
+    assert removed_domain not in report_missing_ev.verified_domains
+    assert expected_removed_items.issubset(set(report_missing_ev.missing_item_ids))
+    assert any(
+        err.code == ParityErrorCode.CHECKLIST_DOMAIN_MISSING
+        and err.dimension == f"checklist.domain.{removed_domain}"
+        for err in report_missing_ev.errors
+    )
+    with pytest.raises(UsfError) as exc_removed_ev:
+        evaluate_freeze_gate_o06(
+            evidences_without_domain,
+            negative_domain_removal_test_passed=True,
+            fail_closed=True,
+        )
+    assert exc_removed_ev.value.code == ErrorCode.POLICY_DENIED
+    assert exc_removed_ev.value.details.get("parity_code") == (
+        ParityErrorCode.FREEZE_GATE_O06_BLOCKED.value
+    )
+
+    # Cenário B: remoção do domínio do escopo avaliado (allowed_domains) mesmo com 48 evidências
+    remaining_domains = tuple(d for d in AGI_VERIFIABLE_DOMAINS if d != removed_domain)
+    report_removed_scope = evaluate_freeze_gate_o06(
+        full_evidences,
+        negative_domain_removal_test_passed=True,
+        allowed_domains=remaining_domains,
+    )
+    assert report_removed_scope.authorized is False
+    assert report_removed_scope.freeze_status == USF_FREEZE_GATE_O06_BLOCKED_STATUS
+    assert removed_domain in report_removed_scope.missing_domains
+    assert any(
+        err.code == ParityErrorCode.CHECKLIST_DOMAIN_MISSING
+        and err.dimension == f"checklist.domain.{removed_domain}"
+        for err in report_removed_scope.errors
+    )
+    with pytest.raises(UsfError) as exc_removed_scope:
+        evaluate_freeze_gate_o06(
+            full_evidences,
+            negative_domain_removal_test_passed=True,
+            allowed_domains=remaining_domains,
+            fail_closed=True,
+        )
+    assert exc_removed_scope.value.code == ErrorCode.POLICY_DENIED

@@ -42,6 +42,7 @@ on:
       - 'docs/SECURITY-MODEL.md'
       - 'docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md'
       - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.github/dependabot.yml'
       - '.github/workflows/multicloud-validate.yml'
   workflow_dispatch:
     inputs:

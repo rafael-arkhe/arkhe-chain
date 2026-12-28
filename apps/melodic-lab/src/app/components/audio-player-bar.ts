@@ -114,7 +114,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
             <span role="status" aria-live="polite" aria-atomic="true">
               STATUS:
               @if (audio.isPlaying()) {
-                <span class="text-amber-300 font-bold uppercase animate-pulse">
+                <span class="text-amber-300 font-bold uppercase motion-safe:animate-pulse">
                   Reproduzindo ({{ audio.playingSide() === 'both' ? 'Estéreo Duplo E/D' : 'Alvo ' + audio.playingSide() }})
                 </span>
               } @else {
@@ -125,7 +125,7 @@ import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
           </div>
           <div class="w-full bg-slate-950 rounded-full h-2 overflow-hidden border border-slate-800">
             <div
-              class="h-2 rounded-full transition-all duration-75"
+              class="h-2 rounded-full transition-colors duration-75"
               [class]="audio.playingSide() === 'A' ? 'bg-amber-400' : audio.playingSide() === 'B' ? 'bg-rose-400' : 'bg-gradient-to-r from-amber-400 via-teal-400 to-rose-400'"
               [style.width.%]="audio.playbackProgress()"
             ></div>

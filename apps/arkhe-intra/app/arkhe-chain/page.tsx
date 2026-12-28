@@ -34,21 +34,21 @@ function mapGateTone(status: PublicLandingGateStatus): 'verified' | 'partial' | 
 
 export const metadata: Metadata = {
   title: 'arkhe-chain | Nó local com falha fechada',
-  description: t('meta.description'),
-  alternates: { canonical: PUBLIC_LANDING_ROUTE },
+  description: 'arkhe-chain — nó local com falha fechada. Não homologado; etapas de verificação registradas publicamente.',
+  alternates: { canonical: '/arkhe-chain' },
   robots: { index: true, follow: true },
   openGraph: {
     type: 'website',
     locale: 'pt_BR',
     siteName: 'Arkhe-Intra',
     title: 'arkhe-chain | Nó local com falha fechada',
-    description: t('meta.description'),
+    description: 'arkhe-chain — nó local com falha fechada. Não homologado; etapas de verificação registradas publicamente.',
     url: PUBLIC_LANDING_ROUTE,
   },
   twitter: {
     card: 'summary',
     title: 'arkhe-chain | Nó local com falha fechada',
-    description: t('meta.description'),
+    description: 'arkhe-chain — nó local com falha fechada. Não homologado; etapas de verificação registradas publicamente.',
   },
 };
 

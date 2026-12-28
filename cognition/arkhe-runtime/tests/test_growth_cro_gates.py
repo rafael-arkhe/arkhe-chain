@@ -592,7 +592,7 @@ def test_growth_gates_canonical_single_source() -> None:
 
 
 def test_organic_funnel_seo_gate_fail_closed() -> None:
-    """Portão fail-closed de SEO orgânico: bloqueia CSR legado, divergência de canonical, noindex e lacunas."""
+    """Portão fail-closed de SEO orgânico: bloqueia CSR legado, divergência de canonical, noindex, links quebrados, OG/JSON-LD e lacunas."""
     repo_root = Path(__file__).resolve().parents[3]
     assert not (repo_root / "site").exists(), (
         "pacote legado Vite CSR site/ deve permanecer removido"
@@ -793,3 +793,76 @@ def test_organic_funnel_seo_gate_fail_closed() -> None:
     )
     assert missing_route.passed is False
     assert missing_route.status is OrganicSeoGateStatus.REJECTED_MISSING_ROUTE_METADATA
+
+    # 8. Bloqueia links quebrados, ausência de OG/X Cards, JSON-LD ausente e broken_link_count negativo
+    broken_links = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            canonical_origin="https://intra.arkhe.chain",
+            landing_route="/arkhe-chain",
+            routes=(
+                healthy_routes[0],
+                healthy_routes[1],
+                OrganicRouteSeoSpec(
+                    path="/faturamento",
+                    title="Faturamento",
+                    description="Planos",
+                    canonical="/faturamento",
+                    broken_link_count=2,
+                ),
+                healthy_routes[3],
+            ),
+        )
+    )
+    assert broken_links.passed is False
+    assert broken_links.status is OrganicSeoGateStatus.REJECTED_BROKEN_LINKS
+
+    missing_social = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            canonical_origin="https://intra.arkhe.chain",
+            landing_route="/arkhe-chain",
+            routes=(
+                healthy_routes[0],
+                healthy_routes[1],
+                OrganicRouteSeoSpec(
+                    path="/faturamento",
+                    title="Faturamento",
+                    description="Planos",
+                    canonical="/faturamento",
+                    has_og_and_x_cards=False,
+                ),
+                healthy_routes[3],
+            ),
+        )
+    )
+    assert missing_social.passed is False
+    assert missing_social.status is OrganicSeoGateStatus.REJECTED_MISSING_SOCIAL_META
+
+    missing_jsonld = evaluate_organic_funnel_seo_gate(
+        OrganicFunnelSeoSpec(
+            canonical_origin="https://intra.arkhe.chain",
+            landing_route="/arkhe-chain",
+            routes=(
+                healthy_routes[0],
+                healthy_routes[1],
+                OrganicRouteSeoSpec(
+                    path="/faturamento",
+                    title="Faturamento",
+                    description="Planos",
+                    canonical="/faturamento",
+                    has_json_ld=False,
+                ),
+                healthy_routes[3],
+            ),
+        )
+    )
+    assert missing_jsonld.passed is False
+    assert missing_jsonld.status is OrganicSeoGateStatus.REJECTED_MISSING_JSON_LD
+
+    with pytest.raises(GrowthCroGateError):
+        OrganicRouteSeoSpec(
+            path="/faturamento",
+            title="Faturamento",
+            description="Planos",
+            canonical="/faturamento",
+            broken_link_count=-1,
+        )

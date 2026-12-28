@@ -85,15 +85,17 @@ export function resolveSearchVerificationMetadata(
   env: Record<string, string | undefined> = process.env,
 ): Metadata['verification'] | undefined {
   const google = (
-    env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION ??
-    env.GOOGLE_SITE_VERIFICATION ??
+    env.ARKHE_GOOGLE_SITE_VERIFICATION?.trim() ||
+    env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION?.trim() ||
+    env.GOOGLE_SITE_VERIFICATION?.trim() ||
     ''
-  ).trim();
+  );
   const bing = (
-    env.NEXT_PUBLIC_BING_SITE_VERIFICATION ??
-    env.BING_SITE_VERIFICATION ??
+    env.ARKHE_BING_SITE_VERIFICATION?.trim() ||
+    env.NEXT_PUBLIC_BING_SITE_VERIFICATION?.trim() ||
+    env.BING_SITE_VERIFICATION?.trim() ||
     ''
-  ).trim();
+  );
 
   if (!google && !bing) {
     return undefined;
