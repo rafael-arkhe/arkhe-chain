@@ -21,7 +21,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
-from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256_hex
+from arkhe_runtime.episodic_memory import (
+    ZERO_BYTES32_HEX,
+    keccak256_hex,
+)
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 from arkhe_runtime.telemetry_scan import (
     has_external_url_scheme,
