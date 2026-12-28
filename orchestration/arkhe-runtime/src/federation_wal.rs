@@ -275,9 +275,14 @@ pub enum SeamS7AuthorityStoreError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SeamS7AuthorityWalRecord {
-    Published {
-        authority: PublishedSeamS7Authority,
-    },
+    /// Registro Write-Ahead gravado com `fsync` **antes** do envio da transação on-chain
+    /// `registerAuthorityTokenWithEnvelope` (`tx_hash` vazio até confirmação).
+    Pending { authority: PublishedSeamS7Authority },
+    /// Confirmação durável de um `AuthorityToken` publicado on-chain (promove `Pending -> Published`
+    /// com `tx_hash` final).
+    Published { authority: PublishedSeamS7Authority },
+    /// Cancelamento durável de um registro `Pending` cuja publicação on-chain falhou.
+    Aborted { token_id: String, reason: String },
     Revoked {
         token_id: String,
         revoked_at_unix: i64,
@@ -288,7 +293,19 @@ pub enum SeamS7AuthorityWalRecord {
 /// Contrato durável para persistência e reidratação de tokens `AuthorityToken` publicados no
 /// `SeamS7AuthorityVerifier.sol`, garantindo revogação em cascata após reinícios do `arkhe-runtime`.
 pub trait SeamS7AuthorityStore: Send + Sync {
-    /// Persiste de forma durável um `AuthorityToken` publicado on-chain no Seam S7.
+    /// Persiste de forma durável um registro Write-Ahead (`Pending`) **antes** do envio da
+    /// transação on-chain `registerAuthorityTokenWithEnvelope`, fechando a janela de token órfão.
+    fn record_pending(
+        &self,
+        authority: PublishedSeamS7Authority,
+    ) -> Result<(), SeamS7AuthorityStoreError>;
+
+    /// Marca como abortado um registro `Pending` cuja publicação on-chain retornou erro, removendo-o
+    /// do conjunto ativo de autoridades.
+    fn abort_pending(&self, token_id: &str, reason: &str) -> Result<(), SeamS7AuthorityStoreError>;
+
+    /// Persiste de forma durável um `AuthorityToken` publicado on-chain no Seam S7, promovendo
+    /// eventual registro `Pending` para `Published` com o `tx_hash` final.
     fn record_published(
         &self,
         authority: PublishedSeamS7Authority,
@@ -302,7 +319,8 @@ pub trait SeamS7AuthorityStore: Send + Sync {
         tx_hash: &str,
     ) -> Result<(), SeamS7AuthorityStoreError>;
 
-    /// Retorna todos os tokens `AuthorityToken` ativos (publicados e ainda não revogados).
+    /// Retorna todos os tokens `AuthorityToken` ativos (`Pending` e `Published` não expirados e
+    /// ainda não revogados nem abortados).
     fn list_active(&self) -> Result<Vec<PublishedSeamS7Authority>, SeamS7AuthorityStoreError>;
 
     /// Remove do conjunto ativo os tokens cujo `expires_at <= now_unix`, preservando os não expirados.
