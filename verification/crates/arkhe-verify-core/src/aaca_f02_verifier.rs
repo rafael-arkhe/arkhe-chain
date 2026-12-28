@@ -3128,6 +3128,33 @@ mod tests {
     }
 
     #[test]
+    fn rust_b22_p8_p13_boundary_floats_1e16_to_1e20_fail_closed() {
+        for raw in [
+            br#"{"v": 1e16}"#.as_slice(),
+            br#"{"v": 1e20}"#.as_slice(),
+            br#"{"v": -1e16}"#.as_slice(),
+        ] {
+            let res = canonicalize_json_bytes(raw, false);
+            assert!(!res.ok);
+            assert_eq!(res.canonical_jcs_utf8, None);
+            assert_eq!(res.sha256_hex, None);
+            assert_eq!(
+                res.rejection_code.as_deref(),
+                Some("ERR_B22_P13_NON_IDEMPOTENT")
+            );
+        }
+
+        let res_1e21 = canonicalize_json_bytes(br#"{"v": 1e21}"#, false);
+        assert!(res_1e21.ok);
+        assert_eq!(
+            res_1e21.canonical_jcs_utf8.as_deref(),
+            Some(r#"{"v":1e+21}"#)
+        );
+        assert!(res_1e21.sha256_hex.is_some());
+        assert_eq!(res_1e21.rejection_code, None);
+    }
+
+    #[test]
     fn rust_b25_merkle_vectors_1_to_9_match_canonical_roots() {
         let cases = execute_normative_matrix();
         let merkle_cases: Vec<&VerificationCaseResult> = cases
