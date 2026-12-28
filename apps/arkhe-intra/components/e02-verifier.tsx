@@ -4,7 +4,7 @@ import { Cpu, FileJson, Play, ShieldAlert, ShieldCheck, WifiOff } from 'lucide-r
 import { createReactI18n } from '@arkhe/i18n-pt-br/react';
 import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import e02Catalog from '@arkhe/i18n-pt-br/catalogs/e02';
-import { api } from '@/lib/client';
+import { api, formatUiError } from '@/lib/client';
 import { validateE02UploadFile, verifyE02Browser } from '@/lib/e02-browser.mjs';
 import type { E02VerifierWasm } from '@/lib/e02-browser.mjs';
 import { formatE02ReportJson } from '@/lib/e02-report.mjs';
@@ -124,7 +124,7 @@ export function E02Verifier() {
       setResult(null);
       setDialogOpen(false);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : t('error.demoLoadGeneric'));
+      setError(formatUiError(cause, t('error.demoLoadGeneric')));
     } finally {
       setBusy(false);
     }
@@ -147,11 +147,7 @@ export function E02Verifier() {
       setEngine('browser-wasm');
       setDialogOpen(true);
     } catch (cause) {
-      setError(
-        cause instanceof Error
-          ? t('error.wasmLoadDetail', { message: cause.message })
-          : t('error.wasmLoadGeneric'),
-      );
+      setError(formatUiError(cause, t('error.wasmLoadGeneric')));
     } finally {
       setBusy(false);
     }
@@ -169,7 +165,7 @@ export function E02Verifier() {
       setEngine('server');
       setDialogOpen(true);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : t('error.verifyFailed'));
+      setError(formatUiError(cause, t('error.verifyFailed')));
     } finally {
       setBusy(false);
     }

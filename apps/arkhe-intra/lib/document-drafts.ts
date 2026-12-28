@@ -125,6 +125,25 @@ export function buildGlobalSearchHref(query: string): string {
   return serialized ? `/documentos?${serialized}` : '/documentos';
 }
 
+export function buildDocumentShareUrl(origin: string, documentId: string): string | null {
+  if (typeof origin !== 'string' || typeof documentId !== 'string') return null;
+  const trimmedOrigin = origin.trim();
+  const trimmedId = documentId.trim();
+  if (!trimmedOrigin || !trimmedId) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmedOrigin);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (!parsed.origin || parsed.origin === 'null') return null;
+
+  return `${parsed.origin}/documentos/${encodeURIComponent(trimmedId)}`;
+}
+
 export function hasActiveDocumentListFilters(state: Partial<DocumentListQueryState>): boolean {
   const q = typeof state.q === 'string' ? state.q.trim() : '';
   const normalizedState = normalizeStateFilter(state.state);

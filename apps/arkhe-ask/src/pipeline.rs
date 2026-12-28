@@ -234,7 +234,7 @@ pub fn citation_error_json(err: &CitationError) -> serde_json::Value {
         }),
         CitationError::SuspiciousUnicodeObfuscation { codepoint } => serde_json::json!({
             "error": "suspicious_unicode_obfuscation",
-            "codepoint": format!("U+{codepoint:04X}"),
+            "codepoint": codepoint,
         }),
     }
 }
