@@ -6,12 +6,13 @@ use arkhe_safety_daemon::{
     clamp::{canonical_33dof_initial_joints, canonical_33dof_limits_from_actuator_map},
     hardware::{CompositeHardwareEStopDriver, EtherCatHardwareEStopAdapter, HardwareEStopDriver},
     ipc::{
-        load_capabilities_from_path, read_bounded_file_to_string, send_health_probe,
-        serve_unix_socket, CapabilitySpec, SafetyPlaneConfig, SafetyPlaneEngine,
+        load_capabilities_from_path, send_health_probe, serve_unix_socket, CapabilitySpec,
+        SafetyPlaneConfig, SafetyPlaneEngine,
     },
     sim_bridge::SimBridgeSession,
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
+use arkhe_safety_protocol::read_bounded_file_to_string;
 use arkhe_safety_transport::{load_required_signing_key, parse_verifying_key_hex};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -20,9 +21,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-/// Limite máximo de bytes aceitos na leitura de arquivos de chave pública Ed25519.
-const MAX_VERIFYING_KEY_FILE_BYTES: u64 = 4096;
 
 #[derive(Debug, Subcommand)]
 enum DaemonSubcommand {
@@ -140,6 +138,9 @@ fn touch_heartbeat(path: &Path) {
     }
     let _ = std::fs::write(path, payload);
 }
+
+/// Limite máximo de bytes aceitos ao carregar arquivos de chave pública Ed25519 em hex.
+const MAX_VERIFYING_KEY_FILE_BYTES: u64 = 4 * 1024;
 
 fn load_command_verifying_key(
     hex_arg: Option<&String>,

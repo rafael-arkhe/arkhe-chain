@@ -21,7 +21,8 @@ use arkhe_kernel::{
     safety_lease::{SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus},
 };
 use arkhe_safety_protocol::{
-    decode_json_line, SafetyReceiptInput, SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX,
+    decode_json_line, read_bounded_file_to_string, SafetyReceiptInput, SignedHeartbeatUpdate,
+    GENESIS_RECEIPT_HASH_HEX, MAX_CANONICAL_LINE_BYTES,
 };
 use arkhe_safety_transport::{
     bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy,
@@ -81,31 +82,8 @@ pub fn parse_capabilities_json(raw: &str) -> Result<Vec<CapabilitySpec>, String>
     })
 }
 
-/// Limite máximo de bytes aceitos na leitura do arquivo JSON de capacidades.
-pub const MAX_CAPABILITIES_FILE_BYTES: u64 = 1024 * 1024;
-
-/// Lê um arquivo UTF-8 em disco respeitando estritamente o teto de `max_bytes`.
-/// Falha fechado se o arquivo exceder `max_bytes`, evitando alocação ilimitada.
-pub fn read_bounded_file_to_string(path: &Path, max_bytes: u64) -> Result<String, String> {
-    use std::io::Read;
-
-    let file =
-        std::fs::File::open(path).map_err(|e| format!("falha ao abrir {}: {e}", path.display()))?;
-    let limit = max_bytes.saturating_add(1);
-    let mut bytes = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("falha ao ler {}: {e}", path.display()))?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(format!(
-            "arquivo {} excede o limite de {} bytes",
-            path.display(),
-            max_bytes
-        ));
-    }
-    String::from_utf8(bytes)
-        .map_err(|e| format!("conteúdo UTF-8 inválido em {}: {e}", path.display()))
-}
+/// Limite máximo de bytes aceitos ao carregar o arquivo JSON de capacidades em disco.
+pub const MAX_CAPABILITIES_FILE_BYTES: u64 = MAX_CANONICAL_LINE_BYTES as u64;
 
 /// Carrega e interpreta o arquivo JSON de capacidades a partir de um caminho em disco.
 pub fn load_capabilities_from_path(path: &Path) -> Result<Vec<CapabilitySpec>, String> {

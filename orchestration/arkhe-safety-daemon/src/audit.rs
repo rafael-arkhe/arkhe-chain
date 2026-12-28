@@ -10,12 +10,14 @@
 
 use crate::ipc::SafetyAuditEvent;
 use arkhe_kernel::safety_client::SignedSafetyReceipt;
-use arkhe_safety_protocol::{decode_json_line, SafetyReceiptInput};
+use arkhe_safety_protocol::{
+    decode_json_line, read_bounded_line, BoundedIoError, SafetyReceiptInput,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufReader, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -36,7 +38,7 @@ pub const GENESIS_HASH_HEX: &str =
 /// Default bounded capacity of the lock-free audit event queue.
 pub const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 4_096;
 
-/// Limite máximo de bytes por linha NDJSON aceito pelo verificador do journal de auditoria.
+/// Limite máximo de bytes aceitos por linha NDJSON no journal de auditoria (`O(min(M, MAX))`).
 pub const MAX_AUDIT_JOURNAL_LINE_BYTES: usize = 64 * 1024;
 
 /// Non-blocking enqueue failure (triggers fail-closed `ActiveStop` escalation).
@@ -55,8 +57,8 @@ pub enum AuditEmitError {
 pub enum AuditVerifyError {
     #[error("failed to read audit journal: {0}")]
     Io(String),
-    #[error("linha {line} do journal de auditoria excede o limite de {max_bytes} bytes")]
-    LineTooLong { line: usize, max_bytes: usize },
+    #[error("audit journal line {line} exceeds maximum allowed size of {max_bytes} bytes")]
+    LineTooLarge { line: usize, max_bytes: usize },
     #[error("invalid JSON at line {line}: {detail}")]
     InvalidJson { line: usize, detail: String },
     #[error("non-canonical serialization / byte tampering at line {line}")]
@@ -411,34 +413,21 @@ pub fn verify_audit_journal(
     let mut prev_hash = [0u8; 32];
     let mut prev_hash_hex = GENESIS_HASH_HEX.to_string();
     let mut verified_count: u64 = 0;
-    let mut buf = Vec::new();
+    let mut line_buf = Vec::new();
     let mut line_no: usize = 0;
 
-    loop {
-        buf.clear();
-        let read = reader
-            .by_ref()
-            .take((MAX_AUDIT_JOURNAL_LINE_BYTES + 1) as u64)
-            .read_until(b'\n', &mut buf)
-            .map_err(|e| AuditVerifyError::Io(e.to_string()))?;
-        if read == 0 {
-            break;
-        }
+    while let Some(raw_line) =
+        read_bounded_line(&mut reader, &mut line_buf, MAX_AUDIT_JOURNAL_LINE_BYTES).map_err(
+            |e| match e {
+                BoundedIoError::LimitExceeded { max_bytes } => AuditVerifyError::LineTooLarge {
+                    line: line_no + 1,
+                    max_bytes: max_bytes as usize,
+                },
+                other => AuditVerifyError::Io(other.to_string()),
+            },
+        )?
+    {
         line_no += 1;
-        if buf.len() > MAX_AUDIT_JOURNAL_LINE_BYTES {
-            return Err(AuditVerifyError::LineTooLong {
-                line: line_no,
-                max_bytes: MAX_AUDIT_JOURNAL_LINE_BYTES,
-            });
-        }
-        if buf.last() == Some(&b'\n') {
-            buf.pop();
-            if buf.last() == Some(&b'\r') {
-                buf.pop();
-            }
-        }
-        let raw_line =
-            std::str::from_utf8(&buf).map_err(|e| AuditVerifyError::Io(e.to_string()))?;
         let record: SignedAuditRecord =
             decode_json_line(raw_line).map_err(|e| AuditVerifyError::InvalidJson {
                 line: line_no,
