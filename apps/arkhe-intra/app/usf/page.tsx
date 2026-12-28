@@ -3478,7 +3478,7 @@ function UsfUnifiedStudioContent() {
               if (!open) setEvidenceTarget(null);
             }}
             eyebrow="CONTRATO DE EVIDÊNCIA"
-            title={`Contrato de Evidência — ${evidenceTarget?.id ?? ''}`}
+            title={`Contrato de Evidência: ${evidenceTarget?.id ?? ''}`}
             description={evidenceTarget?.description}
           >
             {evidenceTarget ? (
