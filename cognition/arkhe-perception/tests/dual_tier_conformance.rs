@@ -1928,7 +1928,7 @@ fn stereo_dataset_manifest_rejeita_campos_desconhecidos_e_chaves_duplicadas_fail
             "caso {case_name} deve falhar fechado ao carregar dataset_manifest.json"
         ));
         assert!(
-            err.contains(expected_err_fragment),
+            err.to_string().contains(expected_err_fragment),
             "caso {case_name} deve conter '{expected_err_fragment}', obtido: {err}"
         );
     }
@@ -3070,4 +3070,222 @@ fn depth_cloud_summary_stays_finite_on_empty_cloud_and_rejects_voxel_key_overflo
     let metrics = engine.stop();
     assert_eq!(metrics.depth_frames_processed, 1);
     assert_eq!(metrics.depth_frames_rejected, 1);
+}
+
+#[test]
+fn calibrated_stereo_dataset_reader_emite_erro_tipado_em_traversal_oom_e_pgm_invalido() {
+    use arkhe_perception::{
+        CalibratedStereoDatasetReader, StereoCalibration, StereoDatasetError,
+        MAX_STEREO_DATASET_FRAMES, MAX_STEREO_MANIFEST_BYTES, MAX_STEREO_PGM_HEADER_BYTES,
+    };
+
+    let root_tmp = std::env::temp_dir().join(format!(
+        "arkhe-perception-stereo-dataset-security-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root_tmp);
+    let dataset_dir = root_tmp.join("dataset");
+    std::fs::create_dir_all(&dataset_dir).expect("criar diretório de dataset");
+
+    // Arquivo fora do dataset para testar escape via `../`, caminho absoluto e symlink.
+    let outside_secret = root_tmp.join("outside_secret.raw");
+    std::fs::write(&outside_secret, [0xAAu8; 4]).expect("gravar arquivo externo");
+
+    // Par estéreo válido em PGM P5 (2x2 = 4 bytes) com comentário para controle positivo.
+    let valid_pgm_left = b"P5\n# comentario valido\n2 2\n255\n\x10\x20\x30\x40";
+    let valid_pgm_right = b"P5\n2 2\n255\n\x11\x21\x31\x41";
+    std::fs::write(dataset_dir.join("left.pgm"), valid_pgm_left).expect("gravar left.pgm");
+    std::fs::write(dataset_dir.join("right.pgm"), valid_pgm_right).expect("gravar right.pgm");
+    std::fs::write(dataset_dir.join("right.raw"), [0x22u8; 4]).expect("gravar right.raw");
+
+    let write_manifest = |json: &str| {
+        std::fs::write(dataset_dir.join("dataset_manifest.json"), json)
+            .expect("gravar dataset_manifest.json");
+    };
+
+    // 0. Controle positivo: PGM P5 válido carrega sem erros.
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"left.pgm","right_path":"right.pgm"}]
+        }"#,
+    );
+    let ok_reader = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect("PGM P5 válido deve carregar normalmente");
+    assert_eq!(ok_reader.frame_count(), 1);
+
+    // 1. PathEscape: traversal relativo `../`.
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"../outside_secret.raw","right_path":"right.raw"}]
+        }"#,
+    );
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("traversal relativo ../ deve retornar PathEscape");
+    assert!(
+        matches!(err, StereoDatasetError::PathEscape { .. }),
+        "esperado StereoDatasetError::PathEscape para ../, obtido: {err:?}"
+    );
+
+    // 2. PathEscape: caminho absoluto.
+    let abs_manifest = format!(
+        r#"{{
+            "calibration": {{"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true}},
+            "frames": [{{"left_path":"{}","right_path":"right.raw"}}]
+        }}"#,
+        outside_secret.display()
+    );
+    write_manifest(&abs_manifest);
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("caminho absoluto deve retornar PathEscape");
+    assert!(
+        matches!(err, StereoDatasetError::PathEscape { .. }),
+        "esperado StereoDatasetError::PathEscape para caminho absoluto, obtido: {err:?}"
+    );
+
+    // 3. PathEscape: symlink dentro do dataset apontando para fora.
+    #[cfg(unix)]
+    {
+        let escape_link = dataset_dir.join("escape_link.raw");
+        let _ = std::fs::remove_file(&escape_link);
+        std::os::unix::fs::symlink(&outside_secret, &escape_link).expect("criar symlink de escape");
+        write_manifest(
+            r#"{
+                "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+                "frames": [{"left_path":"escape_link.raw","right_path":"right.raw"}]
+            }"#,
+        );
+        let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+            .expect_err("symlink apontando para fora deve retornar PathEscape");
+        assert!(
+            matches!(err, StereoDatasetError::PathEscape { .. }),
+            "esperado StereoDatasetError::PathEscape para symlink externo, obtido: {err:?}"
+        );
+        let _ = std::fs::remove_file(&escape_link);
+    }
+
+    // 4. NonRegularFile: entrada apontando para um subdiretório.
+    let subdir = dataset_dir.join("not_a_file");
+    std::fs::create_dir_all(&subdir).expect("criar subdiretório");
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"not_a_file","right_path":"right.raw"}]
+        }"#,
+    );
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("diretório no lugar de arquivo de luma deve retornar NonRegularFile");
+    assert!(
+        matches!(err, StereoDatasetError::NonRegularFile { .. }),
+        "esperado StereoDatasetError::NonRegularFile, obtido: {err:?}"
+    );
+
+    // 5. OversizedFile: arquivo de quadro acima de expected_len + MAX_STEREO_PGM_HEADER_BYTES.
+    let oversized_frame_len = 4 + MAX_STEREO_PGM_HEADER_BYTES + 1;
+    std::fs::write(
+        dataset_dir.join("oversized.raw"),
+        vec![0x55u8; oversized_frame_len],
+    )
+    .expect("gravar arquivo oversized");
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"oversized.raw","right_path":"right.raw"}]
+        }"#,
+    );
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("arquivo de quadro acima do limite deve retornar OversizedFile");
+    assert!(
+        matches!(err, StereoDatasetError::OversizedFile { .. }),
+        "esperado StereoDatasetError::OversizedFile para luma gigante, obtido: {err:?}"
+    );
+
+    // 6. OversizedFile: manifesto acima de MAX_STEREO_MANIFEST_BYTES.
+    let oversized_manifest = " ".repeat((MAX_STEREO_MANIFEST_BYTES as usize) + 1);
+    write_manifest(&oversized_manifest);
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("manifesto acima de 1 MiB deve retornar OversizedFile");
+    assert!(
+        matches!(err, StereoDatasetError::OversizedFile { .. }),
+        "esperado StereoDatasetError::OversizedFile para manifesto gigante, obtido: {err:?}"
+    );
+
+    // 7. InvalidCalibration: baseline_m <= 0 em disco e dimensões zero em memória.
+    write_manifest(
+        r#"{
+            "calibration": {"width":2,"height":2,"baseline_m":-0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true},
+            "frames": [{"left_path":"left.pgm","right_path":"right.pgm"}]
+        }"#,
+    );
+    let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir)
+        .expect_err("baseline_m negativo deve retornar InvalidCalibration");
+    assert!(
+        matches!(err, StereoDatasetError::InvalidCalibration { .. }),
+        "esperado StereoDatasetError::InvalidCalibration para baseline_m <= 0, obtido: {err:?}"
+    );
+
+    let zero_cal = StereoCalibration {
+        width: 0,
+        height: 2,
+        ..StereoCalibration::default()
+    };
+    let err = CalibratedStereoDatasetReader::from_in_memory(zero_cal, vec![(vec![], vec![])])
+        .expect_err("calibração com width=0 deve retornar InvalidCalibration");
+    assert!(
+        matches!(err, StereoDatasetError::InvalidCalibration { .. }),
+        "esperado StereoDatasetError::InvalidCalibration em from_in_memory, obtido: {err:?}"
+    );
+
+    // 8. InvalidPgmHeader: maxval=65535 (16-bit), dimensões divergentes e payload com bytes extras.
+    let pgm_cases: &[(&str, &[u8])] = &[
+        ("maxval-65535", b"P5\n2 2\n65535\n\x01\x02\x03\x04"),
+        ("dimensoes-divergentes", b"P5\n3 2\n255\n\x01\x02\x03\x04"),
+        ("payload-excedente", b"P5\n2 2\n255\n\x01\x02\x03\x04\x05"),
+        ("assinatura-invalida", b"P6\n2 2\n255\n\x01\x02\x03\x04"),
+    ];
+    for (case_name, bytes) in pgm_cases {
+        let pgm_name = format!("bad_{case_name}.pgm");
+        std::fs::write(dataset_dir.join(&pgm_name), bytes).expect("gravar PGM inválido");
+        let manifest = format!(
+            r#"{{
+                "calibration": {{"width":2,"height":2,"baseline_m":0.12,"focal_px":525.0,"cx_px":1.0,"cy_px":1.0,"rectified":true}},
+                "frames": [{{"left_path":"{pgm_name}","right_path":"right.pgm"}}]
+            }}"#
+        );
+        write_manifest(&manifest);
+        let err = CalibratedStereoDatasetReader::from_directory(&dataset_dir).expect_err(&format!(
+            "caso PGM {case_name} deve retornar InvalidPgmHeader"
+        ));
+        assert!(
+            matches!(err, StereoDatasetError::InvalidPgmHeader { .. }),
+            "caso PGM {case_name}: esperado StereoDatasetError::InvalidPgmHeader, obtido: {err:?}"
+        );
+    }
+
+    // 9. FrameCountExceeded: mais quadros que MAX_STEREO_DATASET_FRAMES em memória.
+    let small_cal = StereoCalibration {
+        width: 2,
+        height: 2,
+        baseline_m: 0.12,
+        focal_px: 525.0,
+        cx_px: 1.0,
+        cy_px: 1.0,
+        rectified: true,
+    };
+    let too_many_frames = vec![(vec![0u8; 4], vec![0u8; 4]); MAX_STEREO_DATASET_FRAMES + 1];
+    let err = CalibratedStereoDatasetReader::from_in_memory(small_cal, too_many_frames)
+        .expect_err("excesso de quadros deve retornar FrameCountExceeded");
+    assert!(
+        matches!(
+            err,
+            StereoDatasetError::FrameCountExceeded {
+                count,
+                max
+            } if count == MAX_STEREO_DATASET_FRAMES + 1 && max == MAX_STEREO_DATASET_FRAMES
+        ),
+        "esperado StereoDatasetError::FrameCountExceeded, obtido: {err:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root_tmp);
 }

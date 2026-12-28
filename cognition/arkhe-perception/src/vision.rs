@@ -117,6 +117,83 @@ impl ShmFrameHeader {
     }
 }
 
+/// Limite máximo de tamanho para `dataset_manifest.json` (1 MiB).
+pub const MAX_STEREO_MANIFEST_BYTES: u64 = 1_048_576;
+/// Limite máximo de bytes para cabeçalho PGM P5 em passada única (4 KiB).
+pub const MAX_STEREO_PGM_HEADER_BYTES: usize = 4_096;
+/// Largura máxima suportada para quadros estéreo calibrados (pixels).
+pub const MAX_STEREO_IMAGE_WIDTH: u16 = 4_096;
+/// Altura máxima suportada para quadros estéreo calibrados (pixels).
+pub const MAX_STEREO_IMAGE_HEIGHT: u16 = 4_096;
+/// Orçamento máximo de bytes de luma por quadro estéreo (16 MiB = 4096 x 4096).
+pub const MAX_STEREO_FRAME_BYTES: usize = 16_777_216;
+/// Número máximo de pares estéreo permitidos em um único dataset calibrado.
+pub const MAX_STEREO_DATASET_FRAMES: usize = 4_096;
+
+/// Erro tipado fechado emitido por `CalibratedStereoDatasetReader` e `StereoCalibration::validate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StereoDatasetError {
+    /// Caminho relativo/absoluto ou symlink escapou do diretório-raiz do dataset.
+    PathEscape { path: PathBuf, reason: String },
+    /// Arquivo de manifesto ou quadro excedeu o limite de bytes permitido.
+    OversizedFile { path: PathBuf, limit_bytes: u64 },
+    /// Caminho aponta para diretório, FIFO, dispositivo ou outro arquivo não regular.
+    NonRegularFile { path: PathBuf },
+    /// Parâmetros intrínsecos/extrínsecos ou estrutura do manifesto inválidos.
+    InvalidCalibration { reason: String },
+    /// Cabeçalho PGM P5 inválido, truncado, acima de 4 KiB ou incompatível com a calibração.
+    InvalidPgmHeader { path: PathBuf, reason: String },
+    /// Quantidade de quadros no dataset excede `MAX_STEREO_DATASET_FRAMES`.
+    FrameCountExceeded { count: usize, max: usize },
+    /// Erro de I/O do sistema de arquivos ao abrir ou ler o dataset.
+    Io { path: PathBuf, message: String },
+}
+
+impl std::fmt::Display for StereoDatasetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PathEscape { path, reason } => {
+                write!(
+                    f,
+                    "escape de diretório bloqueado para '{}': {reason}",
+                    path.display()
+                )
+            }
+            Self::OversizedFile { path, limit_bytes } => {
+                write!(
+                    f,
+                    "arquivo '{}' excede o limite máximo de {limit_bytes} bytes",
+                    path.display()
+                )
+            }
+            Self::NonRegularFile { path } => {
+                write!(f, "caminho '{}' não é um arquivo regular", path.display())
+            }
+            Self::InvalidCalibration { reason } => {
+                write!(f, "calibração ou manifesto estéreo inválido: {reason}")
+            }
+            Self::InvalidPgmHeader { path, reason } => {
+                write!(
+                    f,
+                    "cabeçalho PGM P5 inválido em '{}': {reason}",
+                    path.display()
+                )
+            }
+            Self::FrameCountExceeded { count, max } => {
+                write!(
+                    f,
+                    "número de quadros do dataset ({count}) excede o limite máximo ({max})"
+                )
+            }
+            Self::Io { path, message } => {
+                write!(f, "falha de I/O ao ler '{}': {message}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for StereoDatasetError {}
+
 /// Parâmetros intrínsecos e extrínsecos de câmera estéreo calibrada (`640x480` padrão Orin HIL).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +205,73 @@ pub struct StereoCalibration {
     pub cx_px: f32,
     pub cy_px: f32,
     pub rectified: bool,
+}
+
+impl StereoCalibration {
+    /// Valida em modo fail-closed todos os invariantes geométricos e de orçamento da calibração.
+    pub fn validate(&self) -> Result<(), StereoDatasetError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(StereoDatasetError::InvalidCalibration {
+                reason: format!(
+                    "dimensões inválidas ({}x{}): largura e altura devem ser > 0",
+                    self.width, self.height
+                ),
+            });
+        }
+        if self.width > MAX_STEREO_IMAGE_WIDTH || self.height > MAX_STEREO_IMAGE_HEIGHT {
+            return Err(StereoDatasetError::InvalidCalibration {
+                reason: format!(
+                    "dimensões {}x{} excedem o limite máximo {}x{}",
+                    self.width, self.height, MAX_STEREO_IMAGE_WIDTH, MAX_STEREO_IMAGE_HEIGHT
+                ),
+            });
+        }
+        let expected_bytes = usize::from(self.width)
+            .checked_mul(usize::from(self.height))
+            .ok_or_else(|| StereoDatasetError::InvalidCalibration {
+                reason: "overflow ao calcular tamanho do quadro".into(),
+            })?;
+        if expected_bytes > MAX_STEREO_FRAME_BYTES {
+            return Err(StereoDatasetError::InvalidCalibration {
+                reason: format!(
+                    "quadro com {expected_bytes} bytes excede o orçamento máximo de {MAX_STEREO_FRAME_BYTES} bytes"
+                ),
+            });
+        }
+        if !self.baseline_m.is_finite() || self.baseline_m <= 0.0 {
+            return Err(StereoDatasetError::InvalidCalibration {
+                reason: format!(
+                    "baseline_m inválido ({}): deve ser finito e > 0",
+                    self.baseline_m
+                ),
+            });
+        }
+        if !self.focal_px.is_finite() || self.focal_px <= 0.0 {
+            return Err(StereoDatasetError::InvalidCalibration {
+                reason: format!(
+                    "focal_px inválido ({}): deve ser finito e > 0",
+                    self.focal_px
+                ),
+            });
+        }
+        if !self.cx_px.is_finite() || self.cx_px < 0.0 || self.cx_px > f32::from(self.width) {
+            return Err(StereoDatasetError::InvalidCalibration {
+                reason: format!(
+                    "cx_px inválido ({}): deve ser finito e estar em [0, {}]",
+                    self.cx_px, self.width
+                ),
+            });
+        }
+        if !self.cy_px.is_finite() || self.cy_px < 0.0 || self.cy_px > f32::from(self.height) {
+            return Err(StereoDatasetError::InvalidCalibration {
+                reason: format!(
+                    "cy_px inválido ({}): deve ser finito e estar em [0, {}]",
+                    self.cy_px, self.height
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Default for StereoCalibration {
@@ -229,14 +373,23 @@ pub struct CalibratedStereoDatasetReader {
 
 impl CalibratedStereoDatasetReader {
     /// Carrega um dataset estéreo calibrado a partir de `<dataset_dir>/dataset_manifest.json`.
-    pub fn from_directory(dataset_dir: &Path) -> Result<Self, String> {
+    pub fn from_directory(dataset_dir: &Path) -> Result<Self, StereoDatasetError> {
         let manifest_path = dataset_dir.join("dataset_manifest.json");
-        let raw = std::fs::read_to_string(&manifest_path)
-            .map_err(|err| format!("falha ao ler {}: {err}", manifest_path.display()))?;
-        let manifest: StereoDatasetManifest = crate::parse_json_str_strict(&raw)
-            .map_err(|err| format!("manifesto estéreo inválido: {err}"))?;
+        let raw =
+            std::fs::read_to_string(&manifest_path).map_err(|err| StereoDatasetError::Io {
+                path: manifest_path.clone(),
+                message: err.to_string(),
+            })?;
+        let manifest: StereoDatasetManifest =
+            crate::parse_json_str_strict(&raw).map_err(|err| {
+                StereoDatasetError::InvalidCalibration {
+                    reason: format!("manifesto estéreo inválido: {err}"),
+                }
+            })?;
         if manifest.frames.is_empty() {
-            return Err("dataset estéreo calibrado não contém frames".into());
+            return Err(StereoDatasetError::InvalidCalibration {
+                reason: "dataset estéreo calibrado não contém frames".into(),
+            });
         }
         let expected_len =
             usize::from(manifest.calibration.width) * usize::from(manifest.calibration.height);
@@ -258,18 +411,22 @@ impl CalibratedStereoDatasetReader {
     pub fn from_in_memory(
         calibration: StereoCalibration,
         frames: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, StereoDatasetError> {
         if frames.is_empty() {
-            return Err("lista de quadros estéreo vazia".into());
+            return Err(StereoDatasetError::InvalidCalibration {
+                reason: "lista de quadros estéreo vazia".into(),
+            });
         }
         let expected_len = usize::from(calibration.width) * usize::from(calibration.height);
         for (idx, (l, r)) in frames.iter().enumerate() {
             if l.len() != expected_len || r.len() != expected_len {
-                return Err(format!(
-                    "quadro #{idx} com tamanho incompatível (esperado {expected_len}, recebido {}/{})",
-                    l.len(),
-                    r.len()
-                ));
+                return Err(StereoDatasetError::InvalidCalibration {
+                    reason: format!(
+                        "quadro #{idx} com tamanho incompatível (esperado {expected_len}, recebido {}/{})",
+                        l.len(),
+                        r.len()
+                    ),
+                });
             }
         }
         Ok(Self {
@@ -327,9 +484,11 @@ impl StereoFrameSource for CalibratedStereoDatasetReader {
     }
 }
 
-fn load_luma_file(path: &Path, expected_len: usize) -> Result<Vec<u8>, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|err| format!("falha ao ler quadro {}: {err}", path.display()))?;
+fn load_luma_file(path: &Path, expected_len: usize) -> Result<Vec<u8>, StereoDatasetError> {
+    let bytes = std::fs::read(path).map_err(|err| StereoDatasetError::Io {
+        path: path.to_path_buf(),
+        message: err.to_string(),
+    })?;
     if bytes.len() == expected_len {
         return Ok(bytes);
     }
@@ -360,11 +519,13 @@ fn load_luma_file(path: &Path, expected_len: usize) -> Result<Vec<u8>, String> {
             return Ok(payload[..expected_len].to_vec());
         }
     }
-    Err(format!(
-        "arquivo de luma {} com tamanho inválido ({} bytes; esperado {expected_len})",
-        path.display(),
-        bytes.len()
-    ))
+    Err(StereoDatasetError::Io {
+        path: path.to_path_buf(),
+        message: format!(
+            "arquivo de luma com tamanho inválido ({} bytes; esperado {expected_len})",
+            bytes.len()
+        ),
+    })
 }
 
 /// Adaptador de captura de câmera estéreo com timestamp imediato no ponto de captura (`PC-2`).
