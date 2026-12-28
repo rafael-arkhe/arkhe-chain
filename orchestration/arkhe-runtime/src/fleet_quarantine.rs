@@ -418,16 +418,34 @@ pub trait CredentialIsolator: Send + Sync {
     ) -> CredentialIsolationManifest;
 }
 
+/// Limite padrão de entradas revogadas por plano em [`DefaultCredentialIsolator`].
+pub const DEFAULT_MAX_REVOKED_ENTRIES: usize = 16_384;
+
 /// Implementação determinística de [`CredentialIsolator`] que registra credenciais
 /// revogadas em memória e permite simular falha parcial por plano para testes de reconciliação.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DefaultCredentialIsolator {
     revoked_p2p: Mutex<BTreeSet<String>>,
     revoked_mcp: Mutex<BTreeSet<String>>,
     revoked_onchain: Mutex<BTreeSet<String>>,
+    max_revoked_entries: usize,
     fail_p2p: bool,
     fail_mcp: bool,
     fail_onchain: bool,
+}
+
+impl Default for DefaultCredentialIsolator {
+    fn default() -> Self {
+        Self {
+            revoked_p2p: Mutex::new(BTreeSet::new()),
+            revoked_mcp: Mutex::new(BTreeSet::new()),
+            revoked_onchain: Mutex::new(BTreeSet::new()),
+            max_revoked_entries: DEFAULT_MAX_REVOKED_ENTRIES,
+            fail_p2p: false,
+            fail_mcp: false,
+            fail_onchain: false,
+        }
+    }
 }
 
 impl DefaultCredentialIsolator {
@@ -437,6 +455,21 @@ impl DefaultCredentialIsolator {
         Self::default()
     }
 
+    /// Cria um isolador com teto explícito de entradas revogadas por plano.
+    #[must_use]
+    pub fn with_max_revoked_entries(max_revoked_entries: usize) -> Self {
+        Self {
+            max_revoked_entries,
+            ..Self::default()
+        }
+    }
+
+    /// Retorna o teto configurado de entradas revogadas por plano.
+    #[must_use]
+    pub const fn max_revoked_entries(&self) -> usize {
+        self.max_revoked_entries
+    }
+
     /// Cria um isolador com falha explícita em um ou mais planos para testar fail-closed.
     #[must_use]
     pub fn with_failures(fail_p2p: bool, fail_mcp: bool, fail_onchain: bool) -> Self {
@@ -444,10 +477,36 @@ impl DefaultCredentialIsolator {
             revoked_p2p: Mutex::new(BTreeSet::new()),
             revoked_mcp: Mutex::new(BTreeSet::new()),
             revoked_onchain: Mutex::new(BTreeSet::new()),
+            max_revoked_entries: DEFAULT_MAX_REVOKED_ENTRIES,
             fail_p2p,
             fail_mcp,
             fail_onchain,
         }
+    }
+
+    /// Envenena os locks internos em threads dedicadas apenas para testes de invariante fail-closed.
+    #[doc(hidden)]
+    pub fn poison_locks_for_test(&self) {
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _g = self.revoked_p2p.lock().unwrap();
+                    panic!("simulated poison on revoked_p2p");
+                })
+                .join();
+            let _ = s
+                .spawn(|| {
+                    let _g = self.revoked_mcp.lock().unwrap();
+                    panic!("simulated poison on revoked_mcp");
+                })
+                .join();
+            let _ = s
+                .spawn(|| {
+                    let _g = self.revoked_onchain.lock().unwrap();
+                    panic!("simulated poison on revoked_onchain");
+                })
+                .join();
+        });
     }
 
     /// Retorna `true` se o peer P2P informado já foi isolado.

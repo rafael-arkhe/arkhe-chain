@@ -19,6 +19,9 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+/// Limite padrão de instâncias distintas rastreadas simultaneamente no agregador emergente L10.
+pub const DEFAULT_MAX_TRACKED_INSTANCES: usize = 4_096;
+
 /// Policy budget governing aggregate emergent effects across fleet instances in a causal window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmergentPolicyBudget {
@@ -30,6 +33,8 @@ pub struct EmergentPolicyBudget {
     pub max_blast_radius_bps: u32,
     /// Maximum tolerated logical clock regression / skew before failing closed.
     pub max_clock_skew: u64,
+    /// Número máximo de instâncias distintas rastreadas simultaneamente (mínimo fail-closed `1`).
+    pub max_tracked_instances: usize,
 }
 
 impl Default for EmergentPolicyBudget {
@@ -39,6 +44,7 @@ impl Default for EmergentPolicyBudget {
             max_resource_e6: 1_000_000,
             max_blast_radius_bps: 10_000,
             max_clock_skew: 64,
+            max_tracked_instances: DEFAULT_MAX_TRACKED_INSTANCES,
         }
     }
 }

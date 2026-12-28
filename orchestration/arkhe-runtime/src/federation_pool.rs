@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Limite padrão de hubs distintos rastreados simultaneamente no [`EwmaHubHealthTracker`].
+pub const DEFAULT_MAX_TRACKED_HUBS: usize = 1_024;
+
 /// Configuração de pontuação EWMA e circuit-breaker por hub regional.
 #[derive(Debug, Clone, Copy)]
 pub struct HubHealthConfig {
@@ -20,6 +23,8 @@ pub struct HubHealthConfig {
     pub failure_threshold: u32,
     /// Duração de abertura do circuit-breaker antes de permitir nova tentativa (half-open).
     pub circuit_open_duration: Duration,
+    /// Número máximo de hubs distintos rastreados simultaneamente (mínimo `1`).
+    pub max_tracked_hubs: usize,
 }
 
 impl Default for HubHealthConfig {
@@ -29,6 +34,7 @@ impl Default for HubHealthConfig {
             initial_latency_ms: 50.0,
             failure_threshold: 3,
             circuit_open_duration: Duration::from_secs(15),
+            max_tracked_hubs: DEFAULT_MAX_TRACKED_HUBS,
         }
     }
 }
@@ -128,6 +134,19 @@ impl EwmaHubHealthTracker {
             config,
             entries: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Envenena o `RwLock` interno em uma thread dedicada apenas para testes de invariante fail-closed.
+    #[doc(hidden)]
+    pub fn poison_lock_for_test(&self) {
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _g = self.entries.write().unwrap();
+                    panic!("simulated poison on EwmaHubHealthTracker entries");
+                })
+                .join();
+        });
     }
 }
 
@@ -303,6 +322,7 @@ mod tests {
             initial_latency_ms: 50.0,
             failure_threshold: 2,
             circuit_open_duration: Duration::from_millis(25),
+            ..HubHealthConfig::default()
         });
         let hubs = ["hub-0", "hub-1"];
 
