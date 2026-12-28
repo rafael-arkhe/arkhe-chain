@@ -179,20 +179,20 @@ def _is_valid_sha256_hex(value: Any) -> bool:
     if value == "0" * 64:
         return False
     try:
-        bytes.fromhex(value)
+        raw = bytes.fromhex(value)
     except ValueError:
         return False
-    return True
+    return len(raw) == 32
 
 
 def _is_valid_hex(value: Any) -> bool:
     if not isinstance(value, str) or not value or len(value) % 2 != 0:
         return False
     try:
-        bytes.fromhex(value)
+        raw = bytes.fromhex(value)
     except ValueError:
         return False
-    return True
+    return len(raw) * 2 == len(value)
 
 
 def _sha256_file(path: Path) -> str:

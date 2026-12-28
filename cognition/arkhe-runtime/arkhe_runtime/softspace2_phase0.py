@@ -310,10 +310,10 @@ def _is_valid_sha256_hex(value: Any) -> bool:
     if value == "0" * 64:
         return False
     try:
-        bytes.fromhex(value)
+        raw = bytes.fromhex(value)
     except ValueError:
         return False
-    return True
+    return len(raw) == 32
 
 
 def _normalize_algorithm(raw: Any) -> str:

@@ -1152,10 +1152,10 @@ def _is_non_zero_sha256_hex(value: Any) -> bool:
     if value == "0" * 64:
         return False
     try:
-        bytes.fromhex(value)
+        raw = bytes.fromhex(value)
     except ValueError:
         return False
-    return True
+    return len(raw) == 32
 
 
 def _validate_training_data_provenance_and_datacard(
