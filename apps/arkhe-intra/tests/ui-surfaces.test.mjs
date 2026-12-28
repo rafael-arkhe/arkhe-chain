@@ -130,6 +130,129 @@ function collectTsx(dir) {
   return files;
 }
 
+/**
+ * Extrai todos os elementos JSX `<CopyButton ... />` respeitando aninhamento de chaves `{...}`
+ * e literais de string para não interromper em `=>` dentro de callbacks.
+ *
+ * @param {string} source
+ * @returns {Array<{ tag: string, line: number }>}
+ */
+function extractCopyButtonTags(source) {
+  const tags = [];
+  const marker = '<CopyButton';
+  let cursor = 0;
+  while (cursor < source.length) {
+    const start = source.indexOf(marker, cursor);
+    if (start === -1) break;
+    const nextChar = source[start + marker.length];
+    if (nextChar && !/[\s/>]/.test(nextChar)) {
+      cursor = start + marker.length;
+      continue;
+    }
+    const line = source.slice(0, start).split('\n').length;
+    let i = start + marker.length;
+    let braceDepth = 0;
+    let quote = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        i += 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+        i += 1;
+        continue;
+      }
+      if (braceDepth === 0 && ch === '/' && source[i + 1] === '>') {
+        tags.push({ tag: source.slice(start, i + 2), line });
+        i += 2;
+        break;
+      }
+      i += 1;
+    }
+    cursor = i;
+  }
+  return tags;
+}
+
+/**
+ * Valida estaticamente os contratos transversais de superfície UI em `apps/arkhe-intra/`:
+ * 1. Toda chamada a `triggerBlobDownload(...)` deve verificar o retorno booleano.
+ * 2. Todo `<CopyButton>` com `onCopySuccess` deve também declarar `onCopyError`.
+ * 3. Nenhum digest pode ser truncado manualmente com `.slice(...)...` (usar `<Digest compact>`).
+ *
+ * @param {string} source
+ * @param {string} label
+ * @returns {Array<{ rule: 'triggerBlobDownload' | 'copyButtonError' | 'digestSlice', file: string, line: number, snippet: string }>}
+ */
+function auditIntraSurfaceContracts(source, label) {
+  const violations = [];
+  const lines = source.split('\n');
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const rawLine = lines[idx];
+    const lineNum = idx + 1;
+    const callIdx = rawLine.indexOf('triggerBlobDownload(');
+    if (callIdx !== -1) {
+      const prefix = rawLine.slice(0, callIdx);
+      const trimmedPrefix = prefix.trim();
+      if (!trimmedPrefix.startsWith('//') && !/\bfunction\s+$/.test(prefix)) {
+        const prevLine = idx > 0 ? lines[idx - 1].trim() : '';
+        const consumesReturn =
+          /(?:=|return|\(|!|&&|\|\||\?|:)\s*$/.test(trimmedPrefix) ||
+          (trimmedPrefix === '' && /(?:=|return|\(|!|&&|\|\||\?|:)\s*$/.test(prevLine));
+        if (!consumesReturn) {
+          violations.push({
+            rule: 'triggerBlobDownload',
+            file: label,
+            line: lineNum,
+            snippet: rawLine.trim(),
+          });
+        }
+      }
+    }
+
+    const digestSliceRe = /\b[A-Za-z0-9_.]*(?:digest|sha256)[A-Za-z0-9_.]*\s*\.\s*slice\s*\([^)]*\)\s*\}?\s*\.\.\./gi;
+    for (const match of rawLine.matchAll(digestSliceRe)) {
+      violations.push({
+        rule: 'digestSlice',
+        file: label,
+        line: lineNum,
+        snippet: match[0],
+      });
+    }
+  }
+
+  for (const { tag, line } of extractCopyButtonTags(source)) {
+    if (/\bonCopySuccess\s*=/.test(tag) && !/\bonCopyError\s*=/.test(tag)) {
+      violations.push({
+        rule: 'copyButtonError',
+        file: label,
+        line,
+        snippet: tag.split('\n')[0].trim(),
+      });
+    }
+  }
+
+  return violations;
+}
+
 test('UI surfaces: shared design system, isolated surfaces, redirects, and offline CSP', () => {
   const tsxFiles = [...collectTsx(join(root, 'app')), ...collectTsx(join(root, 'components'))];
   for (const file of tsxFiles) {
