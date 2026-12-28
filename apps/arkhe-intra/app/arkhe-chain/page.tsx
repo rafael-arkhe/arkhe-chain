@@ -34,7 +34,7 @@ function mapGateTone(status: PublicLandingGateStatus): 'verified' | 'partial' | 
 
 export const metadata: Metadata = {
   title: 'arkhe-chain | Nó local com falha fechada',
-  description: 'arkhe-chain — nó local com falha fechada. Não homologado; etapas de verificação registradas publicamente.',
+  description: 'arkhe-chain: nó local com falha fechada. Não homologado; etapas de verificação registradas publicamente.',
   alternates: { canonical: '/arkhe-chain' },
   robots: { index: true, follow: true },
   openGraph: {
@@ -42,13 +42,13 @@ export const metadata: Metadata = {
     locale: 'pt_BR',
     siteName: 'Arkhe-Intra',
     title: 'arkhe-chain | Nó local com falha fechada',
-    description: 'arkhe-chain — nó local com falha fechada. Não homologado; etapas de verificação registradas publicamente.',
+    description: 'arkhe-chain: nó local com falha fechada. Não homologado; etapas de verificação registradas publicamente.',
     url: PUBLIC_LANDING_ROUTE,
   },
   twitter: {
     card: 'summary',
     title: 'arkhe-chain | Nó local com falha fechada',
-    description: 'arkhe-chain — nó local com falha fechada. Não homologado; etapas de verificação registradas publicamente.',
+    description: 'arkhe-chain: nó local com falha fechada. Não homologado; etapas de verificação registradas publicamente.',
   },
 };
 
@@ -178,7 +178,7 @@ export default function PublicLandingPage() {
 
   return (
     <div className="public-landing">
-      <a href="#main-content" className="skip">
+      <a className="skip" href="#conteudo">
         {t('a11y.skipToMain')}
       </a>
 
@@ -259,7 +259,7 @@ export default function PublicLandingPage() {
         </div>
       </header>
 
-      <main id="main-content" tabIndex={-1} className="public-landing-main public-landing-container">
+      <main id="conteudo" tabIndex={-1} className="public-landing-main public-landing-container">
         <section className="public-landing-section" aria-labelledby="gates-heading">
           <h2 id="gates-heading">{t('gates.heading')}</h2>
           <p className="public-landing-section-summary">{t('gates.summary')}</p>

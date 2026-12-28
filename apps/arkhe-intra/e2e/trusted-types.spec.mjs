@@ -13,6 +13,7 @@ const EVIDENCE_PATH =
 const CORE_ROUTES = [
   '/login',
   '/',
+  '/usf',
   '/documentos',
   '/auditoria',
   '/assistente',
@@ -97,10 +98,20 @@ test.describe('Trusted Types — hidratação React 19.3, isolamento cross-realm
 
     const routeSummaries = [];
     const cspConsoleErrors = [];
+    const routePageErrors = [];
     let captureConsoleCspErrors = true;
     page.on('console', (msg) => {
-      if (captureConsoleCspErrors && msg.type() === 'error' && msg.text().includes('Content Security Policy')) {
+      if (
+        captureConsoleCspErrors &&
+        msg.type() === 'error' &&
+        /Content Security Policy|TrustedScript|TrustedScriptURL|TrustedHTML|Trusted Types/i.test(msg.text())
+      ) {
         cspConsoleErrors.push(msg.text());
+      }
+    });
+    page.on('pageerror', (err) => {
+      if (captureConsoleCspErrors) {
+        routePageErrors.push({ name: err.name, message: err.message });
       }
     });
     let observedPolicies = [];
@@ -111,6 +122,7 @@ test.describe('Trusted Types — hidratação React 19.3, isolamento cross-realm
 
     const inspectRoute = async (route) => {
       const consoleErrorsBefore = cspConsoleErrors.length;
+      const pageErrorsBefore = routePageErrors.length;
       const response = await page.goto(route, { waitUntil: 'domcontentloaded' });
       expect(response, `Resposta ausente na rota ${route}`).not.toBeNull();
       expect(response.status(), `Rota ${route} retornou erro HTTP`).toBeLessThan(400);
@@ -196,7 +208,11 @@ test.describe('Trusted Types — hidratação React 19.3, isolamento cross-realm
       ).toEqual([]);
       expect(
         cspConsoleErrors.slice(consoleErrorsBefore),
-        `Rota ${route}: erros de Content Security Policy no console durante hidratação`,
+        `Rota ${route}: erros de Content Security Policy / TrustedScript no console durante hidratação`,
+      ).toEqual([]);
+      expect(
+        routePageErrors.slice(pageErrorsBefore),
+        `Rota ${route}: erros não capturados (pageerror) durante hidratação`,
       ).toEqual([]);
 
       routeSummaries.push({

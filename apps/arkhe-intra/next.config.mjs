@@ -16,6 +16,12 @@ export default {
   transpilePackages: ['@arkhe/ui'],
   poweredByHeader: false,
   experimental: { cpus: 2 },
+  webpack(config, { dev }) {
+    if (dev && typeof config.devtool === 'string' && config.devtool.includes('eval')) {
+      config.devtool = 'cheap-module-source-map';
+    }
+    return config;
+  },
   async redirects() {
     return [
       { source: '/enterprise', destination: `${enterpriseOrigin}/`, permanent: false },
