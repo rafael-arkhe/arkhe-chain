@@ -24,6 +24,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import (  # noqa: E402
+    STRICT_JSON_REASON_DUPLICATE_KEY,
+    STRICT_JSON_REASON_NFC_KEY_COLLISION,
+    STRICT_JSON_REASON_NON_FINITE,
+    StrictJsonF01Error,
+    loads_strict_json,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = "1.0"
 DEFAULT_MATRIX_REL = "docs/compliance/nist-ai-rmf-600-1-matrix.json"
@@ -844,6 +856,13 @@ def validate_matrix_payload(payload: Any, repo_root: Path) -> list[MatrixViolati
     return violations
 
 
+_NIST_STRICT_JSON_ERROR_CODES: dict[str, str] = {
+    STRICT_JSON_REASON_DUPLICATE_KEY: ERR_MATRIX_JSON_DUPLICATE_KEY,
+    STRICT_JSON_REASON_NFC_KEY_COLLISION: ERR_MATRIX_JSON_NFC_KEY_COLLISION,
+    STRICT_JSON_REASON_NON_FINITE: ERR_MATRIX_JSON_NON_FINITE_CONSTANT,
+}
+
+
 def validate_matrix_file(matrix_path: Path, repo_root: Path) -> list[MatrixViolation]:
     """Carrega e valida um arquivo JSON de matriz NIST AI RMF 1.0 + AI 600-1.
 
@@ -863,7 +882,17 @@ def validate_matrix_file(matrix_path: Path, repo_root: Path) -> list[MatrixViola
             )
         ]
     try:
-        payload = json.loads(matrix_path.read_text(encoding="utf-8"))
+        raw_text = matrix_path.read_text(encoding="utf-8")
+        payload = loads_strict_json(raw_text)
+    except StrictJsonF01Error as exc:
+        code = _NIST_STRICT_JSON_ERROR_CODES.get(exc.reason, ERR_MATRIX_INVALID_JSON)
+        return [
+            MatrixViolation(
+                code=code,
+                path="$",
+                message=f"Violação JSON estrita F0.1 na matriz NIST AI RMF ({matrix_path}): {exc}",
+            )
+        ]
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return [
             MatrixViolation(
