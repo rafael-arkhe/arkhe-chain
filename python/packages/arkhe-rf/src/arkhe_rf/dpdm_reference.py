@@ -12,12 +12,46 @@ Para m = 1e-6 eV a frequência é ~241 MHz, banda VHF; o 8º harmónico
 (~1,93 GHz) cai na faixa operacional do AntSDR.
 """
 
+from typing import TypedDict
+
 import numpy as np
 from scipy.constants import c, e, epsilon_0, h
 
-__all__ = ["DPDMReference"]
+__all__ = [
+    "DPDMBasebandSignal",
+    "DPDMRealSignal",
+    "DPDMReference",
+    "DPDM_MAX_HARMONIC",
+]
 
 _MELECTRON_KG = 9.109e-31
+DPDM_MAX_HARMONIC = 5
+
+
+class DPDMRealSignal(TypedDict):
+    """Contrato de saída para síntese real `DPDMReference.generate_signal`."""
+
+    time: np.ndarray
+    signal: np.ndarray
+    frequency: float
+    conversion_efficiency: float
+    density_perturb: float
+    is_saturated: bool
+
+
+class DPDMBasebandSignal(TypedDict):
+    """Contrato de saída para síntese IQ em banda-base `DPDMReference.generate_iq_baseband`."""
+
+    time: np.ndarray
+    iq: np.ndarray
+    signal: np.ndarray
+    frequency: float
+    center_freq_hz: float
+    offset_hz: float
+    sample_rate: float
+    conversion_efficiency: float
+    density_perturb: float
+    is_saturated: bool
 
 
 class DPDMReference:
@@ -60,9 +94,13 @@ class DPDMReference:
         duration_s: float = 10.0,
         fs: float = 250.0,
         density_perturb: float = 0.1,
-    ) -> dict:
+    ) -> DPDMRealSignal:
         """
-        Sintetiza o sinal de conversão DPDM → oscilação + harmónicos.
+        Sintetiza o sinal real de conversão DPDM → oscilação + harmônicos.
+
+        Exige condição estrita de Nyquist para todas as componentes reais
+        sintetizadas (`DPDM_MAX_HARMONIC * self.frequency_hz < fs / 2`),
+        rejeitando fail-closed com `ValueError` em caso de violação.
 
         Args:
             duration_s: Duração da janela (s).
@@ -70,15 +108,15 @@ class DPDMReference:
             density_perturb: Inomogeneidade de densidade δn/n aplicada.
 
         Returns:
-            Dicionário com `time`, `signal`, `frequency`, eficiência de
-            conversão, `density_perturb` e flag `is_saturated`.
+            Dicionário (`DPDMRealSignal`) com `time`, `signal`, `frequency`,
+            `conversion_efficiency`, `density_perturb` e `is_saturated`.
         """
         n = int(round(float(duration_s) * float(fs)))
         t = np.linspace(0.0, float(duration_s), n, endpoint=False)
         base = np.sin(2 * np.pi * self.frequency_hz * t)
 
         harmonics = np.zeros(n)
-        for harmonic in range(2, 6):
+        for harmonic in range(2, DPDM_MAX_HARMONIC + 1):
             eff = self.conversion_efficiency(density_perturb) / harmonic
             harmonics += eff * np.sin(2 * np.pi * self.frequency_hz * harmonic * t)
 
@@ -95,6 +133,38 @@ class DPDMReference:
             "density_perturb": float(density_perturb),
             "is_saturated": self.conversion_efficiency(density_perturb) < 0.5,
         }
+
+    def generate_iq_baseband(
+        self,
+        center_freq_hz: float,
+        duration_s: float = 10.0,
+        fs: float = 250.0,
+        density_perturb: float = 0.1,
+        *,
+        include_harmonics: bool = False,
+    ) -> DPDMBasebandSignal:
+        """
+        Sintetiza a envoltória complexa (IQ) em banda-base centrada em `center_freq_hz`.
+
+        Calcula o deslocamento `f_offset = self.frequency_hz - center_freq_hz`
+        (e os deslocamentos dos harmônicos 2..DPDM_MAX_HARMONIC quando
+        `include_harmonics=True`) e rejeita fail-closed com `ValueError`
+        qualquer componente com `|f_offset| >= fs / 2`.
+
+        Args:
+            center_freq_hz: Frequência central de sintonia do receptor (Hz).
+            duration_s: Duração da janela (s).
+            fs: Taxa de amostragem complexa (Hz).
+            density_perturb: Inomogeneidade de densidade δn/n aplicada.
+            include_harmonics: Quando True, soma harmônicos 2..5 em banda-base
+                verificando Nyquist para cada componente.
+
+        Returns:
+            Dicionário (`DPDMBasebandSignal`) com `time`, `iq`, `signal`,
+            `frequency`, `center_freq_hz`, `offset_hz`, `sample_rate`,
+            `conversion_efficiency`, `density_perturb` e `is_saturated`.
+        """
+        raise NotImplementedError("Contrato de síntese IQ em banda-base ainda não implementado.")
 
 
 if __name__ == "__main__":
