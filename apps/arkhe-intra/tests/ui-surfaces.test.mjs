@@ -48,7 +48,9 @@ import {
   detectDependencyCycles,
   evaluateTemporaryCleanup,
   filterUsfLabs,
+  filterUsfNegVectors,
   filterXcfFindings,
+  hasActiveUsfListFilters,
   reconcileQuarantineRecord,
   resolveUsfViewId,
   simulateAtomicPublish,
@@ -5826,6 +5828,31 @@ test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos can
 
   // Filtros e DAG acíclico + detecção de ciclo (Invariante I5)
   assert.equal(filterUsfLabs(USF_LABS, 'D', '').length, 5, 'Família D deve ter 5 laboratórios');
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'ALL', '').length,
+    35,
+    'filterUsfNegVectors sem filtros deve preservar os 35 vetores NEG',
+  );
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'TRUST_POLICY', '').length,
+    9,
+    'filterUsfNegVectors deve filtrar por bucket TRUST_POLICY (9 vetores)',
+  );
+  assert.deepEqual(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'ALL', '  neg-001  ').map((v) => v.id),
+    ['NEG-001'],
+    'filterUsfNegVectors deve normalizar espaços e maiúsculas no termo de busca',
+  );
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'RPC_ID', 'termo-inexistente-xyz').length,
+    0,
+    'filterUsfNegVectors deve retornar lista vazia quando nenhum vetor corresponde',
+  );
+  assert.equal(hasActiveUsfListFilters('ALL', ''), false);
+  assert.equal(hasActiveUsfListFilters('ALL', '   '), false);
+  assert.equal(hasActiveUsfListFilters('D', ''), true);
+  assert.equal(hasActiveUsfListFilters('ALL', 'NEG-001'), true);
+  assert.equal(hasActiveUsfListFilters('BLOCKER', '  '), true);
   assert.equal(detectDependencyCycles(USF_LABS).hasCycle, false, 'DAG canônico não pode conter ciclos');
   assert.equal(validateInterfaceContractI5('USF-SYS-002', USF_LABS).verdict, 'PASS');
   const cyclicLabs = USF_LABS.map((lab) =>
