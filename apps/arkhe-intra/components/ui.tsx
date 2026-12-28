@@ -3,6 +3,7 @@
 import type { ReactNode } from 'react';
 import Link from 'next/link';
 import { LoadingCards, Notice } from '@arkhe/ui';
+import { formatUiError } from '@/lib/client';
 
 export interface PublicMainProps {
   children: ReactNode;
@@ -64,8 +65,7 @@ export function QueryPanelState({
     );
   }
   if (isError) {
-    const resolvedMessage =
-      error instanceof Error && error.message.trim() ? error.message : errorMessage;
+    const resolvedMessage = formatUiError(error, errorMessage);
     return (
       <div className="query-panel-error">
         <Notice error>

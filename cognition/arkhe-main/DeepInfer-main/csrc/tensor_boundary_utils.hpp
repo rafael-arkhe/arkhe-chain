@@ -282,6 +282,26 @@ inline pybind11::array_t<T> make_owned_py_array(std::vector<T> &&vec) {
     owner.release();
     return pybind11::array_t<T>({count}, {static_cast<pybind11::ssize_t>(sizeof(T))}, data_ptr, std::move(deleter));
 }
+
+/// Transfers ownership of `std::vector<T>` into a 2D C-contiguous `py::array_t<T>` of shape
+/// `[rows, cols]` whose capsule deleter frees the vector when NumPy releases the array.
+template <typename T>
+inline pybind11::array_t<T> make_owned_py_array(std::vector<T> &&vec, pybind11::ssize_t rows, pybind11::ssize_t cols) {
+    TORCH_CHECK(rows >= 0 && cols >= 0, "FAIL_CLOSED: make_owned_py_array requires non-negative shape, got [", rows, ", ", cols, "]");
+    constexpr pybind11::ssize_t kItemSize = static_cast<pybind11::ssize_t>(sizeof(T));
+    TORCH_CHECK(cols <= std::numeric_limits<pybind11::ssize_t>::max() / kItemSize,
+        "FAIL_CLOSED: make_owned_py_array row stride overflow for cols=", cols);
+    const bool size_ok = (cols == 0)
+                             ? vec.empty()
+                             : (static_cast<size_t>(rows) <= vec.size() / static_cast<size_t>(cols) &&
+                                   static_cast<size_t>(rows) * static_cast<size_t>(cols) == vec.size());
+    TORCH_CHECK(size_ok, "FAIL_CLOSED: make_owned_py_array 2D shape [", rows, ", ", cols, "] mismatches vec.size()=", vec.size());
+    auto owner = std::make_unique<std::vector<T>>(std::move(vec));
+    T *data_ptr = owner->empty() ? nullptr : owner->data();
+    pybind11::capsule deleter(owner.get(), [](void *p) { delete static_cast<std::vector<T> *>(p); });
+    owner.release();
+    return pybind11::array_t<T>({rows, cols}, {cols * kItemSize, kItemSize}, data_ptr, std::move(deleter));
+}
 #endif
 
 } // namespace deepinfer

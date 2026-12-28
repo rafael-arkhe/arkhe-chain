@@ -104,6 +104,36 @@ impl PhotonicPolicyBundleView {
         Ok(&self.rules)
     }
 
+    /// Consulta indexada (`O(log N)`) se `tenant` pertence à allowlist da política assinada.
+    pub fn is_tenant_allowed(&self, tenant: &str) -> bool {
+        self.rules.allowed_tenants.contains(tenant)
+    }
+
+    /// Consulta indexada (`O(log N)`) se `data_class` pertence à allowlist da política assinada.
+    pub fn is_data_class_allowed(&self, data_class: &str) -> bool {
+        self.rules.allowed_data_classes.contains(data_class)
+    }
+
+    /// Consulta indexada (`O(log N)`) se `device_id` consta na lista de dispositivos revogados.
+    pub fn is_device_revoked(&self, device_id: &str) -> bool {
+        self.rules.revoked_device_ids.contains(device_id)
+    }
+
+    /// Conjunto pré-indexado (`BTreeSet`) de tenants autorizados pela política fotônica.
+    pub fn allowed_tenants(&self) -> &BTreeSet<String> {
+        &self.rules.allowed_tenants
+    }
+
+    /// Conjunto pré-indexado (`BTreeSet`) de classes de dados autorizadas pela política fotônica.
+    pub fn allowed_data_classes(&self) -> &BTreeSet<String> {
+        &self.rules.allowed_data_classes
+    }
+
+    /// Conjunto pré-indexado (`BTreeSet`) de dispositivos revogados pela política fotônica.
+    pub fn revoked_device_ids(&self) -> &BTreeSet<String> {
+        &self.rules.revoked_device_ids
+    }
+
     /// Converte o bundle assinado validado em um [`PhotonicPolicyEnvelope`] pronto para
     /// avaliação no `ContainmentGate`, combinando as regras assinadas com os parâmetros
     /// físicos da porta/enlace óptico.
@@ -128,7 +158,7 @@ impl PhotonicPolicyBundleView {
             now_ns,
             max_freshness_window_ns,
             allowed_routes,
-            allowed_tenants: self.rules.allowed_tenants.iter().cloned().collect(),
+            allowed_tenants: self.rules.allowed_tenants.clone(),
             allowed_data_classes: self.rules.allowed_data_classes.clone(),
             allowed_ietf_profiles: self.rules.allowed_ietf_profiles.clone(),
             max_power_bound_mw: self.rules.power_bound_mw,

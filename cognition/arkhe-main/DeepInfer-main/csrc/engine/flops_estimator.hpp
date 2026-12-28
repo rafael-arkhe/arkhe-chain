@@ -27,6 +27,10 @@ constexpr int64_t FP32 = TF32; // Accounting reference, not actual kernel precis
 // Scheduled q/k ignore acceptance/ZOS corrections.
 class FlopsEstimator {
 public:
+    // Precondition: every active compression ratio consumed by attention/index
+    // pairs or KProject (including ratio * candidate_block_size) must satisfy
+    // ratio > 0; floor_prefix() and calc_kproj_flops() enforce this fail-closed
+    // via TORCH_CHECK_GT(ratio, 0) to prevent SIGFPE on division by zero.
     FlopsEstimator(const py::object &metadata, const std::string &yoco_mode = "off", int keep_tokens = 0)
         : compact(yoco_mode == "compact"), keep_tokens(keep_tokens) {
         init_attention(metadata, yoco_mode != "off");
@@ -236,7 +240,9 @@ private:
 
     // Sum floor(t / ratio), t=1..n: compressed query-key pairs without a cap.
     // Used for dense core attention and full-context index attention.
+    // Precondition: ratio > 0 (enforced via TORCH_CHECK_GT(ratio, 0)).
     static int64_t floor_prefix(int64_t n, int64_t ratio) {
+        TORCH_CHECK_GT(ratio, 0);
         const int64_t blocks = n / ratio;
         return blocks * (n + 1) - ratio * blocks * (blocks + 1) / 2;
     }
@@ -289,12 +295,15 @@ private:
         return rows * logits_per_row;
     }
 
+    // Precondition: every compression ratio in kproj_terms satisfies ratio > 0
+    // (enforced via TORCH_CHECK_GT(ratio, 0)).
     int64_t calc_kproj_flops(const QueryRange &full, bool is_prompt) const {
         // Decode projects all q rows, including zeros at incomplete compression blocks.
         if (!is_prompt)
             return decode_kproj_per_row * full.rows();
         int64_t total = 0;
         for (const auto &[ratio, coef] : kproj_terms) {
+            TORCH_CHECK_GT(ratio, 0);
             // Prefill packs completed blocks, keeping one placeholder if none complete.
             const int rows = std::max(1, full.end / ratio - full.begin / ratio);
             total += coef * rows;

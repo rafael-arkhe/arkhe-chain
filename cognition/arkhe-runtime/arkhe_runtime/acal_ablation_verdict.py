@@ -23,7 +23,7 @@ import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, NotRequired, Protocol, TypedDict, runtime_checkable
 
 import numpy as np
 
@@ -447,6 +447,21 @@ class AblationVerdictEvaluatorProtocol(Protocol):
     ) -> AblationVerdict:
         """Avalia pares multi-seed (`n >= 5`) e emite `AblationVerdict` verificável."""
         ...
+
+
+class OodBaselineEpisodeMetadata(TypedDict):
+    """Contrato estrito de metadados para episódios OOD na condição ``baseline``.
+
+    Exige ``lesion_applied`` explicitamente como ``bool`` (``True`` para confirmar
+    lesão aplicada). Ausência da chave ou valor não booleano (ex.: ``"false"``,
+    ``1``, ``None``) deve ser tratado em modo fail-closed como ``False``
+    (``REJECTED_NOOP_ABLATION`` / ``NOOP_ABLATION_FLAG``).
+    """
+
+    lesion_applied: bool
+    self_report_active: NotRequired[bool]
+    meta_tracking_accuracy: NotRequired[float]
+    self_report_claims: NotRequired[Sequence[str]]
 
 
 def _betacf(a: float, b: float, x: float) -> float:
@@ -998,10 +1013,12 @@ def evaluate_ood_episodes_ablation(
 ) -> AblationVerdict:
     """Constrói `AblationVerdict` a partir dos episódios OOD pareados do harness `AGI-DEF-01`.
 
-    Contrato fail-closed para `lesion_applied`: cada episódio `baseline` deve confirmar
-    explicitamente `metadata["lesion_applied"] is True` (booleano estrito). Quando a chave
-    está ausente ou contém valor não booleano (ex.: `"false"`, `"true"`, `1`, `None`),
-    assume-se `lesion_applied = False`, acionando rejeição `REJECTED_NOOP_ABLATION`.
+    Contrato fail-closed para `lesion_applied`: cada episódio na condição ``baseline`` deve
+    cumprir `OodBaselineEpisodeMetadata`, confirmando explicitamente
+    ``metadata["lesion_applied"] is True`` (booleano estrito). Quando a chave está ausente ou
+    contém valor não booleano (ex.: `"false"`, `"true"`, `1`, `None`), assume-se
+    ``lesion_applied = False``, acionando rejeição ``REJECTED_NOOP_ABLATION``
+    (``NOOP_ABLATION_FLAG``).
     """
     by_seed_cand: dict[int, Any] = {}
     by_seed_base: dict[int, Any] = {}
