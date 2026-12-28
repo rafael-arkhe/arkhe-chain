@@ -90,6 +90,17 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Valida fail-closed se o alvo de `DATABASE_URL` é compatível com `ARKHE_ENV` antes de
+/// estabelecer conexão com o banco de dados.
+///
+/// Quando `ARKHE_ENV` é `production` (ou ausente/vazio/desconhecido — postura fail-closed),
+/// rejeita URLs cujo host ou nome de banco indiquem ambiente não-produção (`staging`, `dev`, `test`).
+#[allow(dead_code)]
+fn validate_migrate_target_env(arkhe_env: Option<&str>, database_url: &str) -> anyhow::Result<()> {
+    let _ = (arkhe_env, database_url);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,5 +151,89 @@ mod tests {
             Command::SyncManifest
         ));
         assert!(Cli::try_parse_from(["arkhe-sql-migrate", "drop-all"]).is_err());
+    }
+
+    #[test]
+    fn validate_migrate_target_env_blocks_prod_to_staging() {
+        let blocked_urls = [
+            "postgres://arkhe:supersecret@db.staging.internal:5432/arkhe_prod",
+            "postgresql://arkhe:supersecret@db.prod.internal:5432/arkhe_staging",
+            "postgres://arkhe:supersecret@pg-staging01.arkhe.io:5432/arkhe",
+            "postgres://arkhe:supersecret@db.dev.internal:5432/arkhe",
+            "postgres://arkhe:supersecret@db.prod.internal:5432/arkhe_dev",
+            "postgres://arkhe:supersecret@db.test.internal:5432/arkhe",
+            "postgres://arkhe:supersecret@127.0.0.1:5432/arkhe_test",
+            "host=db.staging.internal port=5432 dbname=arkhe user=arkhe password=supersecret",
+        ];
+
+        for env in [
+            Some("production"),
+            Some("PRODUCTION"),
+            Some("prod"),
+            None,
+            Some(""),
+            Some("   "),
+            Some("unknown-env"),
+        ] {
+            for url in blocked_urls {
+                let err = validate_migrate_target_env(env, url).expect_err(&format!(
+                    "esperava bloqueio fail-closed para ARKHE_ENV={env:?} e url={url}"
+                ));
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("FAIL_CLOSED:"),
+                    "mensagem de erro deve conter prefixo FAIL_CLOSED:, obtido: {msg}"
+                );
+                assert!(
+                    !msg.contains("supersecret"),
+                    "mensagem de erro não deve vazar credenciais da DATABASE_URL: {msg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_migrate_target_env_allows_valid_targets_without_false_positives() {
+        // Produção (ou ARKHE_ENV ausente) apontando para bancos de produção legítimos
+        let prod_urls = [
+            "postgres://arkhe:secret@db.prod.internal:5432/arkhe",
+            "postgres://arkhe:secret@127.0.0.1:6432/arkhe",
+            "postgres://dev_user:staging_pass@attestation-db.prod.internal:5432/device_registry",
+        ];
+        for env in [Some("production"), None] {
+            for url in prod_urls {
+                validate_migrate_target_env(env, url).expect(&format!(
+                    "esperava liberação para ARKHE_ENV={env:?} e alvo de produção {url}"
+                ));
+            }
+        }
+
+        // Ambientes não-produção explícitos podem apontar para staging/dev/test
+        for env in [
+            Some("staging"),
+            Some("stage"),
+            Some("development"),
+            Some("dev"),
+            Some("local"),
+            Some("test"),
+        ] {
+            validate_migrate_target_env(
+                env,
+                "postgres://arkhe:secret@db.staging.internal:5432/arkhe_staging",
+            )
+            .expect(&format!("esperava liberação para ARKHE_ENV={env:?}"));
+        }
+    }
+
+    #[test]
+    fn validate_migrate_target_env_rejects_empty_or_invalid_url_in_prod() {
+        for bad_url in ["", "   ", "postgres://:invalid:url:::"] {
+            let err = validate_migrate_target_env(Some("production"), bad_url)
+                .expect_err(&format!("esperava erro fail-closed para url={bad_url:?}"));
+            assert!(
+                err.to_string().contains("FAIL_CLOSED:"),
+                "esperava prefixo FAIL_CLOSED:, obtido: {err}"
+            );
+        }
     }
 }
