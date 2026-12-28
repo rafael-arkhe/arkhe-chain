@@ -2743,6 +2743,9 @@ class InfraManifestTests(unittest.TestCase):
             "@sha256:",
             "emptyDir",
             "sizeLimit",
+            "terminationGracePeriodSeconds",
+            "lifecycle",
+            "preStop",
             "HorizontalPodAutoscaler",
             "scaleDown",
             "stabilizationWindowSeconds",
@@ -2756,6 +2759,16 @@ class InfraManifestTests(unittest.TestCase):
             k8s_rego,
             r"deny\s+contains\s+\w+\s+if\s*\{[^}]*seccomp",
             "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para seccompProfile",
+        )
+        self.assertRegex(
+            k8s_rego,
+            r"deny\s+contains\s+\w+\s+if\s*\{[^}]*terminationGracePeriodSeconds",
+            "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para terminationGracePeriodSeconds",
+        )
+        self.assertRegex(
+            k8s_rego,
+            r"deny\s+contains\s+\w+\s+if\s*\{[^}]*preStop",
+            "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para lifecycle.preStop",
         )
         self.assertRegex(
             k8s_rego,
@@ -2824,6 +2837,47 @@ class InfraManifestTests(unittest.TestCase):
                     schema=arkhe_service_schema["properties"]["healthSidecar"]["properties"][
                         "sharedRunSizeLimit"
                     ],
+                )
+
+        # 1c. Contrato de drenagem graciosa (lifecycle.terminationGracePeriodSeconds + lifecycle.preStopSleepSeconds) em arkhe-service
+        self.assertIn(
+            "terminationGracePeriodSeconds:",
+            workload_tpl,
+            "arkhe-service/templates/workload.yaml deve configurar terminationGracePeriodSeconds",
+        )
+        self.assertIn(
+            "preStopSleepSeconds",
+            workload_tpl,
+            "arkhe-service/templates/workload.yaml deve configurar lifecycle.preStop.sleep no container de serviço",
+        )
+        self.assertIn("lifecycle", arkhe_service_values)
+        self.assertIn("lifecycle", arkhe_service_schema["properties"])
+        lifecycle_values = arkhe_service_values["lifecycle"]
+        lifecycle_schema = arkhe_service_schema["properties"]["lifecycle"]
+        self.assertIn("terminationGracePeriodSeconds", lifecycle_values)
+        self.assertIn("preStopSleepSeconds", lifecycle_values)
+        self.assertIn("terminationGracePeriodSeconds", lifecycle_schema["properties"])
+        self.assertIn("preStopSleepSeconds", lifecycle_schema["properties"])
+        jsonschema.validate(
+            instance=lifecycle_values,
+            schema=lifecycle_schema,
+        )
+        self.assertLess(
+            lifecycle_values["preStopSleepSeconds"],
+            lifecycle_values["terminationGracePeriodSeconds"],
+            "lifecycle.preStopSleepSeconds em values.yaml deve ser menor que lifecycle.terminationGracePeriodSeconds",
+        )
+        for bad_grace in (0, 14, -5, "30"):
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(
+                    instance=bad_grace,
+                    schema=lifecycle_schema["properties"]["terminationGracePeriodSeconds"],
+                )
+        for bad_prestop in (0, -1, "5"):
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(
+                    instance=bad_prestop,
+                    schema=lifecycle_schema["properties"]["preStopSleepSeconds"],
                 )
 
         # 2. Wiring fail-closed no workflow multicloud-validate.yml
@@ -2935,6 +2989,7 @@ class InfraManifestTests(unittest.TestCase):
                         "spec:",
                         "  template:",
                         "    spec:",
+                        "      terminationGracePeriodSeconds: 30",
                         "      securityContext:",
                         "        runAsNonRoot: true",
                         "        seccompProfile:",
@@ -2942,6 +2997,10 @@ class InfraManifestTests(unittest.TestCase):
                         "      containers:",
                         "        - name: service",
                         "          image: ghcr.io/rafael-arkhe/arkhe-ask@sha256:" + "a" * 64,
+                        "          lifecycle:",
+                        "            preStop:",
+                        "              sleep:",
+                        "                seconds: 5",
                         "          securityContext:",
                         "            allowPrivilegeEscalation: false",
                         "            readOnlyRootFilesystem: true",
@@ -2976,6 +3035,201 @@ class InfraManifestTests(unittest.TestCase):
                 k8s_ok.returncode,
                 0,
                 f"conftest test (kubernetes) rejeitou Deployment conforme:\n{k8s_ok.stdout}\n{k8s_ok.stderr}",
+            )
+
+            # Caso positivo Kubernetes (Rollout conforme com drenagem graciosa)
+            valid_rollout = tmp_path / "valid-rollout.yaml"
+            valid_rollout.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: argoproj.io/v1alpha1",
+                        "kind: Rollout",
+                        "metadata:",
+                        "  name: arkhe-ask-rollout",
+                        "spec:",
+                        "  template:",
+                        "    spec:",
+                        "      terminationGracePeriodSeconds: 30",
+                        "      securityContext:",
+                        "        runAsNonRoot: true",
+                        "        seccompProfile:",
+                        "          type: RuntimeDefault",
+                        "      containers:",
+                        "        - name: service",
+                        "          image: ghcr.io/rafael-arkhe/arkhe-ask@sha256:" + "a" * 64,
+                        "          lifecycle:",
+                        "            preStop:",
+                        "              sleep:",
+                        "                seconds: 5",
+                        "          securityContext:",
+                        "            allowPrivilegeEscalation: false",
+                        "            readOnlyRootFilesystem: true",
+                        "            capabilities:",
+                        "              drop:",
+                        "                - ALL",
+                        "      volumes:",
+                        "        - name: tmp",
+                        "          emptyDir:",
+                        "            sizeLimit: 128Mi",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            rollout_ok = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(valid_rollout),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                rollout_ok.returncode,
+                0,
+                f"conftest test (kubernetes) rejeitou Rollout conforme:\n{rollout_ok.stdout}\n{rollout_ok.stderr}",
+            )
+
+            # Caso negativo OPA (regra 8): Deployment sem terminationGracePeriodSeconds e sem lifecycle.preStop
+            bad_drain_deploy = tmp_path / "bad-drain-deployment.yaml"
+            bad_drain_deploy.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: apps/v1",
+                        "kind: Deployment",
+                        "metadata:",
+                        "  name: arkhe-no-drain",
+                        "spec:",
+                        "  template:",
+                        "    spec:",
+                        "      securityContext:",
+                        "        runAsNonRoot: true",
+                        "        seccompProfile:",
+                        "          type: RuntimeDefault",
+                        "      containers:",
+                        "        - name: service",
+                        "          image: ghcr.io/rafael-arkhe/arkhe-ask@sha256:" + "a" * 64,
+                        "          securityContext:",
+                        "            allowPrivilegeEscalation: false",
+                        "            readOnlyRootFilesystem: true",
+                        "            capabilities:",
+                        "              drop:",
+                        "                - ALL",
+                        "      volumes:",
+                        "        - name: tmp",
+                        "          emptyDir:",
+                        "            sizeLimit: 128Mi",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            k8s_bad_drain = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(bad_drain_deploy),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                k8s_bad_drain.returncode,
+                0,
+                "conftest test (kubernetes) deve rejeitar Deployment sem terminationGracePeriodSeconds e lifecycle.preStop",
+            )
+            bad_drain_out = k8s_bad_drain.stdout + k8s_bad_drain.stderr
+            self.assertIn(
+                "terminationGracePeriodSeconds",
+                bad_drain_out,
+                f"conftest deve reportar violação de terminationGracePeriodSeconds:\n{bad_drain_out}",
+            )
+            self.assertIn(
+                "preStop",
+                bad_drain_out,
+                f"conftest deve reportar violação de lifecycle.preStop:\n{bad_drain_out}",
+            )
+
+            # Caso negativo OPA (regra 8): Rollout com terminationGracePeriodSeconds < 15 e preStop vazio
+            bad_drain_rollout = tmp_path / "bad-drain-rollout.yaml"
+            bad_drain_rollout.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: argoproj.io/v1alpha1",
+                        "kind: Rollout",
+                        "metadata:",
+                        "  name: arkhe-rollout-bad-drain",
+                        "spec:",
+                        "  template:",
+                        "    spec:",
+                        "      terminationGracePeriodSeconds: 10",
+                        "      securityContext:",
+                        "        runAsNonRoot: true",
+                        "        seccompProfile:",
+                        "          type: RuntimeDefault",
+                        "      containers:",
+                        "        - name: service",
+                        "          image: ghcr.io/rafael-arkhe/arkhe-ask@sha256:" + "a" * 64,
+                        "          lifecycle:",
+                        "            preStop: {}",
+                        "          securityContext:",
+                        "            allowPrivilegeEscalation: false",
+                        "            readOnlyRootFilesystem: true",
+                        "            capabilities:",
+                        "              drop:",
+                        "                - ALL",
+                        "      volumes:",
+                        "        - name: tmp",
+                        "          emptyDir:",
+                        "            sizeLimit: 128Mi",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            rollout_bad_drain = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(bad_drain_rollout),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                rollout_bad_drain.returncode,
+                0,
+                "conftest test (kubernetes) deve rejeitar Rollout com terminationGracePeriodSeconds < 15 e preStop vazio",
+            )
+            rollout_bad_out = rollout_bad_drain.stdout + rollout_bad_drain.stderr
+            self.assertIn(
+                "terminationGracePeriodSeconds",
+                rollout_bad_out,
+                f"conftest deve reportar violação de terminationGracePeriodSeconds no Rollout:\n{rollout_bad_out}",
+            )
+            self.assertIn(
+                "preStop",
+                rollout_bad_out,
+                f"conftest deve reportar violação de lifecycle.preStop no Rollout:\n{rollout_bad_out}",
             )
 
             # Caso negativo Kubernetes: emptyDir sem sizeLimit
@@ -3962,6 +4216,36 @@ class InfraManifestTests(unittest.TestCase):
             "true",
             "deployment.yaml deve manter ARKHE_PG_TRANSACTION_POOLING='true'",
         )
+        deploy_pod_spec = deploy["spec"]["template"]["spec"]
+        grace_period = deploy_pod_spec.get("terminationGracePeriodSeconds")
+        self.assertIsInstance(
+            grace_period,
+            int,
+            "deployment.yaml deve declarar spec.template.spec.terminationGracePeriodSeconds inteiro",
+        )
+        self.assertGreaterEqual(
+            grace_period,
+            15,
+            "deployment.yaml deve declarar terminationGracePeriodSeconds >= 15 para drenagem graciosa",
+        )
+        prestop_sleep_secs = (
+            verify_container.get("lifecycle", {}).get("preStop", {}).get("sleep", {}).get("seconds")
+        )
+        self.assertIsInstance(
+            prestop_sleep_secs,
+            int,
+            "deployment.yaml container 'verify' deve declarar lifecycle.preStop.sleep.seconds",
+        )
+        self.assertGreaterEqual(
+            prestop_sleep_secs,
+            1,
+            "deployment.yaml container 'verify' deve declarar lifecycle.preStop.sleep.seconds >= 1",
+        )
+        self.assertLess(
+            prestop_sleep_secs,
+            grace_period,
+            "deployment.yaml lifecycle.preStop.sleep.seconds deve ser menor que terminationGracePeriodSeconds",
+        )
 
         # 3. networkpolicy.yaml declara default-deny namespace-wide e restringe egress da API ao Pooler (TCP 6432) sem porta 5432
         netpol_docs = [
@@ -4095,6 +4379,11 @@ class InfraManifestTests(unittest.TestCase):
             val_mod.check_deployment_hpa_replicas_conflict(deploy_path, hpa_pdb_path),
             [],
             "deployment.yaml não deve conflitar com HorizontalPodAutoscaler em hpa-pdb.yaml",
+        )
+        self.assertEqual(
+            val_mod.check_deployment_graceful_drain(deploy_path),
+            [],
+            "deployment.yaml deve atender ao contrato de drenagem graciosa (terminationGracePeriodSeconds + lifecycle.preStop)",
         )
         self.assertEqual(
             val_mod.check_hpa_scale_down_stability(hpa_pdb_path),
@@ -4510,6 +4799,51 @@ class InfraManifestTests(unittest.TestCase):
                 self.assertTrue(
                     any("10.0.0.0/8" in e for e in errs),
                     f"Esperado erro ao remover 10.0.0.0/8 de except no egress 443, obtido: {errs}",
+                )
+
+            with self.subTest("deployment_graceful_drain_missing_termination_grace_period_fails"):
+                mutated_deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+                mutated_deploy["spec"]["template"]["spec"].pop(
+                    "terminationGracePeriodSeconds", None
+                )
+                no_grace_path = tmp / "deployment-no-grace.yaml"
+                no_grace_path.write_text(
+                    yaml.safe_dump(mutated_deploy, sort_keys=False),
+                    encoding="utf-8",
+                )
+                errs = val_mod.check_deployment_graceful_drain(no_grace_path)
+                self.assertTrue(
+                    any("terminationGracePeriodSeconds" in e for e in errs),
+                    f"Esperado erro ao omitir terminationGracePeriodSeconds, obtido: {errs}",
+                )
+
+            with self.subTest("deployment_graceful_drain_low_termination_grace_period_fails"):
+                mutated_deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+                mutated_deploy["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] = 10
+                low_grace_path = tmp / "deployment-low-grace.yaml"
+                low_grace_path.write_text(
+                    yaml.safe_dump(mutated_deploy, sort_keys=False),
+                    encoding="utf-8",
+                )
+                errs = val_mod.check_deployment_graceful_drain(low_grace_path)
+                self.assertTrue(
+                    any("terminationGracePeriodSeconds" in e for e in errs),
+                    f"Esperado erro para terminationGracePeriodSeconds < 15, obtido: {errs}",
+                )
+
+            with self.subTest("deployment_graceful_drain_missing_prestop_fails"):
+                mutated_deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+                for container in mutated_deploy["spec"]["template"]["spec"].get("containers", []):
+                    container.pop("lifecycle", None)
+                no_prestop_path = tmp / "deployment-no-prestop.yaml"
+                no_prestop_path.write_text(
+                    yaml.safe_dump(mutated_deploy, sort_keys=False),
+                    encoding="utf-8",
+                )
+                errs = val_mod.check_deployment_graceful_drain(no_prestop_path)
+                self.assertTrue(
+                    any("preStop" in e for e in errs),
+                    f"Esperado erro ao omitir lifecycle.preStop, obtido: {errs}",
                 )
 
         # 5. validate_cloud_manifests.py executa sem falhas

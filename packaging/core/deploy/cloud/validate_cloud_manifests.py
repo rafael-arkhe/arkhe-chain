@@ -1486,6 +1486,108 @@ def check_deployment_graceful_shutdown(deploy_path: Path) -> list[str]:
     return errors
 
 
+def check_deployment_graceful_drain(deploy_path: Path) -> list[str]:
+    """Fail closed if a Deployment lacks terminationGracePeriodSeconds >= 15 or lifecycle.preStop."""
+    errors: list[str] = []
+    if not deploy_path.is_file():
+        return [f"missing manifest: {deploy_path.name}"]
+
+    deploy_text = deploy_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        grace_match = re.search(
+            r"^\s*terminationGracePeriodSeconds\s*:\s*([0-9]+)\b",
+            deploy_text,
+            flags=re.MULTILINE,
+        )
+        if not grace_match or int(grace_match.group(1)) < 15:
+            errors.append(
+                f"{deploy_path.name} must define spec.template.spec.terminationGracePeriodSeconds >= 15"
+            )
+        if "preStop:" not in deploy_text:
+            errors.append(
+                f"{deploy_path.name} must define lifecycle.preStop on service container for graceful drain"
+            )
+        return errors
+
+    deploy_docs = [doc for doc in yaml.safe_load_all(deploy_text) if isinstance(doc, dict)]
+    deployments = [doc for doc in deploy_docs if doc.get("kind") == "Deployment"]
+    if not deployments:
+        return [f"{deploy_path.name} missing Deployment document"]
+
+    sidecar_names = {"arkhe-health-agent", "pgbouncer"}
+
+    for doc in deployments:
+        name = doc.get("metadata", {}).get("name", "<unnamed>")
+        pod_spec = doc.get("spec", {}).get("template", {}).get("spec", {})
+        if not isinstance(pod_spec, dict):
+            errors.append(f"{deploy_path.name} Deployment/{name} missing spec.template.spec")
+            continue
+
+        grace = pod_spec.get("terminationGracePeriodSeconds")
+        grace_valid = not isinstance(grace, bool) and isinstance(grace, int) and grace >= 15
+        if not grace_valid:
+            errors.append(
+                f"{deploy_path.name} Deployment/{name} must set "
+                f"spec.template.spec.terminationGracePeriodSeconds >= 15 (got: {grace!r})"
+            )
+
+        containers = pod_spec.get("containers", [])
+        if not isinstance(containers, list) or not containers:
+            errors.append(
+                f"{deploy_path.name} Deployment/{name} must declare at least one service container"
+            )
+            continue
+
+        for container in containers:
+            if not isinstance(container, dict):
+                continue
+            c_name = container.get("name", "<unnamed>")
+            if c_name in sidecar_names:
+                continue
+            lifecycle = container.get("lifecycle")
+            pre_stop = lifecycle.get("preStop") if isinstance(lifecycle, dict) else None
+            if not isinstance(pre_stop, dict) or not pre_stop:
+                errors.append(
+                    f"{deploy_path.name} Deployment/{name} container {c_name!r} must define "
+                    "lifecycle.preStop for graceful drain"
+                )
+                continue
+
+            sleep_cfg = pre_stop.get("sleep")
+            exec_cfg = pre_stop.get("exec")
+            http_get = pre_stop.get("httpGet")
+
+            has_valid_sleep = (
+                isinstance(sleep_cfg, dict)
+                and not isinstance(sleep_cfg.get("seconds"), bool)
+                and isinstance(sleep_cfg.get("seconds"), int)
+                and sleep_cfg["seconds"] >= 1
+            )
+            has_valid_exec = (
+                isinstance(exec_cfg, dict)
+                and isinstance(exec_cfg.get("command"), list)
+                and len(exec_cfg["command"]) > 0
+            )
+            has_valid_http = isinstance(http_get, dict) and len(http_get) > 0
+
+            if not (has_valid_sleep or has_valid_exec or has_valid_http):
+                errors.append(
+                    f"{deploy_path.name} Deployment/{name} container {c_name!r} lifecycle.preStop "
+                    "must configure sleep.seconds >= 1, non-empty exec.command, or httpGet"
+                )
+            elif has_valid_sleep and grace_valid and sleep_cfg["seconds"] >= grace:
+                errors.append(
+                    f"{deploy_path.name} Deployment/{name} container {c_name!r} "
+                    f"lifecycle.preStop.sleep.seconds ({sleep_cfg['seconds']}) must be less than "
+                    f"terminationGracePeriodSeconds ({grace})"
+                )
+
+    return errors
+
+
 def check_pg_dr_rehearsal_and_runbook(
     rehearsal_path: Path | None = None,
     runbook_path: Path | None = None,
@@ -1614,6 +1716,8 @@ def main() -> int:
         "arkhe-postgres-pooler-rw",
         ":6432",
         "ARKHE_PG_TRANSACTION_POOLING",
+        "terminationGracePeriodSeconds:",
+        "preStop:",
     ]:
         if token not in deployment:
             errors.append(f"deployment.yaml missing required setting: {token}")
@@ -1626,6 +1730,7 @@ def main() -> int:
     )
     errors.extend(check_hpa_scale_down_stability(CLOUD_DIR / "hpa-pdb.yaml"))
     errors.extend(check_deployment_graceful_shutdown(CLOUD_DIR / "deployment.yaml"))
+    errors.extend(check_deployment_graceful_drain(CLOUD_DIR / "deployment.yaml"))
 
     netpol_path = CLOUD_DIR / "networkpolicy.yaml"
     netpol = netpol_path.read_text(encoding="utf-8")
