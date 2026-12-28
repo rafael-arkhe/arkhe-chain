@@ -861,6 +861,78 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
             cli_verdict,
         )
 
+    def test_rejects_oversized_stdin_and_file_fail_closed(self) -> None:
+        import contextlib
+        import io
+        import tempfile
+        from unittest import mock
+
+        oversized_payload = '{"pad":"' + ("a" * MAX_RECEIPT_BYTES) + '"}'
+        self.assertGreater(len(oversized_payload.encode("utf-8")), MAX_RECEIPT_BYTES)
+
+        # 1. stdin via TextIOWrapper com buffer binário (caminho real de subprocesso)
+        stdout_bin = io.StringIO()
+        wrapped_stdin = io.TextIOWrapper(
+            io.BytesIO(oversized_payload.encode("utf-8")), encoding="utf-8"
+        )
+        with (
+            mock.patch.object(sys, "stdin", wrapped_stdin),
+            contextlib.redirect_stdout(stdout_bin),
+        ):
+            rc_bin = main(["-"])
+        self.assertEqual(rc_bin, 1)
+        verdict_bin = _loads_strict_json(stdout_bin.getvalue())
+        self.assertEqual(verdict_bin["schema"], EXTERNAL_VERDICT_SCHEMA)
+        self.assertEqual(verdict_bin["status"], "FAIL_CLOSED")
+        self.assertEqual(verdict_bin["checks_passed"], [])
+        self.assertTrue(
+            any(
+                err.startswith("FAIL_CLOSED:") and str(MAX_RECEIPT_BYTES) in err
+                for err in verdict_bin["errors"]
+            ),
+            verdict_bin,
+        )
+
+        # 2. stdin via StringIO (caminho textual sem .buffer)
+        stdout_str = io.StringIO()
+        with (
+            mock.patch.object(sys, "stdin", io.StringIO(oversized_payload)),
+            contextlib.redirect_stdout(stdout_str),
+        ):
+            rc_str = main(["-"])
+        self.assertEqual(rc_str, 1)
+        verdict_str = _loads_strict_json(stdout_str.getvalue())
+        self.assertEqual(verdict_str["schema"], EXTERNAL_VERDICT_SCHEMA)
+        self.assertEqual(verdict_str["status"], "FAIL_CLOSED")
+        self.assertEqual(verdict_str["checks_passed"], [])
+        self.assertTrue(
+            any(
+                err.startswith("FAIL_CLOSED:") and str(MAX_RECEIPT_BYTES) in err
+                for err in verdict_str["errors"]
+            ),
+            verdict_str,
+        )
+
+        # 3. Arquivo regular acima de MAX_RECEIPT_BYTES
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir) / "oversized_receipt.json"
+            tmp_path.write_bytes(oversized_payload.encode("utf-8"))
+            stdout_file = io.StringIO()
+            with contextlib.redirect_stdout(stdout_file):
+                rc_file = main([str(tmp_path)])
+        self.assertEqual(rc_file, 1)
+        verdict_file = _loads_strict_json(stdout_file.getvalue())
+        self.assertEqual(verdict_file["schema"], EXTERNAL_VERDICT_SCHEMA)
+        self.assertEqual(verdict_file["status"], "FAIL_CLOSED")
+        self.assertEqual(verdict_file["checks_passed"], [])
+        self.assertTrue(
+            any(
+                err.startswith("FAIL_CLOSED:") and str(MAX_RECEIPT_BYTES) in err
+                for err in verdict_file["errors"]
+            ),
+            verdict_file,
+        )
+
 
 def _read_bounded_utf8_stream(stream: Any, max_bytes: int = MAX_RECEIPT_BYTES) -> str:
     """Lê UTF-8 de um stream com teto rígido de bytes (fail-closed ao exceder max_bytes)."""
@@ -909,7 +981,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.receipt_path == "-":
-            raw = sys.stdin.read()
+            raw = _read_bounded_utf8_stream(sys.stdin, MAX_RECEIPT_BYTES)
         else:
             path = Path(args.receipt_path)
             if not path.is_file():
@@ -919,8 +991,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 print(json.dumps(verdict, ensure_ascii=False, sort_keys=True, allow_nan=False))
                 return 1
-            raw = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+            raw = _read_bounded_utf8_file(path, MAX_RECEIPT_BYTES)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         verdict = _fail_verdict(
             [f"FAIL_CLOSED: falha ao ler entrada '{args.receipt_path}': {exc}"],
             [],

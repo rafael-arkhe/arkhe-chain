@@ -988,7 +988,12 @@ impl SingleUseReplayGuard {
 
     /// Reserva atomicamente o nonce em estado `InFlight` antes do efeito no PSP.
     pub fn reserve_in_flight(&self, nonce_hex: &str) -> Result<(), ChargeError> {
-        let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .states
+            .lock()
+            .map_err(|_| ChargeError::StateLockPoisoned {
+                component: "SingleUseReplayGuard",
+            })?;
         match guard.get(nonce_hex) {
             Some(FinalitySinkState::Consumed) => Err(ChargeError::SingleUseReplay {
                 nonce_hex: nonce_hex.to_string(),
@@ -997,6 +1002,12 @@ impl SingleUseReplayGuard {
                 nonce_hex: nonce_hex.to_string(),
             }),
             None => {
+                if guard.len() >= self.max_entries {
+                    return Err(ChargeError::CapacityLimitExceeded {
+                        component: "SingleUseReplayGuard",
+                        max_entries: self.max_entries,
+                    });
+                }
                 guard.insert(nonce_hex.to_string(), FinalitySinkState::InFlight);
                 Ok(())
             }
@@ -1004,16 +1015,27 @@ impl SingleUseReplayGuard {
     }
 
     /// Libera uma reserva `InFlight` quando o sink PSP falha antes da liquidação.
-    pub fn release_in_flight(&self, nonce_hex: &str) {
-        let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn release_in_flight(&self, nonce_hex: &str) -> Result<(), ChargeError> {
+        let mut guard = self
+            .states
+            .lock()
+            .map_err(|_| ChargeError::StateLockPoisoned {
+                component: "SingleUseReplayGuard",
+            })?;
         if matches!(guard.get(nonce_hex), Some(FinalitySinkState::InFlight)) {
             guard.remove(nonce_hex);
         }
+        Ok(())
     }
 
     /// Promove atomicamente `InFlight -> Consumed` após liquidação válida.
     pub fn mark_consumed(&self, nonce_hex: &str) -> Result<(), ChargeError> {
-        let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .states
+            .lock()
+            .map_err(|_| ChargeError::StateLockPoisoned {
+                component: "SingleUseReplayGuard",
+            })?;
         match guard.get(nonce_hex) {
             Some(FinalitySinkState::InFlight) => {
                 guard.insert(nonce_hex.to_string(), FinalitySinkState::Consumed);
@@ -1044,8 +1066,8 @@ impl SingleUseReplayGuard {
 
     /// Consulta o estado atual de um nonce no canal `H5 <-> FS`.
     pub fn state_of(&self, nonce_hex: &str) -> Option<FinalitySinkState> {
-        let guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(nonce_hex).copied()
+        self.state_of_checked(nonce_hex)
+            .expect("FAIL_CLOSED: lock de SingleUseReplayGuard envenenado")
     }
 }
 
@@ -1130,10 +1152,8 @@ impl DeterministicChargeEngine {
 
     /// Retorna uma cópia imutável do diário `V1` de recibos selados.
     pub fn v1_journal(&self) -> Vec<ChargeReceiptV1H5> {
-        self.v1_journal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.v1_journal_checked()
+            .expect("FAIL_CLOSED: lock de DeterministicChargeEngine::v1_journal envenenado")
     }
 
     /// Consulta o estado `H5 <-> FS` de um nonce `SINGLE_USE` em modo *fail-closed*.
@@ -1227,6 +1247,22 @@ impl DeterministicChargeEngine {
             });
         }
 
+        // 3b. Pré-voo fail-closed de capacidade e saúde do diário V1 antes de reservar SINGLE_USE ou acionar o sink PSP.
+        {
+            let journal = self
+                .v1_journal
+                .lock()
+                .map_err(|_| ChargeError::StateLockPoisoned {
+                    component: "DeterministicChargeEngine::v1_journal",
+                })?;
+            if journal.len() >= self.max_v1_journal_entries {
+                return Err(ChargeError::CapacityLimitExceeded {
+                    component: "DeterministicChargeEngine::v1_journal",
+                    max_entries: self.max_v1_journal_entries,
+                });
+            }
+        }
+
         // 4. Reserva atômica SINGLE_USE em H5 <-> FS (`InFlight`) antes de acionar o sink PSP.
         self.replay_guard.reserve_in_flight(&token.nonce_hex)?;
 
@@ -1234,14 +1270,14 @@ impl DeterministicChargeEngine {
         let settlement = match sink.execute_charge(act, token, now_unix) {
             Ok(proof) => proof,
             Err(err) => {
-                self.replay_guard.release_in_flight(&token.nonce_hex);
+                self.replay_guard.release_in_flight(&token.nonce_hex)?;
                 return Err(err);
             }
         };
 
         // 6. Validação fail-closed da prova de liquidação retornada pelo PSP.
         if let Err(err) = validate_settlement_against_act(act, &settlement) {
-            self.replay_guard.release_in_flight(&token.nonce_hex);
+            self.replay_guard.release_in_flight(&token.nonce_hex)?;
             return Err(err);
         }
 
@@ -1298,10 +1334,19 @@ impl DeterministicChargeEngine {
         };
         receipt.verify_integrity()?;
 
-        self.v1_journal
+        let mut journal = self
+            .v1_journal
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(receipt.clone());
+            .map_err(|_| ChargeError::StateLockPoisoned {
+                component: "DeterministicChargeEngine::v1_journal",
+            })?;
+        if journal.len() >= self.max_v1_journal_entries {
+            return Err(ChargeError::CapacityLimitExceeded {
+                component: "DeterministicChargeEngine::v1_journal",
+                max_entries: self.max_v1_journal_entries,
+            });
+        }
+        journal.push(receipt.clone());
 
         Ok(receipt)
     }
@@ -1932,5 +1977,191 @@ mod tests {
             .receipt_digest_fields
             .iter()
             .any(|f| f == "pricing_gate"));
+    }
+
+    #[test]
+    fn single_use_guard_and_v1_journal_fail_closed_on_capacity_and_poisoned_lock() {
+        let sk = SigningKey::from_bytes(&[91u8; 32]);
+        let vk = sk.verifying_key();
+        let now = 1_766_520_000i64;
+        let pricing_gate = PricingGateDecision::allowed(
+            "tenant-cap-01",
+            "starter",
+            "cohort-2026-q4-br",
+            "pb-2026-v1",
+            WALKING_SKELETON_CURRENCY,
+            WALKING_SKELETON_AMOUNT_MINOR,
+            false,
+            now - 5,
+        );
+
+        // 1. Saturação de capacidade no SingleUseReplayGuard bloqueia novo nonce sem afetar replay.
+        let guard = SingleUseReplayGuard::with_max_entries(1);
+        assert_eq!(guard.max_entries(), 1);
+        let nonce_a = "10000000000000000000000000000001";
+        let nonce_b = "10000000000000000000000000000002";
+        guard
+            .reserve_in_flight(nonce_a)
+            .expect("primeira reserva deve caber no limite");
+        guard
+            .mark_consumed(nonce_a)
+            .expect("promoção para Consumed deve suceder");
+        assert_eq!(
+            guard.reserve_in_flight(nonce_a),
+            Err(ChargeError::SingleUseReplay {
+                nonce_hex: nonce_a.to_string(),
+            })
+        );
+        let cap_err = guard
+            .reserve_in_flight(nonce_b)
+            .expect_err("segundo nonce distinto deve exceder max_entries=1");
+        assert_eq!(
+            cap_err,
+            ChargeError::CapacityLimitExceeded {
+                component: "SingleUseReplayGuard",
+                max_entries: 1,
+            }
+        );
+        assert!(cap_err.to_string().starts_with("FAIL_CLOSED:"));
+
+        // 2. Saturação de v1_journal em DeterministicChargeEngine bloqueia ANTES de acionar o sink PSP.
+        let engine_journal_cap =
+            DeterministicChargeEngine::new(vk, Ring6PolicyContext::cobrar_1_real_default(5, 2))
+                .with_capacity_limits(4, 1);
+        assert_eq!(engine_journal_cap.max_v1_journal_entries(), 1);
+        let sink = SimulatedStripeSink::new();
+
+        let act_1 = ChargeCandidateAct::cobrar_1_real(
+            "act-cap-01",
+            "tenant-cap-01",
+            PspRail::Stripe,
+            purpose_digest(),
+            5,
+            2,
+            now - 5,
+            pricing_gate.clone(),
+            None,
+        );
+        let token_1 = SingleUseChargeToken::issue(
+            "20000000000000000000000000000001",
+            &act_1,
+            now - 10,
+            now + 120,
+            "key-cap-v1",
+            &sk,
+        );
+        engine_journal_cap
+            .execute(&act_1, &token_1, &sink, now)
+            .expect("primeira cobrança deve caber no diário V1");
+        assert_eq!(sink.executed_tx_ids().len(), 1);
+        assert_eq!(
+            engine_journal_cap
+                .v1_journal_checked()
+                .expect("leitura do diário V1 deve suceder")
+                .len(),
+            1
+        );
+
+        let act_2 = ChargeCandidateAct::cobrar_1_real(
+            "act-cap-02",
+            "tenant-cap-01",
+            PspRail::Stripe,
+            purpose_digest(),
+            5,
+            2,
+            now - 4,
+            pricing_gate,
+            None,
+        );
+        let nonce_2 = "20000000000000000000000000000002";
+        let token_2 =
+            SingleUseChargeToken::issue(nonce_2, &act_2, now - 10, now + 120, "key-cap-v1", &sk);
+        let journal_cap_err = engine_journal_cap
+            .execute(&act_2, &token_2, &sink, now + 1)
+            .expect_err("diário V1 saturado deve falhar fechado antes do sink PSP");
+        assert_eq!(
+            journal_cap_err,
+            ChargeError::CapacityLimitExceeded {
+                component: "DeterministicChargeEngine::v1_journal",
+                max_entries: 1,
+            }
+        );
+        assert_eq!(
+            sink.executed_tx_ids().len(),
+            1,
+            "sink PSP não pode ser acionado quando v1_journal está saturado"
+        );
+        assert_eq!(
+            engine_journal_cap
+                .single_use_state_checked(nonce_2)
+                .expect("consulta checked de SINGLE_USE deve suceder"),
+            None,
+            "nonce não deve ser reservado quando pré-voo de capacidade falha"
+        );
+
+        // 3. Envenenamento do Mutex de SingleUseReplayGuard falha fechado sem acionar o sink PSP.
+        let engine_poison_guard =
+            DeterministicChargeEngine::new(vk, Ring6PolicyContext::cobrar_1_real_default(5, 2));
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _lock = engine_poison_guard
+                    .replay_guard
+                    .states
+                    .lock()
+                    .expect("lock inicial para envenenamento");
+                panic!("envenenamento intencional de SingleUseReplayGuard");
+            })
+            .join()
+        });
+        assert_eq!(
+            engine_poison_guard.single_use_state_checked(nonce_2),
+            Err(ChargeError::StateLockPoisoned {
+                component: "SingleUseReplayGuard",
+            })
+        );
+        let poison_guard_sink = SimulatedStripeSink::new();
+        let poison_guard_err = engine_poison_guard
+            .execute(&act_2, &token_2, &poison_guard_sink, now + 2)
+            .expect_err("SingleUseReplayGuard envenenado deve falhar fechado");
+        assert_eq!(
+            poison_guard_err,
+            ChargeError::StateLockPoisoned {
+                component: "SingleUseReplayGuard",
+            }
+        );
+        assert!(poison_guard_err.to_string().starts_with("FAIL_CLOSED:"));
+        assert!(poison_guard_sink.executed_tx_ids().is_empty());
+
+        // 4. Envenenamento do Mutex de v1_journal falha fechado sem acionar o sink PSP.
+        let engine_poison_journal =
+            DeterministicChargeEngine::new(vk, Ring6PolicyContext::cobrar_1_real_default(5, 2));
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _lock = engine_poison_journal
+                    .v1_journal
+                    .lock()
+                    .expect("lock inicial para envenenamento de v1_journal");
+                panic!("envenenamento intencional de v1_journal");
+            })
+            .join()
+        });
+        assert_eq!(
+            engine_poison_journal.v1_journal_checked(),
+            Err(ChargeError::StateLockPoisoned {
+                component: "DeterministicChargeEngine::v1_journal",
+            })
+        );
+        let poison_journal_sink = SimulatedStripeSink::new();
+        let poison_journal_err = engine_poison_journal
+            .execute(&act_2, &token_2, &poison_journal_sink, now + 3)
+            .expect_err("v1_journal envenenado deve falhar fechado");
+        assert_eq!(
+            poison_journal_err,
+            ChargeError::StateLockPoisoned {
+                component: "DeterministicChargeEngine::v1_journal",
+            }
+        );
+        assert!(poison_journal_err.to_string().starts_with("FAIL_CLOSED:"));
+        assert!(poison_journal_sink.executed_tx_ids().is_empty());
     }
 }
