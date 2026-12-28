@@ -341,6 +341,7 @@ dependencies = [
  "arkhe-verify-core",
  "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -378,10 +379,12 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "k256",
+ "libc",
  "serde",
  "sha2 0.10.9",
  "subtle",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]

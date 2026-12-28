@@ -1911,6 +1911,7 @@ enum CliError {
     InputTooLarge(String),
 }
 
+#[derive(Debug)]
 enum BoundedReadError {
     TooLarge { max_bytes: u64 },
     Io(io::Error),
@@ -2066,12 +2067,12 @@ fn write_atomic_file(path: &str, payload: &[u8]) -> Result<(), io::Error> {
 
 fn emit_verdict(verdict: &Value, out_path: Option<&str>) -> Result<(), String> {
     let serialized = serde_json::to_string(verdict)
-        .map_err(|err| format!("falha ao serializar veredito JSON: {err}"))?;
+        .map_err(|err| format!("FAIL_CLOSED: falha ao serializar veredito JSON: {err}"))?;
     if let Some(path) = out_path {
         let payload = format!("{serialized}\n");
         if let Err(err) = write_atomic_file(path, payload.as_bytes()) {
-            let msg = format!("falha ao gravar --verdict-json em '{path}': {err}");
-            eprintln!("FAIL_CLOSED: {msg}");
+            let msg = format!("FAIL_CLOSED: falha ao gravar --verdict-json em '{path}': {err}");
+            eprintln!("{msg}");
             return Err(msg);
         }
     }
@@ -2179,7 +2180,9 @@ fn evaluate_cli<R: Read>(args: &[String], stdin: R) -> (Value, ExitCode) {
         cfg.max_freshness_window_ns,
     );
     let passed = verdict.get("status").and_then(Value::as_str) == Some("PASS");
-    if emit_verdict(&verdict, cfg.verdict_json_out.as_deref()).is_err() {
+    if let Err(err) = emit_verdict(&verdict, cfg.verdict_json_out.as_deref()) {
+        let fail = fail_verdict(vec![err], Vec::new(), None, None, Vec::new());
+        let _ = emit_verdict(&fail, None);
         return (verdict, ExitCode::from(1));
     }
     if passed {
@@ -2938,7 +2941,20 @@ mod tests {
 
     #[test]
     fn rejects_oversized_bundle_and_pubkey_fail_closed() {
-        // 1. Leitura limitada direta rejeita fluxo com MAX_H5_BUNDLE_BYTES + 1 bytes
+        let pid = std::process::id();
+        let tmp_dir = env::temp_dir();
+
+        // 1. Limite exato aceito e limite + 1 rejeitado em read_bounded_utf8.
+        let exact_pubkey = "a".repeat(MAX_TRUSTED_PUBKEY_FILE_BYTES as usize);
+        assert_eq!(
+            read_bounded_utf8(
+                io::Cursor::new(exact_pubkey.as_bytes()),
+                MAX_TRUSTED_PUBKEY_FILE_BYTES,
+            )
+            .expect("tamanho exato deve ser aceito")
+            .len(),
+            MAX_TRUSTED_PUBKEY_FILE_BYTES as usize
+        );
         let bounded_err = read_bounded_utf8(io::repeat(b'a'), MAX_H5_BUNDLE_BYTES);
         assert!(matches!(
             bounded_err,
@@ -2947,12 +2963,15 @@ mod tests {
             })
         ));
 
-        // 2. CLI via stdin rejeita bundle acima do limite com FAIL_CLOSED + INPUT_TOO_LARGE
+        // 2. CLI via stdin rejeita bundle acima do limite com FAIL_CLOSED + INPUT_TOO_LARGE e grava veredito.
+        let verdict_stdin_path = tmp_dir.join(format!("photonic-h5-verdict-stdin-{pid}.json"));
         let args_stdin: Vec<String> = vec![
             "--bundle".into(),
             "-".into(),
             "--trusted-pubkey-hex".into(),
             "a".repeat(64),
+            "--verdict-json".into(),
+            verdict_stdin_path.to_string_lossy().into_owned(),
         ];
         let (verdict_bundle, exit_bundle) = evaluate_cli(&args_stdin, io::repeat(b'a'));
         assert_eq!(exit_bundle, ExitCode::from(1));
@@ -2965,12 +2984,15 @@ mod tests {
                 .any(|c| c == REJECTION_INPUT_TOO_LARGE),
             "bundle excedendo MAX_H5_BUNDLE_BYTES deve emitir {REJECTION_INPUT_TOO_LARGE}: {verdict_bundle}"
         );
+        let stdin_verdict_raw =
+            fs::read_to_string(&verdict_stdin_path).expect("veredito JSON de stdin gravado");
+        let stdin_verdict: Value =
+            serde_json::from_str(&stdin_verdict_raw).expect("veredito JSON válido");
+        assert_eq!(stdin_verdict["status"], "FAIL_CLOSED");
+        let _ = fs::remove_file(&verdict_stdin_path);
 
-        // 3. CLI rejeita --trusted-pubkey-file com MAX_TRUSTED_PUBKEY_FILE_BYTES + 1 bytes
-        let oversized_pk_path = env::temp_dir().join(format!(
-            "photonic-h5-oversized-pubkey-{}.txt",
-            std::process::id()
-        ));
+        // 3. CLI rejeita --trusted-pubkey-file com MAX_TRUSTED_PUBKEY_FILE_BYTES + 1 bytes.
+        let oversized_pk_path = tmp_dir.join(format!("photonic-h5-oversized-pubkey-{pid}.txt"));
         let oversized_pk_bytes = vec![b'a'; (MAX_TRUSTED_PUBKEY_FILE_BYTES + 1) as usize];
         fs::write(&oversized_pk_path, &oversized_pk_bytes)
             .expect("gravação de arquivo temporário de pubkey");
@@ -2981,6 +3003,10 @@ mod tests {
             "--trusted-pubkey-file".into(),
             oversized_pk_path.to_string_lossy().into_owned(),
         ];
+        assert!(matches!(
+            parse_cli_args(&args_pk),
+            Err(CliError::InputTooLarge(_))
+        ));
         let (verdict_pk, exit_pk) = evaluate_cli(&args_pk, io::empty());
         let _ = fs::remove_file(&oversized_pk_path);
 
@@ -2994,27 +3020,69 @@ mod tests {
                 .any(|c| c == REJECTION_INPUT_TOO_LARGE),
             "pubkey excedendo MAX_TRUSTED_PUBKEY_FILE_BYTES deve emitir {REJECTION_INPUT_TOO_LARGE}: {verdict_pk}"
         );
+
+        // 4. --bundle <arquivo> acima de MAX_H5_BUNDLE_BYTES falha fechado e grava veredito INPUT_TOO_LARGE.
+        let oversized_bundle_path =
+            tmp_dir.join(format!("photonic-h5-oversized-bundle-{pid}.json"));
+        let verdict_file_path = tmp_dir.join(format!("photonic-h5-verdict-file-{pid}.json"));
+        let oversized_bundle = vec![b' '; (MAX_H5_BUNDLE_BYTES + 1) as usize];
+        fs::write(&oversized_bundle_path, &oversized_bundle)
+            .expect("gravar arquivo temporário de bundle");
+        let file_args: Vec<String> = vec![
+            "--bundle".into(),
+            oversized_bundle_path.to_string_lossy().into_owned(),
+            "--trusted-pubkey-hex".into(),
+            "a".repeat(64),
+            "--verdict-json".into(),
+            verdict_file_path.to_string_lossy().into_owned(),
+        ];
+        let (verdict_file, exit_file) = evaluate_cli(&file_args, io::empty());
+        assert_eq!(exit_file, ExitCode::from(1));
+        assert_eq!(verdict_file["status"], "FAIL_CLOSED", "{verdict_file}");
+        let file_verdict_raw =
+            fs::read_to_string(&verdict_file_path).expect("veredito JSON de arquivo gravado");
+        let file_verdict: Value =
+            serde_json::from_str(&file_verdict_raw).expect("veredito JSON válido");
+        assert_eq!(file_verdict["status"], "FAIL_CLOSED");
+        assert!(file_verdict["rejection_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == REJECTION_INPUT_TOO_LARGE));
+        let _ = fs::remove_file(&oversized_bundle_path);
+        let _ = fs::remove_file(&verdict_file_path);
     }
 
     #[test]
     fn fails_closed_when_verdict_json_path_is_unwritable() {
         let (bundle, pubkey) = build_valid_bundle("IETF-204", [42u8; 32]);
         let bundle_raw = bundle.to_string();
+        let verdict = verify_bundle_json_text(&bundle_raw, &pubkey);
+        assert_eq!(verdict["status"], "PASS");
 
-        // 1. Caminho inexistente em --verdict-json deve retornar ExitCode != 0 mesmo para bundle PASS
+        // 1. emit_verdict deve retornar Err com FAIL_CLOSED ao falhar na gravação de --verdict-json.
         let unwritable_path = env::temp_dir()
             .join(format!(
                 "photonic-h5-nonexistent-dir-{}",
                 std::process::id()
             ))
             .join("verdict.json");
+        let unwritable_str = unwritable_path.to_string_lossy().into_owned();
+        let emit_err = emit_verdict(&verdict, Some(&unwritable_str))
+            .expect_err("emit_verdict deve falhar fechado quando o caminho não é gravável");
+        assert!(
+            emit_err.contains("FAIL_CLOSED") && emit_err.contains("--verdict-json"),
+            "mensagem de erro inesperada: {emit_err}"
+        );
+
+        // 2. Caminho inexistente em --verdict-json deve retornar ExitCode != 0 mesmo para bundle PASS.
         let args_unwritable: Vec<String> = vec![
             "--bundle".into(),
             "-".into(),
             "--trusted-pubkey-hex".into(),
             pubkey.clone(),
             "--verdict-json".into(),
-            unwritable_path.to_string_lossy().into_owned(),
+            unwritable_str,
         ];
         let (verdict_unwritable, exit_unwritable) =
             evaluate_cli(&args_unwritable, bundle_raw.as_bytes());
@@ -3029,7 +3097,7 @@ mod tests {
         );
         assert!(!unwritable_path.exists());
 
-        // 2. Caminho gravável deve persistir atomicamente sem deixar arquivo .tmp.<pid> órfão
+        // 3. Caminho gravável deve persistir atomicamente sem deixar arquivo .tmp.<pid> órfão.
         let writable_path = env::temp_dir().join(format!(
             "photonic-h5-atomic-verdict-{}.json",
             std::process::id()
