@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from arkhe_rf import config as rf_config
 from arkhe_rf.doppler import (
     DopplerTracker,
     doppler_shift_iq,
@@ -19,8 +20,45 @@ def test_leo_orbital_physics():
     # Δf_max a ~1,99 GHz ≈ ±50,5 kHz (não 254 kHz!)
     assert 45e3 < est["delta_f_max_hz"] < 56e3
     assert est["delta_f_max_khz"] == pytest.approx(50.5, rel=0.15)
-    # taxa típica ~0,055 kHz/s (ordem da fórmula física, não kHz/s)
-    assert 0.02 < est["doppler_rate_khz_per_s"] < 0.1
+    # Taxa Doppler máxima no zênite em 1992,5 MHz / 550 km ≈ 0,641 kHz/s (640,6 Hz/s)
+    assert est["doppler_rate_khz_per_s"] == pytest.approx(0.641, rel=0.02)
+    # Coerência direta com a janela padrão de classificação do DopplerTracker
+    tracker = DopplerTracker()
+    assert tracker.slope_min <= est["doppler_rate_hz_per_s"] <= tracker.slope_max
+
+
+@pytest.mark.parametrize(
+    ("freq_hz", "altitude_km"),
+    [
+        (1.9e9, 550.0),
+        (1992.5e6, 550.0),
+        (10.0e9, 340.0),
+    ],
+)
+def test_leo_doppler_rate_matches_numerical_zenith_derivative(freq_hz: float, altitude_km: float):
+    """Confirma que estimate_leo_doppler_max concorda com d²s/dt² numérica de s(t) no zênite."""
+    R_earth = rf_config.EARTH_RADIUS_M
+    h = altitude_km * 1e3
+    r = R_earth + h
+    v_orbital = np.sqrt(rf_config.GRAVITATIONAL_CONSTANT * rf_config.EARTH_MASS_KG / r)
+    omega = v_orbital / r
+    c = rf_config.SPEED_OF_LIGHT_MS
+
+    def slant_range(t: float) -> float:
+        return float(np.sqrt(R_earth**2 + r**2 - 2.0 * R_earth * r * np.cos(omega * t)))
+
+    dt = 0.1  # s — passo equilibrado entre erro de truncamento e cancelamento float64
+    s_ddot_zenith = (slant_range(dt) - 2.0 * slant_range(0.0) + slant_range(-dt)) / (dt**2)
+    expected_rate_hz_per_s = (s_ddot_zenith / c) * freq_hz
+
+    est = estimate_leo_doppler_max(freq_hz, altitude_km=altitude_km)
+    assert est["doppler_rate_hz_per_s"] == pytest.approx(expected_rate_hz_per_s, rel=1e-3)
+
+
+@pytest.mark.parametrize("bad_altitude_km", [0.0, -1.0, -550.0])
+def test_estimate_leo_doppler_max_rejects_non_positive_altitude(bad_altitude_km: float):
+    with pytest.raises(ValueError, match="altitude_km deve ser positivo"):
+        estimate_leo_doppler_max(1992.5e6, altitude_km=bad_altitude_km)
 
 
 def test_validate_claim_pcs_is_discrepant():

@@ -53,5 +53,20 @@ por preencher estes arquivos.
 
 Antes de avançar o backlog, conferir completude, referências, correspondência
 com o kit fixado e ausência de contradições. JSON sintaticamente válido não prova
-veracidade nem satisfaz sozinho os critérios de aceite. Estes modelos não
-incluem validador automático de transição de estado.
+veracidade nem satisfaz sozinho os critérios de aceite.
+
+Para validar o registro preenchido em modo *fail-closed* (bloqueando aprovação
+implícita por subtexto, conflito de papéis em `independent_review`, timestamps
+sem fuso ISO-8601, observações insuficientes e promoção indevida de revisão
+documental para certificação técnica/segurança), execute:
+
+```bash
+python3 scripts/validate_e01_operator_review.py <caminho/para/operator-review.json>
+```
+
+Para conferir a integridade estrutural do modelo ainda em `PENDING_HUMAN_REVIEW`
+sem promover aprovação, utilize a flag explícita `--allow-pending`:
+
+```bash
+python3 scripts/validate_e01_operator_review.py config/e01-operator-review-template.json --allow-pending
+```

@@ -14,11 +14,22 @@ import argparse
 import json
 import re
 import sys
-import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import (  # noqa: E402
+    STRICT_JSON_REASON_DUPLICATE_KEY,
+    STRICT_JSON_REASON_NFC_KEY_COLLISION,
+    STRICT_JSON_REASON_NON_FINITE,
+    StrictJsonF01Error,
+    loads_strict_json,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PACKAGE_REL = "docs/compliance/eu-ai-act-gpai-package.json"
@@ -1566,63 +1577,25 @@ class _StrictJsonGpaiError(ValueError):
         self.code = code
 
 
+_GPAI_STRICT_JSON_ERROR_CODES: dict[str, str] = {
+    STRICT_JSON_REASON_DUPLICATE_KEY: ERR_JSON_DUPLICATE_KEY,
+    STRICT_JSON_REASON_NFC_KEY_COLLISION: ERR_JSON_NFC_KEY_COLLISION,
+    STRICT_JSON_REASON_NON_FINITE: ERR_JSON_NON_FINITE_CONSTANT,
+}
+
+
 def _strict_json_loads_gpai(raw: str) -> Any:
-    """Desserializa JSON estritamente (stdlib pura) sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`).
+    """Desserializa JSON estritamente via helper compartilhado F0.1 de `verify_federation_contract`.
 
-    Rejeita fail-closed chaves duplicadas, colisões Unicode NFC vs NFD e constantes
-    numéricas não finitas (`NaN`, `Infinity`, `-Infinity`).
+    Delega rejeição fail-closed de chaves duplicadas, colisões Unicode NFC vs NFD,
+    constantes/literais numéricos não finitos (`NaN`, `Infinity`, `1e309`) e surrogates
+    decodificados ao helper canônico, mapeando `StrictJsonF01Error` para `_StrictJsonGpaiError`.
     """
-    if not isinstance(raw, str):
-        raise _StrictJsonGpaiError(
-            f"Entrada JSON do pacote EU AI Act GPAI deve ser str, obtido {type(raw).__name__}.",
-            code=ERR_INVALID_JSON,
-        )
     try:
-        raw.encode("utf-8", errors="strict")
-    except UnicodeEncodeError as exc:
-        raise _StrictJsonGpaiError(
-            "Entrada JSON do pacote EU AI Act GPAI contém sequência UTF-8 inválida.",
-            code=ERR_INVALID_JSON,
-        ) from exc
-
-    def _reject_non_finite_constant(token: str) -> Any:
-        raise _StrictJsonGpaiError(
-            f"Constante JSON não finita proibida sob disciplina F0.1: {token!r}.",
-            code=ERR_JSON_NON_FINITE_CONSTANT,
-        )
-
-    def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        seen_raw_keys: set[str] = set()
-        for key, value in pairs:
-            try:
-                key.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as exc:
-                raise _StrictJsonGpaiError(
-                    f"Chave JSON inválida em UTF-8 sob disciplina F0.1: {key!r}.",
-                    code=ERR_INVALID_JSON,
-                ) from exc
-            normalized_key = unicodedata.normalize("NFC", key)
-            if key in seen_raw_keys:
-                raise _StrictJsonGpaiError(
-                    f"Chave JSON duplicada proibida sob disciplina F0.1: {key!r}.",
-                    code=ERR_JSON_DUPLICATE_KEY,
-                )
-            if normalized_key in result:
-                raise _StrictJsonGpaiError(
-                    "Colisão de chaves JSON após normalização NFC proibida sob disciplina F0.1: "
-                    f"{normalized_key!r}.",
-                    code=ERR_JSON_NFC_KEY_COLLISION,
-                )
-            seen_raw_keys.add(key)
-            result[normalized_key] = value
-        return result
-
-    return json.loads(
-        raw,
-        parse_constant=_reject_non_finite_constant,
-        object_pairs_hook=_strict_object_pairs_hook,
-    )
+        return loads_strict_json(raw)
+    except StrictJsonF01Error as exc:
+        code = _GPAI_STRICT_JSON_ERROR_CODES.get(exc.reason, ERR_INVALID_JSON)
+        raise _StrictJsonGpaiError(str(exc), code=code) from exc
 
 
 def validate_package_file(
