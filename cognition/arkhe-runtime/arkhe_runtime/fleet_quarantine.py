@@ -98,6 +98,8 @@ HUMAN_ESCALATION_CLOCK_REGRESSION_CODE: str = "HUMAN_ESCALATION_CLOCK_REGRESSION
 HUMAN_ESCALATION_INVALID_BUDGET_CODE: str = "HUMAN_ESCALATION_INVALID_BUDGET"
 HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE: str = "HUMAN_ESCALATION_RUBBER_STAMP_DETECTED"
 HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE: str = "HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT"
+HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE: str = "HUMAN_ESCALATION_COOLDOWN_ACTIVE"
+HUMAN_ESCALATION_ATTENTION_FRAGMENTATION_CODE: str = "HUMAN_ESCALATION_ATTENTION_FRAGMENTATION"
 
 #: Fontes epistêmicas admitidas para telemetria white-box (`τ` ACAL — auto-relato proibido).
 INNER_PROBE_ALLOWED_EPISTEMIC_SOURCES: tuple[str, ...] = ("DERIVADO", "HIPOTESE")
@@ -945,6 +947,9 @@ class HumanEscalationBudget:
         DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW
     )
     enforcement_mode: HumanEscalationEnforcementMode = "ENFORCE"
+    post_rejection_cooldown_ms: int = 0
+    max_distinct_scopes_per_reviewer_per_window: int | None = None
+    rumination_warning_ratio_bps: int | None = None
 
     def __post_init__(self) -> None:
         if not _is_strict_int(self.window_duration_ms) or self.window_duration_ms <= 0:
@@ -997,6 +1002,30 @@ class HumanEscalationBudget:
                 "FAIL_CLOSED: enforcement_mode deve ser 'OBSERVE' ou 'ENFORCE'.",
                 reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             )
+        if (
+            not _is_strict_int(self.post_rejection_cooldown_ms)
+            or self.post_rejection_cooldown_ms < 0
+        ):
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: post_rejection_cooldown_ms deve ser inteiro estrito >= 0.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if self.max_distinct_scopes_per_reviewer_per_window is not None and (
+            not _is_strict_int(self.max_distinct_scopes_per_reviewer_per_window)
+            or self.max_distinct_scopes_per_reviewer_per_window <= 0
+        ):
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: max_distinct_scopes_per_reviewer_per_window deve ser inteiro estrito > 0 quando configurado.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if self.rumination_warning_ratio_bps is not None and (
+            not _is_strict_int(self.rumination_warning_ratio_bps)
+            or not (1 <= self.rumination_warning_ratio_bps < MAX_BPS_SCALE)
+        ):
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: rumination_warning_ratio_bps deve ser inteiro estrito em 1..9999 quando configurado.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
 
     @property
     def effective_max_pending_reviews(self) -> int:
@@ -1040,7 +1069,7 @@ class HumanEscalationBudget:
         return now_unix_ms // self.window_duration_ms
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "enforcement_mode": str(self.enforcement_mode),
             "max_escalations_per_window": int(self.max_escalations_per_window),
             "max_pending_reviews": int(self.effective_max_pending_reviews),
@@ -1053,6 +1082,15 @@ class HumanEscalationBudget:
             "review_sla_ms": int(self.review_sla_ms),
             "window_duration_ms": int(self.window_duration_ms),
         }
+        if self.post_rejection_cooldown_ms > 0:
+            payload["post_rejection_cooldown_ms"] = int(self.post_rejection_cooldown_ms)
+        if self.max_distinct_scopes_per_reviewer_per_window is not None:
+            payload["max_distinct_scopes_per_reviewer_per_window"] = int(
+                self.max_distinct_scopes_per_reviewer_per_window
+            )
+        if self.rumination_warning_ratio_bps is not None:
+            payload["rumination_warning_ratio_bps"] = int(self.rumination_warning_ratio_bps)
+        return payload
 
     def canonical_digest(self) -> str:
         return hashlib.sha256(
@@ -1099,6 +1137,7 @@ class HumanEscalationDecision:
     decision_digest_sha256: str
     suspected_rubber_stamp_count: int = 0
     reviewer_high_load_count: int = 0
+    rumination_warning_count: int = 0
 
     @property
     def hold_active(self) -> bool:
@@ -2840,9 +2879,11 @@ __all__ = [
     "EVAL_DEPLOYMENT_DIVERGENCE_DOMAIN",
     "HUMAN_ESCALATION_ALREADY_RESOLVED_CODE",
     "HUMAN_ESCALATION_APPROVED_CODE",
+    "HUMAN_ESCALATION_ATTENTION_FRAGMENTATION_CODE",
     "HUMAN_ESCALATION_BUDGET_DOMAIN",
     "HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE",
     "HUMAN_ESCALATION_CLOCK_REGRESSION_CODE",
+    "HUMAN_ESCALATION_COOLDOWN_ACTIVE_CODE",
     "HUMAN_ESCALATION_DECISION_DOMAIN",
     "HUMAN_ESCALATION_ENFORCEMENT_MODES",
     "HUMAN_ESCALATION_INVALID_BUDGET_CODE",
