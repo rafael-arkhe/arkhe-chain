@@ -311,7 +311,7 @@ def verify_attestation_bundle_detailed(
     errors: list[str] = []
     details: list[dict[str, Any]] = []
     try:
-        bundle = json.loads(attestation_path.read_text(encoding="utf-8"))
+        bundle = strict_json_loads(attestation_path.read_text(encoding="utf-8"))
     except Exception as exc:
         _record_error(
             errors,
@@ -357,7 +357,7 @@ def verify_attestation_bundle_detailed(
     if isinstance(envelope, dict) and isinstance(envelope.get("payload"), str):
         try:
             payload_bytes = base64.b64decode(envelope["payload"])
-            statement = json.loads(payload_bytes.decode("utf-8"))
+            statement = strict_json_loads(payload_bytes.decode("utf-8"))
         except Exception as exc:
             _record_error(
                 errors,

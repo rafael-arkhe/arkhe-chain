@@ -99,7 +99,7 @@ def verify_no_secrets(kit: Path) -> None:
         if path.name.endswith(".secret") or ".secret." in path.name:
             raise RuntimeError(f"Nome de arquivo com segredo privado encontrado no kit: {path}")
         if path.suffix.lower() == ".json":
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = strict_json_loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and (
                 data.get("schema") == "arkhe-secret/v1" or "seed_hex" in data
             ):
@@ -461,7 +461,7 @@ def run_gate0_checks(kit: Path) -> list[dict[str, Any]]:
             raise RuntimeError(
                 f"Caso {name}: código de saída esperado {expected_exit}, obtido {proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
             )
-        verdict = json.loads(proc.stdout)
+        verdict = strict_json_loads(proc.stdout)
         if verdict.get("overall") != expected_overall:
             raise RuntimeError(
                 f"Caso {name}: esperado overall={expected_overall}, obtido {verdict.get('overall')}"
