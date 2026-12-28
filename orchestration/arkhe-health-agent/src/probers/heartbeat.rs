@@ -1,10 +1,11 @@
 use crate::{
     config::ProbeScope,
-    probers::{ProbeOutcome, Prober},
+    probers::{ProbeOutcome, Prober, MAX_HEARTBEAT_FILE_BYTES, MAX_HEARTBEAT_FUTURE_SKEW_SECS},
 };
 use async_trait::async_trait;
 use chrono::DateTime;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncReadExt;
 
 pub struct HeartbeatProber {
     name: String,
@@ -77,8 +78,8 @@ impl Prober for HeartbeatProber {
     }
 
     async fn check(&self) -> ProbeOutcome {
-        let content = match tokio::fs::read_to_string(&self.path).await {
-            Ok(c) => c,
+        let file = match tokio::fs::File::open(&self.path).await {
+            Ok(f) => f,
             Err(err) => {
                 return ProbeOutcome::fail(format!(
                     "arquivo de heartbeat {} indisponivel: {err}",
@@ -87,31 +88,88 @@ impl Prober for HeartbeatProber {
             }
         };
 
-        let ts = match parse_heartbeat_timestamp(&content) {
-            Some(t) => t,
-            None => match tokio::fs::metadata(&self.path).await {
-                Ok(meta) => match meta.modified() {
-                    Ok(mtime) => mtime
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0),
-                    Err(err) => {
-                        return ProbeOutcome::fail(format!(
-                            "falha ao ler mtime do heartbeat {}: {err}",
-                            self.path
-                        ));
-                    }
-                },
+        let meta = match file.metadata().await {
+            Ok(m) => m,
+            Err(err) => {
+                return ProbeOutcome::fail(format!(
+                    "falha ao ler metadados do heartbeat {}: {err}",
+                    self.path
+                ));
+            }
+        };
+
+        if !meta.is_file() {
+            return ProbeOutcome::fail(format!(
+                "caminho de heartbeat {} nao e arquivo regular",
+                self.path
+            ));
+        }
+
+        if meta.len() > MAX_HEARTBEAT_FILE_BYTES as u64 {
+            return ProbeOutcome::fail(format!(
+                "arquivo de heartbeat {} excedeu limite de {MAX_HEARTBEAT_FILE_BYTES} bytes",
+                self.path
+            ));
+        }
+
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_HEARTBEAT_FILE_BYTES));
+        if let Err(err) = file
+            .take((MAX_HEARTBEAT_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .await
+        {
+            return ProbeOutcome::fail(format!(
+                "falha ao ler arquivo de heartbeat {}: {err}",
+                self.path
+            ));
+        }
+
+        if buf.len() > MAX_HEARTBEAT_FILE_BYTES {
+            return ProbeOutcome::fail(format!(
+                "arquivo de heartbeat {} excedeu limite de {MAX_HEARTBEAT_FILE_BYTES} bytes",
+                self.path
+            ));
+        }
+
+        let content = match String::from_utf8(buf) {
+            Ok(text) => text,
+            Err(err) => {
+                return ProbeOutcome::fail(format!(
+                    "arquivo de heartbeat {} contem UTF-8 invalido: {err}",
+                    self.path
+                ));
+            }
+        };
+
+        let ts = if content.trim().is_empty() {
+            match meta.modified() {
+                Ok(mtime) => mtime
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
                 Err(err) => {
                     return ProbeOutcome::fail(format!(
-                        "falha ao ler metadados do heartbeat {}: {err}",
+                        "falha ao ler mtime do heartbeat {}: {err}",
                         self.path
                     ));
                 }
-            },
+            }
+        } else {
+            match parse_heartbeat_timestamp(&content) {
+                Some(t) => t,
+                None => return ProbeOutcome::fail("timestamp de heartbeat invalido"),
+            }
         };
 
         let now = unix_now_secs();
+        if ts > now.saturating_add(MAX_HEARTBEAT_FUTURE_SKEW_SECS) {
+            return ProbeOutcome::fail(format!(
+                "timestamp de heartbeat no futuro alem da tolerancia ({}s > {}s)",
+                ts.saturating_sub(now),
+                MAX_HEARTBEAT_FUTURE_SKEW_SECS
+            ));
+        }
+
         let age = now.saturating_sub(ts);
         if age > self.max_age_secs as i64 {
             return ProbeOutcome::fail(format!(
@@ -140,5 +198,31 @@ mod tests {
             Some(1797033600)
         );
         assert_eq!(parse_heartbeat_timestamp("   "), None);
+    }
+
+    #[tokio::test]
+    async fn rejects_directory_and_invalid_utf8_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_prober = HeartbeatProber::new(
+            "hb-dir".into(),
+            ProbeScope::Readiness,
+            Duration::from_secs(1),
+            dir.path().display().to_string(),
+            5,
+        );
+        let dir_outcome = dir_prober.check().await;
+        assert!(!dir_outcome.ok);
+
+        let invalid_utf8_path = dir.path().join("invalid-utf8.heartbeat");
+        std::fs::write(&invalid_utf8_path, [0xff, 0xfe, 0xfd]).unwrap();
+        let utf8_prober = HeartbeatProber::new(
+            "hb-utf8".into(),
+            ProbeScope::Readiness,
+            Duration::from_secs(1),
+            invalid_utf8_path.display().to_string(),
+            5,
+        );
+        let utf8_outcome = utf8_prober.check().await;
+        assert!(!utf8_outcome.ok);
     }
 }
