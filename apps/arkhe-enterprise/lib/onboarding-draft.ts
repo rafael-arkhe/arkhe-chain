@@ -1322,7 +1322,7 @@ export function buildEnterpriseMetricCards(
       typeof rawValue === 'number' && Number.isFinite(rawValue) && rawValue >= 0
         ? rawValue
         : null;
-    const displayValue = value !== null ? String(value) : '—';
+    const displayValue = value !== null ? String(value) : '-';
     const href = buildDocumentsDeepLink(safeCoreUrl, slot.filter);
     const ariaLabel =
       value !== null
