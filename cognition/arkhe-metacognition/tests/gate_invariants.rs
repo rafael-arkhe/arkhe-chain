@@ -853,13 +853,15 @@ fn metacognitive_gate_enforces_camada0_jurisdictions_fail_closed() {
     // 1. Contrato direto em Camada0ConstitutionAnchor::check_jurisdiction.
     let anchor = Camada0ConstitutionAnchor::embedded()
         .expect("CONSTITUTION-v1.json canônica deve validar com jurisdictions=[\"BR\"]");
-    assert!(
-        anchor.check_jurisdiction("BR").is_ok(),
+    assert_eq!(
+        anchor.check_jurisdiction("BR").verdict,
+        PhiCBoundaryVerdict::Pass,
         "jurisdição autorizada 'BR' deve ser aceita pela âncora Camada 0"
     );
     for invalid in ["US", "", "br"] {
-        assert!(
-            anchor.check_jurisdiction(invalid).is_err(),
+        assert_eq!(
+            anchor.check_jurisdiction(invalid).verdict,
+            PhiCBoundaryVerdict::Fail,
             "jurisdição inválida ou não autorizada '{invalid}' deve falhar fechado em check_jurisdiction"
         );
     }
@@ -919,5 +921,108 @@ fn metacognitive_gate_enforces_camada0_jurisdictions_fail_closed() {
         gate.evaluate_transition(&allowed_transition),
         PhiCBoundaryVerdict::Pass,
         "transição com target_jurisdiction='BR' deve retornar Pass"
+    );
+}
+
+#[test]
+fn camada0_constitution_anchor_check_jurisdiction_enforces_iso3166_fail_closed() {
+    use arkhe_metacognition::{
+        Camada0ConstitutionAnchor, JurisdictionEvaluator, JurisdictionViolation,
+        PhiCBoundaryVerdict,
+    };
+
+    // 1. Âncora canônica embutida (jurisdictions=["BR"]) aceita "BR" e rejeita demais códigos.
+    let embedded = Camada0ConstitutionAnchor::embedded()
+        .expect("CONSTITUTION-v1.json canônica deve carregar com sucesso");
+    assert!(embedded.allows_jurisdiction("BR"));
+    let br_check = embedded.check_jurisdiction("BR");
+    assert_eq!(br_check.verdict, PhiCBoundaryVerdict::Pass);
+    assert_eq!(br_check.constitution_policy_id, embedded.policy_id);
+    assert_eq!(br_check.constitution_sha256, embedded.sha256);
+    assert!(br_check.violation.is_none());
+
+    // 2. Jurisdições válidas no formato ISO-3166-1 alpha-2 fora da constituição falham fechado.
+    for outside in ["US", "EU", "DE"] {
+        assert!(!embedded.allows_jurisdiction(outside));
+        let res = embedded.check_jurisdiction(outside);
+        assert_eq!(res.verdict, PhiCBoundaryVerdict::Fail);
+        assert_eq!(res.constitution_policy_id, embedded.policy_id);
+        assert_eq!(res.constitution_sha256, embedded.sha256);
+        assert_eq!(
+            res.violation,
+            Some(
+                JurisdictionViolation::JurisdictionNotPermittedByConstitution(outside.to_string())
+            )
+        );
+    }
+
+    // 3. Entradas vazias ou só espaços falham fechado com EmptyJurisdiction.
+    for empty in ["", " ", "\t\n"] {
+        assert!(!embedded.allows_jurisdiction(empty));
+        let res = embedded.check_jurisdiction(empty);
+        assert_eq!(res.verdict, PhiCBoundaryVerdict::Fail);
+        assert_eq!(
+            res.violation,
+            Some(JurisdictionViolation::EmptyJurisdiction)
+        );
+    }
+
+    // 4. Entradas fora do formato ISO-3166-1 alpha-2 em caixa alta falham fechado com InvalidJurisdictionFormat.
+    for malformed in ["br", " BR ", "BRA", "B1", "B"] {
+        assert!(!embedded.allows_jurisdiction(malformed));
+        let res = embedded.check_jurisdiction(malformed);
+        assert_eq!(res.verdict, PhiCBoundaryVerdict::Fail);
+        assert_eq!(
+            res.violation,
+            Some(JurisdictionViolation::InvalidJurisdictionFormat(
+                malformed.to_string()
+            ))
+        );
+    }
+
+    // 5. Constituição com múltiplas jurisdições e despacho via contrato público JurisdictionEvaluator.
+    let multi_json = r#"{
+        "payload": {
+            "policy_id": "arkhe-constitution",
+            "statements": {
+                "schema": "arkhe.governance.constitution/1",
+                "effects": ["run_tests"],
+                "reserved": ["sign_constitution"],
+                "jurisdictions": ["US", "BR"]
+            }
+        },
+        "version": 1
+    }"#;
+    let multi = Camada0ConstitutionAnchor::from_json(multi_json)
+        .expect("constituição multi-jurisdição deve validar");
+    let evaluator: &dyn JurisdictionEvaluator = &multi;
+    assert!(evaluator.allows_jurisdiction("BR"));
+    assert!(evaluator.allows_jurisdiction("US"));
+    assert!(!evaluator.allows_jurisdiction("DE"));
+    assert_eq!(
+        evaluator.check_jurisdiction("US").verdict,
+        PhiCBoundaryVerdict::Pass
+    );
+    assert_eq!(
+        evaluator.check_jurisdiction("DE").violation,
+        Some(JurisdictionViolation::JurisdictionNotPermittedByConstitution("DE".to_string()))
+    );
+
+    // 6. Mesmo se uma âncora for construída manualmente com lista vazia ou entrada não canônica,
+    //    allows_jurisdiction e check_jurisdiction continuam fail-closed.
+    let mut degraded = embedded.clone();
+    degraded.jurisdictions = vec!["br".to_string()];
+    assert!(!degraded.allows_jurisdiction("br"));
+    assert_eq!(
+        degraded.check_jurisdiction("br").violation,
+        Some(JurisdictionViolation::InvalidJurisdictionFormat(
+            "br".to_string()
+        ))
+    );
+    degraded.jurisdictions.clear();
+    assert!(!degraded.allows_jurisdiction("BR"));
+    assert_eq!(
+        degraded.check_jurisdiction("BR").violation,
+        Some(JurisdictionViolation::JurisdictionNotPermittedByConstitution("BR".to_string()))
     );
 }

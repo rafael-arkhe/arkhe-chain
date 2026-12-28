@@ -561,10 +561,7 @@ impl PhiCBoundaryEvaluator for GovernanceGateVerifier {
         let jurisdiction_verdict = match check.target_jurisdiction.as_deref() {
             None => PhiCBoundaryVerdict::Pass,
             Some(jurisdiction) => match load_validated_camada0_anchor() {
-                Ok(anchor) => match anchor.check_jurisdiction(jurisdiction) {
-                    Ok(()) => PhiCBoundaryVerdict::Pass,
-                    Err(_) => PhiCBoundaryVerdict::Fail,
-                },
+                Ok(anchor) => anchor.check_jurisdiction(jurisdiction).verdict,
                 Err(_) => PhiCBoundaryVerdict::Inconclusive,
             },
         };

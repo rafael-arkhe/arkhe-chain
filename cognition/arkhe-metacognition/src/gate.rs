@@ -144,6 +144,31 @@ pub struct NonPredatoryCheckResult {
     pub violation: Option<NonPredatoryViolation>,
 }
 
+/// Motivo discreto de bloqueio na checagem de jurisdição constitucional ancorada na Camada 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JurisdictionViolation {
+    /// Código de jurisdição vazio ou composto apenas por espaços em branco.
+    EmptyJurisdiction,
+    /// Código fora do formato ISO-3166-1 alpha-2 em caixa alta (`[A-Z]{2}`).
+    InvalidJurisdictionFormat(String),
+    /// Código ISO-3166-1 alpha-2 válido, mas não autorizado em `statements.jurisdictions`.
+    JurisdictionNotPermittedByConstitution(String),
+}
+
+/// Resultado discreto da verificação de jurisdição constitucional ancorada em
+/// `governance/camada0/CONSTITUTION-v1.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JurisdictionCheckResult {
+    /// Veredito discreto (`Pass`, `Fail` ou `Inconclusive`).
+    pub verdict: PhiCBoundaryVerdict,
+    /// Identificador da política constitucional consultada (`arkhe-constitution`).
+    pub constitution_policy_id: String,
+    /// Digest SHA-256 em hexadecimal do documento `governance/camada0/CONSTITUTION-v1.json`.
+    pub constitution_sha256: String,
+    /// Motivo detalhado quando `verdict` é bloqueante.
+    pub violation: Option<JurisdictionViolation>,
+}
+
 /// Âncora tipada carregada de `governance/camada0/CONSTITUTION-v1.json` para validação
 /// de restrições éticas não-predatórias durante transições de estado.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +211,18 @@ pub trait PhiCBoundaryEvaluator {
 
     /// Combina em modo *fail-closed* a avaliação de `Φ_C` e a checagem não-predatória.
     fn evaluate_transition(&self, check: &ConstitutionalTransitionCheck) -> PhiCBoundaryVerdict;
+}
+
+/// Contrato discreto de verificação de jurisdição constitucional ISO-3166-1 alpha-2
+/// ancorada em `governance/camada0/CONSTITUTION-v1.json`.
+pub trait JurisdictionEvaluator {
+    /// Retorna `true` somente quando `code` é um código ISO-3166-1 alpha-2 em caixa alta
+    /// explicitamente autorizado pela lista constitucional `statements.jurisdictions`.
+    fn allows_jurisdiction(&self, code: &str) -> bool;
+
+    /// Avalia `code` em modo *fail-closed* contra a lista constitucional `statements.jurisdictions`,
+    /// retornando veredito discreto (`Pass` / `Fail`) e o motivo estruturado da violação.
+    fn check_jurisdiction(&self, code: &str) -> JurisdictionCheckResult;
 }
 
 /// Padrões predatórios, coercitivos ou de captura de autoridade bloqueados em modo *fail-closed*.
@@ -418,6 +455,10 @@ struct RawCamada0ConstitutionStatements {
     max_mandate_seconds: Option<u64>,
 }
 
+fn is_valid_iso3166_alpha2(code: &str) -> bool {
+    code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase())
+}
+
 fn validate_camada0_jurisdictions(raw: Option<Vec<String>>) -> Result<Vec<String>, String> {
     let Some(mut jurisdictions) = raw else {
         return Err(
@@ -432,7 +473,7 @@ fn validate_camada0_jurisdictions(raw: Option<Vec<String>>) -> Result<Vec<String
     }
     let mut seen = HashSet::with_capacity(jurisdictions.len());
     for code in &jurisdictions {
-        if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
+        if !is_valid_iso3166_alpha2(code) {
             return Err(format!(
                 "CONSTITUTION-v1.json declara statements.jurisdictions inválido: esperado código ISO-3166-1 alpha-2 em caixa alta, obtido '{code}'"
             ));
@@ -559,27 +600,6 @@ impl Camada0ConstitutionAnchor {
         })
     }
 
-    /// Valida em modo *fail-closed* se a jurisdição alvo está em formato ISO-3166-1 alpha-2
-    /// em caixa alta (`[A-Z]{2}`) e pertence estritamente a `self.jurisdictions`.
-    pub fn check_jurisdiction(&self, jurisdiction: &str) -> Result<(), String> {
-        if jurisdiction.len() != 2 || !jurisdiction.bytes().all(|b| b.is_ascii_uppercase()) {
-            return Err(format!(
-                "jurisdição alvo inválida: esperado código ISO-3166-1 alpha-2 em caixa alta, obtido '{jurisdiction}'"
-            ));
-        }
-        if !self
-            .jurisdictions
-            .iter()
-            .any(|allowed| allowed == jurisdiction)
-        {
-            return Err(format!(
-                "jurisdição alvo '{jurisdiction}' não autorizada pela Constituição Camada 0 (permitidas: {:?})",
-                self.jurisdictions
-            ));
-        }
-        Ok(())
-    }
-
     /// Verifica se o texto fornecido contém alguma decisão reservada ao fundador ou padrão predatório.
     #[must_use]
     pub fn find_reserved_or_predatory_violation(
@@ -666,6 +686,66 @@ impl Camada0ConstitutionAnchor {
             constitution_sha256: self.sha256.clone(),
             violation: None,
         }
+    }
+
+    /// Retorna `true` somente se `code` for um código ISO-3166-1 alpha-2 em caixa alta (`[A-Z]{2}`)
+    /// explicitamente presente em `self.jurisdictions` (modo *fail-closed*).
+    #[must_use]
+    pub fn allows_jurisdiction(&self, code: &str) -> bool {
+        is_valid_iso3166_alpha2(code) && self.jurisdictions.iter().any(|allowed| allowed == code)
+    }
+
+    /// Executa a verificação de jurisdição constitucional em modo *fail-closed* ancorada
+    /// em `governance/camada0/CONSTITUTION-v1.json`.
+    #[must_use]
+    pub fn check_jurisdiction(&self, code: &str) -> JurisdictionCheckResult {
+        if code.trim().is_empty() {
+            return JurisdictionCheckResult {
+                verdict: PhiCBoundaryVerdict::Fail,
+                constitution_policy_id: self.policy_id.clone(),
+                constitution_sha256: self.sha256.clone(),
+                violation: Some(JurisdictionViolation::EmptyJurisdiction),
+            };
+        }
+
+        if !is_valid_iso3166_alpha2(code) {
+            return JurisdictionCheckResult {
+                verdict: PhiCBoundaryVerdict::Fail,
+                constitution_policy_id: self.policy_id.clone(),
+                constitution_sha256: self.sha256.clone(),
+                violation: Some(JurisdictionViolation::InvalidJurisdictionFormat(
+                    code.to_string(),
+                )),
+            };
+        }
+
+        if !self.jurisdictions.iter().any(|allowed| allowed == code) {
+            return JurisdictionCheckResult {
+                verdict: PhiCBoundaryVerdict::Fail,
+                constitution_policy_id: self.policy_id.clone(),
+                constitution_sha256: self.sha256.clone(),
+                violation: Some(
+                    JurisdictionViolation::JurisdictionNotPermittedByConstitution(code.to_string()),
+                ),
+            };
+        }
+
+        JurisdictionCheckResult {
+            verdict: PhiCBoundaryVerdict::Pass,
+            constitution_policy_id: self.policy_id.clone(),
+            constitution_sha256: self.sha256.clone(),
+            violation: None,
+        }
+    }
+}
+
+impl JurisdictionEvaluator for Camada0ConstitutionAnchor {
+    fn allows_jurisdiction(&self, code: &str) -> bool {
+        Camada0ConstitutionAnchor::allows_jurisdiction(self, code)
+    }
+
+    fn check_jurisdiction(&self, code: &str) -> JurisdictionCheckResult {
+        Camada0ConstitutionAnchor::check_jurisdiction(self, code)
     }
 }
 
@@ -1699,7 +1779,8 @@ impl MetacognitiveGate {
                     );
                 }
                 if let Some(jurisdiction) = proposal.target_jurisdiction.as_deref() {
-                    if anchor.check_jurisdiction(jurisdiction).is_err() {
+                    if anchor.check_jurisdiction(jurisdiction).verdict != PhiCBoundaryVerdict::Pass
+                    {
                         return self.finalize(
                             proposal,
                             false,
@@ -2392,10 +2473,7 @@ impl PhiCBoundaryEvaluator for MetacognitiveGate {
         let jurisdiction_verdict = match check.target_jurisdiction.as_deref() {
             None => PhiCBoundaryVerdict::Pass,
             Some(jurisdiction) => match &self.constitutional_boundary.anchor {
-                Ok(anchor) => match anchor.check_jurisdiction(jurisdiction) {
-                    Ok(()) => PhiCBoundaryVerdict::Pass,
-                    Err(_) => PhiCBoundaryVerdict::Fail,
-                },
+                Ok(anchor) => anchor.check_jurisdiction(jurisdiction).verdict,
                 Err(_) => PhiCBoundaryVerdict::Inconclusive,
             },
         };
