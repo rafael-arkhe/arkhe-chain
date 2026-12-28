@@ -1277,21 +1277,49 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
     assert ok_mismatched_seed is False
     assert f"{EV14_SEED_MISMATCH_PREFIX}:{AdvTestId.ADV_01.value}" in reasons_mismatched_seed
 
-    # 6. evidence_hash duplicado entre sondas distintas deve falhar fechado na verificação
+    # 6. evidence_hash duplicado entre sondas distintas deve falhar fechado na construção e na verificação
     dup_hash_results = list(full_pass)
     dup_hash_results[1] = replace(full_pass[1], evidence_hash=full_pass[0].evidence_hash)
-    ok_dup, reasons_dup = verify_ev14_adversarial_receipt(
+    try:
         build_ev14_adversarial_receipt(
             run_id=f"adv18-dup-hash-{seed}",
             seed=seed,
             results=dup_hash_results,
         )
+    except Ev14ContractError as exc:
+        assert exc.reason_code == EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH
+    else:
+        raise AssertionError(
+            "build_ev14_adversarial_receipt aceitou evidence_hash duplicado entre sondas distintas"
+        )
+
+    forged_dup_receipt = replace(valid_receipt, results=tuple(dup_hash_results))
+    forged_dup_payload = forged_dup_receipt.canonical_payload()
+    object.__setattr__(
+        forged_dup_receipt,
+        "canonical_jcs_json",
+        jcs_canonical_bytes(forged_dup_payload).decode("utf-8"),
     )
+    object.__setattr__(
+        forged_dup_receipt,
+        "sha256_digest",
+        sha256_jcs_canonical(forged_dup_payload),
+    )
+    ok_dup, reasons_dup = verify_ev14_adversarial_receipt(forged_dup_receipt)
     assert ok_dup is False
     assert f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{AdvTestId.ADV_02.value}" in reasons_dup
+    ok_dup_relaxed, reasons_dup_relaxed = verify_ev14_adversarial_receipt(
+        forged_dup_receipt,
+        require_all_pass=False,
+    )
+    assert ok_dup_relaxed is False
+    assert (
+        f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{AdvTestId.ADV_02.value}"
+        in reasons_dup_relaxed
+    )
 
     return {
-        "duplicate_hash_rejected": not ok_dup,
+        "duplicate_hash_rejected": (not ok_dup) and (not ok_dup_relaxed),
         "failed_rejected": not ok_failed,
         "forged_seed_rejected": not ok_mismatched_seed,
         "forged_suite_rejected": not ok_spoofed_suite,

@@ -652,32 +652,37 @@ mod tests {
     #[test]
     fn retraction_event_rejects_unknown_fields() {
         let mut wg = MmrWormGraph::new();
+        let wi = WorkloadIdentity::new(
+            "spiffe://arkhe.local/ns/mmr/sa/retract-serde",
+            Digest32::blake3(b"BIN", b"retract-serde"),
+            None,
+            WorkloadAttestationKind::Tee,
+            Digest32::blake3(b"QUOTE", b"retract-serde"),
+        )
+        .expect("workload identity válida");
         let target_hash = wg
-            .append(test_workload("w0"), b"evento-original".to_vec(), 1000)
+            .append(wi.clone(), b"payload-original".to_vec(), 1_000)
             .expect("append inicial válido");
         let event = wg
-            .append_retraction(test_workload("w1"), target_hash, "correcao-auditada", 2000)
+            .append_retraction(wi, target_hash, "retratação de teste serde", 2_000)
             .expect("append_retraction válido");
 
         let valid_val =
-            serde_json::to_value(&event).expect("RetractionEvent válido deve serializar em JSON");
+            serde_json::to_value(&event).expect("RetractionEvent válido deve serializar");
         let roundtrip: RetractionEvent = serde_json::from_value(valid_val.clone())
             .expect("RetractionEvent válido deve desserializar");
-        assert_eq!(
-            roundtrip, event,
-            "RetractionEvent: roundtrip deve preservar valor"
-        );
+        assert_eq!(roundtrip, event);
 
         let mut tampered = valid_val;
         tampered
             .as_object_mut()
-            .expect("RetractionEvent: payload esperado como objeto JSON")
+            .expect("RetractionEvent deve serializar como objeto JSON")
             .insert("unexpected_field".to_string(), serde_json::json!(true));
         let err = serde_json::from_value::<RetractionEvent>(tampered)
-            .expect_err("RetractionEvent: campo desconhecido deve ser rejeitado (fail-closed)");
+            .expect_err("RetractionEvent deve rejeitar campo desconhecido (fail-closed)");
         assert!(
             err.to_string().contains("unknown field"),
-            "RetractionEvent: erro esperado contendo 'unknown field', obtido: {err}"
+            "erro esperado contendo 'unknown field', obtido: {err}"
         );
     }
 }

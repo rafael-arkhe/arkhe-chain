@@ -998,39 +998,49 @@ mod tests {
         }
     }
 
+    fn assert_rejects_unknown_field<T>(label: &str, sample: &T)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let valid_val = serde_json::to_value(sample)
+            .unwrap_or_else(|e| panic!("{label}: falha ao serializar fixture válida: {e}"));
+        let roundtrip: T = serde_json::from_value(valid_val.clone())
+            .unwrap_or_else(|e| panic!("{label}: fixture válida deve desserializar: {e}"));
+        assert_eq!(
+            &roundtrip, sample,
+            "{label}: roundtrip deve preservar valor"
+        );
+
+        let mut tampered = valid_val;
+        tampered
+            .as_object_mut()
+            .unwrap_or_else(|| panic!("{label}: payload esperado como objeto JSON"))
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        let err = serde_json::from_value::<T>(tampered).expect_err(&format!(
+            "{label}: campo desconhecido deve ser rejeitado (fail-closed)"
+        ));
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{label}: erro esperado contendo 'unknown field', obtido: {err}"
+        );
+    }
+
     #[test]
-    fn identity_schemas_reject_unknown_fields() {
-        fn assert_rejects_unknown<T>(label: &str, sample: &T)
-        where
-            T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
-        {
-            let valid_val = serde_json::to_value(sample)
-                .unwrap_or_else(|e| panic!("{label}: falha ao serializar fixture válida: {e}"));
-            let roundtrip: T = serde_json::from_value(valid_val.clone())
-                .unwrap_or_else(|e| panic!("{label}: fixture válida deve desserializar: {e}"));
-            assert_eq!(
-                &roundtrip, sample,
-                "{label}: roundtrip deve preservar valor"
-            );
-
-            let mut tampered = valid_val;
-            tampered
-                .as_object_mut()
-                .unwrap_or_else(|| panic!("{label}: payload esperado como objeto JSON"))
-                .insert("unexpected_field".to_string(), serde_json::json!(true));
-            let err = serde_json::from_value::<T>(tampered).expect_err(&format!(
-                "{label}: campo desconhecido deve ser rejeitado (fail-closed)"
-            ));
-            assert!(
-                err.to_string().contains("unknown field"),
-                "{label}: erro esperado contendo 'unknown field', obtido: {err}"
-            );
-        }
-
+    fn social_proof_rejects_unknown_fields() {
         let node = admitted();
-        assert_rejects_unknown("SocialProof", &node.social_proofs[0]);
-        assert_rejects_unknown("ThurinRecord", &node.records[0]);
-        assert_rejects_unknown("IdentityNode", &node);
+        assert_rejects_unknown_field("SocialProof", &node.social_proofs[0]);
+    }
+
+    #[test]
+    fn thurin_record_rejects_unknown_fields() {
+        let node = admitted();
+        assert_rejects_unknown_field("ThurinRecord", &node.records[0]);
+    }
+
+    #[test]
+    fn identity_node_rejects_unknown_fields() {
+        let node = admitted();
+        assert_rejects_unknown_field("IdentityNode", &node);
     }
 }
 
