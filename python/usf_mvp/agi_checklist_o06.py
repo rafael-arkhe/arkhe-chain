@@ -1261,7 +1261,23 @@ _WORKSPACE_PROBES: dict[str, _EvidenceProbeSpec] = {
     ),
     "P-04": _EvidenceProbeSpec(
         "P-04",
-        (("rafael-arkhe/arkhe-chain", "cognition/arkhe-runtime/arkhe_runtime/social.py"),),
+        (
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/arkhe-reputation/src/governance.rs",
+            ),
+        ),
+        required_symbols=(
+            (
+                "rafael-arkhe/arkhe",
+                "arkhe-monorepo/packages/arkhe-reputation/src/governance.rs",
+                (
+                    "compute_bridging_metrics",
+                    "issue_plural_deliberation_attestation",
+                    "compute_dissent_log_hash",
+                ),
+            ),
+        ),
     ),
     "P-05": _EvidenceProbeSpec(
         "P-05",
