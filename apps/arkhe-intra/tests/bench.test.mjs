@@ -314,5 +314,9 @@ test('shell oculta Evolução de não-owners, remove /bancada e remove botão lo
   );
 
   const avaliacoesPage = readFileSync(join(appRoot, 'app/avaliacoes/page.tsx'), 'utf8');
-  assert.match(avaliacoesPage, /user\.data\?\.role\s*===\s*'owner'/, '/avaliacoes must preserve owner defense-in-depth check');
+  assert.match(
+    avaliacoesPage,
+    /user\.data\?\.role\s*===\s*'owner'|resolveGovernanceAccessState\(\s*user\s*\)[\s\S]*accessState\s*===\s*'ready'/,
+    '/avaliacoes must preserve owner defense-in-depth check',
+  );
 });

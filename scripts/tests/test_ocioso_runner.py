@@ -247,6 +247,50 @@ class TestOciosoRunner(unittest.TestCase):
                         ocioso.http_json("GET", "https://ocioso.genesisinnovation.io/api/gpus")
                 self.assertIn(expected_msg, str(ctx.exception))
 
+    def test_f01_strict_json_rejects_overflow_nfc_and_surrogates_without_local_helpers(self) -> None:
+        """Teste fail-first (AACA/F0.1): ocioso_runner delega ao helper compartilhado e rejeita os 5 vetores F0.1."""
+        for removed_helper in ("_reject_non_finite_constant", "_reject_duplicate_keys"):
+            self.assertFalse(
+                hasattr(ocioso, removed_helper),
+                f"helper JSON F0.1 duplicado ainda presente em ocioso_runner.py: {removed_helper}",
+            )
+
+        class _FakeResponse:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def __enter__(self) -> _FakeResponse:
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self._payload
+
+        f01_vectors = (
+            ("overflow_pos", '{"price_brl": 1e309}', "nao finito"),
+            ("overflow_neg", '{"price_brl": -1e309}', "nao finito"),
+            ("nfc_collision", '{"caf\\u00e9": 1, "cafe\\u0301": 2}', "NFC"),
+            ("surrogate_key", '{"\\ud800": 1}', "UTF-8"),
+            ("surrogate_value", '{"status": "\\ud800"}', "UTF-8"),
+        )
+        for label, raw_payload, expected_fragment in f01_vectors:
+            with self.subTest(entrypoint="parse_strict_json", vector=label):
+                with self.assertRaises(ocioso.OciosoError) as ctx:
+                    ocioso.parse_strict_json(raw_payload, context=f"test:{label}")
+                self.assertIn(expected_fragment, str(ctx.exception))
+
+            with self.subTest(entrypoint="http_json", vector=label):
+                with mock.patch.object(
+                    ocioso.urllib.request,
+                    "urlopen",
+                    return_value=_FakeResponse(raw_payload.encode("utf-8")),
+                ):
+                    with self.assertRaises(ocioso.OciosoError) as http_ctx:
+                        ocioso.http_json("GET", "https://ocioso.genesisinnovation.io/api/gpus")
+                self.assertIn(expected_fragment, str(http_ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
