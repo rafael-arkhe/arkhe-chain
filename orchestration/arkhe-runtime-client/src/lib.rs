@@ -916,6 +916,10 @@ pub struct SimpleWorkRequest {
     pub review_decision: Option<ReviewDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_review: Option<HumanReviewEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phi_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_effect: Option<String>,
 }
 
 /// Subestrutura observacional de monitoramento ACAL aninhada em `acal_summary.acal_monitoring`.
@@ -2840,6 +2844,8 @@ mod tests {
                 worker_record: None,
                 review_decision: None,
                 human_review: None,
+                phi_c: None,
+                declared_effect: None,
             })
             .await
             .unwrap();
@@ -2856,6 +2862,8 @@ mod tests {
                 worker_record: None,
                 review_decision: None,
                 human_review: None,
+                phi_c: None,
+                declared_effect: None,
             })
             .await
             .expect_err("HTTP 302 com auth delegada deve ser bloqueado");
@@ -2886,6 +2894,8 @@ mod tests {
                 worker_record: None,
                 review_decision: None,
                 human_review: None,
+                phi_c: None,
+                declared_effect: None,
             })
             .await
             .expect_err("resposta > 2 MiB deve ser rejeitada");
@@ -3040,6 +3050,8 @@ mod tests {
                 worker_record: None,
                 review_decision: None,
                 human_review: None,
+                phi_c: None,
+                declared_effect: None,
             })
             .await
             .unwrap();
@@ -3333,6 +3345,8 @@ mod tests {
                 worker_record: None,
                 review_decision: None,
                 human_review: None,
+                phi_c: None,
+                declared_effect: None,
             })
             .await
             .expect_err("redirecionamento 302 com Authorization deve ser bloqueado");
@@ -3425,6 +3439,8 @@ mod tests {
                 worker_record: None,
                 review_decision: None,
                 human_review: None,
+                phi_c: None,
+                declared_effect: None,
             })
             .await
             .expect_err("resposta JSON acima do teto deve falhar fechado");

@@ -20,12 +20,18 @@ class HealthSidecarManifestTests(unittest.TestCase):
         self.assertIn("path: /readyz", tpl)
         self.assertIn("path: /healthz", tpl)
         self.assertIn("healthSidecar.image.digest must be a sha256 digest", tpl)
+        self.assertNotIn("emptyDir: {}", tpl)
+        self.assertIn(".Values.tmpSizeLimit", tpl)
+        self.assertIn(".Values.healthSidecar.sharedRunSizeLimit", tpl)
+        self.assertGreaterEqual(tpl.count("sizeLimit:"), 2)
         self.assertTrue(CONFIGMAP_TEMPLATE.is_file())
 
     def test_values_enforce_32mi_memory_and_50m_cpu_limits(self):
         values = (CHART / "values.yaml").read_text(encoding="utf-8")
         self.assertIn("memory: 32Mi", values)
         self.assertIn("cpu: 50m", values)
+        self.assertIn('tmpSizeLimit: "128Mi"', values)
+        self.assertIn('sharedRunSizeLimit: "16Mi"', values)
 
     def test_helm_renders_http_and_unix_ipc_sidecars_when_helm_available(self):
         helm = shutil.which("helm")
@@ -65,6 +71,9 @@ class HealthSidecarManifestTests(unittest.TestCase):
         self.assertIn("memory: 32Mi", http_res.stdout)
         self.assertIn("cpu: 50m", http_res.stdout)
         self.assertIn("ARKHE_HEALTH_DATABASE_URL", http_res.stdout)
+        self.assertNotIn("emptyDir: {}", http_res.stdout)
+        self.assertIn('sizeLimit: "128Mi"', http_res.stdout)
+        self.assertIn('sizeLimit: "16Mi"', http_res.stdout)
 
         # 2. Unix-IPC daemon + sidecar
         ipc_res = subprocess.run(

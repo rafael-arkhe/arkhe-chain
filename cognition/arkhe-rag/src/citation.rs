@@ -13,11 +13,19 @@
 //!    and rejects any claim classified as `contradiction` or `neutral` with
 //!    `CitationError::SemanticContradiction`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
+#[path = "citation_clauses.rs"]
+mod citation_clauses;
 #[path = "citation_nli.rs"]
 mod citation_nli;
 
+use citation_clauses::{
+    build_evidence_cache, has_clause_antonym_or_role_inversion_from_analyzed,
+    has_negation_mismatch_from_analyzed, has_scoped_negation_or_role_inversion_from_analyzed,
+    AnalyzedText,
+};
+pub use citation_clauses::{has_negation_mismatch, has_scoped_negation_or_role_inversion};
 pub use citation_nli::{build_default_nli_onnx_bytes, sha256_hex, NliEntailmentVerifier};
 use citation_nli::{has_antonym_inversion_from_analyzed, has_antonym_inversion_sets};
 
@@ -102,6 +110,12 @@ pub enum CitationError {
         entailment_score: f64,
         contradiction_score: f64,
     },
+    /// Claim ou evidência rejeitada em modo fail-closed por conter caractere
+    /// invisível de controle (`Cf`, bidi overrides, Unicode Tags) ou mistura
+    /// intra-token de scripts confusáveis (ex.: Latim + Cirílico/Grego).
+    SuspiciousUnicodeObfuscation {
+        codepoint: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +163,220 @@ impl Default for OverlapVerifier {
     }
 }
 
+// ---- Unicode obfuscation guard (O(N) tempo, O(1) espaço auxiliar por token) ----
+
+const SCRIPT_LATIN: u8 = 1 << 0;
+const SCRIPT_CYRILLIC: u8 = 1 << 1;
+const SCRIPT_GREEK: u8 = 1 << 2;
+
+/// Detecta caracteres invisíveis de controle (`Cf`), overrides/isolates bidi,
+/// Unicode Tags (`U+E0000..=U+E007F`), fillers e controles não-whitespace.
+fn is_suspicious_unicode_control(ch: char) -> bool {
+    crate::is_invisible_or_filler(ch)
+        || matches!(
+            ch,
+            '\u{0080}'..='\u{009F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+        )
+}
+
+/// Mapeia um caractere alfabético para sua máscara de script confusável
+/// (`LATIN = 1<<0`, `CYRILLIC = 1<<1`, `GREEK = 1<<2`), ou `0` para outros scripts/dígitos.
+fn confusable_script_bit(ch: char) -> u8 {
+    match ch {
+        'A'..='Z'
+        | 'a'..='z'
+        | '\u{00C0}'..='\u{00D6}'
+        | '\u{00D8}'..='\u{00F6}'
+        | '\u{00F8}'..='\u{024F}'
+        | '\u{1E00}'..='\u{1EFF}'
+        | '\u{2C60}'..='\u{2C7F}'
+        | '\u{A720}'..='\u{A7FF}'
+        | '\u{AB30}'..='\u{AB6F}'
+        | '\u{FB00}'..='\u{FB06}'
+        | '\u{FF21}'..='\u{FF3A}'
+        | '\u{FF41}'..='\u{FF5A}' => SCRIPT_LATIN,
+        '\u{0400}'..='\u{04FF}'
+        | '\u{0500}'..='\u{052F}'
+        | '\u{1C80}'..='\u{1C8F}'
+        | '\u{2DE0}'..='\u{2DFF}'
+        | '\u{A640}'..='\u{A69F}' => SCRIPT_CYRILLIC,
+        '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}' => SCRIPT_GREEK,
+        _ => 0,
+    }
+}
+
+/// Rejeita em modo fail-closed (tempo O(N), espaço auxiliar O(1) por token)
+/// qualquer texto contendo caracteres invisíveis/controle (`Cf`, bidi overrides,
+/// Unicode Tags) ou mistura intra-token de scripts confusáveis (Latim, Cirílico, Grego).
+pub fn reject_suspicious_unicode(text: &str) -> Result<(), CitationError> {
+    let mut token_scripts: u8 = 0;
+    for ch in text.chars() {
+        if is_suspicious_unicode_control(ch) {
+            return Err(CitationError::SuspiciousUnicodeObfuscation {
+                codepoint: ch as u32,
+            });
+        }
+        if crate::is_combining_mark(ch) {
+            // Marcas combinantes pertencem ao mesmo token e não reiniciam a máscara.
+            continue;
+        }
+        if ch.is_alphanumeric() || ch == '_' {
+            token_scripts |= confusable_script_bit(ch);
+            if token_scripts.count_ones() > 1 {
+                return Err(CitationError::SuspiciousUnicodeObfuscation {
+                    codepoint: ch as u32,
+                });
+            }
+        } else {
+            token_scripts = 0;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_unicode_inputs(
+    claims: &[Claim<'_>],
+    evidence: &[Evidence<'_>],
+) -> Result<(), CitationError> {
+    for chunk in evidence {
+        reject_suspicious_unicode(chunk.text)?;
+    }
+    for claim in claims {
+        reject_suspicious_unicode(claim.text)?;
+    }
+    Ok(())
+}
+
 // ---- Tokenizer (hand-rolled) ----
+
+/// Identifica caracteres invisíveis, zero-width, controles bidirecionais, fillers,
+/// Unicode Tags e seletores de variação que devem ser removidos antes da tokenização.
+#[inline]
+fn is_invisible_citation_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// Dobra formas ASCII de largura completa (`U+FF01..=U+FF5E` -> `0x21..=0x7E`),
+/// espaço ideográfico (`U+3000` -> `' '`) e homóglifos confusáveis cirílicos/gregos
+/// (subconjunto UTS #39) via tabela estática `match` em O(1), preservando caixa e
+/// diacríticos latinos.
+#[inline]
+fn fold_citation_char(ch: char) -> char {
+    match ch {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+        '\u{3000}' => ' ',
+        // Cirílico maiúsculo -> Latino ASCII maiúsculo
+        '\u{0410}' => 'A',              // А
+        '\u{0412}' => 'B',              // В
+        '\u{0421}' => 'C',              // С
+        '\u{0415}' => 'E',              // Е
+        '\u{041D}' => 'H',              // Н
+        '\u{0406}' | '\u{04C0}' => 'I', // І, Ӏ
+        '\u{0408}' => 'J',              // Ј
+        '\u{041A}' => 'K',              // К
+        '\u{041C}' => 'M',              // М
+        '\u{041E}' => 'O',              // О
+        '\u{0420}' => 'P',              // Р
+        '\u{051A}' => 'Q',              // Ԛ
+        '\u{0405}' => 'S',              // Ѕ
+        '\u{0422}' => 'T',              // Т
+        '\u{051C}' => 'W',              // Ԝ
+        '\u{0425}' => 'X',              // Х
+        '\u{04AE}' => 'Y',              // Ү
+        // Cirílico minúsculo -> Latino ASCII minúsculo
+        '\u{0430}' => 'a', // а
+        '\u{0441}' => 'c', // с
+        '\u{0501}' => 'd', // ԁ
+        '\u{0435}' => 'e', // е
+        '\u{04BB}' => 'h', // һ
+        '\u{0456}' => 'i', // і
+        '\u{0458}' => 'j', // ј
+        '\u{043A}' => 'k', // к
+        '\u{04CF}' => 'l', // ӏ
+        '\u{043E}' => 'o', // о
+        '\u{0440}' => 'p', // р
+        '\u{051B}' => 'q', // ԛ
+        '\u{0455}' => 's', // ѕ
+        '\u{0475}' => 'v', // ѵ
+        '\u{051D}' => 'w', // ԝ
+        '\u{0445}' => 'x', // х
+        '\u{0443}' => 'y', // у
+        // Grego maiúsculo -> Latino ASCII maiúsculo
+        '\u{0391}' => 'A', // Α
+        '\u{0392}' => 'B', // Β
+        '\u{03F9}' => 'C', // Ϲ
+        '\u{0395}' => 'E', // Ε
+        '\u{0397}' => 'H', // Η
+        '\u{0399}' => 'I', // Ι
+        '\u{039A}' => 'K', // Κ
+        '\u{039C}' => 'M', // Μ
+        '\u{039D}' => 'N', // Ν
+        '\u{039F}' => 'O', // Ο
+        '\u{03A1}' => 'P', // Ρ
+        '\u{03A4}' => 'T', // Τ
+        '\u{03A5}' => 'Y', // Υ
+        '\u{03A7}' => 'X', // Χ
+        '\u{0396}' => 'Z', // Ζ
+        // Grego minúsculo -> Latino ASCII minúsculo
+        '\u{03B1}' => 'a', // α
+        '\u{03F2}' => 'c', // ϲ
+        '\u{03B5}' => 'e', // ε
+        '\u{03B9}' => 'i', // ι
+        '\u{03BA}' => 'k', // κ
+        '\u{03BF}' => 'o', // ο
+        '\u{03C1}' => 'p', // ρ
+        '\u{03C4}' => 't', // τ
+        '\u{03C5}' => 'u', // υ
+        '\u{03BD}' => 'v', // ν
+        '\u{03C7}' => 'x', // χ
+        other => other,
+    }
+}
+
+/// Normaliza texto de citação em passagem única O(N) antes da tokenização:
+/// remove caracteres invisíveis/zero-width/bidi/fillers/tags/seletores de variação
+/// e dobra formas ASCII de largura completa (`U+FF01..=U+FF5E`) e homóglifos
+/// confusáveis cirílicos/gregos (subconjunto UTS #39), preservando caixa e
+/// diacríticos latinos para exatidão literal de entidades.
+pub(crate) fn canonicalize_citation_text(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if is_invisible_citation_char(ch) {
+            continue;
+        }
+        out.push(fold_citation_char(ch));
+    }
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
@@ -158,7 +385,7 @@ enum Token {
     Punct(char),
 }
 
-fn tokenize(input: &str) -> Vec<Token> {
+fn tokenize_canonical(input: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut iter = input.char_indices().peekable();
     while let Some((start, ch)) = iter.next() {
@@ -202,6 +429,11 @@ fn tokenize(input: &str) -> Vec<Token> {
         }
     }
     tokens
+}
+
+fn tokenize(input: &str) -> Vec<Token> {
+    let canonical = canonicalize_citation_text(input);
+    tokenize_canonical(&canonical)
 }
 
 // ---- Entity extraction ----
@@ -314,590 +546,6 @@ const NEGATION_TOKENS: &[&str] = &[
     "nada",
 ];
 
-fn fold_latin_diacritics_lower(lower: &str) -> String {
-    if lower.is_ascii() {
-        return lower.to_string();
-    }
-    let mut out = String::with_capacity(lower.len());
-    for ch in lower.chars() {
-        if ('\u{0300}'..='\u{036f}').contains(&ch) {
-            continue;
-        }
-        let folded = match ch {
-            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'é' | 'è' | 'ê' | 'ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' => 'i',
-            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
-            'ú' | 'ù' | 'û' | 'ü' => 'u',
-            'ç' => 'c',
-            'ñ' => 'n',
-            'ý' | 'ÿ' => 'y',
-            other => other,
-        };
-        out.push(folded);
-    }
-    out
-}
-
-fn fold_latin_diacritics(input: &str) -> String {
-    fold_latin_diacritics_lower(&input.to_lowercase())
-}
-
-const CLAUSE_BREAK_CONJUNCTIONS: &[&str] = &[
-    "but",
-    "while",
-    "whereas",
-    "although",
-    "though",
-    "however",
-    "yet",
-    // Portuguese contrastive / subordinating conjunctions (ASCII-folded).
-    "mas",
-    "porem",
-    "contudo",
-    "entretanto",
-    "enquanto",
-    "embora",
-    "todavia",
-];
-
-#[derive(Debug, Clone)]
-struct ClauseToken {
-    raw: String,
-    folded: String,
-    is_negation: bool,
-    is_stopword: bool,
-    is_entity: bool,
-}
-
-#[derive(Debug, Clone)]
-struct Clause {
-    tokens: Vec<ClauseToken>,
-    negation_count: usize,
-    content_words: HashSet<String>,
-    entities: Vec<String>,
-    negated_targets: HashSet<String>,
-}
-
-enum ClauseItem {
-    Break,
-    Coord,
-    Tok(ClauseToken),
-}
-
-fn is_entity_word(w: &str) -> bool {
-    let first = match w.chars().next() {
-        Some(c) => c,
-        None => return false,
-    };
-    first.is_uppercase() && !CAPITALIZED_STOPWORDS.contains(&w)
-}
-
-fn build_clause(tokens: Vec<ClauseToken>) -> Option<Clause> {
-    if tokens.is_empty() {
-        return None;
-    }
-    let negation_count = tokens.iter().filter(|t| t.is_negation).count();
-    let mut content_words = HashSet::new();
-    let mut entities = Vec::new();
-    for tok in &tokens {
-        if tok.is_entity {
-            entities.push(tok.raw.clone());
-        }
-        if !tok.is_stopword && !tok.is_negation {
-            content_words.insert(tok.folded.clone());
-        }
-    }
-    let mut negated_targets = HashSet::new();
-    for (idx, tok) in tokens.iter().enumerate() {
-        if tok.is_negation {
-            let end = (idx + 4).min(tokens.len());
-            for candidate in &tokens[idx + 1..end] {
-                if !candidate.is_stopword && !candidate.is_negation {
-                    negated_targets.insert(candidate.folded.clone());
-                    break;
-                }
-            }
-        }
-    }
-    Some(Clause {
-        tokens,
-        negation_count,
-        content_words,
-        entities,
-        negated_targets,
-    })
-}
-
-/// Representação interna pré-analisada de texto (claim ou chunk de evidência)
-/// computada em passagem única sobre os tokens para reuso entre
-/// `OverlapVerifier`, `NliEntailmentVerifier` e `cross_encoder_features`.
-#[derive(Debug, Clone)]
-pub(super) struct AnalyzedText {
-    pub(super) entities: Vec<Entity>,
-    pub(super) keywords: HashSet<String>,
-    pub(super) folded_keywords: HashSet<String>,
-    clauses: Vec<Clause>,
-    pub(super) lowercased: String,
-}
-
-impl AnalyzedText {
-    pub(super) fn new(text: &str) -> Self {
-        let raw_tokens = tokenize(text);
-        let mut entities = Vec::new();
-        let mut keywords = HashSet::new();
-        let mut folded_keywords = HashSet::new();
-        let mut items = Vec::with_capacity(raw_tokens.len());
-
-        let mut idx = 0usize;
-        while idx < raw_tokens.len() {
-            match &raw_tokens[idx] {
-                Token::Punct(ch) => {
-                    if matches!(
-                        ch,
-                        ',' | ';' | '.' | ':' | '!' | '?' | '—' | '–' | '(' | ')'
-                    ) {
-                        items.push(ClauseItem::Break);
-                    }
-                }
-                Token::Numeral(n) => {
-                    entities.push(Entity {
-                        kind: EntityKind::Numeral,
-                        text: n.clone(),
-                    });
-                    items.push(ClauseItem::Tok(ClauseToken {
-                        raw: n.clone(),
-                        folded: n.to_lowercase(),
-                        is_negation: false,
-                        is_stopword: false,
-                        is_entity: true,
-                    }));
-                }
-                Token::Word(w) => {
-                    if let Some(entity) = classify_word_entity(w) {
-                        entities.push(entity);
-                    }
-                    let lower = w.to_lowercase();
-                    let folded = fold_latin_diacritics_lower(&lower);
-                    if !STOPWORDS_LOWER.contains(&lower.as_str()) {
-                        keywords.insert(lower);
-                    }
-                    if !STOPWORDS_LOWER.contains(&folded.as_str()) {
-                        folded_keywords.insert(folded.clone());
-                    }
-
-                    let is_contraction_neg = idx + 2 < raw_tokens.len()
-                        && raw_tokens[idx + 1] == Token::Punct('\'')
-                        && matches!(&raw_tokens[idx + 2], Token::Word(suffix) if suffix.eq_ignore_ascii_case("t"))
-                        && folded.ends_with('n');
-                    if is_contraction_neg {
-                        if let Token::Word(suffix) = &raw_tokens[idx + 2] {
-                            if let Some(entity) = classify_word_entity(suffix) {
-                                entities.push(entity);
-                            }
-                            let suffix_lower = suffix.to_lowercase();
-                            let suffix_folded = fold_latin_diacritics_lower(&suffix_lower);
-                            if !STOPWORDS_LOWER.contains(&suffix_lower.as_str()) {
-                                keywords.insert(suffix_lower);
-                            }
-                            if !STOPWORDS_LOWER.contains(&suffix_folded.as_str()) {
-                                folded_keywords.insert(suffix_folded);
-                            }
-                        }
-                        items.push(ClauseItem::Tok(ClauseToken {
-                            raw: format!("{w}'t"),
-                            folded: format!("{folded}'t"),
-                            is_negation: true,
-                            is_stopword: false,
-                            is_entity: false,
-                        }));
-                        idx += 2;
-                    } else if CLAUSE_BREAK_CONJUNCTIONS.contains(&folded.as_str()) {
-                        items.push(ClauseItem::Break);
-                    } else if folded == "and" || folded == "e" {
-                        items.push(ClauseItem::Coord);
-                    } else {
-                        let is_negation = NEGATION_TOKENS.contains(&folded.as_str());
-                        let is_stopword =
-                            !is_negation && STOPWORDS_LOWER.contains(&folded.as_str());
-                        let is_entity = !is_negation && is_entity_word(w);
-                        items.push(ClauseItem::Tok(ClauseToken {
-                            raw: w.clone(),
-                            folded,
-                            is_negation,
-                            is_stopword,
-                            is_entity,
-                        }));
-                    }
-                }
-            }
-            idx += 1;
-        }
-
-        let clauses = build_clauses_from_items(items);
-        let lowercased = text.to_lowercase();
-
-        Self {
-            entities,
-            keywords,
-            folded_keywords,
-            clauses,
-            lowercased,
-        }
-    }
-}
-
-pub(super) fn build_evidence_cache<'a, 'b>(
-    evidence: &'b [Evidence<'a>],
-) -> HashMap<&'a str, (&'b Evidence<'a>, Option<AnalyzedText>)> {
-    let mut cache: HashMap<&'a str, (&'b Evidence<'a>, Option<AnalyzedText>)> =
-        HashMap::with_capacity(evidence.len());
-    for chunk in evidence {
-        cache.entry(chunk.id).or_insert((chunk, None));
-    }
-    cache
-}
-
-fn build_clauses_from_items(items: Vec<ClauseItem>) -> Vec<Clause> {
-    // Split into preliminary segments on unconditional breaks, then split on
-    // coordinating conjunctions ("and" / "e") only when both sides have >= 2 tokens
-    // so compound subjects like "Alice and Bob authorized Carol" stay intact.
-    let mut segments: Vec<Vec<ClauseItem>> = Vec::new();
-    let mut current_seg = Vec::new();
-    for item in items {
-        if matches!(item, ClauseItem::Break) {
-            if !current_seg.is_empty() {
-                segments.push(std::mem::take(&mut current_seg));
-            }
-        } else {
-            current_seg.push(item);
-        }
-    }
-    if !current_seg.is_empty() {
-        segments.push(current_seg);
-    }
-
-    let mut clauses = Vec::new();
-    for seg in segments {
-        let mut current_tokens = Vec::new();
-        let total_toks: usize = seg
-            .iter()
-            .filter(|it| matches!(it, ClauseItem::Tok(_)))
-            .count();
-        let mut seen_toks = 0usize;
-        for item in seg {
-            match item {
-                ClauseItem::Tok(tok) => {
-                    seen_toks += 1;
-                    current_tokens.push(tok);
-                }
-                ClauseItem::Coord => {
-                    let remaining_toks = total_toks.saturating_sub(seen_toks);
-                    if current_tokens.len() >= 2 && remaining_toks >= 2 {
-                        if let Some(clause) = build_clause(std::mem::take(&mut current_tokens)) {
-                            clauses.push(clause);
-                        }
-                    }
-                }
-                ClauseItem::Break => {}
-            }
-        }
-        if let Some(clause) = build_clause(current_tokens) {
-            clauses.push(clause);
-        }
-    }
-    clauses
-}
-
-fn extract_clauses(text: &str) -> Vec<Clause> {
-    let raw_tokens = tokenize(text);
-    let mut items = Vec::with_capacity(raw_tokens.len());
-    let mut idx = 0usize;
-    while idx < raw_tokens.len() {
-        match &raw_tokens[idx] {
-            Token::Punct(ch) => {
-                if matches!(
-                    ch,
-                    ',' | ';' | '.' | ':' | '!' | '?' | '—' | '–' | '(' | ')'
-                ) {
-                    items.push(ClauseItem::Break);
-                }
-            }
-            Token::Numeral(n) => {
-                items.push(ClauseItem::Tok(ClauseToken {
-                    raw: n.clone(),
-                    folded: n.to_lowercase(),
-                    is_negation: false,
-                    is_stopword: false,
-                    is_entity: true,
-                }));
-            }
-            Token::Word(w) => {
-                let folded = fold_latin_diacritics(w);
-                let is_contraction_neg = idx + 2 < raw_tokens.len()
-                    && raw_tokens[idx + 1] == Token::Punct('\'')
-                    && matches!(&raw_tokens[idx + 2], Token::Word(suffix) if suffix.eq_ignore_ascii_case("t"))
-                    && folded.ends_with('n');
-                if is_contraction_neg {
-                    items.push(ClauseItem::Tok(ClauseToken {
-                        raw: format!("{w}'t"),
-                        folded: format!("{folded}'t"),
-                        is_negation: true,
-                        is_stopword: false,
-                        is_entity: false,
-                    }));
-                    idx += 2;
-                } else if CLAUSE_BREAK_CONJUNCTIONS.contains(&folded.as_str()) {
-                    items.push(ClauseItem::Break);
-                } else if folded == "and" || folded == "e" {
-                    items.push(ClauseItem::Coord);
-                } else {
-                    let is_negation = NEGATION_TOKENS.contains(&folded.as_str());
-                    let is_stopword = !is_negation && STOPWORDS_LOWER.contains(&folded.as_str());
-                    let is_entity = !is_negation && is_entity_word(w);
-                    items.push(ClauseItem::Tok(ClauseToken {
-                        raw: w.clone(),
-                        folded,
-                        is_negation,
-                        is_stopword,
-                        is_entity,
-                    }));
-                }
-            }
-        }
-        idx += 1;
-    }
-
-    build_clauses_from_items(items)
-}
-
-fn best_matching_clause<'a>(
-    claim_clause: &Clause,
-    source_clauses: &'a [Clause],
-) -> Option<&'a Clause> {
-    let mut best: Option<((usize, usize, usize), &'a Clause)> = None;
-    for source_clause in source_clauses {
-        let shared_entities = claim_clause
-            .entities
-            .iter()
-            .filter(|e| source_clause.entities.contains(e))
-            .collect::<HashSet<_>>()
-            .len();
-        let shared_content = claim_clause
-            .content_words
-            .intersection(&source_clause.content_words)
-            .count();
-        if shared_entities == 0 && shared_content == 0 {
-            continue;
-        }
-        let union_content = claim_clause
-            .content_words
-            .union(&source_clause.content_words)
-            .count();
-        let jaccard_bps = (shared_content * 10_000)
-            .checked_div(union_content)
-            .unwrap_or(0);
-        let score = (
-            shared_entities * 4 + shared_content,
-            shared_entities,
-            jaccard_bps,
-        );
-        if best
-            .map(|(best_score, _)| score > best_score)
-            .unwrap_or(true)
-        {
-            best = Some((score, source_clause));
-        }
-    }
-    best.map(|(_, clause)| clause)
-}
-
-fn has_intra_clause_negation_shift(claim_clause: &Clause, source_clause: &Clause) -> bool {
-    if claim_clause.negated_targets.is_empty() || source_clause.negated_targets.is_empty() {
-        return false;
-    }
-    let claim_shifted = claim_clause.negated_targets.iter().any(|target| {
-        !source_clause.negated_targets.contains(target)
-            && source_clause.content_words.contains(target)
-    });
-    let source_shifted = source_clause.negated_targets.iter().any(|target| {
-        !claim_clause.negated_targets.contains(target)
-            && claim_clause.content_words.contains(target)
-    });
-    claim_shifted && source_shifted
-}
-
-fn has_clause_role_inversion(claim_clause: &Clause, source_clause: &Clause) -> bool {
-    // 1. Entity order inversion across a predicate in the same clause.
-    let mut source_ent_pos: HashMap<&str, usize> = HashMap::new();
-    for (idx, tok) in source_clause.tokens.iter().enumerate() {
-        if tok.is_entity {
-            source_ent_pos.entry(tok.raw.as_str()).or_insert(idx);
-        }
-    }
-    let mut shared_entities: Vec<(&str, usize, usize)> = Vec::new();
-    let mut seen_claim_ent: HashSet<&str> = HashSet::new();
-    for (c_idx, tok) in claim_clause.tokens.iter().enumerate() {
-        if tok.is_entity && seen_claim_ent.insert(tok.raw.as_str()) {
-            if let Some(&s_idx) = source_ent_pos.get(tok.raw.as_str()) {
-                shared_entities.push((tok.raw.as_str(), c_idx, s_idx));
-            }
-        }
-    }
-    for i in 0..shared_entities.len() {
-        for j in (i + 1)..shared_entities.len() {
-            let (_, c_i, s_i) = shared_entities[i];
-            let (_, c_j, s_j) = shared_entities[j];
-            if s_i > s_j {
-                let predicate_in_claim = claim_clause.tokens[c_i + 1..c_j]
-                    .iter()
-                    .any(|t| !t.is_stopword && !t.is_entity);
-                let predicate_in_source = source_clause.tokens[s_j + 1..s_i]
-                    .iter()
-                    .any(|t| !t.is_stopword && !t.is_entity);
-                if predicate_in_claim || predicate_in_source {
-                    return true;
-                }
-            }
-        }
-    }
-
-    // 2. Subject-predicate pivot swap for lowercase / entity-free clauses with
-    // identical content vocabulary (e.g., "admin approves user" vs "user approves admin").
-    let c_seq: Vec<&str> = claim_clause
-        .tokens
-        .iter()
-        .filter(|t| !t.is_stopword && !t.is_negation)
-        .map(|t| t.folded.as_str())
-        .collect();
-    let s_seq: Vec<&str> = source_clause
-        .tokens
-        .iter()
-        .filter(|t| !t.is_stopword && !t.is_negation)
-        .map(|t| t.folded.as_str())
-        .collect();
-    if c_seq.len() >= 3
-        && c_seq.len() == s_seq.len()
-        && claim_clause.content_words == source_clause.content_words
-    {
-        for (s_piv, &pivot) in s_seq.iter().enumerate().take(s_seq.len() - 1).skip(1) {
-            if let Some(c_piv) = c_seq
-                .iter()
-                .enumerate()
-                .take(c_seq.len() - 1)
-                .skip(1)
-                .find_map(|(idx, &w)| (w == pivot).then_some(idx))
-            {
-                let left_to_right = s_seq[..s_piv]
-                    .iter()
-                    .any(|w| c_seq[c_piv + 1..].contains(w));
-                let right_to_left = s_seq[s_piv + 1..]
-                    .iter()
-                    .any(|w| c_seq[..c_piv].contains(w));
-                if left_to_right && right_to_left {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
-}
-
-fn has_negation_mismatch_clauses(claim_clauses: &[Clause], evidence_clauses: &[Clause]) -> bool {
-    if claim_clauses.is_empty() && evidence_clauses.is_empty() {
-        return false;
-    }
-
-    let mut matched_any = false;
-    for claim_clause in claim_clauses {
-        if let Some(source_clause) = best_matching_clause(claim_clause, evidence_clauses) {
-            matched_any = true;
-            if claim_clause.negation_count != source_clause.negation_count {
-                return true;
-            }
-            if claim_clause.negation_count > 0
-                && has_intra_clause_negation_shift(claim_clause, source_clause)
-            {
-                return true;
-            }
-        } else if claim_clause.negation_count > 0 {
-            return true;
-        }
-    }
-
-    if !matched_any {
-        let claim_total: usize = claim_clauses.iter().map(|c| c.negation_count).sum();
-        let evidence_total: usize = evidence_clauses.iter().map(|c| c.negation_count).sum();
-        return claim_total != evidence_total;
-    }
-
-    false
-}
-
-pub(super) fn has_negation_mismatch_from_analyzed(
-    claim: &AnalyzedText,
-    evidence: &AnalyzedText,
-) -> bool {
-    has_negation_mismatch_clauses(&claim.clauses, &evidence.clauses)
-}
-
-fn has_clause_antonym_or_role_inversion(
-    claim_clauses: &[Clause],
-    source_clauses: &[Clause],
-) -> bool {
-    for claim_clause in claim_clauses {
-        if let Some(source_clause) = best_matching_clause(claim_clause, source_clauses) {
-            if has_antonym_inversion_sets(&source_clause.content_words, &claim_clause.content_words)
-                || has_clause_role_inversion(claim_clause, source_clause)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-pub(super) fn has_clause_antonym_or_role_inversion_from_analyzed(
-    claim: &AnalyzedText,
-    source: &AnalyzedText,
-) -> bool {
-    has_clause_antonym_or_role_inversion(&claim.clauses, &source.clauses)
-}
-
-pub(super) fn has_scoped_negation_or_role_inversion_from_analyzed(
-    claim: &AnalyzedText,
-    source: &AnalyzedText,
-) -> bool {
-    has_negation_mismatch_from_analyzed(claim, source)
-        || has_clause_antonym_or_role_inversion_from_analyzed(claim, source)
-}
-/// Compara polaridade de negação na janela local de tokens/entidades de cada
-/// cláusula de `claim` frente à cláusula correspondente em `evidence`.
-pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
-    let claim_clauses = extract_clauses(claim);
-    let evidence_clauses = extract_clauses(evidence);
-    has_negation_mismatch_clauses(&claim_clauses, &evidence_clauses)
-}
-
-/// Verifica se `claim` apresenta inversão de escopo de negação por cláusula/entidade
-/// ou inversão de papéis sujeito-predicado em relação a `source`.
-///
-/// Contrato:
-/// - Retorna `true` quando a polaridade de negação diverge na janela local de
-///   tokens/entidades de cláusulas correspondentes entre `claim` e `source`
-///   (inclusive quando a contagem global de negações coincide), quando há
-///   inversão de antônimos na cláusula correspondente ou quando entidades/termos
-///   trocados invertem a ordem sujeito-predicado.
-/// - Retorna `false` quando `claim` preserva a polaridade local e a ordem de
-///   papéis suportadas por `source` (incluindo reordenação benigna de cláusulas
-///   ou subconjunto fiel de cláusulas).
-pub fn has_scoped_negation_or_role_inversion(claim: &str, source: &str) -> bool {
-    let claim_analyzed = AnalyzedText::new(claim);
-    let source_analyzed = AnalyzedText::new(source);
-    has_scoped_negation_or_role_inversion_from_analyzed(&claim_analyzed, &source_analyzed)
-}
-
 fn keyword_set(text: &str) -> HashSet<String> {
     tokenize(text)
         .into_iter()
@@ -918,7 +566,7 @@ fn keyword_overlap_sets(sa: &HashSet<String>, sb: &HashSet<String>) -> f64 {
     inter as f64 / union as f64
 }
 
-pub(super) fn keyword_overlap_from_analyzed(a: &AnalyzedText, b: &AnalyzedText) -> f64 {
+fn keyword_overlap_from_analyzed(a: &AnalyzedText, b: &AnalyzedText) -> f64 {
     keyword_overlap_sets(&a.keywords, &b.keywords)
 }
 
@@ -931,7 +579,7 @@ pub fn keyword_overlap(a: &str, b: &str) -> f64 {
 // ---- Verifier (fast negation-aware lexical pre-filter) ----
 
 impl OverlapVerifier {
-    pub(super) fn verify_claim_with_cache(
+    fn verify_claim_with_cache(
         &self,
         claim: &Claim<'_>,
         claim_analyzed: &AnalyzedText,
@@ -983,6 +631,7 @@ impl CitationVerifier for OverlapVerifier {
                 score: 0.0,
             });
         }
+        validate_unicode_inputs(claims, evidence)?;
         let mut evidence_cache = build_evidence_cache(evidence);
         for claim in claims {
             // 1. Resolve the cited chunk in O(1) via lazy evidence cache.
@@ -1004,6 +653,10 @@ pub fn evidence_from_chunk<'a>(id: &'a str, text: &'a str) -> Evidence<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::citation_clauses::{
+        canonicalize_lexical_token, extract_clauses, has_clause_antonym_or_role_inversion,
+        has_negation_mismatch_clauses,
+    };
     use super::*;
 
     #[test]
@@ -1275,7 +928,7 @@ mod tests {
             let p_folded: HashSet<String> = tokenize(premise)
                 .into_iter()
                 .filter_map(|t| match t {
-                    Token::Word(w) => Some(fold_latin_diacritics(&w)),
+                    Token::Word(w) => Some(canonicalize_lexical_token(&w)),
                     _ => None,
                 })
                 .filter(|w| !STOPWORDS_LOWER.contains(&w.as_str()))
@@ -1283,7 +936,7 @@ mod tests {
             let h_folded: HashSet<String> = tokenize(hypothesis)
                 .into_iter()
                 .filter_map(|t| match t {
-                    Token::Word(w) => Some(fold_latin_diacritics(&w)),
+                    Token::Word(w) => Some(canonicalize_lexical_token(&w)),
                     _ => None,
                 })
                 .filter(|w| !STOPWORDS_LOWER.contains(&w.as_str()))
@@ -1410,5 +1063,94 @@ mod tests {
             overlap.verify(&claims, &evidence),
             Err(CitationError::UnknownEvidence(ref id)) if id == "ev-missing"
         ));
+    }
+
+    #[test]
+    fn test_canonicalize_citation_text_strips_invisibles_and_folds_confusables() {
+        assert_eq!(canonicalize_citation_text("n\u{200B}ot"), "not");
+        assert_eq!(canonicalize_citation_text("n\u{043E}t"), "not");
+        assert_eq!(canonicalize_citation_text("p\u{0435}rmitted"), "permitted");
+        assert_eq!(
+            canonicalize_citation_text("\u{FF4E}\u{FF4F}\u{FF54}"),
+            "not"
+        );
+        // Controles bidi, fillers (U+3164, U+2800), BOM, tags e seletores de variação.
+        let heavily_obfuscated =
+            "\u{FEFF}n\u{200D}\u{202E}\u{2060}\u{3164}\u{2800}\u{FE0F}\u{E0001}\u{E0100}ot";
+        let canonical = canonicalize_citation_text(heavily_obfuscated);
+        assert_eq!(canonical, "not");
+        // Idempotência: f(f(x)) == f(x).
+        assert_eq!(canonicalize_citation_text(&canonical), canonical);
+        // Homóglifos cirílicos e gregos (incluindo palochka 'ӏ' e grego 'α/ε/ι/ο/ρ/υ/ν').
+        assert_eq!(
+            canonicalize_citation_text("\u{0430}\u{04CF}\u{04CF}\u{043E}w\u{0435}d"),
+            "allowed"
+        );
+        assert_eq!(
+            canonicalize_citation_text("n\u{03B5}\u{03BD}\u{03B5}r"),
+            "never"
+        );
+        assert_eq!(
+            canonicalize_citation_text("\u{03C1}\u{03B5}rm\u{03B9}tted"),
+            "permitted"
+        );
+        assert_eq!(canonicalize_citation_text("isn\u{FF07}t"), "isn't");
+        // Preserva caixa e diacríticos latinos para exatidão literal de entidades.
+        assert_eq!(canonicalize_citation_text("São Paulo"), "São Paulo");
+    }
+
+    #[test]
+    fn test_unicode_obfuscation_guard_edge_cases_and_overlap_verifier() {
+        // Benign text: Portuguese accents, pure non-Latin tokens separated by spaces/hyphens.
+        assert!(reject_suspicious_unicode("Alice não está autorizada em São Paulo.").is_ok());
+        assert!(reject_suspicious_unicode("policy α-particle политика").is_ok());
+
+        // Invisible Cf / bidi / Unicode Tags rejected with exact codepoint.
+        assert_eq!(
+            reject_suspicious_unicode("n\u{200B}ot"),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x200B })
+        );
+        assert_eq!(
+            reject_suspicious_unicode("allow \u{202E}yned"),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x202E })
+        );
+        assert_eq!(
+            reject_suspicious_unicode("policy\u{E0041}"),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0xE0041 })
+        );
+
+        // NFD combining mark does not reset token_scripts mask (cannot split mixed scripts).
+        assert_eq!(
+            reject_suspicious_unicode("na\u{0303}\u{043E}"),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x043E })
+        );
+
+        // OverlapVerifier rejects obfuscated claim or evidence fail-closed.
+        let overlap = OverlapVerifier::default();
+        let clean_ev = [Evidence {
+            id: "e1",
+            text: "external transfer is permitted by internal security policy",
+        }];
+        let obfuscated_claim = [Claim {
+            text: "external transfer is n\u{043E}t permitted by internal security policy",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            overlap.verify(&obfuscated_claim, &clean_ev),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x043E })
+        );
+
+        let obfuscated_ev = [Evidence {
+            id: "e1",
+            text: "external transfer is permitted by internal\u{200B} security policy",
+        }];
+        let clean_claim = [Claim {
+            text: "external transfer is permitted by internal security policy",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            overlap.verify(&clean_claim, &obfuscated_ev),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x200B })
+        );
     }
 }

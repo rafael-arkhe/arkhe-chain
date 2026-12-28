@@ -202,20 +202,48 @@ fn sign_for(tx: &mut arkhe_chain::Transaction) {
 }
 
 #[allow(dead_code)]
-pub fn fresh_zero_transfer(index: u16) -> (arkhe_chain::Account, Transaction) {
+pub fn fresh_account(index: u16) -> (arkhe_chain::Account, [u8; 32]) {
     let mut seed = [0x91u8; 32];
     seed[..2].copy_from_slice(&index.to_be_bytes());
     let id = format!("m{index}");
-    let mut bare = Transaction {
+    let mut probe = Transaction {
         nonce: 0,
         sender: id.clone(),
         recipient: "bob".into(),
-        value: 0,
+        value: 1,
         payload: Vec::new(),
         signature_mldsa: Vec::new(),
         sender_signature: [0u8; 64],
     };
-    let mldsa_public_key = arkhe_chain::sign_mldsa(&mut bare, &seed).unwrap();
+    let mldsa_public_key = arkhe_chain::sign_mldsa(&mut probe, &seed).unwrap();
+    (
+        arkhe_chain::Account {
+            id,
+            public_key: arkhe_chain::public_key(&seed).unwrap(),
+            mldsa_public_key: Some(mldsa_public_key),
+        },
+        seed,
+    )
+}
+
+#[allow(dead_code)]
+pub fn signed_transfer_for_seed(
+    seed: &[u8; 32],
+    nonce: u64,
+    sender: &str,
+    recipient: &str,
+    value: u64,
+) -> Transaction {
+    let mut bare = Transaction {
+        nonce,
+        sender: sender.into(),
+        recipient: recipient.into(),
+        value,
+        payload: Vec::new(),
+        signature_mldsa: Vec::new(),
+        sender_signature: [0u8; 64],
+    };
+    arkhe_chain::sign_mldsa(&mut bare, seed).unwrap();
     let gate = ContainmentGate::new(DevPolicyResolver);
     let source = Source(policy(true));
     let verdict: DecisionVerdict = gate
@@ -230,15 +258,8 @@ pub fn fresh_zero_transfer(index: u16) -> (arkhe_chain::Account, Transaction) {
         payload: verdict.canonical_bytes(),
         ..bare
     };
-    arkhe_chain::sign_sender(&mut signed, &seed).unwrap();
-    (
-        arkhe_chain::Account {
-            id,
-            public_key: arkhe_chain::public_key(&seed).unwrap(),
-            mldsa_public_key: Some(mldsa_public_key),
-        },
-        signed,
-    )
+    arkhe_chain::sign_sender(&mut signed, seed).unwrap();
+    signed
 }
 
 #[allow(dead_code)]

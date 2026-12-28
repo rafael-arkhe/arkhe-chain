@@ -119,6 +119,8 @@ message WorkIntent {
   bytes signer_public_key = 11;
   bytes signature = 12;
   LogicalClock logical_clock = 13;
+  optional double phi_c = 14;
+  optional string declared_effect = 15;
 }
 
 // Layer 2: Signed cognitive proposal emitted by `arkhe-agi`.

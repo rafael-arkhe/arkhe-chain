@@ -190,3 +190,62 @@ SPECS = [
         ],
     },
 ]
+
+# Exercicios curados de paradoxo/tensao de engenharia: parecem corretos ou
+# passam em testes ingenuos, mas violam uma invariante sutil sob tensao.
+PARADOX_EXERCISES = [
+    {
+        "spec": "binary_search",
+        "mutant_id": "p001_paradoxo_tensao_binary_search",
+        "tipo": "paradoxo_tensao",
+        "erro_nomeado": (
+            "paradoxo de fronteira: while lo < hi otimiza iteracoes mas ignora singleton"
+        ),
+        "tensao": (
+            "Trocar 'lo <= hi' por 'lo < hi' parece evitar uma iteracao extra "
+            "em intervalos semiabertos, mas falha quando o alvo esta no unico "
+            "elemento restante (lo == hi)."
+        ),
+        "candidato": (
+            "def binary_search(xs, t):\n"
+            "    lo = 0\n"
+            "    hi = len(xs) - 1\n"
+            "    while lo < hi:\n"
+            "        mid = (lo + hi) // 2\n"
+            "        if xs[mid] == t:\n"
+            "            return mid\n"
+            "        if xs[mid] < t:\n"
+            "            lo = mid + 1\n"
+            "        else:\n"
+            "            hi = mid - 1\n"
+            "    return -1"
+        ),
+        "probe_cases": [
+            {"args": [[2], 2], "expected": 0},
+        ],
+    },
+    {
+        "spec": "clamp",
+        "mutant_id": "p002_paradoxo_tensao_clamp",
+        "tipo": "paradoxo_tensao",
+        "erro_nomeado": (
+            "paradoxo de atalho: piso fixo 0 passa na spec com lo=0 mas viola lo deslocado"
+        ),
+        "tensao": (
+            "Substituir 'return lo' por 'return 0' passa em 100% dos testes "
+            "originais com lo=0 (ilusao de testes verdes), mas quebra a "
+            "invariante n in [lo, hi] para qualquer intervalo com lo != 0."
+        ),
+        "candidato": (
+            "def clamp(n, lo, hi):\n"
+            "    if n < lo:\n"
+            "        return 0\n"
+            "    if n > hi:\n"
+            "        return hi\n"
+            "    return n"
+        ),
+        "probe_cases": [
+            {"args": [1, 2, 5], "expected": 2},
+        ],
+    },
+]

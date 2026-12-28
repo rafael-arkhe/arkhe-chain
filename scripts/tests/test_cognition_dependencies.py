@@ -1,8 +1,10 @@
 import copy
 import io
+import json
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -258,3 +260,46 @@ class CognitionDependenciesTests(unittest.TestCase):
 
     def test_repository_cognition_boundaries_pass(self):
         self.assertEqual(check_boundaries.check_boundaries(self.root), [])
+
+    def test_forbidden_barrier_and_crypto_crates_never_enter_cognition(self):
+        forbidden = {"arkhe-barrier", "arkhe-safety-mcu", "x25519-dalek"}
+
+        approved = json.loads(
+            (self.root / "config/cognition-dependencies.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            forbidden & set(approved.keys()),
+            set(),
+            "forbidden barrier/crypto crates must never be listed in cognition-dependencies.json",
+        )
+
+        workspace = tomllib.loads((self.root / "Cargo.toml").read_text(encoding="utf-8"))[
+            "workspace"
+        ]
+        cognition_crates = [
+            tomllib.loads((self.root / member / "Cargo.toml").read_text(encoding="utf-8"))[
+                "package"
+            ]["name"]
+            for member in sorted(workspace["members"])
+            if member.startswith("cognition/")
+        ]
+        tree_cmd = [
+            "cargo",
+            "tree",
+            "--locked",
+            "-e",
+            "normal,build,dev",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ]
+        for crate_name in cognition_crates:
+            tree_cmd.extend(["-p", crate_name])
+        raw_tree = subprocess.check_output(tree_cmd, cwd=self.root, text=True)
+        closure_names = {name for name, _version in parse_cargo_tree_packages(raw_tree)}
+        self.assertEqual(
+            forbidden & closure_names,
+            set(),
+            "forbidden barrier/crypto crates must never appear in the cognition/ transitive closure",
+        )

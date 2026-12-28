@@ -105,6 +105,7 @@ fn main() {
         purpose: purpose.into(),
         effects,
         ceilings: no_spend(),
+        jurisdictions: vec!["BR".into()],
         responsible: "arkhe-founder".into(),
     };
 

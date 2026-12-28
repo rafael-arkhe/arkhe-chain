@@ -137,8 +137,12 @@ public:
     void set_decode_perf_curve(std::vector<std::pair<int, float>> curve) { _decode_perf_curve = std::move(curve); }
 
     void update_runtime(int num_seqs, int graph_size, double forward_ms, double sampler_ms) {
+        TORCH_CHECK(graph_size > 0, "FAIL_CLOSED: MTPVarlen::update_runtime requires graph_size > 0, got ", graph_size);
+        TORCH_CHECK(!_decode_perf_curve.empty(), "FAIL_CLOSED: MTPVarlen::update_runtime requires non-empty decode_perf_curve");
         const auto curve_it = std::lower_bound(_decode_perf_curve.begin(), _decode_perf_curve.end(), graph_size,
             [](const auto &point, int size) { return point.first < size; });
+        TORCH_CHECK(curve_it != _decode_perf_curve.end(), "FAIL_CLOSED: MTPVarlen::update_runtime graph_size=", graph_size,
+            " exceeds max decode_perf_curve point=", _decode_perf_curve.back().first);
         const double baseline_ms = curve_it->second;
         _forward_time_slope.update(graph_size, (forward_ms - baseline_ms) / graph_size);
 

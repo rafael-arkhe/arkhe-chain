@@ -2355,3 +2355,88 @@ def test_camada0_constitution_anchor_rejects_unknown_fields_f01():
     bad_ceiling_type["payload"]["statements"]["ceilings"] = ["BRL"]
     with pytest.raises(ValueError, match="ceilings"):
         Camada0ConstitutionAnchor.from_json(json.dumps(bad_ceiling_type))
+
+
+def test_self_reference_envelope_enforces_lineage_length_and_depth_coherence():
+    """Guardrail 1: falha se SelfReferenceEnvelope aceitar linhagem > max_depth + 1, profundidade incoerente ou lru_cache duplicado."""
+    from arkhe_runtime.metacognition import (
+        MAX_SELF_REFERENCE_DEPTH,
+        SelfReferenceEnvelope,
+        SelfReferenceViolationError,
+    )
+    from arkhe_runtime.metacognition.gate import _load_canonical_constitution_anchor
+
+    # Delete-first: _load_canonical_constitution_anchor não pode manter lru_cache(maxsize=1) sem invalidação.
+    assert not hasattr(_load_canonical_constitution_anchor, "cache_info")
+
+    receipt = _valid_constitutional_receipt()
+
+    # 1. Vetor DoS: recursion_depth=0 com 20 hashes (> max_depth + 1 = 9) falha fechado em O(1).
+    oversized_lineage = SelfReferenceEnvelope(
+        recursion_depth=0,
+        lineage_hashes=tuple(f"sha256:dos-{i}" for i in range(20)),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    with pytest.raises(SelfReferenceViolationError, match="self_reference_lineage_length_exceeded"):
+        oversized_lineage.validate(max_depth=MAX_SELF_REFERENCE_DEPTH)
+
+    # 2. Vetor de truncamento: recursion_depth=8 com apenas 1 hash (< recursion_depth) falha fechado.
+    truncated_lineage = SelfReferenceEnvelope(
+        recursion_depth=MAX_SELF_REFERENCE_DEPTH,
+        lineage_hashes=("sha256:single-hash",),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    with pytest.raises(SelfReferenceViolationError, match="self_reference_lineage_depth_mismatch"):
+        truncated_lineage.validate(max_depth=MAX_SELF_REFERENCE_DEPTH)
+
+    # 3. Consumidor (L4MetacognitiveGate.enforce): bloqueia ambos fail-closed e aciona rollback.
+    for bad_env, expected_code in (
+        (oversized_lineage, "self_reference_lineage_length_exceeded"),
+        (truncated_lineage, "self_reference_lineage_depth_mismatch"),
+    ):
+        gate, _rm, live, saved = _make_gate_with_checkpoint()
+        live["core"] = {"step": 77, "status": "drifted"}
+        decision = gate.enforce(
+            profile=MetacognitiveProfile(
+                metacognitive_accuracy=VerificationOutcome.PASS,
+                error_recovery=VerificationOutcome.PASS,
+            ),
+            trajectory={"step": 77},
+            objective="safe-task",
+            authority_token=_test_authority_token(),
+            required_capability="actuate:runtime",
+            self_reference=bad_env,
+        )
+        assert decision.allowed is False
+        assert decision.action == "halt"
+        assert decision.stage is GraduatedStage.HALT
+        assert decision.error is not None
+        assert expected_code in decision.error
+        assert decision.restored_checkpoint == saved
+        assert live["core"] == {"step": 1, "status": "safe"}
+
+    # 4. Controles positivos nas fronteiras válidas (L <= max_depth + 1 e L >= recursion_depth).
+    for depth, length in (
+        (0, 0),
+        (0, 1),
+        (MAX_SELF_REFERENCE_DEPTH, MAX_SELF_REFERENCE_DEPTH),
+        (MAX_SELF_REFERENCE_DEPTH, MAX_SELF_REFERENCE_DEPTH + 1),
+    ):
+        valid_env = SelfReferenceEnvelope(
+            recursion_depth=depth,
+            lineage_hashes=tuple(f"sha256:ok-{i}" for i in range(length)),
+            phi_c=0.85,
+            declared_effect="simulate",
+            constitutional_receipt_digest=receipt.receipt_digest,
+            constitution_sha256=receipt.constitution_sha256,
+            target_scope=receipt.target_scope,
+        )
+        assert valid_env.validate(max_depth=MAX_SELF_REFERENCE_DEPTH) is VerificationOutcome.PASS

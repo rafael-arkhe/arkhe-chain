@@ -939,6 +939,7 @@ fn run_proprioceptive_loop(
     pacer.prepare_thread(period_ns);
     let mut next_deadline_ns = shared.clock.now_ns();
     let mut prev_imu_ns: Option<u64> = None;
+    let mut last_encoder_bus_seq: Option<u64> = None;
     let mut cycles = 0u64;
     let mut deadline_overruns = 0u64;
     let mut max_wakeup_overshoot_ns = 0u64;
@@ -983,7 +984,8 @@ fn run_proprioceptive_loop(
                                 SensorFusionError::StaleEncoderFeedback { .. }
                                 | SensorFusionError::EncoderClockSkew { .. }
                                 | SensorFusionError::StaleFrame { .. }
-                                | SensorFusionError::FutureSkewExceeded { .. } => {
+                                | SensorFusionError::FutureSkewExceeded { .. }
+                                | SensorFusionError::RegressiveTimestamp { .. } => {
                                     FLAG_ENCODERS_STALE
                                 }
                                 SensorFusionError::NonFiniteEncoder { .. }
@@ -1002,19 +1004,37 @@ fn run_proprioceptive_loop(
                     fallback
                 }
             },
-            None => match shared
-                .encoder_bus
-                .latest::<JointEncoderVector33>()
-                .map(|(_, enc)| enc)
-            {
-                Some(encoders) => match ekf.step_with_encoders(
+            None => match shared.encoder_bus.latest::<JointEncoderVector33>() {
+                Some((seq, encoders)) if last_encoder_bus_seq == Some(seq) => {
+                    if encoders
+                        .validate_against_timestamp(now_ns, config.encoder_max_stale_ns)
+                        .and_then(|()| {
+                            encoders.validate_against_timestamp(
+                                imu.timing.captured_at_ns,
+                                config.encoder_max_stale_ns,
+                            )
+                        })
+                        .is_ok()
+                    {
+                        ekf.step(&imu, dt_s)
+                    } else {
+                        let mut fallback = ekf.step(&imu, dt_s);
+                        fallback.joint_flags &= !FLAG_JOINTS_AVAILABLE;
+                        fallback.joint_flags |= FLAG_ENCODERS_STALE;
+                        fallback
+                    }
+                }
+                Some((seq, encoders)) => match ekf.step_with_encoders(
                     &imu,
                     &encoders,
                     dt_s,
                     now_ns,
                     config.encoder_max_stale_ns,
                 ) {
-                    Ok(state) => state,
+                    Ok(state) => {
+                        last_encoder_bus_seq = Some(seq);
+                        state
+                    }
                     Err(err) => {
                         let mut fallback = ekf.step(&imu, dt_s);
                         fallback.joint_flags &= !FLAG_JOINTS_AVAILABLE;
@@ -1022,7 +1042,8 @@ fn run_proprioceptive_loop(
                             SensorFusionError::StaleEncoderFeedback { .. }
                             | SensorFusionError::EncoderClockSkew { .. }
                             | SensorFusionError::StaleFrame { .. }
-                            | SensorFusionError::FutureSkewExceeded { .. } => {
+                            | SensorFusionError::FutureSkewExceeded { .. }
+                            | SensorFusionError::RegressiveTimestamp { .. } => {
                                 fallback.joint_flags |= FLAG_ENCODERS_STALE;
                             }
                             _ => {

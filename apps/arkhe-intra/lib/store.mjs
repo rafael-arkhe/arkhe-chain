@@ -16,7 +16,9 @@ export function db() {
   instance.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
     CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS documents_author_id ON documents(json_extract(value, '$.authorId'));
-    CREATE INDEX IF NOT EXISTS documents_state ON documents(json_extract(value, '$.state'));
+    DROP INDEX IF EXISTS documents_state;
+    CREATE INDEX IF NOT EXISTS documents_state_author_id
+      ON documents(json_extract(value, '$.state'), json_extract(value, '$.authorId'));
     CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT NOT NULL, previous TEXT NOT NULL, hash TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS events_at ON events(json_extract(value, '$.at'));
     CREATE INDEX IF NOT EXISTS events_actor ON events(json_extract(value, '$.actor'));
@@ -85,6 +87,7 @@ export function db() {
     CREATE TRIGGER IF NOT EXISTS no_lifecycle_delete BEFORE DELETE ON account_lifecycle BEGIN SELECT RAISE(ABORT,'append only'); END;
     CREATE TABLE IF NOT EXISTS account_recovery_grants(id TEXT PRIMARY KEY, target_id TEXT NOT NULL, revision INTEGER NOT NULL, token_hash TEXT NOT NULL UNIQUE, challenge TEXT NOT NULL, expires INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS account_recovery_requests(id TEXT PRIMARY KEY, grant_id TEXT NOT NULL UNIQUE, target_id TEXT NOT NULL, revision INTEGER NOT NULL, public_key TEXT NOT NULL, salt TEXT NOT NULL, password_hash TEXT NOT NULL, proof TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending');
+    CREATE INDEX IF NOT EXISTS account_recovery_requests_pending ON account_recovery_requests(status) WHERE status='pending';
     CREATE TABLE IF NOT EXISTS api_keys(
       id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, seat TEXT NOT NULL, display_name TEXT NOT NULL,
       key_prefix TEXT NOT NULL, secret_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,

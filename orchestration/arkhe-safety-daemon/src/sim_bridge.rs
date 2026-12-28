@@ -30,6 +30,10 @@ pub const MAX_SIM_BRIDGE_FRAME_BYTES: usize = 64 * 1024;
 /// Código de rejeição quando o quadro recebido excede [`MAX_SIM_BRIDGE_FRAME_BYTES`].
 pub const REJECTED_FRAME_TOO_LARGE: &str = "REJECTED_FRAME_TOO_LARGE";
 
+/// Código de rejeição quando `sim_time_ms` é não-finito (`NaN`/`±Inf`), negativo ou regride
+/// em relação ao último tick aceito na sessão.
+pub const REJECTED_INVALID_SIM_TIME: &str = "REJECTED_INVALID_SIM_TIME";
+
 /// Resultado da leitura limitada de uma linha NDJSON na fronteira `stdio`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundedLineRead {
@@ -112,6 +116,7 @@ pub struct SimTickResponse {
 #[derive(Debug, Clone)]
 pub struct SimBridgeSession {
     plane: SafetyPlane33Dof,
+    last_sim_time_ms: Option<f64>,
 }
 
 impl SimBridgeSession {
@@ -122,6 +127,7 @@ impl SimBridgeSession {
         }
         Ok(Self {
             plane: SafetyPlane33Dof::new(joint_limits),
+            last_sim_time_ms: None,
         })
     }
 
@@ -130,6 +136,7 @@ impl SimBridgeSession {
         validate_limits(0, limits)?;
         Ok(Self {
             plane: SafetyPlane33Dof::with_uniform_limits(limits),
+            last_sim_time_ms: None,
         })
     }
 
@@ -139,14 +146,28 @@ impl SimBridgeSession {
     }
 
     /// Processa um único passo físico de 1 kHz de forma determinística e fail-closed.
+    ///
+    /// Invariantes temporais obrigatórias:
+    /// - `req.sim_time_ms` deve ser finito (`is_finite()`) e não-negativo (`>= 0.0`).
+    /// - `req.sim_time_ms` deve ser monotonicamente não-decrescente em relação ao último
+    ///   tick aceito nesta sessão; regressões temporais falham fechadas com
+    ///   [`REJECTED_INVALID_SIM_TIME`].
     pub fn process_tick(&mut self, req: &SimTickRequest) -> SimTickResponse {
+        if req.hardware_estop {
+            self.plane.core_mut().trip_hardware_estop();
+        }
+        if !req.sim_time_ms.is_finite()
+            || req.sim_time_ms < 0.0
+            || self
+                .last_sim_time_ms
+                .is_some_and(|prev| req.sim_time_ms < prev)
+        {
+            return self.fail_closed_response(req.tick, REJECTED_INVALID_SIM_TIME);
+        }
         if req.operator_reset && !req.hardware_estop {
             self.plane
                 .core_mut()
                 .release_hardware_estop_by_physical_key();
-        }
-        if req.hardware_estop {
-            self.plane.core_mut().trip_hardware_estop();
         }
 
         if req.commands.len() != DOF_COUNT {
@@ -178,6 +199,7 @@ impl SimBridgeSession {
             .clamp_all_joints(&ordered, req.elapsed_since_heartbeat_ms, &mut out)
         {
             Ok(clamped_count) => {
+                self.last_sim_time_ms = Some(req.sim_time_ms);
                 let stage = self.plane.core().stage();
                 let estop_active = self.plane.core().estop_state() == HardwareEStopState::Tripped;
                 let de_energized_latched = self.plane.core().is_de_energized_latched();
@@ -219,6 +241,10 @@ impl SimBridgeSession {
     }
 
     /// Executa o loop síncrono NDJSON (1 linha por tick de 1 kHz) em `stdin`/`stdout`.
+    ///
+    /// Cada quadro é lido com teto estrito de [`MAX_SIM_BRIDGE_FRAME_BYTES`] e decodificado
+    /// sob a disciplina AACA F0.1 (rejeição fail-closed de chaves JSON duplicadas e campos
+    /// desconhecidos).
     pub fn run_stdio_loop<R: BufRead, W: Write>(
         &mut self,
         mut reader: R,
@@ -242,7 +268,9 @@ impl SimBridgeSession {
                         if trimmed.is_empty() {
                             continue;
                         }
-                        let resp = match serde_json::from_str::<SimTickRequest>(trimmed) {
+                        let resp = match arkhe_safety_protocol::decode_json_line::<SimTickRequest>(
+                            trimmed,
+                        ) {
                             Ok(req) => self.process_tick(&req),
                             Err(_) => {
                                 self.fail_closed_response(processed_ticks, REJECTED_MALFORMED_FRAME)
@@ -512,5 +540,127 @@ mod tests {
         assert_eq!(resp.clamped_count, DOF_COUNT);
         assert_eq!(resp.applied_commands.len(), DOF_COUNT);
         assert!(resp.applied_commands.iter().all(|c| c.torque_nm == 0.0));
+    }
+
+    #[test]
+    fn stdio_loop_rejects_duplicate_json_keys_and_non_finite_sim_time_fail_closed() {
+        let mut session =
+            SimBridgeSession::with_uniform_limits(SafetyLimits::new(50.0, 6.0, -2.5, 2.5))
+                .expect("sessão válida");
+
+        // 1) Chaves JSON duplicadas na fronteira stdio (AACA F0.1):
+        //    a) chave duplicada no topo tentando sobrescrever `hardware_estop: true` por `false`;
+        //    b) chave duplicada aninhada em `commands[0]` sobrescrevendo `torque_nm`.
+        let base_req = make_uniform_request(1, 0, 10.0, false);
+        let base_json = serde_json::to_string(&base_req).expect("serializar request base");
+        let dup_top = base_json.replacen(
+            r#""hardware_estop":false"#,
+            r#""hardware_estop":true,"hardware_estop":false"#,
+            1,
+        );
+        let dup_nested = base_json.replacen(
+            r#""torque_nm":10.0"#,
+            r#""torque_nm":999.0,"torque_nm":10.0"#,
+            1,
+        );
+
+        // 2) Sequência temporal em stdio: tick válido (10.0 ms), `sim_time_ms` negativo (-1.0 ms),
+        //    regressão temporal (5.0 ms < 10.0 ms) e avanço válido (11.0 ms).
+        let mut valid_t10 = make_uniform_request(2, 0, 12.0, false);
+        valid_t10.sim_time_ms = 10.0;
+        let mut negative_time = make_uniform_request(3, 0, 12.0, false);
+        negative_time.sim_time_ms = -1.0;
+        let mut regressed_time = make_uniform_request(4, 0, 12.0, false);
+        regressed_time.sim_time_ms = 5.0;
+        let mut valid_t11 = make_uniform_request(5, 0, 12.0, false);
+        valid_t11.sim_time_ms = 11.0;
+
+        let input = format!(
+            "{dup_top}\n{dup_nested}\n{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&valid_t10).unwrap(),
+            serde_json::to_string(&negative_time).unwrap(),
+            serde_json::to_string(&regressed_time).unwrap(),
+            serde_json::to_string(&valid_t11).unwrap(),
+        );
+        let mut output = Vec::new();
+        let ticks = session
+            .run_stdio_loop(Cursor::new(input.as_bytes()), &mut output)
+            .expect("loop stdio deve processar todos os quadros sem erro de I/O");
+        assert_eq!(ticks, 6);
+
+        let responses: Vec<SimTickResponse> = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("resposta NDJSON válida"))
+            .collect();
+        assert_eq!(responses.len(), 6);
+
+        // Quadros 0 e 1: chaves duplicadas rejeitadas fail-closed (REJECTED_MALFORMED_FRAME).
+        for (idx, resp) in responses.iter().take(2).enumerate() {
+            assert!(
+                !resp.ok,
+                "quadro {idx} com chave JSON duplicada deve retornar ok=false"
+            );
+            assert_eq!(
+                resp.rejection_code.as_deref(),
+                Some(REJECTED_MALFORMED_FRAME),
+                "quadro {idx} com chave JSON duplicada deve ser rejeitado com REJECTED_MALFORMED_FRAME"
+            );
+            assert!(resp.applied_commands.iter().all(|c| c.torque_nm == 0.0));
+        }
+
+        // Quadro 2: sim_time_ms = 10.0 aceito.
+        assert!(
+            responses[2].ok,
+            "tick nominal com sim_time_ms=10.0 deve ser aceito"
+        );
+
+        // Quadro 3: sim_time_ms = -1.0 rejeitado fail-closed.
+        assert!(!responses[3].ok, "sim_time_ms negativo deve falhar fechado");
+        assert_eq!(
+            responses[3].rejection_code.as_deref(),
+            Some(REJECTED_INVALID_SIM_TIME)
+        );
+        assert!(responses[3]
+            .applied_commands
+            .iter()
+            .all(|c| c.torque_nm == 0.0));
+
+        // Quadro 4: regressão temporal (5.0 < 10.0) rejeitada fail-closed.
+        assert!(
+            !responses[4].ok,
+            "regressão temporal de sim_time_ms deve falhar fechado"
+        );
+        assert_eq!(
+            responses[4].rejection_code.as_deref(),
+            Some(REJECTED_INVALID_SIM_TIME)
+        );
+        assert!(responses[4]
+            .applied_commands
+            .iter()
+            .all(|c| c.torque_nm == 0.0));
+
+        // Quadro 5: avanço monotônico (11.0 >= 10.0) aceito.
+        assert!(
+            responses[5].ok,
+            "avanço monotônico de sim_time_ms deve ser aceito"
+        );
+
+        // 3) Valores não-finitos (NaN, +Inf, -Inf) diretamente em `process_tick`.
+        for bad_time in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.001, 10.999] {
+            let mut req = make_uniform_request(6, 0, 10.0, false);
+            req.sim_time_ms = bad_time;
+            let resp = session.process_tick(&req);
+            assert!(
+                !resp.ok,
+                "sim_time_ms inválido ({bad_time}) deve falhar fechado"
+            );
+            assert_eq!(
+                resp.rejection_code.as_deref(),
+                Some(REJECTED_INVALID_SIM_TIME),
+                "sim_time_ms inválido ({bad_time}) deve retornar REJECTED_INVALID_SIM_TIME"
+            );
+            assert!(resp.applied_commands.iter().all(|c| c.torque_nm == 0.0));
+        }
     }
 }

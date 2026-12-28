@@ -1478,4 +1478,46 @@ fn test_external_v1_h5_receipt_verifier_rejects_tampered_payload() {
         "verificador externo deve rejeitar chaves JSON duplicadas: {dup_verdict}"
     );
     assert_eq!(dup_verdict["status"], "FAIL_CLOSED");
+
+    // 3i. Rejeição fail-closed de surrogate UTF-16 isolado (\ud800) na fronteira sintática.
+    let provider_tx_id = stripe_receipt.settlement.provider_tx_id.as_str();
+    let surrogate_payload = stripe_json.replacen(
+        &format!("\"provider_tx_id\":\"{provider_tx_id}\""),
+        &format!("\"provider_tx_id\":\"{provider_tx_id}\\ud800\""),
+        1,
+    );
+    assert_ne!(
+        surrogate_payload, stripe_json,
+        "injeção de escape \\ud800 em settlement.provider_tx_id deve alterar o payload JSON"
+    );
+    let (surrogate_ok, surrogate_verdict) = invoke_external_v1_h5_verifier(&surrogate_payload);
+    assert!(
+        !surrogate_ok,
+        "verificador externo deve rejeitar surrogate UTF-16 isolado em modo fail-closed: {surrogate_verdict}"
+    );
+    assert_eq!(
+        surrogate_verdict["schema"],
+        CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA
+    );
+    assert_eq!(surrogate_verdict["status"], "FAIL_CLOSED");
+    assert_eq!(surrogate_verdict["checks_passed"], json!([]));
+    let surrogate_errors = surrogate_verdict["errors"]
+        .as_array()
+        .expect("errors deve ser uma lista JSON para surrogate isolado");
+    assert!(
+        !surrogate_errors.is_empty(),
+        "lista de erros não pode estar vazia para surrogate isolado"
+    );
+    assert!(
+        surrogate_errors
+            .iter()
+            .all(|e| e.as_str().is_some_and(|s| s.starts_with("FAIL_CLOSED:"))),
+        "todos os erros devem usar prefixo FAIL_CLOSED para surrogate isolado: {surrogate_errors:?}"
+    );
+    assert!(
+        surrogate_errors.iter().any(|e| e
+            .as_str()
+            .is_some_and(|s| s.to_lowercase().contains("surrogate"))),
+        "erro deve informar rejeição de surrogate UTF-16 isolado: {surrogate_errors:?}"
+    );
 }

@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+from collections.abc import Sequence
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import pytest
 from arkhe_runtime.eval_harness import (
@@ -65,6 +67,7 @@ from arkhe_runtime.experiment_contract import (
     invalidate_on_dependency_change,
     measure_bpe_tokenizer_fertility,
     measurement_from_eval_receipt,
+    sha256_jcs_canonical,
     sign_cognitive_prereg_contract,
     sign_measurement,
     transition_task_state,
@@ -73,15 +76,33 @@ from arkhe_runtime.experiment_contract import (
 )
 from arkhe_runtime.mup_coordinate_check import run_mup_coordinate_check
 from arkhe_runtime.pretraining_arch_contract import (
+    COMPUTE_DTYPE_PARAM_BYTES,
+    REASON_DIST_NON_DETERMINISTIC_RANK_SEED,
+    REASON_DIST_PIPELINE_BUBBLE_EXCEEDED,
+    REASON_DIST_PIPELINE_SCHEDULE_WITHOUT_PP,
+    REASON_DIST_PP_REQUIRES_SCHEDULE,
+    REASON_DIST_TOPOLOGY_MISMATCH,
+    REASON_DIST_TP_HEADS_NOT_DIVISIBLE,
+    REASON_DIST_TP_KV_HEADS_NOT_DIVISIBLE,
+    REASON_DIST_TP_MISSING_HEADS,
+    REASON_DIST_VRAM_BUDGET_EXCEEDED,
+    REASON_FP8_FORBIDS_LOSS_SCALING,
+    REASON_NON_FP8_FORBIDS_FP8_FIELDS,
     ArchitectureSpec,
     CoordinateCheckEvidence,
+    DistributedTrainingSpec,
     MuPCoordinateCheckSpec,
     NumericPrecisionSpec,
     OptimizerPartitionSpec,
+    PipelineSchedule,
     PretrainingArchContract,
     PretrainingArchContractError,
     PretrainingArchitectureOptimizerContract,
     ScaleTier,
+    ShardingStrategy,
+    compute_pipeline_bubble_ratio,
+    derive_rank_seed,
+    estimate_distributed_vram_gb,
     validate_arch_optimizer_contract,
 )
 
@@ -954,10 +975,16 @@ def test_f1_rejects_local_first_without_gqa_qknorm_or_fp32_accumulators() -> Non
     assert manifest_with_contract.experiment_hash() == manifest_with_contract.artifact_digest()
     assert manifest_with_contract.experiment_hash() != base_manifest.experiment_hash()
 
-    # Alterar compute_dtype de BF16 para FP8 (com FP32 + z-loss) permanece válido e altera experiment_hash()
+    # Alterar compute_dtype de BF16 para FP8 (com FP32 + delayed_scaling + E4M3_FWD_E5M2_BWD + z-loss) permanece válido e altera experiment_hash()
     fp8_contract = replace(
         valid_contract,
-        numeric_precision=replace(valid_contract.numeric_precision, compute_dtype="FP8"),
+        numeric_precision=replace(
+            valid_contract.numeric_precision,
+            compute_dtype="FP8",
+            fp8_scaling_strategy="delayed_scaling",
+            fp8_amax_history_len=16,
+            fp8_format="E4M3_FWD_E5M2_BWD",
+        ),
     )
     manifest_fp8 = replace(base_manifest, pretraining_arch_contract=fp8_contract)
     manifest_fp8.validate()
@@ -1003,17 +1030,17 @@ def test_f1_rejects_local_first_without_gqa_qknorm_or_fp32_accumulators() -> Non
         replace(base_manifest, pretraining_arch_contract=fp8_no_fp32).validate()
     assert exc_fp32.value.reason == "non_fp32_master_accumulator_rejected"
 
-    # 5. compute_dtype fora de {BF16, FP8} e ausência de z-loss -> rejeitados fail-closed
-    fp16_contract = replace(
+    # 5. compute_dtype fora de {BF16, FP16, FP8} e ausência de z-loss -> rejeitados fail-closed
+    invalid_dtype_contract = replace(
         valid_contract,
         numeric_precision=NumericPrecisionSpec(
-            compute_dtype="FP16",
+            compute_dtype="INT8",
             master_accumulator_dtype="FP32",
             z_loss_coeff=1e-4,
         ),
     )
     with pytest.raises(PretrainingArchContractError) as exc_dtype:
-        replace(base_manifest, pretraining_arch_contract=fp16_contract).validate()
+        replace(base_manifest, pretraining_arch_contract=invalid_dtype_contract).validate()
     assert exc_dtype.value.reason == "invalid_compute_dtype"
 
     no_zloss = replace(
@@ -3077,3 +3104,1427 @@ def test_f1_fertility_and_shard_ingestion_rejects_permissive_json_f0_1(tmp_path:
         assert exc_shard.value.reason == expected_reason, (
             f"load_f1_shard_texts falhou em mapear {case_name}: {exc_shard.value.reason}"
         )
+
+
+def test_mixed_precision_bf16_fp16_fp8_contract_fail_closed() -> None:
+    """Valida fail-closed o contrato de Mixed Precision (BF16/FP16/FP8) e grad_clip_norm."""
+    base_contract = _build_valid_local_first_pretraining_contract()
+
+    # 1. BF16 válido: sem loss scaling, acumulador FP32, grad_clip_norm > 0
+    bf16_valid = replace(
+        base_contract,
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+            loss_scaling_mode="none",
+            grad_clip_norm=1.0,
+        ),
+    )
+    assert validate_arch_optimizer_contract(bf16_valid) == bf16_valid
+    assert bf16_valid.numeric_precision.to_canonical_dict()["grad_clip_norm"] == 1.0
+
+    # BF16 com dynamic_grad_scaler ou init_scale deve falhar fechado
+    for bad_bf16 in (
+        NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+            loss_scaling_mode="dynamic_grad_scaler",
+            init_scale=65536.0,
+        ),
+        NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+            loss_scaling_mode="none",
+            init_scale=1024.0,
+        ),
+    ):
+        with pytest.raises(PretrainingArchContractError) as exc_bf16:
+            validate_arch_optimizer_contract(replace(base_contract, numeric_precision=bad_bf16))
+        assert exc_bf16.value.reason == "bf16_forbids_loss_scaling"
+
+    # 2. FP16 válido: exige loss_scaling_mode="dynamic_grad_scaler" com init_scale > 0
+    fp16_valid = replace(
+        base_contract,
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="FP16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+            loss_scaling_mode="dynamic_grad_scaler",
+            init_scale=65536.0,
+            grad_clip_norm=0.5,
+        ),
+    )
+    assert validate_arch_optimizer_contract(fp16_valid) == fp16_valid
+    assert fp16_valid.contract_digest() != bf16_valid.contract_digest()
+
+    # FP16 sem dynamic_grad_scaler -> rejeitado fail-closed
+    fp16_no_scaler = replace(
+        base_contract,
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="FP16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+            loss_scaling_mode="none",
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_fp16_mode:
+        validate_arch_optimizer_contract(fp16_no_scaler)
+    assert exc_fp16_mode.value.reason == "fp16_requires_dynamic_grad_scaler"
+
+    # FP16 com init_scale ausente, <= 0 ou não finito -> rejeitado fail-closed
+    for bad_scale in (None, 0.0, -512.0, float("nan"), float("inf")):
+        fp16_bad_scale = replace(
+            base_contract,
+            numeric_precision=NumericPrecisionSpec(
+                compute_dtype="FP16",
+                master_accumulator_dtype="FP32",
+                z_loss_coeff=1e-4,
+                loss_scaling_mode="dynamic_grad_scaler",
+                init_scale=bad_scale,
+            ),
+        )
+        with pytest.raises(PretrainingArchContractError) as exc_scale:
+            validate_arch_optimizer_contract(fp16_bad_scale)
+        assert exc_scale.value.reason == "invalid_loss_scaling_init_scale"
+
+    # 3. FP8 válido: delayed_scaling e current_scaling com amax_history_len >= 1 e E4M3_FWD_E5M2_BWD
+    for strategy, hist_len in (("delayed_scaling", 16), ("current_scaling", 1)):
+        fp8_valid = replace(
+            base_contract,
+            numeric_precision=NumericPrecisionSpec(
+                compute_dtype="FP8",
+                master_accumulator_dtype="FP32",
+                z_loss_coeff=1e-4,
+                fp8_scaling_strategy=strategy,
+                fp8_amax_history_len=hist_len,
+                fp8_format="E4M3_FWD_E5M2_BWD",
+                grad_clip_norm=1.0,
+            ),
+        )
+        assert validate_arch_optimizer_contract(fp8_valid) == fp8_valid
+
+    # FP8 sem fp8_scaling_strategy -> rejeitado fail-closed
+    fp8_missing_strategy = replace(
+        base_contract,
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="FP8",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+            fp8_amax_history_len=16,
+            fp8_format="E4M3_FWD_E5M2_BWD",
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_fp8_strat:
+        validate_arch_optimizer_contract(fp8_missing_strategy)
+    assert exc_fp8_strat.value.reason == "fp8_missing_scaling_strategy"
+
+    # FP8 com estratégia inválida -> rejeitado fail-closed
+    fp8_bad_strategy = replace(
+        base_contract,
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="FP8",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+            fp8_scaling_strategy="static_scaling",
+            fp8_amax_history_len=16,
+            fp8_format="E4M3_FWD_E5M2_BWD",
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_fp8_bad_strat:
+        validate_arch_optimizer_contract(fp8_bad_strategy)
+    assert exc_fp8_bad_strat.value.reason == "fp8_invalid_scaling_strategy"
+
+    # FP8 com fp8_amax_history_len <= 0 ou ausente -> rejeitado fail-closed
+    for bad_hist in (None, 0, -4):
+        fp8_bad_hist = replace(
+            base_contract,
+            numeric_precision=NumericPrecisionSpec(
+                compute_dtype="FP8",
+                master_accumulator_dtype="FP32",
+                z_loss_coeff=1e-4,
+                fp8_scaling_strategy="delayed_scaling",
+                fp8_amax_history_len=bad_hist,
+                fp8_format="E4M3_FWD_E5M2_BWD",
+            ),
+        )
+        with pytest.raises(PretrainingArchContractError) as exc_fp8_hist:
+            validate_arch_optimizer_contract(fp8_bad_hist)
+        assert exc_fp8_hist.value.reason == "fp8_invalid_amax_history_len"
+
+    # FP8 com fp8_format incorreto -> rejeitado fail-closed
+    fp8_bad_fmt = replace(
+        base_contract,
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="FP8",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+            fp8_scaling_strategy="delayed_scaling",
+            fp8_amax_history_len=16,
+            fp8_format="E4M3_ONLY",
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_fp8_fmt:
+        validate_arch_optimizer_contract(fp8_bad_fmt)
+    assert exc_fp8_fmt.value.reason == "fp8_invalid_format"
+
+    # 4. master_accumulator_dtype != FP32 e grad_clip_norm <= 0 / NaN -> rejeitados fail-closed
+    for dtype_mode in ("BF16", "FP16", "FP8"):
+        kwargs: dict[str, Any] = {
+            "compute_dtype": dtype_mode,
+            "master_accumulator_dtype": "FP16",
+            "z_loss_coeff": 1e-4,
+        }
+        if dtype_mode == "FP16":
+            kwargs.update(loss_scaling_mode="dynamic_grad_scaler", init_scale=65536.0)
+        elif dtype_mode == "FP8":
+            kwargs.update(
+                fp8_scaling_strategy="delayed_scaling",
+                fp8_amax_history_len=16,
+                fp8_format="E4M3_FWD_E5M2_BWD",
+            )
+        with pytest.raises(PretrainingArchContractError) as exc_master:
+            validate_arch_optimizer_contract(
+                replace(base_contract, numeric_precision=NumericPrecisionSpec(**kwargs))
+            )
+        assert exc_master.value.reason == "non_fp32_master_accumulator_rejected"
+
+    for bad_clip in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(PretrainingArchContractError) as exc_clip:
+            validate_arch_optimizer_contract(
+                replace(
+                    base_contract,
+                    numeric_precision=NumericPrecisionSpec(
+                        compute_dtype="BF16",
+                        master_accumulator_dtype="FP32",
+                        z_loss_coeff=1e-4,
+                        grad_clip_norm=bad_clip,
+                    ),
+                )
+            )
+        assert exc_clip.value.reason == "invalid_grad_clip_norm"
+
+    # 5. Exclusividade cross-dtype fail-closed: BF16/FP16 proíbem campos FP8; FP8 proíbe loss scaling
+    fp8_only_field_cases: tuple[dict[str, Any], ...] = (
+        {"fp8_scaling_strategy": "delayed_scaling"},
+        {"fp8_amax_history_len": 16},
+        {"fp8_format": "E4M3_FWD_E5M2_BWD"},
+    )
+    for fp8_field_kwargs in fp8_only_field_cases:
+        bf16_with_fp8_field = replace(
+            base_contract,
+            numeric_precision=NumericPrecisionSpec(
+                compute_dtype="BF16",
+                master_accumulator_dtype="FP32",
+                z_loss_coeff=1e-4,
+                loss_scaling_mode="none",
+                **fp8_field_kwargs,
+            ),
+        )
+        with pytest.raises(PretrainingArchContractError) as exc_bf16_fp8:
+            validate_arch_optimizer_contract(bf16_with_fp8_field)
+        assert exc_bf16_fp8.value.reason == REASON_NON_FP8_FORBIDS_FP8_FIELDS
+
+        fp16_with_fp8_field = replace(
+            base_contract,
+            numeric_precision=NumericPrecisionSpec(
+                compute_dtype="FP16",
+                master_accumulator_dtype="FP32",
+                z_loss_coeff=1e-4,
+                loss_scaling_mode="dynamic_grad_scaler",
+                init_scale=65536.0,
+                **fp8_field_kwargs,
+            ),
+        )
+        with pytest.raises(PretrainingArchContractError) as exc_fp16_fp8:
+            validate_arch_optimizer_contract(fp16_with_fp8_field)
+        assert exc_fp16_fp8.value.reason == REASON_NON_FP8_FORBIDS_FP8_FIELDS
+
+    for bad_fp8_scaling in (
+        {"loss_scaling_mode": "dynamic_grad_scaler", "init_scale": 65536.0},
+        {"loss_scaling_mode": "dynamic_grad_scaler", "init_scale": None},
+        {"loss_scaling_mode": "none", "init_scale": 1024.0},
+    ):
+        fp8_with_loss_scaling = replace(
+            base_contract,
+            numeric_precision=NumericPrecisionSpec(
+                compute_dtype="FP8",
+                master_accumulator_dtype="FP32",
+                z_loss_coeff=1e-4,
+                fp8_scaling_strategy="delayed_scaling",
+                fp8_amax_history_len=16,
+                fp8_format="E4M3_FWD_E5M2_BWD",
+                **bad_fp8_scaling,
+            ),
+        )
+        with pytest.raises(PretrainingArchContractError) as exc_fp8_ls:
+            validate_arch_optimizer_contract(fp8_with_loss_scaling)
+        assert exc_fp8_ls.value.reason == REASON_FP8_FORBIDS_LOSS_SCALING
+
+
+def test_mixed_precision_runner_grad_scaler_delayed_fp8_and_nan_guard_zero_weight_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida GradScaler (FP16), DelayedScaling O(1) (FP8) e guarda NaN/Inf com zero updates de pesos."""
+    import contextlib
+    from collections import deque
+
+    import numpy as np
+    from arkhe_runtime import pretraining_mup_runner as runner
+    from arkhe_runtime.pretraining_mup_runner import (
+        MuPModelConfig,
+        WSDSchedule,
+        _simulate_fp8_e4m3_tensor,
+        run_pretraining_steps,
+    )
+
+    schedule = WSDSchedule(peak_lr=1e-3, warmup_steps=1, stable_steps=1, decay_steps=1)
+
+    # MuPModelConfig deve validar fail-closed FP16 sem GradScaler e FP8 sem estratégia
+    with pytest.raises(PretrainingArchContractError) as exc_cfg_fp16:
+        MuPModelConfig(compute_dtype="FP16", loss_scaling_mode="none")
+    assert exc_cfg_fp16.value.reason == "fp16_requires_dynamic_grad_scaler"
+
+    with pytest.raises(PretrainingArchContractError) as exc_cfg_fp8:
+        MuPModelConfig(compute_dtype="FP8")
+    assert exc_cfg_fp8.value.reason == "fp8_missing_scaling_strategy"
+
+    try:
+        import torch
+    except ImportError:
+        torch = None
+
+    if torch is not None:
+        # 1. FP16 instancia torch.amp.GradScaler e completa o loop de treino
+        scaler_calls: list[dict[str, Any]] = []
+        real_grad_scaler = torch.amp.GradScaler
+
+        def _spy_grad_scaler(*args: Any, **kwargs: Any) -> Any:
+            scaler_calls.append({"args": args, "kwargs": kwargs})
+            return real_grad_scaler(*args, **kwargs)
+
+        monkeypatch.setattr(torch.amp, "GradScaler", _spy_grad_scaler)
+        fp16_cfg = MuPModelConfig(
+            vocab_size=32,
+            d_model=32,
+            base_d_model=32,
+            n_layers=1,
+            n_heads=2,
+            n_kv_heads=1,
+            ffn_hidden_dim=64,
+            max_seq_len=16,
+            compute_dtype="FP16",
+            loss_scaling_mode="dynamic_grad_scaler",
+            init_scale=1024.0,
+            grad_clip_norm=0.75,
+        )
+        fp16_summary = run_pretraining_steps(
+            fp16_cfg, schedule, device="cpu", batch_size=2, seq_len=8, seed=11
+        )
+        assert len(scaler_calls) == 1
+        assert scaler_calls[0]["kwargs"].get("init_scale") == 1024.0
+        assert fp16_summary.numeric_precision.compute_dtype == "FP16"
+        assert fp16_summary.numeric_precision.loss_scaling_mode == "dynamic_grad_scaler"
+        assert fp16_summary.numeric_precision.grad_clip_norm == 0.75
+
+        # 2. FP8 Delayed Scaling usa janela deslizante deque O(1) em _simulate_fp8_e4m3_tensor
+        history: deque[float] = deque(maxlen=3)
+        t1 = torch.tensor([10.0, -2.0], dtype=torch.float32)
+        t2 = torch.tensor([1.0, -0.5], dtype=torch.float32)
+        t3 = torch.tensor([2.0, -1.0], dtype=torch.float32)
+        t4 = torch.tensor([0.5, -0.25], dtype=torch.float32)
+        _simulate_fp8_e4m3_tensor(t1, amax_history=history, scaling_strategy="delayed_scaling")
+        assert list(history) == [10.0]
+        q_delayed = _simulate_fp8_e4m3_tensor(
+            t2, amax_history=history, scaling_strategy="delayed_scaling"
+        )
+        q_current = _simulate_fp8_e4m3_tensor(t2, scaling_strategy="current_scaling")
+        assert list(history) == [10.0, 1.0]
+        # Com amax histórico 10.0, quantização delayed difere do current_scaling (amax 1.0)
+        assert not torch.equal(q_delayed, q_current)
+        _simulate_fp8_e4m3_tensor(t3, amax_history=history, scaling_strategy="delayed_scaling")
+        _simulate_fp8_e4m3_tensor(t4, amax_history=history, scaling_strategy="delayed_scaling")
+        # deque(maxlen=3) descartou o 10.0 antigo em O(1)
+        assert len(history) == 3
+        assert list(history) == [1.0, 2.0, 0.5]
+
+        fp8_cfg = MuPModelConfig(
+            vocab_size=32,
+            d_model=32,
+            base_d_model=32,
+            n_layers=1,
+            n_heads=2,
+            n_kv_heads=1,
+            ffn_hidden_dim=64,
+            max_seq_len=16,
+            compute_dtype="FP8",
+            fp8_scaling_strategy="delayed_scaling",
+            fp8_amax_history_len=16,
+            fp8_format="E4M3_FWD_E5M2_BWD",
+            grad_clip_norm=1.0,
+        )
+        fp8_summary = run_pretraining_steps(
+            fp8_cfg, schedule, device="cpu", batch_size=2, seq_len=8, seed=11
+        )
+        assert fp8_summary.numeric_precision.compute_dtype == "FP8"
+        assert fp8_summary.numeric_precision.fp8_scaling_strategy == "delayed_scaling"
+        assert fp8_summary.numeric_precision.fp8_amax_history_len == 16
+
+        # 3. Teste negativo: injeção de NaN (loss e gradiente) comprova ZERO atualização de pesos
+        bf16_cfg = MuPModelConfig(
+            vocab_size=32,
+            d_model=32,
+            base_d_model=32,
+            n_layers=1,
+            n_heads=2,
+            n_kv_heads=1,
+            ffn_hidden_dim=64,
+            max_seq_len=16,
+            compute_dtype="BF16",
+            grad_clip_norm=1.0,
+        )
+        captured_models: list[Any] = []
+        initial_snapshots: list[dict[str, Any]] = []
+        real_build_model = runner.build_mup_transformer_model
+
+        def _capture_model(cfg: MuPModelConfig) -> Any:
+            mdl = real_build_model(cfg)
+            captured_models.append(mdl)
+            initial_snapshots.append({k: v.detach().clone() for k, v in mdl.named_parameters()})
+            return mdl
+
+        monkeypatch.setattr(runner, "build_mup_transformer_model", _capture_model)
+
+        # 3a. Loss NaN -> aborta antes de opt.step() sem alterar nenhum peso
+        monkeypatch.setattr(
+            runner,
+            "compute_lm_loss_with_z_loss",
+            lambda logits, targets, *, z_loss_coeff: (
+                logits.sum() * float("nan"),
+                float("nan"),
+                float("nan"),
+            ),
+        )
+        with pytest.raises(PretrainingArchContractError) as exc_nan_loss:
+            run_pretraining_steps(bf16_cfg, schedule, device="cpu", batch_size=2, seq_len=8, seed=7)
+        assert exc_nan_loss.value.reason == "non_finite_loss_or_grad"
+        for name, param in captured_models[-1].named_parameters():
+            assert torch.equal(param.detach(), initial_snapshots[-1][name]), (
+                f"Peso {name} foi alterado apesar de loss NaN!"
+            )
+
+        # 3b. Gradiente NaN -> aborta antes de opt.step() sem alterar nenhum peso
+        monkeypatch.undo()
+        captured_models.clear()
+        initial_snapshots.clear()
+        monkeypatch.setattr(runner, "build_mup_transformer_model", _capture_model)
+
+        def _inject_nan_grad_clip(params: Any, max_norm: float) -> Any:
+            for p in params:
+                if p.grad is not None:
+                    p.grad.fill_(float("nan"))
+            return torch.tensor(float("nan"))
+
+        monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", _inject_nan_grad_clip)
+        with pytest.raises(PretrainingArchContractError) as exc_nan_grad:
+            run_pretraining_steps(bf16_cfg, schedule, device="cpu", batch_size=2, seq_len=8, seed=7)
+        assert exc_nan_grad.value.reason == "non_finite_loss_or_grad"
+        for name, param in captured_models[-1].named_parameters():
+            assert torch.equal(param.detach(), initial_snapshots[-1][name]), (
+                f"Peso {name} foi alterado apesar de gradiente NaN!"
+            )
+        return
+
+    # Caminho sem PyTorch instalado: exercita a implementação real de run_pretraining_steps()
+    # e _simulate_fp8_e4m3_tensor() com tensores determinísticos em NumPy comprovando zero updates.
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray, *, dtype: Any = np.float32) -> None:
+            self.arr = np.asarray(arr, dtype=dtype)
+            self.dtype = self.arr.dtype
+            self.grad: _FakeTensor | None = None
+            self.requires_grad = True
+
+        def to(self, *, dtype: Any = None) -> _FakeTensor:
+            return _FakeTensor(self.arr, dtype=dtype or self.dtype)
+
+        def abs(self) -> _FakeTensor:
+            return _FakeTensor(np.abs(self.arr), dtype=self.dtype)
+
+        def amax(self) -> _FakeTensor:
+            return _FakeTensor(np.array(np.max(self.arr), dtype=self.dtype), dtype=self.dtype)
+
+        def clamp(self, min: float | None = None, max: float | None = None) -> _FakeTensor:
+            return _FakeTensor(np.clip(self.arr, min, max), dtype=self.dtype)
+
+        def round(self) -> _FakeTensor:
+            return _FakeTensor(np.round(self.arr), dtype=self.dtype)
+
+        def detach(self) -> _FakeTensor:
+            return _FakeTensor(self.arr.copy(), dtype=self.dtype)
+
+        def item(self) -> float:
+            return float(self.arr.reshape(-1)[0])
+
+        def backward(self) -> None:
+            return None
+
+        def __truediv__(self, other: Any) -> _FakeTensor:
+            val = other.arr if isinstance(other, _FakeTensor) else other
+            return _FakeTensor(self.arr / val, dtype=self.dtype)
+
+        def __mul__(self, other: Any) -> _FakeTensor:
+            val = other.arr if isinstance(other, _FakeTensor) else other
+            return _FakeTensor(self.arr * val, dtype=self.dtype)
+
+        def __add__(self, other: Any) -> _FakeTensor:
+            val = other.arr if isinstance(other, _FakeTensor) else other
+            return _FakeTensor(self.arr + val, dtype=self.dtype)
+
+        def __sub__(self, other: Any) -> _FakeTensor:
+            val = other.arr if isinstance(other, _FakeTensor) else other
+            return _FakeTensor(self.arr - val, dtype=self.dtype)
+
+    scaler_events: list[dict[str, Any]] = []
+
+    class _FakeGradScaler:
+        def __init__(
+            self, device_type: str = "cpu", *, init_scale: float = 65536.0, enabled: bool = True
+        ) -> None:
+            scaler_events.append(
+                {"device_type": device_type, "init_scale": init_scale, "enabled": enabled}
+            )
+            self.scale_val = init_scale
+            self.enabled = enabled
+
+        def scale(self, loss: _FakeTensor) -> _FakeTensor:
+            return loss
+
+        def unscale_(self, opt: Any) -> None:
+            return None
+
+        def step(self, opt: Any) -> None:
+            opt.step()
+
+        def update(self) -> None:
+            return None
+
+    class _FakeOpt:
+        def __init__(self, params: Sequence[_FakeTensor], lr: float = 1e-3, **_: Any) -> None:
+            self.params = list(params)
+            self.param_groups = [{"lr": lr, "params": self.params}]
+            self.step_count = 0
+
+        def zero_grad(self, set_to_none: bool = True) -> None:
+            for p in self.params:
+                p.grad = None
+
+        def step(self) -> None:
+            self.step_count += 1
+            for p in self.params:
+                p.arr = p.arr + 1.0
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.w = _FakeTensor(np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32))
+            self.last_activation_rms = 0.5
+
+        def to(self, *, device: str = "cpu") -> _FakeModel:
+            return self
+
+        def train(self) -> None:
+            return None
+
+        def parameters(self) -> list[_FakeTensor]:
+            return [self.w]
+
+        def __call__(self, x: Any) -> _FakeTensor:
+            return self.w
+
+    class _FakeTorch:
+        float32 = np.float32
+        bfloat16 = "bfloat16"
+        float16 = "float16"
+
+        class amp:
+            GradScaler = _FakeGradScaler
+
+            @staticmethod
+            def autocast(device_type: str, dtype: Any) -> Any:
+                return contextlib.nullcontext()
+
+        class optim:
+            AdamW = _FakeOpt
+
+        class nn:
+            class utils:
+                @staticmethod
+                def clip_grad_norm_(params: Any, max_norm: float) -> _FakeTensor:
+                    vals = [p.grad.arr for p in params if p.grad is not None]
+                    if not vals:
+                        return _FakeTensor(np.array([0.0], dtype=np.float32))
+                    norm = float(np.sqrt(sum(float(np.sum(v * v)) for v in vals)))
+                    return _FakeTensor(np.array([norm], dtype=np.float32))
+
+        @staticmethod
+        def manual_seed(seed: int) -> None:
+            return None
+
+        @staticmethod
+        def isfinite(t: _FakeTensor) -> Any:
+            class _BoolTensor:
+                def __init__(self, val: bool) -> None:
+                    self._val = val
+
+                def all(self) -> _BoolTensor:
+                    return self
+
+                def item(self) -> bool:
+                    return self._val
+
+            return _BoolTensor(bool(np.all(np.isfinite(t.arr))))
+
+    monkeypatch.setattr(runner, "require_torch", lambda: _FakeTorch)
+
+    # 1. FP8 Delayed Scaling com deque O(1)
+    history_np: deque[float] = deque(maxlen=2)
+    q1 = _simulate_fp8_e4m3_tensor(
+        _FakeTensor(np.array([10.0, -2.0], dtype=np.float32)),
+        amax_history=history_np,
+        scaling_strategy="delayed_scaling",
+    )
+    assert list(history_np) == [10.0]
+    assert np.all(np.isfinite(q1.arr))
+    q_delayed_np = _simulate_fp8_e4m3_tensor(
+        _FakeTensor(np.array([1.0, -0.5], dtype=np.float32)),
+        amax_history=history_np,
+        scaling_strategy="delayed_scaling",
+    )
+    q_current_np = _simulate_fp8_e4m3_tensor(
+        _FakeTensor(np.array([1.0, -0.5], dtype=np.float32)),
+        scaling_strategy="current_scaling",
+    )
+    assert list(history_np) == [10.0, 1.0]
+    assert not np.array_equal(q_delayed_np.arr, q_current_np.arr)
+    _simulate_fp8_e4m3_tensor(
+        _FakeTensor(np.array([0.5, -0.25], dtype=np.float32)),
+        amax_history=history_np,
+        scaling_strategy="delayed_scaling",
+    )
+    assert list(history_np) == [1.0, 0.5]
+
+    # 2. FP16 instancia GradScaler e NaN loss aborta com zero updates de pesos
+    model_fp16 = _FakeModel()
+    initial_w_fp16 = model_fp16.w.arr.copy()
+    fake_partition = runner.ParameterPartitionResult(
+        muon_param_names=("blocks.0.attn.q_proj.weight",),
+        adamw_param_names=("tok_emb.weight",),
+        muon_params=(model_fp16.w,),
+        adamw_params=(model_fp16.w,),
+        muon_param_count=4,
+        adamw_param_count=4,
+        spec=OptimizerPartitionSpec(
+            lr_schedule="WSD",
+            warmup_steps=1,
+            stable_steps=1,
+            decay_steps=1,
+            muon_param_groups=("hidden_2d_attn",),
+            adamw_param_groups=("embeddings", "lm_head", "norm_1d"),
+        ),
+    )
+    monkeypatch.setattr(runner, "build_mup_transformer_model", lambda cfg: model_fp16)
+    monkeypatch.setattr(runner, "partition_model_parameters", lambda *a, **kw: fake_partition)
+    monkeypatch.setattr(runner, "build_muon_optimizer", lambda params, **kw: _FakeOpt(params))
+    monkeypatch.setattr(
+        runner,
+        "export_qat_bitllm_metadata",
+        lambda mdl: runner.QatBitllmExportReport(
+            quantized_layer_count=1,
+            total_params=4,
+            quantized_params=4,
+            layer_scales={"w": 1.0},
+            export_digest="0" * 64,
+        ),
+    )
+    monkeypatch.setattr(
+        runner,
+        "compute_lm_loss_with_z_loss",
+        lambda logits, targets, *, z_loss_coeff: (
+            _FakeTensor(np.array([1.5], dtype=np.float32)),
+            1.4,
+            0.1,
+        ),
+    )
+
+    fp16_cfg = MuPModelConfig(
+        compute_dtype="FP16",
+        loss_scaling_mode="dynamic_grad_scaler",
+        init_scale=2048.0,
+        grad_clip_norm=0.5,
+    )
+    summary_fp16 = run_pretraining_steps(
+        fp16_cfg,
+        schedule,
+        device="cpu",
+        batches=[(0, 0), (0, 0), (0, 0)],
+    )
+    assert len(scaler_events) == 1
+    assert scaler_events[0]["init_scale"] == 2048.0
+    assert summary_fp16.numeric_precision.compute_dtype == "FP16"
+    assert not np.array_equal(model_fp16.w.arr, initial_w_fp16)
+
+    # 3. Injeção de NaN na loss -> PretrainingArchContractError(reason="non_finite_loss_or_grad") e ZERO updates
+    model_nan = _FakeModel()
+    snapshot_nan = model_nan.w.arr.copy()
+    fake_partition_nan = replace(
+        fake_partition, muon_params=(model_nan.w,), adamw_params=(model_nan.w,)
+    )
+    monkeypatch.setattr(runner, "build_mup_transformer_model", lambda cfg: model_nan)
+    monkeypatch.setattr(runner, "partition_model_parameters", lambda *a, **kw: fake_partition_nan)
+    monkeypatch.setattr(
+        runner,
+        "compute_lm_loss_with_z_loss",
+        lambda logits, targets, *, z_loss_coeff: (
+            _FakeTensor(np.array([float("nan")], dtype=np.float32)),
+            float("nan"),
+            float("nan"),
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_nan:
+        run_pretraining_steps(
+            MuPModelConfig(compute_dtype="BF16", grad_clip_norm=1.0),
+            schedule,
+            device="cpu",
+            batches=[(0, 0), (0, 0), (0, 0)],
+        )
+    assert exc_nan.value.reason == "non_finite_loss_or_grad"
+    assert np.array_equal(model_nan.w.arr, snapshot_nan)
+
+
+def test_distributed_training_spec_fail_closed_topology_tp_vram_pipeline_and_jcs_digest() -> None:
+    """Valida rejeição fail-closed de topologia, TP/atenção, VRAM DDP 30B–70B+, pipeline bubble e JCS RFC 8785."""
+    _, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    base_manifest, _ = _build_fixture(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+
+    local_contract = _build_valid_local_first_pretraining_contract()
+    baseline_digest = local_contract.contract_digest()
+    assert "distributed_training" not in local_contract.to_canonical_dict()
+
+    frontier_contract = replace(
+        local_contract,
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.FRONTIER_MOE,
+            architecture_family="hybrid_moe",
+            total_params=70_000_000_000,
+            active_params=8_000_000_000,
+            attention_type="GQA",
+            qk_norm=True,
+            qat_or_bitllm_compatible=False,
+            mup_enabled=True,
+            router_z_loss_coeff=5e-4,
+        ),
+    )
+
+    # 1. dp_degree * tp_degree * pp_degree != world_size -> falha fechada
+    bad_topology = DistributedTrainingSpec(
+        world_size=8,
+        dp_degree=4,
+        tp_degree=4,
+        pp_degree=1,
+        sharding_strategy=ShardingStrategy.FSDP_FULL_SHARD,
+        n_heads=32,
+        n_kv_heads=8,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_topo:
+        validate_arch_optimizer_contract(replace(local_contract, distributed_training=bad_topology))
+    assert exc_topo.value.reason == REASON_DIST_TOPOLOGY_MISMATCH
+
+    # 2. TP > 1 sem n_heads/n_kv_heads ou com divisibilidade inválida -> falha fechada
+    tp_missing_heads = DistributedTrainingSpec(
+        world_size=4,
+        dp_degree=1,
+        tp_degree=4,
+        pp_degree=1,
+        sharding_strategy=ShardingStrategy.ZERO_2,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_no_heads:
+        validate_arch_optimizer_contract(
+            replace(local_contract, distributed_training=tp_missing_heads)
+        )
+    assert exc_no_heads.value.reason == REASON_DIST_TP_MISSING_HEADS
+
+    tp_bad_heads = DistributedTrainingSpec(
+        world_size=4,
+        dp_degree=1,
+        tp_degree=4,
+        pp_degree=1,
+        sharding_strategy=ShardingStrategy.ZERO_2,
+        n_heads=30,
+        n_kv_heads=6,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_heads:
+        validate_arch_optimizer_contract(replace(local_contract, distributed_training=tp_bad_heads))
+    assert exc_heads.value.reason == REASON_DIST_TP_HEADS_NOT_DIVISIBLE
+
+    tp_bad_kv_heads = DistributedTrainingSpec(
+        world_size=8,
+        dp_degree=1,
+        tp_degree=8,
+        pp_degree=1,
+        sharding_strategy=ShardingStrategy.ZERO_2,
+        n_heads=32,
+        n_kv_heads=4,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_kv:
+        validate_arch_optimizer_contract(
+            replace(local_contract, distributed_training=tp_bad_kv_heads)
+        )
+    assert exc_kv.value.reason == REASON_DIST_TP_KV_HEADS_NOT_DIVISIBLE
+
+    # 3. DDP puro em escala 30B–70B+ excedendo vram_per_gpu_gb -> rejeitado fail-closed
+    ddp_70b = DistributedTrainingSpec(
+        world_size=16,
+        dp_degree=16,
+        tp_degree=1,
+        pp_degree=1,
+        sharding_strategy=ShardingStrategy.DDP,
+        vram_per_gpu_gb=80.0,
+        n_heads=64,
+        n_kv_heads=8,
+    )
+    assert estimate_distributed_vram_gb(70_000_000_000, ddp_70b) > 80.0
+    with pytest.raises(PretrainingArchContractError) as exc_vram_70b:
+        validate_arch_optimizer_contract(replace(frontier_contract, distributed_training=ddp_70b))
+    assert exc_vram_70b.value.reason == REASON_DIST_VRAM_BUDGET_EXCEEDED
+
+    frontier_30b = replace(
+        frontier_contract,
+        architecture=replace(
+            frontier_contract.architecture,
+            total_params=30_000_000_000,
+            active_params=4_000_000_000,
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_vram_30b:
+        validate_arch_optimizer_contract(replace(frontier_30b, distributed_training=ddp_70b))
+    assert exc_vram_30b.value.reason == REASON_DIST_VRAM_BUDGET_EXCEEDED
+
+    # Ordenação monotônica de VRAM por estratégia: DDP > ZeRO-1 > ZeRO-2 == FSDP_SHARD_GRAD_OP > ZeRO-3 == FSDP_FULL_SHARD
+    vram_ddp = estimate_distributed_vram_gb(70_000_000_000, ddp_70b)
+    vram_z1 = estimate_distributed_vram_gb(
+        70_000_000_000, replace(ddp_70b, sharding_strategy=ShardingStrategy.ZERO_1)
+    )
+    vram_z2 = estimate_distributed_vram_gb(
+        70_000_000_000, replace(ddp_70b, sharding_strategy=ShardingStrategy.ZERO_2)
+    )
+    vram_fsdp_grad = estimate_distributed_vram_gb(
+        70_000_000_000, replace(ddp_70b, sharding_strategy=ShardingStrategy.FSDP_SHARD_GRAD_OP)
+    )
+    vram_z3 = estimate_distributed_vram_gb(
+        70_000_000_000, replace(ddp_70b, sharding_strategy=ShardingStrategy.ZERO_3)
+    )
+    vram_fsdp_full = estimate_distributed_vram_gb(
+        70_000_000_000, replace(ddp_70b, sharding_strategy=ShardingStrategy.FSDP_FULL_SHARD)
+    )
+    assert vram_ddp > vram_z1 > vram_z2 > vram_z3
+    assert vram_z2 == pytest.approx(vram_fsdp_grad)
+    assert vram_z3 == pytest.approx(vram_fsdp_full)
+
+    # Migrar 70B para FSDP_FULL_SHARD (dp=16) ou ZeRO-2 + TP/PP (1F1B) cabe em 80GB e passa
+    fsdp_70b = replace(ddp_70b, sharding_strategy=ShardingStrategy.FSDP_FULL_SHARD)
+    validate_arch_optimizer_contract(replace(frontier_contract, distributed_training=fsdp_70b))
+
+    zero2_tp_pp_70b = DistributedTrainingSpec(
+        world_size=32,
+        dp_degree=4,
+        tp_degree=4,
+        pp_degree=2,
+        sharding_strategy=ShardingStrategy.ZERO_2,
+        pipeline_schedule=PipelineSchedule.ONE_F_ONE_B,
+        num_microbatches=8,
+        gradient_accumulation_steps=8,
+        vram_per_gpu_gb=80.0,
+        max_pipeline_bubble_ratio=0.25,
+        n_heads=64,
+        n_kv_heads=8,
+    )
+    validate_arch_optimizer_contract(
+        replace(frontier_contract, distributed_training=zero2_tp_pp_70b)
+    )
+
+    # 4. pp_degree > 1 com pipeline_schedule == "none" ou bubble > teto -> falha fechada
+    pp_none = DistributedTrainingSpec(
+        world_size=32,
+        dp_degree=4,
+        tp_degree=4,
+        pp_degree=2,
+        sharding_strategy=ShardingStrategy.ZERO_2,
+        pipeline_schedule=PipelineSchedule.NONE,
+        num_microbatches=8,
+        vram_per_gpu_gb=80.0,
+        n_heads=64,
+        n_kv_heads=8,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_pp_none:
+        validate_arch_optimizer_contract(replace(frontier_contract, distributed_training=pp_none))
+    assert exc_pp_none.value.reason == REASON_DIST_PP_REQUIRES_SCHEDULE
+
+    pp_high_bubble = DistributedTrainingSpec(
+        world_size=64,
+        dp_degree=4,
+        tp_degree=4,
+        pp_degree=4,
+        sharding_strategy=ShardingStrategy.ZERO_2,
+        pipeline_schedule=PipelineSchedule.ONE_F_ONE_B,
+        num_microbatches=4,
+        vram_per_gpu_gb=80.0,
+        max_pipeline_bubble_ratio=0.25,
+        n_heads=64,
+        n_kv_heads=8,
+    )
+    assert compute_pipeline_bubble_ratio(4, 4) == pytest.approx(3.0 / 7.0)
+    with pytest.raises(PretrainingArchContractError) as exc_bubble:
+        validate_arch_optimizer_contract(
+            replace(frontier_contract, distributed_training=pp_high_bubble)
+        )
+    assert exc_bubble.value.reason == REASON_DIST_PIPELINE_BUBBLE_EXCEEDED
+
+    # Schedule de pipeline sem PP (pp_degree == 1) -> falha fechada
+    schedule_without_pp = DistributedTrainingSpec(
+        world_size=16,
+        dp_degree=16,
+        tp_degree=1,
+        pp_degree=1,
+        sharding_strategy=ShardingStrategy.FSDP_FULL_SHARD,
+        pipeline_schedule=PipelineSchedule.INTERLEAVED_1F1B,
+        vram_per_gpu_gb=80.0,
+        n_heads=64,
+        n_kv_heads=8,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_sched_no_pp:
+        validate_arch_optimizer_contract(
+            replace(frontier_contract, distributed_training=schedule_without_pp)
+        )
+    assert exc_sched_no_pp.value.reason == REASON_DIST_PIPELINE_SCHEDULE_WITHOUT_PP
+
+    # Interleaved 1F1B dentro do teto de bubble passa
+    pp_interleaved_ok = replace(
+        pp_high_bubble,
+        pipeline_schedule=PipelineSchedule.INTERLEAVED_1F1B,
+        num_microbatches=16,
+    )
+    assert compute_pipeline_bubble_ratio(4, 16) == pytest.approx(3.0 / 19.0)
+    validate_arch_optimizer_contract(
+        replace(frontier_contract, distributed_training=pp_interleaved_ok)
+    )
+
+    # 5. Determinismo de seed por rank e serialização JCS RFC 8785
+    non_det_seed = replace(fsdp_70b, deterministic_rank_seeding=False)
+    with pytest.raises(PretrainingArchContractError) as exc_non_det:
+        validate_arch_optimizer_contract(
+            replace(frontier_contract, distributed_training=non_det_seed)
+        )
+    assert exc_non_det.value.reason == REASON_DIST_NON_DETERMINISTIC_RANK_SEED
+
+    rank_seeds = [derive_rank_seed(17, r, world_size=8) for r in range(8)]
+    assert len(set(rank_seeds)) == 8
+    assert rank_seeds == [derive_rank_seed(17, r, world_size=8) for r in range(8)]
+
+    contract_with_dist = replace(local_contract, distributed_training=fsdp_70b)
+    assert contract_with_dist.contract_digest() != baseline_digest
+    assert contract_with_dist.contract_digest() == sha256_jcs_canonical(
+        contract_with_dist.to_canonical_dict()
+    )
+    assert fsdp_70b.canonical_digest() == sha256_jcs_canonical(fsdp_70b.to_canonical_dict())
+
+    manifest_a = replace(base_manifest, pretraining_arch_contract=contract_with_dist)
+    manifest_b = replace(
+        base_manifest,
+        pretraining_arch_contract=replace(
+            local_contract,
+            distributed_training=replace(fsdp_70b, gradient_accumulation_steps=4),
+        ),
+    )
+    assert manifest_a.experiment_hash() != manifest_b.experiment_hash()
+
+
+def test_fp16_distributed_vram_matches_bf16_and_rejects_budget_exceeded_fail_closed() -> None:
+    """Garante que FP16 usa 2.0 bytes/parâmetro (igual a BF16) e rejeita orçamento VRAM excedido."""
+    assert COMPUTE_DTYPE_PARAM_BYTES == {"BF16": 2.0, "FP16": 2.0, "FP8": 1.0}
+
+    ddp_72gb = DistributedTrainingSpec(
+        world_size=8,
+        dp_degree=8,
+        tp_degree=1,
+        pp_degree=1,
+        sharding_strategy=ShardingStrategy.DDP,
+        vram_per_gpu_gb=72.0,
+        n_heads=32,
+        n_kv_heads=8,
+    )
+    vram_fp16 = estimate_distributed_vram_gb(5_000_000_000, ddp_72gb, compute_dtype="FP16")
+    vram_bf16 = estimate_distributed_vram_gb(5_000_000_000, ddp_72gb, compute_dtype="BF16")
+    vram_fp8 = estimate_distributed_vram_gb(5_000_000_000, ddp_72gb, compute_dtype="FP8")
+
+    assert vram_fp16 == vram_bf16
+    assert vram_fp16 == pytest.approx(74.50580596923828)
+    assert vram_fp16 > 72.0
+    assert vram_fp8 < 72.0
+
+    local_contract = _build_valid_local_first_pretraining_contract()
+    fp16_5b_contract = replace(
+        local_contract,
+        architecture=replace(local_contract.architecture, total_params=5_000_000_000),
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="FP16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+            loss_scaling_mode="dynamic_grad_scaler",
+            init_scale=65536.0,
+        ),
+        distributed_training=ddp_72gb,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_fp16_vram:
+        validate_arch_optimizer_contract(fp16_5b_contract)
+    assert exc_fp16_vram.value.reason == REASON_DIST_VRAM_BUDGET_EXCEEDED
+
+
+def test_run_pretraining_steps_gradient_accumulation_equivalence_and_rank_sharding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida equivalência numérica de gradient_accumulation_steps=4 vs batch equivalente e sharding por rank."""
+    import numpy as np
+    from arkhe_runtime import pretraining_mup_runner as runner
+
+    cfg = runner.build_scale_config("cpu_1m")
+    schedule = runner.WSDSchedule(peak_lr=5e-3, warmup_steps=1, stable_steps=2, decay_steps=1)
+
+    # 1. Rejeições fail-closed de gradient_accumulation_steps, rank e world_size
+    for bad_ga in (0, -2, True):
+        with pytest.raises(PretrainingArchContractError) as exc_ga:
+            runner.run_pretraining_steps(
+                cfg,
+                schedule,
+                gradient_accumulation_steps=bad_ga,  # type: ignore[arg-type]
+            )
+        assert exc_ga.value.reason == "invalid_gradient_accumulation_steps"
+
+    for bad_ws in (0, -1, False):
+        with pytest.raises(PretrainingArchContractError) as exc_ws:
+            runner.run_pretraining_steps(
+                cfg,
+                schedule,
+                world_size=bad_ws,  # type: ignore[arg-type]
+            )
+        assert exc_ws.value.reason == "invalid_world_size"
+
+    for bad_rank in (-1, 2, True):
+        with pytest.raises(PretrainingArchContractError) as exc_rank:
+            runner.run_pretraining_steps(
+                cfg,
+                schedule,
+                rank=bad_rank,  # type: ignore[arg-type]
+                world_size=2,
+            )
+        assert exc_rank.value.reason == "invalid_rank"
+
+    # 2. Sharding determinístico por rank/world_size (fatias disjuntas que recompõem o lote global)
+    global_x = np.arange(8 * 4, dtype=np.int64).reshape(8, 4)
+    global_y = global_x + 1
+    r0_x, r0_y = runner.shard_batch_for_rank(global_x, global_y, rank=0, world_size=2)
+    r1_x, r1_y = runner.shard_batch_for_rank(global_x, global_y, rank=1, world_size=2)
+    assert r0_x.shape == (4, 4) and r1_x.shape == (4, 4)
+    assert np.array_equal(np.concatenate([r0_x, r1_x], axis=0), global_x)
+    assert np.array_equal(np.concatenate([r0_y, r1_y], axis=0), global_y)
+
+    with pytest.raises(PretrainingArchContractError) as exc_indiv:
+        runner.shard_batch_for_rank(global_x[:5], global_y[:5], rank=0, world_size=2)
+    assert exc_indiv.value.reason == "batch_size_not_divisible_by_world_size"
+
+    # 3. Equivalência numérica determinística: gradient_accumulation_steps=4 vs batch equivalente
+    has_torch = importlib.util.find_spec("torch") is not None
+
+    if has_torch:
+        full_batches = list(
+            runner._deterministic_token_batches(
+                vocab_size=cfg.vocab_size,
+                batch_size=8,
+                seq_len=8,
+                num_steps=schedule.total_steps,
+                seed=41,
+                device="cpu",
+            )
+        )
+        micro_batches = [
+            (x[i * 2 : (i + 1) * 2].clone(), y[i * 2 : (i + 1) * 2].clone())
+            for x, y in full_batches
+            for i in range(4)
+        ]
+        summary_full = runner.run_pretraining_steps(
+            cfg,
+            schedule,
+            device="cpu",
+            batch_size=8,
+            seq_len=8,
+            seed=17,
+            batches=full_batches,
+            gradient_accumulation_steps=1,
+        )
+        summary_accum = runner.run_pretraining_steps(
+            cfg,
+            schedule,
+            device="cpu",
+            batch_size=2,
+            seq_len=8,
+            seed=17,
+            batches=micro_batches,
+            gradient_accumulation_steps=4,
+        )
+        assert summary_accum.gradient_accumulation_steps == 4
+        assert summary_full.lr_history == summary_accum.lr_history
+        for loss_a, loss_b in zip(summary_full.loss_history, summary_accum.loss_history):
+            assert loss_a == pytest.approx(loss_b, rel=1e-3, abs=1e-3)
+        for z_a, z_b in zip(summary_full.z_loss_history, summary_accum.z_loss_history):
+            assert z_a == pytest.approx(z_b, rel=1e-3, abs=1e-4)
+
+        summary_r0 = runner.run_pretraining_steps(
+            cfg,
+            schedule,
+            device="cpu",
+            batch_size=8,
+            seq_len=8,
+            seed=17,
+            batches=full_batches,
+            rank=0,
+            world_size=2,
+        )
+        summary_r0_repeat = runner.run_pretraining_steps(
+            cfg,
+            schedule,
+            device="cpu",
+            batch_size=8,
+            seq_len=8,
+            seed=17,
+            batches=full_batches,
+            rank=0,
+            world_size=2,
+        )
+        summary_r1 = runner.run_pretraining_steps(
+            cfg,
+            schedule,
+            device="cpu",
+            batch_size=8,
+            seq_len=8,
+            seed=17,
+            batches=full_batches,
+            rank=1,
+            world_size=2,
+        )
+        assert summary_r0.loss_history == summary_r0_repeat.loss_history
+        assert summary_r0.loss_history != summary_r1.loss_history
+        assert summary_r1.rank == 1 and summary_r1.world_size == 2
+        return
+
+    # Backend diferenciável determinístico em NumPy quando o extra opcional [pretrain] não está instalado:
+    # exercita integralmente o loop real de run_pretraining_steps() (zero_grad, acumulação escalada, clip e step).
+    class _NpParam:
+        def __init__(self, data: np.ndarray) -> None:
+            self.data = data.astype(np.float64, copy=True)
+            self.grad: np.ndarray | None = None
+            self.requires_grad = True
+
+        @property
+        def ndim(self) -> int:
+            return self.data.ndim
+
+        def numel(self) -> int:
+            return int(self.data.size)
+
+    class _NpScalarLoss:
+        def __init__(self, value: float, backward_fn: Any) -> None:
+            self._value = float(value)
+            self._backward_fn = backward_fn
+
+        def __truediv__(self, denom: float) -> _NpScalarLoss:
+            d = float(denom)
+            return _NpScalarLoss(self._value / d, lambda scale=1.0: self._backward_fn(scale / d))
+
+        def backward(self) -> None:
+            self._backward_fn(1.0)
+
+        def detach(self) -> _NpScalarLoss:
+            return self
+
+        def item(self) -> float:
+            return self._value
+
+    class _NpDiffLM:
+        def __init__(self, vocab_size: int, dim: int, seed: int) -> None:
+            rng = np.random.default_rng(seed)
+            self.tok_emb = _NpParam(rng.normal(0.0, 0.1, size=(vocab_size, dim)))
+            self.attn_w = _NpParam(rng.normal(0.0, 0.1, size=(dim, dim)))
+            self.ffn_w = _NpParam(rng.normal(0.0, 0.1, size=(dim, dim)))
+            self.norm_w = _NpParam(np.ones((dim,), dtype=np.float64))
+            self.lm_head = _NpParam(rng.normal(0.0, 0.1, size=(vocab_size, dim)))
+            self.last_activation_rms = 0.0
+            self._cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+
+        def to(self, *, device: str) -> _NpDiffLM:
+            _ = device
+            return self
+
+        def train(self) -> _NpDiffLM:
+            return self
+
+        def named_parameters(self) -> list[tuple[str, _NpParam]]:
+            return [
+                ("tok_emb.weight", self.tok_emb),
+                ("blocks.0.attn.q_proj.weight", self.attn_w),
+                ("blocks.0.ffn.w_up.weight", self.ffn_w),
+                ("final_norm.weight", self.norm_w),
+                ("lm_head.weight", self.lm_head),
+            ]
+
+        def parameters(self) -> list[_NpParam]:
+            return [p for _, p in self.named_parameters()]
+
+        def __call__(self, input_ids: np.ndarray) -> tuple[_NpDiffLM, np.ndarray]:
+            emb = self.tok_emb.data[input_ids]  # (B, T, D)
+            h1 = emb @ self.attn_w.data.T
+            h2 = h1 @ self.ffn_w.data.T
+            h_norm = h2 * self.norm_w.data
+            self.last_activation_rms = float(np.sqrt(np.mean(h2 * h2)))
+            logits = h_norm @ self.lm_head.data.T  # (B, T, V)
+            self._cache = (input_ids, emb, h1, h2)
+            return self, logits
+
+    class _NpOpt:
+        def __init__(self, params: tuple[_NpParam, ...], lr: float, **_: Any) -> None:
+            self.param_groups: list[dict[str, Any]] = [{"params": list(params), "lr": float(lr)}]
+
+        def zero_grad(self, *, set_to_none: bool = True) -> None:
+            for g in self.param_groups:
+                for p in g["params"]:
+                    p.grad = None if set_to_none else np.zeros_like(p.data)
+
+        def step(self) -> None:
+            for g in self.param_groups:
+                lr = float(g["lr"])
+                for p in g["params"]:
+                    if p.grad is not None:
+                        p.data = p.data - lr * p.grad
+
+    class _FakeTorch:
+        bfloat16 = "bf16"
+        _seed = 0
+
+        class amp:
+            @staticmethod
+            def autocast(device_type: str, dtype: Any) -> Any:
+                import contextlib
+
+                _ = (device_type, dtype)
+                return contextlib.nullcontext()
+
+        class optim:
+            AdamW = _NpOpt
+
+        class nn:
+            class utils:
+                @staticmethod
+                def clip_grad_norm_(params: list[_NpParam], max_norm: float) -> float:
+                    total_sq = sum(
+                        float(np.sum(p.grad * p.grad)) for p in params if p.grad is not None
+                    )
+                    norm = float(np.sqrt(total_sq))
+                    if norm > max_norm > 0.0:
+                        scale = max_norm / (norm + 1e-12)
+                        for p in params:
+                            if p.grad is not None:
+                                p.grad *= scale
+                    return norm
+
+        @classmethod
+        def manual_seed(cls, seed: int) -> None:
+            cls._seed = int(seed)
+
+        @staticmethod
+        def isfinite(val: Any) -> Any:
+            class _BoolTensor:
+                def __init__(self, ok: bool) -> None:
+                    self._ok = ok
+
+                def all(self) -> _BoolTensor:
+                    return self
+
+                def item(self) -> bool:
+                    return self._ok
+
+            if isinstance(val, _NpScalarLoss):
+                return _BoolTensor(bool(np.isfinite(val.item())))
+            return _BoolTensor(bool(np.all(np.isfinite(val))))
+
+    def _np_loss_with_z(
+        model_and_logits: tuple[_NpDiffLM, np.ndarray],
+        targets: np.ndarray,
+        *,
+        z_loss_coeff: float,
+    ) -> tuple[_NpScalarLoss, float, float]:
+        model, logits = model_and_logits
+        bsz, seq_len, vocab = logits.shape
+        n_tok = float(bsz * seq_len)
+        flat = logits.reshape(-1, vocab)
+        tgt = targets.reshape(-1)
+        shifted = flat - np.max(flat, axis=-1, keepdims=True)
+        exp_s = np.exp(shifted)
+        sum_exp = np.sum(exp_s, axis=-1, keepdims=True)
+        probs = exp_s / sum_exp
+        log_z = np.log(sum_exp[:, 0]) + np.max(flat, axis=-1)
+        ce = float(-np.mean(np.log(np.clip(probs[np.arange(len(tgt)), tgt], 1e-12, 1.0))))
+        z_val = float(np.mean(log_z * log_z) * z_loss_coeff)
+        total = ce + z_val
+
+        dlogits = probs.copy()
+        dlogits[np.arange(len(tgt)), tgt] -= 1.0
+        dlogits /= n_tok
+        dlogits += ((2.0 * z_loss_coeff / n_tok) * log_z[:, None]) * probs
+        dlogits = dlogits.reshape(bsz, seq_len, vocab)
+
+        assert model._cache is not None
+        input_ids, emb, h1, h2 = model._cache
+        h_norm = h2 * model.norm_w.data
+
+        def _backward(scale: float) -> None:
+            dl = dlogits * scale
+            g_lm = np.einsum("btv,btd->vd", dl, h_norm)
+            dh_norm = dl @ model.lm_head.data
+            g_norm = np.sum(dh_norm * h2, axis=(0, 1))
+            dh2 = dh_norm * model.norm_w.data
+            g_ffn = np.einsum("btd,btk->dk", dh2, h1)
+            dh1 = dh2 @ model.ffn_w.data
+            g_attn = np.einsum("btd,btk->dk", dh1, emb)
+            demb = dh1 @ model.attn_w.data
+            g_emb = np.zeros_like(model.tok_emb.data)
+            np.add.at(g_emb, input_ids, demb)
+
+            for param, grad in (
+                (model.lm_head, g_lm),
+                (model.norm_w, g_norm),
+                (model.ffn_w, g_ffn),
+                (model.attn_w, g_attn),
+                (model.tok_emb, g_emb),
+            ):
+                if param.grad is None:
+                    param.grad = grad.copy()
+                else:
+                    param.grad = param.grad + grad
+
+        return _NpScalarLoss(total, _backward), ce, z_val
+
+    monkeypatch.setattr(runner, "require_torch", lambda: _FakeTorch)
+    monkeypatch.setattr(
+        runner,
+        "build_mup_transformer_model",
+        lambda c: _NpDiffLM(vocab_size=16, dim=8, seed=_FakeTorch._seed),
+    )
+    monkeypatch.setattr(
+        runner,
+        "build_muon_optimizer",
+        lambda params, *, lr, **kw: _NpOpt(tuple(params), lr=lr),
+    )
+    monkeypatch.setattr(runner, "compute_lm_loss_with_z_loss", _np_loss_with_z)
+    monkeypatch.setattr(
+        runner,
+        "export_qat_bitllm_metadata",
+        lambda model: runner.QatBitllmExportReport(
+            quantized_layer_count=2,
+            total_params=sum(p.numel() for p in model.parameters()),
+            quantized_params=model.attn_w.numel() + model.ffn_w.numel(),
+            layer_scales={"blocks.0.attn.q_proj.weight": 0.1},
+            export_digest=HEX_A,
+        ),
+    )
+
+    rng = np.random.default_rng(1234)
+    full_batches = [
+        (
+            rng.integers(0, 16, size=(8, 6), dtype=np.int64),
+            rng.integers(0, 16, size=(8, 6), dtype=np.int64),
+        )
+        for _ in range(schedule.total_steps)
+    ]
+    micro_batches = [
+        (x[i * 2 : (i + 1) * 2].copy(), y[i * 2 : (i + 1) * 2].copy())
+        for x, y in full_batches
+        for i in range(4)
+    ]
+
+    summary_full = runner.run_pretraining_steps(
+        cfg,
+        schedule,
+        device="cpu",
+        batch_size=8,
+        seq_len=6,
+        seed=17,
+        batches=full_batches,
+        gradient_accumulation_steps=1,
+    )
+    summary_accum = runner.run_pretraining_steps(
+        cfg,
+        schedule,
+        device="cpu",
+        batch_size=2,
+        seq_len=6,
+        seed=17,
+        batches=micro_batches,
+        gradient_accumulation_steps=4,
+    )
+    assert summary_accum.gradient_accumulation_steps == 4
+    assert summary_full.lr_history == summary_accum.lr_history
+    assert summary_full.loss_history == pytest.approx(
+        summary_accum.loss_history, rel=1e-6, abs=1e-6
+    )
+    assert summary_full.z_loss_history == pytest.approx(
+        summary_accum.z_loss_history, rel=1e-6, abs=1e-7
+    )
+
+    # Sharding determinístico por rank/world_size no loop real de run_pretraining_steps()
+    summary_r0 = runner.run_pretraining_steps(
+        cfg,
+        schedule,
+        device="cpu",
+        batch_size=8,
+        seq_len=6,
+        seed=17,
+        batches=full_batches,
+        rank=0,
+        world_size=2,
+    )
+    summary_r0_repeat = runner.run_pretraining_steps(
+        cfg,
+        schedule,
+        device="cpu",
+        batch_size=8,
+        seq_len=6,
+        seed=17,
+        batches=full_batches,
+        rank=0,
+        world_size=2,
+    )
+    summary_r1 = runner.run_pretraining_steps(
+        cfg,
+        schedule,
+        device="cpu",
+        batch_size=8,
+        seq_len=6,
+        seed=17,
+        batches=full_batches,
+        rank=1,
+        world_size=2,
+    )
+    assert summary_r0.loss_history == summary_r0_repeat.loss_history
+    assert summary_r0.loss_history != summary_r1.loss_history
+    assert summary_r0.rank == 0 and summary_r0.world_size == 2
+    assert summary_r1.rank == 1 and summary_r1.world_size == 2

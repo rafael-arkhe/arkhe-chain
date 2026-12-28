@@ -9,7 +9,7 @@
 //! - `AntiExpansionVerifier`: `INV-ARKHE-18`
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arkhe_core::{
     enforcement::{
@@ -130,16 +130,23 @@ struct Camada0Payload {
     statements: Constitution,
 }
 
-fn load_validated_camada0_anchor() -> Result<Camada0ConstitutionAnchor, String> {
-    let anchor = Camada0ConstitutionAnchor::embedded()?;
-    let envelope: Camada0Envelope = serde_json::from_str(CAMADA0_CONSTITUTION_V1_JSON)
-        .map_err(|err| format!("falha ao validar Constitution Camada 0: {err}"))?;
-    envelope
-        .payload
-        .statements
-        .validate()
-        .map_err(|err| format!("Constitution Camada 0 inválida: {err:?}"))?;
-    Ok(anchor)
+static CACHED_ANCHOR: OnceLock<Result<Camada0ConstitutionAnchor, String>> = OnceLock::new();
+
+fn load_validated_camada0_anchor() -> Result<&'static Camada0ConstitutionAnchor, &'static str> {
+    CACHED_ANCHOR
+        .get_or_init(|| {
+            let anchor = Camada0ConstitutionAnchor::embedded()?;
+            let envelope: Camada0Envelope = serde_json::from_str(CAMADA0_CONSTITUTION_V1_JSON)
+                .map_err(|err| format!("falha ao validar Constitution Camada 0: {err}"))?;
+            envelope
+                .payload
+                .statements
+                .validate()
+                .map_err(|err| format!("Constitution Camada 0 inválida: {err:?}"))?;
+            Ok(anchor)
+        })
+        .as_ref()
+        .map_err(String::as_str)
 }
 
 fn parse_phi_c_signal(raw: &str) -> Option<f64> {
@@ -508,6 +515,8 @@ impl GovernanceGateVerifier {
     /// verificando integridade estrutural via [`arkhe_governance::Constitution::validate`].
     pub fn constitution_anchor() -> Result<Camada0ConstitutionAnchor, String> {
         load_validated_camada0_anchor()
+            .cloned()
+            .map_err(str::to_string)
     }
 
     /// Avalia uma transição constitucional explícita (banda `Φ_C` Gap-1 + restrição ética
@@ -537,7 +546,9 @@ impl PhiCBoundaryEvaluator for GovernanceGateVerifier {
                 verdict: PhiCBoundaryVerdict::Inconclusive,
                 constitution_policy_id: CAMADA0_CONSTITUTION_POLICY_ID.to_string(),
                 constitution_sha256: String::new(),
-                violation: Some(NonPredatoryViolation::InvalidConstitutionAnchor(err)),
+                violation: Some(NonPredatoryViolation::InvalidConstitutionAnchor(
+                    err.to_string(),
+                )),
             },
         }
     }
@@ -704,4 +715,24 @@ pub fn strict_constitutional_enforcer() -> ConstitutionalEnforcer {
     enforcer.register(Arc::new(GovernanceGateVerifier::strict()));
     enforcer.register(Arc::new(AntiExpansionVerifier));
     enforcer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inv_arkhe_17_reuses_cached_camada0_anchor_pointer() {
+        let first: &'static Camada0ConstitutionAnchor = load_validated_camada0_anchor()
+            .expect("âncora constitucional Camada 0 embutida deve validar");
+        let second: &'static Camada0ConstitutionAnchor = load_validated_camada0_anchor()
+            .expect("âncora constitucional Camada 0 embutida deve continuar válida");
+
+        assert!(
+            std::ptr::eq(first, second),
+            "load_validated_camada0_anchor deve reutilizar a mesma referência estática em OnceLock"
+        );
+        assert_eq!(first.policy_id, CAMADA0_CONSTITUTION_POLICY_ID);
+        assert_eq!(first.schema, CAMADA0_CONSTITUTION_SCHEMA);
+    }
 }

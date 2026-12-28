@@ -5,10 +5,8 @@
 
 #[path = "../tests/support/agi_test_gate.rs"]
 mod agi_test_gate;
-#[path = "../tests/support/safety_test_client.rs"]
-mod safety_test_client;
 
-use agi_test_gate::nominal_constitutional_signals;
+use agi_test_gate::{nominal_inv_arkhe_17_context, NominalTestSafetyClient};
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     work::*,
@@ -26,7 +24,6 @@ use arkhe_verify_core::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
-use safety_test_client::NominalTestSafetyClient;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -134,7 +131,7 @@ fn fixture_at_with_nonce(target: u8, now: i64, nonce: &[u8]) -> Fixture {
             hash: worker.digest(),
         },
     ];
-    intent.context.extend(nominal_constitutional_signals());
+    intent.context.extend(nominal_inv_arkhe_17_context());
     let signed = Intent {
         principal_id: "operator".into(),
         audience: ctx.audience.clone(),

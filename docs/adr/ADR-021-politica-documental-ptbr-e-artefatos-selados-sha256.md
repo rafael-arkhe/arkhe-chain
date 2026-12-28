@@ -68,6 +68,30 @@ Toda **nova especificação normativa**, **novo ADR**, **novo design system** ou
 
 Documentos destinados a ecossistemas externos cujo contrato de publicação exige inglês (como `integrations/near-agent-market/LISTING.md`) devem ser declarados explicitamente em `docsLanguageIgnoreGlobs` em `.github/ptbr-guard.json`, jamais ocultados como dívida em `.github/ptbr-baseline.json`.
 
+## Alternativas Rejeitadas
+
+- **Traduzir em loco os 25 artefatos históricos selados em `MANIFEST.sha256`:** rejeitada por quebrar seus hashes criptográficos originais e invalidar a cadeia de custódia verificável por `sha256sum -c`, `scripts/source_manifest.py` e `ptbr_guard.py` (`sealed-manifest`).
+- **Manter cópias espelho traduzidas paralelas para cada artefato selado:** rejeitada por introduzir risco recorrente de divergência normativa entre o documento congelado e a tradução derivada.
+- **Ocultar documentos externos em inglês (como `LISTING.md`) no baseline de dívida `.github/ptbr-baseline.json`:** rejeitada por misturar contratos de publicação externa legítimos com dívida de tradução pendente.
+
+## Premissas & Incertezas
+
+- **Premissas verificadas:** `ptbr_guard.py` isenta automaticamente os 25 arquivos selados apenas enquanto seus digests `SHA-256` em `MANIFEST.sha256` permanecem íntegros, e bloqueia regressões de idioma em todos os documentos editáveis e novos.
+- **Incertezas declaradas:** futuras revisões normativas (`v2`) das especificações seladas exigirão disciplina para nascerem em `pt-BR` canônico como novos artefatos versionados, sem reutilizar o mecanismo de selo como atalho de isenção.
+
+## Tensões / Paradoxos Aceitos
+
+- **Imutabilidade criptográfica histórica vs. cobertura linguística de 100% em `pt-BR` sobre todo o repositório:** aceitamos preservar os 25 artefatos históricos selados em inglês (incluindo os stubs `ADR-022`..`ADR-030`) em nome da integridade verificável por `SHA-256`, mantendo 100% de rigor `pt-BR` em todo documento editável ou novo.
+
+## Critério de Falsificação / Gatilho de Revisão
+
+- **Critério de falsificação:** alteração de qualquer byte dos 25 artefatos selados sem quebra detectada em CI, ou tentativa de selar um novo documento normativo em inglês contornando a política `pt-BR`.
+- **Gatilho de revisão:** publicação de uma nova versão maior (`v2`) em `pt-BR` que substitua especificações históricas seladas, alteração no contrato de `ptbr_guard.py`, ou revisão anual em `2027-12-18`.
+
+## Responsável pela Revisão
+
+- **Equipe responsável:** Governança Documental & Integridade Criptográfica (`docs/adr/` e `MANIFEST.sha256`), com revisão anual.
+
 ## Consequências
 
 - **Zero dívida `docs-language` nos documentos editáveis**: todos os documentos ativos e editáveis do repositório respondem em `pt-BR` canônico, mantendo `Docs pt-BR` em 100,00% no `ptbr-guard` sem entradas `docs-language` no baseline.

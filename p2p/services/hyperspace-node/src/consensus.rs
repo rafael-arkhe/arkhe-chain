@@ -1,7 +1,7 @@
 use crate::bootstrap::HyperspaceBootstrapConfig;
 use crate::handshake::{
-    read_handshake_v2, HandshakeError, HandshakeNonceCache, IpConnectionLimiter, P2pHandshakeV2,
-    P2pHandshakeValidator, DEFAULT_MAX_TOTAL_CONNECTIONS,
+    read_handshake_v2, HandshakeError, HandshakeNonceCache, IpConnectionLimiter, IpPenaltyPolicy,
+    P2pHandshakeV2, P2pHandshakeValidator, DEFAULT_MAX_TOTAL_CONNECTIONS,
 };
 use crate::health::HyperspaceHealthMonitor;
 use crate::keystore::{
@@ -19,6 +19,7 @@ use arkhe_crypto::{
     CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, ProposalScope,
     RsiAdmissionCertificate,
 };
+use arkhe_hyperspace_sdk::consensus::required_remote_acks_for_peers;
 use arkhe_hyperspace_sdk::{ConsensusError, DagBlock, MysticetiDagState};
 use arkhe_p2p_guard::{
     AfirReplayGuard, AfirReplayPolicy, BoundedWorkerPool, P2pGuardPolicy, ReplayError,
@@ -917,7 +918,8 @@ impl P2pHandshakeValidator for MysticetiConsensusEngine {
             return Err(HandshakeError::Unauthorized);
         }
         if let Err(err) = handshake.verify_signature() {
-            self.ip_limiter.record_signature_failure(source_ip);
+            self.ip_limiter
+                .record_signature_failure_at(source_ip, now_secs);
             return Err(err);
         }
         let nonce_ttl_secs = self
@@ -932,7 +934,8 @@ impl P2pHandshakeValidator for MysticetiConsensusEngine {
             nonce_ttl_secs,
         ) {
             if matches!(err, HandshakeError::ReplayedNonce) {
-                self.ip_limiter.record_signature_failure(source_ip);
+                self.ip_limiter
+                    .record_signature_failure_at(source_ip, now_secs);
             }
             return Err(err);
         }
@@ -1246,7 +1249,22 @@ impl MysticetiConsensusEngine {
 
     /// Configura o limite máximo de conexões TCP concorrentes por endereço IP.
     pub fn with_max_connections_per_ip(mut self, max_per_ip: usize) -> Self {
-        self.ip_limiter = IpConnectionLimiter::new(max_per_ip, DEFAULT_MAX_TOTAL_CONNECTIONS);
+        let policy = self.ip_limiter.penalty_policy();
+        self.ip_limiter = IpConnectionLimiter::with_penalty_policy(
+            max_per_ip,
+            DEFAULT_MAX_TOTAL_CONNECTIONS,
+            policy,
+        );
+        self
+    }
+
+    /// Configura a política de quarentena temporária e backoff exponencial por endereço IP.
+    pub fn with_ip_penalty_policy(mut self, policy: IpPenaltyPolicy) -> Self {
+        self.ip_limiter = IpConnectionLimiter::with_penalty_policy(
+            self.ip_limiter.max_per_ip(),
+            self.ip_limiter.max_total(),
+            policy,
+        );
         self
     }
 
@@ -1876,7 +1894,7 @@ impl MysticetiConsensusEngine {
         }
 
         let total_peers = peers.len();
-        let required_acks = total_peers.div_ceil(2);
+        let required_acks = required_remote_acks_for_peers(total_peers);
         let msg = HyperspaceMessage::DagBlockBroadcast {
             block: block.clone(),
             anchor: anchor.clone(),
@@ -2275,7 +2293,10 @@ impl MysticetiConsensusEngine {
                         match accepted {
                             Ok((stream, remote)) => {
                                 health.beat();
-                                let Some(ip_guard) = engine.ip_limiter.try_acquire(remote.ip()) else {
+                                let Some(ip_guard) = engine
+                                    .ip_limiter
+                                    .try_acquire_at(remote.ip(), Self::now_unix_secs())
+                                else {
                                     drop(stream);
                                     continue;
                                 };
@@ -5510,6 +5531,362 @@ mod tests {
                     .expect("inserir bloco peer na rodada par");
             }
             assert_eq!(dag.sorted_round_parents(expected_round).len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_repeated_forged_handshake_triggers_ip_quarantine_and_recovers_after_ttl() {
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let failure_threshold = 3;
+        let policy = IpPenaltyPolicy {
+            failure_threshold,
+            base_ban_secs: 2,
+            max_ban_secs: 8,
+            window_secs: 60,
+            max_tracked_ips: 64,
+        };
+        let engine = MysticetiConsensusEngine::new("node-ip-quarantine".into())
+            .with_ip_penalty_policy(policy)
+            .with_handshake_rate_limit(100, 100.0);
+
+        let validator_sk = SigningKey::generate(&mut OsRng);
+        engine.allow_client(validator_sk.verifying_key().to_bytes());
+
+        let (addr, handle) = engine
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind_and_serve deve iniciar listener TCP");
+
+        let attacker_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let honest_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+
+        // 1. Envia `failure_threshold` handshakes forjados via TCP real a partir de 127.0.0.1.
+        for attempt in 1..=failure_threshold {
+            let now = MysticetiConsensusEngine::now_unix_secs();
+            let mut forged = P2pHandshakeV2::new_signed(&validator_sk, now, [attempt as u8; 16]);
+            forged.signature[0] ^= 0xFF;
+
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(&forged.to_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut probe = [0u8; 32];
+            let read_res =
+                tokio::time::timeout(Duration::from_millis(500), stream.read(&mut probe))
+                    .await
+                    .expect("conexão com handshake forjado deve ser encerrada");
+            assert!(
+                matches!(read_res, Ok(0)) || read_res.is_err(),
+                "handshake forjado #{attempt} não deve receber resposta: {read_res:?}"
+            );
+        }
+
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                engine.ip_limiter.signature_failures_for_ip(attacker_ip) == failure_threshold
+            })
+            .await,
+            "deveria contabilizar {failure_threshold} falhas de assinatura para {attacker_ip}"
+        );
+        assert!(
+            engine
+                .ip_limiter
+                .is_banned_at(attacker_ip, MysticetiConsensusEngine::now_unix_secs()),
+            "IP atacante deve entrar em quarentena imediatamente após atingir failure_threshold"
+        );
+
+        // 2. Próxima conexão do mesmo IP é descartada imediatamente em listener.accept()
+        // sem invocar validate_handshake_from_ip (contador de falhas não incrementa).
+        let now_quarantined = MysticetiConsensusEngine::now_unix_secs();
+        let mut extra_forged =
+            P2pHandshakeV2::new_signed(&validator_sk, now_quarantined, [0xEE; 16]);
+        extra_forged.signature[0] ^= 0xFF;
+
+        let mut blocked = TcpStream::connect(addr).await.unwrap();
+        let _ = blocked.write_all(&extra_forged.to_bytes()).await;
+        let _ = blocked.flush().await;
+        let mut probe = [0u8; 32];
+        let blocked_read =
+            tokio::time::timeout(Duration::from_millis(500), blocked.read(&mut probe))
+                .await
+                .expect("conexão de IP em quarentena deve ser fechada imediatamente");
+        assert!(
+            matches!(blocked_read, Ok(0)) || blocked_read.is_err(),
+            "IP em quarentena deve receber EOF/reset imediato: {blocked_read:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            engine.ip_limiter.signature_failures_for_ip(attacker_ip),
+            failure_threshold,
+            "conexão descartada em listener.accept() não pode invocar validate_handshake_from_ip"
+        );
+
+        // 3. Outro IP de validador honesto (127.0.0.2) não é afetado pela quarentena de 127.0.0.1.
+        let honest_socket = tokio::net::TcpSocket::new_v4().unwrap();
+        honest_socket
+            .bind(SocketAddr::new(honest_ip, 0))
+            .expect("bind loopback 127.0.0.2");
+        let mut honest_stream = honest_socket
+            .connect(addr)
+            .await
+            .expect("validador honesto em 127.0.0.2 deve conectar");
+        let now_honest = MysticetiConsensusEngine::now_unix_secs();
+        let honest_hs = P2pHandshakeV2::new_signed(&validator_sk, now_honest, [0x91; 16]);
+        honest_stream
+            .write_all(&honest_hs.to_bytes())
+            .await
+            .unwrap();
+        honest_stream.flush().await.unwrap();
+
+        let status_payload = serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap();
+        let honest_frame = sign_frame(
+            "validator-honest",
+            &validator_sk,
+            status_payload,
+            now_honest,
+        );
+        write_frame(&mut honest_stream, &honest_frame)
+            .await
+            .unwrap();
+        let honest_resp_frame = read_frame(&mut honest_stream).await.unwrap();
+        let honest_resp: HyperspaceResponse =
+            serde_json::from_slice(&honest_resp_frame.payload).unwrap();
+        assert!(
+            matches!(
+                honest_resp,
+                HyperspaceResponse::Status { ref node_id, .. } if node_id == "node-ip-quarantine"
+            ),
+            "validador honesto em outro IP deve receber Status normalmente, obteve {honest_resp:?}"
+        );
+        assert_eq!(engine.ip_limiter.signature_failures_for_ip(honest_ip), 0);
+        drop(honest_stream);
+
+        // 4. Após expirar o TTL de quarentena (base_ban_secs = 2s), 127.0.0.1 recupera normalmente.
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                !engine
+                    .ip_limiter
+                    .is_banned_at(attacker_ip, MysticetiConsensusEngine::now_unix_secs())
+            })
+            .await,
+            "quarentena de {attacker_ip} deve expirar após o TTL"
+        );
+
+        let recovered_resp: HyperspaceResponse = send_authenticated_request(
+            addr,
+            Some(engine.public_key_bytes()),
+            "validator-recovered",
+            &validator_sk,
+            &HyperspaceMessage::QueryStatus,
+        )
+        .await
+        .expect("IP deve recuperar conectividade autenticada após expirar o TTL");
+        assert!(
+            matches!(
+                recovered_resp,
+                HyperspaceResponse::Status { ref node_id, .. } if node_id == "node-ip-quarantine"
+            ),
+            "esperava Status após recuperação do TTL, obteve {recovered_resp:?}"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_broadcast_to_peers_requires_strict_bft_quorum_for_n7_cluster() {
+        use std::time::Duration;
+
+        let afir_kp = MlDsa65KeyPair::generate();
+        let afir_pk = afir_kp.public.clone();
+        let afir_signer = AfirSigner::new(afir_kp);
+
+        // Helper para reservar uma porta fechada (conexão recusada imediatamente).
+        async fn closed_addr() -> SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            addr
+        }
+
+        // --- Cenário 1: apenas 3/6 peers remotos respondem ACK (total 4/7 < 5/7) -> DEVE REJEITAR ---
+        {
+            let kps: Vec<MlDsa65KeyPair> = (0..7).map(|_| MlDsa65KeyPair::generate()).collect();
+            let mut validators = BTreeMap::new();
+            for (i, kp) in kps.iter().enumerate() {
+                validators.insert(format!("n7-node-{}", i + 1), kp.public.clone());
+            }
+
+            let mut engines = Vec::with_capacity(4);
+            for (i, kp) in kps.into_iter().take(4).enumerate() {
+                let engine = MysticetiConsensusEngine::with_validators(
+                    format!("n7-node-{}", i + 1),
+                    kp,
+                    validators.clone(),
+                )
+                .unwrap();
+                engine.add_trusted_afir_key(afir_pk.clone()).unwrap();
+                engines.push(engine);
+            }
+            let coord = &engines[0];
+            let coord_ep = PeerEndpoint {
+                node_id: "n7-node-1".into(),
+                addr: "127.0.0.1:0".parse().unwrap(),
+                pubkey: coord.public_key_bytes(),
+            };
+
+            let mut handles = Vec::new();
+            for (idx, peer_engine) in engines.iter().enumerate().skip(1) {
+                peer_engine.add_peer(coord_ep.clone()).unwrap();
+                let (addr, _acc, _reset, h) =
+                    serve_engine_with_accept_counter_and_reset(peer_engine.clone(), Duration::ZERO)
+                        .await;
+                coord
+                    .add_peer(PeerEndpoint {
+                        node_id: format!("n7-node-{}", idx + 1),
+                        addr,
+                        pubkey: peer_engine.public_key_bytes(),
+                    })
+                    .unwrap();
+                handles.push(h);
+            }
+
+            // 3 peers remotos offline/indisponíveis
+            for idx in 4..7 {
+                let dead_key = SigningKey::generate(&mut OsRng);
+                coord
+                    .add_peer(PeerEndpoint {
+                        node_id: format!("n7-node-{}", idx + 1),
+                        addr: closed_addr().await,
+                        pubkey: dead_key.verifying_key().to_bytes(),
+                    })
+                    .unwrap();
+            }
+
+            let receipt = afir_signer
+                .issue_receipt(
+                    "sess-n7-subquorum",
+                    1,
+                    MysticetiConsensusEngine::now_unix_secs(),
+                    [0x71; 16],
+                    "bafk2-blake3-model-weights",
+                    arkhe_core::hash_blake3(b"input-n7-sub"),
+                    arkhe_core::hash_blake3(b"output-n7-sub"),
+                    arkhe_core::hash_blake3(b"n7-afir-subquorum"),
+                )
+                .expect("recibo AFiR válido");
+            let anchor = AnchorPayload::AfirReceipt(Box::new(receipt));
+            let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
+            let block = DagBlock::new_signed(
+                1,
+                "n7-node-1".into(),
+                vec![],
+                &anchor_bytes,
+                &coord.block_keypair,
+            );
+
+            let res = coord
+                .broadcast_to_peers(&block, &anchor, &AfirReplaySnapshot::default())
+                .await;
+            assert!(
+                res.is_err(),
+                "cluster N=7 (6 peers remotos) DEVE rejeitar apenas 3/6 ACKs remotos (4/7 total < 5/7), mas obteve {res:?}"
+            );
+
+            for h in handles {
+                h.abort();
+            }
+        }
+
+        // --- Cenário 2: 4/6 peers remotos respondem ACK (total 5/7 == quórum BFT) -> DEVE ACEITAR ---
+        {
+            let kps: Vec<MlDsa65KeyPair> = (0..7).map(|_| MlDsa65KeyPair::generate()).collect();
+            let mut validators = BTreeMap::new();
+            for (i, kp) in kps.iter().enumerate() {
+                validators.insert(format!("n7-node-{}", i + 1), kp.public.clone());
+            }
+
+            let mut engines = Vec::with_capacity(5);
+            for (i, kp) in kps.into_iter().take(5).enumerate() {
+                let engine = MysticetiConsensusEngine::with_validators(
+                    format!("n7-node-{}", i + 1),
+                    kp,
+                    validators.clone(),
+                )
+                .unwrap();
+                engine.add_trusted_afir_key(afir_pk.clone()).unwrap();
+                engines.push(engine);
+            }
+            let coord = &engines[0];
+            let coord_ep = PeerEndpoint {
+                node_id: "n7-node-1".into(),
+                addr: "127.0.0.1:0".parse().unwrap(),
+                pubkey: coord.public_key_bytes(),
+            };
+
+            let mut handles = Vec::new();
+            for (idx, peer_engine) in engines.iter().enumerate().skip(1) {
+                peer_engine.add_peer(coord_ep.clone()).unwrap();
+                let (addr, _acc, _reset, h) =
+                    serve_engine_with_accept_counter_and_reset(peer_engine.clone(), Duration::ZERO)
+                        .await;
+                coord
+                    .add_peer(PeerEndpoint {
+                        node_id: format!("n7-node-{}", idx + 1),
+                        addr,
+                        pubkey: peer_engine.public_key_bytes(),
+                    })
+                    .unwrap();
+                handles.push(h);
+            }
+
+            // 2 peers remotos offline/indisponíveis (tolerância f=2 em N=7)
+            for idx in 5..7 {
+                let dead_key = SigningKey::generate(&mut OsRng);
+                coord
+                    .add_peer(PeerEndpoint {
+                        node_id: format!("n7-node-{}", idx + 1),
+                        addr: closed_addr().await,
+                        pubkey: dead_key.verifying_key().to_bytes(),
+                    })
+                    .unwrap();
+            }
+
+            let receipt = afir_signer
+                .issue_receipt(
+                    "sess-n7-quorum",
+                    2,
+                    MysticetiConsensusEngine::now_unix_secs(),
+                    [0x72; 16],
+                    "bafk2-blake3-model-weights",
+                    arkhe_core::hash_blake3(b"input-n7-ok"),
+                    arkhe_core::hash_blake3(b"output-n7-ok"),
+                    arkhe_core::hash_blake3(b"n7-afir-quorum"),
+                )
+                .expect("recibo AFiR válido");
+            let anchor = AnchorPayload::AfirReceipt(Box::new(receipt));
+            let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
+            let block = DagBlock::new_signed(
+                1,
+                "n7-node-1".into(),
+                vec![],
+                &anchor_bytes,
+                &coord.block_keypair,
+            );
+
+            let acks = coord
+                .broadcast_to_peers(&block, &anchor, &AfirReplaySnapshot::default())
+                .await
+                .expect("cluster N=7 com 4/6 ACKs remotos (5/7 total) deve atingir quórum BFT");
+            assert_eq!(
+                acks, 4,
+                "cluster N=7 exige exatamente 4 ACKs remotos para atingir 5/7"
+            );
+
+            for h in handles {
+                h.abort();
+            }
         }
     }
 }

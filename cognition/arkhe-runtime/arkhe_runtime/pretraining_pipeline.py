@@ -759,6 +759,11 @@ def run_pretraining_tier(
                 compute_dtype=blueprint.compute_dtype,
                 master_accumulator_dtype=REQUIRED_MASTER_ACCUMULATOR_DTYPE,
                 z_loss_coeff=z_loss_coeff,
+                fp8_scaling_strategy=(
+                    "delayed_scaling" if blueprint.compute_dtype == "FP8" else None
+                ),
+                fp8_amax_history_len=16 if blueprint.compute_dtype == "FP8" else None,
+                fp8_format="E4M3_FWD_E5M2_BWD" if blueprint.compute_dtype == "FP8" else None,
             ),
         ),
         require_measured_mup_evidence=True,

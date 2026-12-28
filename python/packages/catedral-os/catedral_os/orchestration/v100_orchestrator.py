@@ -130,8 +130,9 @@ class PauliSpinor:
 class SeifertFormMonitor:
     def compute_laplacian(self, weights: np.ndarray) -> np.ndarray:
         w = np.zeros((13, 13))
-        m = min(weights.shape[0], 13)
+        m = min(weights.shape[0], weights.shape[1], 13)
         w[:m, :m] = weights[:m, :m]
+        w = 0.5 * (w + w.T)
         return np.diag(w.sum(axis=1)) - w
 
     def verify_murasugi(self, weights: np.ndarray) -> bool:
@@ -190,28 +191,43 @@ class MuonOptimizer(torch.optim.Optimizer):
         defaults = dict(lr=lr, momentum=momentum, weight_decay=weight_decay)
         super().__init__(params, defaults)
 
-    def step(self, closure=None):
+    @torch.no_grad()
+    def step(self, closure: Optional[Callable[[], torch.Tensor]] = None) -> Optional[torch.Tensor]:
+        loss: Optional[torch.Tensor] = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
         for group in self.param_groups:
-            lr, mom = group["lr"], group["momentum"]
+            lr, mom, weight_decay = group["lr"], group["momentum"], group["weight_decay"]
             for p in group["params"]:
                 if p.grad is None:
                     continue
                 state = self.state[p]
                 if len(state) == 0:
-                    state["buf"] = torch.zeros_like(p.data)
+                    state["buf"] = torch.zeros_like(p)
                 buf = state["buf"]
-                buf.mul_(mom).add_(p.grad.data)
+                buf.mul_(mom).add_(p.grad)
+                update = buf
                 if p.dim() >= 2:
                     norm = torch.norm(buf, p="fro")
-                    if norm > 1e-8:
-                        buf = buf / (norm + 1e-8) * math.sqrt(p.numel())
-                p.data.add_(buf, alpha=-lr)
-                if group["weight_decay"] != 0:
-                    p.data.add_(p.data, alpha=-lr * group["weight_decay"])
+                    normalized = buf * (math.sqrt(p.numel()) / norm.clamp_min(1e-8))
+                    update = torch.where(norm > 1e-8, normalized, buf)
+                p.add_(update, alpha=-lr)
+                if weight_decay != 0:
+                    p.add_(p, alpha=-lr * weight_decay)
+        return loss
 
 
-class UBAScheduler(torch.optim.lr_scheduler._LRScheduler):
-    def __init__(self, optimizer, total_steps, phi=0.5, last_epoch=-1):
+class UBAScheduler(torch.optim.lr_scheduler.LRScheduler):
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        total_steps: int,
+        phi: float = 0.5,
+        last_epoch: int = -1,
+    ):
+        if total_steps <= 0:
+            raise ValueError(f"total_steps must be positive, got {total_steps}")
         self.total_steps, self.phi = total_steps, phi
         super().__init__(optimizer, last_epoch)
 
@@ -240,43 +256,93 @@ class TopologicalSparseTrainer:
     it resurrects the most important pruned weights to heal the topology.
     """
 
-    def __init__(self, model: nn.Module, config: TrainingConfig, seifert: SeifertFormMonitor):
+    def __init__(
+        self,
+        model: nn.Module,
+        config: TrainingConfig,
+        seifert: SeifertFormMonitor,
+        resurrection_quantile: float = 0.95,
+    ):
         self.model, self.config, self.seifert = model, config, seifert
         self.sparsity = config.sparsity_level
-        self.masks = {}
+        self.resurrection_quantile = resurrection_quantile
+        self.masks: dict[str, torch.Tensor] = {}
+        self.shadow_weights: dict[str, torch.Tensor] = {}
         for n, p in model.named_parameters():
             if p.dim() >= 2:
-                self.masks[n] = torch.ones_like(p) > self.sparsity
+                self.masks[n] = torch.ones_like(p, dtype=torch.bool)
+                self.shadow_weights[n] = p.detach().clone()
+
+    def device(self) -> torch.device:
+        """Return the primary device of the managed model parameters."""
+        param = next(self.model.parameters(), None)
+        return param.device if param is not None else torch.device("cpu")
+
+    def resurrection_scores(self, name: str, param: torch.Tensor) -> torch.Tensor:
+        """Score pruned connections by gradient magnitude, falling back to pre-mask shadow weights."""
+        pruned_mask = ~self.masks[name].to(param.device)
+        if param.grad is not None:
+            grad_scores = param.grad.detach().abs()
+            if bool((grad_scores[pruned_mask] > 0).any()):
+                return grad_scores
+        return self.shadow_weights[name].to(device=param.device, dtype=param.dtype).abs()
 
     def extract_graph(self) -> np.ndarray:
         for name, param in self.model.named_parameters():
             if "net.0.weight" in name:
-                w = np.abs(param.data.detach().cpu().numpy()[:13, :13])
-                return w / (w.max() + 1e-8)
+                m = min(param.shape[0], param.shape[1], 13)
+                w = np.abs(param.detach().cpu().numpy()[:m, :m])
+                g = w / (w.max() + 1e-8)
+                return 0.5 * (g + g.T)
         return np.eye(13)
 
-    async def update_topology(self) -> bool:
+    @torch.no_grad()
+    def _update_topology_step(self) -> bool:
         for name, param in self.model.named_parameters():
             if name in self.masks:
-                active = param.abs()[self.masks[name]]
+                mask = self.masks[name].to(param.device)
+                shadow = self.shadow_weights[name].to(device=param.device, dtype=param.dtype)
+                shadow = torch.where(mask, param.detach(), shadow)
+                self.shadow_weights[name] = shadow
+
+                active = param.abs()[mask]
                 if active.numel() > 0:
                     thresh = torch.quantile(active, 1 - self.sparsity)
-                    self.masks[name] = param.abs() > thresh
-                    param.data *= self.masks[name].float()
+                    new_mask = param.abs() > thresh
+                    self.masks[name] = new_mask
+                    param.mul_(new_mask.to(param.dtype))
 
         if self.seifert.verify_murasugi(self.extract_graph()):
             return True
 
         for name, param in self.model.named_parameters():
             if name in self.masks:
-                pruned_vals = param.abs()[~self.masks[name]]
-                if pruned_vals.numel() > 0:
-                    heal_thresh = torch.quantile(pruned_vals, 0.95)
-                    heal_mask = (param.abs() > heal_thresh) & (~self.masks[name])
-                    self.masks[name] = self.masks[name] | heal_mask
-                    param.data *= self.masks[name].float()
+                mask = self.masks[name].to(param.device)
+                pruned_mask = ~mask
+                scores = self.resurrection_scores(name, param)
+                pruned_scores = scores[pruned_mask]
+                if pruned_scores.numel() > 0:
+                    heal_thresh = torch.quantile(pruned_scores, self.resurrection_quantile)
+                    heal_mask = (scores > heal_thresh) & pruned_mask
+                    if not bool(heal_mask.any()):
+                        heal_mask = (scores >= heal_thresh) & (scores > 0) & pruned_mask
+                    if bool(heal_mask.any()):
+                        shadow = self.shadow_weights[name].to(
+                            device=param.device, dtype=param.dtype
+                        )
+                        fallback = (
+                            -param.grad.detach()
+                            if param.grad is not None
+                            else scores.to(dtype=param.dtype)
+                        )
+                        restore_vals = torch.where(shadow != 0, shadow, fallback)
+                        self.masks[name] = mask | heal_mask
+                        param.copy_(torch.where(heal_mask, restore_vals, param))
 
         return self.seifert.verify_murasugi(self.extract_graph())
+
+    async def update_topology(self) -> bool:
+        return self._update_topology_step()
 
 
 class CognitiveMRNA:
@@ -284,23 +350,25 @@ class CognitiveMRNA:
 
     def __init__(self, model: nn.Module):
         self.model = model
-        self.dna_backup = {}
+        self.dna_backup: dict[str, torch.Tensor] = {}
 
-    def transcribe(self):
-        self.dna_backup = {n: p.data.clone() for n, p in self.model.named_parameters()}
+    @torch.no_grad()
+    def transcribe(self) -> None:
+        self.dna_backup = {n: p.detach().clone() for n, p in self.model.named_parameters()}
 
-    def mutate(self, scale=0.1):
+    @torch.no_grad()
+    def mutate(self, scale: float = 0.1) -> None:
         for p in self.model.parameters():
             if p.dim() >= 2:
-                p.data += torch.randn_like(p.data) * scale * p.std()
+                p.add_(torch.randn_like(p) * scale * p.std())
 
-    def evaluate_and_commit(self, fitness_fn: Callable) -> bool:
+    @torch.no_grad()
+    def evaluate_and_commit(self, fitness_fn: Callable[[], bool]) -> bool:
         if fitness_fn():
             return True
-        else:
-            for n, p in self.model.named_parameters():
-                p.data = self.dna_backup[n]
-            return False
+        for n, p in self.model.named_parameters():
+            p.copy_(self.dna_backup[n])
+        return False
 
 
 # ============================================================================ #
@@ -347,6 +415,7 @@ class EmbryonicAGI:
         self._setup_event_handlers()
 
         self.cycle = 0
+        self._last_batch: Optional[tuple[torch.Tensor, torch.Tensor]] = None
         self.metrics = {
             "loss": deque(maxlen=20),
             "coherence": deque(maxlen=20),
@@ -355,26 +424,31 @@ class EmbryonicAGI:
         }
 
     def _setup_event_handlers(self):
-        async def on_loss_updated(loss: float):
-            await self._quantum_cycle(loss)
+        async def on_loss_updated(data: tuple[float, np.ndarray]):
+            await self._quantum_cycle(data)
 
         self.event_bus.subscribe("loss_updated", on_loss_updated)
 
     async def _neural_cycle(self) -> tuple[float, np.ndarray]:
         self.cycle += 1
-        x, y = torch.randn(4, 64), torch.randn(4, 64)
+        param = next(self.model.parameters(), None)
+        device = param.device if param is not None else torch.device("cpu")
+        x = torch.randn(4, 64, device=device)
+        y = torch.randn(4, 64, device=device)
+        self._last_batch = (x, y)
+
         self.optimizer.zero_grad()
         loss = nn.MSELoss()(self.model(x), y)
         loss.backward()
 
-        grad_var = np.mean(
-            [p.grad.var().item() for p in self.model.parameters() if p.grad is not None]
-        )
-        H = SIGMA_Z * (loss.item() * 0.1) + SIGMA_X * grad_var
+        grad_vars = [p.grad.var() for p in self.model.parameters() if p.grad is not None]
+        grad_var = torch.stack(grad_vars).mean().item() if grad_vars else 0.0
+        loss_val = loss.item()
+        H = SIGMA_Z * (loss_val * 0.1) + SIGMA_X * grad_var
 
         self.optimizer.step()
         self.scheduler.step()
-        return loss.item(), H
+        return loss_val, H
 
     async def _quantum_cycle(self, data: tuple[float, np.ndarray]):
         loss, H = data
@@ -389,11 +463,28 @@ class EmbryonicAGI:
             self.spinor.measure_born()
 
     async def _biological_cycle(self) -> bool:
+        param = next(self.model.parameters(), None)
+        device = param.device if param is not None else torch.device("cpu")
+        if self._last_batch is not None:
+            probe_x, probe_y = self._last_batch
+            probe_x = probe_x.to(device)
+            probe_y = probe_y.to(device)
+        else:
+            probe_x = torch.randn(4, 64, device=device)
+            probe_y = torch.randn(4, 64, device=device)
+
+        criterion = nn.MSELoss()
+        with torch.no_grad():
+            baseline_loss = criterion(self.model(probe_x), probe_y).item()
+
         self.mrna.transcribe()
         self.mrna.mutate(scale=0.05)
 
-        phi_mutated = self.spinor.coherence()
-        self.mrna.evaluate_and_commit(lambda: phi_mutated > 0.0)
+        def _mutated_fitness() -> bool:
+            mutated_loss = criterion(self.model(probe_x), probe_y).item()
+            return mutated_loss <= baseline_loss
+
+        self.mrna.evaluate_and_commit(_mutated_fitness)
 
         return await self.sparse_trainer.update_topology()
 

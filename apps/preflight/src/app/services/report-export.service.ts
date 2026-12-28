@@ -4,7 +4,12 @@ import {
   triggerBlobDownload as triggerSharedBlobDownload,
 } from '@arkhe/offline-web-policy/blob-download';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
+import {
+  C2PA_EPISTEMIC_SCOPE_NOTICE,
+  EpistemicExportMetadata,
+} from '../models/epistemic-tau.contract';
 import {AudioComparativeMetricsView} from '../models/tab-views.types';
+import {deriveEpistemicTauSnapshot} from './preflight-verifier-core';
 
 export type ReportExportFormat = 'json' | 'csv';
 
@@ -56,11 +61,23 @@ function sanitizeFileSlug(input: string): string {
   providedIn: 'root',
 })
 export class ReportExportService {
+  private buildEpistemicMetadata(report: PreflightVerificationReport): EpistemicExportMetadata {
+    const snapshot = deriveEpistemicTauSnapshot({report});
+    return {
+      epistemicState: snapshot.state,
+      canonicalTauLabel: snapshot.descriptor.canonicalTauLabel,
+      shortBadgePtBr: snapshot.descriptor.shortBadgePtBr,
+      descriptionPtBr: snapshot.descriptor.descriptionPtBr,
+      c2paScopeNotice: C2PA_EPISTEMIC_SCOPE_NOTICE,
+    };
+  }
+
   buildJsonReportPayload(ctx: ReportExportContext): Record<string, unknown> {
     return {
       schema: 'arkhe-preflight-verification-report/v1',
       exportedAt: new Date().toISOString(),
       appVersion: ctx.appVersion,
+      epistemic: this.buildEpistemicMetadata(ctx.report),
       report: ctx.report,
       targets: {
         a: {
@@ -110,9 +127,12 @@ export class ReportExportService {
   }
 
   serializeCsvReport(ctx: ReportExportContext): string {
+    const epistemic = this.buildEpistemicMetadata(ctx.report);
     const rows: string[][] = [
       ['section', 'id', 'name', 'status', 'severity', 'category', 'detail'],
       ['summary', 'overall_status', 'Status Geral', ctx.report.overallStatus, 'hard', 'system', `Modo: ${ctx.report.mode}; Release grade: ${ctx.report.isReleaseGrade}`],
+      ['summary', 'epistemic_tau', 'Estado Epistêmico (τ)', epistemic.shortBadgePtBr, 'hard', 'epistemic', `${epistemic.canonicalTauLabel} (${epistemic.epistemicState}): ${epistemic.descriptionPtBr}`],
+      ['summary', 'c2pa_epistemic_scope', 'Escopo Epistêmico C2PA', 'origem ≠ veracidade', 'info', 'c2pa', epistemic.c2paScopeNotice],
       ['summary', 'timestamp', 'Data/Hora da Verificação', ctx.report.timestamp, 'info', 'system', `Tempo de execução: ${ctx.report.executionTimeMs.toFixed(2)} ms`],
       ['summary', 'trust_policy', 'Política de Confiança', ctx.report.trustPolicy, 'hard', 'trust', ctx.report.requireTrustPolicy ? `Exigida: ${ctx.report.requireTrustPolicy}` : 'Sem restrição adicional'],
       ['summary', 'content_hash', 'Content Hash', ctx.report.contentHash ?? '–', 'hard', 'hash', ctx.report.txSignature ? `Solana TX: ${ctx.report.txSignature}` : 'Sem assinatura on-chain'],
@@ -249,22 +269,27 @@ export class ReportExportService {
     );
     header.appendChild(titleWrap);
 
+    const epistemic = this.buildEpistemicMetadata(report);
     const verdictClass =
-      report.overallStatus === 'PASS' ? 'print-verdict-pass' : 'print-verdict-fail';
-    const verdictLabel = report.overallStatus === 'PASS' ? 'Aprovado' : 'Reprovado';
-    header.appendChild(
-      makeEl(
-        'div',
-        `print-verdict ${verdictClass}`,
-        `${report.overallStatus} (${verdictLabel})`,
-      ),
+      epistemic.epistemicState === 'VERIFICADO' ? 'print-verdict-pass' : 'print-verdict-fail';
+    const verdictEl = makeEl(
+      'div',
+      `print-verdict ${verdictClass}`,
+      `Status técnico: ${report.overallStatus} · ${epistemic.shortBadgePtBr}`,
     );
+    verdictEl.setAttribute('data-testid', 'print-epistemic-verdict');
+    header.appendChild(verdictEl);
     article.appendChild(header);
 
     const summarySection = makeEl('section', 'print-section');
     summarySection.appendChild(makeEl('h2', undefined, 'Resumo Executivo'));
     const metaGrid = makeEl('dl', 'print-meta-grid');
     const metaRows: {term: string; value: string; mono?: boolean}[] = [
+      {
+        term: 'Estado Epistêmico (τ)',
+        value: `${epistemic.shortBadgePtBr} (${epistemic.epistemicState})`,
+        mono: true,
+      },
       {
         term: 'Alvo A',
         value: `${ledger.target_a.title} – ${ledger.target_a.artist} (${ledger.target_a.year})`,
@@ -285,6 +310,9 @@ export class ReportExportService {
       metaGrid.appendChild(wrapper);
     }
     summarySection.appendChild(metaGrid);
+    const c2paNoticeEl = makeEl('p', 'print-note', epistemic.c2paScopeNotice);
+    c2paNoticeEl.setAttribute('data-testid', 'print-c2pa-epistemic-scope-notice');
+    summarySection.appendChild(c2paNoticeEl);
     article.appendChild(summarySection);
 
     const metricsSection = makeEl('section', 'print-section');

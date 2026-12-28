@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -15,8 +18,33 @@ namespace py = pybind11;
 
 namespace deepinfer::cuda::utils {
 
+// Contrato fail-closed para alinhamento de página e limites de alocação CUDA.
+// Qualquer violação de pré-condição abaixo deve falhar fechado via TORCH_CHECK
+// (lançando c10::Error / RuntimeError em Python com prefixo "FAIL_CLOSED:").
+inline constexpr size_t kCudaPageSize = 4096;
+inline constexpr size_t kMaxAllocBytes = std::numeric_limits<size_t>::max() - (kCudaPageSize - 1);
+
+// Pré-condições fail-closed:
+// - sz > 0
+// - sz <= kMaxAllocBytes (SIZE_MAX - 4095) para evitar overflow aritmético ao alinhar para kCudaPageSize
+size_t checked_round_up_page_size(size_t sz);
+
+// Pré-condições fail-closed:
+// - size > 0
+// - static_cast<size_t>(size) <= kMaxAllocBytes (SIZE_MAX - 4095) antes de round_up_page_size
+// Erro: lança c10::Error (RuntimeError em Python) se violado; nunca chama cuMemAlloc com size inválido.
 std::optional<torch::Tensor> alloc_tensor(ssize_t size);
+
+// Pré-condições fail-closed:
+// - data possui exatamente sizeof(ipc_mem_handle_info) bytes
+// - info.nbytes > 0
+// Erro: lança c10::Error (RuntimeError em Python) se violado; nunca chama cudaIpcOpenMemHandle com nbytes <= 0.
 std::optional<torch::Tensor> import_ipc_tensor(py::bytes data);
+
+// Pré-condições fail-closed:
+// - ptr != 0
+// - nbytes > 0
+// Erro: lança c10::Error (RuntimeError em Python) se violado; nunca chama cudaIpcGetMemHandle com ponteiro nulo ou nbytes <= 0.
 py::bytes export_ipc_tensor(size_t ptr, ssize_t nbytes);
 void pymodule_init(pybind11::module &m);
 

@@ -21,13 +21,14 @@ use arkhe_kernel::{
     safety_lease::{SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus},
 };
 use arkhe_safety_protocol::{
-    decode_json_line, SafetyReceiptInput, SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX,
+    decode_json_line, read_bounded_file_to_string, SafetyReceiptInput, SignedHeartbeatUpdate,
+    GENESIS_RECEIPT_HASH_HEX, MAX_CANONICAL_LINE_BYTES,
 };
 use arkhe_safety_transport::{
     bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use opentelemetry::KeyValue;
+use opentelemetry::{metrics::Counter, KeyValue};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -81,9 +82,12 @@ pub fn parse_capabilities_json(raw: &str) -> Result<Vec<CapabilitySpec>, String>
     })
 }
 
+/// Limite máximo de bytes aceitos ao carregar o arquivo JSON de capacidades em disco.
+pub const MAX_CAPABILITIES_FILE_BYTES: u64 = MAX_CANONICAL_LINE_BYTES as u64;
+
 /// Carrega e interpreta o arquivo JSON de capacidades a partir de um caminho em disco.
 pub fn load_capabilities_from_path(path: &Path) -> Result<Vec<CapabilitySpec>, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| {
+    let raw = read_bounded_file_to_string(path, MAX_CAPABILITIES_FILE_BYTES).map_err(|e| {
         format!(
             "falha ao ler arquivo de capacidades {}: {e}",
             path.display()
@@ -110,6 +114,9 @@ pub const MAX_SAFETY_IPC_LINE_BYTES: usize = 64 * 1024;
 
 /// Tempo máximo permitido para um peer Unix IPC concluir o envio de uma linha delimitada por `\n`.
 pub const SAFETY_IPC_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Código de rejeição fail-closed emitido quando o mutex interno de [`SafetyPlaneEngine`] é envenenado.
+pub const FAIL_CLOSED_INTERNAL_LOCK_POISONED: &str = "FAIL_CLOSED_INTERNAL_LOCK_POISONED";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -352,6 +359,7 @@ pub struct SafetyIpcResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SafetyAuditEvent {
     #[serde(default)]
     pub instance_id: String,
@@ -405,6 +413,29 @@ struct SafetyPlaneInner {
     external_heartbeat_deadline_ns: Option<u64>,
 }
 
+/// Instrumentos OpenTelemetry cacheados uma única vez na construção de [`SafetyPlaneEngine`]
+/// para evitar reconstrução por tick de watchdog ou por comando IPC.
+struct SafetyPlaneMetrics {
+    watchdog_ticks_counter: Counter<u64>,
+    commands_counter: Counter<u64>,
+}
+
+impl SafetyPlaneMetrics {
+    fn new() -> Self {
+        let meter = arkhe_telemetry::meter("arkhe-safety-daemon");
+        Self {
+            watchdog_ticks_counter: meter
+                .u64_counter("safety.watchdog.ticks")
+                .with_description("Total monotonic watchdog ticks evaluated by arkhe-safety-daemon")
+                .build(),
+            commands_counter: meter
+                .u64_counter("safety.commands")
+                .with_description("Total safety-plane IPC commands evaluated")
+                .build(),
+        }
+    }
+}
+
 /// Lock-minimal, zero-blocking-disk-I/O unified safety plane engine.
 pub struct SafetyPlaneEngine {
     instance_id: String,
@@ -425,6 +456,7 @@ pub struct SafetyPlaneEngine {
     lease_verifier: Option<Arc<SafetyEpochLeaseVerifier>>,
     lease_bus: Option<Arc<SharedMemoryLeaseBus>>,
     lease_revocation_signer: Option<(String, SigningKey)>,
+    metrics: SafetyPlaneMetrics,
     inner: Mutex<SafetyPlaneInner>,
 }
 
@@ -470,6 +502,7 @@ impl SafetyPlaneEngine {
             lease_verifier: None,
             lease_bus: None,
             lease_revocation_signer: None,
+            metrics: SafetyPlaneMetrics::new(),
             inner: Mutex::new(SafetyPlaneInner {
                 safety_state: EStopState::Nominal,
                 watchdog: HierarchicalWatchdog::new(now_ns, config.watchdog_thresholds),
@@ -648,24 +681,63 @@ impl SafetyPlaneEngine {
         self.uid_policy.is_authorized(uid)
     }
 
+    /// Escala fail-closed em O(1) quando o mutex interno do motor de segurança é envenenado:
+    /// comanda `HardwareStopCommand::SafeTorqueOff` e invalida imediatamente o `SafetyEpochLease` local.
+    fn escalate_poisoned_lock(&self) {
+        let _ = self
+            .hardware_driver
+            .command_stop(HardwareStopCommand::SafeTorqueOff, "mutex_poisoned");
+        self.invalidate_local_lease("mutex_poisoned");
+    }
+
     pub fn safety_state(&self) -> EStopState {
-        self.inner.lock().unwrap().safety_state
+        match self.inner.lock() {
+            Ok(inner) => inner.safety_state,
+            Err(_) => {
+                self.escalate_poisoned_lock();
+                EStopState::DeEnergized
+            }
+        }
     }
 
     pub fn watchdog_level(&self) -> WatchdogLevel {
-        self.inner.lock().unwrap().watchdog_level
+        match self.inner.lock() {
+            Ok(inner) => inner.watchdog_level,
+            Err(_) => {
+                self.escalate_poisoned_lock();
+                WatchdogLevel::CertifiedDeEnergized
+            }
+        }
     }
 
     pub fn watchdog_stage(&self) -> WatchdogStage {
-        self.inner.lock().unwrap().watchdog_stage
+        match self.inner.lock() {
+            Ok(inner) => inner.watchdog_stage,
+            Err(_) => {
+                self.escalate_poisoned_lock();
+                WatchdogStage::DeEnergized
+            }
+        }
     }
 
     pub fn audit_log(&self) -> Vec<SafetyAuditEvent> {
-        self.inner.lock().unwrap().audit_log.clone()
+        match self.inner.lock() {
+            Ok(inner) => inner.audit_log.clone(),
+            Err(_) => {
+                self.escalate_poisoned_lock();
+                Vec::new()
+            }
+        }
     }
 
     pub fn last_active_stop_telemetry(&self) -> Option<ActiveStopTelemetry> {
-        self.inner.lock().unwrap().last_active_stop.clone()
+        match self.inner.lock() {
+            Ok(inner) => inner.last_active_stop.clone(),
+            Err(_) => {
+                self.escalate_poisoned_lock();
+                None
+            }
+        }
     }
 
     /// Non-blocking audit emission. Stamps fleet correlation metadata (`instance_id`, `region_id`,
@@ -856,6 +928,7 @@ impl SafetyPlaneEngine {
                 }
             }
             Err(_) => {
+                self.escalate_poisoned_lock();
                 components.insert(
                     "safety_plane".to_string(),
                     arkhe_health::ComponentStatus::Unavailable,
@@ -864,6 +937,12 @@ impl SafetyPlaneEngine {
                     "watchdog".to_string(),
                     arkhe_health::ComponentStatus::Unavailable,
                 );
+                if self.lease_verifier.is_some() {
+                    components.insert(
+                        "safety_lease".to_string(),
+                        arkhe_health::ComponentStatus::Unavailable,
+                    );
+                }
             }
         }
         let ready = components.values().all(|s| s.is_ready());
@@ -879,7 +958,10 @@ impl SafetyPlaneEngine {
     /// Periodic 10 ms monotonic watchdog supervision tick (zero synchronous disk or SQLite I/O).
     pub fn tick_watchdog(&self) -> (EStopState, WatchdogLevel) {
         let now_ns = self.clock.now_ns();
-        let mut inner = self.inner.lock().unwrap();
+        let Ok(mut inner) = self.inner.lock() else {
+            self.escalate_poisoned_lock();
+            return (EStopState::DeEnergized, WatchdogLevel::CertifiedDeEnergized);
+        };
 
         // Fail-closed if background audit writer encountered an I/O failure.
         if self.audit_journal.has_failed() && !inner.audit_overflow_escalated {
@@ -1074,37 +1156,39 @@ impl SafetyPlaneEngine {
                 },
             );
         }
-        let state_label = match inner.safety_state {
+        let safety_state = inner.safety_state;
+        let watchdog_level = inner.watchdog_level;
+        let state_label = match safety_state {
             EStopState::Nominal => "nominal",
             EStopState::ActiveStop => "active_stop",
             EStopState::StablePosture => "stable_posture",
             EStopState::DeEnergized => "de_energized",
         };
-        let level_label = match inner.watchdog_level {
+        let level_label = match watchdog_level {
             WatchdogLevel::Healthy => "healthy",
             WatchdogLevel::TickWarning => "tick_warning",
             WatchdogLevel::ActiveStopEscalated => "active_stop_escalated",
             WatchdogLevel::CertifiedDeEnergized => "certified_de_energized",
             WatchdogLevel::ClockFault => "clock_fault",
         };
-        arkhe_telemetry::meter("arkhe-safety-daemon")
-            .u64_counter("safety.watchdog.ticks")
-            .with_description("Total monotonic watchdog ticks evaluated by arkhe-safety-daemon")
-            .build()
-            .add(
-                1,
-                &[
-                    KeyValue::new("state", state_label),
-                    KeyValue::new("level", level_label),
-                ],
-            );
-        (inner.safety_state, inner.watchdog_level)
+        drop(inner);
+        self.metrics.watchdog_ticks_counter.add(
+            1,
+            &[
+                KeyValue::new("state", state_label),
+                KeyValue::new("level", level_label),
+            ],
+        );
+        (safety_state, watchdog_level)
     }
 
     /// Fail-closed notification when IPC becomes unavailable.
     pub fn handle_ipc_unavailable(&self) -> EStopState {
         let now_ns = self.clock.now_ns();
-        let mut inner = self.inner.lock().unwrap();
+        let Ok(mut inner) = self.inner.lock() else {
+            self.escalate_poisoned_lock();
+            return EStopState::DeEnergized;
+        };
         if let EStopTransitionOutcome::Transitioned { next, .. } =
             decide_estop_transition(inner.safety_state, EStopEvent::IpcUnavailable)
         {
@@ -1162,17 +1246,13 @@ impl SafetyPlaneEngine {
         let status = arkhe_telemetry::rpc_status(response.ok);
         arkhe_telemetry::record_rpc_duration(rpc_method, status, elapsed);
         arkhe_observability::record_rpc_request("arkhe-safety-daemon", rpc_method, status, elapsed);
-        arkhe_telemetry::meter("arkhe-safety-daemon")
-            .u64_counter("safety.commands")
-            .with_description("Total safety-plane IPC commands evaluated")
-            .build()
-            .add(
-                1,
-                &[
-                    KeyValue::new("rpc.method", rpc_method),
-                    KeyValue::new("rpc.status", status),
-                ],
-            );
+        self.metrics.commands_counter.add(
+            1,
+            &[
+                KeyValue::new("rpc.method", rpc_method),
+                KeyValue::new("rpc.status", status),
+            ],
+        );
         response
     }
 
@@ -1183,7 +1263,34 @@ impl SafetyPlaneEngine {
         command: SafetyIpcCommand,
     ) -> SafetyIpcResponse {
         let now_ns = self.clock.now_ns();
-        let mut inner = self.inner.lock().unwrap();
+        let Ok(mut inner) = self.inner.lock() else {
+            self.escalate_poisoned_lock();
+            return SafetyIpcResponse {
+                ok: false,
+                allowed: false,
+                code: FAIL_CLOSED_INTERNAL_LOCK_POISONED.into(),
+                safety_state: EStopState::DeEnergized,
+                watchdog_level: WatchdogLevel::CertifiedDeEnergized,
+                watchdog_stage: Some(WatchdogStage::DeEnergized.as_str().to_string()),
+                hardware_estop_active: self.hardware_driver.is_hardware_estop_asserted(),
+                sto_latched: self.hardware_driver.is_sto_latched(),
+                quick_stop_latched: self.hardware_driver.is_quick_stop_latched(),
+                audit_healthy: false,
+                clamps_active: true,
+                onchain_heartbeat_fresh: false,
+                onchain_heartbeat_ttl_remaining_ms: None,
+                pinned_cpu: self.pinned_cpu,
+                peer_uid: Some(peer_uid),
+                audit_events: 0,
+                external_heartbeat_fresh: false,
+                external_heartbeat_ttl_remaining_secs: None,
+                command_evaluation: None,
+                active_stop_telemetry: None,
+                capability_decision: None,
+                receipt: None,
+                error: Some("internal_safety_mutex_poisoned".into()),
+            };
+        };
 
         if self.audit_journal.has_failed() && !inner.audit_overflow_escalated {
             self.escalate_audit_failure(&mut inner);
@@ -2441,7 +2548,40 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
     write_ipc_response(&mut writer_half, &response).await
 }
 
+/// Lê uma linha NDJSON de resposta Unix IPC respeitando o limite máximo
+/// [`MAX_SAFETY_IPC_LINE_BYTES`] e o timeout fail-closed [`SAFETY_IPC_READ_TIMEOUT`].
+async fn read_bounded_ipc_response_line(stream: UnixStream) -> Result<String, String> {
+    let mut reader = BufReader::new(stream.take(MAX_SAFETY_IPC_LINE_BYTES as u64 + 1));
+    let mut line = String::new();
+    let read_bytes =
+        match tokio::time::timeout(SAFETY_IPC_READ_TIMEOUT, reader.read_line(&mut line)).await {
+            Ok(Ok(0)) => {
+                return Err(
+                    "FAIL_CLOSED_IPC_EOF: safety daemon closed connection without response"
+                        .to_string(),
+                );
+            }
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => return Err(format!("FAIL_CLOSED_IPC_READ_ERROR: {e}")),
+            Err(_) => {
+                return Err(format!(
+                    "FAIL_CLOSED_IPC_READ_TIMEOUT: ipc_read_timeout_exceeded: {}ms",
+                    SAFETY_IPC_READ_TIMEOUT.as_millis()
+                ));
+            }
+        };
+    if read_bytes > MAX_SAFETY_IPC_LINE_BYTES {
+        return Err(format!(
+            "FAIL_CLOSED_PAYLOAD_TOO_LARGE: ipc_response_too_large: max={MAX_SAFETY_IPC_LINE_BYTES}"
+        ));
+    }
+    Ok(line)
+}
+
 /// Client helper to send a command to `arkhe-safety-daemon` over its Unix domain socket.
+///
+/// A leitura da resposta é estritamente fail-closed via [`read_bounded_ipc_response_line`]
+/// (teto de [`MAX_SAFETY_IPC_LINE_BYTES`] bytes e timeout de [`SAFETY_IPC_READ_TIMEOUT`]).
 pub async fn send_ipc_command(
     socket_path: &Path,
     command: &SafetyIpcCommand,
@@ -2456,16 +2596,14 @@ pub async fn send_ipc_command(
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
+    let line = read_bounded_ipc_response_line(stream).await?;
     decode_json_line(&line).map_err(|e| format!("invalid safety response: {e}"))
 }
 
 /// Consulta estruturada de saúde (`{"command":"health"}`) sobre o socket Unix autenticado.
+///
+/// A leitura da resposta é estritamente fail-closed via [`read_bounded_ipc_response_line`]
+/// (teto de [`MAX_SAFETY_IPC_LINE_BYTES`] bytes e timeout de [`SAFETY_IPC_READ_TIMEOUT`]).
 pub async fn send_health_probe(
     socket_path: &Path,
 ) -> Result<arkhe_health::ipc::HealthIpcResponse, String> {
@@ -2479,12 +2617,7 @@ pub async fn send_health_probe(
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
+    let line = read_bounded_ipc_response_line(stream).await?;
     decode_json_line(&line).map_err(|e| format!("invalid safety health response: {e}"))
 }
 

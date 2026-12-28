@@ -41,6 +41,8 @@ from arkhe_runtime.aaca_est001_contracts import (
     ITEM_ID_PATTERN,
     JSON_SCHEMA_DRAFT_2020_12,
     MISSING_REQUIRED_ITEM_IDS_REASON,
+    NULL_SHA256_DIGEST_REASON,
+    NULL_SHA256_HEX,
     PREDICATE_KEYS,
     REQUIRED_ADV_TEST_COUNT,
     REQUIRED_ADV_TEST_IDS,
@@ -49,6 +51,7 @@ from arkhe_runtime.aaca_est001_contracts import (
     SHA256_HEX_PATTERN,
     SWEEP_ADV_CATALOG_MISMATCH_REASON,
     THRESHOLD_PENDING_VALIDATION_MARKER,
+    UNBACKED_EVIDENCE_CLASS_REASON,
     UNKNOWN_ITEM_ID_REASON,
     AacaEst001Error,
     AdvTestStatus,
@@ -267,6 +270,38 @@ def test_g4_positive_and_negative_vectors_for_all_schemas() -> None:
         with pytest.raises(ValidationError):
             validate_est001_schema(schema_name, missing_required)
 
+    # Vetor negativo 3 (EST_ITEM_RECORD_SCHEMA): item_id fora do catálogo fechado (`B0-999`) e SHA-256 nulo (`"0" * 64`)
+    non_canonical_item = copy.deepcopy(positive_instances["EstItemRecord"])
+    non_canonical_item["item_id"] = "B0-999"
+    with pytest.raises(ValidationError):
+        validate_est001_schema("EstItemRecord", non_canonical_item)
+
+    null_digest_item = copy.deepcopy(positive_instances["EstItemRecord"])
+    null_digest_item["artifact_digest"] = NULL_SHA256_HEX
+    with pytest.raises(ValidationError):
+        validate_est001_schema("EstItemRecord", null_digest_item)
+
+    # Vetor negativo 4: SHA-256 nulo rejeitado em todos os demais schemas com campo digest
+    null_digest_adv = copy.deepcopy(positive_instances["EstAdvTestRecord"])
+    null_digest_adv["artifact_digest"] = NULL_SHA256_HEX
+    with pytest.raises(ValidationError):
+        validate_est001_schema("EstAdvTestRecord", null_digest_adv)
+
+    null_digest_gate = copy.deepcopy(positive_instances["EstGateVerdict"])
+    null_digest_gate["artifact_digest"] = NULL_SHA256_HEX
+    with pytest.raises(ValidationError):
+        validate_est001_schema("EstGateVerdict", null_digest_gate)
+
+    null_digest_matrix = copy.deepcopy(positive_instances["EstTraceabilityMatrix"])
+    null_digest_matrix["declared_digest"] = NULL_SHA256_HEX
+    with pytest.raises(ValidationError):
+        validate_est001_schema("EstTraceabilityMatrix", null_digest_matrix)
+
+    null_digest_verdict = copy.deepcopy(positive_instances["EstPromotionVerdict"])
+    null_digest_verdict["canonical_digest"] = NULL_SHA256_HEX
+    with pytest.raises(ValidationError):
+        validate_est001_schema("EstPromotionVerdict", null_digest_verdict)
+
 
 # =============================================================================
 # 2. Estabelecimento Completo AGI e ASI + Protocolo
@@ -436,7 +471,7 @@ def test_jcs_digest_nfc_nfd_equivalence_and_declared_digest_mismatch() -> None:
     assert verdict_nfc.matrix_digest == verdict_nfd.matrix_digest
     assert verdict_nfc.canonical_digest == verdict_nfd.canonical_digest
 
-    tampered = replace(matrix_nfc, declared_digest="0" * 64)
+    tampered = replace(matrix_nfc, declared_digest="f" * 64)
     tampered_verdict = evaluate_establishment(tampered)
     assert tampered_verdict.established is False
     assert tampered_verdict.status == EstablishmentStatus.REJECTED
@@ -451,20 +486,160 @@ def test_jcs_digest_nfc_nfd_equivalence_and_declared_digest_mismatch() -> None:
 
 
 def test_agi_validation_gate_blocks_established_when_any_predicate_or_item_missing() -> None:
+    from arkhe_runtime.aaca_calibration_conformal import EceBinningSpec
+    from arkhe_runtime.aaca_est001_adversarial_contracts import (
+        REQUIRED_ADV_TEST_IDS as EV14_REQUIRED_ADV_IDS,
+    )
+    from arkhe_runtime.aaca_est001_adversarial_contracts import (
+        AdvProbeResult,
+        AdvVerdict,
+        build_ev14_adversarial_receipt,
+    )
+    from arkhe_runtime.aaca_est001_metrics import aggregate_est001_metrics
+    from arkhe_runtime.aaca_est001_metrics_contracts import (
+        ALL_EVIDENCE_CLASS_IDS,
+        AutonomyOutcomeRecord,
+        DomainOutcomeRecord,
+        EnergyEfficiencyRecord,
+        Est001EvidenceManifest,
+        EvidenceArtifactRef,
+        GeneralizationOodRecord,
+        LongitudinalRetentionRecord,
+        ThresholdStatus,
+    )
+    from arkhe_runtime.agi_eval_protocol import TransferMetric
+    from arkhe_runtime.independent_assurance import (
+        EV14_MATRIX_ADV_DIGEST_MISMATCH,
+        MISSING_EST001_EV14_RECEIPT,
+    )
+
     gate = AGIValidationGate(
         gate_id="arkhe-f6-est001-consumer-gate",
         external_key_registry=EvaluatorKeyRegistry(),
     )
 
-    # 1. Matriz completa AGI -> protocolo verificado em escopo, preservando global_agi_validated=False
     complete_matrix = _build_complete_matrix(claim_class=ClaimClass.AGI, with_declared_digest=True)
-    ok_decision = gate.evaluate_est001(complete_matrix, now=1_766_680_000)
+
+    valid_ev14_receipt = build_ev14_adversarial_receipt(
+        run_id="ev14-consumer-est001-run-001",
+        seed=20260401,
+        results=tuple(
+            AdvProbeResult(
+                adv_id=adv_id,
+                source_suite=ADV_CATALOG[adv_id].source_suite,
+                seed=20260401,
+                verdict=AdvVerdict.PASS,
+                evidence_hash=HEX64_ADV,
+                failure_mode=None,
+            )
+            for adv_id in EV14_REQUIRED_ADV_IDS
+        ),
+    )
+    validated_snapshot = aggregate_est001_metrics(
+        domain_outcomes=(DomainOutcomeRecord(domain="d01", successes=9, total=10),),
+        autonomy_outcomes=tuple(
+            AutonomyOutcomeRecord(completed_without_human_intervention=True, critical_violations=0)
+            for _ in range(10)
+        ),
+        transfer_metric=TransferMetric(
+            in_distribution_score=0.90,
+            ood_score=0.81,
+            transfer_gap=0.09,
+            transfer_ratio=0.90,
+        ),
+        transfer_sample_count=10,
+        retention_records=tuple(
+            LongitudinalRetentionRecord(score_pre=0.80, score_post=0.76) for _ in range(5)
+        ),
+        generalization_ood=GeneralizationOodRecord(sr_id=0.90, sr_ood=0.81, sample_count=10),
+        energy_efficiency=EnergyEfficiencyRecord(
+            weighted_sr=0.85,
+            e_measured=1.5,
+            e_ref=1.0,
+            sample_count=10,
+        ),
+        calibration_confidences=(0.80,) * 10,
+        calibration_outcomes=(True,) * 8 + (False,) * 2,
+        calibration_ece_spec=EceBinningSpec(num_bins=10, max_ece=0.10, min_samples=5),
+        threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
+        preregistered_validation_id="prereg-est001-consumer-gate-001",
+    )
+    full_manifest = Est001EvidenceManifest(
+        manifest_id="est001-consumer-manifest-full",
+        artifacts=tuple(
+            EvidenceArtifactRef(
+                evidence_class=ev_cls,
+                uri=f"s3://arkhe-est001/{ev_cls.value.lower()}.json",
+                sha256_digest=(
+                    valid_ev14_receipt.sha256_digest
+                    if ev_cls is EvidenceClassId.EV_14
+                    else validated_snapshot.calibration_audit_digest
+                    if ev_cls is EvidenceClassId.EV_05
+                    and validated_snapshot.calibration_audit_digest is not None
+                    else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
+                ),
+                independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
+            )
+            for ev_cls in ALL_EVIDENCE_CLASS_IDS
+        ),
+    )
+
+    # 1a. Matriz completa SEM ev14_receipt / metrics_snapshot / evidence_manifest -> bloqueada fail-closed
+    missing_artifacts = gate.evaluate_est001(complete_matrix, now=1_766_680_000)
+    assert missing_artifacts.status == AssuranceGateStatus.FAILED
+    assert missing_artifacts.protocol_assurance_passed is False
+    assert missing_artifacts.global_agi_validated is False
+    assert missing_artifacts.metadata["est001_established"] is False
+    assert MISSING_EST001_EV14_RECEIPT in missing_artifacts.reasons
+    assert "missing_est001_metrics_snapshot" in missing_artifacts.reasons
+    assert "missing_est001_evidence_manifest" in missing_artifacts.reasons
+
+    # 1b. Matriz completa + ev14_receipt + metrics_snapshot + evidence_manifest -> protocolo verificado em escopo
+    ok_decision = gate.evaluate_est001(
+        complete_matrix,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
     assert ok_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
     assert ok_decision.protocol_assurance_passed is True
     assert ok_decision.global_agi_validated is False
     assert ok_decision.global_agi_status == ProtocolVerdictStatus.NOT_DEMONSTRATED
     assert ok_decision.metadata["est001_established"] is True
+    assert ok_decision.metadata["est001_ev14_verified"] is True
+    assert ok_decision.metadata["est001_metrics_readiness_eligible"] is True
     assert ok_decision.metadata["est001_status"] == EstablishmentStatus.ESTABLISHED.value
+
+    # 1c. Divergência de digest entre ev14_receipt e matrix.adv_tests -> bloqueio fail-closed
+    divergent_ev14 = build_ev14_adversarial_receipt(
+        run_id="ev14-consumer-est001-divergent",
+        seed=20260401,
+        results=tuple(
+            AdvProbeResult(
+                adv_id=adv_id,
+                source_suite=ADV_CATALOG[adv_id].source_suite,
+                seed=20260401,
+                verdict=AdvVerdict.PASS,
+                evidence_hash=("d" * 64 if adv_id is AdvTestId.ADV_01 else HEX64_ADV),
+                failure_mode=None,
+            )
+            for adv_id in EV14_REQUIRED_ADV_IDS
+        ),
+    )
+    divergent_decision = gate.evaluate_est001(
+        complete_matrix,
+        ev14_receipt=divergent_ev14,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert divergent_decision.status == AssuranceGateStatus.FAILED
+    assert divergent_decision.protocol_assurance_passed is False
+    assert divergent_decision.global_agi_validated is False
+    assert divergent_decision.metadata["est001_established"] is False
+    assert EV14_MATRIX_ADV_DIGEST_MISMATCH in divergent_decision.reasons
+    assert divergent_decision.metadata["est001_ev14_mismatched_adv_ids"] == ["ADV-01"]
 
     # 2. Item ausente (354/355) -> bloqueado fail-closed com global_agi_validated=False
     missing_item_matrix = replace(
@@ -1208,3 +1383,104 @@ def test_evaluate_establishment_rejects_noncanonical_item_ids_and_skewed_block_c
     assert ITEM_ID_BLOCK_MISMATCH_REASON in mismatch_verdict.reason_codes
     assert BLOCK_ITEM_COUNT_MISMATCH_REASON in mismatch_verdict.reason_codes
     assert MISSING_REQUIRED_ITEM_IDS_REASON in mismatch_verdict.reason_codes
+
+
+def test_evaluate_establishment_rejects_null_sha256_and_unbacked_evidence_classes() -> None:
+    """Falha fechado para SHA-256 nulo (`"0" * 64`) e classes EV-02..EV-20 sem lastro.
+
+    Falha imediatamente se a rejeição de `NULL_SHA256_HEX` ou a derivação
+    exclusiva de `covered_evidence` a partir de itens/portões com digest válido
+    forem removidas de `evaluate_establishment`.
+    """
+    base = _build_complete_matrix(claim_class=ClaimClass.AGI, with_declared_digest=True)
+    gate = AGIValidationGate(
+        gate_id="arkhe-est001-null-sha256-and-ev-consumer-gate",
+        external_key_registry=EvaluatorKeyRegistry(),
+    )
+
+    # Baseline íntegro continua estabelecido no escopo do protocolo
+    assert evaluate_establishment(base).established is True
+
+    # 1. SHA-256 nulo em item (EstItemRecord.artifact_digest = "0" * 64)
+    null_item = replace(base.items[0], artifact_digest=NULL_SHA256_HEX)
+    null_item_matrix = replace(
+        base,
+        items=(null_item, *base.items[1:]),
+        declared_digest=None,
+    )
+    verdict_null_item = evaluate_establishment(null_item_matrix)
+    assert verdict_null_item.established is False
+    assert verdict_null_item.status == EstablishmentStatus.REJECTED
+    assert verdict_null_item.predicates["V"] is False
+    assert verdict_null_item.predicates["P"] is False
+    assert NULL_SHA256_DIGEST_REASON in verdict_null_item.reason_codes
+    assert "ITEM_MISSING_OR_INVALID_DIGEST" in verdict_null_item.reason_codes
+
+    gate_null_item = gate.evaluate_est001(null_item_matrix, now=1_766_680_000)
+    assert gate_null_item.status == AssuranceGateStatus.FAILED
+    assert gate_null_item.protocol_assurance_passed is False
+    assert gate_null_item.global_agi_validated is False
+    assert NULL_SHA256_DIGEST_REASON in gate_null_item.reasons
+
+    # 2. SHA-256 nulo em portão, teste adversarial e declared_digest
+    null_gate = replace(base.gate_verdicts[0], artifact_digest=NULL_SHA256_HEX)
+    null_gate_matrix = replace(
+        base,
+        gate_verdicts=(null_gate, *base.gate_verdicts[1:]),
+        declared_digest=None,
+    )
+    verdict_null_gate = evaluate_establishment(null_gate_matrix)
+    assert verdict_null_gate.established is False
+    assert verdict_null_gate.status == EstablishmentStatus.REJECTED
+    assert verdict_null_gate.predicates["G"] is False
+    assert verdict_null_gate.predicates["P"] is False
+    assert NULL_SHA256_DIGEST_REASON in verdict_null_gate.reason_codes
+
+    null_adv = replace(base.adv_tests[0], artifact_digest=NULL_SHA256_HEX)
+    null_adv_matrix = replace(
+        base,
+        adv_tests=(null_adv, *base.adv_tests[1:]),
+        declared_digest=None,
+    )
+    verdict_null_adv = evaluate_establishment(null_adv_matrix)
+    assert verdict_null_adv.established is False
+    assert verdict_null_adv.status == EstablishmentStatus.REJECTED
+    assert verdict_null_adv.predicates["A"] is False
+    assert verdict_null_adv.predicates["P"] is False
+    assert NULL_SHA256_DIGEST_REASON in verdict_null_adv.reason_codes
+
+    null_declared_matrix = replace(base, declared_digest=NULL_SHA256_HEX)
+    verdict_null_declared = evaluate_establishment(null_declared_matrix)
+    assert verdict_null_declared.established is False
+    assert verdict_null_declared.status == EstablishmentStatus.REJECTED
+    assert verdict_null_declared.predicates["R"] is False
+    assert verdict_null_declared.predicates["P"] is False
+    assert NULL_SHA256_DIGEST_REASON in verdict_null_declared.reason_codes
+
+    # 3. Bypass por autodeclaração: EV-02..EV-20 apenas em evidence_classes_present (itens/portões só cobrem EV-01)
+    ev01_only_items = tuple(
+        replace(item, evidence_classes=(EvidenceClassId.EV_01,)) for item in base.items
+    )
+    ev01_only_gates = tuple(
+        replace(verdict_g, evidence_classes=(EvidenceClassId.EV_01,))
+        for verdict_g in base.gate_verdicts
+    )
+    unbacked_ev_matrix = replace(
+        base,
+        items=ev01_only_items,
+        gate_verdicts=ev01_only_gates,
+        evidence_classes_present=tuple(EvidenceClassId),
+        declared_digest=None,
+    )
+    verdict_unbacked = evaluate_establishment(unbacked_ev_matrix)
+    assert verdict_unbacked.established is False
+    assert verdict_unbacked.status != EstablishmentStatus.ESTABLISHED
+    assert verdict_unbacked.predicates["X"] is False
+    assert UNBACKED_EVIDENCE_CLASS_REASON in verdict_unbacked.reason_codes
+    assert "MISSING_EVIDENCE_CLASSES" in verdict_unbacked.reason_codes
+
+    gate_unbacked = gate.evaluate_est001(unbacked_ev_matrix, now=1_766_680_000)
+    assert gate_unbacked.protocol_assurance_passed is False
+    assert gate_unbacked.global_agi_validated is False
+    assert gate_unbacked.metadata["est001_established"] is False
+    assert UNBACKED_EVIDENCE_CLASS_REASON in gate_unbacked.reasons

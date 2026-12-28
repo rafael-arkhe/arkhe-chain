@@ -249,7 +249,13 @@ async fn run() -> Result<(), String> {
         config.enforce_host_isolation_for_mode(arkhe_barrier::SandboxRuntimeMode::Production)?;
     let receipt_signer = resolve_kms_signer(&args, &config)?;
 
-    // 2. Build configurable external provider adapter registry (fail-closed on unmapped actions).
+    // 2. Connect to PostgreSQL under the restricted arkhe_broker_execute role so the
+    //    durable dispatch queue and AP2 risk ledger share the same store.
+    let db_url = std::env::var("ARKHE_BROKER_DATABASE_URL")
+        .map_err(|_| "ARKHE_BROKER_DATABASE_URL is required".to_owned())?;
+    let store = Arc::new(PgBrokerDispatchStore::connect(&db_url, &config.tenant_id).await?);
+
+    // 3. Build configurable external provider adapter registry (fail-closed on unmapped actions).
     let allow_loopback_http = matches!(
         std::env::var("ARKHE_BROKER_ALLOW_LOOPBACK_HTTP")
             .ok()
@@ -262,12 +268,15 @@ async fn run() -> Result<(), String> {
         allow_loopback_http,
     )?);
     let ap2_payments = match &config.payment_channels {
-        Some(ch_cfg) => Some(Arc::new(Ap2PaymentExecutor::from_config(
-            ch_cfg,
-            config.credential_dir.as_deref(),
-            receipt_signer.clone(),
-            allow_loopback_http,
-        )?)),
+        Some(ch_cfg) => Some(Arc::new(
+            Ap2PaymentExecutor::from_config(
+                ch_cfg,
+                config.credential_dir.as_deref(),
+                receipt_signer.clone(),
+                allow_loopback_http,
+            )?
+            .with_risk_ledger(store.clone()),
+        )),
         None => None,
     };
     let ap2_channel_count = ap2_payments.as_ref().map_or(0, |p| p.channel_count());
@@ -275,11 +284,6 @@ async fn run() -> Result<(), String> {
         provider_registry.clone(),
         ap2_payments,
     ));
-
-    // 3. Connect to PostgreSQL under the restricted arkhe_broker_execute role.
-    let db_url = std::env::var("ARKHE_BROKER_DATABASE_URL")
-        .map_err(|_| "ARKHE_BROKER_DATABASE_URL is required".to_owned())?;
-    let store = Arc::new(PgBrokerDispatchStore::connect(&db_url, &config.tenant_id).await?);
 
     // 4. Open persisted kill switch (fail-closed conservative Halted on brand-new DB)
     //    and start restricted SO_PEERCRED Unix socket listener.
@@ -333,6 +337,7 @@ async fn run() -> Result<(), String> {
             config.state_path.clone(),
             config.max_reconcile_attempts,
         )
+        .with_risk_ledger(store.clone())
         .with_concurrency(config.reconcile_concurrency)
         .with_batch_limit(config.reconcile_batch_limit),
     );

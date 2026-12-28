@@ -32,6 +32,17 @@ Crate Rust canônico para os contratos normativos **F1** da **Universal Systems 
 
 O crate é puro em Rust (`#![forbid(unsafe_code)]`), sem dependências de sistema operacional ou I/O, preparado para compilação futura em `wasm32-unknown-unknown`.
 
+## Mapeamento Canônico SSOT (`usf-contracts` ↔ `arkhe-usf`)
+
+Este crate é a **Fonte Única da Verdade (SSOT)** das primitivas puras/WASM da USF consumidas pelo crate de domínio OS `rafael-arkhe/arkhe-os/crates/arkhe-usf`:
+
+| Domínio / Primitiva | Fonte Única (SSOT) | Papel em `arkhe-usf` (`rafael-arkhe/arkhe-os`) |
+|---|---|---|
+| Canonicalização `USF-CANON-1` (RFC 8785 JCS, NFC, SHA-256, validação estrita) | `usf-contracts::canon` | Delega e reexporta via `arkhe_usf::canonical` (sem implementação JCS/SHA-256 duplicada) |
+| Identidade e catálogo (`PrincipalId`, `PrincipalType`, `PrincipalRole`, `CANONICAL_LAB_IDS`) | `usf-contracts::identity` | Reexportado diretamente por `arkhe-usf` |
+| Estados de observação e mutação (`ExecutionObservationState`, `MutationOperationState`, `ComponentLifecycleState`) | `usf-contracts::lifecycle` | Reexportados diretamente por `arkhe-usf` |
+| Runtime OS (`ArtifactStore`, `BuildOrchestrator`, `ExecutionBroker`, `FhsMountPolicy`, `sec_hardening`, `fs_hierarchy`, `LAB-01..25`) | `arkhe-usf` | Mantido exclusivamente em `rafael-arkhe/arkhe-os/crates/arkhe-usf` |
+
 ## Verificação local
 
 ```bash

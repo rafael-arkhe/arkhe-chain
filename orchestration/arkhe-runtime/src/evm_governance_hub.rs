@@ -71,12 +71,10 @@ fn build_hardened_http_client(
             "request_timeout HTTP deve ser maior que zero".into(),
         ));
     }
-    Client::builder()
+    arkhe_core::egress::hardened_http_client_builder(request_timeout, connect_timeout, true)
         .redirect(Policy::custom(|attempt| {
             attempt.error("redirecionamento HTTP bloqueado (fail-closed)")
         }))
-        .connect_timeout(connect_timeout)
-        .timeout(request_timeout)
         .build()
         .map_err(EvmHubError::Transport)
 }

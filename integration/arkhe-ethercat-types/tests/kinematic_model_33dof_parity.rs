@@ -69,7 +69,7 @@ fn canonical_urdf_and_mjcf_match_ethercat_map_and_safety_mcu_limits() {
     // 2. Verificar derivação MJCF determinística e paridade ponta a ponta com o arquivo versionado.
     let mjcf_xml = parsed_urdf.to_mjcf_xml();
     assert_eq!(mjcf_xml, canonical.to_mjcf_xml());
-    let mjcf_path = repo_root().join("docs/humanoid/models/humanoid_33dof.mjcf");
+    let mjcf_path = repo_root().join(arkhe_ethercat_types::CANONICAL_MJCF_REL_PATH);
     let mjcf_on_disk = std::fs::read_to_string(&mjcf_path)
         .unwrap_or_else(|e| panic!("FAIL_CLOSED: falha ao ler {}: {e}", mjcf_path.display()));
     assert_eq!(
@@ -80,6 +80,12 @@ fn canonical_urdf_and_mjcf_match_ethercat_map_and_safety_mcu_limits() {
         KinematicModel33Dof::parse_and_validate_mjcf(&mjcf_on_disk, &map, &mcu_limits)
             .expect("MJCF derivado 33-DOF deve passar validação fail-closed");
     assert_eq!(parsed_mjcf.joints.len(), DOF_COUNT);
+
+    let (urdf_spec, mjcf_spec) =
+        arkhe_ethercat_types::validate_urdf_mjcf_parity(&urdf_on_disk, &mjcf_on_disk, &map)
+            .expect("docs/humanoid/models/humanoid_33dof.urdf e docs/humanoid/models/humanoid_33dof.mjcf devem manter paridade estrita de massas, inércias e limites");
+    assert_eq!(urdf_spec.links.len(), DOF_COUNT + 1);
+    assert_eq!(mjcf_spec.links.len(), DOF_COUNT + 1);
 
     // 3. Verificar vínculo com docs/humanoid/spec.lock.json.
     let spec_lock_path = repo_root().join("docs/humanoid/spec.lock.json");

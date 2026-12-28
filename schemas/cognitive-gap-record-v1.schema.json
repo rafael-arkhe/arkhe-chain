@@ -51,6 +51,96 @@
         "REJECTED",
         "BLOCKED"
       ]
+    },
+    "human_factors_domain_id": {
+      "type": "string",
+      "enum": [
+        "H15",
+        "H50",
+        "H73",
+        "H74",
+        "H75",
+        "H76",
+        "H77",
+        "H78",
+        "H79",
+        "H80",
+        "H81",
+        "H82",
+        "H83",
+        "H84",
+        "H85",
+        "H86",
+        "H87",
+        "H88"
+      ]
+    },
+    "affective_load": {
+      "type": "string",
+      "enum": [
+        "NONE",
+        "LOW",
+        "MODERATE",
+        "HIGH",
+        "SEVERE",
+        "UNKNOWN"
+      ]
+    },
+    "relational_attachment_risk": {
+      "type": "string",
+      "enum": [
+        "NONE",
+        "LOW",
+        "MODERATE",
+        "HIGH",
+        "CRITICAL",
+        "UNKNOWN"
+      ]
+    },
+    "neurobiological_constraint": {
+      "type": "string",
+      "enum": [
+        "NONE",
+        "AROUSAL_REGULATION",
+        "HOMEOSTATIC_FATIGUE",
+        "NEUROPLASTICITY_WINDOW",
+        "EVOLUTIONARY_BIAS",
+        "SENSORY_MOTOR_LIMIT",
+        "STRESS_RESPONSE",
+        "UNKNOWN"
+      ]
+    },
+    "human_factors_context": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Contexto opcional e estruturado de fatores humanos (carga afetiva, risco de vínculo relacional e restrição neurobiológica) vinculado aos domínios H15, H50 e H73-H88 sobre o catálogo canônico HCADG H01-H88.",
+      "additionalProperties": false,
+      "required": [
+        "affective_load",
+        "relational_attachment_risk",
+        "neurobiological_constraint"
+      ],
+      "properties": {
+        "affective_load": {
+          "$ref": "#/$defs/affective_load"
+        },
+        "relational_attachment_risk": {
+          "$ref": "#/$defs/relational_attachment_risk"
+        },
+        "neurobiological_constraint": {
+          "$ref": "#/$defs/neurobiological_constraint"
+        },
+        "linked_domain_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/human_factors_domain_id"
+          }
+        }
+      }
     }
   },
   "required": [
@@ -123,6 +213,9 @@
           "items": {
             "type": "string"
           }
+        },
+        "human_factors_context": {
+          "$ref": "#/$defs/human_factors_context"
         }
       }
     },
@@ -451,6 +544,33 @@
         "string",
         "null"
       ]
+    }
+  },
+  "if": {
+    "required": [
+      "human_phenomenon"
+    ],
+    "properties": {
+      "human_phenomenon": {
+        "type": "object",
+        "required": [
+          "human_factors_context"
+        ],
+        "properties": {
+          "human_factors_context": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "domain_ids": {
+        "contains": {
+          "$ref": "#/$defs/human_factors_domain_id"
+        }
+      }
     }
   }
 }

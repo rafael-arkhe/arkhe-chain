@@ -2,7 +2,7 @@
 import { useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
 import { Download, Printer, RotateCcw, ShieldCheck } from 'lucide-react';
-import { api, buildCertificateExportHref } from '@/lib/client';
+import { api, buildCertificateExportHref, formatUiError } from '@/lib/client';
 import { Badge, CopyButton, LoadingCards, Notice } from './ui';
 
 type Verdict = 'PASS' | 'FAIL' | 'INCONCLUSIVE';
@@ -36,7 +36,7 @@ export function Certificate({ id }: { id: string }) {
             gap: 12,
           }}
         >
-          <span>{query.error?.message || 'Não foi possível emitir o laudo.'}</span>
+          <span>{formatUiError(query.error, 'Não foi possível emitir o laudo.')}</span>
           <button
             type="button"
             className="button secondary"

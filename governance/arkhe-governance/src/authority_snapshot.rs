@@ -79,6 +79,8 @@ pub enum AuthoritySnapshotError {
     Expired,
     /// Política exige trust store não vazio.
     TrustStoreRequired,
+    /// Falha de frescor do `TrustStore` (`revocation_epoch` obsoleto ou `snapshot_ttl_seconds` expirado).
+    TrustStoreFreshness(PolicyBundleError),
     /// Chave de desenvolvimento proibida em produção.
     DevKeyForbiddenInProduction,
     /// Snapshot sem assinatura Ed25519 sob postura `SignaturePolicy::Required`.
@@ -87,6 +89,8 @@ pub enum AuthoritySnapshotError {
     UnknownSignerKey(String),
     /// Assinatura Ed25519 inválida ou malformada.
     InvalidSignature,
+    /// Jurisdição alvo da intenção não pertence às jurisdições autorizadas pelo snapshot.
+    JurisdictionNotPermitted(String),
 }
 
 /// Snapshot canônico e assinado da autoridade raiz da Camada 0 (SSOT Rust ↔ Python).
@@ -108,7 +112,7 @@ pub struct GovernanceAuthoritySnapshot {
     pub reserved_decisions: Vec<String>,
     /// Tetos financeiros efetivos (nunca superiores aos da `Constitution`).
     pub ceilings: Ceilings,
-    /// Conjunto canônico de jurisdições ISO-3166-1 alpha-2 autorizadas pela `Constitution`.
+    /// Jurisdições ISO-3166-1 alpha-2 efetivamente autorizadas (sempre subconjunto não vazio da `Constitution` e do `Mandate`).
     pub jurisdictions: Vec<String>,
     /// Época monotônica persistida do `GlobalKillSwitch` no instante da emissão.
     pub kill_switch_epoch: u64,
@@ -281,7 +285,7 @@ impl GovernanceAuthoritySnapshot {
             return Err(AuthoritySnapshotError::MalformedWindow);
         }
 
-        let mut jurisdictions = constitution.jurisdictions;
+        let mut jurisdictions = mandate.jurisdictions;
         jurisdictions.sort();
         jurisdictions.dedup();
 
@@ -323,16 +327,38 @@ impl GovernanceAuthoritySnapshot {
     }
 
     /// Verifica integridade estrutural, digests, janela temporal, identidade e assinatura Ed25519
-    /// sem exigir `kill_switch_engaged == false` (útil para inspeção de snapshots revogados).
+    /// sem exigir `kill_switch_engaged == false` (útil para inspeção de snapshots revogados),
+    /// delegando o piso de `revocation_epoch` para `trust_store.min_revocation_epoch()`.
     pub fn verify_integrity(
         &self,
         trust_store: &TrustStore,
         signature_policy: SignaturePolicy,
         now: i64,
     ) -> Result<PolicyBinding, AuthoritySnapshotError> {
+        self.verify_integrity_with_revocation_epoch(
+            trust_store,
+            trust_store.min_revocation_epoch(),
+            signature_policy,
+            now,
+        )
+    }
+
+    /// Verifica integridade estrutural, frescor do `TrustStore` contra `min_revocation_epoch`,
+    /// digests, janela temporal, identidade e assinatura Ed25519 sem exigir
+    /// `kill_switch_engaged == false`.
+    pub fn verify_integrity_with_revocation_epoch(
+        &self,
+        trust_store: &TrustStore,
+        min_revocation_epoch: u64,
+        signature_policy: SignaturePolicy,
+        now: i64,
+    ) -> Result<PolicyBinding, AuthoritySnapshotError> {
         if signature_policy == SignaturePolicy::Required && trust_store.is_empty() {
             return Err(AuthoritySnapshotError::TrustStoreRequired);
         }
+        trust_store
+            .check_freshness(min_revocation_epoch, now)
+            .map_err(AuthoritySnapshotError::TrustStoreFreshness)?;
         if signature_policy == SignaturePolicy::Required
             && self.key_id.contains("NOT-FOR-PRODUCTION")
         {
@@ -437,17 +463,27 @@ impl GovernanceAuthoritySnapshot {
         Ok(binding)
     }
 
-    /// Verifica o snapshot e valida o vínculo imutável de identidade entre `WorkloadIdentity`,
-    /// `SessionIdentityBinding` e `WorkIntent`.
+    /// Verifica o snapshot, a jurisdição alvo e o vínculo imutável de identidade entre
+    /// `WorkloadIdentity`, `SessionIdentityBinding` e `WorkIntent`.
     pub fn verify_for_intent(
         &self,
         intent: &WorkIntent,
         workload: &WorkloadIdentity,
+        jurisdiction: &str,
         trust_store: &TrustStore,
         signature_policy: SignaturePolicy,
         now: i64,
     ) -> Result<PolicyBinding, AuthoritySnapshotError> {
         let policy_binding = self.verify(trust_store, signature_policy, now)?;
+        if !self
+            .jurisdictions
+            .iter()
+            .any(|permitted| permitted == jurisdiction)
+        {
+            return Err(AuthoritySnapshotError::JurisdictionNotPermitted(
+                jurisdiction.to_owned(),
+            ));
+        }
         let Some(ref session_binding) = self.session_identity else {
             return Err(AuthoritySnapshotError::InvalidWorkloadIdentity(
                 WorkloadIdentityError::MissingSessionIdentityBinding,

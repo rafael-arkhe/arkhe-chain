@@ -1076,6 +1076,9 @@ def test_candidate_pipeline_rejects_unvalidated_pretraining_arch_contract() -> N
             compute_dtype="FP8",
             master_accumulator_dtype="FP32",
             z_loss_coeff=1e-4,
+            fp8_scaling_strategy="delayed_scaling",
+            fp8_amax_history_len=16,
+            fp8_format="E4M3_FWD_E5M2_BWD",
         ),
     )
 

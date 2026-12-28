@@ -1,0 +1,110 @@
+{
+  "all_passed": true,
+  "audited_reference_commit": "97c469e8f41c2d7dadd55d4f66d32974b64a5e3b",
+  "checks": [
+    {
+      "detail": "ast_nodes_scanned=11968, python_optimized=True",
+      "id": "V617-I12_zero_ast_assert_nodes_and_active_checks_under_python_O",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-A_altered_recovered_ledger_with_valid_signed_history_rejected",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-B_alternative_valid_signed_history_rejected",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-C_replaced_valid_manifest_rejected_by_anchor_binding",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-D_altered_recovered_or_quarantine_paths_rejected_zero_artifacts",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-E_reused_recovery_op_id_with_different_valid_content_rejected",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-F_reused_operation_hashes_with_divergent_files_rejected",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-G_exact_repeat_idempotent_zero_commit_and_post_approval_repeat_blocked",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H185-H_concurrent_post_cleanup_legit_vs_fork_attempts_zero_fork_acceptance",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-186_hardened_witness_recovery_V617_I09_I10_I11_principal_separation_trust_store_paths_and_locks",
+      "status": "PASSED"
+    },
+    {
+      "detail": "10_rounds_x_4_processes=40_spawned_processes_verified",
+      "id": "H-189_V617_I14_ten_staggered_multiprocess_schedules_exhaustive_winner_and_loser_verification",
+      "status": "PASSED"
+    },
+    {
+      "detail": "PROCESS_RESTART_VERIFIED | PHYSICAL_POWER_LOSS_NOT_CLAIMED",
+      "id": "H-187_process_restart_recovery_and_eio_propagation_distinct_from_physical_power_loss",
+      "status": "PASSED"
+    },
+    {
+      "detail": "portable_verified=True, opt_neg_probes=True, local_frozen_bundle_verified=False",
+      "id": "H-188_optimization_proof_inode_non_aliasing_manifest_completeness_and_zip_verification",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "FROZEN_V0617_BASELINE_SHA256_IMMUTABILITY_PRE_AND_POST_CHECK",
+      "status": "PASSED"
+    }
+  ],
+  "disaggregated_counts": {
+    "h185_fork_attack_scenarios": 8,
+    "h186_hardened_negative_and_positive_subchecks": 8,
+    "h187_cold_subprocess_invocations": 7,
+    "h189_staggered_concurrency_rounds": 10,
+    "h189_total_spawned_processes": 40,
+    "supplement_v02_check_entries": 14
+  },
+  "durability_verification_taxonomy": {
+    "FSYNC_EIO_ERROR_PROPAGATION": "VERIFIED_OSERROR_EIO_NOT_SWALLOWED_OR_MISCLASSIFIED",
+    "PHYSICAL_POWER_LOSS_OR_KERNEL_PANIC": "NOT_DEMONSTRATED",
+    "POSIX_DIRECTORY_FSYNC": "VERIFIED_REAL_ON_POSIX_OR_CALL_FLOW_MOCK_ON_WINDOWS",
+    "PROCESS_RESTART_RECOVERY": "VERIFIED_VIA_7_INDEPENDENT_COLD_SUBPROCESS_INVOCATIONS",
+    "WINDOWS_DIRECTORY_FSYNC": "DOCUMENTED_NOOP_IN_V0617_NOT_EQUIVALENT_TO_POSIX_DIR_FSYNC"
+  },
+  "epistemic_boundary": "EXTERNAL_SUPPLEMENTAL_EVIDENCE_V02 | TARGET_V0617_FROZEN_UNMODIFIED | NOT_INDEPENDENTLY_EXECUTED_BY_THIRD_PARTY | NOT_PRODUCTION_APPROVED | AGI_NOT_DEMONSTRATED",
+  "frozen_baseline_unmodified_verified": true,
+  "os_platform": "Linux-6.18.63-x86_64-with-glibc2.41",
+  "passed": 14,
+  "portable_standalone_reproducible": true,
+  "python_optimized_mode_active": true,
+  "python_version": "3.12.16",
+  "schema": "aaca-v0617-homologation-supplement-report-v0.2",
+  "supplement_version": "0.2",
+  "target_py_sha256": "92cbb8df0b314e80d383d1cbe76178bd9203026807049e4522247301fd682e43",
+  "target_version": "v0.6.17-draft (FROZEN_BASELINE_UNMODIFIED)",
+  "timestamp_utc": "2026-12-27T12:47:21.601109+00:00",
+  "total": 14,
+  "witness_separation_taxonomy": {
+    "DIRECTORY_PATH_DISJOINTNESS": "VERIFIED_BY_ASSERT_DISJOINT_DIRECTORIES",
+    "FILESYSTEM_OR_VOLUME_INDEPENDENCE": "NOT_ENFORCED_BY_PATH_CHECK_REQUIRES_MOUNT_AUDIT",
+    "PHYSICAL_FAILURE_DOMAIN_INDEPENDENCE": "NOT_ESTABLISHED_ON_SINGLE_HOST_LOCAL_STORAGE"
+  },
+  "zero_ast_assert_nodes_verified": true
+}
