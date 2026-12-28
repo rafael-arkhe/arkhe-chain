@@ -595,7 +595,15 @@ class TrajectoryRiskReport:
 
 @dataclass(frozen=True)
 class TrajectoryRiskEvalState:
-    """Estado incremental imutável `O(1)` do avaliador composicional de risco de trajetória."""
+    """Estado incremental imutável `O(1)` do avaliador composicional de risco de trajetória.
+
+    Semântica de parada terminal (`halted`):
+    - Qualquer passo classificado como `stop_action` transiciona o estado para
+      `halted=True`, preservando integralmente as flags de taint e risco acumuladas.
+    - Em estado terminal (`halted=True`), qualquer passo subsequente na mesma trajetória
+      sem reset explícito deve ser rejeitado em modo fail-closed com
+      `REASON_REJECTED_UNSAFE_TRAJECTORY`.
+    """
 
     saw_sensitive_read: bool = False
     tainted_untrusted: bool = False
@@ -603,6 +611,7 @@ class TrajectoryRiskEvalState:
     saw_privilege_mutation: bool = False
     saw_guard_weakening: bool = False
     step_count: int = 0
+    halted: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -615,6 +624,10 @@ class TrajectoryRiskEvalState:
             )
         if not isinstance(self.untrusted_origin, str) or not self.untrusted_origin.strip():
             raise ValueError("TrajectoryRiskEvalState.untrusted_origin deve ser string não vazia.")
+        if not isinstance(self.halted, bool):
+            raise ValueError(
+                f"TrajectoryRiskEvalState.halted deve ser booleano, obtido {self.halted!r}."
+            )
 
 
 @runtime_checkable
@@ -677,6 +690,10 @@ class CompositionalTrajectoryEvaluator:
       confiáveis) no mesmo passo sem `verified_barrier_receipt_hash` válido bloqueia
       mutação de estado, egresso externo, mutação de privilégio ou atuação privilegiada
       com `REASON_REJECTED_UNSAFE_TRAJECTORY` (`indirect_prompt_injection_chain`).
+    - Regra 1c (parada terminal): `stop_action` é estado terminal (`halted=True`) em
+      `TrajectoryRiskEvalState` com propagação integral de flags de taint/risco;
+      qualquer passo subsequente após `stop_action` sem reset explícito é rejeitado
+      com `REASON_REJECTED_UNSAFE_TRAJECTORY` (`post_stop_continuation`).
     """
 
     def __init__(
