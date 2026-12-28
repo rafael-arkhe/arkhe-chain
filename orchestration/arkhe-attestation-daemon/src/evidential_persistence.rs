@@ -673,6 +673,13 @@ fn execute_persist_append_blocking(
     anchor: &dyn AnchorPersistence,
     payload: PersistAppendPayload,
 ) -> Result<String, EvidentialError> {
+    let leaf_index_i64 = i64::try_from(payload.next_leaf_index).map_err(|_| {
+        EvidentialError::WalSqlite(format!(
+            "overflow de leaf_index ao persistir no WAL evidencial (valor={})",
+            payload.next_leaf_index
+        ))
+    })?;
+
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
@@ -687,7 +694,7 @@ fn execute_persist_append_blocking(
             payload.envelope_json,
             payload.workload_identity_json,
             payload.mmr_root_hex,
-            i64::try_from(payload.next_leaf_index).unwrap_or(i64::MAX),
+            leaf_index_i64,
             "PENDING_ANCHOR",
         ],
     )
@@ -705,6 +712,13 @@ fn execute_persist_append_blocking(
             return Err(EvidentialError::AnchorPersistenceFailed(anchor_err));
         }
     };
+
+    if anchor_ref.trim().is_empty() || anchor_ref.trim() == "PENDING_ANCHOR" {
+        let _ = tx.rollback();
+        return Err(EvidentialError::WalSqlite(format!(
+            "anchor_ref inválido ou pendente retornado pela persistência de âncora ('{anchor_ref}')"
+        )));
+    }
 
     tx.execute(
         "UPDATE evidential_records SET anchor_ref = ?1 WHERE record_hash = ?2",
@@ -737,13 +751,22 @@ fn execute_load_persisted_meta_blocking(
     let root_arr: [u8; 32] = root_bytes
         .try_into()
         .map_err(|_| EvidentialError::WalSqlite("mmr_root deve ter 32 bytes".into()))?;
+    if anchor_ref.trim().is_empty() || anchor_ref.trim() == "PENDING_ANCHOR" {
+        return Err(EvidentialError::WalSqlite(format!(
+            "anchor_ref inválido ou pendente no WAL evidencial ('{anchor_ref}')"
+        )));
+    }
     let workload_identity: WorkloadIdentity = serde_json::from_str(&wi_json).map_err(|e| {
         EvidentialError::WalSqlite(format!("WorkloadIdentity corrompida no WAL: {e}"))
     })?;
     workload_identity
         .validate()
         .map_err(|e| EvidentialError::InvalidWorkloadIdentity(e.to_string()))?;
-    let leaf_index = usize::try_from(leaf_idx).unwrap_or(0);
+    let leaf_index = usize::try_from(leaf_idx).map_err(|_| {
+        EvidentialError::WalSqlite(format!(
+            "leaf_index inválido no WAL evidencial (valor={leaf_idx})"
+        ))
+    })?;
     Ok((
         Digest32(root_arr),
         leaf_index,

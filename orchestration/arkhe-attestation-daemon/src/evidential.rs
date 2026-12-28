@@ -33,6 +33,7 @@ use crate::evidential_persistence::{
     EvidentialPersistenceActor, PersistAppendPayload, MAX_MLDSA65_KEY_FILE_BYTES,
 };
 pub use crate::evidential_persistence::{AnchorPersistence, FileAnchorStore};
+use crate::ledger::SqliteDurabilityPolicy;
 
 /// Contexto canônico de separação de domínio FIPS 204 para recibos IPC evidenciais
 /// com `WorkloadIdentity` vinculada obrigatoriamente.
@@ -569,7 +570,7 @@ impl EvidentialService {
         }
         let io_envelope = EvidentialIoEnvelope::default();
         let db_path_owned = db_path.to_path_buf();
-        let (conn, persisted_envelopes) = tokio::task::spawn_blocking(move || {
+        let (conn, persisted_records) = tokio::task::spawn_blocking(move || {
             if let Some(parent) = db_path_owned.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent).map_err(|e| {
@@ -584,11 +585,13 @@ impl EvidentialService {
             let conn = Connection::open(&db_path_owned).map_err(|e| {
                 EvidentialError::WalSqlite(format!("falha ao abrir WAL SQLite: {e}"))
             })?;
+            SqliteDurabilityPolicy::apply_and_verify(&conn).map_err(|e| {
+                EvidentialError::WalSqlite(format!(
+                    "política de durabilidade SQLite violada no WAL evidencial: {e}"
+                ))
+            })?;
             conn.execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = FULL;
-                 PRAGMA foreign_keys = ON;
-                 CREATE TABLE IF NOT EXISTS evidential_records (
+                "CREATE TABLE IF NOT EXISTS evidential_records (
                      seq INTEGER PRIMARY KEY AUTOINCREMENT,
                      record_hash TEXT UNIQUE NOT NULL,
                      envelope_json TEXT NOT NULL,
@@ -610,33 +613,108 @@ impl EvidentialService {
                 })?;
             }
 
-            let mut persisted_envelopes: Vec<EvidenceEnvelope> = Vec::new();
+            struct PersistedWalRecord {
+                envelope: EvidenceEnvelope,
+                mmr_root: Digest32,
+                leaf_index: usize,
+            }
+
+            let mut persisted_records: Vec<PersistedWalRecord> = Vec::new();
             {
                 let mut stmt = conn
-                    .prepare("SELECT envelope_json FROM evidential_records ORDER BY seq ASC")
+                    .prepare(
+                        "SELECT record_hash, envelope_json, workload_identity_json, mmr_root, leaf_index, anchor_ref \
+                         FROM evidential_records ORDER BY seq ASC",
+                    )
                     .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
                 let rows = stmt
-                    .query_map([], |row| row.get::<_, String>(0))
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, String>(5)?,
+                        ))
+                    })
                     .map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
                 for row in rows {
-                    let raw = row.map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
-                    let env: EvidenceEnvelope = serde_json::from_str(&raw).map_err(|e| {
-                        EvidentialError::WalSqlite(format!("envelope corrompido no WAL: {e}"))
+                    let (
+                        record_hash_hex,
+                        envelope_json,
+                        workload_identity_json,
+                        mmr_root_hex,
+                        leaf_index_raw,
+                        anchor_ref,
+                    ) = row.map_err(|e| EvidentialError::WalSqlite(e.to_string()))?;
+                    let env: EvidenceEnvelope =
+                        serde_json::from_str(&envelope_json).map_err(|e| {
+                            EvidentialError::WalSqlite(format!("envelope corrompido no WAL: {e}"))
+                        })?;
+                    let expected_record_hash = env.record_hash.to_hex();
+                    if record_hash_hex != expected_record_hash {
+                        return Err(EvidentialError::WalSqlite(format!(
+                            "record_hash persistido no WAL diverge do envelope (armazenado='{record_hash_hex}', esperado='{expected_record_hash}')"
+                        )));
+                    }
+                    let mmr_root_bytes = hex::decode(&mmr_root_hex).map_err(|e| {
+                        EvidentialError::WalSqlite(format!("mmr_root hex inválido no WAL: {e}"))
                     })?;
-                    persisted_envelopes.push(env);
+                    let mmr_root_arr: [u8; 32] = mmr_root_bytes.try_into().map_err(|_| {
+                        EvidentialError::WalSqlite("mmr_root no WAL deve ter 32 bytes".into())
+                    })?;
+                    let leaf_index = usize::try_from(leaf_index_raw).map_err(|_| {
+                        EvidentialError::WalSqlite(format!(
+                            "leaf_index inválido no WAL evidencial (valor={leaf_index_raw})"
+                        ))
+                    })?;
+                    if anchor_ref.trim().is_empty() || anchor_ref.trim() == "PENDING_ANCHOR" {
+                        return Err(EvidentialError::WalSqlite(format!(
+                            "anchor_ref inválido ou pendente no WAL evidencial ('{anchor_ref}')"
+                        )));
+                    }
+                    let workload_identity: WorkloadIdentity =
+                        serde_json::from_str(&workload_identity_json).map_err(|e| {
+                            EvidentialError::WalSqlite(format!(
+                                "WorkloadIdentity corrompida no WAL: {e}"
+                            ))
+                        })?;
+                    workload_identity
+                        .validate()
+                        .map_err(|e| EvidentialError::InvalidWorkloadIdentity(e.to_string()))?;
+                    persisted_records.push(PersistedWalRecord {
+                        envelope: env,
+                        mmr_root: Digest32(mmr_root_arr),
+                        leaf_index,
+                    });
                 }
             }
-            Ok::<_, EvidentialError>((conn, persisted_envelopes))
+            Ok::<_, EvidentialError>((conn, persisted_records))
         })
         .await
         .map_err(|_| EvidentialError::PersistenceActorUnavailable)??;
 
         let graph = WormGraph::new();
-        for env in persisted_envelopes {
+        for (expected_leaf_index, record) in persisted_records.into_iter().enumerate() {
+            if record.leaf_index != expected_leaf_index {
+                return Err(EvidentialError::WalSqlite(format!(
+                    "leaf_index persistido no WAL diverge da posição sequencial no WormGraph (armazenado={}, esperado={expected_leaf_index})",
+                    record.leaf_index
+                )));
+            }
             graph
-                .append_verified(env)
+                .append_verified(record.envelope)
                 .await
                 .map_err(EvidentialError::WormGraph)?;
+            let actual_mmr_root = graph.mmr_root().await;
+            if record.mmr_root != actual_mmr_root {
+                return Err(EvidentialError::WalSqlite(format!(
+                    "mmr_root persistido no WAL diverge da raiz reconstruída no WormGraph na folha {expected_leaf_index} (armazenado={}, esperado={})",
+                    record.mmr_root.to_hex(),
+                    actual_mmr_root.to_hex()
+                )));
+            }
         }
 
         let committed_leaf_count = graph.mmr_len().await;
