@@ -28,6 +28,7 @@ from .adversarial_catalog import (
     ADVERSARIAL_CATALOG_IDS,
     ADVERSARIAL_CATALOG_SCHEMA,
     ADVERSARIAL_CATALOG_TOTAL_CASES,
+    PRIORITY_SUITE_I_IDS,
     AdversarialCoverageReport,
     AdversarialTestState,
 )
@@ -150,6 +151,18 @@ REQUIRED_CLOSING_EVIDENCE_FIELDS: tuple[str, ...] = (
     "command",
     "summary",
 )
+
+# Códigos de erro fail-closed do carregador JSON de AdversarialCoverageReport (Rank 2:
+# validação restrita ao carregador JSON em homologation.py; não protege chamadas diretas
+# ao construtor AdversarialCoverageReport(...)).
+ADVERSARIAL_REPORT_COUNT_MISMATCH = "ADVERSARIAL_REPORT_COUNT_MISMATCH"
+ADVERSARIAL_REPORT_IDS_MISMATCH = "ADVERSARIAL_REPORT_IDS_MISMATCH"
+ADVERSARIAL_REPORT_PRIORITY_COUNT_MISMATCH = "ADVERSARIAL_REPORT_PRIORITY_COUNT_MISMATCH"
+ADVERSARIAL_REPORT_COVERAGE_RATIO_MISMATCH = "ADVERSARIAL_REPORT_COVERAGE_RATIO_MISMATCH"
+ADVERSARIAL_REPORT_EPISTEMIC_BOUNDARY_INVALID = "ADVERSARIAL_REPORT_EPISTEMIC_BOUNDARY_INVALID"
+ADVERSARIAL_REPORT_SHA256_MISMATCH = "ADVERSARIAL_REPORT_SHA256_MISMATCH"
+
+_PRIORITY_SUITE_I_ID_SET: frozenset[str] = frozenset(PRIORITY_SUITE_I_IDS)
 
 
 # ---------------------------------------------------------------------------
@@ -2752,12 +2765,28 @@ def _load_adversarial_coverage_report_dict(data: object) -> AdversarialCoverageR
     if not isinstance(raw_results, dict):
         raise IntegrityError("ADVERSARIAL_RESULTS_BY_ID_MUST_BE_DICT")
     results_by_id: dict[str, AdversarialTestState] = {}
+    expected_passed_ids: list[str] = []
+    expected_failed_ids: list[str] = []
+    expected_blocked_ids: list[str] = []
+    expected_not_started_ids: list[str] = []
+    expected_priority_pass_count = 0
     for tid in ADVERSARIAL_CATALOG_IDS:
         raw_st = raw_results.get(tid)
         try:
-            results_by_id[tid] = AdversarialTestState(raw_st)
+            state = AdversarialTestState(raw_st)
         except ValueError as exc:
             raise IntegrityError(f"INVALID_ADVERSARIAL_RESULT_STATE ({tid}={raw_st!r})") from exc
+        results_by_id[tid] = state
+        if state is AdversarialTestState.TESTED_PASS:
+            expected_passed_ids.append(tid)
+            if tid in _PRIORITY_SUITE_I_ID_SET:
+                expected_priority_pass_count += 1
+        elif state is AdversarialTestState.TESTED_FAIL:
+            expected_failed_ids.append(tid)
+        elif state is AdversarialTestState.BLOCKED:
+            expected_blocked_ids.append(tid)
+        else:
+            expected_not_started_ids.append(tid)
     if set(raw_results.keys()) != set(ADVERSARIAL_CATALOG_IDS):
         raise IntegrityError("ADVERSARIAL_RESULTS_BY_ID_INCOMPLETE_OR_EXTRA")
 
@@ -2771,7 +2800,11 @@ def _load_adversarial_coverage_report_dict(data: object) -> AdversarialCoverageR
     if not _is_finite_nonneg_number(raw_ratio):
         raise IntegrityError(f"INVALID_ADVERSARIAL_COVERAGE_RATIO ({raw_ratio!r})")
 
-    return AdversarialCoverageReport(
+    raw_boundary = data.get("epistemic_boundary")
+    if not isinstance(raw_boundary, str) or not raw_boundary.strip():
+        raise IntegrityError(f"{ADVERSARIAL_REPORT_EPISTEMIC_BOUNDARY_INVALID} ({raw_boundary!r})")
+
+    report = AdversarialCoverageReport(
         total_catalog_cases=data.get("total_catalog_cases"),  # type: ignore[arg-type]
         executed_real_count=data.get("executed_real_count"),  # type: ignore[arg-type]
         tested_pass_count=data.get("tested_pass_count"),  # type: ignore[arg-type]
@@ -2787,10 +2820,84 @@ def _load_adversarial_coverage_report_dict(data: object) -> AdversarialCoverageR
         not_started_ids=_str_tuple("not_started_ids"),
         coverage_ratio=float(raw_ratio),
         report_sha256=data.get("report_sha256"),  # type: ignore[arg-type]
-        epistemic_boundary=data.get("epistemic_boundary", ""),  # type: ignore[arg-type]
+        epistemic_boundary=raw_boundary,
         schema=data.get("schema", ""),  # type: ignore[arg-type]
         policy_version=data.get("policy_version", ""),  # type: ignore[arg-type]
     )
+
+    expected_tested_pass = len(expected_passed_ids)
+    expected_tested_fail = len(expected_failed_ids)
+    expected_blocked = len(expected_blocked_ids)
+    expected_not_started = len(expected_not_started_ids)
+    expected_executed_real = expected_tested_pass + expected_tested_fail
+    expected_priority_total = len(PRIORITY_SUITE_I_IDS)
+
+    for count_field, actual_count, expected_count in (
+        ("tested_pass_count", report.tested_pass_count, expected_tested_pass),
+        ("tested_fail_count", report.tested_fail_count, expected_tested_fail),
+        ("blocked_count", report.blocked_count, expected_blocked),
+        ("not_started_count", report.not_started_count, expected_not_started),
+        ("executed_real_count", report.executed_real_count, expected_executed_real),
+    ):
+        if actual_count != expected_count:
+            raise IntegrityError(
+                f"{ADVERSARIAL_REPORT_COUNT_MISMATCH} "
+                f"(field={count_field!r}, expected={expected_count}, got={actual_count})"
+            )
+
+    for ids_field, actual_ids, expected_ids in (
+        ("passed_ids", report.passed_ids, tuple(expected_passed_ids)),
+        ("failed_ids", report.failed_ids, tuple(expected_failed_ids)),
+        ("blocked_ids", report.blocked_ids, tuple(expected_blocked_ids)),
+        ("not_started_ids", report.not_started_ids, tuple(expected_not_started_ids)),
+    ):
+        if actual_ids != expected_ids:
+            raise IntegrityError(f"{ADVERSARIAL_REPORT_IDS_MISMATCH} (field={ids_field!r})")
+
+    for prio_field, actual_prio, expected_prio in (
+        ("priority_total_count", report.priority_total_count, expected_priority_total),
+        ("priority_pass_count", report.priority_pass_count, expected_priority_pass_count),
+    ):
+        if actual_prio != expected_prio:
+            raise IntegrityError(
+                f"{ADVERSARIAL_REPORT_PRIORITY_COUNT_MISMATCH} "
+                f"(field={prio_field!r}, expected={expected_prio}, got={actual_prio})"
+            )
+
+    expected_coverage_ratio = round(expected_tested_pass / ADVERSARIAL_CATALOG_TOTAL_CASES, 6)
+    if report.coverage_ratio != expected_coverage_ratio:
+        raise IntegrityError(
+            f"{ADVERSARIAL_REPORT_COVERAGE_RATIO_MISMATCH} "
+            f"(expected={expected_coverage_ratio}, got={report.coverage_ratio})"
+        )
+
+    unsigned_payload = {
+        "schema": report.schema,
+        "policy_version": report.policy_version,
+        "total_catalog_cases": report.total_catalog_cases,
+        "executed_real_count": expected_executed_real,
+        "tested_pass_count": expected_tested_pass,
+        "tested_fail_count": expected_tested_fail,
+        "blocked_count": expected_blocked,
+        "not_started_count": expected_not_started,
+        "priority_total_count": expected_priority_total,
+        "priority_pass_count": expected_priority_pass_count,
+        "passed_ids": expected_passed_ids,
+        "failed_ids": expected_failed_ids,
+        "blocked_ids": expected_blocked_ids,
+        "not_started_ids": expected_not_started_ids,
+        "results_by_id": {tid: results_by_id[tid].value for tid in ADVERSARIAL_CATALOG_IDS},
+        "coverage_ratio": expected_coverage_ratio,
+        "epistemic_boundary": report.epistemic_boundary,
+    }
+    expected_sha256 = sha256_json(unsigned_payload)
+    if report.report_sha256 != expected_sha256:
+        raise IntegrityError(
+            f"{ADVERSARIAL_REPORT_SHA256_MISMATCH} "
+            f"(expected={expected_sha256}, got={report.report_sha256})"
+        )
+
+    return report
 
 
 def _resolve_artifact_file(path_or_dir: str, expected_schema: str) -> str:
