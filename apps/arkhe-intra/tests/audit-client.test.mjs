@@ -586,15 +586,16 @@ test('test_auditoria_copy_query_link_handles_clipboard_failure_and_cleans_timers
   );
 });
 
-test('hasActiveAuditFilters evaluates active audit filters in O(1) including immediate search input', () => {
+test('hasActiveAuditFilters evaluates searchInput before debounce and all filter fields deterministically', () => {
   assert.equal(hasActiveAuditFilters(), false);
   assert.equal(hasActiveAuditFilters(null), false);
   assert.equal(hasActiveAuditFilters(undefined), false);
   assert.equal(hasActiveAuditFilters({}), false);
   assert.equal(
     hasActiveAuditFilters({
-      q: '   ',
-      search: '\t\n ',
+      q: '',
+      search: '',
+      searchInput: '',
       debouncedSearch: '',
       actor: '',
       action: '',
@@ -605,58 +606,109 @@ test('hasActiveAuditFilters evaluates active audit filters in O(1) including imm
     }),
     false,
   );
+  assert.equal(
+    hasActiveAuditFilters({
+      q: '   ',
+      search: '\t\n ',
+      searchInput: '   \t\n ',
+      debouncedSearch: '   ',
+      actor: '  ',
+      action: '',
+      from: '',
+      to: '',
+    }),
+    false,
+  );
 
-  // Deve detectar busca imediata antes mesmo do debounce concluir
+  // Deve detectar busca imediata (searchInput/search/q) antes do timer de debounce (200ms)
+  assert.equal(
+    hasActiveAuditFilters({
+      searchInput: '  blake3  ',
+      debouncedSearch: '',
+      actor: '',
+      action: '',
+      from: '',
+      to: '',
+    }),
+    true,
+  );
   assert.equal(hasActiveAuditFilters({ search: 'BLAKE3', debouncedSearch: '' }), true);
   assert.equal(hasActiveAuditFilters({ q: 'doc-123' }), true);
-  assert.equal(hasActiveAuditFilters({ debouncedSearch: 'evt-0001' }), true);
-  assert.equal(hasActiveAuditFilters({ actor: 'Mariana Costa' }), true);
-  assert.equal(hasActiveAuditFilters({ action: 'approve' }), true);
+  assert.equal(hasActiveAuditFilters({ debouncedSearch: 'digest-123' }), true);
+  assert.equal(hasActiveAuditFilters({ actor: 'ana@empresa.gov.br' }), true);
+  assert.equal(hasActiveAuditFilters({ action: 'published' }), true);
   assert.equal(hasActiveAuditFilters({ from: '2026-12-01' }), true);
-  assert.equal(hasActiveAuditFilters({ to: '2026-12-20' }), true);
+  assert.equal(hasActiveAuditFilters({ to: '2026-12-27' }), true);
 });
 
-test('test_auditoria_search_clear_button_uses_local_ref_and_hasActiveAuditFilters', () => {
+test('test_auditoria_uses_search_filter_field_and_has_active_audit_filters', () => {
   const pageSource = readFileSync(new URL('../app/auditoria/page.tsx', import.meta.url), 'utf8');
+  const cssSource = readFileSync(new URL('../app/auditoria.css', import.meta.url), 'utf8');
 
-  // 1. Deve importar e usar hasActiveAuditFilters em vez da expressão inline antiga
   assert.match(
     pageSource,
-    /import\s*\{[\s\S]*\bhasActiveAuditFilters\b[\s\S]*\}\s*from\s*['"]@\/lib\/audit-client['"]/,
+    /import\s*\{[^}]*\bhasActiveAuditFilters\b[^}]*\}\s*from\s*['"]@\/lib\/audit-client['"]/,
     'app/auditoria/page.tsx deve importar hasActiveAuditFilters de @/lib/audit-client',
   );
   assert.match(
     pageSource,
-    /const\s+hasFilters\s*=\s*hasActiveAuditFilters\s*\(\s*\{[\s\S]*\bsearch:\s*searchInput\b[\s\S]*\bdebouncedSearch\b[\s\S]*\}\s*\)/,
-    'app/auditoria/page.tsx deve derivar hasFilters via hasActiveAuditFilters considerando searchInput e debouncedSearch',
+    /import\s*\{[^}]*\bSearchFilterField\b[^}]*\}\s*from\s*['"]@\/components\/(?:ui|search-filter-field)['"]/,
+    'app/auditoria/page.tsx deve importar SearchFilterField de @/components/ui ou @/components/search-filter-field',
+  );
+  assert.equal(
+    pageSource.includes('<div className="auditoria-search">'),
+    false,
+    'app/auditoria/page.tsx não deve manter <div className="auditoria-search"> artesanal',
+  );
+  assert.equal(
+    pageSource.includes('auditoria-search-icon'),
+    false,
+    'app/auditoria/page.tsx não deve referenciar auditoria-search-icon legado',
+  );
+  assert.equal(
+    pageSource.includes('auditoria-search-clear'),
+    false,
+    'app/auditoria/page.tsx não deve manter botão auditoria-search-clear artesanal',
+  );
+  assert.equal(
+    cssSource.includes('.auditoria-search-icon'),
+    false,
+    'app/auditoria.css não deve manter .auditoria-search-icon órfão',
+  );
+  assert.equal(
+    cssSource.includes('.auditoria-search-clear'),
+    false,
+    'app/auditoria.css não deve manter .auditoria-search-clear órfão',
   );
   assert.equal(
     /const\s+hasFilters\s*=\s*Boolean\(\s*debouncedSearch\s*\|\|/.test(pageSource),
     false,
     'app/auditoria/page.tsx não deve manter expressão inline Boolean(debouncedSearch || ...)',
   );
-
-  // 2. Deve manter container .auditoria-search com ref local e botão Limpar busca com restauração de foco
   assert.match(
     pageSource,
-    /const\s+searchInputRef\s*=\s*useRef<HTMLInputElement\s*\|\s*null>\(\s*null\s*\)/,
-    'app/auditoria/page.tsx deve declarar searchInputRef local para o campo de busca',
-  );
-
-  const searchContainerMatch = pageSource.match(
-    /<div className="auditoria-search">([\s\S]*?)<\/div>/,
-  );
-  assert.ok(searchContainerMatch, 'app/auditoria/page.tsx deve manter o container .auditoria-search');
-  const searchContainer = searchContainerMatch[1];
-
-  assert.match(
-    searchContainer,
-    /<input\b[\s\S]*?\bref=\{searchInputRef\}/,
-    'o <input> em .auditoria-search deve vincular ref={searchInputRef}',
+    /const\s+hasFilters\s*=\s*hasActiveAuditFilters\(\s*\{[\s\S]*?\bsearchInput\b[\s\S]*?\bdebouncedSearch\b[\s\S]*?\}\s*\)/,
+    'app/auditoria/page.tsx deve calcular hasFilters via hasActiveAuditFilters considerando searchInput e debouncedSearch',
   );
   assert.match(
-    searchContainer,
-    /<button\b[\s\S]*?type="button"[\s\S]*?aria-label="Limpar busca"[\s\S]*?searchInputRef\.current\?\.focus\(\)[\s\S]*?<\/button>/,
-    '.auditoria-search deve renderizar botão limpar com aria-label="Limpar busca" e restauração de foco via searchInputRef.current?.focus()',
+    pageSource,
+    /<SearchFilterField[\s\S]*?value=\{searchInput\}[\s\S]*?onChange=\{handleSearchChange\}[\s\S]*?ariaLabel="Buscar evento, recurso ou digest"/,
+    'app/auditoria/page.tsx deve renderizar SearchFilterField canônico vinculado a searchInput e handleSearchChange',
+  );
+
+  const searchHandlerMatch = pageSource.match(
+    /function handleSearchChange\s*\([^)]*\)\s*\{([\s\S]*?)\n  \}/,
+  );
+  assert.ok(searchHandlerMatch, 'app/auditoria/page.tsx deve definir handleSearchChange');
+  const searchHandlerBody = searchHandlerMatch[1];
+  assert.match(
+    searchHandlerBody,
+    /setSearchInput\(nextValue\)/,
+    'handleSearchChange deve atualizar searchInput',
+  );
+  assert.match(
+    searchHandlerBody,
+    /nextValue\.trim\(\)\s*===\s*['"]['"][\s\S]*?setDebouncedSearch\(['"]['"]\)[\s\S]*?setPage\(1\)/,
+    'handleSearchChange deve zerar debouncedSearch e página imediatamente ao limpar a busca',
   );
 });
