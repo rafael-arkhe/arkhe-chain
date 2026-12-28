@@ -2464,7 +2464,10 @@ def test_asm_working_memory_replay_token_blocks_cross_instance_cycle_with_colon_
 ) -> None:
     """Guardrail 1: falha se issue/resume_replay_token aceitar ciclo cross-instância com linhagem '<instance_id>:<hex_hash>'."""
     from arkhe_runtime.autonomous_state_management import AutonomousStateManager
-    from arkhe_runtime.episodic_memory import SelfReferenceContinuityError
+    from arkhe_runtime.episodic_memory import (
+        ContinuityReplayToken,
+        SelfReferenceContinuityError,
+    )
 
     storage_dir = tmp_path / "softspace2_colon_lineage_cycle"
     replay_secret = b"arkhe-softspace2-colon-cycle-32b"
@@ -2487,12 +2490,15 @@ def test_asm_working_memory_replay_token_blocks_cross_instance_cycle_with_colon_
     )
     anchor_a = wg_a.commit_atomic_snapshot(
         timestamp_unix=5_000,
+        session_id="inst-A",
         working_memory=asm,
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
     )
     assert anchor_a.self_reference is not None
-    assert any(entry.startswith("inst-A:0x") for entry in anchor_a.self_reference["lineage_hashes"])
+    lineage = anchor_a.self_reference["lineage_hashes"]
+    assert len(lineage) == 1
+    assert lineage[0].startswith("inst-A:0x")
 
     # 1. issue_continuity_replay_token para target_session_id='inst-A' deve bloquear ciclo imediato.
     with pytest.raises(
@@ -2505,7 +2511,8 @@ def test_asm_working_memory_replay_token_blocks_cross_instance_cycle_with_colon_
             ttl_secs=120,
         )
 
-    # 2. Token emitido legitimamente para inst-B; adulterar/forjar retomada para inst-A via token com linhagem inst-A:* bloqueia.
+    # 2. Token emitido legitimamente para inst-B; mesmo com MAC válido direcionado a inst-A,
+    # resume_session_with_replay_token deve bloquear o ciclo via prefixo `inst-A:` na linhagem.
     token_to_b = wg_a.issue_continuity_replay_token(
         target_session_id="inst-B",
         now_unix=5_020,
@@ -2514,18 +2521,16 @@ def test_asm_working_memory_replay_token_blocks_cross_instance_cycle_with_colon_
     assert token_to_b.self_reference is not None
     assert f"inst-A:{anchor_a.anchor_hash}" in token_to_b.self_reference["lineage_hashes"]
 
-    # Mesmo se um token válido for emitido com target_session_id='inst-A' via MAC legítimo (simulando salto A -> B -> A),
-    # resume_session_with_replay_token deve bloquear em inst-A por extração do prefixo 'inst-A' antes de ':'.
     forged_return_fields = {
         "token_id": "crt-forged-return-a",
         "source_session_id": "inst-B",
         "target_session_id": "inst-A",
-        "anchor_seq": anchor_a.anchor_seq,
-        "anchor_hash": anchor_a.anchor_hash,
-        "mmr_root": anchor_a.mmr_root,
-        "state_root": anchor_a.state_root,
-        "policy_epoch": anchor_a.policy_epoch,
-        "safety_plane_epoch": anchor_a.safety_plane_epoch,
+        "anchor_seq": token_to_b.anchor_seq,
+        "anchor_hash": token_to_b.anchor_hash,
+        "mmr_root": token_to_b.mmr_root,
+        "state_root": token_to_b.state_root,
+        "policy_epoch": token_to_b.policy_epoch,
+        "safety_plane_epoch": token_to_b.safety_plane_epoch,
         "issued_at_unix": 5_025,
         "expires_at_unix": 5_145,
         "self_reference": token_to_b.self_reference,
@@ -2555,7 +2560,7 @@ def test_asm_working_memory_replay_token_blocks_cross_instance_cycle_with_colon_
 def test_commit_and_export_reject_explicit_self_reference_depth_regression_and_lineage_reset(
     tmp_path: Path,
 ) -> None:
-    """Guardrail 1: falha se commit_atomic_snapshot ou ASM.export_snapshot aceitar regressão explícita 8 -> 0 ou reset de linhagem."""
+    """Guardrail 1: falha se commit_atomic_snapshot ou ASM.export_snapshot aceitar regressão explícita 8 -> 0, reset de linhagem ou formato plano."""
     from arkhe_runtime.autonomous_state_management import AutonomousStateManager
     from arkhe_runtime.episodic_memory import SelfReferenceContinuityError
     from arkhe_runtime.metacognition import MAX_SELF_REFERENCE_DEPTH, SelfReferenceEnvelope
@@ -2583,7 +2588,7 @@ def test_commit_and_export_reject_explicit_self_reference_depth_regression_and_l
         target_scope=receipt.target_scope,
     )
 
-    # Envelope com regressão explícita de profundidade (8 -> 0) preservando prefixo.
+    # Envelope com regressão explícita de profundidade (8 -> 0) preservando prefixo válido.
     regressed_depth_env = SelfReferenceEnvelope(
         recursion_depth=0,
         lineage_hashes=deep_lineage,
@@ -2593,10 +2598,12 @@ def test_commit_and_export_reject_explicit_self_reference_depth_regression_and_l
         constitution_sha256=receipt.constitution_sha256,
         target_scope=receipt.target_scope,
     )
-    # Envelope com reset explícito de linhagem (mesma profundidade 8 ou 0, mas linhagem nova).
-    reset_lineage_env = SelfReferenceEnvelope(
-        recursion_depth=0,
-        lineage_hashes=(f"fresh-root:0x{'f' * 64}",),
+    # Envelope com reset explícito de prefixo na mesma profundidade máxima.
+    divergent_same_depth_env = SelfReferenceEnvelope(
+        recursion_depth=MAX_SELF_REFERENCE_DEPTH,
+        lineage_hashes=tuple(
+            f"forged-{i}:0x{i + 1:064x}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)
+        ),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
         constitutional_receipt_digest=receipt.receipt_digest,
@@ -2614,7 +2621,7 @@ def test_commit_and_export_reject_explicit_self_reference_depth_regression_and_l
         target_scope=receipt.target_scope,
     )
 
-    # 1. EpisodicMemoryWormGraphAdapter.commit_atomic_snapshot
+    # 1. EpisodicMemoryWormGraphAdapter.commit_atomic_snapshot bloqueia regressão 8 -> 0, reset de prefixo e formato plano.
     wg = EpisodicMemoryWormGraphAdapter(
         memory,
         verify=True,
@@ -2625,13 +2632,20 @@ def test_commit_and_export_reject_explicit_self_reference_depth_regression_and_l
     anchor_deep = wg.commit_atomic_snapshot(timestamp_unix=6_000, self_reference=deep_env)
     assert wg._last_self_reference == deep_env
 
-    for bad_env in (regressed_depth_env, reset_lineage_env, flat_lineage_env):
-        with pytest.raises(SelfReferenceContinuityError):
+    for bad_env, expected_match in (
+        (regressed_depth_env, "FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION"),
+        (divergent_same_depth_env, "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN"),
+        (
+            flat_lineage_env,
+            "FAIL_CLOSED:SELF_REFERENCE_ENVELOPE_VIOLATION:self_reference_invalid_lineage_format",
+        ),
+    ):
+        with pytest.raises(SelfReferenceContinuityError, match=expected_match):
             wg.commit_atomic_snapshot(timestamp_unix=6_010, self_reference=bad_env)
         assert wg._last_self_reference == deep_env
         assert wg._last_anchor == anchor_deep
 
-    # 2. AutonomousStateManager.export_snapshot
+    # 2. AutonomousStateManager.export_snapshot bloqueia regressão 8 -> 0, reset de prefixo e formato plano.
     asm = AutonomousStateManager(max_active_slots=3)
     asm.retain_with_uncertainty(
         "slot-deep",
@@ -2644,7 +2658,14 @@ def test_commit_and_export_reject_explicit_self_reference_depth_regression_and_l
     assert snap_deep.self_reference == deep_env
     assert asm._last_self_reference == deep_env
 
-    for bad_env in (regressed_depth_env, reset_lineage_env, flat_lineage_env):
-        with pytest.raises(SelfReferenceContinuityError):
+    for bad_env, expected_match in (
+        (regressed_depth_env, "FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION"),
+        (divergent_same_depth_env, "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN"),
+        (
+            flat_lineage_env,
+            "FAIL_CLOSED:SELF_REFERENCE_ENVELOPE_VIOLATION:self_reference_invalid_lineage_format",
+        ),
+    ):
+        with pytest.raises(SelfReferenceContinuityError, match=expected_match):
             asm.export_snapshot(instance_id="inst-8", self_reference=bad_env)
         assert asm._last_self_reference == deep_env

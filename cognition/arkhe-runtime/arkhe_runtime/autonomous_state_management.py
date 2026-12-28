@@ -2591,6 +2591,7 @@ class AutonomousStateManager:
             _load_self_reference_primitives,
             deserialize_self_reference_envelope,
             serialize_self_reference_envelope,
+            validate_monotonic_self_reference_transition,
             validate_state_recursion_guard,
         )
 
@@ -2734,18 +2735,12 @@ class AutonomousStateManager:
                 max_state_depth=eff_state_depth,
             )
 
-        if self._last_self_reference is not None:
-            resolved_ref_depth = default_max_ref_depth if eff_ref_depth is None else eff_ref_depth
-            try:
-                validated_env.validate_transition(
-                    self._last_self_reference,
-                    max_depth=resolved_ref_depth,
-                )
-            except _ref_err as exc:
-                raise SelfReferenceContinuityError(
-                    f"FAIL_CLOSED:SELF_REFERENCE_TRANSITION_VIOLATION:{exc}"
-                ) from exc
-
+        validate_monotonic_self_reference_transition(
+            self._last_self_reference,
+            validated_env,
+            context="asm_export_snapshot",
+            max_depth=eff_ref_depth,
+        )
         serialized_env = serialize_self_reference_envelope(
             validated_env,
             max_depth=eff_ref_depth,
