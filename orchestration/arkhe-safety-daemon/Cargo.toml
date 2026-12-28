@@ -36,3 +36,4 @@ tracing.workspace = true
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", default-features = false, features = ["sim-test-only"] }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }

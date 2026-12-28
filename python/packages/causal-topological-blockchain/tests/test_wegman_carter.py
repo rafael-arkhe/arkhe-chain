@@ -92,6 +92,7 @@ def test_no_trailing_zero_collision_or_forgery():
         original + b"\x00",
         original + b"\x00" * 4,
         original + b"\x00" * 16,
+        original + b"\x00" * 26,
         original + b"\x00" * 32,
     ]
     for forged in forged_variants:
