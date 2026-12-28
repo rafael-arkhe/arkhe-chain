@@ -258,7 +258,7 @@ def test_caution_without_stop_is_blocking_in_action_gate_and_observer() -> None:
         objective="maintain_db",
         self_reference=SelfReferenceEnvelope(
             recursion_depth=0,
-            lineage_hashes=("sha256:test-action-gate-risk",),
+            lineage_hashes=(f"test-action-gate-risk:0x{'1' * 64}",),
             phi_c=0.85,
             declared_effect="simulate",
             constitutional_receipt_digest=receipt.receipt_digest,
