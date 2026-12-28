@@ -490,7 +490,10 @@ fn fixture_envelope() -> PhotonicPolicyEnvelope {
         max_freshness_window_ns: 500_000_000,
         allowed_routes: BTreeSet::from(["fabric-east:pod-a->pod-b".to_string()]),
         allowed_tenants: BTreeSet::from(["tenant-alpha".to_string()]),
-        allowed_data_classes: vec!["confidential".to_string(), "tensor-egress".to_string()],
+        allowed_data_classes: BTreeSet::from([
+            "confidential".to_string(),
+            "tensor-egress".to_string(),
+        ]),
         allowed_ietf_profiles: vec![
             PhotonicIetfProfile::Ietf204WavelengthRetune,
             PhotonicIetfProfile::Ietf205OpticalTensorEgress,
@@ -4381,6 +4384,84 @@ async fn test_differential_parity_between_containment_gate_and_photonic_h5_verif
 #[tokio::test]
 async fn rejects_fail_closed_when_photonic_replay_capacity_is_saturated() {
     let envelope = fixture_envelope();
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let (mut gate, _provider) = build_governed_gate(Arc::clone(&sink), &envelope);
+    gate = gate.with_photonic_replay_capacity(2);
+    assert_eq!(gate.photonic_replay_capacity(), 2);
+
+    // 1. Dois atos distintos preenchem exatamente a capacidade configurada (C = 2).
+    let mut act1 = fixture_act();
+    act1.nonce = "nonce-bounded-cap-001".into();
+    gate.authorize_photonic_act_with_evidence(&act1, &envelope)
+        .await
+        .expect("primeiro ato dentro da capacidade deve suceder");
+
+    let mut act2 = fixture_act();
+    act2.nonce = "nonce-bounded-cap-002".into();
+    gate.authorize_photonic_act_with_evidence(&act2, &envelope)
+        .await
+        .expect("segundo ato dentro da capacidade deve suceder");
+    assert_eq!(sink.commit_count(), 2);
+
+    // 2. Terceiro ato na mesma policy_epoch deve falhar fechado (sem evicção silenciosa).
+    let mut act3 = fixture_act();
+    act3.nonce = "nonce-bounded-cap-003".into();
+    let sat_err = gate
+        .authorize_photonic_act_with_evidence(&act3, &envelope)
+        .await
+        .expect_err("saturação do cache anti-replay fotônico deve falhar fechado");
+    assert_eq!(sat_err.code, PhotonicRejectionCode::RejectedReplay);
+    assert_eq!(sink.commit_count(), 2);
+
+    // 3. Replay do primeiro nonce continua bloqueado (garante que não houve evicção silenciosa).
+    let replay_err = gate
+        .authorize_photonic_act_with_evidence(&act1, &envelope)
+        .await
+        .expect_err("nonce anterior nunca pode ser evictado silenciosamente na mesma policy_epoch");
+    assert_eq!(replay_err.code, PhotonicRejectionCode::RejectedReplay);
+    assert_eq!(sink.commit_count(), 2);
+
+    // 4. Rotação monotônica de policy_epoch (12 -> 13) limpa com segurança a janela anterior.
+    let mut next_envelope = envelope.clone();
+    next_envelope.current_policy_epoch = 13;
+    let next_sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        next_envelope.current_policy_epoch,
+        next_envelope.safety_plane_epoch,
+        next_envelope.now_ns,
+    ));
+    let mut next_rules = fixture_policy_rules();
+    next_rules.policy_epoch = 13;
+    let signer = fixture_policy_signer();
+    let trust = fixture_policy_trust_store(&signer);
+    let next_bundle = build_signed_photonic_policy_bundle(
+        &signer,
+        &next_rules,
+        3,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 3600,
+    );
+    gate =
+        gate.with_photonic_finality_sink(Arc::clone(&next_sink) as Arc<dyn PhotonicFinalitySink>);
+    gate.with_photonic_policy_bundle(&next_bundle, trust, 1, FIXTURE_NOW_SECS)
+        .expect("rotação de policy_epoch válida deve ser acoplada");
+
+    let mut rotated_act = fixture_act();
+    rotated_act.policy_epoch = 13;
+    rotated_act.nonce = "nonce-bounded-cap-epoch13-001".into();
+    gate.authorize_photonic_act_with_evidence(&rotated_act, &next_envelope)
+        .await
+        .expect("ato após rotação monotônica de policy_epoch deve suceder");
+    assert_eq!(next_sink.commit_count(), 1);
+}
+
+#[tokio::test]
+async fn rejects_fail_closed_when_photonic_capacity_limits_are_saturated() {
+    let envelope = fixture_envelope();
 
     // 1. Saturação do conjunto anti-replay de nonces (`consumed_photonic_nonces`).
     let sink_nonces = Arc::new(AssertivePhotonicFinalitySink::new(
@@ -4438,10 +4519,7 @@ async fn rejects_fail_closed_when_photonic_replay_capacity_is_saturated() {
         .authorize_photonic_act_with_evidence(&overflow_nonce_act, &envelope)
         .await
         .expect_err("saturação de consumed_photonic_nonces deve falhar fechado");
-    assert_eq!(
-        nonce_cap_err.code,
-        PhotonicRejectionCode::RejectedInvalidReceipt
-    );
+    assert_eq!(nonce_cap_err.code, PhotonicRejectionCode::RejectedReplay);
     assert_eq!(
         sink_nonces.issued_count(),
         2,
@@ -4481,10 +4559,7 @@ async fn rejects_fail_closed_when_photonic_replay_capacity_is_saturated() {
         .authorize_photonic_act_with_evidence(&h2, &envelope)
         .await
         .expect_err("saturação de consumed_photonic_handles deve falhar fechado antes do commit");
-    assert_eq!(
-        handle_cap_err.code,
-        PhotonicRejectionCode::RejectedInvalidReceipt
-    );
+    assert_eq!(handle_cap_err.code, PhotonicRejectionCode::RejectedReplay);
     assert_eq!(
         sink_handles.commit_count(),
         1,
@@ -4594,4 +4669,51 @@ async fn rejects_fail_closed_when_photonic_replay_capacity_is_saturated() {
         "evidência órfã não deve ser anexada quando ring6_photonic_escalations está saturado"
     );
     assert_eq!(sink_ring6.commit_count(), 0);
+}
+
+#[tokio::test]
+async fn photonic_gate_rejects_revoked_device_and_disallowed_tenant_or_data_class() {
+    let envelope = fixture_envelope();
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let (gate, _provider) = build_governed_gate(Arc::clone(&sink), &envelope);
+
+    // 1. Dispositivo revogado em revoked_device_ids (BTreeSet O(log N)) falha com RejectedStalePolicy.
+    let mut revoked_pkg_act = fixture_act();
+    revoked_pkg_act.package_id = "pkg-revoked-01".into();
+    let revoked_err = gate
+        .authorize_photonic_act_with_evidence(&revoked_pkg_act, &envelope)
+        .await
+        .expect_err("package_id revogado deve falhar fechado");
+    assert_eq!(revoked_err.code, PhotonicRejectionCode::RejectedStalePolicy);
+
+    // 2. Tenant fora de allowed_tenants (BTreeSet O(log N)) falha com RejectedEgressOutOfScope.
+    let mut bad_tenant_act = fixture_act();
+    bad_tenant_act.tenant = "tenant-untrusted".into();
+    let tenant_err = gate
+        .authorize_photonic_act_with_evidence(&bad_tenant_act, &envelope)
+        .await
+        .expect_err("tenant não autorizado deve falhar fechado");
+    assert_eq!(
+        tenant_err.code,
+        PhotonicRejectionCode::RejectedEgressOutOfScope
+    );
+
+    // 3. data_class fora de allowed_data_classes (BTreeSet O(log N)) falha com RejectedDataClassNotAllowed.
+    let mut bad_data_class_act = fixture_act();
+    bad_data_class_act.data_class = "public-unclassified".into();
+    let data_class_err = gate
+        .authorize_photonic_act_with_evidence(&bad_data_class_act, &envelope)
+        .await
+        .expect_err("data_class fora da allowlist deve falhar fechado");
+    assert_eq!(
+        data_class_err.code,
+        PhotonicRejectionCode::RejectedDataClassNotAllowed
+    );
+
+    assert_eq!(sink.issued_count(), 0);
+    assert_eq!(sink.consumed_count(), 0);
 }

@@ -1734,9 +1734,7 @@ def validate_reserved_crate_min_rev_pins(
             for target_cfg, target_spec in target_tables.items():
                 if isinstance(target_spec, dict):
                     for key in ("dependencies", "dev-dependencies", "build-dependencies"):
-                        dep_tables.append(
-                            (f"target.{target_cfg}.{key}", target_spec.get(key, {}))
-                        )
+                        dep_tables.append((f"target.{target_cfg}.{key}", target_spec.get(key, {})))
         patch_tables = manifest.get("patch", {})
         if isinstance(patch_tables, dict):
             for patch_src, patch_deps in patch_tables.items():
@@ -1754,9 +1752,7 @@ def validate_reserved_crate_min_rev_pins(
                     continue
                 pkg_name = dep_spec.get("package")
                 canonical_crate = (
-                    pkg_name.strip()
-                    if isinstance(pkg_name, str) and pkg_name.strip()
-                    else dep_name
+                    pkg_name.strip() if isinstance(pkg_name, str) and pkg_name.strip() else dep_name
                 )
                 spec = reserved.get(canonical_crate)
                 if not isinstance(spec, dict):
@@ -1941,6 +1937,145 @@ def _normalize_git_repo_key(git_url: str) -> str:
     if match:
         return match.group(1)
     return cleaned[:-4] if cleaned.endswith(".git") else cleaned
+
+
+def validate_canonical_cargo_git_urls(
+    repo_root: Path,
+    repo_name: str,
+    parsed_manifests: list[tuple[str, str, dict]] | None = None,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Falha fechado se qualquer dependência Git `rafael-arkhe/*` em `Cargo.toml` usar sufixo `.git`."""
+    errors: list[str] = []
+    if parsed_manifests is None:
+        parsed_manifests, _ = scan_cargo_manifests_strict(repo_root, skip_top_dirs=skip_top_dirs)
+
+    for _crate_name, rel_dir, manifest in parsed_manifests:
+        rel_path = f"{rel_dir}/Cargo.toml" if rel_dir != "." else "Cargo.toml"
+        dep_tables: list[tuple[str, object]] = [
+            ("workspace.dependencies", manifest.get("workspace", {}).get("dependencies", {})),
+            ("dependencies", manifest.get("dependencies", {})),
+            ("dev-dependencies", manifest.get("dev-dependencies", {})),
+            ("build-dependencies", manifest.get("build-dependencies", {})),
+        ]
+        target_table = manifest.get("target")
+        if isinstance(target_table, dict):
+            for target_cfg, target_spec in sorted(target_table.items()):
+                if not isinstance(target_spec, dict):
+                    continue
+                for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    dep_tables.append(
+                        (f"target.{target_cfg}.{section}", target_spec.get(section, {}))
+                    )
+        patch_table = manifest.get("patch")
+        if isinstance(patch_table, dict):
+            for patch_src, patch_deps in sorted(patch_table.items()):
+                if isinstance(patch_deps, dict):
+                    dep_tables.append((f"patch.{patch_src}", patch_deps))
+
+        for section_name, deps in dep_tables:
+            if not isinstance(deps, dict):
+                continue
+            for dep_name, dep_spec in sorted(deps.items()):
+                if not isinstance(dep_spec, dict):
+                    continue
+                git_url = dep_spec.get("git")
+                if not isinstance(git_url, str) or not git_url.strip():
+                    continue
+                cleaned = git_url.strip().rstrip("/")
+                if re.search(r"github\.com[:/]rafael-arkhe/[^/\s?#]+\.git$", cleaned):
+                    errors.append(
+                        f"{repo_name}:{rel_path} [{section_name}]: dependência git {dep_name!r} "
+                        f"usa sufixo '.git' proibido em URL canônica rafael-arkhe/* ({git_url.strip()!r}); "
+                        f"remova o sufixo '.git' para evitar duplicação de crates no Cargo.lock"
+                    )
+
+    return errors
+
+
+def validate_cargo_lock_duplicate_crates(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict | None = None,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Falha fechado se `Cargo.lock` contiver sufixo `.git` ou múltiplas entradas do mesmo crate `rafael-arkhe/*`."""
+    errors: list[str] = []
+    deprecated = registry.get("deprecated_duplicates", {}) if isinstance(registry, dict) else {}
+    skip = skip_top_dirs or set()
+
+    lock_paths: list[Path] = []
+    for root_str, dirnames, filenames in os.walk(repo_root):
+        root_path = Path(root_str)
+        rel_root = root_path.relative_to(repo_root)
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in IGNORED_DIRS and not (rel_root == Path(".") and d in skip)
+        )
+        if "Cargo.lock" in filenames:
+            lock_paths.append(root_path / "Cargo.lock")
+
+    for lock_path in sorted(lock_paths):
+        rel_lock = lock_path.relative_to(repo_root).as_posix()
+        try:
+            lock_data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            errors.append(f"{repo_name}:{rel_lock}: falha ao analisar Cargo.lock: {exc}")
+            continue
+
+        packages = lock_data.get("package", [])
+        if not isinstance(packages, list):
+            continue
+
+        arkhe_entries_by_crate: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        for pkg in packages:
+            if not isinstance(pkg, dict):
+                continue
+            pkg_name = pkg.get("name")
+            source = pkg.get("source")
+            if not isinstance(pkg_name, str) or not isinstance(source, str):
+                continue
+            if not source.startswith("git+"):
+                continue
+            match = re.search(r"github\.com[:/](rafael-arkhe/[^/?#]+)", source)
+            if not match:
+                continue
+            raw_repo = match.group(1).rstrip("/")
+            if raw_repo.endswith(".git"):
+                errors.append(
+                    f"{repo_name}:{rel_lock}: pacote {pkg_name!r} referencia URL Git com "
+                    f"sufixo '.git' proibido ({source!r}); remova '.git' do Cargo.toml e "
+                    f"regenere o Cargo.lock"
+                )
+                norm_repo = raw_repo[:-4]
+            else:
+                norm_repo = raw_repo
+            arkhe_entries_by_crate[pkg_name].append((norm_repo, source))
+
+        for pkg_name, entries in sorted(arkhe_entries_by_crate.items()):
+            if len(entries) <= 1:
+                continue
+            repos_seen = [repo for repo, _src in entries]
+            dep_entry = deprecated.get(pkg_name) if isinstance(deprecated, dict) else None
+            if isinstance(dep_entry, dict) and len(repos_seen) == len(set(repos_seen)):
+                allowed_repos: set[str] = set()
+                owner_repo = dep_entry.get("owner_repo")
+                if isinstance(owner_repo, str) and owner_repo.strip():
+                    allowed_repos.add(owner_repo.strip())
+                for legacy in dep_entry.get("legacy_paths", []):
+                    if isinstance(legacy, dict) and isinstance(legacy.get("repo"), str):
+                        allowed_repos.add(legacy["repo"].strip())
+                if set(repos_seen).issubset(allowed_repos):
+                    continue
+            sources_joined = ", ".join(src for _repo, src in entries)
+            errors.append(
+                f"{repo_name}:{rel_lock}: crate {pkg_name!r} duplicado no Cargo.lock "
+                f"({len(entries)} entradas rafael-arkhe/*: {sources_joined}); "
+                f"alinhe os pinos rev/URL em Cargo.toml e regenere o Cargo.lock"
+            )
+
+    return errors
 
 
 def _iter_cargo_git_pins_from_manifests(
@@ -2435,6 +2570,26 @@ def validate_repository(
                 verify_remote=check_git_pin_ancestry,
             )
         )
+
+    # 14c. Bloquear fail-closed sufixo '.git' em URLs Git rafael-arkhe/* nos Cargo.toml.
+    errors.extend(
+        validate_canonical_cargo_git_urls(
+            repo_root,
+            repo_name,
+            parsed_manifests=parsed_manifests,
+            skip_top_dirs=skip_top_dirs,
+        )
+    )
+
+    # 14d. Bloquear fail-closed sufixo '.git' e crates rafael-arkhe/* duplicados em Cargo.lock.
+    errors.extend(
+        validate_cargo_lock_duplicate_crates(
+            repo_root,
+            repo_name,
+            registry=registry,
+            skip_top_dirs=skip_top_dirs,
+        )
+    )
 
     # 15. Validar existência de caminhos canônicos registrados e alcançabilidade de min_rev na branch main.
     errors.extend(validate_canonical_paths_and_main_reachability(repo_root, repo_name, registry))

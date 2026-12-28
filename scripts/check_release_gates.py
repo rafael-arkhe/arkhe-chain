@@ -441,7 +441,10 @@ def inspect_podman_sandbox_bundles(root: Path, raw_bundles: list[dict[str, Any]]
             continue
         bundle_path = Path(raw_path) if isinstance(raw_path, str) and raw_path else root / rel_path
         try:
-            payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+            payload = loads_strict_json_object(
+                bundle_path.read_text(encoding="utf-8"),
+                context=str(bundle_path),
+            )
         except Exception:
             continue
         if validate_target_sandbox_qualification(payload).ok:
@@ -623,7 +626,10 @@ def inspect_salesforce_bridge(root: Path) -> dict[str, Any]:
     validation_file = root / SALESFORCE_VALIDATION_EVIDENCE_REL
     if validation_file.is_file():
         try:
-            payload = json.loads(validation_file.read_text(encoding="utf-8"))
+            payload = loads_strict_json_object(
+                validation_file.read_text(encoding="utf-8"),
+                context=str(validation_file),
+            )
         except Exception:
             payload = {}
         if (
@@ -841,7 +847,10 @@ def inspect_windows_signed_release(root: Path) -> dict[str, Any]:
     valid_attestations: list[str] = []
     for ev_path in candidate_files:
         try:
-            payload = json.loads(ev_path.read_text(encoding="utf-8"))
+            payload = loads_strict_json_object(
+                ev_path.read_text(encoding="utf-8"),
+                context=str(ev_path),
+            )
         except Exception:
             continue
         if not isinstance(payload, dict):
