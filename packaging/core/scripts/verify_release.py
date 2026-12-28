@@ -34,6 +34,28 @@ for _candidate in (_SCRIPT_DIR, _SCRIPT_DIR.parent / "sdk"):
         break
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Chave JSON duplicada rejeitada (fail-closed): {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_non_finite_json_constant(constant: str) -> Any:
+    raise ValueError(f"Constante JSON não finita rejeitada (fail-closed): {constant!r}")
+
+
+def strict_json_loads(raw: str | bytes | bytearray) -> Any:
+    """Interpreta JSON em modo estrito (fail-closed), rejeitando chaves duplicadas e NaN/Infinity."""
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_finite_json_constant,
+    )
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:

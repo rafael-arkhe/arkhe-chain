@@ -12,12 +12,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = ROOT / "packaging" / "core" / "scripts" / "verify_gate0_report.py"
+VERIFY_RELEASE_PATH = ROOT / "packaging" / "core" / "scripts" / "verify_release.py"
 TEMPLATE_PATH = ROOT / "docs" / "evidence" / "2026-11-25-gate0-handoff" / "GATE0-REPORT-TEMPLATE.md"
 
 SPEC = importlib.util.spec_from_file_location("verify_gate0_report", SCRIPT_PATH)
 assert SPEC and SPEC.loader
 MOD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MOD)
+
+VERIFY_RELEASE_SPEC = importlib.util.spec_from_file_location("verify_release", VERIFY_RELEASE_PATH)
+assert VERIFY_RELEASE_SPEC and VERIFY_RELEASE_SPEC.loader
+VERIFY_RELEASE_MOD = importlib.util.module_from_spec(VERIFY_RELEASE_SPEC)
+VERIFY_RELEASE_SPEC.loader.exec_module(VERIFY_RELEASE_MOD)
 
 VALID_LINUX_ARCHIVE = "arkhe-verify-gate0-x86_64-unknown-linux-gnu.zip"
 VALID_LINUX_SHA256 = "75b5f3bf13bce601aacc851d4966eef6739d48c03ddffbed68babd62776ae812"
@@ -223,6 +229,141 @@ class Gate0ReportVerifyTests(unittest.TestCase):
             self.assertTrue(
                 any("Linha #1 esperava exit_code=0" in e for e in res_bad_row["errors"])
             )
+
+    def test_verify_no_secrets_rejects_duplicate_keys_and_nan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp)
+            dup_json = kit / "shadowed.json"
+            dup_json.write_text(
+                '{"schema":"arkhe-secret/v1","schema":"benign","note":"ok"}',
+                encoding="utf-8",
+            )
+            with self.assertRaises((ValueError, RuntimeError)):
+                VERIFY_RELEASE_MOD.verify_no_secrets(kit)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp)
+            nan_json = kit / "nonfinite.json"
+            nan_json.write_text('{"schema":"benign","score":NaN}', encoding="utf-8")
+            with self.assertRaises((ValueError, RuntimeError)):
+                VERIFY_RELEASE_MOD.verify_no_secrets(kit)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp)
+            inf_json = kit / "infinite.json"
+            inf_json.write_text('{"schema":"benign","limit":Infinity}', encoding="utf-8")
+            with self.assertRaises((ValueError, RuntimeError)):
+                VERIFY_RELEASE_MOD.verify_no_secrets(kit)
+
+    def test_verify_attestation_bundle_rejects_duplicate_keys_and_nan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid_statement = {
+                "_type": "https://in-toto.io/Statement/v1",
+                "subject": [
+                    {"name": VALID_LINUX_ARCHIVE, "digest": {"sha256": VALID_LINUX_SHA256}}
+                ],
+                "predicateType": "https://slsa.dev/provenance/v1",
+                "predicate": {},
+            }
+            valid_payload_b64 = base64.b64encode(
+                json.dumps(valid_statement).encode("utf-8")
+            ).decode("ascii")
+
+            # 1. Duplicate key in outer Sigstore bundle (mediaType shadowing)
+            dup_bundle = root / "dup-bundle.json"
+            dup_bundle.write_text(
+                (
+                    '{"mediaType":"application/evil",'
+                    '"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json",'
+                    '"verificationMaterial":{"certificate":{"rawBytes":""}},'
+                    '"dsseEnvelope":{"payloadType":"application/vnd.in-toto+json",'
+                    f'"payload":"{valid_payload_b64}","signatures":[]}}}}'
+                ),
+                encoding="utf-8",
+            )
+            errs_dup_bundle, details_dup_bundle = MOD.verify_attestation_bundle_detailed(
+                dup_bundle, VALID_LINUX_ARCHIVE, VALID_LINUX_SHA256
+            )
+            self.assertTrue(
+                errs_dup_bundle, "Esperado erro para chave duplicada no bundle Sigstore"
+            )
+            self.assertEqual(details_dup_bundle[0]["code"], "GATE0_ATTESTATION_PARSE_ERROR")
+
+            # 2. NaN in outer Sigstore bundle
+            nan_bundle = root / "nan-bundle.json"
+            nan_bundle.write_text(
+                (
+                    '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json",'
+                    '"verificationMaterial":{"certificate":{"rawBytes":""}},'
+                    '"score":NaN,'
+                    '"dsseEnvelope":{"payloadType":"application/vnd.in-toto+json",'
+                    f'"payload":"{valid_payload_b64}","signatures":[]}}'
+                ),
+                encoding="utf-8",
+            )
+            errs_nan_bundle, details_nan_bundle = MOD.verify_attestation_bundle_detailed(
+                nan_bundle, VALID_LINUX_ARCHIVE, VALID_LINUX_SHA256
+            )
+            self.assertTrue(errs_nan_bundle, "Esperado erro para NaN no bundle Sigstore")
+            self.assertEqual(details_nan_bundle[0]["code"], "GATE0_ATTESTATION_PARSE_ERROR")
+
+            # 3. Duplicate subject key in DSSE payload
+            dup_stmt_raw = (
+                '{"_type":"https://in-toto.io/Statement/v1",'
+                f'"subject":[{{"name":"evil.zip","digest":{{"sha256":"{"0" * 64}"}}}}],'
+                f'"subject":[{{"name":"{VALID_LINUX_ARCHIVE}","digest":{{"sha256":"{VALID_LINUX_SHA256}"}}}}],'
+                '"predicateType":"https://slsa.dev/provenance/v1","predicate":{}}'
+            )
+            dup_stmt_b64 = base64.b64encode(dup_stmt_raw.encode("utf-8")).decode("ascii")
+            dup_dsse = root / "dup-dsse.json"
+            dup_dsse.write_text(
+                json.dumps(
+                    {
+                        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                        "verificationMaterial": {"certificate": {"rawBytes": ""}},
+                        "dsseEnvelope": {
+                            "payloadType": "application/vnd.in-toto+json",
+                            "payload": dup_stmt_b64,
+                            "signatures": [],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs_dup_dsse, details_dup_dsse = MOD.verify_attestation_bundle_detailed(
+                dup_dsse, VALID_LINUX_ARCHIVE, VALID_LINUX_SHA256
+            )
+            self.assertTrue(errs_dup_dsse, "Esperado erro para chave duplicada no payload DSSE")
+            self.assertEqual(details_dup_dsse[0]["code"], "GATE0_ATTESTATION_DSSE_DECODE_ERROR")
+
+            # 4. NaN in DSSE payload
+            nan_stmt_raw = (
+                '{"_type":"https://in-toto.io/Statement/v1",'
+                f'"subject":[{{"name":"{VALID_LINUX_ARCHIVE}","digest":{{"sha256":"{VALID_LINUX_SHA256}"}}}}],'
+                '"predicateType":"https://slsa.dev/provenance/v1","predicate":{"score":NaN}}'
+            )
+            nan_stmt_b64 = base64.b64encode(nan_stmt_raw.encode("utf-8")).decode("ascii")
+            nan_dsse = root / "nan-dsse.json"
+            nan_dsse.write_text(
+                json.dumps(
+                    {
+                        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                        "verificationMaterial": {"certificate": {"rawBytes": ""}},
+                        "dsseEnvelope": {
+                            "payloadType": "application/vnd.in-toto+json",
+                            "payload": nan_stmt_b64,
+                            "signatures": [],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs_nan_dsse, details_nan_dsse = MOD.verify_attestation_bundle_detailed(
+                nan_dsse, VALID_LINUX_ARCHIVE, VALID_LINUX_SHA256
+            )
+            self.assertTrue(errs_nan_dsse, "Esperado erro para NaN no payload DSSE")
+            self.assertEqual(details_nan_dsse[0]["code"], "GATE0_ATTESTATION_DSSE_DECODE_ERROR")
 
 
 if __name__ == "__main__":
