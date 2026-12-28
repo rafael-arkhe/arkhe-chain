@@ -7,10 +7,10 @@
   "exercise_bank_fingerprint": "a980f418da6fe9bc972791ff34e1d04acb0e1b109f0478c08eb2f53ddbb0f87c",
   "bank_items": 111,
   "mmr_root": "9dbf6667bf344b2a52e82454629262fb46f5d6d21cc135d78c2e4660a0bf37a4",
-  "agent_identity": "a3105f48bb9c5b2e587be8d4f800fc4779c37c443c8b66234e3409cfdbdb8181",
+  "agent_identity": "08a7d42eb97e15440989e57de2d01c7c9735a2ddbb477ea48014fb1330758f54",
   "trust_root_id": "rekor:dryrun:353677ccb42af2a6068c39cbad863063ad02276b573d129816dd9f4c389582be",
   "signatures": [
-    "dc4f14ba9c78175d71322e2db7b5a8d5791571d99437115801db574b1cd4b5ace843d6d6b05f44b5652af8785eb4dee131083953bcfcd885d5c870d16cdaf70f"
+    "d50a328a9294b3868cfecd4c38e8a69c7bc842e39b7a02bc9512a4e8fa102f990163c849a245d60b4cf99bbefd59d6cac6734f7e917050b94a2b11e9fa1c8c01"
   ],
   "signed_attestation": {
     "schema": "arkhe.signed_attestation.v1",
@@ -19,17 +19,17 @@
       "item_count": 80,
       "falsifier_count": 80,
       "status": "verified",
-      "artifact_hash": "a3105f48bb9c5b2e587be8d4f800fc4779c37c443c8b66234e3409cfdbdb8181",
+      "artifact_hash": "08a7d42eb97e15440989e57de2d01c7c9735a2ddbb477ea48014fb1330758f54",
       "tree_commit": "9dbf6667bf344b2a52e82454629262fb46f5d6d21cc135d78c2e4660a0bf37a4",
       "counterexamples_executed": 29,
       "counterexamples_survived": 0,
       "counterexamples_equivalent": 0,
-      "record_hash": "3ba25b4c16b3534a32b43541bde36c82055006cc3558bd662cf40ea1a373be7c"
+      "record_hash": "461c1bda714882f553dc82fcdc3bb3303e29c69fd3a061421093c0a214229d8a"
     },
     "algorithm": "ed25519",
-    "public_key": "78cfebd189626bcf7cd67ef85c60b7dd1ba8afdc9d8cf6fdc0484480f783ecbe",
-    "signature": "dc4f14ba9c78175d71322e2db7b5a8d5791571d99437115801db574b1cd4b5ace843d6d6b05f44b5652af8785eb4dee131083953bcfcd885d5c870d16cdaf70f",
-    "digest": "3ba25b4c16b3534a32b43541bde36c82055006cc3558bd662cf40ea1a373be7c"
+    "public_key": "1c20374a9b7e70c3036111e6c107b5e56beec7840af8c64443aaf8531c6b9305",
+    "signature": "d50a328a9294b3868cfecd4c38e8a69c7bc842e39b7a02bc9512a4e8fa102f990163c849a245d60b4cf99bbefd59d6cac6734f7e917050b94a2b11e9fa1c8c01",
+    "digest": "461c1bda714882f553dc82fcdc3bb3303e29c69fd3a061421093c0a214229d8a"
   },
   "calibration_summary": {
     "samples": 80,

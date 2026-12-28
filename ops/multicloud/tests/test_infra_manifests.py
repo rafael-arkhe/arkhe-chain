@@ -49,6 +49,7 @@ ARKHE_SERVICE_VALUES_AZURE = ROOT / "ops/multicloud/charts/arkhe-service/values-
 ARKHE_SERVICE_WORKLOAD = ROOT / "ops/multicloud/charts/arkhe-service/templates/workload.yaml"
 JOBPLAN_COMPOSE = ROOT / "ops/jobplan/docker-compose.yml"
 ASK_EVENTS_RS = ROOT / "apps/arkhe-ask/src/events.rs"
+ASK_EVENTS_POOL_CONFIG_RS = ROOT / "apps/arkhe-ask/src/events_pool_config.rs"
 ASK_MAIN_RS = ROOT / "apps/arkhe-ask/src/main.rs"
 ASK_PGVECTOR_RS = ROOT / "apps/arkhe-ask/src/providers/pgvector.rs"
 ARKHE_SQL_POOL_RS = ROOT / "storage/sql/crates/arkhe-sql/src/pool.rs"
@@ -1255,11 +1256,26 @@ class InfraManifestTests(unittest.TestCase):
         self.assertNotIn("wal-g", jobplan_services)
 
         # 9. Consumidores Rust/sqlx (arkhe-ask, arkhe-sql, arkhe-custody, arkhe-bugbounty) aplicam statement_cache_capacity(0)
+        self.assertTrue(
+            ASK_EVENTS_POOL_CONFIG_RS.is_file(),
+            f"Configuração de pool do arkhe-ask ausente: {ASK_EVENTS_POOL_CONFIG_RS.relative_to(ROOT)}",
+        )
         events_src = ASK_EVENTS_RS.read_text(encoding="utf-8")
+        events_pool_src = ASK_EVENTS_POOL_CONFIG_RS.read_text(encoding="utf-8")
         main_src = ASK_MAIN_RS.read_text(encoding="utf-8")
         pgvector_src = ASK_PGVECTOR_RS.read_text(encoding="utf-8")
-        self.assertIn("DEFAULT_PG_STATEMENT_CACHE_CAPACITY: usize = 0", events_src)
-        self.assertIn(".statement_cache_capacity(self.statement_cache_capacity)", events_src)
+        self.assertIn("DEFAULT_PG_STATEMENT_CACHE_CAPACITY: usize = 0", events_pool_src)
+        self.assertIn(".statement_cache_capacity(self.statement_cache_capacity)", events_pool_src)
+        self.assertRegex(
+            events_src,
+            r"pub\s+use\s+crate::events_pool_config::(?:\{[^}]*\bDEFAULT_PG_STATEMENT_CACHE_CAPACITY\b[^}]*\}|DEFAULT_PG_STATEMENT_CACHE_CAPACITY)\s*;",
+            "apps/arkhe-ask/src/events.rs deve re-exportar DEFAULT_PG_STATEMENT_CACHE_CAPACITY via pub use",
+        )
+        self.assertRegex(
+            events_src,
+            r"pub\s+use\s+crate::events_pool_config::(?:\{[^}]*\bDbPoolConfig\b[^}]*\}|DbPoolConfig)\s*;",
+            "apps/arkhe-ask/src/events.rs deve re-exportar DbPoolConfig via pub use",
+        )
         self.assertIn("http_pool_cfg\n            .connect(&database_url)", main_src)
         self.assertIn("DbPoolConfig::http_from_env()", pgvector_src)
 
