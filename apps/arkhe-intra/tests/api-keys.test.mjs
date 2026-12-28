@@ -32,12 +32,14 @@ const {
   API_KEY_FILTERS_STORAGE_KEY,
   clearResettableTimer,
   DEFAULT_API_KEY_FILTERS,
+  formatApiKeyPrefixDisplay,
   inferApiKeyEnvironment,
   hasActiveApiKeyFilters,
   filterApiKeys,
   loadApiKeyFilters,
   parseApiKeyFilters,
   parseApiKeyFiltersFromSearchParams,
+  resolveCopyableApiKeyPrefix,
   saveApiKeyFilters,
   scheduleResettableTimer,
   serializeApiKeyFiltersToSearchParams,
@@ -711,6 +713,54 @@ test('api_keys_tab_clears_error_on_copy_success_and_cleans_up_copy_timers', asyn
     /await\s+curlCopy\.copy\(buildVerifyCurlSnippet\(reveal\.secret,\s*reveal\.seat\)\);/,
     'handleCopyCurl deve delegar para curlCopy.copy(buildVerifyCurlSnippet(...))',
   );
+
+  // 3. Contrato fail-closed do prefixo copiável (O(1), nunca aceita segredo completo)
+  assert.equal(resolveCopyableApiKeyPrefix('ark_live_a1b2'), 'ark_live_a1b2');
+  assert.equal(resolveCopyableApiKeyPrefix('  ark_test_c3d4  '), 'ark_test_c3d4');
+  assert.equal(formatApiKeyPrefixDisplay('ark_live_a1b2'), 'ark_live_a1b2...');
+  assert.equal(
+    resolveCopyableApiKeyPrefix(`ark_live_${'a'.repeat(48)}`),
+    null,
+    'resolveCopyableApiKeyPrefix deve rejeitar segredo completo em modo fail-closed',
+  );
+  assert.equal(
+    formatApiKeyPrefixDisplay(`ark_live_${'a'.repeat(48)}`),
+    '—',
+    'formatApiKeyPrefixDisplay nunca deve exibir segredo completo',
+  );
+  assert.equal(resolveCopyableApiKeyPrefix(''), null);
+  assert.equal(resolveCopyableApiKeyPrefix('   '), null);
+  assert.equal(resolveCopyableApiKeyPrefix('ark live invalid'), null);
+  assert.equal(resolveCopyableApiKeyPrefix(null), null);
+  assert.equal(resolveCopyableApiKeyPrefix(undefined), null);
+  assert.equal(formatApiKeyPrefixDisplay(null), '—');
+
+  // 4. Célula de prefixo na tabela usa CopyButton acessível (aria-live="polite") exclusivamente com prefixo validado
+  assert.match(
+    tabSource,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    'api-keys-tab.tsx deve importar CopyButton de @/components/ui',
+  );
+  assert.match(
+    tabSource,
+    /import\s*\{[^}]*\bformatApiKeyPrefixDisplay\b[^}]*\bresolveCopyableApiKeyPrefix\b[^}]*\}\s*from\s*['"]@\/lib\/api-keys-client\.mjs['"]/,
+    'api-keys-tab.tsx deve importar formatApiKeyPrefixDisplay e resolveCopyableApiKeyPrefix de @/lib/api-keys-client.mjs',
+  );
+  assert.doesNotMatch(
+    tabSource,
+    /<td className="api-key-col-mono">\{item\.keyPrefix\}\.\.\.<\/td>/,
+    'api-keys-tab.tsx deve remover a célula estática de item.keyPrefix sem CopyButton',
+  );
+  assert.match(
+    tabSource,
+    /const\s+copyablePrefix\s*=\s*resolveCopyableApiKeyPrefix\(item\.keyPrefix\);/,
+    'api-keys-tab.tsx deve validar item.keyPrefix via resolveCopyableApiKeyPrefix antes de montar CopyButton',
+  );
+  assert.match(
+    tabSource,
+    /<CopyButton[\s\S]*?value=\{copyablePrefix\}[\s\S]*?ariaLabel=\{`Copiar prefixo \$\{copyablePrefix\}`\}[\s\S]*?copiedAnnouncement=\{`Prefixo \$\{copyablePrefix\} copiado para a área de transferência\.`\}[\s\S]*?failedAnnouncement="Não foi possível copiar o prefixo da chave de API\."[\s\S]*?onCopySuccess=\{\(\)\s*=>\s*setError\(''\)\}[\s\S]*?onCopyError=\{[\s\S]*?setError\(/,
+    'api-keys-tab.tsx deve montar CopyButton para copyablePrefix com feedback acessível e propagação fail-closed de erro',
+  );
 });
 
 test('infisical_secret_provider_bootstrap_fails_closed_without_leaking_secrets', async () => {
@@ -1218,6 +1268,24 @@ test('test_api_keys_tab_syncs_filters_with_url_search_params', () => {
     tabSource,
     /useState<ApiKeyFilterState>\(\{\s*\.\.\.DEFAULT_API_KEY_FILTERS\s*\}\)/,
     'api-keys-tab.tsx deve remover a inicialização isolada sem URL search params',
+  );
+
+  // 3b. Botão inline "Limpar filtros" dentro de .api-keys-toolbar condicionado a hasActiveApiKeyFilters(filters)
+  const toolbarMatch = tabSource.match(
+    /<div className="api-keys-toolbar"[\s\S]*?<span className="api-keys-count"/,
+  );
+  assert.ok(toolbarMatch, '.api-keys-toolbar deve existir em components/api-keys-tab.tsx');
+  assert.match(
+    toolbarMatch[0],
+    /hasActiveApiKeyFilters\(filters\)\s*\?[\s\S]*?<button[\s\S]*?onClick=\{clearFilters\}[\s\S]*?>\s*Limpar filtros\s*<\/button>/,
+    '.api-keys-toolbar deve renderizar botão inline "Limpar filtros" condicionado a hasActiveApiKeyFilters(filters) usando clearFilters',
+  );
+  const clearFilterButtonMatches =
+    tabSource.match(/<button\b[^>]*\bonClick=\{clearFilters\}[^>]*>\s*Limpar filtros\s*<\/button>/g) ?? [];
+  assert.equal(
+    clearFilterButtonMatches.length,
+    2,
+    'api-keys-tab.tsx deve unificar o handler clearFilters no botão inline da toolbar e no estado vazio <Empty>',
   );
 
   // 4. Limpeza de parâmetros na troca de aba em app/credenciais/page.tsx

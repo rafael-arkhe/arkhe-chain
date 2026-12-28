@@ -518,3 +518,161 @@ async fn fetch_block_fails_over_to_second_origin_when_primary_fails() {
         .unwrap();
     assert_eq!(fetched2, bytes);
 }
+
+async fn http_capturing_headers(
+    bytes: Vec<u8>,
+    status: &str,
+) -> (
+    Url,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let status = status.to_owned();
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_bg = std::sync::Arc::clone(&captured);
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match socket.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16384 {
+                        break;
+                    }
+                }
+            }
+        }
+        let raw_request = String::from_utf8_lossy(&buf).into_owned();
+        captured_bg.lock().unwrap().push(raw_request);
+        let header = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(&bytes).await;
+    });
+    (base, captured, handle)
+}
+
+fn extract_header_value(raw_request: &str, header_name: &str) -> Option<String> {
+    raw_request
+        .split("\r\n\r\n")
+        .next()
+        .unwrap_or(raw_request)
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case(header_name) {
+                Some(value.trim().to_string())
+            } else {
+                None
+            }
+        })
+}
+
+#[tokio::test]
+async fn fetch_and_fetch_block_propagate_w3c_traceparent_header_across_hedged_requests() {
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::propagation::TraceContextPropagator;
+    use opentelemetry_sdk::trace::SdkTracerProvider;
+    use std::collections::HashMap;
+    use tracing::instrument::WithSubscriber;
+    use tracing::Instrument;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+    let provider = SdkTracerProvider::builder().build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("arkhe-p2p-w3c-test")));
+
+    let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let expected_traceparent_prefix = format!("00-{expected_trace_id}-");
+    let expected_tracestate = "arkhe=p2p-blossom-test";
+    let mut incoming = HashMap::new();
+    incoming.insert(
+        "traceparent".to_string(),
+        format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+    );
+    incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+
+    let bytes = b"w3c-traced-blossom-payload";
+    let digests = expected(bytes);
+
+    let (fetch_origin, fetch_requests, fetch_handle) =
+        http_capturing_headers(bytes.to_vec(), "200 OK").await;
+    let (primary_fail_origin, primary_requests, primary_handle) =
+        http_capturing_headers(b"upstream failure".to_vec(), "500 Internal Server Error").await;
+    let (secondary_ok_origin, secondary_requests, secondary_handle) =
+        http_capturing_headers(bytes.to_vec(), "200 OK").await;
+
+    let fetch_transport = BlossomTransport::new(vec![fetch_origin.clone()], POLICY).unwrap();
+    let fetch_candidate = candidate(
+        fetch_origin.join(&hex::encode(digests.sha256)).unwrap(),
+        digests,
+    );
+    let block_transport =
+        BlossomTransport::new(vec![primary_fail_origin, secondary_ok_origin], POLICY).unwrap();
+
+    async {
+        let span = tracing::info_span!("arkhe_p2p.w3c_trace_propagation");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        async {
+            let fetched_blob = fetch_transport
+                .fetch(&fetch_candidate, digests, limits(1024))
+                .await
+                .expect("fetch deve suceder contra origem local");
+            assert_eq!(fetched_blob.bytes(), bytes);
+
+            let fetched_block = block_transport
+                .fetch_block(digests.sha256, limits(1024))
+                .await
+                .expect("fetch_block deve suceder com failover para a segunda origem");
+            assert_eq!(fetched_block, bytes);
+        }
+        .instrument(span)
+        .await;
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    fetch_handle.await.unwrap();
+    primary_handle.await.unwrap();
+    secondary_handle.await.unwrap();
+
+    for (label, requests) in [
+        ("fetch", fetch_requests),
+        ("fetch_block(primary)", primary_requests),
+        ("fetch_block(failover)", secondary_requests),
+    ] {
+        let captured = requests.lock().unwrap();
+        assert_eq!(
+            captured.len(),
+            1,
+            "{label} deve emitir exatamente 1 requisição HTTP"
+        );
+        let traceparent = extract_header_value(&captured[0], "traceparent").unwrap_or_else(|| {
+            panic!(
+                "{label} não propagou o cabeçalho W3C traceparent:\n{}",
+                captured[0]
+            )
+        });
+        assert!(
+            traceparent.starts_with(&expected_traceparent_prefix),
+            "{label} propagou traceparent com trace_id divergente: {traceparent}"
+        );
+        assert_eq!(
+            extract_header_value(&captured[0], "tracestate").as_deref(),
+            Some(expected_tracestate),
+            "{label} propagou tracestate divergente"
+        );
+    }
+
+    let _ = provider.shutdown();
+}

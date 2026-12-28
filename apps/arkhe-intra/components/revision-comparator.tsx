@@ -17,8 +17,11 @@ import type {
 } from '@/lib/types';
 import {
   canonicalDocumentBytes,
+  collectUniqueRevisions,
   computeRevisionDiff,
   formatUnifiedDiffText,
+  resolveRevisionPair,
+  swapRevisionSelection,
 } from '@/lib/revision-diff.mjs';
 import { Badge, CopyButton, Notice } from './ui';
 
@@ -131,13 +134,6 @@ function VerificationPill({
 
 export function RevisionComparator({ document }: { document: Document }) {
   const entries = useMemo(() => buildRevisionEntries(document), [document]);
-  const entriesByRevision = useMemo(() => {
-    const map = new Map<number, RevisionComparatorEntry>();
-    for (const entry of entries) {
-      map.set(entry.revision, entry);
-    }
-    return map;
-  }, [entries]);
   const defaultBase = entries.length >= 2 ? entries[entries.length - 2].revision : entries[0]?.revision ?? 1;
   const defaultTarget = entries[entries.length - 1]?.revision ?? document.revision;
 
@@ -148,18 +144,24 @@ export function RevisionComparator({ document }: { document: Document }) {
   const [verificationMap, setVerificationMap] = useState<Record<number, SnapshotVerificationStatus>>({});
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
-  const effectiveBaseRev = entriesByRevision.has(baseRevision) ? baseRevision : defaultBase;
-  const effectiveTargetRev = entriesByRevision.has(targetRevision) ? targetRevision : defaultTarget;
+  const entryByRevision = useMemo(
+    () => new Map<number, RevisionComparatorEntry>(entries.map(entry => [entry.revision, entry])),
+    [entries],
+  );
 
-  const baseEntry = entriesByRevision.get(effectiveBaseRev) ?? entries[0];
-  const targetEntry = entriesByRevision.get(effectiveTargetRev) ?? entries[entries.length - 1];
+  const {
+    effectiveBaseRev,
+    effectiveTargetRev,
+    baseEntry: resolvedBaseEntry,
+    targetEntry: resolvedTargetEntry,
+  } = resolveRevisionPair(entryByRevision, baseRevision, targetRevision, defaultBase, defaultTarget);
+
+  const baseEntry = resolvedBaseEntry ?? entries[0];
+  const targetEntry = resolvedTargetEntry ?? entries[entries.length - 1];
 
   useEffect(() => {
     let cancelled = false;
-    const uniqueToVerify = new Map<number, RevisionComparatorEntry>();
-    if (baseEntry) uniqueToVerify.set(baseEntry.revision, baseEntry);
-    if (targetEntry) uniqueToVerify.set(targetEntry.revision, targetEntry);
-    const toVerify = Array.from(uniqueToVerify.values());
+    const toVerify = collectUniqueRevisions([baseEntry, targetEntry]);
 
     const initial: Record<number, SnapshotVerificationStatus> = {};
     for (const entry of toVerify) {
@@ -218,8 +220,9 @@ export function RevisionComparator({ document }: { document: Document }) {
   if (entries.length < 2 || !baseEntry || !targetEntry) return null;
 
   function handleSwapRevisions() {
-    setBaseRevision(effectiveTargetRev);
-    setTargetRevision(effectiveBaseRev);
+    const next = swapRevisionSelection(effectiveBaseRev, effectiveTargetRev);
+    setBaseRevision(next.baseRevision);
+    setTargetRevision(next.targetRevision);
   }
 
   function handleLayoutKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, index: number) {

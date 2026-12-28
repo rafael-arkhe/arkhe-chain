@@ -387,8 +387,8 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   for (const label of [
     'Comparador de revisões',
     'Revisão base',
-    'Revisão alvo',
     'Inverter revisões',
+    'Revisão alvo',
     'Copiar diff',
     'Unificado',
     'Lado a lado',
@@ -404,8 +404,12 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   assert.ok(comparatorSrc.includes('CopyButton'), 'RevisionComparator must use CopyButton for BLAKE3 digests and unified diff');
   assert.ok(comparatorSrc.includes('value={entry.digest}'), 'VerificationPill must pass full entry.digest to CopyButton');
   assert.ok(comparatorSrc.includes('formatUnifiedDiffText'), 'RevisionComparator must serialize unified diff via formatUnifiedDiffText');
-  assert.ok(comparatorSrc.includes('new Map'), 'RevisionComparator must index revision snapshots via Map in useMemo');
-  assert.equal(comparatorSrc.includes('list.findIndex'), false, 'RevisionComparator must not use O(k^2) filter(list.findIndex)');
+  assert.ok(comparatorSrc.includes('new Map'), 'RevisionComparator must index revision entries with new Map');
+  assert.equal(
+    comparatorSrc.includes('.findIndex('),
+    false,
+    'RevisionComparator must not use O(k^2) filter(findIndex) deduplication',
+  );
   assert.equal(comparatorSrc.includes('comparator-digest-short'), false, 'RevisionComparator must replace static digest <span> with CopyButton');
 
   // Accessible tablist, keyboard navigation, and explicit +/- markers alongside color styling
