@@ -332,7 +332,7 @@ class Scheduler:
         self, scheduler_outputs: SchedulerOutputs, accepted_token_ids: torch.Tensor, output_token_ids: torch.Tensor, so_status: typing.Any
     ) -> tuple:
         """
-        提交本 step 的模型输出，返回 (first_token_latencies float64[n], pushed_tokens_before_finish int32[n])。两个数组均独立拥有内存，可安全跨 step 持有。
+        提交本 step 的模型输出，返回 (first_token_latencies float64[n], pushed_tokens_before_finish int32[n])。两个数组通过 capsule 独立拥有底层内存，可安全跨 step 持有。
         """
     def schedule(self, sequence_metadata_pool: SequenceMetadataPool) -> tuple:
         """
@@ -378,12 +378,12 @@ class SchedulerOutputs:
     @property
     def clone_blocks(self) -> numpy.typing.NDArray[numpy.int32]:
         """
-        [n, 2] int32 的 (src, dst) block 克隆对，dst=0 表示只归还 src、不做拷贝。返回独立拥有内存的 NumPy 数组，可安全跨 step 持有。
+        [n, 2] int32 的 (src, dst) block 克隆对，dst=0 表示只归还 src、不做拷贝。返回只读零拷贝视图，通过 py::capsule 共享持有不可变快照，销毁 SchedulerOutputs 或下一次 schedule() 后仍安全有效。
         """
     @property
     def clone_states(self) -> numpy.typing.NDArray[numpy.int32]:
         """
-        [n, 2] int32 的 (src, dst) state 克隆对。返回独立拥有内存的 NumPy 数组，可安全跨 step 持有。
+        [n, 2] int32 的 (src, dst) state 克隆对。返回只读零拷贝视图，通过 py::capsule 共享持有不可变快照，销毁 SchedulerOutputs 或下一次 schedule() 后仍安全有效。
         """
     @property
     def finished_seqs(self) -> list[Sequence]: ...
@@ -406,7 +406,7 @@ class SchedulerOutputs:
     @property
     def zero_states(self) -> numpy.typing.NDArray[numpy.int32]:
         """
-        [n] int32，需要清零的 state id。返回独立拥有内存的 NumPy 数组，可安全跨 step 持有。
+        [n] int32，需要清零的 state id。返回只读零拷贝视图，通过 py::capsule 共享持有不可变快照，销毁 SchedulerOutputs 或下一次 schedule() 后仍安全有效。
         """
 
 class Sequence:
@@ -683,7 +683,7 @@ def clone_and_zero_states_and_blocks(
     zero_states: typing.Annotated[numpy.typing.ArrayLike, numpy.int32],
 ) -> tuple:
     """
-    在当前 CUDA stream 上执行 state/block 的克隆与清零，返回 (to_release_states, to_release_blocks) 两个 int32 数组。两个数组均独立拥有内存，可安全跨 step 持有。
+    在当前 CUDA stream 上执行 state/block 的克隆与清零，返回 (to_release_states, to_release_blocks) 两个 int32 数组。两个数组通过 capsule 独立拥有底层内存，可安全跨 step 持有。
     """
 
 def encode_compressed(

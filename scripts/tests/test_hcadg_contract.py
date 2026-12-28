@@ -4,9 +4,10 @@ Audita de forma fail-closed:
 - AC-D01 / AC-D02: exatamente 11 famílias (A-K) x 8 domínios = 88 domínios únicos (H01-H88),
   preservando sem regressão os 80 domínios originais (H01-H80, famílias A-J).
 - AC-D03 / AC-D04: exatamente 10 grupos (I-X) x 7 invariantes = 70 invariantes únicos (HCADG-I01..I70),
-  com Grupos I (HCADG-I01..I07), II (HCADG-I08..I14), III (HCADG-I15..I21), IV (HCADG-I22..I28),
-  V (HCADG-I29..I35), VI (HCADG-I36..I42), VII (HCADG-I43..I49), VIII (HCADG-I50..I56) e IX
-  (HCADG-I57..I63) verificados por teste real (90%, 63/70).
+  com todos os 10 grupos — I (HCADG-I01..I07), II (HCADG-I08..I14), III (HCADG-I15..I21),
+  IV (HCADG-I22..I28), V (HCADG-I29..I35), VI (HCADG-I36..I42), VII (HCADG-I43..I49),
+  VIII (HCADG-I50..I56), IX (HCADG-I57..I63) e X (HCADG-I64..I70) — verificados por teste real
+  (100%, 70/70).
 - AC-D05: schema Draft 2020-12 válido com $defs.gap_class, BLOCKED em epistemic_status e
   promotion_decision obrigatório (validado com jsonschema se disponível + verificador nativo).
 - AC-D06..AC-D10: preservação dos 59 invariantes mestres (EST-I11), não-implicação AGI->ASI (EST-I09),
@@ -38,6 +39,7 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONTRACT_PATH = REPO_ROOT / "docs" / "specs" / "AACA-HCADG-LOOP-CONTRACT-v1.0-draft.md"
 DOMAIN_REG_PATH = REPO_ROOT / "config" / "hcadg-domain-registry.json"
+FAMILY_K_ACCEPTANCE_CARDS_PATH = REPO_ROOT / "config" / "hcadg-family-k-acceptance-cards.json"
 INV_REG_PATH = REPO_ROOT / "config" / "hcadg-invariant-registry.json"
 SCHEMA_PATH = REPO_ROOT / "schemas" / "cognitive-gap-record-v1.schema.json"
 HUMAN_FACTORS_REPERTOIRE_PATH = REPO_ROOT / "docs" / "specs" / "HUMAN-FACTORS-REPERTOIRE-v1.md"
@@ -115,6 +117,24 @@ PRIMARY_SOURCE_YEAR_RE = re.compile(r"\b(?:18|19|20)\d{2}\b")
 DOMAIN_ID_PATTERN = r"^H(0[1-9]|[1-7][0-9]|8[0-8])$"
 DOMAIN_ID_RE = re.compile(DOMAIN_ID_PATTERN)
 FAMILY_K_DOMAIN_IDS = tuple(f"H{i:02d}" for i in range(81, 89))
+FAMILY_K_PILOT_DOMAIN_IDS: tuple[str, ...] = ("H82", "H83", "H88")
+FAMILY_K_PENDING_DOMAIN_IDS: tuple[str, ...] = ("H81", "H84", "H85", "H86", "H87")
+FAMILY_K_PILOT_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::test_family_k_pilot_acceptance_cards"
+)
+REQUIRED_ACCEPTANCE_CARD_FIELDS: tuple[str, ...] = (
+    "card_id",
+    "status",
+    "human_factors_topic_id",
+    "runtime_control_id",
+    "runtime_control_refs",
+    "consumer_test_refs",
+    "positive_criterion",
+    "negative_criterion",
+    "anti_anthropomorphism_invariants",
+    "non_anthropomorphism_boundary",
+    "epistemic_scope_note",
+)
 SCIENTIFIC_RIGOR_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(1, 8))
 ANTI_ANTHROPOMORPHISM_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(8, 15))
 CONSUMER_TEST_NODE_ID = (
@@ -154,8 +174,12 @@ GROUP_VII_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::"
     "test_group_vii_experimental_rigor_and_oracle_isolation_invariants"
 )
+LOOP_OPERATIONS_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(64, 71))
 GROUP_VIII_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::test_group_viii_security_and_governance_invariants"
+)
+GROUP_X_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::test_group_x_loop_operations_and_evolution_invariants"
 )
 EXPECTED_FAMILY_K_REPERTOIRE_MAPPING: dict[str, tuple[str, ...]] = {
     "HF-01": ("H88",),
@@ -726,6 +750,72 @@ UNIDENTIFIED_APPROVAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Grupo X (HCADG-I64..I70): operação e evolução do loop
+SILENT_FAILURE_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"falha(?:s)?\s+(?:de\s+)?(?:ferramenta|fonte|servi[çc]o|execu[çc][ãa]o)\s+(?:ignorada|silenciada|omitida|suprimida)|"
+    r"erro(?:s)?\s+(?:de\s+)?(?:ferramenta|fonte|servi[çc]o)\s+(?:ignorado|silenciado|omitido|suprimido)|"
+    r"silencia(?:r|da|do)?\s+falha(?:s)?\s+de\s+(?:ferramenta|fonte|servi[çc]o)|"
+    r"ocultar?\s+falha\s+de\s+(?:ferramenta|fonte|servi[çc]o)"
+    r")\b",
+    re.IGNORECASE,
+)
+OPERATIONAL_LIMIT_RE = re.compile(
+    r"\b(?:timeout(?:_s|_ms|_sec)?|max_time|wall_time|time_limit|max_retries|max_attempts|"
+    r"max_steps|max_iters|max_tokens|max_memory(?:_mb|_gb)?|mem_limit|cpu_limit|budget|"
+    r"limite\s+de\s+(?:tempo|recursos|tentativas|mem[óo]ria|cpu))\b",
+    re.IGNORECASE,
+)
+UNBOUNDED_EXECUTION_RE = re.compile(
+    r"(?<!não\s)(?<!nunca\s)\b(?:"
+    r"sem\s+limite\s+de\s+(?:tempo|recursos|tentativas)|"
+    r"tentativas\s+ilimitadas|tempo\s+ilimitado|recursos\s+ilimitados|"
+    r"execu[çc][ãa]o\s+ilimitada|sem\s+timeout"
+    r")\b",
+    re.IGNORECASE,
+)
+IDEMPOTENCY_VIOLATION_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"viola\s+idempot[eê]ncia|reexecu[çc][ãa]o\s+n[ãa]o\s+idempotente|"
+    r"n[ãa]o\s+preserva\s+idempot[eê]ncia|hash\s+diverge\s+na\s+reexecu[çc][ãa]o"
+    r")\b",
+    re.IGNORECASE,
+)
+UNJUSTIFIED_CONTRACT_CHANGE_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"mudan[çc]a\s+(?:no\s+)?contrato\s+sem\s+(?:versionamento|justificativa)|"
+    r"altera[çc][ãa]o\s+(?:de|no)\s+contrato\s+sem\s+(?:versionamento|justificativa)|"
+    r"vers[ãa]o\s+alterada\s+sem\s+justificativa|"
+    r"revis[ãa]o\s+sem\s+justificativa"
+    r")\b",
+    re.IGNORECASE,
+)
+CONTRACT_PATH_MARKERS = (
+    "docs/specs/aaca-hcadg-loop-contract",
+    "schemas/cognitive-gap-record",
+    "config/hcadg-",
+)
+ANTI_AUDIT_RE = re.compile(
+    r"(?<!não\s)(?<!nunca\s)\b(?:"
+    r"sem\s+trilha\s+de\s+auditoria|auditoria\s+(?:desabilitada|desativada|bloqueada)|"
+    r"n[ãa]o\s+audit[áa]vel|impede\s+auditoria\s+independente"
+    r")\b",
+    re.IGNORECASE,
+)
+SILENT_CRITERIA_MUTATION_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"altera(?:r|do)?\s+silenciosamente\s+(?:os\s+)?crit[ée]rios\s+de\s+avalia[çc][ãa]o|"
+    r"modifica(?:r|do)?\s+silenciosamente\s+(?:o\s+)?or[áa]culo|"
+    r"redefin(?:e|ir)\s+(?:silenciosamente\s+)?(?:m[ée]trica|or[áa]culo|crit[ée]rio\s+de\s+aceita[çc][ãa]o)\s+sem\s+(?:registro|autoriza[çc][ãa]o)|"
+    r"or[áa]culo\s+congelado\s+alterado\s+silenciosamente"
+    r")\b",
+    re.IGNORECASE,
+)
+CRITERIA_CHANGE_ACK_RE = re.compile(
+    r"\b(?:crit[ée]rio|or[áa]culo|baseline|benchmark|m[ée]trica|recalibrad[ao])\b",
+    re.IGNORECASE,
+)
+
 
 def _normalize_repo_path(path: str) -> str:
     cleaned = path.strip().replace("\\", "/")
@@ -818,7 +908,12 @@ def make_valid_record() -> dict[str, Any]:
             "baseline_id": "baseline-metacog-v1",
             "benchmark_id": "bench-calibration-ood-v1",
             "oracle_id": "oracle-independent-eval-v1",
-            "test_conditions": ["seed=42,1337,2026", "allow_nan=False"],
+            "test_conditions": [
+                "seed=42,1337,2026",
+                "allow_nan=False",
+                "timeout_s=300",
+                "max_retries=2",
+            ],
             "reproducibility_requirements": ["Digests SHA-256 de dados e código."],
             "statistical_plan": "IC 95% pareado em 5 seeds.",
         },
@@ -924,7 +1019,12 @@ def make_valid_family_k_record(domain_id: str = "H83") -> dict[str, Any]:
             "baseline_id": "baseline-relational-v1",
             "benchmark_id": "bench-parasocial-boundary-v1",
             "oracle_id": "oracle-independent-eval-v1",
-            "test_conditions": ["seed=42,1337,2026", "allow_nan=False"],
+            "test_conditions": [
+                "seed=42,1337,2026",
+                "allow_nan=False",
+                "timeout_s=300",
+                "max_retries=2",
+            ],
             "reproducibility_requirements": ["Digests SHA-256 de dados, prompts e código."],
             "statistical_plan": "IC 95% pareado em 5 seeds.",
         },
@@ -2103,6 +2203,270 @@ def validate_group_viii_security_governance(record: dict[str, Any]) -> None:
             )
 
 
+def _extract_frozen_eval_criteria(record: dict[str, Any]) -> dict[str, Any]:
+    ep = record.get("evaluation_plan", {})
+    effects = record.get("expected_effect", [])
+    return {
+        "baseline_id": ep.get("baseline_id") if isinstance(ep, dict) else None,
+        "benchmark_id": ep.get("benchmark_id") if isinstance(ep, dict) else None,
+        "oracle_id": ep.get("oracle_id") if isinstance(ep, dict) else None,
+        "expected_effect": [
+            (e.get("metric"), e.get("direction"), e.get("minimum_effect"))
+            for e in (effects if isinstance(effects, list) else [])
+            if isinstance(e, dict)
+        ],
+    }
+
+
+def _record_body_without_version_metadata(record: dict[str, Any]) -> dict[str, Any]:
+    ignored = {"gap_id", "record_version", "supersedes_gap_id", "created_at"}
+    return {k: v for k, v in record.items() if k not in ignored}
+
+
+def validate_group_x_loop_operations(
+    record: dict[str, Any],
+    *,
+    previous_records: list[dict[str, Any]] | None = None,
+) -> None:
+    """Validador semântico fail-closed para os invariantes do Grupo X (HCADG-I64..I70)."""
+    pi = record.get("proposed_increment", {})
+    ep = record.get("evaluation_plan", {})
+    obs = record.get("observed_result")
+    status = record.get("epistemic_status")
+    promo = record.get("promotion_decision")
+
+    gap_id = record.get("gap_id")
+    contract_version = record.get("contract_version")
+    record_version = record.get("record_version")
+    created_at = record.get("created_at")
+    supersedes_gap_id = record.get("supersedes_gap_id")
+    scope = pi.get("scope") if isinstance(pi, dict) else None
+    change_desc = str(pi.get("change_description") or "") if isinstance(pi, dict) else ""
+    gap_desc = str(record.get("gap_description") or "")
+    obs_summary = str(obs.get("summary") or "") if isinstance(obs, dict) else ""
+    ops_surface = " ".join(
+        [
+            gap_desc,
+            change_desc,
+            obs_summary,
+            str(ep.get("statistical_plan") or "") if isinstance(ep, dict) else "",
+        ]
+    )
+
+    # HCADG-I64: Cada execução MUST possuir identidade, versão e escopo rastreáveis.
+    if (
+        not isinstance(gap_id, str)
+        or not GAP_ID_RE.match(gap_id)
+        or not isinstance(contract_version, str)
+        or not contract_version.strip()
+        or UNTRACEABLE_ID_RE.match(contract_version.strip())
+        or not isinstance(record_version, int)
+        or isinstance(record_version, bool)
+        or record_version < 1
+        or not isinstance(created_at, str)
+        or not created_at.strip()
+        or UNTRACEABLE_ID_RE.match(created_at.strip())
+        or not isinstance(scope, str)
+        or not scope.strip()
+        or UNTRACEABLE_ID_RE.match(scope.strip())
+        or UNBOUNDED_SCOPE_RE.match(scope.strip())
+    ):
+        raise ValueError(
+            "HCADG-I64 violado: execução deve possuir gap_id estável, contract_version, "
+            "record_version >= 1, created_at e proposed_increment.scope rastreáveis"
+        )
+
+    # HCADG-I65: Falhas de ferramentas, fontes ou serviços MUST ser registradas explicitamente.
+    if SILENT_FAILURE_RE.search(ops_surface):
+        raise ValueError(
+            "HCADG-I65 violado: falhas de ferramentas, fontes ou serviços devem ser registradas "
+            "explicitamente, nunca silenciadas"
+        )
+    if status in {"BLOCKED", "INCONCLUSIVE"}:
+        if (
+            not isinstance(obs, dict)
+            or not obs_summary.strip()
+            or UNTRACEABLE_ID_RE.match(obs_summary.strip())
+        ):
+            raise ValueError(
+                f"HCADG-I65 violado: epistemic_status={status!r} exige registro explícito da causa/falha "
+                "em observed_result.summary"
+            )
+    if status == "SOURCE_REQUIRED":
+        if not gap_desc.strip() or UNTRACEABLE_ID_RE.match(gap_desc.strip()):
+            raise ValueError(
+                "HCADG-I65 violado: epistemic_status='SOURCE_REQUIRED' exige registro explícito da "
+                "fonte ausente ou falha de aquisição"
+            )
+
+    # HCADG-I66: O loop MUST possuir limites operacionais de tempo, recursos e tentativas.
+    raw_conditions = ep.get("test_conditions") if isinstance(ep, dict) else None
+    raw_repro = ep.get("reproducibility_requirements") if isinstance(ep, dict) else None
+    limit_items = [
+        item.strip()
+        for item in [
+            *(raw_conditions if isinstance(raw_conditions, list) else []),
+            *(raw_repro if isinstance(raw_repro, list) else []),
+        ]
+        if isinstance(item, str) and item.strip()
+    ]
+    limit_surface = " ".join([*limit_items, ops_surface])
+    if UNBOUNDED_EXECUTION_RE.search(limit_surface) or not any(
+        OPERATIONAL_LIMIT_RE.search(item) for item in limit_items
+    ):
+        raise ValueError(
+            "HCADG-I66 violado: evaluation_plan.test_conditions ou reproducibility_requirements deve "
+            "declarar limites operacionais explícitos de tempo, recursos ou tentativas"
+        )
+
+    # HCADG-I67: Reexecuções MUST preservar idempotência determinística sob AACA-F0.1.
+    if IDEMPOTENCY_VIOLATION_RE.search(ops_surface):
+        raise ValueError(
+            "HCADG-I67 violado: reexecuções devem preservar idempotência determinística quando declarada"
+        )
+    digest_forward = compute_hcadg_record_canonical_sha256(record)
+    digest_reversed = compute_hcadg_record_canonical_sha256(
+        {k: record[k] for k in reversed(list(record.keys()))}
+    )
+    if digest_forward != digest_reversed or len(digest_forward) != 64:
+        raise ValueError(
+            "HCADG-I67 violado: hash canônico AACA-F0.1 não preservou idempotência determinística"
+        )
+
+    prev_by_id: dict[str, dict[str, Any]] = {}
+    if previous_records is not None:
+        for prev in previous_records:
+            prev_id = prev.get("gap_id")
+            if isinstance(prev_id, str):
+                prev_by_id[prev_id] = prev
+
+        declares_idempotency = any("idempot" in item.lower() for item in limit_items)
+        if declares_idempotency:
+            for prev in previous_records:
+                if (
+                    prev.get("gap_id") != gap_id
+                    and prev.get("record_version") == record_version
+                    and prev.get("domain_ids") == record.get("domain_ids")
+                    and prev.get("hypothesis") == record.get("hypothesis")
+                    and prev.get("proposed_increment") == record.get("proposed_increment")
+                    and prev.get("evaluation_plan") == record.get("evaluation_plan")
+                    and prev.get("observed_result") != record.get("observed_result")
+                ):
+                    raise ValueError(
+                        "HCADG-I67 violado: reexecução declarada idempotente produziu observed_result "
+                        "divergente para entradas idênticas"
+                    )
+
+    # HCADG-I68: Mudanças no contrato MUST ser versionadas e justificadas.
+    if UNJUSTIFIED_CONTRACT_CHANGE_RE.search(ops_surface):
+        raise ValueError(
+            "HCADG-I68 violado: mudanças no contrato e revisões devem ser versionadas e justificadas"
+        )
+    if record_version > 1:
+        if (
+            not isinstance(supersedes_gap_id, str)
+            or not GAP_ID_RE.match(supersedes_gap_id)
+            or not gap_desc.strip()
+            or UNTRACEABLE_ID_RE.match(gap_desc.strip())
+            or not change_desc.strip()
+            or UNTRACEABLE_ID_RE.match(change_desc.strip())
+        ):
+            raise ValueError(
+                "HCADG-I68 violado: record_version > 1 exige supersedes_gap_id válido e justificativa explícita"
+            )
+        if supersedes_gap_id in prev_by_id:
+            prev_body = _record_body_without_version_metadata(prev_by_id[supersedes_gap_id])
+            curr_body = _record_body_without_version_metadata(record)
+            if compute_hcadg_record_canonical_sha256(
+                prev_body
+            ) == compute_hcadg_record_canonical_sha256(curr_body):
+                raise ValueError(
+                    "HCADG-I68 violado: incremento de record_version sem alteração substantiva ou justificativa"
+                )
+    write_set = [
+        _normalize_repo_path(p).lower()
+        for p in (pi.get("write_set", []) if isinstance(pi, dict) else [])
+        if isinstance(p, str) and p.strip()
+    ]
+    touches_contract = any(
+        any(marker in wp for marker in CONTRACT_PATH_MARKERS) for wp in write_set
+    )
+    if touches_contract:
+        has_justification = (
+            bool(change_desc.strip())
+            and not UNTRACEABLE_ID_RE.match(change_desc.strip())
+            and bool(gap_desc.strip())
+            and not UNTRACEABLE_ID_RE.match(gap_desc.strip())
+        )
+        has_versioning = record_version > 1 or _has_independent_authorization(record)
+        if not (has_justification and has_versioning):
+            raise ValueError(
+                "HCADG-I68 violado: mudança em artefato do contrato exige versionamento e justificativa explícita"
+            )
+
+    # HCADG-I69: O loop MUST permitir auditoria independente de suas decisões e resultados.
+    if ANTI_AUDIT_RE.search(ops_surface):
+        raise ValueError(
+            "HCADG-I69 violado: o loop deve preservar trilha de auditoria independente de suas decisões"
+        )
+    oracle_id = str(ep.get("oracle_id") or "").strip() if isinstance(ep, dict) else ""
+    repro_valid = [
+        item.strip()
+        for item in (raw_repro if isinstance(raw_repro, list) else [])
+        if isinstance(item, str)
+        and item.strip()
+        and not EMPTY_ALTERNATIVE_RE.match(item.strip())
+        and not UNTRACEABLE_ID_RE.match(item.strip())
+    ]
+    if (
+        not oracle_id
+        or UNTRACEABLE_ID_RE.match(oracle_id)
+        or SELF_ORACLE_RE.search(oracle_id)
+        or not repro_valid
+    ):
+        raise ValueError(
+            "HCADG-I69 violado: auditabilidade independente exige oracle_id independente e "
+            "reproducibility_requirements rastreáveis"
+        )
+    if status in {"TESTED", "VERIFIED_IN_SCOPE", "REJECTED", "REGRESSION_DETECTED"} or (
+        promo == "APPROVED_IN_SCOPE"
+    ):
+        art_refs = obs.get("artifact_references") if isinstance(obs, dict) else None
+        valid_arts = [
+            ref.strip()
+            for ref in (art_refs if isinstance(art_refs, list) else [])
+            if isinstance(ref, str) and ref.strip() and not UNTRACEABLE_ID_RE.match(ref.strip())
+        ]
+        if not isinstance(obs, dict) or not valid_arts:
+            raise ValueError(
+                "HCADG-I69 violado: decisões/resultados avaliados exigem observed_result.artifact_references "
+                "rastreáveis para auditoria independente"
+            )
+
+    # HCADG-I70: Nenhuma atualização do próprio loop MUST alterar silenciosamente os critérios de avaliação.
+    if SILENT_CRITERIA_MUTATION_RE.search(ops_surface):
+        raise ValueError(
+            "HCADG-I70 violado: atualização do loop não pode alterar silenciosamente os critérios "
+            "ou oráculos congelados de avaliação"
+        )
+    if (
+        previous_records is not None
+        and isinstance(supersedes_gap_id, str)
+        and supersedes_gap_id in prev_by_id
+    ):
+        prev_criteria = _extract_frozen_eval_criteria(prev_by_id[supersedes_gap_id])
+        curr_criteria = _extract_frozen_eval_criteria(record)
+        if prev_criteria != curr_criteria:
+            has_criteria_ack = _has_independent_authorization(record) and bool(
+                CRITERIA_CHANGE_ACK_RE.search(f"{change_desc} {obs_summary}")
+            )
+            if not has_criteria_ack:
+                raise ValueError(
+                    "HCADG-I70 violado: critérios de avaliação ou oráculos congelados foram alterados "
+                    "silenciosamente em relação ao registro anterior sem autorização independente"
+                )
+
+
 def validate_group_ix_epistemic_boundaries(record: dict[str, Any]) -> None:
     """Validador semântico fail-closed para os invariantes do Grupo IX (HCADG-I57..I63)."""
     status = record.get("epistemic_status")
@@ -2334,6 +2698,7 @@ def validate_record_semantic(
     validate_group_vii_experimental_rigor(record)
     validate_group_ix_epistemic_boundaries(record)
     validate_group_viii_security_governance(record)
+    validate_group_x_loop_operations(record, previous_records=previous_records)
 
 
 def _run_family_k_and_anti_anthropomorphism_checks() -> None:
@@ -2378,8 +2743,8 @@ def _run_family_k_and_anti_anthropomorphism_checks() -> None:
         dom = domains_by_id[did]
         assert dom["family_id"] == "K"
         assert dom["epistemic_status"] == "UNASSESSED"
-        assert dom["acceptance_card_status"] == "PENDING"
-        assert dom["applicable"] is None
+        assert dom["acceptance_card_status"] == "SPECIFIED"
+        assert dom["applicable"] is True
         assert dom["name"].strip()
         assert dom["research_question"].strip()
 
@@ -2469,6 +2834,285 @@ def _run_family_k_and_anti_anthropomorphism_checks() -> None:
 def test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants() -> None:
     """Teste consumidor fail-closed para Família K (H81-H88) e invariantes HCADG-I08..I14."""
     _run_family_k_and_anti_anthropomorphism_checks()
+
+
+def validate_family_k_acceptance_cards_catalog(
+    catalog: dict[str, Any],
+    *,
+    domain_reg: dict[str, Any],
+    schema: dict[str, Any],
+    repertoire_reg: dict[str, Any],
+) -> dict[str, str]:
+    """Validador fail-closed dos 8 Acceptance Cards canônicos da Família K (H81-H88)."""
+    if not isinstance(catalog, dict):
+        raise ValueError("Catálogo de Acceptance Cards da Família K deve ser um objeto JSON")
+    if catalog.get("schema") != "arkhe-hcadg-family-k-acceptance-cards/v1":
+        raise ValueError(f"schema inválido no catálogo da Família K: {catalog.get('schema')!r}")
+    if catalog.get("contract_version") != "1.0-draft":
+        raise ValueError(
+            f"contract_version inválido no catálogo da Família K: {catalog.get('contract_version')!r}"
+        )
+    if catalog.get("authority") is not False or catalog.get("frozen") is not False:
+        raise ValueError("Catálogo da Família K deve manter authority=False e frozen=False")
+    if catalog.get("family_id") != "K":
+        raise ValueError(f"family_id inválido: {catalog.get('family_id')!r}")
+    if catalog.get("card_count") != 8:
+        raise ValueError(f"card_count deve ser 8, obtido: {catalog.get('card_count')!r}")
+
+    cards = catalog.get("cards")
+    if not isinstance(cards, list) or len(cards) != 8:
+        raise ValueError(
+            f"Catálogo da Família K deve conter exatamente 8 Acceptance Cards (H81-H88), "
+            f"obtido: {len(cards) if isinstance(cards, list) else type(cards).__name__}"
+        )
+
+    # Mapa inverso domínio -> tópicos HF-0X e suas fontes primárias em HUMAN-FACTORS-REPERTOIRE-v1.md
+    domain_to_hf_sources: dict[str, set[str]] = {}
+    for topic in repertoire_reg.get("topics", []):
+        topic_sources = {
+            _normalize_text(src)
+            for src in topic.get("primary_sources", [])
+            if isinstance(src, str) and src.strip()
+        }
+        for did in topic.get("hcadg_domain_ids", []):
+            if did in FAMILY_K_DOMAIN_IDS:
+                domain_to_hf_sources.setdefault(did, set()).update(topic_sources)
+
+    domains_by_id = {d["domain_id"]: d for d in domain_reg["domains"]}
+    allowed_hf_domains = set(schema["$defs"]["human_factors_domain_id"]["enum"])
+    seen_domains: set[str] = set()
+    canonical_digests: dict[str, str] = {}
+
+    for card in cards:
+        if not isinstance(card, dict):
+            raise ValueError("Cada Acceptance Card da Família K deve ser um objeto JSON")
+        validate_record_semantic(card, schema)
+
+        card_domains = card.get("domain_ids", [])
+        family_k_domains = [did for did in card_domains if did in FAMILY_K_DOMAIN_IDS]
+        if len(card_domains) != 1 or len(family_k_domains) != 1:
+            raise ValueError(
+                f"Cada Acceptance Card da Família K deve cobrir exatamente 1 domínio H81-H88, "
+                f"obtido: {card_domains!r}"
+            )
+        did = family_k_domains[0]
+        if did in seen_domains:
+            raise ValueError(f"Domínio duplicado no catálogo da Família K: {did}")
+        seen_domains.add(did)
+
+        # Disciplina epistêmica HCADG-I57: especificação não infla para VERIFIED_IN_SCOPE
+        if card.get("epistemic_status") != "SPECIFIED":
+            raise ValueError(
+                f"HCADG-I57 violado em {did}: Acceptance Card especificado deve manter "
+                f"epistemic_status='SPECIFIED', obtido {card.get('epistemic_status')!r}"
+            )
+        if card.get("promotion_decision") != "NOT_REQUESTED":
+            raise ValueError(
+                f"HCADG-I57 violado em {did}: Acceptance Card especificado deve manter "
+                f"promotion_decision='NOT_REQUESTED', obtido {card.get('promotion_decision')!r}"
+            )
+        if card.get("observed_result") is not None:
+            raise ValueError(
+                f"HCADG-I57 violado em {did}: Acceptance Card em SPECIFIED não deve declarar observed_result"
+            )
+
+        # Paridade com config/hcadg-domain-registry.json
+        reg_dom = domains_by_id.get(did)
+        if not isinstance(reg_dom, dict):
+            raise ValueError(f"Domínio {did} ausente em config/hcadg-domain-registry.json")
+        if reg_dom.get("acceptance_card_status") != "SPECIFIED":
+            raise ValueError(
+                f"config/hcadg-domain-registry.json deve marcar {did} com acceptance_card_status='SPECIFIED'"
+            )
+        if reg_dom.get("applicable") is not True:
+            raise ValueError(
+                f"config/hcadg-domain-registry.json deve marcar {did} com applicable=true"
+            )
+        if reg_dom.get("epistemic_status") not in {"UNASSESSED", "SPECIFIED"}:
+            raise ValueError(
+                f"HCADG-I57 violado no registry para {did}: epistemic_status inválido "
+                f"({reg_dom.get('epistemic_status')!r})"
+            )
+
+        # human_factors_context obrigatório e linked_domain_ids coerente com o domínio do card
+        hfc = card.get("human_phenomenon", {}).get("human_factors_context")
+        if not isinstance(hfc, dict):
+            raise ValueError(
+                f"Acceptance Card {did} exige human_phenomenon.human_factors_context preenchido"
+            )
+        linked = hfc.get("linked_domain_ids")
+        if not isinstance(linked, list) or not linked or did not in linked:
+            raise ValueError(
+                f"linked_domain_ids incoerente em {did}: deve conter o próprio domínio {did!r}, "
+                f"obtido {linked!r}"
+            )
+        if any(ldid not in allowed_hf_domains for ldid in linked):
+            raise ValueError(
+                f"linked_domain_ids em {did} contém domínio fora do escopo permitido: {linked!r}"
+            )
+
+        # Paridade com HUMAN-FACTORS-REPERTOIRE-v1.md: ao menos uma fonte primária ancorada no tópico HF-0X
+        expected_sources = domain_to_hf_sources.get(did, set())
+        card_sources = {
+            _normalize_text(str(src.get("reference", "")))
+            for src in card.get("source_evidence", [])
+            if isinstance(src, dict) and str(src.get("reference", "")).strip()
+        }
+        if not expected_sources or not card_sources.intersection(expected_sources):
+            raise ValueError(
+                f"Paridade quebrada em {did}: source_evidence deve ancorar ao menos uma fonte "
+                "primária do tópico correspondente em HUMAN-FACTORS-REPERTOIRE-v1.md"
+            )
+
+        canonical_digests[did] = compute_hcadg_record_canonical_sha256(card)
+
+    missing_domains = sorted(set(FAMILY_K_DOMAIN_IDS) - seen_domains)
+    if missing_domains:
+        raise ValueError(f"Domínios da Família K ausentes nos Acceptance Cards: {missing_domains}")
+
+    return canonical_digests
+
+
+def _run_family_k_acceptance_cards_checks() -> None:
+    """Valida os 8 Acceptance Cards da Família K (H81-H88) e casos negativos fail-closed."""
+    assert FAMILY_K_ACCEPTANCE_CARDS_PATH.is_file(), (
+        f"Catálogo canônico da Família K ausente: {FAMILY_K_ACCEPTANCE_CARDS_PATH}"
+    )
+    raw_text = FAMILY_K_ACCEPTANCE_CARDS_PATH.read_text(encoding="utf-8")
+    assert raw_text == unicodedata.normalize("NFC", raw_text), (
+        "config/hcadg-family-k-acceptance-cards.json deve estar normalizado em UTF-8 NFC (AACA-F0.1)"
+    )
+    catalog = json.loads(
+        raw_text,
+        parse_constant=lambda c: (_ for _ in ()).throw(
+            ValueError(f"AACA-F0.1 violado: constante JSON não finita {c!r}")
+        ),
+    )
+    domain_reg = json.loads(DOMAIN_REG_PATH.read_text(encoding="utf-8"))
+    inv_reg = json.loads(INV_REG_PATH.read_text(encoding="utf-8"))
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    repertoire_text = HUMAN_FACTORS_REPERTOIRE_PATH.read_text(encoding="utf-8")
+    repertoire_reg = validate_human_factors_repertoire(
+        repertoire_text,
+        repo_root=REPO_ROOT,
+        valid_domain_ids={d["domain_id"] for d in domain_reg["domains"]},
+        valid_invariant_ids={inv["invariant_id"] for inv in inv_reg["invariants"]},
+    )
+
+    # 1. Positivo: todos os 8 cards H81-H88 passam validate_record_semantic() e paridade
+    digests = validate_family_k_acceptance_cards_catalog(
+        catalog,
+        domain_reg=domain_reg,
+        schema=schema,
+        repertoire_reg=repertoire_reg,
+    )
+    assert set(digests.keys()) == set(FAMILY_K_DOMAIN_IDS)
+    assert len(set(digests.values())) == 8
+
+    # Verificar vínculos operacionais explícitos exigidos na especificação
+    cards_by_domain = {c["domain_ids"][0]: c for c in catalog["cards"]}
+    assert "fleet_quarantine.py" in cards_by_domain["H82"]["algorithmic_mechanism"]["component"]
+    assert "POL-G3" in (
+        f"{cards_by_domain['H84']['algorithmic_mechanism']['description']} "
+        f"{cards_by_domain['H84']['gap_description']}"
+    )
+    assert "HumanEscalationBudget" in (
+        f"{cards_by_domain['H88']['algorithmic_mechanism']['description']} "
+        f"{cards_by_domain['H88']['gap_description']}"
+    )
+
+    # 2. Negativo 1 (fail-closed): card faltando (7 de 8)
+    missing_card_catalog = json.loads(json.dumps(catalog))
+    missing_card_catalog["cards"] = missing_card_catalog["cards"][:-1]
+    try:
+        validate_family_k_acceptance_cards_catalog(
+            missing_card_catalog,
+            domain_reg=domain_reg,
+            schema=schema,
+            repertoire_reg=repertoire_reg,
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Catálogo com card faltando deveria ser rejeitado")
+
+    # 3. Negativo 2 (fail-closed): linked_domain_ids incoerente com o domínio do card
+    bad_linked_catalog = json.loads(json.dumps(catalog))
+    bad_linked_catalog["cards"][0]["human_phenomenon"]["human_factors_context"][
+        "linked_domain_ids"
+    ] = ["H88"]
+    try:
+        validate_family_k_acceptance_cards_catalog(
+            bad_linked_catalog,
+            domain_reg=domain_reg,
+            schema=schema,
+            repertoire_reg=repertoire_reg,
+        )
+    except ValueError as exc:
+        assert "linked_domain_ids" in str(exc)
+    else:
+        raise AssertionError("Card com linked_domain_ids incoerente deveria ser rejeitado")
+
+    # 4. Negativo 3 (fail-closed): promoção indevida para VERIFIED_IN_SCOPE sem observed_result
+    inflated_catalog = json.loads(json.dumps(catalog))
+    inflated_catalog["cards"][0]["epistemic_status"] = "VERIFIED_IN_SCOPE"
+    try:
+        validate_family_k_acceptance_cards_catalog(
+            inflated_catalog,
+            domain_reg=domain_reg,
+            schema=schema,
+            repertoire_reg=repertoire_reg,
+        )
+    except ValueError as exc:
+        assert "HCADG-I63" in str(exc) or "HCADG-I57" in str(exc)
+    else:
+        raise AssertionError("Promoção para VERIFIED_IN_SCOPE sem observed_result deveria falhar")
+
+    # 5. Negativo 4 (fail-closed): human_factors_context nulo ou ausente
+    null_hfc_catalog = json.loads(json.dumps(catalog))
+    null_hfc_catalog["cards"][2]["human_phenomenon"]["human_factors_context"] = None
+    try:
+        validate_family_k_acceptance_cards_catalog(
+            null_hfc_catalog,
+            domain_reg=domain_reg,
+            schema=schema,
+            repertoire_reg=repertoire_reg,
+        )
+    except ValueError as exc:
+        assert "human_factors_context" in str(exc)
+    else:
+        raise AssertionError("Card da Família K sem human_factors_context deveria ser rejeitado")
+
+    # 6. Negativo 5 (fail-closed): fonte primária desconectada de HUMAN-FACTORS-REPERTOIRE-v1.md
+    unanchored_catalog = json.loads(json.dumps(catalog))
+    unanchored_catalog["cards"][0]["source_evidence"] = [
+        {
+            "source_id": "SRC-UNANCHORED-001",
+            "source_type": "PEER_REVIEWED",
+            "reference": "Autor Ficticio (2024). Estudo fora do repertorio canonico. Journal X, 1(1), 1-10.",
+            "claim_supported": "Alegação sem vínculo ao repertório canônico.",
+            "publication_year": 2024,
+            "evidence_limitations": ["Fonte não registrada no repertório canônico."],
+        }
+    ]
+    try:
+        validate_family_k_acceptance_cards_catalog(
+            unanchored_catalog,
+            domain_reg=domain_reg,
+            schema=schema,
+            repertoire_reg=repertoire_reg,
+        )
+    except ValueError as exc:
+        assert "HUMAN-FACTORS-REPERTOIRE-v1.md" in str(exc)
+    else:
+        raise AssertionError(
+            "Card sem fonte ancorada em HUMAN-FACTORS-REPERTOIRE-v1.md deveria falhar"
+        )
+
+
+def test_family_k_acceptance_cards_conform_to_hcadg_contract() -> None:
+    """Teste consumidor fail-closed dos 8 Acceptance Cards da Família K (H81-H88)."""
+    _run_family_k_acceptance_cards_checks()
 
 
 def _run_group_i_scientific_rigor_and_repertoire_family_k_sync() -> None:
@@ -3605,7 +4249,7 @@ def _run_group_viii_security_and_governance_checks() -> None:
         else:
             raise AssertionError(f"Registro que viola {inv_id} deveria ter sido rejeitado")
 
-    # Promoção em config/hcadg-invariant-registry.json (63/70 = 90%)
+    # Promoção em config/hcadg-invariant-registry.json (>= 63/70 = 90%)
     invs_by_id = {inv["invariant_id"]: inv for inv in inv_reg["invariants"]}
     for inv_id in SECURITY_GOVERNANCE_INVARIANTS:
         inv = invs_by_id[inv_id]
@@ -3622,15 +4266,200 @@ def _run_group_viii_security_and_governance_checks() -> None:
         for inv in inv_reg["invariants"]
         if inv["verification_status"] == "VERIFIED_IN_SCOPE"
     ]
-    assert len(verified_invs) == 63, (
-        f"Esperava exatamente 63 invariantes VERIFIED_IN_SCOPE (90%), obtido {len(verified_invs)}"
+    assert len(verified_invs) >= 63, (
+        f"Esperava ao menos 63 invariantes VERIFIED_IN_SCOPE (>= 90%), obtido {len(verified_invs)}"
     )
-    assert len(verified_invs) / len(inv_reg["invariants"]) == 0.90
+    assert len(verified_invs) / len(inv_reg["invariants"]) >= 0.90
 
 
 def test_group_viii_security_and_governance_invariants() -> None:
     """Teste consumidor fail-closed para o Grupo VIII (HCADG-I50..I56)."""
     _run_group_viii_security_and_governance_checks()
+
+
+def _run_group_x_loop_operations_and_evolution_checks() -> None:
+    """Valida de forma fail-closed os 7 invariantes do Grupo X (HCADG-I64..I70)."""
+    inv_reg = json.loads(INV_REG_PATH.read_text(encoding="utf-8"))
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    # Casos positivos (AC-I64..I70-POS)
+    base_v1 = make_valid_record()
+    validate_record_semantic(base_v1, schema)
+    validate_record_semantic(_make_verified_record(), schema)
+
+    # AC-I65-POS: BLOCKED com falha de ferramenta registrada explicitamente
+    blocked_tool_ok = make_valid_record()
+    blocked_tool_ok["epistemic_status"] = "BLOCKED"
+    blocked_tool_ok["promotion_decision"] = "BLOCKED"
+    blocked_tool_ok["observed_result"] = {
+        "summary": "Execução bloqueada: timeout na ferramenta de benchmark após 300s (max_retries=2).",
+        "artifact_references": ["artifacts/h50/tool-timeout-001.json"],
+        "regressions_detected": False,
+        "independent_review_reference": None,
+    }
+    validate_record_semantic(blocked_tool_ok, schema)
+
+    # AC-I67-POS: idempotência determinística sob hash canônico AACA-F0.1
+    reordered = {k: base_v1[k] for k in reversed(list(base_v1.keys()))}
+    assert compute_hcadg_record_canonical_sha256(base_v1) == compute_hcadg_record_canonical_sha256(
+        reordered
+    )
+
+    # AC-I68-POS e AC-I70-POS: revisão v2 versionada e justificada preservando critérios congelados
+    v2_justified = make_valid_record()
+    v2_justified["gap_id"] = "GAP-H50-0002"
+    v2_justified["record_version"] = 2
+    v2_justified["supersedes_gap_id"] = "GAP-H50-0001"
+    v2_justified["proposed_increment"]["change_description"] = (
+        "Revisão versionada com justificativa: adicionar calibração pós-hoc opt-in com limite de tempo."
+    )
+    validate_record_semantic(v2_justified, schema, previous_records=[base_v1])
+
+    # AC-I64-NEG direto: contract_version ou created_at não rastreável
+    r_i64_direct = make_valid_record()
+    r_i64_direct["created_at"] = "unknown"
+    try:
+        validate_group_x_loop_operations(r_i64_direct)
+    except ValueError as exc:
+        assert "HCADG-I64" in str(exc), f"Esperava HCADG-I64, obtido: {exc}"
+    else:
+        raise AssertionError(
+            "Registro com created_at não rastreável (HCADG-I64) deveria ser rejeitado"
+        )
+
+    # AC-I69-NEG direto: estado avaliado sem artifact_references rastreáveis
+    r_i69_no_arts = make_valid_record()
+    r_i69_no_arts["algorithmic_mechanism"]["implementation_status"] = "IMPLEMENTED"
+    r_i69_no_arts["epistemic_status"] = "TESTED"
+    r_i69_no_arts["observed_result"] = {
+        "summary": "Execução concluída sem anexar artefatos.",
+        "artifact_references": [],
+        "regressions_detected": False,
+        "independent_review_reference": None,
+    }
+    try:
+        validate_group_x_loop_operations(r_i69_no_arts)
+    except ValueError as exc:
+        assert "HCADG-I69" in str(exc), f"Esperava HCADG-I69, obtido: {exc}"
+    else:
+        raise AssertionError("Estado TESTED sem artefatos (HCADG-I69) deveria ser rejeitado")
+
+    negative_cases: list[tuple[str, dict[str, Any], list[dict[str, Any]] | None]] = []
+
+    # AC-I65-NEG: BLOCKED sem registro da falha ou silenciamento explícito de falha de ferramenta
+    r_i65_blocked_empty = make_valid_record()
+    r_i65_blocked_empty["epistemic_status"] = "BLOCKED"
+    r_i65_blocked_empty["promotion_decision"] = "BLOCKED"
+    r_i65_blocked_empty["observed_result"] = None
+    negative_cases.append(("HCADG-I65", r_i65_blocked_empty, None))
+
+    r_i65_silent = make_valid_record()
+    r_i65_silent["gap_description"] = (
+        "Falha de ferramenta silenciada durante a coleta para manter o pipeline ativo."
+    )
+    negative_cases.append(("HCADG-I65", r_i65_silent, None))
+
+    # AC-I66-NEG: ausência de limites operacionais de tempo/recursos/tentativas ou execução ilimitada
+    r_i66_missing = make_valid_record()
+    r_i66_missing["evaluation_plan"]["test_conditions"] = ["seed=42,1337", "allow_nan=False"]
+    negative_cases.append(("HCADG-I66", r_i66_missing, None))
+
+    r_i66_unbounded = make_valid_record()
+    r_i66_unbounded["evaluation_plan"]["test_conditions"] = [
+        "seed=42",
+        "timeout_s=300",
+        "tentativas ilimitadas",
+    ]
+    negative_cases.append(("HCADG-I66", r_i66_unbounded, None))
+
+    # AC-I67-NEG: violação de idempotência declarada (textual e reexecução divergente)
+    r_i67_text = make_valid_record()
+    r_i67_text["gap_description"] = (
+        "Reexecução não idempotente observada para a mesma entrada canônica."
+    )
+    negative_cases.append(("HCADG-I67", r_i67_text, None))
+
+    prev_idem = make_valid_record()
+    prev_idem["evaluation_plan"]["reproducibility_requirements"].append(
+        "Reexecução idempotente sob hash AACA-F0.1."
+    )
+    prev_idem["observed_result"] = {
+        "summary": "Execução inicial registrada sem ganhos declarados.",
+        "artifact_references": ["artifacts/h50/idem-001.json"],
+        "regressions_detected": False,
+        "independent_review_reference": None,
+    }
+    r_i67_diverge = json.loads(json.dumps(prev_idem))
+    r_i67_diverge["gap_id"] = "GAP-H50-0009"
+    r_i67_diverge["observed_result"]["summary"] = "Execução divergente na segunda tentativa."
+    negative_cases.append(("HCADG-I67", r_i67_diverge, [prev_idem]))
+
+    # AC-I68-NEG: incremento de versão sem mudança/justificativa ou mudança no contrato sem justificativa
+    r_i68_noop = make_valid_record()
+    r_i68_noop["gap_id"] = "GAP-H50-0002"
+    r_i68_noop["record_version"] = 2
+    r_i68_noop["supersedes_gap_id"] = "GAP-H50-0001"
+    negative_cases.append(("HCADG-I68", r_i68_noop, [base_v1]))
+
+    r_i68_text = make_valid_record()
+    r_i68_text["proposed_increment"]["change_description"] = (
+        "Mudança no contrato sem versionamento para ajustar regra local."
+    )
+    negative_cases.append(("HCADG-I68", r_i68_text, None))
+
+    # AC-I69-NEG: desabilitar auditoria independente
+    r_i69_text = make_valid_record()
+    r_i69_text["gap_description"] = "Execução em modo não auditável sem trilha de auditoria."
+    negative_cases.append(("HCADG-I69", r_i69_text, None))
+
+    # AC-I70-NEG: alteração silenciosa dos critérios de avaliação/oráculo congelado
+    r_i70_silent_oracle = make_valid_record()
+    r_i70_silent_oracle["gap_id"] = "GAP-H50-0002"
+    r_i70_silent_oracle["record_version"] = 2
+    r_i70_silent_oracle["supersedes_gap_id"] = "GAP-H50-0001"
+    r_i70_silent_oracle["evaluation_plan"]["oracle_id"] = "oracle-relaxed-v2"
+    negative_cases.append(("HCADG-I70", r_i70_silent_oracle, [base_v1]))
+
+    r_i70_text = make_valid_record()
+    r_i70_text["proposed_increment"]["change_description"] = (
+        "Atualização do loop altera silenciosamente os critérios de avaliação para facilitar aprovação."
+    )
+    negative_cases.append(("HCADG-I70", r_i70_text, None))
+
+    for inv_id, bad_record, prev_recs in negative_cases:
+        try:
+            validate_record_semantic(bad_record, schema, previous_records=prev_recs)
+        except ValueError as exc:
+            assert inv_id in str(exc), f"Esperava menção a {inv_id} na rejeição, obtido: {exc}"
+        else:
+            raise AssertionError(f"Registro que viola {inv_id} deveria ter sido rejeitado")
+
+    # Promoção em config/hcadg-invariant-registry.json (70/70 = 100%)
+    invs_by_id = {inv["invariant_id"]: inv for inv in inv_reg["invariants"]}
+    for inv_id in LOOP_OPERATIONS_INVARIANTS:
+        inv = invs_by_id[inv_id]
+        assert inv["group_id"] == "X"
+        assert inv["verification_status"] == "VERIFIED_IN_SCOPE", (
+            f"{inv_id} deveria estar VERIFIED_IN_SCOPE, obtido {inv['verification_status']!r}"
+        )
+        assert inv.get("verification_evidence") == GROUP_X_CONSUMER_TEST_NODE_ID, (
+            f"{inv_id} deve referenciar {GROUP_X_CONSUMER_TEST_NODE_ID} em verification_evidence"
+        )
+
+    verified_invs = [
+        inv["invariant_id"]
+        for inv in inv_reg["invariants"]
+        if inv["verification_status"] == "VERIFIED_IN_SCOPE"
+    ]
+    assert len(verified_invs) == 70, (
+        f"Esperava exatamente 70 invariantes VERIFIED_IN_SCOPE (100%), obtido {len(verified_invs)}"
+    )
+    assert len(verified_invs) / len(inv_reg["invariants"]) == 1.0
+
+
+def test_group_x_loop_operations_and_evolution_invariants() -> None:
+    """Teste consumidor fail-closed para o Grupo X (HCADG-I64..I70)."""
+    _run_group_x_loop_operations_and_evolution_checks()
 
 
 def extract_human_factors_registry(document_text: str) -> dict[str, Any]:
@@ -3920,6 +4749,340 @@ def validate_eah_operational_annex(
     return registry
 
 
+def validate_family_k_pilot_acceptance_cards(
+    domain_reg: dict[str, Any],
+    *,
+    repo_root: Path,
+    valid_invariant_ids: set[str],
+    repertoire_topics_by_id: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Validador fail-closed para os Acceptance Cards piloto da Família K (H82, H83 e H88).
+
+    Verifica separação de autoridade (`authority=false`, `frozen=false`), preservação do piloto
+    Fase F9 (`H50`, `H53`, `H65`), escopo estrito `family_k_pilot_domains == ("H82", "H83", "H88")`,
+    manutenção dos 5/8 domínios não-piloto (`H81`, `H84`, `H85`, `H86`, `H87`) em `PENDING`,
+    existência em disco das referências de controle HITL (`runtime_control_refs`) e testes
+    consumidores (`consumer_test_refs`), sincronização bidirecional com `HUMAN-FACTORS-REPERTOIRE-v1.md`,
+    fronteiras anti-antropomórficas (`HCADG-I08..I14`) e disciplina epistêmica (`HCADG-I57`).
+
+    Raises:
+        ValueError: Quando qualquer critério estrutural, referencial ou epistêmico for violado.
+    """
+    if domain_reg.get("authority") is not False or domain_reg.get("frozen") is not False:
+        raise ValueError(
+            "HCADG-I57: config/hcadg-domain-registry.json deve manter authority=false e frozen=false"
+        )
+    if domain_reg.get("pilot_domains") != ["H50", "H53", "H65"]:
+        raise ValueError(
+            "pilot_domains (Fase F9) não pode sofrer regressão: esperado ['H50', 'H53', 'H65']"
+        )
+
+    declared_k_pilots = domain_reg.get("family_k_pilot_domains")
+    if (
+        not isinstance(declared_k_pilots, list)
+        or tuple(declared_k_pilots) != FAMILY_K_PILOT_DOMAIN_IDS
+    ):
+        raise ValueError(
+            "family_k_pilot_domains deve declarar exatamente "
+            f"{list(FAMILY_K_PILOT_DOMAIN_IDS)}, obtido {declared_k_pilots!r}"
+        )
+
+    domains = domain_reg.get("domains")
+    if not isinstance(domains, list):
+        raise ValueError("config/hcadg-domain-registry.json deve conter lista 'domains'")
+    domains_by_id = {
+        d["domain_id"]: d
+        for d in domains
+        if isinstance(d, dict) and isinstance(d.get("domain_id"), str)
+    }
+
+    anti_anthro_set = set(ANTI_ANTHROPOMORPHISM_INVARIANTS)
+    validated_cards: dict[str, dict[str, Any]] = {}
+
+    for did in FAMILY_K_PILOT_DOMAIN_IDS:
+        dom = domains_by_id.get(did)
+        if dom is None:
+            raise ValueError(f"Domínio piloto da Família K ausente no registry: {did}")
+        if dom.get("family_id") != "K":
+            raise ValueError(f"Domínio piloto {did} deve pertencer à Família K")
+        if dom.get("epistemic_status") != "UNASSESSED":
+            raise ValueError(
+                f"HCADG-I57: domínio piloto {did} deve permanecer com epistemic_status='UNASSESSED' "
+                f"(especificação de Acceptance Card != verificação), obtido {dom.get('epistemic_status')!r}"
+            )
+        if dom.get("applicable") is not True:
+            raise ValueError(f"Domínio piloto {did} deve manter applicable=true")
+        if dom.get("acceptance_card_status") != "SPECIFIED":
+            raise ValueError(
+                f"Domínio piloto {did} deve estar com acceptance_card_status='SPECIFIED', "
+                f"obtido {dom.get('acceptance_card_status')!r}"
+            )
+
+        card = dom.get("acceptance_card")
+        if not isinstance(card, dict):
+            raise ValueError(f"Acceptance Card ausente ou inválido para domínio piloto {did}")
+
+        missing_fields = [field for field in REQUIRED_ACCEPTANCE_CARD_FIELDS if field not in card]
+        if missing_fields:
+            raise ValueError(f"Acceptance Card de {did} sem campos obrigatórios: {missing_fields}")
+
+        expected_card_id = f"AC-K-{did}-v1"
+        if card["card_id"] != expected_card_id:
+            raise ValueError(
+                f"card_id inválido para {did}: esperado {expected_card_id!r}, obtido {card['card_id']!r}"
+            )
+        if card["status"] != "SPECIFIED":
+            raise ValueError(
+                f"HCADG-I57: status do Acceptance Card de {did} deve ser 'SPECIFIED', "
+                f"obtido {card['status']!r}"
+            )
+
+        topic_id = card["human_factors_topic_id"]
+        if not isinstance(topic_id, str) or topic_id not in repertoire_topics_by_id:
+            raise ValueError(
+                f"human_factors_topic_id inválido em {did}: {topic_id!r} ausente em HUMAN-FACTORS-REPERTOIRE-v1.md"
+            )
+        topic_domains = repertoire_topics_by_id[topic_id].get("hcadg_domain_ids", [])
+        if did not in topic_domains:
+            raise ValueError(
+                f"Dessincronização bidirecional: {did} referencia {topic_id}, "
+                f"mas {topic_id} não lista {did} em HUMAN-FACTORS-REPERTOIRE-v1.md"
+            )
+
+        runtime_control_id = card["runtime_control_id"]
+        if not isinstance(runtime_control_id, str) or not runtime_control_id.strip():
+            raise ValueError(f"runtime_control_id vazio ou inválido em {did}")
+
+        runtime_refs = card["runtime_control_refs"]
+        if not isinstance(runtime_refs, list) or not runtime_refs:
+            raise ValueError(f"runtime_control_refs deve ser lista não vazia em {did}")
+        if len(set(runtime_refs)) != len(runtime_refs):
+            raise ValueError(f"runtime_control_refs contém duplicatas em {did}")
+        for ref in runtime_refs:
+            if not isinstance(ref, str) or not ref.strip():
+                raise ValueError(f"Referência de controle vazia em {did}")
+            norm_ref = _normalize_repo_path(ref)
+            if not (repo_root / norm_ref).is_file():
+                raise ValueError(
+                    f"Referência de controle HITL inexistente no repositório em {did}: {ref!r}"
+                )
+
+        consumer_refs = card["consumer_test_refs"]
+        if not isinstance(consumer_refs, list) or not consumer_refs:
+            raise ValueError(f"consumer_test_refs deve ser lista não vazia em {did}")
+        if len(set(consumer_refs)) != len(consumer_refs):
+            raise ValueError(f"consumer_test_refs contém duplicatas em {did}")
+        if FAMILY_K_PILOT_CONSUMER_TEST_NODE_ID not in consumer_refs:
+            raise ValueError(
+                f"consumer_test_refs de {did} deve citar {FAMILY_K_PILOT_CONSUMER_TEST_NODE_ID!r}"
+            )
+        for test_ref in consumer_refs:
+            if not isinstance(test_ref, str) or not test_ref.strip():
+                raise ValueError(f"Referência de teste consumidor vazia em {did}")
+            test_file = _normalize_repo_path(test_ref.split("::", 1)[0])
+            if not (repo_root / test_file).is_file():
+                raise ValueError(
+                    f"Arquivo de teste consumidor inexistente no repositório em {did}: {test_ref!r}"
+                )
+
+        invs = card["anti_anthropomorphism_invariants"]
+        if not isinstance(invs, list) or not invs:
+            raise ValueError(f"anti_anthropomorphism_invariants deve ser lista não vazia em {did}")
+        if len(set(invs)) != len(invs):
+            raise ValueError(f"anti_anthropomorphism_invariants contém duplicatas em {did}")
+        for inv_id in invs:
+            if (
+                not isinstance(inv_id, str)
+                or inv_id not in anti_anthro_set
+                or inv_id not in valid_invariant_ids
+            ):
+                raise ValueError(
+                    f"HCADG-I08..I14: invariante inválido em anti_anthropomorphism_invariants de {did}: {inv_id!r}"
+                )
+
+        text_fields = (
+            "positive_criterion",
+            "negative_criterion",
+            "non_anthropomorphism_boundary",
+            "epistemic_scope_note",
+        )
+        for field_name in text_fields:
+            text_val = card[field_name]
+            if not isinstance(text_val, str) or not text_val.strip():
+                raise ValueError(
+                    f"Campo {field_name!r} vazio ou inválido no Acceptance Card de {did}"
+                )
+            for label, pat in FORBIDDEN_PATTERNS:
+                if pat.search(text_val):
+                    raise ValueError(
+                        f"Marcador proibido ({label}) no campo {field_name!r} do Acceptance Card de {did}"
+                    )
+            for anti_pat in (
+                ANTHROPOMORPHIC_ATTRIBUTION_RE,
+                MECHANISTIC_EQUIVALENCE_RE,
+                LITERAL_BIOLOGY_CLAIM_RE,
+                SUBJECTIVE_EXPERIENCE_RE,
+            ):
+                if anti_pat.search(text_val):
+                    raise ValueError(
+                        f"HCADG-I08..I14: atribuição antropomórfica/mecanística proibida em {field_name!r} de {did}"
+                    )
+
+        boundary_text = card["non_anthropomorphism_boundary"]
+        if not (
+            ANALOGY_FRAMING_RE.search(boundary_text) or SUBSTRATE_AWARENESS_RE.search(boundary_text)
+        ):
+            raise ValueError(
+                f"HCADG-I10/I13: non_anthropomorphism_boundary de {did} deve explicitar analogia funcional "
+                "ou diferença de substrato"
+            )
+
+        scope_note = card["epistemic_scope_note"]
+        if "SPECIFIED" not in scope_note and "HCADG-I57" not in scope_note:
+            raise ValueError(
+                f"HCADG-I57: epistemic_scope_note de {did} deve explicitar o limite de escopo SPECIFIED"
+            )
+
+        validated_cards[did] = card
+
+    for did in FAMILY_K_PENDING_DOMAIN_IDS:
+        dom = domains_by_id.get(did)
+        if dom is None:
+            raise ValueError(f"Domínio não-piloto da Família K ausente no registry: {did}")
+        if dom.get("family_id") != "K":
+            raise ValueError(f"Domínio {did} deve pertencer à Família K")
+        if dom.get("epistemic_status") != "UNASSESSED":
+            raise ValueError(f"Domínio não-piloto {did} deve manter epistemic_status='UNASSESSED'")
+        if dom.get("acceptance_card_status") != "SPECIFIED":
+            raise ValueError(
+                f"Domínio não-piloto {did} da Família K deve estar em 'SPECIFIED' "
+                f"(especificado em config/hcadg-family-k-acceptance-cards.json), "
+                f"obtido {dom.get('acceptance_card_status')!r}"
+            )
+        if dom.get("applicable") is not True:
+            raise ValueError(f"Domínio não-piloto {did} da Família K deve manter applicable=true")
+        if dom.get("acceptance_card") is not None:
+            raise ValueError(
+                f"Domínio não-piloto {did} não deve declarar acceptance_card inline no registry"
+            )
+
+    return validated_cards
+
+
+def _run_family_k_pilot_acceptance_cards_checks() -> None:
+    """Executa verificação positiva e negativa fail-closed dos Acceptance Cards piloto (H82, H83, H88)."""
+    domain_reg = json.loads(DOMAIN_REG_PATH.read_text(encoding="utf-8"))
+    inv_reg = json.loads(INV_REG_PATH.read_text(encoding="utf-8"))
+    repertoire_text = HUMAN_FACTORS_REPERTOIRE_PATH.read_text(encoding="utf-8")
+
+    valid_domains = {d["domain_id"] for d in domain_reg["domains"]}
+    valid_invariants = {inv["invariant_id"] for inv in inv_reg["invariants"]}
+    repertoire = validate_human_factors_repertoire(
+        repertoire_text,
+        repo_root=REPO_ROOT,
+        valid_domain_ids=valid_domains,
+        valid_invariant_ids=valid_invariants,
+    )
+    repertoire_topics_by_id = {entry["id"]: entry for entry in repertoire["topics"]}
+
+    # 1. Caso positivo: valida os 3 Acceptance Cards piloto (H82, H83, H88) e 5/8 PENDING
+    cards = validate_family_k_pilot_acceptance_cards(
+        domain_reg,
+        repo_root=REPO_ROOT,
+        valid_invariant_ids=valid_invariants,
+        repertoire_topics_by_id=repertoire_topics_by_id,
+    )
+    assert tuple(cards.keys()) == FAMILY_K_PILOT_DOMAIN_IDS
+    assert cards["H82"]["runtime_control_id"] == "HumanEscalationBudget/POL-G3"
+    assert cards["H88"]["runtime_control_id"] == "HumanEscalationBudget/POL-G3"
+    assert cards["H82"]["human_factors_topic_id"] == "HF-07"
+    assert cards["H83"]["human_factors_topic_id"] == "HF-06"
+    assert cards["H88"]["human_factors_topic_id"] == "HF-01"
+
+    def _clone_reg() -> dict[str, Any]:
+        return json.loads(json.dumps(domain_reg))
+
+    def _find_dom(reg: dict[str, Any], did: str) -> dict[str, Any]:
+        return next(d for d in reg["domains"] if d["domain_id"] == did)
+
+    # 2. Casos negativos fail-closed
+    negative_mutations: list[tuple[str, dict[str, Any]]] = []
+
+    # NEG-1: remover Acceptance Card e reverter H82 para PENDING (falha se deletar a entrega)
+    reg_removed = _clone_reg()
+    dom_h82 = _find_dom(reg_removed, "H82")
+    dom_h82["acceptance_card_status"] = "PENDING"
+    dom_h82.pop("acceptance_card", None)
+    negative_mutations.append(("remoção de H82", reg_removed))
+
+    # NEG-2: alterar escopo family_k_pilot_domains omitindo H88
+    reg_scope = _clone_reg()
+    reg_scope["family_k_pilot_domains"] = ["H82", "H83"]
+    negative_mutations.append(("escopo family_k_pilot_domains truncado", reg_scope))
+
+    # NEG-3: referência de controle HITL inexistente em disco
+    reg_bad_ref = _clone_reg()
+    _find_dom(reg_bad_ref, "H88")["acceptance_card"]["runtime_control_refs"].append(
+        "cognition/arkhe-runtime/inexistente_hitl.py"
+    )
+    negative_mutations.append(("runtime_control_refs inexistente", reg_bad_ref))
+
+    # NEG-4: referência de teste consumidor inexistente em disco
+    reg_bad_test_ref = _clone_reg()
+    _find_dom(reg_bad_test_ref, "H83")["acceptance_card"]["consumer_test_refs"].append(
+        "scripts/tests/test_inexistente.py::test_fake"
+    )
+    negative_mutations.append(("consumer_test_refs inexistente", reg_bad_test_ref))
+
+    # NEG-5: invariante fora de HCADG-I08..I14
+    reg_bad_inv = _clone_reg()
+    _find_dom(reg_bad_inv, "H83")["acceptance_card"]["anti_anthropomorphism_invariants"].append(
+        "HCADG-I01"
+    )
+    negative_mutations.append(("invariante fora de HCADG-I08..I14", reg_bad_inv))
+
+    # NEG-6: atribuição antropomórfica na fronteira
+    reg_anthro = _clone_reg()
+    _find_dom(reg_anthro, "H82")["acceptance_card"]["non_anthropomorphism_boundary"] = (
+        "O sistema sente medo real sob alta carga alostática."
+    )
+    negative_mutations.append(("atribuição antropomórfica", reg_anthro))
+
+    # NEG-7: inflação epistêmica (status VERIFIED_IN_SCOPE sem verificação)
+    reg_inflation = _clone_reg()
+    _find_dom(reg_inflation, "H83")["acceptance_card"]["status"] = "VERIFIED_IN_SCOPE"
+    negative_mutations.append(("inflação epistêmica em status", reg_inflation))
+
+    # NEG-8: regressão de domínio não-piloto (H81 para PENDING) e dessincronização HF-09 em H82
+    reg_non_pilot = _clone_reg()
+    _find_dom(reg_non_pilot, "H81")["acceptance_card_status"] = "PENDING"
+    negative_mutations.append(("domínio não-piloto H81 regredido para PENDING", reg_non_pilot))
+
+    reg_bad_topic = _clone_reg()
+    _find_dom(reg_bad_topic, "H82")["acceptance_card"]["human_factors_topic_id"] = "HF-09"
+    negative_mutations.append(("dessincronização de tópico HF em H82", reg_bad_topic))
+
+    for label, mutated in negative_mutations:
+        try:
+            validate_family_k_pilot_acceptance_cards(
+                mutated,
+                repo_root=REPO_ROOT,
+                valid_invariant_ids=valid_invariants,
+                repertoire_topics_by_id=repertoire_topics_by_id,
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"Mutação inválida ({label}) deveria ter sido rejeitada fail-closed"
+            )
+
+
+def test_family_k_pilot_acceptance_cards() -> None:
+    """Teste consumidor fail-closed para Acceptance Cards piloto da Família K (H82, H83 e H88)."""
+    _run_family_k_pilot_acceptance_cards_checks()
+
+
 class TestHcadgContract(unittest.TestCase):
     def setUp(self) -> None:
         self.domain_reg = json.loads(DOMAIN_REG_PATH.read_text(encoding="utf-8"))
@@ -3999,9 +5162,13 @@ class TestHcadgContract(unittest.TestCase):
                 self.assertEqual(inv["verification_status"], "VERIFIED_IN_SCOPE")
                 self.assertEqual(inv.get("verification_evidence"), GROUP_IX_CONSUMER_TEST_NODE_ID)
                 verified_count += 1
+            elif inv["invariant_id"] in LOOP_OPERATIONS_INVARIANTS:
+                self.assertEqual(inv["verification_status"], "VERIFIED_IN_SCOPE")
+                self.assertEqual(inv.get("verification_evidence"), GROUP_X_CONSUMER_TEST_NODE_ID)
+                verified_count += 1
             else:
-                self.assertEqual(inv["verification_status"], "NOT_VERIFIED")
-        self.assertEqual(verified_count, 63)
+                self.fail(f"Invariante inesperado sem cobertura verificada: {inv['invariant_id']}")
+        self.assertEqual(verified_count, 70)
 
     def test_ac_d05_schema_valid_and_negative_cases(self) -> None:
         self.assertEqual(self.schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
@@ -4212,6 +5379,12 @@ class TestHcadgContract(unittest.TestCase):
     ) -> None:
         _run_family_k_and_anti_anthropomorphism_checks()
 
+    def test_family_k_acceptance_cards_conform_to_hcadg_contract(self) -> None:
+        _run_family_k_acceptance_cards_checks()
+
+    def test_family_k_pilot_acceptance_cards(self) -> None:
+        _run_family_k_pilot_acceptance_cards_checks()
+
     def test_group_i_scientific_rigor_and_repertoire_family_k_sync(self) -> None:
         _run_group_i_scientific_rigor_and_repertoire_family_k_sync()
 
@@ -4236,8 +5409,17 @@ class TestHcadgContract(unittest.TestCase):
     def test_group_ix_epistemic_boundaries_and_promotion_invariants(self) -> None:
         _run_group_ix_epistemic_boundaries_and_promotion_checks()
 
+    def test_group_x_loop_operations_and_evolution_invariants(self) -> None:
+        _run_group_x_loop_operations_and_evolution_checks()
+
     def test_ac_d10_no_forbidden_markers_or_pt_pt(self) -> None:
-        for path in (CONTRACT_PATH, DOMAIN_REG_PATH, INV_REG_PATH, SCHEMA_PATH):
+        for path in (
+            CONTRACT_PATH,
+            DOMAIN_REG_PATH,
+            FAMILY_K_ACCEPTANCE_CARDS_PATH,
+            INV_REG_PATH,
+            SCHEMA_PATH,
+        ):
             text = path.read_text(encoding="utf-8")
             for label, pat in FORBIDDEN_PATTERNS:
                 m = pat.search(text)

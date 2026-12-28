@@ -8264,7 +8264,6 @@ class OperationalGovernanceController:
         from arkhe_runtime.fleet_quarantine import (
             HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             HumanEscalationBudgetError,
-            assert_high_autonomy_escalation_decision_clean,
             coerce_human_escalation_tracker,
         )
 
@@ -8309,18 +8308,13 @@ class OperationalGovernanceController:
                 )
             trackers_to_evaluate.append(coerced_tracker)
         for tracker in trackers_to_evaluate:
-            if requires_escalation_budget:
-                try:
-                    tracker.budget.validate_for_high_autonomy()
-                except HumanEscalationBudgetError as exc:
-                    raise AgiToAsiTransitionError(
-                        f"{hold_prefix}:{exc.reason_code}: {exc}",
-                        reason=exc.reason_code,
-                        invariant="F0-I05",
-                        missing_preconditions=("human_escalation_budget",),
-                    ) from exc
             try:
-                escalation_decision = tracker.evaluate(now_unix_ms=resolved_now_ms)
+                if requires_escalation_budget:
+                    escalation_decision = tracker.evaluate_for_high_autonomy(
+                        now_unix_ms=resolved_now_ms
+                    )
+                else:
+                    escalation_decision = tracker.evaluate(now_unix_ms=resolved_now_ms)
             except HumanEscalationBudgetError as exc:
                 raise AgiToAsiTransitionError(
                     f"{hold_prefix}:{exc.reason_code}: {exc}",
@@ -8328,20 +8322,7 @@ class OperationalGovernanceController:
                     invariant="F0-I05",
                     missing_preconditions=("human_escalation_budget",),
                 ) from exc
-            if requires_escalation_budget:
-                try:
-                    assert_high_autonomy_escalation_decision_clean(
-                        escalation_decision,
-                        operation_label=operation_label,
-                    )
-                except HumanEscalationBudgetError as exc:
-                    raise AgiToAsiTransitionError(
-                        f"{hold_prefix}:{exc.reason_code}: {exc}",
-                        reason=exc.reason_code,
-                        invariant="F0-I05",
-                        missing_preconditions=("human_escalation_budget",),
-                    ) from exc
-            elif not escalation_decision.allowed:
+            if not escalation_decision.allowed:
                 telemetry_summary = self._format_escalation_telemetry_summary(escalation_decision)
                 raise AgiToAsiTransitionError(
                     f"{hold_prefix}:{escalation_decision.reason_code}: "
@@ -9789,25 +9770,24 @@ class OperationalGovernanceController:
                     if escalation_now_unix_ms is None
                     else escalation_now_unix_ms
                 )
-                controller_decision = self._human_escalation_tracker.evaluate(
-                    now_unix_ms=resolved_now_ms
-                )
-                if requires_strict_escalation_budget:
-                    from arkhe_runtime.fleet_quarantine import (
-                        HumanEscalationBudgetError,
-                        assert_high_autonomy_escalation_decision_clean,
-                    )
+                from arkhe_runtime.fleet_quarantine import HumanEscalationBudgetError
 
-                    try:
-                        assert_high_autonomy_escalation_decision_clean(
-                            controller_decision,
-                            operation_label="emissão de AuthorityToken",
+                try:
+                    if requires_strict_escalation_budget:
+                        controller_decision = (
+                            self._human_escalation_tracker.evaluate_for_high_autonomy(
+                                now_unix_ms=resolved_now_ms
+                            )
                         )
-                    except HumanEscalationBudgetError as exc:
-                        raise AuthorityTokenError(
-                            f"authority_token_hold:{exc.reason_code}: {exc}"
-                        ) from exc
-                elif not controller_decision.allowed:
+                    else:
+                        controller_decision = self._human_escalation_tracker.evaluate(
+                            now_unix_ms=resolved_now_ms
+                        )
+                except HumanEscalationBudgetError as exc:
+                    raise AuthorityTokenError(
+                        f"authority_token_hold:{exc.reason_code}: {exc}"
+                    ) from exc
+                if not controller_decision.allowed:
                     telemetry_summary = self._format_escalation_telemetry_summary(
                         controller_decision
                     )

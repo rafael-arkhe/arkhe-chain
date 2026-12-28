@@ -739,6 +739,8 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
         elif kind == "NetworkPolicy":
             np_name = (doc.get("metadata") or {}).get("name")
             if isinstance(np_name, str) and np_name:
+                if np_name in netpols_by_name:
+                    errors.append(f"postgres-ha.yaml duplicate NetworkPolicy/{np_name}")
                 netpols_by_name[np_name] = doc
     if not isinstance(cluster, dict):
         errors.append("postgres-ha.yaml missing Cluster document")
@@ -1045,7 +1047,7 @@ def check_nats_jetstream_ha(nats_path: Path) -> list[str]:
 
 
 def check_networkpolicy_egress(netpol_path: Path) -> list[str]:
-    """Fail closed if any NetworkPolicy egress rule omits 'to' or allows unrestricted 0.0.0.0/0 without RFC1918/IMDS exceptions."""
+    """Fail closed if default-deny is absent, API egress allows :5432, or any egress omits 'to'/RFC1918+IMDS exceptions."""
     errors: list[str] = []
     if not netpol_path.is_file():
         return [f"missing manifest: {netpol_path.name}"]
@@ -1055,6 +1057,10 @@ def check_networkpolicy_egress(netpol_path: Path) -> list[str]:
     try:
         import yaml  # type: ignore[import-untyped]
     except ImportError:
+        if "arkhe-verify-cloud-default-deny" not in raw_text:
+            errors.append(
+                f"{netpol_path.name} missing required NetworkPolicy/arkhe-verify-cloud-default-deny"
+            )
         if "ipBlock:" not in raw_text:
             errors.append(
                 f"{netpol_path.name} TCP 443 egress must restrict destination with an explicit ipBlock"
@@ -1071,9 +1077,53 @@ def check_networkpolicy_egress(netpol_path: Path) -> list[str]:
     if not netpols:
         return [f"{netpol_path.name} missing NetworkPolicy document"]
 
+    by_name: dict[str, dict] = {}
+    for doc in netpols:
+        np_name = doc.get("metadata", {}).get("name")
+        if isinstance(np_name, str) and np_name:
+            if np_name in by_name:
+                errors.append(f"{netpol_path.name} duplicate NetworkPolicy/{np_name}")
+            by_name[np_name] = doc
+
+    default_deny = by_name.get("arkhe-verify-cloud-default-deny")
+    if not isinstance(default_deny, dict):
+        errors.append(
+            f"{netpol_path.name} missing required NetworkPolicy/arkhe-verify-cloud-default-deny"
+        )
+    else:
+        dd_meta = default_deny.get("metadata", {})
+        if dd_meta.get("namespace") != "arkhe-verify-cloud":
+            errors.append(
+                f"{netpol_path.name} NetworkPolicy/arkhe-verify-cloud-default-deny must set namespace: arkhe-verify-cloud"
+            )
+        dd_spec = default_deny.get("spec", {})
+        if not isinstance(dd_spec.get("podSelector"), dict) or dd_spec.get("podSelector") != {}:
+            errors.append(
+                f"{netpol_path.name} NetworkPolicy/arkhe-verify-cloud-default-deny must declare podSelector: {{}}"
+            )
+        dd_types = set(dd_spec.get("policyTypes") or [])
+        if not {"Ingress", "Egress"}.issubset(dd_types):
+            errors.append(
+                f"{netpol_path.name} NetworkPolicy/arkhe-verify-cloud-default-deny must declare policyTypes [Ingress, Egress]"
+            )
+        if dd_spec.get("ingress") != []:
+            errors.append(
+                f"{netpol_path.name} NetworkPolicy/arkhe-verify-cloud-default-deny must declare ingress: []"
+            )
+        if dd_spec.get("egress") != []:
+            errors.append(
+                f"{netpol_path.name} NetworkPolicy/arkhe-verify-cloud-default-deny must declare egress: []"
+            )
+
+    api_netpol = by_name.get("arkhe-verify-api-netpol")
+    if not isinstance(api_netpol, dict):
+        errors.append(f"{netpol_path.name} missing required NetworkPolicy/arkhe-verify-api-netpol")
+
     has_constrained_https_egress = False
     for doc in netpols:
         name = doc.get("metadata", {}).get("name", "<unnamed>")
+        if name == "arkhe-verify-cloud-default-deny":
+            continue
         spec = doc.get("spec", {})
         egress_rules = spec.get("egress")
         if not isinstance(egress_rules, list) or not egress_rules:
@@ -1101,6 +1151,11 @@ def check_networkpolicy_egress(netpol_path: Path) -> list[str]:
                 for p in rule.get("ports", [])
                 if isinstance(p, dict)
             }
+            if name == "arkhe-verify-api-netpol" and any(p[1] == 5432 for p in ports):
+                errors.append(
+                    f"{netpol_path.name} NetworkPolicy/{name} egress rule #{idx} must not allow "
+                    "direct PostgreSQL port 5432; route via CNPG Pooler port 6432"
+                )
             is_https_rule = ("TCP", 443) in ports
 
             for peer_idx, peer in enumerate(to_peers):
@@ -1568,6 +1623,8 @@ def main() -> int:
     netpol_path = CLOUD_DIR / "networkpolicy.yaml"
     netpol = netpol_path.read_text(encoding="utf-8")
     for token in [
+        "name: arkhe-verify-cloud-default-deny",
+        "name: arkhe-verify-api-netpol",
         "app: arkhe-verify-api",
         "cnpg.io/poolerName: arkhe-postgres-pooler-rw",
         "port: 6432",

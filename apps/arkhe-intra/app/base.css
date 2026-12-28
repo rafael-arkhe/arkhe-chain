@@ -52,45 +52,68 @@
   border-color: var(--arkhe-fail);
 }
 
-.metrics > a {
+/* =====================================================================
+   Home: Cards interativos de métricas (.metrics > a.metric-card)
+   WCAG 2.2 SC 1.4.11 (>= 3:1), SC 2.4.7 / 2.4.11 e SC 2.5.8 (>= 24px)
+   ===================================================================== */
+
+.metrics > .metric-card {
   display: block;
+  min-width: 124px;
+  min-height: 44px;
+  padding: 16px 20px;
   border: 1px solid var(--arkhe-border);
   border-radius: var(--radius-panel);
   background: var(--arkhe-surface-lowest);
-  color: inherit;
-  text-decoration: none;
-  min-width: 128px;
-  padding: 16px 20px;
+  color: var(--arkhe-on-surface);
   box-shadow: var(--shadow);
-  transition: border-color 140ms ease, transform 140ms ease, box-shadow 140ms ease;
+  text-decoration: none;
 }
 
-.metrics > a:hover {
-  border-color: var(--arkhe-border-strong);
+.metrics > a.metric-card {
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    transform 140ms ease;
+}
+
+.metrics > a.metric-card:hover {
+  border-color: var(--arkhe-primary);
+  background: var(--arkhe-surface-low);
   transform: translateY(-1px);
 }
 
-.metrics > a:focus-visible {
+.metrics > a.metric-card:focus-visible {
   outline: 3px solid var(--arkhe-focus-ring);
   outline-offset: 2px;
+  border-color: var(--arkhe-primary);
   box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
 }
 
+.metrics > .metric-card--static {
+  cursor: default;
+}
+
+#minhas-tarefas {
+  scroll-margin-top: 24px;
+}
+
 @media (min-width: 1600px) {
-  .metrics > a {
+  .metrics > .metric-card {
     min-width: 136px;
   }
 }
 
 @media (max-width: 1250px) {
-  .metrics > a {
+  .metrics > .metric-card {
     min-width: 0;
     flex: 1;
   }
 }
 
-@media (max-width: 700px) {
-  .metrics > a {
+@media (max-width: 780px) {
+  .metrics > .metric-card {
     padding: 12px;
   }
 }

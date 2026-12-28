@@ -90,7 +90,7 @@ use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     env,
     net::SocketAddr,
     sync::{
@@ -265,6 +265,148 @@ fn compute_nearest_rank_percentile_ms(sorted_samples: &[u64], percentile: usize)
     sorted_samples[idx]
 }
 
+/// Limite máximo de instâncias rastreadas simultaneamente na janela de divergência de calibração ACAL.
+pub const MAX_TRACKED_CALIBRATION_INSTANCES: usize = 1024;
+
+/// Limite máximo de amostras retidas na janela deslizante de latência de revogação em cascata Seam S7.
+pub const MAX_CASCADE_LATENCY_SAMPLES: usize = 4096;
+
+/// Rastreador limitado (`O(K)` espaço, `O(log K)` atualização/evicção FIFO, `O(1)` amortizado para
+/// leitura de `min`/`max`) de erros de calibração ACAL entre instâncias federadas.
+#[derive(Debug, Clone)]
+struct BoundedCalibrationTracker {
+    values: HashMap<String, u64>,
+    insertion_order: VecDeque<String>,
+    value_counts: BTreeMap<u64, usize>,
+    max_instances: usize,
+}
+
+impl BoundedCalibrationTracker {
+    /// Cria um rastreador limitado ao teto padrão [`MAX_TRACKED_CALIBRATION_INSTANCES`].
+    fn new() -> Self {
+        Self::with_max_instances(MAX_TRACKED_CALIBRATION_INSTANCES)
+    }
+
+    /// Cria um rastreador com teto explícito (`>= 1`) de instâncias ativas.
+    fn with_max_instances(max_instances: usize) -> Self {
+        let cap = max_instances.max(1);
+        Self {
+            values: HashMap::with_capacity(cap.min(MAX_TRACKED_CALIBRATION_INSTANCES)),
+            insertion_order: VecDeque::with_capacity(cap.min(MAX_TRACKED_CALIBRATION_INSTANCES)),
+            value_counts: BTreeMap::new(),
+            max_instances: cap,
+        }
+    }
+
+    fn decrement_count(counts: &mut BTreeMap<u64, usize>, value: u64) {
+        if let Some(count) = counts.get_mut(&value) {
+            if *count <= 1 {
+                counts.remove(&value);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    /// Registra ou atualiza o erro de calibração (`e6`) de `instance_id` com evicção FIFO determinística.
+    fn record(&mut self, instance_id: String, error_e6: u64) {
+        if let Some(existing) = self.values.get_mut(&instance_id) {
+            let previous = *existing;
+            if previous == error_e6 {
+                return;
+            }
+            *existing = error_e6;
+            Self::decrement_count(&mut self.value_counts, previous);
+            *self.value_counts.entry(error_e6).or_insert(0) += 1;
+            return;
+        }
+
+        while self.values.len() >= self.max_instances {
+            if let Some(oldest_id) = self.insertion_order.pop_front() {
+                if let Some(evicted_val) = self.values.remove(&oldest_id) {
+                    Self::decrement_count(&mut self.value_counts, evicted_val);
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.insertion_order.push_back(instance_id.clone());
+        self.values.insert(instance_id, error_e6);
+        *self.value_counts.entry(error_e6).or_insert(0) += 1;
+    }
+
+    /// Retorna o número atual de instâncias rastreadas na janela limitada.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Retorna a dispersão (`max - min`) em `O(1)` amortizado quando há ao menos 2 instâncias ativas.
+    fn spread(&self) -> Option<u64> {
+        if self.values.len() < 2 {
+            return None;
+        }
+        let min_err = self.value_counts.first_key_value().map(|(&k, _)| k)?;
+        let max_err = self.value_counts.last_key_value().map(|(&k, _)| k)?;
+        Some(max_err.saturating_sub(min_err))
+    }
+}
+
+/// Janela deslizante limitada (`O(1)` inserção, `O(W)` espaço, `O(W log W)` snapshot com `W <= 4096`)
+/// para amostras de latência de revogação em cascata Seam S7.
+#[derive(Debug, Clone)]
+struct BoundedCascadeLatencyWindow {
+    samples: VecDeque<u64>,
+    max_samples: usize,
+    total_recorded: u64,
+}
+
+impl BoundedCascadeLatencyWindow {
+    /// Cria uma janela limitada ao teto padrão [`MAX_CASCADE_LATENCY_SAMPLES`].
+    fn new() -> Self {
+        Self::with_max_samples(MAX_CASCADE_LATENCY_SAMPLES)
+    }
+
+    /// Cria uma janela com teto explícito (`>= 1`) de amostras retidas.
+    fn with_max_samples(max_samples: usize) -> Self {
+        let cap = max_samples.max(1);
+        Self {
+            samples: VecDeque::with_capacity(cap.min(MAX_CASCADE_LATENCY_SAMPLES)),
+            max_samples: cap,
+            total_recorded: 0,
+        }
+    }
+
+    /// Registra uma nova amostra em `O(1)`, descartando a mais antiga quando o teto é atingido.
+    fn record(&mut self, elapsed_ms: u64) {
+        while self.samples.len() >= self.max_samples {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(elapsed_ms);
+        self.total_recorded = self.total_recorded.saturating_add(1);
+    }
+
+    /// Copia e ordena as amostras atualmente retidas (no máximo `W <= 4096`).
+    fn sorted_samples(&self) -> Vec<u64> {
+        let mut sorted: Vec<u64> = self.samples.iter().copied().collect();
+        sorted.sort_unstable();
+        sorted
+    }
+
+    /// Retorna a quantidade de amostras atualmente retidas na janela.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Retorna o total acumulado de amostras registradas desde a criação da janela.
+    #[cfg(test)]
+    fn total_recorded(&self) -> u64 {
+        self.total_recorded
+    }
+}
+
 /// Estado unificado e indivisível da cadeia de auditoria correlacionada (`logical_clock` + `last_audit_hash`).
 #[derive(Debug, Clone, Copy, Default)]
 struct AuditChainState {
@@ -298,7 +440,7 @@ pub struct FederationCoordinator {
     audit_sink: Arc<dyn CorrelatedAuditSink>,
     emergent_aggregator: Arc<dyn EmergentEffectAggregator>,
     acal_monitor: Arc<dyn AcalMonitor>,
-    instance_calibration_errors_e6: Mutex<HashMap<String, u64>>,
+    instance_calibration_errors_e6: Mutex<BoundedCalibrationTracker>,
     max_acal_calibration_error_e6: u64,
     max_cross_instance_calibration_divergence_e6: u64,
     effect_profile: EffectProfile,
@@ -315,7 +457,7 @@ pub struct FederationCoordinator {
     seam_s7_envelope_config: SeamS7EnvelopeConfig,
     seam_s7_prereg_refutation_hash: [u8; 32],
     seam_s7_authority_store: Arc<dyn SeamS7AuthorityStore>,
-    cascade_revocation_latencies_ms: Mutex<Vec<u64>>,
+    cascade_revocation_latencies_ms: Mutex<BoundedCascadeLatencyWindow>,
     fleet_ood_reporter: Option<Arc<dyn FleetOodDemotionReporter>>,
     fleet_ood_policy_id: Option<[u8; 32]>,
     local_workload_identity: WorkloadIdentityBinding,
@@ -463,7 +605,7 @@ impl FederationCoordinator {
                 EmergentPolicyBudget::default(),
             )),
             acal_monitor: Arc::new(AcalMonitorService::new()),
-            instance_calibration_errors_e6: Mutex::new(HashMap::new()),
+            instance_calibration_errors_e6: Mutex::new(BoundedCalibrationTracker::new()),
             max_acal_calibration_error_e6: DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6,
             max_cross_instance_calibration_divergence_e6:
                 DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6,
@@ -481,7 +623,7 @@ impl FederationCoordinator {
             seam_s7_envelope_config: SeamS7EnvelopeConfig::default(),
             seam_s7_prereg_refutation_hash: [0u8; 32],
             seam_s7_authority_store,
-            cascade_revocation_latencies_ms: Mutex::new(Vec::new()),
+            cascade_revocation_latencies_ms: Mutex::new(BoundedCascadeLatencyWindow::new()),
             fleet_ood_reporter: None,
             fleet_ood_policy_id: None,
             local_workload_identity,
@@ -619,7 +761,7 @@ impl FederationCoordinator {
             .cascade_revocation_latencies_ms
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.push(elapsed_ms);
+        guard.record(elapsed_ms);
     }
 
     /// Retorna o snapshot estruturado de percentis (`p50`/`p95`/`p99` + contagem de amostras)
@@ -632,12 +774,11 @@ impl FederationCoordinator {
         } else {
             CASCADE_REVOCATION_SLA_PROFILE_FEDERATED
         };
-        let mut sorted_samples = self
+        let sorted_samples = self
             .cascade_revocation_latencies_ms
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        sorted_samples.sort_unstable();
+            .sorted_samples();
         let sample_count = u64::try_from(sorted_samples.len()).unwrap_or(u64::MAX);
         let p50_ms = compute_nearest_rank_percentile_ms(&sorted_samples, 50);
         let p95_ms = compute_nearest_rank_percentile_ms(&sorted_samples, 95);
@@ -3683,23 +3824,29 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                     self.coordinator.max_acal_calibration_error_e6
                 ));
             }
-            if let Ok(mut guard) = self.coordinator.instance_calibration_errors_e6.lock() {
-                guard.insert(report.instance_id.clone(), att.calibration_error_e6);
-                if guard.len() >= 2 {
-                    let min_err = guard.values().copied().min().unwrap_or(0);
-                    let max_err = guard.values().copied().max().unwrap_or(0);
-                    let spread = max_err.saturating_sub(min_err);
-                    if spread
-                        > self
-                            .coordinator
-                            .max_cross_instance_calibration_divergence_e6
-                    {
-                        quarantine_triggers.push(format!(
-                            "acal_cross_instance_calibration_divergence:spread={spread}>max={}",
-                            self.coordinator
+            match self.coordinator.instance_calibration_errors_e6.lock() {
+                Ok(mut guard) => {
+                    guard.record(report.instance_id.clone(), att.calibration_error_e6);
+                    if let Some(spread) = guard.spread() {
+                        if spread
+                            > self
+                                .coordinator
                                 .max_cross_instance_calibration_divergence_e6
-                        ));
+                        {
+                            quarantine_triggers.push(format!(
+                                "acal_cross_instance_calibration_divergence:spread={spread}>max={}",
+                                self.coordinator
+                                    .max_cross_instance_calibration_divergence_e6
+                            ));
+                        }
                     }
+                }
+                Err(_poisoned) => {
+                    // FAIL_CLOSED: lock envenenado nunca pode ignorar a checagem de divergência ACAL.
+                    quarantine_triggers.push(format!(
+                        "acal_calibration_lock_poisoned:instance={}",
+                        report.instance_id
+                    ));
                 }
             }
         }
@@ -4790,6 +4937,219 @@ mod tests {
             ),
             "esperado AuditSinkFailed com FAIL_CLOSED e ARKHE_DURABILITY_PROFILE, obtido: {err:?}"
         );
+    }
+
+    #[test]
+    fn bounded_calibration_tracker_evicts_fifo_and_maintains_exact_spread() {
+        let mut tracker = BoundedCalibrationTracker::with_max_instances(3);
+        assert_eq!(tracker.spread(), None);
+
+        tracker.record("inst-1".into(), 100);
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(tracker.spread(), None);
+
+        tracker.record("inst-2".into(), 500);
+        assert_eq!(tracker.len(), 2);
+        assert_eq!(tracker.spread(), Some(400));
+
+        // Atualizar instância existente não infla a fila FIFO nem o total rastreado.
+        tracker.record("inst-1".into(), 200);
+        assert_eq!(tracker.len(), 2);
+        assert_eq!(tracker.spread(), Some(300));
+
+        tracker.record("inst-3".into(), 200);
+        assert_eq!(tracker.len(), 3);
+        assert_eq!(tracker.spread(), Some(300));
+
+        // 4ª instância distinta deve evictar `inst-1` (mais antiga na ordem FIFO), mantendo `inst-2` (500) e `inst-3` (200).
+        tracker.record("inst-4".into(), 250);
+        assert_eq!(tracker.len(), 3);
+        assert_eq!(tracker.spread(), Some(300));
+
+        // 5ª instância distinta deve evictar `inst-2` (500), reduzindo o spread para `250 - 200 = 50`.
+        tracker.record("inst-5".into(), 220);
+        assert_eq!(tracker.len(), 3);
+        assert_eq!(tracker.spread(), Some(50));
+    }
+
+    #[test]
+    fn cascade_revocation_latency_window_stays_bounded_under_high_volume() {
+        let cfg = sample_durability_federation_config(None, Some(DurabilityProfile::SingleNodeDev));
+        let coord = FederationCoordinator::try_new(cfg).expect("coordenador válido");
+
+        let evicted_prefix = 500usize;
+        for _ in 0..evicted_prefix {
+            coord.record_cascade_revocation_latency(10_000);
+        }
+        for i in 1..=(MAX_CASCADE_LATENCY_SAMPLES as u64) {
+            coord.record_cascade_revocation_latency(i % 100 + 1);
+        }
+
+        let (retained_len, total_recorded) = {
+            let guard = coord
+                .cascade_revocation_latencies_ms
+                .lock()
+                .expect("lock de latência íntegro");
+            (guard.len(), guard.total_recorded())
+        };
+        assert_eq!(retained_len, MAX_CASCADE_LATENCY_SAMPLES);
+        assert_eq!(
+            total_recorded,
+            (MAX_CASCADE_LATENCY_SAMPLES + evicted_prefix) as u64
+        );
+
+        let snapshot = coord.cascade_revocation_latency_snapshot();
+        assert_eq!(snapshot.sample_count, MAX_CASCADE_LATENCY_SAMPLES as u64);
+        assert!(snapshot.p50_ms <= snapshot.p95_ms);
+        assert!(snapshot.p95_ms <= snapshot.p99_ms);
+        assert!(
+            snapshot.p99_ms <= 100,
+            "amostras antigas de 10_000ms devem ter sido evictadas da janela limitada; p99={}",
+            snapshot.p99_ms
+        );
+        assert!(snapshot.within_sla);
+    }
+
+    #[tokio::test]
+    async fn report_coherence_poisoned_calibration_lock_triggers_fail_closed_quarantine() {
+        use arkhe_federation_proto::sign_coherence_report;
+        use ed25519_dalek::SigningKey;
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+            SanType,
+        };
+        use tonic::transport::Endpoint;
+
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut ca_dn = DistinguishedName::new();
+        ca_dn.push(DnType::CommonName, "arkhe-poison-test-ca");
+        ca_params.distinguished_name = ca_dn;
+        let ca_key = KeyPair::generate().expect("ca key");
+        let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+        let ca_pem = ca_cert.pem().into_bytes();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let issue_mtls = |dns_name: &str| -> MtlsMaterials {
+            let mut params = CertificateParams::default();
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, dns_name);
+            params.distinguished_name = dn;
+            params.subject_alt_names = vec![
+                SanType::DnsName(dns_name.try_into().expect("dns name")),
+                SanType::DnsName("localhost".try_into().expect("localhost")),
+            ];
+            let key = KeyPair::generate().expect("leaf key");
+            let cert = params.signed_by(&key, &issuer).expect("signed leaf");
+            MtlsMaterials {
+                ca_cert_pem: ca_pem.clone(),
+                cert_pem: cert.pem().into_bytes(),
+                key_pem: key.serialize_pem().into_bytes(),
+            }
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-federation-poison-test-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("criar diretório temporário de auditoria");
+        let audit_path = tmp_dir.join("correlated_audit.ndjson");
+
+        let verifier_key = SigningKey::from_bytes(&[0x51; 32]);
+        let mut cfg = sample_durability_federation_config(
+            Some(audit_path),
+            Some(DurabilityProfile::SingleNodeDev),
+        );
+        cfg.mtls = issue_mtls("runtime.arkhe.local");
+        cfg.quarantine_listen_addr = Some("127.0.0.1:0".parse().expect("loopback addr"));
+        cfg.quarantine_allowed_peers = vec!["runtime.arkhe.local".into()];
+
+        let coord = Arc::new(FederationCoordinator::try_new(cfg.clone()).expect("coordenador"));
+
+        // Envenena deliberadamente o mutex `instance_calibration_errors_e6` via panic em outra thread.
+        let coord_for_panic = Arc::clone(&coord);
+        let panic_res = std::thread::spawn(move || {
+            let _guard = coord_for_panic
+                .instance_calibration_errors_e6
+                .lock()
+                .expect("aquisição inicial do lock");
+            panic!("envenenamento intencional de instance_calibration_errors_e6");
+        })
+        .join();
+        assert!(panic_res.is_err(), "thread de teste deve encerrar em panic");
+        assert!(
+            coord.instance_calibration_errors_e6.is_poisoned(),
+            "mutex de calibração deve estar envenenado"
+        );
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (addr, server_handle) = coord
+            .spawn_quarantine_grpc_server(shutdown_rx)
+            .await
+            .expect("spawn servidor de quarentena")
+            .expect("endereço de quarentena configurado");
+
+        let channel = Endpoint::from_shared(format!("https://{addr}"))
+            .expect("endpoint válido")
+            .tls_config(cfg.mtls.client_tls_config("runtime.arkhe.local"))
+            .expect("tls config")
+            .connect()
+            .await
+            .expect("conexão mTLS com CoordinatorQuarantineService");
+        let mut client = FederationQuarantineServiceClient::new(channel);
+
+        let now = current_unix_secs();
+        let mut report = CoherenceReport {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: "hub-durability-0".into(),
+            region_id: "sa-east-1".into(),
+            instance_id: "inst-poisoned".into(),
+            coherence_score_e6: 950_000,
+            threshold_e6: 750_000,
+            circuit_breaker_tripped: false,
+            reported_at_unix: now,
+            reason: "nominal coherence report under poisoned calibration mutex".into(),
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+            acal_attestation: Some(AcalEpistemicAttestation {
+                tau_label: "DERIVADO".into(),
+                provenance: "in_memory_simulation".into(),
+                ablation_integrity_ok: true,
+                calibration_error_e6: 10_000,
+                attestation_digest: Vec::new(),
+            }),
+            ood_hold_state: OodHoldState::Nominal as i32,
+        };
+        sign_coherence_report(&mut report, &verifier_key);
+
+        let ack = client
+            .report_coherence(report)
+            .await
+            .expect("RPC report_coherence deve retornar QuarantineAck fail-closed")
+            .into_inner();
+        assert!(
+            ack.quarantine_active,
+            "PoisonError em instance_calibration_errors_e6 deve acionar quarentena fail-closed"
+        );
+        assert!(!ack.order_id.is_empty());
+        assert_eq!(ack.ood_hold_state, OodHoldState::Quarantined as i32);
+
+        let order = coord
+            .active_quarantine(now)
+            .expect("NetworkQuarantineOrder ativa deve existir após PoisonError");
+        assert!(
+            order
+                .reason
+                .contains("acal_calibration_lock_poisoned:instance=inst-poisoned"),
+            "motivo da quarentena deve citar acal_calibration_lock_poisoned, obtido: {}",
+            order.reason
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_handle.await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test]

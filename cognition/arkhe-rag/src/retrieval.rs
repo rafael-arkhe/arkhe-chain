@@ -5,7 +5,7 @@ use crate::lgpd_retention::{
 };
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
-use std::collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -881,55 +881,60 @@ pub fn reciprocal_rank_fusion(
         return Ok(Vec::new());
     }
     let rankings = [lexical, dense];
-    let capacity: usize = rankings.iter().flatten().map(Vec::len).sum();
-    // Tupla `(score, min_first_rank, last_ranking_epoch)` deduplica hits repetidos no mesmo
-    // ranking em O(1) sem alocar `seen` nem clonar `String` durante a fusão.
-    let mut stats: HashMap<&str, (f64, usize, usize)> = HashMap::with_capacity(capacity);
-    let rank_constant_f = f64::from(rank_constant);
-    for (epoch_idx, ranking) in rankings.iter().flatten().enumerate() {
-        let epoch = epoch_idx + 1;
-        let mut rank = 0usize;
+    // Unifica score acumulado, menor rank 1-based e tag do último ranker visto por ID sem clonar Strings.
+    let mut stats: BTreeMap<&str, (f64, usize, usize)> = BTreeMap::new();
+    let rank_const_f64 = f64::from(rank_constant);
+
+    for (ranker_idx, ranking) in rankings.iter().enumerate() {
+        let Ok(ranking) = ranking else {
+            continue;
+        };
+        let ranker_tag = ranker_idx + 1;
+        let mut rank: usize = 0;
         for id in ranking {
             match stats.entry(id.as_str()) {
-                Entry::Vacant(slot) => {
+                std::collections::btree_map::Entry::Vacant(slot) => {
                     rank += 1;
-                    slot.insert((1.0 / (rank_constant_f + rank as f64), rank, epoch));
+                    let contrib = 1.0 / (rank_const_f64 + rank as f64);
+                    slot.insert((contrib, rank, ranker_tag));
                 }
-                Entry::Occupied(mut slot) => {
-                    let (score, min_first_rank, last_epoch) = slot.get_mut();
-                    if *last_epoch != epoch {
-                        *last_epoch = epoch;
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let entry = slot.get_mut();
+                    if entry.2 != ranker_tag {
                         rank += 1;
-                        *score += 1.0 / (rank_constant_f + rank as f64);
-                        if rank < *min_first_rank {
-                            *min_first_rank = rank;
-                        }
+                        entry.0 += 1.0 / (rank_const_f64 + rank as f64);
+                        entry.1 = entry.1.min(rank);
+                        entry.2 = ranker_tag;
                     }
                 }
             }
         }
     }
-    let mut entries: Vec<(&str, f64, usize)> = stats
+
+    let mut ranked: Vec<(&str, f64, usize)> = stats
         .into_iter()
-        .map(|(id, (score, first_rank, _))| (id, score, first_rank))
+        .map(|(id, (score, min_rank, _))| (id, score, min_rank))
         .collect();
     let cmp = |a: &(&str, f64, usize), b: &(&str, f64, usize)| {
         b.1.total_cmp(&a.1)
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.0.cmp(b.0))
     };
-    if entries.len() > k {
-        entries.select_nth_unstable_by(k, cmp);
-        entries.truncate(k);
+
+    if k < ranked.len() {
+        ranked.select_nth_unstable_by(k, cmp);
+        ranked.truncate(k);
     }
-    entries.sort_unstable_by(cmp);
-    Ok(entries
+    ranked.sort_unstable_by(cmp);
+
+    let hits = ranked
         .into_iter()
         .map(|(id, score, _)| Hit {
             id: id.to_owned(),
             score,
         })
-        .collect())
+        .collect();
+    Ok(hits)
 }
 
 pub struct HybridRetriever {
@@ -965,16 +970,16 @@ pub struct OverlapReranker;
 impl Reranker for OverlapReranker {
     fn rerank(&self, query: &str, hits: Vec<Hit>, index: &Bm25Index) -> Result<Vec<Hit>, String> {
         let query_tokens = tokenize(query);
-        let terms: HashSet<&str> = query_tokens.iter().map(String::as_str).collect();
-        let target_overlap = terms.len();
-        let mut matched: HashSet<&str> = HashSet::with_capacity(target_overlap);
-        let mut token_buf = String::with_capacity(64);
+        let terms: BTreeSet<&str> = query_tokens.iter().map(String::as_str).collect();
         let mut scored = Vec::with_capacity(hits.len());
+        let mut token_buf = String::with_capacity(64);
+        let mut matched: BTreeSet<&str> = BTreeSet::new();
+
         for hit in hits {
             let document = index
                 .document(&hit.id)
                 .ok_or("reranker received unknown document")?;
-            let overlap = if target_overlap == 0 {
+            let overlap = if terms.is_empty() {
                 0
             } else {
                 matched.clear();
@@ -983,28 +988,30 @@ impl Reranker for OverlapReranker {
                     .split(|c: char| !c.is_alphanumeric())
                     .filter(|s| !s.is_empty())
                 {
-                    let token: &str = if raw.is_ascii() {
-                        if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+                    let token: &str =
+                        if raw.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
                             raw
-                        } else {
+                        } else if raw.is_ascii() {
                             token_buf.clear();
                             token_buf.push_str(raw);
                             token_buf.make_ascii_lowercase();
                             token_buf.as_str()
-                        }
-                    } else if raw.chars().all(|c| c.is_lowercase() || !c.is_alphabetic()) {
-                        raw
-                    } else {
-                        token_buf.clear();
-                        for ch in raw.chars() {
-                            for lc in ch.to_lowercase() {
-                                token_buf.push(lc);
+                        } else if !raw.contains('Σ') {
+                            token_buf.clear();
+                            for ch in raw.chars() {
+                                for lc in ch.to_lowercase() {
+                                    token_buf.push(lc);
+                                }
                             }
-                        }
-                        token_buf.as_str()
-                    };
+                            token_buf.as_str()
+                        } else {
+                            token_buf.clear();
+                            token_buf.push_str(&raw.to_lowercase());
+                            token_buf.as_str()
+                        };
                     if let Some(&term) = terms.get(token) {
-                        if matched.insert(term) && matched.len() == target_overlap {
+                        matched.insert(term);
+                        if matched.len() == terms.len() {
                             break;
                         }
                     }

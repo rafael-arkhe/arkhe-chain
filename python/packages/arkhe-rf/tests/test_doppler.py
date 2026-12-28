@@ -13,15 +13,24 @@ from arkhe_rf.doppler import (
 from arkhe_rf.features import compute_spectrum, extract_features
 
 
+def _spherical_slant_range(t: np.ndarray | float, altitude_km: float) -> np.ndarray | float:
+    """Distância inclinada s(t) de um satélite circular em passagem zenital sobre a Terra esférica."""
+    r_earth = rf_config.EARTH_RADIUS_M
+    r_orbit = r_earth + altitude_km * 1e3
+    v_orbital = np.sqrt(rf_config.GRAVITATIONAL_CONSTANT * rf_config.EARTH_MASS_KG / r_orbit)
+    omega = v_orbital / r_orbit
+    return np.sqrt(r_earth**2 + r_orbit**2 - 2.0 * r_earth * r_orbit * np.cos(omega * t))
+
+
 def test_leo_orbital_physics():
     est = estimate_leo_doppler_max(1992.5e6)
     # v_orbital a 550 km ≈ 7589 m/s
     assert 7400 < est["v_orbital_m_s"] < 7800
-    # Δf_max a ~1,99 GHz ≈ ±50,5 kHz (não 254 kHz!)
-    assert 45e3 < est["delta_f_max_hz"] < 56e3
-    assert est["delta_f_max_khz"] == pytest.approx(50.5, rel=0.15)
-    # Taxa Doppler máxima no zênite em 1992,5 MHz / 550 km ≈ 0,641 kHz/s (640,6 Hz/s)
-    assert est["doppler_rate_khz_per_s"] == pytest.approx(0.641, rel=0.02)
+    # Geometria esférica a ~1,9925 GHz / 550 km: Δf_max ≈ ±46,43 kHz (não 254 kHz!)
+    assert 45e3 < est["delta_f_max_hz"] < 48e3
+    assert est["delta_f_max_khz"] == pytest.approx(46.43, abs=0.05)
+    # Taxa máxima no zênite ≈ 0,641 kHz/s (640,6 Hz/s)
+    assert est["doppler_rate_khz_per_s"] == pytest.approx(0.641, abs=0.005)
     # Coerência direta com a janela padrão de classificação do DopplerTracker
     tracker = DopplerTracker()
     assert tracker.slope_min <= est["doppler_rate_hz_per_s"] <= tracker.slope_max
@@ -33,32 +42,67 @@ def test_leo_orbital_physics():
         (1.9e9, 550.0),
         (1992.5e6, 550.0),
         (10.0e9, 340.0),
+        (10.0e9, 1200.0),
     ],
 )
-def test_leo_doppler_rate_matches_numerical_zenith_derivative(freq_hz: float, altitude_km: float):
-    """Confirma que estimate_leo_doppler_max concorda com d²s/dt² numérica de s(t) no zênite."""
-    R_earth = rf_config.EARTH_RADIUS_M
-    h = altitude_km * 1e3
-    r = R_earth + h
-    v_orbital = np.sqrt(rf_config.GRAVITATIONAL_CONSTANT * rf_config.EARTH_MASS_KG / r)
-    omega = v_orbital / r
+def test_estimate_leo_doppler_max_matches_spherical_slant_range_derivatives(
+    freq_hz: float,
+    altitude_km: float,
+):
+    """Teste consumidor (Guardrail #1): valida horizonte e zênite contra derivadas numéricas de s(t)."""
+    r_earth = rf_config.EARTH_RADIUS_M
+    r_orbit = r_earth + altitude_km * 1e3
+    v_orbital = float(np.sqrt(rf_config.GRAVITATIONAL_CONSTANT * rf_config.EARTH_MASS_KG / r_orbit))
+    omega = v_orbital / r_orbit
     c = rf_config.SPEED_OF_LIGHT_MS
 
-    def slant_range(t: float) -> float:
-        return float(np.sqrt(R_earth**2 + r**2 - 2.0 * R_earth * r * np.cos(omega * t)))
+    # Horizonte geométrico: cos(theta_horiz) = R_earth / r_orbit
+    t_horiz = float(np.arccos(r_earth / r_orbit) / omega)
+    dt = 1e-2
 
-    dt = 0.1  # s — passo equilibrado entre erro de truncamento e cancelamento float64
-    s_ddot_zenith = (slant_range(dt) - 2.0 * slant_range(0.0) + slant_range(-dt)) / (dt**2)
-    expected_rate_hz_per_s = (s_ddot_zenith / c) * freq_hz
+    # 1ª derivada numérica central de s(t) no horizonte -> desvio Doppler máximo
+    s_dot_horiz = float(
+        (
+            _spherical_slant_range(t_horiz + dt, altitude_km)
+            - _spherical_slant_range(t_horiz - dt, altitude_km)
+        )
+        / (2.0 * dt)
+    )
+    expected_delta_f_max_hz = abs(s_dot_horiz) / c * freq_hz
 
-    est = estimate_leo_doppler_max(freq_hz, altitude_km=altitude_km)
-    assert est["doppler_rate_hz_per_s"] == pytest.approx(expected_rate_hz_per_s, rel=1e-3)
+    # Confirmar por varredura que o máximo de |ṡ(t)| ocorre no horizonte
+    t_grid = np.linspace(0.0, t_horiz, 2001)
+    s_grid = _spherical_slant_range(t_grid, altitude_km)
+    max_radial_speed = float(np.max(np.abs(np.gradient(s_grid, t_grid))))
+    assert max_radial_speed == pytest.approx(abs(s_dot_horiz), rel=1e-4)
+
+    # 2ª derivada numérica central de s(t) no zênite (t = 0) -> taxa Doppler máxima
+    s_ddot_zenith = float(
+        (
+            _spherical_slant_range(dt, altitude_km)
+            - 2.0 * _spherical_slant_range(0.0, altitude_km)
+            + _spherical_slant_range(-dt, altitude_km)
+        )
+        / (dt**2)
+    )
+    expected_doppler_rate_hz_per_s = abs(s_ddot_zenith) / c * freq_hz
+
+    est = estimate_leo_doppler_max(freq_hz, altitude_km)
+
+    assert est["delta_f_max_hz"] == pytest.approx(expected_delta_f_max_hz, abs=0.15)
+    assert est["delta_f_max_khz"] == pytest.approx(expected_delta_f_max_hz / 1e3, abs=0.015)
+    assert est["doppler_rate_hz_per_s"] == pytest.approx(expected_doppler_rate_hz_per_s, abs=0.15)
+    assert est["doppler_rate_khz_per_s"] == pytest.approx(expected_doppler_rate_hz_per_s / 1e3, abs=0.0015)
+
+    if freq_hz == 1.9e9 and altitude_km == 550.0:
+        assert est["doppler_rate_hz_per_s"] == pytest.approx(610.9, abs=0.2)
+        assert est["doppler_rate_hz_per_s"] >= DopplerTracker().slope_min
 
 
-@pytest.mark.parametrize("bad_altitude_km", [0.0, -1.0, -550.0])
+@pytest.mark.parametrize("bad_altitude_km", [0.0, -1.0, -10.0, -550.0])
 def test_estimate_leo_doppler_max_rejects_non_positive_altitude(bad_altitude_km: float):
     with pytest.raises(ValueError, match="altitude_km deve ser positivo"):
-        estimate_leo_doppler_max(1992.5e6, altitude_km=bad_altitude_km)
+        estimate_leo_doppler_max(1.9e9, bad_altitude_km)
 
 
 def test_validate_claim_pcs_is_discrepant():
