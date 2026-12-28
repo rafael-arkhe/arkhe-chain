@@ -828,7 +828,7 @@
 .comparator-digest-copy {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-height: 28px;
   min-width: 28px;
   padding: 4px 8px;

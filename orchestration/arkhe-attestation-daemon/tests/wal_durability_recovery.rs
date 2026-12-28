@@ -905,3 +905,42 @@ async fn evidential_service_open_rejects_tampered_mmr_root_leaf_index_or_pending
     assert_eq!(retry_ok.leaf_index, 1);
     assert_eq!(retry_ok.mmr_root, receipt_1.mmr_root);
 }
+
+#[test]
+fn file_anchor_store_reconcile_rejects_unknown_json_fields_fail_closed() {
+    use arkhe_attestation_daemon::{AnchorPersistence, FileAnchorStore};
+
+    let tmp = tempfile::tempdir().expect("criar diretório temporário de âncoras");
+    let anchor_path = tmp.path().join("f01_strict.anchor.jsonl");
+    let store = FileAnchorStore::new(anchor_path.clone());
+
+    for leaf_idx in 0..3usize {
+        let rec = make_digest(b"F01:REC", format!("leaf-{leaf_idx}").as_bytes());
+        let root = make_digest(b"F01:ROOT", format!("root-{leaf_idx}").as_bytes());
+        store
+            .persist_anchor(rec, root, leaf_idx)
+            .expect("persistir linha válida de âncora");
+    }
+
+    // Injeta campo extra F0.1 em linha intermediária do arquivo .anchor.
+    let original = fs::read_to_string(&anchor_path).expect("ler arquivo de âncora");
+    let mut lines: Vec<String> = original.lines().map(String::from).collect();
+    assert_eq!(lines.len(), 3);
+    let mut middle: serde_json::Value =
+        serde_json::from_str(&lines[1]).expect("parse da linha intermediária");
+    middle
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("unexpected_f01_field".to_string(), serde_json::json!(true));
+    lines[1] = serde_json::to_string(&middle).expect("serializar linha adulterada");
+    fs::write(&anchor_path, format!("{}\n", lines.join("\n")))
+        .expect("gravar arquivo de âncora com campo desconhecido");
+
+    let err = store
+        .reconcile_with_wal_tip(2)
+        .expect_err("campo extra F0.1 em linha intermediária deve ser rejeitado fail-closed");
+    assert!(
+        err.contains("fail-closed") && err.contains("unexpected_f01_field"),
+        "esperado erro fail-closed mencionando campo desconhecido F0.1, obtido: {err}"
+    );
+}
