@@ -817,11 +817,11 @@ fn char_trigram_jaccard_prepared(
     inter as f32 / union as f32
 }
 
-struct EncodedTokenBatch {
-    seq_len: usize,
-    input_ids: Vec<i64>,
-    attention_mask: Vec<i64>,
-    token_type_ids: Vec<i64>,
+pub(crate) struct EncodedTokenBatch {
+    pub(crate) seq_len: usize,
+    pub(crate) input_ids: Vec<i64>,
+    pub(crate) attention_mask: Vec<i64>,
+    pub(crate) token_type_ids: Vec<i64>,
 }
 
 fn hash_token_id(token: &str) -> i64 {
@@ -834,7 +834,11 @@ fn hash_token_id(token: &str) -> i64 {
     1000 + (hash % 29_000) as i64
 }
 
-fn encode_token_pairs(query: &str, documents: &[&str], max_seq_len: usize) -> EncodedTokenBatch {
+pub(crate) fn encode_token_pairs(
+    query: &str,
+    documents: &[&str],
+    max_seq_len: usize,
+) -> EncodedTokenBatch {
     let cap = max_seq_len.max(4);
     let q_ids: Vec<i64> = tokenize(query)
         .into_iter()
