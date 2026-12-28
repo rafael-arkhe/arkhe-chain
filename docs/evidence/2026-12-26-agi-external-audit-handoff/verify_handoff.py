@@ -13,6 +13,22 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 
 SPEC_REL = "docs/specs/AACA-EST-001-CANONICAL.md"
+SHA256_HEX_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}$")
+REQUIRED_MANIFEST_PATHS: frozenset[str] = frozenset(
+    {
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/README.md",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/B0-DOSSIER.md",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/THRESHOLD-RESOLUTION-MATRIX.md",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/threshold-matrix.json",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/AUDITOR-REPORT-TEMPLATE.md",
+        "docs/evidence/2026-12-26-agi-external-audit-handoff/verify_handoff.py",
+        "docs/specs/AACA-EST-001-CANONICAL.md",
+        "config/release-gates.json",
+        "config/capability-status.json",
+        "formal/constitutional_invariants.json",
+    }
+)
+VALID_HUMAN_APPROVAL_STATES: frozenset[str] = frozenset({"PENDING", "APPROVED", "REJECTED"})
 FORBIDDEN_PATTERNS = (
     ("forbidden_marker", re.compile(r"\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b")),
     ("null_sha256", re.compile(r"\b0{64}\b")),
@@ -80,6 +96,134 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def validate_manifest_entries(manifest_text: str, repo_root: Path) -> int:
+    """Valida integridade fechada do MANIFEST.sha256 em passagem única O(k).
+
+    Contrato:
+    - Rejeita formato inválido, digest fora de `SHA256_HEX_RE` ou digest nulo (`0*64`).
+    - Rejeita caminhos absolutos, segmentos `..`, symlinks/resoluções fora de `repo_root`
+      e entradas duplicadas.
+    - Exige `checked > 0` e cobertura integral de `REQUIRED_MANIFEST_PATHS`.
+    - Lança `ValueError` em qualquer violação; retorna a contagem de arquivos verificados.
+    """
+    repo_root_resolved = repo_root.resolve()
+    seen_paths: set[str] = set()
+    checked = 0
+
+    for raw in manifest_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("  ", 1)
+        if len(parts) != 2:
+            raise ValueError(f"linha invalida em MANIFEST.sha256: {line}")
+        expected_hash, rel_path = parts
+        if not SHA256_HEX_RE.fullmatch(expected_hash) or expected_hash == "0" * 64:
+            raise ValueError(f"hash invalido em MANIFEST.sha256: {rel_path}")
+        if not rel_path or rel_path.startswith(("/", "\\")):
+            raise ValueError(f"caminho absoluto ou vazio proibido em MANIFEST.sha256: {rel_path!r}")
+        rel = Path(rel_path)
+        if rel.is_absolute() or ".." in rel.parts:
+            raise ValueError(f"path traversal proibido em MANIFEST.sha256: {rel_path!r}")
+        normalized_rel = rel.as_posix()
+        if rel_path in seen_paths or normalized_rel in seen_paths:
+            raise ValueError(f"entrada duplicada em MANIFEST.sha256: {rel_path}")
+        seen_paths.add(normalized_rel)
+
+        target = repo_root / rel
+        target_resolved = target.resolve()
+        if not target_resolved.is_relative_to(repo_root_resolved):
+            raise ValueError(f"symlink ou caminho fora de REPO_ROOT em MANIFEST.sha256: {rel_path}")
+        if not target.is_file():
+            raise ValueError(f"arquivo listado no manifesto nao encontrado: {rel_path}")
+        actual = sha256_file(target_resolved)
+        if actual != expected_hash:
+            raise ValueError(
+                f"divergencia SHA-256 em {rel_path}: esperado {expected_hash}, obtido {actual}"
+            )
+        checked += 1
+
+    if checked == 0:
+        raise ValueError("MANIFEST.sha256 vazio: nenhuma entrada verificada")
+
+    missing = sorted(REQUIRED_MANIFEST_PATHS - seen_paths)
+    if missing:
+        raise ValueError(
+            f"artefatos obrigatorios ausentes em MANIFEST.sha256: {', '.join(missing)}"
+        )
+
+    return checked
+
+
+def validate_threshold_matrix_est_i12(
+    matrix: dict[str, Any],
+    expected_entries_count: int,
+) -> tuple[int, int]:
+    """Recomputa EST-I12 em passagem única O(m) sobre `matrix["entries"]`.
+
+    Contrato:
+    - Valida que `entries` é lista com tamanho `expected_entries_count` e que cada item é `dict`.
+    - Exige `human_approval` em `VALID_HUMAN_APPROVAL_STATES`, `approved_value is None`
+      para `PENDING`/`REJECTED` e `approved_value is not None` para `APPROVED`.
+    - Recomputa `(computed_pending, computed_approved)` e rejeita divergência contra
+      `pending_count`/`approved_count` ou `computed_pending > 0` sem
+      `est_i12_blocks_promotion is True`.
+    - Lança `ValueError` em qualquer violação; retorna `(computed_pending, computed_approved)`.
+    """
+    entries = matrix.get("entries")
+    if not isinstance(entries, list) or len(entries) != expected_entries_count:
+        raise ValueError(
+            "numero de entradas em threshold-matrix.json divergente de total_marker_occurrences"
+        )
+
+    computed_pending = 0
+    computed_approved = 0
+    for idx, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            raise ValueError(f"entrada #{idx} em threshold-matrix.json deve ser objeto JSON")
+        human_approval = entry.get("human_approval")
+        if not isinstance(human_approval, str) or human_approval not in VALID_HUMAN_APPROVAL_STATES:
+            raise ValueError(
+                f"human_approval invalido em threshold-matrix.json item #{entry.get('index', idx)}: "
+                f"{human_approval!r}"
+            )
+        approved_value = entry.get("approved_value")
+        if human_approval in ("PENDING", "REJECTED"):
+            if approved_value is not None:
+                raise ValueError(
+                    f"valor fabricado detectado para item {human_approval} #{entry.get('index', idx)}"
+                )
+            if human_approval == "PENDING":
+                computed_pending += 1
+        else:  # human_approval == "APPROVED"
+            if approved_value is None:
+                raise ValueError(
+                    f"item APPROVED sem approved_value em threshold-matrix.json #{entry.get('index', idx)}"
+                )
+            computed_approved += 1
+
+    declared_pending = matrix.get("pending_count")
+    if type(declared_pending) is not int or declared_pending != computed_pending:
+        raise ValueError(
+            f"pending_count divergente em threshold-matrix.json: "
+            f"declarado={declared_pending!r}, recomputado={computed_pending}"
+        )
+
+    declared_approved = matrix.get("approved_count")
+    if type(declared_approved) is not int or declared_approved != computed_approved:
+        raise ValueError(
+            f"approved_count divergente em threshold-matrix.json: "
+            f"declarado={declared_approved!r}, recomputado={computed_approved}"
+        )
+
+    if computed_pending > 0 and matrix.get("est_i12_blocks_promotion") is not True:
+        raise ValueError(
+            "EST-I12 violado: entradas PENDING recomputadas > 0 exigem est_i12_blocks_promotion=true"
+        )
+
+    return computed_pending, computed_approved
+
+
 def fail(msg: str) -> None:
     print(f"FAIL: {msg}", file=sys.stderr)
     sys.exit(1)
@@ -90,24 +234,10 @@ def main() -> int:
     if not manifest_path.exists():
         fail("MANIFEST.sha256 ausente")
 
-    checked = 0
-    for raw in manifest_path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split("  ", 1)
-        if len(parts) != 2:
-            fail(f"linha invalida em MANIFEST.sha256: {line}")
-        expected_hash, rel_path = parts
-        if len(expected_hash) != 64 or expected_hash == "0" * 64:
-            fail(f"hash invalido em MANIFEST.sha256: {rel_path}")
-        target = REPO_ROOT / rel_path
-        if not target.exists():
-            fail(f"arquivo listado no manifesto nao encontrado: {rel_path}")
-        actual = sha256_file(target)
-        if actual != expected_hash:
-            fail(f"divergencia SHA-256 em {rel_path}: esperado {expected_hash}, obtido {actual}")
-        checked += 1
+    try:
+        checked = validate_manifest_entries(manifest_path.read_text(encoding="utf-8"), REPO_ROOT)
+    except ValueError as exc:
+        fail(str(exc))
 
     # Verify threshold matrix matches canonical spec exactly
     spec_path = REPO_ROOT / SPEC_REL
@@ -133,13 +263,10 @@ def main() -> int:
         fail(
             f"total_marker_occurrences divergente: matriz={matrix.get('total_marker_occurrences')} spec={spec_occ_count}"
         )
-    if len(matrix.get("entries", [])) != spec_occ_count:
-        fail("numero de entradas em threshold-matrix.json divergente de total_marker_occurrences")
-    if matrix.get("pending_count", 0) > 0 and matrix.get("est_i12_blocks_promotion") is not True:
-        fail("EST-I12 violado: pending_count > 0 exige est_i12_blocks_promotion=true")
-    for entry in matrix["entries"]:
-        if entry.get("human_approval") == "PENDING" and entry.get("approved_value") is not None:
-            fail(f"valor fabricado detectado para item pendente #{entry.get('index')}")
+    try:
+        validate_threshold_matrix_est_i12(matrix, spec_occ_count)
+    except ValueError as exc:
+        fail(str(exc))
 
     # Cross-check narrative counts in README.md, B0-DOSSIER.md, and THRESHOLD-RESOLUTION-MATRIX.md
     doc_texts_cache: dict[str, str] = {}
