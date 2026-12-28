@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
+use tracing::Instrument;
 
 /// Configuração de quórum de endpoints RPC independentes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,16 +66,21 @@ impl RpcQuorumConfig {
             let client = client.clone();
             let endpoint = endpoint.clone();
             let trace_headers = trace_headers.clone();
-            set.spawn(async move {
-                let mut req = client.head(&endpoint);
-                for (name, value) in &trace_headers {
-                    req = req.header(*name, value);
+            set.spawn(
+                async move {
+                    let mut req = client.head(&endpoint);
+                    for (name, value) in &trace_headers {
+                        req = req.header(*name, value);
+                    }
+                    match req.send().await {
+                        Ok(resp) => {
+                            !resp.status().is_server_error() && !resp.status().is_redirection()
+                        }
+                        Err(_) => false,
+                    }
                 }
-                match req.send().await {
-                    Ok(resp) => !resp.status().is_server_error() && !resp.status().is_redirection(),
-                    Err(_) => false,
-                }
-            });
+                .in_current_span(),
+            );
         }
         let mut healthy = 0usize;
         while let Some(res) = set.join_next().await {
@@ -103,17 +109,20 @@ impl RpcQuorumConfig {
             let endpoint = endpoint.clone();
             let method = method.to_string();
             let trace_headers = trace_headers.clone();
-            set.spawn(async move {
-                json_rpc_call_with_trace_headers(
-                    &client,
-                    &endpoint,
-                    &method,
-                    json!([]),
-                    &trace_headers,
-                )
-                .await
-                .is_ok()
-            });
+            set.spawn(
+                async move {
+                    json_rpc_call_with_trace_headers(
+                        &client,
+                        &endpoint,
+                        &method,
+                        json!([]),
+                        &trace_headers,
+                    )
+                    .await
+                    .is_ok()
+                }
+                .in_current_span(),
+            );
         }
         let mut healthy = 0usize;
         while let Some(res) = set.join_next().await {

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::Instrument;
 
 /// Requisição enviada a cada testemunha independente para coassinatura.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,7 +323,10 @@ impl WitnessQuorumCollector {
         for signer in &self.signers {
             let signer = Arc::clone(signer);
             let trace_headers = trace_headers.clone();
-            set.spawn(async move { signer.health_check_with_trace_headers(&trace_headers).await });
+            set.spawn(
+                async move { signer.health_check_with_trace_headers(&trace_headers).await }
+                    .in_current_span(),
+            );
         }
         let mut healthy = 0usize;
         while let Some(res) = set.join_next().await {

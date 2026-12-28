@@ -313,6 +313,19 @@ def _clean_ngrams(lex, kind, limit=18):
     return out
 
 
+def _fmt_pct(
+    value: float | None,
+    *,
+    scale: float = 1.0,
+    decimals: int = 0,
+    fallback: str = "indefinido (sem ocorrências)",
+) -> str:
+    """Formata percentual fail-safe, preservando None como indefinido (regra #24)."""
+    if value is None:
+        return fallback
+    return f"{value * scale:.{decimals}f}%"
+
+
 def _write_mirror(pdir, core, lex, prof, exemplars):
     v = core["voz"]
     red = v["reducoes"]
@@ -343,8 +356,8 @@ def _write_mirror(pdir, core, lex, prof, exemplars):
     L.append(
         f"3. **Mantenha os acentos.** Isto e o contrario do que se espera "
         f"de quem abrevia tudo: ele preserva acento em "
-        f"**{v['acentuacao']['nao']['mantem_acento_pct']}%** dos `nao` e "
-        f"**{v['acentuacao']['e_verbo']['mantem_acento_pct']}%** dos `é`. "
+        f"**{_fmt_pct(v['acentuacao']['nao']['mantem_acento_pct'], decimals=1)}** dos `nao` e "
+        f"**{_fmt_pct(v['acentuacao']['e_verbo']['mantem_acento_pct'], decimals=1)}** dos `é`. "
         f"Escrever `nao`, `eh`, `ja`, `so` sem acento soa como outra "
         f"pessoa."
     )
@@ -404,14 +417,26 @@ def _write_mirror(pdir, core, lex, prof, exemplars):
     for k, d in list(red.items())[:12]:
         curta = SHORT_FORM.get(k, "?")
         base = d["reduzido"] + d["padrao"]
-        L.append(f"| `{curta}` | {k} | {d['preferencia_reduzido_pct']}% | {base} |")
+        L.append(
+            f"| `{curta}` | {k} | {_fmt_pct(d['preferencia_reduzido_pct'], decimals=1)} | {base} |"
+        )
     neg = v["negacao"]
-    tot_neg = neg.get("num", 0) + neg.get("nao_com_til", 0)
+    neg_num = neg.get("num", 0)
+    neg_nao_com_til = neg.get("nao_com_til", 0)
+    neg_nao_sem_til = neg.get("nao_sem_til", 0)
+    tot_neg = neg_num + neg_nao_com_til + neg_nao_sem_til
+    neg_nao_total = neg_nao_com_til + neg_nao_sem_til
+    neg_pct = _fmt_pct(
+        neg_num / tot_neg if tot_neg > 0 else None,
+        scale=100.0,
+        decimals=0,
+        fallback="indefinido (0 ocorrências)",
+    )
     L.append("")
     L.append(
         f"**Negacao:** ele escreve `num` no lugar de `nao` em "
-        f"**{100 * neg.get('num', 0) / max(tot_neg, 1):.0f}%** das negacoes "
-        f"({neg.get('num', 0)} contra {neg.get('nao_com_til', 0)}). "
+        f"**{neg_pct}** das negacoes "
+        f"({neg_num} contra {neg_nao_total}). "
         f'"num sei", "num curto", "num vai dar".'
     )
     L.append("")
@@ -464,10 +489,10 @@ def _write_mirror(pdir, core, lex, prof, exemplars):
     cal = prof["calibracao"]
     L.append(
         f"Marcador explicito de raciocinio aparece em "
-        f"**{100 * cal['cobertura_de_movimento']:.1f}%** das linhas — a maioria "
+        f"**{_fmt_pct(cal['cobertura_de_movimento'], scale=100.0, decimals=1)}** das linhas — a maioria "
         f"da conversa e casual. Mas quando o assunto exige argumento, o "
         f"movimento dominante e **modalidade**: "
-        f"**{100 * cal['hedge_entre_linhas_que_raciocinam']:.0f}%** das linhas "
+        f"**{_fmt_pct(cal['hedge_entre_linhas_que_raciocinam'], scale=100.0, decimals=0)}** das linhas "
         f"que raciocinam carregam `acho que`, `parece`, `deve ser`, "
         f"`capaz que`, `talvez`, `será que`."
     )
@@ -582,7 +607,7 @@ def _write_advisor(pdir, core, lex, prof, allow, by_kind):
     cal = prof["calibracao"]
     L.append(
         f"O movimento dominante dele e modalidade explicita: "
-        f"**{100 * cal['hedge_entre_linhas_que_raciocinam']:.0f}%** das linhas "
+        f"**{_fmt_pct(cal['hedge_entre_linhas_que_raciocinam'], scale=100.0, decimals=0)}** das linhas "
         f"em que ele argumenta marcam incerteza antes de afirmar, e ele "
         f"declara ignorancia abertamente {cal['recusa_de_certeza_linhas']} "
         f"vezes no corpus."

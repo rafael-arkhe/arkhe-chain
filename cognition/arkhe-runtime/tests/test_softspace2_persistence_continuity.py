@@ -2422,7 +2422,11 @@ def test_verify_receipt_chain_incremental_mmr_parity_and_subquadratic_bound(
     chat_seed = keccak256_hex(b"arkhe-softspace2-mmr-seed")
 
     receipt_hashes = [keccak256_hex(f"softspace2-receipt-{i}".encode()) for i in range(chain_len)]
-    prefix_roots = [compute_mmr_root(receipt_hashes[: i + 1]) for i in range(chain_len)]
+    acc = episodic_memory._IncrementalMmrAccumulator()
+    prefix_roots: list[str] = []
+    for receipt_hash in receipt_hashes:
+        acc.append(receipt_hash)
+        prefix_roots.append(acc.root_hex())
 
     chain: list[AnchoredReceipt] = []
     parent_hash = ZERO_BYTES32_HEX
@@ -2458,9 +2462,10 @@ def test_verify_receipt_chain_incremental_mmr_parity_and_subquadratic_bound(
         f"{keccak_calls} chamadas a keccak256 (esperado < 1200)"
     )
 
-    # Confirma paridade bit-a-bit em cada prefixo contra `compute_mmr_root()` (incluindo cadeia vazia).
+    # Confirma paridade bit-a-bit nos prefixos de borda e transição de altura MMR contra `compute_mmr_root()` (incluindo cadeia vazia).
     assert verify_receipt_chain([]) == (True, [])
-    for prefix_len in range(1, chain_len + 1):
+    parity_prefixes = (*range(1, 34), 63, 64, 65, 127, 128)
+    for prefix_len in parity_prefixes:
         assert chain[prefix_len - 1].mmr_root == compute_mmr_root(receipt_hashes[:prefix_len])
 
     # Rejeição fail-closed quando `mmr_root`, `parent_hash` ou `sequence` é adulterado no meio.

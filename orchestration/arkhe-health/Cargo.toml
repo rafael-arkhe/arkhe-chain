@@ -7,7 +7,7 @@ description = "Crate compartilhado leve de sondas de vivacidade e prontidão com
 
 [features]
 default = []
-axum = ["dep:axum", "dep:arkhe-observability", "dep:arkhe-telemetry", "dep:tracing", "tokio/net"]
+axum = ["dep:axum", "dep:arkhe-observability", "dep:arkhe-telemetry", "tokio/net"]
 ipc = []
 heartbeat = []
 
@@ -18,7 +18,7 @@ async-trait.workspace = true
 axum = { workspace = true, optional = true }
 serde.workspace = true
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
-tracing = { workspace = true, optional = true }
+tracing.workspace = true
 
 [dev-dependencies]
 http-body-util = "0.1"
