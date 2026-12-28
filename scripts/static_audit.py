@@ -31,9 +31,9 @@ EXCLUDED_RUST_DIRS: frozenset[str] = frozenset(
 # (`arkhe-custody/src/service.rs`, `arkhe-anchor-gateway/src/witness.rs`,
 # `arkhe-ritual/src/anchor_gateway.rs`, `arkhe-p2p/src/transport.rs`,
 # `arkhe-runtime-client/src/http_egress.rs`, `arkhe-runtime-client/src/lib.rs`,
-# `arkhe-provenance-mcp/src/billing_stripe.rs`, `arkhe-license-issuer/src/main.rs`,
-# `arkhe-ollama/src/lib.rs`, `arkhe-ollama/src/providers.rs`)
-# são estritamente proibidos.
+# `arkhe-provenance-mcp/src/billing_stripe.rs`, `arkhe-provenance-mcp/src/meter_worker.rs`,
+# `arkhe-license-issuer/src/main.rs`, `arkhe-ollama/src/lib.rs`,
+# `arkhe-ollama/src/providers.rs`) são estritamente proibidos.
 LEGACY_UNMIGRATED_HTTP_CLIENT_ALLOWLIST: frozenset[str] = frozenset(
     {
         "apps/arkhe-ask/src/providers/local_serving.rs",
@@ -45,7 +45,6 @@ LEGACY_UNMIGRATED_HTTP_CLIENT_ALLOWLIST: frozenset[str] = frozenset(
         "orchestration/arkhe-runtime/onchain-client/src/lib.rs",
         "orchestration/arkhe-runtime/src/cognitive_advisory.rs",
         "p2p/crates/l1-distribution/arkhe-omninode-client/src/fetcher.rs",
-        "packaging/core/crates/arkhe-provenance-mcp/src/meter_worker.rs",
     }
 )
 
