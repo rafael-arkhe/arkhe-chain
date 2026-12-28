@@ -44,6 +44,23 @@
       "protocol": "Protocolo empírico falsificável com suíte de 50 cenários, replicação independente e recibos assinados",
       "verification_entrypoint": "scripts/cognition_conformance.py"
     },
+    "provider_deployer_boundary": {
+      "provider_responsibilities": [
+        "Manter dossiê técnico GPAI (Art. 53(1)(a)/(b)), manifestos de artefatos de modelo assinados com digests imutáveis e escada de avaliação empírica falsificável.",
+        "Fornecer documentação de limites de uso, restrições de segurança (privateRagEnabled=false por padrão, ActionGate/SafetyPlane fail-closed) e proveniência de dados para integradores downstream.",
+        "Executar mitigação proativa de risco sistêmico (TRACE L0–L5, Ring 0–6, red-teaming MITRE ATLAS) e manter procedimento testado de resposta e notificação de incidentes graves."
+      ],
+      "deployer_responsibilities": [
+        "Verificar aplicabilidade territorial na UE, finalidade específica de uso e classificação de risco (incluindo análise jurídica própria para RH, crédito, saúde ou decisões sobre pessoas conforme docs/AI-SECURITY-CONTROLS.md).",
+        "Designar responsáveis nominais (Jurídico/DPO, controlador/operador LGPD e supervisão humana operacional) e validar controles de produção (identidade, retenção, backups e rotação de segredos).",
+        "Operar dentro dos limites declarados de envelope operacional sem contornar ActionGate, SafetyPlane ou restrições de acesso multi-tenant."
+      ],
+      "downstream_handoff_boundary": "O repositório rafael-arkhe/arkhe-chain entrega evidência técnica verificável e documentação de integração no papel de provider técnico GPAI (TECHNICAL_EVIDENCE_ONLY); não certifica conformidade jurídica nem assume o papel de deployer ou controlador em casos de uso regulados de alto risco.",
+      "reference_docs": [
+        "docs/AI-SECURITY-CONTROLS.md",
+        "docs/REGULATORY-ALIGNMENT-2026-10-24.md"
+      ]
+    },
     "artifacts": [
       "cognition/arkhe-runtime/arkhe_runtime/pretraining_pipeline.py",
       "cognition/arkhe-runtime/arkhe_runtime/pretraining_arch_contract.py",
@@ -213,6 +230,25 @@
         "ops/prometheus/soc-security-rules.yml",
         "ops/prometheus/falco/arkhe-runtime-rules.yaml",
         "scripts/security_recovery_drill.py"
+      ]
+    },
+    "serious_incident_notification": {
+      "authority_targets": [
+        "AI Office (Comissão Europeia — EU AI Act Art. 55(1)(c))",
+        "Autoridade Nacional Competente do Estado-Membro da UE",
+        "ANPD e Controlador (quando houver incidente envolvendo dados pessoais sob LGPD)"
+      ],
+      "notification_sla_hours": 24,
+      "runbook_path": "ops/runbooks/ir-playbooks.md",
+      "runbook_section": "Notificação de Incidentes Graves (EU AI Act Art. 55(1)(c) / G-06)",
+      "drill_test_paths": [
+        "ops/multicloud/tests/test_ir_tabletop_chaos.py",
+        "scripts/security_recovery_drill.py"
+      ],
+      "evidence_preservation_requirements": [
+        "Pacote forense com cadeia de custódia SHA-256 validado via ops/multicloud/scripts/ir_quarantine_forensics.py --verify-bundle.",
+        "Linha do tempo verificável de MTTD, contenção automática fail-closed e MTTR completo sem exposição de PII ou segredos literais.",
+        "Preservação de trilha imutável V1/H5, recibos AFiR/WormGraph e registro de medidas corretivas na revisão blameless em até 48h úteis."
       ]
     },
     "artifacts": [

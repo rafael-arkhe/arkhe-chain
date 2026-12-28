@@ -344,3 +344,46 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
   2. Restaure o workload a partir de imagem assinada verificada com `automountServiceAccountToken: false` quando o acesso à API Kubernetes não for requerido.
 - **5. Pós-Incidente:**
   1. Endureça regras de egress da `NetworkPolicy` bloqueando explicitamente `169.254.169.254/32` e `fd00:ec2::254/128`, revise RBAC do ServiceAccount e valide conformidade com `python3 ops/multicloud/scripts/check_cloud_security_soc.py`.
+
+---
+
+## Notificação de Incidentes Graves (EU AI Act Art. 55(1)(c) / G-06)
+
+Esta seção consolida a fonte única canônica do procedimento de notificação de **incidentes graves** (EU AI Act **Art. 55(1)(c)** / controle **G-06** e espelhamento **NIST AI RMF `MANAGE 4`**), substituindo referências fragmentadas e vinculando contenção técnica *fail-closed*, preservação forense e ensaio executável.
+
+### Critérios de Enquadramento e Gatilhos
+
+Qualquer evento `SEV-1` ou incidente de modelo GPAI que resulte (ou tenha potencial razoável de resultar) em:
+
+- violação de contenção ou execução autônoma fora de `ActionGate`/`SafetyPlane` (`PB-IR-05` / `TRACE L5` / quarentena L10),
+- exfiltração de dados ou violação de isolamento multi-tenant (`PB-IR-07` / `ArkheSocAiEgressDlpExfiltrationDetected`),
+- adulteração de trilha de auditoria ou evidências `V1`/`H5` (`PB-IR-06` / `ArkheSocIndicatorRemovalDetected`),
+- comprometimento de cibersegurança de infraestrutura crítica, credenciais ou pesos de modelo (`ArkheSocFalcoShellInContainer`, `ArkheSocFalcoSensitiveSecretRead`, `ArkheSocFalcoSystemBinaryWrite`, `ArkheSocFalcoPrivilegeEscalation`),
+
+deve ser classificado pelo **Incident Commander (IC)** em conjunto com **Jurídico/DPO** para abertura imediata da trilha de notificação regulatória.
+
+### Prazos, Destinatários e Papéis
+
+| Etapa | Janela Alvo | Responsável | Destinatários / Evidência Obrigatória |
+| :--- | :--- | :--- | :--- |
+| **Contenção Fail-Closed** | `<= 5m` (`300s`, `SEV-1`) | SOC + SRE (`oncall-soc` / `oncall-sre`) | `NetworkPolicy` *deny-all*, `emergency.halt=true` / quarentena L10 e pacote forense SHA-256 via `ops/multicloud/scripts/ir_quarantine_forensics.py --verify-bundle` |
+| **Notificação Inicial de Incidente Grave** | `<= 24h` (sem demora injustificada) | Incident Commander + Jurídico/DPO | **AI Office (Comissão Europeia)** e **Autoridade Nacional Competente** (EU AI Act Art. 55(1)(c)); **ANPD / Controlador** quando houver incidente com dados pessoais (LGPD) |
+| **Relatório Técnico e Medidas Corretivas** | `<= 48h` úteis (revisão *blameless* e ações corretivas) | IC + Engenharia de Segurança + Jurídico/DPO | Causa raiz, linha do tempo MTTD/contenção/MTTR, digests SHA-256 dos artefatos forenses sanitizados (sem PII/segredos literais) e evidência de correção validada |
+
+> **Fronteira Epistêmica e Jurídica:** Este runbook define o fluxo técnico-operacional verificável e o conjunto mínimo de evidências forenses. A decisão formal de aplicabilidade territorial e o protocolo legal junto ao AI Office, autoridades nacionais da UE ou ANPD permanecem sob responsabilidade de Jurídico/DPO e do controlador/deployer designado (`docs/AI-SECURITY-CONTROLS.md`).
+
+### Procedimento de Ensaio e Verificação Executável
+
+A prontidão do fluxo de contenção, preservação forense e recuperação associada à notificação de incidentes graves é testada de forma determinística e reproduzível por meio de dois ensaios executáveis versionados no repositório:
+
+1. **Simulação Tabletop / Chaos de IR (`ops/multicloud/tests/test_ir_tabletop_chaos.py`):** valida disparo de alertas `SEV-1`, geração de quarentena *fail-closed*, cadeia de custódia SHA-256 (`ir_quarantine_forensics.py --verify-bundle`), sanitização de segredos e detecção de adulteração de 1 byte.
+2. **Ensaio Executável de Backup, Rotação e Recuperação (`scripts/security_recovery_drill.py`):** valida backup consistente, restauração isolada com `integrity_check` e substituição de credencial sintética em diretório temporário.
+
+Comandos de verificação local da cadeia completa de governança e IR:
+
+```bash
+python3 scripts/check_eu_ai_act_gpai.py --check
+python3 scripts/check_nist_ai_rmf_matrix.py
+python3 scripts/security_recovery_drill.py
+python3 -m unittest discover -s scripts/tests -p "test_governance_meta_gate.py" -v
+```
