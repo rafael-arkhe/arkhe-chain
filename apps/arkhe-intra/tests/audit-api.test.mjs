@@ -18,11 +18,14 @@ const { handle } = await import('../lib/http.mjs');
 const { csvCell, sanitizeFilename } = await import('../lib/audit.mjs');
 const { AUDIT_ACTION_LABELS } = await import('../lib/audit-labels.mjs');
 
+const SETUP_LOGIN_NOW_MS = Date.UTC(2026, 9, 1, 3, 0, 0);
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json'), 'utf8'));
 const tokens = Object.fromEntries(
   await Promise.all(
     credentials.map(async cred => {
-      const result = await login(cred.email, cred.password);
+      const result = await login(cred.email, cred.password, {
+        context: { nowMs: SETUP_LOGIN_NOW_MS },
+      });
       return [result.user.role, result.token];
     }),
   ),
@@ -102,6 +105,20 @@ test('GET /api/audit supports filtering, facets, sorting, pagination, and nullab
   const expectedDistinctDocs = baselineDistinctDocs + 2;
   const expectedLastSeq = baselineMaxSeq + 4;
 
+  // Validate the 3 security-suspicious-activity events emitted during initial login setup
+  const setupSecurityEventsCount = credentials.length;
+  const setupAlertsRes = await apiCall('audit?action=security-suspicious-activity&order=asc', 'owner');
+  assert.equal(setupAlertsRes.status, 200);
+  const setupAlerts = await setupAlertsRes.json();
+  assert.equal(setupAlerts.total, setupSecurityEventsCount);
+  assert.equal(setupAlerts.events.length, 3);
+  assert.equal(
+    setupAlerts.events.every(
+      row => row.event.action === 'security-suspicious-activity' && row.event.documentId === null,
+    ),
+    true,
+  );
+
   // Paginated default (desc)
   const page1Res = await apiCall('audit?page=1&pageSize=2&order=desc', 'owner');
   assert.equal(page1Res.status, 200);
@@ -114,7 +131,9 @@ test('GET /api/audit supports filtering, facets, sorting, pagination, and nullab
   assert.ok(page1.events[0].seq > page1.events[1].seq);
   assert.equal(typeof page1.auditIntegrity, 'boolean');
   assert.equal(page1.facets.actors.includes('reviewer-1'), true);
+  assert.equal(page1.facets.actors.includes('owner'), true);
   assert.equal(page1.facets.actions.includes('request_changes'), true);
+  assert.equal(page1.facets.actions.includes('security-suspicious-activity'), true);
   assert.equal(page1.summary.totalEvents, expectedTotal);
   assert.equal(page1.summary.distinctDocuments, expectedDistinctDocs);
   assert.equal(page1.summary.latestAt, '2026-12-10T09:45:00.000Z');

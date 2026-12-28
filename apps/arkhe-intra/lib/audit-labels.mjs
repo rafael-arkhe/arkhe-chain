@@ -46,7 +46,7 @@ export const AUDIT_ACTION_LABELS = Object.freeze({
   'api-key-rotated': 'Chave de API rotacionada',
   'api-key-revoked': 'Chave de API revogada',
   'api-key-sync-rollback': 'Rollback de sincronização de chave de API',
-  'api-key-rotate-sync-rollback': 'Rollback de rotação e sincronização de chave de API',
+  'api-key-rotate-sync-rollback': 'Rollback de sincronização na rotação de chave de API',
 
   // Enterprise & Pix
   'pix-receipt-evaluated': 'Recibo Pix avaliado',
@@ -57,9 +57,9 @@ export const AUDIT_ACTION_LABELS = Object.freeze({
   // Development & preview
   development_started: 'Desenvolvimento iniciado',
   development_finished: 'Testes concluídos',
+  development_halted: 'Desenvolvimento interrompido',
   development_approved: 'Exportação aprovada',
   development_rejected: 'Proposta rejeitada',
-  development_halted: 'Desenvolvimento interrompido',
   preview_admitted: 'Prévia admitida',
 
   // USF P7

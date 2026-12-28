@@ -106,6 +106,7 @@ import {
   ArkheDrawer,
   Badge,
   CopyButton,
+  Digest,
   Empty,
   LiveStatus,
   LoadingCards,
@@ -608,9 +609,7 @@ function UsfUnifiedStudioContent() {
                   </div>
                   <div className="usf-kpi">
                     <small>Integridade RFC 8785 (JCS)</small>
-                    <strong className="usf-mono">
-                      {verifiedTelemetry.snapshot.jcs_sha256.slice(0, 22)}…
-                    </strong>
+                    <Digest value={verifiedTelemetry.snapshot.jcs_sha256} compact />
                     <span>{verifiedTelemetry.normative_gates.freeze_gate}</span>
                   </div>
                 </div>
@@ -669,7 +668,9 @@ function UsfUnifiedStudioContent() {
                                 {gate.verdict}
                               </span>
                             </td>
-                            <td className="usf-mono">{gate.evidence_digest.slice(0, 23)}…</td>
+                            <td className="usf-mono">
+                              <Digest value={gate.evidence_digest} compact />
+                            </td>
                             <td>{gate.summary_pt_br}</td>
                           </tr>
                         ))}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -108,6 +109,17 @@ class HandoffVerificationError(Exception):
 def _is_strict_int(value: Any) -> bool:
     """Retorna True somente para inteiros reais, rejeitando bool (subclasse de int em Python)."""
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_valid_approved_value(value: Any) -> bool:
+    """Valida approved_value de limiar APPROVED: rejeita None, bool, str vazia/whitespace e não-finitos."""
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return math.isfinite(value)
+    if isinstance(value, str):
+        return bool(value.strip())
+    return False
 
 
 def _validate_manifest_rel_path(
@@ -215,7 +227,13 @@ def verify_threshold_matrix_payload(
     spec_line_count: int,
     spec_occ_count: int,
 ) -> tuple[bool, list[str]]:
-    """Valida payload de threshold-matrix.json com enum fechado e recomputação independente."""
+    """Valida payload de threshold-matrix.json com enum fechado e recomputação independente.
+
+    Invariante EST-I12: a promoção somente pode ser desbloqueada (`est_i12_blocks_promotion=False`)
+    quando todas as entradas estiverem aprovadas (`recomputed_approved == len(entries)` e
+    `recomputed_pending == 0` e `recomputed_rejected == 0`), cada qual com `approved_value` válido
+    segundo `_is_valid_approved_value`.
+    """
     if not isinstance(matrix, dict):
         return False, ["threshold-matrix.json deve conter um objeto JSON na raiz"]
 
@@ -248,6 +266,7 @@ def verify_threshold_matrix_payload(
 
     recomputed_pending = 0
     recomputed_approved = 0
+    recomputed_rejected = 0
     for idx, entry in enumerate(entries, start=1):
         if not isinstance(entry, dict):
             errors.append(f"entrada inválida em threshold-matrix.json no índice #{idx}")
@@ -262,12 +281,17 @@ def verify_threshold_matrix_payload(
         if approval in ("PENDING", "REJECTED"):
             if approval == "PENDING":
                 recomputed_pending += 1
+            else:
+                recomputed_rejected += 1
             if entry.get("approved_value") is not None:
                 errors.append(f"valor fabricado detectado para item {approval} #{entry_id}")
         elif approval == "APPROVED":
             recomputed_approved += 1
-            if entry.get("approved_value") is None:
-                errors.append(f"item APPROVED sem approved_value em #{entry_id}")
+            approved_val = entry.get("approved_value")
+            if not _is_valid_approved_value(approved_val):
+                errors.append(
+                    f"item APPROVED sem approved_value válido em #{entry_id}: {approved_val!r}"
+                )
 
     declared_pending = matrix.get("pending_count")
     if not _is_strict_int(declared_pending) or declared_pending != recomputed_pending:
@@ -283,14 +307,21 @@ def verify_threshold_matrix_payload(
             f"recomputado={recomputed_approved}"
         )
 
-    expected_blocks_promotion = recomputed_pending > 0
+    expected_blocks_promotion = (
+        recomputed_approved < len(entries) or recomputed_pending > 0 or recomputed_rejected > 0
+    )
     declared_blocks_promotion = matrix.get("est_i12_blocks_promotion")
     if (
         not isinstance(declared_blocks_promotion, bool)
         or declared_blocks_promotion is not expected_blocks_promotion
     ):
         if expected_blocks_promotion:
-            errors.append("EST-I12 violado: pending_count > 0 exige est_i12_blocks_promotion=true")
+            errors.append(
+                "EST-I12 violado: entradas não aprovadas "
+                f"(approved={recomputed_approved}/{len(entries)}, "
+                f"pending={recomputed_pending}, rejected={recomputed_rejected}) "
+                "exigem est_i12_blocks_promotion=true"
+            )
         else:
             errors.append(
                 f"est_i12_blocks_promotion divergente: declarado={declared_blocks_promotion!r}, "
