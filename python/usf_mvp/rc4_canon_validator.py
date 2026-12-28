@@ -255,7 +255,13 @@ def _load_rc4_normative_profile_cached(
 
 
 def load_rc4_normative_profile(schema_dir: Path | None = None) -> Rc4NormativeProfile:
-    """Carrega o perfil normativo RC4 com contrato de cache por `(resolved_path, st_mtime_ns, st_size)`."""
+    """Carrega `usf_canon_v1_rc4_normative_profile.json` com contrato de cache limitado.
+
+    Contrato de cache: reutiliza a instância imutável em memória por chave
+    `(resolved_path, st_mtime_ns, st_size)` (limite LRU de 16 entradas),
+    invalidando automaticamente quando o caminho resolvido, o carimbo
+    `st_mtime_ns` ou o tamanho `st_size` em disco mudarem.
+    """
     base = schema_dir or default_rc4_schema_dir()
     profile_path = (base / "usf_canon_v1_rc4_normative_profile.json").resolve()
     stat = profile_path.stat()
