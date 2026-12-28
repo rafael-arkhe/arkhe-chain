@@ -20,7 +20,7 @@ import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -546,7 +546,7 @@ class ComplianceViolation:
         return payload
 
 
-def _is_non_empty_str(value: Any) -> bool:
+def _is_non_empty_str(value: Any) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value.strip())
 
 
@@ -565,7 +565,7 @@ def _is_non_empty_str_list(value: Any) -> bool:
     )
 
 
-def _is_positive_finite_int(value: Any) -> bool:
+def _is_positive_finite_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
