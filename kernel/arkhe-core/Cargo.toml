@@ -8,6 +8,8 @@ license.workspace = true
 default = []
 compat-l4 = ["dep:ciborium", "dep:hex"]
 egress = ["dep:reqwest", "dep:tokio"]
+egress-blocking = ["egress", "reqwest/blocking"]
+egress-ureq = ["dep:ureq"]
 rfc0002-attestation = ["dep:ed25519-dalek", "dep:arkhe-pqc-core", "dep:hex", "dep:rand"]
 # Modo de auditoria opt-in para registros RFC-0002 pré-migração assinados sob `&[]`.
 # Sunset: 2027-06-30 (ticket: ARKHE-FIPS204-LEGACY-SUNSET).
@@ -31,6 +33,7 @@ hex = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"], optional = true }
 
 [dev-dependencies]
 arkhe-pqc-core = { workspace = true, features = ["std", "ml-dsa-65", "sign", "legacy-fips204-context-audit"] }

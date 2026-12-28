@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 AGIEVM_SCRIPTS_DIR = Path(__file__).resolve().parent
 AGIEVM_ABI_DIR = AGIEVM_SCRIPTS_DIR.parent / "abi"
@@ -254,6 +256,150 @@ def test_check_breaking_against_git_ref_and_override() -> None:
         assert report_bad["breaking_changes"][0]["code"] == "ABI_INVALID_BASE_REF", report_bad
 
 
+def test_seams_manifest_matches_solidity_sources() -> None:
+    """Valida em modo fail-closed que `manifest['seams']` reflete exatamente as fontes Solidity sem exigir `forge`."""
+    manifest_path = AGIEVM_ABI_DIR / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "seams" in manifest, f"seção `seams` ausente em {manifest_path}"
+
+    expected_seams = agievm_export.build_seams_manifest()
+    actual_seams = manifest["seams"]
+    assert actual_seams == expected_seams, (
+        "drift detectado em contracts/agievm/abi/manifest.json (`seams`): "
+        f"manifest seams_sha256={actual_seams.get('seams_sha256')} != "
+        f"solidity seams_sha256={expected_seams.get('seams_sha256')}"
+    )
+
+
+def test_rejects_duplicate_keys_nfc_collision_and_nan_in_abi_and_m4_config() -> None:
+    """Rejeita chaves duplicadas, colisões NFC e NaN/Infinity em ABI JSON (AGIEVM + AGI-N1) e m4-fork-config."""
+    agi_n1_export = _load_agi_n1_export_module()
+
+    bad_abi_payloads = (
+        ("duplicate_key", '{"abi": [{"name": "foo", "name": "bar", "type": "function"}]}'),
+        ("nfc_collision", '{"abi": [{"caf\\u00e9": "a", "cafe\\u0301": "b", "type": "function"}]}'),
+        ("non_finite_nan", '{"abi": [{"name": "foo", "score": NaN, "type": "function"}]}'),
+        (
+            "non_finite_infinity",
+            '{"abi": [{"name": "foo", "score": Infinity, "type": "function"}]}',
+        ),
+    )
+
+    for mod_name, mod in (("agievm", agievm_export), ("agi-n1", agi_n1_export)):
+        for label, raw_json in bad_abi_payloads:
+            try:
+                mod._extract_abi_entries(raw_json, f"{mod_name}:{label}")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(
+                    f"{mod_name}._extract_abi_entries deveria rejeitar {label} em modo fail-closed"
+                )
+
+        # Serialização estrita: allow_nan=False deve rejeitar float('nan').
+        try:
+            mod.canonical_abi_bytes([{"type": "function", "x": float("nan")}])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"{mod_name}.canonical_abi_bytes deveria rejeitar NaN (allow_nan=False)"
+            )
+
+    # Valida rejeição fail-closed em m4-fork-config.json (AGIEVM).
+    bad_m4_payloads = (
+        (
+            "duplicate_key",
+            '{"chain_id": 421614, "chain_id": 1, "pinned_block": 100, '
+            '"chatevm_address": "0x1111111111111111111111111111111111111111"}',
+        ),
+        (
+            "nfc_collision",
+            '{"chain_id": 421614, "pinned_block": 100, '
+            '"chatevm_address": "0x1111111111111111111111111111111111111111", '
+            '"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        ),
+        (
+            "non_finite_nan",
+            '{"chain_id": 421614, "pinned_block": NaN, '
+            '"chatevm_address": "0x1111111111111111111111111111111111111111"}',
+        ),
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        m4_path = Path(tmpdir) / "m4-fork-config.json"
+        for label, raw_json in bad_m4_payloads:
+            m4_path.write_text(raw_json + "\n", encoding="utf-8")
+            with mock.patch.object(agievm_export, "M4_FORK_CONFIG_PATH", m4_path):
+                errors, data = agievm_export.validate_m4_fork_config()
+            assert errors, f"validate_m4_fork_config deveria rejeitar {label}"
+            assert data is None, f"validate_m4_fork_config deveria retornar data=None para {label}"
+
+
+def test_git_subprocess_timeout_fails_closed() -> None:
+    """Timeout em subprocesso `git` deve falhar fechado (ABI_INVALID_BASE_REF, exit 1) com timeout=30."""
+    agi_n1_export = _load_agi_n1_export_module()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        repo = Path(tmpdir) / "repo"
+        agievm_abi_dir = repo / "contracts/agievm/abi"
+        agi_n1_abi_dir = repo / "contracts/agi-n1/abi"
+        agievm_abi_dir.mkdir(parents=True)
+        agi_n1_abi_dir.mkdir(parents=True)
+
+        shutil.copy2(AGIEVM_ABI_DIR / "ActionGate.json", agievm_abi_dir / "ActionGate.json")
+        shutil.copy2(AGI_N1_ABI_DIR / "SafetyPlane.json", agi_n1_abi_dir / "SafetyPlane.json")
+
+        _git(repo, "init")
+        _git(repo, "config", "user.name", "Arkhe Test")
+        _git(repo, "config", "user.email", "test@arkhe.local")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "chore: base ABIs")
+        base_sha = _git(repo, "rev-parse", "HEAD")
+
+        real_run = subprocess.run
+
+        for mod_name, mod, abi_dir in (
+            ("agievm", agievm_export, agievm_abi_dir),
+            ("agi-n1", agi_n1_export, agi_n1_abi_dir),
+        ):
+            for fail_subcmd in ("rev-parse", "ls-tree", "show"):
+                seen_timeouts: list[object] = []
+
+                def _make_timeout_runner(target_cmd: str, recorded: list[object]):
+                    def _runner(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+                        recorded.append(kwargs.get("timeout"))
+                        if target_cmd in cmd:
+                            raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+                        return real_run(cmd, *args, **kwargs)
+
+                    return _runner
+
+                with mock.patch.object(
+                    mod.subprocess,
+                    "run",
+                    side_effect=_make_timeout_runner(fail_subcmd, seen_timeouts),
+                ):
+                    rc, report = mod.check_breaking_against_ref(
+                        base_sha,
+                        allow_breaking=True,
+                        abi_dir=abi_dir,
+                        repo_root=repo,
+                    )
+                assert rc == 1, (
+                    f"{mod_name} ({fail_subcmd}) deveria retornar exit 1, obtido: {report}"
+                )
+                assert report["status"] == "breaking_rejected", (
+                    f"{mod_name} ({fail_subcmd}) deveria retornar breaking_rejected: {report}"
+                )
+                assert any(
+                    item["code"] == "ABI_INVALID_BASE_REF" for item in report["breaking_changes"]
+                ), f"{mod_name} ({fail_subcmd}) deveria reportar ABI_INVALID_BASE_REF: {report}"
+                assert seen_timeouts and all(t == 30 for t in seen_timeouts), (
+                    f"{mod_name} ({fail_subcmd}) deveria passar timeout=30 em subprocess.run, "
+                    f"obtido: {seen_timeouts}"
+                )
+
+
 class ExportAbisCompatTest(unittest.TestCase):
     def test_removed_action_gate_signature_fails_gate(self) -> None:
         test_removed_action_gate_signature_fails_gate()
@@ -266,6 +412,15 @@ class ExportAbisCompatTest(unittest.TestCase):
 
     def test_check_breaking_against_git_ref_and_override(self) -> None:
         test_check_breaking_against_git_ref_and_override()
+
+    def test_seams_manifest_matches_solidity_sources(self) -> None:
+        test_seams_manifest_matches_solidity_sources()
+
+    def test_rejects_duplicate_keys_nfc_collision_and_nan_in_abi_and_m4_config(self) -> None:
+        test_rejects_duplicate_keys_nfc_collision_and_nan_in_abi_and_m4_config()
+
+    def test_git_subprocess_timeout_fails_closed(self) -> None:
+        test_git_subprocess_timeout_fails_closed()
 
 
 if __name__ == "__main__":

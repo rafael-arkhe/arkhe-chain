@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hmac
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -32,22 +33,36 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from arkhe_runtime.aaca_est001_adversarial_contracts import ADV_CATALOG, AdvTestId
 from arkhe_runtime.aaca_est001_contracts import (
     AACA_EST001_VERSION,
     AGI_BLOCK_IDS,
+    AGI_BLOCK_ITEM_COUNTS,
     ASI_BLOCK_IDS,
+    ASI_BLOCK_ITEM_COUNTS,
+    BLOCK_ITEM_COUNT_MISMATCH_REASON,
+    CANONICAL_ITEM_TO_BLOCK,
     EST001_VERDICT_HASH_DOMAIN,
     EST_I12_UNAPPROVED_THRESHOLD_REASON,
     INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON,
+    ITEM_ID_BLOCK_MISMATCH_REASON,
+    MISSING_REQUIRED_ITEM_IDS_REASON,
+    NULL_SHA256_DIGEST_REASON,
+    NULL_SHA256_HEX,
     PREDICATE_KEYS,
     REQUIRED_ADV_TEST_COUNT,
     REQUIRED_ADV_TEST_IDS,
     REQUIRED_AGI_ITEM_COUNT,
+    REQUIRED_AGI_ITEM_IDS,
     REQUIRED_ASI_EXTRA_ITEM_COUNT,
+    REQUIRED_ASI_ITEM_IDS,
     REQUIRED_GATE_COUNT,
     REQUIRED_INVARIANT_COUNT,
     SHA256_HEX_PATTERN,
+    SWEEP_ADV_CATALOG_MISMATCH_REASON,
     THRESHOLD_PENDING_VALIDATION_MARKER,
+    UNBACKED_EVIDENCE_CLASS_REASON,
+    UNKNOWN_ITEM_ID_REASON,
     AacaEst001Error,
     AdvTestStatus,
     ClaimClass,
@@ -74,14 +89,117 @@ _SHA256_RE = re.compile(SHA256_HEX_PATTERN)
 _BLOCK0_CHECK_ID_RE = re.compile(r"^0\.(0[1-9]|1[0-9]|20)$")
 _BLOCK0_ITEM_ID_RE = re.compile(r"^B0-(0[1-9]|1[0-9]|20)$")
 _ADV_PREFIX_RE = re.compile(r"^(ADV-(?:0[1-9]|1[0-8]))(?:\b|\s|$)")
+_ADV_PAREN_LABEL_RE = re.compile(r"^\((.+)\)$")
+_ADV_DELIMITED_LABEL_RE = re.compile(r"^[:\-–—]\s*(.+)$")
 _AGI_BLOCK_SET: frozenset[str] = frozenset(AGI_BLOCK_IDS)
 _ASI_BLOCK_SET: frozenset[str] = frozenset(ASI_BLOCK_IDS)
+_ALL_CANONICAL_ITEM_IDS: frozenset[str] = REQUIRED_AGI_ITEM_IDS | REQUIRED_ASI_ITEM_IDS
 _ADV_ID_SET: frozenset[str] = frozenset(REQUIRED_ADV_TEST_IDS)
 _ALL_EVIDENCE_CLASSES: frozenset[EvidenceClassId] = frozenset(EvidenceClassId)
 
 
+def _normalize_adv_label(text: str) -> str:
+    """Normaliza rótulo ADV em NFC + casefold + colapso determinístico de espaços."""
+    return " ".join(unicodedata.normalize("NFC", text).casefold().split())
+
+
+def _matches_adv_catalog_title(norm_label: str, norm_title: str) -> bool:
+    """Verifica correspondência exata ou prefixo significativo em fronteira de palavra."""
+    if norm_label == norm_title:
+        return True
+    return len(norm_label.split()) >= 2 and norm_title.startswith(f"{norm_label} ")
+
+
+def _parse_and_validate_sweep_adv(
+    raw_adv: object,
+    sweep_evidence: Mapping[str, Any] | None = None,
+) -> str:
+    """Valida sintaxe `ADV-XX`, rótulo semântico e `target_module` contra `ADV_CATALOG`."""
+    if not isinstance(raw_adv, str):
+        raise AacaEst001Error(
+            "sweep-evidence.json deve declarar campo adv válido.",
+            reason_code="INVALID_SWEEP_ADV_ID",
+        )
+    stripped = raw_adv.strip()
+    adv_match = _ADV_PREFIX_RE.match(stripped)
+    if adv_match is None:
+        raise AacaEst001Error(
+            f"Identificador ADV inválido em sweep-evidence.json: {raw_adv!r}.",
+            reason_code="INVALID_SWEEP_ADV_ID",
+        )
+
+    adv_id_str = adv_match.group(1)
+    try:
+        adv_enum = AdvTestId(adv_id_str)
+    except ValueError as exc:
+        raise AacaEst001Error(
+            f"Identificador ADV ausente do catálogo canônico ADV_CATALOG: {adv_id_str!r}.",
+            reason_code="INVALID_SWEEP_ADV_ID",
+        ) from exc
+
+    catalog_entry = ADV_CATALOG.get(adv_enum)
+    if catalog_entry is None:
+        raise AacaEst001Error(
+            f"Entrada canônica ausente em ADV_CATALOG para {adv_enum.value}.",
+            reason_code=SWEEP_ADV_CATALOG_MISMATCH_REASON,
+        )
+
+    remainder = stripped[adv_match.end() :].strip()
+    if remainder:
+        paren_match = _ADV_PAREN_LABEL_RE.fullmatch(remainder)
+        delim_match = _ADV_DELIMITED_LABEL_RE.fullmatch(remainder) if paren_match is None else None
+        extracted_label = (
+            paren_match.group(1).strip()
+            if paren_match is not None
+            else (delim_match.group(1).strip() if delim_match is not None else "")
+        )
+        if not extracted_label:
+            raise AacaEst001Error(
+                f"Rótulo ADV malformado ou vazio em sweep-evidence.json para {adv_enum.value}: "
+                f"{raw_adv!r} (esperado: {catalog_entry.title!r}).",
+                reason_code=SWEEP_ADV_CATALOG_MISMATCH_REASON,
+            )
+
+        norm_label = _normalize_adv_label(extracted_label)
+        matching_ids = [
+            catalog_id
+            for catalog_id, entry in ADV_CATALOG.items()
+            if _matches_adv_catalog_title(norm_label, _normalize_adv_label(entry.title))
+        ]
+        if matching_ids != [adv_enum]:
+            raise AacaEst001Error(
+                f"Rótulo ADV incompatível com ADV_CATALOG[{adv_enum.value}] em sweep-evidence.json: "
+                f"{raw_adv!r} (esperado: {catalog_entry.title!r}).",
+                reason_code=SWEEP_ADV_CATALOG_MISMATCH_REASON,
+            )
+
+    if sweep_evidence is not None:
+        declared_target = (
+            sweep_evidence["target_module"]
+            if "target_module" in sweep_evidence
+            else sweep_evidence.get("targetModule")
+        )
+        if declared_target is not None:
+            if (
+                not isinstance(declared_target, str)
+                or declared_target.strip() != catalog_entry.target_module
+            ):
+                raise AacaEst001Error(
+                    f"target_module em sweep-evidence.json contradiz ADV_CATALOG[{adv_enum.value}]: "
+                    f"obtido {declared_target!r}, esperado {catalog_entry.target_module!r}.",
+                    reason_code="SWEEP_ADV_TARGET_MODULE_MISMATCH",
+                )
+
+    return adv_enum.value
+
+
 def _is_valid_sha256(value: object) -> bool:
-    return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value))
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and bool(_SHA256_RE.fullmatch(value))
+        and value != NULL_SHA256_HEX
+    )
 
 
 def _has_pending_validation_threshold_marker(matrix: EstTraceabilityMatrix) -> bool:
@@ -168,12 +286,17 @@ def evaluate_establishment(
     except AacaEst001Error:
         jcs_ok = False
         rejected_structural = True
-        matrix_digest = "0" * 64
+        matrix_digest = NULL_SHA256_HEX
         reasons.append("MATRIX_JCS_CANONICALIZATION_FAILED")
 
     declared_digest_ok = True
     if matrix.declared_digest is not None:
-        if not _is_valid_sha256(matrix.declared_digest):
+        if matrix.declared_digest == NULL_SHA256_HEX:
+            declared_digest_ok = False
+            rejected_structural = True
+            reasons.append(NULL_SHA256_DIGEST_REASON)
+            reasons.append("INVALID_DECLARED_DIGEST_FORMAT")
+        elif not _is_valid_sha256(matrix.declared_digest):
             declared_digest_ok = False
             rejected_structural = True
             reasons.append("INVALID_DECLARED_DIGEST_FORMAT")
@@ -185,7 +308,11 @@ def evaluate_establishment(
     # -------------------------------------------------------------------------
     # 2. Itens B0–B15 (355/355) e ASI-A/B/C (30/30 para ASI) — Predicados D e V
     # -------------------------------------------------------------------------
+    expected_ids = (
+        _ALL_CANONICAL_ITEM_IDS if effective_claim == ClaimClass.ASI else REQUIRED_AGI_ITEM_IDS
+    )
     seen_item_ids: set[str] = set()
+    valid_seen_item_ids: set[str] = set()
     duplicate_items = False
     invalid_item_blocks = False
     item_verification_error = False
@@ -195,9 +322,9 @@ def evaluate_establishment(
     asi_items: list[EstItemRecord] = []
     agi_blocks_seen: set[str] = set()
     asi_blocks_seen: set[str] = set()
-    covered_evidence: set[EvidenceClassId] = {
-        ev for ev in matrix.evidence_classes_present if isinstance(ev, EvidenceClassId)
-    }
+    agi_block_counts: dict[str, int] = dict.fromkeys(AGI_BLOCK_IDS, 0)
+    asi_block_counts: dict[str, int] = dict.fromkeys(ASI_BLOCK_IDS, 0)
+    covered_evidence: set[EvidenceClassId] = set()
 
     for item in matrix.items:
         if not isinstance(item, EstItemRecord):
@@ -217,6 +344,19 @@ def evaluate_establishment(
             continue
         seen_item_ids.add(item.item_id)
 
+        if item.item_id not in expected_ids:
+            invalid_item_blocks = True
+            rejected_structural = True
+            reasons.append(UNKNOWN_ITEM_ID_REASON)
+            continue
+
+        expected_block = CANONICAL_ITEM_TO_BLOCK[item.item_id]
+        if item.block_id != expected_block:
+            invalid_item_blocks = True
+            rejected_structural = True
+            reasons.append(ITEM_ID_BLOCK_MISMATCH_REASON)
+            continue
+
         if item.block_id in _AGI_BLOCK_SET:
             if item.claim_class != ClaimClass.AGI:
                 invalid_item_blocks = True
@@ -225,6 +365,8 @@ def evaluate_establishment(
                 continue
             agi_items.append(item)
             agi_blocks_seen.add(item.block_id)
+            agi_block_counts[item.block_id] += 1
+            valid_seen_item_ids.add(item.item_id)
         elif item.block_id in _ASI_BLOCK_SET:
             if item.claim_class != ClaimClass.ASI:
                 invalid_item_blocks = True
@@ -233,6 +375,8 @@ def evaluate_establishment(
                 continue
             asi_items.append(item)
             asi_blocks_seen.add(item.block_id)
+            asi_block_counts[item.block_id] += 1
+            valid_seen_item_ids.add(item.item_id)
         else:
             invalid_item_blocks = True
             rejected_structural = True
@@ -251,6 +395,9 @@ def evaluate_establishment(
         if not _is_valid_sha256(item.artifact_digest):
             item_verification_error = True
             item_digest_error = True
+            if item.artifact_digest == NULL_SHA256_HEX:
+                rejected_structural = True
+                reasons.append(NULL_SHA256_DIGEST_REASON)
             reasons.append("ITEM_MISSING_OR_INVALID_DIGEST")
             continue
         valid_evs = [ev for ev in item.evidence_classes if isinstance(ev, EvidenceClassId)]
@@ -277,6 +424,9 @@ def evaluate_establishment(
             if effective_claim == ClaimClass.ASI:
                 item_verification_error = True
                 item_digest_error = True
+                if item.artifact_digest == NULL_SHA256_HEX:
+                    rejected_structural = True
+                    reasons.append(NULL_SHA256_DIGEST_REASON)
                 reasons.append("ASI_ITEM_MISSING_OR_INVALID_DIGEST")
             continue
         valid_evs = [ev for ev in item.evidence_classes if isinstance(ev, EvidenceClassId)]
@@ -290,6 +440,10 @@ def evaluate_establishment(
 
     agi_blocks_complete = agi_blocks_seen == _AGI_BLOCK_SET
     agi_count_complete = len(agi_items) == REQUIRED_AGI_ITEM_COUNT
+    agi_block_counts_match = all(
+        agi_block_counts[block_id] == expected_count
+        for block_id, expected_count in AGI_BLOCK_ITEM_COUNTS.items()
+    )
     if not agi_blocks_complete:
         reasons.append("MISSING_AGI_BLOCKS")
     if not agi_count_complete:
@@ -298,19 +452,34 @@ def evaluate_establishment(
     asi_required = REQUIRED_ASI_EXTRA_ITEM_COUNT if effective_claim == ClaimClass.ASI else 0
     asi_blocks_complete = asi_blocks_seen == _ASI_BLOCK_SET
     asi_count_complete = len(asi_items) == REQUIRED_ASI_EXTRA_ITEM_COUNT
+    asi_block_counts_match = all(
+        asi_block_counts[block_id] == expected_count
+        for block_id, expected_count in ASI_BLOCK_ITEM_COUNTS.items()
+    )
     if effective_claim == ClaimClass.ASI:
         if not asi_blocks_complete:
             reasons.append("MISSING_ASI_BLOCKS")
         if not asi_count_complete:
             reasons.append("INSUFFICIENT_OR_MISMATCHED_ASI_ITEM_COUNT")
 
+    if not agi_block_counts_match or (
+        effective_claim == ClaimClass.ASI and not asi_block_counts_match
+    ):
+        reasons.append(BLOCK_ITEM_COUNT_MISMATCH_REASON)
+
+    all_expected_ids_present = valid_seen_item_ids == expected_ids
+    if not all_expected_ids_present:
+        reasons.append(MISSING_REQUIRED_ITEM_IDS_REASON)
+
     pred_d = (
         not duplicate_items
         and not invalid_item_blocks
         and agi_blocks_complete
         and agi_count_complete
+        and agi_block_counts_match
+        and all_expected_ids_present
         and (
-            (asi_blocks_complete and asi_count_complete)
+            (asi_blocks_complete and asi_count_complete and asi_block_counts_match)
             if effective_claim == ClaimClass.ASI
             else True
         )
@@ -413,6 +582,9 @@ def evaluate_establishment(
         if not _is_valid_sha256(verdict.artifact_digest):
             gates_failed.append(gate_id)
             gate_digest_error = True
+            if verdict.artifact_digest == NULL_SHA256_HEX:
+                rejected_structural = True
+                reasons.append(NULL_SHA256_DIGEST_REASON)
             reasons.append(f"GATE_MISSING_OR_INVALID_DIGEST:{gate_id.value}")
             continue
         for ev in verdict.evidence_classes:
@@ -430,12 +602,18 @@ def evaluate_establishment(
     ext_flag = matrix.external_assurance_verified is True
     if not ext_flag:
         reasons.append("EXTERNAL_ASSURANCE_NOT_VERIFIED")
+    declared_evidence: set[EvidenceClassId] = {
+        ev for ev in matrix.evidence_classes_present if isinstance(ev, EvidenceClassId)
+    }
+    declared_only = declared_evidence - covered_evidence
+    if declared_only:
+        reasons.append(UNBACKED_EVIDENCE_CLASS_REASON)
     missing_evidence = sorted(
         (ev.value for ev in (_ALL_EVIDENCE_CLASSES - covered_evidence)),
     )
     if missing_evidence:
         reasons.append("MISSING_EVIDENCE_CLASSES")
-    pred_x = ext_flag and len(missing_evidence) == 0
+    pred_x = ext_flag and len(missing_evidence) == 0 and len(declared_only) == 0
 
     # -------------------------------------------------------------------------
     # 7. Testes adversariais ADV-01..ADV-18 (18/18) — Predicado A
@@ -476,6 +654,9 @@ def evaluate_establishment(
             continue
         if not _is_valid_sha256(adv_record.artifact_digest):
             adv_digest_error = True
+            if adv_record.artifact_digest == NULL_SHA256_HEX:
+                rejected_structural = True
+                reasons.append(NULL_SHA256_DIGEST_REASON)
             reasons.append(f"ADV_TEST_MISSING_OR_INVALID_DIGEST:{adv_id}")
             continue
         adv_tests_passed += 1
@@ -796,25 +977,25 @@ def ingest_governance_establishment_snapshot(
                 reason_code="INVALID_GOVERNANCE_SNAPSHOT",
             )
         raw_adv = sweep_evidence.get("adv")
-        if not isinstance(raw_adv, str):
-            raise AacaEst001Error(
-                "sweep-evidence.json deve declarar campo adv válido.",
-                reason_code="INVALID_SWEEP_ADV_ID",
+        if raw_adv is not None:
+            validated_adv_id = _parse_and_validate_sweep_adv(raw_adv, sweep_evidence)
+            adv_records.append(
+                EstAdvTestRecord(
+                    adv_id=validated_adv_id,
+                    status=_map_sweep_adv_status(sweep_evidence.get("status")),
+                    artifact_digest=None,
+                    notes=str(sweep_evidence.get("note", "")),
+                )
             )
-        adv_match = _ADV_PREFIX_RE.match(raw_adv.strip())
-        if adv_match is None:
-            raise AacaEst001Error(
-                f"Identificador ADV inválido em sweep-evidence.json: {raw_adv!r}.",
-                reason_code="INVALID_SWEEP_ADV_ID",
-            )
-        adv_records.append(
-            EstAdvTestRecord(
-                adv_id=adv_match.group(1),
-                status=_map_sweep_adv_status(sweep_evidence.get("status")),
-                artifact_digest=None,
-                notes=str(sweep_evidence.get("note", "")),
-            )
-        )
+        else:
+            raw_scope = sweep_evidence.get("sweepScope")
+            if raw_scope is None:
+                raw_scope = sweep_evidence.get("substrateScope")
+            if not isinstance(raw_scope, str) or not raw_scope.strip():
+                raise AacaEst001Error(
+                    "sweep-evidence.json deve declarar campo adv válido ou sweepScope de substrato não vazio.",
+                    reason_code="INVALID_SWEEP_ADV_ID",
+                )
 
     block_status = str(block0_assessments.get("blockStatus", "INCOMPLETE")).strip().upper()
     g0_reasons: list[str] = []

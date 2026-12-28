@@ -20,7 +20,7 @@ pub use billing_api::{HttpStripeClient, StripeApiClient, StripeSummaryCache};
 pub use cloud::{
     apply_revocation_notification_payload, hydrate_revocations_from_db, spawn_revocation_listener,
     spawn_revocation_pruner, CloudState, MetricsRegistry, OperatorSigningSeed, PgRevocationBackend,
-    DEFAULT_REVOCATION_PRUNE_INTERVAL, TOKEN_REVOCATION_CHANNEL,
+    DEFAULT_REVOCATION_PRUNE_INTERVAL, MAX_SIGNING_SEED_BYTES, TOKEN_REVOCATION_CHANNEL,
 };
 pub use consumer::MeterEventConsumer;
 pub use meter_worker::{
@@ -30,9 +30,9 @@ pub use meter_worker::{
 pub use supervisor::{ShutdownReport, WorkerSupervisor};
 pub use zkagent::{
     fail_closed_parse_verdict, parse_zkagent_bundle_bytes, parse_zkagent_input,
-    verify_zkagent_bundle, verify_zkagent_wire_package, ZkAgentBundle, ZkAgentInput,
-    ZkAgentPackage, ZkAgentVerifyRequest, ZkAgentWireVerifyRequest, ZKAGENT_BUNDLE_SCHEMA,
-    ZKAGENT_ENVELOPE_SCHEMA, ZKAGENT_MAGIC,
+    validate_canonical_wire_flags, verify_zkagent_bundle, verify_zkagent_wire_package,
+    ZkAgentBundle, ZkAgentInput, ZkAgentPackage, ZkAgentVerifyRequest, ZkAgentWireVerifyRequest,
+    ZKAGENT_BUNDLE_SCHEMA, ZKAGENT_ENVELOPE_MAX_BYTES, ZKAGENT_ENVELOPE_SCHEMA, ZKAGENT_MAGIC,
 };
 
 use arkhe_core::evidence::EvidenceCommitter;
@@ -68,6 +68,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const TENANT_ROSTERS_SCHEMA: &str = "arkhe-tenant-rosters/v1";
 
+/// Tamanho máximo aceito para o arquivo JSON de catálogo multi-tenant (`TenantRosters`, 4 MiB).
+pub const MAX_TENANT_ROSTERS_BYTES: usize = 4 * 1024 * 1024;
+
+/// Limite máximo de bytes por linha de cabeçalho MCP stdio (incluindo `\r\n`).
+pub const MAX_MCP_HEADER_LINE_BYTES: usize = 8_192;
+
+/// Limite máximo de linhas de cabeçalho MCP stdio por frame.
+pub const MAX_MCP_HEADER_LINES: usize = 64;
+
 /// Per-tenant trust rosters (P-05).
 ///
 /// Each tenant maps to one or more allowed [`Trust`] rosters so key rotation
@@ -87,7 +96,20 @@ pub struct TenantRosters {
 
 impl TenantRosters {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let parsed: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        use std::io::Read;
+
+        let file = std::fs::File::open(path)?;
+        let max_read = (MAX_TENANT_ROSTERS_BYTES as u64).saturating_add(1);
+        let mut raw = Vec::new();
+        file.take(max_read).read_to_end(&mut raw)?;
+        if raw.len() > MAX_TENANT_ROSTERS_BYTES {
+            anyhow::bail!(
+                "FAIL_CLOSED: arquivo TenantRosters '{}' excede o limite de {} bytes",
+                path.display(),
+                MAX_TENANT_ROSTERS_BYTES
+            );
+        }
+        let parsed: Self = serde_json::from_slice(&raw)?;
         if parsed.schema != TENANT_ROSTERS_SCHEMA {
             anyhow::bail!("tenant rosters schema is not {TENANT_ROSTERS_SCHEMA}");
         }
@@ -1126,15 +1148,36 @@ pub async fn serve_stdio_async(
 }
 
 fn read_frame(reader: &mut impl std::io::BufRead) -> anyhow::Result<Option<Value>> {
+    use std::io::{BufRead, Read};
+
     let mut content_length = None;
+    let mut header_lines = 0usize;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            return Ok(None);
+        let bytes_read = reader
+            .by_ref()
+            .take((MAX_MCP_HEADER_LINE_BYTES + 1) as u64)
+            .read_line(&mut line)?;
+        if bytes_read == 0 {
+            if header_lines == 0 {
+                return Ok(None);
+            }
+            anyhow::bail!("FAIL_CLOSED: EOF inesperado ao ler cabeçalhos do frame MCP");
+        }
+        if bytes_read > MAX_MCP_HEADER_LINE_BYTES {
+            anyhow::bail!(
+                "FAIL_CLOSED: linha de cabeçalho MCP excede o limite de {MAX_MCP_HEADER_LINE_BYTES} bytes"
+            );
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
+        }
+        header_lines += 1;
+        if header_lines > MAX_MCP_HEADER_LINES {
+            anyhow::bail!(
+                "FAIL_CLOSED: frame MCP excede o limite máximo de {MAX_MCP_HEADER_LINES} linhas de cabeçalho"
+            );
         }
         if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
             content_length = Some(rest.trim().parse::<usize>()?);
@@ -6784,5 +6827,65 @@ mod tests {
         let (st, raw) = raw_http_request(addr, "POST", "/v1/auth/revoke", &[], &body).await;
         assert_eq!(st, 401, "{raw}");
         assert!(raw.contains("AUTH_REQUIRED"), "{raw}");
+    }
+
+    #[test]
+    fn read_frame_rejects_oversized_header_line_and_excessive_headers_fail_closed() {
+        use std::io::Cursor;
+
+        // 1. Frame válido dentro dos limites continua sendo aceito.
+        let valid_body = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let valid_frame = format!(
+            "Content-Length: {}\r\n\r\n{}",
+            valid_body.len(),
+            std::str::from_utf8(valid_body).unwrap()
+        );
+        let mut cursor = Cursor::new(valid_frame.into_bytes());
+        let parsed = read_frame(&mut cursor)
+            .expect("frame MCP válido deve ser aceito")
+            .expect("frame MCP presente");
+        assert_eq!(parsed["method"], "ping");
+
+        // 2. Linha de cabeçalho acima de MAX_MCP_HEADER_LINE_BYTES (sem quebra de linha) deve falhar fechado.
+        let oversized_line = format!(
+            "X-Oversized: {}\r\n\r\n",
+            "a".repeat(MAX_MCP_HEADER_LINE_BYTES)
+        );
+        let mut oversized_cursor = Cursor::new(oversized_line.into_bytes());
+        let err = read_frame(&mut oversized_cursor).expect_err(
+            "linha de cabeçalho acima de MAX_MCP_HEADER_LINE_BYTES deve falhar fechado",
+        );
+        assert!(
+            err.to_string().contains("FAIL_CLOSED"),
+            "erro inesperado para linha de cabeçalho longa: {err}"
+        );
+
+        // 3. Linha longa sem terminador `\n` acima do limite também deve falhar fechado.
+        let unterminated = vec![b'A'; MAX_MCP_HEADER_LINE_BYTES + 128];
+        let mut unterminated_cursor = Cursor::new(unterminated);
+        let err = read_frame(&mut unterminated_cursor)
+            .expect_err("linha longa sem terminador deve falhar fechado");
+        assert!(
+            err.to_string().contains("FAIL_CLOSED"),
+            "erro inesperado para linha sem terminador: {err}"
+        );
+
+        // 4. Quantidade de linhas de cabeçalho acima de MAX_MCP_HEADER_LINES deve falhar fechado.
+        let mut excessive_headers = String::new();
+        for i in 0..=MAX_MCP_HEADER_LINES {
+            excessive_headers.push_str(&format!("X-Header-{i}: ok\r\n"));
+        }
+        excessive_headers.push_str(&format!(
+            "Content-Length: {}\r\n\r\n{}",
+            valid_body.len(),
+            std::str::from_utf8(valid_body).unwrap()
+        ));
+        let mut excessive_cursor = Cursor::new(excessive_headers.into_bytes());
+        let err = read_frame(&mut excessive_cursor)
+            .expect_err("mais de MAX_MCP_HEADER_LINES cabeçalhos devem falhar fechado");
+        assert!(
+            err.to_string().contains("FAIL_CLOSED"),
+            "erro inesperado para excesso de cabeçalhos: {err}"
+        );
     }
 }

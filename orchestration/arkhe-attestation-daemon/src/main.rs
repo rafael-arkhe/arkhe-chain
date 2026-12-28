@@ -9,11 +9,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_attestation_daemon::{
-    parse_expected_model_digest, serve_evidential_unix_socket_with_shutdown, serve_unix_socket,
-    serve_unix_socket_with_shutdown, AttestationLedger, ComputeAttestationPolicy,
-    EvidentialService, EvidentialSigningKey, FileAnchorStore, IsolatedAttestationService,
-    ModelAttestationPolicy, PeerAuthPolicy, PersistedFormalState, DEFAULT_SHUTDOWN_TIMEOUT,
-    DEFAULT_WINDOW_SECS,
+    parse_expected_model_digest, read_secret_file_strict_0600,
+    serve_evidential_unix_socket_with_shutdown, serve_unix_socket, serve_unix_socket_with_shutdown,
+    write_secret_file_atomic_0600, AttestationLedger, ComputeAttestationPolicy, EvidentialService,
+    EvidentialSigningKey, FileAnchorStore, IsolatedAttestationService, ModelAttestationPolicy,
+    PeerAuthPolicy, PersistedFormalState, DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WINDOW_SECS,
+    MAX_ED25519_KEY_FILE_BYTES,
 };
 use arkhe_kernel::AttestedAgiState;
 use clap::Parser;
@@ -96,9 +97,25 @@ struct Args {
 }
 
 fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, String> {
-    if path.exists() {
-        let raw = std::fs::read_to_string(path)
+    let key_exists = match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(format!(
+                "falha ao inspecionar metadados da chave Ed25519 em '{}': {e}",
+                path.display()
+            ));
+        }
+    };
+    if key_exists {
+        let raw_bytes = read_secret_file_strict_0600(path, MAX_ED25519_KEY_FILE_BYTES)
             .map_err(|e| format!("falha ao ler chave Ed25519 em '{}': {e}", path.display()))?;
+        let raw = String::from_utf8(raw_bytes).map_err(|e| {
+            format!(
+                "codificação UTF-8 inválida na chave Ed25519 em '{}': {e}",
+                path.display()
+            )
+        })?;
         let bytes = hex::decode(raw.trim())
             .map_err(|e| format!("chave Ed25519 inválida em '{}': {e}", path.display()))?;
         let arr: [u8; 32] = bytes
@@ -106,23 +123,14 @@ fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, String> {
             .map_err(|_| "chave Ed25519 deve ter exatamente 32 bytes".to_string())?;
         return Ok(SigningKey::from_bytes(&arr));
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("falha ao criar diretório '{}': {e}", parent.display()))?;
-    }
     let key = SigningKey::generate(&mut OsRng);
-    std::fs::write(path, hex::encode(key.to_bytes())).map_err(|e| {
+    let encoded = hex::encode(key.to_bytes());
+    write_secret_file_atomic_0600(path, encoded.as_bytes()).map_err(|e| {
         format!(
             "falha ao persistir chave Ed25519 em '{}': {e}",
             path.display()
         )
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("falha ao aplicar permissão 0600 na chave: {e}"))?;
-    }
     Ok(key)
 }
 

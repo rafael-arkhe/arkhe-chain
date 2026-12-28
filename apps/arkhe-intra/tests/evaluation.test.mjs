@@ -1922,45 +1922,86 @@ test('consumidor evaluationOverview() reutiliza objeto congelado de evaluator() 
   }
 });
 
-test('test_avaliacoes_session_guard_and_format_ui_error',()=>{
-  const pageSource=readFileSync(new URL('../app/avaliacoes/page.tsx',import.meta.url),'utf8');
+test('avaliacoes page uses resolveGovernanceAccessState for pending/session_error/forbidden/owner and formatUiError for operations', async () => {
+  const { resolveGovernanceAccessState, formatUiError } = await import('../lib/client.ts');
+  const { fileURLToPath } = await import('node:url');
+  const avaliacoesPath = fileURLToPath(new URL('../app/avaliacoes/page.tsx', import.meta.url));
+  const src = readFileSync(avaliacoesPath, 'utf8');
 
-  // Contrato de estados da tela /avaliacoes:
-  // 1. Sessão `user` deve ser envolvida por QueryPanelState (isPending, isError, error, retry) antes de avaliar !owner
+  // Contrato executável do resolver compartilhado
+  assert.equal(resolveGovernanceAccessState({ isPending: true, error: null, data: undefined }), 'loading');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: new Error('503'), data: undefined }), 'session_error');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'author' } }), 'forbidden');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'owner' } }), 'ready');
+  assert.equal(formatUiError(new Error('Falha controlada'), 'Operação indisponível.'), 'Falha controlada');
+  assert.equal(formatUiError(null, 'Operação indisponível.'), 'Operação indisponível.');
+
+  // Integração fail-closed na página /avaliacoes
   assert.match(
-    pageSource,
-    /<QueryPanelState\b[^>]*isPending=\{user\.isPending\}[^>]*isError=\{Boolean\(user\.error\)\}[^>]*error=\{user\.error\}[^>]*errorMessage="[^"]+"[^>]*onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[^>]*retryDisabled=\{user\.isFetching\}>[\s\S]*?\{!owner\s*\?\s*<Notice>Esta avaliação exige uma credencial de governança\.<\/Notice>\s*:\s*<QueryPanelState\b[^>]*isPending=\{rootQueryState\.isPending\}[\s\S]*?<\/QueryPanelState>\}[\s\S]*?<\/QueryPanelState>/,
-    'app/avaliacoes/page.tsx deve envolver a checagem !owner com QueryPanelState tratando user.isPending, user.error, user.refetch() e user.isFetching antes de exibir acesso negado',
+    src,
+    /const\s+accessState\s*=\s*resolveGovernanceAccessState\(\s*user\s*\)/,
+    'app/avaliacoes/page.tsx deve derivar accessState via resolveGovernanceAccessState(user)',
+  );
+  assert.equal(
+    /\{\s*!owner\s*\?/.test(src),
+    false,
+    'app/avaliacoes/page.tsx não deve renderizar {!owner ? ...} diretamente sem checar loading e session_error',
+  );
+  assert.match(
+    src,
+    /accessState\s*===\s*'loading'\s*\?[\s\S]*?<LoadingCards\s*\/>[\s\S]*?accessState\s*===\s*'session_error'\s*\?[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError(?:\s|=\s*\{true\})[\s\S]*?error=\{user\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[\s\S]*?retryDisabled=\{user\.isFetching\}[\s\S]*?\/>[\s\S]*?accessState\s*===\s*'forbidden'\s*\?[\s\S]*?<Notice>Esta avaliação exige uma credencial de governança\.<\/Notice>/,
+    'app/avaliacoes/page.tsx deve separar loading (<LoadingCards />), session_error (<QueryPanelState ... onRetry={user.refetch} />) e forbidden (<Notice>)',
   );
 
-  // 2. Importação de formatUiError de @/lib/client
-  assert.match(
-    pageSource,
-    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
-    'app/avaliacoes/page.tsx deve importar formatUiError de @/lib/client',
+  // Padronização de erros de operação com formatUiError
+  assert.equal(
+    /\b(?:err|error)\s+instanceof\s+Error\s*\?\s*(?:err|error)\.message\s*:\s*'Operação indisponível\.'/.test(src),
+    false,
+    'app/avaliacoes/page.tsx não deve formatar erros manualmente com instanceof Error ? message : Operação indisponível.',
   );
-
-  // 3. Mutações operation e executeConfirmDecision devem usar formatUiError(..., 'Operação indisponível.')
-  const operationMatch=pageSource.match(/async function operation\([^\n]+/);
-  assert.ok(operationMatch,'app/avaliacoes/page.tsx deve declarar async function operation');
-  assert.match(
-    operationMatch[0],
-    /formatUiError\(\s*\w+\s*,\s*'Operação indisponível\.'\s*\)/,
-    'operation em app/avaliacoes/page.tsx deve usar formatUiError com fallback "Operação indisponível."',
+  assert.ok(
+    (src.match(/formatUiError\([^,]+,\s*'Operação indisponível\.'\)/g) || []).length >= 2,
+    'app/avaliacoes/page.tsx deve usar formatUiError(..., \'Operação indisponível.\') nas operações de avaliação e confirmação',
   );
+});
 
-  const confirmMatch=pageSource.match(/async function executeConfirmDecision\([^\n]+/);
-  assert.ok(confirmMatch,'app/avaliacoes/page.tsx deve declarar async function executeConfirmDecision');
-  assert.match(
-    confirmMatch[0],
-    /formatUiError\(\s*\w+\s*,\s*'Operação indisponível\.'\s*\)/,
-    'executeConfirmDecision em app/avaliacoes/page.tsx deve usar formatUiError com fallback "Operação indisponível."',
-  );
+test('canonical() e hash() impõem pipeline fail-closed UTF-8 -> NFC -> JCS', () => {
+  const nfcTitle = 'Avaliação de café e proteção'.normalize('NFC');
+  const nfdTitle = 'Avaliação de café e proteção'.normalize('NFD');
+  assert.notEqual(nfcTitle, nfdTitle);
 
-  // 4. Nenhum catch manual com `instanceof Error ? ... : 'Operação indisponível.'` pode permanecer
-  assert.doesNotMatch(
-    pageSource,
-    /instanceof\s+Error\s*\?[^:]+:\s*'Operação indisponível\.'/,
-    'app/avaliacoes/page.tsx não deve usar catch manual com instanceof Error no lugar de formatUiError',
+  // (a) Paridade NFC/NFD para objetos e strings, Buffer direto e rejeição de surrogates isolados
+  assert.equal(hash({ title: nfcTitle }), hash({ title: nfdTitle }));
+  assert.equal(hash(nfcTitle), hash(nfdTitle));
+  assert.equal(canonical({ title: nfcTitle }), canonical({ title: nfdTitle }));
+  assert.equal(canonical(-0), '0');
+
+  const rawBytes = Buffer.from([0x00, 0xff, 0xfe, 0x41]);
+  assert.equal(hash(rawBytes), hash(Buffer.from([0x00, 0xff, 0xfe, 0x41])));
+  assert.throws(() => hash('\uD800'), TypeError);
+  assert.throws(() => hash('prefixo\uDC00sufixo'), TypeError);
+
+  // (b) Rejeição fail-closed de números não finitos (NaN, ±Infinity) com RangeError
+  assert.throws(() => canonical({ score: NaN }), RangeError);
+  assert.throws(() => canonical({ score: Infinity }), RangeError);
+  assert.throws(() => canonical({ score: -Infinity }), RangeError);
+
+  // (c) Rejeição fail-closed de undefined, tipos não-JSON, array esparso, ciclo e objeto não plano com TypeError
+  assert.throws(() => canonical({ a: 1, b: undefined }), TypeError);
+  assert.throws(() => canonical(undefined), TypeError);
+  assert.throws(() => canonical({ big: 1n }), TypeError);
+  assert.throws(() => canonical({ sym: Symbol('s') }), TypeError);
+  assert.throws(() => canonical({ fn: () => {} }), TypeError);
+  // eslint-disable-next-line no-sparse-arrays
+  assert.throws(() => canonical([1, , 3]), TypeError);
+  assert.throws(() => canonical(new Date('2026-12-27T00:00:00.000Z')), TypeError);
+  const cyclic = { self: null };
+  cyclic.self = cyclic;
+  assert.throws(() => canonical(cyclic), TypeError);
+
+  // (d) Rejeição fail-closed de colisão de chaves pós-NFC
+  assert.throws(
+    () => canonical({ ['caf\u00e9']: 1, ['cafe\u0301']: 2 }),
+    /colisão de chaves pós-NFC/i,
   );
 });

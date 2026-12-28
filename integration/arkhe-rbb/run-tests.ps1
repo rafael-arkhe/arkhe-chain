@@ -31,6 +31,7 @@ try {
         Invoke-Stage 'node-install' 'npm.cmd' @('ci','--ignore-scripts','--no-audit','--no-fund') $taskDirectory
     }
     Invoke-Stage 'python-reference' $Python @('integration/arkhe-rbb/python/reference_vectors.py') $taskWorkspace
+    Invoke-Stage 'python-reference-tests' $Python @('-m','unittest','discover','-s','integration/arkhe-rbb/python','-v') $taskWorkspace
     Invoke-Stage 'rust-regression' 'cargo' @('test','-p','arkhe-verify-core','--features','rbb-pqc','--locked') $taskWorkspace
     Invoke-Stage 'hybrid-fixture-build' 'cargo' @('build','-p','arkhe-verify-core','--example','rbb_sign_fixture','--features','rbb-pqc','--locked') $taskWorkspace
     Invoke-Stage 'evm-execution' 'npm.cmd' @('test') $taskDirectory

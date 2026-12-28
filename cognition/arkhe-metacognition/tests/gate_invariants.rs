@@ -479,6 +479,7 @@ fn phi_c_boundary_and_camada0_non_predatory_gate_enforces_fail_closed() {
     // 2. Âncora Camada 0 (governance/camada0/CONSTITUTION-v1.json) carregada e verificada.
     let anchor = Camada0ConstitutionAnchor::embedded().expect("CONSTITUTION-v1.json válida");
     assert_eq!(anchor.policy_id, "arkhe-constitution");
+    assert_eq!(anchor.jurisdictions, vec!["BR".to_string()]);
     assert!(anchor.effects.iter().any(|e| e == "run_tests"));
     assert!(anchor.reserved.iter().any(|r| r == "sign_constitution"));
     assert!(anchor.reserved.iter().any(|r| r == "promote_to_production"));
@@ -701,4 +702,136 @@ fn test_strict_mode_blocks_missing_constitutional_signals() {
     assert!(d_valid.approved);
     assert_eq!(d_valid.status, AUTHORIZED_FOR_INTEGRATION);
     assert_eq!(gate.last_phi_c_verdict(), PhiCBoundaryVerdict::Pass);
+}
+
+#[test]
+fn camada0_constitution_anchor_preserves_and_validates_iso3166_jurisdictions() {
+    use arkhe_metacognition::Camada0ConstitutionAnchor;
+
+    // 1. Âncora embutida preserva jurisdictions=["BR"].
+    let embedded = Camada0ConstitutionAnchor::embedded()
+        .expect("CONSTITUTION-v1.json canônica deve validar com jurisdictions");
+    assert_eq!(embedded.jurisdictions, vec!["BR".to_string()]);
+
+    // 2. Múltiplas jurisdições ISO-3166-1 alpha-2 válidas são preservadas e ordenadas canonicamente.
+    let valid_multi = r#"{
+        "payload": {
+            "policy_id": "arkhe-constitution",
+            "statements": {
+                "schema": "arkhe.governance.constitution/1",
+                "effects": ["run_tests"],
+                "reserved": ["sign_constitution"],
+                "jurisdictions": ["US", "BR"]
+            }
+        },
+        "version": 1
+    }"#;
+    let parsed_multi = Camada0ConstitutionAnchor::from_json(valid_multi)
+        .expect("constituição com jurisdictions válidas deve ser aceita");
+    assert_eq!(
+        parsed_multi.jurisdictions,
+        vec!["BR".to_string(), "US".to_string()]
+    );
+
+    // 3. Constituição sem jurisdictions ou com lista vazia/inválida/duplicada deve falhar fechado.
+    let invalid_cases = [
+        (
+            "ausente",
+            r#"{
+                "payload": {
+                    "policy_id": "arkhe-constitution",
+                    "statements": {
+                        "schema": "arkhe.governance.constitution/1",
+                        "effects": ["run_tests"],
+                        "reserved": ["sign_constitution"]
+                    }
+                },
+                "version": 1
+            }"#,
+        ),
+        (
+            "vazio",
+            r#"{
+                "payload": {
+                    "policy_id": "arkhe-constitution",
+                    "statements": {
+                        "schema": "arkhe.governance.constitution/1",
+                        "effects": ["run_tests"],
+                        "reserved": ["sign_constitution"],
+                        "jurisdictions": []
+                    }
+                },
+                "version": 1
+            }"#,
+        ),
+        (
+            "minusculo",
+            r#"{
+                "payload": {
+                    "policy_id": "arkhe-constitution",
+                    "statements": {
+                        "schema": "arkhe.governance.constitution/1",
+                        "effects": ["run_tests"],
+                        "reserved": ["sign_constitution"],
+                        "jurisdictions": ["br"]
+                    }
+                },
+                "version": 1
+            }"#,
+        ),
+        (
+            "tres_letras",
+            r#"{
+                "payload": {
+                    "policy_id": "arkhe-constitution",
+                    "statements": {
+                        "schema": "arkhe.governance.constitution/1",
+                        "effects": ["run_tests"],
+                        "reserved": ["sign_constitution"],
+                        "jurisdictions": ["BRA"]
+                    }
+                },
+                "version": 1
+            }"#,
+        ),
+        (
+            "nao_alfabetico",
+            r#"{
+                "payload": {
+                    "policy_id": "arkhe-constitution",
+                    "statements": {
+                        "schema": "arkhe.governance.constitution/1",
+                        "effects": ["run_tests"],
+                        "reserved": ["sign_constitution"],
+                        "jurisdictions": ["B1"]
+                    }
+                },
+                "version": 1
+            }"#,
+        ),
+        (
+            "duplicado",
+            r#"{
+                "payload": {
+                    "policy_id": "arkhe-constitution",
+                    "statements": {
+                        "schema": "arkhe.governance.constitution/1",
+                        "effects": ["run_tests"],
+                        "reserved": ["sign_constitution"],
+                        "jurisdictions": ["BR", "BR"]
+                    }
+                },
+                "version": 1
+            }"#,
+        ),
+    ];
+
+    for (case_name, raw_json) in invalid_cases {
+        let err = Camada0ConstitutionAnchor::from_json(raw_json)
+            .expect_err(&format!("caso inválido '{case_name}' deve falhar fechado"));
+        assert!(
+            err.contains("jurisdictions"),
+            "erro para caso '{case_name}' deve mencionar jurisdictions, obtido: {err}"
+        );
+    }
 }

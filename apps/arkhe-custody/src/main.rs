@@ -59,6 +59,7 @@ impl HttpRekorKmsSigner {
                     .is_ok_and(arkhe_core::egress::is_loopback_ip)
         });
         let client = reqwest::blocking::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(arkhe_core::egress::SafeEgressResolver::new(
                 allow_loopback,

@@ -1,7 +1,13 @@
 'use client';
+import { useMemo } from 'react';
 import { ArrowRight, Layers3 } from 'lucide-react';
 import type { Dashboard, User } from '@intra/lib/types';
 import { stateNames } from '@intra/lib/types';
+import {
+  buildExecutiveFocusRows,
+  buildFinanceFocusRows,
+  type PersonaFocusRow,
+} from '../lib/onboarding-draft';
 import { useEnterprise } from './enterprise-context';
 
 export function PersonaFocus({
@@ -15,9 +21,17 @@ export function PersonaFocus({
 }) {
   const { persona } = useEnterprise();
   const docs = dashboard.documents;
+  const financeRows = useMemo(
+    () => (persona.id === 'finance' ? buildFinanceFocusRows(docs, coreUrl) : []),
+    [persona.id, docs, coreUrl],
+  );
+  const executiveRows = useMemo(
+    () => (persona.id === 'executive' ? buildExecutiveFocusRows(docs, coreUrl) : []),
+    [persona.id, docs, coreUrl],
+  );
   let title = '';
   let description = '';
-  let rows: { label: string; detail: string; href: string }[] = [];
+  let rows: PersonaFocusRow[] = [];
 
   switch (persona.id) {
     case 'legal':
@@ -37,11 +51,7 @@ export function PersonaFocus({
       title = 'Documentos por etapa';
       description =
         'Visão do fluxo documental. Reconciliação financeira e custos não estão integrados.';
-      rows = Object.entries(stateNames).map(([state, label]) => ({
-        label,
-        detail: `${docs.filter(doc => doc.state === state).length} documento(s)`,
-        href: `${coreUrl}/documentos`,
-      }));
+      rows = financeRows;
       break;
     case 'compliance':
       title = 'Revisão e aprovação de evidências';
@@ -93,12 +103,7 @@ export function PersonaFocus({
       title = 'Visão documental por departamento';
       description =
         'Resumo da base acessível à sua conta. Este painel não estima ROI ou risco financeiro.';
-      const departments = [...new Set(docs.map(doc => doc.department))];
-      rows = departments.slice(0, 6).map(department => ({
-        label: department,
-        detail: `${docs.filter(doc => doc.department === department && doc.state === 'published').length} publicado(s) / ${docs.filter(doc => doc.department === department).length} documento(s)`,
-        href: `${coreUrl}/documentos`,
-      }));
+      rows = executiveRows;
       break;
     }
     case 'audit':

@@ -1971,7 +1971,8 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         """Falha fechado quando hhi_bps diverge das participações reais ou dimensions diverge das participações."""
         import copy
 
-        # 1. HHI declarado menor que o HHI real recomputado de participant_shares_bps (bypass de limiar).
+        # 1. HHI declarado menor que o HHI real recomputado de participant_shares_bps (bypass de limiar)
+        # deve emitir tanto POL_G1_HHI_MISMATCH quanto EVIDENCE_POL_G1_THRESHOLD_EXCEEDED.
         forged_low = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
         forged_low["segments"][0]["dimensions"]["market_share_bps"] = 2000
         forged_low["segments"][0]["participant_shares_bps"]["market_share_bps"] = [
@@ -2119,71 +2120,321 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         # 2. Bundles com regime_kind contraditório às métricas (mesmo com digest/assinatura válidos) falham fechado.
         contradictory_cases = (
             (
-                {
-                    "adoption": 0.42,
-                    "employment": 0.03,
-                    "wages": 0.02,
-                    "concentration": 0.80,
-                },
-                350,
-                "BASELINE_STABLE",
-                "CONCENTRATION_SHOCK",
-            ),
-            (
-                {
-                    "adoption": 0.42,
-                    "employment": 0.03,
-                    "wages": 0.02,
-                    "concentration": 0.31,
-                },
+                "indeterminate_claimed_as_baseline",
+                {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.31},
                 rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
-                "DIFFUSION_AUGMENTATION",
+                "BASELINE_STABLE",
                 "INDETERMINATE",
             ),
             (
+                "concentration_shock_claimed_as_diffusion",
                 {
-                    "adoption": 0.55,
-                    "employment": -0.08,
-                    "wages": 0.01,
-                    "concentration": 0.30,
+                    "adoption": 0.42,
+                    "employment": 0.03,
+                    "wages": 0.02,
+                    "concentration": rgc.POL_G2_CONCENTRATION_SHOCK_THRESHOLD,
+                },
+                350,
+                "DIFFUSION_AUGMENTATION",
+                "CONCENTRATION_SHOCK",
+            ),
+            (
+                "displacement_employment_claimed_as_diffusion",
+                {
+                    "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                    "employment": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                    "wages": 0.02,
+                    "concentration": 0.31,
                 },
                 350,
                 "DIFFUSION_AUGMENTATION",
                 "DISPLACEMENT_TRANSITION",
             ),
+            (
+                "displacement_wages_claimed_as_baseline",
+                {
+                    "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                    "employment": 0.01,
+                    "wages": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                    "concentration": 0.31,
+                },
+                350,
+                "BASELINE_STABLE",
+                "DISPLACEMENT_TRANSITION",
+            ),
+            (
+                "diffusion_claimed_as_baseline",
+                {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.31},
+                350,
+                "BASELINE_STABLE",
+                "DIFFUSION_AUGMENTATION",
+            ),
+            (
+                "baseline_claimed_as_concentration_shock",
+                {"adoption": 0.10, "employment": 0.01, "wages": 0.01, "concentration": 0.20},
+                350,
+                "CONCENTRATION_SHOCK",
+                "BASELINE_STABLE",
+            ),
         )
-        for dims, uncertainty_bps, claimed_regime, expected_regime in contradictory_cases:
-            base_payload = _make_pol_g2_payload()
-            instrument = dict(base_payload["measurement_instrument"])
-            instrument["uncertainty_bps"] = uncertainty_bps
-            contradictory_payload = _make_pol_g2_payload(
-                dimensions=dims,
-                measurement_instrument=instrument,
-                regime_kind=claimed_regime,
-            )
-            res = ev.verify_evidence_bundle(
-                _sign_bundle(contradictory_payload, signer_identity="auditor@independent-lab.org")
-            )
-            self.assertFalse(
-                res["ok"],
-                msg=f"Bundle com regime_kind={claimed_regime!r} (esperado {expected_regime!r}) deveria ser rejeitado",
-            )
-            self.assertIn(rgc.POL_G2_REGIME_CLASSIFICATION_MISMATCH, res["error_codes"])
 
-        # 3. Bundles coerentes com a classificação canônica continuam aprovados.
-        for dims, uncertainty_bps, _claimed, expected_regime in contradictory_cases:
-            base_payload = _make_pol_g2_payload()
-            instrument = dict(base_payload["measurement_instrument"])
-            instrument["uncertainty_bps"] = uncertainty_bps
-            coherent_payload = _make_pol_g2_payload(
-                dimensions=dims,
-                measurement_instrument=instrument,
-                regime_kind=expected_regime,
+        for label, dims, uncertainty_bps, claimed_regime, expected_regime in contradictory_cases:
+            with self.subTest(case=label):
+                base_payload = _make_pol_g2_payload()
+                instrument = dict(base_payload["measurement_instrument"])
+                instrument["uncertainty_bps"] = uncertainty_bps
+
+                contradictory_payload = _make_pol_g2_payload(
+                    dimensions=dims,
+                    measurement_instrument=instrument,
+                    regime_kind=claimed_regime,
+                )
+                res_bad = ev.verify_evidence_bundle(
+                    _sign_bundle(
+                        contradictory_payload, signer_identity="auditor@independent-lab.org"
+                    )
+                )
+                self.assertFalse(res_bad["ok"], msg=f"{label} deveria falhar fechado: {res_bad}")
+                self.assertIn(rgc.POL_G2_REGIME_CLASSIFICATION_MISMATCH, res_bad["error_codes"])
+
+                # 3. Bundles coerentes com a classificação canônica continuam aprovados.
+                coherent_payload = _make_pol_g2_payload(
+                    dimensions=dims,
+                    measurement_instrument=instrument,
+                    regime_kind=expected_regime,
+                )
+                res_ok = ev.verify_evidence_bundle(
+                    _sign_bundle(coherent_payload, signer_identity="auditor@independent-lab.org")
+                )
+                self.assertTrue(res_ok["ok"], msg=f"{label} coerente deveria passar: {res_ok}")
+
+    def test_pol_g2_contract_thresholds_match_observatory(self) -> None:
+        """Garante paridade exata de classificação e isolamento TCB entre o contrato offline e `political_economy_observatory.py`."""
+        import ast
+        import importlib.util
+        import subprocess
+
+        observatory_path = (
+            ROOT
+            / "cognition"
+            / "arkhe-runtime"
+            / "arkhe_runtime"
+            / "political_economy_observatory.py"
+        )
+        self.assertTrue(observatory_path.is_file(), msg=f"Arquivo ausente: {observatory_path}")
+
+        # 1. Verifica que nem o contrato nem o verificador offline importam `arkhe_runtime`.
+        for offline_file in (
+            ROOT / "scripts" / "release_governance_contract.py",
+            ROOT / "scripts" / "verify_release_evidence.py",
+        ):
+            offline_tree = ast.parse(
+                offline_file.read_text(encoding="utf-8"), filename=str(offline_file)
             )
-            res_ok = ev.verify_evidence_bundle(
-                _sign_bundle(coherent_payload, signer_identity="auditor@independent-lab.org")
+            for node in ast.walk(offline_tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertFalse(
+                            alias.name == "arkhe_runtime" or alias.name.startswith("arkhe_runtime.")
+                        )
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertFalse(
+                        node.module == "arkhe_runtime" or node.module.startswith("arkhe_runtime.")
+                    )
+
+        # 2. Verificação AST fail-closed da delegação canônica (sempre executada em stdlib puro).
+        observatory_tree = ast.parse(
+            observatory_path.read_text(encoding="utf-8"), filename=str(observatory_path)
+        )
+        classifier_fn = next(
+            (
+                node
+                for node in ast.walk(observatory_tree)
+                if isinstance(node, ast.FunctionDef)
+                and node.name == "_classify_economic_regime_pol_g2"
+            ),
+            None,
+        )
+        self.assertIsNotNone(
+            classifier_fn,
+            msg="Função `_classify_economic_regime_pol_g2` ausente em `political_economy_observatory.py`.",
+        )
+        assert classifier_fn is not None
+
+        calls_loader = False
+        calls_contract_classifier = False
+        forbidden_thresholds = {0.65, 0.25, -0.05, 2500}
+        found_thresholds: set[int | float] = set()
+        for node in ast.walk(classifier_fn):
+            if isinstance(node, ast.Call):
+                if (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id == "_load_release_governance_contract"
+                ):
+                    calls_loader = True
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "classify_pol_g2_regime"
+                ):
+                    calls_contract_classifier = True
+            elif (
+                isinstance(node, ast.UnaryOp)
+                and isinstance(node.op, ast.USub)
+                and isinstance(node.operand, ast.Constant)
+                and isinstance(node.operand.value, (int, float))
+                and not isinstance(node.operand.value, bool)
+            ):
+                neg_val = -node.operand.value
+                if neg_val in forbidden_thresholds:
+                    found_thresholds.add(neg_val)
+            elif (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, (int, float))
+                and not isinstance(node.value, bool)
+                and node.value in forbidden_thresholds
+            ):
+                found_thresholds.add(node.value)
+
+        self.assertTrue(
+            calls_loader,
+            msg="`_classify_economic_regime_pol_g2` deve chamar `_load_release_governance_contract()`.",
+        )
+        self.assertTrue(
+            calls_contract_classifier,
+            msg="`_classify_economic_regime_pol_g2` deve delegar para `.classify_pol_g2_regime(...)`.",
+        )
+        self.assertEqual(
+            found_thresholds,
+            set(),
+            msg=(
+                "`_classify_economic_regime_pol_g2` não pode reintroduzir literais/limiares locais "
+                f"duplicados do contrato POL-G2: encontrados={sorted(found_thresholds)}"
+            ),
+        )
+
+        # 3. Validação dos 8 vetores de fronteira diretamente contra o contrato canônico.
+        vectors_with_expected = [
+            (
+                {
+                    "adoption": 0.90,
+                    "employment": -0.50,
+                    "wages": -0.50,
+                    "concentration": 0.95,
+                    "uncertainty_bps": 2500,
+                },
+                "INDETERMINATE",
+            ),
+            (
+                {
+                    "adoption": 0.90,
+                    "employment": -0.50,
+                    "wages": -0.50,
+                    "concentration": 0.65,
+                    "uncertainty_bps": 2499,
+                },
+                "CONCENTRATION_SHOCK",
+            ),
+            (
+                {
+                    "adoption": 0.25,
+                    "employment": -0.05,
+                    "wages": 0.10,
+                    "concentration": 0.649999,
+                    "uncertainty_bps": 0,
+                },
+                "DISPLACEMENT_TRANSITION",
+            ),
+            (
+                {
+                    "adoption": 0.25,
+                    "employment": 0.10,
+                    "wages": -0.05,
+                    "concentration": 0.649999,
+                    "uncertainty_bps": 0,
+                },
+                "DISPLACEMENT_TRANSITION",
+            ),
+            (
+                {
+                    "adoption": 0.25,
+                    "employment": 0.0,
+                    "wages": 0.0,
+                    "concentration": 0.649999,
+                    "uncertainty_bps": 0,
+                },
+                "DIFFUSION_AUGMENTATION",
+            ),
+            (
+                {
+                    "adoption": 0.30,
+                    "employment": -0.04,
+                    "wages": 0.01,
+                    "concentration": 0.30,
+                    "uncertainty_bps": 300,
+                },
+                "BASELINE_STABLE",
+            ),
+            (
+                {
+                    "adoption": 0.249999,
+                    "employment": 0.50,
+                    "wages": 0.50,
+                    "concentration": 0.30,
+                    "uncertainty_bps": 300,
+                },
+                "BASELINE_STABLE",
+            ),
+            (
+                {
+                    "adoption": 0.0,
+                    "employment": 0.0,
+                    "wages": 0.0,
+                    "concentration": 0.0,
+                    "uncertainty_bps": 0,
+                },
+                "BASELINE_STABLE",
+            ),
+        ]
+        vectors = [vec for vec, _ in vectors_with_expected]
+        expected_results = [expected for _, expected in vectors_with_expected]
+        contract_results = [
+            rgc.classify_pol_g2_regime(
+                {
+                    "adoption": v["adoption"],
+                    "employment": v["employment"],
+                    "wages": v["wages"],
+                    "concentration": v["concentration"],
+                },
+                v["uncertainty_bps"],
             )
-            self.assertTrue(res_ok["ok"], msg=res_ok["errors"])
+            for v in vectors
+        ]
+        self.assertEqual(contract_results, expected_results)
+
+        # 4. Sonda comportamental em subprocesso isolado quando `cryptography` estiver disponível.
+        if importlib.util.find_spec("cryptography") is not None:
+            probe_script = (
+                "import json, sys; "
+                f"sys.path.insert(0, {str(ROOT / 'cognition' / 'arkhe-runtime')!r}); "
+                "import arkhe_runtime.political_economy_observatory as peo; "
+                "vectors = json.loads(sys.stdin.read()); "
+                "out = {'results': [peo._classify_economic_regime_pol_g2(**v).value for v in vectors]}; "
+                "print(json.dumps(out))"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", probe_script],
+                input=json.dumps(vectors),
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"Falha ao executar sonda isolada do observatório: stderr={proc.stderr}",
+            )
+            probe_data = json.loads(proc.stdout)
+            self.assertEqual(contract_results, probe_data["results"])
 
 
 def _make_pol_g2_legacy_payload(**overrides: object) -> dict:
@@ -2606,6 +2857,53 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
 
     def test_pol_g1_rust_python_allowlist_parity(self) -> None:
         test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na()
+
+    def test_pol_g1_rejects_zero_dimension_not_in_participant_shares(self) -> None:
+        """Falha fechado quando dimensions[dim] == 0 não consta em participant_shares_bps[dim]."""
+        import copy
+
+        for dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
+            with self.subTest(dimension=dim):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                seg = payload["segments"][0]
+                seg["dimensions"][dim] = 0
+                seg["participant_shares_bps"][dim] = [3000, 1750, 1750, 1750, 1750]
+                seg["hhi_bps"] = max(
+                    ev._compute_pol_g1_hhi_bps(shares)
+                    for shares in seg["participant_shares_bps"].values()
+                )
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.POL_G1_HHI_MISMATCH, res["error_codes"])
+
+    def test_pol_g1_rejects_whitespace_padded_region_and_sector(self) -> None:
+        """Falha fechado quando region_code ou sector_code possui espaços, tabs ou quebras de linha nas bordas."""
+        import copy
+
+        for padded_region in ("  BR  ", "\tBR", "BR\n"):
+            with self.subTest(region_code=padded_region):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                payload["segments"][0]["region_code"] = padded_region
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_SEGMENT_INVALID, res["error_codes"])
+
+        for padded_sector in ("\tCNAE-6201\n", "  CNAE-6201  ", "ISIC-J62\n"):
+            with self.subTest(sector_code=padded_sector):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                payload["segments"][0]["sector_code"] = padded_sector
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_SEGMENT_INVALID, res["error_codes"])
 
     def test_pol_g2_rejects_missing_instrument_or_dimension(self) -> None:
         test_pol_g2_canonical_schema_enforces_four_dimensions_f0_i08_and_tcb()

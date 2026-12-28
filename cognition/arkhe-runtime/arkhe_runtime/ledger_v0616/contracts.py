@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, ItemsView, Iterator, KeysView, ValuesView
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -38,6 +38,7 @@ ANCHOR_SIGN_DOMAIN = "AACA-ANCHOR-REGISTRY-v0.6.16"
 APPROVAL_SIGN_DOMAIN = "AACA-RECOVERY-APPROVAL-v0.6.16"
 NCA001_REPORT_SIGN_DOMAIN = "AACA-NCA001-GATE-REPORT-v0.6.17"
 PLATFORM_ATTESTATION_SIGN_DOMAIN = "AACA-PLATFORM-LOCK-ATTESTATION-v0.6.17"
+ADVERSARIAL_ATTESTATION_DOMAIN_TAG = "ARKHE_LEDGER_V0617_ADVERSARIAL_RESULTS_V1"
 
 ANCHOR_SCHEMA = "aaca-anchor-registry-v0.6.16"
 MANIFEST_SCHEMA = "aaca-recovery-manifest-v0.6.16"
@@ -45,7 +46,16 @@ APPROVAL_SCHEMA = "aaca-recovery-approval-v0.6.16"
 RECOVERY_OP_SCHEMA = "aaca-recovery-op-journal-v0.6.16"
 APPROVAL_OP_SCHEMA = "aaca-approval-op-journal-v0.6.16"
 TX_INTENT_SCHEMA = "aaca-tx-intent-journal-v0.6.16"
+ROTATION_INTENT_SCHEMA = "aaca-rotation-intent-journal-v0.6.17"
+ROTATION_FAULT_POINTS: frozenset[str] = frozenset(
+    {
+        "AFTER_ROTATION_INTENT",
+        "AFTER_ARCHIVE_WRITTEN",
+        "AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR",
+    }
+)
 PLATFORM_ATTESTATION_SCHEMA = "aaca-platform-lock-attestation-v0.6.17"
+ADVERSARIAL_ATTESTATION_SCHEMA = "aaca-adversarial-results-attestation-v0.6.17"
 PLATFORM_ATTESTATION_OS_NAMES: frozenset[str] = frozenset({"posix", "nt"})
 PLATFORM_ATTESTATION_KEYS: frozenset[str] = frozenset(
     {
@@ -62,7 +72,41 @@ PLATFORM_ATTESTATION_KEYS: frozenset[str] = frozenset(
         "signature_ed25519",
     }
 )
+ADVERSARIAL_ATTESTATION_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "policy_version",
+        "domain_tag",
+        "commit_sha",
+        "h173_h184_results",
+        "fault_matrix",
+        "signer_key_id",
+        "signer_role",
+        "signature_hex",
+    }
+)
 H173_H184_CHECK_IDS: tuple[str, ...] = tuple(f"H-{idx}" for idx in range(173, 185))
+CANONICAL_H173_H184_IDS: frozenset[str] = frozenset(H173_H184_CHECK_IDS)
+CANONICAL_FAULT_BOUNDARY_IDS: frozenset[str] = frozenset(
+    {
+        "recovery:AFTER_STARTED",
+        "recovery:AFTER_QUARANTINE_PUBLISHED",
+        "recovery:AFTER_RECOVERED_PUBLISHED",
+        "recovery:AFTER_MANIFEST_PUBLISHED",
+        "recovery:AFTER_PENDING_PUBLISHED",
+        "recovery:AFTER_ANCHOR_COMMITTED",
+        "approval:AFTER_APPROVAL_JOURNAL",
+        "approval:AFTER_APPROVAL_PUBLISHED",
+        "approval:AFTER_ANCHOR_APPROVED",
+        "approval:AFTER_MARKER_REMOVED",
+        "approval:BETWEEN_PUBLISH_AND_JOURNAL_UPDATE",
+        "tx:AFTER_TX_INTENT",
+        "tx:DURING_APPEND_PARTIAL_WRITE",
+        "tx:DURING_APPEND_FSYNC_ERROR",
+        "tx:AFTER_EVENT_APPENDED",
+        "tx:AFTER_ANCHOR_HEAD_UPDATED",
+    }
+)
 
 VALID_ROLES = frozenset(
     {
@@ -87,6 +131,8 @@ OPERATION_ROLES: dict[str, frozenset[str]] = {
     "SIGN_ANCHOR_REGISTRY": frozenset({"anchor_authority"}),
     "SIGN_NCA001_REPORT": frozenset({"m4_gate", "anchor_authority"}),
     "SIGN_PLATFORM_ATTESTATION": frozenset({"m4_gate", "anchor_authority"}),
+    "SIGN_ADVERSARIAL_RESULTS": frozenset({"m4_gate", "anchor_authority"}),
+    "APPROVE_G12_HOMOLOGATION": frozenset({"recovery_approver", "adjudicator", "anchor_authority"}),
 }
 
 RETENTION_ENUM = frozenset({"REQUIRED", "NOT_RETAINED"})
@@ -122,9 +168,48 @@ QUARANTINE_BLOCKED_SOURCE_STATUSES = frozenset(
     }
 )
 
-# Códigos de falha fail-closed (P0-01 / P0-04)
+# Códigos de falha fail-closed (P0-01 / P0-04 / G1 / G3 / NCA-001 / V617-I13)
 SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR = "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR"
 APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH = "APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH"
+WITNESS_REQUIRED_FOR_NCA001_CONTROLLED = "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED"
+WITNESS_DIRECTORY_NOT_DISJOINT = "WITNESS_DIRECTORY_NOT_DISJOINT"
+CLI_EVIDENCE_EXECUTION_REQUIRED = "CLI_EVIDENCE_EXECUTION_REQUIRED"
+REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT: int = 16
+PRINCIPAL_REVOKED_REUSE_FORBIDDEN = "PRINCIPAL_REVOKED_REUSE_FORBIDDEN"
+PRINCIPAL_ALREADY_REGISTERED = "PRINCIPAL_ALREADY_REGISTERED"
+PRINCIPAL_ALREADY_REVOKED = "PRINCIPAL_ALREADY_REVOKED"
+
+# ---------------------------------------------------------------------------
+# Contrato de bloqueio fail-closed para filesystems de rede (NFS/SMB/CIFS)
+# ---------------------------------------------------------------------------
+
+BLOCKED_NETWORK_FILESYSTEM_TYPES: frozenset[str] = frozenset(
+    {
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb",
+        "smb2",
+        "smb3",
+        "smbfs",
+    }
+)
+BLOCKED_NETWORK_FILESYSTEM_PREFIXES: tuple[str, ...] = ("nfs",)
+NFS_UNSUPPORTED_FAIL_CLOSED = "NFS_UNSUPPORTED_FAIL_CLOSED"
+NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED = "NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED"
+G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION = "G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION"
+
+# Itens explicitamente marcados como BLOCKED para fase dedicada (fora desta correção tática Linux):
+# - F_FULLFSYNC em macOS APFS (`sync_parent_dir`)
+# - Validação da matriz J1–J12
+MACOS_APFS_FULLFSYNC_STATUS = "BLOCKED"
+MATRIX_J1_J12_VALIDATION_STATUS = "BLOCKED"
+
+# Limites anti-DoS fail-closed de desserialização JSON estrita (K1–K24) e teto de segmento
+# (DEFAULT_MAX_JSON_BYTES e DEFAULT_MAX_JSON_DEPTH declarados uma única vez no topo do módulo)
+JSON_DOS_LIMIT_EXCEEDED: str = "JSON_DOS_LIMIT_EXCEEDED"
+MAX_EVENTS_PER_SEGMENT: int = 1_000
+SEGMENT_EVENT_LIMIT_EXCEEDED: str = "SEGMENT_EVENT_LIMIT_EXCEEDED"
 
 
 @dataclass(frozen=True)
@@ -188,6 +273,21 @@ TX_INTENT_KEYS = frozenset(
         "new_event_count",
         "new_file_sha256",
         "signed_event",
+    }
+)
+
+ROTATION_INTENT_KEYS = frozenset(
+    {
+        "schema",
+        "ledger_id",
+        "prev_segment_id",
+        "next_segment_id",
+        "prev_head_digest",
+        "prev_event_count",
+        "prev_file_sha256",
+        "archive_path",
+        "new_file_sha256",
+        "checkpoint",
     }
 )
 
@@ -472,6 +572,123 @@ class SignedPlatformAttestation:
 
 
 @dataclass(frozen=True)
+class SignedAdversarialResultsAttestation:
+    """Contrato imutável e fechado de atestação Ed25519 dos resultados adversariais `v0.6.17`.
+
+    Substitui JSONs não assinados e contagens permissivas (`len(fault_matrix) >= 16`)
+    por um envelope criptográfico vinculado a `commit_sha`, `domain_tag` dedicado
+    (`ADVERSARIAL_ATTESTATION_DOMAIN_TAG`), conjunto exato `CANONICAL_H173_H184_IDS`
+    (12 checks) e conjunto fechado `CANONICAL_FAULT_BOUNDARY_IDS` (16 fronteiras reais
+    de persistência).
+    """
+
+    commit_sha: str
+    h173_h184_results: dict[str, bool]
+    fault_matrix: dict[str, FaultRecoveryStatus]
+    signer_key_id: str
+    signature_hex: str
+    signer_role: str = "m4_gate"
+    domain_tag: str = ADVERSARIAL_ATTESTATION_DOMAIN_TAG
+    schema: str = ADVERSARIAL_ATTESTATION_SCHEMA
+    policy_version: str = POLICY_VERSION
+
+    def __post_init__(self) -> None:
+        if self.schema != ADVERSARIAL_ATTESTATION_SCHEMA:
+            raise IntegrityError(f"INVALID_ADVERSARIAL_ATTESTATION_SCHEMA ({self.schema!r})")
+        if self.policy_version != POLICY_VERSION:
+            raise IntegrityError(
+                f"INVALID_ADVERSARIAL_ATTESTATION_POLICY ({self.policy_version!r})"
+            )
+        if self.domain_tag != ADVERSARIAL_ATTESTATION_DOMAIN_TAG:
+            raise IntegrityError(
+                f"INVALID_ADVERSARIAL_ATTESTATION_DOMAIN_TAG ({self.domain_tag!r})"
+            )
+        if not isinstance(self.commit_sha, str) or not _COMMIT_SHA_RE.match(self.commit_sha):
+            raise IntegrityError(
+                f"INVALID_ADVERSARIAL_ATTESTATION_COMMIT_SHA ({self.commit_sha!r})"
+            )
+        if (
+            not isinstance(self.h173_h184_results, dict)
+            or frozenset(self.h173_h184_results.keys()) != CANONICAL_H173_H184_IDS
+        ):
+            raise IntegrityError("ADVERSARIAL_ATTESTATION_H173_H184_INCOMPLETE_OR_EXTRA")
+        for check_id, passed in self.h173_h184_results.items():
+            if not isinstance(passed, bool):
+                raise IntegrityError(
+                    f"ADVERSARIAL_ATTESTATION_H173_H184_MUST_BE_BOOL ({check_id}={passed!r})"
+                )
+        if (
+            not isinstance(self.fault_matrix, dict)
+            or frozenset(self.fault_matrix.keys()) != CANONICAL_FAULT_BOUNDARY_IDS
+        ):
+            raise IntegrityError("ADVERSARIAL_ATTESTATION_FAULT_MATRIX_NON_CANONICAL")
+        for boundary, outcome in self.fault_matrix.items():
+            if not isinstance(outcome, FaultRecoveryStatus):
+                raise IntegrityError(
+                    f"ADVERSARIAL_ATTESTATION_INVALID_FAULT_OUTCOME ({boundary}={outcome!r})"
+                )
+        if not isinstance(self.signer_key_id, str) or not _SAFE_ID_RE.match(self.signer_key_id):
+            raise IntegrityError(
+                f"INVALID_ADVERSARIAL_ATTESTATION_SIGNER_KEY_ID ({self.signer_key_id!r})"
+            )
+        if not isinstance(self.signer_role, str) or self.signer_role not in VALID_ROLES:
+            raise IntegrityError(
+                f"INVALID_ADVERSARIAL_ATTESTATION_SIGNER_ROLE ({self.signer_role!r})"
+            )
+        if not isinstance(self.signature_hex, str) or not _HEX128_RE.match(self.signature_hex):
+            raise IntegrityError("INVALID_ADVERSARIAL_ATTESTATION_SIGNATURE_HEX")
+
+    def unsigned_payload_dict(self) -> dict[str, Any]:
+        """Retorna o payload canônico sem `signature_hex` submetido à assinatura Ed25519."""
+        return {
+            "schema": self.schema,
+            "policy_version": self.policy_version,
+            "domain_tag": self.domain_tag,
+            "commit_sha": self.commit_sha,
+            "h173_h184_results": {c: self.h173_h184_results[c] for c in H173_H184_CHECK_IDS},
+            "fault_matrix": {k: self.fault_matrix[k].value for k in sorted(self.fault_matrix)},
+            "signer_key_id": self.signer_key_id,
+            "signer_role": self.signer_role,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a atestação adversarial assinada em dicionário JSON-compatível."""
+        payload = self.unsigned_payload_dict()
+        payload["signature_hex"] = self.signature_hex
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: object) -> SignedAdversarialResultsAttestation:
+        """Desserializa e valida em schema fechado uma `SignedAdversarialResultsAttestation`."""
+        if not isinstance(data, dict) or frozenset(data.keys()) != ADVERSARIAL_ATTESTATION_KEYS:
+            raise IntegrityError("INVALID_ADVERSARIAL_ATTESTATION_KEYS")
+        raw_faults = data["fault_matrix"]
+        if (
+            not isinstance(raw_faults, dict)
+            or frozenset(raw_faults.keys()) != CANONICAL_FAULT_BOUNDARY_IDS
+        ):
+            raise IntegrityError("ADVERSARIAL_ATTESTATION_FAULT_MATRIX_NON_CANONICAL")
+        parsed_faults: dict[str, FaultRecoveryStatus] = {}
+        for boundary, outcome_str in raw_faults.items():
+            if not isinstance(outcome_str, str) or outcome_str not in FAULT_RECOVERY_OUTCOMES:
+                raise IntegrityError(
+                    f"ADVERSARIAL_ATTESTATION_INVALID_FAULT_OUTCOME ({boundary}={outcome_str!r})"
+                )
+            parsed_faults[boundary] = FaultRecoveryStatus(outcome_str)
+        return cls(
+            commit_sha=data["commit_sha"],
+            h173_h184_results=data["h173_h184_results"],
+            fault_matrix=parsed_faults,
+            signer_key_id=data["signer_key_id"],
+            signature_hex=data["signature_hex"],
+            signer_role=data["signer_role"],
+            domain_tag=data["domain_tag"],
+            schema=data["schema"],
+            policy_version=data["policy_version"],
+        )
+
+
+@dataclass(frozen=True)
 class NCA001SignedGateReport:
     """Relatório tipado, assinado em Ed25519 e fail-closed dos gates G1..G8 do NCA-001 e checks H-173..H-184.
 
@@ -649,6 +866,56 @@ def validate_tx_intent_v0617(intent: object) -> dict[str, Any]:
     return intent
 
 
+def validate_rotation_intent_v0617(intent: object) -> dict[str, Any]:
+    """Valida `.rotation_intent.json` em schema fechado para rotação fail-closed de segmento."""
+    prefix = "ROTATION_INTENT_CORRUPT_FAIL_CLOSED (CORRUPT_ROTATION_INTENT_JOURNAL)"
+    if not isinstance(intent, dict) or set(intent.keys()) != ROTATION_INTENT_KEYS:
+        raise IntegrityError(f"{prefix}: INVALID_ROTATION_INTENT_KEYS")
+    if intent["schema"] != ROTATION_INTENT_SCHEMA:
+        raise IntegrityError(f"{prefix}: INVALID_ROTATION_INTENT_SCHEMA")
+    if not _is_safe_id(intent["ledger_id"]):
+        raise IntegrityError(f"{prefix}: INVALID_LEDGER_ID")
+
+    prev_seg_id = intent["prev_segment_id"]
+    next_seg_id = intent["next_segment_id"]
+    if not _is_nonneg_int(prev_seg_id):
+        raise IntegrityError(f"{prefix}: INVALID_PREV_SEGMENT_ID")
+    if not _is_pos_int(next_seg_id) or next_seg_id != prev_seg_id + 1:
+        raise IntegrityError(f"{prefix}: INVALID_SEGMENT_ID_TRANSITION")
+
+    prev_cnt = intent["prev_event_count"]
+    if not _is_pos_int(prev_cnt):
+        raise IntegrityError(f"{prefix}: INVALID_PREV_EVENT_COUNT")
+    if not _is_hex64(intent["prev_head_digest"]):
+        raise IntegrityError(f"{prefix}: INVALID_PREV_HEAD_DIGEST")
+    if not _is_hex64(intent["prev_file_sha256"]) or not _is_hex64(intent["new_file_sha256"]):
+        raise IntegrityError(f"{prefix}: INVALID_FILE_SHA256")
+    if not _is_abs_path_str(intent["archive_path"]):
+        raise IntegrityError(f"{prefix}: INVALID_ARCHIVE_PATH")
+
+    cp = intent["checkpoint"]
+    if not isinstance(cp, dict):
+        raise IntegrityError(f"{prefix}: CHECKPOINT_MUST_BE_DICT")
+    if cp.get("ledger_id") != intent["ledger_id"]:
+        raise IntegrityError(f"{prefix}: CHECKPOINT_LEDGER_ID_MISMATCH")
+    if cp.get("segment_id") != next_seg_id:
+        raise IntegrityError(f"{prefix}: CHECKPOINT_SEGMENT_ID_MISMATCH")
+    if cp.get("prev_segment_head_digest") != intent["prev_head_digest"]:
+        raise IntegrityError(f"{prefix}: CHECKPOINT_PREV_HEAD_MISMATCH")
+    if cp.get("prev_segment_file_sha256") != intent["prev_file_sha256"]:
+        raise IntegrityError(f"{prefix}: CHECKPOINT_PREV_FILE_SHA256_MISMATCH")
+    if cp.get("base_sequence") != prev_cnt:
+        raise IntegrityError(f"{prefix}: CHECKPOINT_BASE_SEQUENCE_MISMATCH")
+    if not _is_hex64(cp.get("state_digest")):
+        raise IntegrityError(f"{prefix}: INVALID_CHECKPOINT_STATE_DIGEST")
+    if not _is_pos_int(cp.get("anchor_epoch")):
+        raise IntegrityError(f"{prefix}: INVALID_CHECKPOINT_ANCHOR_EPOCH")
+    sig_hex = cp.get("signature_ed25519")
+    if not isinstance(sig_hex, str) or not _HEX128_RE.match(sig_hex):
+        raise IntegrityError(f"{prefix}: INVALID_CHECKPOINT_SIGNATURE_HEX")
+    return intent
+
+
 def validate_recovery_op_v0617(jdoc: object) -> dict[str, Any]:
     """P1-03: Valida `.recovery_op.json` em schema fechado, identificadores, paths e fase."""
     if not isinstance(jdoc, dict) or set(jdoc.keys()) != RECOVERY_OP_KEYS:
@@ -734,6 +1001,46 @@ def classify_quarantined_superseded_variant_v0617(
     return "RECOVERED_ORIGIN"
 
 
+def assert_disjoint_directories(
+    dir_a: str,
+    dir_b: str,
+    label_a: str = "dir_a",
+    label_b: str = "dir_b",
+) -> None:
+    """Contrato fail-closed de disjunção lógica de caminhos (V617-I13: DIRECTORY_PATH_DISJOINTNESS).
+
+    Garante em O(L) (via `os.path.realpath` + `os.path.commonpath`) que `dir_a` e `dir_b`
+    não coincidem nem possuem relação ancestral/descendente entre si, impedindo que
+    `nca001_monotonic_witness.json` fique dentro ou sob a mesma árvore de
+    `nca001_anchor_registry.json`. Levanta `IntegrityError(WITNESS_DIRECTORY_NOT_DISJOINT)`
+    em caso de sobreposição ou caminho inválido.
+
+    Nota de escopo (V617-I13): esta verificação comprova apenas `DIRECTORY_PATH_DISJOINTNESS`;
+    não reivindica independência de volume (`st_dev`) nem de domínio físico de falha.
+    """
+    if (
+        not isinstance(dir_a, str)
+        or not dir_a.strip()
+        or "\x00" in dir_a
+        or not isinstance(dir_b, str)
+        or not dir_b.strip()
+        or "\x00" in dir_b
+    ):
+        raise IntegrityError(
+            f"{WITNESS_DIRECTORY_NOT_DISJOINT} ({label_a}={dir_a!r}, {label_b}={dir_b!r})"
+        )
+    ca = os.path.normcase(os.path.realpath(os.path.abspath(dir_a)))
+    cb = os.path.normcase(os.path.realpath(os.path.abspath(dir_b)))
+    try:
+        common = os.path.commonpath([ca, cb])
+    except ValueError:
+        return  # Unidades distintas no Windows -> diretórios disjuntos
+    if common == ca or common == cb:
+        raise IntegrityError(
+            f"{WITNESS_DIRECTORY_NOT_DISJOINT} ({label_a}={dir_a} sobrepõe {label_b}={dir_b})"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Protocolos públicos de consumo
 # ---------------------------------------------------------------------------
@@ -741,7 +1048,7 @@ def classify_quarantined_superseded_variant_v0617(
 
 @runtime_checkable
 class StrictJsonLoaderProtocol(Protocol):
-    """Contrato F0.1 de desserialização JSON estrita (rejeita chaves duplicadas, NaN/Infinity e limites anti-DoS)."""
+    """Contrato F0.1 de desserialização JSON estrita (rejeita chaves duplicadas, NaN/Infinity e limites anti-DoS de bytes e profundidade)."""
 
     def __call__(
         self,
@@ -779,7 +1086,7 @@ class PrincipalSignerProtocol(Protocol):
 
 @runtime_checkable
 class AuthorityTrustStoreProtocol(Protocol):
-    """Contrato do trust store local de chaves públicas e papéis."""
+    """Contrato do trust store local de chaves públicas, papéis e ciclo de vida por época."""
 
     def register_principal(
         self,
@@ -787,9 +1094,18 @@ class AuthorityTrustStoreProtocol(Protocol):
         public_key_hex: str,
         roles: Any,
         active: bool = True,
+        revoked_at_anchor_seq: int | None = None,
+    ) -> None: ...
+
+    def revoke_principal(
+        self,
+        principal_id: str,
+        revoked_at_anchor_seq: int | None = None,
     ) -> None: ...
 
     def trust_store_digest(self) -> str: ...
+
+    def trust_store_digest_at_epoch(self, anchor_seq: int) -> str: ...
 
     def verify_action_signature(
         self,
@@ -801,12 +1117,35 @@ class AuthorityTrustStoreProtocol(Protocol):
         signature_hex: str,
     ) -> None: ...
 
+    def verify_action_signature_at_epoch(
+        self,
+        operation: str,
+        principal_id: str,
+        claimed_role: str,
+        domain_tag: str,
+        signed_payload: dict[str, Any],
+        signature_hex: str,
+        anchor_seq: int | None = None,
+    ) -> None: ...
+
 
 class AntiRollbackPolicy(str, Enum):
     """Política anti-rollback aplicada ao serviço de registro de âncoras."""
 
     EXTERNAL_WITNESS_REQUIRED = "EXTERNAL_WITNESS_REQUIRED"
     LOCAL_DEV_ONLY_RESTRICTED = "LOCAL_DEV_ONLY_RESTRICTED"
+
+
+class V0617ManifestFailureReason(str, Enum):
+    """Razões canônicas de falha fail-closed na verificação de `MANIFEST.sha256` (M1–M24 / G11)."""
+
+    PATH_TRAVERSAL = "PATH_TRAVERSAL"
+    SYMLINK_REJECTED = "SYMLINK_REJECTED"
+    INVALID_SHA256_FORMAT = "INVALID_SHA256_FORMAT"
+    DUPLICATE_ENTRY = "DUPLICATE_ENTRY"
+    UNMANIFESTED_EXTRA_FILE = "UNMANIFESTED_EXTRA_FILE"
+    MISSING_FILE = "MISSING_FILE"
+    DIGEST_MISMATCH = "DIGEST_MISMATCH"
 
 
 @runtime_checkable
@@ -852,6 +1191,7 @@ class LedgerV0616Protocol(Protocol):
     """Contrato operacional público do LedgerV0616 (H-172)."""
 
     persist_path: str
+    max_events_per_segment: int
 
     def register_evidence(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
 
@@ -913,7 +1253,15 @@ class PlatformLockMatrixEvaluatorProtocol(Protocol):
 
 @runtime_checkable
 class NCA001AdapterProtocol(Protocol):
-    """Contrato mínimo do adaptador NCA-001 sobre LedgerV0616 real (sem mocks)."""
+    """Contrato mínimo do adaptador NCA-001 sobre LedgerV0616 real (sem mocks).
+
+    Invariante fail-closed (``WITNESS_REQUIRED_FOR_NCA001_CONTROLLED``):
+      - ``run_controlled_cycle()`` e aprovações de gates controlados/promoção em
+        ``emit_signed_gate_report()`` devem falhar fechado com
+        ``IntegrityError(WITNESS_REQUIRED_FOR_NCA001_CONTROLLED)`` sempre que
+        ``monotonic_witness is None`` ou o perfil de implantação não corresponder a
+        ``NCA_001_CONTROLLED_PROFILE``.
+    """
 
     def run_controlled_cycle(self, cycle_id: str) -> dict[str, Any]: ...
 
@@ -1088,7 +1436,74 @@ class NCA001GateReport:
         }
 
 
+@dataclass(frozen=True)
+class V0617ManifestVerificationResult:
+    """Resultado contratual da verificação de `MANIFEST.sha256` (v0.6.17).
+
+    Expõe `verified_files` (caminhos relativos verificados -> digest SHA-256),
+    `unmanifested_files` (arquivos extras encontrados em disco fora do manifesto)
+    e `warnings` associados, preservando compatibilidade de leitura como mapeamento
+    sobre `verified_files` para consumidores existentes.
+    """
+
+    verified_files: dict[str, str]
+    unmanifested_files: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.verified_files, dict):
+            raise IntegrityError("V0617_MANIFEST_VERIFIED_FILES_MUST_BE_DICT")
+        for rel_path, digest in self.verified_files.items():
+            if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+                raise IntegrityError(f"V0617_MANIFEST_INVALID_VERIFIED_PATH ({rel_path!r})")
+            if not _is_hex64(digest):
+                raise IntegrityError(f"V0617_MANIFEST_INVALID_VERIFIED_HEX64 ({rel_path!r})")
+        if not isinstance(self.unmanifested_files, tuple) or any(
+            not isinstance(p, str) or not p or "\x00" in p for p in self.unmanifested_files
+        ):
+            raise IntegrityError("V0617_MANIFEST_UNMANIFESTED_FILES_MUST_BE_STR_TUPLE")
+        if not isinstance(self.warnings, tuple) or any(
+            not isinstance(w, str) or not w for w in self.warnings
+        ):
+            raise IntegrityError("V0617_MANIFEST_WARNINGS_MUST_BE_STR_TUPLE")
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.verified_files
+
+    def __getitem__(self, key: str) -> str:
+        return self.verified_files[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.verified_files)
+
+    def __len__(self) -> int:
+        return len(self.verified_files)
+
+    def get(self, key: str, default: str | None = None) -> str | None:
+        return self.verified_files.get(key, default)
+
+    def keys(self) -> KeysView[str]:
+        return self.verified_files.keys()
+
+    def values(self) -> ValuesView[str]:
+        return self.verified_files.values()
+
+    def items(self) -> ItemsView[str, str]:
+        return self.verified_files.items()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resultado da verificação em dicionário JSON-compatível."""
+        return {
+            "verified_files": dict(sorted(self.verified_files.items())),
+            "unmanifested_files": list(self.unmanifested_files),
+            "warnings": list(self.warnings),
+        }
+
+
 __all__ = [
+    "ADVERSARIAL_ATTESTATION_DOMAIN_TAG",
+    "ADVERSARIAL_ATTESTATION_KEYS",
+    "ADVERSARIAL_ATTESTATION_SCHEMA",
     "ANCHOR_DEPLOYMENT_SCOPE",
     "ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY",
     "ANCHOR_SCHEMA",
@@ -1105,7 +1520,12 @@ __all__ = [
     "AnchorAuthorityServiceProtocol",
     "AntiRollbackPolicy",
     "AuthorityTrustStoreProtocol",
+    "BLOCKED_NETWORK_FILESYSTEM_PREFIXES",
+    "BLOCKED_NETWORK_FILESYSTEM_TYPES",
     "BRANCH_B_RESUMABLE_APPROVAL_PHASES",
+    "CANONICAL_FAULT_BOUNDARY_IDS",
+    "CANONICAL_H173_H184_IDS",
+    "CLI_EVIDENCE_EXECUTION_REQUIRED",
     "EVENT_ALLOWED_KEYS_BY_KIND",
     "EVENT_COMMON_KEYS",
     "EVENT_SIGN_DOMAIN",
@@ -1116,10 +1536,13 @@ __all__ = [
     "FaultRecoveryStatus",
     "FilesystemTypeDetectorProtocol",
     "FsTypeDetector",
+    "G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION",
     "H173_H184_CHECK_IDS",
     "IntegrityError",
     "LedgerV0616Protocol",
+    "MACOS_APFS_FULLFSYNC_STATUS",
     "MANIFEST_SCHEMA",
+    "MATRIX_J1_J12_VALIDATION_STATUS",
     "MonotonicEpochWitnessProtocol",
     "NCA001AdapterProtocol",
     "NCA001GateReport",
@@ -1131,12 +1554,17 @@ __all__ = [
     "NCA001_GATE_VERDICTS",
     "NCA001_REPORT_SIGN_DOMAIN",
     "NCA_001_CONTROLLED_PROFILE",
+    "NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED",
+    "NFS_UNSUPPORTED_FAIL_CLOSED",
     "OPERATION_ROLES",
     "PLATFORM_ATTESTATION_KEYS",
     "PLATFORM_ATTESTATION_OS_NAMES",
     "PLATFORM_ATTESTATION_SCHEMA",
     "PLATFORM_ATTESTATION_SIGN_DOMAIN",
     "POLICY_VERSION",
+    "PRINCIPAL_ALREADY_REGISTERED",
+    "PRINCIPAL_ALREADY_REVOKED",
+    "PRINCIPAL_REVOKED_REUSE_FORBIDDEN",
     "PlatformLockMatrixEvaluatorProtocol",
     "PrincipalSignerProtocol",
     "QUARANTINE_ALLOWED_SOURCE_STATUSES",
@@ -1147,18 +1575,29 @@ __all__ = [
     "RECOVERY_OP_PHASES",
     "RECOVERY_OP_PHASE_ORDER",
     "RECOVERY_OP_SCHEMA",
+    "REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT",
     "RESTRICTED_PROMOTION_STATUSES",
     "RETENTION_ENUM",
+    "ROTATION_FAULT_POINTS",
+    "ROTATION_INTENT_KEYS",
+    "ROTATION_INTENT_SCHEMA",
     "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR",
     "SerializationContractProtocol",
+    "SignedAdversarialResultsAttestation",
     "SignedPlatformAttestation",
     "SourceRecoveryPreconditionResult",
     "StrictJsonLoaderProtocol",
     "TX_INTENT_KEYS",
     "TX_INTENT_SCHEMA",
+    "V0617ManifestFailureReason",
+    "V0617ManifestVerificationResult",
     "VALID_ROLES",
+    "WITNESS_DIRECTORY_NOT_DISJOINT",
+    "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED",
+    "assert_disjoint_directories",
     "classify_quarantined_superseded_variant_v0617",
     "validate_approval_op_v0617",
     "validate_recovery_op_v0617",
+    "validate_rotation_intent_v0617",
     "validate_tx_intent_v0617",
 ]

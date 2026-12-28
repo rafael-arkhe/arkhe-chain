@@ -17,6 +17,7 @@ Provides:
 
 import ctypes
 import ctypes.util
+import errno
 import hashlib
 import json
 import os
@@ -40,18 +41,35 @@ from .contracts import (
 )
 from .contracts import (
     AUTHORITY_SCOPE,
-    DEFAULT_MAX_JSON_BYTES,
-    DEFAULT_MAX_JSON_DEPTH,
+    BLOCKED_NETWORK_FILESYSTEM_PREFIXES,
+    BLOCKED_NETWORK_FILESYSTEM_TYPES,
+    NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED,
+    NFS_UNSUPPORTED_FAIL_CLOSED,
     OPERATION_ROLES,
+    PRINCIPAL_ALREADY_REGISTERED,
+    PRINCIPAL_ALREADY_REVOKED,
+    PRINCIPAL_REVOKED_REUSE_FORBIDDEN,
     VALID_ROLES,
     AdjudicationError,
     FaultInjectedError,
     IntegrityError,
 )
+from .contracts import (
+    DEFAULT_MAX_JSON_BYTES as DEFAULT_MAX_JSON_BYTES,
+)
+from .contracts import (
+    DEFAULT_MAX_JSON_DEPTH as DEFAULT_MAX_JSON_DEPTH,
+)
+from .contracts import (
+    JSON_DOS_LIMIT_EXCEEDED as JSON_DOS_LIMIT_EXCEEDED,
+)
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_JSON_DEPTH_TOKEN_RE = re.compile(r'\\.|["{}\[\]]', re.DOTALL)
 _O_BIN = getattr(os, "O_BINARY", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+UNSUPPORTED_NETWORK_FS_TYPES: tuple[str, ...] = ("nfs", "cifs", "smb", "smbfs")
 
 
 def is_nonneg_int(v) -> bool:
@@ -92,25 +110,24 @@ def _reject_non_json_constant(token: str) -> Any:
 
 
 def _assert_json_max_depth(text: str, max_depth: int) -> None:
-    """Valida profundidade estrutural máxima de objetos/arrays JSON (raiz = nível 1) sem recursão."""
-    depth = 0
+    """Valida a profundidade estrutural JSON em O(n) e pilha O(1) antes de `json.loads()`."""
     in_string = False
-    escaped = False
-    for ch in text:
+    depth = 0
+    for match in _JSON_DEPTH_TOKEN_RE.finditer(text):
+        tok = match.group(0)
         if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
+            if tok == '"':
                 in_string = False
-        elif ch == '"':
+            continue
+        if tok == '"':
             in_string = True
-        elif ch in "{[":
+        elif tok == "{" or tok == "[":
             depth += 1
             if depth > max_depth:
-                raise IntegrityError(f"JSON_MAX_DEPTH_EXCEEDED ({depth} > {max_depth})")
-        elif ch in "}]":
+                raise IntegrityError(
+                    f"{JSON_DOS_LIMIT_EXCEEDED}: JSON_MAX_DEPTH_EXCEEDED (depth={depth} > {max_depth})"
+                )
+        elif tok == "}" or tok == "]":
             if depth > 0:
                 depth -= 1
 
@@ -122,26 +139,33 @@ def strict_json_loads(
 ) -> Any:
     """Desserialização JSON estrita (F0.1): rejeita chaves duplicadas, NaN/Infinity e excesso de bytes/profundidade."""
     if not is_pos_int(max_bytes):
-        raise IntegrityError(f"INVALID_JSON_MAX_BYTES ({max_bytes!r})")
+        raise IntegrityError(f"{JSON_DOS_LIMIT_EXCEEDED}: INVALID_JSON_MAX_BYTES ({max_bytes!r})")
     if not is_pos_int(max_depth):
-        raise IntegrityError(f"INVALID_JSON_MAX_DEPTH ({max_depth!r})")
+        raise IntegrityError(f"{JSON_DOS_LIMIT_EXCEEDED}: INVALID_JSON_MAX_DEPTH ({max_depth!r})")
 
     if isinstance(raw, (bytes, bytearray)):
-        if len(raw) > max_bytes:
-            raise IntegrityError(f"JSON_PAYLOAD_TOO_LARGE ({len(raw)} > {max_bytes})")
+        raw_len = len(raw)
+        if raw_len > max_bytes:
+            raise IntegrityError(
+                f"{JSON_DOS_LIMIT_EXCEEDED}: JSON_PAYLOAD_TOO_LARGE ({raw_len} > {max_bytes})"
+            )
         try:
             text = raw.decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
             raise IntegrityError("INVALID_JSON_UTF8") from exc
     elif isinstance(raw, str):
         if len(raw) > max_bytes:
-            raise IntegrityError(f"JSON_PAYLOAD_TOO_LARGE ({len(raw)} > {max_bytes})")
+            raise IntegrityError(
+                f"{JSON_DOS_LIMIT_EXCEEDED}: JSON_PAYLOAD_TOO_LARGE ({len(raw)} > {max_bytes})"
+            )
         try:
-            encoded = raw.encode("utf-8", errors="strict")
+            encoded_len = len(raw.encode("utf-8", errors="strict"))
         except UnicodeEncodeError as exc:
             raise IntegrityError("INVALID_JSON_UTF8") from exc
-        if len(encoded) > max_bytes:
-            raise IntegrityError(f"JSON_PAYLOAD_TOO_LARGE ({len(encoded)} > {max_bytes})")
+        if encoded_len > max_bytes:
+            raise IntegrityError(
+                f"{JSON_DOS_LIMIT_EXCEEDED}: JSON_PAYLOAD_TOO_LARGE ({encoded_len} > {max_bytes})"
+            )
         text = raw
     else:
         raise IntegrityError(f"INVALID_JSON_INPUT_TYPE ({type(raw).__name__})")
@@ -157,7 +181,9 @@ def strict_json_loads(
     except IntegrityError:
         raise
     except RecursionError as exc:
-        raise IntegrityError(f"JSON_MAX_DEPTH_EXCEEDED (> {max_depth})") from exc
+        raise IntegrityError(
+            f"{JSON_DOS_LIMIT_EXCEEDED}: JSON_MAX_DEPTH_EXCEEDED (> {max_depth})"
+        ) from exc
     except json.JSONDecodeError as exc:
         raise IntegrityError(f"INVALID_JSON_SYNTAX ({exc})") from exc
 
@@ -188,6 +214,14 @@ def sha256_file(path: str) -> str:
 # ---------------------------------------------------------------------------
 # Ed25519 Per-Principal Signer & Public-Key Trust Store (I-5)
 # ---------------------------------------------------------------------------
+
+TRUST_STORE_SEALED_ERROR = "TRUST_STORE_SEALED_IMMUTABLE"
+PRINCIPAL_ALREADY_REGISTERED_ERROR = "PRINCIPAL_ALREADY_REGISTERED"
+PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR = "PRINCIPAL_REACTIVATION_FORBIDDEN"
+
+
+class TrustStoreMutationError(IntegrityError):
+    """Levantada em tentativa fail-closed de reativação/sobrescrita de principal ou mutação de trust store selado."""
 
 
 class PrincipalSigner:
@@ -233,11 +267,13 @@ class PrincipalSigner:
 class AuthorityTrustStore:
     """
     Verifies principal signatures using Ed25519 public keys ONLY.
-    Enforces per-operation role grants and revocation status.
+    Enforces per-operation role grants, revocation status, no silent overwrite/reactivation,
+    and strict immutability once sealed by the segment's first anchor.
     """
 
     def __init__(self, records: dict[str, dict] | None = None):
         self._records: dict[str, dict] = {}
+        self._sealed: bool = False
         if records:
             for pid, rec in records.items():
                 self.register_principal(
@@ -245,7 +281,17 @@ class AuthorityTrustStore:
                     public_key_hex=rec["public_key_hex"],
                     roles=rec["roles"],
                     active=rec.get("active", True),
+                    revoked_at_anchor_seq=rec.get("revoked_at_anchor_seq"),
                 )
+
+    @property
+    def is_sealed(self) -> bool:
+        """Indica se o trust store já foi selado após a primeira âncora do segmento."""
+        return self._sealed
+
+    def seal(self) -> None:
+        """Sela o trust store tornando-o estritamente imutável no segmento corrente."""
+        self._sealed = True
 
     def register_principal(
         self,
@@ -253,8 +299,20 @@ class AuthorityTrustStore:
         public_key_hex: str,
         roles: Iterable[str],
         active: bool = True,
+        revoked_at_anchor_seq: int | None = None,
     ) -> None:
+        if self._sealed:
+            raise TrustStoreMutationError(
+                f"{TRUST_STORE_SEALED_ERROR} (register_principal={principal_id!r})"
+            )
         validate_identifier(principal_id, "principal_id")
+        if principal_id in self._records:
+            existing = self._records[principal_id]
+            if not existing["active"] or existing.get("revoked_at_anchor_seq") is not None:
+                raise TrustStoreMutationError(
+                    f"{PRINCIPAL_REVOKED_REUSE_FORBIDDEN}/{PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR} ({principal_id})"
+                )
+            raise TrustStoreMutationError(f"{PRINCIPAL_ALREADY_REGISTERED} ({principal_id})")
         if not isinstance(public_key_hex, str) or not HEX64_RE.match(public_key_hex):
             raise IntegrityError(f"INVALID_ED25519_PUBKEY_HEX ({principal_id})")
         role_set = sorted(set(roles))
@@ -262,6 +320,10 @@ class AuthorityTrustStore:
             raise IntegrityError(f"INVALID_PRINCIPAL_ROLES ({principal_id}: {role_set})")
         if not isinstance(active, bool):
             raise IntegrityError("ACTIVE_FLAG_MUST_BE_BOOL")
+        if revoked_at_anchor_seq is not None and not is_nonneg_int(revoked_at_anchor_seq):
+            raise IntegrityError("INVALID_REVOKED_AT_ANCHOR_SEQ")
+        if active and revoked_at_anchor_seq is not None:
+            raise IntegrityError("ACTIVE_PRINCIPAL_CANNOT_HAVE_REVOKED_AT_ANCHOR_SEQ")
         # Validate point decoding upfront
         try:
             Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex))
@@ -272,12 +334,32 @@ class AuthorityTrustStore:
             "public_key_hex": public_key_hex,
             "roles": role_set,
             "active": active,
+            "revoked_at_anchor_seq": revoked_at_anchor_seq,
         }
 
-    def revoke_principal(self, principal_id: str) -> None:
+    def revoke_principal(
+        self,
+        principal_id: str,
+        revoked_at_anchor_seq: int | None = None,
+    ) -> None:
+        if self._sealed and revoked_at_anchor_seq is None:
+            raise TrustStoreMutationError(
+                f"{TRUST_STORE_SEALED_ERROR} (revoke_principal={principal_id!r})"
+            )
         if principal_id not in self._records:
             raise IntegrityError(f"UNKNOWN_PRINCIPAL ({principal_id})")
-        self._records[principal_id]["active"] = False
+        if revoked_at_anchor_seq is not None and not is_nonneg_int(revoked_at_anchor_seq):
+            raise IntegrityError("INVALID_REVOKED_AT_ANCHOR_SEQ")
+        existing = self._records[principal_id]
+        if not existing["active"] or existing.get("revoked_at_anchor_seq") is not None:
+            raise IntegrityError(f"{PRINCIPAL_ALREADY_REVOKED} ({principal_id})")
+        self._records[principal_id] = {
+            "principal_id": existing["principal_id"],
+            "public_key_hex": existing["public_key_hex"],
+            "roles": list(existing["roles"]),
+            "active": False,
+            "revoked_at_anchor_seq": revoked_at_anchor_seq,
+        }
 
     def to_dict(self) -> dict:
         return {
@@ -286,8 +368,41 @@ class AuthorityTrustStore:
             "principals": {k: dict(v) for k, v in sorted(self._records.items())},
         }
 
+    def to_dict_at_epoch(self, anchor_seq: int) -> dict:
+        """Reconstrói o snapshot determinístico do trust store na época histórica informada."""
+        if not is_nonneg_int(anchor_seq):
+            raise IntegrityError(f"INVALID_ANCHOR_SEQ ({anchor_seq!r})")
+        principals_at_epoch: dict[str, dict] = {}
+        for k, rec in sorted(self._records.items()):
+            revoked_seq = rec.get("revoked_at_anchor_seq")
+            if not rec["active"] and revoked_seq is not None and anchor_seq < revoked_seq:
+                principals_at_epoch[k] = {
+                    "principal_id": rec["principal_id"],
+                    "public_key_hex": rec["public_key_hex"],
+                    "roles": list(rec["roles"]),
+                    "active": True,
+                    "revoked_at_anchor_seq": None,
+                }
+            else:
+                principals_at_epoch[k] = {
+                    "principal_id": rec["principal_id"],
+                    "public_key_hex": rec["public_key_hex"],
+                    "roles": list(rec["roles"]),
+                    "active": rec["active"],
+                    "revoked_at_anchor_seq": revoked_seq,
+                }
+        return {
+            "schema": "aaca-trust-store-v0.6.16",
+            "authority_scope": AUTHORITY_SCOPE,
+            "principals": principals_at_epoch,
+        }
+
     def trust_store_digest(self) -> str:
         return sha256_json(self.to_dict())
+
+    def trust_store_digest_at_epoch(self, anchor_seq: int) -> str:
+        """Retorna o digest do trust store na época histórica informada."""
+        return sha256_json(self.to_dict_at_epoch(anchor_seq))
 
     def verify_action_signature(
         self,
@@ -298,6 +413,35 @@ class AuthorityTrustStore:
         signed_payload: dict,
         signature_hex: str,
     ) -> None:
+        self.verify_action_signature_at_epoch(
+            operation=operation,
+            principal_id=principal_id,
+            claimed_role=claimed_role,
+            domain_tag=domain_tag,
+            signed_payload=signed_payload,
+            signature_hex=signature_hex,
+            anchor_seq=None,
+        )
+
+    def verify_action_signature_at_epoch(
+        self,
+        operation: str,
+        principal_id: str,
+        claimed_role: str,
+        domain_tag: str,
+        signed_payload: dict,
+        signature_hex: str,
+        anchor_seq: int | None = None,
+    ) -> None:
+        """Verifica assinatura Ed25519 considerando a época de revogação do principal.
+
+        - Quando `anchor_seq is None` (escrita corrente): qualquer principal revogado falha fechado.
+        - Quando `anchor_seq` é fornecido (replay histórico): assinaturas com
+          `anchor_seq < revoked_at_anchor_seq` permanecem válidas; assinaturas com
+          `anchor_seq >= revoked_at_anchor_seq` (ou revogação sem época) falham fechado.
+        """
+        if anchor_seq is not None and not is_nonneg_int(anchor_seq):
+            raise AdjudicationError(f"INVALID_ANCHOR_SEQ ({anchor_seq!r})")
         allowed_roles = OPERATION_ROLES.get(operation)
         if not allowed_roles:
             raise AdjudicationError(f"UNKNOWN_OPERATION ({operation})")
@@ -305,7 +449,9 @@ class AuthorityTrustStore:
             raise AdjudicationError(f"UNKNOWN_PRINCIPAL ({principal_id!r})")
         rec = self._records[principal_id]
         if not rec["active"]:
-            raise AdjudicationError(f"REVOKED_PRINCIPAL ({principal_id})")
+            revoked_seq = rec.get("revoked_at_anchor_seq")
+            if anchor_seq is None or revoked_seq is None or anchor_seq >= revoked_seq:
+                raise AdjudicationError(f"REVOKED_PRINCIPAL ({principal_id})")
         if claimed_role not in allowed_roles or claimed_role not in rec["roles"]:
             raise AdjudicationError(
                 f"UNAUTHORIZED_ROLE ({principal_id} with role={claimed_role!r} cannot {operation})"
@@ -401,12 +547,32 @@ def write_all_fd(fd: int, data: bytes) -> None:
         sent += n
 
 
+if os.name != "nt":
+    import fcntl
+
+
 def sync_parent_dir(path: str) -> None:
+    """Sincroniza o diretório pai em POSIX (O(1)) com contrato fail-closed de durabilidade.
+
+    Contrato operacional (G5/G9/V617-I12):
+      - Em `darwin` (macOS APFS), deve invocar `fcntl.fcntl(dfd, fcntl.F_FULLFSYNC)` quando
+        `getattr(fcntl, "F_FULLFSYNC", None) is not None`, com fallback explícito para
+        `os.fsync(dfd)` caso a constante não esteja exposta pelo runtime.
+      - Nos demais sistemas POSIX (ex.: Linux ext4/XFS), invoca `os.fsync(dfd)`.
+      - Em Windows (`os.name != "posix"`), permanece no-op documentado.
+      - Invariante de pacote (`V617-I12`): zero nós `ast.Assert` em todo `ledger_v0616/*.py`,
+        garantindo preservação integral sob `python -O`.
+    """
     if os.name != "posix":
         return
     parent = os.path.dirname(os.path.abspath(path))
     dfd = os.open(parent, os.O_RDONLY)
     try:
+        if sys.platform == "darwin":
+            fullfsync = getattr(fcntl, "F_FULLFSYNC", None)
+            if fullfsync is not None:
+                fcntl.fcntl(dfd, fullfsync)
+                return
         os.fsync(dfd)
     finally:
         os.close(dfd)
@@ -478,9 +644,35 @@ def write_append_fsync(
     data: bytes,
     inject_partial_write: bool = False,
     inject_fsync_error: bool = False,
+    allowed_root: str | None = None,
 ) -> None:
-    created = not os.path.exists(path)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_BIN, 0o600)
+    """Anexa bytes de forma durável com `fsync` e rejeição fail-closed de symlinks.
+
+    Contrato de erro esperado:
+      - Levanta `IntegrityError` (`SYMLINK_COMPONENT_REJECTED`,
+        `PATH_OUTSIDE_ALLOWED_ROOT` ou `INVALID_PATH_STRING`) quando `path`
+        (ou qualquer diretório ancestral) for symlink, escapar de `allowed_root`
+        ou falhar com `ELOOP` via `os.O_NOFOLLOW`.
+      - Levanta `FaultInjectedError` apenas quando `inject_partial_write` ou
+        `inject_fsync_error` estiverem explicitamente habilitados em teste.
+    """
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise IntegrityError("INVALID_PATH_STRING (write_append_fsync)")
+    norm_path = assert_safe_path_no_symlinks(
+        os.path.abspath(path),
+        allowed_root=allowed_root,
+        label="write_append_fsync",
+    )
+    created = not os.path.lexists(norm_path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_BIN | _O_NOFOLLOW
+    try:
+        fd = os.open(norm_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise IntegrityError(
+                f"SYMLINK_COMPONENT_REJECTED (write_append_fsync: {norm_path})"
+            ) from exc
+        raise
     try:
         if inject_partial_write:
             half = max(1, len(data) // 2)
@@ -494,7 +686,7 @@ def write_append_fsync(
     finally:
         os.close(fd)
     if created:
-        sync_parent_dir(path)
+        sync_parent_dir(norm_path)
 
 
 def unlink_and_sync(path: str) -> None:
@@ -522,7 +714,6 @@ if os.name == "nt":
         os.lseek(fd, 0, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 else:
-    import fcntl
 
     def _os_try_lock(fd: int) -> bool:
         try:
@@ -536,6 +727,15 @@ else:
 
 
 _NFS_SUPER_MAGIC = 0x6969
+_SMB_SUPER_MAGIC = 0x517B
+_SMB2_SUPER_MAGIC = 0xFE534D42
+_CIFS_SUPER_MAGIC = 0xFF534D42
+_BLOCKED_STATFS_MAGIC_TO_FS: dict[int, str] = {
+    _NFS_SUPER_MAGIC: "nfs",
+    _SMB_SUPER_MAGIC: "smb",
+    _SMB2_SUPER_MAGIC: "smb2",
+    _CIFS_SUPER_MAGIC: "cifs",
+}
 
 
 def _detect_filesystem_type(path: str) -> str | None:
@@ -557,9 +757,9 @@ def _detect_filesystem_type(path: str) -> str | None:
             libc = ctypes.CDLL(libc_name, use_errno=True)
             buf = ctypes.create_string_buffer(256)
             if libc.statfs(os.fsencode(probe), buf) == 0:
-                f_type = ctypes.c_long.from_buffer(buf).value
-                if f_type == _NFS_SUPER_MAGIC:
-                    return "nfs"
+                f_type = ctypes.c_ulong.from_buffer(buf).value & 0xFFFFFFFF
+                if f_type in _BLOCKED_STATFS_MAGIC_TO_FS:
+                    return _BLOCKED_STATFS_MAGIC_TO_FS[f_type]
         except OSError:
             pass
 
@@ -587,15 +787,37 @@ def _detect_filesystem_type(path: str) -> str | None:
     return None
 
 
-def assert_not_nfs_filesystem(
+def assert_local_durable_filesystem(
     path: str,
     fs_type_detector: Callable[[str], str | None] | None = None,
 ) -> None:
-    """Falha fechado quando o lockfile reside em filesystem NFS."""
+    """Falha fechado (`NOT_ESTABLISHED`) quando o caminho reside em filesystem de rede bloqueado (NFS/SMB/CIFS)."""
     detector = fs_type_detector if fs_type_detector is not None else _detect_filesystem_type
     fs_type = detector(path)
-    if isinstance(fs_type, str) and fs_type.lower().startswith("nfs"):
-        raise IntegrityError(f"NFS_UNSUPPORTED_FAIL_CLOSED ({path}: fs_type={fs_type})")
+    if not isinstance(fs_type, str):
+        return
+    fs_norm = fs_type.strip().lower()
+    if (
+        fs_norm in BLOCKED_NETWORK_FILESYSTEM_TYPES
+        or fs_norm.startswith(UNSUPPORTED_NETWORK_FS_TYPES)
+        or any(fs_norm.startswith(prefix) for prefix in BLOCKED_NETWORK_FILESYSTEM_PREFIXES)
+    ):
+        if fs_norm.startswith("nfs"):
+            raise IntegrityError(
+                f"{NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED}: "
+                f"{NFS_UNSUPPORTED_FAIL_CLOSED} "
+                f"(NETWORK_FS_UNSUPPORTED_FAIL_CLOSED; {path}: fs_type={fs_type}; "
+                f"status=NOT_ESTABLISHED)"
+            )
+        raise IntegrityError(
+            f"{NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED} "
+            f"(NETWORK_FS_UNSUPPORTED_FAIL_CLOSED; {path}: fs_type={fs_type}; "
+            f"status=NOT_ESTABLISHED)"
+        )
+
+
+# Alias temporário de compatibilidade interna para chamadores legados.
+assert_not_nfs_filesystem = assert_local_durable_filesystem
 
 
 class KernelFileLock:
@@ -603,8 +825,8 @@ class KernelFileLock:
     OS-kernel-managed file lock on a persistent `.lock` file.
     - Never unlinks `.lock`, eliminating the stat()->unlink() TOCTOU race.
     - Kernel automatically releases the lock if the holding OS process crashes.
-    - Verifies no symlinks, rejects NFS filesystems fail-closed, and checks
-      (st_dev, st_ino) stability after locking.
+    - Verifies no symlinks, rejects NFS and SMB/CIFS filesystems fail-closed,
+      and checks (st_dev, st_ino) stability after locking.
     - Byte [0, 1) is reserved exclusively for kernel locking; diagnostic owner
       metadata is written at offset >= 16 only while holding the lock.
     """
@@ -628,7 +850,7 @@ class KernelFileLock:
         assert_safe_path_no_symlinks(os.path.abspath(self.lock_path), label="lock_path")
         parent = os.path.dirname(os.path.abspath(self.lock_path))
         os.makedirs(parent, exist_ok=True)
-        assert_not_nfs_filesystem(parent, fs_type_detector=self._fs_type_detector)
+        assert_local_durable_filesystem(parent, fs_type_detector=self._fs_type_detector)
         deadline = time.monotonic() + max(0.0, self.timeout_sec)
 
         while True:

@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:usf:schema:usf.contract.ac.v1",
+  "title": "USF Artifact Contract (AC) v1",
+  "description": "Contrato fechado de artefato endereçado por conteúdo na Universal Systems Foundry (USF-I04/USF-I05).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_kind",
+    "contract_version",
+    "artifact_id",
+    "artifact_type",
+    "content_digest",
+    "canonicalization_rule",
+    "origin",
+    "dependencies",
+    "build_process",
+    "build_environment",
+    "verification_state",
+    "retention_policy"
+  ],
+  "properties": {
+    "contract_kind": {
+      "const": "usf.contract.ac.v1"
+    },
+    "contract_version": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+    },
+    "artifact_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "artifact_type": {
+      "type": "string",
+      "enum": [
+        "BINARY",
+        "CONTAINER_IMAGE",
+        "PACKAGE",
+        "SNAPSHOT",
+        "FILESYSTEM_IMAGE",
+        "REPORT",
+        "EVIDENCE_BUNDLE",
+        "SOURCE_ARCHIVE"
+      ]
+    },
+    "content_digest": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/Sha256Digest"
+    },
+    "canonicalization_rule": {
+      "type": "string",
+      "enum": ["RAW_BYTES_SHA256", "RFC8785_JCS_SHA256", "TAR_REPRODUCIBLE_SHA256"]
+    },
+    "origin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["component_id", "component_version", "source_digest"],
+      "properties": {
+        "component_id": {
+          "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+        },
+        "component_version": {
+          "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+        },
+        "source_digest": {
+          "$ref": "urn:usf:schema:usf.common.v1#/$defs/Sha256Digest"
+        }
+      }
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["artifact_id", "content_digest"],
+        "properties": {
+          "artifact_id": {
+            "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+          },
+          "content_digest": {
+            "$ref": "urn:usf:schema:usf.common.v1#/$defs/Sha256Digest"
+          }
+        }
+      }
+    },
+    "build_process": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["build_id", "builder_principal", "reproducibility_declared"],
+      "properties": {
+        "build_id": {
+          "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+        },
+        "builder_principal": {
+          "$ref": "urn:usf:schema:usf.common.v1#/$defs/PrincipalUri"
+        },
+        "reproducibility_declared": {
+          "type": "string",
+          "enum": ["HERMETIC_BITWISE", "BOUNDED_ENVIRONMENT", "NON_REPRODUCIBLE_DECLARED"]
+        }
+      }
+    },
+    "build_environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["os", "arch", "toolchain_id", "toolchain_version"],
+      "properties": {
+        "os": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "arch": {
+          "type": "string",
+          "enum": ["x86_64", "aarch64", "riscv64", "wasm32"]
+        },
+        "toolchain_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "toolchain_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      }
+    },
+    "signature": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SignatureEnvelope"
+    },
+    "test_refs": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+      },
+      "uniqueItems": true
+    },
+    "verification_state": {
+      "type": "string",
+      "enum": ["UNVERIFIED", "VERIFICATION_PENDING", "VERIFIED", "INVALIDATED", "REVOKED"]
+    },
+    "retention_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["retention_days", "immutable_until_revoked"],
+      "properties": {
+        "retention_days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 36500
+        },
+        "immutable_until_revoked": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

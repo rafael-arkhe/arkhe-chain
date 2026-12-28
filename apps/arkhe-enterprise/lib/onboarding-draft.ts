@@ -1,4 +1,5 @@
 import type { Preview } from '../../arkhe-intra/lib/enterprise-types';
+import type { Document } from '../../arkhe-intra/lib/types';
 
 export const ONBOARDING_DRAFT_STORAGE_KEY = 'arkhe.enterprise.onboarding.draft.v1';
 
@@ -98,6 +99,15 @@ function sanitizeDraft(raw: unknown): OnboardingDraft | null {
     departments,
     integrations,
   };
+}
+
+export const PREVIEW_HASH_COPY_ERROR_FALLBACK =
+  'Não foi possível copiar o SHA-256 para a área de transferência.';
+
+export function resolvePreviewHashCopyValue(hash?: string | null): string {
+  if (typeof hash !== 'string') return '';
+  const trimmed = hash.trim();
+  return trimmed.length > 0 ? trimmed : '';
 }
 
 export function isPreviewExpired(
@@ -842,6 +852,32 @@ export function formatRepresentationError(failure: unknown): string {
   return formatEnterpriseError(failure, REPRESENTATION_ERROR_FALLBACK);
 }
 
+export const DEFAULT_ENTERPRISE_CORE_URL = 'http://127.0.0.1:3003';
+
+export type EnterpriseSurfaceUrlsLike = {
+  core?: string | null;
+};
+
+export function resolveEnterpriseCoreUrl(
+  urls?: EnterpriseSurfaceUrlsLike | null,
+): string {
+  const raw = typeof urls?.core === 'string' ? urls.core.trim().replace(/\/+$/, '') : '';
+  return raw.length > 0 ? raw : DEFAULT_ENTERPRISE_CORE_URL;
+}
+
+export function indexById<T extends { id: string }>(
+  items: readonly T[] | null | undefined,
+): Map<string, T> {
+  const index = new Map<string, T>();
+  if (!items) return index;
+  for (const item of items) {
+    if (!index.has(item.id)) {
+      index.set(item.id, item);
+    }
+  }
+  return index;
+}
+
 export const REPRESENTATION_KEY_EMPTY_ERROR =
   'O arquivo de chave PEM está vazio. Selecione uma chave válida de até 2 KiB.';
 export const REPRESENTATION_KEY_MAX_BYTES_ERROR = 'Selecione uma chave PEM de até 2 KiB.';
@@ -1151,4 +1187,209 @@ export async function executeRepresentationFlow(
     certificatePem,
     intermediatePems,
   });
+}
+
+export type PersonaFocusRow = {
+  readonly label: string;
+  readonly detail: string;
+  readonly href: string;
+};
+
+export type DocumentsDeepLinkFilter = {
+  readonly state?: Document['state'];
+  readonly dept?: string;
+};
+
+const PERSONA_FOCUS_STATE_ENTRIES: ReadonlyArray<readonly [string, string]> = [
+  ['draft', 'Rascunho'],
+  ['review', 'Em revisão'],
+  ['reviewed', 'Revisado'],
+  ['changes_requested', 'Ajustes solicitados'],
+  ['approved', 'Aprovado'],
+  ['anchoring', 'Reconciliação pendente'],
+  ['published', 'Publicado'],
+];
+
+const VALID_PERSONA_FOCUS_STATES: ReadonlySet<string> = new Set(
+  PERSONA_FOCUS_STATE_ENTRIES.map(([state]) => state),
+);
+
+const VALID_DEEP_LINK_STATES: ReadonlySet<string> = new Set([
+  ...VALID_PERSONA_FOCUS_STATES,
+  'submitted',
+]);
+
+const MAX_EXECUTIVE_FOCUS_DEPARTMENTS = 6;
+
+function normalizeCoreUrl(coreUrl: string): string {
+  if (typeof coreUrl !== 'string') return '';
+  return coreUrl.trim().replace(/\/+$/, '');
+}
+
+export function buildDocumentsDeepLink(
+  coreUrl: string,
+  filter?: DocumentsDeepLinkFilter | null,
+): string {
+  const basePath = `${normalizeCoreUrl(coreUrl)}/documentos`;
+  if (!filter || typeof filter !== 'object') {
+    return basePath;
+  }
+
+  const params = new URLSearchParams();
+  const normalizedState = typeof filter.state === 'string' ? filter.state.trim() : '';
+  if (normalizedState && VALID_DEEP_LINK_STATES.has(normalizedState)) {
+    params.set('state', normalizedState);
+  }
+
+  const normalizedDept = typeof filter.dept === 'string' ? filter.dept.trim() : '';
+  if (normalizedDept) {
+    params.set('dept', normalizedDept);
+  }
+
+  const query = params.toString();
+  return query ? `${basePath}?${query}` : basePath;
+}
+
+export type EnterpriseMetricKey = 'pending' | 'published' | 'documents';
+
+export type EnterpriseMetricCountsLike = {
+  readonly pending?: number | null;
+  readonly published?: number | null;
+  readonly documents?: number | null;
+};
+
+export type EnterpriseMetricCard = {
+  readonly key: EnterpriseMetricKey;
+  readonly label: string;
+  readonly value: number | null;
+  readonly displayValue: string;
+  readonly href: string;
+  readonly ariaLabel: string;
+};
+
+const ENTERPRISE_METRIC_SLOTS: ReadonlyArray<{
+  readonly key: EnterpriseMetricKey;
+  readonly fallbackLabel: string;
+  readonly filter?: DocumentsDeepLinkFilter;
+  readonly ariaAction: string;
+}> = [
+  {
+    key: 'pending',
+    fallbackLabel: 'Pendências de revisão',
+    filter: { state: 'submitted' },
+    ariaAction: 'Abrir documentos pendentes de revisão',
+  },
+  {
+    key: 'published',
+    fallbackLabel: 'Documentos publicados',
+    filter: { state: 'published' },
+    ariaAction: 'Abrir documentos publicados',
+  },
+  {
+    key: 'documents',
+    fallbackLabel: 'Total de documentos',
+    ariaAction: 'Abrir biblioteca completa de documentos',
+  },
+];
+
+function resolveSafeMetricCoreUrl(coreUrl?: string | null): string {
+  const resolved = resolveEnterpriseCoreUrl({ core: coreUrl });
+  return /^https?:\/\/.+/i.test(resolved) ? resolved : DEFAULT_ENTERPRISE_CORE_URL;
+}
+
+export function buildEnterpriseMetricCards(
+  widgets: readonly string[] | null | undefined,
+  counts: EnterpriseMetricCountsLike | null | undefined,
+  coreUrl?: string | null,
+): EnterpriseMetricCard[] {
+  if (!Array.isArray(widgets) || widgets.length === 0) {
+    return [];
+  }
+
+  const safeCoreUrl = resolveSafeMetricCoreUrl(coreUrl);
+  const count = Math.min(widgets.length, ENTERPRISE_METRIC_SLOTS.length);
+  const cards: EnterpriseMetricCard[] = [];
+
+  for (let index = 0; index < count; index += 1) {
+    const slot = ENTERPRISE_METRIC_SLOTS[index];
+    const rawLabel = widgets[index];
+    const label =
+      typeof rawLabel === 'string' && rawLabel.trim().length > 0
+        ? rawLabel.trim()
+        : slot.fallbackLabel;
+    const rawValue = counts?.[slot.key];
+    const value =
+      typeof rawValue === 'number' && Number.isFinite(rawValue) && rawValue >= 0
+        ? rawValue
+        : null;
+    const displayValue = value !== null ? String(value) : '—';
+    const href = buildDocumentsDeepLink(safeCoreUrl, slot.filter);
+    const ariaLabel =
+      value !== null
+        ? `${label}: ${displayValue}. ${slot.ariaAction}`
+        : `${label}: indisponível. ${slot.ariaAction}`;
+
+    cards.push({
+      key: slot.key,
+      label,
+      value,
+      displayValue,
+      href,
+      ariaLabel,
+    });
+  }
+
+  return cards;
+}
+
+export function buildFinanceFocusRows(
+  docs: readonly Pick<Document, 'state'>[],
+  coreUrl: string,
+): PersonaFocusRow[] {
+  const countsByState = new Map<Document['state'], number>();
+  for (const doc of docs) {
+    if (typeof doc?.state !== 'string' || !VALID_PERSONA_FOCUS_STATES.has(doc.state)) {
+      continue;
+    }
+    countsByState.set(doc.state, (countsByState.get(doc.state) ?? 0) + 1);
+  }
+
+  return PERSONA_FOCUS_STATE_ENTRIES.map(([state, label]) => ({
+    label,
+    detail: `${countsByState.get(state) ?? 0} documento(s)`,
+    href: buildDocumentsDeepLink(coreUrl, { state }),
+  }));
+}
+
+export function buildExecutiveFocusRows(
+  docs: readonly Pick<Document, 'department' | 'state'>[],
+  coreUrl: string,
+): PersonaFocusRow[] {
+  const statsByDepartment = new Map<string, { total: number; published: number }>();
+  for (const doc of docs) {
+    const department = typeof doc?.department === 'string' ? doc.department.trim() : '';
+    if (!department) continue;
+    const isPublished = doc.state === 'published';
+    const current = statsByDepartment.get(department);
+    if (current) {
+      current.total += 1;
+      if (isPublished) current.published += 1;
+    } else {
+      statsByDepartment.set(department, {
+        total: 1,
+        published: isPublished ? 1 : 0,
+      });
+    }
+  }
+
+  const rows: PersonaFocusRow[] = [];
+  for (const [department, stats] of statsByDepartment) {
+    if (rows.length >= MAX_EXECUTIVE_FOCUS_DEPARTMENTS) break;
+    rows.push({
+      label: department,
+      detail: `${stats.published} publicado(s) / ${stats.total} documento(s)`,
+      href: buildDocumentsDeepLink(coreUrl, { dept: department }),
+    });
+  }
+  return rows;
 }

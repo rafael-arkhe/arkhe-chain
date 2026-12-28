@@ -6,12 +6,14 @@ import { fileURLToPath } from 'node:url';
 import {
   MAX_BILLING_ALERT_THRESHOLDS,
   aggregateMonthlySeries,
+  buildAlertValidationLookup,
   buildBillingViewQuery,
   buildStripePath,
   computeQuotaBarSegments,
   createAlertRowDraft,
   filterInvoices,
   formatInvoicesCsv,
+  hasActiveInvoiceFilters,
   navigateToCheckoutUrl,
   openExternalPortalUrl,
   parseBillingViewQuery,
@@ -21,6 +23,7 @@ import {
   toAlertRowDrafts,
   validateAlertRowDrafts,
 } from '../lib/billing-view.ts';
+import { formatUiError } from '../lib/client.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -425,6 +428,23 @@ test('filterInvoices filters by status, ID/period search, combined criteria, and
   );
 });
 
+test('hasActiveInvoiceFilters detects active status or query filters', () => {
+  assert.equal(hasActiveInvoiceFilters({ status: 'all', query: '' }), false);
+  assert.equal(hasActiveInvoiceFilters({ status: 'all', query: '   \t\n  ' }), false);
+
+  for (const status of ['paid', 'open', 'uncollectible', 'void']) {
+    assert.equal(
+      hasActiveInvoiceFilters({ status, query: '' }),
+      true,
+      `expected active filter for status=${status}`,
+    );
+  }
+
+  assert.equal(hasActiveInvoiceFilters({ status: 'all', query: 'in_2026_03' }), true);
+  assert.equal(hasActiveInvoiceFilters({ status: 'all', query: '  2026-03  ' }), true);
+  assert.equal(hasActiveInvoiceFilters({ status: 'paid', query: '2026-03' }), true);
+});
+
 test('formatInvoicesCsv formats header/rows and neutralizes CSV formula injection (=, +, -, @)', () => {
   const header = 'Fatura,Período,Status,Total,Moeda,Comprovante PDF,Fatura hospedada';
   assert.equal(formatInvoicesCsv([]), header);
@@ -490,8 +510,8 @@ test('billing UI surface contracts: invoice status filter, ID/period search, CSV
     'status filter select must expose explicit pt-BR aria-label',
   );
   assert.ok(
-    page.includes('aria-label="Buscar fatura por ID ou período"'),
-    'search input must expose explicit pt-BR aria-label',
+    page.includes('ariaLabel="Buscar fatura por ID ou período"'),
+    'search input must expose explicit pt-BR ariaLabel via SearchFilterField',
   );
   assert.ok(
     page.includes('Mostrando {filteredInvoices.length} de {invoices.length} faturas'),
@@ -941,5 +961,161 @@ test('billing UI surface contracts: billingStateQuery inline retry and no duplic
     page,
     /<QueryPanelState(?:(?!<QueryPanelState\b)[\s\S])*?onRetry=\{\(\)\s*=>\s*void\s+alertsQuery\.refetch\(\)\}(?:(?!<QueryPanelState\b)[\s\S])*?retryDisabled=\{alertsQuery\.isFetching\}/,
     'alerts QueryPanelState panel must pass retryDisabled={alertsQuery.isFetching}',
+  );
+});
+
+test('buildAlertValidationLookup pré-indexa índices inválidos e percentuais duplicados em Set<number> O(1)', () => {
+  const emptyLookup = buildAlertValidationLookup(
+    validateAlertRowDrafts([{ thresholdPercent: 50 }, { thresholdPercent: 80 }]),
+  );
+  assert.ok(emptyLookup.invalidRowIndexSet instanceof Set);
+  assert.ok(emptyLookup.duplicateThresholdSet instanceof Set);
+  assert.equal(emptyLookup.invalidRowIndexSet.size, 0);
+  assert.equal(emptyLookup.duplicateThresholdSet.size, 0);
+
+  const mixedValidation = validateAlertRowDrafts([
+    { thresholdPercent: 80 },
+    { thresholdPercent: 0 },
+    { thresholdPercent: 80 },
+    { thresholdPercent: 105 },
+    { thresholdPercent: 50 },
+    { thresholdPercent: 50 },
+  ]);
+  const lookup = buildAlertValidationLookup(mixedValidation);
+  assert.equal(lookup.invalidRowIndexSet.has(1), true);
+  assert.equal(lookup.invalidRowIndexSet.has(3), true);
+  assert.equal(lookup.invalidRowIndexSet.has(0), false);
+  assert.equal(lookup.duplicateThresholdSet.has(80), true);
+  assert.equal(lookup.duplicateThresholdSet.has(50), true);
+  assert.equal(lookup.duplicateThresholdSet.has(95), false);
+});
+
+test('billing UI surface contracts: formatUiError nos fluxos de cobrança e lookup O(1) de alertas via Set', () => {
+  // Garantia executável de fail-closed em Error("   ")
+  assert.equal(
+    formatUiError(new Error('   '), 'Não foi possível salvar os alertas.'),
+    'Não foi possível salvar os alertas.',
+  );
+
+  const page = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  assert.match(
+    page,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/faturamento/page.tsx deve importar formatUiError de @/lib/client',
+  );
+  assert.match(
+    page,
+    /import\s*\{[^}]*\bbuildAlertValidationLookup\b[^}]*\}\s*from\s*['"]@\/lib\/billing-view['"]/,
+    'app/faturamento/page.tsx deve importar buildAlertValidationLookup de @/lib/billing-view',
+  );
+
+  // Nenhum ternário cru err instanceof Error ? err.message deve permanecer em /faturamento
+  assert.equal(
+    /err\s+instanceof\s+Error\s*\?\s*err\.message/.test(page),
+    false,
+    'app/faturamento/page.tsx não deve usar ternário cru err instanceof Error ? err.message',
+  );
+
+  // Os 4 fluxos críticos devem normalizar erros via formatUiError
+  assert.match(
+    page,
+    /setReconcileError\(\s*formatUiError\(\s*err\s*,\s*'Não foi possível reconciliar o consumo com o Stripe\. Tente novamente\.'\s*,?\s*\)\s*,?\s*\)/,
+    'handleReconcileNow deve normalizar erro via formatUiError',
+  );
+  assert.match(
+    page,
+    /setCheckoutError\(\s*formatUiError\(\s*err\s*,\s*'Não foi possível iniciar o Stripe Checkout\.'\s*,?\s*\)\s*,?\s*\)/,
+    'handleStartCheckout deve normalizar erro via formatUiError',
+  );
+  assert.match(
+    page,
+    /setPortalError\(\s*formatUiError\(\s*err\s*,\s*'Não foi possível abrir o portal Stripe\.'\s*,?\s*\)\s*,?\s*\)/,
+    'handleOpenPortal deve normalizar erro via formatUiError',
+  );
+  assert.match(
+    page,
+    /text:\s*formatUiError\(\s*err\s*,\s*'Não foi possível salvar os alertas\.'\s*,?\s*\)/,
+    'handleSaveAlerts deve normalizar erro via formatUiError',
+  );
+
+  // Lookup O(1) via AlertValidationLookup / Set<number> sem .includes() quadrático em alertRows.map
+  assert.ok(
+    page.includes('buildAlertValidationLookup(alertValidation)'),
+    'app/faturamento/page.tsx deve construir alertValidationLookup via buildAlertValidationLookup(alertValidation)',
+  );
+  assert.ok(
+    page.includes('invalidRowIndexSet.has(index)'),
+    'alertRows.map deve consultar invalidRowIndexSet.has(index) em O(1)',
+  );
+  assert.ok(
+    page.includes('duplicateThresholdSet.has(Number(row.thresholdPercent))'),
+    'alertRows.map deve consultar duplicateThresholdSet.has(Number(row.thresholdPercent)) em O(1)',
+  );
+  assert.equal(
+    page.includes('alertValidation.invalidIndices.includes('),
+    false,
+    'alertRows.map não deve chamar alertValidation.invalidIndices.includes(...) em O(A²)',
+  );
+  assert.equal(
+    page.includes('alertValidation.duplicatePercents.includes('),
+    false,
+    'alertRows.map não deve chamar alertValidation.duplicatePercents.includes(...) em O(A²)',
+  );
+});
+
+test('billing UI surface contracts: invoice SearchFilterField, inline clear button, and CopyButton per invoice ID', () => {
+  const page = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  assert.match(
+    page,
+    /import\s*\{[^}]*\bSearchFilterField\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    'app/faturamento/page.tsx deve importar SearchFilterField de @/components/ui',
+  );
+  assert.match(
+    page,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    'app/faturamento/page.tsx deve importar CopyButton de @/components/ui',
+  );
+  assert.match(
+    page,
+    /import\s*\{[^}]*\bhasActiveInvoiceFilters\b[^}]*\}\s*from\s*['"]@\/lib\/billing-view['"]/,
+    'app/faturamento/page.tsx deve importar hasActiveInvoiceFilters de @/lib/billing-view',
+  );
+
+  // 1. Delete-first: o <input id="billing-invoice-search" type="search"> cru deve ter sido removido
+  assert.equal(
+    /<input\b[^>]*id="billing-invoice-search"/.test(page),
+    false,
+    'app/faturamento/page.tsx não deve manter <input id="billing-invoice-search"> cru',
+  );
+  assert.match(
+    page,
+    /<SearchFilterField[\s\S]*?id="billing-invoice-search"[\s\S]*?ariaLabel="Buscar fatura por ID ou período"[\s\S]*?value=\{invoiceSearchQuery\}[\s\S]*?onChange=\{setInvoiceSearchQuery\}/,
+    'toolbar de faturas deve renderizar SearchFilterField canônico vinculado a invoiceSearchQuery',
+  );
+
+  // 2. Botão inline Limpar filtros na toolbar condicionado por hasActiveInvoiceFilters
+  assert.match(
+    page,
+    /hasActiveInvoiceFilters\(\{\s*status:\s*invoiceStatusFilter,\s*query:\s*invoiceSearchQuery,?\s*\}\)/,
+    'app/faturamento/page.tsx deve derivar estado ativo dos filtros via hasActiveInvoiceFilters',
+  );
+  assert.match(
+    page,
+    /\{invoiceFiltersActive\s*\?\s*\(\s*<button[\s\S]*?onClick=\{handleClearInvoiceFilters\}[\s\S]*?>\s*Limpar filtros\s*<\/button>\s*\)\s*:\s*null\}/,
+    'toolbar de faturas deve renderizar botão inline Limpar filtros quando invoiceFiltersActive for verdadeiro',
+  );
+  const clearBtnMatches = page.match(/onClick=\{handleClearInvoiceFilters\}[\s\S]*?>\s*Limpar filtros\s*<\/button>/g);
+  assert.ok(
+    (clearBtnMatches?.length ?? 0) >= 2,
+    'devem existir botões Limpar filtros tanto inline na toolbar quanto no estado vazio filtrado',
+  );
+
+  // 3. CopyButton fail-closed em cada célula de ID da fatura (inv.id)
+  assert.match(
+    page,
+    /<td className="billing-mono">[\s\S]*?<span>\{inv\.id\}<\/span>[\s\S]*?<CopyButton[\s\S]*?value=\{inv\.id\}[\s\S]*?ariaLabel=\{`Copiar ID da fatura \$\{inv\.id\}`\}[\s\S]*?copiedAnnouncement=\{`ID da fatura \$\{inv\.id\} copiado para a área de transferência\.`\}[\s\S]*?failedAnnouncement=\{`Não foi possível copiar o ID da fatura \$\{inv\.id\}\.`\}/,
+    'cada linha da tabela de faturas deve renderizar CopyButton fail-closed com anúncios pt-BR para inv.id',
   );
 });

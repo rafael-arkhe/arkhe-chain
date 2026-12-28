@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/adr-decision-record.v1.schema.json",
+  "title": "Arkhe ADR Decision Record Frontmatter v1",
+  "description": "Contrato JSON Schema fechado (fail-closed) para o frontmatter YAML estruturado obrigatório em novos Architecture Decision Records (>= ADR-032) validados por scripts/check_architecture.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "reversibility",
+    "confidence_p",
+    "premortem_failure_modes",
+    "second_order_effects",
+    "steelman_alternative",
+    "revisit_trigger"
+  ],
+  "properties": {
+    "reversibility": {
+      "type": "string",
+      "enum": [
+        "reversible",
+        "partially_reversible",
+        "irreversible"
+      ],
+      "description": "Classificação de reversibilidade da decisão arquitetural."
+    },
+    "confidence_p": {
+      "type": "number",
+      "minimum": 0.01,
+      "maximum": 0.99,
+      "description": "Probabilidade subjetiva calibrada de sucesso da decisão no intervalo [0.01, 0.99] (regra de Cromwell)."
+    },
+    "premortem_failure_modes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 10,
+        "pattern": "\\S"
+      },
+      "description": "Lista não vazia de modos de falha identificados em análise pre-mortem."
+    },
+    "second_order_effects": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 10,
+        "pattern": "\\S"
+      },
+      "description": "Lista não vazia de efeitos de segunda ordem, deslocamento de incentivos ou externalidades."
+    },
+    "steelman_alternative": {
+      "type": "string",
+      "minLength": 10,
+      "pattern": "\\S",
+      "description": "Formulação mais forte (steelman) da principal alternativa rejeitada e condição sob a qual ela venceria."
+    },
+    "revisit_trigger": {
+      "type": "string",
+      "minLength": 10,
+      "pattern": "\\S",
+      "description": "Critério objetivo e verificável que dispara a revisão ou reversão desta decisão."
+    }
+  }
+}

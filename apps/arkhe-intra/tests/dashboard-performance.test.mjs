@@ -227,3 +227,72 @@ test('GET /api/dashboard supports mode=status, bounded limit, and rejects invali
     assert.equal(res.status, 400, `expected 400 for ${invalid}`);
   }
 });
+
+test('documentCounts queries use covering index documents_state_author_id', () => {
+  const connection = db();
+  const indexes = connection
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='documents' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name")
+    .all()
+    .map(row => row.name);
+  assert.deepEqual(indexes, ['documents_author_id', 'documents_state_author_id']);
+
+  const queries = [
+    {
+      label: 'reviewer hiddenDrafts',
+      sql: `SELECT COUNT(*) AS count FROM documents WHERE json_extract(value, '$.state') = 'draft' AND COALESCE(json_extract(value, '$.authorId'), '') != ?`,
+      params: ['reviewer-1'],
+    },
+    {
+      label: 'author published',
+      sql: `SELECT COUNT(*) AS count FROM documents WHERE json_extract(value, '$.authorId') = ? AND json_extract(value, '$.state') = 'published'`,
+      params: ['author-a'],
+    },
+    {
+      label: 'published by state prefix',
+      sql: `SELECT COUNT(*) AS count FROM documents WHERE json_extract(value, '$.state') = 'published'`,
+      params: [],
+    },
+  ];
+
+  for (const { label, sql, params } of queries) {
+    const plan = connection
+      .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...params)
+      .map(row => row.detail)
+      .join('\n');
+    assert.ok(
+      plan.includes('USING COVERING INDEX documents_state_author_id'),
+      `expected ${label} to use covering index documents_state_author_id, got:\n${plan}`,
+    );
+  }
+});
+
+test('account_recovery_requests pending query uses partial index account_recovery_requests_pending', () => {
+  const connection = db();
+  const indexes = connection
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='account_recovery_requests' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name")
+    .all()
+    .map(row => row.name);
+  assert.ok(
+    indexes.includes('account_recovery_requests_pending'),
+    `expected account_recovery_requests_pending index, got: ${indexes.join(', ')}`,
+  );
+
+  const plan = connection
+    .prepare(
+      "EXPLAIN QUERY PLAN SELECT id, target_id AS targetId, revision, public_key AS publicKey, status FROM account_recovery_requests WHERE status='pending'",
+    )
+    .all()
+    .map(row => row.detail)
+    .join('\n');
+  assert.ok(
+    plan.includes('SEARCH account_recovery_requests USING INDEX account_recovery_requests_pending'),
+    `expected pending recovery query to use partial index account_recovery_requests_pending, got:\n${plan}`,
+  );
+  assert.equal(
+    /\bSCAN account_recovery_requests\b/.test(plan),
+    false,
+    `expected no full table SCAN on account_recovery_requests, got:\n${plan}`,
+  );
+});
+

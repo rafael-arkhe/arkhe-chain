@@ -11,7 +11,7 @@ import {IZkVerifier} from "./IZkVerifier.sol";
  *      - Collision-safe `channelId` derived from `(chainid, address(this), sender, recipient, senderPubkeyHash, ++channelCreationNonce)`.
  *      - On-chain SNARK verification in `settleWithProof` binding `chainId`, `verifyingContract`,
  *        `channelId`, `senderPubkeyHash`, `cumulativeAmount`, and monotonic `nonce`.
- *      - Two-phase close (`initiateClose` -> challenge period >= `MIN_CHALLENGE_PERIOD` -> `finalizeClose`)
+ *      - Two-phase close (`initiateClose` -> challenge period in `[MIN_CHALLENGE_PERIOD, MAX_CHALLENGE_PERIOD]` -> `finalizeClose`)
  *        blocking unilateral fund drain while allowing higher-nonce dispute proofs during the window.
  *      - Pull-based withdrawals (`pendingWithdrawals` + `withdraw()`) replacing unsafe `.transfer()`.
  */
@@ -39,14 +39,24 @@ contract PaymentChannel {
         uint64 nonce;
     }
 
+    struct CooperativeCloseProposal {
+        bool senderAgreed;
+        uint256 senderAmount;
+        bool recipientAgreed;
+        uint256 recipientAmount;
+    }
+
     /// @dev Versão canônica da ABI do cabeçalho de journal emitido por `arkhe-zkvm-guest`.
     uint64 public constant ZKVM_JOURNAL_ABI_VERSION = 1;
     /// @dev `BLAKE3("ARKHE:ZKVM:WORKLOAD:SETTLEMENT:v1")` comprometido no prefixo do journal.
-    bytes32 public constant SETTLEMENT_WORKLOAD_ID =
-        0x0408daefc79c8e6b440565e8ce00b4100d0ffa9580a97d85aeeadedb97dee31b;
+    bytes32 public constant SETTLEMENT_WORKLOAD_ID = 0x0408daefc79c8e6b440565e8ce00b4100d0ffa9580a97d85aeeadedb97dee31b;
 
     /// @dev Minimum dispute window exceeding worst-case off-chain zkVM proving latency + L1 inclusion.
     uint256 public constant MIN_CHALLENGE_PERIOD = 1 hours;
+    /// @dev Maximum dispute window preventing arbitrary capital lockup.
+    uint256 public constant MAX_CHALLENGE_PERIOD = 7 days;
+    /// @dev Minimum dispute bond required to initiate unilateral channel closure.
+    uint256 public constant CLOSE_BOND = 0.01 ether;
 
     IZkVerifier public immutable verifier;
     address public immutable governance;
@@ -55,11 +65,15 @@ contract PaymentChannel {
     uint256 public channelCreationNonce;
 
     mapping(bytes32 => Channel) public channels;
+    mapping(bytes32 => address) public closeInitiators;
+    mapping(bytes32 => uint256) public closeBonds;
+    mapping(bytes32 => CooperativeCloseProposal) public cooperativeCloseProposals;
     mapping(address => uint256) public pendingWithdrawals;
 
     error ZeroAddress();
     error InvalidVKey();
-    error InvalidChallengePeriod();
+    error ChallengePeriodOutOfBounds();
+    error InsufficientCloseBond();
     error UnauthorizedGovernance();
     error InvalidDeposit();
     error InvalidRecipient();
@@ -93,6 +107,10 @@ contract PaymentChannel {
     );
     event ChannelSettled(bytes32 indexed channelId, uint256 cumulativeAmount, uint64 nonce);
     event ChannelCloseInitiated(bytes32 indexed channelId, address indexed initiator, uint256 challengeDeadline);
+    event CooperativeCloseProposed(bytes32 indexed channelId, address indexed participant, uint256 finalAmount);
+    event CloseBondSlashed(
+        bytes32 indexed channelId, address indexed initiator, address indexed recipient, uint256 amount
+    );
     event ChannelClosed(bytes32 indexed channelId, uint256 recipientPayout, uint256 senderRefund);
     event WithdrawalClaimed(address indexed account, uint256 amount);
     event SettlementProgramVKeyUpdated(bytes32 previousVKey, bytes32 newVKey);
@@ -106,7 +124,9 @@ contract PaymentChannel {
     constructor(IZkVerifier _verifier, bytes32 _settlementProgramVKey, address _governance, uint256 _challengePeriod) {
         if (address(_verifier) == address(0) || _governance == address(0)) revert ZeroAddress();
         if (_settlementProgramVKey == bytes32(0)) revert InvalidVKey();
-        if (_challengePeriod < MIN_CHALLENGE_PERIOD) revert InvalidChallengePeriod();
+        if (_challengePeriod < MIN_CHALLENGE_PERIOD || _challengePeriod > MAX_CHALLENGE_PERIOD) {
+            revert ChallengePeriodOutOfBounds();
+        }
 
         verifier = _verifier;
         settlementProgramVKey = _settlementProgramVKey;
@@ -173,13 +193,20 @@ contract PaymentChannel {
         chan.nonce = pv.nonce;
 
         emit ChannelSettled(channelId, pv.cumulativeAmount, pv.nonce);
+
+        if (chan.challengeDeadline != 0 && closeInitiators[channelId] == chan.sender && closeBonds[channelId] > 0) {
+            uint256 slashedBond = closeBonds[channelId];
+            closeBonds[channelId] = 0;
+            pendingWithdrawals[chan.recipient] += slashedBond;
+            emit CloseBondSlashed(channelId, chan.sender, chan.recipient, slashedBond);
+        }
     }
 
     /**
      * @notice Phase 1 of channel closure: starts the challenge window so the counterparty
      *         can submit a fresher ML-DSA-65 settlement proof before funds are finalized.
      */
-    function initiateClose(bytes32 channelId) external {
+    function initiateClose(bytes32 channelId) external payable {
         Channel storage chan = channels[channelId];
         if (chan.sender == address(0)) revert ChannelNotFound();
         if (chan.closed) revert ChannelAlreadyClosed();
@@ -187,9 +214,12 @@ contract PaymentChannel {
             revert UnauthorizedParticipant();
         }
         if (chan.challengeDeadline != 0) revert CloseAlreadyInitiated();
+        if (msg.value < CLOSE_BOND) revert InsufficientCloseBond();
 
         chan.closeInitiatedAt = block.timestamp;
         chan.challengeDeadline = block.timestamp + challengePeriod;
+        closeInitiators[channelId] = msg.sender;
+        closeBonds[channelId] = msg.value;
 
         emit ChannelCloseInitiated(channelId, msg.sender, chan.challengeDeadline);
     }
@@ -216,7 +246,59 @@ contract PaymentChannel {
             pendingWithdrawals[chan.sender] += refund;
         }
 
+        uint256 bondRefund = closeBonds[channelId];
+        if (bondRefund > 0) {
+            closeBonds[channelId] = 0;
+            pendingWithdrawals[closeInitiators[channelId]] += bondRefund;
+        }
+
         emit ChannelClosed(channelId, payout, refund);
+    }
+
+    /**
+     * @notice Instant cooperative channel closure when both sender and worker agree on `finalAmount`.
+     */
+    function cooperativeClose(bytes32 channelId, uint256 finalAmount) external {
+        Channel storage chan = channels[channelId];
+        if (chan.sender == address(0)) revert ChannelNotFound();
+        if (chan.closed) revert ChannelAlreadyClosed();
+        if (msg.sender != chan.sender && msg.sender != chan.recipient) {
+            revert UnauthorizedParticipant();
+        }
+        if (finalAmount > chan.deposit) revert AmountExceedsDeposit();
+        if (finalAmount < chan.settledAmount) revert AmountCannotDecrease();
+
+        CooperativeCloseProposal storage proposal = cooperativeCloseProposals[channelId];
+        if (msg.sender == chan.sender) {
+            proposal.senderAgreed = true;
+            proposal.senderAmount = finalAmount;
+        } else {
+            proposal.recipientAgreed = true;
+            proposal.recipientAmount = finalAmount;
+        }
+
+        emit CooperativeCloseProposed(channelId, msg.sender, finalAmount);
+
+        if (proposal.senderAgreed && proposal.recipientAgreed && proposal.senderAmount == proposal.recipientAmount) {
+            chan.closed = true;
+            chan.settledAmount = finalAmount;
+            uint256 refund = chan.deposit - finalAmount;
+
+            if (finalAmount > 0) {
+                pendingWithdrawals[chan.recipient] += finalAmount;
+            }
+            if (refund > 0) {
+                pendingWithdrawals[chan.sender] += refund;
+            }
+
+            uint256 bondRefund = closeBonds[channelId];
+            if (bondRefund > 0) {
+                closeBonds[channelId] = 0;
+                pendingWithdrawals[closeInitiators[channelId]] += bondRefund;
+            }
+
+            emit ChannelClosed(channelId, finalAmount, refund);
+        }
     }
 
     /**
@@ -241,7 +323,9 @@ contract PaymentChannel {
     }
 
     function updateChallengePeriod(uint256 newPeriod) external onlyGovernance {
-        if (newPeriod < MIN_CHALLENGE_PERIOD) revert InvalidChallengePeriod();
+        if (newPeriod < MIN_CHALLENGE_PERIOD || newPeriod > MAX_CHALLENGE_PERIOD) {
+            revert ChallengePeriodOutOfBounds();
+        }
         uint256 previous = challengePeriod;
         challengePeriod = newPeriod;
         emit ChallengePeriodUpdated(previous, newPeriod);

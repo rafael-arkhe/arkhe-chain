@@ -28,6 +28,10 @@ interface IPolicyRegistryProvider {
 /// @dev Delega verificação criptográfica a ISignatureVerifier e impõe a ordem estrita M1:
 ///      ISafetyPlane.evaluateAction -> Verificador (ECDSA / EIP-1271 inline / P-256 Stylus ou RIP-7212)
 ///      -> nonce monotônico -> ModelRegistry.resolve(modelId) -> IChatModel.chat(bytes).
+///      Invariante anti-griefing em `!chatOk` (OOG/revert de `IChatModel.chat`): todo gás efetivamente
+///      medido por `_invokeChatModel` é contabilizado em `ISafetyPlaneV2.recordGasConsumption(modelId, gasUsed)`
+///      antes do curto-circuito `REJECTED_GAS_LIMIT_EXCEEDED`, e `lastNonce[signerKey]` permanece consumido
+///      (sem rollback), impedindo replay ilimitado da mesma assinatura.
 contract ActionGate {
     error ZeroAddress();
     error Unauthorized();
@@ -1172,11 +1176,15 @@ contract ActionGate {
             digests.replyHash = bitLlmReceipt.responseSha256;
             digests.replyBytes = bitLlmReceipt.responseBytes;
         } else {
-            uint256 maxGas = _resolveMaxGas(req.modelId);
+            (bool maxGasOk, uint256 maxGas) = _resolveMaxGas(req.modelId);
+            if (!maxGasOk || maxGas == 0) {
+                lastNonce[signerKey] = previousNonce;
+                return _shortCircuitGFail(ReasonCodes.REJECTED_MAX_GAS_UNSET, req.proposalHash);
+            }
             (bool chatOk, IChatModel.Answer memory answer, uint256 gasUsed) =
                 _invokeChatModel(modelAddr, req.prompt, maxGas);
+            ISafetyPlaneV2(address(safetyPlane)).recordGasConsumption(req.modelId, gasUsed);
             if (!chatOk) {
-                lastNonce[signerKey] = previousNonce;
                 return _shortCircuitGFail(ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED, req.proposalHash);
             }
             digests.chatSeed = answer.seed;
@@ -1878,11 +1886,14 @@ contract ActionGate {
         }
     }
 
-    function _resolveMaxGas(bytes32 modelId) internal view returns (uint256) {
-        try ISafetyPlaneV2(address(safetyPlane)).effectiveMaxGas(modelId) returns (uint256 maxGas) {
-            return maxGas;
+    function _resolveMaxGas(bytes32 modelId) internal view returns (bool ok, uint256 maxGas) {
+        try ISafetyPlaneV2(address(safetyPlane)).effectiveMaxGas(modelId) returns (uint256 resolvedMaxGas) {
+            if (resolvedMaxGas == 0) {
+                return (false, 0);
+            }
+            return (true, resolvedMaxGas);
         } catch {
-            return 0;
+            return (false, 0);
         }
     }
 
@@ -1891,11 +1902,10 @@ contract ActionGate {
         view
         returns (bool ok, IChatModel.Answer memory answer, uint256 gasUsed)
     {
-        uint256 gasBefore = gasleft();
         if (maxGas == 0) {
-            answer = IChatModel(modelAddr).chat(prompt);
-            return (true, answer, gasBefore - gasleft());
+            return (false, answer, 0);
         }
+        uint256 gasBefore = gasleft();
         try IChatModel(modelAddr).chat{gas: maxGas}(prompt) returns (IChatModel.Answer memory ans) {
             return (true, ans, gasBefore - gasleft());
         } catch {
@@ -1976,7 +1986,7 @@ contract ActionGate {
             bool compOk, uint256, uint256, bytes32 reason
         ) {
             if (!compOk) {
-                return (false, reason == bytes32(0) ? keccak256("REJECTED_COMPOSITIONAL_RISK") : reason);
+                return (false, reason == bytes32(0) ? ReasonCodes.REJECTED_COMPOSITIONAL_RISK : reason);
             }
             return (true, ReasonCodes.APPROVED);
         } catch (bytes memory revertData) {
@@ -1985,10 +1995,10 @@ contract ActionGate {
                 assembly ("memory-safe") {
                     revertReason := mload(add(revertData, 164))
                 }
-                return (false, revertReason == bytes32(0) ? keccak256("REJECTED_COMPOSITIONAL_RISK") : revertReason);
+                return (false, revertReason == bytes32(0) ? ReasonCodes.REJECTED_COMPOSITIONAL_RISK : revertReason);
             }
             if (revertData.length >= 4 && bytes4(revertData) == IHTNStepVerifier.PlanHorizonHalted.selector) {
-                return (false, keccak256("REJECTED_COMPOSITIONAL_RISK"));
+                return (false, ReasonCodes.REJECTED_COMPOSITIONAL_RISK);
             }
             // Retrocompatibilidade para implementações legadas de IHTNStepVerifier sem extensão composicional.
             if (revertData.length == 0) {

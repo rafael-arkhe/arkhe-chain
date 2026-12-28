@@ -1,0 +1,263 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:usf:schema:usf.contract.ucc.v1",
+  "title": "USF Universal Component Contract (UCC) v1",
+  "description": "Contrato fechado de componente da Universal Systems Foundry, impondo separação epistêmica e fechamento da lacuna USF-I02.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_kind",
+    "contract_version",
+    "component_id",
+    "lab_id",
+    "component_type",
+    "display_name",
+    "version",
+    "epistemic_claim",
+    "implementation_ref",
+    "source_digest",
+    "build_profile",
+    "inputs",
+    "outputs",
+    "dependencies",
+    "capabilities",
+    "permissions",
+    "execution_model",
+    "resource_limits",
+    "health_contract",
+    "test_profile",
+    "evidence_refs",
+    "compatibility",
+    "lifecycle_state"
+  ],
+  "properties": {
+    "contract_kind": {
+      "const": "usf.contract.ucc.v1"
+    },
+    "contract_version": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+    },
+    "component_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "lab_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/LabId"
+    },
+    "component_type": {
+      "type": "string",
+      "enum": [
+        "SYSTEM",
+        "PERSISTENCE",
+        "EXECUTION",
+        "SERVICE",
+        "ENGINE",
+        "TOOLCHAIN",
+        "LANGUAGE",
+        "APPLICATION",
+        "DISTRIBUTED_SYSTEM",
+        "EXPERIMENTAL_CRYPTO",
+        "SIMULATION",
+        "CLI_INTERFACE",
+        "GUI_INTERFACE",
+        "INTEGRATED_TOOL",
+        "SOURCE_MANAGEMENT",
+        "COMMUNICATION",
+        "LOW_LEVEL_SYSTEM",
+        "RESOURCE_MANAGEMENT",
+        "VIRTUALIZATION"
+      ]
+    },
+    "display_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "version": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+    },
+    "epistemic_claim": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/EpistemicClaim"
+    },
+    "implementation_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "source_digest": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/Sha256Digest"
+    },
+    "build_profile": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:usf:schema:usf.contract.pc.v1"
+      }
+    },
+    "outputs": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:usf:schema:usf.contract.pc.v1"
+      }
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target_id", "kind", "version_constraint"],
+        "properties": {
+          "target_id": {
+            "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+          },
+          "kind": {
+            "$ref": "urn:usf:schema:usf.common.v1#/$defs/DependencyKind"
+          },
+          "version_constraint": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "pinned_digest": {
+            "$ref": "urn:usf:schema:usf.common.v1#/$defs/Sha256Digest"
+          }
+        }
+      }
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["capability_id", "status"],
+        "properties": {
+          "capability_id": {
+            "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+          },
+          "status": {
+            "$ref": "urn:usf:schema:usf.common.v1#/$defs/EpistemicClaim"
+          },
+          "evidence_ref": {
+            "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+          }
+        },
+        "if": {
+          "required": ["status"],
+          "properties": {
+            "status": {
+              "const": "VERIFIED"
+            }
+          }
+        },
+        "then": {
+          "required": ["evidence_ref"]
+        }
+      }
+    },
+    "permissions": {
+      "type": "array",
+      "description": "Solicitações de permissão declaradas; nunca concedem autorização sem Policy Decision (USF-I02).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "resource_scope", "justification"],
+        "properties": {
+          "action": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "resource_scope": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "justification": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        }
+      }
+    },
+    "execution_model": {
+      "type": "string",
+      "enum": ["PROCESS_SANDBOX", "CONTAINER", "VM", "CPU_EMULATOR", "SIMULATION"]
+    },
+    "resource_limits": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/ResourceBudget"
+    },
+    "health_contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["probe_type", "interval_ms", "timeout_ms"],
+      "properties": {
+        "probe_type": {
+          "type": "string",
+          "enum": ["IPC_PING", "HTTP_HEALTH", "PROCESS_EXIT"]
+        },
+        "interval_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 300000
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 60000
+        }
+      }
+    },
+    "test_profile": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "evidence_refs": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+      },
+      "uniqueItems": true
+    },
+    "compatibility": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target_component_id", "contract_version_range", "status"],
+        "properties": {
+          "target_component_id": {
+            "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+          },
+          "contract_version_range": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "status": {
+            "$ref": "urn:usf:schema:usf.common.v1#/$defs/EpistemicClaim"
+          }
+        }
+      }
+    },
+    "lifecycle_state": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/LifecycleState"
+    }
+  },
+  "if": {
+    "required": ["epistemic_claim"],
+    "properties": {
+      "epistemic_claim": {
+        "const": "VERIFIED"
+      }
+    }
+  },
+  "then": {
+    "required": ["evidence_refs"],
+    "properties": {
+      "evidence_refs": {
+        "minItems": 1
+      }
+    }
+  }
+}

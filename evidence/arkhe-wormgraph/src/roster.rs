@@ -25,6 +25,7 @@ use arkhe_core::{CanonicalEncode, Digest32};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// Roles a verifier key may hold in governance. Declarations, not
 /// permissions: what a role may do is decided by consumers (ContainmentGate,
@@ -37,6 +38,7 @@ pub enum VerifierRole {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RosterEntry {
     pub verifier_public_key: [u8; 32],
     pub role: VerifierRole,
@@ -55,6 +57,7 @@ impl RosterEntry {
 /// One quorum approval: an Ed25519 signature by a roster member over the
 /// unsigned canonical roster bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RosterApproval {
     pub signer_public_key: [u8; 32],
     #[serde(with = "sig64")]
@@ -83,6 +86,7 @@ enum Authority<'a> {
 ///
 /// Unsigned projection excludes `approvals` (AKG-CBOR-v1 doctrine).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GovernanceRoster {
     /// strictly increasing; genesis is 1
     pub version: u32,
@@ -210,27 +214,32 @@ impl GovernanceRoster {
         if self.version == 0 {
             return Err(RosterViolation::MalformedVersion);
         }
+        let mut seen_entries: HashSet<[u8; 32]> = HashSet::with_capacity(self.entries.len());
         for entry in &self.entries {
             if let Some(until) = entry.valid_until {
                 if entry.valid_from > until {
                     return Err(RosterViolation::MalformedEntry);
                 }
             }
-        }
-        for (i, a) in self.entries.iter().enumerate() {
-            if self.entries[i + 1..]
-                .iter()
-                .any(|b| b.verifier_public_key == a.verifier_public_key)
-            {
+            if !seen_entries.insert(entry.verifier_public_key) {
                 return Err(RosterViolation::MalformedEntry);
             }
         }
+        let parent_keys: Option<HashSet<[u8; 32]>> = match authority {
+            Authority::GenesisSelf => None,
+            Authority::Parent(parent) => {
+                let mut keys = HashSet::with_capacity(parent.entries.len());
+                for entry in &parent.entries {
+                    keys.insert(entry.verifier_public_key);
+                }
+                Some(keys)
+            }
+        };
+        let authority_keys = parent_keys.as_ref().unwrap_or(&seen_entries);
         let bytes = self.canonical_bytes();
-        for (i, approval) in self.approvals.iter().enumerate() {
-            if self.approvals[i + 1..]
-                .iter()
-                .any(|b| b.signer_public_key == approval.signer_public_key)
-            {
+        let mut seen_signers: HashSet<[u8; 32]> = HashSet::with_capacity(self.approvals.len());
+        for approval in &self.approvals {
+            if !seen_signers.insert(approval.signer_public_key) {
                 return Err(RosterViolation::DuplicateSigner);
             }
             let key = VerifyingKey::from_bytes(&approval.signer_public_key)
@@ -241,17 +250,7 @@ impl GovernanceRoster {
             {
                 return Err(RosterViolation::SignatureInvalid);
             }
-            let authorized = match authority {
-                Authority::GenesisSelf => self
-                    .entries
-                    .iter()
-                    .any(|e| e.verifier_public_key == approval.signer_public_key),
-                Authority::Parent(parent) => parent
-                    .entries
-                    .iter()
-                    .any(|e| e.verifier_public_key == approval.signer_public_key),
-            };
-            if !authorized {
+            if !authority_keys.contains(&approval.signer_public_key) {
                 return Err(RosterViolation::SignerNotInAuthority);
             }
         }
@@ -641,6 +640,88 @@ mod tests {
             }
             assert!(roster.verify(None, NOW).is_err(), "corruption accepted");
         }
+    }
+
+    #[test]
+    fn roster_rejects_unknown_fields_and_preserves_duplicate_rejection() {
+        let roster = genesis();
+
+        // RosterEntry rejeita campo desconhecido fail-closed.
+        let mut entry_val = serde_json::to_value(&roster.entries[0]).unwrap();
+        assert_eq!(
+            serde_json::from_value::<RosterEntry>(entry_val.clone()).unwrap(),
+            roster.entries[0]
+        );
+        entry_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_extra_field".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<RosterEntry>(entry_val).is_err());
+
+        // RosterApproval rejeita campo desconhecido fail-closed.
+        let mut approval_val = serde_json::to_value(&roster.approvals[0]).unwrap();
+        assert_eq!(
+            serde_json::from_value::<RosterApproval>(approval_val.clone()).unwrap(),
+            roster.approvals[0]
+        );
+        approval_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_extra_field".into(), serde_json::json!("x"));
+        assert!(serde_json::from_value::<RosterApproval>(approval_val).is_err());
+
+        // GovernanceRoster rejeita campo desconhecido fail-closed.
+        let mut roster_val = serde_json::to_value(&roster).unwrap();
+        assert_eq!(
+            serde_json::from_value::<GovernanceRoster>(roster_val.clone()).unwrap(),
+            roster
+        );
+        roster_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_extra_field".into(), serde_json::json!(123));
+        assert!(serde_json::from_value::<GovernanceRoster>(roster_val).is_err());
+
+        // Entrada duplicada em entries retorna MalformedEntry.
+        let mut dup_entries = entries();
+        dup_entries.push(dup_entries[0].clone());
+        let mut dup_entry_roster = GovernanceRoster {
+            version: 1,
+            quorum_threshold: 2,
+            entries: dup_entries.clone(),
+            approvals: vec![],
+        };
+        dup_entry_roster.approvals = approve(&dup_entry_roster.canonical_bytes(), &[1, 2]);
+        assert_eq!(
+            GovernanceRoster::genesis(dup_entries, 2, &dup_entry_roster.approvals),
+            Err(RosterViolation::MalformedEntry)
+        );
+
+        // Signatário duplicado em approvals retorna DuplicateSigner.
+        let mut dup_signer_roster = GovernanceRoster {
+            version: 1,
+            quorum_threshold: 2,
+            entries: entries(),
+            approvals: vec![],
+        };
+        dup_signer_roster.approvals = approve(&dup_signer_roster.canonical_bytes(), &[1, 1]);
+        assert_eq!(
+            GovernanceRoster::genesis(entries(), 2, &dup_signer_roster.approvals),
+            Err(RosterViolation::DuplicateSigner)
+        );
+
+        // Signatário fora do conjunto de autoridade retorna SignerNotInAuthority.
+        let mut foreign_roster = GovernanceRoster {
+            version: 1,
+            quorum_threshold: 2,
+            entries: entries(),
+            approvals: vec![],
+        };
+        foreign_roster.approvals = approve(&foreign_roster.canonical_bytes(), &[1, 9]);
+        assert_eq!(
+            GovernanceRoster::genesis(entries(), 2, &foreign_roster.approvals),
+            Err(RosterViolation::SignerNotInAuthority)
+        );
     }
 }
 

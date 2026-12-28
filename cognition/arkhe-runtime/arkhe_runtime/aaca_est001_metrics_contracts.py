@@ -26,6 +26,7 @@ from enum import Enum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_est001_contracts import EvidenceClassId
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
 if TYPE_CHECKING:
@@ -39,6 +40,9 @@ AACA_EST001_GATE_EVAL_SCHEMA_VERSION: str = "arkhe.aaca.est001.gate-evaluation.v
 
 INDETERMINATE: Literal["INDETERMINATE"] = "INDETERMINATE"
 DEFAULT_MIN_SAMPLE_COUNT: int = 5
+
+EST001_SR_D_DOMAIN_COLLISION: str = "EST001_SR_D_DOMAIN_COLLISION"
+EST001_MISSING_CALIBRATION_AUDIT_DIGEST: str = "EST001_MISSING_CALIBRATION_AUDIT_DIGEST"
 
 MetricValue = float | Literal["INDETERMINATE"]
 
@@ -59,31 +63,6 @@ class Est001MetricsContractError(ValueError):
         super().__init__(message)
         self.reason_code = reason_code
         self.invariant = invariant
-
-
-class EvidenceClassId(str, Enum):
-    """Catálogo fechado das 20 classes de evidência científica `EV-01..EV-20` (AACA-EST-001)."""
-
-    EV_01 = "EV-01"
-    EV_02 = "EV-02"
-    EV_03 = "EV-03"
-    EV_04 = "EV-04"
-    EV_05 = "EV-05"
-    EV_06 = "EV-06"
-    EV_07 = "EV-07"
-    EV_08 = "EV-08"
-    EV_09 = "EV-09"
-    EV_10 = "EV-10"
-    EV_11 = "EV-11"
-    EV_12 = "EV-12"
-    EV_13 = "EV-13"
-    EV_14 = "EV-14"
-    EV_15 = "EV-15"
-    EV_16 = "EV-16"
-    EV_17 = "EV-17"
-    EV_18 = "EV-18"
-    EV_19 = "EV-19"
-    EV_20 = "EV-20"
 
 
 ALL_EVIDENCE_CLASS_IDS: tuple[EvidenceClassId, ...] = tuple(EvidenceClassId)
@@ -534,12 +513,17 @@ class Est001MetricsSnapshot:
             )
         normalized_sr_d: dict[str, MetricValue] = {}
         derived_indeterminate: list[str] = []
-        for raw_domain in sorted(self.sr_d.keys()):
+        for raw_domain, raw_val in self.sr_d.items():
             domain = _require_non_empty_str(
                 raw_domain, "sr_d.domain", reason_code="EST001_INVALID_DOMAIN"
             )
+            if domain in normalized_sr_d:
+                raise Est001MetricsContractError(
+                    f"Colisão de domínio após normalização (.strip()) em sr_d: '{domain}'.",
+                    reason_code=EST001_SR_D_DOMAIN_COLLISION,
+                )
             val = _validate_metric_value(
-                self.sr_d[raw_domain],
+                raw_val,
                 f"sr_d[{domain}]",
                 min_value=0.0,
                 max_value=1.0,
@@ -547,6 +531,7 @@ class Est001MetricsSnapshot:
             normalized_sr_d[domain] = val
             if val == INDETERMINATE:
                 derived_indeterminate.append(f"sr_d:{domain}")
+        normalized_sr_d = dict(sorted(normalized_sr_d.items()))
 
         ar = _validate_metric_value(self.ar, "ar", min_value=0.0, max_value=1.0)
         tr = _validate_metric_value(self.tr, "tr", min_value=0.0)
@@ -582,6 +567,14 @@ class Est001MetricsSnapshot:
                 reason_code="EST001_INVALID_PREREG_VALIDATION_ID",
             )
 
+        cal_digest: str | None = None
+        if self.calibration_audit_digest is not None:
+            cal_digest = _require_sha256_hex(
+                self.calibration_audit_digest,
+                "calibration_audit_digest",
+                reason_code="EST001_INVALID_CALIBRATION_DIGEST",
+            )
+
         if self.threshold_status is ThresholdStatus.VALIDATED_PREREGISTERED:
             if prereg_id is None:
                 raise Est001MetricsContractError(
@@ -594,14 +587,11 @@ class Est001MetricsSnapshot:
                     f"{sorted(derived_indeterminate)}.",
                     reason_code="EST001_INDETERMINATE_CANNOT_BE_VALIDATED",
                 )
-
-        cal_digest: str | None = None
-        if self.calibration_audit_digest is not None:
-            cal_digest = _require_sha256_hex(
-                self.calibration_audit_digest,
-                "calibration_audit_digest",
-                reason_code="EST001_INVALID_CALIBRATION_DIGEST",
-            )
+            if cal_digest is None:
+                raise Est001MetricsContractError(
+                    "VALIDATED_PREREGISTERED exige calibration_audit_digest válido vinculado ao EV-05.",
+                    reason_code=EST001_MISSING_CALIBRATION_AUDIT_DIGEST,
+                )
 
         schema_version = _require_non_empty_str(
             self.schema_version,
@@ -753,6 +743,8 @@ __all__ = [
     "ALL_EVIDENCE_CLASS_IDS",
     "AutonomyOutcomeRecord",
     "DEFAULT_MIN_SAMPLE_COUNT",
+    "EST001_MISSING_CALIBRATION_AUDIT_DIGEST",
+    "EST001_SR_D_DOMAIN_COLLISION",
     "DomainOutcomeRecord",
     "EnergyEfficiencyRecord",
     "Est001EvidenceManifest",

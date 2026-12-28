@@ -1,0 +1,840 @@
+// USF-CANON-1 RC4 Hardened Candidate Schema (v0.2-candidate).
+// STATUS: CANDIDATE_ENHANCED_DRAFT | NOT_SOURCE_IDENTICAL | PROTOC_VERIFIED | FREEZE_NOT_AUTHORIZED
+//
+// PROVENANCE & EPISTEMIC BOUNDARY:
+// - Derived from preserved baseline `usf_canon_v1_rc4_reconstructed.proto`
+//   (SHA-256: 3e0464ea6d6d8a17735ebda9018a3e4447c0e8ce53b0cdc19a1252cba512efa4).
+// - Original unrecovered RC4 `.proto` SHA-256 reported in consolidated text:
+//   127ed8484f938eacb08c7874e4d55b0e3f28217916f9e252ec62f043494a4b91 (PENDING_SOURCE_RECONCILIATION).
+// - Preserves 100% of package, syntax, 19 enum names, 40 message names, 519 field
+//   numbers/names/types/modifiers, and `oneof domain_state` wire tags (5..11, 17).
+// - Enum entries marked [PROVISIONAL_CANDIDATE_ENUM] enable deterministic positive/negative
+//   conformance testing under `*_UNSPECIFIED -> FAIL` without shifting any baseline number,
+//   and MUST be reconciled against the authoritative RC4 source before wire freeze.
+// - Note on `TPMQuoteState`: `T_P_M_QUOTE_STATE_*` preserves baseline symbolic names (0..8);
+//   reconcile against `TPM_QUOTE_STATE_*` before signing cross-implementation JCS preimages.
+
+syntax = "proto3";
+
+package usf.canon.v1;
+
+enum AggregateGateDecision {
+  AGGREGATE_GATE_DECISION_UNSPECIFIED = 0;
+  AGGREGATE_GATE_DECISION_ALLOW = 1;
+  AGGREGATE_GATE_DECISION_DENY = 2;
+  AGGREGATE_GATE_DECISION_DEFER = 3;
+  AGGREGATE_GATE_DECISION_GATE_NOT_EVALUATED = 4;
+}
+
+enum EffectState {
+  EFFECT_STATE_UNSPECIFIED = 0;
+  EFFECT_STATE_NOT_STARTED = 1;
+  EFFECT_STATE_CONFIRMED = 2;
+  EFFECT_STATE_UNKNOWN_QUARANTINED = 3;
+}
+
+// PROVISIONAL_CANDIDATE_ENUM(EnforcementKind): baseline numbers preserved; candidate non-zero values added for fail-closed testing.
+enum EnforcementKind {
+  ENFORCEMENT_KIND_UNSPECIFIED = 0;
+  ENFORCEMENT_KIND_CGROUP_V2_HARD_LIMIT = 1; // [PROVISIONAL_CANDIDATE_ENUM]
+  ENFORCEMENT_KIND_RLIMIT_HARD = 2; // [PROVISIONAL_CANDIDATE_ENUM]
+  ENFORCEMENT_KIND_HYPERVISOR_QUOTA = 3; // [PROVISIONAL_CANDIDATE_ENUM]
+  ENFORCEMENT_KIND_FILESYSTEM_QUOTA = 4; // [PROVISIONAL_CANDIDATE_ENUM]
+  ENFORCEMENT_KIND_NETWORK_SHAPER = 5; // [PROVISIONAL_CANDIDATE_ENUM]
+}
+
+// PROVISIONAL_CANDIDATE_ENUM(EvaluationVerdict): baseline numbers preserved; candidate non-zero values added for fail-closed testing.
+enum EvaluationVerdict {
+  EVALUATION_VERDICT_UNSPECIFIED = 0;
+  EVALUATION_VERDICT_PASS = 1; // [PROVISIONAL_CANDIDATE_ENUM]
+  EVALUATION_VERDICT_FAIL = 2; // [PROVISIONAL_CANDIDATE_ENUM]
+  EVALUATION_VERDICT_INCONCLUSIVE = 3; // [PROVISIONAL_CANDIDATE_ENUM]
+  EVALUATION_VERDICT_NOT_APPLICABLE = 4; // [PROVISIONAL_CANDIDATE_ENUM]
+}
+
+enum ExecutionState {
+  EXECUTION_STATE_UNSPECIFIED = 0;
+  EXECUTION_STATE_NOT_EVALUATED = 1;
+  EXECUTION_STATE_MANIFEST_VALIDATED = 2;
+  EXECUTION_STATE_PROCESS_OBSERVED = 3;
+  EXECUTION_STATE_ARTIFACT_BOUND = 4;
+  EXECUTION_STATE_VERIFIED = 5;
+  EXECUTION_STATE_MISMATCH = 6;
+  EXECUTION_STATE_INCONCLUSIVE = 7;
+}
+
+enum GraphState {
+  GRAPH_STATE_UNSPECIFIED = 0;
+  GRAPH_STATE_NOT_EVALUATED = 1;
+  GRAPH_STATE_INVENTORY_AUTHENTICATED = 2;
+  GRAPH_STATE_COMPLETE = 3;
+  GRAPH_STATE_GAPS_FOUND = 4;
+  GRAPH_STATE_UNOBSERVABLE = 5;
+  GRAPH_STATE_INCONCLUSIVE = 6;
+}
+
+// PROVISIONAL_CANDIDATE_ENUM(ImplementationStatus): baseline numbers preserved; candidate non-zero values added for fail-closed testing.
+enum ImplementationStatus {
+  IMPLEMENTATION_STATUS_UNSPECIFIED = 0;
+  IMPLEMENTATION_STATUS_NOT_EVALUATED = 1; // [PROVISIONAL_CANDIDATE_ENUM]
+  IMPLEMENTATION_STATUS_VERIFIED = 2; // [PROVISIONAL_CANDIDATE_ENUM]
+  IMPLEMENTATION_STATUS_MISMATCH = 3; // [PROVISIONAL_CANDIDATE_ENUM]
+  IMPLEMENTATION_STATUS_INCONCLUSIVE = 4; // [PROVISIONAL_CANDIDATE_ENUM]
+}
+
+// PROVISIONAL_CANDIDATE_ENUM(IndependenceLevel): baseline numbers preserved; candidate non-zero values added for fail-closed testing.
+enum IndependenceLevel {
+  INDEPENDENCE_LEVEL_UNSPECIFIED = 0;
+  INDEPENDENCE_LEVEL_NONE = 1; // [PROVISIONAL_CANDIDATE_ENUM]
+  INDEPENDENCE_LEVEL_LOGICAL_PROCESS = 2; // [PROVISIONAL_CANDIDATE_ENUM]
+  INDEPENDENCE_LEVEL_STORAGE_AND_HOST = 3; // [PROVISIONAL_CANDIDATE_ENUM]
+  INDEPENDENCE_LEVEL_DISTINCT_TRUST_AND_ADMIN_DOMAIN = 4; // [PROVISIONAL_CANDIDATE_ENUM]
+}
+
+enum KeyEpochState {
+  KEY_EPOCH_STATE_UNSPECIFIED = 0;
+  KEY_EPOCH_STATE_CANDIDATE = 1;
+  KEY_EPOCH_STATE_QUORUM_VERIFIED = 2;
+  KEY_EPOCH_STATE_FINALIZED = 3;
+  KEY_EPOCH_STATE_FORK_DETECTED = 4;
+  KEY_EPOCH_STATE_REVOKED = 5;
+  KEY_EPOCH_STATE_RECOVERY_REQUIRED = 6;
+}
+
+enum LUKSSubcontrolState {
+  LUKS_SUBCONTROL_STATE_UNSPECIFIED = 0;
+  LUKS_SUBCONTROL_STATE_NOT_EVALUATED = 1;
+  LUKS_SUBCONTROL_STATE_VERIFIED = 2;
+  LUKS_SUBCONTROL_STATE_FAILED = 3;
+  LUKS_SUBCONTROL_STATE_INCONCLUSIVE = 4;
+  LUKS_SUBCONTROL_STATE_NOT_APPLICABLE = 5;
+}
+
+enum NonceTransactionState {
+  NONCE_TRANSACTION_STATE_UNSPECIFIED = 0;
+  NONCE_TRANSACTION_STATE_INITIAL = 1;
+  NONCE_TRANSACTION_STATE_PREPARED = 2;
+  NONCE_TRANSACTION_STATE_CONSUMED = 3;
+  NONCE_TRANSACTION_STATE_COMMIT_CONFIRMED = 4;
+  NONCE_TRANSACTION_STATE_EFFECT_UNKNOWN_QUARANTINED = 5;
+  NONCE_TRANSACTION_STATE_ROLLBACK_DETECTED = 6;
+  NONCE_TRANSACTION_STATE_CONFLICT = 7;
+  NONCE_TRANSACTION_STATE_RECOVERY_REQUIRED = 8;
+}
+
+// PROVISIONAL_CANDIDATE_ENUM(PolicyVerdict): baseline numbers preserved; candidate non-zero values added for fail-closed testing.
+enum PolicyVerdict {
+  POLICY_VERDICT_UNSPECIFIED = 0;
+  POLICY_VERDICT_DENY = 1;
+  POLICY_VERDICT_DEFER = 2;
+  POLICY_VERDICT_ALLOW = 3; // [PROVISIONAL_CANDIDATE_ENUM]
+}
+
+enum ProvenanceTier {
+  PROVENANCE_TIER_UNSPECIFIED = 0;
+  PROVENANCE_TIER_SELF_REPORTED = 1;
+  PROVENANCE_TIER_COLLECTOR_OBSERVED = 2;
+  PROVENANCE_TIER_HARDWARE_ATTESTED = 3;
+}
+
+// PROVISIONAL_CANDIDATE_ENUM(ResourceUnit): baseline numbers preserved; candidate non-zero values added for fail-closed testing.
+enum ResourceUnit {
+  RESOURCE_UNIT_UNSPECIFIED = 0;
+  RESOURCE_UNIT_BYTES = 1; // [PROVISIONAL_CANDIDATE_ENUM]
+  RESOURCE_UNIT_MILLISECONDS = 2; // [PROVISIONAL_CANDIDATE_ENUM]
+  RESOURCE_UNIT_MILLICORES = 3; // [PROVISIONAL_CANDIDATE_ENUM]
+  RESOURCE_UNIT_COUNT = 4; // [PROVISIONAL_CANDIDATE_ENUM]
+  RESOURCE_UNIT_KIB_PER_SEC = 5; // [PROVISIONAL_CANDIDATE_ENUM]
+}
+
+enum RootPinOrigin {
+  ROOT_PIN_ORIGIN_UNSPECIFIED = 0;
+  ROOT_PIN_ORIGIN_IMMUTABLE_READONLY_MOUNT = 1;
+  ROOT_PIN_ORIGIN_TPM_NV_INDEX = 2;
+  ROOT_PIN_ORIGIN_HARDWARE_FUSE = 3;
+  ROOT_PIN_ORIGIN_OTHER_ORIGIN = 4;
+}
+
+enum RootPinState {
+  ROOT_PIN_STATE_UNSPECIFIED = 0;
+  ROOT_PIN_STATE_UNINITIALIZED = 1;
+  ROOT_PIN_STATE_CANDIDATE = 2;
+  ROOT_PIN_STATE_VERIFIED = 3;
+  ROOT_PIN_STATE_MISMATCH = 4;
+  ROOT_PIN_STATE_ROLLBACK_DETECTED = 5;
+  ROOT_PIN_STATE_UNAVAILABLE = 6;
+}
+
+// PROVISIONAL_CANDIDATE_ENUM(SubcontrolEffect): baseline numbers preserved; candidate non-zero values added for fail-closed testing.
+enum SubcontrolEffect {
+  SUBCONTROL_EFFECT_UNSPECIFIED = 0;
+  SUBCONTROL_EFFECT_SATISFIED = 1; // [PROVISIONAL_CANDIDATE_ENUM]
+  SUBCONTROL_EFFECT_DENY_GATE = 2; // [PROVISIONAL_CANDIDATE_ENUM]
+  SUBCONTROL_EFFECT_DEFER_GATE = 3; // [PROVISIONAL_CANDIDATE_ENUM]
+  SUBCONTROL_EFFECT_NOT_APPLICABLE_AUTHORIZED = 4; // [PROVISIONAL_CANDIDATE_ENUM]
+}
+
+// AUDIT-NOTE(RC4-FIND-02): Baseline uses `T_P_M_QUOTE_STATE_*` (acronym split); verify vs `TPM_QUOTE_STATE_*`.
+enum TPMQuoteState {
+  T_P_M_QUOTE_STATE_UNSPECIFIED = 0;
+  T_P_M_QUOTE_STATE_NOT_EVALUATED = 1;
+  T_P_M_QUOTE_STATE_PARSED = 2;
+  T_P_M_QUOTE_STATE_CHAIN_VERIFIED = 3;
+  T_P_M_QUOTE_STATE_VERIFIED = 4;
+  T_P_M_QUOTE_STATE_PCR_RECONSTRUCTED = 5;
+  T_P_M_QUOTE_STATE_ACCEPTED = 6;
+  T_P_M_QUOTE_STATE_REJECTED = 7;
+  T_P_M_QUOTE_STATE_INCONCLUSIVE = 8;
+}
+
+enum TrustedFloorState {
+  TRUSTED_FLOOR_STATE_UNSPECIFIED = 0;
+  TRUSTED_FLOOR_STATE_UNINITIALIZED = 1;
+  TRUSTED_FLOOR_STATE_PREPARED = 2;
+  TRUSTED_FLOOR_STATE_COMMITTED = 3;
+  TRUSTED_FLOOR_STATE_ROLLBACK_DETECTED = 4;
+  TRUSTED_FLOOR_STATE_CONFLICT = 5;
+  TRUSTED_FLOOR_STATE_RECOVERY_REQUIRED = 6;
+}
+
+message Signature {
+  optional string algorithm = 1; // REQ; preimage=ALWAYS
+  optional string key_id = 2; // REQ; preimage=ALWAYS
+  optional string authority_id = 3; // REQ; preimage=ALWAYS
+  optional string declared_role = 4; // OPT; preimage=WHEN_PRESENT; NON_AUTHORITATIVE_PRODUCER_CLAIM(I-01/GAP-08)
+  optional bytes signature = 5; // REQ; preimage=ALWAYS
+}
+
+message EvidenceReference {
+  optional string evidence_id = 1; // REQ; preimage=ALWAYS
+  optional string media_type = 2; // REQ; preimage=ALWAYS
+  optional string locator = 3; // REQ; preimage=ALWAYS
+  optional bytes sha256_digest = 4; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional uint64 size_bytes = 5; // REQ; preimage=ALWAYS
+  optional string retention_class = 6; // REQ; preimage=ALWAYS
+}
+
+message Scope {
+  optional string scope_id = 1; // REQ; preimage=ALWAYS
+  repeated string resource_ids = 2; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  repeated string control_ids = 3; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  optional string device_id = 4; // REQ; preimage=ALWAYS
+  optional string boot_id = 5; // REQ; preimage=ALWAYS
+  optional string execution_id = 6; // REQ; preimage=ALWAYS
+  optional uint64 valid_from_ms = 7; // REQ; preimage=ALWAYS
+  optional uint64 valid_until_ms = 8; // REQ; preimage=ALWAYS
+}
+
+message RootPinRecord {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string pin_id = 2; // REQ; preimage=ALWAYS
+  optional string root_key_id = 3; // REQ; preimage=ALWAYS
+  optional string algorithm = 4; // REQ; preimage=ALWAYS
+  optional bytes public_key = 5; // REQ; preimage=ALWAYS
+  optional RootPinOrigin pin_origin = 6; // REQ; preimage=ALWAYS
+  optional string approving_authority_id = 7; // REQ; preimage=ALWAYS
+  EvidenceReference provisioning_artifact = 8; // REQ; preimage=ALWAYS
+  optional string channel_id = 9; // REQ; preimage=ALWAYS
+  optional string device_id = 10; // REQ; preimage=ALWAYS
+  optional uint64 sequence = 11; // REQ; preimage=ALWAYS
+  optional uint64 effective_from_ms = 12; // REQ; preimage=ALWAYS
+  optional uint64 expires_at_ms = 13; // REQ; preimage=ALWAYS
+  optional bytes policy_digest = 14; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes device_binding_digest = 15; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional string mount_id = 16; // COND; preimage=WHEN_CONDITION_TRUE; predicate=ROOT_PIN_IS_IMMUTABLE_MOUNT
+  optional string mount_ns_id = 17; // COND; preimage=WHEN_CONDITION_TRUE; predicate=ROOT_PIN_IS_IMMUTABLE_MOUNT
+  repeated string mount_flags = 18; // COND; preimage=WHEN_CONDITION_TRUE; cardinality=COND_PREDICATE_BOUND(min_when_true>=1); predicate=ROOT_PIN_IS_IMMUTABLE_MOUNT
+  optional string nv_index_hex = 19; // COND; preimage=WHEN_CONDITION_TRUE; predicate=ROOT_PIN_IS_TPM_NV
+  optional string fuse_profile_id = 20; // COND; preimage=WHEN_CONDITION_TRUE; predicate=ROOT_PIN_IS_HARDWARE_FUSE
+  optional bytes persistence_proof_digest = 21; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes recovery_policy_digest = 22; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated Signature signatures = 23; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message AuthorityRecord {
+  optional string authority_id = 1; // REQ; preimage=ALWAYS
+  optional string principal_id = 2; // REQ; preimage=ALWAYS
+  repeated string allowed_roles = 3; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  optional string trust_domain = 4; // REQ; preimage=ALWAYS
+  optional string admin_domain = 5; // REQ; preimage=ALWAYS
+  optional string key_issuer_domain = 6; // REQ; preimage=ALWAYS
+  optional string key_id = 7; // REQ; preimage=ALWAYS
+  optional bytes public_key = 8; // REQ; preimage=ALWAYS
+  optional bytes fingerprint_sha256 = 9; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional string algorithm = 10; // REQ; preimage=ALWAYS
+  optional uint64 key_epoch = 11; // REQ; preimage=ALWAYS
+  optional bool is_test_corpus_key = 12; // REQ; preimage=ALWAYS
+  optional uint64 valid_from_ms = 13; // REQ; preimage=ALWAYS
+  optional uint64 valid_until_ms = 14; // REQ; preimage=ALWAYS
+  repeated EvidenceReference provenance = 15; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message RevocationRecord {
+  optional string issuer_id = 1; // REQ; preimage=ALWAYS
+  optional bytes crl_der = 2; // REQ; preimage=NEVER; bound_by=crl_der_sha256(RFC5280_DER)
+  optional bytes crl_der_sha256 = 3; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes authority_key_identifier = 4; // REQ; preimage=ALWAYS
+  optional bytes issuer_cert_sha256 = 5; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional uint64 this_update_ms = 6; // REQ; preimage=ALWAYS
+  optional uint64 next_update_ms = 7; // REQ; preimage=ALWAYS
+  optional bytes crl_number_der_bytes = 8; // REQ; preimage=ALWAYS
+  optional string crl_number_decimal = 9; // REQ; preimage=ALWAYS
+  repeated string revoked_key_ids = 10; // REQ; preimage=ALWAYS; cardinality=REQ_EMPTY_ALLOWED_SET(min>=0)
+  optional string scope_id = 11; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 12; // COND; preimage=NEVER; cardinality=COND_PREDICATE_BOUND(min_when_true>=1); predicate=REVOCATION_HAS_USF_ENVELOPE_SIGNATURES
+}
+
+message TrustStoreBundle {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string bundle_id = 2; // REQ; preimage=ALWAYS
+  optional uint64 issued_at_ms = 3; // REQ; preimage=ALWAYS
+  optional uint64 expires_at_ms = 4; // REQ; preimage=ALWAYS
+  repeated RootPinRecord root_pins = 5; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  repeated AuthorityRecord authorities = 6; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  repeated RevocationRecord revocation_records = 7; // REQ; preimage=ALWAYS; cardinality=REQ_EMPTY_ALLOWED_SET(min>=0)
+  optional bytes policy_digest = 8; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated Signature signatures = 9; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message ThreatProfile {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string profile_id = 2; // REQ; preimage=ALWAYS
+  optional string fault_model = 3; // REQ; preimage=ALWAYS
+  optional uint32 witness_n = 4; // REQ; preimage=ALWAYS
+  optional uint32 witness_f = 5; // REQ; preimage=ALWAYS
+  optional uint32 quorum_k = 6; // REQ; preimage=ALWAYS
+  optional bool require_witness_cosign = 7; // REQ; preimage=ALWAYS
+  optional bool hcrtm_enabled = 8; // REQ; preimage=ALWAYS
+  repeated string required_independence_dimensions = 9; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  repeated string mandatory_control_ids = 10; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  repeated string explicitly_not_applicable_controls = 11; // REQ; preimage=ALWAYS; cardinality=REQ_EMPTY_ALLOWED_SET(min>=0)
+  optional uint64 max_evidence_age_ms = 12; // REQ; preimage=ALWAYS
+  optional uint64 max_time_skew_ms = 13; // REQ; preimage=ALWAYS
+  optional bytes policy_digest = 14; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated Signature signatures = 15; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message PolicyDecision {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string decision_id = 2; // REQ; preimage=ALWAYS
+  optional string policy_id = 3; // REQ; preimage=ALWAYS
+  optional string subject_id = 4; // REQ; preimage=ALWAYS
+  optional string resource_uri = 5; // REQ; preimage=ALWAYS
+  optional PolicyVerdict verdict = 6; // REQ; preimage=ALWAYS
+  optional bytes scope_digest = 7; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes policy_digest = 8; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional uint64 issued_at_ms = 9; // REQ; preimage=ALWAYS
+  optional uint64 expires_at_ms = 10; // REQ; preimage=ALWAYS
+  optional string reason_code = 11; // OPT; preimage=WHEN_PRESENT
+  repeated Signature signatures = 12; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+  optional string policy_version = 13; // REQ; preimage=ALWAYS
+  optional string request_id = 14; // REQ; preimage=ALWAYS
+  optional string session_id = 15; // REQ; preimage=ALWAYS
+  optional bytes trust_store_bundle_digest = 16; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes challenge_digest = 17; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated string mandatory_control_ids = 18; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  repeated string optional_control_ids = 19; // COND; preimage=WHEN_CONDITION_TRUE; cardinality=COND_PREDICATE_BOUND(min_when_true>=0); predicate=POLICY_DEFINES_OPTIONAL_CONTROLS
+  repeated string not_applicable_control_ids = 20; // COND; preimage=WHEN_CONDITION_TRUE; cardinality=COND_PREDICATE_BOUND(min_when_true>=0); predicate=POLICY_DEFINES_NOT_APPLICABLE_CONTROLS
+  optional string policy_authority_id = 21; // REQ; preimage=ALWAYS
+}
+
+message EvidenceEnvelope {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string evidence_id = 2; // REQ; preimage=DUAL_NEVER_ID_ALWAYS_SIG
+  optional string evidence_type = 3; // REQ; preimage=ALWAYS
+  optional string subject_id = 4; // REQ; preimage=ALWAYS
+  optional string producer_id = 5; // REQ; preimage=ALWAYS
+  optional string collector_id = 6; // REQ; preimage=ALWAYS
+  optional ProvenanceTier provenance_tier = 7; // REQ; preimage=ALWAYS
+  Scope scope = 8; // REQ; preimage=ALWAYS
+  optional uint64 issued_at_ms = 9; // REQ; preimage=ALWAYS
+  optional uint64 expires_at_ms = 10; // REQ; preimage=ALWAYS
+  optional bytes payload_digest = 11; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes payload = 12; // REQ; preimage=ALWAYS
+  repeated EvidenceReference references = 13; // REQ; preimage=ALWAYS; cardinality=REQ_EMPTY_ALLOWED_SET(min>=0)
+  optional bytes policy_digest = 14; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated Signature signatures = 15; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message TrustedTimeAttestation {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string attestation_id = 2; // REQ; preimage=ALWAYS
+  optional string requester_id = 3; // REQ; preimage=ALWAYS
+  optional string verifier_identity = 4; // REQ; preimage=ALWAYS
+  optional string device_or_domain_identity = 5; // REQ; preimage=ALWAYS
+  optional string session_id = 6; // REQ; preimage=ALWAYS
+  optional string time_source_id = 7; // REQ; preimage=ALWAYS
+  optional string time_authority_key_id = 8; // REQ; preimage=ALWAYS
+  optional bytes challenge_nonce = 9; // REQ; preimage=ALWAYS
+  optional uint64 verified_time_ms = 10; // REQ; preimage=ALWAYS
+  optional uint64 issued_at_ms = 11; // REQ; preimage=ALWAYS
+  optional uint64 expires_at_ms = 12; // REQ; preimage=ALWAYS
+  optional uint64 max_skew_ms = 13; // REQ; preimage=ALWAYS
+  optional uint64 previous_floor_version = 14; // REQ; preimage=ALWAYS
+  optional uint64 new_floor_version = 15; // REQ; preimage=ALWAYS
+  optional uint64 source_sequence = 16; // REQ; preimage=ALWAYS
+  optional bytes previous_anchor_digest = 17; // COND; preimage=WHEN_CONDITION_TRUE; predicate=PREVIOUS_FLOOR_VERSION_GT_ZERO; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes new_anchor_receipt_digest = 18; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes policy_digest = 19; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated Signature signatures = 20; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message WitnessIndependenceAttestation {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string witness_id = 2; // REQ; preimage=ALWAYS
+  optional string subject_id = 3; // REQ; preimage=ALWAYS
+  optional string dimension = 4; // REQ; preimage=ALWAYS
+  optional IndependenceLevel independence_level = 5; // REQ; preimage=ALWAYS
+  optional string admin_domain = 6; // REQ; preimage=ALWAYS
+  optional string storage_domain = 7; // REQ; preimage=ALWAYS
+  optional string credential_issuer_domain = 8; // REQ; preimage=ALWAYS
+  optional string host_machine_id = 9; // REQ; preimage=ALWAYS
+  optional string hypervisor_or_cloud_domain = 10; // REQ; preimage=ALWAYS
+  EvidenceReference evidence = 11; // REQ; preimage=ALWAYS
+  optional uint64 observed_at_ms = 12; // REQ; preimage=ALWAYS
+  optional uint64 expires_at_ms = 13; // REQ; preimage=ALWAYS
+  optional bytes policy_digest = 14; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated Signature signatures = 15; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message ExternalAnchorReceipt {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string anchor_id = 2; // REQ; preimage=ALWAYS
+  optional string domain_id = 3; // REQ; preimage=ALWAYS
+  optional string request_id = 4; // REQ; preimage=ALWAYS
+  optional string idempotency_key = 5; // REQ; preimage=ALWAYS
+  optional bytes challenge_nonce = 6; // REQ; preimage=ALWAYS
+  optional uint64 expected_previous_sequence = 7; // REQ; preimage=ALWAYS
+  optional uint64 sequence = 8; // REQ; preimage=ALWAYS
+  optional bytes previous_digest = 9; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes new_digest = 10; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes policy_digest = 11; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional uint64 issued_at_ms = 12; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 13; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message KeyEpochTransition {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string authority_id = 2; // REQ; preimage=ALWAYS
+  optional uint64 previous_epoch = 3; // REQ; preimage=ALWAYS
+  optional uint64 epoch = 4; // REQ; preimage=ALWAYS
+  optional uint64 epoch_sequence = 5; // REQ; preimage=ALWAYS
+  optional bytes previous_entry_digest = 6; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional string new_key_id = 7; // REQ; preimage=ALWAYS
+  optional string new_key_algorithm = 8; // REQ; preimage=ALWAYS
+  optional bytes new_public_key = 9; // REQ; preimage=ALWAYS
+  optional bytes quorum_policy_digest = 10; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional string transition_id = 11; // REQ; preimage=ALWAYS
+  optional uint64 issued_at_ms = 12; // REQ; preimage=ALWAYS
+  optional KeyEpochState declared_epoch_state = 13; // OPT; preimage=WHEN_PRESENT; NON_AUTHORITATIVE_PRODUCER_CLAIM(I-01/GAP-08)
+  repeated Signature signatures = 14; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message KeyEpochFinalizationCertificate {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string transition_id = 2; // REQ; preimage=ALWAYS
+  optional bytes transition_digest = 3; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional uint64 finalized_epoch = 4; // REQ; preimage=ALWAYS
+  optional uint64 membership_epoch = 5; // REQ; preimage=ALWAYS
+  optional bytes quorum_policy_digest = 6; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional uint64 finalized_at_ms = 7; // REQ; preimage=ALWAYS
+  repeated Signature witness_signatures = 8; // REQ; preimage=NEVER; cardinality=REQ_QUORUM_BOUND(min>=quorum_k>=1)
+}
+
+// AUDIT-NOTE(RC4-FIND-05): Unenveloped digest-bound message (no `signatures` field); authenticated via `EpochViewFreshnessReceipt.checkpoint_digest`.
+message KeyEpochCheckpoint {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string authority_id = 2; // REQ; preimage=ALWAYS
+  optional uint64 latest_finalized_epoch = 3; // REQ; preimage=ALWAYS
+  optional uint64 latest_epoch_sequence = 4; // REQ; preimage=ALWAYS
+  optional bytes finalization_cert_digest = 5; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+}
+
+message EpochViewFreshnessReceipt {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string requester_id = 2; // REQ; preimage=ALWAYS
+  optional bytes challenge_nonce = 3; // REQ; preimage=ALWAYS
+  optional string authority_id = 4; // REQ; preimage=ALWAYS
+  optional uint64 epoch = 5; // REQ; preimage=ALWAYS
+  optional uint64 latest_sequence = 6; // REQ; preimage=ALWAYS
+  optional bytes checkpoint_digest = 7; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes witness_set_digest = 8; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional uint64 issued_at_ms = 9; // REQ; preimage=ALWAYS
+  optional uint64 expires_at_ms = 10; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 11; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message ExecutionManifest {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string execution_id = 2; // REQ; preimage=ALWAYS
+  optional string device_id = 3; // REQ; preimage=ALWAYS
+  optional string boot_id = 4; // REQ; preimage=ALWAYS
+  optional string executor_id = 5; // REQ; preimage=ALWAYS
+  optional string runner_id = 6; // REQ; preimage=ALWAYS
+  optional string artifact_id = 7; // REQ; preimage=ALWAYS
+  optional bytes artifact_digest = 8; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional string artifact_immutability_mode = 9; // REQ; preimage=ALWAYS
+  optional string runtime_image_digest = 10; // REQ; preimage=ALWAYS; digest=OCI_SHA256_PREFIXED_LOWER_HEX_STRING
+  optional bytes configuration_digest = 11; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes plan_digest = 12; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes test_selection_digest = 13; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated string test_ids = 14; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  optional bytes raw_results_digest = 15; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes logs_digest = 16; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes challenge_nonce = 17; // REQ; preimage=ALWAYS
+  optional bytes request_digest = 18; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional uint64 started_at_ms = 19; // REQ; preimage=ALWAYS
+  optional uint64 completed_at_ms = 20; // REQ; preimage=ALWAYS
+  Scope scope = 21; // REQ; preimage=ALWAYS
+  repeated EvidenceReference evidence = 22; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  repeated Signature signatures = 23; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message ExecutionObservation {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string observation_id = 2; // REQ; preimage=ALWAYS
+  optional string execution_id = 3; // REQ; preimage=ALWAYS
+  optional string executor_id = 4; // REQ; preimage=ALWAYS
+  optional string boot_id = 5; // REQ; preimage=ALWAYS
+  optional uint64 pid = 6; // REQ; preimage=ALWAYS
+  optional string pid_namespace_id = 7; // REQ; preimage=ALWAYS
+  optional uint64 process_start_time = 8; // REQ; preimage=ALWAYS
+  optional uint64 cgroup_inode = 9; // REQ; preimage=ALWAYS
+  optional string cgroup_identity = 10; // REQ; preimage=ALWAYS
+  optional string mount_id = 11; // REQ; preimage=ALWAYS
+  optional uint64 open_file_device_id = 12; // REQ; preimage=ALWAYS
+  optional uint64 open_file_inode = 13; // REQ; preimage=ALWAYS
+  optional bytes open_file_sha256_digest = 14; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional uint64 observed_at_ms = 15; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 16; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+  optional string observation_method = 17; // REQ; preimage=ALWAYS
+  optional bytes challenge_nonce = 18; // REQ; preimage=ALWAYS
+  optional bytes request_digest = 19; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes artifact_digest = 20; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes runtime_image_digest = 21; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+}
+
+message ImplementationClaim {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string claim_id = 2; // REQ; preimage=ALWAYS
+  optional string execution_id = 3; // REQ; preimage=ALWAYS
+  optional bytes execution_manifest_digest = 4; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes execution_observation_digest = 5; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional string runner_identity = 6; // REQ; preimage=ALWAYS
+  optional bytes test_plan_digest = 7; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes test_selection_digest = 8; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes raw_results_digest = 9; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes logs_digest = 10; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes scope_digest = 11; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes dependency_disclosure_digest = 12; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional uint64 issued_at_ms = 13; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 14; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message ResourceMeasurement {
+  optional string resource = 1; // REQ; preimage=ALWAYS
+  optional ResourceUnit unit = 2; // REQ; preimage=ALWAYS
+  optional EnforcementKind enforcement_kind = 3; // REQ; preimage=ALWAYS
+  optional uint64 authorized_limit = 4; // REQ; preimage=ALWAYS
+  optional uint64 enforced_limit = 5; // REQ; preimage=ALWAYS
+  optional uint64 observed_usage = 6; // REQ; preimage=ALWAYS
+  optional bool measurement_complete = 7; // REQ; preimage=ALWAYS
+  repeated string missing_metrics = 8; // COND; preimage=WHEN_CONDITION_TRUE; cardinality=COND_PREDICATE_BOUND(min_when_true>=1); predicate=MEASUREMENT_INCOMPLETE
+  optional uint64 window_start_ms = 9; // REQ; preimage=ALWAYS
+  optional uint64 window_end_ms = 10; // REQ; preimage=ALWAYS
+  optional string measurement_source_id = 11; // REQ; preimage=ALWAYS
+  EvidenceReference evidence = 12; // REQ; preimage=ALWAYS
+}
+
+message ResourceEnforcementProof {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string proof_id = 2; // REQ; preimage=ALWAYS
+  optional string executor_id = 3; // REQ; preimage=ALWAYS
+  optional string enforcement_mechanism = 4; // REQ; preimage=ALWAYS
+  optional string policy_id = 5; // REQ; preimage=ALWAYS
+  optional string measurement_device_id = 6; // REQ; preimage=ALWAYS
+  optional bytes collection_provenance_digest = 7; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  Scope scope = 8; // REQ; preimage=ALWAYS
+  repeated ResourceMeasurement measurements = 9; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  optional uint64 observed_at_ms = 10; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 11; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message GraphNode {
+  optional string node_id = 1; // REQ; preimage=ALWAYS
+  optional string node_type = 2; // REQ; preimage=ALWAYS
+  optional string authority_id = 3; // REQ; preimage=ALWAYS
+  EvidenceReference provenance = 4; // REQ; preimage=ALWAYS
+  optional uint64 observed_at_ms = 5; // REQ; preimage=ALWAYS
+  optional uint64 valid_from_ms = 6; // REQ; preimage=ALWAYS
+  optional uint64 valid_until_ms = 7; // REQ; preimage=ALWAYS
+}
+
+message GraphEdge {
+  optional string edge_id = 1; // REQ; preimage=ALWAYS
+  optional string relation = 2; // REQ; preimage=ALWAYS
+  optional string source_node_id = 3; // REQ; preimage=ALWAYS
+  optional string target_node_id = 4; // REQ; preimage=ALWAYS
+  optional string authority_id = 5; // REQ; preimage=ALWAYS
+  EvidenceReference provenance = 6; // REQ; preimage=ALWAYS
+  optional uint64 observed_at_ms = 7; // REQ; preimage=ALWAYS
+  optional uint64 valid_from_ms = 8; // REQ; preimage=ALWAYS
+  optional uint64 valid_until_ms = 9; // REQ; preimage=ALWAYS
+}
+
+message ProvenAbsenceRecord {
+  optional string entity_id = 1; // REQ; preimage=ALWAYS
+  optional string source_id = 2; // REQ; preimage=ALWAYS
+  optional string query_method = 3; // REQ; preimage=ALWAYS
+  optional uint64 coverage_start_ms = 4; // REQ; preimage=ALWAYS
+  optional uint64 coverage_end_ms = 5; // REQ; preimage=ALWAYS
+  optional bytes evidence_digest = 6; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional string authority_id = 7; // REQ; preimage=ALWAYS
+  optional bytes policy_digest = 8; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated Signature signatures = 9; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message GraphCompletenessProof {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string proof_id = 2; // REQ; preimage=ALWAYS
+  optional string domain_id = 3; // REQ; preimage=ALWAYS
+  optional string universe_authority_id = 4; // REQ; preimage=ALWAYS
+  optional string snapshot_id = 5; // REQ; preimage=ALWAYS
+  optional bytes expected_inventory_digest = 6; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes observed_inventory_digest = 7; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes automaton_digest = 8; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated GraphNode nodes = 9; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  repeated GraphEdge edges = 10; // REQ; preimage=ALWAYS; cardinality=REQ_EMPTY_ALLOWED_SET(min>=0)
+  repeated ProvenAbsenceRecord proven_absences = 11; // COND; preimage=WHEN_CONDITION_TRUE; cardinality=COND_PREDICATE_BOUND(min_when_true>=0); predicate=GRAPH_HAS_INVENTORY_GAPS
+  repeated string unobservable_gap_ids = 12; // COND; preimage=WHEN_CONDITION_TRUE; cardinality=COND_PREDICATE_BOUND(min_when_true>=0); predicate=GRAPH_HAS_INVENTORY_GAPS
+  repeated EvidenceReference source_evidence = 13; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  optional uint64 coverage_start_ms = 14; // REQ; preimage=ALWAYS
+  optional uint64 coverage_end_ms = 15; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 16; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+  optional string enumeration_method = 17; // REQ; preimage=ALWAYS
+  optional bytes query_digest = 18; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes result_digest = 19; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated string expected_entity_ids = 20; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  repeated string observed_entity_ids = 21; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message NonceTransactionRecord {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string domain_id = 2; // REQ; preimage=ALWAYS
+  optional bytes nonce = 3; // REQ; preimage=ALWAYS
+  optional string operation_id = 4; // REQ; preimage=ALWAYS
+  optional string idempotency_key = 5; // REQ; preimage=ALWAYS
+  optional NonceTransactionState nonce_state = 6; // REQ; preimage=ALWAYS
+  optional EffectState effect_state = 7; // REQ; preimage=ALWAYS
+  optional uint64 expected_version = 8; // REQ; preimage=ALWAYS
+  optional uint64 confirmed_version = 9; // REQ; preimage=ALWAYS
+  optional bytes previous_digest = 10; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes new_digest = 11; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes external_anchor_receipt_digest = 12; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated Signature signatures = 13; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message NonceRecoveryRecord {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string domain_id = 2; // REQ; preimage=ALWAYS
+  optional bytes nonce = 3; // REQ; preimage=ALWAYS
+  optional string operation_id = 4; // REQ; preimage=ALWAYS
+  optional NonceTransactionState recovered_nonce_state = 5; // REQ; preimage=ALWAYS
+  optional EffectState reconciled_effect_state = 6; // REQ; preimage=ALWAYS
+  optional bytes anchor_receipt_digest = 7; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional string executor_id = 8; // REQ; preimage=ALWAYS
+  optional uint64 recovered_at_ms = 9; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 10; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message NonceGuardCapabilityEvidence {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string backend_id = 2; // REQ; preimage=ALWAYS
+  optional string executor_id = 3; // REQ; preimage=ALWAYS
+  optional string device_id = 4; // REQ; preimage=ALWAYS
+  optional string operating_system = 5; // REQ; preimage=ALWAYS
+  optional string filesystem_type = 6; // REQ; preimage=ALWAYS
+  optional string mount_id = 7; // REQ; preimage=ALWAYS
+  optional string mount_namespace_id = 8; // REQ; preimage=ALWAYS
+  optional string lock_semantics = 9; // REQ; preimage=ALWAYS
+  optional string fsync_semantics = 10; // REQ; preimage=ALWAYS
+  optional bytes concurrency_test_digest = 11; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes crash_test_digest = 12; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes snapshot_test_digest = 13; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional uint64 issued_at_ms = 14; // REQ; preimage=ALWAYS
+  optional uint64 expires_at_ms = 15; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 16; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message TPMQuoteEnvelope {
+  optional uint32 version = 1; // REQ; preimage=ALWAYS
+  optional bytes tpms_attest = 2; // REQ; preimage=ALWAYS
+  optional bytes tpmt_signature_marshaled = 3; // REQ; preimage=ALWAYS
+}
+
+message TPMQuoteEvidence {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string device_id = 2; // REQ; preimage=ALWAYS
+  optional bytes ek_public_digest = 3; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes ek_certificate_der = 4; // REQ; preimage=ALWAYS
+  repeated bytes ancestor_certs_der = 5; // REQ; preimage=ALWAYS; cardinality=REQ_EMPTY_ALLOWED_SET(min>=0)
+  optional bytes ak_public_raw = 6; // REQ; preimage=ALWAYS
+  optional bytes ak_name = 7; // REQ; preimage=ALWAYS
+  optional bytes ak_qualified_name = 8; // REQ; preimage=ALWAYS
+  optional bytes creation_data_raw = 9; // REQ; preimage=ALWAYS
+  optional bytes creation_ticket_raw = 10; // REQ; preimage=ALWAYS
+  TPMQuoteEnvelope quote_envelope = 11; // REQ; preimage=ALWAYS
+  optional bytes challenge_nonce = 12; // REQ; preimage=ALWAYS
+  optional bytes pcr_selection = 13; // REQ; preimage=ALWAYS
+  repeated uint32 pcr_indices = 14; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  repeated bytes selected_pcr_values = 15; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  optional bytes pcr_digest = 16; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes event_log_raw = 17; // REQ; preimage=ALWAYS
+  optional bytes event_log_digest = 18; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional string tpm_profile_id = 19; // REQ; preimage=ALWAYS
+  optional uint64 observed_at_ms = 20; // REQ; preimage=ALWAYS
+  optional bytes policy_digest = 21; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated Signature signatures = 22; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message TPMEndorsementTrust {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string device_id = 2; // REQ; preimage=ALWAYS
+  optional bytes ek_certificate_der = 3; // REQ; preimage=ALWAYS
+  repeated bytes certificate_chain_der = 4; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  optional bytes ek_public_digest = 5; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes ak_name = 6; // REQ; preimage=ALWAYS
+  optional bytes credential_activation_transcript_digest = 7; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional string manufacturer_root_id = 8; // REQ; preimage=ALWAYS
+  optional uint64 verified_at_ms = 9; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 10; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message LUKSSubcontrolClaim {
+  optional string control_id = 1; // REQ; preimage=ALWAYS
+  optional EvaluationVerdict declared_evaluation_verdict = 2; // OPT; preimage=WHEN_PRESENT; NON_AUTHORITATIVE_PRODUCER_CLAIM(I-01/GAP-08)
+  optional string declared_detail_code = 3; // OPT; preimage=WHEN_PRESENT; NON_AUTHORITATIVE_PRODUCER_CLAIM(I-01/GAP-08)
+  repeated EvidenceReference evidence = 4; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message LUKSAttestation {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string device_id = 2; // REQ; preimage=ALWAYS
+  optional string luks_uuid = 3; // REQ; preimage=ALWAYS
+  optional string luks_version = 4; // REQ; preimage=ALWAYS
+  optional bytes header_digest = 5; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional string block_device_id = 6; // REQ; preimage=ALWAYS
+  optional string dm_crypt_mapping_id = 7; // REQ; preimage=ALWAYS
+  optional string mount_id = 8; // REQ; preimage=ALWAYS
+  optional string collector_id = 9; // REQ; preimage=ALWAYS
+  optional uint64 observed_at_ms = 10; // REQ; preimage=ALWAYS
+  repeated LUKSSubcontrolClaim subcontrol_claims = 11; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  repeated string alternative_unlock_paths = 12; // REQ; preimage=ALWAYS; cardinality=REQ_EMPTY_ALLOWED_SET(min>=0)
+  optional bytes inventory_digest = 13; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated Signature signatures = 14; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message SubcontrolEvidence {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string control_id = 2; // REQ; preimage=ALWAYS
+  optional string subject_id = 3; // REQ; preimage=ALWAYS
+  optional string request_id = 4; // REQ; preimage=ALWAYS
+  optional string session_id = 5; // REQ; preimage=ALWAYS
+  optional bytes scope_digest = 6; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated EvidenceReference evidence_references = 7; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  optional EvaluationVerdict declared_evaluation_verdict = 8; // OPT; preimage=WHEN_PRESENT; NON_AUTHORITATIVE_PRODUCER_CLAIM(I-01/GAP-08)
+  optional uint64 observed_at_ms = 9; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 10; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message GateDecisionInput {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string input_id = 2; // REQ; preimage=ALWAYS
+  optional string subject_id = 3; // REQ; preimage=ALWAYS
+  optional string request_id = 4; // REQ; preimage=ALWAYS
+  optional string session_id = 5; // REQ; preimage=ALWAYS
+  optional bytes policy_decision_digest = 6; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes trust_store_bundle_digest = 7; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes trusted_time_attestation_digest = 8; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated SubcontrolEvidence subcontrol_evidences = 9; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  optional AggregateGateDecision declared_gate_decision = 10; // OPT; preimage=WHEN_PRESENT; NON_AUTHORITATIVE_PRODUCER_CLAIM(I-01/GAP-08)
+  optional uint64 submitted_at_ms = 11; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 12; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message ImplementationVerificationResult {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string verification_id = 2; // REQ; preimage=ALWAYS
+  optional string execution_id = 3; // REQ; preimage=ALWAYS
+  optional bytes implementation_claim_digest = 4; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional string verifier_id = 5; // REQ; preimage=ALWAYS
+  optional ExecutionState execution_state = 6; // REQ; preimage=ALWAYS
+  optional EvaluationVerdict evaluation_verdict = 7; // REQ; preimage=ALWAYS
+  optional ImplementationStatus implementation_status = 8; // REQ; preimage=ALWAYS
+  optional bytes scope_digest = 9; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes dependency_disclosure_digest = 10; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional uint64 verified_at_ms = 11; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 12; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message KeyEpochVerificationResult {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string verification_id = 2; // REQ; preimage=ALWAYS
+  optional string authority_id = 3; // REQ; preimage=ALWAYS
+  optional string transition_id = 4; // REQ; preimage=ALWAYS
+  optional bytes transition_digest = 5; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional KeyEpochState verified_epoch_state = 6; // REQ; preimage=ALWAYS
+  optional EvaluationVerdict evaluation_verdict = 7; // REQ; preimage=ALWAYS
+  optional string verifier_id = 8; // REQ; preimage=ALWAYS
+  optional uint64 verified_at_ms = 9; // REQ; preimage=ALWAYS
+  optional string reason_code = 10; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 11; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message SubcontrolResultVerifierAttestation {
+  optional string control_id = 1; // REQ; preimage=ALWAYS
+  optional EvaluationVerdict evaluation_verdict = 2; // REQ; preimage=ALWAYS
+  optional ImplementationStatus implementation_status = 3; // REQ; preimage=ALWAYS
+  optional SubcontrolEffect subcontrol_effect = 4; // REQ; preimage=ALWAYS
+  oneof domain_state {
+    RootPinState root_pin_state = 5; // REQ; preimage=ALWAYS
+    TrustedFloorState trusted_floor_state = 6; // REQ; preimage=ALWAYS
+    NonceTransactionState nonce_state = 7; // REQ; preimage=ALWAYS
+    KeyEpochState key_epoch_state = 8; // REQ; preimage=ALWAYS
+    TPMQuoteState tpm_quote_state = 9; // REQ; preimage=ALWAYS
+    GraphState graph_state = 10; // REQ; preimage=ALWAYS
+    ExecutionState execution_state = 11; // REQ; preimage=ALWAYS
+    LUKSSubcontrolState luks_subcontrol_state = 17; // REQ; preimage=ALWAYS
+  }
+  optional bytes evidence_set_digest = 12; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes required_scope_digest = 13; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional string verifier_id = 14; // REQ; preimage=ALWAYS
+  optional uint64 evaluated_at_ms = 15; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 16; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}
+
+message GateDecisionVerifierAttestation {
+  optional string schema_version = 1; // REQ; preimage=ALWAYS
+  optional string decision_id = 2; // REQ; preimage=ALWAYS
+  optional string subject_id = 3; // REQ; preimage=ALWAYS
+  optional string request_id = 4; // REQ; preimage=ALWAYS
+  optional string session_id = 5; // REQ; preimage=ALWAYS
+  optional string policy_id = 6; // REQ; preimage=ALWAYS
+  optional bytes policy_digest = 7; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes scope_digest = 8; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes trust_store_digest = 9; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes required_control_set_digest = 10; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  optional bytes evaluated_control_set_digest = 11; // REQ; preimage=ALWAYS; digest=RAW_SHA256_32_BYTES_NONZERO
+  repeated SubcontrolResultVerifierAttestation subcontrols = 12; // REQ; preimage=ALWAYS; cardinality=REQ_NON_EMPTY(min>=1)
+  optional EvaluationVerdict evaluation_verdict = 13; // REQ; preimage=ALWAYS
+  optional ImplementationStatus implementation_status = 14; // REQ; preimage=ALWAYS
+  optional AggregateGateDecision aggregate_gate_decision = 15; // REQ; preimage=ALWAYS
+  optional bool trust_valid = 16; // REQ; preimage=ALWAYS
+  optional bool evidence_valid = 17; // REQ; preimage=ALWAYS
+  optional bool effectful_execution_allowed = 18; // REQ; preimage=ALWAYS
+  optional string decision_reason_code = 19; // REQ; preimage=ALWAYS
+  optional uint64 issued_at_ms = 20; // REQ; preimage=ALWAYS
+  optional uint64 expires_at_ms = 21; // REQ; preimage=ALWAYS
+  optional uint64 trusted_time_ms = 22; // REQ; preimage=ALWAYS
+  repeated Signature signatures = 23; // REQ; preimage=NEVER; cardinality=REQ_NON_EMPTY(min>=1)
+}

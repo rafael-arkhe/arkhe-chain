@@ -320,4 +320,55 @@ contract InferenceAttestationTest is ZkTestHelper {
         require(registry.isAttestationVerified(distinctId), "distinct claim must verify");
         require(registry.attestationCount() == 2, "attestationCount must increment to 2 for distinct claim");
     }
+
+    function testAcceptsZkvmGuestAbiJournalWithKeccakCidAndRejectsBlake3Cid() public {
+        string memory cid = "bafk2-llama3";
+        bytes32 expectedKeccakCidHash = keccak256(bytes(cid));
+        // Vetor real BLAKE3("bafk2-llama3") anteriormente emitido por omninode/src/zk_prover.rs
+        bytes32 legacyBlake3CidHash = 0x575e545efbe21008e69bad2a156dccab3829b1162a7397282d821b307bc823d5;
+        require(expectedKeccakCidHash != legacyBlake3CidHash, "keccak256 and blake3 digests must differ");
+
+        bytes32 inferenceRoot = keccak256("omninode-afir-v2-root");
+        bytes32 proofDigest = keccak256("omninode-afir-v2-mldsa65-sig-blake3");
+        bytes32 measurementDigest = bytes32(0);
+        bytes32 proverPubkeyHash = keccak256("omninode-afir-v2-mldsa65-pk-blake3");
+
+        // Layout exato de 10 palavras (320 bytes) emitido por `arkhe-zkvm-guest::InferencePublicValues::abi_encode()`.
+        bytes memory guestJournal = abi.encodePacked(
+            registry.INFERENCE_CLAIM_WORKLOAD_ID(),
+            uint256(registry.ZKVM_JOURNAL_ABI_VERSION()),
+            uint256(block.chainid),
+            bytes32(uint256(uint160(address(registry)))),
+            inferenceRoot,
+            expectedKeccakCidHash,
+            uint256(uint8(InferenceAttestation.ProvenanceRoute.AfirDefault)),
+            proofDigest,
+            measurementDigest,
+            proverPubkeyHash
+        );
+        require(guestJournal.length == 320, "zkVM guest journal ABI must be exactly 320 bytes");
+
+        bytes memory validProof = _makeGroth16Proof(afirVKey, guestJournal);
+        vm.prank(relayer);
+        bytes32 attestationId = registry.recordAttestationWithProof(cid, guestJournal, validProof);
+        require(registry.isAttestationVerified(attestationId), "keccak256 zkVM guest journal must verify");
+
+        // Regressão fail-closed: journal com BLAKE3(modelWeightsCid) deve reverter com ModelWeightsCidMismatch().
+        bytes memory blake3Journal = abi.encodePacked(
+            registry.INFERENCE_CLAIM_WORKLOAD_ID(),
+            uint256(registry.ZKVM_JOURNAL_ABI_VERSION()),
+            uint256(block.chainid),
+            bytes32(uint256(uint160(address(registry)))),
+            inferenceRoot,
+            legacyBlake3CidHash,
+            uint256(uint8(InferenceAttestation.ProvenanceRoute.AfirDefault)),
+            proofDigest,
+            measurementDigest,
+            proverPubkeyHash
+        );
+        bytes memory blake3Proof = _makeGroth16Proof(afirVKey, blake3Journal);
+        vm.prank(relayer);
+        vm.expectRevert(InferenceAttestation.ModelWeightsCidMismatch.selector);
+        registry.recordAttestationWithProof(cid, blake3Journal, blake3Proof);
+    }
 }

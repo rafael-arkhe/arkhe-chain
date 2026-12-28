@@ -342,7 +342,9 @@ class DeterministicWalRecoveryEngine:
 
         staged_ops: dict[str, list[WalEntry]] = {}
         committed_tx_ids: list[str] = []
+        committed_seen: set[str] = set()
         discarded_tx_ids: list[str] = []
+        discarded_seen: set[str] = set()
 
         ordered_wal = sorted(crash_state.wal_entries, key=lambda entry: entry.seq)
         for entry in ordered_wal:
@@ -350,7 +352,8 @@ class DeterministicWalRecoveryEngine:
                 staged_ops.setdefault(entry.tx_id, []).append(entry)
             elif entry.op == WalRecordOp.ABORT:
                 staged_ops.pop(entry.tx_id, None)
-                if entry.tx_id not in discarded_tx_ids:
+                if entry.tx_id not in discarded_seen:
+                    discarded_seen.add(entry.tx_id)
                     discarded_tx_ids.append(entry.tx_id)
             elif entry.op == WalRecordOp.COMMIT:
                 tx_ops = staged_ops.pop(entry.tx_id, [])
@@ -358,7 +361,8 @@ class DeterministicWalRecoveryEngine:
                     entry.commit_seq if entry.commit_seq is not None else entry.seq
                 )
                 if effective_commit_seq <= crash_state.checkpoint_seq:
-                    if entry.tx_id not in committed_tx_ids:
+                    if entry.tx_id not in committed_seen:
+                        committed_seen.add(entry.tx_id)
                         committed_tx_ids.append(entry.tx_id)
                     continue
 
@@ -375,11 +379,13 @@ class DeterministicWalRecoveryEngine:
 
                 recovered_seq = max(recovered_seq, effective_commit_seq)
                 snapshots_by_seq[effective_commit_seq] = copy.deepcopy(current_kv)
-                if entry.tx_id not in committed_tx_ids:
+                if entry.tx_id not in committed_seen:
+                    committed_seen.add(entry.tx_id)
                     committed_tx_ids.append(entry.tx_id)
 
         for uncommitted_tx_id in sorted(staged_ops.keys()):
-            if uncommitted_tx_id not in discarded_tx_ids:
+            if uncommitted_tx_id not in discarded_seen:
+                discarded_seen.add(uncommitted_tx_id)
                 discarded_tx_ids.append(uncommitted_tx_id)
 
         snapshots = tuple(

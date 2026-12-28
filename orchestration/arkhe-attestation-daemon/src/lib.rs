@@ -28,6 +28,11 @@ pub use evidential::{
     EVIDENTIAL_MLDSA65_SK_LEN, MAX_EVIDENTIAL_IPC_LINE_BYTES,
 };
 
+pub use evidential_persistence::{
+    read_secret_file_strict_0600, write_secret_file_atomic_0600, MAX_ED25519_KEY_FILE_BYTES,
+    MAX_MLDSA65_KEY_FILE_BYTES,
+};
+
 pub use ipc::{
     build_health_registry, build_health_registry_with_envelope, build_health_registry_with_timeout,
     read_bounded_ipc_line, send_ipc_command, serve_unix_socket,

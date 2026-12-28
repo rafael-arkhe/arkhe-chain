@@ -50,6 +50,6 @@ O verificador `verify_handoff.py` retorna código `0` somente se:
 ## 4. Bloqueadores Externos Conhecidos nesta Data
 
 - **GitHub Actions CI:** runs remotos bloqueados por limite/pagamento na conta (*Billing & plans*); verificação deve ser executada offline pelo auditor até a regularização.
-- **Limiares `AACA-EST-001`:** **127** ocorrências (`124` linhas) seguem em `THRESHOLD_PENDING_VALIDATION` aguardando calibração e aprovação humana formal (`EST-I12`).
+- **Limiares `AACA-EST-001`:** **125** ocorrências (`122` linhas) seguem em `THRESHOLD_PENDING_VALIDATION` aguardando calibração e aprovação humana formal (`EST-I12`).
 - **Execução externa de `Gate 0 / M1` e `EST-G5`:** requer equipe independente fora de `rafael-arkhe`.
 - **Modelos/runtime real:** `barrier/arkhe-barrier` permanece com `runtime_verified=false` e `rsi-general` permanece `NOT_DEMONSTRATED` em `config/capability-status.json`.

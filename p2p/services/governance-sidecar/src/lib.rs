@@ -52,4 +52,4 @@ pub use receipt::{
     GuardrailPolicyDeltaSummary, ReceiptError, StepMetricsSummary, RECEIPT_SCHEMA_VERSION,
 };
 #[cfg(feature = "risc0-prover")]
-pub use zk_prover::BftQuorumProofDispatcher;
+pub use zk_prover::{BftQuorumProofDispatcher, ProverDispatchError, ProverDispatchMetricsSnapshot};

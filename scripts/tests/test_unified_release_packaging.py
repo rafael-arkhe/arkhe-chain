@@ -15,12 +15,25 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   `test_precommit_hook_tracks_every_manifest_artifact_path` falha imediatamente.
 - Se `--generate --check --manifest <caminho_externo>` voltar a lançar `ValueError` em
   `relative_to(repo_root)`, `test_generate_and_check_supports_external_manifest_path` falha imediatamente.
+- Se `scripts/unified_release_packaging.py --check` for removido de
+  `tools/scripts/guardrail_preflight.py::PREFLIGHT_STEPS`,
+  `test_guardrail_preflight_runs_unified_release_manifest_check` falha imediatamente.
+- Se o parser JSON estrito (`object_pairs_hook` contra chaves duplicadas e `parse_constant` contra
+  `NaN`/`Infinity`) ou a dica de remediação de `[RELEASE_MANIFEST_SHA256_MISMATCH]` forem removidos
+  de `scripts/unified_release_packaging.py`,
+  `test_check_rejects_duplicate_json_keys_and_non_finite_constants_and_emits_remediation_hint`
+  falha imediatamente.
+- Se a flag `--check-paths` ou a indexação `O(F)` / consulta `O(k)` via `set` de caminhos
+  rastreados for removida ou deixar de detectar drift em artefatos alterados,
+  `test_check_paths_detects_tracked_drift_in_ok_and_ignores_untracked` falha imediatamente.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 import re
 import subprocess
@@ -49,6 +62,7 @@ from release_governance_contract import (  # noqa: E402
 )
 
 RELEASE_GOVERNANCE_CONTRACT_REL = "scripts/release_governance_contract.py"
+GUARDRAIL_PREFLIGHT_SCRIPT_REL = "tools/scripts/guardrail_preflight.py"
 PRECOMMIT_HOOK_ID = "unified-release-manifest-check"
 
 
@@ -361,6 +375,248 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             path for path in watched_paths if re.compile(mutated_regex).search(path) is None
         )
         self.assertIn(sample_path, mutated_uncovered)
+
+    def test_guardrail_preflight_runs_unified_release_manifest_check(self) -> None:
+        """Falha se `guardrail_preflight.py::PREFLIGHT_STEPS` omitir `unified_release_packaging.py --check`."""
+        preflight = _import_module("guardrail_preflight", GUARDRAIL_PREFLIGHT_SCRIPT_REL)
+        steps = getattr(preflight, "PREFLIGHT_STEPS", None)
+        self.assertIsInstance(
+            steps,
+            list,
+            msg="`tools/scripts/guardrail_preflight.py` deve expor `PREFLIGHT_STEPS` como lista.",
+        )
+        matching_steps = [
+            (name, cmd)
+            for name, cmd in steps
+            if UNIFIED_RELEASE_PACKAGING_SCRIPT_REL in cmd and "--check" in cmd
+        ]
+        self.assertTrue(
+            matching_steps,
+            msg=(
+                "`tools/scripts/guardrail_preflight.py::PREFLIGHT_STEPS` deve incluir uma etapa "
+                f"invocando `{UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --check`."
+            ),
+        )
+        step_name, step_cmd = matching_steps[0]
+        self.assertEqual(step_name, "unified-release-manifest")
+        self.assertEqual(
+            step_cmd,
+            [sys.executable, UNIFIED_RELEASE_PACKAGING_SCRIPT_REL, "--check"],
+        )
+
+    def test_check_rejects_duplicate_json_keys_and_non_finite_constants_and_emits_remediation_hint(
+        self,
+    ) -> None:
+        """Falha se o parser JSON estrito ou a dica de remediação forem removidos de `--check`."""
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        expected_remediation_cmd = "python3 scripts/unified_release_packaging.py --generate --check"
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            base_manifest = tmp_path / "valid-release-manifest.json"
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                gen_rc = unified.main(["--generate", "--manifest", str(base_manifest)])
+            self.assertEqual(gen_rc, 0)
+            valid_raw = base_manifest.read_text(encoding="utf-8")
+
+            # 1. Chave JSON duplicada em manifesto válido deve falhar fechado (sem sobrescrita silenciosa).
+            version_line = '  "version": '
+            self.assertIn(version_line, valid_raw)
+            dup_lines: list[str] = []
+            duplicated = False
+            for line in valid_raw.splitlines():
+                dup_lines.append(line)
+                if not duplicated and line.startswith(version_line):
+                    dup_lines.append(line)
+                    duplicated = True
+            self.assertTrue(duplicated)
+            dup_manifest = tmp_path / "duplicate-key-manifest.json"
+            dup_manifest.write_text("\n".join(dup_lines) + "\n", encoding="utf-8")
+
+            dup_stderr = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(dup_stderr),
+            ):
+                dup_rc = unified.main(["--check", "--manifest", str(dup_manifest)])
+            self.assertEqual(
+                dup_rc, 1, msg="Manifesto com chave JSON duplicada deve ser rejeitado."
+            )
+            dup_err_text = dup_stderr.getvalue()
+            self.assertIn("FAIL_CLOSED", dup_err_text)
+            self.assertIn("duplicada", dup_err_text.lower())
+
+            # 2. Constantes JSON não finitas (NaN, Infinity, -Infinity) devem falhar fechado.
+            for constant in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(non_finite_constant=constant):
+                    bad_raw = re.sub(
+                        r'"artifact_count":\s*\d+',
+                        f'"artifact_count": {constant}',
+                        valid_raw,
+                        count=1,
+                    )
+                    self.assertIn(f'"artifact_count": {constant}', bad_raw)
+                    non_finite_manifest = tmp_path / f"non-finite-{constant}.json"
+                    non_finite_manifest.write_text(bad_raw, encoding="utf-8")
+
+                    nf_stderr = io.StringIO()
+                    with (
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(nf_stderr),
+                    ):
+                        nf_rc = unified.main(["--check", "--manifest", str(non_finite_manifest)])
+                    self.assertEqual(
+                        nf_rc,
+                        1,
+                        msg=f"Manifesto com constante não finita {constant} deve ser rejeitado.",
+                    )
+                    nf_err_text = nf_stderr.getvalue()
+                    self.assertIn("FAIL_CLOSED", nf_err_text)
+                    self.assertIn(constant, nf_err_text)
+
+            # 3. Divergência SHA-256 deve emitir [RELEASE_MANIFEST_SHA256_MISMATCH] e dica acionável.
+            corrupted_obj = json.loads(valid_raw)
+            original_sha = corrupted_obj["interfaces"][0]["artifacts"][0]["sha256"]
+            corrupted_obj["interfaces"][0]["artifacts"][0]["sha256"] = (
+                "f" if original_sha[0] != "f" else "e"
+            ) + original_sha[1:]
+            mismatch_manifest = tmp_path / "mismatch-manifest.json"
+            mismatch_manifest.write_text(
+                json.dumps(corrupted_obj, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+            mismatch_stderr = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(mismatch_stderr),
+            ):
+                mismatch_rc = unified.main(["--check", "--manifest", str(mismatch_manifest)])
+            self.assertEqual(mismatch_rc, 1)
+            mismatch_err_text = mismatch_stderr.getvalue()
+            self.assertIn(f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]", mismatch_err_text)
+            self.assertIn(expected_remediation_cmd, mismatch_err_text)
+
+    def test_check_paths_detects_tracked_drift_in_ok_and_ignores_untracked(self) -> None:
+        """Falha se `--check-paths` ou o índice O(F)/O(k) via `set` for removido ou não detectar drift."""
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        expected_remediation_cmd = "python3 scripts/unified_release_packaging.py --generate --check"
+        tracked_cargo = "cognition/arkhe-cognition-sdk/Cargo.toml"
+        tracked_sdk = "packaging/core/sdk/arkhe_sdk.py"
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            base_manifest = tmp_path / "valid-release-manifest.json"
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                gen_rc = unified.main(["--generate", "--manifest", str(base_manifest)])
+            self.assertEqual(gen_rc, 0)
+            valid_manifest = json.loads(base_manifest.read_text(encoding="utf-8"))
+
+            # 1. Índice O(F) deve retornar `set[str]` contendo todos os caminhos rastreados.
+            tracked_index = unified.collect_tracked_manifest_paths(valid_manifest)
+            self.assertIsInstance(tracked_index, set)
+            self.assertIn(tracked_cargo, tracked_index)
+            self.assertIn(tracked_sdk, tracked_index)
+            self.assertNotIn("README.md", tracked_index)
+
+            # 2. Caminhos não rastreados devem retornar PASS (exit 0) em O(k) sem falso positivo.
+            untracked_stdout = io.StringIO()
+            with (
+                contextlib.redirect_stdout(untracked_stdout),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                untracked_rc = unified.main(
+                    [
+                        "--manifest",
+                        str(base_manifest),
+                        "--check-paths",
+                        "README.md",
+                        "docs/STATUS.md",
+                        "/tmp/outside-repo-sentinel.txt",
+                    ]
+                )
+            self.assertEqual(untracked_rc, 0)
+            self.assertIn("PASS", untracked_stdout.getvalue())
+
+            # 3. Caminhos rastreados íntegros (inclusive ./, separador \ e absoluto) devem passar.
+            tracked_stdout = io.StringIO()
+            with (
+                contextlib.redirect_stdout(tracked_stdout),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                tracked_rc = unified.main(
+                    [
+                        "--manifest",
+                        str(base_manifest),
+                        "--check-paths",
+                        f"./{tracked_cargo}",
+                        tracked_sdk.replace("/", "\\"),
+                        str(ROOT / tracked_cargo),
+                    ]
+                )
+            self.assertEqual(tracked_rc, 0)
+            tracked_out_text = tracked_stdout.getvalue()
+            self.assertIn("PASS", tracked_out_text)
+            self.assertIn(tracked_cargo, tracked_out_text)
+            self.assertIn(tracked_sdk, tracked_out_text)
+
+            # 4. Drift em caminho rastreado deve falhar fechado (exit 1) com código e remediação.
+            drifted_obj = copy.deepcopy(valid_manifest)
+            mutated = False
+            for iface in drifted_obj["interfaces"]:
+                for art in iface["artifacts"]:
+                    if art["path"] == tracked_cargo:
+                        orig = art["sha256"]
+                        art["sha256"] = ("f" if orig[0] != "f" else "e") + orig[1:]
+                        mutated = True
+            self.assertTrue(mutated)
+            drifted_manifest = tmp_path / "drifted-release-manifest.json"
+            drifted_manifest.write_text(
+                json.dumps(drifted_obj, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+            # Caminho não rastreado contra manifesto com drift em outro arquivo segue O(k) -> PASS.
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                unrelated_rc = unified.main(
+                    [
+                        "--manifest",
+                        str(drifted_manifest),
+                        "--check-paths",
+                        "README.md",
+                    ]
+                )
+            self.assertEqual(unrelated_rc, 0)
+
+            # Caminho rastreado com drift deve falhar fechado imediatamente.
+            drift_stderr = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(drift_stderr),
+            ):
+                drift_rc = unified.main(
+                    [
+                        "--manifest",
+                        str(drifted_manifest),
+                        "--check-paths",
+                        "README.md",
+                        tracked_cargo,
+                    ]
+                )
+            self.assertEqual(drift_rc, 1)
+            drift_err_text = drift_stderr.getvalue()
+            self.assertIn(f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]", drift_err_text)
+            self.assertIn(tracked_cargo, drift_err_text)
+            self.assertIn(expected_remediation_cmd, drift_err_text)
 
 
 if __name__ == "__main__":

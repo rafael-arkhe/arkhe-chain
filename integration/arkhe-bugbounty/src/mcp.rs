@@ -136,21 +136,25 @@ impl AuthenticatedMcp {
         api_key: &str,
         pins: ToolPins,
     ) -> Result<Self, HackenProofError> {
-        let endpoint = Url::parse(endpoint).map_err(|_| error("invalid MCP endpoint"))?;
-        let loopback = matches!(
-            endpoint.host_str(),
-            Some("127.0.0.1" | "localhost" | "[::1]")
-        );
-        if (!loopback && endpoint.scheme() != "https")
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-        {
+        let endpoint = arkhe_core::egress::validate_rpc_or_http_endpoint(endpoint, true)
+            .map_err(|_| {
+                error("MCP endpoint requires HTTPS without URL credentials/query/fragment or forbidden egress host")
+            })?;
+        if endpoint.query().is_some() || endpoint.fragment().is_some() {
             return Err(error(
                 "MCP endpoint requires HTTPS without URL credentials/query/fragment",
             ));
         }
+        let allow_loopback = endpoint.host_str().is_some_and(|host| {
+            let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+            host_lower == "localhost"
+                || host_lower.ends_with(".localhost")
+                || host_lower
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(arkhe_core::egress::is_loopback_ip)
+        });
         if api_key.trim().is_empty() {
             return Err(error("API key is empty"));
         }
@@ -165,13 +169,15 @@ impl AuthenticatedMcp {
         );
         headers.insert("MCP-Protocol-Version", HeaderValue::from_static(PROTOCOL));
         let timeout = Duration::from_secs(15);
-        let client = Client::builder()
-            .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(timeout)
-            .build()
-            .map_err(|_| error("HTTP client construction failed"))?;
+        let client = arkhe_core::egress::hardened_http_client_builder(
+            timeout,
+            Duration::from_secs(5),
+            allow_loopback,
+        )
+        .default_headers(headers)
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| error("HTTP client construction failed"))?;
         let this = Self {
             client,
             endpoint,

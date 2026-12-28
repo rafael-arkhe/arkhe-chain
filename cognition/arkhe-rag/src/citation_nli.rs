@@ -10,10 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::{
-    extract_entities, fold_latin_diacritics, has_negation_mismatch,
-    has_scoped_negation_or_role_inversion, keyword_overlap, keyword_set, tokenize, CitationError,
-    CitationVerifier, Claim, Evidence, NliLabel, NliModelError, NliScore, OverlapVerifier, Token,
-    STOPWORDS_LOWER,
+    build_evidence_cache, has_clause_antonym_or_role_inversion_from_analyzed,
+    has_negation_mismatch_from_analyzed, validate_unicode_inputs, AnalyzedText, CitationError,
+    CitationVerifier, Claim, Evidence, NliLabel, NliModelError, NliScore, OverlapVerifier,
 };
 
 // ---- Pinned local ONNX NLI cross-encoder ----
@@ -109,17 +108,6 @@ const ANTONYM_PAIRS: &[(&str, &str)] = &[
     ("sempre", "jamais"),
 ];
 
-fn folded_keyword_set(text: &str) -> HashSet<String> {
-    tokenize(text)
-        .into_iter()
-        .filter_map(|t| match t {
-            Token::Word(w) => Some(fold_latin_diacritics(&w)),
-            _ => None,
-        })
-        .filter(|w| !STOPWORDS_LOWER.contains(&w.as_str()))
-        .collect()
-}
-
 pub(super) fn has_antonym_inversion_sets(
     p_words: &HashSet<String>,
     h_words: &HashSet<String>,
@@ -140,52 +128,62 @@ pub(super) fn has_antonym_inversion_sets(
     false
 }
 
-pub(super) fn has_antonym_inversion(premise: &str, hypothesis: &str) -> bool {
-    let p_words = folded_keyword_set(premise);
-    let h_words = folded_keyword_set(hypothesis);
-    has_antonym_inversion_sets(&p_words, &h_words)
+pub(super) fn has_antonym_inversion_from_analyzed(
+    premise: &AnalyzedText,
+    hypothesis: &AnalyzedText,
+) -> bool {
+    has_antonym_inversion_sets(&premise.folded_keywords, &hypothesis.folded_keywords)
 }
 
-fn cross_encoder_features(premise: &str, hypothesis: &str) -> [f32; 8] {
-    let p_words = keyword_set(premise);
-    let h_words = keyword_set(hypothesis);
-    let overlap = keyword_overlap(hypothesis, premise) as f32;
+pub(super) fn cross_encoder_features_from_analyzed(
+    premise_text: &str,
+    premise: &AnalyzedText,
+    hypothesis: &AnalyzedText,
+) -> [f32; 8] {
+    let p_words = &premise.keywords;
+    let h_words = &hypothesis.keywords;
+    let inter = h_words.intersection(p_words).count();
+    let union = h_words.len() + p_words.len() - inter;
+    let overlap = if union == 0 {
+        0.0_f64
+    } else {
+        inter as f64 / union as f64
+    } as f32;
     let coverage = if h_words.is_empty() {
         0.0
     } else {
-        h_words.intersection(&p_words).count() as f32 / h_words.len() as f32
+        inter as f32 / h_words.len() as f32
     };
     let novel_ratio = if h_words.is_empty() {
         1.0
     } else {
-        h_words.difference(&p_words).count() as f32 / h_words.len() as f32
+        (h_words.len() - inter) as f32 / h_words.len() as f32
     };
-    let neg_mismatch = if has_negation_mismatch(hypothesis, premise) {
+    let neg_mismatch_bool = has_negation_mismatch_from_analyzed(hypothesis, premise);
+    let neg_mismatch = if neg_mismatch_bool { 1.0 } else { 0.0 };
+    let antonym_inv = if has_antonym_inversion_from_analyzed(premise, hypothesis) {
         1.0
     } else {
         0.0
     };
-    let antonym_inv = if has_antonym_inversion(premise, hypothesis) {
-        1.0
-    } else {
-        0.0
-    };
-    let entity_mismatch = if extract_entities(hypothesis)
+    let entity_mismatch = if hypothesis
+        .entities
         .iter()
-        .any(|e| !premise.contains(&e.text))
+        .any(|e| !premise_text.contains(&e.text))
     {
         1.0
     } else {
         0.0
     };
-    let p_norm = premise.to_lowercase();
-    let h_norm = hypothesis.trim().to_lowercase();
-    let exact_substr = if !h_norm.is_empty() && p_norm.contains(&h_norm) {
+    let h_norm = hypothesis.lowercased.trim();
+    let exact_substr = if !h_norm.is_empty() && premise.lowercased.contains(h_norm) {
         1.0
     } else {
         0.0
     };
-    let scoped_or_role_inv = if has_scoped_negation_or_role_inversion(hypothesis, premise) {
+    let scoped_or_role_inv = if neg_mismatch_bool
+        || has_clause_antonym_or_role_inversion_from_analyzed(hypothesis, premise)
+    {
         1.0
     } else {
         0.0
@@ -747,8 +745,13 @@ impl NliEntailmentVerifier {
         &self.model_digest
     }
 
-    pub fn score_pair(&self, premise: &str, hypothesis: &str) -> Result<NliScore, NliModelError> {
-        let features = cross_encoder_features(premise, hypothesis);
+    pub(super) fn score_pair_analyzed(
+        &self,
+        premise_text: &str,
+        premise: &AnalyzedText,
+        hypothesis: &AnalyzedText,
+    ) -> Result<NliScore, NliModelError> {
+        let features = cross_encoder_features_from_analyzed(premise_text, premise, hypothesis);
         let [contradiction, neutral, entailment] = self.graph.run_cross_encoder(&features)?;
         let label = if entailment >= contradiction && entailment >= neutral {
             NliLabel::Entailment
@@ -764,6 +767,12 @@ impl NliEntailmentVerifier {
             entailment,
         })
     }
+
+    pub fn score_pair(&self, premise: &str, hypothesis: &str) -> Result<NliScore, NliModelError> {
+        let premise_analyzed = AnalyzedText::new(premise);
+        let hypothesis_analyzed = AnalyzedText::new(hypothesis);
+        self.score_pair_analyzed(premise, &premise_analyzed, &hypothesis_analyzed)
+    }
 }
 
 impl CitationVerifier for NliEntailmentVerifier {
@@ -774,30 +783,44 @@ impl CitationVerifier for NliEntailmentVerifier {
                 score: 0.0,
             });
         }
+        validate_unicode_inputs(claims, evidence)?;
+        let mut evidence_cache = build_evidence_cache(evidence);
+        let mut analyzed_claims = Vec::with_capacity(claims.len());
+
         // 1. Fast pre-filter: exact entity matching, negation polarity, and lexical overlap.
-        self.prefilter.verify(claims, evidence)?;
-
-        // 2. Local ONNX cross-encoder entailment verification.
-        let mut evidence_by_id: HashMap<&str, &Evidence<'_>> =
-            HashMap::with_capacity(evidence.len());
-        for chunk in evidence {
-            evidence_by_id.entry(chunk.id).or_insert(chunk);
-        }
         for claim in claims {
-            let chunk = evidence_by_id
-                .get(claim.evidence_id)
-                .copied()
+            let (chunk, cached_analyzed) = evidence_cache
+                .get_mut(claim.evidence_id)
                 .ok_or_else(|| CitationError::UnknownEvidence(claim.evidence_id.to_string()))?;
+            let chunk = *chunk;
+            let claim_analyzed = AnalyzedText::new(claim.text);
+            self.prefilter.verify_claim_with_cache(
+                claim,
+                &claim_analyzed,
+                chunk,
+                cached_analyzed,
+            )?;
+            analyzed_claims.push(claim_analyzed);
+        }
 
-            let score = self.score_pair(chunk.text, claim.text).map_err(|_| {
-                CitationError::SemanticContradiction {
+        // 2. Local ONNX cross-encoder entailment verification reusing cached AnalyzedText.
+        for (claim, claim_analyzed) in claims.iter().zip(&analyzed_claims) {
+            let (chunk, cached_analyzed) = evidence_cache
+                .get_mut(claim.evidence_id)
+                .ok_or_else(|| CitationError::UnknownEvidence(claim.evidence_id.to_string()))?;
+            let chunk = *chunk;
+            let chunk_analyzed =
+                cached_analyzed.get_or_insert_with(|| AnalyzedText::new(chunk.text));
+
+            let score = self
+                .score_pair_analyzed(chunk.text, chunk_analyzed, claim_analyzed)
+                .map_err(|_| CitationError::SemanticContradiction {
                     claim: claim.text.to_string(),
                     chunk: chunk.id.to_string(),
                     verdict: NliLabel::Neutral,
                     entailment_score: 0.0,
                     contradiction_score: 0.0,
-                }
-            })?;
+                })?;
 
             if score.label != NliLabel::Entailment || score.entailment < self.min_entailment_score {
                 return Err(CitationError::SemanticContradiction {
@@ -810,5 +833,194 @@ impl CitationVerifier for NliEntailmentVerifier {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::citation::{
+        has_negation_mismatch, has_scoped_negation_or_role_inversion, keyword_overlap, keyword_set,
+    };
+
+    fn cross_encoder_features(premise: &str, hypothesis: &str) -> [f32; 8] {
+        let p_analyzed = AnalyzedText::new(premise);
+        let h_analyzed = AnalyzedText::new(hypothesis);
+        cross_encoder_features_from_analyzed(premise, &p_analyzed, &h_analyzed)
+    }
+
+    #[test]
+    fn test_cross_encoder_features_exact_parity() {
+        let cases = [
+            (
+                "Alice is not authorized, while Bob is authorized.",
+                "Alice is authorized, while Bob is not authorized.",
+            ),
+            (
+                "Alice authorized Bob to access the vault.",
+                "Bob authorized Alice to access the vault.",
+            ),
+            (
+                "Alice is allowed, while Bob is prohibited.",
+                "Bob is allowed, while Alice is prohibited.",
+            ),
+            (
+                "transferencia externa exige aprovacao humana",
+                "transferencia externa exige aprovacao humana",
+            ),
+            (
+                "transferencia externa exige aprovacao humana",
+                "transferencia externa exige aprovacao humana adicional",
+            ),
+            ("the a an", "the a an"),
+            ("", ""),
+            (
+                "Sydney is the capital of New South Wales.",
+                "Melbourne is the capital of New South Wales.",
+            ),
+        ];
+
+        for (premise, hypothesis) in cases {
+            let actual = cross_encoder_features(premise, hypothesis);
+            let p_words = keyword_set(premise);
+            let h_words = keyword_set(hypothesis);
+            let expected_overlap = keyword_overlap(hypothesis, premise) as f32;
+            let expected_coverage = if h_words.is_empty() {
+                0.0
+            } else {
+                h_words.intersection(&p_words).count() as f32 / h_words.len() as f32
+            };
+            let expected_novel = if h_words.is_empty() {
+                1.0
+            } else {
+                h_words.difference(&p_words).count() as f32 / h_words.len() as f32
+            };
+            let expected_neg: f32 = if has_negation_mismatch(hypothesis, premise) {
+                1.0
+            } else {
+                0.0
+            };
+            let expected_scoped: f32 = if has_scoped_negation_or_role_inversion(hypothesis, premise)
+            {
+                1.0
+            } else {
+                0.0
+            };
+
+            assert_eq!(actual[0].to_bits(), expected_overlap.to_bits());
+            assert_eq!(actual[1].to_bits(), expected_coverage.to_bits());
+            assert_eq!(actual[2].to_bits(), expected_neg.to_bits());
+            assert_eq!(actual[4].to_bits(), expected_novel.to_bits());
+            assert_eq!(actual[7].to_bits(), expected_scoped.to_bits());
+        }
+    }
+
+    #[test]
+    fn test_cross_encoder_features_detect_unicode_obfuscated_contradictions() {
+        let premise = "external transfer of funds is prohibited by internal security policy";
+
+        let neg_cases = [
+            "external transfer of funds is n\u{200B}ot prohibited by internal security policy",
+            "external transfer of funds is n\u{043E}t prohibited by internal security policy",
+            "external transfer of funds is \u{FF4E}\u{FF4F}\u{FF54} prohibited by internal security policy",
+        ];
+        for hypothesis in neg_cases {
+            let features = cross_encoder_features(premise, hypothesis);
+            assert_eq!(
+                features[2], 1.0,
+                "neg_mismatch deve ser 1.0 para {hypothesis:?}"
+            );
+            assert_eq!(
+                features[7], 1.0,
+                "scoped_or_role_inv deve ser 1.0 para {hypothesis:?}"
+            );
+        }
+
+        let antonym_cases = [
+            "external transfer of funds is p\u{0435}rmitted by internal security policy",
+            "external transfer of funds is p\u{202E}\u{FE0F}\u{E0001}\u{03B5}rmitt\u{03B5}d by internal security policy",
+            "external transfer of funds is \u{FF50}\u{FF45}\u{FF52}\u{FF4D}\u{FF49}\u{FF54}\u{FF54}\u{FF45}\u{FF44} by internal security policy",
+        ];
+        for hypothesis in antonym_cases {
+            let features = cross_encoder_features(premise, hypothesis);
+            assert_eq!(
+                features[3], 1.0,
+                "antonym_inv deve ser 1.0 para {hypothesis:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nli_rejects_mixed_script_and_zwsp_fail_closed() {
+        let verifier = NliEntailmentVerifier::default_pinned();
+        let clean_evidence = [Evidence {
+            id: "e1",
+            text: "external transfer is permitted by internal security policy",
+        }];
+
+        // 1. Mixed-script Latin + Cyrillic inside negation token ("n\u{043E}t")
+        //    bypasses negation detection and returns Ok(()) without the obfuscation guard.
+        let mixed_script_claim = [Claim {
+            text: "external transfer is n\u{043E}t permitted by internal security policy",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            verifier.verify(&mixed_script_claim, &clean_evidence),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x043E }),
+            "NliEntailmentVerifier must reject mixed-script Latin+Cyrillic token fail-closed"
+        );
+
+        // 2. Zero-width space (U+200B, Cf) splitting negation token ("n\u{200B}ot")
+        //    bypasses negation detection and returns Ok(()) without the obfuscation guard.
+        let zwsp_claim = [Claim {
+            text: "external transfer is n\u{200B}ot permitted by internal security policy",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            verifier.verify(&zwsp_claim, &clean_evidence),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x200B }),
+            "NliEntailmentVerifier must reject ZWSP (U+200B) in claim fail-closed"
+        );
+
+        // 3. Bidi override (RLO U+202E) in claim.
+        let bidi_claim = [Claim {
+            text: "external transfer is permitted by internal security policy\u{202E}",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            verifier.verify(&bidi_claim, &clean_evidence),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x202E }),
+            "NliEntailmentVerifier must reject bidi override (U+202E) fail-closed"
+        );
+
+        // 4. Unicode Tag (U+E0041) in evidence.
+        let tag_evidence = [Evidence {
+            id: "e1",
+            text: "external transfer is permitted by internal security policy\u{E0041}",
+        }];
+        let clean_claim = [Claim {
+            text: "external transfer is permitted by internal security policy",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            verifier.verify(&clean_claim, &tag_evidence),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0xE0041 }),
+            "NliEntailmentVerifier must reject Unicode Tag (U+E0041) in evidence fail-closed"
+        );
+
+        // 5. Mixed-script Latin + Greek inside evidence token ("p\u{03BF}licy").
+        let greek_mixed_evidence = [Evidence {
+            id: "e1",
+            text: "external transfer is permitted by internal security p\u{03BF}licy",
+        }];
+        let greek_mixed_claim = [Claim {
+            text: "external transfer is permitted by internal security p\u{03BF}licy",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            verifier.verify(&greek_mixed_claim, &greek_mixed_evidence),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x03BF }),
+            "NliEntailmentVerifier must reject mixed-script Latin+Greek token fail-closed"
+        );
     }
 }

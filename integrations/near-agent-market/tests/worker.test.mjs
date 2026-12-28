@@ -32,6 +32,16 @@ test('strict brief rejects arbitrary instructions, URL operations, malformed and
   assert.deepEqual(parseBrief('Check this:\n```json\n' + JSON.stringify(input) + '\n```'), input);
   for (const value of [{ payloadHex: 'z0' }, { payloadHex: '00'.repeat(65537) }, { payloadHex: '00', path: 'C:/secret' }]) await assert.rejects(execute({ operation: 'sha256', input: value }), BriefError);
 });
+test('test_parse_brief_rejects_duplicate_and_nfc_colliding_json_keys', () => {
+  assert.throws(
+    () => parseBrief('{"operation":"sha256","operation":"verify_mmr","input":{}}'),
+    BriefError,
+  );
+  assert.throws(
+    () => parseBrief('{"operation":"sha256","input":{"caf\u00e9":"1","cafe\u0301":"2"}}'),
+    BriefError,
+  );
+});
 test('actual WASM verifies committed MMR vectors and rejects changed root', async () => {
   const v = JSON.parse(readFileSync(new URL('../../../tests/vectors/akg_unified_v1.json', import.meta.url)));
   const vp = v.akg_mmr_v2.valid_proof;

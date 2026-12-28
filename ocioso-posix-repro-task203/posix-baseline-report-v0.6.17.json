@@ -1,0 +1,151 @@
+{
+  "all_passed": true,
+  "anchor_deployment_scope": "LOCAL_SIGNED_ANCHOR_WITH_DISJOINT_LOCAL_WITNESS_NOT_REMOTE_BFT_OR_TPM",
+  "authority_scope": "ED25519_PER_PRINCIPAL_LOCAL_TRUST_STORE_NOT_EXTERNAL_PKI_OR_HSM",
+  "checks": [
+    {
+      "detail": "",
+      "id": "H-165_approved_digest_mandatory_and_forbidden_elsewhere",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-183_quarantined_superseded_closed_variants_reject_impossible_combos",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-174e_non_disjoint_witness_directory_rejected",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-174_signed_anchor_rollback_equivocation_and_unwitnessed_epoch_detected",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-181_missing_anchor_fails_closed_no_implicit_recreation_or_reinit",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-166_all_entries_and_signature_validated_on_anchor_load",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-175_commit_head_advance_independently_rejects_bad_sig_role_digest_unpersisted_and_bad_semantics",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-173_altered_source_ledger_rejected_before_recovery",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-182_read_only_integrity_audit_independent_of_write_authorization",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-176_altered_ledger_post_approval_rejected_before_resume_completion",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-180_arbitrary_approval_journal_in_approved_state_preserved_and_rejected",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-177_individual_tx_intent_field_corruptions_rejected_and_preserved",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-178_anchor_count_or_sha_divergence_blocks_tx_rollback_and_preserves_journal",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-179a_impossible_recovery_phase_and_artifact_vectors_rejected",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-179b_fault_matrix_tx_all_6_sub_boundaries",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-179c_fault_matrix_recovery_all_6_sub_boundaries",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-179d_fault_matrix_approval_all_6_sub_boundaries",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-179e_fault_matrix_anchor_and_witness_all_6_sub_boundaries",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-184_concurrent_multiprocess_writers_and_fsync_faults_zero_fork_loss_or_false_confirm",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-169_closed_manifest_path_collisions_symlinks_and_retention_rules",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "H-172_full_public_api_m4_dependencies_investigations_episodes_and_replay_negatives",
+      "status": "PASSED"
+    },
+    {
+      "detail": "",
+      "id": "PERSISTED_DISJOINT_WITNESS_AND_LEDGER_END_TO_END_AUDIT",
+      "status": "PASSED"
+    }
+  ],
+  "epistemic_boundary": "LEDGER_INTEGRITY_VERIFIED_IN_SCOPE_ONLY | NOT_EXTERNAL_PKI_OR_REMOTE_BFT_WITNESS | NOT_PREREGISTERED | NOT_INDEPENDENTLY_VERIFIED | NOT_APPROVED | NOT_FROZEN | AGI_NOT_DEMONSTRATED",
+  "external_writer_scope": "DETECTS_UNAUTHORIZED_MUTATION_FAIL_CLOSED_DOES_NOT_PREVENT_SAME_UID_RAW_DISK_DOS",
+  "os_platform": "Linux-6.18.63-x86_64-with-glibc2.41",
+  "passed": 22,
+  "persisted_quarantined_source_audit": {
+    "anchor_status": "QUARANTINED_SUPERSEDED",
+    "event_count": 2,
+    "file_sha256": "7ce0c8ac7a3c58a048e1dedfe4f6de488e22acfa950fed08a2ee3e155acb6f03",
+    "head_digest": "60feecb3085f0654741195c5cedbf18385b8395f80cff201a3fe6722cdd05feb",
+    "in_flight_journals": [],
+    "integrity_verified": true,
+    "ledger_id": "led-persisted-primary",
+    "superseded_by_recovery_op_id": "recop-1bbb491cc1e64c2c",
+    "superseded_from_status": "REGISTERED_CLEAN",
+    "tail_corrupted": true,
+    "verified": true,
+    "writable": false,
+    "write_block_reason": "LEDGER_QUARANTINED_SUPERSEDED_NOT_WRITABLE"
+  },
+  "persisted_sample_audit": {
+    "anchor_status": "APPROVED",
+    "event_count": 5,
+    "file_sha256": "d96bc10e0413bac17d396e837dd1f46f9f5ae3bb7069a0956c6616058c914d8b",
+    "head_digest": "47870efd0a5956cfa0910b6531e7d9b82bc7a11e8b185dd8874c8a38a4e59c73",
+    "integrity_verified": true,
+    "ledger_id": "led-persisted-recovered",
+    "verified": true,
+    "writable": true
+  },
+  "policy_version": "ocrh-policy-v0.6.17",
+  "python_version": "3.12.16",
+  "schema": "aaca-v0617-test-execution-report",
+  "timestamp_utc": "2026-12-27T12:47:13.219404+00:00",
+  "total": 22
+}

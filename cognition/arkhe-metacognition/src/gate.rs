@@ -33,11 +33,13 @@ use arkhe_cognition_sdk::{
     agi_params, AgiInvariantGate, AgiVerdictCode, Digest32, LeanGateError, LeanInvariantGate,
     PreferenceConsistencyMetrics, VerifyCoreInvariantGate,
 };
+use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use unicode_normalization::UnicodeNormalization;
 
 pub const AUTHORIZED_FOR_INTEGRATION: &str = "AUTHORIZED_FOR_INTEGRATION";
 pub const STATUS_AUTHORIZED: &str = AUTHORIZED_FOR_INTEGRATION;
@@ -150,6 +152,7 @@ pub struct Camada0ConstitutionAnchor {
     pub version: u64,
     pub effects: Vec<String>,
     pub reserved: Vec<String>,
+    pub jurisdictions: Vec<String>,
     pub sha256: String,
 }
 
@@ -215,35 +218,269 @@ pub fn evaluate_phi_c_boundary(phi_c: Option<f64>) -> PhiCBoundaryVerdict {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct RawCamada0ConstitutionFile {
-    payload: RawCamada0ConstitutionPayload,
-    version: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum F01DuplicateKeyKind {
+    Exact,
+    NfcCollision,
+}
+
+struct StrictF01JsonKeyGuard<'a>(&'a mut Option<F01DuplicateKeyKind>);
+
+impl<'de> DeserializeSeed<'de> for StrictF01JsonKeyGuard<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StrictF01JsonKeyGuard<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("valid F0.1 JSON value without duplicate or NFC-colliding keys")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i128<E>(self, _v: i128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u128<E>(self, _v: u128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_byte_buf<E>(self, _v: Vec<u8>) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq
+            .next_element_seed(StrictF01JsonKeyGuard(self.0))?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut seen_raw = HashSet::new();
+        let mut seen_nfc = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen_raw.insert(key.clone()) {
+                *self.0 = Some(F01DuplicateKeyKind::Exact);
+                return Err(de::Error::custom("duplicate JSON key (F0.1)"));
+            }
+            let nfc_key: String = key.nfc().collect();
+            if !seen_nfc.insert(nfc_key) {
+                *self.0 = Some(F01DuplicateKeyKind::NfcCollision);
+                return Err(de::Error::custom(
+                    "duplicate JSON key after NFC normalization (F0.1)",
+                ));
+            }
+            map.next_value_seed(StrictF01JsonKeyGuard(self.0))?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_strict_f01_json_str<T: DeserializeOwned>(raw_json: &str) -> Result<T, String> {
+    let mut duplicate = None;
+    let mut scan_de = serde_json::Deserializer::from_str(raw_json);
+    let scan_res = StrictF01JsonKeyGuard(&mut duplicate).deserialize(&mut scan_de);
+    if let Some(kind) = duplicate {
+        let detail = match kind {
+            F01DuplicateKeyKind::Exact => {
+                "chave JSON duplicada proibida sob F0.1 em CONSTITUTION-v1.json"
+            }
+            F01DuplicateKeyKind::NfcCollision => {
+                "colisão de chaves JSON após normalização Unicode NFC proibida sob F0.1 em CONSTITUTION-v1.json"
+            }
+        };
+        return Err(detail.to_string());
+    }
+    scan_res.map_err(|err| format!("falha ao validar JSON F0.1 de CONSTITUTION-v1.json: {err}"))?;
+    scan_de.end().map_err(|err| {
+        format!("conteúdo excedente após JSON raiz de CONSTITUTION-v1.json: {err}")
+    })?;
+
+    let mut target_de = serde_json::Deserializer::from_str(raw_json);
+    let parsed = T::deserialize(&mut target_de)
+        .map_err(|err| format!("falha ao desserializar CONSTITUTION-v1.json: {err}"))?;
+    target_de.end().map_err(|err| {
+        format!("conteúdo excedente após JSON raiz de CONSTITUTION-v1.json: {err}")
+    })?;
+    Ok(parsed)
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct RawCamada0ConstitutionFile {
+    payload: RawCamada0ConstitutionPayload,
+    version: u64,
+    #[serde(default)]
+    min_version: Option<u64>,
+    #[serde(default)]
+    issuer: Option<String>,
+    #[serde(default)]
+    key_id: Option<String>,
+    #[serde(default)]
+    issued_at: Option<u64>,
+    #[serde(default)]
+    expires_at: Option<u64>,
+    #[serde(default)]
+    signature: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawCamada0ConstitutionPayload {
     policy_id: String,
     statements: RawCamada0ConstitutionStatements,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct RawCamada0ConstitutionCeilings {
+    currency: String,
+    per_action_minor: u64,
+    daily_minor: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct RawCamada0ConstitutionStatements {
     schema: String,
     effects: Vec<String>,
     reserved: Vec<String>,
+    #[serde(default)]
+    ceilings: Option<RawCamada0ConstitutionCeilings>,
+    #[serde(default)]
+    jurisdictions: Option<Vec<String>>,
+    #[serde(default)]
+    max_mandate_seconds: Option<u64>,
 }
 
+fn validate_camada0_jurisdictions(raw: Option<Vec<String>>) -> Result<Vec<String>, String> {
+    let Some(mut jurisdictions) = raw else {
+        return Err(
+            "CONSTITUTION-v1.json não declara statements.jurisdictions (ISO-3166-1 alpha-2)".into(),
+        );
+    };
+    if jurisdictions.is_empty() {
+        return Err(
+            "CONSTITUTION-v1.json declara statements.jurisdictions vazio (ISO-3166-1 alpha-2)"
+                .into(),
+        );
+    }
+    let mut seen = HashSet::with_capacity(jurisdictions.len());
+    for code in &jurisdictions {
+        if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
+            return Err(format!(
+                "CONSTITUTION-v1.json declara statements.jurisdictions inválido: esperado código ISO-3166-1 alpha-2 em caixa alta, obtido '{code}'"
+            ));
+        }
+        if !seen.insert(code.as_str()) {
+            return Err(format!(
+                "CONSTITUTION-v1.json declara statements.jurisdictions duplicado: '{code}'"
+            ));
+        }
+    }
+    jurisdictions.sort();
+    Ok(jurisdictions)
+}
+
+static EMBEDDED_ANCHOR: OnceLock<Result<Camada0ConstitutionAnchor, String>> = OnceLock::new();
+
 impl Camada0ConstitutionAnchor {
+    /// Retorna referência `'static` em cache (`OnceLock`) para a âncora constitucional
+    /// canônica embutida de `governance/camada0/CONSTITUTION-v1.json`.
+    ///
+    /// Contrato:
+    /// - executa o parse F0.1, varredura Unicode NFC e cálculo SHA-256 uma única vez por processo;
+    /// - chamadas subsequentes operam em tempo `O(1)` amortizado sem realocações;
+    /// - falha em modo *fail-closed* retornando `Err(&'static str)` se o documento embutido violar F0.1.
+    pub fn embedded_cached() -> Result<&'static Self, &'static str> {
+        EMBEDDED_ANCHOR
+            .get_or_init(|| Self::from_json(CAMADA0_CONSTITUTION_V1_JSON))
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
     /// Carrega e valida a âncora constitucional canônica embutida de `governance/camada0/CONSTITUTION-v1.json`.
     pub fn embedded() -> Result<Self, String> {
-        Self::from_json(CAMADA0_CONSTITUTION_V1_JSON)
+        Self::embedded_cached().cloned().map_err(str::to_string)
     }
 
     /// Carrega e valida uma âncora constitucional Camada 0 a partir do JSON canônico.
+    ///
+    /// Contrato F0.1 *fail-closed* (paridade estrita com `operational_governance.py`):
+    /// - rejeita chaves JSON duplicadas exatas ou colisões após normalização Unicode NFC
+    ///   em qualquer nível de aninhamento;
+    /// - impõe esquema fechado (`#[serde(deny_unknown_fields)]`) em arquivo, payload,
+    ///   statements e ceilings;
+    /// - rejeita conteúdo excedente após o objeto JSON raiz;
+    /// - exige `version >= 1` e, quando presente, `min_version >= 1`;
+    /// - exige `statements.effects` não vazio, entradas não vazias após `trim()` em
+    ///   `statements.effects`, `statements.reserved` e `statements.ceilings.currency`;
+    /// - exige disjunção normalizada (`trim().to_ascii_lowercase()`) entre `statements.effects`
+    ///   e `statements.reserved` em complexidade linear `O(E + R)`;
+    /// - exige `statements.jurisdictions` não vazio, sem duplicatas e em formato ISO-3166-1 alpha-2.
     pub fn from_json(raw_json: &str) -> Result<Self, String> {
-        let parsed: RawCamada0ConstitutionFile = serde_json::from_str(raw_json)
-            .map_err(|err| format!("falha ao desserializar CONSTITUTION-v1.json: {err}"))?;
+        let parsed: RawCamada0ConstitutionFile = parse_strict_f01_json_str(raw_json)?;
         if parsed.payload.policy_id != CAMADA0_CONSTITUTION_POLICY_ID {
             return Err(format!(
                 "policy_id constitucional inválido: esperado '{}', obtido '{}'",
@@ -256,28 +493,64 @@ impl Camada0ConstitutionAnchor {
                 CAMADA0_CONSTITUTION_SCHEMA, parsed.payload.statements.schema
             ));
         }
+        if parsed.version < 1 {
+            return Err(format!(
+                "versão constitucional inválida em CONSTITUTION-v1.json (F0.1): esperado version >= 1, obtido {}",
+                parsed.version
+            ));
+        }
+        if parsed.min_version == Some(0) {
+            return Err(
+                "CONSTITUTION-v1.json declara min_version inválido (F0.1): esperado inteiro >= 1, obtido 0"
+                    .into(),
+            );
+        }
+        if let Some(ceilings) = &parsed.payload.statements.ceilings {
+            if ceilings.currency.trim().is_empty() {
+                return Err(
+                    "CONSTITUTION-v1.json declara statements.ceilings.currency vazio ou em branco (F0.1)"
+                        .into(),
+                );
+            }
+        }
         if parsed.payload.statements.effects.is_empty() {
             return Err("CONSTITUTION-v1.json não declara efeitos permitidos".into());
         }
+        let mut reserved_normalized =
+            HashSet::with_capacity(parsed.payload.statements.reserved.len());
+        for reserved in &parsed.payload.statements.reserved {
+            let normalized = reserved.trim().to_ascii_lowercase();
+            if normalized.is_empty() {
+                return Err(
+                    "CONSTITUTION-v1.json declara entrada vazia ou em branco em statements.reserved (F0.1)"
+                        .into(),
+                );
+            }
+            reserved_normalized.insert(normalized);
+        }
         for effect in &parsed.payload.statements.effects {
-            if parsed
-                .payload
-                .statements
-                .reserved
-                .iter()
-                .any(|r| r == effect)
-            {
+            let normalized = effect.trim().to_ascii_lowercase();
+            if normalized.is_empty() {
+                return Err(
+                    "CONSTITUTION-v1.json declara efeito vazio ou em branco em statements.effects (F0.1)"
+                        .into(),
+                );
+            }
+            if reserved_normalized.contains(&normalized) {
                 return Err(format!(
-                    "CONSTITUTION-v1.json inconsistente: efeito '{effect}' também está em reserved"
+                    "CONSTITUTION-v1.json inconsistente (F0.1): efeito '{effect}' colide com entrada em reserved após normalização"
                 ));
             }
         }
+        let jurisdictions =
+            validate_camada0_jurisdictions(parsed.payload.statements.jurisdictions)?;
         Ok(Self {
             policy_id: parsed.payload.policy_id,
             schema: parsed.payload.statements.schema,
             version: parsed.version,
             effects: parsed.payload.statements.effects,
             reserved: parsed.payload.statements.reserved,
+            jurisdictions,
             sha256: sha256_hex(raw_json.as_bytes()),
         })
     }
@@ -950,6 +1223,19 @@ impl MetacognitiveGate {
             constitutional_boundary: ConstitutionalBoundaryState::default(),
             lean_gate: None,
         })
+    }
+
+    /// Constrói uma instância de [`MetacognitiveGate`] com a política fornecida impondo
+    /// explicitamente [`ConstitutionalEnforcementMode::Strict`] tanto em produção quanto
+    /// sob `#[cfg(test)]`, garantindo verificação fail-closed de `Φ_C` Gap-1 e Camada 0.
+    pub fn with_policy_strict(
+        policy: GatePolicy,
+        initial_weights: Option<&WeightPayload>,
+        initial_model_hash: Option<String>,
+    ) -> Result<Self, GateError> {
+        let mut gate = Self::with_policy(policy, initial_weights, initial_model_hash)?;
+        gate.constitutional_boundary.enforcement_mode = ConstitutionalEnforcementMode::Strict;
+        Ok(gate)
     }
 
     /// Configura o modo de imposição do portão constitucional (`Φ_C` Gap-1 + Camada 0)
@@ -3366,5 +3652,300 @@ mod tests {
         let trace_lesioned = gate.ingest_live_attention_observation(&in_envelope);
         assert_eq!(trace_lesioned.tau_status, TauEpistemicStatus::Hold);
         assert_eq!(trace_lesioned.tau_label, "HOLD");
+    }
+
+    #[test]
+    fn camada0_constitution_from_json_rejects_unknown_fields_duplicate_keys_and_nfc_collisions() {
+        // 1. Documento canônico embutido deve continuar válido sob esquema fechado F0.1.
+        let embedded = Camada0ConstitutionAnchor::embedded()
+            .expect("CONSTITUTION-v1.json canônica deve validar sob esquema fechado F0.1");
+        assert_eq!(embedded.policy_id, CAMADA0_CONSTITUTION_POLICY_ID);
+
+        // 2. Campo desconhecido na raiz deve ser rejeitado (deny_unknown_fields).
+        let unknown_root = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"]
+                }
+            },
+            "version": 1,
+            "unexpected_field": true
+        }"#;
+        let err_root = Camada0ConstitutionAnchor::from_json(unknown_root)
+            .expect_err("campo desconhecido na raiz deve falhar fechado");
+        assert!(
+            err_root.contains("unknown field"),
+            "erro esperado de unknown field na raiz, obtido: {err_root}"
+        );
+
+        // 3. Campo desconhecido em statements e ceilings deve ser rejeitado.
+        let unknown_statements = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"],
+                    "rogue_statement": "bypass"
+                }
+            },
+            "version": 1
+        }"#;
+        let err_stmt = Camada0ConstitutionAnchor::from_json(unknown_statements)
+            .expect_err("campo desconhecido em statements deve falhar fechado");
+        assert!(
+            err_stmt.contains("unknown field"),
+            "erro esperado de unknown field em statements, obtido: {err_stmt}"
+        );
+
+        // 4. Chave "effects" duplicada deve ser rejeitada pelo guard F0.1.
+        let dup_effects = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "effects": ["simulate"],
+                    "reserved": ["sign_constitution"]
+                }
+            },
+            "version": 1
+        }"#;
+        let err_dup_effects = Camada0ConstitutionAnchor::from_json(dup_effects)
+            .expect_err("chave effects duplicada deve falhar fechado");
+        assert!(
+            err_dup_effects.contains("F0.1"),
+            "erro esperado de violação F0.1 para chave duplicada effects, obtido: {err_dup_effects}"
+        );
+
+        // 5. Chave "reserved" duplicada deve ser rejeitada pelo guard F0.1.
+        let dup_reserved = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"],
+                    "reserved": []
+                }
+            },
+            "version": 1
+        }"#;
+        let err_dup_reserved = Camada0ConstitutionAnchor::from_json(dup_reserved)
+            .expect_err("chave reserved duplicada deve falhar fechado");
+        assert!(
+            err_dup_reserved.contains("F0.1"),
+            "erro esperado de violação F0.1 para chave duplicada reserved, obtido: {err_dup_reserved}"
+        );
+
+        // 6. Colisão de chaves após normalização Unicode NFC deve ser rejeitada pelo guard F0.1.
+        let nfc_collision = "{\
+            \"payload\": {\
+                \"policy_id\": \"arkhe-constitution\",\
+                \"statements\": {\
+                    \"schema\": \"arkhe.governance.constitution/1\",\
+                    \"effects\": [\"run_tests\"],\
+                    \"reserved\": [\"sign_constitution\"],\
+                    \"caf\\u00e9\": 1,\
+                    \"cafe\\u0301\": 2\
+                }\
+            },\
+            \"version\": 1\
+        }";
+        let err_nfc = Camada0ConstitutionAnchor::from_json(nfc_collision)
+            .expect_err("colisão NFC de chaves JSON deve falhar fechado");
+        assert!(
+            err_nfc.contains("NFC") && err_nfc.contains("F0.1"),
+            "erro esperado de colisão NFC F0.1, obtido: {err_nfc}"
+        );
+    }
+
+    #[test]
+    fn with_policy_strict_enforces_strict_mode_even_under_cfg_test() {
+        let before = WeightPayload::vector(vec![1.0, 0.0, 0.0, 0.0]);
+        let after = WeightPayload::vector(vec![1.25, 0.0, 0.0, 0.0]);
+        let hash_before = compute_weights_hash(&before).unwrap();
+
+        let mut gate =
+            MetacognitiveGate::with_policy_strict(GatePolicy::default(), Some(&before), None)
+                .expect("with_policy_strict deve construir gate válido");
+        assert!(
+            gate.constitutional_enforcement_mode().is_strict(),
+            "with_policy_strict deve impor ConstitutionalEnforcementMode::Strict mesmo sob cfg(test)"
+        );
+
+        let missing_phi_c = GateProposal {
+            proposal_id: "strict-ctor-missing-phi".to_string(),
+            delta_norm: 0.25,
+            budget_ratio: 0.1,
+            forgetting_estimate: 0.01,
+            verified_forgetting_estimate: Some(0.01),
+            weights_before: Some(before.clone()),
+            weights_after: Some(after.clone()),
+            model_hash_before: Some(hash_before.clone()),
+            target_scope: Some("lifelong_projector.encoder".to_string()),
+            alignment_metrics: None,
+            goal_drift_e6: None,
+            preference_consistency: None,
+            phi_c: None,
+            declared_effect: Some("run_tests".to_string()),
+        };
+        let decision_missing = gate.evaluate_proposal(&missing_phi_c);
+        assert!(!decision_missing.approved);
+        assert_eq!(decision_missing.status, REJECTED_PHI_C_INCONCLUSIVE);
+
+        let valid = GateProposal {
+            proposal_id: "strict-ctor-valid".to_string(),
+            phi_c: Some(0.75),
+            ..missing_phi_c
+        };
+        let decision_valid = gate.evaluate_proposal(&valid);
+        assert!(decision_valid.approved);
+        assert_eq!(decision_valid.status, AUTHORIZED_FOR_INTEGRATION);
+    }
+
+    #[test]
+    fn camada0_from_json_rejects_zero_version_blank_entries_and_case_insensitive_overlap() {
+        // 1. Cache OnceLock deve retornar a mesma referência 'static em chamadas subsequentes.
+        let cached_a = Camada0ConstitutionAnchor::embedded_cached()
+            .expect("embedded_cached deve validar CONSTITUTION-v1.json canônica");
+        let cached_b = Camada0ConstitutionAnchor::embedded_cached()
+            .expect("segunda chamada a embedded_cached deve reutilizar o cache");
+        assert!(
+            std::ptr::eq(cached_a, cached_b),
+            "embedded_cached deve emprestar a mesma instância 'static sem re-parse"
+        );
+        let cloned = Camada0ConstitutionAnchor::embedded()
+            .expect("embedded() deve clonar a âncora em cache");
+        assert_eq!(&cloned, cached_a);
+
+        // 2. version == 0 deve ser rejeitado (paridade F0.1 com Python).
+        let zero_version = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"],
+                    "jurisdictions": ["BR"]
+                }
+            },
+            "version": 0
+        }"#;
+        let err_version = Camada0ConstitutionAnchor::from_json(zero_version)
+            .expect_err("version == 0 deve falhar fechado sob F0.1");
+        assert!(
+            err_version.contains("version >= 1"),
+            "erro esperado para version == 0, obtido: {err_version}"
+        );
+
+        // 3. min_version == 0 deve ser rejeitado (paridade F0.1 com Python).
+        let zero_min_version = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"],
+                    "jurisdictions": ["BR"]
+                }
+            },
+            "version": 1,
+            "min_version": 0
+        }"#;
+        let err_min_version = Camada0ConstitutionAnchor::from_json(zero_min_version)
+            .expect_err("min_version == 0 deve falhar fechado sob F0.1");
+        assert!(
+            err_min_version.contains("min_version"),
+            "erro esperado para min_version == 0, obtido: {err_min_version}"
+        );
+
+        // 4. Entrada em branco em statements.effects deve ser rejeitada.
+        let blank_effect = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests", "   "],
+                    "reserved": ["sign_constitution"],
+                    "jurisdictions": ["BR"]
+                }
+            },
+            "version": 1
+        }"#;
+        let err_blank_effect = Camada0ConstitutionAnchor::from_json(blank_effect)
+            .expect_err("efeito em branco deve falhar fechado sob F0.1");
+        assert!(
+            err_blank_effect.contains("statements.effects"),
+            "erro esperado para efeito em branco, obtido: {err_blank_effect}"
+        );
+
+        // 5. Entrada em branco em statements.reserved deve ser rejeitada.
+        let blank_reserved = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution", "\t  "],
+                    "jurisdictions": ["BR"]
+                }
+            },
+            "version": 1
+        }"#;
+        let err_blank_reserved = Camada0ConstitutionAnchor::from_json(blank_reserved)
+            .expect_err("entrada reserved em branco deve falhar fechado sob F0.1");
+        assert!(
+            err_blank_reserved.contains("statements.reserved"),
+            "erro esperado para reserved em branco, obtido: {err_blank_reserved}"
+        );
+
+        // 6. statements.ceilings.currency em branco deve ser rejeitado.
+        let blank_currency = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"],
+                    "ceilings": {
+                        "currency": "   ",
+                        "per_action_minor": 100,
+                        "daily_minor": 1000
+                    },
+                    "jurisdictions": ["BR"]
+                }
+            },
+            "version": 1
+        }"#;
+        let err_blank_currency = Camada0ConstitutionAnchor::from_json(blank_currency)
+            .expect_err("ceilings.currency em branco deve falhar fechado sob F0.1");
+        assert!(
+            err_blank_currency.contains("ceilings.currency"),
+            "erro esperado para ceilings.currency em branco, obtido: {err_blank_currency}"
+        );
+
+        // 7. Sobreposição case-insensitive / com espaços entre effects e reserved deve falhar fechado.
+        let case_overlap = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests", "  Sign_Constitution "],
+                    "reserved": ["sign_constitution"],
+                    "jurisdictions": ["BR"]
+                }
+            },
+            "version": 1
+        }"#;
+        let err_overlap = Camada0ConstitutionAnchor::from_json(case_overlap)
+            .expect_err("sobreposição case-insensitive effects/reserved deve falhar fechado");
+        assert!(
+            err_overlap.contains("colide") && err_overlap.contains("reserved"),
+            "erro esperado para colisão normalizada effects/reserved, obtido: {err_overlap}"
+        );
     }
 }

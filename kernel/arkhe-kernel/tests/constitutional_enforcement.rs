@@ -2032,6 +2032,7 @@ fn test_m0_authority_snapshot_rejects_mandate_widening_and_binds_workload_identi
             per_action_minor: 25_000,
             daily_minor: 100_000,
         },
+        jurisdictions: vec!["BR".into()],
         responsible: "operador-m0".into(),
     };
     let valid_mandate_bundle = sign_policy_bundle(
@@ -2101,6 +2102,7 @@ fn test_m0_authority_snapshot_rejects_mandate_widening_and_binds_workload_identi
         .verify_for_intent(
             &bound_intent,
             &workload,
+            "BR",
             &trust_store,
             SignaturePolicy::Required,
             now,
@@ -2123,6 +2125,7 @@ fn test_m0_authority_snapshot_rejects_mandate_widening_and_binds_workload_identi
         snapshot.verify_for_intent(
             &unbound_intent,
             &workload,
+            "BR",
             &trust_store,
             SignaturePolicy::Required,
             now,
@@ -2143,6 +2146,7 @@ fn test_m0_authority_snapshot_rejects_mandate_widening_and_binds_workload_identi
         snapshot.verify_for_intent(
             &bound_intent,
             &other_workload,
+            "BR",
             &trust_store,
             SignaturePolicy::Required,
             now,
@@ -2275,4 +2279,563 @@ fn test_m0_authority_snapshot_rejects_mandate_widening_and_binds_workload_identi
             }
         ))
     ));
+}
+
+#[test]
+fn test_strict_constitutional_enforcer_contract_enforces_phi_c_and_camada0_signals() {
+    use arkhe_kernel::constitutional::{
+        attach_constitutional_signals, strict_constitutional_enforcer,
+    };
+
+    let enforcer = strict_constitutional_enforcer();
+    let pol = policy();
+
+    for (label, intent_type, effect) in [
+        (
+            "release",
+            WorkIntentType::ReleaseSoftware,
+            "prepare_release",
+        ),
+        (
+            "agent",
+            WorkIntentType::AgentRegistration,
+            "prepare_evidence_bundle",
+        ),
+    ] {
+        let (mut intent, worker, _, _, _, _, _) = admitted_fixture(intent_type, 100, vec![], false);
+        intent.request_identity =
+            RequestIdentity::new(format!("strict-{label}-missing").as_bytes());
+        intent.context.retain(|entry| {
+            !matches!(
+                entry.kind,
+                ContextKind::Named(ref name)
+                    if name.starts_with(PHI_C_SIGNAL_PREFIX)
+                        || name.starts_with(CONSTITUTION_EFFECT_SIGNAL_PREFIX)
+            )
+        });
+
+        let missing_ctx = ConstitutionalContext {
+            operation_class: OperationClass::from_intent_type(&intent.intent_type),
+            intent: &intent,
+            worker_record: Some(&worker),
+            policy_id: pol.policy_id.as_str(),
+            policy_digest: pol.policy_digest,
+            evidence_admitted: true,
+            policy_allowed: true,
+            emergency_stop_active: false,
+            capability_granted: true,
+            now_epoch: Some(150),
+            signals: verified_signals(),
+        };
+        let (verdict_missing, outcomes_missing) = enforcer.evaluate_outcomes(&missing_ctx);
+        assert!(
+            matches!(verdict_missing, ConstitutionalVerdict::Denied { .. }),
+            "strict_constitutional_enforcer deve negar omissão de sinais para '{label}', obtido: {verdict_missing:?}"
+        );
+        assert_eq!(
+            outcomes_missing.get(&ArkheInvariant::InvArkhe17),
+            Some(&VerificationOutcome::Inconclusive),
+            "INV-ARKHE-17 deve retornar Inconclusive sem sinais para '{label}'"
+        );
+
+        intent.request_identity = RequestIdentity::new(format!("strict-{label}-valid").as_bytes());
+        attach_constitutional_signals(&mut intent, 0.85, effect);
+        let valid_ctx = ConstitutionalContext {
+            operation_class: OperationClass::from_intent_type(&intent.intent_type),
+            intent: &intent,
+            worker_record: Some(&worker),
+            policy_id: pol.policy_id.as_str(),
+            policy_digest: pol.policy_digest,
+            evidence_admitted: true,
+            policy_allowed: true,
+            emergency_stop_active: false,
+            capability_granted: true,
+            now_epoch: Some(150),
+            signals: verified_signals(),
+        };
+        let (verdict_valid, outcomes_valid) = enforcer.evaluate_outcomes(&valid_ctx);
+        assert!(
+            matches!(verdict_valid, ConstitutionalVerdict::Allowed { .. }),
+            "strict_constitutional_enforcer deve aprovar sinais válidos para '{label}', obtido: {verdict_valid:?}"
+        );
+        assert_eq!(
+            outcomes_valid.get(&ArkheInvariant::InvArkhe17),
+            Some(&VerificationOutcome::Pass),
+            "INV-ARKHE-17 deve retornar Pass com sinais válidos para '{label}'"
+        );
+    }
+}
+
+#[test]
+fn authority_snapshot_rejects_intent_outside_authorized_jurisdiction() {
+    use arkhe_core::workload_identity::{
+        SessionIdentityBinding, WorkloadAttestationKind, WorkloadIdentity,
+    };
+    use arkhe_governance::{
+        authority_snapshot::{
+            compute_authority_policy_digest, AuthoritySnapshotError, GovernanceAuthoritySnapshot,
+            KillSwitchStateProvider, KillSwitchStatus,
+        },
+        mandate::{
+            Ceilings, Constitution, Mandate, MandateError, CONSTITUTION_SCHEMA, MANDATE_SCHEMA,
+        },
+        policy_bundle::{sign_policy_bundle, PolicyPayload, SignaturePolicy, TrustStore},
+    };
+
+    struct StaticKillSwitch(KillSwitchStatus);
+    impl KillSwitchStateProvider for StaticKillSwitch {
+        fn kill_switch_status(&self) -> Result<KillSwitchStatus, String> {
+            Ok(self.0)
+        }
+    }
+
+    let founder_key = SigningKey::from_bytes(&[0x63; 32]);
+    let mut trust_store = TrustStore::new();
+    trust_store
+        .insert_signing("founder-jurisdiction-key", &founder_key)
+        .unwrap();
+
+    let now = 1_700_000_200i64;
+    let constitution = Constitution {
+        schema: CONSTITUTION_SCHEMA.into(),
+        effects: vec!["read_state".into(), "prepare_release".into()],
+        reserved: vec!["sign_constitution".into()],
+        ceilings: Ceilings {
+            currency: "BRL".into(),
+            per_action_minor: 50_000,
+            daily_minor: 200_000,
+        },
+        jurisdictions: vec!["BR".into(), "EU".into()],
+        max_mandate_seconds: 86_400,
+    };
+    let constitution_bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "constitution-jurisdiction".into(),
+            statements: serde_json::to_value(&constitution).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "founder-jurisdiction-key",
+        now - 10,
+        now + 86_400,
+        &founder_key,
+    );
+    let constitution_digest = format!("blake3:{}", constitution_bundle.payload_digest().to_hex());
+
+    let workload = WorkloadIdentity {
+        workload_id: "wk-jur-agent-01".into(),
+        binary_digest: Digest32::blake3(b"TEST:JUR:BIN", b"arkhe-kernel-bin"),
+        model_digest: Some(Digest32::blake3(b"TEST:JUR:MODEL", b"arkhe-model-v1")),
+        attestation_kind: WorkloadAttestationKind::AfirMlDsa65,
+        attestation_quote_digest: Digest32::blake3(b"TEST:JUR:QUOTE", b"afir-quote-jur"),
+    };
+    let session_identity = SessionIdentityBinding::from_workload(
+        "agent-jur-01",
+        "run-jur-001",
+        "model-v1.0.0",
+        &workload,
+    )
+    .expect("vínculo de sessão válido");
+
+    // Mandato estreitado apenas para "BR" dentro da Constituição ["BR", "EU"].
+    let br_mandate = Mandate {
+        schema: MANDATE_SCHEMA.into(),
+        constitution_digest: constitution_digest.clone(),
+        parent_mandate_digest: None,
+        cell: "cell-br".into(),
+        purpose: "operacao-restrita-br".into(),
+        effects: vec!["prepare_release".into()],
+        ceilings: Ceilings {
+            currency: "BRL".into(),
+            per_action_minor: 10_000,
+            daily_minor: 50_000,
+        },
+        jurisdictions: vec!["BR".into()],
+        responsible: "operador-br".into(),
+    };
+    let br_mandate_bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "mandate-br".into(),
+            statements: serde_json::to_value(&br_mandate).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "founder-jurisdiction-key",
+        now - 5,
+        now + 3_600,
+        &founder_key,
+    );
+
+    let ks_nominal = StaticKillSwitch(KillSwitchStatus {
+        engaged: false,
+        epoch: 1,
+    });
+    let snapshot = GovernanceAuthoritySnapshot::emit(
+        &constitution_bundle,
+        &br_mandate_bundle,
+        &trust_store,
+        1,
+        1,
+        SignaturePolicy::Required,
+        &ks_nominal,
+        Some(session_identity.clone()),
+        Some(&workload),
+        "camada0-rust-ssot",
+        "founder-jurisdiction-key",
+        &founder_key,
+        now,
+    )
+    .expect("snapshot com jurisdição BR deve ser emitido");
+
+    assert_eq!(snapshot.jurisdictions, vec!["BR".to_string()]);
+
+    let mut bound_intent = WorkIntent {
+        requested_by: "agent-jur-01".into(),
+        intent_type: WorkIntentType::ReleaseSoftware,
+        target: Digest32::blake3(b"TEST:JUR:TARGET", b"release-target"),
+        parameters_digest: Digest32::blake3(b"TEST:JUR:PARAMS", b"release-params"),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(b"req-jur-001"),
+        claimed_created_at: now,
+    };
+    bound_intent
+        .bind_session_identity(&session_identity)
+        .expect("vinculação de sessão válida");
+
+    // 1. Intenção dentro da jurisdição autorizada ("BR") é aprovada.
+    snapshot
+        .verify_for_intent(
+            &bound_intent,
+            &workload,
+            "BR",
+            &trust_store,
+            SignaturePolicy::Required,
+            now,
+        )
+        .expect("intenção em BR deve ser aceita pelo snapshot restrito a BR");
+
+    // 2. Intenções fora da jurisdição autorizada ("EU" — presente na Constituição mas não no mandato,
+    //    "US" — ausente em ambos, "br" — caixa baixa, "" — vazia) são rejeitadas fail-closed.
+    for rejected in ["EU", "US", "br", ""] {
+        assert_eq!(
+            snapshot.verify_for_intent(
+                &bound_intent,
+                &workload,
+                rejected,
+                &trust_store,
+                SignaturePolicy::Required,
+                now,
+            ),
+            Err(AuthoritySnapshotError::JurisdictionNotPermitted(
+                rejected.to_owned()
+            )),
+            "jurisdição não autorizada '{rejected}' deve ser recusada por verify_for_intent"
+        );
+    }
+
+    // 3. Mandato que solicita jurisdição fora da Constituição ("US") é recusado na emissão.
+    let us_mandate = Mandate {
+        jurisdictions: vec!["BR".into(), "US".into()],
+        ..br_mandate.clone()
+    };
+    let us_mandate_bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "mandate-us".into(),
+            statements: serde_json::to_value(&us_mandate).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "founder-jurisdiction-key",
+        now - 5,
+        now + 3_600,
+        &founder_key,
+    );
+    assert_eq!(
+        GovernanceAuthoritySnapshot::emit(
+            &constitution_bundle,
+            &us_mandate_bundle,
+            &trust_store,
+            1,
+            1,
+            SignaturePolicy::Required,
+            &ks_nominal,
+            Some(session_identity.clone()),
+            Some(&workload),
+            "camada0-rust-ssot",
+            "founder-jurisdiction-key",
+            &founder_key,
+            now,
+        ),
+        Err(AuthoritySnapshotError::MandateContainment(
+            MandateError::JurisdictionNotPermitted("US".into())
+        ))
+    );
+
+    // 4. `policy_digest` inclui `jurisdictions` de forma canônica (independente de ordem) e sensível a mudanças.
+    let digest_br_eu = compute_authority_policy_digest(
+        &snapshot.constitution_digest,
+        &snapshot.mandate_digest,
+        &snapshot.allowed_effects,
+        &snapshot.reserved_decisions,
+        &snapshot.ceilings,
+        &["BR".into(), "EU".into()],
+        snapshot.kill_switch_epoch,
+        snapshot.kill_switch_engaged,
+        snapshot.session_identity.as_ref(),
+    );
+    let digest_eu_br = compute_authority_policy_digest(
+        &snapshot.constitution_digest,
+        &snapshot.mandate_digest,
+        &snapshot.allowed_effects,
+        &snapshot.reserved_decisions,
+        &snapshot.ceilings,
+        &["EU".into(), "BR".into()],
+        snapshot.kill_switch_epoch,
+        snapshot.kill_switch_engaged,
+        snapshot.session_identity.as_ref(),
+    );
+    assert_eq!(
+        digest_br_eu, digest_eu_br,
+        "compute_authority_policy_digest deve ordenar jurisdictions canonicamente"
+    );
+    assert_ne!(
+        digest_br_eu, snapshot.policy_digest,
+        "alterar jurisdictions deve alterar o policy_digest BLAKE3"
+    );
+}
+
+#[test]
+fn authority_snapshot_rejects_stale_revocation_epoch_and_expired_trust_store() {
+    use arkhe_core::workload_identity::{
+        SessionIdentityBinding, WorkloadAttestationKind, WorkloadIdentity,
+    };
+    use arkhe_governance::{
+        authority_snapshot::{
+            AuthoritySnapshotError, GovernanceAuthoritySnapshot, KillSwitchStateProvider,
+            KillSwitchStatus,
+        },
+        mandate::{Ceilings, Constitution, Mandate, CONSTITUTION_SCHEMA, MANDATE_SCHEMA},
+        policy_bundle::{
+            sign_policy_bundle, PolicyBundleError, PolicyPayload, SignaturePolicy, TrustStore,
+        },
+    };
+
+    struct StaticKillSwitch(KillSwitchStatus);
+    impl KillSwitchStateProvider for StaticKillSwitch {
+        fn kill_switch_status(&self) -> Result<KillSwitchStatus, String> {
+            Ok(self.0)
+        }
+    }
+
+    let now = 1_700_000_500i64;
+    let founder_key = SigningKey::from_bytes(&[0x64; 32]);
+    let mut fresh_trust_store = TrustStore::new()
+        .with_revocation_epoch(5)
+        .with_min_revocation_epoch(5)
+        .with_snapshot_ttl(now - 30, 300);
+    fresh_trust_store
+        .insert_signing("founder-freshness-key", &founder_key)
+        .unwrap();
+
+    let constitution = Constitution {
+        schema: CONSTITUTION_SCHEMA.into(),
+        effects: vec!["read_state".into(), "prepare_release".into()],
+        reserved: vec!["sign_constitution".into()],
+        ceilings: Ceilings {
+            currency: "BRL".into(),
+            per_action_minor: 50_000,
+            daily_minor: 200_000,
+        },
+        jurisdictions: vec!["BR".into()],
+        max_mandate_seconds: 86_400,
+    };
+    let constitution_bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "constitution-freshness".into(),
+            statements: serde_json::to_value(&constitution).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "founder-freshness-key",
+        now - 10,
+        now + 86_400,
+        &founder_key,
+    );
+    let constitution_digest = format!("blake3:{}", constitution_bundle.payload_digest().to_hex());
+
+    let workload = WorkloadIdentity {
+        workload_id: "wk-freshness-agent-01".into(),
+        binary_digest: Digest32::blake3(b"TEST:FRESH:BIN", b"arkhe-kernel-bin"),
+        model_digest: Some(Digest32::blake3(b"TEST:FRESH:MODEL", b"arkhe-model-v1")),
+        attestation_kind: WorkloadAttestationKind::AfirMlDsa65,
+        attestation_quote_digest: Digest32::blake3(b"TEST:FRESH:QUOTE", b"afir-quote-fresh"),
+    };
+    let session_identity = SessionIdentityBinding::from_workload(
+        "agent-freshness-01",
+        "run-freshness-001",
+        "model-v1.0.0",
+        &workload,
+    )
+    .expect("vínculo de sessão válido");
+
+    let mandate = Mandate {
+        schema: MANDATE_SCHEMA.into(),
+        constitution_digest,
+        parent_mandate_digest: None,
+        cell: "cell-br".into(),
+        purpose: "operacao-frescor-trust-store".into(),
+        effects: vec!["prepare_release".into()],
+        ceilings: Ceilings {
+            currency: "BRL".into(),
+            per_action_minor: 10_000,
+            daily_minor: 50_000,
+        },
+        jurisdictions: vec!["BR".into()],
+        responsible: "operador-br".into(),
+    };
+    let mandate_bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "mandate-freshness".into(),
+            statements: serde_json::to_value(&mandate).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "founder-freshness-key",
+        now - 5,
+        now + 3_600,
+        &founder_key,
+    );
+
+    let ks_nominal = StaticKillSwitch(KillSwitchStatus {
+        engaged: false,
+        epoch: 1,
+    });
+    let snapshot = GovernanceAuthoritySnapshot::emit(
+        &constitution_bundle,
+        &mandate_bundle,
+        &fresh_trust_store,
+        1,
+        1,
+        SignaturePolicy::Required,
+        &ks_nominal,
+        Some(session_identity.clone()),
+        Some(&workload),
+        "camada0-rust-ssot",
+        "founder-freshness-key",
+        &founder_key,
+        now,
+    )
+    .expect("snapshot com TrustStore fresco deve ser emitido");
+
+    let mut bound_intent = WorkIntent {
+        requested_by: "agent-freshness-01".into(),
+        intent_type: WorkIntentType::ReleaseSoftware,
+        target: Digest32::blake3(b"TEST:FRESH:TARGET", b"release-target"),
+        parameters_digest: Digest32::blake3(b"TEST:FRESH:PARAMS", b"release-params"),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(b"req-fresh-001"),
+        claimed_created_at: now,
+    };
+    bound_intent
+        .bind_session_identity(&session_identity)
+        .expect("vinculação de sessão válida");
+
+    // 1. TrustStore fresco e dentro do piso monotônico é aceito por verify_for_intent.
+    snapshot
+        .verify_for_intent(
+            &bound_intent,
+            &workload,
+            "BR",
+            &fresh_trust_store,
+            SignaturePolicy::Required,
+            now,
+        )
+        .expect("verify_for_intent deve aceitar TrustStore fresco");
+
+    // 2. TrustStore expirado (elapsed >= snapshot_ttl_seconds) é recusado fail-closed
+    //    mesmo com o snapshot de autoridade ainda dentro de sua janela temporal.
+    let mut expired_trust_store = TrustStore::new()
+        .with_revocation_epoch(5)
+        .with_min_revocation_epoch(5)
+        .with_snapshot_ttl(now - 300, 300);
+    expired_trust_store
+        .insert_signing("founder-freshness-key", &founder_key)
+        .unwrap();
+
+    assert_eq!(
+        snapshot.verify_for_intent(
+            &bound_intent,
+            &workload,
+            "BR",
+            &expired_trust_store,
+            SignaturePolicy::Required,
+            now,
+        ),
+        Err(AuthoritySnapshotError::TrustStoreFreshness(
+            PolicyBundleError::SnapshotExpired
+        )),
+        "verify_for_intent deve recusar TrustStore com snapshot_ttl_seconds expirado"
+    );
+    assert_eq!(
+        snapshot.verify(&expired_trust_store, SignaturePolicy::Required, now),
+        Err(AuthoritySnapshotError::TrustStoreFreshness(
+            PolicyBundleError::SnapshotExpired
+        )),
+        "verify deve recusar TrustStore expirado"
+    );
+
+    // 3. TrustStore com revocation_epoch < min_revocation_epoch é recusado fail-closed.
+    let mut stale_epoch_store = fresh_trust_store.clone();
+    stale_epoch_store.advance_min_revocation_epoch(6);
+
+    assert_eq!(
+        snapshot.verify_for_intent(
+            &bound_intent,
+            &workload,
+            "BR",
+            &stale_epoch_store,
+            SignaturePolicy::Required,
+            now,
+        ),
+        Err(AuthoritySnapshotError::TrustStoreFreshness(
+            PolicyBundleError::StaleRevocationEpoch
+        )),
+        "verify_for_intent deve recusar TrustStore com revocation_epoch obsoleto"
+    );
+    assert_eq!(
+        snapshot.verify(&stale_epoch_store, SignaturePolicy::Required, now),
+        Err(AuthoritySnapshotError::TrustStoreFreshness(
+            PolicyBundleError::StaleRevocationEpoch
+        )),
+        "verify deve recusar TrustStore com revocation_epoch obsoleto"
+    );
+
+    // 4. verify_integrity_with_revocation_epoch impõe piso explícito acima da época do TrustStore.
+    assert_eq!(
+        snapshot.verify_integrity_with_revocation_epoch(
+            &fresh_trust_store,
+            6,
+            SignaturePolicy::Required,
+            now,
+        ),
+        Err(AuthoritySnapshotError::TrustStoreFreshness(
+            PolicyBundleError::StaleRevocationEpoch
+        )),
+        "verify_integrity_with_revocation_epoch deve recusar revocation_epoch abaixo do piso explícito"
+    );
+    snapshot
+        .verify_integrity_with_revocation_epoch(
+            &fresh_trust_store,
+            5,
+            SignaturePolicy::Required,
+            now,
+        )
+        .expect("verify_integrity_with_revocation_epoch deve aceitar quando revocation_epoch >= min_revocation_epoch");
 }

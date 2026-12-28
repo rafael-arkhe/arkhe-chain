@@ -16,6 +16,7 @@ const BONSAI_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BONSAI_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UploadRes {
     url: String,
     #[serde(default)]
@@ -31,11 +32,13 @@ struct CreateSessionReq {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateSessionRes {
     uuid: String,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SessionStatusRes {
     status: String,
     error_msg: Option<String>,
@@ -47,6 +50,7 @@ struct SnarkReq {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SnarkStatusRes {
     status: String,
     output: Option<SnarkReceiptPayload>,
@@ -54,12 +58,14 @@ struct SnarkStatusRes {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SnarkReceiptPayload {
     snark: Groth16SealJson,
     journal: Vec<u8>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Groth16SealJson {
     a: [Vec<u8>; 2],
     b: [[Vec<u8>; 2]; 2],
@@ -512,6 +518,7 @@ pub(crate) async fn prove_via_bonsai(
     let connect_timeout = BONSAI_CONNECT_TIMEOUT.min(request_timeout);
 
     let builder = Client::builder()
+        .no_proxy()
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
         .redirect(Policy::none());

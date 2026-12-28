@@ -1257,3 +1257,340 @@ async fn outbox_worker_batches_epoch_mmr_checkpoint_and_verifies_replay() {
 
     drop_schema(&worker_pool, &admin, &schema).await;
 }
+
+mod batch_kafka_publish_tests {
+    use arkhe_ask::events::{
+        publish_events_batched_by_partition, relay_batch_with_lease, select_partition_id,
+        ClaimedOutboxEvent, EventPublisher, OutboxCycleError, OutboxRelayStore,
+        PartitionProduceClient, VerifiedEvent, DEFAULT_KAFKA_PUBLISH_BATCH_CONCURRENCY,
+    };
+    use arkhe_ask::pipeline::CitationProof;
+    use arkhe_core::Digest32;
+    use async_trait::async_trait;
+    use rskafka::{client::partition::Compression, record::Record};
+    use std::collections::BTreeMap;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use std::time::Duration;
+
+    struct ConcurrencyTrackingPartition {
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        produce_calls: AtomicUsize,
+        delivered_keys: Mutex<Vec<String>>,
+    }
+
+    impl ConcurrencyTrackingPartition {
+        fn new(in_flight: Arc<AtomicUsize>, max_in_flight: Arc<AtomicUsize>) -> Self {
+            Self {
+                in_flight,
+                max_in_flight,
+                produce_calls: AtomicUsize::new(0),
+                delivered_keys: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl PartitionProduceClient for ConcurrencyTrackingPartition {
+        async fn produce_batch(
+            &self,
+            records: Vec<Record>,
+            _compression: Compression,
+        ) -> Result<Vec<i64>, String> {
+            self.produce_calls.fetch_add(1, Ordering::SeqCst);
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+            let mut delivered = self.delivered_keys.lock().unwrap();
+            let mut offsets = Vec::with_capacity(records.len());
+            for rec in records {
+                let key = String::from_utf8(rec.key.unwrap_or_default()).unwrap();
+                offsets.push(delivered.len() as i64);
+                delivered.push(key);
+            }
+            Ok(offsets)
+        }
+    }
+
+    fn make_batch_event(tenant_id: &str, idx: usize) -> VerifiedEvent {
+        VerifiedEvent::deterministic(CitationProof {
+            tenant_id: tenant_id.to_string(),
+            evidence_ids: vec![format!("doc-{idx}")],
+            record_digest: Digest32::blake3(b"AKG:KAFKA_BATCH\0", format!("ev-{idx}").as_bytes()),
+        })
+    }
+
+    #[tokio::test]
+    async fn kafka_publish_batch_groups_64_events_by_partition_with_bounded_concurrency() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let num_partitions = 12i32;
+        let partition_ids: Vec<i32> = (0..num_partitions).collect();
+
+        let mut partitions = BTreeMap::new();
+        for &pid in &partition_ids {
+            partitions.insert(
+                pid,
+                Arc::new(ConcurrencyTrackingPartition::new(
+                    Arc::clone(&in_flight),
+                    Arc::clone(&max_in_flight),
+                )),
+            );
+        }
+
+        let events: Vec<VerifiedEvent> = (0..64usize)
+            .map(|i| make_batch_event(&format!("tenant-{:02}", i % 16), i))
+            .collect();
+
+        let mut expected_order: BTreeMap<i32, Vec<String>> = BTreeMap::new();
+        for ev in &events {
+            let pid = select_partition_id(&partition_ids, &ev.proof.tenant_id).unwrap();
+            expected_order
+                .entry(pid)
+                .or_default()
+                .push(ev.event_id.clone());
+        }
+
+        let result = publish_events_batched_by_partition(
+            &events,
+            &partitions,
+            |ev| select_partition_id(&partition_ids, &ev.proof.tenant_id).unwrap(),
+            Duration::from_secs(5),
+            DEFAULT_KAFKA_PUBLISH_BATCH_CONCURRENCY,
+        )
+        .await
+        .expect("publish_events_batched_by_partition deve publicar todas as partições");
+
+        assert_eq!(result.published_event_ids.len(), 64);
+        assert!(result.failed_events.is_empty());
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) <= DEFAULT_KAFKA_PUBLISH_BATCH_CONCURRENCY,
+            "concorrência máxima ({}) excedeu o teto ({DEFAULT_KAFKA_PUBLISH_BATCH_CONCURRENCY})",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "publicação por partição deve executar concorrentemente entre partições"
+        );
+
+        for (pid, expected_ids) in &expected_order {
+            let client = &partitions[pid];
+            assert_eq!(
+                client.produce_calls.load(Ordering::SeqCst),
+                1,
+                "partição {pid} deve receber exatamente 1 RPC produce"
+            );
+            assert_eq!(
+                &*client.delivered_keys.lock().unwrap(),
+                expected_ids,
+                "ordem FIFO intra-partição violada na partição {pid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_batch_classifies_broker_failure_as_transient_and_releases_claims() {
+        struct SingleBatchStore {
+            events: Vec<VerifiedEvent>,
+            released: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl OutboxRelayStore for SingleBatchStore {
+            async fn claim_next_pending_batch(
+                &self,
+                _claim_token: &str,
+                _lease_duration: Duration,
+                limit: usize,
+            ) -> Result<Vec<ClaimedOutboxEvent>, String> {
+                Ok(self
+                    .events
+                    .iter()
+                    .take(limit)
+                    .map(|ev| ClaimedOutboxEvent {
+                        event_id: ev.event_id.clone(),
+                        payload: serde_json::to_value(ev).unwrap(),
+                        trace_context: serde_json::json!({}),
+                    })
+                    .collect())
+            }
+
+            async fn mark_published_batch(
+                &self,
+                _event_ids: &[String],
+                _claim_token: &str,
+            ) -> Result<u64, String> {
+                Ok(0)
+            }
+
+            async fn release_claim_batch(
+                &self,
+                event_ids: &[String],
+                _claim_token: &str,
+            ) -> Result<u64, String> {
+                self.released
+                    .lock()
+                    .unwrap()
+                    .extend(event_ids.iter().cloned());
+                Ok(event_ids.len() as u64)
+            }
+        }
+
+        struct FailingPublisher;
+
+        #[async_trait]
+        impl EventPublisher for FailingPublisher {
+            async fn publish(&self, _event: &VerifiedEvent) -> Result<(), String> {
+                Err("broker Kafka indisponível".into())
+            }
+        }
+
+        let events = vec![
+            make_batch_event("tenant-a", 0),
+            make_batch_event("tenant-b", 1),
+        ];
+        let expected_ids: Vec<String> = events.iter().map(|e| e.event_id.clone()).collect();
+        let store = SingleBatchStore {
+            events,
+            released: Mutex::new(Vec::new()),
+        };
+
+        let outcome = relay_batch_with_lease(
+            &store,
+            &FailingPublisher,
+            "tok-fail",
+            Duration::from_secs(30),
+            64,
+        )
+        .await
+        .expect("relay_batch_with_lease deve retornar falha estruturada e liberar claims");
+
+        assert_eq!(outcome.claimed_count, 2);
+        assert!(outcome.published_event_ids.is_empty());
+        assert_eq!(outcome.released_event_ids, expected_ids);
+        assert_eq!(*store.released.lock().unwrap(), expected_ids);
+        let cycle_err = OutboxCycleError::transient(
+            outcome
+                .publish_errors
+                .first()
+                .map(|f| f.error.clone())
+                .unwrap_or_default(),
+        );
+        assert!(matches!(cycle_err, OutboxCycleError::Transient(_)));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL (DATABASE_URL) and Kafka (KAFKA_BROKERS)"]
+async fn relay_batch_holds_zero_open_postgres_transactions_and_releases_on_partial_failure() {
+    let database_url = env_database_url();
+    let brokers = env_kafka_brokers();
+    let app_name = format!("arkhe_batch_relay_{}", Uuid::new_v4().simple());
+
+    let admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("admin connect");
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let schema = format!("ask_batch_relay_{}", Uuid::new_v4().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "GRANT USAGE ON SCHEMA {schema} TO PUBLIC"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let search_path = format!("{schema},public");
+    let worker_opts = PgConnectOptions::from_str(&database_url)
+        .unwrap()
+        .application_name(&app_name)
+        .options([("search_path", search_path.as_str())]);
+    let worker_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(worker_opts)
+        .await
+        .unwrap();
+
+    let journal = PgProofJournal::connect(worker_pool.clone()).await.unwrap();
+    for idx in 0..4 {
+        let proof = arkhe_ask::pipeline::CitationProof {
+            tenant_id: "tenant-alpha".into(),
+            evidence_ids: vec![format!("batch-doc-{idx}")],
+            record_digest: Digest32::blake3(
+                b"AKG:TEST:BATCH_RELAY\0",
+                format!("batch-item-{idx}").as_bytes(),
+            ),
+        };
+        journal.record(&proof).await.unwrap();
+    }
+
+    let topic = format!("arkhe.ask.batchrelay.{}", Uuid::new_v4().simple());
+    let client = ClientBuilder::new(brokers.clone()).build().await.unwrap();
+    client
+        .controller_client()
+        .unwrap()
+        .create_topic(topic.clone(), 2, 1, 5_000)
+        .await
+        .unwrap();
+    let bus = KafkaBus::connect(brokers.clone(), topic.clone())
+        .await
+        .unwrap();
+
+    struct SpyBatchKafkaPublisher<'a> {
+        inner: &'a KafkaBus,
+        observer: PgPool,
+        app_name: String,
+        observed_tx_count: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl EventPublisher for SpyBatchKafkaPublisher<'_> {
+        async fn publish(&self, event: &VerifiedEvent) -> Result<(), String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let open = count_open_transactions(&self.observer, &self.app_name).await;
+            self.observed_tx_count
+                .fetch_add(open.max(0) as usize, Ordering::SeqCst);
+            self.inner.publish(event).await
+        }
+    }
+
+    let observed_tx = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let spy = SpyBatchKafkaPublisher {
+        inner: &bus,
+        observer: admin.clone(),
+        app_name: app_name.clone(),
+        observed_tx_count: Arc::clone(&observed_tx),
+        calls: Arc::clone(&calls),
+    };
+
+    let outcome = journal
+        .relay_batch_with_lease(&spy, "live-batch-token", Duration::from_secs(30), 64)
+        .await
+        .expect("relay_batch_with_lease deve publicar todo o lote");
+    assert_eq!(outcome.claimed_count, 4);
+    assert_eq!(outcome.acked_count, 4);
+    assert!(outcome.publish_errors.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        observed_tx.load(Ordering::SeqCst),
+        0,
+        "relay_batch_with_lease DEVE manter zero transações PostgreSQL abertas durante publish no Kafka"
+    );
+    assert_eq!(journal.pending_outbox_count().await.unwrap(), 0);
+
+    drop_schema(&worker_pool, &admin, &schema).await;
+}

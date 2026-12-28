@@ -43,6 +43,20 @@ export interface AlertDraftValidationResult {
   invalidIndices: number[];
 }
 
+export interface AlertValidationLookup {
+  invalidRowIndexSet: ReadonlySet<number>;
+  duplicateThresholdSet: ReadonlySet<number>;
+}
+
+export function buildAlertValidationLookup(
+  validation: Pick<AlertDraftValidationResult, 'invalidIndices' | 'duplicatePercents'>,
+): AlertValidationLookup {
+  return {
+    invalidRowIndexSet: new Set(validation.invalidIndices),
+    duplicateThresholdSet: new Set(validation.duplicatePercents),
+  };
+}
+
 export function resolvePanelState(input: PanelStateInput): PanelState {
   if (input.isPending) return 'loading';
   if (input.isError) return 'error';
@@ -289,6 +303,10 @@ function sanitizeCsvCell(value: string | number | null | undefined): string {
     return `"${neutralized.replaceAll('"', '""')}"`;
   }
   return neutralized;
+}
+
+export function hasActiveInvoiceFilters(criteria: InvoiceFilterCriteria): boolean {
+  return criteria.status !== 'all' || criteria.query.trim().length > 0;
 }
 
 export function filterInvoices<

@@ -71,8 +71,10 @@ PreparedTokenInputs prepare_token_inputs(const std::vector<SequenceMetadata *> &
                 const auto &compressed = seq->compressed_seq_data->token_ids;
                 TORCH_CHECK(!compressed.empty());
                 for (int q = 0; q < seq->seqlen_q; ++q) {
-                    fill_engram_row(ngram_token_ids + (offset + q) * max_ngram_size, static_cast<int>(compressed.size()) - 1 + q,
-                        compressed, seq->mtp.draft_tokens, lookup_table, max_ngram_size, engram_compressed_pad_token, image_sentinel);
+                    fill_engram_row(
+                        std::span<int32_t>(ngram_token_ids + (offset + q) * max_ngram_size, static_cast<size_t>(max_ngram_size)),
+                        static_cast<int>(compressed.size()) - 1 + q, compressed, seq->mtp.draft_tokens, lookup_table, max_ngram_size,
+                        engram_compressed_pad_token, image_sentinel);
                 }
             }
             offset += seq->seqlen_q;

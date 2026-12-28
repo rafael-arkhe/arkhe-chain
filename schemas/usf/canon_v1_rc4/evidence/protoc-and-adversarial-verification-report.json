@@ -1,0 +1,111 @@
+{
+  "all_passed": true,
+  "checks": [
+    {
+      "id": "test_01_zero_ast_assert_nodes_optimization_proof",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_02_baseline_sha256_and_protoc_descriptor_parity",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_03_normative_profile_counts_and_taxonomy_completeness",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_04_dual_oracle_wire_roundtrip_with_protoc_dynamic_messages",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_05_raw_wire_rejects_multiple_oneof_members_on_wire",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_06_raw_wire_rejects_duplicate_singular_tag_overlong_varint_and_unknown_field",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_07_uint64_decimal_string_precision_across_ieee754_and_u64_max",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_08_unicode_nfd_and_utf16_jcs_key_ordering",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_09_rejects_unspecified_zero_and_open_unknown_enum_numbers",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_10_repeated_field_cardinality_3_class_taxonomy",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_11_evidence_envelope_dual_projection_and_tamper_detection",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_12_revocation_record_crl_der_substitution_blocked",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_13_rc4_find_01_runtime_image_digest_string_vs_bytes_cross_binding",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_14_checkpoint_indirect_authentication_and_quorum_enforcement",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_15_producer_declared_fields_cannot_escalate_authority_or_promote_allow",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_16_revoked_key_and_test_corpus_key_rejected_fail_closed",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_17_global_gate_attestation_allow_and_fail_closed_matrix",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_18_domain_specific_conditional_and_completeness_rules",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_19_graph_dag_acyclicity_and_dangling_edge_rejection",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_20_nonce_one_time_use_quarantine_and_recovery_state_machine",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_21_luks_subcontrol_aggregator_ignores_producer_declarations",
+      "status": "PASSED"
+    },
+    {
+      "id": "test_22_strict_provisional_enum_lock_and_authoritative_reconciler",
+      "status": "PASSED"
+    }
+  ],
+  "epistemic_status": "CANDIDATE_ENHANCED_DRAFT_VERIFIED | BASELINE_RECONSTRUCTED_PRESERVED_3E0464EA | NOT_SOURCE_IDENTICAL_TO_127ED848 | FREEZE_NOT_AUTHORIZED",
+  "passed": 22,
+  "protoc_parity": {
+    "candidate_v02_sha256": "8786b1172c5071e7f4ead75b11db3f854e40ad6f06f28a064bfda3673130b526",
+    "descriptor_wire_parity_verified": true,
+    "enums": 19,
+    "fields": 519,
+    "messages": 40,
+    "protoc_available": true,
+    "protoc_version": "libprotoc 28.3",
+    "reconstructed_sha256": "3e0464ea6d6d8a17735ebda9018a3e4447c0e8ce53b0cdc19a1252cba512efa4",
+    "reported_unrecovered_source_sha256": "127ed8484f938eacb08c7874e4d55b0e3f28217916f9e252ec62f043494a4b91"
+  },
+  "python_optimized_mode_active": true,
+  "python_version": "3.14.2",
+  "schema": "usf-canon-v1-rc4-verification-report-v0.2",
+  "total": 22,
+  "zero_ast_assert_nodes_verified": true
+}

@@ -5,6 +5,40 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+/// Política canônica de validação de URLs de egresso HTTP/HTTPS anti-SSRF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EgressUrlPolicy {
+    /// Permite esquema `http://` em texto claro para hosts de loopback explícitos.
+    pub allow_loopback_http: bool,
+    /// Permite apenas hosts de loopback (rejeita hosts públicos e privados).
+    pub loopback_only: bool,
+    /// Permite query string (`?`) e fragmento (`#`) na URL base.
+    pub allow_query_and_fragment: bool,
+}
+
+impl EgressUrlPolicy {
+    /// Política estrita para sidecars locais em loopback (`http://` somente loopback, sem query/fragmento).
+    pub const LOOPBACK_SIDECAR: Self = Self {
+        allow_loopback_http: true,
+        loopback_only: true,
+        allow_query_and_fragment: false,
+    };
+
+    /// Política para endpoints HTTPS públicos ou loopback HTTP local (ex.: cross-encoder / remote signer).
+    pub const HTTPS_OR_LOOPBACK_HTTP: Self = Self {
+        allow_loopback_http: true,
+        loopback_only: false,
+        allow_query_and_fragment: true,
+    };
+
+    /// Política estrita somente HTTPS sem query ou fragmento (ex.: endpoint base AWS KMS).
+    pub const STRICT_HTTPS_NO_QUERY: Self = Self {
+        allow_loopback_http: false,
+        loopback_only: false,
+        allow_query_and_fragment: false,
+    };
+}
+
 /// Erros fail-closed de validação de endpoint HTTP/RPC contra SSRF.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EgressError {
@@ -210,7 +244,7 @@ impl reqwest::dns::Resolve for SafeEgressResolver {
 /// Valida um endpoint HTTP/RPC de saída com política fail-closed anti-SSRF.
 ///
 /// Rejeita sempre:
-/// - strings vazias ou com caracteres de controle (`\r`, `\n`, `\0`);
+/// - strings vazias ou com caracteres de controle ASCII (`\r`, `\n`, `\0`, etc.);
 /// - URLs malformadas ou com credenciais `userinfo` (`user:pass@`);
 /// - esquemas diferentes de `https` e `http` (sendo `http` permitido apenas em loopback
 ///   quando `allow_loopback == true`);
@@ -223,11 +257,7 @@ pub fn validate_rpc_or_http_endpoint(
     allow_loopback: bool,
 ) -> Result<reqwest::Url, EgressError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\r')
-        || trimmed.contains('\n')
-        || trimmed.contains('\0')
-    {
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(EgressError::EmptyOrControlChars);
     }
     let parsed =
@@ -270,6 +300,7 @@ pub fn validate_rpc_or_http_endpoint(
 ///
 /// Aplica sempre:
 /// - `reqwest::redirect::Policy::none()` (impede redirecionamentos para redes internas/metadata);
+/// - `.no_proxy()` (impede desvio por variáveis `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`);
 /// - `connect_timeout` limitado a `timeout`;
 /// - `timeout` total explícito;
 /// - [`SafeEgressResolver`] via `.dns_resolver(...)` para mitigação fail-closed de SSRF e DNS rebinding.
@@ -281,9 +312,42 @@ pub fn hardened_http_client_builder(
 ) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .connect_timeout(connect_timeout.min(timeout))
         .timeout(timeout)
         .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(allow_loopback)))
+}
+
+/// Retorna um [`reqwest::blocking::ClientBuilder`] endurecido canônico do workspace `arkhe-chain`.
+///
+/// Aplica sempre:
+/// - `reqwest::redirect::Policy::none()` (impede redirecionamentos para redes internas/metadata);
+/// - `.no_proxy()` (impede desvio por variáveis `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`);
+/// - `connect_timeout` limitado a `timeout`;
+/// - `timeout` total explícito;
+/// - [`SafeEgressResolver`] via `.dns_resolver(...)` para mitigação fail-closed de SSRF e DNS rebinding.
+#[cfg(feature = "egress-blocking")]
+pub fn hardened_blocking_http_client_builder(
+    timeout: std::time::Duration,
+    connect_timeout: std::time::Duration,
+    allow_loopback: bool,
+) -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(connect_timeout.min(timeout))
+        .timeout(timeout)
+        .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(allow_loopback)))
+}
+
+/// Constrói o `reqwest::blocking::Client` endurecido canônico do workspace `arkhe-chain`.
+#[cfg(feature = "egress-blocking")]
+pub fn build_hardened_blocking_http_client(
+    timeout: std::time::Duration,
+    connect_timeout: std::time::Duration,
+    allow_loopback: bool,
+) -> Result<reqwest::blocking::Client, reqwest::Error> {
+    hardened_blocking_http_client_builder(timeout, connect_timeout, allow_loopback).build()
 }
 
 /// Constrói o `reqwest::Client` endurecido canônico do workspace `arkhe-chain`.
@@ -299,7 +363,145 @@ pub fn build_hardened_http_client(
     connect_timeout: std::time::Duration,
     allow_loopback: bool,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    hardened_http_client_builder(timeout, connect_timeout, allow_loopback).build()
+    build_hardened_http_client_with_root_ca(timeout, connect_timeout, allow_loopback, None)
+}
+
+/// Variante de [`build_hardened_http_client`] que permite registrar um certificado raiz
+/// TLS adicional (PEM/DER), preservando integralmente todos os controles anti-SSRF.
+#[cfg(feature = "egress")]
+pub fn build_hardened_http_client_with_root_ca(
+    timeout: std::time::Duration,
+    connect_timeout: std::time::Duration,
+    allow_loopback: bool,
+    root_ca: Option<reqwest::Certificate>,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = hardened_http_client_builder(timeout, connect_timeout, allow_loopback);
+    if let Some(cert) = root_ca {
+        builder = builder.add_root_certificate(cert);
+    }
+    builder.build()
+}
+
+#[cfg(feature = "egress-ureq")]
+impl ureq::unversioned::resolver::Resolver for SafeEgressResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let authority = uri.authority().ok_or_else(|| {
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "URI sem authority válida na resolução DNS",
+            ))
+        })?;
+        if authority.as_str().contains('@') {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "credenciais (userinfo) bloqueadas na resolução DNS",
+            )));
+        }
+        let host_lower = authority.host().trim_end_matches('.').to_ascii_lowercase();
+        if host_lower.is_empty() || is_metadata_hostname(&host_lower) {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("host de metadata bloqueado na resolução DNS: {host_lower}"),
+            )));
+        }
+        if !self.allow_loopback && (host_lower == "localhost" || host_lower.ends_with(".localhost"))
+        {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("host loopback bloqueado na resolução DNS: {host_lower}"),
+            )));
+        }
+
+        let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+            validate_outbound_ip(ip, self.allow_loopback).map_err(|msg| {
+                ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    msg,
+                ))
+            })?;
+        }
+
+        let resolved = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)?;
+        let validated = self
+            .validate_addrs(resolved.into_iter().copied().collect())
+            .map_err(|msg| {
+                ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    msg,
+                ))
+            })?;
+        let mut out = self.empty();
+        for addr in validated {
+            out.push(addr);
+        }
+        Ok(out)
+    }
+}
+
+/// Valida uma URL HTTP/HTTPS para clientes `ureq` com a mesma política fail-closed anti-SSRF
+/// de [`validate_rpc_or_http_endpoint`].
+#[cfg(feature = "egress-ureq")]
+pub fn validate_ureq_endpoint(
+    raw: &str,
+    allow_loopback: bool,
+) -> Result<ureq::http::Uri, EgressError> {
+    if raw.is_empty() || raw.trim() != raw || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(EgressError::EmptyOrControlChars);
+    }
+    let uri = raw
+        .parse::<ureq::http::Uri>()
+        .map_err(|err| EgressError::InvalidUrl(err.to_string()))?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| EgressError::UnsupportedScheme(String::new()))?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return Err(EgressError::UnsupportedScheme(scheme.to_string()));
+    }
+    let authority = uri.authority().ok_or(EgressError::MissingHost)?;
+    if authority.as_str().contains('@') {
+        return Err(EgressError::UserInfoForbidden);
+    }
+    let host_lower = authority.host().trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() {
+        return Err(EgressError::MissingHost);
+    }
+    if is_metadata_hostname(&host_lower) {
+        return Err(EgressError::ForbiddenMetadataHost(host_lower));
+    }
+    let is_localhost = host_lower == "localhost" || host_lower.ends_with(".localhost");
+    if !allow_loopback && is_localhost {
+        return Err(EgressError::ForbiddenLoopbackHost(host_lower));
+    }
+    let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+    let parsed_ip = ip_candidate.parse::<IpAddr>().ok();
+    if let Some(ip) = parsed_ip {
+        validate_outbound_ip(ip, allow_loopback).map_err(EgressError::ForbiddenIp)?;
+    }
+    let is_loopback = is_localhost || parsed_ip.is_some_and(is_loopback_ip);
+    if scheme.eq_ignore_ascii_case("http") && (!allow_loopback || !is_loopback) {
+        return Err(EgressError::CleartextNonLoopback(host_lower));
+    }
+    Ok(uri)
+}
+
+/// Constrói um [`ureq::Agent`] acoplado ao [`SafeEgressResolver`] canônico do workspace.
+#[cfg(feature = "egress-ureq")]
+pub fn build_hardened_ureq_agent(
+    config: ureq::config::Config,
+    allow_loopback: bool,
+) -> ureq::Agent {
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        SafeEgressResolver::new(allow_loopback),
+    )
 }
 
 #[cfg(test)]
@@ -374,9 +576,63 @@ mod tests {
     #[cfg(feature = "egress")]
     #[tokio::test]
     async fn build_hardened_http_client_enforces_loopback_policy_and_blocks_metadata() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
+
+        struct ProxyEnvGuard {
+            saved: Vec<(&'static str, Option<String>)>,
+        }
+        impl ProxyEnvGuard {
+            fn set(proxy_url: &str) -> Self {
+                let keys = [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ];
+                let saved = keys
+                    .iter()
+                    .map(|&k| (k, std::env::var(k).ok()))
+                    .collect::<Vec<_>>();
+                for &k in &keys {
+                    std::env::set_var(k, proxy_url);
+                }
+                Self { saved }
+            }
+        }
+        impl Drop for ProxyEnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in &self.saved {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_bg = Arc::clone(&proxy_hits);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = proxy_listener.accept().await {
+                proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nproxy",
+                    )
+                    .await;
+            }
+        });
+        let _proxy_env = ProxyEnvGuard::set(&format!("http://{proxy_addr}"));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -401,7 +657,7 @@ mod tests {
                 .send()
                 .await
                 .is_err(),
-            "build_hardened_http_client(allow_loopback=false) deve bloquear localhost via SafeEgressResolver"
+            "build_hardened_http_client(allow_loopback=false) deve bloquear localhost via SafeEgressResolver mesmo com HTTP_PROXY"
         );
         assert!(
             strict
@@ -409,7 +665,12 @@ mod tests {
                 .send()
                 .await
                 .is_err(),
-            "build_hardened_http_client deve bloquear host de metadata via SafeEgressResolver"
+            "build_hardened_http_client deve bloquear host de metadata via SafeEgressResolver mesmo com HTTP_PROXY/HTTPS_PROXY"
+        );
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "HTTP_PROXY/HTTPS_PROXY não deve desviar requisições do SafeEgressResolver"
         );
 
         let loopback_allowed =
@@ -419,30 +680,63 @@ mod tests {
             .get(format!("http://{addr}/"))
             .send()
             .await
-            .expect("build_hardened_http_client(allow_loopback=true) deve permitir loopback");
+            .expect(
+                "build_hardened_http_client(allow_loopback=true) deve permitir loopback direto",
+            );
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.text().await.unwrap(),
+            "ok",
+            "requisição em loopback deve ir ao destino direto e não ao proxy"
+        );
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "nenhuma requisição deve ser desviada para HTTP_PROXY/HTTPS_PROXY"
+        );
+        proxy_task.abort();
     }
 
     #[cfg(feature = "egress")]
     #[test]
     fn validate_rpc_or_http_endpoint_enforces_scheme_userinfo_ssrf_and_loopback() {
+        for ok_https in [
+            "https://rpc.example.com",
+            "https://rpc.example.com:8545/v1",
+            "https://93.184.216.34/rpc",
+        ] {
+            assert!(
+                validate_rpc_or_http_endpoint(ok_https, false).is_ok(),
+                "HTTPS público deve ser aceito em modo estrito: {ok_https}"
+            );
+            assert!(
+                validate_rpc_or_http_endpoint(ok_https, true).is_ok(),
+                "HTTPS público deve ser aceito com loopback habilitado: {ok_https}"
+            );
+        }
+
         for always_blocked in [
             "",
             "   ",
             "ftp://rpc.example.com",
+            "ftp://127.0.0.1:8545",
             "http://rpc.example.com",
             "https://user:pass@rpc.example.com",
             "http://user:pass@127.0.0.1:8545",
             "http://127.0.0.1:8545/path\r\nX-Injected: 1",
+            "http://10.0.0.1:8545",
             "https://10.0.0.1",
             "https://172.16.0.1/rpc",
             "https://192.168.1.1/rpc",
             "https://100.64.0.1",
+            "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254/latest/meta-data",
+            "http://[fe80::1]:8545",
             "https://[fe80::1]/rpc",
             "https://[fc00::1]",
             "https://[fd00:ec2::254]",
             "https://[::ffff:169.254.169.254]/rpc",
+            "https://[::ffff:10.0.0.1]:8545",
             "https://[::169.254.169.254]/rpc",
             "https://0.0.0.0/rpc",
             "https://[::]/rpc",
@@ -462,6 +756,7 @@ mod tests {
         for loopback in [
             "http://127.0.0.1:8545",
             "http://localhost:8545/rpc",
+            "http://sub.localhost:8545/rpc",
             "http://[::1]:8545",
             "https://127.0.0.1:8545",
             "https://localhost:8545",
@@ -475,8 +770,5 @@ mod tests {
                 "allow_loopback=true deve aceitar loopback {loopback}"
             );
         }
-
-        assert!(validate_rpc_or_http_endpoint("https://rpc.example.com:8545/v1", false).is_ok());
-        assert!(validate_rpc_or_http_endpoint("https://rpc.example.com:8545/v1", true).is_ok());
     }
 }

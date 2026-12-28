@@ -10,7 +10,7 @@ import {
   type ArkheSurfaceId,
   type SurfaceUrlOverrides,
 } from '@arkhe/ui';
-import { api } from '@intra/lib/client';
+import { api, formatUiError, resolveSessionBootstrapState } from '@intra/lib/client';
 import type { User } from '@intra/lib/types';
 
 function userInitials(name: string): string {
@@ -81,6 +81,7 @@ const roleLabels: Record<string, string> = {
 export function GovtechShell({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const userQuery = useQuery<User>({ queryKey: ['me'], queryFn: () => api<User>('me') });
+  const sessionState = resolveSessionBootstrapState(userQuery);
   const surfaces = resolveSurfaceUrls();
   const govtechUrl = surfaces.govtech ?? '/';
   const { logoutBusy, logoutError, handleLogout } = useLogoutAction({
@@ -92,36 +93,63 @@ export function GovtechShell({ children }: { children: ReactNode }) {
   });
 
   useEffect(() => {
-    if (userQuery.isError) {
+    if (sessionState === 'unauthenticated') {
       const next = encodeURIComponent(window.location.href);
       window.location.replace(`${surfaces.core}/login?next=${next}`);
     }
-  }, [userQuery.isError, surfaces.core]);
+  }, [sessionState, surfaces.core]);
 
-  if (userQuery.isPending) {
+  if (sessionState === 'loading') {
     return (
       <div className="gov-shell">
-        <div className="gov-loading" role="status" aria-live="polite" aria-atomic="true">
-          <ShieldCheck size={28} />
-          <p>Verificando sessão Arkhe GovTech…</p>
-        </div>
+        <main id="conteudo" className="gov-main" tabIndex={-1}>
+          <div className="gov-loading" role="status" aria-live="polite" aria-atomic="true">
+            <ShieldCheck size={28} aria-hidden="true" />
+            <p>Verificando sessão Arkhe GovTech…</p>
+          </div>
+        </main>
       </div>
     );
   }
 
-  if (!userQuery.data) {
+  if (sessionState === 'session_error') {
     return (
       <div className="gov-shell">
-        <div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">
-          <h1>Arkhe GovTech</h1>
-          <p>Entre com sua conta Arkhe para acessar operações públicas verificáveis.</p>
-          <a
-            className="gov-primary"
-            href={`${surfaces.core}/login?next=${encodeURIComponent(govtechUrl)}`}
-          >
-            Entrar pelo Arkhe Core
-          </a>
-        </div>
+        <main id="conteudo" className="gov-main" tabIndex={-1}>
+          <div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">
+            <ShieldCheck size={28} aria-hidden="true" />
+            <h1>Não foi possível verificar sua sessão</h1>
+            <p>{formatUiError(userQuery.error, 'Não foi possível verificar sua sessão agora.')}</p>
+            <button
+              type="button"
+              className="gov-primary"
+              disabled={userQuery.isFetching}
+              aria-busy={userQuery.isFetching || undefined}
+              onClick={() => void userQuery.refetch()}
+            >
+              {userQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
+            </button>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  if (sessionState === 'unauthenticated' || !userQuery.data) {
+    return (
+      <div className="gov-shell">
+        <main id="conteudo" className="gov-main" tabIndex={-1}>
+          <div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">
+            <h1>Arkhe GovTech</h1>
+            <p>Entre com sua conta Arkhe para acessar operações públicas verificáveis.</p>
+            <a
+              className="gov-primary"
+              href={`${surfaces.core}/login?next=${encodeURIComponent(govtechUrl)}`}
+            >
+              Entrar pelo Arkhe Core
+            </a>
+          </div>
+        </main>
       </div>
     );
   }

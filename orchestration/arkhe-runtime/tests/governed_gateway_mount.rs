@@ -225,6 +225,7 @@ fn write_mount_files(
         contester_trust: vec![],
         corrector_trust: vec![],
         resolver_trust: vec![],
+        ..Default::default()
     };
     std::fs::write(&trust_path, serde_json::to_vec_pretty(&trust_cfg).unwrap()).unwrap();
 

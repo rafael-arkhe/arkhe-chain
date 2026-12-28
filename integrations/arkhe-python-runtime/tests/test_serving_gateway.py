@@ -10,6 +10,7 @@ import hmac
 import json
 import logging
 import re
+import socket
 import struct
 import zlib
 from collections.abc import AsyncIterator
@@ -63,6 +64,8 @@ from arkhe_serving_gateway import (
     create_serving_gateway_app,
     derive_serving_epistemic_state,
 )
+from arkhe_serving_gateway.contracts import validate_upstream_url
+from arkhe_serving_gateway.gateway import _build_upstream_async_client
 from pydantic import ValidationError
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -1613,12 +1616,17 @@ def test_serving_gateway_fail_closed_auth_ws_and_job_tenant_isolation() -> None:
     with pytest.raises(ValueError, match="FAIL_CLOSED"):
         create_serving_gateway_app()
 
-    # 2) Validação de URLs upstream rejeita metadados/link-local, credenciais embutidas e esquemas não-HTTP(S).
+    # 2) Validação de URLs upstream rejeita metadados/link-local/IMDS IPv6, redes privadas/CGNAT/ULA, credenciais embutidas e esquemas não-HTTP(S).
     bad_urls = [
         "http://169.254.169.254/latest/meta-data/",
         "http://169.254.10.20:8000",
         "http://[fe80::1]:8000",
         "http://[::ffff:169.254.169.254]:8000",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://[::ffff:10.0.0.1]:8000",
+        "http://100.64.0.1:8000",
+        "http://10.0.0.1:8000",
+        "http://[fd12:3456:789a::1]:8000",
         "http://metadata.google.internal",
         "http://0.0.0.0:8000",
         "http://user:pass@vllm.local:8000",
@@ -1633,6 +1641,28 @@ def test_serving_gateway_fail_closed_auth_ws_and_job_tenant_isolation() -> None:
             GatewayConfig(ollama_base_url=bad_url, api_bearer_token="tok-ok")
         with pytest.raises(ValueError, match="FAIL_CLOSED"):
             GatewayConfig(arkhe_ask_url=bad_url, api_bearer_token="tok-ok")
+
+    # Opt-in explícito allow_private_upstreams=True libera RFC1918/CGNAT/ULA internos,
+    # mas NUNCA libera IMDS IPv4 (169.254.169.254) nem AWS IPv6 IMDS (fd00:ec2::254).
+    private_cfg = GatewayConfig(
+        vllm_base_url="http://10.0.0.5:8000",
+        ollama_base_url="http://100.64.0.1:11434",
+        arkhe_ask_url="http://[fd12:3456:789a::1]:8080",
+        api_bearer_token="tok-ok",
+        allow_private_upstreams=True,
+    )
+    assert private_cfg.allow_private_upstreams is True
+    for always_blocked_imds in (
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[fe80::1]:8000",
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            GatewayConfig(
+                vllm_base_url=always_blocked_imds,
+                api_bearer_token="tok-ok",
+                allow_private_upstreams=True,
+            )
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -5135,8 +5165,123 @@ def test_upstream_vllm_ollama_vision_and_observability_enforce_f01_strict_json_a
     asyncio.run(_run())
 
 
+def test_serving_gateway_rejects_duplicate_and_nfc_colliding_json_keys() -> None:
+    """Teste consumidor fail-closed: rejeita chaves JSON duplicadas exatas e colisões NFC no gateway."""
+    from arkhe_serving_gateway.contracts import (
+        AsyncInferenceJobRequest,
+        ChatMessage,
+        QueueUnavailableError,
+        ServingBackend,
+        ServingStreamRequest,
+    )
+    from arkhe_serving_gateway.gateway import RedisJobQueue, _loads_strict_json
+
+    # 1. _loads_strict_json rejeita chaves duplicadas exatas, aninhadas, colisões NFC e bytes com duplicata.
+    assert _loads_strict_json(b'{"ok": 1.5}') == {"ok": 1.5}
+    for bad_payload in (
+        '{"a": 1, "a": 2}',
+        '{"outer": {"k": 1, "k": 2}}',
+        '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        b'{"a": 1, "a": 2}',
+        b'{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            _loads_strict_json(bad_payload)
+
+    image_sha256 = "b" * 64
+
+    class _FakeLineResponse:
+        def __init__(self, lines: list[str]) -> None:
+            self._lines = lines
+
+        async def aiter_lines(self) -> AsyncIterator[str]:
+            for line in self._lines:
+                yield line
+
+    class _FakeDuplicateRedis:
+        def __init__(self, *, idem_value: str | bytes, job_value: str | bytes) -> None:
+            self._idem_value = idem_value
+            self._job_value = job_value
+
+        async def set(self, _key: str, _value: str, **_kwargs: Any) -> bool:
+            return False
+
+        async def get(self, key: str) -> str | bytes:
+            if ":idem:" in key:
+                return self._idem_value
+            return self._job_value
+
+    async def _run() -> None:
+        # 2. _iter_vllm_tokens rejeita chunk SSE com chave duplicada ou colisão NFC.
+        for bad_sse in (
+            'data: {"choices": [{"delta": {"content": "ok", "content": "evil"}}]}',
+            'data: {"caf\\u00e9": 1, "cafe\\u0301": 2, "choices": []}',
+        ):
+            resp = _FakeLineResponse([bad_sse])
+            with pytest.raises(UpstreamServingError) as vllm_exc:
+                async for _ in UpstreamInferenceProxy._iter_vllm_tokens(resp):  # type: ignore[arg-type]
+                    pass
+            assert vllm_exc.value.error_code == "vllm_malformed_chunk"
+            assert isinstance(vllm_exc.value.__cause__, ValueError)
+
+        # 3. _iter_ollama_tokens rejeita chunk NDJSON com chave duplicada.
+        ollama_resp = _FakeLineResponse(
+            ['{"message": {"content": "ok"}, "done": false, "done": true}']
+        )
+        with pytest.raises(UpstreamServingError) as ollama_exc:
+            async for _ in UpstreamInferenceProxy._iter_ollama_tokens(ollama_resp):  # type: ignore[arg-type]
+                pass
+        assert ollama_exc.value.error_code == "ollama_malformed_chunk"
+        assert isinstance(ollama_exc.value.__cause__, ValueError)
+
+        # 4. _parse_grounded_regions rejeita payload de visão com chave duplicada.
+        dup_vision_json = (
+            '{"extracted_text": "doc", "extracted_text": "forged", '
+            '"regions": [{"region_id": "r1", "label": "text", "text": "doc", '
+            '"bbox": [0.0, 0.0, 1.0, 1.0], "confidence": 0.9}]}'
+        )
+        with pytest.raises(UpstreamServingError) as vision_exc:
+            UpstreamInferenceProxy._parse_grounded_regions(
+                dup_vision_json,
+                image_sha256=image_sha256,
+            )
+        assert vision_exc.value.error_code == "vision_malformed_response"
+
+        # 5. RedisJobQueue.enqueue e RedisJobQueue.get rejeitam registros Redis com chave duplicada.
+        fake_redis = _FakeDuplicateRedis(
+            idem_value=(
+                '{"tenant_id": "tenant-a", "tenant_id": "tenant-b", '
+                '"job_id": "job-1", "payload_sha256": "' + "a" * 64 + '"}'
+            ),
+            job_value=(
+                '{"job_id": "job-1", "queue_name": "default", "status": "queued", '
+                '"status": "completed", "backend": "vllm", "model": "qwen2.5", '
+                '"tenant_id": "tenant-a"}'
+            ),
+        )
+        queue = RedisJobQueue("redis://localhost:6379/0", redis_client=fake_redis)
+        job_req = AsyncInferenceJobRequest(
+            request=ServingStreamRequest(
+                tenant_id="tenant-a",
+                model="qwen2.5",
+                backend=ServingBackend.VLLM,
+                messages=[ChatMessage(role="user", content="teste")],
+            ),
+            idempotency_key="idem-dup-01",
+        )
+        with pytest.raises(QueueUnavailableError) as enqueue_exc:
+            await queue.enqueue(job_req)
+        assert enqueue_exc.value.error_code == "redis_enqueue_failed"
+        assert isinstance(enqueue_exc.value.__cause__, ValueError)
+
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            await queue.get("job-1")
+
+    asyncio.run(_run())
+
+
 def test_serving_gateway_ast_forbids_permissive_json_calls() -> None:
-    """Guarda AST estática: proíbe `json.loads` sem `parse_constant` e `json.dumps` sem `allow_nan=False`."""
+    """Guarda AST estática: proíbe `json.loads` sem `parse_constant` e `object_pairs_hook`, e `json.dumps` sem `allow_nan=False`."""
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "arkhe_serving_gateway"
     py_files = sorted(pkg_dir.rglob("*.py"))
     assert py_files, f"Nenhum arquivo Python encontrado em {pkg_dir}"
@@ -5198,6 +5343,16 @@ def test_serving_gateway_ast_forbids_permissive_json_calls() -> None:
                     violations.append(
                         f"{rel_path}:{node.lineno}: json.loads sem parse_constant fail-closed"
                     )
+                pairs_hook_kw = next(
+                    (kw for kw in node.keywords if kw.arg == "object_pairs_hook"), None
+                )
+                if pairs_hook_kw is None or (
+                    isinstance(pairs_hook_kw.value, ast.Constant)
+                    and pairs_hook_kw.value.value is None
+                ):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: json.loads sem object_pairs_hook fail-closed"
+                    )
             elif is_dumps:
                 dumps_checked += 1
                 allow_nan_kw = next((kw for kw in node.keywords if kw.arg == "allow_nan"), None)
@@ -5214,3 +5369,539 @@ def test_serving_gateway_ast_forbids_permissive_json_calls() -> None:
         "Chamadas JSON permissivas proibidas (F0.1) em arkhe_serving_gateway:\n"
         + "\n".join(violations)
     )
+
+
+def test_serving_gateway_blocks_dns_rebinding_to_imds_and_ignores_http_proxy_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rejeita DNS rebinding para AWS IPv6/IPv4 IMDS e garante trust_env=False ignorando HTTP_PROXY."""
+    for target_ip, family in (
+        ("fd00:ec2::254", socket.AF_INET6),
+        ("169.254.169.254", socket.AF_INET),
+    ):
+
+        def _fake_getaddrinfo(
+            host: str,
+            port: int,
+            *args: Any,
+            _ip: str = target_ip,
+            _family: int = family,
+            **kwargs: Any,
+        ) -> list[tuple[Any, ...]]:
+            _ = (host, args, kwargs)
+            sockaddr: tuple[Any, ...] = (
+                (_ip, port, 0, 0) if _family == socket.AF_INET6 else (_ip, port)
+            )
+            return [(_family, socket.SOCK_STREAM, 6, "", sockaddr)]
+
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_upstream_url("http://rebind.internal.test:8000", resolve_dns=True)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_upstream_url(
+                "http://rebind.internal.test:8000",
+                allow_private=True,
+                resolve_dns=True,
+            )
+
+    def _fake_private_dns(host: str, port: int, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        _ = (host, args, kwargs)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.42", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_private_dns)
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validate_upstream_url("http://cluster-vllm.internal:8000", resolve_dns=True)
+    assert (
+        validate_upstream_url(
+            "http://cluster-vllm.internal:8000",
+            allow_private=True,
+            resolve_dns=True,
+        )
+        == "http://cluster-vllm.internal:8000"
+    )
+
+    def _fake_dns_failure(host: str, port: int, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        _ = (host, port, args, kwargs)
+        raise socket.gaierror("Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_dns_failure)
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validate_upstream_url("http://nonexistent.invalid:8000", resolve_dns=True)
+
+    # Garante que todos os clientes httpx.AsyncClient do gateway ignoram HTTP_PROXY/HTTPS_PROXY.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+
+    factory_client = _build_upstream_async_client(timeout=5.0)
+    verifier = ArkheAskCitationVerifier("http://127.0.0.1:8080")
+    proxy = UpstreamInferenceProxy(
+        vllm_base_url="http://127.0.0.1:8000",
+        ollama_base_url="http://127.0.0.1:11434",
+    )
+    stt = WhisperStreamingSttAdapter("http://127.0.0.1:9000")
+    tts = PiperStreamingTtsAdapter("http://127.0.0.1:9001")
+
+    created_clients = [
+        factory_client,
+        verifier._get_client(),
+        proxy._get_client(),
+        stt._get_client(),
+        tts._get_client(),
+    ]
+    try:
+        for client in created_clients:
+            assert client._trust_env is False
+            assert client.follow_redirects is False
+            assert not client._mounts
+
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+                api_bearer_token="tok-proxy-env",
+            ),
+            verifier=ArkheNativeCitationVerifier(),
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+        with TestClient(app):
+            shared_client = app.state.shared_upstream_client
+            assert isinstance(shared_client, httpx.AsyncClient)
+            assert shared_client._trust_env is False
+            assert shared_client.follow_redirects is False
+            assert not shared_client._mounts
+    finally:
+
+        async def _close_all() -> None:
+            await factory_client.aclose()
+            await verifier.aclose()
+            await proxy.aclose()
+            await stt.aclose()
+            await tts.aclose()
+
+        asyncio.run(_close_all())
+
+
+def test_serving_gateway_enforces_kv_context_budget_multiturn_quota_and_quantization_allowlist() -> (
+    None
+):
+    """Teste consumidor Stage 3: janela KV/contexto, cota multi-turn O(N) e allowlist de quantização."""
+    # 1) Contrato fechado F0.1 em ServingStreamRequest
+    with pytest.raises(ValidationError):
+        ServingStreamRequest(
+            tenant_id="t-s3",
+            model="qwen2.5",
+            prompt="Teste limite",
+            max_context_tokens=128,
+            max_tokens=128,
+        )
+
+    with pytest.raises(ValidationError):
+        ServingStreamRequest(
+            tenant_id="t-s3",
+            model="qwen2.5",
+            prompt="Teste limite",
+            max_context_tokens=128,
+            max_tokens=32_768,
+        )
+
+    with pytest.raises(ValidationError):
+        ServingStreamRequest(
+            tenant_id="t-s3",
+            model="qwen2.5",
+            prompt="Teste quantizacao invalida",
+            quantization="arbitrary-unvalidated-!@#",  # type: ignore[arg-type]
+        )
+
+    normalized_req = ServingStreamRequest(
+        tenant_id="t-s3",
+        model="qwen2.5",
+        messages=[
+            {"role": "system", "content": "A" * 400},
+            {"role": "user", "content": "B" * 400},
+            {"role": "assistant", "content": "C" * 400},
+            {"role": "user", "content": "ok"},
+        ],
+        quantization="q4_K_M",  # type: ignore[arg-type]
+    )
+    assert normalized_req.quantization == "q4_k_m"
+    assert normalized_req.effective_query() == "ok"
+    full_prompt = normalized_req.effective_prompt_text()
+    assert "A" * 400 in full_prompt
+    assert "B" * 400 in full_prompt
+    assert "C" * 400 in full_prompt
+    assert full_prompt.endswith("ok")
+
+    # GatewayConfig também deve rejeitar default_quantization fora da allowlist.
+    with pytest.raises(ValueError, match="default_quantization"):
+        GatewayConfig(
+            allow_insecure_unauthenticated=True,
+            default_quantization="invalid-quant",  # type: ignore[arg-type]
+        )
+
+    async def _run() -> None:
+        mock_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200,
+                    content=_vllm_sse_bytes(["Usa ", "BLAKE3."]),
+                )
+            )
+        )
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+                allow_insecure_unauthenticated=True,
+                default_max_context_tokens=256,
+                default_quantization="FP16",  # type: ignore[arg-type]
+                tenant_token_budget_per_window=400,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+
+        # Prompt multi-turn que estoura a janela KV (256 tokens) mas tem última mensagem minúscula ("ok")
+        kv_overflow_messages = [
+            {"role": "system", "content": "S" * 600},
+            {"role": "user", "content": "U" * 600},
+            {"role": "user", "content": "ok"},
+        ]
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"
+        ) as client:
+            # 2a) SSE: rejeita excesso de janela KV (estimated_input_tokens + max_tokens > 256) com 422 RFC 9457
+            r_sse_kv = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "t-kv",
+                    "model": "qwen2.5",
+                    "messages": kv_overflow_messages,
+                    "max_context_tokens": 256,
+                    "max_tokens": 64,
+                },
+            )
+            _assert_rfc9457_problem(
+                r_sse_kv, expected_status=422, expected_code="context_window_exceeded"
+            )
+
+            # 2b) SSE: rejeita max_context_tokens acima do teto cfg.default_max_context_tokens
+            r_sse_ceiling = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "t-kv",
+                    "model": "qwen2.5",
+                    "prompt": "Oi",
+                    "max_context_tokens": 512,
+                    "max_tokens": 32,
+                },
+            )
+            _assert_rfc9457_problem(
+                r_sse_ceiling, expected_status=422, expected_code="context_window_exceeded"
+            )
+
+            # 2c) SSE: rejeita divergência de quantization contra cfg.default_quantization ('fp16')
+            r_sse_quant = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "t-kv",
+                    "model": "qwen2.5",
+                    "prompt": "Oi",
+                    "quantization": "q4_k_m",
+                    "max_context_tokens": 256,
+                    "max_tokens": 32,
+                },
+            )
+            _assert_rfc9457_problem(
+                r_sse_quant, expected_status=422, expected_code="quantization_mismatch"
+            )
+
+            # 2d) Jobs: rejeita excesso de janela KV e divergência de quantização com 422 RFC 9457
+            r_job_kv = await client.post(
+                "/v1/serving/jobs",
+                json={
+                    "request": {
+                        "tenant_id": "t-kv",
+                        "model": "qwen2.5",
+                        "messages": kv_overflow_messages,
+                        "max_context_tokens": 256,
+                        "max_tokens": 64,
+                    }
+                },
+            )
+            _assert_rfc9457_problem(
+                r_job_kv, expected_status=422, expected_code="context_window_exceeded"
+            )
+
+            r_job_quant = await client.post(
+                "/v1/serving/jobs",
+                json={
+                    "request": {
+                        "tenant_id": "t-kv",
+                        "model": "qwen2.5",
+                        "prompt": "Oi",
+                        "quantization": "int4",
+                        "max_context_tokens": 256,
+                        "max_tokens": 32,
+                    }
+                },
+            )
+            _assert_rfc9457_problem(
+                r_job_quant, expected_status=422, expected_code="quantization_mismatch"
+            )
+
+            # 2e) Multi-turn quota accounting em SSE e Jobs: orçamento de 400 tokens
+            # Prompt multi-turn cabe na janela KV (default_max_context_tokens=1024 neste app),
+            # mas excede tenant_token_budget_per_window=200 mesmo com última mensagem "ok".
+            app_quota = create_serving_gateway_app(
+                GatewayConfig(
+                    vllm_base_url="http://vllm.local",
+                    citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+                    allow_insecure_unauthenticated=True,
+                    default_max_context_tokens=4096,
+                    tenant_token_budget_per_window=200,
+                ),
+                upstream_client=mock_client,
+                verifier=ArkheNativeCitationVerifier(),
+                job_queue=InMemoryJobQueue(),
+                run_background_worker=False,
+            )
+            multiturn_quota_messages = [
+                {"role": "system", "content": "X" * 600},
+                {"role": "user", "content": "Y" * 600},
+                {"role": "assistant", "content": "Z" * 600},
+                {"role": "user", "content": "ok"},
+            ]
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_quota), base_url="http://gateway.test"
+            ) as quota_client:
+                r_sse_quota = await quota_client.post(
+                    "/v1/serving/stream",
+                    json={
+                        "tenant_id": "t-multiturn-sse",
+                        "model": "qwen2.5",
+                        "messages": multiturn_quota_messages,
+                        "max_tokens": 32,
+                    },
+                )
+                _assert_rfc9457_problem(
+                    r_sse_quota, expected_status=429, expected_code="tenant_token_budget_exceeded"
+                )
+
+                r_job_quota = await quota_client.post(
+                    "/v1/serving/jobs",
+                    json={
+                        "request": {
+                            "tenant_id": "t-multiturn-job",
+                            "model": "qwen2.5",
+                            "messages": multiturn_quota_messages,
+                            "max_tokens": 32,
+                        }
+                    },
+                )
+                _assert_rfc9457_problem(
+                    r_job_quota, expected_status=429, expected_code="tenant_token_budget_exceeded"
+                )
+
+            # 2f) Verifica métrica Prometheus de rejeições de contexto
+            metrics_resp = await client.get("/metrics")
+            assert metrics_resp.status_code == 200
+            assert "arkhe_serving_context_limit_rejections_total" in metrics_resp.text
+
+        # 3) WebSocket: rejeita KV overflow, quantization mismatch e multi-turn quota com error fail_closed + código 1008
+        with TestClient(app) as ws_client:
+            with ws_client.websocket_connect("/v1/serving/ws") as ws:
+                ws.send_json(
+                    {
+                        "tenant_id": "t-ws-kv",
+                        "model": "qwen2.5",
+                        "messages": kv_overflow_messages,
+                        "max_context_tokens": 256,
+                        "max_tokens": 64,
+                    }
+                )
+                err_kv = ws.receive_json()
+                assert err_kv["event"] == "error"
+                assert err_kv["error_code"] == "context_window_exceeded"
+                assert err_kv["http_status"] == 422
+                assert err_kv["fail_closed"] is True
+                with pytest.raises(WebSocketDisconnect) as exc_kv:
+                    ws.receive_json()
+                assert exc_kv.value.code == 1008
+
+            with ws_client.websocket_connect("/v1/serving/ws") as ws:
+                ws.send_json(
+                    {
+                        "tenant_id": "t-ws-quant",
+                        "model": "qwen2.5",
+                        "prompt": "Oi",
+                        "quantization": "int8",
+                        "max_context_tokens": 256,
+                        "max_tokens": 32,
+                    }
+                )
+                err_q = ws.receive_json()
+                assert err_q["event"] == "error"
+                assert err_q["error_code"] == "quantization_mismatch"
+                assert err_q["http_status"] == 422
+                assert err_q["fail_closed"] is True
+                with pytest.raises(WebSocketDisconnect) as exc_q:
+                    ws.receive_json()
+                assert exc_q.value.code == 1008
+
+        app_ws_quota = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+                allow_insecure_unauthenticated=True,
+                default_max_context_tokens=4096,
+                tenant_token_budget_per_window=200,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+        with TestClient(app_ws_quota) as ws_quota_client:
+            with ws_quota_client.websocket_connect("/v1/serving/ws") as ws:
+                ws.send_json(
+                    {
+                        "tenant_id": "t-ws-multiturn",
+                        "model": "qwen2.5",
+                        "messages": [
+                            {"role": "system", "content": "X" * 600},
+                            {"role": "user", "content": "Y" * 600},
+                            {"role": "user", "content": "ok"},
+                        ],
+                        "max_tokens": 32,
+                    }
+                )
+                err_quota = ws.receive_json()
+                assert err_quota["event"] == "error"
+                assert err_quota["error_code"] == "tenant_token_budget_exceeded"
+                assert err_quota["http_status"] == 429
+                assert err_quota["fail_closed"] is True
+                with pytest.raises(WebSocketDisconnect) as exc_quota:
+                    ws.receive_json()
+                assert exc_quota.value.code == 1008
+
+        await mock_client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_serving_gateway_emits_ttft_and_tpot_metrics_in_sse_ws_and_prometheus() -> None:
+    """Teste consumidor Stage 3: emite ttft_ms + tpot_ms em SSE/WS e histogramas Prometheus."""
+
+    async def _run() -> None:
+        mock_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200,
+                    content=_vllm_sse_bytes(["Usa ", "BLAKE3 ", "verificado."]),
+                )
+            )
+        )
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+                allow_insecure_unauthenticated=True,
+                default_max_context_tokens=1024,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+
+        valid_payload = {
+            "tenant_id": "t-obs",
+            "model": "qwen2.5",
+            "prompt": "Qual algoritmo de hash?",
+            "evidence": [{"id": "ev-1", "text": "Usa BLAKE3 verificado."}],
+            "claims": [{"text": "Usa BLAKE3 verificado.", "evidence_id": "ev-1"}],
+            "max_tokens": 64,
+        }
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"
+        ) as client:
+            # 1) SSE live mode
+            r_sse = await client.post("/v1/serving/stream", json=valid_payload)
+            assert r_sse.status_code == 200
+            sse_events = _parse_sse_events(r_sse.text)
+            sse_tokens = [e for e in sse_events if e["event"] == "token"]
+            sse_done = [e for e in sse_events if e["event"] == "done"]
+            assert len(sse_tokens) == 3
+            assert sse_tokens[0]["ttft_ms"] >= 0.0
+            assert sse_tokens[1]["tpot_ms"] >= 0.0
+            assert len(sse_done) == 1
+            assert sse_done[0]["ttft_ms"] >= 0.0
+            assert sse_done[0]["tpot_ms"] >= 0.0
+
+            # 2) SSE buffered mode
+            r_buf = await client.post(
+                "/v1/serving/stream",
+                json={**valid_payload, "buffer_until_verified": True},
+            )
+            assert r_buf.status_code == 200
+            buf_events = _parse_sse_events(r_buf.text)
+            buf_done = [e for e in buf_events if e["event"] == "done"]
+            assert len(buf_done) == 1
+            assert buf_done[0]["ttft_ms"] >= 0.0
+            assert buf_done[0]["tpot_ms"] >= 0.0
+
+            # 3) Provoca 1 rejeição de contexto para popular arkhe_serving_context_limit_rejections_total
+            r_rej = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "t-obs",
+                    "model": "qwen2.5",
+                    "prompt": "P" * 5000,
+                    "max_context_tokens": 1024,
+                    "max_tokens": 64,
+                },
+            )
+            assert r_rej.status_code == 422
+
+        # 4) WebSocket mode
+        with TestClient(app) as ws_client:
+            with ws_client.websocket_connect("/v1/serving/ws") as ws:
+                ws.send_json(valid_payload)
+                ws_events: list[dict[str, Any]] = []
+                while True:
+                    ev = ws.receive_json()
+                    ws_events.append(ev)
+                    if ev["event"] in {"done", "citation_rejected", "error"}:
+                        break
+            ws_tokens = [e for e in ws_events if e["event"] == "token"]
+            ws_done = [e for e in ws_events if e["event"] == "done"]
+            assert len(ws_tokens) == 3
+            assert ws_tokens[0]["ttft_ms"] >= 0.0
+            assert ws_tokens[1]["tpot_ms"] >= 0.0
+            assert len(ws_done) == 1
+            assert ws_done[0]["ttft_ms"] >= 0.0
+            assert ws_done[0]["tpot_ms"] >= 0.0
+
+        # 5) Prometheus /metrics expõe histogramas TTFT/TPOT e contador de rejeições de contexto
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"
+        ) as client:
+            m_resp = await client.get("/metrics")
+            assert m_resp.status_code == 200
+            body = m_resp.text
+            assert "# TYPE arkhe_serving_ttft_seconds histogram" in body
+            assert "arkhe_serving_ttft_seconds_bucket{" in body
+            assert "arkhe_serving_ttft_seconds_count{" in body
+            assert "# TYPE arkhe_serving_tpot_seconds histogram" in body
+            assert "arkhe_serving_tpot_seconds_bucket{" in body
+            assert "arkhe_serving_tpot_seconds_count{" in body
+            assert "# TYPE arkhe_serving_context_limit_rejections_total counter" in body
+            assert "arkhe_serving_context_limit_rejections_total{" in body
+
+        await mock_client.aclose()
+
+    asyncio.run(_run())

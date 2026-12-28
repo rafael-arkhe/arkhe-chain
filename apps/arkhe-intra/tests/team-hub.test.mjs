@@ -25,13 +25,16 @@ const {
   extractInviteTokenFromHash,
   parseBulkInviteInput,
   formatIssuedInvitesBulkCopy,
+  resolveGovernanceAccessState,
 } = await import('../lib/client.ts');
 const {
   DEFAULT_TEAM_HUB_QUERY,
   MAX_BULK_CSV_BYTES,
   TEAM_MEMBERS_CSV_HEADERS,
   hasActiveInviteFilters,
+  hasActiveMemberFilters,
   parseTeamHubQuery,
+  partitionActivationRequests,
   serializeTeamHubQuery,
   applyTeamHubFilterChange,
   formatTeamMembersCsv,
@@ -674,6 +677,61 @@ test('serializeTeamHubQuery omits defaults, sanitizes invalid values, and resets
   });
 });
 
+test('hasActiveMemberFilters deterministically detects active member filters (fail-closed)', () => {
+  assert.equal(hasActiveMemberFilters(), false);
+  assert.equal(hasActiveMemberFilters(null), false);
+  assert.equal(hasActiveMemberFilters(DEFAULT_TEAM_HUB_QUERY), false);
+  assert.equal(
+    hasActiveMemberFilters({
+      q: '   ',
+      role: 'all',
+      status: 'all',
+      page: 3,
+      iq: 'convite@corp.com',
+      irole: 'reviewer',
+      istatus: 'pending',
+      ipage: 2,
+    }),
+    false,
+  );
+  // Invalid values sanitize to defaults (fail-closed)
+  assert.equal(hasActiveMemberFilters({ role: 'superadmin', status: 'deleted' }), false);
+
+  assert.equal(hasActiveMemberFilters({ q: 'ana@corp.com' }), true);
+  assert.equal(hasActiveMemberFilters({ role: 'owner' }), true);
+  assert.equal(hasActiveMemberFilters({ role: 'author' }), true);
+  assert.equal(hasActiveMemberFilters({ role: 'reviewer' }), true);
+  assert.equal(hasActiveMemberFilters({ status: 'active' }), true);
+  assert.equal(hasActiveMemberFilters({ status: 'revoked' }), true);
+});
+
+test('partitionActivationRequests splits pending and decided requests in a single pass (fail-closed)', () => {
+  assert.deepEqual(partitionActivationRequests(), { pending: [], decided: [] });
+  assert.deepEqual(partitionActivationRequests(null), { pending: [], decided: [] });
+  assert.deepEqual(partitionActivationRequests([]), { pending: [], decided: [] });
+
+  const input = [
+    { id: 'req-1', status: 'pending', name: 'Ana' },
+    { id: 'req-2', status: 'approved', name: 'Bruno' },
+    { id: 'req-3', status: 'pending', name: 'Carla' },
+    { id: 'req-4', status: 'rejected', name: 'Diego' },
+  ];
+  const snapshot = structuredClone(input);
+  const partitioned = partitionActivationRequests(input);
+
+  assert.deepEqual(partitioned, {
+    pending: [
+      { id: 'req-1', status: 'pending', name: 'Ana' },
+      { id: 'req-3', status: 'pending', name: 'Carla' },
+    ],
+    decided: [
+      { id: 'req-2', status: 'approved', name: 'Bruno' },
+      { id: 'req-4', status: 'rejected', name: 'Diego' },
+    ],
+  });
+  assert.deepEqual(input, snapshot, 'partitionActivationRequests must not mutate the input array');
+});
+
 test('hasActiveInviteFilters deterministically detects active invitation filters (fail-closed)', () => {
   assert.equal(hasActiveInviteFilters(), false);
   assert.equal(hasActiveInviteFilters(null), false);
@@ -1188,4 +1246,152 @@ test('EquipePage synchronizes invitation filters with URL, 200ms debounce, Limpa
     status: 'all',
     page: 1,
   });
+});
+
+test('equipe page gates governance access via resolveGovernanceAccessState without false forbidden on /api/me error', () => {
+  assert.equal(resolveGovernanceAccessState({ isPending: true, error: null, data: undefined }), 'loading');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: new Error('503'), data: undefined }), 'session_error');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'author' } }), 'forbidden');
+  assert.equal(resolveGovernanceAccessState({ isPending: false, error: null, data: { role: 'owner' } }), 'ready');
+
+  const source = readFileSync(join(cwd, 'app/equipe/page.tsx'), 'utf8');
+  assert.match(
+    source,
+    /const\s+accessState\s*=\s*resolveGovernanceAccessState\(\s*user\s*\)/,
+    'EquipePage must derive accessState via resolveGovernanceAccessState(user)',
+  );
+  assert.equal(
+    /\bif\s*\(\s*user\.isPending\s*\)/.test(source),
+    false,
+    'EquipePage must not keep duplicated inline if (user.isPending) check',
+  );
+  assert.equal(
+    /\bif\s*\(\s*!isOwner\s*\)/.test(source),
+    false,
+    'EquipePage must not fall through /api/me error into inline if (!isOwner)',
+  );
+  assert.match(
+    source,
+    /if\s*\(\s*accessState\s*===\s*'loading'\s*\)\s*return\s*<LoadingCards\s*\/>/,
+    'EquipePage must render <LoadingCards /> when accessState === loading',
+  );
+  assert.match(
+    source,
+    /if\s*\(\s*accessState\s*===\s*'session_error'\s*\)[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError(?:\s|=\s*\{true\})[\s\S]*?error=\{user\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[\s\S]*?retryDisabled=\{user\.isFetching\}[\s\S]*?\/>/,
+    'EquipePage must render QueryPanelState with user.refetch() retry when accessState === session_error',
+  );
+  assert.match(
+    source,
+    /if\s*\(\s*accessState\s*===\s*'forbidden'\s*\)[\s\S]*?Esta área é restrita à governança\./,
+    'EquipePage must render governance restricted notice only when accessState === forbidden',
+  );
+});
+
+test('EquipePage provides SearchFilterField, Limpar filtros, differentiated Empty state for members, and single-pass activation partition', () => {
+  const source = readFileSync(join(cwd, 'app/equipe/page.tsx'), 'utf8');
+
+  assert.match(
+    source,
+    /import\s*\{[\s\S]*?\bSearchFilterField\b[\s\S]*?\}\s*from\s*['"]@\/components\/(?:ui|search-filter-field)['"]/,
+    'EquipePage must import SearchFilterField',
+  );
+  assert.match(
+    source,
+    /import\s*\{[\s\S]*?\bhasActiveMemberFilters\b[\s\S]*?\}\s*from\s*['"]@\/lib\/team-hub-view['"]/,
+    'EquipePage must import hasActiveMemberFilters from @/lib/team-hub-view',
+  );
+  assert.match(
+    source,
+    /import\s*\{[\s\S]*?\bpartitionActivationRequests\b[\s\S]*?\}\s*from\s*['"]@\/lib\/team-hub-view['"]/,
+    'EquipePage must import partitionActivationRequests from @/lib/team-hub-view',
+  );
+
+  // Members search must use SearchFilterField instead of raw <input type="search">
+  assert.match(
+    source,
+    /<SearchFilterField[\s\S]*?ariaLabel="Filtrar membros"[\s\S]*?value=\{memberSearchInput\}[\s\S]*?onChange=\{setMemberSearchInput\}/,
+    'EquipePage Membros tab must render SearchFilterField wired to memberSearchInput with ariaLabel="Filtrar membros"',
+  );
+  assert.doesNotMatch(
+    source,
+    /<input[\s\S]{0,120}type="search"[\s\S]{0,120}aria-label="Filtrar membros"/,
+    'EquipePage Membros tab must not keep raw <input type="search" aria-label="Filtrar membros">',
+  );
+
+  // Deterministic active member filter detection, Limpar filtros button, and differentiated Empty state
+  assert.match(
+    source,
+    /const\s+memberFiltersActive\s*=\s*hasActiveMemberFilters\(/,
+    'EquipePage must compute memberFiltersActive via hasActiveMemberFilters',
+  );
+  assert.match(
+    source,
+    /<button\s+type="button"\s+className="button secondary"\s+onClick=\{clearMemberFilters\}\s*>\s*Limpar filtros\s*<\/button>/,
+    'EquipePage must render Limpar filtros button wired to clearMemberFilters',
+  );
+  assert.match(
+    source,
+    /<Empty\s+title="Nenhum membro corresponde aos filtros">/,
+    'EquipePage must render differentiated Empty title when member filters are active',
+  );
+  assert.match(
+    source,
+    /<Empty\s+title="Nenhum membro registrado">/,
+    'EquipePage must render default Empty title when no member filters are active',
+  );
+
+  // Execute extracted clearMemberFilters body to verify reset of all 5 states in 1 click
+  const clearMatch = source.match(/function\s+clearMemberFilters\(\)\s*\{([\s\S]*?)\r?\n  \}/);
+  assert.ok(clearMatch, 'EquipePage must define clearMemberFilters()');
+  const runClear = new Function(
+    'setMemberSearchInput',
+    'setDebouncedMemberSearch',
+    'setMemberRole',
+    'setMemberStatus',
+    'setMemberPage',
+    clearMatch[1],
+  );
+  const state = {
+    input: 'ana@corp.com',
+    debounced: 'ana@corp.com',
+    role: 'reviewer',
+    status: 'revoked',
+    page: 4,
+  };
+  runClear(
+    v => {
+      state.input = v;
+    },
+    v => {
+      state.debounced = v;
+    },
+    v => {
+      state.role = v;
+    },
+    v => {
+      state.status = v;
+    },
+    v => {
+      state.page = v;
+    },
+  );
+  assert.deepEqual(state, {
+    input: '',
+    debounced: '',
+    role: 'all',
+    status: 'all',
+    page: 1,
+  });
+
+  // Single-pass memoized partition of activation requests without triple scan
+  assert.match(
+    source,
+    /useMemo\(\s*\(\)\s*=>\s*partitionActivationRequests\(credentialsQuery\.data\?\.requests\),\s*\[credentialsQuery\.data\?\.requests\],?\s*\)/,
+    'EquipePage must memoize partitionActivationRequests(credentialsQuery.data?.requests)',
+  );
+  assert.doesNotMatch(
+    source,
+    /credentialsQuery\.data\??\.requests\.(?:filter|some)\(/,
+    'EquipePage must not perform repeated .filter/.some scans over credentialsQuery.data.requests',
+  );
 });

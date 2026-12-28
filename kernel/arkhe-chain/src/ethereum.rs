@@ -54,10 +54,13 @@ pub(crate) fn build_hardened_rpc_client(
         let cert = reqwest::Certificate::from_pem(ca_bytes)
             .or_else(|_| reqwest::Certificate::from_der(ca_bytes))
             .map_err(|_| ChainError::RpcAuth)?;
-        arkhe_core::egress::hardened_http_client_builder(timeout, connect_timeout, true)
-            .add_root_certificate(cert)
-            .build()
-            .map_err(|_| ChainError::RpcUnavailable)
+        arkhe_core::egress::build_hardened_http_client_with_root_ca(
+            timeout,
+            connect_timeout,
+            true,
+            Some(cert),
+        )
+        .map_err(|_| ChainError::RpcUnavailable)
     } else {
         arkhe_core::egress::build_hardened_http_client(timeout, connect_timeout, true)
             .map_err(|_| ChainError::RpcUnavailable)
@@ -97,6 +100,46 @@ pub(crate) async fn read_bounded_json(
 ) -> Result<serde_json::Value, ChainError> {
     let bytes = read_bounded_body(resp, max_bytes).await?;
     serde_json::from_slice(&bytes).map_err(|_| ChainError::RpcUnavailable)
+}
+
+/// Aplica os cabeçalhos W3C Trace Context (`traceparent` e opcionalmente `tracestate`)
+/// do span ativo a uma requisição `reqwest::RequestBuilder`, sem sobrescrever cabeçalhos
+/// já definidos explicitamente pelo chamador.
+pub(crate) fn apply_w3c_trace_headers_to_reqwest(
+    req: reqwest::RequestBuilder,
+) -> reqwest::RequestBuilder {
+    arkhe_telemetry::apply_w3c_trace_headers(
+        req,
+        |builder, name| {
+            builder
+                .try_clone()
+                .and_then(|cloned| cloned.build().ok())
+                .is_some_and(|built| built.headers().contains_key(name))
+        },
+        |builder, name, value| builder.header(name, value),
+    )
+}
+
+/// Aplica cabeçalhos W3C Trace Context previamente capturados (por exemplo, antes de
+/// cruzar uma fronteira `std::thread::spawn`) a uma requisição `reqwest::RequestBuilder`,
+/// sem sobrescrever cabeçalhos já definidos explicitamente pelo chamador.
+pub(crate) fn apply_captured_w3c_trace_headers_to_reqwest(
+    mut req: reqwest::RequestBuilder,
+    w3c_headers: &[(&'static str, String)],
+) -> reqwest::RequestBuilder {
+    if w3c_headers.is_empty() {
+        return apply_w3c_trace_headers_to_reqwest(req);
+    }
+    for (name, value) in w3c_headers {
+        let already_present = req
+            .try_clone()
+            .and_then(|cloned| cloned.build().ok())
+            .is_some_and(|built| built.headers().contains_key(*name));
+        if !already_present {
+            req = req.header(*name, value);
+        }
+    }
+    req
 }
 
 /// Authentication header configuration for HTTP/HTTPS JSON-RPC endpoints.
@@ -1042,12 +1085,12 @@ pub(crate) fn post_json_with_config(
         None
     };
 
-    let addrs: Vec<std::net::SocketAddr> = (bare_host, port)
+    let resolved_addrs: Vec<std::net::SocketAddr> = (bare_host, port)
         .to_socket_addrs()
         .map_err(|_| ChainError::RpcUnavailable)?
         .collect();
     let addrs = arkhe_core::egress::SafeEgressResolver::new(true)
-        .validate_addrs(addrs)
+        .validate_addrs(resolved_addrs)
         .map_err(|_| ChainError::RpcUnavailable)?;
     let mut stream_opt = None;
     let mut last_timed_out = false;
@@ -1796,7 +1839,11 @@ mod tests {
             "ftp://127.0.0.1:8545",
             "http://rpc.example.com",
             "http://10.0.0.1:8545",
+            "https://10.0.0.1:8545",
             "https://10.0.0.1",
+            "https://172.16.0.1:8545",
+            "https://192.168.1.1:8545",
+            "https://100.64.0.1:8545",
             "https://100.64.0.1",
             "https://[fc00::1]",
             "https://[fd00:ec2::254]",
@@ -1807,7 +1854,11 @@ mod tests {
             "https://169.254.169.254",
             "http://[fe80::1]:8545",
             "https://[fe80::1]:8545",
+            "https://[fc00::1]:8545",
+            "https://[fd00:ec2::254]:8545",
             "http://[::ffff:169.254.169.254]:8545",
+            "https://[::ffff:10.0.0.1]:8545",
+            "https://metadata.google.internal/computeMetadata/v1/",
             "http://127.0.0.1:8545/path\r\nX-Injected: 1",
         ] {
             assert_eq!(
@@ -1862,11 +1913,13 @@ mod tests {
             "URL com user:pass@ não pode abrir conexão TCP"
         );
 
-        // 2. Rejeita URLs remotas sem TLS, CRLF, RFC1918/CGNAT/ULA e IPs link-local / metadados sem conectar.
+        // 2. Rejeita URLs remotas sem TLS, CRLF, RFC1918/CGNAT/ULA e IPs/hosts link-local / metadados sem conectar.
         for bad_url in [
             "http://rpc.example.com",
             "https://user:pass@rpc.example.com",
+            "https://10.0.0.1:8545",
             "https://10.0.0.1",
+            "https://100.64.0.1:8545",
             "https://100.64.0.1",
             "https://[fc00::1]",
             "https://[fd00:ec2::254]",
@@ -1874,7 +1927,10 @@ mod tests {
             "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254",
             "http://[fe80::1]:8545",
+            "https://[fc00::1]:8545",
+            "https://[fd00:ec2::254]:8545",
             "http://[::ffff:169.254.169.254]:8545",
+            "https://metadata.google.internal/computeMetadata/v1/",
             "http://127.0.0.1:8545/path\r\nX-Injected: 1",
             "ftp://127.0.0.1:8545",
         ] {
@@ -2016,5 +2072,101 @@ mod tests {
             .expect("payload de 1,5 MiB deve ser aceito dentro do teto de 2 MiB");
         ok_handle.join().expect("join 1.5MiB");
         assert!(raw.ends_with(r#"{"ok":true}"#));
+
+        // 6. Confirma que build_hardened_rpc_client usa SafeEgressResolver (fail-closed na resolução DNS).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let client = build_hardened_rpc_client(DEFAULT_RPC_REQUEST_TIMEOUT, None)
+                .expect("build_hardened_rpc_client deve construir cliente endurecido");
+            let err = client
+                .get("https://metadata.google.internal/computeMetadata/v1/")
+                .send()
+                .await
+                .expect_err(
+                    "build_hardened_rpc_client deve bloquear metadata via SafeEgressResolver",
+                );
+            assert!(
+                format!("{err:?}").contains("bloqueado na resolução DNS"),
+                "bloqueio de metadata deve partir de SafeEgressResolver (err={err:?})"
+            );
+        });
+    }
+
+    #[test]
+    fn apply_w3c_trace_headers_to_reqwest_injects_and_preserves_explicit_headers() {
+        use opentelemetry::trace::TracerProvider as _;
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use opentelemetry_sdk::trace::SdkTracerProvider;
+        use std::collections::HashMap;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+        let provider = SdkTracerProvider::builder().build();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_opentelemetry::layer().with_tracer(provider.tracer("ethereum-helper-w3c-test")),
+        );
+
+        let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let expected_prefix = format!("00-{expected_trace_id}-");
+        let expected_tracestate = "arkhe=ethereum-helper";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("ethereum.helper.w3c");
+            arkhe_telemetry::restore_parent(&span, &incoming);
+            let _entered = span.enter();
+
+            let http = reqwest::Client::new();
+            let built = apply_w3c_trace_headers_to_reqwest(http.post("http://127.0.0.1:8545"))
+                .build()
+                .expect("construir requisição");
+            let tp = built
+                .headers()
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+                .expect("traceparent deve ser injetado");
+            assert!(tp.starts_with(&expected_prefix));
+            assert_eq!(
+                built
+                    .headers()
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_tracestate)
+            );
+
+            let explicit_tp = "00-11111111111111111111111111111111-2222222222222222-01";
+            let captured = arkhe_telemetry::current_w3c_headers();
+            let preserved = apply_captured_w3c_trace_headers_to_reqwest(
+                http.post("http://127.0.0.1:8545")
+                    .header("TraceParent", explicit_tp),
+                &captured,
+            )
+            .build()
+            .expect("construir requisição com traceparent explícito");
+            let tp_values: Vec<&str> = preserved
+                .headers()
+                .get_all("traceparent")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            assert_eq!(tp_values, vec![explicit_tp]);
+            assert_eq!(
+                preserved
+                    .headers()
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_tracestate)
+            );
+        });
+
+        let _ = provider.shutdown();
     }
 }

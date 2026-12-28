@@ -1935,3 +1935,979 @@ fn stereo_dataset_manifest_rejeita_campos_desconhecidos_e_chaves_duplicadas_fail
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[test]
+fn consumidor_fusao_sensorial_deterministica_imu_encoder_depth_preserva_psd() {
+    use arkhe_perception::{
+        is_symmetric_psd, CaptureTiming, DepthCloudSample, DeterministicSensorFusionEkf, ImuSample,
+        JointEncoderSample, SensorFreshnessPolicy, SensorFusionFilter,
+    };
+
+    let policy = SensorFreshnessPolicy::default();
+    let mut ekf_a = DeterministicSensorFusionEkf::try_new(policy).expect("política padrão válida");
+    let mut ekf_b = DeterministicSensorFusionEkf::try_new(policy).expect("política padrão válida");
+
+    let initial = ekf_a.state();
+    assert!(is_symmetric_psd(&initial.covariance, 1e-12));
+
+    let imu_frames = [
+        ImuSample {
+            sequence: 1,
+            accel_mps2: [0.4, 0.0, 9.80665],
+            gyro_radps: [0.0, 0.0, 0.05],
+            timing: CaptureTiming {
+                captured_at_ns: 1_000_000_000,
+                stamped_at_ns: 1_000_001_000,
+                capture_to_timestamp_ns: 1_000,
+            },
+        },
+        ImuSample {
+            sequence: 2,
+            accel_mps2: [0.4, 0.0, 9.80665],
+            gyro_radps: [0.0, 0.0, 0.05],
+            timing: CaptureTiming {
+                captured_at_ns: 1_010_000_000,
+                stamped_at_ns: 1_010_001_000,
+                capture_to_timestamp_ns: 1_000,
+            },
+        },
+    ];
+
+    let encoder_frame = JointEncoderSample {
+        sequence: 1,
+        timing: CaptureTiming {
+            captured_at_ns: 1_012_000_000,
+            stamped_at_ns: 1_012_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        joint_positions_rad: vec![0.1, -0.2, 0.35, -0.15],
+        joint_velocities_radps: vec![0.5, 0.4, -0.3, 0.2],
+        odometry_velocity_mps: [1.2, 0.05, 0.0],
+        measurement_variance: 1e-3,
+    };
+
+    let depth_frame = DepthCloudSample {
+        sequence: 1,
+        timing: CaptureTiming {
+            captured_at_ns: 1_015_000_000,
+            stamped_at_ns: 1_015_002_000,
+            capture_to_timestamp_ns: 2_000,
+        },
+        points: vec![[1.5, 0.2, 0.4], [2.1, -0.5, 0.3], [3.0, 0.0, 0.8]],
+        pose_observation_m: [0.85, 0.02, 0.0],
+        yaw_observation_rad: Some(0.12),
+        position_variance_m2: 2e-3,
+        min_valid_points: 3,
+    };
+
+    let mut state_a = ekf_a
+        .ingest_imu(&imu_frames[0], 1_000_500_000)
+        .expect("primeiro IMU válido");
+    let mut state_b = ekf_b
+        .ingest_imu(&imu_frames[0], 1_000_500_000)
+        .expect("primeiro IMU válido");
+    assert_eq!(state_a, state_b);
+    assert!(is_symmetric_psd(&state_a.covariance, 1e-12));
+
+    state_a = ekf_a
+        .ingest_imu(&imu_frames[1], 1_010_500_000)
+        .expect("segundo IMU válido");
+    state_b = ekf_b
+        .ingest_imu(&imu_frames[1], 1_010_500_000)
+        .expect("segundo IMU válido");
+    assert_eq!(state_a, state_b);
+    let trace_before_encoder = state_a.covariance_trace;
+
+    state_a = ekf_a
+        .ingest_joint_encoder(&encoder_frame, 1_013_000_000)
+        .expect("encoder articular válido");
+    state_b = ekf_b
+        .ingest_joint_encoder(&encoder_frame, 1_013_000_000)
+        .expect("encoder articular válido");
+    assert_eq!(state_a, state_b);
+    assert!(
+        state_a.covariance_trace < trace_before_encoder,
+        "atualização de encoder articular deve reduzir incerteza da velocidade"
+    );
+    assert!(
+        state_a.velocity_mps[0] > 0.9,
+        "velocidade fundida deve convergir para a odometria articular (obtido {})",
+        state_a.velocity_mps[0]
+    );
+    let trace_before_depth = state_a.covariance_trace;
+
+    state_a = ekf_a
+        .ingest_depth_cloud(&depth_frame, 1_020_000_000)
+        .expect("nuvem Depth/LiDAR válida");
+    state_b = ekf_b
+        .ingest_depth_cloud(&depth_frame, 1_020_000_000)
+        .expect("nuvem Depth/LiDAR válida");
+
+    // Determinismo bit-a-bit entre duas instâncias independentes.
+    assert_eq!(state_a, state_b);
+    assert_eq!(state_a.state_digest, state_b.state_digest);
+    assert_eq!(state_a.imu_updates, 2);
+    assert_eq!(state_a.encoder_updates, 1);
+    assert_eq!(state_a.depth_updates, 1);
+    assert_eq!(state_a.rejected_frames, 0);
+    assert!(
+        state_a.covariance_trace < trace_before_depth,
+        "atualização de nuvem Depth/LiDAR deve reduzir incerteza de pose"
+    );
+    assert!(
+        (state_a.position_m[0] - 0.85).abs() < 0.05,
+        "posição X fundida deve convergir para observação Depth/LiDAR (obtido {})",
+        state_a.position_m[0]
+    );
+    assert!(
+        is_symmetric_psd(&state_a.covariance, 1e-12),
+        "covariância 9x9 deve permanecer estritamente simétrica positiva semidefinida"
+    );
+}
+
+#[test]
+fn consumidor_fusao_rejeita_fail_closed_regressivo_atrasado_corrompido_e_dimensao_invalida() {
+    use arkhe_perception::{
+        CaptureTiming, DepthCloudSample, DeterministicSensorFusionEkf, ImuSample,
+        JointEncoderSample, SensorFreshnessPolicy, SensorFusionError, SensorFusionFilter,
+        SensorModality,
+    };
+
+    // Política inválida deve falhar fechado na construção.
+    let bad_policy = SensorFreshnessPolicy {
+        imu_max_age_ns: 0,
+        ..SensorFreshnessPolicy::default()
+    };
+    assert!(matches!(
+        DeterministicSensorFusionEkf::try_new(bad_policy),
+        Err(SensorFusionError::InvalidPolicy(_))
+    ));
+
+    let mut ekf = DeterministicSensorFusionEkf::default();
+    let baseline_imu = ImuSample {
+        sequence: 1,
+        accel_mps2: [0.0, 0.0, 9.80665],
+        gyro_radps: [0.0, 0.0, 0.0],
+        timing: CaptureTiming {
+            captured_at_ns: 2_000_000_000,
+            stamped_at_ns: 2_000_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+    };
+    let clean_state = ekf
+        .ingest_imu(&baseline_imu, 2_000_500_000)
+        .expect("IMU inicial válida");
+
+    // 1. Timestamp regressivo / duplicado na IMU.
+    let regressive_imu = ImuSample {
+        sequence: 2,
+        timing: CaptureTiming {
+            captured_at_ns: 1_999_000_000,
+            stamped_at_ns: 1_999_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        ..baseline_imu
+    };
+    assert!(matches!(
+        ekf.ingest_imu(&regressive_imu, 2_001_000_000),
+        Err(SensorFusionError::RegressiveTimestamp {
+            modality: SensorModality::Imu,
+            ..
+        })
+    ));
+
+    // 2. Quadro IMU atrasado além da janela de frescor (5 ms).
+    let stale_imu = ImuSample {
+        sequence: 3,
+        timing: CaptureTiming {
+            captured_at_ns: 2_001_000_000,
+            stamped_at_ns: 2_001_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        ..baseline_imu
+    };
+    assert!(matches!(
+        ekf.ingest_imu(&stale_imu, 2_020_000_000),
+        Err(SensorFusionError::StaleFrame {
+            modality: SensorModality::Imu,
+            ..
+        })
+    ));
+
+    // 3. IMU corrompida com NaN / +Inf.
+    let nan_imu = ImuSample {
+        sequence: 4,
+        accel_mps2: [f64::NAN, 0.0, 9.80665],
+        timing: CaptureTiming {
+            captured_at_ns: 2_002_000_000,
+            stamped_at_ns: 2_002_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        ..baseline_imu
+    };
+    assert!(matches!(
+        ekf.ingest_imu(&nan_imu, 2_002_500_000),
+        Err(SensorFusionError::NonFiniteValue {
+            modality: SensorModality::Imu,
+            ..
+        })
+    ));
+
+    // 4. Encoder com dimensões divergentes (posições vs. velocidades).
+    let mismatched_encoder = JointEncoderSample {
+        sequence: 1,
+        timing: CaptureTiming {
+            captured_at_ns: 2_003_000_000,
+            stamped_at_ns: 2_003_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        joint_positions_rad: vec![0.1, 0.2],
+        joint_velocities_radps: vec![0.1],
+        odometry_velocity_mps: [0.5, 0.0, 0.0],
+        measurement_variance: 1e-3,
+    };
+    assert!(matches!(
+        ekf.ingest_joint_encoder(&mismatched_encoder, 2_003_500_000),
+        Err(SensorFusionError::InvalidDimensions {
+            modality: SensorModality::JointEncoder,
+            ..
+        })
+    ));
+
+    // 5. DepthCloud com ponto NaN e abaixo do mínimo de pontos.
+    let nan_depth = DepthCloudSample {
+        sequence: 1,
+        timing: CaptureTiming {
+            captured_at_ns: 2_004_000_000,
+            stamped_at_ns: 2_004_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        points: vec![[1.0, f64::INFINITY, 0.5]],
+        pose_observation_m: [1.0, 0.0, 0.0],
+        yaw_observation_rad: None,
+        position_variance_m2: 1e-2,
+        min_valid_points: 1,
+    };
+    assert!(matches!(
+        ekf.ingest_depth_cloud(&nan_depth, 2_004_500_000),
+        Err(SensorFusionError::NonFiniteValue {
+            modality: SensorModality::DepthCloud,
+            ..
+        })
+    ));
+
+    let sparse_depth = DepthCloudSample {
+        sequence: 2,
+        timing: CaptureTiming {
+            captured_at_ns: 2_005_000_000,
+            stamped_at_ns: 2_005_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        points: vec![[1.0, 0.2, 0.5]],
+        pose_observation_m: [1.0, 0.0, 0.0],
+        yaw_observation_rad: None,
+        position_variance_m2: 1e-2,
+        min_valid_points: 4,
+    };
+    assert!(matches!(
+        ekf.ingest_depth_cloud(&sparse_depth, 2_005_500_000),
+        Err(SensorFusionError::InvalidDimensions {
+            modality: SensorModality::DepthCloud,
+            ..
+        })
+    ));
+
+    // Invariante transacional fail-closed: o vetor de estado e a covariância NUNCA foram
+    // contaminados pelas 6 rejeições, e apenas rejected_frames avançou.
+    let after_rejections = ekf.state();
+    assert_eq!(after_rejections.position_m, clean_state.position_m);
+    assert_eq!(after_rejections.velocity_mps, clean_state.velocity_mps);
+    assert_eq!(
+        after_rejections.orientation_rad,
+        clean_state.orientation_rad
+    );
+    assert_eq!(after_rejections.covariance, clean_state.covariance);
+    assert_eq!(after_rejections.imu_updates, 1);
+    assert_eq!(after_rejections.encoder_updates, 0);
+    assert_eq!(after_rejections.depth_updates, 0);
+    assert_eq!(after_rejections.rejected_frames, 6);
+}
+
+#[test]
+fn consumidor_pc5_separa_validacao_cpu_de_hardware_orin_e_bloqueia_forjamento() {
+    use arkhe_perception::{
+        parse_json_str_strict, DefaultPc5ContractVerifier, Pc5AcceleratorContract,
+        Pc5ContractVerifier, Pc5ExecutionEnvironment, Pc5PrecisionProfile, Pc5RuntimeObservation,
+        Pc5TensorRtManifest, Pc5VerificationStatus, PC5_CONTRACT_VERSION,
+    };
+
+    let valid_sha = "a".repeat(64);
+    let contract = Pc5AcceleratorContract {
+        contract_version: PC5_CONTRACT_VERSION.into(),
+        manifest: Pc5TensorRtManifest {
+            engine_name: "yolov8n_640x480_fp16.engine".into(),
+            engine_sha256: valid_sha.clone(),
+            artifact_pin: None,
+            precision: Pc5PrecisionProfile::Fp16,
+            input_width: 640,
+            input_height: 480,
+            max_batch_size: 1,
+            expected_tensorrt_major: 10,
+            expected_cuda_major: 12,
+        },
+        latency_budget_p95_ms: 35.0,
+        latency_budget_p99_ms: 48.0,
+        min_fps: 30.0,
+        require_hardware_acceleration_for_pass: true,
+    };
+    let verifier = DefaultPc5ContractVerifier::new();
+
+    // 1. Validação em CPU: nunca forja HardwarePass; retorna ContractValidCpuOnly com hardware_verified=false.
+    let cpu_obs = Pc5RuntimeObservation {
+        environment: Pc5ExecutionEnvironment::CpuContractValidation,
+        hardware_accelerated: false,
+        device_name: None,
+        cuda_major: None,
+        tensorrt_major: None,
+        observed_engine_sha256: Some(valid_sha.clone()),
+        observed_precision: Some(Pc5PrecisionProfile::Fp16),
+        observed_p50_ms: None,
+        observed_p95_ms: None,
+        observed_p99_ms: None,
+        observed_frames: 0,
+    };
+    let cpu_res = verifier.verify_contract(&contract, &cpu_obs);
+    assert_eq!(cpu_res.status, Pc5VerificationStatus::ContractValidCpuOnly);
+    assert!(cpu_res.contract_valid);
+    assert!(
+        !cpu_res.hardware_verified,
+        "validação em CPU nunca pode marcar hardware_verified=true"
+    );
+    assert_eq!(cpu_res.epistemic_label, "NAO_VERIFICADO_EM_HARDWARE_CPU");
+    assert!(cpu_res.violations.is_empty());
+
+    // 2. Tentativa de forjar hardware_accelerated=true em CPU falha fechado (Failed).
+    let forged_cpu_obs = Pc5RuntimeObservation {
+        hardware_accelerated: true,
+        ..cpu_obs.clone()
+    };
+    let forged_res = verifier.verify_contract(&contract, &forged_cpu_obs);
+    assert_eq!(forged_res.status, Pc5VerificationStatus::Failed);
+    assert!(!forged_res.hardware_verified);
+    assert!(forged_res
+        .violations
+        .iter()
+        .any(|v| v.contains("CpuContractValidation")));
+
+    // 3. Execução real em Jetson Orin GPU dentro do orçamento e com SHA-256 correspondente -> HardwarePass.
+    let orin_obs = Pc5RuntimeObservation {
+        environment: Pc5ExecutionEnvironment::JetsonOrinGpu,
+        hardware_accelerated: true,
+        device_name: Some("NVIDIA Jetson AGX Orin 64GB".into()),
+        cuda_major: Some(12),
+        tensorrt_major: Some(10),
+        observed_engine_sha256: Some(valid_sha),
+        observed_precision: Some(Pc5PrecisionProfile::Fp16),
+        observed_p50_ms: Some(14.2),
+        observed_p95_ms: Some(22.8),
+        observed_p99_ms: Some(27.5),
+        observed_frames: 120,
+    };
+    let orin_res = verifier.verify_contract(&contract, &orin_obs);
+    assert_eq!(orin_res.status, Pc5VerificationStatus::HardwarePass);
+    assert!(orin_res.contract_valid);
+    assert!(orin_res.hardware_verified);
+    assert_eq!(orin_res.epistemic_label, "CONFIRMADO_HARDWARE_ORIN");
+    assert!(orin_res.violations.is_empty());
+    assert_eq!(orin_res.contract_digest, cpu_res.contract_digest);
+
+    // 4. Latência acima do orçamento PC-5 (p95 > 35 ms) em Orin -> Failed fail-closed.
+    let over_budget_obs = Pc5RuntimeObservation {
+        observed_p95_ms: Some(41.0),
+        ..orin_obs
+    };
+    let over_budget_res = verifier.verify_contract(&contract, &over_budget_obs);
+    assert_eq!(over_budget_res.status, Pc5VerificationStatus::Failed);
+    assert!(!over_budget_res.hardware_verified);
+    assert!(over_budget_res
+        .violations
+        .iter()
+        .any(|v| v.contains("excede orçamento PC-5")));
+
+    // 5. Compatibilidade com F0.1: contratos JSON rejeitam campos desconhecidos e chaves duplicadas.
+    let unknown_field_json = r#"{
+        "contract_version": "pc5-orin-trt/v1",
+        "manifest": {
+            "engine_name": "yolov8n.engine",
+            "engine_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "precision": "Fp16",
+            "input_width": 640,
+            "input_height": 480,
+            "max_batch_size": 1,
+            "expected_tensorrt_major": 10,
+            "expected_cuda_major": 12
+        },
+        "latency_budget_p95_ms": 35.0,
+        "latency_budget_p99_ms": 48.0,
+        "min_fps": 30.0,
+        "require_hardware_acceleration_for_pass": true,
+        "forged_bypass": true
+    }"#;
+    assert!(
+        parse_json_str_strict::<Pc5AcceleratorContract>(unknown_field_json).is_err(),
+        "Pc5AcceleratorContract deve rejeitar campo desconhecido (deny_unknown_fields)"
+    );
+}
+
+#[test]
+fn dual_tier_engine_fuses_33dof_encoders_and_rejects_stale_depth_without_blocking_1khz() {
+    use arkhe_perception::{
+        DepthFilterConfig, DepthFrame, DepthIntrinsics, JointEncoderVector33,
+        ProprioceptiveJointEncoderSample, SensorFusionError, JOINT_DOF_COUNT,
+    };
+
+    let config = DualTierConfig {
+        encoder_max_stale_ns: 20_000_000, // 20 ms para tolerar agendador de CI não-RT
+        depth_filter: DepthFilterConfig {
+            z_min_m: 0.25,
+            z_max_m: 8.0,
+            voxel_size_m: 0.10,
+            max_age_ns: 40_000_000, // 40 ms
+            max_skew_ns: 5_000_000,
+            max_invalid_ratio: 0.50,
+        },
+        ..DualTierConfig::default()
+    };
+
+    let camera = Box::new(StereoCameraCaptureAdapter::new(
+        config.frame_width,
+        config.frame_height,
+        0.12,
+        320.0,
+    ));
+    let engine = DualTierPerceptionEngine::start_with_pacer(
+        config,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        camera,
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
+
+    let make_33dof = |ts_ns: u64, base_pos: f32| -> JointEncoderVector33 {
+        let joints = core::array::from_fn(|i| ProprioceptiveJointEncoderSample {
+            joint_index: i as u8,
+            position_rad: base_pos + (i as f32) * 0.015,
+            velocity_rad_s: 0.05 + (i as f32) * 0.002,
+            torque_nm: 1.2,
+            temperature_c: 33.5,
+            error_code: 0,
+        });
+        JointEncoderVector33::new(ts_ns, joints)
+    };
+
+    // 1. Publica 33 encoders articulares frescos periodicamente (lock-free) e verifica fusão no EKF 1 kHz.
+    for _ in 0..35 {
+        let enc = make_33dof(engine.now_ns(), 0.30);
+        engine.publish_joint_encoders(&enc);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let snap_with_encoders = engine
+        .latest_fused_snapshot()
+        .expect("snapshot fundido deve estar disponível sem bloqueio");
+    let all_33_mask = (1u64 << JOINT_DOF_COUNT) - 1;
+    assert!(
+        snap_with_encoders.proprioceptive.encoders_available(),
+        "33 encoders frescos devem estar fundidos no estado proprioceptivo"
+    );
+    assert!(
+        !snap_with_encoders.proprioceptive.encoders_stale(),
+        "encoders frescos não devem ser marcados como obsoletos"
+    );
+    assert_eq!(
+        snap_with_encoders.proprioceptive.joint_valid_mask, all_33_mask,
+        "todas as 33 juntas devem constar válidas na máscara"
+    );
+    assert!(
+        snap_with_encoders.joint_encoders.is_some(),
+        "FusedPerceptionSnapshot deve expor o slot lock-free de JointEncoderVector33"
+    );
+    assert!(
+        snap_with_encoders.proprioceptive.joint_positions_rad[0] > 0.15,
+        "posição estimada da junta 0 deve convergir para o encoder publicado (obtido {})",
+        snap_with_encoders.proprioceptive.joint_positions_rad[0]
+    );
+    assert!(
+        snap_with_encoders.proprioceptive.joint_positions_rad[32]
+            > snap_with_encoders.proprioceptive.joint_positions_rad[0],
+        "perfil monotonicamente crescente das 33 juntas deve ser preservado"
+    );
+
+    // 2. Ingere DepthFrame válido no tier assíncrono de 30 Hz e confirma publicação do DepthCloudSummary.
+    let intrinsics = DepthIntrinsics {
+        fx: 500.0,
+        fy: 500.0,
+        cx: 4.0,
+        cy: 4.0,
+    };
+    let valid_depth = DepthFrame {
+        frame_id: 7,
+        width: 8,
+        height: 8,
+        captured_at_ns: engine.now_ns(),
+        intrinsics,
+        depth_m: vec![2.0; 64],
+    };
+    let cloud = engine
+        .ingest_depth_frame(&valid_depth)
+        .expect("DepthFrame válido deve gerar PointCloud3D e DepthCloudSummary lock-free");
+    let summary = cloud.summary();
+    assert_eq!(summary.frame_id, 7);
+    assert!(summary.point_count > 0);
+    assert!(summary.nearest_point_m.is_finite() && summary.nearest_point_m > 0.0);
+
+    let snap_with_depth = engine
+        .latest_fused_snapshot()
+        .expect("snapshot após DepthFrame válido");
+    assert_eq!(snap_with_depth.depth_cloud, Some(summary));
+    assert!(!snap_with_depth.depth_stale);
+    assert_eq!(snap_with_depth.depth_rejections_total, 0);
+
+    // 3. Rejeita fail-closed DepthFrame obsoleto (> max_age_ns) e com NaN sem corromper o último resumo válido.
+    // Garante que o relógio monotônico do motor já ultrapassou max_age_ns (40 ms).
+    while engine.now_ns() < config.depth_filter.max_age_ns + 15_000_000 {
+        let enc = make_33dof(engine.now_ns(), 0.30);
+        engine.publish_joint_encoders(&enc);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let stale_depth = DepthFrame {
+        frame_id: 8,
+        width: 4,
+        height: 4,
+        captured_at_ns: engine
+            .now_ns()
+            .saturating_sub(config.depth_filter.max_age_ns + 10_000_000),
+        intrinsics,
+        depth_m: vec![1.5; 16],
+    };
+    let stale_err = engine
+        .ingest_depth_frame(&stale_depth)
+        .expect_err("DepthFrame obsoleto deve ser rejeitado fail-closed");
+    assert!(
+        matches!(stale_err, SensorFusionError::StaleDepthFrame { .. }),
+        "esperado StaleDepthFrame, obtido: {stale_err:?}"
+    );
+
+    let nan_depth = DepthFrame {
+        frame_id: 9,
+        width: 2,
+        height: 2,
+        captured_at_ns: engine.now_ns(),
+        intrinsics,
+        depth_m: vec![1.0, f32::NAN, 1.5, 2.0],
+    };
+    let nan_err = engine
+        .ingest_depth_frame(&nan_depth)
+        .expect_err("DepthFrame com NaN deve ser rejeitado fail-closed");
+    assert!(
+        matches!(nan_err, SensorFusionError::NonFiniteDepthPixel { index: 1 }),
+        "esperado NonFiniteDepthPixel {{ index: 1 }}, obtido: {nan_err:?}"
+    );
+
+    let snap_after_rejections = engine
+        .latest_fused_snapshot()
+        .expect("snapshot após rejeições de depth");
+    assert_eq!(
+        snap_after_rejections.depth_cloud,
+        Some(summary),
+        "rejeições fail-closed nunca podem sobrescrever o último DepthCloudSummary válido"
+    );
+    assert_eq!(snap_after_rejections.depth_rejections_total, 2);
+
+    // 4. Interrompe atualização dos encoders por > encoder_max_stale_ns e confirma degradação fail-closed
+    //    sem interromper a cadência de 1 kHz do EKF proprioceptivo.
+    std::thread::sleep(Duration::from_millis(45));
+    let snap_stale_enc = engine
+        .latest_fused_snapshot()
+        .expect("snapshot após expiração dos encoders");
+    assert!(
+        snap_stale_enc.proprioceptive.encoders_stale(),
+        "encoders expirados devem acionar FLAG_ENCODERS_STALE em modo fail-closed"
+    );
+    assert!(
+        !snap_stale_enc.proprioceptive.encoders_available(),
+        "encoders expirados não podem permanecer marcados como disponíveis"
+    );
+
+    let metrics = engine.stop();
+    let prop_p99_ms = percentile_ms(&metrics.proprioceptive_cycle_ns, 0.99);
+    assert!(
+        metrics.ekf_effective_hz >= 990.0,
+        "loop proprioceptivo de 1 kHz degradou sob fusão 33-DOF + rejeições Depth: {:.1} Hz",
+        metrics.ekf_effective_hz
+    );
+    assert!(
+        prop_p99_ms <= 1.0,
+        "latência p99 do tier proprioceptivo excedeu 1.0 ms: {prop_p99_ms:.4} ms"
+    );
+}
+
+#[test]
+fn dual_tier_propaga_flags_encoders_33dof_e_ingere_depth_pointcloud_fail_closed() {
+    use arkhe_perception::{
+        DepthFrame, DepthIntrinsics, EncoderFrameSource, JointEncoderVector33,
+        ProprioceptiveJointEncoderSample, SensorFusionError, FLAG_ENCODERS_AVAILABLE,
+        FLAG_ENCODERS_STALE,
+    };
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
+
+    const MODE_FRESH: u8 = 0;
+    const MODE_STALE: u8 = 1;
+    const MODE_ABSENT: u8 = 2;
+
+    struct SwitchableEncoderSource {
+        mode: Arc<AtomicU8>,
+    }
+
+    impl EncoderFrameSource for SwitchableEncoderSource {
+        fn next_encoders(&mut self, clock: &MonotonicClock) -> Option<JointEncoderVector33> {
+            let now_ns = clock.now_ns();
+            match self.mode.load(Ordering::Acquire) {
+                MODE_FRESH => {
+                    let joints = core::array::from_fn(|idx| {
+                        let mut fb = ProprioceptiveJointEncoderSample::initial(idx as u8);
+                        fb.position_rad = 0.15 + (idx as f32) * 0.01;
+                        fb.velocity_rad_s = 0.05 + (idx as f32) * 0.002;
+                        fb
+                    });
+                    Some(JointEncoderVector33::new(now_ns, joints))
+                }
+                MODE_STALE => {
+                    // Feedback 20 ms atrasado (> 5 ms DEFAULT_ENCODER_MAX_STALE_NS) com valores
+                    // discrepantes que NÃO podem contaminar o estado articular do EKF.
+                    let joints = core::array::from_fn(|idx| {
+                        let mut fb = ProprioceptiveJointEncoderSample::initial(idx as u8);
+                        fb.position_rad = 3.0;
+                        fb.velocity_rad_s = -4.0;
+                        fb
+                    });
+                    Some(JointEncoderVector33::new(
+                        now_ns.saturating_sub(20_000_000),
+                        joints,
+                    ))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let encoder_mode = Arc::new(AtomicU8::new(MODE_FRESH));
+    let config = DualTierConfig {
+        depth_filter: arkhe_perception::DepthFilterConfig {
+            max_age_ns: 10_000_000,
+            ..arkhe_perception::DepthFilterConfig::default()
+        },
+        ..DualTierConfig::default()
+    };
+    let camera = Box::new(StereoCameraCaptureAdapter::new(
+        config.frame_width,
+        config.frame_height,
+        0.12,
+        320.0,
+    ));
+    let engine = DualTierPerceptionEngine::start_with_encoders_and_pacer(
+        config,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        camera,
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(SwitchableEncoderSource {
+            mode: Arc::clone(&encoder_mode),
+        }),
+        Box::new(HybridSpinPacer),
+    );
+
+    // 1. Fase nominal: FLAG_ENCODERS_AVAILABLE propagada em snapshot e canal MCU com 33-DOF fundidos.
+    let deadline_fresh = std::time::Instant::now() + Duration::from_secs(2);
+    let fresh_snap = loop {
+        if let Some(snap) = engine.latest_fused_snapshot() {
+            if (snap.proprioceptive.flags & FLAG_ENCODERS_AVAILABLE) != 0
+                && snap.proprioceptive.joint_positions_rad[0] > 0.05
+            {
+                break snap;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline_fresh,
+            "DualTierPerceptionEngine deveria propagar FLAG_ENCODERS_AVAILABLE com encoders frescos"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(fresh_snap.proprioceptive.encoders_available());
+    assert!(!fresh_snap.proprioceptive.encoders_stale());
+    assert_eq!(fresh_snap.proprioceptive.flags & FLAG_ENCODERS_STALE, 0);
+    assert!(
+        fresh_snap.proprioceptive.joint_positions_rad[32]
+            > fresh_snap.proprioceptive.joint_positions_rad[0]
+    );
+    assert!(fresh_snap.proprioceptive.encoder_timestamp_ns > 0);
+    let fresh_pos_j0 = fresh_snap.proprioceptive.joint_positions_rad[0];
+
+    let mut mcu_saw_available = false;
+    while let Some(pkt) = engine.pop_mcu_state() {
+        if (pkt.flags & FLAG_ENCODERS_AVAILABLE) != 0 {
+            mcu_saw_available = true;
+        }
+    }
+    assert!(
+        mcu_saw_available,
+        "canal MCU deve receber pacotes com FLAG_ENCODERS_AVAILABLE"
+    );
+
+    // 2. Fase obsoleta (> 5 ms): transição fail-closed para FLAG_ENCODERS_STALE sem corromper juntas.
+    encoder_mode.store(MODE_STALE, Ordering::Release);
+    let deadline_stale = std::time::Instant::now() + Duration::from_secs(2);
+    let stale_snap = loop {
+        if let Some(snap) = engine.latest_fused_snapshot() {
+            if (snap.proprioceptive.flags & FLAG_ENCODERS_STALE) != 0 {
+                break snap;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline_stale,
+            "DualTierPerceptionEngine deveria propagar FLAG_ENCODERS_STALE para encoders obsoletos"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(stale_snap.proprioceptive.encoders_stale());
+    assert!(!stale_snap.proprioceptive.encoders_available());
+    assert_eq!(stale_snap.proprioceptive.flags & FLAG_ENCODERS_AVAILABLE, 0);
+    assert!(
+        stale_snap.proprioceptive.joint_positions_rad[0] < 1.0
+            && stale_snap.proprioceptive.joint_positions_rad[0] >= fresh_pos_j0 - 0.05,
+        "encoders obsoletos não podem sobrescrever o estado articular estimado (obtido: {})",
+        stale_snap.proprioceptive.joint_positions_rad[0]
+    );
+
+    // 3. Ausência de leitura (`None`): permanece em FLAG_ENCODERS_STALE mantendo loop 1 kHz ativo.
+    encoder_mode.store(MODE_ABSENT, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(15));
+    let absent_snap = engine
+        .latest_fused_snapshot()
+        .expect("snapshot deve permanecer disponível quando fonte retorna None");
+    assert!(absent_snap.proprioceptive.encoders_stale());
+    assert!(!absent_snap.proprioceptive.encoders_available());
+
+    // 4. DepthFrame -> PointCloud3D fail-closed no DualTierPerceptionEngine.
+    let intrinsics = DepthIntrinsics {
+        fx: 500.0,
+        fy: 500.0,
+        cx: 1.0,
+        cy: 1.0,
+    };
+    let nan_depth = DepthFrame {
+        frame_id: 1,
+        width: 2,
+        height: 2,
+        captured_at_ns: engine.clock_now_ns(),
+        intrinsics,
+        depth_m: vec![1.0, f32::NAN, 1.5, 2.0],
+    };
+    assert_eq!(
+        engine.ingest_depth_frame(&nan_depth),
+        Err(SensorFusionError::NonFiniteDepthPixel { index: 1 })
+    );
+    assert!(engine.latest_point_cloud().is_none());
+
+    let valid_depth = DepthFrame {
+        frame_id: 2,
+        width: 2,
+        height: 2,
+        captured_at_ns: engine.clock_now_ns(),
+        intrinsics,
+        depth_m: vec![1.0, 1.5, 2.0, 2.5],
+    };
+    let cloud = engine
+        .ingest_depth_frame(&valid_depth)
+        .expect("DepthFrame válido deve gerar PointCloud3D no DualTierPerceptionEngine");
+    assert_eq!(cloud.frame_id, 2);
+    assert_eq!(cloud.valid_pixels, 4);
+    assert!(!cloud.points.is_empty());
+    assert_eq!(engine.latest_point_cloud(), Some(cloud.clone()));
+
+    let snap_with_cloud = engine
+        .latest_fused_snapshot()
+        .expect("snapshot fundido deve expor PointCloud3D");
+    assert_eq!(snap_with_cloud.point_cloud, Some(cloud.clone()));
+
+    // Quadro de profundidade obsoleto deve falhar fechado sem sobrescrever a nuvem válida.
+    let stale_depth = DepthFrame {
+        frame_id: 3,
+        width: 2,
+        height: 2,
+        captured_at_ns: engine.clock_now_ns().saturating_sub(250_000_000),
+        intrinsics,
+        depth_m: vec![3.0, 3.0, 3.0, 3.0],
+    };
+    assert!(matches!(
+        engine.ingest_depth_frame(&stale_depth),
+        Err(SensorFusionError::StaleDepthFrame { .. })
+    ));
+    assert_eq!(engine.latest_point_cloud(), Some(cloud));
+
+    let metrics = engine.stop();
+    assert!(metrics.ekf_cycles >= 20);
+    assert_eq!(metrics.depth_frames_processed, 1);
+    assert_eq!(metrics.depth_frames_rejected, 2);
+}
+
+#[test]
+fn proprioceptive_ekf_rejeita_encoder_timestamp_zero_e_regressivo_nos_primeiros_5ms() {
+    use arkhe_perception::{
+        CaptureTiming, ImuSample, JointEncoderVector33, ProprioceptiveJointEncoderSample,
+        SensorFusionError, SensorModality, DEFAULT_ENCODER_MAX_STALE_NS,
+    };
+
+    let make_imu = |seq: u64, captured_at_ns: u64| ImuSample {
+        sequence: seq,
+        timing: CaptureTiming {
+            captured_at_ns,
+            stamped_at_ns: captured_at_ns.saturating_add(1_000),
+            capture_to_timestamp_ns: 1_000,
+        },
+        accel_mps2: [0.02, -0.01, 9.80665],
+        gyro_radps: [0.001, -0.002, 0.0005],
+    };
+    let make_encoders = |captured_at_ns: u64, base_pos: f32, base_vel: f32| {
+        let joints = core::array::from_fn(|idx| {
+            let mut fb = ProprioceptiveJointEncoderSample::initial(idx as u8);
+            fb.position_rad = base_pos + (idx as f32) * 0.01;
+            fb.velocity_rad_s = base_vel + (idx as f32) * 0.002;
+            fb
+        });
+        JointEncoderVector33::new(captured_at_ns, joints)
+    };
+
+    // 1. Estabelece estado articular válido ainda nos primeiros 5 ms do relógio monotônico.
+    let mut ekf = ProprioceptiveEkf::new();
+    let initial_now_ns = 2_000_000u64; // 2 ms (< 5 ms DEFAULT_ENCODER_MAX_STALE_NS)
+    let imu_nominal = make_imu(1, 1_900_000);
+    let encoders_nominal = make_encoders(1_800_000, 0.15, 0.05);
+    let baseline = ekf
+        .step_with_encoders(
+            &imu_nominal,
+            &encoders_nominal,
+            0.001,
+            initial_now_ns,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect("encoders nominais nos primeiros 5 ms devem ser fundidos");
+    assert_eq!(baseline.joint_feedback_timestamp_ns, 1_800_000);
+    assert!(baseline.joint_positions_rad[0] > 0.05);
+
+    // 2. Reproduz `now_ns.saturating_sub(20_000_000) == 0` com `reference_ns < 5_000_000`:
+    //    deve falhar fechado com `StaleEncoderFeedback` sem sobrescrever `joint_pos`/`joint_vel`.
+    let reference_under_5ms = 2_500_000u64; // 2,5 ms (< 5 ms)
+    let imu_step2 = make_imu(2, reference_under_5ms - 100_000);
+    let zero_ts_encoders = make_encoders(reference_under_5ms.saturating_sub(20_000_000), 3.0, -4.0);
+    assert_eq!(zero_ts_encoders.captured_at_ns, 0);
+
+    let validate_err = zero_ts_encoders
+        .validate_against_timestamp(reference_under_5ms, DEFAULT_ENCODER_MAX_STALE_NS)
+        .expect_err("captured_at_ns == 0 deve falhar fechado mesmo com reference_ns < 5 ms");
+    assert!(
+        matches!(validate_err, SensorFusionError::StaleEncoderFeedback { .. }),
+        "esperado StaleEncoderFeedback para captured_at_ns == 0, obtido: {validate_err:?}"
+    );
+
+    let zero_err = ekf
+        .step_with_encoders(
+            &imu_step2,
+            &zero_ts_encoders,
+            0.001,
+            reference_under_5ms,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect_err("step_with_encoders deve rejeitar captured_at_ns == 0 nos primeiros 5 ms");
+    assert!(
+        matches!(zero_err, SensorFusionError::StaleEncoderFeedback { .. }),
+        "esperado StaleEncoderFeedback, obtido: {zero_err:?}"
+    );
+    assert_eq!(
+        ekf.current_state(),
+        baseline,
+        "timestamp zero não pode mutar joint_positions_rad nem joint_velocities_rad_s"
+    );
+
+    // 3. Timestamp duplicado (`captured_at_ns == last_joint_timestamp_ns`) dentro da janela de 5 ms:
+    //    deve falhar fechado com `RegressiveTimestamp` sem sobrescrever o estado.
+    let duplicate_encoders = make_encoders(1_800_000, 3.0, -4.0);
+    let dup_err = ekf
+        .step_with_encoders(
+            &imu_step2,
+            &duplicate_encoders,
+            0.001,
+            reference_under_5ms,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect_err("timestamp duplicado deve violar monotonicidade estrita");
+    assert_eq!(
+        dup_err,
+        SensorFusionError::RegressiveTimestamp {
+            modality: SensorModality::JointEncoder,
+            previous_ns: 1_800_000,
+            received_ns: 1_800_000,
+        }
+    );
+    assert_eq!(
+        ekf.current_state(),
+        baseline,
+        "timestamp duplicado não pode sobrescrever o estado do EKF"
+    );
+
+    // 4. Timestamp regressivo não nulo (`captured_at_ns < last_joint_timestamp_ns`) ainda dentro de 5 ms:
+    //    deve falhar fechado com `RegressiveTimestamp` sem sobrescrever o estado.
+    let regressive_encoders = make_encoders(1_200_000, 3.0, -4.0);
+    let reg_err = ekf
+        .step_with_encoders(
+            &imu_step2,
+            &regressive_encoders,
+            0.001,
+            reference_under_5ms,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect_err("timestamp regressivo deve falhar fechado mesmo dentro da janela de 5 ms");
+    assert_eq!(
+        reg_err,
+        SensorFusionError::RegressiveTimestamp {
+            modality: SensorModality::JointEncoder,
+            previous_ns: 1_800_000,
+            received_ns: 1_200_000,
+        }
+    );
+    assert_eq!(
+        ekf.current_state(),
+        baseline,
+        "timestamp regressivo não pode sobrescrever o estado do EKF"
+    );
+
+    // 5. Após rejeições fail-closed, novo vetor estritamente monotônico deve fundir normalmente.
+    let next_now_ns = 3_000_000u64;
+    let imu_step3 = make_imu(3, 2_900_000);
+    let next_encoders = make_encoders(2_800_000, 0.20, 0.06);
+    let recovered = ekf
+        .step_with_encoders(
+            &imu_step3,
+            &next_encoders,
+            0.001,
+            next_now_ns,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect("timestamp estritamente crescente deve retomar fusão nominal");
+    assert_eq!(recovered.joint_feedback_timestamp_ns, 2_800_000);
+    assert!(recovered.joint_positions_rad[0] > baseline.joint_positions_rad[0]);
+    assert!(recovered.joint_positions_rad[0] < 1.0);
+}

@@ -5,13 +5,12 @@ use crate::lgpd_retention::{
 };
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
 
@@ -1008,64 +1007,137 @@ impl Reranker for CalibratedScoreReranker {
         if hits.is_empty() {
             return Ok(Vec::new());
         }
+        let mut hit_docs: Vec<&Document> = Vec::with_capacity(hits.len());
+        let mut max_rrf = 0.0_f64;
         for hit in &hits {
             if !hit.score.is_finite() {
                 return Err("reranker received non-finite score".into());
             }
-            if index.document(&hit.id).is_none() {
-                return Err("reranker received unknown document".into());
-            }
+            let document = index
+                .document(&hit.id)
+                .ok_or("reranker received unknown document")?;
+            hit_docs.push(document);
+            max_rrf = max_rrf.max(hit.score);
         }
 
         let query_tokens = tokenize(query);
-        let query_unique: BTreeSet<&str> = query_tokens.iter().map(String::as_str).collect();
-        let query_bigrams: BTreeSet<(&str, &str)> = query_tokens
-            .windows(2)
-            .map(|w| (w[0].as_str(), w[1].as_str()))
-            .collect();
+        let mut query_unique: Vec<&str> = query_tokens.iter().map(String::as_str).collect();
+        query_unique.sort_unstable();
+        query_unique.dedup();
 
         let doc_count = index.doc_count() as f64;
         let term_idf = |term: &str| -> f64 {
             let df = index.term_df(term) as f64;
             (1.0 + (doc_count - df + 0.5).max(0.0) / (df + 0.5)).ln()
         };
-        let total_query_idf: f64 = query_unique.iter().map(|t| term_idf(t)).sum();
 
-        let max_rrf = hits.iter().map(|h| h.score).fold(0.0_f64, f64::max);
+        let mut query_term_map: HashMap<&str, (usize, f64)> =
+            HashMap::with_capacity(query_unique.len());
+        let mut total_query_idf = 0.0_f64;
+        for (idx, &term) in query_unique.iter().enumerate() {
+            let idf = term_idf(term);
+            total_query_idf += idf;
+            query_term_map.insert(term, (idx, idf));
+        }
+
+        let mut query_bigram_map: HashMap<(usize, usize), usize> =
+            HashMap::with_capacity(query_tokens.len().saturating_sub(1));
+        for w in query_tokens.windows(2) {
+            let prev_idx = query_term_map[w[0].as_str()].0;
+            let cur_idx = query_term_map[w[1].as_str()].0;
+            let next_idx = query_bigram_map.len();
+            query_bigram_map
+                .entry((prev_idx, cur_idx))
+                .or_insert(next_idx);
+        }
+
+        let query_unique_len = query_term_map.len();
+        let query_bigrams_len = query_bigram_map.len();
+
+        let mut token_buf = String::with_capacity(64);
+        let mut seen_q_terms = vec![0u32; query_unique_len];
+        let mut matched_terms: Vec<(usize, f64)> = Vec::with_capacity(query_unique_len);
+        let mut seen_q_bigrams = vec![0u32; query_bigrams_len];
+        let mut generation: u32 = 0;
 
         let mut scored: Vec<(Hit, f64)> = Vec::with_capacity(hits.len());
-        for hit in hits {
-            let document = index
-                .document(&hit.id)
-                .ok_or("reranker received unknown document")?;
-            let doc_tokens = tokenize(&document.text);
-            let doc_unique: BTreeSet<&str> = doc_tokens.iter().map(String::as_str).collect();
+        for (hit, document) in hits.into_iter().zip(hit_docs) {
+            matched_terms.clear();
+            let mut matched_bigrams: usize = 0;
+            let mut total_tokens: usize = 0;
+
+            if query_unique_len > 0 {
+                generation = generation.wrapping_add(1);
+                if generation == 0 {
+                    seen_q_terms.fill(0);
+                    seen_q_bigrams.fill(0);
+                    generation = 1;
+                }
+                let mut prev_q_idx: Option<usize> = None;
+
+                for raw in document
+                    .text
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                {
+                    total_tokens += 1;
+                    let token: &str =
+                        if raw.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+                            raw
+                        } else if raw.is_ascii() {
+                            token_buf.clear();
+                            token_buf.push_str(raw);
+                            token_buf.make_ascii_lowercase();
+                            token_buf.as_str()
+                        } else {
+                            token_buf.clear();
+                            for ch in raw.chars() {
+                                for lc in ch.to_lowercase() {
+                                    token_buf.push(lc);
+                                }
+                            }
+                            token_buf.as_str()
+                        };
+
+                    let cur_q_idx = if let Some(&(q_idx, idf)) = query_term_map.get(token) {
+                        if seen_q_terms[q_idx] != generation {
+                            seen_q_terms[q_idx] = generation;
+                            matched_terms.push((q_idx, idf));
+                        }
+                        if let Some(prev_idx) = prev_q_idx {
+                            if let Some(&bi_idx) = query_bigram_map.get(&(prev_idx, q_idx)) {
+                                if seen_q_bigrams[bi_idx] != generation {
+                                    seen_q_bigrams[bi_idx] = generation;
+                                    matched_bigrams += 1;
+                                }
+                            }
+                        }
+                        Some(q_idx)
+                    } else {
+                        None
+                    };
+                    prev_q_idx = cur_q_idx;
+                }
+            }
 
             let idf_coverage = if total_query_idf > 0.0 {
-                let matched_idf: f64 = query_unique
-                    .iter()
-                    .filter(|t| doc_unique.contains(*t))
-                    .map(|t| term_idf(t))
-                    .sum();
+                matched_terms.sort_unstable_by_key(|&(idx, _)| idx);
+                let matched_idf: f64 = matched_terms.iter().map(|&(_, idf)| idf).sum();
                 (matched_idf / total_query_idf).clamp(0.0, 1.0)
             } else {
                 0.0
             };
 
-            let bigram_coverage = if !query_bigrams.is_empty() {
-                let doc_bigrams: BTreeSet<(&str, &str)> = doc_tokens
-                    .windows(2)
-                    .map(|w| (w[0].as_str(), w[1].as_str()))
-                    .collect();
-                let matched = query_bigrams.intersection(&doc_bigrams).count();
-                (matched as f64 / query_bigrams.len() as f64).clamp(0.0, 1.0)
+            let bigram_coverage = if query_bigrams_len > 0 {
+                (matched_bigrams as f64 / query_bigrams_len as f64).clamp(0.0, 1.0)
             } else {
                 idf_coverage
             };
 
-            let lexical_density = if !query_unique.is_empty() && !doc_unique.is_empty() {
-                let overlap = query_unique.intersection(&doc_unique).count() as f64;
-                (overlap / ((query_unique.len() as f64) * (doc_unique.len() as f64)).sqrt())
+            let doc_unique_len = index.doc_unique_term_count(&hit.id).unwrap_or(total_tokens);
+            let lexical_density = if query_unique_len > 0 && doc_unique_len > 0 {
+                let overlap = matched_terms.len() as f64;
+                (overlap / ((query_unique_len as f64) * (doc_unique_len as f64)).sqrt())
                     .clamp(0.0, 1.0)
             } else {
                 0.0
@@ -1200,7 +1272,8 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
     {
         let mut seen = std::collections::HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if !seen.insert(key.clone()) {
+            let normalized: String = key.nfc().collect();
+            if !seen.insert(normalized) {
                 *self.duplicate_key = Some(key);
                 return Err(serde::de::Error::custom("chave JSON duplicada"));
             }
@@ -1212,8 +1285,11 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
     }
 }
 
-/// Desserializa um slice JSON de forma estrita, rejeitando chaves duplicadas
-/// em qualquer nível de aninhamento antes da desserialização tipada.
+/// Desserializa um slice JSON de forma estrita em conformidade F0.1
+/// (`UTF-8 -> NFC -> RFC 8785`), normalizando chaves de objetos em Unicode NFC
+/// e rejeitando chaves duplicadas literais ou por colisão NFC (ex.: `"caf\u{00e9}"`
+/// vs `"cafe\u{0301}"`) em qualquer nível de aninhamento antes da desserialização
+/// tipada.
 pub fn from_strict_json_slice<T: serde::de::DeserializeOwned>(slice: &[u8]) -> Result<T, String> {
     let mut duplicate_key: Option<String> = None;
     let mut deserializer = serde_json::Deserializer::from_slice(slice);
@@ -1234,8 +1310,10 @@ pub fn from_strict_json_slice<T: serde::de::DeserializeOwned>(slice: &[u8]) -> R
     serde_json::from_slice(slice).map_err(|e| e.to_string())
 }
 
-/// Desserializa uma string JSON de forma estrita, rejeitando chaves duplicadas
-/// em qualquer nível de aninhamento antes da desserialização tipada.
+/// Desserializa uma string JSON de forma estrita em conformidade F0.1
+/// (`UTF-8 -> NFC -> RFC 8785`), normalizando chaves de objetos em Unicode NFC
+/// e rejeitando chaves duplicadas literais ou por colisão NFC em qualquer nível
+/// de aninhamento antes da desserialização tipada.
 pub fn from_strict_json_str<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
     from_strict_json_slice(raw.as_bytes())
 }
@@ -1287,34 +1365,8 @@ pub trait AsyncCrossEncoderTransport: Send + Sync {
     ) -> Result<CrossEncoderResponse, String>;
 }
 
-/// Pool limitado de conexões TCP HTTP/1.1 keep-alive reutilizáveis para [`CrossEncoderHttpReranker`].
-struct KeepAliveHttpPool {
-    idle: Mutex<Vec<TcpStream>>,
-    max_idle: usize,
-}
-
-impl KeepAliveHttpPool {
-    const DEFAULT_MAX_IDLE: usize = 8;
-
-    fn new(max_idle: usize) -> Self {
-        Self {
-            idle: Mutex::new(Vec::new()),
-            max_idle: max_idle.max(1),
-        }
-    }
-
-    fn take(&self) -> Option<TcpStream> {
-        self.idle.lock().ok()?.pop()
-    }
-
-    fn put(&self, stream: TcpStream) {
-        if let Ok(mut guard) = self.idle.lock() {
-            if guard.len() < self.max_idle {
-                guard.push(stream);
-            }
-        }
-    }
-}
+/// Limite máximo (2 MiB) para o corpo JSON retornado pelo serviço cross-encoder.
+const MAX_CROSS_ENCODER_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Reranker HTTP opcional para serviços cross-encoder.
 ///
@@ -1325,33 +1377,36 @@ impl KeepAliveHttpPool {
 /// [`Self::with_calibrated_fallback`].
 pub struct CrossEncoderHttpReranker {
     endpoint: String,
-    timeout: Duration,
     bearer_token: Option<String>,
     transport: Option<Arc<dyn CrossEncoderTransport>>,
     async_transport: Option<Arc<dyn AsyncCrossEncoderTransport>>,
     fallback: Option<Arc<dyn Reranker>>,
-    pool: Arc<KeepAliveHttpPool>,
+    agent: ureq::Agent,
 }
 
 impl CrossEncoderHttpReranker {
     pub fn new(endpoint: impl Into<String>, timeout: Duration) -> Result<Self, String> {
-        let endpoint = endpoint.into().trim().to_string();
-        if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
-            return Err(
-                "endpoint do CrossEncoderHttpReranker deve iniciar com http:// ou https://".into(),
-            );
-        }
+        let raw_endpoint = endpoint.into();
+        arkhe_cognition_sdk::egress::validate_ureq_endpoint(&raw_endpoint, true)
+            .map_err(|err| format!("endpoint do CrossEncoderHttpReranker rejeitado: {err}"))?;
         if timeout.is_zero() {
             return Err("timeout do CrossEncoderHttpReranker deve ser > 0".into());
         }
+        let agent_config = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .max_redirects(0)
+            .max_redirects_will_error(true)
+            .http_status_as_error(false)
+            .proxy(None)
+            .build();
+        let agent = arkhe_cognition_sdk::egress::build_hardened_ureq_agent(agent_config, true);
         Ok(Self {
-            endpoint,
-            timeout,
+            endpoint: raw_endpoint,
             bearer_token: None,
             transport: None,
             async_transport: None,
             fallback: None,
-            pool: Arc::new(KeepAliveHttpPool::new(KeepAliveHttpPool::DEFAULT_MAX_IDLE)),
+            agent,
         })
     }
 
@@ -1388,11 +1443,10 @@ impl CrossEncoderHttpReranker {
         &self,
         request: &CrossEncoderRequest,
     ) -> Result<CrossEncoderResponse, String> {
-        post_http_json_with_pool(
+        post_http_json_with_agent(
+            &self.agent,
             &self.endpoint,
-            self.timeout,
             self.bearer_token.as_deref(),
-            &self.pool,
             request,
         )
     }
@@ -1412,343 +1466,69 @@ impl CrossEncoderHttpReranker {
     }
 }
 
-enum HttpExchangeError {
-    StaleConnection(String),
-    Fatal(String),
-}
-
-impl HttpExchangeError {
-    fn into_message(self) -> String {
-        match self {
-            Self::StaleConnection(msg) | Self::Fatal(msg) => msg,
-        }
-    }
-}
-
-fn is_stale_io_kind(kind: ErrorKind) -> bool {
+fn is_stale_ureq_error(err: &ureq::Error) -> bool {
     matches!(
-        kind,
-        ErrorKind::BrokenPipe
-            | ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::UnexpectedEof
+        err,
+        ureq::Error::Io(io_err)
+            if matches!(
+                io_err.kind(),
+                ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::UnexpectedEof
+            )
     )
 }
 
-fn parse_http_endpoint(endpoint: &str) -> Result<(&str, &str), String> {
-    let Some(rest) = endpoint.strip_prefix("http://") else {
-        return Err("endpoint https:// exige transporte TLS explícito via with_transport".into());
-    };
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    if host_port.is_empty() {
-        return Err("host ausente no endpoint do CrossEncoderHttpReranker".into());
-    }
-    Ok((host_port, path))
-}
-
-fn open_http_stream(host_port: &str, timeout: Duration) -> Result<TcpStream, String> {
-    let addr_str = if host_port.contains(':') {
-        host_port.to_string()
-    } else {
-        format!("{host_port}:80")
-    };
-    let addr = addr_str
-        .to_socket_addrs()
-        .map_err(|e| format!("falha ao resolver endpoint cross-encoder: {e}"))?
-        .next()
-        .ok_or_else(|| "nenhum endereço resolvido para endpoint cross-encoder".to_string())?;
-
-    let stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("falha ao conectar ao cross-encoder: {e}"))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| format!("falha ao configurar read timeout: {e}"))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|e| format!("falha ao configurar write timeout: {e}"))?;
-    Ok(stream)
-}
-
-fn read_chunked_body<R: BufRead>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Vec<u8>, HttpExchangeError> {
-    let mut body = Vec::new();
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = reader
-            .read_until(b'\n', &mut line)
-            .map_err(|e| HttpExchangeError::Fatal(format!("falha ao ler chunk HTTP: {e}")))?;
-        if n == 0 {
-            return Err(HttpExchangeError::Fatal(
-                "resposta chunked truncada do cross-encoder".into(),
-            ));
-        }
-        let line_str = std::str::from_utf8(&line)
-            .map_err(|_| HttpExchangeError::Fatal("tamanho de chunk não UTF-8".into()))?
-            .trim();
-        let hex_len = line_str.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_len, 16)
-            .map_err(|_| HttpExchangeError::Fatal("tamanho de chunk HTTP inválido".into()))?;
-        if chunk_len == 0 {
-            // Consome eventuais trailers até a linha em branco final.
-            loop {
-                line.clear();
-                let t = reader.read_until(b'\n', &mut line).map_err(|e| {
-                    HttpExchangeError::Fatal(format!("falha ao ler trailer HTTP: {e}"))
-                })?;
-                if t == 0 || line == b"\r\n" || line == b"\n" {
-                    break;
-                }
-            }
-            return Ok(body);
-        }
-        if body.len().saturating_add(chunk_len) > max_bytes {
-            return Err(HttpExchangeError::Fatal(
-                "resposta cross-encoder excedeu limite de 2 MiB".into(),
-            ));
-        }
-        let start = body.len();
-        body.resize(start + chunk_len, 0);
-        reader.read_exact(&mut body[start..]).map_err(|e| {
-            HttpExchangeError::Fatal(format!("falha ao ler corpo chunked cross-encoder: {e}"))
-        })?;
-        // Consome CRLF delimitador do chunk.
-        let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf).map_err(|e| {
-            HttpExchangeError::Fatal(format!("delimitador de chunk HTTP inválido: {e}"))
-        })?;
-        if crlf != *b"\r\n" {
-            return Err(HttpExchangeError::Fatal(
-                "delimitador de chunk HTTP inválido".into(),
-            ));
-        }
-    }
-}
-
-fn exchange_http_json(
-    stream: &mut TcpStream,
-    req_head: &[u8],
-    req_body: &[u8],
-    reused: bool,
-) -> Result<(u16, Vec<u8>, bool), HttpExchangeError> {
-    const MAX_HEADER_BYTES: usize = 64 * 1024;
-    const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-
-    if let Err(err) = stream
-        .write_all(req_head)
-        .and_then(|()| stream.write_all(req_body))
-    {
-        let msg = format!("falha ao enviar requisição cross-encoder: {err}");
-        return Err(if reused && is_stale_io_kind(err.kind()) {
-            HttpExchangeError::StaleConnection(msg)
-        } else {
-            HttpExchangeError::Fatal(msg)
-        });
-    }
-
-    let mut reader = BufReader::new(stream);
-    let mut status_line = Vec::new();
-    match reader.read_until(b'\n', &mut status_line) {
-        Ok(0) => {
-            let msg = "resposta HTTP vazia do cross-encoder".to_string();
-            return Err(if reused {
-                HttpExchangeError::StaleConnection(msg)
-            } else {
-                HttpExchangeError::Fatal(msg)
-            });
-        }
-        Ok(_) => {}
-        Err(err) => {
-            let msg = format!("falha ao ler status HTTP do cross-encoder: {err}");
-            return Err(if reused && is_stale_io_kind(err.kind()) {
-                HttpExchangeError::StaleConnection(msg)
-            } else {
-                HttpExchangeError::Fatal(msg)
-            });
-        }
-    }
-
-    let mut header_bytes = status_line.len();
-    let status_str = std::str::from_utf8(&status_line).map_err(|_| {
-        HttpExchangeError::Fatal("cabeçalho HTTP não UTF-8 do cross-encoder".into())
-    })?;
-    let mut status_parts = status_str.split_whitespace();
-    let http_version = status_parts
-        .next()
-        .ok_or_else(|| HttpExchangeError::Fatal("status HTTP inválido do cross-encoder".into()))?;
-    let is_http_1_0 = http_version.eq_ignore_ascii_case("HTTP/1.0");
-    let status_code = status_parts
-        .next()
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| HttpExchangeError::Fatal("status HTTP inválido do cross-encoder".into()))?;
-
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    let mut server_close = false;
-    let mut server_keep_alive = false;
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = reader.read_until(b'\n', &mut line).map_err(|e| {
-            HttpExchangeError::Fatal(format!(
-                "falha ao ler cabeçalhos HTTP do cross-encoder: {e}"
-            ))
-        })?;
-        if n == 0 {
-            return Err(HttpExchangeError::Fatal(
-                "resposta HTTP inválida do cross-encoder".into(),
-            ));
-        }
-        header_bytes = header_bytes.saturating_add(n);
-        if header_bytes > MAX_HEADER_BYTES {
-            return Err(HttpExchangeError::Fatal(
-                "cabeçalho HTTP do cross-encoder excedeu limite de 64 KiB".into(),
-            ));
-        }
-        if line == b"\r\n" || line == b"\n" {
-            break;
-        }
-        let header_line = std::str::from_utf8(&line).map_err(|_| {
-            HttpExchangeError::Fatal("cabeçalho HTTP não UTF-8 do cross-encoder".into())
-        })?;
-        if let Some((name, value)) = header_line.split_once(':') {
-            let name = name.trim();
-            let value = value.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                let parsed = value.parse::<usize>().map_err(|_| {
-                    HttpExchangeError::Fatal("Content-Length inválido do cross-encoder".into())
-                })?;
-                if let Some(prev) = content_length {
-                    if prev != parsed {
-                        return Err(HttpExchangeError::Fatal(
-                            "Content-Length conflitante do cross-encoder".into(),
-                        ));
-                    }
-                }
-                content_length = Some(parsed);
-            } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                if value
-                    .split(',')
-                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
-                {
-                    is_chunked = true;
-                }
-            } else if name.eq_ignore_ascii_case("connection") {
-                for tok in value.split(',') {
-                    let tok = tok.trim();
-                    if tok.eq_ignore_ascii_case("close") {
-                        server_close = true;
-                    } else if tok.eq_ignore_ascii_case("keep-alive") {
-                        server_keep_alive = true;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut keep_alive = if is_http_1_0 {
-        server_keep_alive && !server_close
-    } else {
-        !server_close
-    };
-
-    let body = if is_chunked {
-        read_chunked_body(&mut reader, MAX_RESPONSE_BYTES)?
-    } else if let Some(len) = content_length {
-        if len > MAX_RESPONSE_BYTES {
-            return Err(HttpExchangeError::Fatal(
-                "resposta cross-encoder excedeu limite de 2 MiB".into(),
-            ));
-        }
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).map_err(|e| {
-            HttpExchangeError::Fatal(format!("falha ao ler resposta cross-encoder: {e}"))
-        })?;
-        buf
-    } else {
-        keep_alive = false;
-        let mut buf = Vec::new();
-        (&mut reader)
-            .take((MAX_RESPONSE_BYTES + 1) as u64)
-            .read_to_end(&mut buf)
-            .map_err(|e| {
-                HttpExchangeError::Fatal(format!("falha ao ler resposta cross-encoder: {e}"))
-            })?;
-        if buf.len() > MAX_RESPONSE_BYTES {
-            return Err(HttpExchangeError::Fatal(
-                "resposta cross-encoder excedeu limite de 2 MiB".into(),
-            ));
-        }
-        buf
-    };
-
-    if !reader.buffer().is_empty() {
-        keep_alive = false;
-    }
-
-    Ok((status_code, body, keep_alive))
-}
-
-fn post_http_json_with_pool(
+fn post_http_json_with_agent(
+    agent: &ureq::Agent,
     endpoint: &str,
-    timeout: Duration,
     bearer_token: Option<&str>,
-    pool: &KeepAliveHttpPool,
     request: &CrossEncoderRequest,
 ) -> Result<CrossEncoderResponse, String> {
-    let (host_port, path) = parse_http_endpoint(endpoint)?;
+    if let Some(token) = bearer_token {
+        if token.is_empty()
+            || token
+                .bytes()
+                .any(|b| b <= 0x1F || b == 0x7F || b.is_ascii_whitespace())
+        {
+            return Err(
+                "bearer_token do CrossEncoderHttpReranker contém caracteres de controle ou espaços inválidos"
+                    .into(),
+            );
+        }
+    }
     let body = serde_json::to_vec(request)
         .map_err(|e| format!("falha ao serializar requisição cross-encoder: {e}"))?;
 
-    let mut req_head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
-        body.len()
-    );
-    if let Some(token) = bearer_token {
-        req_head.push_str(&format!("Authorization: Bearer {token}\r\n"));
-    }
-    req_head.push_str("\r\n");
-
-    let (status_code, response_body) = if let Some(mut pooled_stream) = pool.take() {
-        match exchange_http_json(&mut pooled_stream, req_head.as_bytes(), &body, true) {
-            Ok((status, resp_body, keep_alive)) => {
-                if keep_alive && (200..300).contains(&status) {
-                    pool.put(pooled_stream);
-                }
-                (status, resp_body)
-            }
-            Err(HttpExchangeError::StaleConnection(_)) => {
-                drop(pooled_stream);
-                let mut fresh_stream = open_http_stream(host_port, timeout)?;
-                let (status, resp_body, keep_alive) =
-                    exchange_http_json(&mut fresh_stream, req_head.as_bytes(), &body, false)
-                        .map_err(HttpExchangeError::into_message)?;
-                if keep_alive && (200..300).contains(&status) {
-                    pool.put(fresh_stream);
-                }
-                (status, resp_body)
-            }
-            Err(HttpExchangeError::Fatal(msg)) => return Err(msg),
+    let send_once = || {
+        let mut req = agent
+            .post(endpoint)
+            .header("Content-Type", "application/json");
+        if let Some(token) = bearer_token {
+            req = req.header("Authorization", &format!("Bearer {token}"));
         }
-    } else {
-        let mut fresh_stream = open_http_stream(host_port, timeout)?;
-        let (status, resp_body, keep_alive) =
-            exchange_http_json(&mut fresh_stream, req_head.as_bytes(), &body, false)
-                .map_err(HttpExchangeError::into_message)?;
-        if keep_alive && (200..300).contains(&status) {
-            pool.put(fresh_stream);
-        }
-        (status, resp_body)
+        req.send(body.as_slice())
     };
 
+    let mut response = match send_once() {
+        Ok(resp) => resp,
+        Err(err) if is_stale_ureq_error(&err) => send_once()
+            .map_err(|retry_err| format!("falha HTTP ao chamar cross-encoder: {retry_err}"))?,
+        Err(err) => return Err(format!("falha HTTP ao chamar cross-encoder: {err}")),
+    };
+
+    let status_code = response.status().as_u16();
     if !(200..300).contains(&status_code) {
         return Err(format!("cross-encoder retornou HTTP {status_code}"));
     }
+
+    let response_body = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_CROSS_ENCODER_RESPONSE_BYTES)
+        .read_to_vec()
+        .map_err(|e| format!("falha ao ler resposta cross-encoder: {e}"))?;
 
     from_strict_json_slice(&response_body)
         .map_err(|e| format!("JSON inválido retornado pelo cross-encoder: {e}"))
@@ -1876,20 +1656,13 @@ impl AsyncReranker for CrossEncoderHttpReranker {
                 .and_then(|resp| apply_cross_encoder_response(&hits, &rrf_by_id, resp))
         } else {
             let endpoint = self.endpoint.clone();
-            let timeout = self.timeout;
             let bearer_token = self.bearer_token.clone();
             let transport = self.transport.clone();
-            let pool = Arc::clone(&self.pool);
+            let agent = self.agent.clone();
 
             tokio::task::spawn_blocking(move || match transport {
                 Some(transport) => transport.score(&req),
-                None => post_http_json_with_pool(
-                    &endpoint,
-                    timeout,
-                    bearer_token.as_deref(),
-                    &pool,
-                    &req,
-                ),
+                None => post_http_json_with_agent(&agent, &endpoint, bearer_token.as_deref(), &req),
             })
             .await
             .map_err(|err| format!("falha ao executar cross-encoder HTTP em spawn_blocking: {err}"))
@@ -2023,11 +1796,11 @@ impl HybridRetriever {
         };
         let lexical: Vec<String> = self
             .lexical
-            .search(query, self.lexical.doc_count())
+            .search_filtered(query, self.candidate_limit, |id| {
+                self.lexical.document(id).is_some_and(is_eligible)
+            })
             .into_iter()
-            .filter(|hit| self.lexical.document(&hit.id).is_some_and(is_eligible))
-            .take(self.candidate_limit)
-            .map(|hit| hit.id)
+            .map(|(id, _score)| id)
             .collect();
         reciprocal_rank_fusion(
             Ok(lexical),
@@ -2477,12 +2250,13 @@ pub fn tokenize(text: &str) -> Vec<String> {
 }
 
 pub struct Bm25Index {
-    documents: BTreeMap<String, Document>,
-    postings: BTreeMap<String, Vec<(String, usize)>>,
-    lengths: BTreeMap<String, usize>,
+    documents: BTreeMap<String, (Document, u32)>,
+    doc_ids: Vec<String>,
+    norm_factors: Vec<f64>,
+    unique_term_counts: Vec<u32>,
+    postings: HashMap<String, Vec<(u32, u32)>>,
     average_length: f64,
     k1: f64,
-    b: f64,
 }
 
 impl Bm25Index {
@@ -2490,41 +2264,70 @@ impl Bm25Index {
         if !k1.is_finite() || k1 <= 0.0 || !b.is_finite() || !(0.0..=1.0).contains(&b) {
             return Err("BM25 requires finite k1 > 0 and 0 <= b <= 1".into());
         }
-        let mut index = Self {
-            documents: BTreeMap::new(),
-            postings: BTreeMap::new(),
-            lengths: BTreeMap::new(),
-            average_length: 0.0,
-            k1,
-            b,
-        };
+        if u32::try_from(documents.len()).is_err() {
+            return Err("BM25 index exceeds u32 document capacity".into());
+        }
+        let cap = documents.len();
+        let mut doc_map = BTreeMap::new();
+        let mut doc_ids = Vec::with_capacity(cap);
+        let mut lengths = Vec::with_capacity(cap);
+        let mut unique_term_counts = Vec::with_capacity(cap);
+        let mut postings: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+        let mut total_length: usize = 0;
+
         for document in documents {
             if document.id.trim().is_empty()
                 || document.id != document.id.trim()
-                || index.documents.contains_key(&document.id)
+                || doc_map.contains_key(&document.id)
             {
                 return Err("empty, padded, or duplicate document ID".into());
             }
+            let doc_idx = doc_ids.len() as u32;
             let tokens = tokenize(&document.text);
-            index.lengths.insert(document.id.clone(), tokens.len());
-            let mut frequencies = BTreeMap::new();
+            let doc_len = tokens.len();
+            total_length += doc_len;
+            lengths.push(doc_len);
+
+            let mut frequencies: HashMap<String, u32> = HashMap::new();
             for token in tokens {
-                *frequencies.entry(token).or_insert(0usize) += 1;
+                let entry = frequencies.entry(token).or_insert(0u32);
+                *entry = entry
+                    .checked_add(1)
+                    .ok_or_else(|| "BM25 term frequency exceeds u32 capacity".to_string())?;
             }
+            let unique_count = u32::try_from(frequencies.len())
+                .map_err(|_| "BM25 unique term count exceeds u32 capacity".to_string())?;
+            unique_term_counts.push(unique_count);
             for (term, frequency) in frequencies {
-                index
-                    .postings
-                    .entry(term)
-                    .or_default()
-                    .push((document.id.clone(), frequency));
+                postings.entry(term).or_default().push((doc_idx, frequency));
             }
-            index.documents.insert(document.id.clone(), document);
+            doc_ids.push(document.id.clone());
+            doc_map.insert(document.id.clone(), (document, doc_idx));
         }
-        if !index.documents.is_empty() {
-            index.average_length =
-                index.lengths.values().sum::<usize>() as f64 / index.documents.len() as f64;
-        }
-        Ok(index)
+
+        let average_length = if doc_ids.is_empty() {
+            0.0
+        } else {
+            total_length as f64 / doc_ids.len() as f64
+        };
+        let norm_factors = if average_length > 0.0 {
+            lengths
+                .into_iter()
+                .map(|len| 1.0 - b + b * len as f64 / average_length)
+                .collect()
+        } else {
+            vec![0.0; doc_ids.len()]
+        };
+
+        Ok(Self {
+            documents: doc_map,
+            doc_ids,
+            norm_factors,
+            unique_term_counts,
+            postings,
+            average_length,
+            k1,
+        })
     }
 
     /// Constrói um índice BM25 validando previamente o lote contra chaff/duplicação por tenant
@@ -2544,51 +2347,136 @@ impl Bm25Index {
     }
 
     pub fn document(&self, id: &str) -> Option<&Document> {
-        self.documents.get(id)
+        self.documents.get(id).map(|(doc, _)| doc)
     }
     pub fn documents(&self) -> impl Iterator<Item = &Document> {
-        self.documents.values()
+        self.documents.values().map(|(doc, _)| doc)
     }
     pub fn doc_count(&self) -> usize {
         self.documents.len()
+    }
+    /// Retorna a quantidade de termos únicos indexados para o documento `id`.
+    pub fn doc_unique_term_count(&self, id: &str) -> Option<usize> {
+        self.documents
+            .get(id)
+            .and_then(|(_, doc_idx)| self.unique_term_counts.get(*doc_idx as usize))
+            .map(|&count| count as usize)
     }
     pub fn term_df(&self, term: &str) -> usize {
         self.postings.get(term).map_or(0, Vec::len)
     }
 
-    /// Positive Robertson IDF: ln(1 + (N - df + .5)/(df + .5)).
-    /// Repeated query terms contribute once. Zero-match documents are omitted.
-    pub fn search(&self, query: &str, k: usize) -> Vec<Hit> {
+    fn search_filtered_raw<F: FnMut(&str) -> bool>(
+        &self,
+        query: &str,
+        k: usize,
+        mut predicate: F,
+    ) -> Vec<(u32, f64)> {
         if k == 0 || self.average_length == 0.0 {
             return Vec::new();
         }
-        let mut scores = BTreeMap::<String, f64>::new();
-        for term in tokenize(query).into_iter().collect::<BTreeSet<_>>() {
-            if let Some(postings) = self.postings.get(&term) {
+        let mut terms = tokenize(query);
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        terms.sort_unstable();
+        terms.dedup();
+
+        let n = self.doc_ids.len();
+        let n_f64 = n as f64;
+        let mut term_postings: Vec<(&[(u32, u32)], f64)> = Vec::with_capacity(terms.len());
+        for term in &terms {
+            if let Some(postings) = self.postings.get(term.as_str()) {
                 let df = postings.len() as f64;
-                let idf = (1.0 + (self.documents.len() as f64 - df + 0.5) / (df + 0.5)).ln();
-                for (id, tf) in postings {
-                    let tf = *tf as f64;
-                    let norm =
-                        1.0 - self.b + self.b * self.lengths[id] as f64 / self.average_length;
-                    // Equivalent forms avoid overflow for very large k1 and
-                    // reciprocal overflow for tiny positive k1.
-                    let weight = if self.k1 >= 1.0 {
-                        (1.0 + 1.0 / self.k1) / (1.0 / self.k1 + norm / tf)
-                    } else {
-                        tf * (self.k1 + 1.0) / (tf + self.k1 * norm)
-                    };
-                    *scores.entry(id.clone()).or_default() += idf * weight;
+                let idf = (1.0 + (n_f64 - df + 0.5) / (df + 0.5)).ln();
+                term_postings.push((postings.as_slice(), idf));
+            }
+        }
+        if term_postings.is_empty() {
+            return Vec::new();
+        }
+
+        let mut scores = vec![0.0_f64; n];
+        let mut touched: Vec<u32> = Vec::new();
+
+        // Equivalent forms avoid overflow for very large k1 and
+        // reciprocal overflow for tiny positive k1.
+        if self.k1 >= 1.0 {
+            let inv_k1 = 1.0 / self.k1;
+            let one_plus_inv_k1 = 1.0 + inv_k1;
+            for (postings, idf) in term_postings {
+                for &(doc_idx, tf) in postings {
+                    let idx = doc_idx as usize;
+                    let norm = self.norm_factors[idx];
+                    let weight = one_plus_inv_k1 / (inv_k1 + norm / tf as f64);
+                    let delta = idf * weight;
+                    if scores[idx] == 0.0 {
+                        touched.push(doc_idx);
+                    }
+                    scores[idx] += delta;
+                }
+            }
+        } else {
+            let k1 = self.k1;
+            let k1_plus_one = k1 + 1.0;
+            for (postings, idf) in term_postings {
+                for &(doc_idx, tf) in postings {
+                    let idx = doc_idx as usize;
+                    let tf_f64 = tf as f64;
+                    let norm = self.norm_factors[idx];
+                    let weight = tf_f64 * k1_plus_one / (tf_f64 + k1 * norm);
+                    let delta = idf * weight;
+                    if scores[idx] == 0.0 {
+                        touched.push(doc_idx);
+                    }
+                    scores[idx] += delta;
                 }
             }
         }
-        let mut hits: Vec<_> = scores
+
+        let mut candidates: Vec<(u32, f64)> = touched
             .into_iter()
-            .map(|(id, score)| Hit { id, score })
+            .filter(|&doc_idx| predicate(&self.doc_ids[doc_idx as usize]))
+            .map(|doc_idx| (doc_idx, scores[doc_idx as usize]))
             .collect();
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-        hits.truncate(k);
-        hits
+
+        let cmp = |a: &(u32, f64), b: &(u32, f64)| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| self.doc_ids[a.0 as usize].cmp(&self.doc_ids[b.0 as usize]))
+        };
+        if candidates.len() > k {
+            candidates.select_nth_unstable_by(k, cmp);
+            candidates.truncate(k);
+        }
+        candidates.sort_unstable_by(cmp);
+        candidates
+    }
+
+    /// Positive Robertson IDF: ln(1 + (N - df + .5)/(df + .5)).
+    /// Repeated query terms contribute once. Zero-match documents are omitted.
+    pub fn search(&self, query: &str, k: usize) -> Vec<Hit> {
+        self.search_filtered_raw(query, k, |_| true)
+            .into_iter()
+            .map(|(doc_idx, score)| Hit {
+                id: self.doc_ids[doc_idx as usize].clone(),
+                score,
+            })
+            .collect()
+    }
+
+    /// Busca BM25 filtrada por predicado sobre o identificador do documento,
+    /// retornando até `k` pares `(doc_id, score)` em ordem determinística
+    /// (`score` decrescente, `doc_id` crescente em empates).
+    pub fn search_filtered<F: FnMut(&str) -> bool>(
+        &self,
+        query: &str,
+        k: usize,
+        predicate: F,
+    ) -> Vec<(String, f64)> {
+        self.search_filtered_raw(query, k, predicate)
+            .into_iter()
+            .map(|(doc_idx, score)| (self.doc_ids[doc_idx as usize].clone(), score))
+            .collect()
     }
 }
 
@@ -2705,5 +2593,113 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fallback_ranked, expected_calibrated);
+    }
+
+    #[test]
+    fn test_cross_encoder_rejects_crlf_userinfo_and_non_loopback_private_ip() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let index = Bm25Index::new(
+            vec![Document::new("doc1", "Documento de auditoria segura.")],
+            1.2,
+            0.75,
+        )
+        .unwrap();
+        let hits = vec![Hit {
+            id: "doc1".into(),
+            score: 1.0,
+        }];
+
+        // 1. URLs com CRLF, espaços, userinfo (@) e IPs privados/link-local/metadata devem falhar fechado.
+        for bad_url in [
+            "http://127.0.0.1:8080/score\r\nX-Injected: 1",
+            "http://127.0.0.1:8080/score HTTP/1.1",
+            "http://127.0.0.1@169.254.169.254/latest/meta-data/",
+            "http://user:pass@127.0.0.1:8080/score",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/score",
+            "http://10.0.0.1:8080/score",
+            "http://[fe80::1]:8080/score",
+            "http://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            let result = CrossEncoderHttpReranker::new(bad_url, Duration::from_millis(200))
+                .and_then(|r| r.rerank("auditoria", hits.clone(), &index));
+            assert!(
+                result.is_err(),
+                "endpoint cross-encoder inseguro deve ser rejeitado fail-closed: {bad_url}"
+            );
+        }
+
+        // 2. Bearer token com CRLF ou espaço deve ser rejeitado antes de enviar requisição ao socket.
+        let crlf_hit = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let crlf_hit_clone = Arc::clone(&crlf_hit);
+        let server = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    crlf_hit_clone.store(true, Ordering::SeqCst);
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let body = r#"{"results":[{"id":"doc1","score":0.9}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        for bad_token in [
+            "tok\r\nX-Injected: evil",
+            "tok\nX-Injected: evil",
+            "tok with space",
+        ] {
+            let reranker = CrossEncoderHttpReranker::new(
+                format!("http://{addr}/score"),
+                Duration::from_millis(250),
+            )
+            .unwrap()
+            .with_bearer_token(bad_token);
+            let res = reranker.rerank("auditoria", hits.clone(), &index);
+            assert!(
+                res.is_err(),
+                "bearer token com caracteres de controle/espaço deve ser rejeitado fail-closed: {bad_token:?}"
+            );
+        }
+        server.join().unwrap();
+        assert!(
+            !crlf_hit.load(Ordering::SeqCst),
+            "nenhuma conexão TCP deve ser enviada quando bearer_token contém CRLF ou espaço"
+        );
+
+        // 3. Authorization: Bearer sobre http:// não-loopback deve ser rejeitado fail-closed.
+        let cleartext_res =
+            CrossEncoderHttpReranker::new("http://93.184.216.34/score", Duration::from_millis(200))
+                .and_then(|r| {
+                    r.with_bearer_token("secret-prod-token").rerank(
+                        "auditoria",
+                        hits.clone(),
+                        &index,
+                    )
+                });
+        assert!(
+            cleartext_res.is_err(),
+            "Authorization: Bearer sobre http:// não-loopback deve ser rejeitado fail-closed"
+        );
+        let err_msg = cleartext_res.unwrap_err().to_ascii_lowercase();
+        assert!(
+            err_msg.contains("loopback") || err_msg.contains("https") || err_msg.contains("bearer"),
+            "erro deve indicar rejeição de política de transporte/bearer (não erro genérico de rede), obteve: {err_msg}"
+        );
     }
 }

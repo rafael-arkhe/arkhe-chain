@@ -45,6 +45,11 @@ repos:
         entry: python3 scripts/check_architecture.py
         language: system
         pass_filenames: false
+      - id: check-adr-epistemic
+        name: Verificador de completude epistêmica de ADRs
+        entry: python3 scripts/check_adr_epistemic.py
+        language: system
+        pass_filenames: false
       - id: check-telemetry-deps
         name: Verificador de contrato de dependência arkhe-telemetry
         entry: python3 scripts/check_telemetry_deps.py
@@ -105,7 +110,7 @@ repos:
         name: Verificador de paridade da tabela de modos de falha dos contratos
         entry: python3 -m unittest scripts/tests/test_failure_modes_table_parity.py -v
         language: system
-        files: '^(docs/ops/MODOS-DE-FALHA-CONTRATOS\.md|scripts/tests/test_failure_modes_table_parity\.py|contracts/agievm/src/(ActionGate|AgiN1GateFacade|SafetyPlane|AegisPolicyRegistry|WormGraphReceiptAnchor|ReasonCodes)\.sol|contracts/agi-n1/WormGraphN1Anchor\.sol|contracts/cosmwasm/receipt-anchor/src/error\.rs|Makefile|\.pre-commit-config\.yaml|\.github/workflows/agievm-contracts\.yml)$'
+        files: '^(docs/ops/MODOS-DE-FALHA-CONTRATOS\.md|scripts/tests/test_failure_modes_table_parity\.py|contracts/agievm/src/(ActionGate|AgiN1GateFacade|SafetyPlane|AegisPolicyRegistry|WormGraphReceiptAnchor|ReasonCodes|HtnStepVerifier)\.sol|contracts/agi-n1/WormGraphN1Anchor\.sol|contracts/cosmwasm/receipt-anchor/src/error\.rs|Makefile|\.pre-commit-config\.yaml|\.github/workflows/agievm-contracts\.yml)$'
         pass_filenames: false
       - id: docs-i18n-parity
         name: Verificador de paridade i18n da documentação

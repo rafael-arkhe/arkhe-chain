@@ -725,6 +725,46 @@ test('GET /api/development/catalog returns ETag and 304 Not Modified while GET /
   assert.match(devPageSource, /staleTime:\s*Infinity/, 'catálogo estático em /desenvolvimento deve usar staleTime: Infinity');
   assert.match(devPageSource, /catalog\.data\?\.modules\s*\?\?\s*\[\]/, 'app/desenvolvimento/page.tsx deve ler modules de catalog.data');
   assert.doesNotMatch(devPageSource, /overview\.data\?\.modules/, 'app/desenvolvimento/page.tsx não deve ler modules de overview.data');
+  assert.doesNotMatch(
+    devPageSource,
+    /className="query-panel-error"/,
+    'app/desenvolvimento/page.tsx não deve manter bloco manual query-panel-error para catalog',
+  );
+  assert.match(
+    devPageSource,
+    /<QueryPanelState[\s\S]*?isPending=\{catalogState\.isPending\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void catalog\.refetch\(\)\}/,
+    'app/desenvolvimento/page.tsx deve envolver o Mapa dos módulos em <QueryPanelState> conectado a catalog',
+  );
+  assert.match(
+    devPageSource,
+    /id="development-module"[\s\S]*?disabled=\{[^}]*!catalogState\.canSelectModule[^}]*\}/,
+    'app/desenvolvimento/page.tsx deve desabilitar o seletor de módulo enquanto !catalogState.canSelectModule',
+  );
+  assert.match(
+    devPageSource,
+    /function submitRun\(\)\s*\{[\s\S]*?!catalogState\.canSubmit[\s\S]*?return;/,
+    'app/desenvolvimento/page.tsx deve bloquear submitRun() enquanto !catalogState.canSubmit',
+  );
+  assert.match(
+    devPageSource,
+    /<button[\s\S]*?disabled=\{[\s\S]*?!catalogState\.canSubmit[\s\S]*?\}[\s\S]*?>\s*Gerar e testar em sandbox/,
+    'app/desenvolvimento/page.tsx deve desabilitar o botão de envio enquanto !catalogState.canSubmit',
+  );
+  assert.match(
+    devPageSource,
+    /catalogState\.kind\s*===\s*'empty_filtered'\s*\?[\s\S]*?<Empty\b/,
+    'app/desenvolvimento/page.tsx deve exibir <Empty> quando catalogState.kind === "empty_filtered"',
+  );
+  assert.doesNotMatch(
+    devPageSource,
+    /e instanceof Error\s*\?\s*e\.message/,
+    'app/desenvolvimento/page.tsx não deve usar fallback manual e instanceof Error ? e.message em operation()',
+  );
+  assert.match(
+    devPageSource,
+    /setError\(formatUiError\(e,\s*'Operação indisponível\.'\)\)/,
+    'app/desenvolvimento/page.tsx deve padronizar operation() com formatUiError',
+  );
 
   const evalPageSource = readFileSync(new URL('../app/avaliacoes/page.tsx', import.meta.url), 'utf8');
   assert.match(evalPageSource, /api<DevelopmentOverview>\('development'\)/, 'app/avaliacoes/page.tsx deve usar DevelopmentOverview leve no polling de 5s');
@@ -821,3 +861,201 @@ test('catalog caches parsed manifests across repeated polls until root manifest 
     resetCatalogCache();
   }
 });
+
+test('DevelopmentWorkbench filtra execuções por estado/texto em O(R) e expõe CopyButton para Run ID e log', async () => {
+  const {
+    DEVELOPMENT_RUN_STATUS_FILTERS,
+    sanitizeDevelopmentRunStatusFilter,
+    countDevelopmentRunsByState,
+    filterDevelopmentRuns,
+  } = await import('../lib/development-view-state.mjs');
+
+  // 1. Contrato fechado: enum congelado com os 8 filtros canônicos
+  assert.ok(Object.isFrozen(DEVELOPMENT_RUN_STATUS_FILTERS), 'DEVELOPMENT_RUN_STATUS_FILTERS deve ser Object.freeze');
+  assert.deepEqual(DEVELOPMENT_RUN_STATUS_FILTERS, [
+    'all',
+    'passed',
+    'failed',
+    'approved',
+    'rejected',
+    'halted',
+    'generating',
+    'testing',
+  ]);
+
+  // 2. sanitizeDevelopmentRunStatusFilter: O(1) fail-closed para valores desconhecidos
+  for (const valid of DEVELOPMENT_RUN_STATUS_FILTERS) {
+    assert.equal(sanitizeDevelopmentRunStatusFilter(valid), valid);
+  }
+  for (const invalid of ['', 'unknown', 'interrupted', 'ALL', null, undefined, 42, {}]) {
+    assert.equal(
+      sanitizeDevelopmentRunStatusFilter(invalid),
+      'all',
+      `valor desconhecido (${String(invalid)}) deve falhar fechado para 'all'`,
+    );
+  }
+
+  // 3. countDevelopmentRunsByState: passagem única O(R) com todos os estados fechados + all
+  assert.deepEqual(countDevelopmentRunsByState([]), {
+    all: 0,
+    passed: 0,
+    failed: 0,
+    approved: 0,
+    rejected: 0,
+    halted: 0,
+    generating: 0,
+    testing: 0,
+  });
+
+  const sampleRuns = [
+    {
+      id: 'run-pass-1',
+      moduleId: 'arkhe-agent',
+      objective: 'Acrescentar teste de regressão para planos vazios',
+      state: 'passed',
+    },
+    {
+      id: 'run-fail-2',
+      moduleId: 'arkhe-kernel',
+      objective: 'Corrigir validação de assinatura',
+      state: 'failed',
+      failure: 'timeout-em-sandbox',
+    },
+    {
+      id: 'run-approved-3',
+      moduleId: 'arkhe-state',
+      objective: 'Otimizar índice de transições',
+      state: 'approved',
+    },
+    {
+      id: 'run-rejected-4',
+      moduleId: 'arkhe-agent',
+      objective: 'Refatorar parser experimental',
+      state: 'rejected',
+    },
+    {
+      id: 'run-halted-5',
+      moduleId: 'arkhe-probes',
+      objective: 'Interrompida manualmente pela governança',
+      state: 'interrupted',
+      failure: 'halted-by-governance',
+    },
+    {
+      id: 'run-halted-6',
+      moduleId: 'arkhe-probes',
+      objective: 'Execução explicitamente halted',
+      state: 'halted',
+    },
+    {
+      id: 'run-gen-7',
+      moduleId: 'arkhe-ask',
+      objective: 'Gerando proposta inicial',
+      state: 'generating',
+    },
+    {
+      id: 'run-test-8',
+      moduleId: 'arkhe-core',
+      objective: 'Executando suíte isolada',
+      state: 'testing',
+    },
+    {
+      id: 'run-unknown-9',
+      moduleId: 'arkhe-core',
+      objective: 'Estado legado desconhecido',
+      state: 'legacy-unknown',
+    },
+  ];
+
+  assert.deepEqual(countDevelopmentRunsByState(sampleRuns), {
+    all: 9,
+    passed: 1,
+    failed: 1,
+    approved: 1,
+    rejected: 1,
+    halted: 2,
+    generating: 1,
+    testing: 1,
+  });
+
+  // 4. filterDevelopmentRuns: empty vs empty_filtered vs ready, NFD/lowercase e combinação estado + texto
+  assert.deepEqual(filterDevelopmentRuns([], { query: 'arkhe', status: 'passed' }), {
+    items: [],
+    kind: 'empty',
+  });
+
+  const allReady = filterDevelopmentRuns(sampleRuns, { query: '', status: 'all' });
+  assert.equal(allReady.kind, 'ready');
+  assert.equal(allReady.items.length, sampleRuns.length);
+
+  // Busca NFD (sem acento -> com acento e vice-versa) + case-insensitive
+  const accentMatch = filterDevelopmentRuns(sampleRuns, { query: 'REGRESSAO', status: 'all' });
+  assert.equal(accentMatch.kind, 'ready');
+  assert.deepEqual(accentMatch.items.map(r => r.id), ['run-pass-1']);
+
+  const idMatch = filterDevelopmentRuns(sampleRuns, { query: 'run-fail-2', status: 'failed' });
+  assert.equal(idMatch.kind, 'ready');
+  assert.deepEqual(idMatch.items.map(r => r.id), ['run-fail-2']);
+
+  // Filtro 'halted' cobre tanto 'halted' quanto 'interrupted' do backend
+  const haltedMatch = filterDevelopmentRuns(sampleRuns, { query: '', status: 'halted' });
+  assert.equal(haltedMatch.kind, 'ready');
+  assert.deepEqual(haltedMatch.items.map(r => r.id), ['run-halted-5', 'run-halted-6']);
+
+  // Estado inválido cai para 'all' (fail-closed)
+  const invalidStatusFallback = filterDevelopmentRuns(sampleRuns, { query: 'indice', status: 'invalido' });
+  assert.equal(invalidStatusFallback.kind, 'ready');
+  assert.deepEqual(invalidStatusFallback.items.map(r => r.id), ['run-approved-3']);
+
+  // Lista não-vazia zerada por filtro -> empty_filtered
+  const emptyFiltered = filterDevelopmentRuns(sampleRuns, { query: 'inexistente-xyz', status: 'passed' });
+  assert.deepEqual(emptyFiltered, { items: [], kind: 'empty_filtered' });
+
+  // 5. Consumidor app/desenvolvimento/page.tsx: integra filtros O(R), Limpar filtros e CopyButton para ID e log
+  const pageSource = readFileSync(new URL('../app/desenvolvimento/page.tsx', import.meta.url), 'utf8');
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    'app/desenvolvimento/page.tsx deve importar CopyButton de @/components/ui',
+  );
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bDEVELOPMENT_RUN_STATUS_FILTERS\b[^}]*\bcountDevelopmentRunsByState\b[^}]*\bfilterDevelopmentRuns\b[^}]*\}\s*from\s*['"]@\/lib\/development-view-state\.mjs['"]/,
+    'app/desenvolvimento/page.tsx deve importar DEVELOPMENT_RUN_STATUS_FILTERS, countDevelopmentRunsByState e filterDevelopmentRuns de @/lib/development-view-state.mjs',
+  );
+  assert.match(
+    pageSource,
+    /countDevelopmentRunsByState\(\s*runs\s*\)/,
+    'app/desenvolvimento/page.tsx deve computar contagens por estado em O(R) via countDevelopmentRunsByState(runs)',
+  );
+  assert.match(
+    pageSource,
+    /filterDevelopmentRuns\(\s*runs\s*,/,
+    'app/desenvolvimento/page.tsx deve filtrar execuções via filterDevelopmentRuns(runs, ...)',
+  );
+  assert.match(
+    pageSource,
+    /Execuções e evidências[\s\S]{0,1200}<SearchFilterField\b/,
+    'painel Execuções e evidências deve reutilizar SearchFilterField',
+  );
+  assert.match(
+    pageSource,
+    /Execuções e evidências[\s\S]{0,1600}className="catalog-filters"\s+role="group"[\s\S]{0,600}DEVELOPMENT_RUN_STATUS_FILTERS\.map\([\s\S]{0,400}className="catalog-pill"/,
+    'painel Execuções e evidências deve renderizar pills role="group" com catalog-filters e catalog-pill',
+  );
+  assert.match(
+    pageSource,
+    /kind\s*===\s*['"]empty_filtered['"][\s\S]{0,600}Limpar filtros/,
+    'painel Execuções e evidências deve exibir ação Limpar filtros no estado empty_filtered',
+  );
+  assert.match(
+    pageSource,
+    /<code className="development-run-id">ID:\s*\{activeRun\.id\}<\/code>[\s\S]{0,240}<CopyButton\b[\s\S]{0,200}value=\{activeRun\.id\}/,
+    'app/desenvolvimento/page.tsx deve renderizar CopyButton para activeRun.id ao lado de ID: {activeRun.id}',
+  );
+  assert.match(
+    pageSource,
+    /<details>\s*<summary>Saída dos testes<\/summary>[\s\S]{0,240}activeRun\.log\?\.trim\(\)[\s\S]{0,240}<CopyButton\b[\s\S]{0,200}value=\{activeRun\.log\}/,
+    'app/desenvolvimento/page.tsx deve renderizar CopyButton para activeRun.log dentro de <details>Saída dos testes</details> condicionado a activeRun.log?.trim()',
+  );
+});
+

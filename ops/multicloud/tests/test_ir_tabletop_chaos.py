@@ -2211,6 +2211,14 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
         """Verificador forense rejeita divergência do alvo primário em quarantine-plan.json."""
         test_verify_forensic_bundle_rejects_primary_target_mismatch_in_quarantine_plan()
 
+    def test_tripwire_tw4_tw5_enforces_l5_and_sev1_floor_even_on_warning_alert(self) -> None:
+        """Tripwires TW4/TW5 impõem piso SEV-1 (300s) e contenção TRACE L5 mesmo em alerta warning."""
+        test_tripwire_tw4_tw5_enforces_l5_and_sev1_floor_even_on_warning_alert()
+
+    def test_verify_forensic_bundle_rejects_unknown_keys_f01(self) -> None:
+        """Schema fechado F0.1 rejeita chaves desconhecidas nos 4 JSONs forenses e v1_h5_integrity_check."""
+        test_verify_forensic_bundle_rejects_unknown_keys_f01()
+
 
 def test_multi_alert_emits_quarantine_actions_for_all_firing_targets() -> None:
     """Falha se alertas firing secundários deixarem de gerar ações de contenção em quarantine-plan.json."""
@@ -3217,6 +3225,1411 @@ def test_verify_forensic_bundle_rejects_primary_target_mismatch_in_quarantine_pl
         assert ir.QUARANTINE_TARGET_MISMATCH_CODE in codes, (
             f"Esperado {ir.QUARANTINE_TARGET_MISMATCH_CODE} nos achados; obtido {codes}."
         )
+
+
+def test_tripwire_tw4_tw5_enforces_l5_and_sev1_floor_even_on_warning_alert() -> None:
+    """Tripwires TW4/TW5 impõem piso SEV-1 (300s) e contenção TRACE L5 mesmo em alerta warning."""
+    assert ir.VALID_TRIPWIRE_IDS == frozenset({"TW1", "TW2", "TW3", "TW4", "TW5"})
+    assert ir.MANDATORY_L5_TRIPWIRES == frozenset({"TW4", "TW5"})
+
+    # 1. TW4 e TW5 (inclusive em minúsculas) elevam alerta warning não-L5 para SEV-1 + TRACE L5
+    for raw_tripwire, expected_tripwire in (("TW4", "TW4"), ("TW5", "TW5"), ("tw4", "TW4")):
+        warning_webhook: dict[str, Any] = {
+            "receiver": "soc-webhook-warning",
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "ArkheSocCustomTripwireWarning",
+                        "severity": "warning",
+                        "category": "ai-telemetry",
+                        "tripwire": raw_tripwire,
+                        "k8s_ns_name": "arkhe-prod",
+                        "k8s_pod_name": f"arkhe-tw-{expected_tripwire.lower()}-0",
+                    },
+                    "annotations": {
+                        "summary": f"Alerta warning com tripwire {expected_tripwire}",
+                    },
+                    "startsAt": "2026-12-27T12:00:00Z",
+                }
+            ],
+        }
+
+        parsed = ir.parse_alert_payload(warning_webhook, mode="dry-run")
+        assert parsed.tripwire == expected_tripwire
+        assert parsed.severity == "warning"
+        assert parsed.severity_level == "SEV-1", (
+            f"tripwire={expected_tripwire} deveria impor piso SEV-1 em alerta warning; "
+            f"obtido {parsed.severity_level!r}."
+        )
+        assert parsed.requires_l5 is True
+        assert ir._requires_l5_containment(parsed) is True
+
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-tw-{expected_tripwire}-") as tmp:
+            bundle_dir = Path(tmp) / "bundle"
+            _summary, verification = ir.execute_incident_response(
+                warning_webhook,
+                mode="dry-run",
+                output_dir=bundle_dir,
+                detected_at="2026-12-27T12:00:00Z",
+                contained_at="2026-12-27T12:00:20Z",
+            )
+            assert verification.ok, (
+                f"Bundle falhou para {expected_tripwire}: {verification.findings}"
+            )
+
+            metadata = json.loads(
+                (bundle_dir / "incident-metadata.json").read_text(encoding="utf-8")
+            )
+            assert metadata["alert"]["tripwire"] == expected_tripwire
+            assert metadata["alert"]["severity_level"] == "SEV-1"
+            assert metadata["playbook_containment_ceiling_seconds"] == 300.0
+            assert ir._requires_l5_alert_meta(metadata["alert"]) is True
+
+            timeline = json.loads((bundle_dir / "timeline.json").read_text(encoding="utf-8"))
+            assert timeline["playbook_containment_ceiling_seconds"] == 300.0
+            assert timeline["playbook_mttr_ceiling_seconds"] == 300.0
+
+            plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+            assert plan["trace_level"] == "L5"
+            assert plan["audit_anchor"] == ir.AUDIT_ANCHOR_FS_H5_V1
+            assert plan["v1_h5_integrity_check"] == {
+                "required": True,
+                "targets": ["V1", "H5"],
+                "preserve_before_termination": True,
+            }
+
+            # Negativo fail-closed: rebaixar severity_level/teto/trace_level/V1-H5 em bundle TW4/TW5
+            tampered_meta = json.loads(json.dumps(metadata))
+            tampered_meta["alert"]["severity_level"] = "SEV-2"
+            (bundle_dir / "incident-metadata.json").write_text(
+                json.dumps(tampered_meta, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            tampered_timeline = json.loads(json.dumps(timeline))
+            tampered_timeline["playbook_containment_ceiling_seconds"] = 900.0
+            tampered_timeline["playbook_mttr_ceiling_seconds"] = 900.0
+            (bundle_dir / "timeline.json").write_text(
+                json.dumps(tampered_timeline, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            tampered_plan = json.loads(json.dumps(plan))
+            tampered_plan["trace_level"] = "L4"
+            tampered_plan["v1_h5_integrity_check"]["required"] = False
+            (bundle_dir / "quarantine-plan.json").write_text(
+                json.dumps(tampered_plan, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+            tampered_res = ir.verify_forensic_bundle(bundle_dir)
+            assert not tampered_res.ok, (
+                f"verify_forensic_bundle aceitou rebaixamento de SEV-1/L5 em bundle {expected_tripwire}."
+            )
+            tampered_codes = {finding.code for finding in tampered_res.findings}
+            assert ir.L5_SEVERITY_FLOOR_VIOLATION_CODE in tampered_codes
+            assert ir.TIMELINE_CEILING_INFLATED_CODE in tampered_codes
+            assert ir.L5_TRACE_LEVEL_INVALID_CODE in tampered_codes
+            assert ir.V1_H5_INTEGRITY_REQUIRED_CODE in tampered_codes
+
+    # 2. Escopo tenant com warning + TW5 também impõe tenant_containment TRACE L5 e teto SEV-1 (300s)
+    tenant_tw5_webhook: dict[str, Any] = {
+        "receiver": "soc-webhook-warning",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": "ArkheSocTenantDriftWarning",
+                    "severity": "warning",
+                    "category": "ai-telemetry",
+                    "tripwire": "TW5",
+                    "tenant_id": "tenant-tw5-drift",
+                },
+                "startsAt": "2026-12-27T12:05:00Z",
+            }
+        ],
+    }
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-tenant-tw5-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _summary, verification = ir.execute_incident_response(
+            tenant_tw5_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T12:05:00Z",
+            contained_at="2026-12-27T12:05:15Z",
+        )
+        assert verification.ok, f"Bundle tenant TW5 falhou: {verification.findings}"
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert plan["trace_level"] == "L5"
+        assert plan["tenant_containment"]["trace_level"] == "L5"
+        assert plan["tenant_containment"]["v1_h5_integrity_check"]["required"] is True
+
+    # 3. Tripwires não-L5 (TW1/TW2/TW3) preservam SEV-2 em alerta warning sem forçar L5
+    for non_l5_tw in ("TW1", "TW2", "TW3"):
+        non_l5_webhook: dict[str, Any] = {
+            "receiver": "soc-webhook-warning",
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "ArkheSocCustomTripwireWarning",
+                        "severity": "warning",
+                        "category": "ai-telemetry",
+                        "tripwire": non_l5_tw,
+                        "k8s_ns_name": "arkhe-prod",
+                        "k8s_pod_name": f"arkhe-tw-{non_l5_tw.lower()}-0",
+                    },
+                    "startsAt": "2026-12-27T12:10:00Z",
+                }
+            ],
+        }
+        parsed_non_l5 = ir.parse_alert_payload(non_l5_webhook, mode="dry-run")
+        assert parsed_non_l5.tripwire == non_l5_tw
+        assert parsed_non_l5.severity_level == "SEV-2"
+        assert parsed_non_l5.requires_l5 is False
+        assert ir._requires_l5_containment(parsed_non_l5) is False
+        assert parsed_non_l5.to_dict()["tripwire"] == non_l5_tw
+
+    # 4. Negativo fail-closed: tripwire inválido deve ser rejeitado com ValueError + INVALID_TRIPWIRE
+    for bad_tw in ("TW0", "TW6", "TW99", "TW4;rm -rf /", "   ", 123):
+        bad_webhook: dict[str, Any] = {
+            "receiver": "soc-webhook-warning",
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "ArkheSocCustomTripwireWarning",
+                        "severity": "warning",
+                        "category": "ai-telemetry",
+                        "tripwire": bad_tw,
+                        "k8s_ns_name": "arkhe-prod",
+                        "k8s_pod_name": "arkhe-bad-tw-0",
+                    },
+                    "startsAt": "2026-12-27T12:15:00Z",
+                }
+            ],
+        }
+        try:
+            ir.parse_alert_payload(bad_webhook, mode="dry-run")
+        except ValueError as exc:
+            assert ir.INVALID_TRIPWIRE_CODE in str(exc), (
+                f"Erro esperado com {ir.INVALID_TRIPWIRE_CODE} para tripwire={bad_tw!r}: {exc}"
+            )
+        else:
+            raise AssertionError(
+                f"parse_alert_payload deveria rejeitar tripwire inválido {bad_tw!r}."
+            )
+
+    # 5. Adulteração de tripwire para valor inválido em incident-metadata.json falha com INVALID_TRIPWIRE
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    rag_warning_rule = soc_rules["ArkheSocRagSecurityCollectionSpike"]
+    valid_webhook = _build_tenant_alertmanager_webhook(
+        rag_warning_rule,
+        tenant_id="tenant-tw-verify",
+        starts_at="2026-12-23T14:15:00Z",
+        siem="arkhe-rag",
+        mitre_atlas="AML.T0024",
+    )
+    valid_webhook["alerts"][0]["labels"]["tripwire"] = "TW2"  # type: ignore[index]
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-bad-tw-verify-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            valid_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T14:15:00Z",
+            contained_at="2026-12-23T14:15:20Z",
+        )
+        assert baseline.ok
+        meta_path = bundle_dir / "incident-metadata.json"
+        tampered_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        tampered_meta["alert"]["tripwire"] = "TW9"
+        meta_path.write_text(
+            json.dumps(tampered_meta, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.INVALID_TRIPWIRE_CODE in {f.code for f in res.findings}
+
+
+def test_verify_forensic_bundle_rejects_unknown_keys_f01() -> None:
+    """Schema fechado F0.1 rejeita qualquer chave desconhecida nos 4 JSONs forenses e v1_h5_integrity_check."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    indicator_rule = soc_rules["ArkheSocIndicatorRemovalDetected"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    multi_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": indicator_rule["alertname"],
+                    "severity": "critical",
+                    "category": indicator_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-f01-1",
+                    "tripwire": "TW5",
+                },
+                "annotations": {"summary": "alvo primario L5"},
+                "startsAt": "2026-12-23T15:00:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "critical",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-f01-2",
+                },
+                "annotations": {"summary": "alvo secundario"},
+                "startsAt": "2026-12-23T15:00:05Z",
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-f01-closed-schema-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            multi_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T15:00:00Z",
+            contained_at="2026-12-23T15:00:25Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        originals = {
+            name: (bundle_dir / name).read_text(encoding="utf-8")
+            for name in (
+                "incident-metadata.json",
+                "quarantine-plan.json",
+                "timeline.json",
+                ir.SHA256SUMS_FILENAME,
+            )
+        }
+
+        def _restore_originals() -> None:
+            for name, content in originals.items():
+                (bundle_dir / name).write_text(content, encoding="utf-8")
+
+        def _rewrite_and_rehash(filename: str, doc: dict[str, Any]) -> None:
+            (bundle_dir / filename).write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        # 1. incident-metadata.json (raiz)
+        meta_doc = json.loads(originals["incident-metadata.json"])
+        meta_doc["rogue_meta_key"] = "inject"
+        _rewrite_and_rehash("incident-metadata.json", meta_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 2. incident-metadata.json (alert)
+        meta_doc = json.loads(originals["incident-metadata.json"])
+        meta_doc["alert"]["rogue_alert_key"] = "inject"
+        _rewrite_and_rehash("incident-metadata.json", meta_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 3. quarantine-plan.json (raiz)
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["rogue_plan_key"] = True
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 4. quarantine-plan.json (additional_targets[0])
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["additional_targets"][0]["rogue_additional_target_key"] = "inject"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 5. quarantine-plan.json (v1_h5_integrity_check)
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["v1_h5_integrity_check"]["rogue_v1_h5_key"] = "bypass"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 6. timeline.json (raiz)
+        timeline_doc = json.loads(originals["timeline.json"])
+        timeline_doc["rogue_timeline_key"] = 999
+        _rewrite_and_rehash("timeline.json", timeline_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 7. SHA256SUMS.json (raiz)
+        sums_doc = json.loads(originals[ir.SHA256SUMS_FILENAME])
+        sums_doc["rogue_sums_key"] = "inject"
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(sums_doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 8. SHA256SUMS.json (bundle_files[*] com manifest_digest_sha256 recalculado)
+        sums_doc = json.loads(originals[ir.SHA256SUMS_FILENAME])
+        sums_doc["bundle_files"]["timeline.json"]["rogue_entry_key"] = "inject"
+        sums_doc["manifest_digest_sha256"] = hashlib.sha256(
+            ir._canonical_json_bytes(sums_doc["bundle_files"])
+        ).hexdigest()
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(sums_doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+
+def test_verify_forensic_bundle_reconciles_additional_target_tripwire_and_nested_f01() -> None:
+    """Reconcilia tripwire em additional_targets[] e aplica schema fechado F0.1 em target/containment_actions[]."""
+    assert ir.TRIPWIRE_MISMATCH_CODE == "TRIPWIRE_MISMATCH"
+    assert isinstance(ir.QUARANTINE_TARGET_ALLOWED_KEYS, frozenset)
+    assert isinstance(ir.QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS, frozenset)
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    indicator_rule = soc_rules["ArkheSocIndicatorRemovalDetected"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    multi_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": indicator_rule["alertname"],
+                    "severity": "critical",
+                    "category": indicator_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-nested-primary-1",
+                    "tripwire": "TW5",
+                },
+                "annotations": {"summary": "alvo primario L5"},
+                "startsAt": "2026-12-27T15:00:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "critical",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-nested-secondary-2",
+                    "tripwire": "TW4",
+                },
+                "annotations": {"summary": "alvo secundario TW4"},
+                "startsAt": "2026-12-27T15:00:05Z",
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-tripwire-nested-f01-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            multi_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T15:00:00Z",
+            contained_at="2026-12-27T15:00:25Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        originals = {
+            name: (bundle_dir / name).read_text(encoding="utf-8")
+            for name in (
+                "incident-metadata.json",
+                "quarantine-plan.json",
+                ir.SHA256SUMS_FILENAME,
+            )
+        }
+
+        def _restore_originals() -> None:
+            for name, content in originals.items():
+                (bundle_dir / name).write_text(content, encoding="utf-8")
+
+        def _rewrite_and_rehash(filename: str, doc: dict[str, Any]) -> None:
+            (bundle_dir / filename).write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        # 1. Omissão de tripwire em additional_targets[0] deve falhar com TRIPWIRE_MISMATCH
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        assert plan_doc["additional_targets"][0]["tripwire"] == "TW4"
+        plan_doc["additional_targets"][0].pop("tripwire")
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Omissão de tripwire em additional_targets[0] deveria falhar."
+        assert ir.TRIPWIRE_MISMATCH_CODE in {f.code for f in res.findings}, (
+            f"Esperado {ir.TRIPWIRE_MISMATCH_CODE} ao omitir tripwire; obtido {[f.code for f in res.findings]}."
+        )
+        _restore_originals()
+
+        # 2. Divergência de tripwire em additional_targets[0] (TW1 vs TW4) deve falhar com TRIPWIRE_MISMATCH
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["additional_targets"][0]["tripwire"] = "TW1"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Divergência de tripwire em additional_targets[0] deveria falhar."
+        assert ir.TRIPWIRE_MISMATCH_CODE in {f.code for f in res.findings}, (
+            f"Esperado {ir.TRIPWIRE_MISMATCH_CODE} ao divergir tripwire; obtido {[f.code for f in res.findings]}."
+        )
+        _restore_originals()
+
+        # 3. Injeção de tripwire em additional_targets[0] quando ausente em additional_alerts[0] deve falhar
+        meta_doc = json.loads(originals["incident-metadata.json"])
+        meta_doc["additional_alerts"][0].pop("tripwire")
+        _rewrite_and_rehash("incident-metadata.json", meta_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Injeção de tripwire em additional_targets[0] deveria falhar."
+        assert ir.TRIPWIRE_MISMATCH_CODE in {f.code for f in res.findings}, (
+            f"Esperado {ir.TRIPWIRE_MISMATCH_CODE} ao injetar tripwire; obtido {[f.code for f in res.findings]}."
+        )
+        _restore_originals()
+
+        # 4. Chave desconhecida em target do alvo primário -> FORENSIC_UNKNOWN_FIELD
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["target"]["rogue_primary_target_key"] = "inject"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Chave desconhecida em target primário deveria falhar."
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 5. Chave desconhecida em containment_actions[0] do alvo primário -> FORENSIC_UNKNOWN_FIELD
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["containment_actions"][0]["rogue_primary_action_key"] = "inject"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Chave desconhecida em containment_actions[0] primário deveria falhar."
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 6. Chave desconhecida em additional_targets[0].target -> FORENSIC_UNKNOWN_FIELD
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["additional_targets"][0]["target"]["rogue_secondary_target_key"] = "inject"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Chave desconhecida em additional_targets[0].target deveria falhar."
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 7. Chave desconhecida em additional_targets[0].containment_actions[0] -> FORENSIC_UNKNOWN_FIELD
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["additional_targets"][0]["containment_actions"][0][
+            "rogue_secondary_action_key"
+        ] = "inject"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, (
+            "Chave desconhecida em additional_targets[0].containment_actions[0] deveria falhar."
+        )
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+
+def test_verify_forensic_bundle_validates_recovery_drill_primary_tripwire_and_containment_f01() -> (
+    None
+):
+    """Valida recovery_drill, tripwire primário e schema fechado F0.1 nos 4 sub-objetos de contenção."""
+    assert ir.RECOVERY_DRILL_INVALID_CODE == "RECOVERY_DRILL_INVALID"
+    assert isinstance(ir.RECOVERY_DRILL_ALLOWED_KEYS, frozenset)
+    assert isinstance(ir.QUARANTINE_NETWORK_POLICY_ALLOWED_KEYS, frozenset)
+    assert isinstance(ir.QUARANTINE_LABEL_PATCH_ALLOWED_KEYS, frozenset)
+    assert isinstance(ir.QUARANTINE_RUNTIME_HALT_ALLOWED_KEYS, frozenset)
+    assert isinstance(ir.QUARANTINE_TENANT_CONTAINMENT_ALLOWED_KEYS, frozenset)
+    assert "tripwire" in ir.QUARANTINE_PLAN_ALLOWED_KEYS
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    indicator_rule = soc_rules["ArkheSocIndicatorRemovalDetected"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+    l10_rule = soc_rules["ArkheSocL10QuarantineActive"]
+    tenant_rule = soc_rules["ArkheSocAiDenialOfServiceSaturation"]
+
+    # Cenário A: pod primário (TW5) + pod secundário (TW4) + recovery_drill real
+    pod_multi_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": indicator_rule["alertname"],
+                    "severity": "critical",
+                    "category": indicator_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-f01-primary-1",
+                    "tripwire": "TW5",
+                },
+                "annotations": {"summary": "alvo primario TW5"},
+                "startsAt": "2026-12-27T16:00:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "critical",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-f01-secondary-2",
+                    "tripwire": "TW4",
+                },
+                "annotations": {"summary": "alvo secundario TW4"},
+                "startsAt": "2026-12-27T16:00:05Z",
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-fail-open-closure-pod-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            pod_multi_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T16:00:00Z",
+            contained_at="2026-12-27T16:00:20Z",
+            run_recovery_drill=True,
+        )
+        assert baseline.ok, f"Baseline com recovery_drill falhou: {baseline.findings}"
+
+        originals = {
+            name: (bundle_dir / name).read_text(encoding="utf-8")
+            for name in (
+                "incident-metadata.json",
+                "quarantine-plan.json",
+                ir.SHA256SUMS_FILENAME,
+            )
+        }
+
+        def _restore() -> None:
+            for name, content in originals.items():
+                (bundle_dir / name).write_text(content, encoding="utf-8")
+
+        def _rewrite_and_rehash(filename: str, doc: dict[str, Any]) -> None:
+            (bundle_dir / filename).write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        # Vetor 1: recovery_drill fail-closed
+        # 1a. Chave desconhecida em recovery_drill -> FORENSIC_UNKNOWN_FIELD
+        meta_doc = json.loads(originals["incident-metadata.json"])
+        meta_doc["recovery_drill"]["rogue_drill_key"] = "inject"
+        _rewrite_and_rehash("incident-metadata.json", meta_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 1b. Status != PASS em cada check obrigatório -> RECOVERY_DRILL_INVALID
+        for status_field in (
+            "sqliteBackupRestore",
+            "integrityCheck",
+            "syntheticCredentialReplacement",
+        ):
+            meta_doc = json.loads(originals["incident-metadata.json"])
+            meta_doc["recovery_drill"][status_field] = "FAIL"
+            _rewrite_and_rehash("incident-metadata.json", meta_doc)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, f"recovery_drill.{status_field}=FAIL deveria falhar."
+            assert ir.RECOVERY_DRILL_INVALID_CODE in {f.code for f in res.findings}
+            _restore()
+
+        # 1c. backupSha256 malformado -> RECOVERY_DRILL_INVALID
+        meta_doc = json.loads(originals["incident-metadata.json"])
+        meta_doc["recovery_drill"]["backupSha256"] = "not-a-valid-sha256"
+        _rewrite_and_rehash("incident-metadata.json", meta_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.RECOVERY_DRILL_INVALID_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 1d. Timestamp 'at' inválido (sem fuso horário UTC) -> RECOVERY_DRILL_INVALID
+        meta_doc = json.loads(originals["incident-metadata.json"])
+        meta_doc["recovery_drill"]["at"] = "2026-12-27T16:00:00"
+        _rewrite_and_rehash("incident-metadata.json", meta_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.RECOVERY_DRILL_INVALID_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 1e. recovery_drill não-objeto (ex.: string) -> RECOVERY_DRILL_INVALID
+        meta_doc = json.loads(originals["incident-metadata.json"])
+        meta_doc["recovery_drill"] = "PASS"
+        _rewrite_and_rehash("incident-metadata.json", meta_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.RECOVERY_DRILL_INVALID_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # Vetor 2: tripwire primário propagado e reconciliado
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        assert plan_doc.get("tripwire") == "TW5", (
+            f"tripwire primário deveria ser propagado para a raiz de quarantine-plan.json; "
+            f"obtido: {plan_doc.get('tripwire')!r}."
+        )
+
+        # 2a. Omissão de tripwire no alvo primário -> TRIPWIRE_MISMATCH
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc.pop("tripwire", None)
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.TRIPWIRE_MISMATCH_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 2b. Divergência de tripwire no alvo primário (TW1 vs TW5) -> TRIPWIRE_MISMATCH
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["tripwire"] = "TW1"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.TRIPWIRE_MISMATCH_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 2c. Injeção de tripwire na raiz quando ausente em incident-metadata.json -> TRIPWIRE_MISMATCH
+        meta_doc = json.loads(originals["incident-metadata.json"])
+        meta_doc["alert"].pop("tripwire", None)
+        _rewrite_and_rehash("incident-metadata.json", meta_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.TRIPWIRE_MISMATCH_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # Vetor 3a: F0.1 em network_policy (+ metadata, spec) e label_patch (+ metadata)
+        # tanto no alvo primário quanto em additional_targets[0]
+        def _mutate_primary_netpol(d: dict[str, Any]) -> None:
+            d["network_policy"]["rogue_netpol_key"] = True
+
+        def _mutate_primary_netpol_meta(d: dict[str, Any]) -> None:
+            d["network_policy"]["metadata"]["rogue_netpol_meta_key"] = True
+
+        def _mutate_primary_netpol_spec(d: dict[str, Any]) -> None:
+            d["network_policy"]["spec"]["rogue_netpol_spec_key"] = True
+
+        def _mutate_primary_label_patch(d: dict[str, Any]) -> None:
+            d["label_patch"]["rogue_label_patch_key"] = True
+
+        def _mutate_primary_label_patch_meta(d: dict[str, Any]) -> None:
+            d["label_patch"]["metadata"]["rogue_label_patch_meta_key"] = True
+
+        def _mutate_secondary_netpol(d: dict[str, Any]) -> None:
+            d["additional_targets"][0]["network_policy"]["rogue_sec_netpol_key"] = True
+
+        def _mutate_secondary_netpol_spec(d: dict[str, Any]) -> None:
+            d["additional_targets"][0]["network_policy"]["spec"]["rogue_sec_spec_key"] = True
+
+        def _mutate_secondary_label_patch_meta(d: dict[str, Any]) -> None:
+            d["additional_targets"][0]["label_patch"]["metadata"]["rogue_sec_lp_meta"] = True
+
+        for label, mutator in (
+            ("primary network_policy", _mutate_primary_netpol),
+            ("primary network_policy.metadata", _mutate_primary_netpol_meta),
+            ("primary network_policy.spec", _mutate_primary_netpol_spec),
+            ("primary label_patch", _mutate_primary_label_patch),
+            ("primary label_patch.metadata", _mutate_primary_label_patch_meta),
+            ("secondary network_policy", _mutate_secondary_netpol),
+            ("secondary network_policy.spec", _mutate_secondary_netpol_spec),
+            ("secondary label_patch.metadata", _mutate_secondary_label_patch_meta),
+        ):
+            plan_doc = json.loads(originals["quarantine-plan.json"])
+            mutator(plan_doc)
+            _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, f"Chave desconhecida em {label} deveria falhar."
+            assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}, (
+                f"Esperado {ir.FORENSIC_UNKNOWN_FIELD_CODE} para {label}; obtido {[f.code for f in res.findings]}."
+            )
+            _restore()
+
+    # Cenário B: runtime_halt (primário) + tenant_containment (additional_targets[0])
+    # sem tripwire (também valida compatibilidade de bundles sem tripwire)
+    mixed_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": l10_rule["alertname"],
+                    "severity": "critical",
+                    "category": l10_rule["category"],
+                    "instance": "127.0.0.1:9100",
+                },
+                "annotations": {"summary": "runtime instance primario"},
+                "startsAt": "2026-12-27T16:10:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": tenant_rule["alertname"],
+                    "severity": "critical",
+                    "category": tenant_rule["category"],
+                    "tenant_id": "tenant-f01-secondary",
+                },
+                "annotations": {"summary": "tenant secundario"},
+                "startsAt": "2026-12-27T16:10:05Z",
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-fail-open-closure-mixed-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            mixed_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T16:10:00Z",
+            contained_at="2026-12-27T16:10:20Z",
+        )
+        assert baseline.ok, f"Baseline misto sem tripwire falhou: {baseline.findings}"
+
+        orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+        orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+        parsed_orig_plan = json.loads(orig_plan)
+        assert "tripwire" not in parsed_orig_plan
+
+        # 3b. Chave desconhecida em runtime_halt (primário) -> FORENSIC_UNKNOWN_FIELD
+        plan_doc = json.loads(orig_plan)
+        plan_doc["runtime_halt"]["rogue_runtime_halt_key"] = "bypass"
+        (bundle_dir / "quarantine-plan.json").write_text(
+            json.dumps(plan_doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Chave desconhecida em runtime_halt deveria falhar."
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+
+        # Restaura e testa tenant_containment em additional_targets[0]
+        (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+        plan_doc = json.loads(orig_plan)
+        plan_doc["additional_targets"][0]["tenant_containment"]["rogue_tenant_key"] = "bypass"
+        (bundle_dir / "quarantine-plan.json").write_text(
+            json.dumps(plan_doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Chave desconhecida em tenant_containment deveria falhar."
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+
+
+def test_verify_bundle_rejects_corrupt_or_smuggled_process_socket_snapshot() -> None:
+    """Rejeita process-socket-snapshot.json corrompido, com chaves F0.1 extras ou target divergente."""
+    assert ir.PROCESS_SOCKET_SNAPSHOT_INVALID_CODE == "PROCESS_SOCKET_SNAPSHOT_INVALID"
+    assert isinstance(ir.PROCESS_SOCKET_SNAPSHOT_ALLOWED_KEYS, frozenset)
+    assert isinstance(ir.PROCESS_SOCKET_ENTRY_ALLOWED_KEYS, frozenset)
+    assert isinstance(ir.SOCKET_ENTRY_ALLOWED_KEYS, frozenset)
+    assert isinstance(ir.QUARANTINE_TARGET_ALLOWED_KEYS, frozenset)
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    rule = soc_rules["ArkheSocFalcoShellInContainer"]
+    webhook = _build_alertmanager_webhook(
+        rule,
+        namespace="arkhe-prod",
+        pod="arkhe-api-7d9f8c6b4-snap1",
+        starts_at="2026-12-27T17:00:05Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-snapshot-f01-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T17:00:00Z",
+            contained_at="2026-12-27T17:00:20Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        orig_snap = (bundle_dir / "process-socket-snapshot.json").read_text(encoding="utf-8")
+        orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+        def _restore() -> None:
+            (bundle_dir / "process-socket-snapshot.json").write_text(orig_snap, encoding="utf-8")
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+        def _write_raw_and_rehash(raw_content: str) -> None:
+            (bundle_dir / "process-socket-snapshot.json").write_text(raw_content, encoding="utf-8")
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        def _write_doc_and_rehash(doc: dict[str, Any]) -> None:
+            _write_raw_and_rehash(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+            )
+
+        # 1. JSON corrompido com SHA256SUMS recalculado -> INVALID_JSON
+        _write_raw_and_rehash("{not valid json")
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "JSON corrompido em process-socket-snapshot.json deveria falhar."
+        assert "INVALID_JSON" in {f.code for f in res.findings}
+        _restore()
+
+        # 2. Chave desconhecida na raiz -> FORENSIC_UNKNOWN_FIELD
+        snap = json.loads(orig_snap)
+        snap["smuggled_root_key"] = "inject"
+        _write_doc_and_rehash(snap)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 3. Chave desconhecida em target, processes[0] e sockets[0] -> FORENSIC_UNKNOWN_FIELD
+        for label, mutator in (
+            ("target", lambda d: d["target"].__setitem__("rogue_target_key", True)),
+            ("processes[0]", lambda d: d["processes"][0].__setitem__("rogue_proc_key", True)),
+            ("sockets[0]", lambda d: d["sockets"][0].__setitem__("rogue_sock_key", True)),
+        ):
+            snap = json.loads(orig_snap)
+            mutator(snap)
+            _write_doc_and_rehash(snap)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, f"Chave desconhecida em {label} deveria falhar."
+            assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}, (
+                f"Esperado {ir.FORENSIC_UNKNOWN_FIELD_CODE} para {label}; obtido {[f.code for f in res.findings]}."
+            )
+            _restore()
+
+        # 4. Target divergente de incident-metadata.json -> PROCESS_SOCKET_SNAPSHOT_INVALID
+        snap = json.loads(orig_snap)
+        snap["target"]["pod"] = "other-pod-forged"
+        _write_doc_and_rehash(snap)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Target divergente em process-socket-snapshot.json deveria falhar."
+        assert ir.PROCESS_SOCKET_SNAPSHOT_INVALID_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 5. processes malformado (pid inválido) -> PROCESS_SOCKET_SNAPSHOT_INVALID
+        snap = json.loads(orig_snap)
+        snap["processes"][0]["pid"] = True
+        _write_doc_and_rehash(snap)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.PROCESS_SOCKET_SNAPSHOT_INVALID_CODE in {f.code for f in res.findings}
+        _restore()
+
+
+def test_verify_bundle_rejects_tampered_netpol_pod_selector_and_namespace() -> None:
+    """Rejeita NetworkPolicy com podSelector vazio/divergente/extra ou metadata.namespace divergente."""
+    assert ir.QUARANTINE_NETPOL_SELECTOR_INVALID_CODE == "QUARANTINE_NETPOL_SELECTOR_INVALID"
+    assert ir.QUARANTINE_NETPOL_NAMESPACE_MISMATCH_CODE == "QUARANTINE_NETPOL_NAMESPACE_MISMATCH"
+    assert ir.QUARANTINE_NETWORK_POLICY_POD_SELECTOR_ALLOWED_KEYS == frozenset({"matchLabels"})
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    indicator_rule = soc_rules["ArkheSocIndicatorRemovalDetected"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    multi_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": indicator_rule["alertname"],
+                    "severity": "critical",
+                    "category": indicator_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-netpol-primary-1",
+                    "tripwire": "TW5",
+                },
+                "annotations": {"summary": "alvo primario netpol"},
+                "startsAt": "2026-12-27T17:10:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "critical",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-netpol-secondary-2",
+                    "tripwire": "TW4",
+                },
+                "annotations": {"summary": "alvo secundario netpol"},
+                "startsAt": "2026-12-27T17:10:05Z",
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-netpol-semantic-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            multi_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T17:10:00Z",
+            contained_at="2026-12-27T17:10:20Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+        orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+        def _restore() -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+        def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        # 1. podSelector: {} no alvo primário -> QUARANTINE_NETPOL_SELECTOR_INVALID
+        plan = json.loads(orig_plan)
+        plan["network_policy"]["spec"]["podSelector"] = {}
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "podSelector: {} deveria falhar."
+        assert ir.QUARANTINE_NETPOL_SELECTOR_INVALID_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 2. podSelector.matchLabels divergente -> QUARANTINE_NETPOL_SELECTOR_INVALID
+        plan = json.loads(orig_plan)
+        plan["network_policy"]["spec"]["podSelector"] = {
+            "matchLabels": {ir.QUARANTINE_LABEL_KEY: "false"}
+        }
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "matchLabels divergente deveria falhar."
+        assert ir.QUARANTINE_NETPOL_SELECTOR_INVALID_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 3. Chave extra em podSelector (matchExpressions) -> FORENSIC_UNKNOWN_FIELD + QUARANTINE_NETPOL_SELECTOR_INVALID
+        plan = json.loads(orig_plan)
+        plan["network_policy"]["spec"]["podSelector"]["matchExpressions"] = []
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Chave extra em podSelector deveria falhar."
+        codes = {f.code for f in res.findings}
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in codes
+        assert ir.QUARANTINE_NETPOL_SELECTOR_INVALID_CODE in codes
+        _restore()
+
+        # 4. network_policy.metadata.namespace divergente de target.namespace -> QUARANTINE_NETPOL_NAMESPACE_MISMATCH
+        plan = json.loads(orig_plan)
+        plan["network_policy"]["metadata"]["namespace"] = "kube-system"
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "metadata.namespace divergente deveria falhar."
+        assert ir.QUARANTINE_NETPOL_NAMESPACE_MISMATCH_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 5. Adulteração equivalente em additional_targets[0] -> rejeitada também
+        plan = json.loads(orig_plan)
+        plan["additional_targets"][0]["network_policy"]["metadata"]["namespace"] = "default"
+        plan["additional_targets"][0]["network_policy"]["spec"]["podSelector"] = {}
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Adulteração em additional_targets[0].network_policy deveria falhar."
+        codes = {f.code for f in res.findings}
+        assert ir.QUARANTINE_NETPOL_NAMESPACE_MISMATCH_CODE in codes
+        assert ir.QUARANTINE_NETPOL_SELECTOR_INVALID_CODE in codes
+        _restore()
+
+
+def test_verify_bundle_rejects_mode_and_within_mttr_sla_mismatch() -> None:
+    """Rejeita divergência de mode entre metadata/plan e flag within_mttr_sla incoerente ou não booleano."""
+    assert ir.FORENSIC_MODE_MISMATCH_CODE == "FORENSIC_MODE_MISMATCH"
+    assert ir.TIMELINE_SLA_FLAG_MISMATCH_CODE == "TIMELINE_SLA_FLAG_MISMATCH"
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    rule = soc_rules["ArkheSocFalcoShellInContainer"]
+    webhook = _build_alertmanager_webhook(
+        rule,
+        namespace="arkhe-prod",
+        pod="arkhe-api-7d9f8c6b4-mode1",
+        starts_at="2026-12-27T17:20:05Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-mode-sla-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T17:20:00Z",
+            contained_at="2026-12-27T17:20:25Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        originals = {
+            name: (bundle_dir / name).read_text(encoding="utf-8")
+            for name in (
+                "incident-metadata.json",
+                "quarantine-plan.json",
+                "timeline.json",
+                ir.SHA256SUMS_FILENAME,
+            )
+        }
+
+        def _restore() -> None:
+            for name, content in originals.items():
+                (bundle_dir / name).write_text(content, encoding="utf-8")
+
+        def _rewrite_and_rehash(filename: str, doc: dict[str, Any]) -> None:
+            (bundle_dir / filename).write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        # 1. incident-metadata.json["mode"] != quarantine-plan.json["mode"] -> FORENSIC_MODE_MISMATCH
+        meta_doc = json.loads(originals["incident-metadata.json"])
+        meta_doc["mode"] = "kubernetes"
+        _rewrite_and_rehash("incident-metadata.json", meta_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Divergência de mode entre metadata e plan deveria falhar."
+        assert ir.FORENSIC_MODE_MISMATCH_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 2. within_mttr_sla=False quando mttr (20s) <= ceiling (300s) -> TIMELINE_SLA_FLAG_MISMATCH
+        timeline_doc = json.loads(originals["timeline.json"])
+        timeline_doc["within_mttr_sla"] = False
+        _rewrite_and_rehash("timeline.json", timeline_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "within_mttr_sla=False com MTTR dentro do SLA deveria falhar."
+        assert ir.TIMELINE_SLA_FLAG_MISMATCH_CODE in {f.code for f in res.findings}
+        _restore()
+
+        # 3. within_mttr_sla não booleano ("true" / ausente) -> TIMELINE_SLA_FLAG_MISMATCH
+        for bad_flag_mutator in (
+            lambda d: d.__setitem__("within_mttr_sla", "true"),
+            lambda d: d.pop("within_mttr_sla", None),
+        ):
+            timeline_doc = json.loads(originals["timeline.json"])
+            bad_flag_mutator(timeline_doc)
+            _rewrite_and_rehash("timeline.json", timeline_doc)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, "within_mttr_sla inválido/ausente deveria falhar."
+            assert ir.TIMELINE_SLA_FLAG_MISMATCH_CODE in {f.code for f in res.findings}
+            _restore()
+
+
+def test_verify_bundle_rejects_tampered_label_patch_dry_run_and_runtime() -> None:
+    """Rejeita adulteração de label_patch (name/namespace/labels) em dry-run e runtime."""
+    assert (
+        ir.QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE == "QUARANTINE_LABEL_PATCH_TARGET_MISMATCH"
+    )
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    indicator_rule = soc_rules["ArkheSocIndicatorRemovalDetected"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    multi_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": indicator_rule["alertname"],
+                    "severity": "critical",
+                    "category": indicator_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-lp-primary-1",
+                    "tripwire": "TW5",
+                },
+                "annotations": {"summary": "alvo primario label_patch"},
+                "startsAt": "2026-12-27T18:00:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "critical",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-lp-secondary-2",
+                    "tripwire": "TW4",
+                },
+                "annotations": {"summary": "alvo secundario label_patch"},
+                "startsAt": "2026-12-27T18:00:05Z",
+            },
+        ],
+    }
+
+    for mode in ("dry-run", "runtime"):
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-label-patch-{mode}-") as tmp:
+            tmp_path = Path(tmp)
+            bundle_dir = tmp_path / "bundle"
+            state_dir = tmp_path / "runtime-state"
+            _, baseline = ir.execute_incident_response(
+                multi_webhook,
+                mode=mode,
+                output_dir=bundle_dir,
+                runtime_state_dir=state_dir if mode == "runtime" else None,
+                detected_at="2026-12-27T18:00:00Z",
+                contained_at="2026-12-27T18:00:20Z",
+            )
+            assert baseline.ok, f"Baseline ({mode}) falhou: {baseline.findings}"
+
+            orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+            orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+            def _restore() -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+            def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(
+                    json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                recomputed = ir.build_sha256sums_manifest(bundle_dir)
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                    json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+
+            # 1. label_patch.metadata.name divergente de target.pod -> QUARANTINE_LABEL_PATCH_TARGET_MISMATCH
+            plan = json.loads(orig_plan)
+            plan["label_patch"]["metadata"]["name"] = "decoy-pod-forged"
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, f"({mode}) label_patch.metadata.name divergente deveria falhar."
+            assert ir.QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE in {f.code for f in res.findings}
+            _restore()
+
+            # 2. label_patch.metadata.namespace divergente de target.namespace -> QUARANTINE_LABEL_PATCH_TARGET_MISMATCH
+            plan = json.loads(orig_plan)
+            plan["label_patch"]["metadata"]["namespace"] = "kube-system"
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, f"({mode}) label_patch.metadata.namespace divergente deveria falhar."
+            assert ir.QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE in {f.code for f in res.findings}
+            _restore()
+
+            # 3. label_patch.metadata.labels adulterado (arkhe.io/quarantine != true e seletor não removido)
+            plan = json.loads(orig_plan)
+            plan["label_patch"]["metadata"]["labels"][ir.QUARANTINE_LABEL_KEY] = "false"
+            plan["label_patch"]["metadata"]["labels"][ir.SERVICE_SELECTOR_LABEL_KEY] = "arkhe-api"
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, f"({mode}) label_patch.metadata.labels adulterado deveria falhar."
+            codes = {f.code for f in res.findings}
+            assert "QUARANTINE_LABEL_MISSING" in codes
+            assert "SERVICE_SELECTOR_NOT_REMOVED" in codes
+            _restore()
+
+            # 4. Adulteração equivalente em additional_targets[0].label_patch -> rejeitada também
+            plan = json.loads(orig_plan)
+            plan["additional_targets"][0]["label_patch"]["metadata"]["name"] = "other-sec-pod"
+            plan["additional_targets"][0]["label_patch"]["metadata"]["labels"][
+                ir.QUARANTINE_LABEL_KEY
+            ] = "false"
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, (
+                f"({mode}) Adulteração em additional_targets[0].label_patch deveria falhar."
+            )
+            codes = {f.code for f in res.findings}
+            assert ir.QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE in codes
+            assert "QUARANTINE_LABEL_MISSING" in codes
+            _restore()
+
+
+def test_verify_bundle_rejects_tampered_runtime_halt_session_revocation_action() -> None:
+    """Rejeita runtime_halt.session_revocation_action diferente de 'revoke_all_active_sessions'."""
+    assert (
+        ir.RUNTIME_HALT_SESSION_REVOCATION_INVALID_CODE == "RUNTIME_HALT_SESSION_REVOCATION_INVALID"
+    )
+    assert ir.RUNTIME_SESSION_REVOCATION_ACTION == "revoke_all_active_sessions"
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    l10_rule = soc_rules["ArkheSocL10QuarantineActive"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    scenarios = (
+        (
+            "runtime-pod-multi",
+            "runtime",
+            {
+                "receiver": "arkhe-soc-ir-webhook",
+                "status": "firing",
+                "alerts": [
+                    {
+                        "status": "firing",
+                        "labels": {
+                            "alertname": shell_rule["alertname"],
+                            "severity": "critical",
+                            "category": shell_rule["category"],
+                            "k8s_ns_name": "arkhe-prod",
+                            "k8s_pod_name": "pod-rh-primary-1",
+                        },
+                        "annotations": {"summary": "alvo primario runtime_halt"},
+                        "startsAt": "2026-12-27T18:10:00Z",
+                    },
+                    {
+                        "status": "firing",
+                        "labels": {
+                            "alertname": shell_rule["alertname"],
+                            "severity": "critical",
+                            "category": shell_rule["category"],
+                            "k8s_ns_name": "arkhe-prod",
+                            "k8s_pod_name": "pod-rh-secondary-2",
+                        },
+                        "annotations": {"summary": "alvo secundario runtime_halt"},
+                        "startsAt": "2026-12-27T18:10:05Z",
+                    },
+                ],
+            },
+            True,
+        ),
+        (
+            "dry-run-runtime-instance",
+            "dry-run",
+            _build_instance_alertmanager_webhook(
+                l10_rule,
+                instance="127.0.0.1:9100",
+                starts_at="2026-12-27T18:10:00Z",
+                siem="arkhe-jules",
+            ),
+            False,
+        ),
+    )
+
+    for scenario_name, mode, webhook, has_additional in scenarios:
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-rh-revocation-{scenario_name}-") as tmp:
+            tmp_path = Path(tmp)
+            bundle_dir = tmp_path / "bundle"
+            state_dir = tmp_path / "runtime-state"
+            _, baseline = ir.execute_incident_response(
+                webhook,
+                mode=mode,
+                output_dir=bundle_dir,
+                runtime_state_dir=state_dir if mode == "runtime" else None,
+                detected_at="2026-12-27T18:10:00Z",
+                contained_at="2026-12-27T18:10:20Z",
+            )
+            assert baseline.ok, f"Baseline ({scenario_name}) falhou: {baseline.findings}"
+
+            orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+            orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+            def _restore() -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+            def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(
+                    json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                recomputed = ir.build_sha256sums_manifest(bundle_dir)
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                    json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+
+            # 1. session_revocation_action = "noop" ou ausente no alvo primário -> falha fail-closed
+            for bad_mutator in (
+                lambda d: d["runtime_halt"].__setitem__("session_revocation_action", "noop"),
+                lambda d: d["runtime_halt"].pop("session_revocation_action", None),
+            ):
+                plan = json.loads(orig_plan)
+                bad_mutator(plan)
+                _rewrite_plan_and_rehash(plan)
+                res = ir.verify_forensic_bundle(bundle_dir)
+                assert not res.ok, (
+                    f"({scenario_name}) session_revocation_action inválido deveria falhar."
+                )
+                assert ir.RUNTIME_HALT_SESSION_REVOCATION_INVALID_CODE in {
+                    f.code for f in res.findings
+                }
+                _restore()
+
+            # 2. session_revocation_action = "noop" em additional_targets[0] -> falha fail-closed
+            if has_additional:
+                plan = json.loads(orig_plan)
+                plan["additional_targets"][0]["runtime_halt"]["session_revocation_action"] = "noop"
+                _rewrite_plan_and_rehash(plan)
+                res = ir.verify_forensic_bundle(bundle_dir)
+                assert not res.ok, (
+                    f"({scenario_name}) additional_targets[0].runtime_halt.session_revocation_action='noop' deveria falhar."
+                )
+                assert ir.RUNTIME_HALT_SESSION_REVOCATION_INVALID_CODE in {
+                    f.code for f in res.findings
+                }
+                _restore()
 
 
 if __name__ == "__main__":

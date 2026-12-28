@@ -490,3 +490,202 @@ fn nli_default_pinned_multi_evidence_batch_parity_and_unknown_evidence_rejection
         Err(CitationError::UnknownEvidence(ref id)) if id == "ev-missing-999"
     ));
 }
+
+#[test]
+fn nli_score_pair_and_batch_verify_bit_exact_parity_with_repeated_evidence() {
+    let mut strict_nli = NliEntailmentVerifier::default_pinned();
+    strict_nli.min_entailment_score = 0.999_999;
+
+    let default_nli = NliEntailmentVerifier::default_pinned();
+
+    let evidence = [
+        Evidence {
+            id: "ev-a",
+            text: "Policy Alpha requires AuditToken 2026 approval in São Paulo for settlement.",
+        },
+        Evidence {
+            id: "ev-b",
+            text: "Alice is not authorized, while Bob is authorized to approve transfers.",
+        },
+        Evidence {
+            id: "ev-c",
+            text: "Transfer isn't prohibited by Policy Beta when supervisor signs.",
+        },
+        Evidence {
+            id: "ev-unused",
+            text: "Unused evidence chunk that should never be analyzed lazily.",
+        },
+    ];
+
+    // Múltiplas claims reutilizando os mesmos chunks de evidência para exercitar o cache lazy.
+    let passing_claims = [
+        Claim {
+            text: "Policy Alpha requires AuditToken 2026 approval in São Paulo for settlement.",
+            evidence_id: "ev-a",
+        },
+        Claim {
+            text: "Policy Alpha requires AuditToken 2026 approval in São Paulo",
+            evidence_id: "ev-a",
+        },
+        Claim {
+            text: "Bob is authorized to approve transfers, while Alice is not authorized.",
+            evidence_id: "ev-b",
+        },
+        Claim {
+            text: "Transfer isn't prohibited by Policy Beta when supervisor signs.",
+            evidence_id: "ev-c",
+        },
+    ];
+
+    assert!(default_nli.verify(&passing_claims, &evidence).is_ok());
+
+    // Verifica paridade bit-a-bit de NliScore entre score_pair e o caminho em lote verify:
+    // ao elevar min_entailment_score para 1.0, cada claim passa pelo pré-filtro e retorna
+    // SemanticContradiction carregando exatamente os scores produzidos pelo cross-encoder em lote.
+    for (idx, claim) in passing_claims.iter().enumerate() {
+        let chunk = evidence
+            .iter()
+            .find(|e| e.id == claim.evidence_id)
+            .expect("evidence exists");
+        let expected = strict_nli
+            .score_pair(chunk.text, claim.text)
+            .expect("score_pair succeeds");
+
+        // Inclui claim prefixada reutilizando a mesma evidência antes da claim-alvo
+        // para garantir que o caminho em lote usa a entrada em cache de evidence_id.
+        let mut batch = Vec::new();
+        if idx > 0 {
+            let mut warm_nli = NliEntailmentVerifier::default_pinned();
+            warm_nli.min_entailment_score = expected.entailment + 1e-12;
+            // Se a claim anterior tiver entailment maior que a alvo, ela passa e aquece o cache.
+            let prev = passing_claims[0];
+            let prev_chunk = evidence
+                .iter()
+                .find(|e| e.id == prev.evidence_id)
+                .expect("prev evidence exists");
+            let prev_score = warm_nli
+                .score_pair(prev_chunk.text, prev.text)
+                .expect("prev score");
+            if prev_score.entailment >= warm_nli.min_entailment_score {
+                batch.push(prev);
+            }
+            batch.push(*claim);
+            match warm_nli.verify(&batch, &evidence) {
+                Err(CitationError::SemanticContradiction {
+                    verdict,
+                    entailment_score,
+                    contradiction_score,
+                    ..
+                }) => {
+                    assert_eq!(verdict, expected.label);
+                    assert_eq!(entailment_score.to_bits(), expected.entailment.to_bits());
+                    assert_eq!(
+                        contradiction_score.to_bits(),
+                        expected.contradiction.to_bits()
+                    );
+                }
+                other => panic!("expected SemanticContradiction for claim {idx}, got {other:?}"),
+            }
+        } else {
+            match strict_nli.verify(&[*claim], &evidence) {
+                Err(CitationError::SemanticContradiction {
+                    verdict,
+                    entailment_score,
+                    contradiction_score,
+                    ..
+                }) => {
+                    assert_eq!(verdict, expected.label);
+                    assert_eq!(entailment_score.to_bits(), expected.entailment.to_bits());
+                    assert_eq!(
+                        contradiction_score.to_bits(),
+                        expected.contradiction.to_bits()
+                    );
+                }
+                other => panic!("expected SemanticContradiction for claim 0, got {other:?}"),
+            }
+        }
+    }
+
+    // Claim com conteúdo novo não suportado (passa no OverlapVerifier, mas NLI classifica Neutral).
+    let novel_claim = [Claim {
+        text: "Policy Alpha requires AuditToken 2026 approval in São Paulo for settlement with extra bonus discount waiver rebate fee exemption",
+        evidence_id: "ev-a",
+    }];
+    let expected_novel = default_nli
+        .score_pair(evidence[0].text, novel_claim[0].text)
+        .expect("novel score");
+    match default_nli.verify(&novel_claim, &evidence) {
+        Err(CitationError::SemanticContradiction {
+            verdict,
+            entailment_score,
+            contradiction_score,
+            ..
+        }) => {
+            assert_eq!(verdict, expected_novel.label);
+            assert_eq!(
+                entailment_score.to_bits(),
+                expected_novel.entailment.to_bits()
+            );
+            assert_eq!(
+                contradiction_score.to_bits(),
+                expected_novel.contradiction.to_bits()
+            );
+        }
+        other => panic!("expected SemanticContradiction for novel claim, got {other:?}"),
+    }
+}
+
+#[test]
+fn overlap_verifier_resolves_evidence_id_via_hashmap_in_large_batch() {
+    const EVIDENCE_COUNT: usize = 256;
+    let overlap = OverlapVerifier::default();
+
+    let evidence_owned: Vec<(String, String)> = (0..EVIDENCE_COUNT)
+        .map(|i| {
+            (
+                format!("chunk-{i:04}"),
+                format!(
+                    "Contract C{i:04} authorizes Operator{i:04} in Zone{i:04} for batch settlement."
+                ),
+            )
+        })
+        .collect();
+
+    let mut evidence: Vec<Evidence<'_>> = evidence_owned
+        .iter()
+        .map(|(id, text)| Evidence {
+            id: id.as_str(),
+            text: text.as_str(),
+        })
+        .collect();
+
+    // Duplicata de evidence_id deve preservar a semântica "primeira ocorrência vence".
+    evidence.push(Evidence {
+        id: "chunk-0000",
+        text: "Completely unrelated duplicate chunk that must be ignored.",
+    });
+
+    // Claims em ordem reversa + citações repetidas ao mesmo evidence_id.
+    let mut claims: Vec<Claim<'_>> = (0..EVIDENCE_COUNT)
+        .rev()
+        .map(|i| Claim {
+            text: evidence_owned[i].1.as_str(),
+            evidence_id: evidence_owned[i].0.as_str(),
+        })
+        .collect();
+    claims.push(Claim {
+        text: evidence_owned[0].1.as_str(),
+        evidence_id: "chunk-0000",
+    });
+
+    assert!(overlap.verify(&claims, &evidence).is_ok());
+
+    claims.push(Claim {
+        text: evidence_owned[0].1.as_str(),
+        evidence_id: "chunk-unknown",
+    });
+    assert!(matches!(
+        overlap.verify(&claims, &evidence),
+        Err(CitationError::UnknownEvidence(ref id)) if id == "chunk-unknown"
+    ));
+}

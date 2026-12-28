@@ -17,7 +17,7 @@ import re
 import secrets
 import time
 import urllib.request
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -160,10 +160,6 @@ class SelfReferenceContinuityError(PersistenceContinuityError, AsmStateError):
 
 WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION = "arkhe.asm.working-memory-snapshot.v1"
 
-ALLOWED_SELF_REFERENCE_KEYS: frozenset[str] = frozenset(
-    {"recursion_depth", "lineage_hashes", "phi_c", "declared_effect"}
-)
-
 
 def _load_self_reference_primitives() -> tuple[Any, ...]:
     """Carrega preguiçosamente os contratos de `metacognition` evitando ciclos de importação."""
@@ -285,6 +281,8 @@ ALLOWED_SELF_REFERENCE_KEYS: frozenset[str] = frozenset(
         "phi_c",
         "declared_effect",
         "constitutional_receipt_digest",
+        "constitution_sha256",
+        "target_scope",
     }
 )
 
@@ -325,6 +323,8 @@ def serialize_self_reference_envelope(
         "phi_c": float(envelope.phi_c),
         "declared_effect": str(envelope.declared_effect),
         "constitutional_receipt_digest": envelope.constitutional_receipt_digest,
+        "constitution_sha256": str(envelope.constitution_sha256),
+        "target_scope": envelope.target_scope,
     }
 
 
@@ -380,6 +380,8 @@ def deserialize_self_reference_envelope(
         "phi_c",
         "declared_effect",
         "constitutional_receipt_digest",
+        "constitution_sha256",
+        "target_scope",
     )
     missing = [key for key in required_keys if key not in safe_raw]
     if missing:
@@ -400,6 +402,8 @@ def deserialize_self_reference_envelope(
         phi_c=safe_raw["phi_c"],
         declared_effect=safe_raw["declared_effect"],
         constitutional_receipt_digest=safe_raw["constitutional_receipt_digest"],
+        constitution_sha256=safe_raw["constitution_sha256"],
+        target_scope=safe_raw["target_scope"],
     )
     try:
         envelope.validate(max_depth=effective_max_depth)
@@ -408,6 +412,67 @@ def deserialize_self_reference_envelope(
             f"FAIL_CLOSED:SELF_REFERENCE_ENVELOPE_VIOLATION:{exc}"
         ) from exc
     return envelope
+
+
+SELF_REFERENCE_CROSS_INSTANCE_CYCLE_CODE = "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE"
+SELF_REFERENCE_DEPTH_REGRESSION_CODE = "FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION"
+SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN_CODE = "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN"
+
+
+def extract_lineage_instance_ids(lineage_hashes: Iterable[str]) -> frozenset[str]:
+    """Extrai conjunto normalizado de chaves de linhagem e prefixos `instance_id` (`O(L)`).
+
+    Para cada entrada `entry` em `lineage_hashes` (`L <= MAX_SELF_REFERENCE_DEPTH + 1`):
+    - inclui a entrada normalizada (`entry.strip()`);
+    - quando `":" in entry`, inclui também o prefixo anterior ao primeiro `":"`
+      (`entry.split(":", 1)[0].strip()`), cobrindo entradas no formato
+      `instance_id:state_fingerprint` emitidas por `AutonomousStateManager.export_snapshot`.
+
+    Complexidade: Tempo `O(L)` (melhor/médio/pior caso), Espaço `O(L)` (no máximo `2L` chaves),
+    viabilizando checagem de ciclo cross-instância em `O(1)` esperado via `frozenset[str]`.
+    """
+    normalized: set[str] = set()
+    for raw_entry in lineage_hashes:
+        entry = str(raw_entry).strip()
+        if not entry:
+            continue
+        normalized.add(entry)
+        if ":" in entry:
+            prefix = entry.split(":", 1)[0].strip()
+            if prefix:
+                normalized.add(prefix)
+    return frozenset(normalized)
+
+
+def validate_monotonic_self_reference_transition(
+    previous: SelfReferenceEnvelope | None,
+    candidate: SelfReferenceEnvelope,
+    *,
+    context: str = "self_reference_transition",
+) -> None:
+    """Valida transição monotônica de `SelfReferenceEnvelope` em modo fail-closed (`O(L)`).
+
+    Quando `previous` está estabelecido:
+    - Exige `candidate.recursion_depth >= previous.recursion_depth` (`O(1)` fast-path); caso
+      contrário lança `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION:...")`.
+    - Exige preservação exata do prefixo `previous.lineage_hashes` em `candidate.lineage_hashes`
+      (`candidate.lineage_hashes[:len(previous.lineage_hashes)] == previous.lineage_hashes`, `O(L)`);
+      caso contrário lança
+      `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN:...")`.
+    """
+    if previous is None:
+        return
+    if candidate.recursion_depth < previous.recursion_depth:
+        raise SelfReferenceContinuityError(
+            f"{SELF_REFERENCE_DEPTH_REGRESSION_CODE}:"
+            f"{context}:candidate={candidate.recursion_depth}<previous={previous.recursion_depth}"
+        )
+    prev_lineage = tuple(previous.lineage_hashes)
+    cand_lineage = tuple(candidate.lineage_hashes)
+    if prev_lineage and cand_lineage[: len(prev_lineage)] != prev_lineage:
+        raise SelfReferenceContinuityError(
+            f"{SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN_CODE}:{context}:lineage_prefix_mismatch"
+        )
 
 
 RETRACTION_PAYLOAD_DOMAIN = b"AKG-WORMGRAPH-RETRACTION-v1:"
@@ -1554,29 +1619,52 @@ def triage_context_metadata(
     )
 
 
-def compute_mmr_root(receipt_hashes_hex: Sequence[str]) -> str:
-    """Recomputa a raiz MMR determinística idêntica a `WormGraphReceiptAnchor._appendMmrLeaf`."""
-    peaks: dict[int, bytes] = {}
-    max_height = 0
-    for leaf_index, receipt_hex in enumerate(receipt_hashes_hex):
-        node = bytes.fromhex(_normalize_hex32(receipt_hex)[2:])
+class _IncrementalMmrAccumulator:
+    """Acumulador incremental de picos MMR compatível com `WormGraphReceiptAnchor._appendMmrLeaf`.
+
+    Mantém apenas os `O(log N)` picos ativos indexados por altura `h ∈ [0, floor(log2 N)]`:
+    - `append()` executa `O(1)` amortizado em fusões binárias por paridade de `leaf_count`;
+    - `root_hex()` executa `O(log N)` no bagging dos picos em ordem decrescente de altura.
+    """
+
+    __slots__ = ("peaks", "max_height", "leaf_count")
+
+    def __init__(self) -> None:
+        self.peaks: dict[int, bytes] = {}
+        self.max_height: int = 0
+        self.leaf_count: int = 0
+
+    def append(self, receipt_hash_hex: str) -> None:
+        node = bytes.fromhex(_normalize_hex32(receipt_hash_hex)[2:])
         height = 0
-        idx = leaf_index
+        idx = self.leaf_count
         while (idx & 1) == 1:
-            left_peak = peaks.pop(height)
+            left_peak = self.peaks.pop(height)
             node = keccak256(left_peak + node)
             idx >>= 1
             height += 1
-        peaks[height] = node
-        if height > max_height:
-            max_height = height
+        self.peaks[height] = node
+        if height > self.max_height:
+            self.max_height = height
+        self.leaf_count += 1
 
-    root = b""
-    for h in range(max_height, -1, -1):
-        peak = peaks.get(h)
-        if peak is not None:
-            root = peak if not root else keccak256(root + peak)
-    return "0x" + (root.hex() if root else ("00" * 32))
+    def root_hex(self) -> str:
+        if self.leaf_count == 0:
+            return ZERO_BYTES32_HEX
+        root = b""
+        for h in range(self.max_height, -1, -1):
+            peak = self.peaks.get(h)
+            if peak is not None:
+                root = peak if not root else keccak256(root + peak)
+        return "0x" + (root.hex() if root else ("00" * 32))
+
+
+def compute_mmr_root(receipt_hashes_hex: Sequence[str]) -> str:
+    """Recomputa a raiz MMR determinística idêntica a `WormGraphReceiptAnchor._appendMmrLeaf`."""
+    accumulator = _IncrementalMmrAccumulator()
+    for receipt_hex in receipt_hashes_hex:
+        accumulator.append(receipt_hex)
+    return accumulator.root_hex()
 
 
 def decode_receipt_anchored_log(log: Mapping[str, Any]) -> AnchoredReceipt:
@@ -1626,7 +1714,7 @@ def verify_receipt_chain(receipts: Sequence[AnchoredReceipt]) -> tuple[bool, lis
     if not receipts:
         return True, errors
 
-    leaves: list[str] = []
+    mmr = _IncrementalMmrAccumulator()
     expected_parent = ZERO_BYTES32_HEX
 
     for index, receipt in enumerate(receipts):
@@ -1640,8 +1728,8 @@ def verify_receipt_chain(receipts: Sequence[AnchoredReceipt]) -> tuple[bool, lis
                 f"parentHash divergente na sequência {receipt.sequence}: "
                 f"esperado {expected_parent}, obtido {receipt.parent_hash}"
             )
-        leaves.append(receipt.receipt_hash)
-        expected_mmr = compute_mmr_root(leaves)
+        mmr.append(receipt.receipt_hash)
+        expected_mmr = mmr.root_hex()
         if receipt.mmr_root != expected_mmr:
             errors.append(
                 f"mmrRoot divergente na sequência {receipt.sequence}: "
@@ -2715,8 +2803,21 @@ class EpisodicMemoryWormGraphAdapter:
         simulate_crash_stage: CrashSimulationStage | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
         working_memory: CrossInstanceContinuityProtocol | None = None,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
     ) -> SnapshotAnchor:
-        """Persiste snapshot transacional atômico com WAL, guarda `SelfReferenceEnvelope` e linearização única (`SS-I9..SS-I12`)."""
+        """Persiste snapshot transacional atômico com WAL, guarda `SelfReferenceEnvelope` e linearização única (`SS-I9..SS-I12`).
+
+        Contrato fail-closed de continuidade de auto-referência:
+        - Quando `working_memory` é fornecido sem `self_reference` explícito, exige `phi_c` e
+          `declared_effect` explícitos para emissão fresca de recibo constitucional (fail-closed com
+          `SelfReferenceContinuityError` se ausentes).
+        - Uma vez estabelecido `self._last_self_reference` (ou `self._last_anchor.self_reference`),
+          commits subsequentes sem `self_reference` (nem `working_memory`) explícito **não** podem
+          apagá-lo silenciosamente: falham fechado com
+          `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN")`
+          antes de gravar WAL ou âncora.
+        """
         with self._exclusive_storage_lock():
             active_session = self.session_id if session_id is None else str(session_id)
             if not active_session.strip():
@@ -2725,6 +2826,18 @@ class EpisodicMemoryWormGraphAdapter:
             if created_at <= 0:
                 raise PersistenceContinuityError("FAIL_CLOSED:INVALID_TIMESTAMP")
 
+            previous_self_ref: SelfReferenceEnvelope | None = self._last_self_reference
+            if (
+                previous_self_ref is None
+                and self._last_anchor is not None
+                and self._last_anchor.self_reference is not None
+            ):
+                previous_self_ref = deserialize_self_reference_envelope(
+                    self._last_anchor.self_reference,
+                    max_depth=self._max_self_reference_depth,
+                    max_state_depth=self._max_state_depth,
+                )
+
             validated_envelope: SelfReferenceEnvelope | None = None
             serialized_self_ref: dict[str, Any] | None = None
             exported_wm_snapshot: WorkingMemorySnapshot | None = None
@@ -2732,10 +2845,17 @@ class EpisodicMemoryWormGraphAdapter:
                 exported_wm_snapshot = working_memory.export_snapshot(
                     instance_id=active_session,
                     self_reference=self_reference,
+                    phi_c=phi_c,
+                    declared_effect=declared_effect,
                     max_state_depth=self._max_state_depth,
                     max_self_reference_depth=self._max_self_reference_depth,
                 )
                 validated_envelope = exported_wm_snapshot.self_reference
+                validate_monotonic_self_reference_transition(
+                    previous_self_ref,
+                    validated_envelope,
+                    context="commit_atomic_snapshot",
+                )
                 serialized_self_ref = serialize_self_reference_envelope(
                     validated_envelope,
                     max_depth=self._max_self_reference_depth,
@@ -2746,10 +2866,17 @@ class EpisodicMemoryWormGraphAdapter:
                     max_depth=self._max_self_reference_depth,
                     max_state_depth=self._max_state_depth,
                 )
+                validate_monotonic_self_reference_transition(
+                    previous_self_ref,
+                    validated_envelope,
+                    context="commit_atomic_snapshot",
+                )
                 serialized_self_ref = serialize_self_reference_envelope(
                     validated_envelope,
                     max_depth=self._max_self_reference_depth,
                 )
+            elif previous_self_ref is not None:
+                raise SelfReferenceContinuityError(SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN_CODE)
 
             leaves = self.leaf_hashes()
             mmr_root = compute_mmr_root(leaves)
@@ -2830,7 +2957,7 @@ class EpisodicMemoryWormGraphAdapter:
                         os.fsync(wal_handle.fileno())
                     raise PersistenceContinuityError("FAIL_CLOSED:SIMULATED_CRASH:torn_wal_frame")
 
-                # Etapa 1: grava e sincroniza frame WAL delimitado por digest SHA-256.
+                # Etapa 1: grava e sincroniza frame WAL delimitado por digest SHA-256 em JCS/NFC.
                 wal_frame_bytes = _encode_jcs_bytes(wal_frame, context="wal_frame") + b"\n"
                 with wal_path.open("ab") as wal_handle:
                     wal_handle.write(wal_frame_bytes)
@@ -2846,7 +2973,7 @@ class EpisodicMemoryWormGraphAdapter:
                 self._persist_vault_and_keys()
                 self._persist_replayed_tokens()
 
-                # Etapa 2: escreve commit.anchor.tmp + fsync (TM-05, TM-13).
+                # Etapa 2: escreve commit.anchor.tmp + fsync (TM-05, TM-13) em JCS/NFC.
                 anchor_dict = {
                     k: v
                     for k, v in asdict(anchor).items()
@@ -3165,7 +3292,13 @@ class EpisodicMemoryWormGraphAdapter:
         ttl_secs: int = 300,
         self_reference: SelfReferenceEnvelope | None = None,
     ) -> ContinuityReplayToken:
-        """Emite `ContinuityReplayToken` autenticado com guarda `SelfReferenceEnvelope` (`M5`)."""
+        """Emite `ContinuityReplayToken` autenticado com guarda `SelfReferenceEnvelope` (`M5`).
+
+        Contrato fail-closed de anti-ciclo cross-instância (`O(L)` via `extract_lineage_instance_ids`):
+        - Rejeita `target_session_id` já presente no conjunto normalizado de linhagem
+          (entrada bruta ou prefixo `instance_id` antes de `":"`) lançando
+          `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:...")`.
+        """
         if self._last_anchor is None:
             raise PersistenceContinuityError("FAIL_CLOSED:NO_COMMITTED_SNAPSHOT")
         target_clean = str(target_session_id).strip()
@@ -3182,6 +3315,11 @@ class EpisodicMemoryWormGraphAdapter:
                 max_depth=self._max_self_reference_depth,
                 max_state_depth=self._max_state_depth,
             )
+            if target_clean in extract_lineage_instance_ids(validated_env.lineage_hashes):
+                raise SelfReferenceContinuityError(
+                    f"{SELF_REFERENCE_CROSS_INSTANCE_CYCLE_CODE}:"
+                    f"target_session_already_in_lineage:{target_clean}"
+                )
             serialized_self_ref = serialize_self_reference_envelope(
                 validated_env,
                 max_depth=self._max_self_reference_depth,
@@ -3203,12 +3341,19 @@ class EpisodicMemoryWormGraphAdapter:
                 max_depth=self._max_self_reference_depth,
                 max_state_depth=self._max_state_depth,
             )
+            if target_clean in extract_lineage_instance_ids(prev_env.lineage_hashes):
+                raise SelfReferenceContinuityError(
+                    f"{SELF_REFERENCE_CROSS_INSTANCE_CYCLE_CODE}:"
+                    f"target_session_already_in_lineage:{target_clean}"
+                )
             advanced_env = envelope_cls(
                 recursion_depth=prev_env.recursion_depth + 1,
                 lineage_hashes=(*prev_env.lineage_hashes, anchor.anchor_hash),
                 phi_c=prev_env.phi_c,
                 declared_effect=prev_env.declared_effect,
                 constitutional_receipt_digest=prev_env.constitutional_receipt_digest,
+                constitution_sha256=prev_env.constitution_sha256,
+                target_scope=prev_env.target_scope,
             )
             serialized_self_ref = serialize_self_reference_envelope(
                 advanced_env,
@@ -3241,7 +3386,16 @@ class EpisodicMemoryWormGraphAdapter:
         now_unix: int,
         self_reference: SelfReferenceEnvelope | None = None,
     ) -> SnapshotAnchor:
-        """Valida `ContinuityReplayToken` e `SelfReferenceEnvelope` (single-use, TTL, MAC, ciclos) e retoma sessão (`M5`)."""
+        """Valida `ContinuityReplayToken` e `SelfReferenceEnvelope` (single-use, TTL, MAC, ciclos) e retoma sessão (`M5`).
+
+        Contrato fail-closed de anti-ciclo cross-instância após reinício de processo:
+        - Executa `recover_from_crash()` / leitura da âncora persistida antes do guarda de ciclo,
+          preservando também eventual linhagem em memória pré-recovery.
+        - Verifica `session_id not in frozenset(effective_env.lineage_hashes)` e
+          `token.anchor_hash not in prior_lineage_set` (além do último hash de linhagem) mesmo
+          quando a instância recém-iniciada possui `_last_self_reference is None` antes do recovery,
+          falhando fechado com `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:...")`.
+        """
         expected_mac = self._compute_replay_token_mac(asdict(token))
         if not hmac.compare_digest(token.token_mac, expected_mac):
             raise PersistenceContinuityError("FAIL_CLOSED:REPLAY_TOKEN_MAC_INVALID")
@@ -3288,20 +3442,40 @@ class EpisodicMemoryWormGraphAdapter:
                 )
 
         effective_env = caller_env if caller_env is not None else token_env
-        if effective_env is not None and self._last_self_reference is not None:
-            prior_lineage = self._last_self_reference.lineage_hashes
-            if (
-                token.anchor_hash in prior_lineage
-                or effective_env.lineage_hashes[-1] in prior_lineage
-            ):
-                raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
-                    f"anchor_or_lineage_already_visited:{token.anchor_hash}"
-                )
-
+        pre_recovery_self_ref = self._last_self_reference
         recovered = self.recover_from_crash()
         if recovered is None:
             raise PersistenceContinuityError("FAIL_CLOSED:NO_SNAPSHOT_TO_RESUME")
+
+        if effective_env is not None:
+            effective_lineage_set = extract_lineage_instance_ids(effective_env.lineage_hashes)
+            if str(session_id).strip() in effective_lineage_set:
+                if pre_recovery_self_ref is not None:
+                    self._last_self_reference = pre_recovery_self_ref
+                raise SelfReferenceContinuityError(
+                    f"{SELF_REFERENCE_CROSS_INSTANCE_CYCLE_CODE}:"
+                    f"session_already_in_lineage:{session_id}"
+                )
+            prior_lineage_hashes: set[str] = set()
+            if pre_recovery_self_ref is not None:
+                prior_lineage_hashes.update(pre_recovery_self_ref.lineage_hashes)
+            if self._last_self_reference is not None:
+                prior_lineage_hashes.update(self._last_self_reference.lineage_hashes)
+            if prior_lineage_hashes:
+                prior_lineage_set = frozenset(prior_lineage_hashes)
+                latest_lineage_hash = (
+                    effective_env.lineage_hashes[-1] if effective_env.lineage_hashes else None
+                )
+                if token.anchor_hash in prior_lineage_set or (
+                    latest_lineage_hash is not None and latest_lineage_hash in prior_lineage_set
+                ):
+                    if pre_recovery_self_ref is not None:
+                        self._last_self_reference = pre_recovery_self_ref
+                    raise SelfReferenceContinuityError(
+                        "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
+                        f"anchor_or_lineage_already_visited:{token.anchor_hash}"
+                    )
+
         if token.token_id in self._used_replay_tokens:
             raise PersistenceContinuityError("FAIL_CLOSED:REPLAY_TOKEN_ALREADY_CONSUMED")
         if (
@@ -3415,7 +3589,7 @@ class EpisodicMemoryWormGraphAdapter:
             )
         except SelfReferenceContinuityError:
             raise
-        except (UnicodeDecodeError, ExperimentContractError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, ExperimentContractError) as exc:
             raise PersistenceContinuityError(f"FAIL_CLOSED:PII_PAYLOAD_F01_REJECTED:{exc}") from exc
         if not isinstance(decoded, dict):
             raise PersistenceContinuityError(
@@ -3825,11 +3999,17 @@ class CrossInstanceContinuityProtocol(Protocol):
         *,
         instance_id: str,
         self_reference: SelfReferenceEnvelope | None = None,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
         metadata: Mapping[str, Any] | None = None,
         max_state_depth: int | None = None,
         max_self_reference_depth: int | None = None,
     ) -> WorkingMemorySnapshot:
-        """Exporta snapshot fail-closed validado contra ciclos, `MAX_STATE_DEPTH` e `SelfReferenceEnvelope`."""
+        """Exporta snapshot fail-closed validado contra ciclos, `MAX_STATE_DEPTH` e `SelfReferenceEnvelope`.
+
+        Exige `self_reference` explícito ou ambos `phi_c` e `declared_effect` explícitos;
+        levanta `SelfReferenceContinuityError` em modo fail-closed quando ausentes.
+        """
         ...
 
     def restore_snapshot(

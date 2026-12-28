@@ -6,10 +6,12 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -386,17 +388,75 @@ def test_scripts_tests_discoverable_with_stdlib_unittest() -> None:
             if error is not None:
                 failed.append(error)
 
-    hygiene_isolated = subprocess.run(
-        [sys.executable, "-m", "unittest", "scripts/tests/test_check_repo_hygiene.py"],
-        cwd=REPO_ROOT,
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        check=False,
+    for isolated_test in (
+        "scripts/tests/test_check_repo_hygiene.py",
+        "scripts/tests/test_ext_llm_asm_contracts.py",
+    ):
+        isolated_run = subprocess.run(
+            [sys.executable, "-m", "unittest", isolated_test],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if isolated_run.returncode != 0:
+            detail = (isolated_run.stderr or isolated_run.stdout).strip()
+            failed.append(f"{Path(isolated_test).name} (execução isolada): {detail}")
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    dev_group = pyproject.get("dependency-groups", {}).get("dev", [])
+    if "jsonschema>=4.23,<5" not in dev_group:
+        failed.append("pyproject.toml: [dependency-groups].dev deve declarar 'jsonschema>=4.23,<5'")
+
+    uv_lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    root_pkg = next(
+        (pkg for pkg in uv_lock.get("package", []) if pkg.get("name") == "arkhe-ecosystem"),
+        None,
     )
-    if hygiene_isolated.returncode != 0:
-        detail = (hygiene_isolated.stderr or hygiene_isolated.stdout).strip()
-        failed.append(f"test_check_repo_hygiene.py (execução isolada): {detail}")
+    locked_dev_names = {
+        dep.get("name")
+        for dep in (root_pkg or {}).get("dev-dependencies", {}).get("dev", [])
+        if isinstance(dep, dict)
+    }
+    if "jsonschema" not in locked_dev_names:
+        failed.append(
+            "uv.lock: pacote 'arkhe-ecosystem' deve travar 'jsonschema' em dev-dependencies.dev"
+        )
+
+    uv_bin = shutil.which("uv")
+    venv_python = REPO_ROOT / ".venv" / "bin" / "python"
+    if uv_bin and venv_python.is_file():
+        uv_ext_llm = subprocess.run(
+            [
+                uv_bin,
+                "run",
+                "--frozen",
+                "--no-sync",
+                "python",
+                "-m",
+                "unittest",
+                "scripts/tests/test_ext_llm_asm_contracts.py",
+                "-v",
+            ],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        uv_output = f"{uv_ext_llm.stdout}\n{uv_ext_llm.stderr}"
+        if uv_ext_llm.returncode != 0:
+            failed.append(f"test_ext_llm_asm_contracts.py (uv): {uv_output.strip()}")
+        elif (
+            "skipped" in uv_output.lower()
+            or "test_schemas_valid_draft_2020_12" not in uv_output
+            or "test_TSM_06_schema_rejects_collapsed_status_fields" not in uv_output
+        ):
+            failed.append(
+                "test_ext_llm_asm_contracts.py (uv): execução sob uv não deve pular "
+                f"testes Draft 2020-12:\n{uv_output.strip()}"
+            )
 
     assert not failed, (
         "Módulos em scripts/tests falharam na descoberta/execução isolada via unittest stdlib:\n"
@@ -498,6 +558,26 @@ def test_aaca_merge_gate_workflow_covers_merge_protocol_f1_f5() -> None:
     )
 
 
+def test_aaca_merge_gate_workflow_covers_ext_llm_asm_contracts() -> None:
+    """Exige que `.github/workflows/aaca-merge-gate-tests.yml` execute `test_ext_llm_asm_contracts` com `jsonschema==4.26.0`."""
+    workflow_path = REPO_ROOT / ".github" / "workflows" / "aaca-merge-gate-tests.yml"
+    assert workflow_path.is_file(), f"Workflow obrigatório ausente: {workflow_path}"
+
+    content = workflow_path.read_text(encoding="utf-8")
+    required_entries = (
+        "jsonschema==4.26.0",
+        "scripts.tests.test_ext_llm_asm_contracts",
+        "scripts/tests/test_ext_llm_asm_contracts.py",
+        "docs/evidence/2026-12-26-arkhe-ascend-v2-4/schemas/**",
+    )
+    missing = [entry for entry in required_entries if entry not in content]
+    assert not missing, (
+        "Workflow `.github/workflows/aaca-merge-gate-tests.yml` deve cobrir "
+        "`test_ext_llm_asm_contracts` com `jsonschema==4.26.0` e os schemas em "
+        f"`docs/evidence/2026-12-26-arkhe-ascend-v2-4/schemas/**`; ausentes: {missing}"
+    )
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -524,6 +604,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_aaca_merge_gate_workflow_covers_merge_protocol_f1_f5(self) -> None:
         test_aaca_merge_gate_workflow_covers_merge_protocol_f1_f5()
+
+    def test_aaca_merge_gate_workflow_covers_ext_llm_asm_contracts(self) -> None:
+        test_aaca_merge_gate_workflow_covers_ext_llm_asm_contracts()
 
 
 if __name__ == "__main__":

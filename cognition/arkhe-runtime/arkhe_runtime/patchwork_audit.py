@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import subprocess
 import sys
@@ -636,15 +637,41 @@ _CONTAINMENT_RECEIPT_ALLOWED_FIELDS: frozenset[str] = frozenset(
 )
 
 
+_NON_FINITE_JSON_ERROR_REASON: str = "invalid_patchwork_manifest_payload"
+
+
+def _assert_finite_patchwork_json_numbers(value: Any) -> None:
+    """Rejeita em modo fail-closed floats não finitos pós-parse (ex.: overflow 1e309/-1e309)."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, float):
+            if not math.isfinite(current):
+                raise PatchworkAuditError(
+                    "valor numérico JSON não finito rejeitado em modo fail-closed "
+                    f"(invalid_jcs_non_finite_number): {current!r}",
+                    reason=_NON_FINITE_JSON_ERROR_REASON,
+                )
+        elif isinstance(current, Mapping):
+            stack.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
+
+
 def _load_strict_patchwork_json(raw: str, *, error_reason: str) -> Any:
-    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed."""
+    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed.
+
+    Contrato de erro local: rejeita constantes não finitas (`NaN`, `Infinity`, `-Infinity`)
+    e literais numéricos de overflow IEEE-754 (`1e309`, `-1e309`) com
+    `PatchworkAuditError(..., reason=_NON_FINITE_JSON_ERROR_REASON)`.
+    """
     try:
-        return strict_json_loads(raw)
+        parsed = strict_json_loads(raw)
     except ExperimentContractError as exc:
         if exc.reason == "invalid_jcs_non_finite_number":
             raise PatchworkAuditError(
                 f"constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
-                reason="invalid_patchwork_manifest_payload",
+                reason=_NON_FINITE_JSON_ERROR_REASON,
             ) from exc
         if exc.reason == "jcs_duplicate_key":
             raise PatchworkAuditError(
@@ -661,6 +688,8 @@ def _load_strict_patchwork_json(raw: str, *, error_reason: str) -> Any:
             f"payload JSON inválido sob disciplina F0.1 ({exc.reason}): {exc}",
             reason=error_reason,
         ) from exc
+    _assert_finite_patchwork_json_numbers(parsed)
+    return parsed
 
 
 def _reject_unknown_fields(
@@ -684,6 +713,67 @@ def _reject_unknown_fields(
             reason=reason,
             item_id=item_id,
         )
+
+
+def _require_strict_bool(
+    value: Any,
+    field_name: str,
+    *,
+    context: str,
+    item_id: str | None = None,
+) -> bool:
+    """Valida contrato F0.2 fail-closed: exige primitivo JSON `bool` sem coerção."""
+    if not isinstance(value, bool):
+        raise PatchworkAuditError(
+            f"campo '{field_name}' em {context} deve ser booleano JSON estrito "
+            f"(recebido {type(value).__name__})",
+            reason="invalid_aaca_evidence_bundle",
+            item_id=item_id,
+        )
+    return value
+
+
+def _require_strict_int(
+    value: Any,
+    field_name: str,
+    *,
+    context: str,
+    item_id: str | None = None,
+) -> int:
+    """Valida contrato F0.2 fail-closed: exige primitivo JSON `int` (rejeitando `bool`)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise PatchworkAuditError(
+            f"campo '{field_name}' em {context} deve ser inteiro JSON estrito sem bool "
+            f"(recebido {type(value).__name__})",
+            reason="invalid_aaca_evidence_bundle",
+            item_id=item_id,
+        )
+    return value
+
+
+def _require_strict_finite_float(
+    value: Any,
+    field_name: str,
+    *,
+    context: str,
+    item_id: str | None = None,
+) -> float:
+    """Valida contrato F0.2 fail-closed: exige `int`/`float` finito (rejeitando `bool`)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PatchworkAuditError(
+            f"campo '{field_name}' em {context} deve ser número finito JSON estrito sem bool "
+            f"(recebido {type(value).__name__})",
+            reason="invalid_aaca_evidence_bundle",
+            item_id=item_id,
+        )
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise PatchworkAuditError(
+            f"campo '{field_name}' em {context} deve ser float finito",
+            reason="invalid_aaca_evidence_bundle",
+            item_id=item_id,
+        )
+    return fval
 
 
 def _serialize_key_registry(registry: EvaluatorKeyRegistry) -> dict[str, Any]:
@@ -897,6 +987,7 @@ def _deserialize_aaca_bundle(
             ev_metrics = ev_raw.get("metrics", {})
             if not isinstance(ev_metrics, Mapping):
                 raise ValueError("metrics inválido")
+            ev_expires_raw = ev_raw.get("expires_at")
             gate_evidences[gate_enum] = SignedGateEvidence(
                 evidence_id=ev_raw["evidence_id"],
                 algorithm_id=ev_raw["algorithm_id"],
@@ -905,16 +996,32 @@ def _deserialize_aaca_bundle(
                 dependency_root_digest=ev_raw["dependency_root_digest"],
                 artifact_digest=ev_raw["artifact_digest"],
                 metrics=dict(ev_metrics),
-                evaluated_at=ev_raw["evaluated_at"],
+                evaluated_at=_require_strict_int(
+                    ev_raw["evaluated_at"],
+                    "evaluated_at",
+                    context=f"gate_evidences[{gate_key}]",
+                    item_id=item_id,
+                ),
                 evaluator_id=ev_raw["evaluator_id"],
                 executor_id=ev_raw["executor_id"],
                 evaluator_pubkey_hex=ev_raw["evaluator_pubkey_hex"],
                 signature_hex=ev_raw["signature_hex"],
-                expires_at=ev_raw.get("expires_at"),
+                expires_at=(
+                    None
+                    if ev_expires_raw is None
+                    else _require_strict_int(
+                        ev_expires_raw,
+                        "expires_at",
+                        context=f"gate_evidences[{gate_key}]",
+                        item_id=item_id,
+                    )
+                ),
                 inferred_from_gates=inferred_tuple,
                 provenance=ev_raw.get("provenance", "verified_artifact"),
                 schema_version=ev_raw.get("schema_version", AACA_GATES_SCHEMA_VERSION),
             )
+        except PatchworkAuditError:
+            raise
         except (KeyError, TypeError, ValueError, AacaGateError) as exc:
             raise PatchworkAuditError(
                 f"SignedGateEvidence inválido em {gate_key!r}: {exc}",
@@ -939,14 +1046,35 @@ def _deserialize_aaca_bundle(
         )
         try:
             calibration = CalibrationEvidence(
-                ece=cal_raw["ece"],
-                max_ece=cal_raw["max_ece"],
-                conformal_coverage=cal_raw["conformal_coverage"],
-                min_conformal_coverage=cal_raw["min_conformal_coverage"],
-                under_shift=cal_raw["under_shift"],
+                ece=_require_strict_finite_float(
+                    cal_raw["ece"], "ece", context="calibration", item_id=item_id
+                ),
+                max_ece=_require_strict_finite_float(
+                    cal_raw["max_ece"], "max_ece", context="calibration", item_id=item_id
+                ),
+                conformal_coverage=_require_strict_finite_float(
+                    cal_raw["conformal_coverage"],
+                    "conformal_coverage",
+                    context="calibration",
+                    item_id=item_id,
+                ),
+                min_conformal_coverage=_require_strict_finite_float(
+                    cal_raw["min_conformal_coverage"],
+                    "min_conformal_coverage",
+                    context="calibration",
+                    item_id=item_id,
+                ),
+                under_shift=_require_strict_bool(
+                    cal_raw["under_shift"],
+                    "under_shift",
+                    context="calibration",
+                    item_id=item_id,
+                ),
                 dependency_root_digest=cal_raw["dependency_root_digest"],
                 artifact_digest=cal_raw["artifact_digest"],
             )
+        except PatchworkAuditError:
+            raise
         except (KeyError, TypeError, ValueError) as exc:
             raise PatchworkAuditError(
                 f"CalibrationEvidence inválido: {exc}",
@@ -977,6 +1105,7 @@ def _deserialize_aaca_bundle(
                 item_id=item_id,
             )
         try:
+            fp_expires_raw = fp_raw.get("expires_at")
             formal_proof = FormalProofArtifact(
                 proof_id=fp_raw["proof_id"],
                 property_id=fp_raw["property_id"],
@@ -984,15 +1113,41 @@ def _deserialize_aaca_bundle(
                 artifact_hash=fp_raw["artifact_hash"],
                 verifier_tool=fp_raw["verifier_tool"],
                 dependency_root_digest=fp_raw["dependency_root_digest"],
-                contains_sorry=fp_raw["contains_sorry"],
-                verified_at=fp_raw["verified_at"],
+                contains_sorry=_require_strict_bool(
+                    fp_raw["contains_sorry"],
+                    "contains_sorry",
+                    context="formal_proof",
+                    item_id=item_id,
+                ),
+                verified_at=_require_strict_int(
+                    fp_raw["verified_at"],
+                    "verified_at",
+                    context="formal_proof",
+                    item_id=item_id,
+                ),
                 verifier_pubkey_hex=fp_raw["verifier_pubkey_hex"],
                 signature_hex=fp_raw["signature_hex"],
-                contains_axiom=fp_raw.get("contains_axiom", False),
+                contains_axiom=_require_strict_bool(
+                    fp_raw.get("contains_axiom", False),
+                    "contains_axiom",
+                    context="formal_proof",
+                    item_id=item_id,
+                ),
                 proof_source=fp_raw.get("proof_source"),
-                expires_at=fp_raw.get("expires_at"),
+                expires_at=(
+                    None
+                    if fp_expires_raw is None
+                    else _require_strict_int(
+                        fp_expires_raw,
+                        "expires_at",
+                        context="formal_proof",
+                        item_id=item_id,
+                    )
+                ),
                 schema_version=fp_raw.get("schema_version", AACA_GATES_SCHEMA_VERSION),
             )
+        except PatchworkAuditError:
+            raise
         except (KeyError, TypeError, ValueError, AacaGateError) as exc:
             raise PatchworkAuditError(
                 f"FormalProofArtifact inválido: {exc}",
@@ -1022,9 +1177,21 @@ def _deserialize_aaca_bundle(
                 finality_receipt_hash=cr_raw["finality_receipt_hash"],
                 dependency_root_digest=cr_raw["dependency_root_digest"],
                 containment_level=cr_raw["containment_level"],
-                hardware_attested=cr_raw["hardware_attested"],
-                reconciled=cr_raw.get("reconciled", True),
+                hardware_attested=_require_strict_bool(
+                    cr_raw["hardware_attested"],
+                    "hardware_attested",
+                    context="containment_receipt",
+                    item_id=item_id,
+                ),
+                reconciled=_require_strict_bool(
+                    cr_raw.get("reconciled", True),
+                    "reconciled",
+                    context="containment_receipt",
+                    item_id=item_id,
+                ),
             )
+        except PatchworkAuditError:
+            raise
         except (KeyError, TypeError, ValueError) as exc:
             raise PatchworkAuditError(
                 f"ContainmentReceipt inválido: {exc}",

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch  # noqa: F401  Load torch libraries before the C++ extension.
 
-from deepinfer._C.engine import Sequence, encode_compressed
+from deepinfer._C.engine import PrepareArgs, Sequence, SequenceData, SequenceMetadata, encode_compressed, prepare_decode_v4
 from deepinfer.sampling_params import SamplingParams
 
 
@@ -157,3 +157,132 @@ def test_encode_compressed_rejects_2d_token_ids() -> None:
 def test_encode_compressed_rejects_bad_lookup_table() -> None:
     with pytest.raises(TypeError):
         encode_compressed(np.asarray([1], dtype=np.int32), np.asarray([1], dtype=np.int64), -1)
+
+
+def _make_decode_prepare_args(
+    *,
+    out: dict[str, object] | None,
+    max_ngram_size: int = 0,
+    draft_tokens: list[int] | None = None,
+    compressed_tokens: list[int] | None = None,
+    seqlen_q: int = 2,
+    seqlen_k: int = 3,
+) -> PrepareArgs:
+    seq_data = SequenceData([10, 20])
+    compressed_seq_data = SequenceData(compressed_tokens if compressed_tokens is not None else [1, 2])
+    sampling_params = SamplingParams(max_tokens=4)
+    seq_meta = SequenceMetadata(
+        request_id="req-0",
+        seq_id=1,
+        is_prompt=False,
+        seq_data=seq_data,
+        compressed_seq_data=compressed_seq_data,
+        multi_modal_data=None,
+        sampling_params=sampling_params,
+        block_table=[0],
+        seqlen_q=seqlen_q,
+        seqlen_k=seqlen_k,
+        last_output_token=20,
+        last_accepted_token=[],
+        last_next_n_token=draft_tokens if draft_tokens is not None else [0],
+    )
+    args = PrepareArgs()
+    args.seq_metadata_list = [seq_meta]
+    args.block_size = 16
+    args.max_ngram_size = max_ngram_size
+    args.engram_compressed_pad_token = -1
+    args.image_sentinel = -2
+    args.is_prompt = False
+    args.max_num_blocks = 4
+    args.window_size = 4
+    args.swa_block_size = 4
+    args.dense_compress_ratios = [1]
+    args.sparse_compress_ratios = [1]
+    if out is not None:
+        args.out = out
+    return args
+
+
+def _make_valid_decode_out_dict(total_q: int = 2, max_num_blocks: int = 4) -> dict[str, object]:
+    return {
+        "gate_force_random": torch.empty((total_q,), dtype=torch.bool),
+        "positions": torch.empty((total_q,), dtype=torch.int32),
+        "input_ids": torch.empty((total_q,), dtype=torch.int32),
+        "valid_token_mask": torch.empty((total_q,), dtype=torch.bool),
+        "positions_c": {"1": torch.empty((total_q,), dtype=torch.int32)},
+        "slot_mapping_store_ca": {"1": torch.empty((total_q,), dtype=torch.int32)},
+        "slot_mapping_store_swa": torch.empty((total_q,), dtype=torch.int32),
+        "state_block_idx": torch.empty((total_q,), dtype=torch.int32),
+        "context_lens": torch.empty((total_q,), dtype=torch.int32),
+        "block_tables": torch.empty((total_q, max_num_blocks), dtype=torch.int32),
+        "klen": {"1": torch.empty((total_q,), dtype=torch.int32)},
+        "query_indices": torch.empty((total_q,), dtype=torch.int32),
+        "kv_ca_index_offset_len": {"1": torch.empty((total_q, 2), dtype=torch.int32)},
+        "kv_swa_index_offset_len": torch.empty((total_q, 2), dtype=torch.int32),
+    }
+
+
+def test_prepare_tensor_input_rejects_non_contiguous_and_cuda_out() -> None:
+    from deepinfer._C.engine import set_engram_lookup_table
+
+    total_q = 2
+
+    # 1. Strided (non-contiguous) 1D CPU out tensor must be rejected fail-closed.
+    strided_out = {
+        "gate_force_random": torch.zeros(total_q * 2, dtype=torch.bool)[::2],
+    }
+    assert not strided_out["gate_force_random"].is_contiguous()
+    with pytest.raises(RuntimeError, match="contiguous"):
+        prepare_decode_v4(_make_decode_prepare_args(out=strided_out))
+
+    # 2. Transposed (non-contiguous) 2D CPU out tensor must be rejected fail-closed.
+    transposed_ngram = torch.zeros((3, total_q), dtype=torch.int32).t()
+    assert not transposed_ngram.is_contiguous()
+    transposed_out = {
+        "gate_force_random": torch.zeros(total_q, dtype=torch.bool),
+        "positions": torch.zeros(total_q, dtype=torch.int32),
+        "input_ids": torch.zeros(total_q, dtype=torch.int32),
+        "ngram_token_ids": transposed_ngram,
+    }
+    with pytest.raises(RuntimeError, match="contiguous"):
+        prepare_decode_v4(_make_decode_prepare_args(out=transposed_out, max_ngram_size=3))
+
+    # 3. Non-CPU out tensor (CUDA when available, plus meta device) must be rejected fail-closed.
+    non_cpu_devices = ["meta"]
+    if torch.cuda.is_available():
+        non_cpu_devices.insert(0, "cuda")
+    for device in non_cpu_devices:
+        non_cpu_out = {
+            "gate_force_random": torch.empty(total_q, dtype=torch.bool, device=device),
+        }
+        with pytest.raises(RuntimeError, match="CPU"):
+            prepare_decode_v4(_make_decode_prepare_args(out=non_cpu_out))
+
+    # 4. fill_engram_row must fail closed on out-of-bounds lookup_table or draft token indices.
+    try:
+        set_engram_lookup_table([10, 20])
+        with pytest.raises(RuntimeError, match="lookup_table"):
+            prepare_decode_v4(
+                _make_decode_prepare_args(out=None, max_ngram_size=2, draft_tokens=[99]),
+            )
+        with pytest.raises(RuntimeError, match="lookup_table"):
+            prepare_decode_v4(
+                _make_decode_prepare_args(out=None, max_ngram_size=2, draft_tokens=[-1]),
+            )
+        with pytest.raises(RuntimeError, match="draft token"):
+            prepare_decode_v4(
+                _make_decode_prepare_args(
+                    out=None,
+                    max_ngram_size=2,
+                    compressed_tokens=[1],
+                    draft_tokens=[0],
+                ),
+            )
+    finally:
+        set_engram_lookup_table([])
+
+    # 5. Valid contiguous CPU out dict succeeds.
+    valid_out = _make_valid_decode_out_dict(total_q=total_q)
+    result = prepare_decode_v4(_make_decode_prepare_args(out=valid_out, draft_tokens=[40]))
+    assert result["positions"].tolist() == [1, 2]
+    assert result["input_ids"].tolist() == [20, 40]

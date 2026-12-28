@@ -27,10 +27,12 @@ pub use belief_state::{
 pub use digest::Digest32;
 #[cfg(feature = "egress")]
 pub use egress::{
-    build_hardened_http_client, hardened_http_client_builder, validate_rpc_or_http_endpoint,
+    build_hardened_http_client, build_hardened_http_client_with_root_ca,
+    hardened_http_client_builder, validate_rpc_or_http_endpoint,
 };
 pub use egress::{
-    is_loopback_ip, is_metadata_hostname, validate_outbound_ip, EgressError, SafeEgressResolver,
+    is_loopback_ip, is_metadata_hostname, validate_outbound_ip, EgressError, EgressUrlPolicy,
+    SafeEgressResolver,
 };
 pub use error::CoreCompatError;
 pub use photonic::{

@@ -48,7 +48,9 @@ pub use attestation::{
     DEFAULT_ATTESTATION_WINDOW_SECS,
 };
 pub use constitutional::{
-    default_constitutional_enforcer, evaluate_phi_c_boundary, phi_c_verdict_to_outcome,
+    attach_constitutional_signals, constitution_effect_signal_entry,
+    constitutional_signal_entries, default_constitutional_enforcer, evaluate_phi_c_boundary,
+    phi_c_signal_entry, phi_c_verdict_to_outcome, strict_constitutional_enforcer,
     AntiExpansionVerifier, Camada0ConstitutionAnchor, ConfinementVerifier,
     ConstitutionalEnforcementMode, ConstitutionalTransitionCheck, EpistemicEconomicVerifier,
     GovernanceGateVerifier,
@@ -80,7 +82,7 @@ pub use motion_control::{
 pub use safety_client::{
     from_protocol_estop_state, to_protocol_estop_state, PreDispatchActuatorCommand,
     PreDispatchClampResult, SafetyClientError, SafetyPlaneClient, SafetyPlaneStatus,
-    SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
+    SignedSafetyReceipt, UnixSocketSafetyPlaneClient, MAX_SAFETY_IPC_RESPONSE_BYTES,
 };
 pub use safety_lease::{
     derive_evm_proof_hash, encode_canonical_signing_bytes_v2, LeaseSignature, SafetyEpochLease,
@@ -250,7 +252,7 @@ impl CapabilityChecker for UnixSocketCapabilityChecker {
 
         #[cfg(unix)]
         {
-            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::io::AsyncWriteExt;
             use tokio::net::UnixStream;
 
             let Some(socket_path) = &self.socket_path else {
@@ -276,12 +278,12 @@ impl CapabilityChecker for UnixSocketCapabilityChecker {
             let fut = async {
                 let mut stream = UnixStream::connect(socket_path).await.map_err(|_| ())?;
                 stream.write_all(&payload).await.map_err(|_| ())?;
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                let read = reader.read_line(&mut line).await.map_err(|_| ())?;
-                if read == 0 {
-                    return Err(());
-                }
+                let line = crate::safety_client::read_bounded_ipc_line_async(
+                    stream,
+                    MAX_SAFETY_IPC_RESPONSE_BYTES,
+                )
+                .await
+                .map_err(|_| ())?;
                 serde_json::from_str::<IpcCheckCapabilityResponse>(line.trim()).map_err(|_| ())
             };
 
