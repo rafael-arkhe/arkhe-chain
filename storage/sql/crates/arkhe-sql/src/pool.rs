@@ -101,12 +101,117 @@ impl From<DatabaseUrlEnvError> for sqlx::Error {
     }
 }
 
+const NON_PRODUCTION_MARKERS: &[&str] = &[
+    "staging",
+    "stage",
+    "stg",
+    "dev",
+    "development",
+    "test",
+    "testing",
+    "sandbox",
+    "local",
+    "localhost",
+];
+
+const PRODUCTION_MARKERS: &[&str] = &["prod", "production"];
+
+fn find_local_host_marker(host: &str) -> Option<&'static str> {
+    let normalized = host.trim().to_ascii_lowercase();
+    if normalized == "localhost" || normalized.ends_with(".localhost") {
+        return Some("localhost");
+    }
+    if normalized == "127.0.0.1" || normalized.starts_with("127.") {
+        return Some("127.0.0.1");
+    }
+    if normalized == "::1" || normalized == "[::1]" {
+        return Some("::1");
+    }
+    if normalized == "0.0.0.0" {
+        return Some("0.0.0.0");
+    }
+    None
+}
+
+fn find_env_marker(value: &str, markers: &[&'static str]) -> Option<&'static str> {
+    let lower = value.to_ascii_lowercase();
+    for raw_token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if raw_token.is_empty() {
+            continue;
+        }
+        let base_token = raw_token.trim_end_matches(|c: char| c.is_ascii_digit());
+        for &marker in markers {
+            if raw_token == marker
+                || base_token == marker
+                || raw_token.strip_suffix("db") == Some(marker)
+                || raw_token.strip_prefix("db") == Some(marker)
+            {
+                return Some(marker);
+            }
+        }
+    }
+    None
+}
+
 /// Valida fail-closed se `database_url` é compatível com o ambiente de execução `env`.
+///
+/// Regras:
+/// - `Production` (incluindo `ARKHE_ENV` ausente/desconhecido): rejeita `host`, `database` ou
+///   `username` com marcadores de `staging`/`stage`/`stg`/`dev`/`development`/`test`/`sandbox`
+///   ou endereços locais (`localhost`/`127.0.0.1`/`::1`).
+/// - `Staging`: rejeita `host` ou `database` com marcadores `prod`/`production`.
+/// - `Development`: rejeita `host` ou `database` com marcadores `prod`/`production` e permite
+///   bancos locais e de teste.
 pub fn validate_database_url_environment(
     env: RuntimeDbEnv,
     database_url: &str,
 ) -> Result<(), DatabaseUrlEnvError> {
-    let _ = (env, database_url);
+    let opts =
+        PgConnectOptions::from_str(database_url).map_err(|_| DatabaseUrlEnvError::InvalidUrl {
+            env,
+            reason: "URL de conexão PostgreSQL inválida".to_string(),
+        })?;
+
+    let host = opts.get_host();
+    let database = opts.get_database().unwrap_or("");
+    let username = opts.get_username();
+
+    match env {
+        RuntimeDbEnv::Production => {
+            if let Some(marker) = find_local_host_marker(host) {
+                return Err(DatabaseUrlEnvError::EnvironmentMismatch {
+                    env,
+                    component: "host",
+                    marker,
+                });
+            }
+            for (component, value) in [
+                ("host", host),
+                ("database", database),
+                ("username", username),
+            ] {
+                if let Some(marker) = find_env_marker(value, NON_PRODUCTION_MARKERS) {
+                    return Err(DatabaseUrlEnvError::EnvironmentMismatch {
+                        env,
+                        component,
+                        marker,
+                    });
+                }
+            }
+        }
+        RuntimeDbEnv::Staging | RuntimeDbEnv::Development => {
+            for (component, value) in [("host", host), ("database", database)] {
+                if let Some(marker) = find_env_marker(value, PRODUCTION_MARKERS) {
+                    return Err(DatabaseUrlEnvError::EnvironmentMismatch {
+                        env,
+                        component,
+                        marker,
+                    });
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -208,8 +313,10 @@ impl PgPoolConfig {
         self
     }
 
-    /// Constrói [`PgConnectOptions`] aplicando `statement_cache_capacity` configurada.
+    /// Constrói [`PgConnectOptions`] validando `ARKHE_ENV` vs `database_url` (fail-closed)
+    /// e aplicando `statement_cache_capacity` configurada.
     pub fn connect_options(&self, database_url: &str) -> Result<PgConnectOptions, sqlx::Error> {
+        validate_database_url_environment(self.runtime_env, database_url)?;
         Ok(PgConnectOptions::from_str(database_url)?
             .statement_cache_capacity(self.statement_cache_capacity))
     }
@@ -253,7 +360,8 @@ mod tests {
 
     #[test]
     fn connect_options_disables_statement_cache_for_pgbouncer() {
-        let default_cfg = PgPoolConfig::from_env_with(16, |_| None);
+        let default_cfg =
+            PgPoolConfig::from_env_with(16, |_| None).with_runtime_env(RuntimeDbEnv::Development);
         assert_eq!(default_cfg.statement_cache_capacity, 0);
         let opts = default_cfg
             .connect_options("postgres://arkhe:secret@127.0.0.1:6432/arkhe")
@@ -267,6 +375,7 @@ mod tests {
         let forced_tx_pooling = PgPoolConfig::from_env_with(16, |key| match key {
             ENV_PG_TRANSACTION_POOLING => Some("true".to_string()),
             ENV_PG_STATEMENT_CACHE_CAPACITY => Some("64".to_string()),
+            ENV_ARKHE_ENV => Some("development".to_string()),
             _ => None,
         });
         assert_eq!(forced_tx_pooling.statement_cache_capacity, 0);
@@ -282,6 +391,7 @@ mod tests {
         let custom_cfg = PgPoolConfig::from_env_with(16, |key| match key {
             ENV_PG_TRANSACTION_POOLING => Some("false".to_string()),
             ENV_PG_STATEMENT_CACHE_CAPACITY => Some("32".to_string()),
+            ENV_ARKHE_ENV => Some("development".to_string()),
             _ => None,
         });
         assert_eq!(custom_cfg.statement_cache_capacity, 32);
@@ -316,10 +426,9 @@ mod tests {
         ];
 
         for url in staging_urls {
-            let err = validate_database_url_environment(RuntimeDbEnv::Production, url)
-                .expect_err(&format!(
-                    "Production deve rejeitar fail-closed a URL não produtiva: {url}"
-                ));
+            let err = validate_database_url_environment(RuntimeDbEnv::Production, url).expect_err(
+                &format!("Production deve rejeitar fail-closed a URL não produtiva: {url}"),
+            );
             assert!(
                 matches!(
                     err,
@@ -361,10 +470,9 @@ mod tests {
         ];
 
         for url in prod_urls {
-            let err = validate_database_url_environment(RuntimeDbEnv::Staging, url)
-                .expect_err(&format!(
-                    "Staging deve rejeitar fail-closed a URL produtiva: {url}"
-                ));
+            let err = validate_database_url_environment(RuntimeDbEnv::Staging, url).expect_err(
+                &format!("Staging deve rejeitar fail-closed a URL produtiva: {url}"),
+            );
             assert!(
                 matches!(
                     err,

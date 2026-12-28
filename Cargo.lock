@@ -543,6 +543,7 @@ dependencies = [
  "arkhe-ollama",
  "arkhe-rag",
  "arkhe-runtime",
+ "arkhe-sql",
  "arkhe-supervisor",
  "arkhe-telemetry",
  "arkhe-verify-core",

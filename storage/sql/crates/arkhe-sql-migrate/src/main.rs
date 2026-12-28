@@ -36,8 +36,7 @@ enum Command {
 const MIGRATE_POOL_MAX_CONNECTIONS: u32 = 5;
 
 async fn connect_migration_pool(database_url: &str) -> Result<sqlx::PgPool, sqlx::Error> {
-    let _ = MIGRATE_POOL_MAX_CONNECTIONS;
-    sqlx::PgPool::connect(database_url).await
+    arkhe_sql::pool::connect(database_url, MIGRATE_POOL_MAX_CONNECTIONS).await
 }
 
 #[tokio::main]
@@ -85,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
 
     let resolved = loaded_manifest.resolve_suite(&manifest_path, cli.suite.as_deref())?;
     let url = std::env::var("DATABASE_URL")?;
-    let pool = sqlx::PgPool::connect(&url).await?;
+    let pool = connect_migration_pool(&url).await?;
 
     match cli.command {
         Command::Migrate => commands::migrate::run(&pool, &resolved).await?,
@@ -155,7 +154,9 @@ mod tests {
             "postgres://arkhe:secret@pg-staging.arkhe.internal:5432/arkhe_staging",
         )
         .await
-        .expect_err("arkhe-sql-migrate deve rejeitar DATABASE_URL de staging em ambiente Production");
+        .expect_err(
+            "arkhe-sql-migrate deve rejeitar DATABASE_URL de staging em ambiente Production",
+        );
         let msg = err.to_string();
         assert!(
             msg.contains("FAIL_CLOSED") && msg.contains("staging"),
