@@ -26,7 +26,8 @@ export interface AsyncStatusState {
       [attr.data-loading-state]="mode() === 'loading' ? 'loading' : 'idle'"
       [attr.data-skeleton-mode]="mode()"
       [attr.data-skeleton-variant]="variant()"
-      class="craft-loading-panel rounded-2xl border border-slate-800 bg-slate-900/40 p-5 flex flex-col justify-between gap-4"
+      class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 flex flex-col justify-between gap-4"
+      [class.craft-loading-panel]="mode() === 'loading'"
       [class]="minHeightClass()"
     >
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
