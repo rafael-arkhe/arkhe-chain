@@ -1195,3 +1195,105 @@ fn ipc_daemon_rejects_oversized_frame_without_newline_fail_closed() {
 
     daemon.shutdown();
 }
+
+#[cfg(feature = "sim-test-only")]
+#[test]
+fn concurrent_submit_timeout_and_step_budget_never_leaks_slots_or_races() {
+    #[cfg(target_os = "linux")]
+    let _guard = ALLOC_TRACKER_LOCK.lock().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("concurrent_step_budget_no_leak.sock");
+    let signing_key = SigningKey::from_bytes(&[93u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+    cfg.cycle_period_us = 1_000;
+    let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
+
+    let mut control = UnixStream::connect(&sock).unwrap();
+    let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
+    assert!(matches!(
+        send_req(
+            &mut control,
+            &IpcRequest::Authorize {
+                payload: Box::new(auth),
+            }
+        ),
+        IpcResponse::Authorized { .. }
+    ));
+
+    let safe_cmds = [JointCommand {
+        target_position_rad: 0.02,
+        target_velocity_rad_s: 0.05,
+        target_torque_nm: 0.5,
+        mode: OperationMode::CyclicSynchronousPosition,
+    }; DOF_COUNT];
+
+    // Múltiplas threads saturam o orçamento `MAX_STEP_ACTIONS_PER_TICK` (1 por tick de 1 ms),
+    // forçando devoluções `SLOT_PROCESSING -> SLOT_PENDING` enquanto Heartbeat e GetSnapshot
+    // competem pelos mesmos slots do pool fixo de 64 entradas.
+    let mut workers = Vec::new();
+    for worker_idx in 0..4usize {
+        let sock_clone = sock.clone();
+        let sk_bytes = signing_key.to_bytes();
+        workers.push(thread::spawn(move || {
+            let sk = SigningKey::from_bytes(&sk_bytes);
+            let mut stream = UnixStream::connect(&sock_clone).unwrap();
+            for iter in 0..8usize {
+                let seq = (worker_idx * 100 + iter + 1) as u64;
+                let req = AuthorizedStepRequest::from_proceed_token(
+                    seq,
+                    ProceedToken::sign(&sk, [0xAA; 32], [0xBB; 32], seq, 0, 10_000),
+                    safe_cmds,
+                );
+                match send_req(
+                    &mut stream,
+                    &IpcRequest::StepAction {
+                        request: Box::new(req),
+                    },
+                ) {
+                    IpcResponse::Telemetry { telemetry } => {
+                        assert_eq!(telemetry.joints.len(), DOF_COUNT);
+                    }
+                    IpcResponse::Error { code, .. } if code == "unauthorized_step_action" => {
+                        // Sequências concorrentes fora de ordem podem ser rejeitadas pelo MCU
+                        // após atravessar integralmente o pool RT; nunca deve ocorrer vazamento
+                        // de slot (`rt_pool_full`) nem erro interno/timeout.
+                    }
+                    other => panic!(
+                        "StepAction concorrente (worker={worker_idx}, iter={iter}) falhou de forma inesperada: {other:?}"
+                    ),
+                }
+
+                match send_req(&mut stream, &IpcRequest::Heartbeat) {
+                    IpcResponse::Telemetry { telemetry } => {
+                        assert_eq!(telemetry.joints.len(), DOF_COUNT);
+                    }
+                    other => panic!(
+                        "Heartbeat concorrente (worker={worker_idx}, iter={iter}) deveria retornar Telemetry, obtido {other:?}"
+                    ),
+                }
+            }
+        }));
+    }
+
+    for worker in workers {
+        worker.join().unwrap();
+    }
+
+    // Após a rajada concorrente (64 comandos no pool de 64 slots), confirma reutilização
+    // integral sem vazamento de slots enviando mais de 2x a capacidade do pool.
+    for i in 0..(arkhe_ethercat_bus::IPC_COMMAND_POOL_SLOTS * 2) {
+        match send_req(&mut control, &IpcRequest::Heartbeat) {
+            IpcResponse::Telemetry { telemetry } => {
+                assert_eq!(telemetry.joints.len(), DOF_COUNT);
+            }
+            other => {
+                panic!("Heartbeat pós-rajada #{i} falhou (possível vazamento de slot): {other:?}")
+            }
+        }
+    }
+
+    daemon.shutdown();
+}
