@@ -555,7 +555,7 @@ test('solana-swap rejects 3xx redirects and oversized upstream responses', async
 });
 
 test('test_assistant_route_propagates_request_signal_to_ask_ollama_and_releases_busy_lock', async () => {
-  const { chmodSync, existsSync, writeFileSync } = await import('node:fs');
+  const { chmodSync, existsSync, readdirSync, writeFileSync } = await import('node:fs');
   const { login } = await import('../lib/auth.mjs');
   const { db } = await import('../lib/store.mjs');
   const { handle } = await import('../lib/http.mjs');
@@ -568,11 +568,46 @@ test('test_assistant_route_propagates_request_signal_to_ask_ollama_and_releases_
     'lib/http.mjs deve encaminhar { signal: request.signal } para askOllama()',
   );
 
+  // 1b. Contrato estático: nenhuma chamada login() usada como sessão síncrona pode omitir await na suíte
+  const testsDir = fileURLToPath(new URL('.', import.meta.url));
+  const syncLoginAssignment = /(?<![=!<>])=\s*\(?\s*login\s*\(/;
+  const unawaitedLoginCalls = [];
+  for (const fileName of readdirSync(testsDir).filter(name => name.endsWith('.test.mjs')).sort()) {
+    const lines = readFileSync(join(testsDir, fileName), 'utf8').split(/\r?\n/);
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const codeLine = lines[idx].replace(/\/\/.*$/, '');
+      if (syncLoginAssignment.test(codeLine)) {
+        unawaitedLoginCalls.push(`${fileName}:${idx + 1}: ${lines[idx].trim()}`);
+        continue;
+      }
+      for (const match of codeLine.matchAll(/(?<!await\s+)\blogin\s*\(/g)) {
+        let depth = 1;
+        let pos = match.index + match[0].length;
+        while (pos < codeLine.length && depth > 0) {
+          if (codeLine[pos] === '(') depth += 1;
+          else if (codeLine[pos] === ')') depth -= 1;
+          pos += 1;
+        }
+        if (depth === 0 && /^\s*\./.test(codeLine.slice(pos))) {
+          unawaitedLoginCalls.push(`${fileName}:${idx + 1}: ${lines[idx].trim()}`);
+          break;
+        }
+      }
+    }
+  }
+  assert.deepEqual(
+    unawaitedLoginCalls,
+    [],
+    `Chamadas login() usadas como sessão síncrona sem await em apps/arkhe-intra/tests/*.test.mjs:\n${unawaitedLoginCalls.join('\n')}`,
+  );
+
   // 2. Teste de integração com executável fake de longa duração
   const credentials = await ensureTestCredentials();
   db().exec('DELETE FROM login_attempts');
   const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
   const authorSession = login(authorCred.email, authorCred.password);
+  assert.equal(typeof authorSession?.token, 'string', 'authorSession.token deve ser string obtida via await login()');
+  assert.ok(authorSession.token.length > 0, 'authorSession.token deve ser não vazio');
 
   const startedMarker = join(process.env.ARKHE_INTRA_DATA_DIR, 'fake-ollama-started.pid');
   const fakeProviderPath = join(process.env.ARKHE_INTRA_DATA_DIR, 'fake-ollama-provider.sh');
