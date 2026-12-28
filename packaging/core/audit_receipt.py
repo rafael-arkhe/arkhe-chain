@@ -16,6 +16,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 _SDK_DIR = str(Path(__file__).resolve().parent / "sdk")
 if _SDK_DIR not in sys.path:
@@ -25,6 +26,27 @@ from arkhe_l10n import t  # noqa: E402
 DOMAIN = b"ARKHE-RECEIPT-V1\n"
 LEAF_PROFILE = "arkhe-storage-leaf/v1"
 AXIOM = "llm_output_unverified"
+
+
+def strict_json_loads(raw: str) -> Any:
+    """Parse JSON strictly, rejecting duplicate keys and NaN/Infinity constants."""
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            obj[k] = v
+        return obj
+
+    def _reject_nonstandard_constant(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant: {token}")
+
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_nonstandard_constant,
+    )
 
 
 def sha256(data: bytes) -> str:
@@ -76,81 +98,98 @@ def main() -> int:
     root = Path(sys.argv[1] if len(sys.argv) > 1 else "fixtures/gate0")
 
     def receipt(name):
-        return json.loads((root / f"{name}.json").read_text(encoding="utf-8"))
+        return strict_json_loads((root / f"{name}.json").read_text(encoding="utf-8"))
 
     def digest_of(name):
         return sha256((root / name).read_bytes())
 
-    admission = receipt("admission")
-    commit = receipt("commit")
-    anchor = receipt("anchor")
-    checks = {
-        "subject": digest_of("subject.bin") == admission["body"]["subject_sha256"],
-        "policy": digest_of("policy.json") == admission["body"]["policy_sha256"],
-        "root": commit_root(commit["body"]["previous_root"], commit["body"]["admission_id"])
-        == commit["body"]["root"],
-        "commit_names_admission": commit["body"]["admission_id"] == admission["id"],
-        "anchor_names_commit": anchor["body"]["commit_id"] == commit["id"],
-        "anchor_pending": anchor["body"]["transport"] == "none"
-        and anchor["body"]["observed"] == "pending",
-    }
+    try:
+        admission = receipt("admission")
+        commit = receipt("commit")
+        anchor = receipt("anchor")
+        checks = {
+            "subject": digest_of("subject.bin") == admission["body"]["subject_sha256"],
+            "policy": digest_of("policy.json") == admission["body"]["policy_sha256"],
+            "root": commit_root(commit["body"]["previous_root"], commit["body"]["admission_id"])
+            == commit["body"]["root"],
+            "commit_names_admission": commit["body"]["admission_id"] == admission["id"],
+            "anchor_names_commit": anchor["body"]["commit_id"] == commit["id"],
+            "anchor_pending": anchor["body"]["transport"] == "none"
+            and anchor["body"]["observed"] == "pending",
+        }
 
-    names = ["admission", "commit", "anchor"]
-    agent = (root / "action.json").exists()
-    if agent:
-        names += ["artifact", "action", "verdict"]
-        artifact = receipt("artifact")
-        action = receipt("action")
-        verdict = receipt("verdict")
-        trust = json.loads((root / "trust.json").read_text(encoding="utf-8"))
-        bytes_sha = digest_of("artifact.bin")
-        body = artifact["body"]
+        names = ["admission", "commit", "anchor"]
+        agent = (root / "action.json").exists()
+        if agent:
+            names += ["artifact", "action", "verdict"]
+            artifact = receipt("artifact")
+            action = receipt("action")
+            verdict = receipt("verdict")
+            trust = strict_json_loads((root / "trust.json").read_text(encoding="utf-8"))
+            bytes_sha = digest_of("artifact.bin")
+            body = artifact["body"]
 
-        statement = artifact_statement(
-            body["artifact_sha256"],
-            body["model_sha256"],
-            body["data_sha256"],
-            body["pipeline_sha256"],
+            statement = artifact_statement(
+                body["artifact_sha256"],
+                body["model_sha256"],
+                body["data_sha256"],
+                body["pipeline_sha256"],
+            )
+            try:
+                folded = fold(statement, body["leaf_index"], body["merkle_proof"])
+            except ValueError as error:
+                print(t("audit.merkle_error", error=error), file=sys.stderr)
+                folded = None
+
+            checks.update(
+                {
+                    # the artifact receipt against the files in hand, and against itself
+                    "artifact_bytes": body["artifact_sha256"] == bytes_sha,
+                    "artifact_model": body["model_sha256"] == digest_of("model.json"),
+                    "artifact_data": body["data_sha256"] == digest_of("data.json"),
+                    "artifact_pipeline": body["pipeline_sha256"] == digest_of("pipeline.json"),
+                    "artifact_profile": body["merkle_profile"] == "arkhe-storage-merkle/v1",
+                    "merkle_folds_to_root": folded == body["merkle_root"],
+                    # the agent action: what it claims, and that it never clears itself
+                    "action_plan": action["body"]["plan_sha256"] == digest_of("plan.json"),
+                    "action_output_is_the_artifact": action["body"]["output_sha256"] == bytes_sha,
+                    "action_carries_the_axiom": action["body"]["axiom"] == AXIOM,
+                    "action_issuer_is_the_agent": action["body"]["issuer"] == "flow",
+                    # the verdict: about this action, on these bytes, by another role
+                    "verdict_names_the_action": verdict["body"]["action_id"] == action["id"],
+                    "verdict_checked_the_artifact": verdict["body"]["output_sha256"] == bytes_sha,
+                    "verdict_held": verdict["body"]["held"] is True,
+                    "verdict_issuer_is_not_the_agent": verdict["body"]["issuer"]
+                    == "invariant"
+                    != action["body"]["issuer"],
+                    # a key identity check, not a signature check: which key the
+                    # receipt names, and that it is not the key the agent signs with
+                    "verdict_names_the_roster_invariant_key": verdict["signer"]
+                    == trust["keys"].get("invariant"),
+                    "verdict_key_is_not_the_agent_key": verdict["signer"]
+                    != trust["keys"].get("flow"),
+                }
+            )
+
+        # every receipt id is the hash of its own canonical body
+        for name in names:
+            value = receipt(name)
+            checks[f"{name}_id_recomputes"] = receipt_id(value["body"]) == value["id"]
+    except ValueError as exc:
+        print(f"ERRO: JSON inválido ou ambíguo em {root}: {exc}", file=sys.stderr)
+        print(
+            json.dumps(
+                {
+                    "schema": "arkhe-hash-recompute/v2",
+                    "agent_receipts": False,
+                    "signatures_verified": False,
+                    "checks": {"strict_json": False},
+                    "error": str(exc),
+                },
+                indent=2,
+            )
         )
-        try:
-            folded = fold(statement, body["leaf_index"], body["merkle_proof"])
-        except ValueError as error:
-            print(t("audit.merkle_error", error=error), file=sys.stderr)
-            folded = None
-
-        checks.update(
-            {
-                # the artifact receipt against the files in hand, and against itself
-                "artifact_bytes": body["artifact_sha256"] == bytes_sha,
-                "artifact_model": body["model_sha256"] == digest_of("model.json"),
-                "artifact_data": body["data_sha256"] == digest_of("data.json"),
-                "artifact_pipeline": body["pipeline_sha256"] == digest_of("pipeline.json"),
-                "artifact_profile": body["merkle_profile"] == "arkhe-storage-merkle/v1",
-                "merkle_folds_to_root": folded == body["merkle_root"],
-                # the agent action: what it claims, and that it never clears itself
-                "action_plan": action["body"]["plan_sha256"] == digest_of("plan.json"),
-                "action_output_is_the_artifact": action["body"]["output_sha256"] == bytes_sha,
-                "action_carries_the_axiom": action["body"]["axiom"] == AXIOM,
-                "action_issuer_is_the_agent": action["body"]["issuer"] == "flow",
-                # the verdict: about this action, on these bytes, by another role
-                "verdict_names_the_action": verdict["body"]["action_id"] == action["id"],
-                "verdict_checked_the_artifact": verdict["body"]["output_sha256"] == bytes_sha,
-                "verdict_held": verdict["body"]["held"] is True,
-                "verdict_issuer_is_not_the_agent": verdict["body"]["issuer"]
-                == "invariant"
-                != action["body"]["issuer"],
-                # a key identity check, not a signature check: which key the
-                # receipt names, and that it is not the key the agent signs with
-                "verdict_names_the_roster_invariant_key": verdict["signer"]
-                == trust["keys"].get("invariant"),
-                "verdict_key_is_not_the_agent_key": verdict["signer"] != trust["keys"].get("flow"),
-            }
-        )
-
-    # every receipt id is the hash of its own canonical body
-    for name in names:
-        value = receipt(name)
-        checks[f"{name}_id_recomputes"] = receipt_id(value["body"]) == value["id"]
+        return 1
 
     print(
         json.dumps(

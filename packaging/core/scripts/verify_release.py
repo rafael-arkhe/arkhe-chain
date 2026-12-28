@@ -34,6 +34,27 @@ for _candidate in (_SCRIPT_DIR, _SCRIPT_DIR.parent / "sdk"):
         break
 
 
+def strict_json_loads(raw: str) -> Any:
+    """Parse JSON strictly, rejecting duplicate keys and NaN/Infinity constants."""
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            obj[k] = v
+        return obj
+
+    def _reject_nonstandard_constant(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant: {token}")
+
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_nonstandard_constant,
+    )
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -77,7 +98,12 @@ def verify_no_secrets(kit: Path) -> None:
         if path.name.endswith(".secret") or ".secret." in path.name:
             raise RuntimeError(f"Nome de arquivo com segredo privado encontrado no kit: {path}")
         if path.suffix.lower() == ".json":
-            data = json.loads(path.read_text(encoding="utf-8"))
+            try:
+                data = strict_json_loads(path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"JSON inválido ou ambíguo encontrado no kit (fail-closed): {path}: {exc}"
+                ) from exc
             if isinstance(data, dict) and (
                 data.get("schema") == "arkhe-secret/v1" or "seed_hex" in data
             ):
@@ -439,7 +465,12 @@ def run_gate0_checks(kit: Path) -> list[dict[str, Any]]:
             raise RuntimeError(
                 f"Caso {name}: código de saída esperado {expected_exit}, obtido {proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
             )
-        verdict = json.loads(proc.stdout)
+        try:
+            verdict = strict_json_loads(proc.stdout)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Caso {name}: saída JSON inválida ou ambígua do verificador: {exc}"
+            ) from exc
         if verdict.get("overall") != expected_overall:
             raise RuntimeError(
                 f"Caso {name}: esperado overall={expected_overall}, obtido {verdict.get('overall')}"

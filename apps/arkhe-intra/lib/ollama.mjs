@@ -58,6 +58,6 @@ export async function askOllama(prompt, options = {}) {
   } finally {
     busy = false;
     // Fixed schema: never include prompts, answers, user identifiers or exception messages.
-    console.info(JSON.stringify(inferenceEvent(requestId, outcome, performance.now() - start, configuredDigest())));
+    process.stdout.write(`${JSON.stringify(inferenceEvent(requestId, outcome, performance.now() - start, configuredDigest()))}\n`);
   }
 }
