@@ -932,7 +932,6 @@ fn verify_audit_journal_rejects_oversized_line_and_duplicate_or_unknown_json_fie
     let signing_key = SigningKey::from_bytes(&[0x55u8; 32]);
     let vk = signing_key.verifying_key();
     let valid_path = dir.join("valid_audit.ndjson");
-
     let (handle, join) = AuditJournalHandle::spawn(
         valid_path.clone(),
         signing_key,
