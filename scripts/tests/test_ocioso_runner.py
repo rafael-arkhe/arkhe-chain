@@ -247,13 +247,31 @@ class TestOciosoRunner(unittest.TestCase):
                         ocioso.http_json("GET", "https://ocioso.genesisinnovation.io/api/gpus")
                 self.assertIn(expected_msg, str(ctx.exception))
 
-    def test_f01_strict_json_rejects_overflow_nfc_and_surrogates_without_local_helpers(self) -> None:
-        """Teste fail-first (AACA/F0.1): ocioso_runner delega ao helper compartilhado e rejeita os 5 vetores F0.1."""
-        for removed_helper in ("_reject_non_finite_constant", "_reject_duplicate_keys"):
-            self.assertFalse(
-                hasattr(ocioso, removed_helper),
-                f"helper JSON F0.1 duplicado ainda presente em ocioso_runner.py: {removed_helper}",
-            )
+    def test_parse_strict_json_and_http_json_reject_f01_overflow_nfc_and_surrogates(self) -> None:
+        """Teste consumidor fail-first (F0.1): ocioso_runner permanece stdlib-only e rejeita vetores F0.1."""
+        source = RUNNER_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("verify_federation_contract", source)
+
+        valid = ocioso.parse_strict_json('{"caf\\u00e9": 1.25, "itens": [{"ok": true}]}')
+        self.assertEqual(valid, {"café": 1.25, "itens": [{"ok": True}]})
+
+        f01_vectors = (
+            ('{"price_brl": 1e309}', "nao finito"),
+            ('{"price_brl": -1e309}', "nao finito"),
+            ('{"caf\\u00e9": 1, "cafe\\u0301": 2}', "NFC"),
+            ('{"\\ud800": 1}', "UTF-8"),
+            ('{"status": "\\ud800"}', "UTF-8"),
+            ('{"items": [{"status": "\\ud800"}]}', "UTF-8"),
+            ('{"status": "\ud800"}', "UTF-8"),
+        )
+        for raw, expected_msg in f01_vectors:
+            with self.subTest(direct_payload=raw):
+                with self.assertRaises(ocioso.OciosoError) as ctx:
+                    ocioso.parse_strict_json(raw)
+                self.assertIn(expected_msg, str(ctx.exception))
+
+        with self.assertRaises(ocioso.OciosoError):
+            ocioso.parse_strict_json(123)  # type: ignore[arg-type]
 
         class _FakeResponse:
             def __init__(self, payload: bytes) -> None:
@@ -268,28 +286,23 @@ class TestOciosoRunner(unittest.TestCase):
             def read(self) -> bytes:
                 return self._payload
 
-        f01_vectors = (
-            ("overflow_pos", '{"price_brl": 1e309}', "nao finito"),
-            ("overflow_neg", '{"price_brl": -1e309}', "nao finito"),
-            ("nfc_collision", '{"caf\\u00e9": 1, "cafe\\u0301": 2}', "NFC"),
-            ("surrogate_key", '{"\\ud800": 1}', "UTF-8"),
-            ("surrogate_value", '{"status": "\\ud800"}', "UTF-8"),
+        http_vectors = (
+            (b'{"price_brl": 1e309}', "nao finito"),
+            (b'{"price_brl": -1e309}', "nao finito"),
+            (b'{"caf\\u00e9": 1, "cafe\\u0301": 2}', "NFC"),
+            (b'{"\\ud800": 1}', "UTF-8"),
+            (b'{"status": "\\ud800"}', "UTF-8"),
         )
-        for label, raw_payload, expected_fragment in f01_vectors:
-            with self.subTest(entrypoint="parse_strict_json", vector=label):
-                with self.assertRaises(ocioso.OciosoError) as ctx:
-                    ocioso.parse_strict_json(raw_payload, context=f"test:{label}")
-                self.assertIn(expected_fragment, str(ctx.exception))
-
-            with self.subTest(entrypoint="http_json", vector=label):
+        for raw_bytes, expected_msg in http_vectors:
+            with self.subTest(http_payload=raw_bytes.decode("utf-8")):
                 with mock.patch.object(
                     ocioso.urllib.request,
                     "urlopen",
-                    return_value=_FakeResponse(raw_payload.encode("utf-8")),
+                    return_value=_FakeResponse(raw_bytes),
                 ):
-                    with self.assertRaises(ocioso.OciosoError) as http_ctx:
+                    with self.assertRaises(ocioso.OciosoError) as ctx:
                         ocioso.http_json("GET", "https://ocioso.genesisinnovation.io/api/gpus")
-                self.assertIn(expected_fragment, str(http_ctx.exception))
+                self.assertIn(expected_msg, str(ctx.exception))
 
 
 if __name__ == "__main__":

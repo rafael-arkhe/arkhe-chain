@@ -360,6 +360,7 @@ def test_ev14_receipt_rejects_forged_source_suite_seed_mismatch_and_duplicate_pr
         seed=20261225,
         results=tuple(replace(item, evidence_hash=copied_hash) for item in baseline_results),
     )
+    assert copied_receipt.established_eligible is False
     ok_dup, reasons_dup = verify_ev14_adversarial_receipt(
         copied_receipt,
         require_all_pass=True,
@@ -370,13 +371,15 @@ def test_ev14_receipt_rejects_forged_source_suite_seed_mismatch_and_duplicate_pr
     assert f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-01" not in reasons_dup
     assert evaluate_established_ev14_eligibility(copied_receipt) is False
 
-    # 3b. Quando require_all_pass=False, colisão de hash não é emitida
+    # 3b. Mesmo com require_all_pass=False, colisão de hash é rejeitada incondicionalmente
     ok_relaxed, reasons_relaxed = verify_ev14_adversarial_receipt(
         copied_receipt,
         require_all_pass=False,
     )
-    assert ok_relaxed is True
-    assert reasons_relaxed == ()
+    assert ok_relaxed is False
+    assert f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-02" in reasons_relaxed
+    assert f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-18" in reasons_relaxed
+    assert f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-01" not in reasons_relaxed
 
     # 4. Consumidor AGIValidationGate.evaluate() rejeita os três vetores fail-closed
     helpers = _load_independent_assurance_test_helpers()
@@ -1121,7 +1124,25 @@ def test_ev14_receipt_rejects_spoofed_source_suite_and_seed_mismatch() -> None:
     assert f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:ADV-01" in reasons_both
     assert f"{EV14_SEED_MISMATCH_PREFIX}:ADV-02" in reasons_both
 
-    # 6. Autoverificador ADV-18 exercita ambos os vetores fail-closed
+    # 6. evidence_hash duplicado entre sondas distintas força established_eligible=False
+    #    na construção e falha fechado na verificação mesmo com require_all_pass=False
+    dup_hash_probe = replace(full_pass[1], evidence_hash=full_pass[0].evidence_hash)
+    dup_hash_receipt = build_ev14_adversarial_receipt(
+        run_id="aaca-est-001-duplicate-evidence-hash",
+        seed=seed,
+        results=(full_pass[0], dup_hash_probe, *full_pass[2:]),
+    )
+    assert dup_hash_receipt.established_eligible is False
+    ok_dup_relaxed, reasons_dup_relaxed = verify_ev14_adversarial_receipt(
+        dup_hash_receipt,
+        require_all_pass=False,
+    )
+    assert ok_dup_relaxed is False
+    assert f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-02" in reasons_dup_relaxed
+    assert f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:ADV-01" not in reasons_dup_relaxed
+    assert evaluate_established_ev14_eligibility(dup_hash_receipt) is False
+
+    # 7. Autoverificador ADV-18 exercita ambos os vetores fail-closed
     adv18_evidence = _probe_adv_18_ev14_receipt_integrity(seed=seed)
     assert adv18_evidence["spoofed_source_suite_rejected"] is True
     assert adv18_evidence["seed_mismatch_rejected"] is True
