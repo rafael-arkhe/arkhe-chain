@@ -1,12 +1,12 @@
 # Arkhe Preflight — Verificador de Proveniência (`@arkhe/preflight-ui`)
 
-Aplicação web local (Angular 21 + SSR Express) para verificação criptográfica de proveniência de áudio e evidências, reunindo inspeção de manifestos **C2PA**, provas de inclusão em **MMR** (*Merkle Mountain Range*), ancoragem opcional em **Solana**, vínculo a política de confiança (*trust policy*) e calibração estatística de Clopper-Pearson (veja [`metadata.json`](metadata.json) e [`package.json`](package.json)).
+Aplicação web local (Angular 21 + SSR Express) para verificação prévia (*preflight*) de proveniência criptográfica de áudio e evidências. Em termos práticos, atua como painel de conferência antes da publicação ou auditoria, reunindo inspeção de manifestos **C2PA**, provas de inclusão em **MMR** (*Merkle Mountain Range*), ancoragem opcional em **Solana**, vínculo a política de confiança (*trust policy*) e calibração estatística de Clopper-Pearson (veja [`metadata.json`](metadata.json) e [`package.json`](package.json)).
 
 ## O que esta aplicação faz (e o que não faz)
 
-- **Escopo:** interface de pré-verificação e inspeção local em `http://127.0.0.1:3000` (porta registrada em [`config/ports.json`](../../config/ports.json)), com servidor SSR em [`src/server.ts`](src/server.ts) restrito a loopback (`127.0.0.1`, `localhost`, `::1`), cabeçalhos de segurança offline (`@arkhe/offline-web-policy`) e métricas Prometheus em `/metrics`.
+- **Escopo:** pacote privado `@arkhe/preflight-ui` integrado aos pacotes internos de localização (`@arkhe/i18n-pt-br`), acessibilidade (`@arkhe/preflight-a11y`) e política offline (`@arkhe/offline-web-policy`). Atua como interface de pré-verificação e inspeção local em `http://127.0.0.1:3000` (porta registrada em [`config/ports.json`](../../config/ports.json)), com servidor SSR em [`src/server.ts`](src/server.ts) restrito a loopback (`127.0.0.1`, `localhost`, `::1`) e métricas Prometheus em `/metrics`.
 - **Fronteiras de autoridade:** o Preflight **não** possui autoridade de admissão no kernel, **não** assina decisões de governança e **não** substitui o verificador independente do núcleo (`arkhe-verify-core`). Toda verificação segue postura *fail-closed*: ausência de evidência válida ou host não autorizado resulta em recusa.
-- **Variáveis de ambiente opcionais:** consulte [`.env.example`](.env.example) para configuração local de variáveis opcionais (como `GEMINI_API_KEY`, quando o fluxo opcional de análise estiver habilitado, e `ARKHE_SOLANA_RPC_ALLOWLIST` / `ARKHE_CSP_REPORT_DB_PATH` no servidor SSR).
+- **Variáveis de ambiente opcionais:** consulte [`.env.example`](.env.example) para configuração local de variáveis opcionais (copiando-o localmente sem versionar segredos, como `GEMINI_API_KEY`, quando o fluxo opcional de análise estiver habilitado, e `ARKHE_SOLANA_RPC_ALLOWLIST` / `ARKHE_CSP_REPORT_DB_PATH` no servidor SSR).
 
 ## Pré-requisitos e execução local
 
@@ -15,6 +15,8 @@ A aplicação pertence ao workspace `pnpm` da raiz do monorepo (Node `24.x` e `p
 ```bash
 pnpm install --frozen-lockfile
 pnpm dev:preflight
+# ou diretamente pelo filtro do workspace:
+# pnpm --filter @arkhe/preflight-ui dev
 ```
 
 O servidor local sobe em **`http://127.0.0.1:3000`**.

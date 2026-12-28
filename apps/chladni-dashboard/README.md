@@ -1,6 +1,8 @@
 # Chladni Dashboard v27 — integração local (`@arkhe/chladni-dashboard`)
 
-Painel de observação e pré-visualização local em `http://127.0.0.1:7475` (veja [`package.json`](package.json)). Inicie a partir da raiz do monorepo com:
+O **Chladni Dashboard** é um painel web local usado para acompanhar, de forma visual e somente leitura, o estado de saúde do kernel Arkhe e a telemetria recebida pelo barramento Telegraph — sem conceder autoridade para aprovar ou executar ações críticas no núcleo do sistema.
+
+Pré-visualização local em `http://127.0.0.1:7475` (veja [`package.json`](package.json)). Inicie a partir da raiz do monorepo com:
 
 ```bash
 pnpm dev:chladni
