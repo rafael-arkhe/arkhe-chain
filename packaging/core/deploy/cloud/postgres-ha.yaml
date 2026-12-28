@@ -140,7 +140,9 @@ spec:
         - protocol: TCP
           port: 5432
     - to:
-        - namespaceSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
           podSelector:
             matchLabels:
               k8s-app: kube-dns
@@ -167,18 +169,12 @@ spec:
         - podSelector:
             matchLabels:
               cnpg.io/poolerName: arkhe-postgres-pooler-rw
-      ports:
-        - protocol: TCP
-          port: 5432
-    - from:
         - podSelector:
             matchLabels:
               cnpg.io/cluster: arkhe-postgres
       ports:
         - protocol: TCP
           port: 5432
-        - protocol: TCP
-          port: 8000
     - from:
         - namespaceSelector:
             matchLabels:
@@ -201,10 +197,10 @@ spec:
       ports:
         - protocol: TCP
           port: 5432
-        - protocol: TCP
-          port: 8000
     - to:
-        - namespaceSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
           podSelector:
             matchLabels:
               k8s-app: kube-dns

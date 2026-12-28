@@ -3717,7 +3717,7 @@ class InfraManifestTests(unittest.TestCase):
         self.assertEqual(
             set(pg_netpols_by_name.keys()),
             {"arkhe-postgres-pooler-netpol", "arkhe-postgres-cluster-netpol"},
-            "postgres-ha.yaml deve declarar NetworkPolicies arkhe-postgres-pooler-netpol e arkhe-postgres-cluster-netpol",
+            "packaging/core/deploy/cloud/postgres-ha.yaml deve declarar NetworkPolicies arkhe-postgres-pooler-netpol e arkhe-postgres-cluster-netpol",
         )
 
         pitr_profile = yaml.safe_load(PITR_WAL_PROFILE.read_text(encoding="utf-8"))
@@ -4186,27 +4186,15 @@ class InfraManifestTests(unittest.TestCase):
                     f"Overlay Azure Blob sem encryption S3 deve ser preservado, obtido: {errs}",
                 )
 
-            with self.subTest("postgres_ha_missing_pooler_netpol_fails"):
+            with self.subTest("postgres_missing_cluster_netpol_fails"):
                 mutated_pg_docs = [
                     d
                     for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
                     if isinstance(d, dict)
-                    and d.get("metadata", {}).get("name") != "arkhe-postgres-pooler-netpol"
-                ]
-                errs = val_mod.check_postgres_ha_multi_az_parity(
-                    _write_yaml_docs(tmp / "postgres-ha-no-pooler-netpol.yaml", mutated_pg_docs)
-                )
-                self.assertTrue(
-                    any("arkhe-postgres-pooler-netpol" in e for e in errs),
-                    f"Esperado erro ao remover arkhe-postgres-pooler-netpol, obtido: {errs}",
-                )
-
-            with self.subTest("postgres_ha_missing_cluster_netpol_fails"):
-                mutated_pg_docs = [
-                    d
-                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
-                    if isinstance(d, dict)
-                    and d.get("metadata", {}).get("name") != "arkhe-postgres-cluster-netpol"
+                    and not (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-cluster-netpol"
+                    )
                 ]
                 errs = val_mod.check_postgres_ha_multi_az_parity(
                     _write_yaml_docs(tmp / "postgres-ha-no-cluster-netpol.yaml", mutated_pg_docs)
@@ -4216,14 +4204,35 @@ class InfraManifestTests(unittest.TestCase):
                     f"Esperado erro ao remover arkhe-postgres-cluster-netpol, obtido: {errs}",
                 )
 
-            with self.subTest("postgres_ha_cluster_direct_api_5432_bypass_fails"):
+            with self.subTest("postgres_missing_pooler_netpol_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                    and not (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-pooler-netpol"
+                    )
+                ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-pooler-netpol.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("arkhe-postgres-pooler-netpol" in e for e in errs),
+                    f"Esperado erro ao remover arkhe-postgres-pooler-netpol, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_cluster_exposing_5432_to_verify_api_fails"):
                 mutated_pg_docs = [
                     d
                     for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
                     if isinstance(d, dict)
                 ]
                 for d in mutated_pg_docs:
-                    if d.get("metadata", {}).get("name") == "arkhe-postgres-cluster-netpol":
+                    if (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-cluster-netpol"
+                    ):
                         d["spec"]["ingress"].append(
                             {
                                 "from": [
@@ -4233,35 +4242,67 @@ class InfraManifestTests(unittest.TestCase):
                             }
                         )
                 errs = val_mod.check_postgres_ha_multi_az_parity(
-                    _write_yaml_docs(tmp / "postgres-ha-api-bypass.yaml", mutated_pg_docs)
+                    _write_yaml_docs(tmp / "postgres-ha-verify-5432.yaml", mutated_pg_docs)
                 )
                 self.assertTrue(
                     any("arkhe-verify-api" in e and "5432" in e for e in errs),
-                    f"Esperado erro ao permitir ingress direto :5432 de arkhe-verify-api, obtido: {errs}",
+                    f"Esperado erro ao expor TCP 5432 para app: arkhe-verify-api, obtido: {errs}",
                 )
 
-            with self.subTest("postgres_ha_cluster_s3_missing_imds_except_fails"):
+            with self.subTest("postgres_cluster_barman_egress_missing_imds_except_fails"):
                 mutated_pg_docs = [
                     d
                     for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
                     if isinstance(d, dict)
                 ]
                 for d in mutated_pg_docs:
-                    if d.get("metadata", {}).get("name") == "arkhe-postgres-cluster-netpol":
-                        for rule in d["spec"]["egress"]:
+                    if (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-cluster-netpol"
+                    ):
+                        for rule in d["spec"].get("egress", []):
                             for peer in rule.get("to", []):
-                                if "ipBlock" in peer:
-                                    peer["ipBlock"]["except"] = [
-                                        c
-                                        for c in peer["ipBlock"].get("except", [])
-                                        if c != "169.254.0.0/16"
+                                ip_block = peer.get("ipBlock")
+                                if isinstance(ip_block, dict) and isinstance(
+                                    ip_block.get("except"), list
+                                ):
+                                    ip_block["except"] = [
+                                        c for c in ip_block["except"] if c != "169.254.0.0/16"
                                     ]
                 errs = val_mod.check_postgres_ha_multi_az_parity(
                     _write_yaml_docs(tmp / "postgres-ha-no-imds-except.yaml", mutated_pg_docs)
                 )
                 self.assertTrue(
                     any("169.254.0.0/16" in e for e in errs),
-                    f"Esperado erro ao remover 169.254.0.0/16 do egress S3/Barman, obtido: {errs}",
+                    f"Esperado erro ao remover 169.254.0.0/16 de except no egress 443, obtido: {errs}",
+                )
+
+            with self.subTest("postgres_cluster_barman_egress_missing_rfc1918_except_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if (
+                        d.get("kind") == "NetworkPolicy"
+                        and d.get("metadata", {}).get("name") == "arkhe-postgres-cluster-netpol"
+                    ):
+                        for rule in d["spec"].get("egress", []):
+                            for peer in rule.get("to", []):
+                                ip_block = peer.get("ipBlock")
+                                if isinstance(ip_block, dict) and isinstance(
+                                    ip_block.get("except"), list
+                                ):
+                                    ip_block["except"] = [
+                                        c for c in ip_block["except"] if c != "10.0.0.0/8"
+                                    ]
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-rfc1918-except.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("10.0.0.0/8" in e for e in errs),
+                    f"Esperado erro ao remover 10.0.0.0/8 de except no egress 443, obtido: {errs}",
                 )
 
         # 5. validate_cloud_manifests.py executa sem falhas
@@ -4903,6 +4944,147 @@ class InfraManifestTests(unittest.TestCase):
             sys.modules.pop(val_spec.name, None)
 
         self.assertEqual(val_mod.check_deployment_graceful_shutdown(deploy_path), [])
+
+    def test_cloud_deployment_manifests_contract(self):
+        cloud_dir = ROOT / "packaging/core/deploy/cloud"
+        hpa_pdb_path = cloud_dir / "hpa-pdb.yaml"
+        validator_path = cloud_dir / "validate_cloud_manifests.py"
+
+        for path in (hpa_pdb_path, validator_path):
+            self.assertTrue(
+                path.is_file(), f"Arquivo obrigatório ausente: {path.relative_to(ROOT)}"
+            )
+            self.assertNotIn(
+                b"\r\n",
+                path.read_bytes(),
+                f"Arquivo contém terminadores CRLF: {path.relative_to(ROOT)}",
+            )
+
+        val_spec = importlib.util.spec_from_file_location(
+            "validate_cloud_manifests_hpa_stability", validator_path
+        )
+        self.assertIsNotNone(val_spec)
+        self.assertIsNotNone(val_spec.loader)
+        val_mod = importlib.util.module_from_spec(val_spec)
+        sys.modules[val_spec.name] = val_mod
+        try:
+            val_spec.loader.exec_module(val_mod)
+        finally:
+            sys.modules.pop(val_spec.name, None)
+
+        # 1. Contrato positivo no manifesto real hpa-pdb.yaml
+        self.assertEqual(
+            val_mod.check_hpa_scale_down_stability(hpa_pdb_path),
+            [],
+            "hpa-pdb.yaml deve declarar spec.behavior.scaleDown.stabilizationWindowSeconds em [60, 3600]",
+        )
+        hpa_docs = [
+            doc
+            for doc in yaml.safe_load_all(hpa_pdb_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict)
+        ]
+        hpa = next((d for d in hpa_docs if d.get("kind") == "HorizontalPodAutoscaler"), None)
+        self.assertIsNotNone(hpa, "hpa-pdb.yaml deve declarar HorizontalPodAutoscaler")
+        scale_down = hpa.get("spec", {}).get("behavior", {}).get("scaleDown", {})
+        window = scale_down.get("stabilizationWindowSeconds")
+        self.assertIsInstance(window, int)
+        self.assertNotIsInstance(window, bool)
+        self.assertGreaterEqual(window, 60)
+        self.assertLessEqual(window, 3600)
+        self.assertEqual(window, 300)
+
+        # 2. Testes negativos (fail-closed) para ausência ou valores fora de [60, 3600]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+
+            def _write_hpa_variant(filename: str, mutator) -> Path:
+                docs = [
+                    doc
+                    for doc in yaml.safe_load_all(hpa_pdb_path.read_text(encoding="utf-8"))
+                    if isinstance(doc, dict)
+                ]
+                for doc in docs:
+                    if doc.get("kind") == "HorizontalPodAutoscaler":
+                        mutator(doc)
+                target = tmp / filename
+                target.write_text(
+                    yaml.safe_dump_all(docs, sort_keys=False),
+                    encoding="utf-8",
+                )
+                return target
+
+            with self.subTest("hpa_missing_behavior_fails"):
+                path = _write_hpa_variant(
+                    "hpa-no-behavior.yaml",
+                    lambda d: d["spec"].pop("behavior", None),
+                )
+                errs = val_mod.check_hpa_scale_down_stability(path)
+                self.assertTrue(
+                    any("stabilizationWindowSeconds" in e for e in errs),
+                    f"Esperado erro ao omitir spec.behavior, obtido: {errs}",
+                )
+
+            with self.subTest("hpa_missing_scaledown_fails"):
+                path = _write_hpa_variant(
+                    "hpa-no-scaledown.yaml",
+                    lambda d: d["spec"].update({"behavior": {}}),
+                )
+                errs = val_mod.check_hpa_scale_down_stability(path)
+                self.assertTrue(
+                    any("stabilizationWindowSeconds" in e for e in errs),
+                    f"Esperado erro ao omitir behavior.scaleDown, obtido: {errs}",
+                )
+
+            for label, bad_value in (
+                ("zero", 0),
+                ("below_min_30", 30),
+                ("above_max_3601", 3601),
+                ("bool_true", True),
+                ("string_300", "300"),
+            ):
+                with self.subTest(f"hpa_invalid_window_{label}_fails"):
+                    path = _write_hpa_variant(
+                        f"hpa-bad-{label}.yaml",
+                        lambda d, v=bad_value: d["spec"].update(
+                            {"behavior": {"scaleDown": {"stabilizationWindowSeconds": v}}}
+                        ),
+                    )
+                    errs = val_mod.check_hpa_scale_down_stability(path)
+                    self.assertTrue(
+                        any("stabilizationWindowSeconds" in e for e in errs),
+                        f"Esperado erro para stabilizationWindowSeconds={bad_value!r}, obtido: {errs}",
+                    )
+
+            # 3. Fallback regex fail-closed quando PyYAML não está disponível
+            orig_yaml = sys.modules.get("yaml")
+            sys.modules["yaml"] = None  # type: ignore[assignment]
+            try:
+                self.assertEqual(
+                    val_mod.check_hpa_scale_down_stability(hpa_pdb_path),
+                    [],
+                    "Fallback regex deve aprovar hpa-pdb.yaml válido sem PyYAML",
+                )
+                no_behavior_path = tmp / "hpa-no-behavior.yaml"
+                self.assertTrue(
+                    any(
+                        "stabilizationWindowSeconds" in e
+                        for e in val_mod.check_hpa_scale_down_stability(no_behavior_path)
+                    ),
+                    "Fallback regex deve falhar fechado quando behavior.scaleDown estiver ausente",
+                )
+                low_window_path = tmp / "hpa-bad-below_min_30.yaml"
+                self.assertTrue(
+                    any(
+                        "stabilizationWindowSeconds" in e
+                        for e in val_mod.check_hpa_scale_down_stability(low_window_path)
+                    ),
+                    "Fallback regex deve falhar fechado quando stabilizationWindowSeconds < 60",
+                )
+            finally:
+                if orig_yaml is None:
+                    sys.modules.pop("yaml", None)
+                else:
+                    sys.modules["yaml"] = orig_yaml
 
 
 if __name__ == "__main__":
