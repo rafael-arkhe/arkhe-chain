@@ -629,7 +629,44 @@ def test_portable_validator_rejects_duplicate_nfc_keys_and_non_finite_json_fail_
     assert mtok_nfc_verdict.passed is False
     assert mtok_nfc_verdict.reason == "mtok_invalid_json"
 
-    # (d) Guarda AST: nenhum json.loads nos validadores pode omitir parse_constant ou object_pairs_hook
+    # (c2) Overflow IEEE-754 (1e309 / -1e309) e lone surrogates (\ud800) em .keras, vocab.json e .mtok
+    for bad_cfg in (
+        b'{"class_name": "Dense", "lr": 1e309}',
+        b'{"class_name": "Dense", "lr": -1e309}',
+        b'{"class_name": "Dense", "note": "\\ud800"}',
+    ):
+        keras_bad_buf = io.BytesIO()
+        with zipfile.ZipFile(keras_bad_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("config.json", bad_cfg)
+            zf.writestr("metadata.json", b'{"keras_version": "3.0.0"}')
+            zf.writestr("model.weights.h5", HDF5_MAGIC_BYTES + bytes([0]) + b"\x00" * 47)
+        keras_bad_verdict = validate_portable_artifact(
+            keras_bad_buf.getvalue(), artifact_name="f01_bad.keras", raise_on_failure=False
+        )
+        assert keras_bad_verdict.passed is False
+        assert keras_bad_verdict.reason == "keras_invalid_config_json"
+
+    for bad_vocab in (
+        b'{"ok": 0, "overflow": 1e309}',
+        b'{"ok": 0, "bad": "\\ud800"}',
+    ):
+        vocab_bad_verdict = validate_portable_artifact(
+            bad_vocab, artifact_name="vocab.json", raise_on_failure=False
+        )
+        assert vocab_bad_verdict.passed is False
+
+    for bad_mtok in (
+        b'{"version": 1, "tokens": ["a"], "scale": 1e309}',
+        b'{"version": 1, "tokens": ["a"], "scale": -1e309}',
+        b'{"version": 1, "tokens": ["\\ud800"]}',
+    ):
+        mtok_bad_verdict = validate_portable_artifact(
+            bad_mtok, artifact_name="tok_f01.mtok", raise_on_failure=False
+        )
+        assert mtok_bad_verdict.passed is False
+        assert mtok_bad_verdict.reason == "mtok_invalid_json"
+
+    # (d) Guarda AST: nenhum json.loads nos validadores pode omitir parse_constant, parse_float ou object_pairs_hook
     target_modules = (
         REPO_ROOT / "cognition/arkhe-runtime/arkhe_runtime/portable_artifact_validator.py",
         REPO_ROOT / "cognition/arkhe-runtime/arkhe_runtime/artifact_security_validation.py",
@@ -648,7 +685,7 @@ def test_portable_validator_rejects_duplicate_nfc_keys_and_non_finite_json_fail_
         assert json_loads_calls, f"Esperado ao menos um json.loads em {module_path.name}"
         for call in json_loads_calls:
             kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
-            for required_kw in ("parse_constant", "object_pairs_hook"):
+            for required_kw in ("parse_constant", "parse_float", "object_pairs_hook"):
                 assert required_kw in kw_map, (
                     f"{module_path.name}:{call.lineno} chama json.loads sem {required_kw}"
                 )

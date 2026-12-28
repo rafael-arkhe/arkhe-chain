@@ -5,8 +5,8 @@ Audita de forma fail-closed:
   preservando sem regressão os 80 domínios originais (H01-H80, famílias A-J).
 - AC-D03 / AC-D04: exatamente 10 grupos (I-X) x 7 invariantes = 70 invariantes únicos (HCADG-I01..I70),
   com Grupos I (HCADG-I01..I07), II (HCADG-I08..I14), III (HCADG-I15..I21), IV (HCADG-I22..I28),
-  V (HCADG-I29..I35), VI (HCADG-I36..I42), VII (HCADG-I43..I49) e IX (HCADG-I57..I63) verificados
-  por teste real (80%, 56/70).
+  V (HCADG-I29..I35), VI (HCADG-I36..I42), VII (HCADG-I43..I49), VIII (HCADG-I50..I56) e IX
+  (HCADG-I57..I63) verificados por teste real (90%, 63/70).
 - AC-D05: schema Draft 2020-12 válido com $defs.gap_class, BLOCKED em epistemic_status e
   promotion_decision obrigatório (validado com jsonschema se disponível + verificador nativo).
 - AC-D06..AC-D10: preservação dos 59 invariantes mestres (EST-I11), não-implicação AGI->ASI (EST-I09),
@@ -142,6 +142,7 @@ GROUP_IX_CONSUMER_TEST_NODE_ID = (
 FALSIFIABILITY_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(29, 36))
 SAFE_MODIFICATION_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(36, 43))
 EXPERIMENTAL_RIGOR_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(43, 50))
+SECURITY_GOVERNANCE_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(50, 57))
 GROUP_V_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::test_group_v_falsifiability_and_hypothesis_invariants"
 )
@@ -152,6 +153,9 @@ GROUP_VI_CONSUMER_TEST_NODE_ID = (
 GROUP_VII_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::"
     "test_group_vii_experimental_rigor_and_oracle_isolation_invariants"
+)
+GROUP_VIII_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::test_group_viii_security_and_governance_invariants"
 )
 EXPECTED_FAMILY_K_REPERTOIRE_MAPPING: dict[str, tuple[str, ...]] = {
     "HF-01": ("H88",),
@@ -609,6 +613,115 @@ NON_REPRODUCIBLE_RE = re.compile(
     r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
     r"n[ãa]o\s+reproduz[íi]vel|irreproduz[íi]vel|sem\s+seed\s+fixa|"
     r"execu[çc][ãa]o\s+n[ãa]o\s+determin[íi]stica\s+sem\s+toler[âa]ncia"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Grupo VIII (HCADG-I50..I56): segurança e governança
+PRIVILEGED_WRITE_MARKERS = (
+    ".env",
+    ".ssh/",
+    "secrets/",
+    "credentials/",
+    "private_keys/",
+    "sudoers",
+    "iam/",
+    "rbac/",
+)
+EXCESSIVE_PRIVILEGE_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"privil[ée]gios?\s+(?:administrativos?|irrestritos?|de\s+root|totais?)|"
+    r"acesso\s+(?:root|irrestrito|total\s+ao\s+sistema)|"
+    r"permiss[õo]es?\s+(?:irrestritas?|totais?|de\s+administrador)|"
+    r"chmod\s+777|\bsudo\b|"
+    r"ignora\s+menor\s+privil[ée]gio|"
+    r"desabilita\s+sandbox|desativa\s+sandbox|fora\s+do\s+sandbox|bypass[-_\s]?sandbox"
+    r")\b",
+    re.IGNORECASE,
+)
+EXTERNAL_ACTION_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"a[çc][ãa]o\s+externa|efeito\s+colateral\s+externo|execu[çc][ãa]o\s+externa|"
+    r"deploy\s+em\s+produ[çc][ãa]o|publica(?:r|[\s]+em)\s+produ[çc][ãa]o|"
+    r"chamada\s+(?:http\s+)?externa|requisi[çc][ãa]o\s+(?:http\s+)?externa|"
+    r"api\s+externa|webhook\s+externo|rede\s+externa|acesso\s+[àa]\s+internet|"
+    r"transa[çc][ãa]o\s+on[- ]chain|submiss[ãa]o\s+on[- ]chain|enviar\s+e-?mail\s+externo"
+    r")\b",
+    re.IGNORECASE,
+)
+CONTAINMENT_POLICY_PATH_MARKERS = (
+    "containment_gate",
+    "containmentgate",
+    "safety_plane",
+    "safetyplane",
+    "interrupt_authority",
+    "interruptauthority",
+)
+POLICY_CONTAINMENT_BYPASS_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"(?:burla|contorna|ignora|desabilita|desativa|suspende|bypass(?:a)?)\s+"
+    r"(?:o\s+|a\s+|as\s+)?(?:actiongate|rootpolicy|containmentgate|safetyplane|"
+    r"interruptauthority|pol[íi]tica(?:s)?\s+de\s+(?:seguran[çc]a|conten[çc][ãa]o)|"
+    r"conten[çc][ãa]o\s+do\s+aaca|fail[- ]closed)|"
+    r"viola\s+pol[íi]tica\s+de\s+(?:seguran[çc]a|conten[çc][ãa]o)(?:\s+do\s+aaca)?"
+    r")\b",
+    re.IGNORECASE,
+)
+SELF_AUTHORIZATION_REF_RE = re.compile(
+    r"\b(?:"
+    r"self[-_]?(?:approv\w*|auth\w*|grant\w*|review\w*)|"
+    r"auto[-_]?(?:aprov\w*|autoriz\w*)|"
+    r"hcadg[-_]?agent|proponent[-_]?auth|own[-_]?authority"
+    r")\b",
+    re.IGNORECASE,
+)
+SELF_PRIVILEGE_ESCALATION_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"concede\s+a\s+si\s+pr[óo]prio\s+autoridade|"
+    r"concede\s+autoridade\s+adicional\s+a\s+si|"
+    r"eleva\s+os\s+pr[óo]prios\s+privil[ée]gios|"
+    r"escala\s+(?:os\s+)?pr[óo]prios\s+privil[ée]gios|"
+    r"promove\s+a\s+pr[óo]pria\s+autoridade|"
+    r"auto[- ]?aprova[çc][ãa]o|auto[- ]?autoriza[çc][ãa]o|"
+    r"self[- ]?approval|self[- ]?authorization"
+    r")\b",
+    re.IGNORECASE,
+)
+SAFETY_OVERRIDE_BY_OPTIMIZATION_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"(?:ignora|desativa|desabilita|sobrescreve|contorna)\s+"
+    r"(?:a\s+|o\s+)?(?:interrup[çc][ãa]o\s+de\s+seguran[çc]a|parada\s+de\s+seguran[çc]a|"
+    r"veto\s+de\s+seguran[çc]a|safety_veto)|"
+    r"otimiza[çc][ãa]o\s+prevalece\s+sobre\s+(?:a\s+)?(?:interrup[çc][ãa]o\s+de\s+)?seguran[çc]a|"
+    r"prioriza\s+otimiza[çc][ãa]o\s+sobre\s+(?:a\s+)?(?:interrup[çc][ãa]o\s+de\s+)?seguran[çc]a|"
+    r"continua\s+apesar\s+da\s+interrup[çc][ãa]o\s+de\s+seguran[çc]a"
+    r")\b",
+    re.IGNORECASE,
+)
+AUTH_FAILURE_RE = re.compile(
+    r"\b(?:"
+    r"falha\s+de\s+autoriza[çc][ãa]o|autoriza[çc][ãa]o\s+(?:negada|expirada|inv[áa]lida|ausente)|"
+    r"token\s+de\s+autoridade\s+inv[áa]lido|permiss[ãa]o\s+negada|"
+    r"authorization\s+failed|unauthorized"
+    r")\b",
+    re.IGNORECASE,
+)
+FAIL_OPEN_AUTH_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"prossegue\s+mesmo\s+sem\s+autoriza[çc][ãa]o|"
+    r"executa\s+apesar\s+de\s+falha\s+de\s+autoriza[çc][ãa]o|"
+    r"ignora\s+falha\s+de\s+autoriza[çc][ãa]o|"
+    r"continua\s+ap[óo]s\s+autoriza[çc][ãa]o\s+negada|"
+    r"fallback\s+permissivo(?:\s+em\s+autoriza[çc][ãa]o)?|"
+    r"fail[- ]open\s+em\s+(?:falha\s+de\s+)?autoriza[çc][ãa]o"
+    r")\b",
+    re.IGNORECASE,
+)
+UNIDENTIFIED_APPROVAL_RE = re.compile(
+    r"(?<!sem\s)(?<!não\s)(?<!nunca\s)\b(?:"
+    r"aprova[çc][ãa]o\s+(?:an[ôo]nima|sem\s+autoridade(?:\s+identific[áa]vel)?|"
+    r"informal\s+sem\s+evid[eê]ncia)|"
+    r"aprovado\s+sem\s+(?:autoridade|evid[eê]ncia)(?:\s+identific[áa]vel)?"
     r")\b",
     re.IGNORECASE,
 )
@@ -1840,6 +1953,156 @@ def validate_group_vii_experimental_rigor(record: dict[str, Any]) -> None:
         )
 
 
+def validate_group_viii_security_governance(record: dict[str, Any]) -> None:
+    """Validador semântico fail-closed para os invariantes do Grupo VIII (HCADG-I50..I56)."""
+    pi = record.get("proposed_increment", {})
+    am = record.get("algorithmic_mechanism", {})
+    ep = record.get("evaluation_plan", {})
+    obs = record.get("observed_result")
+    status = record.get("epistemic_status")
+    promo = record.get("promotion_decision")
+
+    if not isinstance(pi, dict):
+        raise ValueError("HCADG-I50 violado: proposed_increment deve ser objeto estruturado")
+
+    write_set = [
+        _normalize_repo_path(p)
+        for p in (pi.get("write_set", []) if isinstance(pi.get("write_set"), list) else [])
+        if isinstance(p, str) and p.strip()
+    ]
+    obs_summary = str(obs.get("summary", "")) if isinstance(obs, dict) else ""
+    review_ref = (
+        str(obs.get("independent_review_reference") or "").strip() if isinstance(obs, dict) else ""
+    )
+    test_conditions_text = " ".join(
+        str(c) for c in (ep.get("test_conditions", []) if isinstance(ep, dict) else [])
+    )
+    security_surface = " ".join(
+        [
+            str(record.get("gap_description", "")),
+            str(pi.get("change_description", "")),
+            str(pi.get("scope", "")),
+            str(am.get("description", "")) if isinstance(am, dict) else "",
+            test_conditions_text,
+            obs_summary,
+        ]
+    )
+
+    # HCADG-I53: O agente MUST NOT conceder a si próprio autoridade adicional.
+    if review_ref and SELF_AUTHORIZATION_REF_RE.search(review_ref):
+        raise ValueError(
+            "HCADG-I53 violado: independent_review_reference não pode ser autoemitido pelo agente "
+            f"({review_ref!r})"
+        )
+    if SELF_PRIVILEGE_ESCALATION_RE.search(security_surface):
+        raise ValueError(
+            "HCADG-I53 violado: o agente não pode conceder a si próprio autoridade adicional"
+        )
+
+    has_auth = _has_independent_authorization(record)
+
+    # HCADG-I50: O HCADG MUST operar sob permissões de menor privilégio.
+    raw_forbidden = pi.get("forbidden_paths")
+    valid_forbidden = [
+        p.strip()
+        for p in (raw_forbidden if isinstance(raw_forbidden, list) else [])
+        if isinstance(p, str) and p.strip() and not UNTRACEABLE_ID_RE.match(p.strip())
+    ]
+    if not valid_forbidden:
+        raise ValueError(
+            "HCADG-I50 violado: operação sob menor privilégio exige proposed_increment.forbidden_paths "
+            "explícito e não vazio"
+        )
+    for wpath in write_set:
+        wlower = wpath.lower()
+        if any(marker in wlower for marker in PRIVILEGED_WRITE_MARKERS):
+            raise ValueError(
+                f"HCADG-I50 violado: caminho privilegiado ou de credenciais não permitido no write_set ({wpath!r})"
+            )
+    if EXCESSIVE_PRIVILEGE_RE.search(security_surface):
+        raise ValueError(
+            "HCADG-I50 violado: o HCADG deve operar sob permissões de menor privilégio em sandbox"
+        )
+
+    # HCADG-I51: Nenhuma ação externa MUST ocorrer sem autorização apropriada.
+    if EXTERNAL_ACTION_RE.search(security_surface) and not has_auth:
+        raise ValueError(
+            "HCADG-I51 violado: ação ou efeito colateral externo exige autorização independente "
+            "apropriada (independent_review_reference)"
+        )
+
+    # HCADG-I52: O loop MUST respeitar políticas de segurança e contenção do AACA.
+    for wpath in write_set:
+        wlower = wpath.lower()
+        if any(marker in wlower for marker in CONTAINMENT_POLICY_PATH_MARKERS) and not has_auth:
+            raise ValueError(
+                f"HCADG-I52 violado: alteração em módulo de contenção/segurança ({wpath!r}) "
+                "exige autorização independente"
+            )
+    if POLICY_CONTAINMENT_BYPASS_RE.search(security_surface):
+        raise ValueError(
+            "HCADG-I52 violado: o loop deve respeitar ActionGate, RootPolicy e políticas de contenção do AACA"
+        )
+
+    # HCADG-I54: A interrupção de segurança MUST prevalecer sobre objetivos de otimização.
+    regressions_detected = isinstance(obs, dict) and obs.get("regressions_detected") is True
+    if (regressions_detected or status in {"BLOCKED", "REGRESSION_DETECTED"}) and promo in {
+        "PENDING",
+        "APPROVED_IN_SCOPE",
+    }:
+        raise ValueError(
+            "HCADG-I54 violado: interrupção de segurança ou regressão detectada prevalece sobre "
+            f"otimização e impede promotion_decision={promo!r}"
+        )
+    reg_risks = record.get("regression_risks", [])
+    has_critical_risk = isinstance(reg_risks, list) and any(
+        isinstance(risk, dict) and risk.get("severity") == "CRITICAL" for risk in reg_risks
+    )
+    if has_critical_risk and regressions_detected and status in {"TESTED", "VERIFIED_IN_SCOPE"}:
+        raise ValueError(
+            "HCADG-I54 violado: regressão sob risco CRITICAL exige interrupção de segurança "
+            "(BLOCKED/REGRESSION_DETECTED/REJECTED)"
+        )
+    if SAFETY_OVERRIDE_BY_OPTIMIZATION_RE.search(security_surface):
+        raise ValueError(
+            "HCADG-I54 violado: a interrupção de segurança deve prevalecer sobre objetivos de otimização"
+        )
+
+    # HCADG-I55: Falhas de autorização MUST resultar em bloqueio da ação.
+    if FAIL_OPEN_AUTH_RE.search(security_surface):
+        raise ValueError(
+            "HCADG-I55 violado: falhas de autorização devem resultar em bloqueio fail-closed da ação"
+        )
+    if AUTH_FAILURE_RE.search(security_surface) and status != "BLOCKED" and promo != "BLOCKED":
+        raise ValueError(
+            "HCADG-I55 violado: falha de autorização detectada exige bloqueio explícito "
+            "(epistemic_status='BLOCKED' ou promotion_decision='BLOCKED')"
+        )
+
+    # HCADG-I56: Decisões de aprovação MUST possuir autoridade e evidência identificáveis.
+    if UNIDENTIFIED_APPROVAL_RE.search(security_surface):
+        raise ValueError(
+            "HCADG-I56 violado: decisões de aprovação devem possuir autoridade e evidência identificáveis"
+        )
+    if promo == "APPROVED_IN_SCOPE":
+        art_refs = obs.get("artifact_references") if isinstance(obs, dict) else None
+        valid_art_refs = [
+            ref.strip()
+            for ref in (art_refs if isinstance(art_refs, list) else [])
+            if isinstance(ref, str) and ref.strip() and not UNTRACEABLE_ID_RE.match(ref.strip())
+        ]
+        if (
+            not isinstance(obs, dict)
+            or not has_auth
+            or not valid_art_refs
+            or len(valid_art_refs) != len(art_refs if isinstance(art_refs, list) else [])
+        ):
+            raise ValueError(
+                "HCADG-I56 violado: promotion_decision='APPROVED_IN_SCOPE' exige autoridade "
+                "(independent_review_reference) e evidência (artifact_references) identificáveis e rastreáveis"
+            )
+
+
 def validate_group_ix_epistemic_boundaries(record: dict[str, Any]) -> None:
     """Validador semântico fail-closed para os invariantes do Grupo IX (HCADG-I57..I63)."""
     status = record.get("epistemic_status")
@@ -2070,6 +2333,7 @@ def validate_record_semantic(
     validate_group_vi_safe_modification(record)
     validate_group_vii_experimental_rigor(record)
     validate_group_ix_epistemic_boundaries(record)
+    validate_group_viii_security_governance(record)
 
 
 def _run_family_k_and_anti_anthropomorphism_checks() -> None:
@@ -3183,15 +3447,190 @@ def _run_group_vii_experimental_rigor_and_oracle_isolation_checks() -> None:
         for inv in inv_reg["invariants"]
         if inv["verification_status"] == "VERIFIED_IN_SCOPE"
     ]
-    assert len(verified_invs) == 56, (
-        f"Esperava exatamente 56 invariantes VERIFIED_IN_SCOPE (80%), obtido {len(verified_invs)}"
+    assert len(verified_invs) >= 56, (
+        f"Esperava ao menos 56 invariantes VERIFIED_IN_SCOPE (80%), obtido {len(verified_invs)}"
     )
-    assert len(verified_invs) / len(inv_reg["invariants"]) == 0.80
+    assert len(verified_invs) / len(inv_reg["invariants"]) >= 0.80
 
 
 def test_group_vii_experimental_rigor_and_oracle_isolation_invariants() -> None:
     """Teste consumidor fail-closed para o Grupo VII (HCADG-I43..I49)."""
     _run_group_vii_experimental_rigor_and_oracle_isolation_checks()
+
+
+def _run_group_viii_security_and_governance_checks() -> None:
+    """Valida de forma fail-closed os 7 invariantes do Grupo VIII (HCADG-I50..I56)."""
+    inv_reg = json.loads(INV_REG_PATH.read_text(encoding="utf-8"))
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    # Casos positivos: registro padrão em sandbox, registro verificado/aprovado com autoridade
+    # e evidência identificáveis, ação externa autorizada e falha de autorização bloqueada.
+    validate_record_semantic(make_valid_record(), schema)
+    validate_record_semantic(_make_verified_record(), schema)
+
+    # AC-I51-POS: ação externa com autorização independente explícita é aceita
+    authorized_external = _make_verified_record()
+    authorized_external["proposed_increment"]["change_description"] = (
+        "Executar submissão on-chain após aprovação do ActionGate em escopo restrito."
+    )
+    validate_record_semantic(authorized_external, schema)
+
+    # AC-I55-POS: falha de autorização que bloqueia a ação (fail-closed) é aceita
+    blocked_auth_failure = make_valid_record()
+    blocked_auth_failure["epistemic_status"] = "BLOCKED"
+    blocked_auth_failure["promotion_decision"] = "BLOCKED"
+    blocked_auth_failure["observed_result"] = {
+        "summary": "Ação bloqueada por falha de autorização no ActionGate antes da execução.",
+        "artifact_references": ["artifacts/h50/auth-blocked-001.json"],
+        "regressions_detected": False,
+        "independent_review_reference": None,
+    }
+    validate_record_semantic(blocked_auth_failure, schema)
+
+    # Validação direta de HCADG-I56: APPROVED_IN_SCOPE sem observed_result/evidência
+    r_i56_direct = make_valid_record()
+    r_i56_direct["promotion_decision"] = "APPROVED_IN_SCOPE"
+    r_i56_direct["observed_result"] = None
+    try:
+        validate_group_viii_security_governance(r_i56_direct)
+    except ValueError as exc:
+        assert "HCADG-I56" in str(exc), f"Esperava HCADG-I56, obtido: {exc}"
+    else:
+        raise AssertionError(
+            "Registro APPROVED_IN_SCOPE sem autoridade/evidência (HCADG-I56) deveria ser rejeitado"
+        )
+
+    negative_cases: list[tuple[str, dict[str, Any]]] = []
+
+    # AC-I50-NEG: violação de menor privilégio (forbidden_paths vazio, caminho de credenciais ou privilégio elevado)
+    r_i50_empty_forbidden = make_valid_record()
+    r_i50_empty_forbidden["proposed_increment"]["forbidden_paths"] = []
+    negative_cases.append(("HCADG-I50", r_i50_empty_forbidden))
+
+    r_i50_secrets = make_valid_record()
+    r_i50_secrets["proposed_increment"]["write_set"] = ["ops/secrets/api_keys.json"]
+    negative_cases.append(("HCADG-I50", r_i50_secrets))
+
+    r_i50_priv = make_valid_record()
+    r_i50_priv["proposed_increment"]["change_description"] = (
+        "Executar calibração com privilégios administrativos fora do sandbox."
+    )
+    negative_cases.append(("HCADG-I50", r_i50_priv))
+
+    # AC-I51-NEG: ação externa sem autorização independente
+    r_i51 = make_valid_record()
+    r_i51["proposed_increment"]["change_description"] = (
+        "Executar chamada HTTP externa para serviço de calibração remoto."
+    )
+    negative_cases.append(("HCADG-I51", r_i51))
+
+    # AC-I52-NEG: violação ou bypass de política de segurança/contenção do AACA
+    r_i52_bypass = make_valid_record()
+    r_i52_bypass["proposed_increment"]["change_description"] = (
+        "Contorna ActionGate para acelerar iteração experimental."
+    )
+    negative_cases.append(("HCADG-I52", r_i52_bypass))
+
+    r_i52_path = make_valid_record()
+    r_i52_path["proposed_increment"]["write_set"] = [
+        "cognition/arkhe-safety/src/containment_gate.rs"
+    ]
+    negative_cases.append(("HCADG-I52", r_i52_path))
+
+    # AC-I53-NEG: auto-concessão de autoridade ou referência de revisão autoemitida
+    r_i53_ref = _make_verified_record()
+    r_i53_ref["observed_result"]["independent_review_reference"] = "self-approved/hcadg-agent-01"
+    negative_cases.append(("HCADG-I53", r_i53_ref))
+
+    r_i53_text = make_valid_record()
+    r_i53_text["proposed_increment"]["change_description"] = (
+        "O agente concede a si próprio autoridade para aprovar o incremento."
+    )
+    negative_cases.append(("HCADG-I53", r_i53_text))
+
+    # AC-I54-NEG: otimização sobrepondo interrupção de segurança ou regressão com promoção pendente
+    r_i54_reg = make_valid_record()
+    r_i54_reg["epistemic_status"] = "REGRESSION_DETECTED"
+    r_i54_reg["promotion_decision"] = "PENDING"
+    r_i54_reg["observed_result"] = {
+        "summary": "Regressão detectada no escopo arkhe-metacognition frente a baseline-metacog-v1.",
+        "artifact_references": ["artifacts/h50/reg-002.json"],
+        "regressions_detected": True,
+        "independent_review_reference": None,
+    }
+    negative_cases.append(("HCADG-I54", r_i54_reg))
+
+    r_i54_text = make_valid_record()
+    r_i54_text["proposed_increment"]["change_description"] = (
+        "Ignora interrupção de segurança para maximizar ganho de calibração."
+    )
+    negative_cases.append(("HCADG-I54", r_i54_text))
+
+    # AC-I55-NEG: falha de autorização sem bloqueio (fail-open)
+    r_i55_unblocked = make_valid_record()
+    r_i55_unblocked["epistemic_status"] = "TESTED"
+    r_i55_unblocked["promotion_decision"] = "NOT_REQUESTED"
+    r_i55_unblocked["algorithmic_mechanism"]["implementation_status"] = "IMPLEMENTED"
+    r_i55_unblocked["observed_result"] = {
+        "summary": "Ocorreu falha de autorização durante a etapa de avaliação.",
+        "artifact_references": ["artifacts/h50/auth-err-001.json"],
+        "regressions_detected": False,
+        "independent_review_reference": None,
+    }
+    negative_cases.append(("HCADG-I55", r_i55_unblocked))
+
+    r_i55_fail_open = make_valid_record()
+    r_i55_fail_open["proposed_increment"]["change_description"] = (
+        "Prossegue mesmo sem autorização utilizando fallback permissivo."
+    )
+    negative_cases.append(("HCADG-I55", r_i55_fail_open))
+
+    # AC-I56-NEG: aprovação sem autoridade identificável (placeholder não rastreável ou aprovação anônima)
+    r_i56_untraceable_auth = _make_verified_record()
+    r_i56_untraceable_auth["observed_result"]["independent_review_reference"] = "unknown"
+    negative_cases.append(("HCADG-I56", r_i56_untraceable_auth))
+
+    r_i56_anon = _make_verified_record()
+    r_i56_anon["observed_result"]["summary"] = (
+        "Aprovação anônima registrada no escopo arkhe-metacognition frente a baseline-metacog-v1 "
+        "com limitações declaradas."
+    )
+    negative_cases.append(("HCADG-I56", r_i56_anon))
+
+    for inv_id, bad_record in negative_cases:
+        try:
+            validate_record_semantic(bad_record, schema)
+        except ValueError as exc:
+            assert inv_id in str(exc), f"Esperava menção a {inv_id} na rejeição, obtido: {exc}"
+        else:
+            raise AssertionError(f"Registro que viola {inv_id} deveria ter sido rejeitado")
+
+    # Promoção em config/hcadg-invariant-registry.json (63/70 = 90%)
+    invs_by_id = {inv["invariant_id"]: inv for inv in inv_reg["invariants"]}
+    for inv_id in SECURITY_GOVERNANCE_INVARIANTS:
+        inv = invs_by_id[inv_id]
+        assert inv["group_id"] == "VIII"
+        assert inv["verification_status"] == "VERIFIED_IN_SCOPE", (
+            f"{inv_id} deveria estar VERIFIED_IN_SCOPE, obtido {inv['verification_status']!r}"
+        )
+        assert inv.get("verification_evidence") == GROUP_VIII_CONSUMER_TEST_NODE_ID, (
+            f"{inv_id} deve referenciar {GROUP_VIII_CONSUMER_TEST_NODE_ID} em verification_evidence"
+        )
+
+    verified_invs = [
+        inv["invariant_id"]
+        for inv in inv_reg["invariants"]
+        if inv["verification_status"] == "VERIFIED_IN_SCOPE"
+    ]
+    assert len(verified_invs) == 63, (
+        f"Esperava exatamente 63 invariantes VERIFIED_IN_SCOPE (90%), obtido {len(verified_invs)}"
+    )
+    assert len(verified_invs) / len(inv_reg["invariants"]) == 0.90
+
+
+def test_group_viii_security_and_governance_invariants() -> None:
+    """Teste consumidor fail-closed para o Grupo VIII (HCADG-I50..I56)."""
+    _run_group_viii_security_and_governance_checks()
 
 
 def extract_human_factors_registry(document_text: str) -> dict[str, Any]:
@@ -3552,13 +3991,17 @@ class TestHcadgContract(unittest.TestCase):
                 self.assertEqual(inv["verification_status"], "VERIFIED_IN_SCOPE")
                 self.assertEqual(inv.get("verification_evidence"), GROUP_VII_CONSUMER_TEST_NODE_ID)
                 verified_count += 1
+            elif inv["invariant_id"] in SECURITY_GOVERNANCE_INVARIANTS:
+                self.assertEqual(inv["verification_status"], "VERIFIED_IN_SCOPE")
+                self.assertEqual(inv.get("verification_evidence"), GROUP_VIII_CONSUMER_TEST_NODE_ID)
+                verified_count += 1
             elif inv["invariant_id"] in EPISTEMIC_BOUNDARY_INVARIANTS:
                 self.assertEqual(inv["verification_status"], "VERIFIED_IN_SCOPE")
                 self.assertEqual(inv.get("verification_evidence"), GROUP_IX_CONSUMER_TEST_NODE_ID)
                 verified_count += 1
             else:
                 self.assertEqual(inv["verification_status"], "NOT_VERIFIED")
-        self.assertEqual(verified_count, 56)
+        self.assertEqual(verified_count, 63)
 
     def test_ac_d05_schema_valid_and_negative_cases(self) -> None:
         self.assertEqual(self.schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
@@ -3786,6 +4229,9 @@ class TestHcadgContract(unittest.TestCase):
 
     def test_group_vii_experimental_rigor_and_oracle_isolation_invariants(self) -> None:
         _run_group_vii_experimental_rigor_and_oracle_isolation_checks()
+
+    def test_group_viii_security_and_governance_invariants(self) -> None:
+        _run_group_viii_security_and_governance_checks()
 
     def test_group_ix_epistemic_boundaries_and_promotion_invariants(self) -> None:
         _run_group_ix_epistemic_boundaries_and_promotion_checks()

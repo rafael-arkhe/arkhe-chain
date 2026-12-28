@@ -196,6 +196,28 @@ export function buildAuditQueryParams(state = {}) {
   return params;
 }
 
+function hasNonEmptyFilterValue(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/**
+ * Indica em O(1) tempo e O(1) espaço se há ao menos um filtro ativo na trilha de auditoria.
+ * Considera busca imediata (`search` / `q`), busca estabilizada (`debouncedSearch`),
+ * responsável (`actor`), ação (`action`) e limites de data (`from` / `to`).
+ */
+export function hasActiveAuditFilters(filters = {}) {
+  if (!filters || typeof filters !== 'object') return false;
+  return (
+    hasNonEmptyFilterValue(filters.q) ||
+    hasNonEmptyFilterValue(filters.search) ||
+    hasNonEmptyFilterValue(filters.debouncedSearch) ||
+    hasNonEmptyFilterValue(filters.actor) ||
+    hasNonEmptyFilterValue(filters.action) ||
+    hasNonEmptyFilterValue(filters.from) ||
+    hasNonEmptyFilterValue(filters.to)
+  );
+}
+
 function formatUtcIsoDate(date) {
   const year = date.getUTCFullYear();
   const month = String(date.getUTCMonth() + 1).padStart(2, '0');
