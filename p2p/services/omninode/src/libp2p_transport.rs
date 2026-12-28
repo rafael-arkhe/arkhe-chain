@@ -30,6 +30,9 @@ use crate::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer, MAX_REQUE
 /// Protocolo `libp2p` request-response CBOR para chamadas RPC do `omninode`.
 pub const OMNINODE_RPC_PROTOCOL: &str = "/arkhe/omninode/rpc/1.0.0";
 
+/// Tamanho máximo aceito para o arquivo de identidade persistente `libp2p` (64 KiB).
+pub const MAX_LIBP2P_KEYFILE_BYTES: usize = 64 * 1024;
+
 const DEFAULT_RPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 mod behaviour {
@@ -620,6 +623,41 @@ mod tests {
                 .expect_err("load_or_create_persistent_keypair deve rejeitar symlink quebrado")
                 .kind(),
             io::ErrorKind::InvalidInput
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_persistent_keypair_rejects_oversize_and_non_regular_fail_closed() {
+        let dir = unique_test_dir("reject-oversize-non-regular");
+
+        // 1. Diretório (não-regular) deve falhar fechado com InvalidInput.
+        let dir_err = load_persistent_keypair(&dir)
+            .expect_err("diretório não pode ser aceito como arquivo de chave");
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+
+        // 2. Arquivo regular 0600 acima de MAX_LIBP2P_KEYFILE_BYTES deve falhar fechado com InvalidData
+        //    citando o limite de tamanho (sem alocar acima de M + 1).
+        let oversize_path = dir.join("oversize.key");
+        let file = std::fs::File::create(&oversize_path).expect("criar arquivo oversize");
+        file.set_len(MAX_LIBP2P_KEYFILE_BYTES as u64 + 1)
+            .expect("definir tamanho acima de MAX_LIBP2P_KEYFILE_BYTES");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&oversize_path, std::fs::Permissions::from_mode(0o600))
+                .expect("definir permissão 0600");
+        }
+
+        let oversize_err = load_persistent_keypair(&oversize_path)
+            .expect_err("arquivo de identidade acima do teto deve ser rejeitado");
+        assert_eq!(oversize_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            oversize_err
+                .to_string()
+                .contains(&MAX_LIBP2P_KEYFILE_BYTES.to_string()),
+            "mensagem de erro deve mencionar o limite MAX_LIBP2P_KEYFILE_BYTES, obtido: {oversize_err}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

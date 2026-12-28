@@ -810,4 +810,79 @@ mod tests {
             "esperado erro de chave JSON duplicada, obtido {err:?}"
         );
     }
+
+    #[test]
+    fn load_admission_snapshot_from_path_rejects_symlink_non_regular_and_oversize_fail_closed() {
+        let tracker = AgentReputationTracker::with_policy(100_000, 1);
+        let rep_snap =
+            ReputationStateSnapshot::from_tracker(&tracker, &HashSet::new()).expect("snapshot");
+        let valid_payload = AdmissionSnapshotFile {
+            reputation_snapshot: rep_snap,
+            validator_registry: None,
+            captured_at_unix_secs: 5_000,
+            expected_reputation_state_root: None,
+            config: None,
+        };
+        let encoded = valid_payload
+            .to_canonical_cbor()
+            .expect("codificar snapshot CBOR");
+
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-admission-hardening-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target_path = dir.join("valid-snapshot.cbor");
+        std::fs::write(&target_path, &encoded).unwrap();
+
+        // 1. Diretório (não é arquivo regular) deve falhar fechado com InvalidInput.
+        let dir_err = load_admission_snapshot_from_path(&dir, None)
+            .expect_err("diretório não pode ser aceito como snapshot");
+        assert!(
+            matches!(
+                dir_err,
+                AdmissionLoadError::Io { ref source, .. }
+                    if source.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "esperado AdmissionLoadError::Io(InvalidInput) para diretório, obtido {dir_err:?}"
+        );
+
+        // 2. Symlink apontando para snapshot válido deve falhar fechado (O_NOFOLLOW -> InvalidInput).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_path = dir.join("symlink-snapshot.cbor");
+            symlink(&target_path, &sym_path).expect("criar symlink de snapshot");
+            let sym_err = load_admission_snapshot_from_path(&sym_path, None)
+                .expect_err("symlink de snapshot deve ser rejeitado por O_NOFOLLOW");
+            assert!(
+                matches!(
+                    sym_err,
+                    AdmissionLoadError::Io { ref source, .. }
+                        if source.kind() == std::io::ErrorKind::InvalidInput
+                ),
+                "esperado AdmissionLoadError::Io(InvalidInput) para symlink, obtido {sym_err:?}"
+            );
+        }
+
+        // 3. Arquivo acima de MAX_ADMISSION_SNAPSHOT_BYTES deve falhar fechado com Decode.
+        let oversize_path = dir.join("oversize-snapshot.cbor");
+        let oversize_file = std::fs::File::create(&oversize_path).expect("criar arquivo oversize");
+        oversize_file
+            .set_len(MAX_ADMISSION_SNAPSHOT_BYTES as u64 + 1)
+            .expect("definir tamanho acima do limite");
+        let oversize_err = load_admission_snapshot_from_path(&oversize_path, None)
+            .expect_err("snapshot acima de MAX_ADMISSION_SNAPSHOT_BYTES deve ser rejeitado");
+        assert!(
+            matches!(oversize_err, AdmissionLoadError::Decode(_)),
+            "esperado AdmissionLoadError::Decode para arquivo oversize, obtido {oversize_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
