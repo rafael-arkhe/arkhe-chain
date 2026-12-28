@@ -7,7 +7,7 @@ e `verify`) contra payloads adversariais:
 - colisões pós-NFC (`café` vs `cafe\\u0301`);
 - constantes não finitas (`NaN`, `Infinity`, `-Infinity`) e overflow IEEE-754
   (`1e309`, `-1e309`);
-- surrogates UTF-8 isolados (`\\ud800`);
+- surrogates UTF-8 isolados (`\\ud800`) e bytes UTF-8 brutos inválidos;
 - violações de schema `AtomRecord` (chaves desconhecidas, `verdict` inválido,
   `support` vazio).
 """
@@ -157,6 +157,17 @@ def test_corvo_memory_rejects_duplicate_verdict_nan_overflow_nfc_collision_and_s
     with pytest.raises(contracts.SchemaValidationError):
         _ = mem_res.restricted
 
+    # 1c) Bytes UTF-8 inválidos em JSON e JSONL falham closed com SchemaValidationError
+    utf8_dir = tmp_path / "invalid_utf8"
+    _seed_valid_out_dir(utf8_dir)
+    (utf8_dir / "attest" / "identity.json").write_bytes(b"\xff\xfe")
+    (utf8_dir / "memory" / "atoms.jsonl").write_bytes(b"\xff\xfe\n")
+    mem_utf8 = corvo_memory.CorvoMemory(str(utf8_dir))
+    with pytest.raises(contracts.SchemaValidationError, match="UTF-8"):
+        mem_utf8.identity()
+    with pytest.raises(contracts.SchemaValidationError, match="UTF-8"):
+        _ = mem_utf8.atoms
+
     # Payloads adversariais genéricos para index.json, exemplars.jsonl, identity.json e ovb.json
     generic_adversarial = [
         # Chave duplicada
@@ -215,7 +226,7 @@ def test_corvo_memory_rejects_duplicate_verdict_nan_overflow_nfc_collision_and_s
 def test_corvo_memory_happy_path_nfc_normalization_and_cli_strict_serialization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Valida caminho feliz, normalização NFC e rejeição de NaN na serialização CLI."""
+    """Valida caminho feliz, normalização NFC e rejeição de NaN/Inf na serialização CLI."""
     out_dir = tmp_path / "valid_out"
     _seed_valid_out_dir(out_dir)
 
@@ -241,6 +252,23 @@ def test_corvo_memory_happy_path_nfc_normalization_and_cli_strict_serialization(
     assert mem.exemplars(funcao="analise", k=5)[0]["ln"] == 10
     assert mem.identity()["nodes"] == 2
 
+    # CLI `verify` emite JSON estrito normalizado em NFC
+    monkeypatch.setitem(
+        sys.modules,
+        "attest",
+        types.SimpleNamespace(
+            verify=lambda ovb: {
+                "ok": True,
+                "resumo": "verifica\u0063\u0327a\u0303o",
+                "agent_identity": ovb["agent_identity"],
+            }
+        ),
+    )
+    corvo_memory.main(["--out", str(out_dir), "verify"])
+    verify_raw = capsys.readouterr().out
+    assert "verifica\u00e7\u00e3o" in verify_raw
+    assert contracts.loads_strict_json(verify_raw)["resumo"] == "verifica\u00e7\u00e3o"
+
     # CLI `stats` emite JSON estrito válido
     corvo_memory.main(["--out", str(out_dir), "stats"])
     stats_out = contracts.loads_strict_json(capsys.readouterr().out)
@@ -255,3 +283,8 @@ def test_corvo_memory_happy_path_nfc_normalization_and_cli_strict_serialization(
     )
     with pytest.raises(contracts.SchemaValidationError, match="não finito"):
         corvo_memory.main(["--out", str(out_dir), "verify"])
+
+    # CLI `stats` rejeita payload não finito na serialização (`dumps_strict_json` com allow_nan=False)
+    monkeypatch.setattr(corvo_memory.CorvoMemory, "stats", lambda self: {"nodes": float("inf")})
+    with pytest.raises(contracts.SchemaValidationError, match="não finito"):
+        corvo_memory.main(["--out", str(out_dir), "stats"])

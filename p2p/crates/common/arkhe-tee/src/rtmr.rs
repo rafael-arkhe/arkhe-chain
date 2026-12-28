@@ -107,6 +107,7 @@ impl RtmrBackend {
 /// here separate the three claims: what was submitted, what the local SHA-384
 /// law predicts, and what was actually read back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RtmrExtension {
     /// Index that was extended.
     pub index: u32,

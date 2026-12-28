@@ -325,10 +325,16 @@ def _build_fixture_trust_store(
 
 
 def test_01_zero_ast_assert_nodes_optimization_proof() -> None:
-    """Garante que nem o validador nem esta suíte usam `assert` (ativos sob `python -O`)."""
+    """Garante que os 3 módulos do validador e esta suíte não usam `assert` (ativos sob `python -O`)."""
     here = Path(__file__).resolve()
-    validator_py = here.parents[1] / "rc4_canon_validator.py"
-    for target in (here, validator_py):
+    usf_mvp_dir = here.parents[1]
+    targets = (
+        here,
+        usf_mvp_dir / "rc4_canon_validator.py",
+        usf_mvp_dir / "rc4_wire_codec.py",
+        usf_mvp_dir / "rc4_semantic_gate.py",
+    )
+    for target in targets:
         tree = ast.parse(target.read_text(encoding="utf-8"), filename=str(target))
         assert_nodes = [n for n in ast.walk(tree) if isinstance(n, ast.Assert)]
         require_rc4(
