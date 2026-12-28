@@ -49,7 +49,6 @@ ARKHE_SERVICE_VALUES_AZURE = ROOT / "ops/multicloud/charts/arkhe-service/values-
 ARKHE_SERVICE_WORKLOAD = ROOT / "ops/multicloud/charts/arkhe-service/templates/workload.yaml"
 JOBPLAN_COMPOSE = ROOT / "ops/jobplan/docker-compose.yml"
 ASK_EVENTS_RS = ROOT / "apps/arkhe-ask/src/events.rs"
-ASK_EVENTS_POOL_CONFIG_RS = ROOT / "apps/arkhe-ask/src/events_pool_config.rs"
 ASK_MAIN_RS = ROOT / "apps/arkhe-ask/src/main.rs"
 ASK_PGVECTOR_RS = ROOT / "apps/arkhe-ask/src/providers/pgvector.rs"
 ARKHE_SQL_POOL_RS = ROOT / "storage/sql/crates/arkhe-sql/src/pool.rs"
@@ -293,6 +292,16 @@ def _validate_infracost_project_required_vars(proj: dict, tf_text: str) -> None:
                 f"azure_flow_logs_storage_account_id em {proj_name} contém substring proibida "
                 f"de placeholder: {flow_logs_id!r}"
             )
+
+
+def _read_ask_events_sources(src_dir: Path) -> str:
+    """Lê ordenadamente os módulos `events*.rs` de `src_dir` com falha fechada se ausentes."""
+    event_files = sorted(path for path in src_dir.glob("events*.rs") if path.is_file())
+    if not event_files:
+        raise FileNotFoundError(
+            f"Nenhum arquivo events*.rs encontrado em {src_dir} (falha fechada)"
+        )
+    return "\n".join(path.read_text(encoding="utf-8") for path in event_files)
 
 
 class InfraManifestTests(unittest.TestCase):
@@ -849,6 +858,20 @@ class InfraManifestTests(unittest.TestCase):
         self.assertIn("scripts/check_sql_migrations_zero_downtime.py", multicloud_wf)
         self.assertIn("scripts/tests/test_sql_migrations_zero_downtime.py", multicloud_wf)
 
+    def test_read_ask_events_sources_deterministic_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            with self.assertRaises(FileNotFoundError):
+                _read_ask_events_sources(tmp_path)
+
+            (tmp_path / "events_z.rs").write_text("// z", encoding="utf-8")
+            (tmp_path / "events.rs").write_text("// root", encoding="utf-8")
+            (tmp_path / "events_a.rs").write_text("// a", encoding="utf-8")
+            (tmp_path / "other.rs").write_text("// ignored", encoding="utf-8")
+
+            combined = _read_ask_events_sources(tmp_path)
+            self.assertEqual(combined, "// root\n// a\n// z")
+
     def test_cnpg_cluster_pitr_and_pooler_contract(self):
         # 1. Manifestos CNPG presentes, sem CRLF e sintaticamente válidos
         for path in (
@@ -1256,16 +1279,12 @@ class InfraManifestTests(unittest.TestCase):
         self.assertNotIn("wal-g", jobplan_services)
 
         # 9. Consumidores Rust/sqlx (arkhe-ask, arkhe-sql, arkhe-custody, arkhe-bugbounty) aplicam statement_cache_capacity(0)
-        self.assertTrue(
-            ASK_EVENTS_POOL_CONFIG_RS.is_file(),
-            f"Configuração de pool do arkhe-ask ausente: {ASK_EVENTS_POOL_CONFIG_RS.relative_to(ROOT)}",
-        )
         events_src = ASK_EVENTS_RS.read_text(encoding="utf-8")
-        events_pool_src = ASK_EVENTS_POOL_CONFIG_RS.read_text(encoding="utf-8")
+        events_sources = _read_ask_events_sources(ROOT / "apps/arkhe-ask/src")
         main_src = ASK_MAIN_RS.read_text(encoding="utf-8")
         pgvector_src = ASK_PGVECTOR_RS.read_text(encoding="utf-8")
-        self.assertIn("DEFAULT_PG_STATEMENT_CACHE_CAPACITY: usize = 0", events_pool_src)
-        self.assertIn(".statement_cache_capacity(self.statement_cache_capacity)", events_pool_src)
+        self.assertIn("DEFAULT_PG_STATEMENT_CACHE_CAPACITY: usize = 0", events_sources)
+        self.assertIn(".statement_cache_capacity(self.statement_cache_capacity)", events_sources)
         self.assertRegex(
             events_src,
             r"pub\s+use\s+crate::events_pool_config::(?:\{[^}]*\bDEFAULT_PG_STATEMENT_CACHE_CAPACITY\b[^}]*\}|DEFAULT_PG_STATEMENT_CACHE_CAPACITY)\s*;",
