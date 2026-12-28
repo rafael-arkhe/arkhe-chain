@@ -808,6 +808,86 @@ def check_deployment_hpa_replicas_conflict(deploy_path: Path, hpa_path: Path) ->
     return errors
 
 
+def check_hpa_scale_down_stability(hpa_path: Path) -> list[str]:
+    """Fail closed if any HorizontalPodAutoscaler omits spec.behavior.scaleDown.stabilizationWindowSeconds in [60, 3600]."""
+    errors: list[str] = []
+    if not hpa_path.is_file():
+        return [f"missing manifest: {hpa_path.name}"]
+
+    hpa_text = hpa_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        raw_docs = [doc.strip() for doc in re.split(r"(?m)^---\s*$", hpa_text) if doc.strip()]
+        hpa_raw_docs = [
+            doc
+            for doc in raw_docs
+            if re.search(r"(?m)^\s*kind\s*:\s*HorizontalPodAutoscaler\s*$", doc)
+        ]
+        if not hpa_raw_docs:
+            return [f"{hpa_path.name} missing HorizontalPodAutoscaler document"]
+
+        window_re = re.compile(
+            r"^(?P<beh_indent>[ ]*)behavior\s*:[ \t]*(?:#[^\n]*)?\n"
+            r"(?:(?P=beh_indent)[ ]+[^\n]*\n|[ \t]*(?:#[^\n]*)?\n)*?"
+            r"(?P<sd_indent>(?P=beh_indent)[ ]+)scaleDown\s*:[ \t]*(?:#[^\n]*)?\n"
+            r"(?:(?P=sd_indent)[ ]+[^\n]*\n|[ \t]*(?:#[^\n]*)?\n)*?"
+            r"(?P=sd_indent)[ ]+stabilizationWindowSeconds\s*:[ \t]*([^\s#]+)",
+            flags=re.MULTILINE,
+        )
+        for idx, doc_text in enumerate(hpa_raw_docs):
+            match = window_re.search(doc_text)
+            if not match:
+                errors.append(
+                    f"{hpa_path.name} HorizontalPodAutoscaler #{idx} must declare "
+                    "spec.behavior.scaleDown.stabilizationWindowSeconds as an integer in [60, 3600]"
+                )
+                continue
+            raw_val = match.group(match.lastindex or 3).strip()
+            if not re.fullmatch(r"-?\d+", raw_val):
+                errors.append(
+                    f"{hpa_path.name} HorizontalPodAutoscaler #{idx} "
+                    "spec.behavior.scaleDown.stabilizationWindowSeconds must be an integer in [60, 3600] "
+                    f"(got: {raw_val!r})"
+                )
+                continue
+            val = int(raw_val)
+            if val < 60 or val > 3600:
+                errors.append(
+                    f"{hpa_path.name} HorizontalPodAutoscaler #{idx} "
+                    "spec.behavior.scaleDown.stabilizationWindowSeconds must be in [60, 3600] "
+                    f"(got: {val})"
+                )
+        return errors
+
+    hpa_docs = [doc for doc in yaml.safe_load_all(hpa_text) if isinstance(doc, dict)]
+    hpas = [doc for doc in hpa_docs if doc.get("kind") == "HorizontalPodAutoscaler"]
+    if not hpas:
+        return [f"{hpa_path.name} missing HorizontalPodAutoscaler document"]
+
+    for doc in hpas:
+        name = doc.get("metadata", {}).get("name", "<unnamed>")
+        spec = doc.get("spec")
+        behavior = spec.get("behavior") if isinstance(spec, dict) else None
+        scale_down = behavior.get("scaleDown") if isinstance(behavior, dict) else None
+        window = (
+            scale_down.get("stabilizationWindowSeconds") if isinstance(scale_down, dict) else None
+        )
+
+        window_valid = (
+            not isinstance(window, bool) and isinstance(window, int) and 60 <= window <= 3600
+        )
+        if not window_valid:
+            errors.append(
+                f"{hpa_path.name} HorizontalPodAutoscaler/{name} must declare "
+                "spec.behavior.scaleDown.stabilizationWindowSeconds as an integer in [60, 3600] "
+                f"(got: {window!r})"
+            )
+
+    return errors
+
+
 def check_deployment_graceful_shutdown(deploy_path: Path) -> list[str]:
     """Fail closed if Deployment lacks terminationGracePeriodSeconds >= 15 or verify preStop.sleep."""
     errors: list[str] = []
@@ -1047,6 +1127,7 @@ def main() -> int:
             CLOUD_DIR / "hpa-pdb.yaml",
         )
     )
+    errors.extend(check_hpa_scale_down_stability(CLOUD_DIR / "hpa-pdb.yaml"))
     errors.extend(check_deployment_graceful_shutdown(CLOUD_DIR / "deployment.yaml"))
 
     netpol_path = CLOUD_DIR / "networkpolicy.yaml"
