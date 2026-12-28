@@ -531,3 +531,47 @@ def test_training_dynamics_rejects_non_strict_sha256_digests(bad_digest: str) ->
     )
     with pytest.raises(TrainingDynamicsContractError):
         bad_report.to_canonical_dict()
+
+
+def test_pretraining_arch_contract_error_normalizes_none_invariant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PretrainingArchContractError normaliza invariant=None para F0-I03 na construção e propagação."""
+    from arkhe_runtime import pretraining_arch_contract as pac
+    from arkhe_runtime.arch_expressivity_contract import ArchExpressivityContractError
+
+    err = PretrainingArchContractError("msg", invariant=None)
+    assert err.invariant == "F0-I03"
+
+    err_explicit = PretrainingArchContractError("msg", invariant="ARCH-G1")
+    assert err_explicit.invariant == "ARCH-G1"
+
+    def _raise_dynamics_without_invariant(_spec: TrainingDynamicsSpec) -> None:
+        exc = TrainingDynamicsContractError("falha de dinâmica sem invariante", reason="dyn_none")
+        exc.invariant = None
+        raise exc
+
+    monkeypatch.setattr(pac, "validate_training_dynamics", _raise_dynamics_without_invariant)
+    contract = _build_contract_with_dynamics(TrainingDynamicsSpec())
+    with pytest.raises(PretrainingArchContractError) as exc_dyn:
+        validate_arch_optimizer_contract(contract)
+    assert exc_dyn.value.reason == "dyn_none"
+    assert exc_dyn.value.invariant == "F0-I03"
+
+    def _raise_arch_without_invariant(_decl: object) -> None:
+        exc = ArchExpressivityContractError(
+            "falha de expressividade sem invariante",
+            reason="arch_none",
+        )
+        exc.invariant = None
+        raise exc
+
+    monkeypatch.setattr(
+        pac,
+        "validate_arch_expressivity_declaration",
+        _raise_arch_without_invariant,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_arch:
+        contract.architecture.validate()
+    assert exc_arch.value.reason == "arch_none"
+    assert exc_arch.value.invariant == "F0-I03"
