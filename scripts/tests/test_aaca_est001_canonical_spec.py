@@ -1289,6 +1289,137 @@ def test_verify_handoff_strict_modular_fail_closed_controls() -> None:
         assert proc.returncode != 0
         assert "fora do enum fechado" in proc.stderr
 
+    # 7. EST-I12 fail-closed: 125/125 REJECTED com est_i12_blocks_promotion=False falha fechado
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        matrix_data = json.loads(matrix_path.read_text(encoding="utf-8"))
+        for entry in matrix_data["entries"]:
+            entry["human_approval"] = "REJECTED"
+            entry["approved_value"] = None
+        matrix_data["pending_count"] = 0
+        matrix_data["approved_count"] = 0
+        matrix_data["est_i12_blocks_promotion"] = False
+        matrix_path.write_text(
+            json.dumps(matrix_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        _reseal_temp_manifest(temp_root, temp_handoff)
+
+        spec_sha = verifier.sha256_file(temp_root / verifier.SPEC_REL)
+        ok, errors = verifier.verify_threshold_matrix_payload(
+            matrix_data,
+            spec_sha256=spec_sha,
+            spec_line_count=matrix_data["lines_with_marker"],
+            spec_occ_count=matrix_data["total_marker_occurrences"],
+        )
+        assert ok is False, "125/125 REJECTED com est_i12_blocks_promotion=False deve falhar"
+        assert any("EST-I12 violado" in err for err in errors)
+
+        proc = _run_handoff_verifier(temp_handoff)
+        assert proc.returncode != 0
+        assert "EST-I12 violado" in proc.stderr
+
+    # 8. EST-I12 fail-closed: 1 REJECTED + 124 APPROVED com est_i12_blocks_promotion=False falha fechado
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        matrix_data = json.loads(matrix_path.read_text(encoding="utf-8"))
+        for idx, entry in enumerate(matrix_data["entries"]):
+            if idx == 0:
+                entry["human_approval"] = "REJECTED"
+                entry["approved_value"] = None
+            else:
+                entry["human_approval"] = "APPROVED"
+                entry["approved_value"] = "0.95"
+        matrix_data["pending_count"] = 0
+        matrix_data["approved_count"] = len(matrix_data["entries"]) - 1
+        matrix_data["est_i12_blocks_promotion"] = False
+        matrix_path.write_text(
+            json.dumps(matrix_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        _reseal_temp_manifest(temp_root, temp_handoff)
+
+        spec_sha = verifier.sha256_file(temp_root / verifier.SPEC_REL)
+        ok, errors = verifier.verify_threshold_matrix_payload(
+            matrix_data,
+            spec_sha256=spec_sha,
+            spec_line_count=matrix_data["lines_with_marker"],
+            spec_occ_count=matrix_data["total_marker_occurrences"],
+        )
+        assert ok is False, (
+            "1 REJECTED + 124 APPROVED com est_i12_blocks_promotion=False deve falhar"
+        )
+        assert any("EST-I12 violado" in err for err in errors)
+
+        proc = _run_handoff_verifier(temp_handoff)
+        assert proc.returncode != 0
+        assert "EST-I12 violado" in proc.stderr
+
+    # 9. APPROVED com approved_value inválido ("", "   ", False, True, NaN/Inf) falha fechado
+    assert verifier._is_valid_approved_value("0.95") is True
+    assert verifier._is_valid_approved_value(0.95) is True
+    assert verifier._is_valid_approved_value(0) is True
+    for bad_direct in (None, "", "   ", False, True, float("nan"), float("inf"), float("-inf")):
+        assert verifier._is_valid_approved_value(bad_direct) is False
+
+    for bad_approved_value in ("", "   ", False, True):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            temp_root = Path(tmp_dir)
+            temp_handoff = _prepare_temp_handoff(temp_root)
+            matrix_path = temp_handoff / "threshold-matrix.json"
+            matrix_data = json.loads(matrix_path.read_text(encoding="utf-8"))
+            matrix_data["entries"][0]["human_approval"] = "APPROVED"
+            matrix_data["entries"][0]["approved_value"] = bad_approved_value
+            matrix_data["pending_count"] = len(matrix_data["entries"]) - 1
+            matrix_data["approved_count"] = 1
+            matrix_data["est_i12_blocks_promotion"] = True
+            matrix_path.write_text(
+                json.dumps(matrix_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            _reseal_temp_manifest(temp_root, temp_handoff)
+
+            spec_sha = verifier.sha256_file(temp_root / verifier.SPEC_REL)
+            ok, errors = verifier.verify_threshold_matrix_payload(
+                matrix_data,
+                spec_sha256=spec_sha,
+                spec_line_count=matrix_data["lines_with_marker"],
+                spec_occ_count=matrix_data["total_marker_occurrences"],
+            )
+            assert ok is False, (
+                f"APPROVED com approved_value={bad_approved_value!r} deveria falhar fechado"
+            )
+            assert any("sem approved_value" in err for err in errors)
+
+            proc = _run_handoff_verifier(temp_handoff)
+            assert proc.returncode != 0
+            assert "sem approved_value" in proc.stderr
+
+    # 9b. APPROVED com float não-finito (NaN/Inf) em payload direto falha fechado
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        spec_sha = verifier.sha256_file(temp_root / verifier.SPEC_REL)
+        for non_finite_val in (float("nan"), float("inf"), float("-inf")):
+            matrix_data = json.loads(matrix_path.read_text(encoding="utf-8"))
+            matrix_data["entries"][0]["human_approval"] = "APPROVED"
+            matrix_data["entries"][0]["approved_value"] = non_finite_val
+            matrix_data["pending_count"] = len(matrix_data["entries"]) - 1
+            matrix_data["approved_count"] = 1
+            matrix_data["est_i12_blocks_promotion"] = True
+            ok, errors = verifier.verify_threshold_matrix_payload(
+                matrix_data,
+                spec_sha256=spec_sha,
+                spec_line_count=matrix_data["lines_with_marker"],
+                spec_occ_count=matrix_data["total_marker_occurrences"],
+            )
+            assert ok is False, (
+                f"APPROVED com approved_value={non_finite_val!r} deveria falhar fechado"
+            )
+            assert any("sem approved_value" in err for err in errors)
+
 
 def test_verify_handoff_rejects_empty_manifest_traversal_and_est_i12_tampering() -> None:
     """Falha fechado para manifesto vazio/incompleto, traversal/duplicatas/symlink e adulteração EST-I12.

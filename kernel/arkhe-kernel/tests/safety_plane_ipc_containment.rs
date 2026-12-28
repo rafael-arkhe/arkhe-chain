@@ -104,6 +104,7 @@ fn sign_attestation(
         issued_at: 100,
         expires_at: 300,
         compute_receipt_digest: None,
+        model_attestation_digest: None,
     };
     SignedConstitutionalAttestation::sign(payload, &test_signing_key()).expect("sign attestation")
 }

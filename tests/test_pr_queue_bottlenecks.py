@@ -1541,7 +1541,12 @@ _DORA_HUB_REF_RE = re.compile(
     r"^[ \t]+hub_ref:\s*['\"]?([0-9a-f]{40})['\"]?\s*(?:#.*)?$",
     re.MULTILINE,
 )
-DENYLIST_DORA_SHAS = frozenset({"da5bb1e39158a8cec5cb6ea2aff2dd05344d6c49"})
+DENYLIST_DORA_SHAS = frozenset(
+    {
+        "da5bb1e39158a8cec5cb6ea2aff2dd05344d6c49",
+        "aa95bcbe907f760b990cd5e2db96addb2f72449b",
+    }
+)
 
 
 def test_dora_workflow_pin_matches_hub_ref_and_excludes_buggy_revision() -> None:
