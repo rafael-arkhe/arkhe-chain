@@ -2803,6 +2803,7 @@ class AutonomousStateManager:
             _load_self_reference_primitives,
             deserialize_self_reference_envelope,
             serialize_self_reference_envelope,
+            validate_monotonic_self_reference_transition,
             validate_state_recursion_guard,
         )
 
@@ -2953,15 +2954,13 @@ class AutonomousStateManager:
                 )
 
             if self._last_self_reference is not None:
-                prior_lineage = set(self._last_self_reference.lineage_hashes)
-                if (
-                    validated_env.lineage_hashes
-                    and validated_env.lineage_hashes[-1] in prior_lineage
-                ):
-                    raise SelfReferenceContinuityError(
-                        "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
-                        f"target={clean_target}:reentered_lineage={validated_env.lineage_hashes[-1]}"
-                    )
+                validate_monotonic_self_reference_transition(
+                    self._last_self_reference,
+                    validated_env,
+                    context="asm_restore_snapshot",
+                    max_depth=eff_ref_depth,
+                    target_instance_id=clean_target,
+                )
 
             serialized_env = serialize_self_reference_envelope(
                 validated_env,
