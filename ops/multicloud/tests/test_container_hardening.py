@@ -27,6 +27,13 @@ GPU_COMPOSE_FILE = ROOT / "ops" / "gpu" / "docker-compose.gpu.yml"
 GPU_DOCKERFILE = ROOT / "ops" / "gpu" / "Dockerfile.gpu"
 KERNEL_TESTNET_COMPOSE_FILE = ROOT / "kernel" / "arkhe-chain" / "testnet" / "docker-compose.yml"
 RUST_TOOLCHAIN_FILE = ROOT / "rust-toolchain.toml"
+DEPENDABOT_FILE = ROOT / ".github" / "dependabot.yml"
+DEPENDABOT_ECOSYSTEM_ORDER = ("github-actions", "cargo", "pip", "npm", "docker", "gomod")
+DEPENDABOT_EXCLUDED_DIR_PARTS = frozenset(
+    {".git", "target", "node_modules", ".venv", "venv", "__pycache__", ".tox"}
+)
+DEPENDABOT_PIP_MANIFESTS = frozenset({"pyproject.toml", "setup.py", "Pipfile"})
+MAX_DEPENDABOT_OPEN_PRS = 5
 
 
 def _load_min_rust_version(toolchain_path: Path = RUST_TOOLCHAIN_FILE) -> tuple[int, int, int]:
@@ -251,15 +258,8 @@ def _is_tmp_root_or_subdir(path_value: str) -> bool:
     return val == "/tmp" or _is_tmp_cache_subdir(val)
 
 
-DEPENDABOT_EXCLUDED_DIRS = frozenset(
-    {".git", "target", "node_modules", ".venv", "venv", "__pycache__", ".tox"}
-)
-DEPENDABOT_PIP_MANIFESTS = frozenset({"pyproject.toml", "setup.py", "Pipfile"})
-MAX_DEPENDABOT_OPEN_PRS = 5
-
-
-def _discover_active_dependabot_ecosystems(root: Path = ROOT) -> set[str]:
-    """Descobre ecossistemas de dependência ativos no repositório a partir de manifestos reais."""
+def _discover_repo_ecosystems(root: Path = ROOT) -> set[str]:
+    """Descobre ecossistemas de dependências ativos no repositório a partir de manifestos reais."""
     ecosystems: set[str] = set()
     workflows_dir = root / ".github" / "workflows"
     if workflows_dir.is_dir():
@@ -274,119 +274,171 @@ def _discover_active_dependabot_ecosystems(root: Path = ROOT) -> set[str]:
         dirnames[:] = [
             d
             for d in dirnames
-            if d not in DEPENDABOT_EXCLUDED_DIRS
+            if d not in DEPENDABOT_EXCLUDED_DIR_PARTS
             and not any(
                 (rel_parts + (d,))[: len(prefix)] == prefix
                 for prefix in EXCLUDED_DOCKERFILE_PREFIXES
             )
         ]
-        for fname in filenames:
-            if fname == "Cargo.toml":
+        if any(rel_parts[: len(prefix)] == prefix for prefix in EXCLUDED_DOCKERFILE_PREFIXES):
+            continue
+
+        for name in filenames:
+            if name == "Cargo.toml":
                 ecosystems.add("cargo")
-            elif fname in DEPENDABOT_PIP_MANIFESTS or (
-                fname.startswith("requirements") and fname.endswith(".txt")
+            elif name in DEPENDABOT_PIP_MANIFESTS or (
+                name.startswith("requirements") and name.endswith(".txt")
             ):
                 ecosystems.add("pip")
-            elif fname == "package.json":
+            elif name == "package.json":
                 ecosystems.add("npm")
-            elif fname == "Dockerfile" or fname.startswith("Dockerfile."):
+            elif name == "Dockerfile" or name.startswith("Dockerfile.") or name.endswith(".Dockerfile"):
                 ecosystems.add("docker")
-            elif fname == "go.mod":
+            elif name == "go.mod":
                 ecosystems.add("gomod")
+
+        if len(ecosystems) == len(DEPENDABOT_ECOSYSTEM_ORDER):
+            break
+
     return ecosystems
 
 
-def _validate_dependabot_config(root: Path = ROOT) -> list[str]:
-    """Valida em modo fail-closed que `.github/dependabot.yml` cobre todos os ecossistemas ativos."""
-    active_ecosystems = _discover_active_dependabot_ecosystems(root)
-    if not active_ecosystems:
+def _normalize_dependabot_dir(raw_dir: str) -> str:
+    cleaned = raw_dir.strip()
+    if not cleaned or cleaned == "/":
+        return "/"
+    return "/" + cleaned.strip("/")
+
+
+def _audit_dependabot_multi_ecosystem(
+    repo_root: Path = ROOT, dependabot_path: Path | None = None
+) -> list[str]:
+    """Audita .github/dependabot.yml em modo fail-closed para todos os ecossistemas."""
+    cfg_path = dependabot_path or (repo_root / ".github" / "dependabot.yml")
+    detected = _discover_repo_ecosystems(repo_root)
+    if not detected:
         return []
 
-    dependabot_path = root / ".github" / "dependabot.yml"
-    if not dependabot_path.is_file():
+    violations: list[str] = []
+    if not cfg_path.is_file() or not cfg_path.read_text(encoding="utf-8").strip():
         return [
-            f".github/dependabot.yml ausente para ecossistemas ativos: {sorted(active_ecosystems)}."
+            f"dependabot-missing: `.github/dependabot.yml` ausente ou vazio "
+            f"(ecossistemas detectados: {', '.join(sorted(detected))})."
         ]
 
-    parsed = yaml.safe_load(dependabot_path.read_text(encoding="utf-8"))
+    parsed = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(parsed, dict):
-        return [".github/dependabot.yml deve ser um mapeamento YAML válido."]
+        return ["dependabot-invalid-yaml: `.github/dependabot.yml` deve ser um mapeamento YAML."]
 
-    errors: list[str] = []
     if parsed.get("version") != 2:
-        errors.append(
-            f".github/dependabot.yml deve declarar `version: 2` (encontrado: {parsed.get('version')!r})."
+        violations.append(
+            f"dependabot-invalid-version: esperado `version: 2`, encontrado {parsed.get('version')!r}."
         )
 
     updates = parsed.get("updates")
     if not isinstance(updates, list) or not updates:
-        errors.append(".github/dependabot.yml deve declarar lista `updates` não vazia.")
-        return errors
+        violations.append("dependabot-missing-updates: lista `updates` ausente ou vazia.")
+        return violations
 
-    configured: set[str] = set()
-    for idx, entry in enumerate(updates, start=1):
-        if not isinstance(entry, dict):
-            errors.append(f"Entrada #{idx} em `updates` deve ser um mapeamento.")
+    by_ecosystem: dict[str, list[dict[str, object]]] = {}
+    for item in updates:
+        if not isinstance(item, dict):
             continue
-        eco = str(entry.get("package-ecosystem", "")).strip()
-        if not eco:
-            errors.append(f"Entrada #{idx} em `updates` sem `package-ecosystem`.")
+        eco = str(item.get("package-ecosystem", "")).strip().lower()
+        if eco:
+            by_ecosystem.setdefault(eco, []).append(item)
+
+    docker_configured_dirs: set[str] = set()
+    for eco in [e for e in DEPENDABOT_ECOSYSTEM_ORDER if e in detected]:
+        entries = by_ecosystem.get(eco, [])
+        if not entries:
+            violations.append(
+                f"dependabot-missing-ecosystem: ecossistema `{eco}` detectado no repositório "
+                "não está configurado em `.github/dependabot.yml`."
+            )
             continue
-        configured.add(eco)
 
-        directories: list[str] = []
-        raw_dir = entry.get("directory")
-        if isinstance(raw_dir, str) and raw_dir.strip():
-            directories.append(raw_dir.strip())
-        raw_dirs = entry.get("directories")
-        if isinstance(raw_dirs, list):
-            directories.extend(str(d).strip() for d in raw_dirs if str(d).strip())
-        if not directories:
-            errors.append(f"Ecossistema `{eco}` (entrada #{idx}) sem `directory`.")
-        else:
-            for d in directories:
-                target = root if d == "/" else root / d.lstrip("/")
-                if not target.is_dir():
-                    errors.append(
-                        f"Ecossistema `{eco}` aponta para diretório inexistente: {d!r}."
-                    )
+        for entry in entries:
+            raw_dirs: list[str] = []
+            if isinstance(entry.get("directory"), str) and str(entry["directory"]).strip():
+                raw_dirs.append(str(entry["directory"]).strip())
+            if isinstance(entry.get("directories"), list):
+                raw_dirs.extend(
+                    str(d).strip() for d in entry["directories"] if str(d).strip()
+                )
+            if not raw_dirs:
+                violations.append(
+                    f"dependabot-missing-directory: entrada `{eco}` sem `directory` ou `directories`."
+                )
+            else:
+                for dir_spec in raw_dirs:
+                    norm = _normalize_dependabot_dir(dir_spec)
+                    if eco == "docker":
+                        docker_configured_dirs.add(norm)
+                    if any(ch in dir_spec for ch in ("*", "?", "[")):
+                        continue
+                    rel = norm.lstrip("/")
+                    target = repo_root if not rel else (repo_root / rel)
+                    if not target.is_dir():
+                        violations.append(
+                            f"dependabot-missing-directory: entrada `{eco}` referencia diretório "
+                            f"inexistente `{dir_spec}`."
+                        )
 
-        schedule = entry.get("schedule")
-        interval = (
-            str(schedule.get("interval", "")).strip().lower()
-            if isinstance(schedule, dict)
-            else ""
-        )
-        if interval != "weekly":
-            errors.append(
-                f"Ecossistema `{eco}` (entrada #{idx}) deve usar `schedule.interval: weekly` "
-                f"(encontrado: {interval!r})."
+            schedule = entry.get("schedule")
+            interval = (
+                str(schedule.get("interval", "")).strip().lower()
+                if isinstance(schedule, dict)
+                else ""
+            )
+            if interval != "weekly":
+                violations.append(
+                    f"dependabot-schedule-not-weekly: entrada `{eco}` deve declarar "
+                    f"`schedule.interval: \"weekly\"` (encontrado: {interval!r})."
+                )
+
+            pr_limit = entry.get("open-pull-requests-limit")
+            if (
+                not isinstance(pr_limit, int)
+                or isinstance(pr_limit, bool)
+                or not (1 <= pr_limit <= MAX_DEPENDABOT_OPEN_PRS)
+            ):
+                violations.append(
+                    f"dependabot-invalid-pr-limit: entrada `{eco}` deve declarar "
+                    f"`open-pull-requests-limit` entre 1 e {MAX_DEPENDABOT_OPEN_PRS} "
+                    f"(encontrado: {pr_limit!r})."
+                )
+
+            groups = entry.get("groups")
+            has_valid_group = False
+            if isinstance(groups, dict):
+                for grp_cfg in groups.values():
+                    if isinstance(grp_cfg, dict):
+                        pats = grp_cfg.get("patterns")
+                        if isinstance(pats, list) and any(str(p).strip() for p in pats):
+                            has_valid_group = True
+                            break
+            if not has_valid_group:
+                violations.append(
+                    f"dependabot-missing-groups: entrada `{eco}` deve declarar `groups` "
+                    "semanal com `patterns` não vazios."
+                )
+
+    if "docker" in detected and by_ecosystem.get("docker"):
+        expected_docker_dirs = {
+            _normalize_dependabot_dir(str(Path(rel).parent.as_posix()))
+            if Path(rel).parent.as_posix() != "."
+            else "/"
+            for rel in _discover_dockerfiles(repo_root)
+        }
+        missing_docker_dirs = sorted(expected_docker_dirs - docker_configured_dirs)
+        if missing_docker_dirs:
+            violations.append(
+                "dependabot-uncovered-docker-dirs: diretórios com Dockerfile sem cobertura em "
+                f"`.github/dependabot.yml`: {', '.join(missing_docker_dirs)}."
             )
 
-        pr_limit = entry.get("open-pull-requests-limit")
-        if not isinstance(pr_limit, int) or isinstance(pr_limit, bool) or not (
-            1 <= pr_limit <= MAX_DEPENDABOT_OPEN_PRS
-        ):
-            errors.append(
-                f"Ecossistema `{eco}` (entrada #{idx}) deve declarar "
-                f"`open-pull-requests-limit` entre 1 e {MAX_DEPENDABOT_OPEN_PRS} "
-                f"(encontrado: {pr_limit!r})."
-            )
-
-        groups = entry.get("groups")
-        if not isinstance(groups, dict) or not groups:
-            errors.append(
-                f"Ecossistema `{eco}` (entrada #{idx}) deve declarar bloco `groups` "
-                "para agrupamento semanal."
-            )
-
-    for missing in sorted(active_ecosystems - configured):
-        errors.append(
-            f"Ecossistema ativo `{missing}` não está coberto em `.github/dependabot.yml` "
-            f"(cobertos: {sorted(configured)})."
-        )
-
-    return errors
+    return violations
 
 
 class ContainerHardeningTests(unittest.TestCase):
@@ -1457,24 +1509,66 @@ class ContainerHardeningTests(unittest.TestCase):
         self.assertIn("nodev", rendered_tmpfs["/tmp"])
         self.assertTrue(_has_positive_tmpfs_size(rendered_tmpfs["/tmp"]))
 
-    def test_dependabot_covers_active_ecosystems(self) -> None:
+    def test_dependabot_multi_ecosystem_gate_fail_closed_negative_cases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_root = Path(tmp_dir)
-            (tmp_root / ".github" / "workflows").mkdir(parents=True)
+            (tmp_root / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
             (tmp_root / ".github" / "workflows" / "ci.yml").write_text(
                 "name: CI\non: [push]\n", encoding="utf-8"
             )
-            (tmp_root / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
-            (tmp_root / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
-            (tmp_root / "package.json").write_text("{}\n", encoding="utf-8")
-            (tmp_root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
-            (tmp_root / "evidence" / "aaca-evidence-api").mkdir(parents=True)
-            (tmp_root / "evidence" / "aaca-evidence-api" / "go.mod").write_text(
-                "module example.com/aaca\n", encoding="utf-8"
-            )
+            (tmp_root / "Cargo.toml").write_text('[workspace]\nmembers = []\n', encoding="utf-8")
+            (tmp_root / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+            (tmp_root / "package.json").write_text('{"name": "demo"}\n', encoding="utf-8")
+            (tmp_root / "ops" / "app").mkdir(parents=True, exist_ok=True)
+            (tmp_root / "ops" / "app" / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            (tmp_root / "svc").mkdir(parents=True, exist_ok=True)
+            (tmp_root / "svc" / "go.mod").write_text("module example.com/svc\n", encoding="utf-8")
 
-            # Fixture negativa: removendo ecossistema ativo (gomod) deve falhar em modo fail-closed
-            missing_gomod_cfg = """\
+            missing_violations = _audit_dependabot_multi_ecosystem(tmp_root)
+            self.assertEqual(len(missing_violations), 1)
+            self.assertIn("dependabot-missing:", missing_violations[0])
+
+            cfg_file = tmp_root / ".github" / "dependabot.yml"
+            cfg_file.write_text(
+                """\
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 10
+    groups:
+      cargo-minor:
+        patterns: ["*"]
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      docker-minor:
+        patterns: ["*"]
+""",
+                encoding="utf-8",
+            )
+            bad_violations = _audit_dependabot_multi_ecosystem(tmp_root)
+            joined_bad = "\n".join(bad_violations)
+            self.assertIn("dependabot-schedule-not-weekly:", joined_bad)
+            self.assertIn("dependabot-invalid-pr-limit:", joined_bad)
+            self.assertIn("dependabot-missing-groups:", joined_bad)
+            self.assertIn("ecossistema `pip`", joined_bad)
+            self.assertIn("ecossistema `npm`", joined_bad)
+            self.assertIn("ecossistema `gomod`", joined_bad)
+            self.assertIn("dependabot-uncovered-docker-dirs:", joined_bad)
+            self.assertIn("/ops/app", joined_bad)
+
+            cfg_file.write_text(
+                """\
 version: 2
 updates:
   - package-ecosystem: "github-actions"
@@ -1523,7 +1617,8 @@ updates:
           - "minor"
           - "patch"
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/ops/app"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
@@ -1534,22 +1629,8 @@ updates:
         update-types:
           - "minor"
           - "patch"
-"""
-            (tmp_root / ".github" / "dependabot.yml").write_text(
-                missing_gomod_cfg, encoding="utf-8"
-            )
-            neg_errors = _validate_dependabot_config(tmp_root)
-            self.assertTrue(
-                any("`gomod`" in err for err in neg_errors),
-                f"Fixture negativa sem `gomod` deve falhar em modo fail-closed (erros: {neg_errors!r}).",
-            )
-
-            # Fixture positiva: adicionando `gomod` com diretório real, agrupamento e limite 5 passa
-            complete_cfg = (
-                missing_gomod_cfg
-                + """\
   - package-ecosystem: "gomod"
-    directory: "/evidence/aaca-evidence-api"
+    directory: "/svc"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
@@ -1560,19 +1641,23 @@ updates:
         update-types:
           - "minor"
           - "patch"
-"""
+""",
+                encoding="utf-8",
             )
-            (tmp_root / ".github" / "dependabot.yml").write_text(
-                complete_cfg, encoding="utf-8"
-            )
-            self.assertEqual(_validate_dependabot_config(tmp_root), [])
+            self.assertEqual(_audit_dependabot_multi_ecosystem(tmp_root), [])
 
-        repo_errors = _validate_dependabot_config(ROOT)
+    def test_repo_dependabot_covers_all_ecosystems_with_weekly_groups(self) -> None:
+        detected = _discover_repo_ecosystems(ROOT)
         self.assertEqual(
-            repo_errors,
+            detected,
+            {"github-actions", "cargo", "pip", "npm", "docker", "gomod"},
+        )
+        violations = _audit_dependabot_multi_ecosystem(ROOT, DEPENDABOT_FILE)
+        self.assertEqual(
+            violations,
             [],
-            msg="Violações de cobertura/agrupamento em .github/dependabot.yml:\n"
-            + "\n".join(f"  - {err}" for err in repo_errors),
+            msg="Violações fail-closed em .github/dependabot.yml:\n"
+            + "\n".join(f"  - {v}" for v in violations),
         )
 
 
