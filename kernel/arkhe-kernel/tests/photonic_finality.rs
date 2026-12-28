@@ -4299,6 +4299,8 @@ async fn rejects_fail_closed_when_photonic_replay_capacity_is_saturated() {
     let (mut gate, _provider) = build_governed_gate(Arc::clone(&sink), &envelope);
     gate = gate.with_photonic_replay_capacity(2);
     assert_eq!(gate.photonic_replay_capacity(), 2);
+    assert_eq!(gate.photonic_capacity_limits().max_consumed_handles, 2);
+    assert_eq!(gate.photonic_capacity_limits().max_consumed_nonces, 2);
 
     // 1. Dois atos distintos preenchem exatamente a capacidade configurada (C = 2).
     let mut act1 = fixture_act();
@@ -4384,6 +4386,19 @@ async fn rejects_fail_closed_when_photonic_capacity_limits_are_saturated() {
             max_evidence_records: 8,
             max_ring6_escalations: 8,
         });
+    assert_eq!(
+        gate_nonces.photonic_replay_capacity(),
+        2,
+        "photonic_replay_capacity() deve refletir min(max_consumed_handles, max_consumed_nonces)"
+    );
+    assert_eq!(
+        gate_nonces.photonic_capacity_limits().max_consumed_handles,
+        8
+    );
+    assert_eq!(
+        gate_nonces.photonic_capacity_limits().max_consumed_nonces,
+        2
+    );
 
     // Verifica consultas indexadas O(log N) em `PhotonicPolicyBundleView`.
     let policy_view = gate_nonces
@@ -4449,6 +4464,11 @@ async fn rejects_fail_closed_when_photonic_capacity_limits_are_saturated() {
             max_evidence_records: 8,
             max_ring6_escalations: 8,
         });
+    assert_eq!(
+        gate_handles.photonic_replay_capacity(),
+        1,
+        "photonic_replay_capacity() deve refletir min(max_consumed_handles, max_consumed_nonces)"
+    );
 
     let mut h1 = fixture_act();
     h1.act_id = "act-cap-handle-1".into();
@@ -4623,4 +4643,218 @@ async fn photonic_gate_rejects_revoked_device_and_disallowed_tenant_or_data_clas
 
     assert_eq!(sink.issued_count(), 0);
     assert_eq!(sink.consumed_count(), 0);
+}
+
+#[tokio::test]
+async fn rolls_back_photonic_nonce_reservation_after_safety_plane_pre_dispatch_veto() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    /// Cliente `SafetyPlaneClient` com status nominal que permite vetar `pre_dispatch`
+    /// sob demanda e sincronizar reservas intercaladas para validar rollback `O(1)` em
+    /// `BoundedReplaySet::remove()`.
+    struct VetoablePreDispatchSafetyClient {
+        inner: NominalPhotonicSafetyPlaneClient,
+        veto_pre_dispatch: AtomicBool,
+        veto_target_nonce_pause: AtomicBool,
+        entered_pre_dispatch: Notify,
+        release_veto: Notify,
+        pre_dispatch_calls: AtomicU64,
+    }
+
+    impl VetoablePreDispatchSafetyClient {
+        fn new() -> Self {
+            Self {
+                inner: NominalPhotonicSafetyPlaneClient::nominal(),
+                veto_pre_dispatch: AtomicBool::new(false),
+                veto_target_nonce_pause: AtomicBool::new(false),
+                entered_pre_dispatch: Notify::new(),
+                release_veto: Notify::new(),
+                pre_dispatch_calls: AtomicU64::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CapabilityChecker for VetoablePreDispatchSafetyClient {
+        async fn check_capability(
+            &self,
+            principal: &str,
+            action: &str,
+            scope: &str,
+            now: u64,
+        ) -> GateDecision {
+            self.inner
+                .check_capability(principal, action, scope, now)
+                .await
+        }
+    }
+
+    #[async_trait]
+    impl SafetyPlaneClient for VetoablePreDispatchSafetyClient {
+        async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+            self.inner.fetch_status().await
+        }
+
+        async fn check_pre_dispatch_clamp(
+            &self,
+            cmd: &PreDispatchActuatorCommand,
+        ) -> Result<PreDispatchClampResult, SafetyClientError> {
+            self.inner.check_pre_dispatch_clamp(cmd).await
+        }
+
+        fn verify_signed_receipt(
+            &self,
+            receipt: &SignedSafetyReceipt,
+        ) -> Result<(), SafetyClientError> {
+            self.inner.verify_signed_receipt(receipt)
+        }
+
+        async fn pre_dispatch(
+            &self,
+            intent_digest: &str,
+            action: &str,
+            principal: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            self.pre_dispatch_calls.fetch_add(1, Ordering::SeqCst);
+            if self.veto_target_nonce_pause.swap(false, Ordering::SeqCst) {
+                self.entered_pre_dispatch.notify_one();
+                self.release_veto.notified().await;
+                return Err(SafetyClientError::Rejected(
+                    "veto intercalado em SafetyPlane::pre_dispatch".into(),
+                ));
+            }
+            if self.veto_pre_dispatch.load(Ordering::SeqCst) {
+                return Err(SafetyClientError::Rejected(
+                    "veto determinístico em SafetyPlane::pre_dispatch".into(),
+                ));
+            }
+            self.inner
+                .pre_dispatch(intent_digest, action, principal)
+                .await
+        }
+
+        async fn record_post_execution(
+            &self,
+            intent_digest: &str,
+            authorization_ref: &str,
+            outcome: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            self.inner
+                .record_post_execution(intent_digest, authorization_ref, outcome)
+                .await
+        }
+
+        fn pre_dispatch_blocking(
+            &self,
+            intent_digest: &str,
+            action: &str,
+            principal: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            self.inner
+                .pre_dispatch_blocking(intent_digest, action, principal)
+        }
+
+        fn record_post_execution_blocking(
+            &self,
+            intent_digest: &str,
+            authorization_ref: &str,
+            outcome: &str,
+        ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+            self.inner
+                .record_post_execution_blocking(intent_digest, authorization_ref, outcome)
+        }
+    }
+
+    let envelope = fixture_envelope();
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let safety_client = Arc::new(VetoablePreDispatchSafetyClient::new());
+    let (gate, _provider) = build_governed_gate(Arc::clone(&sink), &envelope);
+    let gate = Arc::new(
+        gate.with_safety_plane_client(Arc::clone(&safety_client) as Arc<dyn SafetyPlaneClient>)
+            .with_photonic_capacity_limits(arkhe_kernel::PhotonicCapacityLimits {
+                max_consumed_handles: 4,
+                max_consumed_nonces: 2,
+                max_evidence_records: 8,
+                max_ring6_escalations: 8,
+            }),
+    );
+    assert_eq!(gate.photonic_replay_capacity(), 2);
+
+    // 1. Veto síncrono em `SafetyPlane::pre_dispatch` deve desfazer a reserva do nonce
+    //    sem consumir capacidade nem bloquear reutilização posterior do mesmo nonce.
+    safety_client
+        .veto_pre_dispatch
+        .store(true, Ordering::SeqCst);
+    let mut act_vetoed = fixture_act();
+    act_vetoed.act_id = "act-pre-dispatch-veto-1".into();
+    act_vetoed.nonce = "nonce-pre-dispatch-veto-1".into();
+    let veto_err = gate
+        .authorize_photonic_act_with_evidence(&act_vetoed, &envelope)
+        .await
+        .expect_err("veto em SafetyPlane::pre_dispatch deve falhar fechado");
+    assert_eq!(veto_err.code, PhotonicRejectionCode::RejectedInvalidReceipt);
+    assert_eq!(sink.issued_count(), 0);
+    assert_eq!(sink.commit_count(), 0);
+
+    // 2. Rollback intercalado: tarefa A reserva `act_vetoed` e pausa em `pre_dispatch`;
+    //    tarefa B reserva e confirma `act_other` (ocupando 2/2 slots temporariamente);
+    //    tarefa A então sofre veto e remove `act_vetoed` (não-cauda), liberando o slot.
+    safety_client
+        .veto_pre_dispatch
+        .store(false, Ordering::SeqCst);
+    safety_client
+        .veto_target_nonce_pause
+        .store(true, Ordering::SeqCst);
+
+    let gate_a = Arc::clone(&gate);
+    let env_a = envelope.clone();
+    let act_a = act_vetoed.clone();
+    let task_a = tokio::spawn(async move {
+        gate_a
+            .authorize_photonic_act_with_evidence(&act_a, &env_a)
+            .await
+    });
+
+    safety_client.entered_pre_dispatch.notified().await;
+
+    let mut act_other = fixture_act();
+    act_other.act_id = "act-pre-dispatch-committed-1".into();
+    act_other.nonce = "nonce-pre-dispatch-committed-1".into();
+    gate.authorize_photonic_act_with_evidence(&act_other, &envelope)
+        .await
+        .expect("ato concorrente dentro da capacidade restante (2/2) deve suceder");
+    assert_eq!(sink.commit_count(), 1);
+
+    safety_client.release_veto.notify_one();
+    let interleaved_err = task_a
+        .await
+        .expect("join tarefa A")
+        .expect_err("tarefa A vetada em SafetyPlane::pre_dispatch deve falhar fechado");
+    assert_eq!(
+        interleaved_err.code,
+        PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+    assert_eq!(sink.commit_count(), 1);
+
+    // 3. Reenvio do mesmo nonce após o rollback deve suceder (preenchendo 2/2).
+    gate.authorize_photonic_act_with_evidence(&act_vetoed, &envelope)
+        .await
+        .expect("nonce devolvido pelo rollback O(1) deve poder ser reutilizado com sucesso");
+    assert_eq!(sink.commit_count(), 2);
+
+    // 4. Terceiro nonce inédito excede max_consumed_nonces = 2 e falha fechado.
+    let mut act_overflow = fixture_act();
+    act_overflow.act_id = "act-pre-dispatch-overflow".into();
+    act_overflow.nonce = "nonce-pre-dispatch-overflow".into();
+    let overflow_err = gate
+        .authorize_photonic_act_with_evidence(&act_overflow, &envelope)
+        .await
+        .expect_err("capacidade saturada (2/2) deve continuar fail-closed");
+    assert_eq!(overflow_err.code, PhotonicRejectionCode::RejectedReplay);
+    assert_eq!(sink.commit_count(), 2);
 }
