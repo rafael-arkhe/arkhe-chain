@@ -648,6 +648,38 @@ mod tests {
             "rejeições fail-closed não podem inserir folhas no MMR"
         );
     }
+
+    #[test]
+    fn retraction_event_rejects_unknown_fields() {
+        let mut wg = MmrWormGraph::new();
+        let target_hash = wg
+            .append(test_workload("w0"), b"evento-original".to_vec(), 1000)
+            .expect("append inicial válido");
+        let event = wg
+            .append_retraction(test_workload("w1"), target_hash, "correcao-auditada", 2000)
+            .expect("append_retraction válido");
+
+        let valid_val =
+            serde_json::to_value(&event).expect("RetractionEvent válido deve serializar em JSON");
+        let roundtrip: RetractionEvent = serde_json::from_value(valid_val.clone())
+            .expect("RetractionEvent válido deve desserializar");
+        assert_eq!(
+            roundtrip, event,
+            "RetractionEvent: roundtrip deve preservar valor"
+        );
+
+        let mut tampered = valid_val;
+        tampered
+            .as_object_mut()
+            .expect("RetractionEvent: payload esperado como objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        let err = serde_json::from_value::<RetractionEvent>(tampered)
+            .expect_err("RetractionEvent: campo desconhecido deve ser rejeitado (fail-closed)");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "RetractionEvent: erro esperado contendo 'unknown field', obtido: {err}"
+        );
+    }
 }
 
 #[cfg(kani)]
