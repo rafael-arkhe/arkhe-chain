@@ -76,6 +76,7 @@ fn make_valid_proposal(
         preference_consistency: None,
         phi_c: Some(0.75),
         declared_effect: Some("run_tests".to_string()),
+        target_jurisdiction: None,
     }
 }
 
@@ -155,6 +156,7 @@ fn shared_json_conformance_vectors_match_python_bit_for_bit() {
                 preference_consistency: None,
                 phi_c: Some(0.75),
                 declared_effect: Some("run_tests".to_string()),
+                target_jurisdiction: None,
             };
 
             let decision = gate.evaluate_proposal(&proposal);
