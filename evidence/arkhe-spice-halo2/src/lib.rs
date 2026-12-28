@@ -601,6 +601,13 @@ impl Halo2ZkmlBackend {
 
     fn decode_envelope(&self, proof_bytes: &[u8]) -> Result<(Digest32, Vec<u8>), ZkmlError> {
         if let Some(json_bytes) = proof_bytes.strip_prefix(HALO2_KZG_V2_MAGIC) {
+            if json_bytes.len() > MAX_HALO2_V2_ENVELOPE_BYTES {
+                return Err(ZkmlError::VerificationFailed {
+                    reason: format!(
+                        "envelope JSON Halo2-KZG v2 excede o limite de {MAX_HALO2_V2_ENVELOPE_BYTES} bytes"
+                    ),
+                });
+            }
             let envelope: Halo2KzgProofEnvelope =
                 serde_json::from_slice(json_bytes).map_err(|e| ZkmlError::VerificationFailed {
                     reason: format!("falha ao desserializar envelope Halo2-KZG v2: {e}"),
