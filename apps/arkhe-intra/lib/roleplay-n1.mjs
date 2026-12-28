@@ -1923,3 +1923,10 @@ export function verifyRoleplayReceipt(user, input) {
   recordVerificationEvent(input?.receipt?.receiptId ?? null, result.valid, result.code);
   return result;
 }
+
+export {
+  ROLEPLAY_CHAIN_ERROR_FALLBACK,
+  ROLEPLAY_QUEUE_CHAIN_ERROR_REASON,
+  resolveRoleplayChainState,
+  resolveQueueEligibilityReason,
+} from './client.ts';

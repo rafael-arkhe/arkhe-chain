@@ -314,7 +314,8 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
     if not isinstance(cluster, dict):
         errors.append("postgres-ha.yaml missing Cluster document")
     else:
-        affinity = cluster.get("spec", {}).get("affinity", {})
+        cluster_spec = cluster.get("spec") or {}
+        affinity = cluster_spec.get("affinity") or {}
         if affinity.get("enablePodAntiAffinity") is not True:
             errors.append(
                 "postgres-ha.yaml Cluster.spec.affinity.enablePodAntiAffinity must be true"
@@ -327,6 +328,29 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
             errors.append(
                 "postgres-ha.yaml Cluster.spec.affinity.podAntiAffinityType must be required"
             )
+
+        backup = cluster_spec.get("backup") or {}
+        barman = backup.get("barmanObjectStore") if isinstance(backup, dict) else None
+        if isinstance(barman, dict):
+            dest = barman.get("destinationPath")
+            if isinstance(dest, str) and dest.startswith("s3://"):
+                allowed_s3_encryptions = {"AES256", "aws:kms"}
+                wal = barman.get("wal")
+                wal_encryption = wal.get("encryption") if isinstance(wal, dict) else None
+                if wal_encryption not in allowed_s3_encryptions:
+                    errors.append(
+                        "postgres-ha.yaml Cluster.spec.backup.barmanObjectStore.wal.encryption "
+                        f"must be one of {sorted(allowed_s3_encryptions)} for S3 destination "
+                        f"{dest!r} (got: {wal_encryption!r})"
+                    )
+                data = barman.get("data")
+                data_encryption = data.get("encryption") if isinstance(data, dict) else None
+                if data_encryption not in allowed_s3_encryptions:
+                    errors.append(
+                        "postgres-ha.yaml Cluster.spec.backup.barmanObjectStore.data.encryption "
+                        f"must be one of {sorted(allowed_s3_encryptions)} for S3 destination "
+                        f"{dest!r} (got: {data_encryption!r})"
+                    )
 
     pooler = by_kind.get("Pooler")
     if not isinstance(pooler, dict):
@@ -784,6 +808,187 @@ def check_deployment_hpa_replicas_conflict(deploy_path: Path, hpa_path: Path) ->
     return errors
 
 
+def check_hpa_scale_down_stability(hpa_path: Path) -> list[str]:
+    """Fail closed if any HorizontalPodAutoscaler omits spec.behavior.scaleDown.stabilizationWindowSeconds in [60, 3600]."""
+    errors: list[str] = []
+    if not hpa_path.is_file():
+        return [f"missing manifest: {hpa_path.name}"]
+
+    hpa_text = hpa_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        raw_docs = [doc.strip() for doc in re.split(r"(?m)^---\s*$", hpa_text) if doc.strip()]
+        hpa_raw_docs = [
+            doc
+            for doc in raw_docs
+            if re.search(r"(?m)^\s*kind\s*:\s*HorizontalPodAutoscaler\s*$", doc)
+        ]
+        if not hpa_raw_docs:
+            return [f"{hpa_path.name} missing HorizontalPodAutoscaler document"]
+
+        window_re = re.compile(
+            r"^(?P<beh_indent>[ ]*)behavior\s*:[ \t]*(?:#[^\n]*)?\n"
+            r"(?:(?P=beh_indent)[ ]+[^\n]*\n|[ \t]*(?:#[^\n]*)?\n)*?"
+            r"(?P<sd_indent>(?P=beh_indent)[ ]+)scaleDown\s*:[ \t]*(?:#[^\n]*)?\n"
+            r"(?:(?P=sd_indent)[ ]+[^\n]*\n|[ \t]*(?:#[^\n]*)?\n)*?"
+            r"(?P=sd_indent)[ ]+stabilizationWindowSeconds\s*:[ \t]*([^\s#]+)",
+            flags=re.MULTILINE,
+        )
+        for idx, doc_text in enumerate(hpa_raw_docs):
+            match = window_re.search(doc_text)
+            if not match:
+                errors.append(
+                    f"{hpa_path.name} HorizontalPodAutoscaler #{idx} must declare "
+                    "spec.behavior.scaleDown.stabilizationWindowSeconds as an integer in [60, 3600]"
+                )
+                continue
+            raw_val = match.group(match.lastindex or 3).strip()
+            if not re.fullmatch(r"-?\d+", raw_val):
+                errors.append(
+                    f"{hpa_path.name} HorizontalPodAutoscaler #{idx} "
+                    "spec.behavior.scaleDown.stabilizationWindowSeconds must be an integer in [60, 3600] "
+                    f"(got: {raw_val!r})"
+                )
+                continue
+            val = int(raw_val)
+            if val < 60 or val > 3600:
+                errors.append(
+                    f"{hpa_path.name} HorizontalPodAutoscaler #{idx} "
+                    "spec.behavior.scaleDown.stabilizationWindowSeconds must be in [60, 3600] "
+                    f"(got: {val})"
+                )
+        return errors
+
+    hpa_docs = [doc for doc in yaml.safe_load_all(hpa_text) if isinstance(doc, dict)]
+    hpas = [doc for doc in hpa_docs if doc.get("kind") == "HorizontalPodAutoscaler"]
+    if not hpas:
+        return [f"{hpa_path.name} missing HorizontalPodAutoscaler document"]
+
+    for doc in hpas:
+        name = doc.get("metadata", {}).get("name", "<unnamed>")
+        spec = doc.get("spec")
+        behavior = spec.get("behavior") if isinstance(spec, dict) else None
+        scale_down = behavior.get("scaleDown") if isinstance(behavior, dict) else None
+        window = (
+            scale_down.get("stabilizationWindowSeconds") if isinstance(scale_down, dict) else None
+        )
+
+        window_valid = (
+            not isinstance(window, bool) and isinstance(window, int) and 60 <= window <= 3600
+        )
+        if not window_valid:
+            errors.append(
+                f"{hpa_path.name} HorizontalPodAutoscaler/{name} must declare "
+                "spec.behavior.scaleDown.stabilizationWindowSeconds as an integer in [60, 3600] "
+                f"(got: {window!r})"
+            )
+
+    return errors
+
+
+def check_deployment_graceful_shutdown(deploy_path: Path) -> list[str]:
+    """Fail closed if Deployment lacks terminationGracePeriodSeconds >= 15 or verify preStop.sleep."""
+    errors: list[str] = []
+    if not deploy_path.is_file():
+        return [f"missing manifest: {deploy_path.name}"]
+
+    deploy_text = deploy_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        term_match = re.search(
+            r"^\s*terminationGracePeriodSeconds\s*:\s*(\d+)\s*$",
+            deploy_text,
+            flags=re.MULTILINE,
+        )
+        sleep_match = re.search(
+            r"lifecycle:\s*\n\s*preStop:\s*\n\s*sleep:\s*\n\s*seconds:\s*(\d+)",
+            deploy_text,
+            flags=re.MULTILINE,
+        )
+        if not term_match:
+            errors.append(
+                f"{deploy_path.name} PodSpec must declare terminationGracePeriodSeconds >= 15"
+            )
+        if not sleep_match:
+            errors.append(
+                f"{deploy_path.name} container 'verify' must declare lifecycle.preStop.sleep.seconds >= 1"
+            )
+        if term_match and sleep_match:
+            term_val = int(term_match.group(1))
+            sleep_val = int(sleep_match.group(1))
+            if term_val < 15:
+                errors.append(
+                    f"{deploy_path.name} terminationGracePeriodSeconds must be >= 15 (got: {term_val})"
+                )
+            if sleep_val < 1:
+                errors.append(
+                    f"{deploy_path.name} lifecycle.preStop.sleep.seconds must be >= 1 (got: {sleep_val})"
+                )
+            if sleep_val >= term_val:
+                errors.append(
+                    f"{deploy_path.name} lifecycle.preStop.sleep.seconds ({sleep_val}) must be < "
+                    f"terminationGracePeriodSeconds ({term_val})"
+                )
+        return errors
+
+    deploy_docs = [doc for doc in yaml.safe_load_all(deploy_text) if isinstance(doc, dict)]
+    deployments = [doc for doc in deploy_docs if doc.get("kind") == "Deployment"]
+    if not deployments:
+        return [f"{deploy_path.name} missing Deployment document"]
+
+    for doc in deployments:
+        name = doc.get("metadata", {}).get("name", "<unnamed>")
+        pod_spec = doc.get("spec", {}).get("template", {}).get("spec")
+        if not isinstance(pod_spec, dict):
+            errors.append(f"{deploy_path.name} Deployment/{name} missing spec.template.spec")
+            continue
+
+        term_grace = pod_spec.get("terminationGracePeriodSeconds")
+        term_valid = (
+            not isinstance(term_grace, bool) and isinstance(term_grace, int) and term_grace >= 15
+        )
+        if not term_valid:
+            errors.append(
+                f"{deploy_path.name} Deployment/{name} PodSpec must declare "
+                f"terminationGracePeriodSeconds >= 15 (got: {term_grace!r})"
+            )
+
+        containers = pod_spec.get("containers", [])
+        verify_container = next(
+            (c for c in containers if isinstance(c, dict) and c.get("name") == "verify"),
+            None,
+        )
+        if not isinstance(verify_container, dict):
+            errors.append(f"{deploy_path.name} Deployment/{name} missing container 'verify'")
+            continue
+
+        lifecycle = verify_container.get("lifecycle")
+        pre_stop = lifecycle.get("preStop") if isinstance(lifecycle, dict) else None
+        sleep_cfg = pre_stop.get("sleep") if isinstance(pre_stop, dict) else None
+        sleep_secs = sleep_cfg.get("seconds") if isinstance(sleep_cfg, dict) else None
+
+        sleep_valid = (
+            not isinstance(sleep_secs, bool) and isinstance(sleep_secs, int) and sleep_secs >= 1
+        )
+        if not sleep_valid:
+            errors.append(
+                f"{deploy_path.name} Deployment/{name} container 'verify' must declare "
+                f"lifecycle.preStop.sleep.seconds >= 1 (got: {sleep_secs!r})"
+            )
+        elif term_valid and sleep_secs >= term_grace:
+            errors.append(
+                f"{deploy_path.name} Deployment/{name} container 'verify' "
+                f"lifecycle.preStop.sleep.seconds ({sleep_secs}) must be strictly less than "
+                f"terminationGracePeriodSeconds ({term_grace})"
+            )
+
+    return errors
+
+
 def check_pg_dr_rehearsal_and_runbook(
     rehearsal_path: Path | None = None,
     runbook_path: Path | None = None,
@@ -922,6 +1127,8 @@ def main() -> int:
             CLOUD_DIR / "hpa-pdb.yaml",
         )
     )
+    errors.extend(check_hpa_scale_down_stability(CLOUD_DIR / "hpa-pdb.yaml"))
+    errors.extend(check_deployment_graceful_shutdown(CLOUD_DIR / "deployment.yaml"))
 
     netpol_path = CLOUD_DIR / "networkpolicy.yaml"
     netpol = netpol_path.read_text(encoding="utf-8")

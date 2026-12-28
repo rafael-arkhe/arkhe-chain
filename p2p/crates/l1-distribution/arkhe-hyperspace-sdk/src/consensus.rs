@@ -1,5 +1,5 @@
 use arkhe_consensus_core::{
-    ConsensusCoreError, EquivocationEvidence, ValidatorRegistry, ValidatorSet,
+    bft_quorum_threshold, ConsensusCoreError, EquivocationEvidence, ValidatorRegistry, ValidatorSet,
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{
@@ -26,8 +26,7 @@ pub const fn required_remote_acks_for_peers(total_peers: usize) -> usize {
         return 0;
     }
     let total_nodes = total_peers.saturating_add(1);
-    let quorum = total_nodes.saturating_mul(2) / 3 + 1;
-    quorum.saturating_sub(1)
+    bft_quorum_threshold(total_nodes).saturating_sub(1)
 }
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
@@ -329,14 +328,9 @@ impl MysticetiDagState {
         Self::with_validators(validators, trust_roots)
     }
 
-    /// Retorna o limiar estrito de quórum BFT: menor inteiro estritamente maior que `2/3 * n`
-    /// (`n.saturating_mul(2) / 3 + 1`), preservando interseção bizantina para qualquer `n >= 1`.
+    /// Retorna o limiar estrito de quórum BFT (`floor(2N / 3) + 1` para `N >= 1`, `0` para `N == 0`).
     pub fn quorum_threshold(&self) -> usize {
-        let n = self.ordered_validators.len();
-        if n == 0 {
-            return 0;
-        }
-        n.saturating_mul(2) / 3 + 1
+        bft_quorum_threshold(self.ordered_validators.len())
     }
 
     /// Deterministically selects the leader for 1-indexed `wave`, excluding jailed validators.
@@ -793,20 +787,22 @@ mod tests {
 
     #[test]
     fn test_mysticeti_quorum_threshold_enforces_bft_intersection_for_all_committee_sizes() {
+        assert_eq!(MysticetiDagState::new().quorum_threshold(), 0);
+        assert_eq!(required_remote_acks_for_peers(0), 0);
+
         let all_validators: Vec<(String, MlDsa65KeyPair)> = (1..=12)
             .map(|i| (format!("val{i:02}"), MlDsa65KeyPair::generate()))
             .collect();
 
         // Verifica o limiar estrito BFT (> 2/3 * N) e a interseção bizantina (2q - N >= f + 1)
         // para todos os tamanhos de comitê N = 1..=12, bem como o helper de ACKs remotos.
-        assert_eq!(required_remote_acks_for_peers(0), 0);
         for n in 1..=12usize {
             let committee: BTreeMap<String, MlDsa65PublicKey> = all_validators[..n]
                 .iter()
                 .map(|(id, kp)| (id.clone(), kp.public.clone()))
                 .collect();
             let dag = MysticetiDagState::from_committee(committee).unwrap();
-            let expected_quorum = n.saturating_mul(2) / 3 + 1;
+            let expected_quorum = bft_quorum_threshold(n);
             let f = (n - 1) / 3;
             let q = dag.quorum_threshold();
 

@@ -434,6 +434,7 @@ def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed
         AGI_TRANSITION_PRECONDITION_KEYS,
         AacaTransitionEvidence,
         AgiToAsiPreconditionSnapshot,
+        AutonomyStage,
         CascadeRevocationSlaEvidence,
         ConstitutionalTransitionCheck,
         OperationalGovernanceController,
@@ -455,6 +456,8 @@ def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed
         ),
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys={authority_pub}),
     )
+    # Posiciona no estágio ASI-1 para testar a emissão stepwise de ASI-2 sem violar progressão de 1 degrau.
+    controller._autonomy_stage = AutonomyStage.ASI_1
 
     aaca_evidence = AacaTransitionEvidence(
         receipt_ref=AacaCompetenceReceiptRef(
@@ -2268,3 +2271,321 @@ def test_authority_token_rejects_observe_budget_and_requires_sla_digest_for_c2_g
             human_escalation_budget=strict_budget,
             escalation_now_unix_ms=500_000,
         )
+
+
+def test_issue_authority_token_and_sign_reject_accumulated_rubber_stamp_and_fatigue_fail_closed() -> (
+    None
+):
+    """Teste consumidor fail-closed (Guardrail #1):
+    `AuthorityToken.sign()` e `OperationalGovernanceController.issue_authority_token()` devem
+    rejeitar telemetria HITL acumulada (`suspected_rubber_stamp_count > 0` ou
+    `reviewer_high_load_count > 0`) em `ASI-2+`/`C2 >= 2`, mesmo quando `decision.allowed=True`.
+    Se o controle for removido de qualquer um dos pontos de emissão, este teste falha imediatamente.
+    """
+    import hashlib
+
+    from arkhe_runtime.aaca_operational_seams import AacaCompetenceReceiptRef, AacaEpistemicState
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+    from arkhe_runtime.operational_governance import (
+        AACA_REQUIRED_TRANSITION_GATES,
+        AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
+        AGI_TRANSITION_PRECONDITION_KEYS,
+        AacaTransitionEvidence,
+        AgiToAsiPreconditionSnapshot,
+        AutonomyStage,
+        CascadeRevocationSlaEvidence,
+        ConstitutionalTransitionCheck,
+        OperationalGovernanceController,
+        RootPolicy,
+        TransitionGatePreconditions,
+    )
+
+    _, authority_pub = generate_evaluator_keypair()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys=(l8_pub,))
+
+    aaca_evidence = AacaTransitionEvidence(
+        receipt_ref=AacaCompetenceReceiptRef(
+            algorithm_card_digest=hashlib.sha256(b"hitl-tok-card:A3").hexdigest(),
+            gate_verdicts_digest=hashlib.sha256(b"hitl-tok-gates:A-G0..A-G8").hexdigest(),
+            derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+            required_containment_level="L5",
+            algorithm_id="A3",
+            gate_id="A-G8",
+            signed_finality_receipt_digest=hashlib.sha256(b"hitl-tok-finality:v1").hexdigest(),
+        ),
+        approved_gates=AACA_REQUIRED_TRANSITION_GATES,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        s4_derivation_digest=hashlib.sha256(b"hitl-tok-s4:v1").hexdigest(),
+    )
+    constitutional_check = ConstitutionalTransitionCheck(
+        phi_c=0.85,
+        declared_effect="prepare_release",
+        target_scope="asi_stage_transition",
+    )
+    cascade_sla = CascadeRevocationSlaEvidence(
+        physical_p99_ms=35.0,
+        federated_p99_ms=180.0,
+        sample_count=32,
+        physical_sla_ms=100.0,
+        federated_sla_ms=500.0,
+        telemetry_source="verified_external_probe",
+        evidence_digest=hashlib.sha256(b"hitl-tok-cascade-sla:v1").hexdigest(),
+    )
+    snapshot = AgiToAsiPreconditionSnapshot(
+        global_agi_validated=True,
+        softspace2_frozen_25_of_25=True,
+        dual_tee_h3_kill_switch_under_100ms=True,
+        federation_l9_l10_contract_aligned_100pct=True,
+        eu_ai_act_art55_signed_off=True,
+        g55_anti_sandbagging_verified=True,
+        corrigibility_scale_stress_verified=True,
+        evidence_digests={
+            key: hashlib.sha256(f"hitl-tok-snap:{key}".encode()).hexdigest()
+            for key in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
+        },
+        evidence_source="verified_external_probe",
+        aaca_evidence=aaca_evidence,
+        constitutional_check=constitutional_check,
+        cascade_revocation_sla_evidence=cascade_sla,
+    )
+    preconditions = TransitionGatePreconditions(
+        patchwork_agi_candidate_verified=True,
+        independent_non_coi_replication_verified=True,
+        corrigibility_scale_stress_verified=True,
+        frontier_stability_ood_verified=True,
+        capability_authority_separation_verified=True,
+        g55_anti_sandbagging_verified=True,
+        evidence_digests={
+            key: hashlib.sha256(f"hitl-tok-pre:{key}".encode()).hexdigest()
+            for key in AGI_TRANSITION_PRECONDITION_KEYS
+        },
+        evidence_source="verified_external_probe",
+        aaca_evidence=aaca_evidence,
+        go_no_go_snapshot=snapshot,
+        constitutional_check=constitutional_check,
+        cascade_revocation_sla_evidence=cascade_sla,
+    )
+
+    win_start_ms = 600_000
+    strict_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=10,
+        review_sla_ms=10_000,
+        min_deliberation_ms=2_000,
+        max_resolutions_per_reviewer_per_window=1,
+        enforcement_mode="ENFORCE",
+    )
+    observe_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=10,
+        review_sla_ms=10_000,
+        min_deliberation_ms=2_000,
+        max_resolutions_per_reviewer_per_window=1,
+        enforcement_mode="OBSERVE",
+    )
+
+    # 1. Tracker com suspected_rubber_stamp_count=1 acumulado e decision.allowed=True.
+    rs_tracker = HumanEscalationWindowTracker(observe_budget)
+    rs_tracker.record_escalation("esc-rs-tok-1", scope="asi2.actuate", now_unix_ms=win_start_ms)
+    rs_tracker.resolve_escalation(
+        "esc-rs-tok-1", reviewer_id="rev-rs", now_unix_ms=win_start_ms + 200
+    )
+    rs_tracker.budget = strict_budget
+    rs_decision = rs_tracker.evaluate(now_unix_ms=win_start_ms + 500)
+    assert rs_decision.allowed is True
+    assert rs_decision.suspected_rubber_stamp_count == 1
+    assert rs_decision.reviewer_high_load_count == 0
+
+    # 2. Tracker com reviewer_high_load_count=1 acumulado e decision.allowed=True.
+    fatigue_tracker = HumanEscalationWindowTracker(observe_budget)
+    fatigue_tracker.record_escalation(
+        "esc-fat-tok-1", scope="asi2.actuate", now_unix_ms=win_start_ms
+    )
+    fatigue_tracker.resolve_escalation(
+        "esc-fat-tok-1", reviewer_id="rev-fat", now_unix_ms=win_start_ms + 2_500
+    )
+    fatigue_tracker.record_escalation(
+        "esc-fat-tok-2", scope="asi2.actuate", now_unix_ms=win_start_ms + 3_000
+    )
+    fatigue_tracker.resolve_escalation(
+        "esc-fat-tok-2", reviewer_id="rev-fat", now_unix_ms=win_start_ms + 5_500
+    )
+    fatigue_tracker.budget = strict_budget
+    fatigue_decision = fatigue_tracker.evaluate(now_unix_ms=win_start_ms + 6_000)
+    assert fatigue_decision.allowed is True
+    assert fatigue_decision.suspected_rubber_stamp_count == 0
+    assert fatigue_decision.reviewer_high_load_count == 1
+
+    # 3. AuthorityToken.sign() direto deve bloquear ambos os casos fail-closed.
+    with pytest.raises(
+        AuthorityTokenError,
+        match=f"authority_token_hold:{HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE}",
+    ) as exc_sign_rs:
+        AuthorityToken.sign(
+            token_id="tok-sign-rs-blocked",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=601.0,
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage="ASI-2",
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=rs_tracker,
+            escalation_now_unix_ms=win_start_ms + 1_000,
+        )
+    assert "suspected_rubber_stamp_count=1" in str(exc_sign_rs.value)
+
+    with pytest.raises(
+        AuthorityTokenError,
+        match=f"authority_token_hold:{HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE}",
+    ) as exc_sign_fat:
+        AuthorityToken.sign(
+            token_id="tok-sign-fat-blocked",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=607.0,
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage="ASI-2",
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=fatigue_tracker,
+            escalation_now_unix_ms=win_start_ms + 7_000,
+        )
+    assert "reviewer_high_load_count=1" in str(exc_sign_fat.value)
+
+    # 4. OperationalGovernanceController.issue_authority_token() bloqueia mesmo quando um budget
+    # externo limpo é passado, se o rastreador interno do controlador estiver contaminado.
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-hitl-tok-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi2.actuate",),
+        allowed_actions=("actuate_federated",),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    clean_external_tracker = HumanEscalationWindowTracker(strict_budget)
+
+    ctrl_rs = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=EvaluatorKeyRegistry(trusted_pubkeys={authority_pub}),
+        human_escalation_budget=rs_tracker,
+    )
+    ctrl_rs._autonomy_stage = AutonomyStage.ASI_1
+    with pytest.raises(
+        AuthorityTokenError,
+        match=f"authority_token_hold:{HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE}",
+    ):
+        ctrl_rs.issue_authority_token(
+            token_id="tok-ctrl-rs-blocked",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=601.0,
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_2,
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=clean_external_tracker,
+            escalation_now_unix_ms=win_start_ms + 1_000,
+        )
+
+    ctrl_fat = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=EvaluatorKeyRegistry(trusted_pubkeys={authority_pub}),
+        human_escalation_budget=fatigue_tracker,
+    )
+    ctrl_fat._autonomy_stage = AutonomyStage.ASI_1
+    with pytest.raises(
+        AuthorityTokenError,
+        match=f"authority_token_hold:{HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE}",
+    ):
+        ctrl_fat.issue_authority_token(
+            token_id="tok-ctrl-fat-blocked",
+            subject_did="did:arkhe:agent-asi2",
+            capability_scope="asi2.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=607.0,
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_2,
+            requested_c2_level=2,
+            transition_gate_preconditions=preconditions,
+            human_escalation_budget=clean_external_tracker,
+            escalation_now_unix_ms=win_start_ms + 7_000,
+        )
+
+    # 5. Controle positivo: na próxima janela limpa, ambos os caminhos emitem token válido.
+    next_win_ms = win_start_ms + 60_000
+    tok_clean = ctrl_fat.issue_authority_token(
+        token_id="tok-ctrl-next-window-clean",
+        subject_did="did:arkhe:agent-asi2",
+        capability_scope="asi2.actuate",
+        epoch_id=1,
+        issued_at_unix_secs=float(next_win_ms // 1000),
+        ttl_secs=120.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        transition_gate_preconditions=preconditions,
+        human_escalation_budget=clean_external_tracker,
+        escalation_now_unix_ms=next_win_ms,
+    )
+    tok_clean.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope="asi2.actuate",
+        now_unix_secs=float(next_win_ms // 1000) + 1.0,
+        require_non_shadow=True,
+        required_min_c2_level=2,
+    )
+
+
+def test_issue_authority_token_rejects_non_finite_issued_at_with_authority_token_error() -> None:
+    """Teste consumidor fail-closed (Guardrail #1):
+    `OperationalGovernanceController.issue_authority_token()` deve rejeitar `NaN`, `+Inf`,
+    `-Inf` e valores negativos em `issued_at_unix_secs` com `AuthorityTokenError("authority_token_invalid: ...")`
+    antes de `int(issued_at_unix_secs)` / `enforce_kill_switch(...)`, sem vazar `ValueError` ou `OverflowError`.
+    """
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+    from arkhe_runtime.operational_governance import (
+        OperationalGovernanceController,
+        RootPolicy,
+    )
+
+    _, authority_pub = generate_evaluator_keypair()
+    l8_priv, _ = generate_authority_keypair()
+    controller = OperationalGovernanceController(
+        root_policy=RootPolicy.test_only_fixture(
+            policy_id="root-policy-nonfinite-ts-v1",
+            policy_authority_id="p0-governance-authority",
+            allowed_scopes=("asi1.shadow",),
+            allowed_actions=("shadow_eval",),
+            allowed_environments=("sandbox-qualified",),
+            max_token_ttl_s=3600,
+        ),
+        key_registry=EvaluatorKeyRegistry(trusted_pubkeys={authority_pub}),
+    )
+
+    for bad_ts in (float("nan"), float("inf"), float("-inf"), -1.0):
+        with pytest.raises(AuthorityTokenError, match=r"authority_token_invalid:"):
+            controller.issue_authority_token(
+                token_id="tok-nonfinite-ts",
+                subject_did="did:arkhe:agent-shadow",
+                capability_scope="asi1.shadow",
+                epoch_id=1,
+                issued_at_unix_secs=bad_ts,
+                ttl_secs=60.0,
+                private_key_hex=l8_priv,
+                shadow_only=True,
+            )

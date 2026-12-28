@@ -4384,5 +4384,253 @@ def test_verify_bundle_rejects_mode_and_within_mttr_sla_mismatch() -> None:
             _restore()
 
 
+def test_verify_bundle_rejects_tampered_label_patch_dry_run_and_runtime() -> None:
+    """Rejeita adulteração de label_patch (name/namespace/labels) em dry-run e runtime."""
+    assert (
+        ir.QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE == "QUARANTINE_LABEL_PATCH_TARGET_MISMATCH"
+    )
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    indicator_rule = soc_rules["ArkheSocIndicatorRemovalDetected"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    multi_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": indicator_rule["alertname"],
+                    "severity": "critical",
+                    "category": indicator_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-lp-primary-1",
+                    "tripwire": "TW5",
+                },
+                "annotations": {"summary": "alvo primario label_patch"},
+                "startsAt": "2026-12-27T18:00:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "critical",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-lp-secondary-2",
+                    "tripwire": "TW4",
+                },
+                "annotations": {"summary": "alvo secundario label_patch"},
+                "startsAt": "2026-12-27T18:00:05Z",
+            },
+        ],
+    }
+
+    for mode in ("dry-run", "runtime"):
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-label-patch-{mode}-") as tmp:
+            tmp_path = Path(tmp)
+            bundle_dir = tmp_path / "bundle"
+            state_dir = tmp_path / "runtime-state"
+            _, baseline = ir.execute_incident_response(
+                multi_webhook,
+                mode=mode,
+                output_dir=bundle_dir,
+                runtime_state_dir=state_dir if mode == "runtime" else None,
+                detected_at="2026-12-27T18:00:00Z",
+                contained_at="2026-12-27T18:00:20Z",
+            )
+            assert baseline.ok, f"Baseline ({mode}) falhou: {baseline.findings}"
+
+            orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+            orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+            def _restore() -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+            def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(
+                    json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                recomputed = ir.build_sha256sums_manifest(bundle_dir)
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                    json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+
+            # 1. label_patch.metadata.name divergente de target.pod -> QUARANTINE_LABEL_PATCH_TARGET_MISMATCH
+            plan = json.loads(orig_plan)
+            plan["label_patch"]["metadata"]["name"] = "decoy-pod-forged"
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, f"({mode}) label_patch.metadata.name divergente deveria falhar."
+            assert ir.QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE in {f.code for f in res.findings}
+            _restore()
+
+            # 2. label_patch.metadata.namespace divergente de target.namespace -> QUARANTINE_LABEL_PATCH_TARGET_MISMATCH
+            plan = json.loads(orig_plan)
+            plan["label_patch"]["metadata"]["namespace"] = "kube-system"
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, f"({mode}) label_patch.metadata.namespace divergente deveria falhar."
+            assert ir.QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE in {f.code for f in res.findings}
+            _restore()
+
+            # 3. label_patch.metadata.labels adulterado (arkhe.io/quarantine != true e seletor não removido)
+            plan = json.loads(orig_plan)
+            plan["label_patch"]["metadata"]["labels"][ir.QUARANTINE_LABEL_KEY] = "false"
+            plan["label_patch"]["metadata"]["labels"][ir.SERVICE_SELECTOR_LABEL_KEY] = "arkhe-api"
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, f"({mode}) label_patch.metadata.labels adulterado deveria falhar."
+            codes = {f.code for f in res.findings}
+            assert "QUARANTINE_LABEL_MISSING" in codes
+            assert "SERVICE_SELECTOR_NOT_REMOVED" in codes
+            _restore()
+
+            # 4. Adulteração equivalente em additional_targets[0].label_patch -> rejeitada também
+            plan = json.loads(orig_plan)
+            plan["additional_targets"][0]["label_patch"]["metadata"]["name"] = "other-sec-pod"
+            plan["additional_targets"][0]["label_patch"]["metadata"]["labels"][
+                ir.QUARANTINE_LABEL_KEY
+            ] = "false"
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, (
+                f"({mode}) Adulteração em additional_targets[0].label_patch deveria falhar."
+            )
+            codes = {f.code for f in res.findings}
+            assert ir.QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE in codes
+            assert "QUARANTINE_LABEL_MISSING" in codes
+            _restore()
+
+
+def test_verify_bundle_rejects_tampered_runtime_halt_session_revocation_action() -> None:
+    """Rejeita runtime_halt.session_revocation_action diferente de 'revoke_all_active_sessions'."""
+    assert (
+        ir.RUNTIME_HALT_SESSION_REVOCATION_INVALID_CODE == "RUNTIME_HALT_SESSION_REVOCATION_INVALID"
+    )
+    assert ir.RUNTIME_SESSION_REVOCATION_ACTION == "revoke_all_active_sessions"
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    l10_rule = soc_rules["ArkheSocL10QuarantineActive"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    scenarios = (
+        (
+            "runtime-pod-multi",
+            "runtime",
+            {
+                "receiver": "arkhe-soc-ir-webhook",
+                "status": "firing",
+                "alerts": [
+                    {
+                        "status": "firing",
+                        "labels": {
+                            "alertname": shell_rule["alertname"],
+                            "severity": "critical",
+                            "category": shell_rule["category"],
+                            "k8s_ns_name": "arkhe-prod",
+                            "k8s_pod_name": "pod-rh-primary-1",
+                        },
+                        "annotations": {"summary": "alvo primario runtime_halt"},
+                        "startsAt": "2026-12-27T18:10:00Z",
+                    },
+                    {
+                        "status": "firing",
+                        "labels": {
+                            "alertname": shell_rule["alertname"],
+                            "severity": "critical",
+                            "category": shell_rule["category"],
+                            "k8s_ns_name": "arkhe-prod",
+                            "k8s_pod_name": "pod-rh-secondary-2",
+                        },
+                        "annotations": {"summary": "alvo secundario runtime_halt"},
+                        "startsAt": "2026-12-27T18:10:05Z",
+                    },
+                ],
+            },
+            True,
+        ),
+        (
+            "dry-run-runtime-instance",
+            "dry-run",
+            _build_instance_alertmanager_webhook(
+                l10_rule,
+                instance="127.0.0.1:9100",
+                starts_at="2026-12-27T18:10:00Z",
+                siem="arkhe-jules",
+            ),
+            False,
+        ),
+    )
+
+    for scenario_name, mode, webhook, has_additional in scenarios:
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-rh-revocation-{scenario_name}-") as tmp:
+            tmp_path = Path(tmp)
+            bundle_dir = tmp_path / "bundle"
+            state_dir = tmp_path / "runtime-state"
+            _, baseline = ir.execute_incident_response(
+                webhook,
+                mode=mode,
+                output_dir=bundle_dir,
+                runtime_state_dir=state_dir if mode == "runtime" else None,
+                detected_at="2026-12-27T18:10:00Z",
+                contained_at="2026-12-27T18:10:20Z",
+            )
+            assert baseline.ok, f"Baseline ({scenario_name}) falhou: {baseline.findings}"
+
+            orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+            orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+            def _restore() -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+            def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+                (bundle_dir / "quarantine-plan.json").write_text(
+                    json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                recomputed = ir.build_sha256sums_manifest(bundle_dir)
+                (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                    json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+
+            # 1. session_revocation_action = "noop" ou ausente no alvo primário -> falha fail-closed
+            for bad_mutator in (
+                lambda d: d["runtime_halt"].__setitem__("session_revocation_action", "noop"),
+                lambda d: d["runtime_halt"].pop("session_revocation_action", None),
+            ):
+                plan = json.loads(orig_plan)
+                bad_mutator(plan)
+                _rewrite_plan_and_rehash(plan)
+                res = ir.verify_forensic_bundle(bundle_dir)
+                assert not res.ok, (
+                    f"({scenario_name}) session_revocation_action inválido deveria falhar."
+                )
+                assert ir.RUNTIME_HALT_SESSION_REVOCATION_INVALID_CODE in {
+                    f.code for f in res.findings
+                }
+                _restore()
+
+            # 2. session_revocation_action = "noop" em additional_targets[0] -> falha fail-closed
+            if has_additional:
+                plan = json.loads(orig_plan)
+                plan["additional_targets"][0]["runtime_halt"]["session_revocation_action"] = "noop"
+                _rewrite_plan_and_rehash(plan)
+                res = ir.verify_forensic_bundle(bundle_dir)
+                assert not res.ok, (
+                    f"({scenario_name}) additional_targets[0].runtime_halt.session_revocation_action='noop' deveria falhar."
+                )
+                assert ir.RUNTIME_HALT_SESSION_REVOCATION_INVALID_CODE in {
+                    f.code for f in res.findings
+                }
+                _restore()
+
+
 if __name__ == "__main__":
     unittest.main()
