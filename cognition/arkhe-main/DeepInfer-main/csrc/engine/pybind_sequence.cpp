@@ -61,19 +61,19 @@ void pybind_engine_sequence(pybind11::module &engine) {
             const auto tokens = token_ids.unchecked<1>();
             const auto table = lookup_table.unchecked<1>();
             const py::ssize_t n = tokens.shape(0);
-            const py::ssize_t table_size = table.shape(0);
-            TORCH_CHECK(n >= 0, "FAIL_CLOSED: encode_compressed requires token_ids.shape(0) >= 0, got ", n);
-            TORCH_CHECK(table_size >= 0 && table_size <= std::numeric_limits<int32_t>::max(),
-                "FAIL_CLOSED: encode_compressed requires 0 <= lookup_table.shape(0) <= INT32_MAX, got ", table_size);
+            const py::ssize_t table_len = table.shape(0);
+            TORCH_CHECK(n >= 0, "FAIL_CLOSED: encode_compressed requires non-negative token_ids length, got ", n);
+            TORCH_CHECK(table_len >= 0 && table_len <= std::numeric_limits<int32_t>::max(),
+                "FAIL_CLOSED: encode_compressed lookup_table length exceeds int32_t range: ", table_len);
             py::array_t<int32_t> out({n});
             if (n == 0) {
                 return out;
             }
             auto out_view = out.mutable_unchecked<1>();
-            const int32_t *table_ptr = table_size > 0 ? table.data(0) : nullptr;
+            const int32_t *table_ptr = table_len > 0 ? table.data(0) : nullptr;
             {
                 py::gil_scoped_release release;
-                do_encode_compressed(static_cast<size_t>(n), tokens.data(0), static_cast<int32_t>(table_size), table_ptr, sentinel,
+                do_encode_compressed(static_cast<size_t>(n), tokens.data(0), static_cast<int32_t>(table_len), table_ptr, sentinel,
                     out_view.mutable_data(0));
             }
             return out;

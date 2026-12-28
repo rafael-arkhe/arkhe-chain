@@ -6,11 +6,11 @@
 
 #include "sequence.hpp"
 
-/// Atualiza e acumula os prompt logprobs por sequência.
-/// Pré-condições:
-/// - `seq_metadata_list.size() == prompt_logprobs.size()`
-/// - `seq_metadata_list[i] != nullptr` sempre que `prompt_logprobs[i].has_value()`
-///   (falha fail-closed via `TORCH_CHECK`).
+/// Atualiza prompt_logprobs acumulados por sequência.
+/// Pré-condições de contrato (verificadas em modo fail-closed via TORCH_CHECK):
+///  - seq_metadata_list.size() == prompt_logprobs.size()
+///  - para todo índice i com prompt_logprobs[i].has_value(), seq_metadata_list[i] != nullptr
+///    e seq_metadata_list[i]->prompt_tokens != nullptr
 inline std::vector<std::vector<double>> update_prompt_logprobs(
     const std::vector<SequenceMetadata *> &seq_metadata_list, const std::vector<std::optional<std::vector<double>>> &prompt_logprobs) {
     TORCH_CHECK(seq_metadata_list.size() == prompt_logprobs.size());
@@ -25,7 +25,7 @@ inline std::vector<std::vector<double>> update_prompt_logprobs(
         }
         auto &prompt_logprobs_ = prompt_logprobs[i].value();
         auto &seq_metadata = seq_metadata_list[i];
-        TORCH_CHECK(seq_metadata != nullptr, "FAIL_CLOSED: update_prompt_logprobs requires non-null seq_metadata at index ", i);
+        TORCH_CHECK(seq_metadata != nullptr, "FAIL_CLOSED: update_prompt_logprobs received null SequenceMetadata pointer at index ", i);
         if (seq_metadata->prompt_logprobs == std::nullopt) {
             seq_metadata->prompt_logprobs = prompt_logprobs_;
         } else {
