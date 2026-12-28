@@ -106,17 +106,18 @@ QUARANTINE_NETPOL_NAMESPACE_MISMATCH_CODE = "QUARANTINE_NETPOL_NAMESPACE_MISMATC
 QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE = "QUARANTINE_LABEL_PATCH_TARGET_MISMATCH"
 RUNTIME_HALT_SESSION_REVOCATION_INVALID_CODE = "RUNTIME_HALT_SESSION_REVOCATION_INVALID"
 RUNTIME_SESSION_REVOCATION_ACTION = "revoke_all_active_sessions"
-FORENSIC_MODE_MISMATCH_CODE = "FORENSIC_MODE_MISMATCH"
-TIMELINE_SLA_FLAG_MISMATCH_CODE = "TIMELINE_SLA_FLAG_MISMATCH"
+TENANT_CONTAINMENT_ACTIONS_INVALID_CODE = "TENANT_CONTAINMENT_ACTIONS_INVALID"
 TENANT_CONTAINMENT_ACTIONS_MISSING_CODE = "TENANT_CONTAINMENT_ACTIONS_MISSING"
+RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE = "RUNTIME_HALT_TARGET_INSTANCE_MISMATCH"
+RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE = "RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME"
 REQUIRED_TENANT_CONTAINMENT_ACTIONS: frozenset[str] = frozenset(
     {
         "enforce_tenant_trace_throttle_l2",
         "revoke_tenant_credentials_l3",
     }
 )
-RUNTIME_HALT_TARGET_MISMATCH_CODE = "RUNTIME_HALT_TARGET_MISMATCH"
-RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_MODE_CODE = "RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_MODE"
+FORENSIC_MODE_MISMATCH_CODE = "FORENSIC_MODE_MISMATCH"
+TIMELINE_SLA_FLAG_MISMATCH_CODE = "TIMELINE_SLA_FLAG_MISMATCH"
 MANDATORY_L5_SEVERITIES: frozenset[str] = frozenset({"critical", "high", "sev-1", "p0"})
 CANONICAL_JSON_PROFILE = "F0.1:UTF-8->NFC->RFC8785-JCS"
 
@@ -1419,17 +1420,18 @@ def _verify_target_containment_entry(
             tc_actions = tenant_containment.get("actions")
             if (
                 not isinstance(tc_actions, list)
-                or not all(isinstance(action, str) for action in tc_actions)
-                or not REQUIRED_TENANT_CONTAINMENT_ACTIONS.issubset(tc_actions)
+                or not tc_actions
+                or any(not isinstance(action, str) for action in tc_actions)
+                or frozenset(tc_actions) != REQUIRED_TENANT_CONTAINMENT_ACTIONS
             ):
                 findings.append(
                     VerificationFinding(
-                        code=TENANT_CONTAINMENT_ACTIONS_MISSING_CODE,
+                        code=TENANT_CONTAINMENT_ACTIONS_INVALID_CODE,
                         path=rel,
                         message=(
-                            f"{context_prefix}tenant_containment.actions deve ser uma lista de "
-                            f"strings contendo {sorted(REQUIRED_TENANT_CONTAINMENT_ACTIONS)} "
-                            f"(obtido: {tc_actions!r})."
+                            f"{context_prefix}tenant_containment.actions inválido ({tc_actions!r}); "
+                            "esperado conjunto exato "
+                            f"{sorted(REQUIRED_TENANT_CONTAINMENT_ACTIONS)!r}."
                         ),
                     )
                 )
@@ -1719,21 +1721,22 @@ def _verify_target_containment_entry(
                         ),
                     )
                 )
+            expected_instance = (
+                target_entry.get("instance")
+                if isinstance(target_entry, dict) and isinstance(target_entry.get("instance"), str)
+                else ""
+            )
+            rh_target_instance = runtime_halt.get("target_instance")
             if target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
-                expected_instance = (
-                    target_entry.get("instance") if isinstance(target_entry, dict) else None
-                )
-                rh_target_instance = runtime_halt.get("target_instance")
                 if (
-                    not isinstance(expected_instance, str)
-                    or not expected_instance.strip()
-                    or not isinstance(rh_target_instance, str)
+                    not isinstance(rh_target_instance, str)
                     or not rh_target_instance.strip()
+                    or not expected_instance.strip()
                     or rh_target_instance != expected_instance
                 ):
                     findings.append(
                         VerificationFinding(
-                            code=RUNTIME_HALT_TARGET_MISMATCH_CODE,
+                            code=RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE,
                             path=rel,
                             message=(
                                 f"{context_prefix}runtime_halt.target_instance "
@@ -1742,17 +1745,33 @@ def _verify_target_containment_entry(
                             ),
                         )
                     )
-            if mode == "runtime" and runtime_halt.get("planned_only") is not False:
+            elif rh_target_instance is not None and (
+                not isinstance(rh_target_instance, str) or rh_target_instance != expected_instance
+            ):
                 findings.append(
                     VerificationFinding(
-                        code=RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_MODE_CODE,
+                        code=RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE,
                         path=rel,
                         message=(
-                            f"{context_prefix}runtime_halt.planned_only deve ser False em "
-                            f"mode='runtime' (obtido: {runtime_halt.get('planned_only')!r})."
+                            f"{context_prefix}runtime_halt.target_instance "
+                            f"({rh_target_instance!r}) diverge de target.instance "
+                            f"({expected_instance!r})."
                         ),
                     )
                 )
+            if mode == "runtime":
+                rh_planned_only = runtime_halt.get("planned_only")
+                if rh_planned_only is not False:
+                    findings.append(
+                        VerificationFinding(
+                            code=RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE,
+                            path=rel,
+                            message=(
+                                f"{context_prefix}runtime_halt.planned_only deve ser False em "
+                                f"mode='runtime' (obtido: {rh_planned_only!r})."
+                            ),
+                        )
+                    )
             _verify_v1_h5_integrity_check(
                 runtime_halt.get("v1_h5_integrity_check"),
                 require_mandatory=requires_l5,
@@ -3433,7 +3452,7 @@ def _execute_runtime_containment(
         json.dumps(revocation_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
-    runtime_halt_payload: dict[str, Any] = {
+    result: dict[str, Any] = {
         "emergency_halt": True,
         "planned_only": False,
         "trace_level": trace_level,
@@ -3444,8 +3463,8 @@ def _execute_runtime_containment(
         "session_revocation_action": RUNTIME_SESSION_REVOCATION_ACTION,
     }
     if alert.instance:
-        runtime_halt_payload["target_instance"] = alert.instance
-    return runtime_halt_payload
+        result["target_instance"] = alert.instance
+    return result
 
 
 def _tenant_trace_level(alert: AlertContext) -> str:
