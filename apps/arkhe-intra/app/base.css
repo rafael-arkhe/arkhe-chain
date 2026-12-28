@@ -133,8 +133,8 @@
 .digest-compact .digest {
   min-height: 28px;
   padding: 4px 8px;
-  gap: 5px;
-  font-size: 11px;
+  gap: 4px;
+  font-size: var(--craft-font-size-min, 13px);
   line-height: 1.2;
   white-space: nowrap;
   max-width: 100%;
