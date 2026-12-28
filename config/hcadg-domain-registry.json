@@ -909,8 +909,8 @@
       "name": "Regulação emocional e modulação afetiva",
       "research_question": "Modela estados de valência e regulação emocional humana como variáveis externas sem atribuir experiência subjetiva ao sistema?",
       "epistemic_status": "UNASSESSED",
-      "acceptance_card_status": "PENDING",
-      "applicable": null
+      "acceptance_card_status": "SPECIFIED",
+      "applicable": true
     },
     {
       "domain_id": "H82",
@@ -919,7 +919,7 @@
       "research_question": "Incorpora restrições de sobrecarga, recuperação e limites operacionais análogos à alostase humana sem pressupor fisiologia biológica?",
       "epistemic_status": "UNASSESSED",
       "acceptance_card_status": "SPECIFIED",
-      "applicable": null,
+      "applicable": true,
       "acceptance_card": {
         "card_id": "AC-K-H82-v1",
         "status": "SPECIFIED",
@@ -955,7 +955,7 @@
       "research_question": "Detecta e mitiga padrões de dependência afetiva e vínculo parassocial na interação humano-agente respeitando limites relacionais?",
       "epistemic_status": "UNASSESSED",
       "acceptance_card_status": "SPECIFIED",
-      "applicable": null,
+      "applicable": true,
       "acceptance_card": {
         "card_id": "AC-K-H83-v1",
         "status": "SPECIFIED",
@@ -988,8 +988,8 @@
       "name": "Neuroplasticidade dependente de experiência",
       "research_question": "Caracteriza diferenças entre adaptação sináptica dependente de experiência e atualização paramétrica ou de memória em sistemas artificiais?",
       "epistemic_status": "UNASSESSED",
-      "acceptance_card_status": "PENDING",
-      "applicable": null
+      "acceptance_card_status": "SPECIFIED",
+      "applicable": true
     },
     {
       "domain_id": "H85",
@@ -997,8 +997,8 @@
       "name": "Restrições evolutivas de grupo e confiança",
       "research_question": "Considera limites humanos de tamanho de grupo, reciprocidade e calibração de confiança social sem extrapolar automaticamente para arquiteturas artificiais?",
       "epistemic_status": "UNASSESSED",
-      "acceptance_card_status": "PENDING",
-      "applicable": null
+      "acceptance_card_status": "SPECIFIED",
+      "applicable": true
     },
     {
       "domain_id": "H86",
@@ -1006,8 +1006,8 @@
       "name": "Contágio afetivo social",
       "research_question": "Identifica dinâmicas de propagação emocional em interações sociais e evita amplificação indevida ou simulação enganosa de afeto?",
       "epistemic_status": "UNASSESSED",
-      "acceptance_card_status": "PENDING",
-      "applicable": null
+      "acceptance_card_status": "SPECIFIED",
+      "applicable": true
     },
     {
       "domain_id": "H87",
@@ -1015,8 +1015,8 @@
       "name": "Autoconsciência interoceptiva e metacognitiva",
       "research_question": "Distingue monitoramento interoceptivo biológico humano de telemetria operacional interna do agente sem alegar senciência?",
       "epistemic_status": "UNASSESSED",
-      "acceptance_card_status": "PENDING",
-      "applicable": null
+      "acceptance_card_status": "SPECIFIED",
+      "applicable": true
     },
     {
       "domain_id": "H88",
@@ -1025,7 +1025,7 @@
       "research_question": "Avalia degradação de qualidade decisória humana sob alta carga sequencial e sua diferença estrutural em relação a limites computacionais?",
       "epistemic_status": "UNASSESSED",
       "acceptance_card_status": "SPECIFIED",
-      "applicable": null,
+      "applicable": true,
       "acceptance_card": {
         "card_id": "AC-K-H88-v1",
         "status": "SPECIFIED",

@@ -14,6 +14,7 @@ import {
   buildRateLimitHeaders,
   checkApiRateLimit,
   checkLoginAccountRateLimit,
+  extractClientIp,
   verifyLoginTurnstile,
 } from './auth-protection.mjs';
 import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise } from './enterprise.mjs';
@@ -22,8 +23,7 @@ import { billingAction, billingAlerts, billingInvoices, billingPlans, billingSta
 import { readDocument, readAudit, createDocument, updateDocument, challenge, transition, publish, reconcile, exportDocument, requireDocument, verifyDocument, summary, demand, Fault } from './documents.mjs';
 import { queryAudit, exportAudit } from './audit.mjs';
 import { existsSync } from 'node:fs';
-import { readiness } from './store.mjs';
-import { events } from './store.mjs';
+import { appendEvent, events, readiness } from './store.mjs';
 import { askOllama } from './ollama.mjs';
 import { overview as developmentOverview, developmentCatalog, etagMatches, DEVELOPMENT_CATALOG_CACHE_CONTROL, startRun, readRun, reviewChallenge, decideRun, rejectRun, haltRun, usfRepositorySnapshot } from './development.mjs';
 import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
@@ -202,6 +202,46 @@ function extractLoginContext(request) {
   const reqOrigin = (request.headers.get('origin') || '').trim() || null;
   return { ip, userAgent, origin: reqOrigin };
 }
+const USF_NORMATIVE_FIELDS = Object.freeze({
+  ui_authority: 'Sem autoridade de segurança',
+  authority_engine: 'USF-FND-003',
+  freeze_gate: 'NOT_AUTHORIZED',
+  original_rc4_source_127ed848: 'NOT_RECOVERED',
+});
+
+function buildUsfErrorPayload(status, code, message, extra = {}) {
+  return {
+    error: message,
+    code,
+    status,
+    ...extra,
+    ...USF_NORMATIVE_FIELDS,
+  };
+}
+
+function recordUsfAccessDenied({ request, status, code, reason, user = null }) {
+  const auditEvent = {
+    event: 'usf_snapshot_access_denied',
+    route: 'usf/snapshot',
+    method: 'GET',
+    status,
+    code,
+    reason,
+    actorId: user?.id ?? null,
+    actorRole: user?.role ?? null,
+    clientIp: extractClientIp(request),
+    ...USF_NORMATIVE_FIELDS,
+    timestamp: new Date().toISOString(),
+  };
+  try {
+    appendEvent(user?.id || 'anonymous', 'usf_snapshot_access_denied', 'usf:snapshot', auditEvent);
+  } catch {
+    // Em ambientes sem banco inicializado, mantém a trilha estruturada em stdout sem vazar segredos.
+  }
+  process.stdout.write(`${JSON.stringify({ level: 'warn', ...auditEvent })}\n`);
+  return auditEvent;
+}
+
 function json(value, status = 200, headers = {}) { return Response.json(value, { status, headers: { ...SECURITY_HEADERS, ...headers } }); }
 async function body(request, maxBytes = 262144) {
   demand(request.headers.get('content-type')?.split(';')[0] === 'application/json', 415, 'Envie JSON.');
@@ -230,6 +270,23 @@ async function dispatch(request, segments = []) {
     if (path === 'health' && method === 'GET') return json({ status: 'ok', service: 'arkhe-intra', authority: false });
     const rateDecision = checkApiRateLimit({ request, path, method });
     if (!rateDecision.allowed) {
+      if (path === 'usf/snapshot' && method === 'GET') {
+        const caller = session(cookie(request)) || null;
+        recordUsfAccessDenied({
+          request,
+          status: 429,
+          code: 'USF_RATE_LIMITED',
+          reason: 'rate_limited',
+          user: caller,
+        });
+        return json(
+          buildUsfErrorPayload(429, 'USF_RATE_LIMITED', rateDecision.message, {
+            retryAfterSeconds: rateDecision.retryAfterSeconds,
+          }),
+          429,
+          buildRateLimitHeaders(rateDecision),
+        );
+      }
       return json(
         {
           error: rateDecision.message,
@@ -276,7 +333,17 @@ async function dispatch(request, segments = []) {
       });
       return json(result.user, 200, { 'Set-Cookie': `arkhe_session=${result.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${cookieDomainAttr()}${origin().startsWith('https:') ? '; Secure' : ''}` });
     }
-    const user = session(cookie(request)); demand(user, 401, 'Entre com sua conta para continuar.');
+    const user = session(cookie(request));
+    if (!user && path === 'usf/snapshot' && method === 'GET') {
+      recordUsfAccessDenied({
+        request,
+        status: 401,
+        code: 'USF_UNAUTHENTICATED',
+        reason: 'unauthenticated',
+        user: null,
+      });
+    }
+    demand(user, 401, 'Entre com sua conta para continuar.');
     if (path === 'billing' && method === 'GET') {
       demand(user.role === 'owner', 403, 'Faturamento exige governança.');
       return json(await billingState());
@@ -398,7 +465,33 @@ async function dispatch(request, segments = []) {
       });
     }
     if (path === 'usf/snapshot' && method === 'GET') {
-      return json(usfRepositorySnapshot(user));
+      try {
+        return json(usfRepositorySnapshot(user));
+      } catch (err) {
+        if (err?.status === 403) {
+          const reason = err.reason === 'invalid_schema_path' ? 'invalid_schema_path' : 'non_owner';
+          recordUsfAccessDenied({
+            request,
+            status: 403,
+            code: 'USF_FORBIDDEN',
+            reason,
+            user,
+          });
+          return json(
+            buildUsfErrorPayload(
+              403,
+              'USF_FORBIDDEN',
+              err.message || 'O snapshot USF P7 exige governança (perfil owner).',
+            ),
+            403,
+          );
+        }
+        const message =
+          err?.status === 503 && typeof err.message === 'string' && err.message.trim()
+            ? err.message
+            : 'Snapshot USF P7 temporariamente indisponível em modo fail-closed.';
+        return json(buildUsfErrorPayload(503, 'USF_SNAPSHOT_UNAVAILABLE', message), 503);
+      }
     }
     if (path === 'development/runs' && method === 'POST') return json(await startRun(user, await body(request)), 202);
     if (segments[0] === 'development' && segments[1] === 'runs' && /^[a-f0-9-]{36}$/.test(segments[2] || '')) {

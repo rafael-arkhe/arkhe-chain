@@ -79,7 +79,13 @@ class DriverSamplingInputs:
 class FlopsEstimator:
     def __init__(
         self, model_metadata: typing.Any, *, yoco_mode: str = "off", keep_tokens: typing.SupportsInt | typing.SupportsIndex = 0
-    ) -> None: ...
+    ) -> None:
+        """
+        Inicializa o estimador de FLOPs com validação fail-closed de metadados:
+        exige n_layer >= 0, 0 <= n_prefill_layer <= n_layer, comprimento >= n_layer
+        nos 12 vetores por camada, ratio > 0 sempre que packed/local_index/kproj/add_pairs
+        for usado e index_candidate_block_size[i] > 0 quando index_candidate_blocks[i] > 0.
+        """
     def calc_flops(
         self,
         q: typing.SupportsInt | typing.SupportsIndex,

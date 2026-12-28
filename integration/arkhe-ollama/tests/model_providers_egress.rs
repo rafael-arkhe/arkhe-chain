@@ -1210,7 +1210,8 @@ async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() 
         );
     }
 
-    // 2. Rejeita endereços privados, CGNAT, ULA, link-local, metadata de nuvem e indefinidos em qualquer esquema.
+    // 2. Rejeita endereços privados (RFC 1918), CGNAT, reservados, multicast, link-local,
+    //    ULA/IMDSv6, indefinidos e hostnames conhecidos de metadata em qualquer esquema.
     for blocked_url in [
         "http://169.254.169.254/latest",
         "https://169.254.169.254/latest",
@@ -1225,17 +1226,44 @@ async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() 
         "https://[::]/v1",
         "https://[::ffff:169.254.169.254]/latest",
         "https://[::ffff:0.0.0.0]/v1",
+        // RFC 1918 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)
         "https://10.0.0.1/v1",
         "https://172.16.0.1/v1",
+        "https://172.31.255.254/v1",
         "https://192.168.1.1/v1",
+        // CGNAT (100.64.0.0/10) e Alibaba IMDS (100.100.100.200)
         "https://100.64.0.1/v1",
         "https://100.100.100.200/v1",
-        "https://[fd00:ec2::254]/v1",
+        "https://100.127.255.254/v1",
+        // Faixas reservadas (240.0.0.0/4) e broadcast
+        "https://240.0.0.1/v1",
+        "https://255.255.255.255/v1",
+        // Multicast IPv4 e IPv6
+        "https://224.0.0.1/v1",
+        "https://[ff02::1]/v1",
+        // IPv6 ULA (fc00::/7) e AWS IMDSv6 (fd00:ec2::254)
         "https://[fc00::1]/v1",
+        "https://[fd12:3456:789a::1]/v1",
+        "http://[fd00:ec2::254]/latest",
+        "https://[fd00:ec2::254]/latest",
+        "https://[fd00:ec2::254]/v1",
+        // Equivalentes IPv4-mapped e IPv4-compatible em IPv6
+        "https://[::ffff:10.0.0.1]/v1",
+        "https://[::ffff:100.64.0.1]/v1",
+        "https://[::10.0.0.1]/v1",
+        // Hostnames de metadata de nuvem conhecidos (incluindo FQDN com ponto final)
+        "http://metadata.google.internal/computeMetadata/v1",
+        "https://metadata.google.internal/computeMetadata/v1",
         "https://metadata.google.internal/v1",
+        "https://METADATA.GOOGLE.INTERNAL./v1",
+        "https://metadata.goog/v1",
+        "https://metadata/v1",
+        "https://instance-data/v1",
+        "https://metadata.aws.internal/v1",
+        "https://metadata.azure.internal/v1",
     ] {
         let Err(err) = base_cfg().with_base_url(blocked_url) else {
-            panic!("deve rejeitar URL link-local/metadata/indefinida {blocked_url}");
+            panic!("deve rejeitar URL privada/link-local/metadata/indefinida {blocked_url}");
         };
         assert!(
             matches!(err, ModelProviderError::InvalidRequest(_)),
@@ -1272,6 +1300,8 @@ async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() 
         "http://[::1]:8080/v1",
         "http://localhost:8080/v1",
         "https://api.openai.com/v1",
+        "https://100.63.255.254/v1",
+        "https://172.32.0.1/v1",
     ] {
         base_cfg()
             .with_base_url(allowed_url)
