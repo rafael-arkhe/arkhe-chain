@@ -732,6 +732,11 @@ pub struct AttestationIpcResponse {
     /// Resumo criptográfico da versão exata da regra/objetivo vigente vinculado ao recibo IPC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_version_digest: Option<Digest32>,
+    /// Resumo canônico SHA-256 opcional da [`arkhe_tee::ModelAttestation`] validada durante
+    /// esta emissão (exposto no envelope IPC e registrado no ledger atômico fora da assinatura
+    /// Ed25519 de `ConstitutionalAttestationPayload`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_attestation_digest: Option<Digest32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation: Option<SignedConstitutionalAttestation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -756,6 +761,7 @@ impl AttestationIpcResponse {
             ok: false,
             verifying_key_hex: None,
             policy_version_digest: None,
+            model_attestation_digest: None,
             attestation: None,
             persistence_proof: None,
             window_closing_alert: None,
@@ -1154,6 +1160,7 @@ async fn handle_connection(
                         ok,
                         verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
                         policy_version_digest: None,
+                        model_attestation_digest: None,
                         attestation: None,
                         persistence_proof: None,
                         window_closing_alert: None,
@@ -1177,6 +1184,7 @@ async fn handle_connection(
                     ok: true,
                     verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
                     policy_version_digest: None,
+                    model_attestation_digest: None,
                     attestation: None,
                     persistence_proof: None,
                     window_closing_alert: None,
@@ -1237,6 +1245,7 @@ async fn handle_connection(
                                             service.verifying_key().to_bytes(),
                                         )),
                                         policy_version_digest: Some(active_digest),
+                                        model_attestation_digest: None,
                                         attestation: Some(attestation),
                                         persistence_proof: Some(proof),
                                         window_closing_alert,
