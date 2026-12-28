@@ -21,6 +21,7 @@ pub const DEFAULT_FEEPAY_WALLET_LIMIT: u64 = 100;
 
 /// Limites de confiança esperados para a ponte Axelar GMP na Juno.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AxelarTrustBounds {
     pub validator_set_size: u32,
     pub voting_model: String,
@@ -72,6 +73,7 @@ impl AxelarTrustBounds {
 
 /// Configuração do cliente CosmWasm/Juno para o contrato `ReceiptAnchor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CosmWasmAnchorConfig {
     pub lcd_url: String,
     pub chain_id: String,
@@ -123,6 +125,7 @@ impl CosmWasmAnchorConfig {
 
 /// Espelho Rust do `AnchoredReceipt` persistido no contrato CosmWasm `ReceiptAnchor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CosmWasmAnchoredReceipt {
     pub source_chain: String,
     pub receipt_hash: String,
@@ -143,6 +146,7 @@ pub struct CosmWasmAnchoredReceipt {
 
 /// Espelho Rust do `AnchorStateResponse` do contrato CosmWasm `ReceiptAnchor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CosmWasmAnchorState {
     pub sequence: u64,
     pub latest_receipt_hash: String,
@@ -152,6 +156,7 @@ pub struct CosmWasmAnchorState {
 
 /// Expectativa local de um recibo a ser verificado na Juno.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpectedJunoReceipt {
     pub source_chain: String,
     pub receipt_hash: String,
