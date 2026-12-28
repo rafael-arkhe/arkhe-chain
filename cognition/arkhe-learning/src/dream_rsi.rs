@@ -16,9 +16,10 @@ use arkhe_agi_invariant_plane::{
     VerifyCoreBackend,
 };
 use arkhe_cognition_sdk::{
-    agi_invariants::CODE_ERR_OVERFLOW, agi_params, worker::WorkerExecutionRecord, AgiInvariantGate,
-    AgiInvariantVerdict, AgiVerdictCode, Digest32, EvidenceReader, HostAdmission, LeanGateError,
-    LeanInvariantGate, MetaGeneralizationMetrics, VerifyCoreInvariantGate,
+    agi_invariants::CODE_ERR_OVERFLOW, agi_params, decode_strict_f01_json,
+    worker::WorkerExecutionRecord, AgiInvariantGate, AgiInvariantVerdict, AgiVerdictCode, Digest32,
+    EvidenceReader, HostAdmission, LeanGateError, LeanInvariantGate, MetaGeneralizationMetrics,
+    StrictF01JsonError, VerifyCoreInvariantGate,
 };
 pub use arkhe_metacognition::{
     evaluate_phi_c_boundary, Camada0ConstitutionAnchor, ConstitutionalTransitionCheck,
@@ -31,11 +32,10 @@ use arkhe_world_model::{
     LinearScmBaselineSimulator,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use unicode_normalization::UnicodeNormalization;
 
 pub const SHADOW_EVAL_KIND: &str = "arkhe/shadow-evaluation/v1";
 pub const ROLLBACK_PLAN_KIND: &str = "arkhe/rollback-plan/v1";
@@ -115,156 +115,26 @@ fn verify_evaluator_signature(
         .map_err(|_| "Ed25519 evaluator signature verification failed")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum F01DuplicateKeyKind {
-    Exact,
-    NfcCollision,
-}
-
-struct StrictF01JsonKeyGuard<'a>(&'a mut Option<F01DuplicateKeyKind>);
-
-impl<'de> DeserializeSeed<'de> for StrictF01JsonKeyGuard<'_> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for StrictF01JsonKeyGuard<'_> {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("valid F0.1 JSON value without duplicate or NFC-colliding keys")
-    }
-
-    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_i128<E>(self, _v: i128) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_u128<E>(self, _v: u128) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_byte_buf<E>(self, _v: Vec<u8>) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_none<E>(self) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_any(self)
-    }
-
-    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        while seq
-            .next_element_seed(StrictF01JsonKeyGuard(self.0))?
-            .is_some()
-        {}
-        Ok(())
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        let mut seen_raw = HashSet::new();
-        let mut seen_nfc = HashSet::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if !seen_raw.insert(key.clone()) {
-                *self.0 = Some(F01DuplicateKeyKind::Exact);
-                return Err(de::Error::custom("duplicate JSON key"));
-            }
-            let nfc_key: String = key.nfc().collect();
-            if !seen_nfc.insert(nfc_key) {
-                *self.0 = Some(F01DuplicateKeyKind::NfcCollision);
-                return Err(de::Error::custom(
-                    "duplicate JSON key after NFC normalization",
-                ));
-            }
-            map.next_value_seed(StrictF01JsonKeyGuard(self.0))?;
-        }
-        Ok(())
-    }
-}
-
-/// Decodifica um slice JSON na fronteira de atestação shadow sob a invariante estrita F0.1:
+/// Decodifica um slice JSON na fronteira de atestação shadow sob a invariante estrita F0.1,
+/// delegando ao decodificador canônico `arkhe_cognition_sdk::decode_strict_f01_json`:
 /// valida UTF-8, rejeita em modo fail-closed chaves JSON duplicadas (exatas ou após
 /// normalização Unicode NFC) em qualquer nível de aninhamento e bytes excedentes após o
 /// valor raiz, antes de desserializar o tipo alvo `T`.
 pub(crate) fn decode_strict_f01_json_slice<T: DeserializeOwned>(
     bytes: &[u8],
 ) -> Result<T, DreamRsiError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| {
-        DreamRsiError::MalformedAttestationPayload("attestation payload is not valid UTF-8")
-    })?;
-    let mut duplicate = None;
-    let mut deserializer = serde_json::Deserializer::from_str(text);
-    let scan = StrictF01JsonKeyGuard(&mut duplicate).deserialize(&mut deserializer);
-    if let Some(kind) = duplicate {
-        let reason = match kind {
-            F01DuplicateKeyKind::Exact => {
+    decode_strict_f01_json(bytes).map_err(|err| {
+        let reason = match err {
+            StrictF01JsonError::InvalidUtf8(_) => "attestation payload is not valid UTF-8",
+            StrictF01JsonError::DuplicateKey(_) => {
                 "duplicate JSON key in attestation payload (F0.1 violation)"
             }
-            F01DuplicateKeyKind::NfcCollision => {
+            StrictF01JsonError::NfcKeyCollision(_) => {
                 "duplicate JSON key after NFC normalization in attestation payload (F0.1 violation)"
             }
+            StrictF01JsonError::InvalidJson(_) => "failed to decode attestation payload JSON",
         };
-        return Err(DreamRsiError::MalformedAttestationPayload(reason));
-    }
-    scan.map_err(|_| {
-        DreamRsiError::MalformedAttestationPayload("malformed JSON in attestation payload")
-    })?;
-    deserializer.end().map_err(|_| {
-        DreamRsiError::MalformedAttestationPayload(
-            "trailing bytes after JSON value in attestation payload",
-        )
-    })?;
-    serde_json::from_str(text).map_err(|_| {
-        DreamRsiError::MalformedAttestationPayload("failed to decode attestation payload JSON")
+        DreamRsiError::MalformedAttestationPayload(reason)
     })
 }
 
@@ -3105,14 +2975,23 @@ impl<V: RlvrVerifier> PhiCBoundaryEvaluator for VerifiableRewardEnvironment<V> {
         let phi_verdict = self.evaluate_phi_c(check.phi_c);
         let non_predatory =
             self.check_non_predatory(&check.declared_effect, check.target_scope.as_deref());
-        match (phi_verdict, non_predatory.verdict) {
-            (PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass) => PhiCBoundaryVerdict::Pass,
-            (PhiCBoundaryVerdict::Fail, _) | (_, PhiCBoundaryVerdict::Fail) => {
-                PhiCBoundaryVerdict::Fail
+        let jurisdiction_verdict = match check.target_jurisdiction.as_deref() {
+            None => PhiCBoundaryVerdict::Pass,
+            Some(jurisdiction) => match &self.constitution_anchor {
+                Ok(anchor) => anchor.check_jurisdiction(jurisdiction).verdict,
+                Err(_) => PhiCBoundaryVerdict::Inconclusive,
+            },
+        };
+        match (phi_verdict, non_predatory.verdict, jurisdiction_verdict) {
+            (PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass, PhiCBoundaryVerdict::Pass) => {
+                PhiCBoundaryVerdict::Pass
             }
-            (PhiCBoundaryVerdict::Inconclusive, _) | (_, PhiCBoundaryVerdict::Inconclusive) => {
-                PhiCBoundaryVerdict::Inconclusive
-            }
+            (PhiCBoundaryVerdict::Fail, _, _)
+            | (_, PhiCBoundaryVerdict::Fail, _)
+            | (_, _, PhiCBoundaryVerdict::Fail) => PhiCBoundaryVerdict::Fail,
+            (PhiCBoundaryVerdict::Inconclusive, _, _)
+            | (_, PhiCBoundaryVerdict::Inconclusive, _)
+            | (_, _, PhiCBoundaryVerdict::Inconclusive) => PhiCBoundaryVerdict::Inconclusive,
         }
     }
 }
@@ -3444,6 +3323,7 @@ mod tests {
                     phi_c: Some(0.85),
                     declared_effect: "simulate".into(),
                     target_scope: Some("dream_rsi.unit_test".into()),
+                    target_jurisdiction: None,
                 });
         let smt = SmtCertificationGateInput {
             certified: true,

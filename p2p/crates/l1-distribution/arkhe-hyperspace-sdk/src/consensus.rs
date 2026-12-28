@@ -1,5 +1,5 @@
 use arkhe_consensus_core::{
-    ConsensusCoreError, EquivocationEvidence, ValidatorRegistry, ValidatorSet,
+    bft_quorum_threshold, ConsensusCoreError, EquivocationEvidence, ValidatorRegistry, ValidatorSet,
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{
@@ -26,8 +26,7 @@ pub const fn required_remote_acks_for_peers(total_peers: usize) -> usize {
         return 0;
     }
     let total_nodes = total_peers.saturating_add(1);
-    let quorum = total_nodes.saturating_mul(2) / 3 + 1;
-    quorum.saturating_sub(1)
+    bft_quorum_threshold(total_nodes).saturating_sub(1)
 }
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
@@ -329,14 +328,9 @@ impl MysticetiDagState {
         Self::with_validators(validators, trust_roots)
     }
 
-    /// Retorna o limiar estrito de quórum BFT: menor inteiro estritamente maior que `2/3 * n`
-    /// (`n.saturating_mul(2) / 3 + 1`), preservando interseção bizantina para qualquer `n >= 1`.
+    /// Retorna o limiar estrito de quórum BFT (`floor(2N / 3) + 1` para `N >= 1`, `0` para `N == 0`).
     pub fn quorum_threshold(&self) -> usize {
-        let n = self.ordered_validators.len();
-        if n == 0 {
-            return 0;
-        }
-        n.saturating_mul(2) / 3 + 1
+        bft_quorum_threshold(self.ordered_validators.len())
     }
 
     /// Deterministically selects the leader for 1-indexed `wave`, excluding jailed validators.
@@ -403,9 +397,9 @@ impl MysticetiDagState {
         parents
     }
 
-    /// Validates and inserts a signed [`DagBlock`], detecting equivocation and advancing
-    /// 3-round Mysticeti wave commits.
-    pub fn insert_block(&mut self, block: DagBlock) -> Result<(), ConsensusError> {
+    /// Valida um [`DagBlock`] assinado (orçamento de gossip, comitê/trust root, assinatura ML-DSA-65,
+    /// rodada, duplicata, pais e anti-equivocação) em tempo O(P) **sem mutar** `self`.
+    pub fn validate_block_insertion(&self, block: &DagBlock) -> Result<(), ConsensusError> {
         let size = block.estimated_serialized_size();
         if size > MAX_DAG_BLOCK_GOSSIP_BYTES {
             return Err(ConsensusError::GossipBudgetExceeded {
@@ -472,7 +466,7 @@ impl MysticetiDagState {
             }
         }
 
-        // 6. Detect equivocation: conflicting signed block for same (round, author)
+        // 6. Detect equivocation: conflicting signed block for same (round, author) without mutating state
         let slot = (block.round, block.author.clone());
         if let Some(existing_hash) = self.author_round_blocks.get(&slot) {
             let existing_block = self
@@ -484,12 +478,8 @@ impl MysticetiDagState {
                 author: block.author.clone(),
                 author_pubkey: block.author_pubkey.clone(),
                 block_a: existing_block.clone(),
-                block_b: block,
+                block_b: block.clone(),
             };
-            if let Ok(evidence) = proof.to_evidence() {
-                let _ = self.registry.record_equivocation(&evidence);
-            }
-            self.equivocations.push(proof.clone());
             return Err(ConsensusError::EquivocationDetected {
                 round: proof.round,
                 author: proof.author.clone(),
@@ -497,7 +487,24 @@ impl MysticetiDagState {
             });
         }
 
+        Ok(())
+    }
+
+    /// Validates and inserts a signed [`DagBlock`], detecting equivocation and advancing
+    /// 3-round Mysticeti wave commits.
+    pub fn insert_block(&mut self, block: DagBlock) -> Result<(), ConsensusError> {
+        if let Err(err) = self.validate_block_insertion(&block) {
+            if let ConsensusError::EquivocationDetected { ref proof, .. } = err {
+                if let Ok(evidence) = proof.to_evidence() {
+                    let _ = self.registry.record_equivocation(&evidence);
+                }
+                self.equivocations.push((**proof).clone());
+            }
+            return Err(err);
+        }
+
         // 7. Insert authenticated block into DAG
+        let slot = (block.round, block.author.clone());
         let block_round = block.round;
         let block_hash = block.block_hash;
         if block_round > self.current_round {
@@ -514,6 +521,39 @@ impl MysticetiDagState {
         self.try_commit_waves(block_round);
 
         Ok(())
+    }
+
+    /// Remove um bloco ainda não confirmado do DAG em memória e restaura `current_round`
+    /// sem regredir abaixo de blocos ainda ativos em rodadas iguais ou superiores.
+    ///
+    /// Complexidade: remoção em `HashMap` é O(1) médio / O(N) pior caso; remoção no índice
+    /// da rodada (`round_blocks`) é O(K) onde K é o número de blocos na rodada (K <= N),
+    /// com O(1) de espaço auxiliar.
+    pub fn rollback_uncommitted_block(&mut self, block_hash: &Digest32, prev_round: u64) -> bool {
+        let Some(block) = self.blocks.remove(block_hash) else {
+            return false;
+        };
+
+        let slot = (block.round, block.author);
+        if self.author_round_blocks.get(&slot) == Some(block_hash) {
+            self.author_round_blocks.remove(&slot);
+        }
+
+        if let Some(hashes) = self.round_blocks.get_mut(&block.round) {
+            hashes.retain(|h| h != block_hash);
+            if hashes.is_empty() {
+                self.round_blocks.remove(&block.round);
+            }
+        }
+
+        self.finalized_blocks.remove(block_hash);
+
+        if self.current_round <= block.round && !self.round_blocks.contains_key(&block.round) {
+            let max_remaining_round = self.round_blocks.keys().copied().max().unwrap_or(0);
+            self.current_round = max_remaining_round.max(prev_round);
+        }
+
+        true
     }
 
     fn try_commit_waves(&mut self, cert_round: u64) {
@@ -793,20 +833,22 @@ mod tests {
 
     #[test]
     fn test_mysticeti_quorum_threshold_enforces_bft_intersection_for_all_committee_sizes() {
+        assert_eq!(MysticetiDagState::new().quorum_threshold(), 0);
+        assert_eq!(required_remote_acks_for_peers(0), 0);
+
         let all_validators: Vec<(String, MlDsa65KeyPair)> = (1..=12)
             .map(|i| (format!("val{i:02}"), MlDsa65KeyPair::generate()))
             .collect();
 
         // Verifica o limiar estrito BFT (> 2/3 * N) e a interseção bizantina (2q - N >= f + 1)
         // para todos os tamanhos de comitê N = 1..=12, bem como o helper de ACKs remotos.
-        assert_eq!(required_remote_acks_for_peers(0), 0);
         for n in 1..=12usize {
             let committee: BTreeMap<String, MlDsa65PublicKey> = all_validators[..n]
                 .iter()
                 .map(|(id, kp)| (id.clone(), kp.public.clone()))
                 .collect();
             let dag = MysticetiDagState::from_committee(committee).unwrap();
-            let expected_quorum = n.saturating_mul(2) / 3 + 1;
+            let expected_quorum = bft_quorum_threshold(n);
             let f = (n - 1) / 3;
             let q = dag.quorum_threshold();
 
@@ -946,5 +988,119 @@ mod tests {
             );
             assert!(dag.committed_waves().contains_key(&1));
         }
+    }
+
+    #[test]
+    fn test_validate_block_insertion_is_pure_and_enforces_all_invariants() {
+        let (validators, mut dag) = setup_4_validator_committee();
+        let (id1, kp1) = &validators[0];
+
+        // 1. Bloco válido passa na validação pura sem mutar o DAG.
+        let r1 = DagBlock::new_signed(1, id1.clone(), vec![], b"pure-r1", kp1);
+        assert_eq!(dag.validate_block_insertion(&r1), Ok(()));
+        assert_eq!(dag.get_round(), 0);
+        assert!(dag.blocks.is_empty());
+        assert!(!dag.has_author_block_in_round(1, id1));
+
+        // 2. Inserção real avança o DAG para a rodada 1.
+        let r1_hash = r1.block_hash;
+        dag.insert_block(r1.clone()).unwrap();
+        assert_eq!(dag.get_round(), 1);
+        assert_eq!(dag.blocks.len(), 1);
+
+        // 3. Bloco duplicado é rejeitado sem mutação.
+        assert_eq!(
+            dag.validate_block_insertion(&r1),
+            Err(ConsensusError::DuplicateBlock)
+        );
+
+        // 4. Equivocação é detectada na validação pura sem mutar equivocations nem aplicar jail.
+        let equiv = DagBlock::new_signed(1, id1.clone(), vec![], b"pure-r1-conflict", kp1);
+        assert!(matches!(
+            dag.validate_block_insertion(&equiv),
+            Err(ConsensusError::EquivocationDetected { round: 1, .. })
+        ));
+        assert!(dag.equivocations().is_empty());
+        assert!(!dag.is_validator_jailed(id1));
+
+        // 5. Pais duplicados, ausentes e rodada fora do intervalo são rejeitados sem mutação.
+        let dup_parent = DagBlock::new_signed(2, id1.clone(), vec![r1_hash, r1_hash], b"dup", kp1);
+        assert_eq!(
+            dag.validate_block_insertion(&dup_parent),
+            Err(ConsensusError::DuplicateParent)
+        );
+        let missing = arkhe_core::hash_blake3(b"missing-parent");
+        let missing_parent = DagBlock::new_signed(2, id1.clone(), vec![missing], b"miss", kp1);
+        assert_eq!(
+            dag.validate_block_insertion(&missing_parent),
+            Err(ConsensusError::MissingParent(missing))
+        );
+        let oob = DagBlock::new_signed(3, id1.clone(), vec![r1_hash], b"oob", kp1);
+        assert!(matches!(
+            dag.validate_block_insertion(&oob),
+            Err(ConsensusError::OutOfRangeRound {
+                round: 3,
+                current_round: 1
+            })
+        ));
+        assert_eq!(dag.get_round(), 1);
+        assert_eq!(dag.blocks.len(), 1);
+    }
+
+    #[test]
+    fn test_rollback_uncommitted_block_restores_dag_and_round() {
+        let (validators, mut dag) = setup_4_validator_committee();
+        let (id1, kp1) = &validators[0];
+        let (id2, kp2) = &validators[1];
+
+        // Caso 1: rollback do único bloco da rodada 1 restaura current_round para 0.
+        let prev_round = dag.current_round;
+        assert_eq!(prev_round, 0);
+        let b1 = DagBlock::new_signed(1, id1.clone(), vec![], b"uncommitted-r1", kp1);
+        let b1_hash = b1.block_hash;
+        dag.insert_block(b1.clone()).unwrap();
+        assert_eq!(dag.current_round, 1);
+        assert!(dag.blocks.contains_key(&b1_hash));
+        assert!(dag.has_author_block_in_round(1, id1));
+        assert_eq!(dag.sorted_round_parents(1), vec![b1_hash]);
+
+        assert!(dag.rollback_uncommitted_block(&b1_hash, prev_round));
+        assert_eq!(dag.current_round, 0);
+        assert!(!dag.blocks.contains_key(&b1_hash));
+        assert!(!dag.has_author_block_in_round(1, id1));
+        assert!(dag.sorted_round_parents(1).is_empty());
+
+        // Idempotência: segundo rollback do mesmo hash é no-op.
+        assert!(!dag.rollback_uncommitted_block(&b1_hash, prev_round));
+
+        // Re-inserção após rollback deve ser aceita sem conflito de duplicata ou equivocação.
+        dag.insert_block(b1).unwrap();
+        assert_eq!(dag.current_round, 1);
+
+        // Caso 2: bloco concorrente na mesma rodada preserva current_round = 1.
+        let b1_peer = DagBlock::new_signed(1, id2.clone(), vec![], b"peer-r1", kp2);
+        let b1_peer_hash = b1_peer.block_hash;
+        dag.insert_block(b1_peer).unwrap();
+
+        assert!(dag.rollback_uncommitted_block(&b1_hash, 0));
+        assert_eq!(dag.current_round, 1);
+        assert!(!dag.blocks.contains_key(&b1_hash));
+        assert!(dag.blocks.contains_key(&b1_peer_hash));
+        assert!(!dag.has_author_block_in_round(1, id1));
+        assert!(dag.has_author_block_in_round(1, id2));
+        assert_eq!(dag.sorted_round_parents(1), vec![b1_peer_hash]);
+
+        // Caso 3: rollback de bloco na rodada 2 restaura current_round para 1.
+        let prev_before_r2 = dag.current_round;
+        assert_eq!(prev_before_r2, 1);
+        let b2 = DagBlock::new_signed(2, id1.clone(), vec![b1_peer_hash], b"r2", kp1);
+        let b2_hash = b2.block_hash;
+        dag.insert_block(b2).unwrap();
+        assert_eq!(dag.current_round, 2);
+
+        assert!(dag.rollback_uncommitted_block(&b2_hash, prev_before_r2));
+        assert_eq!(dag.current_round, 1);
+        assert!(!dag.blocks.contains_key(&b2_hash));
+        assert!(dag.sorted_round_parents(2).is_empty());
     }
 }

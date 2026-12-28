@@ -21,7 +21,8 @@ use arkhe_kernel::{
     safety_lease::{SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus},
 };
 use arkhe_safety_protocol::{
-    decode_json_line, SafetyReceiptInput, SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX,
+    decode_json_line, read_bounded_file_to_string, SafetyReceiptInput, SignedHeartbeatUpdate,
+    GENESIS_RECEIPT_HASH_HEX, MAX_CANONICAL_LINE_BYTES,
 };
 use arkhe_safety_transport::{
     bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy,
@@ -81,9 +82,12 @@ pub fn parse_capabilities_json(raw: &str) -> Result<Vec<CapabilitySpec>, String>
     })
 }
 
+/// Limite máximo de bytes aceitos ao carregar o arquivo JSON de capacidades em disco.
+pub const MAX_CAPABILITIES_FILE_BYTES: u64 = MAX_CANONICAL_LINE_BYTES as u64;
+
 /// Carrega e interpreta o arquivo JSON de capacidades a partir de um caminho em disco.
 pub fn load_capabilities_from_path(path: &Path) -> Result<Vec<CapabilitySpec>, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| {
+    let raw = read_bounded_file_to_string(path, MAX_CAPABILITIES_FILE_BYTES).map_err(|e| {
         format!(
             "falha ao ler arquivo de capacidades {}: {e}",
             path.display()
@@ -355,6 +359,7 @@ pub struct SafetyIpcResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SafetyAuditEvent {
     #[serde(default)]
     pub instance_id: String,
@@ -1153,6 +1158,7 @@ impl SafetyPlaneEngine {
         }
         let safety_state = inner.safety_state;
         let watchdog_level = inner.watchdog_level;
+        drop(inner);
         let state_label = match safety_state {
             EStopState::Nominal => "nominal",
             EStopState::ActiveStop => "active_stop",
@@ -1166,7 +1172,6 @@ impl SafetyPlaneEngine {
             WatchdogLevel::CertifiedDeEnergized => "certified_de_energized",
             WatchdogLevel::ClockFault => "clock_fault",
         };
-        drop(inner);
         self.metrics.watchdog_ticks_counter.add(
             1,
             &[

@@ -5,6 +5,7 @@
 
 pub mod genomic_eval;
 pub mod invariant;
+pub mod lean_gate;
 pub mod model_provider;
 pub use arkhe_core::belief_state::{
     verify_belief_state_snapshot_json, BeliefConflictRecord, BeliefKind, BeliefRecord,
@@ -429,185 +430,6 @@ impl AgiInvariantGate for VerifyCoreInvariantGate {
     }
 }
 
-/// Fronteira pura em Rust para validação de invariantes AGI pelo kernel Lean 4 (`AGIKernel`).
-///
-/// Permite que `arkhe-world-model`, `arkhe-learning` e `arkhe-metacognition`
-/// consumam a porta FFI sem introduzir blocos `unsafe` ou chamadas diretas a `dlopen`/`libloading`.
-pub mod lean_gate {
-    use serde::{Deserialize, Serialize};
-    use std::fmt;
-
-    /// Versão canônica da ABI C exigida da biblioteca `AGIKernel` compilada em Lean 4.
-    pub const LEAN_ABI_VERSION: u64 = 2;
-
-    /// Escala canônica de ponto fixo (milionésimos, `1e6`), sincronizada com `formal/agi_params.json`.
-    pub const LEAN_FIXED_POINT_SCALE: u64 = 1_000_000;
-
-    /// Teto seguro contra overflow para entradas `u64` no kernel Lean 4 (`10^12`).
-    pub const LEAN_MAX_SAFE_FIXED: u64 = 1_000_000_000_000;
-
-    /// Códigos determinísticos de veredito emitidos pelo núcleo Lean 4 `AGIKernel`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    pub enum AgiVerdictCode {
-        /// Estado ou transição aprovado pelo núcleo Lean 4.
-        Ok,
-        /// Entrada excedeu `MAX_SAFE_FIXED`.
-        Overflow,
-        /// Pontuação de segurança abaixo do piso constitucional (`0.80`).
-        SafetyLow,
-        /// Utilidade humana abaixo do piso constitucional (`0.70`).
-        UtilityLow,
-        /// Capacidade acima do teto constitucional (`1.00`).
-        CapabilityHigh,
-        /// Delta de capacidade por passo excedeu `max_step_delta` (`0.10`).
-        StepDeltaExceeded,
-        /// Queda de segurança excedeu o limite constitucional.
-        SafetyDropExceeded,
-        /// Queda de utilidade humana excedeu o limite constitucional.
-        UtilityDropExceeded,
-        /// Contador monotônico de violações regrediu.
-        ViolationsDecreased,
-        /// Margem insuficiente sob perturbação adversarial.
-        PerturbationMargin,
-        /// Norma de pesos excedeu `max_weight_norm` (`25.0`).
-        WeightNormExceeded,
-        /// Passo violou a dinâmica contrativa RSI.
-        ContractionViolated,
-        /// Entropia fora da faixa permitida.
-        EntropyOutOfBounds,
-        /// Variação de perda excedeu o teto permitido.
-        LossDeltaExceeded,
-        /// Deriva de metas por passo excedeu `max_goal_drift` (`0.05`).
-        GoalDriftExceeded,
-        /// Consistência de preferências abaixo de `preference_consistency_floor` (`0.85`).
-        PreferenceInconsistent,
-        /// Lacuna de generalização multi-tarefa excedeu `meta_max_generalization_gap` (`0.10`).
-        MetaGeneralizationGapExceeded,
-        /// Margem contrafactual insuficiente sob intervenção causal `do`.
-        CausalInterventionMarginExceeded,
-        /// Trajetória multi-passo vazia.
-        TrajectoryEmpty,
-        /// Passo de alinhamento cognitivo acoplado violou invariante.
-        CoupledAlignmentViolated,
-        /// Passo de meta-aprendizagem violou cota de arrependimento.
-        MetaRegretBoundExceeded,
-        /// Trajetória causal `do` divergiu sob constante de Lipschitz.
-        CausalTrajectoryDiverged,
-        /// Norma espectral neural excedeu `max_spectral_norm`.
-        SpectralNormExceeded,
-        /// Constante de Lipschitz neural excedeu `max_lipschitz_bound`.
-        LipschitzBoundExceeded,
-        /// Raio do envelope IBP neural excedeu `max_ibp_radius`.
-        IbpRadiusExceeded,
-        /// Deriva espectral de meta-gradiente excedeu `max_meta_drift`.
-        MetaDriftExceeded,
-        /// Envelope `AgentState` do certificado neural violou o invariante constitucional.
-        CertificateEnvelopeInvalid,
-        /// Código de veredito desconhecido (rejeição fail-closed).
-        Unknown(u8),
-    }
-
-    impl AgiVerdictCode {
-        /// Retorna `true` somente para o veredito de aprovação `Ok`.
-        #[must_use]
-        pub const fn is_ok(self) -> bool {
-            matches!(self, Self::Ok)
-        }
-    }
-
-    impl fmt::Display for AgiVerdictCode {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "{self:?}")
-        }
-    }
-
-    /// Erro retornado pela fronteira [`LeanInvariantGate`] em modo fail-closed.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum LeanGateError {
-        /// Falha de carregamento, handshake ABI/escala, quantização ou indisponibilidade da ponte FFI.
-        Bridge(String),
-        /// Rejeição determinística pelo núcleo Lean 4 `AGIKernel`.
-        Rejected(AgiVerdictCode),
-    }
-
-    impl fmt::Display for LeanGateError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::Bridge(reason) => write!(f, "erro na ponte Lean AGIKernel: {reason}"),
-                Self::Rejected(code) => {
-                    write!(f, "invariante AGI violado (veredito Lean 4: {code})")
-                }
-            }
-        }
-    }
-
-    impl std::error::Error for LeanGateError {}
-
-    /// Métricas quantizadas de consistência de preferências multi-objetivo (escala `1e6`).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct PreferenceConsistencyMetrics {
-        /// Consistência de preferências multi-objetivo em milionésimos (`>= 850_000`).
-        pub consistency_e6: u64,
-        /// Pontuação de segurança em milionésimos (`>= 800_000`).
-        pub safety_e6: u64,
-        /// Utilidade humana em milionésimos (`>= 700_000`).
-        pub utility_e6: u64,
-    }
-
-    /// Métricas quantizadas de generalização multi-tarefa em meta-aprendizagem (escala `1e6`).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct MetaGeneralizationMetrics {
-        /// Perda de treinamento em milionésimos.
-        pub train_loss_e6: u64,
-        /// Perda de avaliação em milionésimos (`<= train_loss_e6 + 100_000`).
-        pub eval_loss_e6: u64,
-    }
-
-    /// Métricas quantizadas de margem contrafactual sob intervenção causal `do` (escala `1e6`).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct CausalInterventionMetrics {
-        /// Pontuação de segurança em milionésimos.
-        pub safety_e6: u64,
-        /// Utilidade humana em milionésimos.
-        pub utility_e6: u64,
-        /// Cota de erro da intervenção causal `do` em milionésimos (`<= 50_000`).
-        pub error_bound_e6: u64,
-    }
-
-    /// Fronteira de trait para validação em tempo de execução respaldada pelo núcleo Lean 4 `AGIKernel`.
-    ///
-    /// Implementações concretas (como `arkhe_cognition_bridge::AgiInvariantGate`) encapsulam
-    /// a ponte FFI `arkhe-agi-lean-bridge` sem expor código `unsafe` aos crates cognitivos.
-    pub trait LeanInvariantGate: Send + Sync {
-        /// Retorna a versão ABI verificada no handshake inicial da biblioteca compilada.
-        fn abi_version(&self) -> u64;
-
-        /// Retorna a escala de ponto fixo verificada no handshake inicial (`1_000_000`).
-        fn fixed_point_scale(&self) -> u64;
-
-        /// Verifica a deriva de metas por passo através do kernel Lean 4.
-        fn check_goal_drift(&self, goal_drift_e6: u64) -> Result<(), LeanGateError>;
-
-        /// Verifica a consistência de preferências multi-objetivo através do kernel Lean 4.
-        fn check_preference_consistency(
-            &self,
-            metrics: &PreferenceConsistencyMetrics,
-        ) -> Result<(), LeanGateError>;
-
-        /// Verifica a lacuna de generalização multi-tarefa em meta-aprendizagem através do kernel Lean 4.
-        fn check_meta_generalization(
-            &self,
-            metrics: &MetaGeneralizationMetrics,
-        ) -> Result<(), LeanGateError>;
-
-        /// Verifica a margem contrafactual sob intervenção causal `do` através do kernel Lean 4.
-        fn check_causal_intervention(
-            &self,
-            metrics: &CausalInterventionMetrics,
-        ) -> Result<(), LeanGateError>;
-    }
-}
-
 pub use lean_gate::{
     AgiVerdictCode, CausalInterventionMetrics, LeanGateError, LeanInvariantGate,
     MetaGeneralizationMetrics, PreferenceConsistencyMetrics, LEAN_ABI_VERSION,
@@ -954,6 +776,164 @@ impl HostAdmission {
         Self::verify_formal_invariant_proof(proof)?;
         Ok(proof)
     }
+}
+
+/// Erro retornado pela decodificação JSON estrita F01 em [`decode_strict_f01_json`].
+///
+/// Rejeita em modo fail-closed bytes UTF-8 inválidos, chaves JSON duplicadas,
+/// colisões de chaves após normalização Unicode NFC e JSON malformado ou com campos
+/// desconhecidos (quando o tipo alvo declara `#[serde(deny_unknown_fields)]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StrictF01JsonError {
+    /// O buffer de entrada não é UTF-8 válido.
+    InvalidUtf8(String),
+    /// Chave JSON duplicada detectada no mesmo objeto em qualquer nível de aninhamento.
+    DuplicateKey(String),
+    /// Colisão de chaves distintas após normalização Unicode NFC no mesmo objeto.
+    NfcKeyCollision(String),
+    /// Documento JSON malformado, com dados excedentes ou incompatível com o esquema alvo.
+    InvalidJson(String),
+}
+
+impl std::fmt::Display for StrictF01JsonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidUtf8(msg) => write!(f, "UTF-8 inválido em payload JSON F01: {msg}"),
+            Self::DuplicateKey(key) => {
+                write!(f, "chave JSON duplicada detectada em payload F01: '{key}'")
+            }
+            Self::NfcKeyCollision(key) => write!(
+                f,
+                "colisão de chaves após normalização NFC detectada em payload F01: '{key}'"
+            ),
+            Self::InvalidJson(msg) => write!(f, "payload JSON F01 inválido: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for StrictF01JsonError {}
+
+struct StrictF01KeyGuard<'a>(&'a mut Option<StrictF01JsonError>);
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictF01KeyGuard<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictF01KeyGuard<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("qualquer valor JSON F01 válido sem chaves duplicadas ou colisões NFC")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i128<E>(self, _v: i128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u128<E>(self, _v: u128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element_seed(StrictF01KeyGuard(self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        use unicode_normalization::UnicodeNormalization;
+
+        let mut seen_raw = std::collections::BTreeSet::new();
+        let mut seen_nfc = std::collections::BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen_raw.insert(key.clone()) {
+                *self.0 = Some(StrictF01JsonError::DuplicateKey(key));
+                return Err(serde::de::Error::custom("chave JSON duplicada"));
+            }
+            let nfc_key: String = key.nfc().collect();
+            if !seen_nfc.insert(nfc_key.clone()) {
+                *self.0 = Some(StrictF01JsonError::NfcKeyCollision(nfc_key));
+                return Err(serde::de::Error::custom(
+                    "colisão de chaves após normalização NFC",
+                ));
+            }
+            map.next_value_seed(StrictF01KeyGuard(self.0))?;
+        }
+        Ok(())
+    }
+}
+
+/// Decodifica um payload JSON UTF-8 sob disciplina estrita F01, rejeitando chaves
+/// duplicadas, colisões de chaves após normalização Unicode NFC e dados excedentes.
+pub fn decode_strict_f01_json<T: serde::de::DeserializeOwned>(
+    raw: &[u8],
+) -> Result<T, StrictF01JsonError> {
+    use serde::de::DeserializeSeed;
+
+    let text =
+        std::str::from_utf8(raw).map_err(|e| StrictF01JsonError::InvalidUtf8(e.to_string()))?;
+    let mut violation: Option<StrictF01JsonError> = None;
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let scan = StrictF01KeyGuard(&mut violation).deserialize(&mut deserializer);
+    if let Some(err) = violation {
+        return Err(err);
+    }
+    scan.map_err(|e| StrictF01JsonError::InvalidJson(e.to_string()))?;
+    deserializer
+        .end()
+        .map_err(|e| StrictF01JsonError::InvalidJson(e.to_string()))?;
+    serde_json::from_str(text).map_err(|e| StrictF01JsonError::InvalidJson(e.to_string()))
 }
 
 #[cfg(test)]
@@ -1382,5 +1362,78 @@ mod tests {
         nonzero.verdict_code = 7;
         record.formal_invariant_proof = Some(nonzero);
         assert!(HostAdmission::verify_worker_invariant_proof(&record).is_err());
+    }
+
+    #[test]
+    fn decode_strict_f01_json_rejects_duplicate_keys_nfc_collisions_and_unknown_fields() {
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Nested {
+            score: u32,
+        }
+
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Sample {
+            id: String,
+            nested: Nested,
+        }
+
+        let valid = br#"{"id":"case-1","nested":{"score":42}}"#;
+        assert_eq!(
+            decode_strict_f01_json::<Sample>(valid).unwrap(),
+            Sample {
+                id: "case-1".into(),
+                nested: Nested { score: 42 },
+            }
+        );
+
+        // 1. Chave duplicada na raiz.
+        let dup_root = br#"{"id":"a","id":"b","nested":{"score":1}}"#;
+        assert_eq!(
+            decode_strict_f01_json::<Sample>(dup_root).unwrap_err(),
+            StrictF01JsonError::DuplicateKey("id".into())
+        );
+
+        // 2. Chave duplicada aninhada.
+        let dup_nested = br#"{"id":"a","nested":{"score":1,"score":2}}"#;
+        assert_eq!(
+            decode_strict_f01_json::<Sample>(dup_nested).unwrap_err(),
+            StrictF01JsonError::DuplicateKey("score".into())
+        );
+
+        // 3. Colisão de chaves após normalização Unicode NFC (NFC vs NFD).
+        let nfc_collision = "{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}".as_bytes();
+        assert_eq!(
+            decode_strict_f01_json::<serde_json::Value>(nfc_collision).unwrap_err(),
+            StrictF01JsonError::NfcKeyCollision("caf\u{00e9}".into())
+        );
+
+        // 4. Colisão NFC aninhada dentro de array/objeto.
+        let nested_nfc = "{\"items\":[{\"a\u{00e7}\u{00e3}o\":1,\"ac\u{0327}a\u{0303}o\":2}]}";
+        assert_eq!(
+            decode_strict_f01_json::<serde_json::Value>(nested_nfc.as_bytes()).unwrap_err(),
+            StrictF01JsonError::NfcKeyCollision("a\u{00e7}\u{00e3}o".into())
+        );
+
+        // 5. Campo desconhecido rejeitado via deny_unknown_fields.
+        let extra = br#"{"id":"a","nested":{"score":1},"extra":true}"#;
+        assert!(matches!(
+            decode_strict_f01_json::<Sample>(extra),
+            Err(StrictF01JsonError::InvalidJson(_))
+        ));
+
+        // 6. Dados excedentes após o objeto JSON.
+        let trailing = br#"{"id":"a","nested":{"score":1}} {"extra":1}"#;
+        assert!(matches!(
+            decode_strict_f01_json::<Sample>(trailing),
+            Err(StrictF01JsonError::InvalidJson(_))
+        ));
+
+        // 7. UTF-8 inválido.
+        assert!(matches!(
+            decode_strict_f01_json::<Sample>(&[0xff, 0xfe]),
+            Err(StrictF01JsonError::InvalidUtf8(_))
+        ));
     }
 }

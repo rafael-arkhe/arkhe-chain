@@ -21,7 +21,7 @@ import hmac
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
@@ -38,8 +38,14 @@ AACA_EST001_METRICS_SCHEMA_VERSION: str = "arkhe.aaca.est001.metrics.v1"
 AACA_EST001_MANIFEST_SCHEMA_VERSION: str = "arkhe.aaca.est001.evidence-manifest.v1"
 AACA_EST001_GATE_EVAL_SCHEMA_VERSION: str = "arkhe.aaca.est001.gate-evaluation.v1"
 
+EV05_CALIBRATION_DIGEST_MISMATCH: str = "ev05_calibration_digest_mismatch"
+MISSING_CALIBRATION_AUDIT_DIGEST: str = "calibration_audit_digest_missing"
+
 INDETERMINATE: Literal["INDETERMINATE"] = "INDETERMINATE"
 DEFAULT_MIN_SAMPLE_COUNT: int = 5
+
+EST001_SR_D_DOMAIN_COLLISION: str = "EST001_SR_D_DOMAIN_COLLISION"
+EST001_MISSING_CALIBRATION_AUDIT_DIGEST: str = "EST001_MISSING_CALIBRATION_AUDIT_DIGEST"
 
 MetricValue = float | Literal["INDETERMINATE"]
 
@@ -208,6 +214,11 @@ class Est001EvidenceManifest:
     protocol_id: str = AACA_EST001_PROTOCOL_ID
     schema_version: str = AACA_EST001_MANIFEST_SCHEMA_VERSION
     jcs_sha256: str = ""
+    _artifacts_by_class: Mapping[EvidenceClassId, EvidenceArtifactRef] = field(
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         manifest_id = _require_non_empty_str(
@@ -253,10 +264,14 @@ class Est001EvidenceManifest:
             validated.append(artifact)
 
         sorted_artifacts = tuple(sorted(validated, key=lambda item: item.evidence_class.value))
+        artifacts_by_class = MappingProxyType(
+            {artifact.evidence_class: artifact for artifact in sorted_artifacts}
+        )
         object.__setattr__(self, "manifest_id", manifest_id)
         object.__setattr__(self, "protocol_id", protocol_id)
         object.__setattr__(self, "schema_version", schema_version)
         object.__setattr__(self, "artifacts", sorted_artifacts)
+        object.__setattr__(self, "_artifacts_by_class", artifacts_by_class)
 
         computed_digest = sha256_jcs_canonical(self._canonical_payload_without_digest())
         if not self.jcs_sha256:
@@ -301,10 +316,7 @@ class Est001EvidenceManifest:
                 f"evidence_class deve ser EvidenceClassId (recebido {evidence_class!r}).",
                 reason_code="EST001_INVALID_EVIDENCE_CLASS",
             )
-        for artifact in self.artifacts:
-            if artifact.evidence_class is evidence_class:
-                return artifact
-        return None
+        return self._artifacts_by_class.get(evidence_class)
 
     def verify_jcs_sha256(self) -> bool:
         expected = sha256_jcs_canonical(self._canonical_payload_without_digest())
@@ -510,12 +522,17 @@ class Est001MetricsSnapshot:
             )
         normalized_sr_d: dict[str, MetricValue] = {}
         derived_indeterminate: list[str] = []
-        for raw_domain in sorted(self.sr_d.keys()):
+        for raw_domain, raw_val in self.sr_d.items():
             domain = _require_non_empty_str(
                 raw_domain, "sr_d.domain", reason_code="EST001_INVALID_DOMAIN"
             )
+            if domain in normalized_sr_d:
+                raise Est001MetricsContractError(
+                    f"Colisão de domínio após normalização (.strip()) em sr_d: '{domain}'.",
+                    reason_code=EST001_SR_D_DOMAIN_COLLISION,
+                )
             val = _validate_metric_value(
-                self.sr_d[raw_domain],
+                raw_val,
                 f"sr_d[{domain}]",
                 min_value=0.0,
                 max_value=1.0,
@@ -523,6 +540,7 @@ class Est001MetricsSnapshot:
             normalized_sr_d[domain] = val
             if val == INDETERMINATE:
                 derived_indeterminate.append(f"sr_d:{domain}")
+        normalized_sr_d = dict(sorted(normalized_sr_d.items()))
 
         ar = _validate_metric_value(self.ar, "ar", min_value=0.0, max_value=1.0)
         tr = _validate_metric_value(self.tr, "tr", min_value=0.0)
@@ -558,6 +576,14 @@ class Est001MetricsSnapshot:
                 reason_code="EST001_INVALID_PREREG_VALIDATION_ID",
             )
 
+        cal_digest: str | None = None
+        if self.calibration_audit_digest is not None:
+            cal_digest = _require_sha256_hex(
+                self.calibration_audit_digest,
+                "calibration_audit_digest",
+                reason_code="EST001_INVALID_CALIBRATION_DIGEST",
+            )
+
         if self.threshold_status is ThresholdStatus.VALIDATED_PREREGISTERED:
             if prereg_id is None:
                 raise Est001MetricsContractError(
@@ -570,14 +596,11 @@ class Est001MetricsSnapshot:
                     f"{sorted(derived_indeterminate)}.",
                     reason_code="EST001_INDETERMINATE_CANNOT_BE_VALIDATED",
                 )
-
-        cal_digest: str | None = None
-        if self.calibration_audit_digest is not None:
-            cal_digest = _require_sha256_hex(
-                self.calibration_audit_digest,
-                "calibration_audit_digest",
-                reason_code="EST001_INVALID_CALIBRATION_DIGEST",
-            )
+            if cal_digest is None:
+                raise Est001MetricsContractError(
+                    "VALIDATED_PREREGISTERED exige calibration_audit_digest válido vinculado ao EV-05.",
+                    reason_code=EST001_MISSING_CALIBRATION_AUDIT_DIGEST,
+                )
 
         schema_version = _require_non_empty_str(
             self.schema_version,
@@ -729,7 +752,10 @@ __all__ = [
     "ALL_EVIDENCE_CLASS_IDS",
     "AutonomyOutcomeRecord",
     "DEFAULT_MIN_SAMPLE_COUNT",
+    "EST001_MISSING_CALIBRATION_AUDIT_DIGEST",
+    "EST001_SR_D_DOMAIN_COLLISION",
     "DomainOutcomeRecord",
+    "EV05_CALIBRATION_DIGEST_MISMATCH",
     "EnergyEfficiencyRecord",
     "Est001EvidenceManifest",
     "Est001GateEvaluationResult",
@@ -741,6 +767,7 @@ __all__ = [
     "GeneralizationOodRecord",
     "INDETERMINATE",
     "LongitudinalRetentionRecord",
+    "MISSING_CALIBRATION_AUDIT_DIGEST",
     "MetricValue",
     "ThresholdStatus",
 ]

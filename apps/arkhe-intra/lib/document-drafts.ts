@@ -125,11 +125,28 @@ export function buildGlobalSearchHref(query: string): string {
   return serialized ? `/documentos?${serialized}` : '/documentos';
 }
 
-export function buildDocumentShareUrl(origin: string, documentId: string): string | null {
-  if (typeof origin !== 'string' || typeof documentId !== 'string') return null;
+const UNSAFE_DOCUMENT_ID_PATTERN = /[/?#\\\s\u0000-\u001F\u007F]/;
+
+export function buildDocumentShareUrl(
+  origin: string | null | undefined,
+  documentId: string | null | undefined,
+  options?: { readonly receipt?: boolean },
+): string | null {
+  if (typeof origin !== 'string' || typeof documentId !== 'string') {
+    return null;
+  }
+
   const trimmedOrigin = origin.trim();
   const trimmedId = documentId.trim();
-  if (!trimmedOrigin || !trimmedId) return null;
+  if (
+    !trimmedOrigin ||
+    !trimmedId ||
+    trimmedId === '.' ||
+    trimmedId === '..' ||
+    UNSAFE_DOCUMENT_ID_PATTERN.test(trimmedId)
+  ) {
+    return null;
+  }
 
   let parsed: URL;
   try {
@@ -138,10 +155,21 @@ export function buildDocumentShareUrl(origin: string, documentId: string): strin
     return null;
   }
 
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-  if (!parsed.origin || parsed.origin === 'null') return null;
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    !parsed.origin ||
+    parsed.origin === 'null' ||
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname !== '/' ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    return null;
+  }
 
-  return `${parsed.origin}/documentos/${encodeURIComponent(trimmedId)}`;
+  const basePath = options?.receipt ? '/recibos/' : '/documentos/';
+  return `${parsed.origin}${basePath}${encodeURIComponent(trimmedId)}`;
 }
 
 export function hasActiveDocumentListFilters(state: Partial<DocumentListQueryState>): boolean {
