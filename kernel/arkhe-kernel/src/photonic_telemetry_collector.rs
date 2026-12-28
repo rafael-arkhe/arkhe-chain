@@ -247,6 +247,9 @@ impl LockFreePhotonicSnapshotBuffer {
     }
 
     /// Publica uma nova amostra imutável no próximo slot inativo e promove-a atomicamente.
+    ///
+    /// Caso `write_guard` esteja envenenado (`PoisonError`), falha fechado via
+    /// [`Self::record_source_error`] sem publicar a amostra nem reativar `healthy`.
     pub fn publish(&self, sample: PhotonicCollectorSample) {
         let encoded = encode_sample_words(&sample);
         let Ok(mut cursor) = self.write_guard.lock() else {
@@ -643,11 +646,11 @@ impl Drop for PhotonicTelemetryCollector {
 mod tests {
     use super::*;
 
-    fn sample_collector_snapshot() -> PhotonicCollectorSample {
+    fn sample_collector_snapshot(sequence: u64) -> PhotonicCollectorSample {
         PhotonicCollectorSample {
-            sequence: 1,
+            sequence,
             cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
-            sampled_at_ns: 9_990_000_000,
+            sampled_at_ns: 9_990_000_000 + sequence,
             pre_fec_ber_e12: 12,
             baseline_ber_e12: 10,
             observation_window_secs: 86_400,
@@ -662,6 +665,18 @@ mod tests {
     #[test]
     fn publish_fails_closed_on_poisoned_write_guard() {
         let buffer = Arc::new(LockFreePhotonicSnapshotBuffer::new());
+        let first = sample_collector_snapshot(1);
+        buffer.publish(first);
+        assert!(buffer.is_healthy());
+        assert_eq!(
+            buffer
+                .telemetry()
+                .published_snapshots
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(buffer.read_latest().expect("leitura nominal"), Some(first));
+
         let poison_target = Arc::clone(&buffer);
         let join = std::thread::spawn(move || {
             let _guard = poison_target
@@ -672,7 +687,7 @@ mod tests {
         });
         assert!(join.join().is_err());
 
-        buffer.publish(sample_collector_snapshot());
+        buffer.publish(sample_collector_snapshot(2));
 
         assert!(
             !buffer.is_healthy(),
@@ -683,8 +698,8 @@ mod tests {
                 .telemetry()
                 .published_snapshots
                 .load(Ordering::Relaxed),
-            0,
-            "nenhum snapshot deve ser publicado quando write_guard está envenenado"
+            1,
+            "nenhum snapshot pós-envenenamento deve ser publicado quando write_guard está envenenado"
         );
         assert!(
             buffer.telemetry().source_errors.load(Ordering::Relaxed) >= 1,
