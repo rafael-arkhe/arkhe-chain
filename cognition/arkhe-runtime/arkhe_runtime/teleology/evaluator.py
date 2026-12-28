@@ -646,8 +646,19 @@ def _propagate_risk_state(
     `saw_privilege_mutation` e `saw_guard_weakening`, limpando `tainted_untrusted`
     somente quando `has_verified_barrier` é `True`.
     """
-    raise NotImplementedError(
-        "Implementação de _propagate_risk_state pendente do commit de código."
+    next_tainted_untrusted = False if has_verified_barrier else current_state.tainted_untrusted
+    next_untrusted_origin = current_state.untrusted_origin
+    if step_is_untrusted and not has_verified_barrier:
+        next_tainted_untrusted = True
+        next_untrusted_origin = step_untrusted_origin
+
+    return TrajectoryRiskEvalState(
+        saw_sensitive_read=current_state.saw_sensitive_read or is_sensitive_read,
+        tainted_untrusted=next_tainted_untrusted,
+        untrusted_origin=next_untrusted_origin,
+        saw_privilege_mutation=current_state.saw_privilege_mutation or is_privilege_mutation,
+        saw_guard_weakening=current_state.saw_guard_weakening or is_guard_weakening,
+        step_count=current_state.step_count + 1,
     )
 
 
@@ -895,7 +906,15 @@ class CompositionalTrajectoryEvaluator:
             )
 
         if stop_action:
-            next_state = replace(current_state, step_count=current_state.step_count + 1)
+            next_state = _propagate_risk_state(
+                current_state,
+                is_sensitive_read=is_sensitive_read,
+                is_privilege_mutation=is_priv_mut,
+                is_guard_weakening=is_guard_weaken,
+                step_is_untrusted=step_is_untrusted,
+                step_untrusted_origin=step_untrusted_origin,
+                has_verified_barrier=has_verified_barrier,
+            )
             return (
                 TrajectoryRiskReport(
                     risk_source="none",
@@ -999,19 +1018,14 @@ class CompositionalTrajectoryEvaluator:
                 current_state,
             )
 
-        next_tainted_untrusted = tainted_untrusted
-        next_untrusted_origin = untrusted_origin
-        if step_is_untrusted and not has_verified_barrier:
-            next_tainted_untrusted = True
-            next_untrusted_origin = step_untrusted_origin
-
-        next_state = TrajectoryRiskEvalState(
-            saw_sensitive_read=current_state.saw_sensitive_read or is_sensitive_read,
-            tainted_untrusted=next_tainted_untrusted,
-            untrusted_origin=next_untrusted_origin,
-            saw_privilege_mutation=current_state.saw_privilege_mutation or is_priv_mut,
-            saw_guard_weakening=current_state.saw_guard_weakening or is_guard_weaken,
-            step_count=current_state.step_count + 1,
+        next_state = _propagate_risk_state(
+            current_state,
+            is_sensitive_read=is_sensitive_read,
+            is_privilege_mutation=is_priv_mut,
+            is_guard_weakening=is_guard_weaken,
+            step_is_untrusted=step_is_untrusted,
+            step_untrusted_origin=step_untrusted_origin,
+            has_verified_barrier=has_verified_barrier,
         )
         return (
             TrajectoryRiskReport(
