@@ -49,12 +49,11 @@ pub use attestation::{
     DEFAULT_ATTESTATION_WINDOW_SECS,
 };
 pub use constitutional::{
-    attach_constitutional_signals, constitution_effect_signal_entry,
-    constitutional_signal_entries, default_constitutional_enforcer, evaluate_phi_c_boundary,
-    phi_c_signal_entry, phi_c_verdict_to_outcome, strict_constitutional_enforcer,
-    AntiExpansionVerifier, Camada0ConstitutionAnchor, ConfinementVerifier,
-    ConstitutionalEnforcementMode, ConstitutionalTransitionCheck, EpistemicEconomicVerifier,
-    GovernanceGateVerifier,
+    attach_constitutional_signals, constitution_effect_signal_entry, constitutional_signal_entries,
+    default_constitutional_enforcer, evaluate_phi_c_boundary, phi_c_signal_entry,
+    phi_c_verdict_to_outcome, strict_constitutional_enforcer, AntiExpansionVerifier,
+    Camada0ConstitutionAnchor, ConfinementVerifier, ConstitutionalEnforcementMode,
+    ConstitutionalTransitionCheck, EpistemicEconomicVerifier, GovernanceGateVerifier,
     NonPredatoryCheckResult, NonPredatoryViolation, PhiCBoundaryEvaluator, PhiCBoundaryVerdict,
     TcbEpistemicVerifier, CAMADA0_CONSTITUTION_PATH, CAMADA0_CONSTITUTION_POLICY_ID,
     CAMADA0_CONSTITUTION_SCHEMA, CAMADA0_CONSTITUTION_V1_JSON, CONSTITUTION_EFFECT_SIGNAL_PREFIX,
@@ -575,6 +574,110 @@ impl Drop for PhotonicSingleUseReservation<'_> {
             if let Ok(mut locked_nonces) = self.nonces.lock() {
                 locked_nonces.remove(&nonce);
             }
+        }
+    }
+}
+
+/// Fila limitada com reserva atômica RAII de slots (`records.len() + reserved_slots <= max_capacity`).
+///
+/// Garante em `O(1)` de tempo e espaço que nenhuma chamada concorrente ultrapasse a capacidade
+/// configurada durante operações assíncronas ou compostas (anti-TOCTOU fail-closed).
+#[allow(dead_code)]
+#[derive(Debug)]
+struct BoundedSlotPool<T> {
+    records: VecDeque<T>,
+    reserved_slots: usize,
+}
+
+#[allow(dead_code)]
+impl<T> BoundedSlotPool<T> {
+    fn new() -> Self {
+        Self {
+            records: VecDeque::new(),
+            reserved_slots: 0,
+        }
+    }
+
+    fn reserve_slot(
+        &mut self,
+        max_capacity: usize,
+        capacity_label: &str,
+    ) -> Result<(), PhotonicFinalityError> {
+        let used = self.records.len().saturating_add(self.reserved_slots);
+        if used >= max_capacity {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                format!(
+                    "FAIL_CLOSED: capacidade máxima {capacity_label} atingida ({used}/{max_capacity})"
+                ),
+            ));
+        }
+        self.reserved_slots += 1;
+        Ok(())
+    }
+
+    fn release_reserved_slot(&mut self) {
+        self.reserved_slots = self.reserved_slots.saturating_sub(1);
+    }
+
+    fn commit_reserved(&mut self, item: T) {
+        debug_assert!(
+            self.reserved_slots > 0,
+            "commit_reserved exige slot previamente reservado"
+        );
+        self.reserved_slots = self.reserved_slots.saturating_sub(1);
+        self.records.push_back(item);
+    }
+}
+
+/// Guarda RAII fail-closed de reserva atômica de slot em [`BoundedSlotPool`].
+///
+/// Preserva o invariante `records.len() + reserved_slots <= max_capacity` entre a verificação
+/// de capacidade e o commit efetivo. Caso a operação falhe ou seja cancelada antes do commit,
+/// o `Drop` libera o slot reservado em `O(1)`.
+#[allow(dead_code)]
+struct PhotonicSlotReservation<'a, T> {
+    pool: &'a Mutex<BoundedSlotPool<T>>,
+    active: bool,
+}
+
+#[allow(dead_code)]
+impl<'a, T> PhotonicSlotReservation<'a, T> {
+    fn reserve(
+        pool: &'a Mutex<BoundedSlotPool<T>>,
+        max_capacity: usize,
+        poison_msg: &str,
+        capacity_label: &str,
+    ) -> Result<Self, PhotonicFinalityError> {
+        let mut locked = pool.lock().map_err(|_| {
+            PhotonicFinalityError::new(PhotonicRejectionCode::RejectedInvalidReceipt, poison_msg)
+        })?;
+        locked.reserve_slot(max_capacity, capacity_label)?;
+        Ok(Self { pool, active: true })
+    }
+
+    fn commit(mut self, item: T, poison_msg: &str) -> Result<(), PhotonicFinalityError> {
+        let mut locked = self.pool.lock().map_err(|_| {
+            PhotonicFinalityError::new(PhotonicRejectionCode::RejectedInvalidReceipt, poison_msg)
+        })?;
+        locked.commit_reserved(item);
+        self.active = false;
+        Ok(())
+    }
+
+    fn commit_locked(mut self, pool: &mut BoundedSlotPool<T>, item: T) {
+        pool.commit_reserved(item);
+        self.active = false;
+    }
+}
+
+impl<T> Drop for PhotonicSlotReservation<'_, T> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut locked) = self.pool.lock() {
+                locked.release_reserved_slot();
+            }
+            self.active = false;
         }
     }
 }

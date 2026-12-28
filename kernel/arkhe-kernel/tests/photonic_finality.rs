@@ -4717,3 +4717,265 @@ async fn photonic_gate_rejects_revoked_device_and_disallowed_tenant_or_data_clas
     assert_eq!(sink.issued_count(), 0);
     assert_eq!(sink.consumed_count(), 0);
 }
+
+/// Cliente `SafetyPlaneClient` nominal que cede o executor (`yield_now`) em `fetch_status`,
+/// expondo janelas TOCTOU entre pré-checagens soltas e `sink.commit_execution` sob `tokio::join!`.
+struct YieldingNominalPhotonicSafetyPlaneClient {
+    inner: NominalPhotonicSafetyPlaneClient,
+}
+
+impl YieldingNominalPhotonicSafetyPlaneClient {
+    fn new() -> Self {
+        Self {
+            inner: NominalPhotonicSafetyPlaneClient::nominal(),
+        }
+    }
+}
+
+#[async_trait]
+impl CapabilityChecker for YieldingNominalPhotonicSafetyPlaneClient {
+    async fn check_capability(
+        &self,
+        principal: &str,
+        action: &str,
+        scope: &str,
+        now: u64,
+    ) -> GateDecision {
+        self.inner
+            .check_capability(principal, action, scope, now)
+            .await
+    }
+}
+
+#[async_trait]
+impl SafetyPlaneClient for YieldingNominalPhotonicSafetyPlaneClient {
+    async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        tokio::task::yield_now().await;
+        self.inner.fetch_status().await
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &PreDispatchActuatorCommand,
+    ) -> Result<PreDispatchClampResult, SafetyClientError> {
+        self.inner.check_pre_dispatch_clamp(cmd).await
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &SignedSafetyReceipt,
+    ) -> Result<(), SafetyClientError> {
+        self.inner.verify_signed_receipt(receipt)
+    }
+
+    async fn pre_dispatch(
+        &self,
+        intent_digest: &str,
+        action: &str,
+        principal: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        tokio::task::yield_now().await;
+        self.inner
+            .pre_dispatch(intent_digest, action, principal)
+            .await
+    }
+
+    async fn record_post_execution(
+        &self,
+        intent_digest: &str,
+        authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        self.inner
+            .record_post_execution(intent_digest, authorization_ref, outcome)
+            .await
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        intent_digest: &str,
+        action: &str,
+        principal: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        self.inner
+            .pre_dispatch_blocking(intent_digest, action, principal)
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        intent_digest: &str,
+        authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<CanonicalSafetyReceipt, SafetyClientError> {
+        self.inner
+            .record_post_execution_blocking(intent_digest, authorization_ref, outcome)
+    }
+}
+
+#[tokio::test]
+async fn test_concurrent_evidence_capacity_allows_exact_slot_count_without_unrecorded_commit() {
+    let envelope = fixture_envelope();
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let (gate, _provider) = build_governed_gate(Arc::clone(&sink), &envelope);
+    let gate = gate
+        .with_safety_plane_client(Arc::new(YieldingNominalPhotonicSafetyPlaneClient::new()))
+        .with_photonic_capacity_limits(arkhe_kernel::PhotonicCapacityLimits {
+            max_consumed_handles: 8,
+            max_consumed_nonces: 8,
+            max_evidence_records: 1,
+            max_ring6_escalations: 8,
+        });
+
+    let mut act1 = fixture_act();
+    act1.act_id = "act-concurrent-ev-1".into();
+    act1.nonce = "nonce-concurrent-ev-1".into();
+
+    let mut act2 = fixture_act();
+    act2.act_id = "act-concurrent-ev-2".into();
+    act2.nonce = "nonce-concurrent-ev-2".into();
+
+    let (res1, res2) = tokio::join!(
+        gate.authorize_photonic_act_with_evidence(&act1, &envelope),
+        gate.authorize_photonic_act_with_evidence(&act2, &envelope),
+    );
+
+    let ok_count = usize::from(res1.is_ok()) + usize::from(res2.is_ok());
+    let rejected_err = match (res1, res2) {
+        (Ok(_), Err(err)) | (Err(err), Ok(_)) => err,
+        other => panic!("esperado exatamente 1 sucesso e 1 rejeição fail-closed; obtido {other:?}"),
+    };
+
+    assert_eq!(ok_count, 1);
+    assert_eq!(
+        rejected_err.code,
+        PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+    assert_eq!(
+        sink.commit_count(),
+        1,
+        "nenhum commit no sink pode ocorrer sem slot reservado de evidência V1/H5"
+    );
+    assert_eq!(
+        gate.photonic_evidence_records().len(),
+        1,
+        "histórico de evidência V1/H5 deve conter exatamente 1 registro"
+    );
+}
+
+struct BarrierPhotonicEvidenceProvider {
+    sample: GnmiTelemetrySample,
+    barrier: Arc<std::sync::Barrier>,
+}
+
+impl PhotonicEvidenceProvider for BarrierPhotonicEvidenceProvider {
+    fn latest_gnmi_sample(
+        &self,
+        _act: &OpticalCandidateAct,
+        _envelope: &PhotonicPolicyEnvelope,
+    ) -> Result<Option<GnmiTelemetrySample>, PhotonicFinalityError> {
+        self.barrier.wait();
+        Ok(Some(self.sample.clone()))
+    }
+
+    fn capture_io_fingerprint(
+        &self,
+        _act: &OpticalCandidateAct,
+        _envelope: &PhotonicPolicyEnvelope,
+        _receipt: &FinalityReceipt,
+    ) -> Result<Option<OpticalIoFingerprint>, PhotonicFinalityError> {
+        Ok(None)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_concurrent_ring6_capacity_prevents_orphan_v1_h5_evidence() {
+    let envelope = fixture_envelope();
+
+    // Sincroniza 2 threads exatamente em `latest_gnmi_sample` (antes da checagem/reserva Ring 6)
+    // disparando o tripwire PHOT-I12 para expor a janela TOCTOU entre checagem Ring 6 e append V1/H5.
+    for round in 0..32u64 {
+        let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+            envelope.current_policy_epoch,
+            envelope.safety_plane_epoch,
+            envelope.now_ns,
+        ));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let provider = Arc::new(BarrierPhotonicEvidenceProvider {
+            sample: GnmiTelemetrySample {
+                stream_id: format!("gnmi-concurrent-ring6-{round}"),
+                cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+                sampled_at_ns: envelope.now_ns - 10_000_000,
+                pre_fec_ber_e12: 2_000,
+                baseline_ber_e12: 100,
+                observation_window_secs: 3600,
+                tfln_bias_drift_mv: 2,
+                measured_power_mw: 240,
+                measured_temp_c: 68,
+                hardware_fingerprint: envelope.expected_fingerprint,
+            },
+            barrier,
+        });
+        let gate = Arc::new(
+            build_gate(Arc::clone(&sink))
+                .with_photonic_evidence_provider(provider as Arc<dyn PhotonicEvidenceProvider>)
+                .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]))
+                .with_photonic_capacity_limits(arkhe_kernel::PhotonicCapacityLimits {
+                    max_consumed_handles: 8,
+                    max_consumed_nonces: 8,
+                    max_evidence_records: 8,
+                    max_ring6_escalations: 1,
+                }),
+        );
+
+        let mut act1 = fixture_act();
+        act1.act_id = format!("act-concurrent-ring6-{round}-1");
+        act1.nonce = format!("nonce-concurrent-ring6-{round}-1");
+
+        let mut act2 = fixture_act();
+        act2.act_id = format!("act-concurrent-ring6-{round}-2");
+        act2.nonce = format!("nonce-concurrent-ring6-{round}-2");
+
+        let g1 = Arc::clone(&gate);
+        let e1 = envelope.clone();
+        let h1 =
+            tokio::spawn(async move { g1.authorize_photonic_act_with_evidence(&act1, &e1).await });
+
+        let g2 = Arc::clone(&gate);
+        let e2 = envelope.clone();
+        let h2 =
+            tokio::spawn(async move { g2.authorize_photonic_act_with_evidence(&act2, &e2).await });
+
+        let (r1, r2) = tokio::join!(h1, h2);
+        let err1 = r1
+            .expect("task 1 não deve entrar em pânico")
+            .expect_err("escalonamento Ring 6 deve retornar erro");
+        let err2 = r2
+            .expect("task 2 não deve entrar em pânico")
+            .expect_err("escalonamento Ring 6 deve retornar erro");
+
+        let codes = [err1.code, err2.code];
+        assert!(
+            codes.contains(&PhotonicRejectionCode::RejectedLinkDegradation),
+            "exatamente um escalonamento deve ser registrado como RejectedLinkDegradation (rodada {round}): {codes:?}"
+        );
+        assert!(
+            codes.contains(&PhotonicRejectionCode::RejectedInvalidReceipt),
+            "escalonamento excedente deve falhar fechado com RejectedInvalidReceipt (rodada {round}): {codes:?}"
+        );
+        assert_eq!(
+            gate.ring6_photonic_escalations().len(),
+            1,
+            "fila Ring 6 deve conter exatamente 1 escalonamento (rodada {round})"
+        );
+        assert_eq!(
+            gate.photonic_evidence_records().len(),
+            1,
+            "evidência V1/H5 órfã não pode ser gravada quando Ring 6 está saturado (rodada {round})"
+        );
+        assert_eq!(sink.commit_count(), 0);
+    }
+}
