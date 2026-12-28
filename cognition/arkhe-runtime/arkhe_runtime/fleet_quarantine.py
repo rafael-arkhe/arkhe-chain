@@ -1523,6 +1523,24 @@ class HumanEscalationWindowTracker:
         with self._lock:
             return self._evaluate_locked(now_unix_ms=now_unix_ms, scope=scope)
 
+    def evaluate_for_high_autonomy(
+        self,
+        *,
+        now_unix_ms: int,
+        scope: str | None = None,
+    ) -> HumanEscalationDecision:
+        """Avalia `HumanEscalationBudget` em modo fail-closed estrito para `ASI-2`/`ASI-3` (`C2 >= 2`).
+
+        Contrato fail-closed:
+        - Valida `self.budget.validate_for_high_autonomy()` antes da avaliação da janela;
+        - Executa `_evaluate_locked(now_unix_ms=now_unix_ms, scope=scope)`;
+        - Converte telemetria acumulada na janela (`suspected_rubber_stamp_count > 0` ou
+          `reviewer_high_load_count > 0`) diretamente em `HumanEscalationDecision(allowed=False,
+          terminal_state="HOLD", ood_hold_state=OodHoldState.OOD_HOLD, verdict=DiscreteVerdict.FAIL,
+          reason_code=...)` com `decision_digest_sha256` consistente com o motivo de bloqueio.
+        """
+        raise NotImplementedError("Contrato evaluate_for_high_autonomy() aguardando implementação.")
+
     def enforce(
         self,
         *,
