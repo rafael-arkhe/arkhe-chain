@@ -44,6 +44,16 @@ pub const MAX_STEP_ACTIONS_PER_TICK: usize = 1;
 /// Limite máximo de slots de controle consumidos por tick de 1 ms no laço RT.
 pub const MAX_CONTROL_SLOTS_PER_TICK: usize = 8;
 
+// Máquina de estados fechada de cada `CommandSlot` (todas as transições concorrentes via CAS):
+// - `SLOT_FREE -> SLOT_WRITING`: produtor reivindica slot livre (`CAS AcqRel/Relaxed`).
+// - `SLOT_WRITING -> SLOT_PENDING`: produtor publica payload e `is_step_action` (`store Release`).
+// - `SLOT_PENDING -> SLOT_PROCESSING`: consumidor único RT reivindica slot (`CAS AcqRel/Relaxed`).
+// - `SLOT_PENDING -> SLOT_FREE`: produtor cancela por timeout/fechamento (`CAS AcqRel/Acquire`).
+// - `SLOT_PROCESSING -> SLOT_DONE`: consumidor RT publica resposta (`CAS Release/Acquire`).
+// - `SLOT_PROCESSING -> SLOT_ABANDONED`: produtor abandona por timeout/fechamento (`CAS AcqRel/Acquire`).
+// - `SLOT_ABANDONED -> SLOT_FREE`: consumidor RT recicla exclusivamente via `CAS Release/Relaxed`
+//   (sem `dealloc` de `auth_staging` na thread RT; próximo produtor não-RT recicla sob `SLOT_WRITING`).
+// - `SLOT_DONE -> SLOT_FREE`: produtor coleta resposta e libera o slot (`CAS`).
 const SLOT_FREE: u8 = 0;
 const SLOT_WRITING: u8 = 1;
 const SLOT_PENDING: u8 = 2;
@@ -171,6 +181,10 @@ impl RtReply {
 
 struct CommandSlot {
     state: AtomicU8,
+    /// Metadado atômico gravado em `SLOT_WRITING` (`Relaxed`) antes do `Release` de `SLOT_PENDING`
+    /// e lido em `drain_bounded` (`Acquire`) após observar `SLOT_PENDING`, evitando leitura
+    /// especulativa de `UnsafeCell<RtCommand>`.
+    is_step_action: AtomicBool,
     command: UnsafeCell<RtCommand>,
     reply: UnsafeCell<RtReply>,
     auth_staging: UnsafeCell<Option<Box<AuthorizationRequest>>>,
@@ -182,6 +196,7 @@ impl CommandSlot {
     fn new() -> Self {
         Self {
             state: AtomicU8::new(SLOT_FREE),
+            is_step_action: AtomicBool::new(false),
             command: UnsafeCell::new(RtCommand::None),
             reply: UnsafeCell::new(RtReply::None),
             auth_staging: UnsafeCell::new(None),
@@ -201,9 +216,11 @@ pub(crate) struct FixedIpcCommandPool {
 }
 
 // SAFETY: O acesso exclusivo aos campos `UnsafeCell` de cada `CommandSlot` é estritamente
-// sincronizado pela máquina de estados atômica `state` (`Acquire`/`Release`):
-// - Produtor IPC detém acesso exclusivo durante `SLOT_WRITING` e após `SLOT_DONE`.
-// - Consumidor único RT detém acesso exclusivo durante `SLOT_PROCESSING`.
+// sincronizado pela máquina de estados fechada `state` (`Acquire`/`Release`):
+// - Produtor IPC detém acesso exclusivo durante `SLOT_WRITING` e `SLOT_DONE`.
+// - Consumidor único RT detém acesso exclusivo durante `SLOT_PROCESSING` (e recicla
+//   `SLOT_ABANDONED -> SLOT_FREE` exclusivamente via CAS sem descartar `auth_staging`).
+// - A inspeção de orçamento de `StepAction` em `SLOT_PENDING` lê apenas `is_step_action` (atômico).
 unsafe impl Send for FixedIpcCommandPool {}
 unsafe impl Sync for FixedIpcCommandPool {}
 
@@ -265,6 +282,10 @@ impl FixedIpcCommandPool {
                 *slot.cause_len.get() = 0;
             }
         }
+        slot.is_step_action.store(
+            matches!(command, RtCommand::StepAction { .. }),
+            Ordering::Relaxed,
+        );
 
         self.total_enqueued.fetch_add(1, Ordering::Relaxed);
         slot.state.store(SLOT_PENDING, Ordering::Release);
