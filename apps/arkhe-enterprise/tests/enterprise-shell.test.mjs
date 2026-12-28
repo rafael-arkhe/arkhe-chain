@@ -2255,10 +2255,12 @@ test('buildEnterpriseMetricCards maps KPI widgets to deterministic coreUrl deep-
     assert.equal(fallbackCards[0].displayValue, '0');
     assert.equal(fallbackCards[1].href, `${DEFAULT_ENTERPRISE_CORE_URL}/documentos?state=published`);
     assert.equal(fallbackCards[1].value, null);
-    assert.equal(fallbackCards[1].displayValue, '—');
+    assert.equal(fallbackCards[1].displayValue, '-');
+    assert.notEqual(fallbackCards[1].displayValue, '—');
     assert.equal(fallbackCards[2].href, `${DEFAULT_ENTERPRISE_CORE_URL}/documentos`);
     assert.equal(fallbackCards[2].value, null);
-    assert.equal(fallbackCards[2].displayValue, '—');
+    assert.equal(fallbackCards[2].displayValue, '-');
+    assert.notEqual(fallbackCards[2].displayValue, '—');
     assert.match(fallbackCards[1].ariaLabel, /indisponível/i);
   }
 
@@ -2350,6 +2352,28 @@ test('EnterpriseDashboard renders clickable KPI drill-down links and CopyButton 
     /\.ent-record-copy:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--arkhe-primary\)/s,
     'enterprise-a11y.css deve estilizar .ent-record-copy:focus-visible com outline acessível',
   );
+  const recordCopyMatch = a11yCss.match(/\.ent-record-copy\s*\{([^}]*)\}/);
+  assert.ok(recordCopyMatch, 'enterprise-a11y.css deve definir a regra .ent-record-copy');
+  const recordCopyBlock = recordCopyMatch[1];
+  const fontSizeMatch = recordCopyBlock.match(/font-size:\s*(\d+(?:\.\d+)?)px\s*;/i);
+  assert.ok(fontSizeMatch, '.ent-record-copy deve declarar font-size em px');
+  assert.ok(
+    Number(fontSizeMatch[1]) >= 13,
+    `.ent-record-copy deve manter font-size >= 13px (SLOP micro_text), encontrado: ${fontSizeMatch[1]}px`,
+  );
+  for (const propMatch of recordCopyBlock.matchAll(/\b(gap|padding)\s*:\s*([^;]+);/gi)) {
+    const propName = propMatch[1];
+    const propValue = propMatch[2];
+    const pxValues = [...propValue.matchAll(/(\d+(?:\.\d+)?)px/gi)].map(m => Number(m[1]));
+    assert.ok(pxValues.length > 0, `.ent-record-copy ${propName} deve usar valores em px`);
+    for (const px of pxValues) {
+      assert.equal(
+        px % 4,
+        0,
+        `.ent-record-copy ${propName} deve respeitar a grade de múltiplos de 4px (SLOP off_scale_spacing), encontrado: ${propValue.trim()}`,
+      );
+    }
+  }
   assert.equal(
     /#[0-9a-fA-F]{3,8}\b/.test(a11yCss),
     false,
