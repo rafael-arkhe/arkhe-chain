@@ -108,3 +108,98 @@
     flex-basis: 100%;
   }
 }
+
+/* =====================================================================
+   Home: Cards interativos de métricas (.metrics > a.metric-card)
+   WCAG 2.2 SC 1.4.11 (>= 3:1), SC 2.4.7 / 2.4.11 e SC 2.5.8 (>= 24px)
+   ===================================================================== */
+
+.metrics > .metric-card {
+  display: block;
+  min-width: 124px;
+  min-height: 44px;
+  padding: 16px 20px;
+  border: 1px solid var(--arkhe-border);
+  border-radius: var(--radius-panel);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
+  box-shadow: var(--shadow);
+  text-decoration: none;
+}
+
+.metrics > a.metric-card {
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    transform 140ms ease;
+}
+
+.metrics > a.metric-card:hover {
+  border-color: var(--arkhe-primary);
+  background: var(--arkhe-surface-low);
+  transform: translateY(-1px);
+}
+
+.metrics > a.metric-card:focus-visible {
+  outline: 3px solid var(--arkhe-focus-ring);
+  outline-offset: 2px;
+  border-color: var(--arkhe-primary);
+  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
+}
+
+.metrics > .metric-card--static {
+  cursor: default;
+}
+
+#minhas-tarefas {
+  scroll-margin-top: 24px;
+}
+
+@media (min-width: 1600px) {
+  .metrics > .metric-card {
+    min-width: 136px;
+  }
+}
+
+@media (max-width: 1250px) {
+  .metrics > .metric-card {
+    min-width: 0;
+    flex: 1;
+  }
+}
+
+@media (max-width: 780px) {
+  .metrics > .metric-card {
+    padding: 12px;
+  }
+}
+
+/* =====================================================================
+   Digest compacto para KPIs e células de tabela estreitas (WCAG 2.2)
+   Mantém alvo >= 24px (SC 2.5.8) e preserva contraste/cor do .digest
+   ===================================================================== */
+
+.digest-compact {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  justify-self: start;
+}
+
+.digest-compact .digest {
+  min-height: 28px;
+  padding: 4px 8px;
+  gap: 5px;
+  font-size: 11px;
+  line-height: 1.2;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.digest-compact .digest span {
+  font-size: inherit;
+  color: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

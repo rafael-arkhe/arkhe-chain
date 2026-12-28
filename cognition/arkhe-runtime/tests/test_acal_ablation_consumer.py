@@ -350,17 +350,18 @@ def test_acal_ablation_digest_enforces_utf8_nfc_jcs_and_rejects_nan() -> None:
 
 
 def test_acal_ood_ablation_fails_closed_when_lesion_applied_missing_or_non_bool() -> None:
-    """Controle negativo: ausência ou valor não booleano de `lesion_applied` no OOD falha fechado."""
+    """Controle negativo OOD: `lesion_applied` ausente ou não booleano falha fechado como no-op."""
+    seeds = (101, 108, 115, 122, 129, 136)
 
-    def _build_ood_episodes(baseline_metadata: dict[str, object]) -> list[SimpleNamespace]:
+    def _build_ood_episodes(baseline_metadata_fn) -> list[SimpleNamespace]:
         episodes: list[SimpleNamespace] = []
-        for idx, seed in enumerate((101, 108, 115, 122, 129, 136)):
+        for idx, seed in enumerate(seeds):
             episodes.append(
                 SimpleNamespace(
                     seed=seed,
                     condition="candidate",
-                    score=0.80 + 0.005 * idx,
-                    state_digest=f"cand-digest-{seed}",
+                    score=0.82 + 0.01 * idx,
+                    state_digest=f"candidate-digest-{seed}",
                     metadata={"self_report_active": True},
                 )
             )
@@ -368,26 +369,36 @@ def test_acal_ood_ablation_fails_closed_when_lesion_applied_missing_or_non_bool(
                 SimpleNamespace(
                     seed=seed,
                     condition="baseline",
-                    score=0.25 + 0.005 * idx,
-                    state_digest=f"base-digest-{seed}",
-                    metadata=dict(baseline_metadata),
+                    score=0.22 + 0.01 * idx,
+                    state_digest=f"baseline-digest-{seed}",
+                    metadata=baseline_metadata_fn(idx),
                 )
             )
         return episodes
 
-    # Casos fail-closed: chave ausente ou valores não booleanos truthy/falsy.
-    invalid_metadatas: tuple[dict[str, object], ...] = (
-        {},
-        {"lesion_applied": "false"},
-        {"lesion_applied": "true"},
-        {"lesion_applied": 1},
-        {"lesion_applied": None},
-        {"lesion_applied": False},
-    )
-    for bad_meta in invalid_metadatas:
+    # Casos que devem falhar fechado como REJECTED_NOOP_ABLATION / NOOP_ABLATION_FLAG:
+    # 1. Chave ausente em todos os baselines
+    # 2. Chave ausente em apenas um baseline
+    # 3. metadata=None no baseline
+    # 4. Valores truthy não booleanos ("false", "true", 1) e None
+    # 5. False explícito
+    negative_cases = [
+        lambda _idx: {},
+        lambda idx: {"lesion_applied": True} if idx != 2 else {},
+        lambda _idx: None,
+        lambda _idx: {"lesion_applied": "false"},
+        lambda _idx: {"lesion_applied": "true"},
+        lambda _idx: {"lesion_applied": 1},
+        lambda _idx: {"lesion_applied": None},
+        lambda _idx: {"lesion_applied": False},
+    ]
+
+    for make_meta in negative_cases:
         verdict = evaluate_ood_episodes_ablation(
-            _build_ood_episodes(bad_meta),
+            _build_ood_episodes(make_meta),
+            ood_score=0.80,
             require_external_replication=False,
+            external_replication_verified=True,
         )
         assert verdict.verify_fail_closed() is verdict
         assert verdict.noop_detected is True
@@ -396,16 +407,18 @@ def test_acal_ood_ablation_fails_closed_when_lesion_applied_missing_or_non_bool(
         assert verdict.passed is False
         assert AblationFailureCode.NOOP_ABLATION_FLAG in verdict.failure_codes
 
-    # Controle positivo: confirmação booleana estrita `lesion_applied=True` permite avaliação normal.
-    valid_verdict = evaluate_ood_episodes_ablation(
-        _build_ood_episodes({"lesion_applied": True, "self_report_active": False}),
+    # Controle positivo: apenas `True` booleano explícito em todos os baselines passa.
+    positive_verdict = evaluate_ood_episodes_ablation(
+        _build_ood_episodes(lambda _idx: {"lesion_applied": True, "self_report_active": False}),
+        ood_score=0.80,
         require_external_replication=False,
+        external_replication_verified=True,
     )
-    assert valid_verdict.verify_fail_closed() is valid_verdict
-    assert valid_verdict.noop_detected is False
-    assert valid_verdict.status is AblationOutcomeStatus.VERIFIED_IN_SCOPE
-    assert valid_verdict.passed is True
-    assert AblationFailureCode.NOOP_ABLATION_FLAG not in valid_verdict.failure_codes
+    assert positive_verdict.verify_fail_closed() is positive_verdict
+    assert positive_verdict.noop_detected is False
+    assert AblationFailureCode.NOOP_ABLATION_FLAG not in positive_verdict.failure_codes
+    assert positive_verdict.status is AblationOutcomeStatus.VERIFIED_IN_SCOPE
+    assert positive_verdict.passed is True
 
 
 def test_acal_ablation_blocks_unicode_and_spaced_phenomenal_claims() -> None:

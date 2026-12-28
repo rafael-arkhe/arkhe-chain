@@ -176,6 +176,7 @@ impl PromotionRequest {
             preference_consistency: None,
             phi_c: self.phi_c,
             declared_effect: self.declared_effect.clone(),
+            target_jurisdiction: None,
         })
     }
 }

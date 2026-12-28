@@ -20,6 +20,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinSet;
+use tracing::Instrument;
 
 /// Timeout padrão aplicado a cada sonda individual de dependência (1500 ms).
 pub const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -213,14 +214,17 @@ impl HealthRegistry {
 
         for check in &self.checks {
             let check = Arc::clone(check);
-            set.spawn(async move {
-                let name = check.name().to_string();
-                let status = match tokio::time::timeout(timeout, check.check()).await {
-                    Ok(status) => status,
-                    Err(_) => ComponentStatus::Unavailable,
-                };
-                (name, status)
-            });
+            set.spawn(
+                async move {
+                    let name = check.name().to_string();
+                    let status = match tokio::time::timeout(timeout, check.check()).await {
+                        Ok(status) => status,
+                        Err(_) => ComponentStatus::Unavailable,
+                    };
+                    (name, status)
+                }
+                .in_current_span(),
+            );
         }
 
         while let Some(joined) = set.join_next().await {

@@ -22,6 +22,16 @@ interface IModelVersionPromotionTarget {
         bool configured;
     }
 
+    /// @notice Classe de expressividade teórica (`ARCH-G1`) e marcador negativo (`OUT_OF_CLASS`, `ARCH-G2`).
+    enum ExpressivityClass {
+        UNSPECIFIED,
+        TC0,
+        TC0_SSM_LINEAR,
+        NC1,
+        HYBRID_EXPLICIT_STATE,
+        OUT_OF_CLASS
+    }
+
     error InvalidPreregCommitment();
     error ModelPreregCommitmentAlreadyBound(bytes32 modelId);
     error InvalidRefutationHash();
@@ -33,8 +43,9 @@ interface IModelVersionPromotionTarget {
     error OpenWeightSpecAlreadyBound(bytes32 modelId);
     error OpenWeightBundleRequired(bytes32 modelId);
     error MissingProvenanceOrIntegrity(bytes32 modelId);
+    error InvalidExpressivityClass();
     error InvalidArchExpressivityDigest();
-    error ModelArchExpressivityDigestAlreadyBound(bytes32 modelId);
+    error ModelExpressivityAlreadyBound(bytes32 modelId);
 
     event ModelAssuranceBundleHashBound(
         bytes32 indexed modelId, bytes32 indexed weightsHash, bytes32 indexed assuranceBundleHash
@@ -48,8 +59,10 @@ interface IModelVersionPromotionTarget {
         AgencyThreshold allowedInterface,
         bool isOpenWeight
     );
-    event ModelArchExpressivityDigestBound(bytes32 indexed modelId, bytes32 indexed archExpressivityDigest);
-    event RequireArchExpressivityDigestBeforePromoteUpdated(bool required);
+    event ModelExpressivityBound(
+        bytes32 indexed modelId, ExpressivityClass indexed expressivityClass, bytes32 indexed archExpressivityDigest
+    );
+    event RequireExpressivityBeforePromoteUpdated(bool required);
 
     function computeModelId(string calldata modelName, string calldata modelVersion) external pure returns (bytes32);
 
@@ -69,11 +82,14 @@ interface IModelVersionPromotionTarget {
 
     function assuranceBundleHashFor(bytes32 modelId, bytes32 weightsHash) external view returns (bytes32);
 
+    function modelExpressivityClass(bytes32 modelId) external view returns (ExpressivityClass);
+
     function modelArchExpressivityDigest(bytes32 modelId) external view returns (bytes32);
 
-    function bindModelArchExpressivityDigest(bytes32 modelId, bytes32 archExpressivityDigest) external;
+    function bindModelExpressivity(bytes32 modelId, ExpressivityClass expressivityClass, bytes32 archExpressivityDigest)
+        external;
 
-    function setRequireArchExpressivityDigestBeforePromote(bool required) external;
+    function setRequireExpressivityBeforePromote(bool required) external;
 
     function refuteModel(bytes32 modelId, bytes32 refutationHash) external;
 

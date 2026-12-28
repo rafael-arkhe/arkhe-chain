@@ -250,7 +250,36 @@ fn pol_g1_snapshot_rejects_unlisted_region_or_out_of_range_bps() {
         })
     );
 
-    // Valor em bps acima de 10_000 deve falhar fechado.
+    // Participação fantasma com 0 bps deve falhar fechado em compute_pol_g1_hhi_bps.
+    assert_eq!(
+        compute_pol_g1_hhi_bps(&[10_000, 0]),
+        Err(PolG1ValidationError::OutOfRangeBps {
+            field: "shares_bps",
+            value: 0,
+        })
+    );
+
+    // Valor em bps igual a 0 ou acima de 10_000 deve falhar fechado.
+    let mut zero_hhi = valid.clone();
+    zero_hhi.compute_hhi_bps = 0;
+    assert_eq!(
+        record_pol_g1_snapshot("arkhe-pol-g1-test-svc", &zero_hhi),
+        Err(PolG1ValidationError::OutOfRangeBps {
+            field: "compute_hhi_bps",
+            value: 0,
+        })
+    );
+
+    let mut zero_top_share = valid.clone();
+    zero_top_share.bargaining_power_top_share_bps = 0;
+    assert_eq!(
+        record_pol_g1_snapshot("arkhe-pol-g1-test-svc", &zero_top_share),
+        Err(PolG1ValidationError::OutOfRangeBps {
+            field: "bargaining_power_top_share_bps",
+            value: 0,
+        })
+    );
+
     let mut out_of_range_hhi = valid.clone();
     out_of_range_hhi.compute_hhi_bps = 10_001;
     assert_eq!(
