@@ -1119,3 +1119,59 @@ test('billing UI surface contracts: invoice SearchFilterField, inline clear butt
     'cada linha da tabela de faturas deve renderizar CopyButton fail-closed com anúncios pt-BR para inv.id',
   );
 });
+
+test('organic funnel SEO contracts: /faturamento and /registro own canonicals, OG/X Cards, no accidental noindex, and env-based GSC/Bing verification', () => {
+  const routes = [
+    { path: '/faturamento', file: join(root, 'app/faturamento/layout.tsx') },
+    { path: '/registro', file: join(root, 'app/registro/layout.tsx') },
+  ];
+
+  for (const route of routes) {
+    assert.equal(existsSync(route.file), true, `layout de segmento obrigatório ausente: ${route.file}`);
+    const src = readFileSync(route.file, 'utf8');
+    assert.match(
+      src,
+      new RegExp(`alternates:\\s*\\{\\s*canonical:\\s*['"]${route.path}['"]\\s*\\}`),
+      `${route.path}/layout.tsx deve declarar alternates.canonical próprio (${route.path})`,
+    );
+    assert.match(src, /openGraph\s*:\s*\{/, `${route.path}/layout.tsx deve declarar metadados openGraph`);
+    assert.match(
+      src,
+      new RegExp(`url:\\s*['"]${route.path}['"]`),
+      `${route.path}/layout.tsx deve declarar openGraph.url igual a ${route.path}`,
+    );
+    assert.match(src, /twitter\s*:\s*\{/, `${route.path}/layout.tsx deve declarar metadados twitter (X Cards)`);
+    assert.doesNotMatch(
+      src,
+      /noindex|index\s*:\s*false/i,
+      `${route.path}/layout.tsx não pode introduzir noindex acidental`,
+    );
+  }
+
+  const rootLayout = readFileSync(join(root, 'app/layout.tsx'), 'utf8');
+  assert.match(
+    rootLayout,
+    /process\.env\.[A-Z0-9_]*GOOGLE_SITE_VERIFICATION/,
+    'app/layout.tsx deve ler verificação Google Search Console via variável de ambiente',
+  );
+  assert.match(
+    rootLayout,
+    /process\.env\.[A-Z0-9_]*BING_SITE_VERIFICATION/,
+    'app/layout.tsx deve ler verificação Bing Webmaster Tools via variável de ambiente',
+  );
+  assert.match(
+    rootLayout,
+    /['"]msvalidate\.01['"]/,
+    'app/layout.tsx deve expor verification.other["msvalidate.01"] para Bing Webmaster Tools',
+  );
+  assert.match(
+    rootLayout,
+    /verification\s*:/,
+    'app/layout.tsx deve repassar metadata.verification quando configurado via env',
+  );
+  assert.match(
+    rootLayout,
+    /await\s+headers\(\)/,
+    'app/layout.tsx deve preservar await headers() para Gate G4/G5',
+  );
+});

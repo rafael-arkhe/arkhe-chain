@@ -21,6 +21,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from usf_mvp.agi_checklist_o06 import (
+    FREEZE_GATE_NOT_AUTHORIZED,
+    audit_workspace_agi_checklist_48,
+)
 from usf_mvp.contracts import (
     CANONICAL_LABS,
     ORIGINAL_RC4_SOURCE_127ED848_STATUS,
@@ -237,9 +241,10 @@ class ParityDriftReport:
     results: tuple[RepoParityResult, ...]
     drifts: tuple[ParityDriftItem, ...]
     report_jcs_digest: str
+    agi_checklist_o06: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "status": self.status,
             "passed": self.passed,
@@ -250,6 +255,9 @@ class ParityDriftReport:
             "drifts": [drift.to_dict() for drift in self.drifts],
             "report_jcs_digest": self.report_jcs_digest,
         }
+        if self.agi_checklist_o06 is not None:
+            payload["agi_checklist_o06"] = self.agi_checklist_o06
+        return payload
 
 
 @runtime_checkable
@@ -1043,7 +1051,36 @@ def verify_workspace_cross_repo_parity(
     for proj_path in projection_files:
         projections.append(load_projection_from_json(proj_path))
 
-    return verify_cross_repo_parity(spec, projections)
+    parity_report = verify_cross_repo_parity(spec, projections)
+    checklist_report = audit_workspace_agi_checklist_48(
+        repo_root=root,
+        arkhe_root=arkhe_root,
+        arkhe_os_root=arkhe_os_root,
+        quadratic_agi_root=quadratic_agi_root,
+        require_all_repos=require_all_repos,
+    )
+    if (
+        spec.normative_gates.freeze_gate == USF_FREEZE_GATE_STATUS
+        and checklist_report.verified_items < 48
+        and checklist_report.freeze_gate != FREEZE_GATE_NOT_AUTHORIZED
+    ):
+        raise UsfError(
+            ErrorCode.POLICY_DENIED,
+            "Inconsistência fail-closed na trava O-06 entre paridade cross-repo e Checklist AGI 48.",
+            details={"parity_code": ParityErrorCode.NORMATIVE_GATE_DRIFT.value},
+        )
+    return ParityDriftReport(
+        schema_version=parity_report.schema_version,
+        status=parity_report.status,
+        passed=parity_report.passed,
+        ssot_jcs_digest=parity_report.ssot_jcs_digest,
+        checked_repos=parity_report.checked_repos,
+        out_of_scope_repos=parity_report.out_of_scope_repos,
+        results=parity_report.results,
+        drifts=parity_report.drifts,
+        report_jcs_digest=parity_report.report_jcs_digest,
+        agi_checklist_o06=checklist_report.summary_dict(),
+    )
 
 
 __all__ = [

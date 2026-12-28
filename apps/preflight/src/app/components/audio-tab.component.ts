@@ -100,14 +100,14 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
               <div class="h-16 flex items-end gap-1 px-1">
                 @for (bar of resolvedDeckA().waveformPoints; track $index) {
                   <div
-                    class="flex-1 bg-cyan-400/80 hover:bg-cyan-300 rounded-t transition-all"
+                    class="flex-1 bg-cyan-400/80 hover:bg-cyan-300 rounded-t transition-colors"
                     [style.height.px]="bar">
                   </div>
                 }
               </div>
               @if (currentlyPlaying() === 'A') {
                 <div
-                  class="absolute top-0 bottom-0 w-0.5 bg-cyan-300 shadow-[0_0_8px_cyan] pointer-events-none transition-all"
+                  class="absolute top-0 bottom-0 w-0.5 bg-cyan-300 shadow-[0_0_8px_cyan] pointer-events-none"
                   [style.left.%]="audioPlayProgress()">
                 </div>
               }
@@ -120,7 +120,7 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
               <button
                 type="button"
                 (click)="playAudio.emit('A')"
-                class="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs transition-all flex items-center gap-1.5 cursor-pointer">
+                class="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs transition-colors flex items-center gap-1.5 cursor-pointer">
                 <mat-icon class="text-sm" [svgIcon]="currentlyPlaying() === 'A' ? 'stop' : 'play_arrow'"></mat-icon>
                 <span>{{ currentlyPlaying() === 'A' ? 'Parar Áudio' : 'Reproduzir Faixa' }}</span>
               </button>
@@ -215,14 +215,14 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
               <div class="h-16 flex items-end gap-1 px-1">
                 @for (bar of resolvedDeckB().waveformPoints; track $index) {
                   <div
-                    class="flex-1 bg-amber-400/80 hover:bg-amber-300 rounded-t transition-all"
+                    class="flex-1 bg-amber-400/80 hover:bg-amber-300 rounded-t transition-colors"
                     [style.height.px]="bar">
                   </div>
                 }
               </div>
               @if (currentlyPlaying() === 'B') {
                 <div
-                  class="absolute top-0 bottom-0 w-0.5 bg-amber-300 shadow-[0_0_8px_gold] pointer-events-none transition-all"
+                  class="absolute top-0 bottom-0 w-0.5 bg-amber-300 shadow-[0_0_8px_gold] pointer-events-none"
                   [style.left.%]="audioPlayProgress()">
                 </div>
               }
@@ -235,7 +235,7 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
               <button
                 type="button"
                 (click)="playAudio.emit('B')"
-                class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-all flex items-center gap-1.5 cursor-pointer">
+                class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors flex items-center gap-1.5 cursor-pointer">
                 <mat-icon class="text-sm" [svgIcon]="currentlyPlaying() === 'B' ? 'stop' : 'play_arrow'"></mat-icon>
                 <span>{{ currentlyPlaying() === 'B' ? 'Parar Áudio' : 'Reproduzir Faixa' }}</span>
               </button>
