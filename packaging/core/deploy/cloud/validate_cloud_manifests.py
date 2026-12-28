@@ -808,6 +808,67 @@ def check_deployment_hpa_replicas_conflict(deploy_path: Path, hpa_path: Path) ->
     return errors
 
 
+def check_hpa_scale_down_stability(hpa_path: Path, min_window_seconds: int = 60) -> list[str]:
+    """Fail closed if any HorizontalPodAutoscaler omits behavior.scaleDown.stabilizationWindowSeconds >= 60."""
+    errors: list[str] = []
+    if not hpa_path.is_file():
+        return [f"missing manifest: {hpa_path.name}"]
+
+    hpa_text = hpa_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        if "kind: HorizontalPodAutoscaler" not in hpa_text:
+            return [f"{hpa_path.name} missing HorizontalPodAutoscaler document"]
+        window_match = re.search(
+            r"behavior:\s*\n\s*scaleDown:\s*\n\s*stabilizationWindowSeconds:\s*(\d+)\s*$",
+            hpa_text,
+            flags=re.MULTILINE,
+        )
+        if not window_match:
+            errors.append(
+                f"{hpa_path.name} HorizontalPodAutoscaler must declare "
+                f"spec.behavior.scaleDown.stabilizationWindowSeconds >= {min_window_seconds}"
+            )
+        else:
+            window_val = int(window_match.group(1))
+            if window_val < min_window_seconds:
+                errors.append(
+                    f"{hpa_path.name} HorizontalPodAutoscaler "
+                    f"spec.behavior.scaleDown.stabilizationWindowSeconds must be >= "
+                    f"{min_window_seconds} (got: {window_val})"
+                )
+        return errors
+
+    docs = [doc for doc in yaml.safe_load_all(hpa_text) if isinstance(doc, dict)]
+    hpas = [doc for doc in docs if doc.get("kind") == "HorizontalPodAutoscaler"]
+    if not hpas:
+        return [f"{hpa_path.name} missing HorizontalPodAutoscaler document"]
+
+    for doc in hpas:
+        name = doc.get("metadata", {}).get("name", "<unnamed>")
+        spec = doc.get("spec")
+        behavior = spec.get("behavior") if isinstance(spec, dict) else None
+        scale_down = behavior.get("scaleDown") if isinstance(behavior, dict) else None
+        window = (
+            scale_down.get("stabilizationWindowSeconds") if isinstance(scale_down, dict) else None
+        )
+        window_valid = (
+            not isinstance(window, bool)
+            and isinstance(window, int)
+            and window >= min_window_seconds
+        )
+        if not window_valid:
+            errors.append(
+                f"{hpa_path.name} HorizontalPodAutoscaler/{name} must declare "
+                f"spec.behavior.scaleDown.stabilizationWindowSeconds >= {min_window_seconds} "
+                f"(got: {window!r})"
+            )
+
+    return errors
+
+
 def check_deployment_graceful_shutdown(deploy_path: Path) -> list[str]:
     """Fail closed if Deployment lacks terminationGracePeriodSeconds >= 15 or verify preStop.sleep."""
     errors: list[str] = []
@@ -1047,6 +1108,7 @@ def main() -> int:
             CLOUD_DIR / "hpa-pdb.yaml",
         )
     )
+    errors.extend(check_hpa_scale_down_stability(CLOUD_DIR / "hpa-pdb.yaml"))
     errors.extend(check_deployment_graceful_shutdown(CLOUD_DIR / "deployment.yaml"))
 
     netpol_path = CLOUD_DIR / "networkpolicy.yaml"
