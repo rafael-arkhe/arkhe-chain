@@ -327,6 +327,11 @@ export function serializeApiKeyFiltersToSearchParams(baseParams, filters = DEFAU
   return params;
 }
 
+const MAX_API_KEY_PREFIX_INPUT_LENGTH = 64;
+const MAX_API_KEY_PREFIX_LENGTH = 24;
+const SAFE_API_KEY_PREFIX_RE = /^[A-Za-z0-9_-]{1,24}$/;
+const FULL_API_KEY_SECRET_RE = /^ark_(?:live|test)_[a-f0-9]{32,}$/i;
+
 /**
  * Infere o ambiente de uma chave de API a partir do seu prefixo público.
  * @param {string | null | undefined} keyPrefix
@@ -337,6 +342,39 @@ export function inferApiKeyEnvironment(keyPrefix) {
   if (keyPrefix.startsWith('ark_live_')) return 'live';
   if (keyPrefix.startsWith('ark_test_')) return 'test';
   return 'unknown';
+}
+
+/**
+ * Valida e normaliza em modo fail-closed o prefixo público copiável de uma chave de API.
+ * Garante complexidade O(1) (comprimento limitado) e recusa segredos completos ou caracteres inválidos.
+ * @param {string | null | undefined} keyPrefix
+ * @returns {string | null}
+ */
+export function resolveCopyableApiKeyPrefix(keyPrefix) {
+  if (typeof keyPrefix !== 'string' || keyPrefix.length === 0 || keyPrefix.length > MAX_API_KEY_PREFIX_INPUT_LENGTH) {
+    return null;
+  }
+  const normalized = keyPrefix.trim();
+  if (
+    normalized.length === 0 ||
+    normalized.length > MAX_API_KEY_PREFIX_LENGTH ||
+    FULL_API_KEY_SECRET_RE.test(normalized) ||
+    !SAFE_API_KEY_PREFIX_RE.test(normalized)
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
+/**
+ * Formata o prefixo público de uma chave de API para exibição tabular (`${prefix}...`),
+ * retornando `—` em modo fail-closed quando o valor for inválido ou parecer um segredo completo.
+ * @param {string | null | undefined} keyPrefix
+ * @returns {string}
+ */
+export function formatApiKeyPrefixDisplay(keyPrefix) {
+  const safePrefix = resolveCopyableApiKeyPrefix(keyPrefix);
+  return safePrefix ? `${safePrefix}...` : '—';
 }
 
 /**
