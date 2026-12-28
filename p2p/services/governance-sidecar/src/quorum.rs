@@ -2304,6 +2304,7 @@ mod tests {
             preference_consistency: None,
             phi_c: Some(0.85),
             declared_effect: Some("run_tests".to_string()),
+            target_jurisdiction: None,
         };
         let wg_res = engine
             .evaluate_weight_proposal("rt-quorum-unit", DEFAULT_WEIGHT_GATE_ID, &wg_proposal)
