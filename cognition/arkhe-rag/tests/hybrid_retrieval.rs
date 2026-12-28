@@ -1993,3 +1993,249 @@ fn calibrated_reranker_doc_unique_term_count_and_deterministic_parity() {
         }
     }
 }
+
+#[test]
+fn rrf_tie_breaking_and_truncation_parity_with_reference() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn reference_rrf(
+        lexical: Result<Vec<String>, String>,
+        dense: Result<Vec<String>, String>,
+        rank_constant: u32,
+        k: usize,
+    ) -> Result<Vec<Hit>, String> {
+        if lexical.is_err() && dense.is_err() {
+            return Err("both retrieval rankers failed".into());
+        }
+        let mut scores = BTreeMap::<String, f64>::new();
+        let mut first_rank = BTreeMap::<String, usize>::new();
+        for ranking in [lexical, dense].into_iter().flatten() {
+            let mut seen = BTreeSet::new();
+            for id in ranking {
+                if seen.insert(id.clone()) {
+                    let rank = seen.len();
+                    *scores.entry(id.clone()).or_default() +=
+                        1.0 / (f64::from(rank_constant) + rank as f64);
+                    first_rank
+                        .entry(id)
+                        .and_modify(|r| *r = (*r).min(rank))
+                        .or_insert(rank);
+                }
+            }
+        }
+        let mut hits: Vec<_> = scores
+            .into_iter()
+            .map(|(id, score)| Hit { id, score })
+            .collect();
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| first_rank[&a.id].cmp(&first_rank[&b.id]))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        hits.truncate(k);
+        Ok(hits)
+    }
+
+    // Fail-closed: falha total dos dois rankers deve retornar erro mesmo quando k == 0.
+    assert!(reciprocal_rank_fusion(Err("lex".into()), Err("dense".into()), 60, 0).is_err());
+
+    // Empate exato de score (0.5 == 1/2 == 1/4 + 1/4 com rank_constant = 0) resolvido por menor rank:
+    // "z_rank2" (rank 2 apenas no léxico, score 0.5) deve vencer "a_rank4" (rank 4 nos dois, score 0.5),
+    // mesmo com "a_rank4" < "z_rank2" em ordem lexicográfica.
+    let lex_tie = ids(&[
+        "top_lex", "z_rank2", "z_rank2", // duplicado ignorado sem deslocar rank dos seguintes
+        "mid_lex", "a_rank4",
+    ]);
+    let dense_tie = ids(&["top_dense", "d2", "d3", "a_rank4", "a_rank4"]);
+    let tied_hits = reciprocal_rank_fusion(Ok(lex_tie.clone()), Ok(dense_tie.clone()), 0, 10)
+        .expect("RRF com empate exato deve suceder");
+    let pos_z = tied_hits.iter().position(|h| h.id == "z_rank2").unwrap();
+    let pos_a = tied_hits.iter().position(|h| h.id == "a_rank4").unwrap();
+    assert_eq!(
+        tied_hits[pos_z].score.to_bits(),
+        tied_hits[pos_a].score.to_bits()
+    );
+    assert!(
+        pos_z < pos_a,
+        "z_rank2 (min_rank=2) deve preceder a_rank4 (min_rank=4): {tied_hits:?}"
+    );
+
+    // Empate de score e min_rank resolvido por ID lexicográfico crescente:
+    // "top_dense" e "top_lex" têm ambos score 1.0 e min_rank 1; "top_dense" < "top_lex".
+    assert_eq!(tied_hits[0].id, "top_dense");
+    assert_eq!(tied_hits[1].id, "top_lex");
+
+    // Matriz de cenários exercitando duplicatas, falhas parciais, vazios e cortes k em torno de empates.
+    type RrfRanking = Result<Vec<String>, String>;
+    let scenarios: Vec<(RrfRanking, RrfRanking, u32)> = vec![
+        (Ok(lex_tie), Ok(dense_tie), 0),
+        (
+            Ok(ids(&["d5", "d1", "d1", "d3", "d2", "d4"])),
+            Ok(ids(&["d4", "d2", "d6", "d1", "d6"])),
+            60,
+        ),
+        (
+            Ok(ids(&["b", "a", "c", "b"])),
+            Ok(ids(&["c", "b", "a", "a"])),
+            10,
+        ),
+        (
+            Ok(ids(&["z", "a", "m", "a"])),
+            Err("dense offline".into()),
+            60,
+        ),
+        (
+            Err("lex offline".into()),
+            Ok(ids(&["z", "a", "m", "m"])),
+            60,
+        ),
+        (Ok(vec![]), Ok(vec![]), 60),
+    ];
+
+    for (lex, dense, rank_constant) in scenarios {
+        for k in [0, 1, 2, 3, 4, 5, 6, 10] {
+            let expected = reference_rrf(lex.clone(), dense.clone(), rank_constant, k).unwrap();
+            let actual =
+                reciprocal_rank_fusion(lex.clone(), dense.clone(), rank_constant, k).unwrap();
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "tamanho divergiu para k={k}, rank_constant={rank_constant}"
+            );
+            for (got, want) in actual.iter().zip(expected.iter()) {
+                assert_eq!(
+                    got.id, want.id,
+                    "ordem divergiu para k={k}, rank_constant={rank_constant}: got={actual:?} want={expected:?}"
+                );
+                assert_eq!(
+                    got.score.to_bits(),
+                    want.score.to_bits(),
+                    "score divergiu para id='{}' k={k}: got={} want={}",
+                    got.id,
+                    got.score,
+                    want.score
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn overlap_reranker_streaming_parity_with_reference() {
+    use std::collections::BTreeSet;
+
+    fn reference_overlap_rerank(
+        query: &str,
+        hits: Vec<Hit>,
+        index: &Bm25Index,
+    ) -> Result<Vec<Hit>, String> {
+        let terms: BTreeSet<_> = tokenize(query).into_iter().collect();
+        let mut scored = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let document = index
+                .document(&hit.id)
+                .ok_or("reranker received unknown document")?;
+            let tokens: BTreeSet<_> = tokenize(&document.text).into_iter().collect();
+            let overlap = terms.intersection(&tokens).count();
+            scored.push((hit, overlap));
+        }
+        scored.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+        Ok(scored.into_iter().map(|(hit, _)| hit).collect())
+    }
+
+    let long_tail = "ruido ".repeat(300);
+    let docs = vec![
+        Document::new("doc-ascii", "pagamento pix aprovacao humana_42 concluida"),
+        Document::new(
+            "doc-accent",
+            format!("APROVAÇÃO de EXPORTAÇÃO com ÊXITO imediato {long_tail}"),
+        ),
+        Document::new(
+            "doc-tie-a",
+            "Pagamento PIX aprovado sem termo adicional de auditoria",
+        ),
+        Document::new(
+            "doc-tie-b",
+            "PIX pagamento repetido pix PIX pagamento com baixa densidade",
+        ),
+        Document::new("doc-unicode", "Rota ΟΔΟΣ e identificador İndice especial"),
+        Document::new("doc-empty", "   !!! --- ___ "),
+    ];
+    let index = Bm25Index::new(docs, 1.2, 0.75).unwrap();
+
+    let hits = vec![
+        Hit {
+            id: "doc-empty".into(),
+            score: 0.050,
+        },
+        Hit {
+            id: "doc-tie-b".into(),
+            score: 0.045,
+        },
+        Hit {
+            id: "doc-tie-a".into(),
+            score: 0.040,
+        },
+        Hit {
+            id: "doc-unicode".into(),
+            score: 0.035,
+        },
+        Hit {
+            id: "doc-ascii".into(),
+            score: 0.030,
+        },
+        Hit {
+            id: "doc-accent".into(),
+            score: 0.025,
+        },
+    ];
+
+    let queries = [
+        "pagamento pix",
+        "PIX pix PAGAMENTO",
+        "APROVAÇÃO exportação êxito",
+        "humana 42",
+        "οδος i\u{307}ndice",
+        "ΟΔΟΣ İndice",
+        "inexistente",
+        "",
+        "!!! ---",
+    ];
+
+    for query in queries {
+        let expected = reference_overlap_rerank(query, hits.clone(), &index).unwrap();
+        let actual = OverlapReranker.rerank(query, hits.clone(), &index).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (got, want) in actual.iter().zip(expected.iter()) {
+            assert_eq!(
+                got.id, want.id,
+                "ordem divergiu para query='{query}': got={actual:?} want={expected:?}"
+            );
+            assert_eq!(
+                got.score.to_bits(),
+                want.score.to_bits(),
+                "score RRF deve permanecer intacto para doc='{}' query='{query}'",
+                got.id
+            );
+        }
+    }
+
+    // Lista vazia de hits deve retornar Ok(vec![]).
+    assert!(OverlapReranker
+        .rerank("pagamento", Vec::new(), &index)
+        .unwrap()
+        .is_empty());
+
+    // Fail-closed: mesmo com consulta vazia, documento ausente do snapshot deve falhar.
+    assert!(OverlapReranker
+        .rerank(
+            "",
+            vec![Hit {
+                id: "desconhecido".into(),
+                score: 0.01,
+            }],
+            &index,
+        )
+        .is_err());
+}
