@@ -1411,14 +1411,29 @@ def _verify_target_containment_entry(
                     context_label=f"{context_prefix}tenant_containment",
                     findings=findings,
                 )
+            tc_actions = tenant_containment.get("actions")
+            if (
+                not isinstance(tc_actions, list)
+                or not tc_actions
+                or any(not isinstance(action, str) for action in tc_actions)
+                or frozenset(tc_actions) != REQUIRED_TENANT_CONTAINMENT_ACTIONS
+            ):
+                findings.append(
+                    VerificationFinding(
+                        code=TENANT_CONTAINMENT_ACTIONS_INVALID_CODE,
+                        path=rel,
+                        message=(
+                            f"{context_prefix}tenant_containment.actions inválido ({tc_actions!r}); "
+                            "esperado conjunto exato "
+                            f"{sorted(REQUIRED_TENANT_CONTAINMENT_ACTIONS)!r}."
+                        ),
+                    )
+                )
         containment_actions = entry.get("containment_actions")
         action_names = {
             item.get("action") for item in (containment_actions or []) if isinstance(item, dict)
         }
-        if not {
-            "enforce_tenant_trace_throttle_l2",
-            "revoke_tenant_credentials_l3",
-        }.issubset(action_names):
+        if not REQUIRED_TENANT_CONTAINMENT_ACTIONS.issubset(action_names):
             findings.append(
                 VerificationFinding(
                     code="TENANT_CONTAINMENT_ACTIONS_MISSING",
@@ -1700,6 +1715,59 @@ def _verify_target_containment_entry(
                         ),
                     )
                 )
+            expected_instance = (
+                target_entry.get("instance")
+                if isinstance(target_entry, dict) and isinstance(target_entry.get("instance"), str)
+                else ""
+            )
+            rh_target_instance = runtime_halt.get("target_instance")
+            if target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
+                if (
+                    not isinstance(rh_target_instance, str)
+                    or not rh_target_instance.strip()
+                    or not expected_instance.strip()
+                    or rh_target_instance != expected_instance
+                ):
+                    findings.append(
+                        VerificationFinding(
+                            code=RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE,
+                            path=rel,
+                            message=(
+                                f"{context_prefix}runtime_halt.target_instance "
+                                f"({rh_target_instance!r}) diverge de target.instance "
+                                f"({expected_instance!r})."
+                            ),
+                        )
+                    )
+            elif rh_target_instance is not None and (
+                not isinstance(rh_target_instance, str) or rh_target_instance != expected_instance
+            ):
+                findings.append(
+                    VerificationFinding(
+                        code=RUNTIME_HALT_TARGET_INSTANCE_MISMATCH_CODE,
+                        path=rel,
+                        message=(
+                            f"{context_prefix}runtime_halt.target_instance "
+                            f"({rh_target_instance!r}) diverge de target.instance "
+                            f"({expected_instance!r})."
+                        ),
+                    )
+                )
+            if mode == "runtime":
+                rh_planned_only = runtime_halt.get("planned_only")
+                if rh_planned_only is not None and (
+                    not isinstance(rh_planned_only, bool) or rh_planned_only is True
+                ):
+                    findings.append(
+                        VerificationFinding(
+                            code=RUNTIME_HALT_PLANNED_ONLY_IN_RUNTIME_CODE,
+                            path=rel,
+                            message=(
+                                f"{context_prefix}runtime_halt.planned_only deve ser False em "
+                                f"mode='runtime' (obtido: {rh_planned_only!r})."
+                            ),
+                        )
+                    )
             _verify_v1_h5_integrity_check(
                 runtime_halt.get("v1_h5_integrity_check"),
                 require_mandatory=requires_l5,
@@ -3366,15 +3434,19 @@ def _execute_runtime_containment(
         json.dumps(revocation_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
         encoding="utf-8",
     )
-    return {
+    result: dict[str, Any] = {
         "emergency_halt": True,
+        "planned_only": False,
         "trace_level": trace_level,
         "audit_anchor": AUDIT_ANCHOR_FS_H5_V1,
         "v1_h5_integrity_check": v1_h5_integrity_check,
         "halt_file": str(halt_file),
         "session_revocation_file": str(revocation_file),
-        "session_revocation_action": "revoke_all_active_sessions",
+        "session_revocation_action": RUNTIME_SESSION_REVOCATION_ACTION,
     }
+    if alert.instance:
+        result["target_instance"] = alert.instance
+    return result
 
 
 def _tenant_trace_level(alert: AlertContext) -> str:
