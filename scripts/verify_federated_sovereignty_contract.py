@@ -23,6 +23,7 @@ utilizando exclusivamente a biblioteca padrão do Python e reutilizando
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import hmac
 import json
@@ -1380,7 +1381,7 @@ def run_self_check() -> dict[str, Any]:
     """Executa a bateria determinística de autoverificação positiva e negativa (fail-closed)."""
     bundle, p02_key, p03_key, now_unix = _build_self_check_fixtures()
     positive_report = verify_federated_sovereignty_bundle(
-        json.dumps(bundle),
+        json.dumps(bundle, allow_nan=False),
         p02_signing_key=p02_key,
         p03_attester_key=p03_key,
         now_unix=now_unix,
@@ -1398,7 +1399,7 @@ def run_self_check() -> dict[str, Any]:
         )
 
     # Probe 1: P-01 guardião duplicado e threshold < 2
-    bad_p01 = json.loads(json.dumps(bundle["p01_identity_binding"]))
+    bad_p01 = copy.deepcopy(bundle["p01_identity_binding"])
     bad_p01["social_recovery"]["threshold"] = 1
     bad_p01["social_recovery"]["guardians"][1] = bad_p01["social_recovery"]["guardians"][0]
     _record_probe(
@@ -1407,7 +1408,7 @@ def run_self_check() -> dict[str, Any]:
     )
 
     # Probe 2: P-01 chave de sessão expirada
-    bad_p01_exp = json.loads(json.dumps(bundle["p01_identity_binding"]))
+    bad_p01_exp = copy.deepcopy(bundle["p01_identity_binding"])
     bad_p01_exp["session_keys"][0]["expires_at"] = now_unix - 1
     _record_probe(
         "p01_expired_session_key",
@@ -1415,7 +1416,7 @@ def run_self_check() -> dict[str, Any]:
     )
 
     # Probe 3: P-02 bloco adulterado / faltante
-    bad_p02_car = json.loads(json.dumps(bundle["p02_credible_exit"]))
+    bad_p02_car = copy.deepcopy(bundle["p02_credible_exit"])
     bad_p02_car["blocks"][1]["payload_hex"] = b"tampered".hex()
     _record_probe(
         "p02_tampered_car_block_digest",
@@ -1423,7 +1424,7 @@ def run_self_check() -> dict[str, Any]:
     )
 
     # Probe 4: P-02 serviceEndpoint não-monotônico
-    bad_p02_seq = json.loads(json.dumps(bundle["p02_credible_exit"]))
+    bad_p02_seq = copy.deepcopy(bundle["p02_credible_exit"])
     bad_p02_seq["endpoint_transition"]["sequence"] = bad_p02_seq["endpoint_transition"][
         "previous_sequence"
     ]
@@ -1433,7 +1434,7 @@ def run_self_check() -> dict[str, Any]:
     )
 
     # Probe 5: P-03 EAS revogada
-    bad_p03_rev = json.loads(json.dumps(bundle["p03_portable_attestation"]))
+    bad_p03_rev = copy.deepcopy(bundle["p03_portable_attestation"])
     bad_p03_rev["revocation_time"] = now_unix - 5
     _record_probe(
         "p03_revoked_eas_attestation",
@@ -1441,7 +1442,7 @@ def run_self_check() -> dict[str, Any]:
     )
 
     # Probe 6: P-03 EAS expirada / assinatura adulterada
-    bad_p03_exp = json.loads(json.dumps(bundle["p03_portable_attestation"]))
+    bad_p03_exp = copy.deepcopy(bundle["p03_portable_attestation"])
     bad_p03_exp["expiration_time"] = now_unix - 1
     bad_p03_exp["signature_hex"] = "0" * 64
     _record_probe(
@@ -1450,7 +1451,7 @@ def run_self_check() -> dict[str, Any]:
     )
 
     # Probe 7: P-05 ação sem plural_public_context_digest
-    bad_p05_missing = json.loads(json.dumps(bundle["p05_action_envelope"]))
+    bad_p05_missing = copy.deepcopy(bundle["p05_action_envelope"])
     bad_p05_missing.pop("plural_public_context_digest")
     _record_probe(
         "p05_missing_context_digest",
@@ -1458,7 +1459,7 @@ def run_self_check() -> dict[str, Any]:
     )
 
     # Probe 8: P-05 digest de outro contexto
-    bad_p05_mismatch = json.loads(json.dumps(bundle["p05_action_envelope"]))
+    bad_p05_mismatch = copy.deepcopy(bundle["p05_action_envelope"])
     bad_p05_mismatch["plural_public_context_digest"] = "f" * 64
     _record_probe(
         "p05_mismatched_context_digest",
@@ -1466,11 +1467,13 @@ def run_self_check() -> dict[str, Any]:
     )
 
     # Probe 9: AACA/F0.1 chave desconhecida
-    bad_unknown = json.loads(json.dumps(bundle["p01_identity_binding"]))
+    bad_unknown = copy.deepcopy(bundle["p01_identity_binding"])
     bad_unknown["unknown_field"] = True
     _record_probe(
         "aaca_f01_unknown_key",
-        verify_sovereign_identity_binding(json.dumps(bad_unknown), now_unix=now_unix),
+        verify_sovereign_identity_binding(
+            json.dumps(bad_unknown, allow_nan=False), now_unix=now_unix
+        ),
     )
 
     # Probe 10: AACA/F0.1 chave duplicada e NaN/1e309
@@ -1564,7 +1567,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "errors": [f"FAIL_CLOSED: arquivo de pacote não encontrado: {args.bundle}"],
             }
             if args.json:
-                print(json.dumps(error_report, ensure_ascii=False, indent=2))
+                print(json.dumps(error_report, ensure_ascii=False, indent=2, allow_nan=False))
             else:
                 print(error_report["errors"][0], file=sys.stderr)
             return 1
@@ -1587,12 +1590,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
     else:
         status_label = "PASS" if report["ok"] else "FAIL_CLOSED"
         print(f"{status_label}: verificação de Soberania Federada (P-01..P-03, P-05)")
         if not report["ok"]:
-            print(json.dumps(report, ensure_ascii=False, indent=2), file=sys.stderr)
+            print(
+                json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), file=sys.stderr
+            )
     return 0 if report["ok"] else 1
 
 
