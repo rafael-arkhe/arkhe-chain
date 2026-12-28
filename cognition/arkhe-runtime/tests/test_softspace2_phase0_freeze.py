@@ -510,3 +510,18 @@ def test_softspace2_phase0_sha256_validator_rejects_internal_whitespace(bad_hex6
 
     assert _is_valid_sha256_hex(bad_hex64) is False
     assert _is_valid_sha256_hex("b" * 64) is True
+
+
+def test_softspace2_phase0_sha256_hex_rejects_whitespace_bypass() -> None:
+    """Fail-closed: _is_valid_sha256_hex em softspace2_phase0 rejeita whitespace aceito por bytes.fromhex."""
+    from arkhe_runtime.softspace2_phase0 import _is_valid_sha256_hex
+
+    assert _is_valid_sha256_hex("b" * 64) is True
+    for bad_sha in (
+        " " * 64,
+        "a" * 30 + "  " + "b" * 32,
+        "0" * 62 + "  ",
+        "a" * 31 + "\t\n" + "b" * 31,
+        "  " + "a" * 62,
+    ):
+        assert _is_valid_sha256_hex(bad_sha) is False, f"SHA-256 inválido aceito: {bad_sha!r}"

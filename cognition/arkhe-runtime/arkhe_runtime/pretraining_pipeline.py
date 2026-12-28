@@ -1294,7 +1294,7 @@ class PretrainingModelRegistry:
             raise ModelRegistryLifecycleError(
                 f"INV-ARKHE-09: AlgorithmCardV1 rejeitado em modo fail-closed — {exc}",
                 reason=exc.reason,
-                invariant=exc.invariant,
+                invariant=exc.invariant or "AACA-I9",
             ) from exc
 
         if card_epistemic is EpistemicState.UNVERIFIED:

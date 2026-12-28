@@ -839,3 +839,23 @@ def test_softspace2_governance_hex_validators_reject_internal_whitespace(bad_hex
     assert _is_valid_hex("aa\nbb") is False
     assert _is_valid_sha256_hex("a" * 64) is True
     assert _is_valid_hex("deadBEEF") is True
+
+
+def test_softspace2_m7_hex_validators_reject_whitespace_bypass() -> None:
+    """Fail-closed: _is_valid_sha256_hex e _is_valid_hex rejeitam whitespace aceito por bytes.fromhex."""
+    from arkhe_runtime.softspace2_governance import _is_valid_hex, _is_valid_sha256_hex
+
+    assert _is_valid_sha256_hex("a" * 64) is True
+    assert _is_valid_hex("deadBEEF0123") is True
+
+    for bad_sha in (
+        " " * 64,
+        "a" * 30 + "  " + "b" * 32,
+        "0" * 62 + "  ",
+        "a" * 31 + "\t\n" + "b" * 31,
+        "  " + "a" * 62,
+    ):
+        assert _is_valid_sha256_hex(bad_sha) is False, f"SHA-256 inválido aceito: {bad_sha!r}"
+
+    for bad_hex in ("  ", "aa  bb", "aa\t\nbb", "  deadbeef", "deadbeef  "):
+        assert _is_valid_hex(bad_hex) is False, f"Hex inválido aceito: {bad_hex!r}"

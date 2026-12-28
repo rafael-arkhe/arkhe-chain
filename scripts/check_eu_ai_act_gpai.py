@@ -20,7 +20,7 @@ import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -546,7 +546,7 @@ class ComplianceViolation:
         return payload
 
 
-def _is_non_empty_str(value: Any) -> bool:
+def _is_non_empty_str(value: Any) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value.strip())
 
 
@@ -565,7 +565,7 @@ def _is_non_empty_str_list(value: Any) -> bool:
     )
 
 
-def _is_positive_finite_int(value: Any) -> bool:
+def _is_positive_finite_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
@@ -1000,7 +1000,7 @@ def _validate_serious_incident_notification(
         )
     else:
         sla_hours = notif.get("notification_sla_hours")
-        if not _is_positive_finite_int(sla_hours):
+        if not isinstance(sla_hours, int) or not _is_positive_finite_int(sla_hours):
             violations.append(
                 ComplianceViolation(
                     code=ERR_INVALID_FIELD_VALUE,
@@ -1053,7 +1053,7 @@ def _validate_serious_incident_notification(
     runbook_path_valid = len(violations) == before_runbook and isinstance(runbook_rel, str)
 
     runbook_section = notif.get("runbook_section")
-    if not _is_non_empty_str(runbook_section):
+    if not isinstance(runbook_section, str) or not _is_non_empty_str(runbook_section):
         violations.append(
             ComplianceViolation(
                 code=ERR_INVALID_SERIOUS_INCIDENT_NOTIFICATION,
@@ -1214,7 +1214,8 @@ def _validate_training_data_provenance_and_datacard(
 
             license_val = raw_rec.get("license")
             if (
-                not _is_non_empty_str(license_val)
+                not isinstance(license_val, str)
+                or not _is_non_empty_str(license_val)
                 or license_val.strip().upper() in FORBIDDEN_PROVENANCE_LICENSES
             ):
                 violations.append(
@@ -1227,7 +1228,8 @@ def _validate_training_data_provenance_and_datacard(
 
             consent = raw_rec.get("consent_status")
             if (
-                not _is_non_empty_str(consent)
+                not isinstance(consent, str)
+                or not _is_non_empty_str(consent)
                 or consent.strip().upper() not in ALLOWED_CONSENT_STATUSES
             ):
                 violations.append(
@@ -1243,7 +1245,8 @@ def _validate_training_data_provenance_and_datacard(
 
             legal_basis = raw_rec.get("copyright_legal_basis")
             if (
-                not _is_non_empty_str(legal_basis)
+                not isinstance(legal_basis, str)
+                or not _is_non_empty_str(legal_basis)
                 or legal_basis.strip().upper() not in ALLOWED_COPYRIGHT_LEGAL_BASES
             ):
                 violations.append(
@@ -1280,7 +1283,8 @@ def _validate_training_data_provenance_and_datacard(
 
             overlap_impact = raw_rec.get("benchmark_overlap_impact")
             if (
-                not _is_non_empty_str(overlap_impact)
+                not isinstance(overlap_impact, str)
+                or not _is_non_empty_str(overlap_impact)
                 or overlap_impact.strip().upper() not in ALLOWED_BENCHMARK_OVERLAP_IMPACTS
             ):
                 violations.append(
@@ -1318,7 +1322,11 @@ def _validate_training_data_provenance_and_datacard(
         )
     else:
         version = raw_card.get("version")
-        if not _is_non_empty_str(version) or not _SEMVER_DATA_CARD_RE.match(version.strip()):
+        if (
+            not isinstance(version, str)
+            or not _is_non_empty_str(version)
+            or not _SEMVER_DATA_CARD_RE.match(version.strip())
+        ):
             violations.append(
                 ComplianceViolation(
                     code=ERR_INVALID_VERSIONED_DATA_CARD,
@@ -1601,7 +1609,8 @@ def validate_training_data_provenance_records(
         else:
             raw_consent = raw_item.get("consent_status")
             if (
-                not _is_non_empty_str(raw_consent)
+                not isinstance(raw_consent, str)
+                or not _is_non_empty_str(raw_consent)
                 or raw_consent.strip() not in ALLOWED_CONSENT_STATUSES
             ):
                 violations.append(
@@ -1697,7 +1706,7 @@ def validate_training_data_provenance_records(
             )
 
         raw_record_id = raw_item.get("record_id")
-        if _is_non_empty_str(raw_record_id):
+        if isinstance(raw_record_id, str) and _is_non_empty_str(raw_record_id):
             rec_id = raw_record_id.strip()
             if rec_id in records:
                 violations.append(
@@ -1966,7 +1975,7 @@ def validate_versioned_data_cards(
                         covered_record_ids.add(normalized_rec_id)
 
         raw_card_id = raw_item.get("card_id")
-        if _is_non_empty_str(raw_card_id):
+        if isinstance(raw_card_id, str) and _is_non_empty_str(raw_card_id):
             card_id = raw_card_id.strip()
             if card_id in seen_card_ids:
                 violations.append(

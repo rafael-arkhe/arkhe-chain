@@ -213,11 +213,12 @@ def is_valid_hardware_quote(
         if quote.startswith(prefix) and len(quote[len(prefix) :].strip()) >= 8:
             return True
     if quote.startswith(("0x", "0X")) and len(quote) >= 66 and len(quote) % 2 == 0:
+        hex_body = quote[2:]
         try:
-            bytes.fromhex(quote[2:])
-            return True
+            raw = bytes.fromhex(hex_body)
         except ValueError:
             return False
+        return len(raw) * 2 == len(hex_body) and len(raw) >= 32
     return False
 
 

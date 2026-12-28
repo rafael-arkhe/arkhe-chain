@@ -1324,6 +1324,21 @@ class GovernanceCrossFrameworkParityTests(unittest.TestCase):
                 self.assertFalse(ceag._is_non_zero_sha256_hex(bad_digest))
         self.assertTrue(ceag._is_non_zero_sha256_hex("a" * 64))
 
+    def test_eu_ai_act_gpai_sha256_hex_rejects_whitespace_bypass(self) -> None:
+        """Fail-closed: _is_non_zero_sha256_hex rejeita espaços/tabs/newlines aceitos por bytes.fromhex."""
+        self.assertTrue(ceag._is_non_zero_sha256_hex("a" * 64))
+        for bad_hex in (
+            " " * 64,
+            "a" * 30 + "  " + "b" * 32,
+            "0" * 62 + "  ",
+            "a" * 31 + "\t\n" + "b" * 31,
+            "  " + "a" * 62,
+        ):
+            self.assertFalse(
+                ceag._is_non_zero_sha256_hex(bad_hex),
+                msg=f"_is_non_zero_sha256_hex não deve aceitar whitespace em {bad_hex!r}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
