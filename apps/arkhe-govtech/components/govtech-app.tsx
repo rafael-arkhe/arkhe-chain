@@ -67,7 +67,7 @@ export function GovtechApp({ initialTab = DEFAULT_GOVTECH_TAB }: { initialTab?: 
   }, [router, searchParams, selected, selectedCaseState.kind]);
   async function run(fn: () => Promise<unknown>, message: string): Promise<boolean> { setBusy(true); setError(''); setSuccess(''); try { await fn(); setSuccess(message); await qc.invalidateQueries({ queryKey: ['govtech'] }); await qc.invalidateQueries({ queryKey: ['govtech-case'] }); return true; } catch (e) { setError(formatUiError(e, 'Falha na operação.')); return false; } finally { setBusy(false); } }
   function action(c: Case, action: string, extra = {}) { return api(`govtech/cases/${c.id}/action`, { revision: c.revision, action, ...extra }); }
-  async function download(c: Case) { await run(async () => { const value = await api(`govtech/cases/${c.id}/export`); triggerBlobDownload(JSON.stringify(value, null, 2), 'application/json', `arkhe-govtech-${c.id}.json`); }, 'Pacote exportado. Retenha o checkpoint por um canal independente.'); }
+  async function download(c: Case) { await run(async () => { const value = await api(`govtech/cases/${c.id}/export`); const downloaded = triggerBlobDownload(JSON.stringify(value, null, 2), 'application/json', `arkhe-govtech-${c.id}.json`); if (!downloaded) throw new Error('Não foi possível exportar o pacote JSON neste ambiente.'); }, 'Pacote exportado. Retenha o checkpoint por um canal independente.'); }
   async function loadMoreCases() {
     if (!effectiveNextCursor || loadingMore || busy || resolvingCaseId) return;
     setLoadingMore(true);
@@ -138,7 +138,13 @@ export function GovtechApp({ initialTab = DEFAULT_GOVTECH_TAB }: { initialTab?: 
   const hasEvidenceFilters = evidenceQuery.trim().length > 0 || evidenceAction !== DEFAULT_GOVTECH_FILTER_ALL;
   function exportEvidenceCsv() {
     const csv = formatGovEvidenceCsv(filteredEvents);
-    triggerBlobDownload(csv, 'text/csv;charset=utf-8', 'arkhe-govtech-evidencias.csv');
+    const downloaded = triggerBlobDownload(csv, 'text/csv;charset=utf-8', 'arkhe-govtech-evidencias.csv');
+    if (!downloaded) {
+      setSuccess('');
+      setError('Não foi possível exportar as evidências em CSV neste ambiente.');
+      return;
+    }
+    setError('');
     setSuccess(`${filteredEvents.length} eventos exportados em CSV.`);
   }
   const updateQuery = (patch: Partial<GovTechQueryState>, mode: 'push' | 'replace' = 'push') => {
@@ -194,7 +200,13 @@ export function GovtechApp({ initialTab = DEFAULT_GOVTECH_TAB }: { initialTab?: 
   function exportCasesCsv() {
     if (cases.length === 0) return;
     const csv = formatGovCasesCsv(cases, agencyShortById, kindById);
-    triggerBlobDownload(csv, 'text/csv;charset=utf-8', 'arkhe-govtech-processos.csv');
+    const downloaded = triggerBlobDownload(csv, 'text/csv;charset=utf-8', 'arkhe-govtech-processos.csv');
+    if (!downloaded) {
+      setSuccess('');
+      setError('Não foi possível exportar os processos em CSV neste ambiente.');
+      return;
+    }
+    setError('');
     setSuccess(`${cases.length} processos exportados em CSV.`);
   }
   const rowsFor = (limit?: number) => limit ? cases.slice(0, limit) : cases;
@@ -217,7 +229,7 @@ export function GovtechApp({ initialTab = DEFAULT_GOVTECH_TAB }: { initialTab?: 
       {tab === 'connectors' && <><div className="gov-pagehead"><div><p className="gov-eyebrow">INTEGRAÇÃO COM O ESTADO</p><h1>Conectividade com <em>clareza.</em></h1><p>O que está disponível nesta instalação e o que exige habilitação externa.</p></div></div><div className="gov-connectors">{data.connectors.map((c, i) => <section className="gov-panel gov-pad" key={c.name}><div className="gov-connector-top"><span className="gov-connector-icon"><Plug size={24} /></span><span className={`gov-badge ${i === 0 ? 'review' : ''}`}>{c.state}</span></div><h2>{c.name}</h2><p className="gov-muted">{c.detail}</p><div className="gov-panel-foot">{i === 0 ? 'Journal e recibos locais disponíveis' : 'Integração de produção não habilitada'}</div></section>)}</div><section className="gov-panel gov-pad"><p className="gov-eyebrow">QUALIFICAÇÃO DO PILOTO</p><h2>Antes de operar com efeitos reais</h2><div className="gov-checklist">{data.qualifications.map((item, i) => <div key={item.id}><span>{String(i + 1).padStart(2, '0')}</span><span>{item.title}<small>{item.finding}</small></span><span className="gov-badge">Pendente</span></div>)}</div><p className="gov-note">Nenhum dos cinco critérios está satisfeito nesta instalação. O recibo local grava efeito externo falso e o conector estatal permanece simulado.</p></section></>}
       {tab === 'verify' && <><div className="gov-pagehead"><div><p className="gov-eyebrow">VERIFICAÇÃO INDEPENDENTE</p><h1>A evidência <em>viaja.</em></h1><p>Verifique o pacote no navegador. O arquivo e a chave privada não são enviados ao servidor.</p></div><a className="gov-secondary" href="/govtech/offline.html" target="_blank" rel="noreferrer"><ArrowUpRight size={16} />Verificador independente</a></div><section className="gov-panel gov-pad gov-verify"><ShieldCheck size={38} /><h2>Conferir pacote de evidências</h2><label className="gov-upload"><Upload size={22} /><strong>Selecionar pacote JSON</strong><small>Arquivo exportado pelo GovTech · até 8 MiB</small><input type="file" accept=".json,application/json" aria-label="Selecionar pacote de evidências" disabled={busy} onChange={async e => { try { setError(''); setSuccess(''); setVerification(''); resetVerifyCopy({ clearAnnouncement: true }); setBundle(null); const f = e.target.files?.[0]; if (!f) return; setBundle(await readGovVerifyBundle(f)); setSuccess(`Pacote ${f.name} carregado.`); } catch (err) { setError(formatUiError(err, 'Arquivo inválido.')); } finally { e.target.value = ''; } }} /></label><label className="gov-field">Checkpoint SHA-256 retido por canal independente<input value={checkpoint} disabled={busy} onChange={e => setCheckpoint(e.target.value.trim())} placeholder="64 caracteres hexadecimais" maxLength={64} /></label><div className="gov-actions"><button type="button" className="gov-primary" disabled={!bundle || busy} onClick={() => run(async () => { setVerification(''); resetVerifyCopy({ clearAnnouncement: true }); const result = await verifyGovBundle(bundle, checkpoint); setVerification(`${result.events} eventos verificados · ${names[result.status] || result.status}. ${result.scope}`); }, 'Verificação local concluída.')}><Check size={16} />Verificar integridade e assinatura</button><button type="button" className="gov-secondary" disabled={!canClearGovVerifyState({ bundle, checkpoint, verification }, busy)} onClick={clearVerifyState}><X size={16} />Limpar</button></div>{verification && <><div className="gov-proof" role="status" aria-live="polite" aria-atomic="true"><CircleCheck /><p>{verification}</p></div><div className="gov-actions"><button type="button" className="gov-secondary" disabled={busy} onClick={() => void copyVerifySummary()}>{verifyCopyStatus === 'copied' ? <Check size={16} /> : <Copy size={16} />}{verifyCopyStatus === 'copied' ? 'Resumo copiado' : 'Copiar resumo'}</button><p className={verifyCopyAnnouncement ? 'gov-muted' : 'gov-sr'} {...verifyCopyLiveRegionProps}>{verifyCopyAnnouncement}</p></div></>}<p className="gov-muted">Não use apenas o checkpoint contido no próprio arquivo como fonte de confiança. Ele precisa ter sido retido pelo auditor antes da verificação.</p></section></>}
       {tab === 'queue' && <GovQueue data={mergedData!} open={openCase} onLoadMore={loadMoreCases} loadingMore={loadingMore} busy={busy} query={queueQuery} agency={queueAgency} onQueryChange={queueQ => updateQuery({ tab: 'queue', queueQ }, 'replace')} onAgencyChange={queueAgency => updateQuery({ tab: 'queue', queueAgency }, 'replace')} onClearFilters={() => updateQuery({ tab: 'queue', queueQ: '', queueAgency: DEFAULT_GOVTECH_FILTER_ALL }, 'replace')} />}
-      {tab === 'execution' && <GovExecution data={mergedData!} open={openCase} onInspectReceipt={inspectReceipt} resolvingCaseId={resolvingCaseId} inspectError={executionInspectError} busy={busy} query={executionQuery} onQueryChange={execQ => updateQuery({ tab: 'execution', execQ }, 'replace')} onClearFilters={() => updateQuery({ tab: 'execution', execQ: '' }, 'replace')} onExportSuccess={setSuccess} />}
+      {tab === 'execution' && <GovExecution data={mergedData!} open={openCase} onInspectReceipt={inspectReceipt} resolvingCaseId={resolvingCaseId} inspectError={executionInspectError} busy={busy} query={executionQuery} onQueryChange={execQ => updateQuery({ tab: 'execution', execQ }, 'replace')} onClearFilters={() => updateQuery({ tab: 'execution', execQ: '' }, 'replace')} onExportSuccess={setSuccess} onExportError={setError} />}
       {tab === 'pilot' && <GovPilotScreen key={data.pilot?.revision} data={data} busy={busy} save={async plan => { setBusy(true); setError(''); setSuccess(''); try { await api('govtech/pilot', plan); await qc.invalidateQueries({ queryKey: ['govtech'] }); setSuccess('Plano de piloto salvo com nova versão.'); } finally { setBusy(false); } }} />}
       {inspection && <GovInspect c={inspection} data={mergedData!} close={() => setInspection(null)} />}
       {confirmation && <GovConfirm title={confirmation.title} description={confirmation.description} error={error} busy={busy} close={() => setConfirmation(null)} confirm={() => { if (confirmation.success) { void run(async () => { await confirmation.fn(); setConfirmation(null); }, confirmation.success); } else { void confirmation.fn(); setConfirmation(null); } }} />}
