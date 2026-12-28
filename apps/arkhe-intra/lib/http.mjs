@@ -25,7 +25,7 @@ import { existsSync } from 'node:fs';
 import { readiness } from './store.mjs';
 import { events } from './store.mjs';
 import { askOllama } from './ollama.mjs';
-import { overview as developmentOverview, developmentCatalog, etagMatches, DEVELOPMENT_CATALOG_CACHE_CONTROL, startRun, readRun, reviewChallenge, decideRun, rejectRun, haltRun } from './development.mjs';
+import { overview as developmentOverview, developmentCatalog, etagMatches, DEVELOPMENT_CATALOG_CACHE_CONTROL, startRun, readRun, reviewChallenge, decideRun, rejectRun, haltRun, usfRepositorySnapshot } from './development.mjs';
 import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
 import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native-drafts.mjs';
 import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBaseline, evaluationChallenge, decideEvaluation } from './evaluations.mjs';
@@ -396,6 +396,9 @@ async function dispatch(request, segments = []) {
         status: 200,
         headers: { ...headers, 'Content-Type': 'application/json; charset=utf-8' },
       });
+    }
+    if (path === 'usf/snapshot' && method === 'GET') {
+      return json(usfRepositorySnapshot(user));
     }
     if (path === 'development/runs' && method === 'POST') return json(await startRun(user, await body(request)), 202);
     if (segments[0] === 'development' && segments[1] === 'runs' && /^[a-f0-9-]{36}$/.test(segments[2] || '')) {

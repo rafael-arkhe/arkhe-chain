@@ -2313,15 +2313,25 @@ class LedgerV0616:
         if st == "PENDING":
             if require_writable:
                 raise IntegrityError("I-1: ANCHOR_PENDING_NOT_WRITABLE")
-            if not mk_ex or not mf_ex or ap_ex:
+            if (
+                not mk_ex
+                or not mf_ex
+                or ap_ex
+                or not os.path.isfile(mf_p)
+                or not os.path.isfile(mk_p)
+            ):
                 raise IntegrityError("H-157: PENDING_SIDECAR_INCONSISTENT")
             mf, mf_digest = self._load_and_check_manifest_against_anchor(mf_p, anchor_entry)
             if not mf["tail_integrity_failed"]:
                 raise IntegrityError("H-157: PENDING_REQUIRES_TAIL_FAILURE_MANIFEST")
             assert_safe_path_no_symlinks(mk_p, self.allowed_root, "pending_marker")
             with open(mk_p, "rb") as mkf:
-                if mkf.read().decode("utf-8", errors="strict").strip() != mf_digest:
-                    raise IntegrityError("H-130: MARKER_MANIFEST_HASH_MISMATCH")
+                try:
+                    marker_digest = mkf.read().decode("utf-8", errors="strict").strip()
+                except UnicodeDecodeError as exc:
+                    raise IntegrityError("H-130: MARKER_MANIFEST_HASH_MISMATCH") from exc
+            if marker_digest != mf_digest:
+                raise IntegrityError("H-130: MARKER_MANIFEST_HASH_MISMATCH")
             return mf
 
         if st == "REGISTERED_CLEAN":
@@ -2330,7 +2340,7 @@ class LedgerV0616:
             return None
 
         if st == "CLEAN_VERIFIED":
-            if not mf_ex or mk_ex or ap_ex:
+            if not mf_ex or mk_ex or ap_ex or not os.path.isfile(mf_p):
                 raise IntegrityError("H-157: CLEAN_VERIFIED_SIDECAR_INCONSISTENT")
             mf, _ = self._load_and_check_manifest_against_anchor(mf_p, anchor_entry)
             if mf["tail_integrity_failed"]:
@@ -2338,7 +2348,13 @@ class LedgerV0616:
             return mf
 
         if st == "APPROVED":
-            if not mf_ex or mk_ex or not ap_ex:
+            if (
+                not mf_ex
+                or mk_ex
+                or not ap_ex
+                or not os.path.isfile(mf_p)
+                or not os.path.isfile(ap_p)
+            ):
                 raise IntegrityError("H-157: APPROVED_SIDECAR_INCONSISTENT")
             mf, mf_digest = self._load_and_check_manifest_against_anchor(mf_p, anchor_entry)
             if not mf["tail_integrity_failed"]:
@@ -2934,20 +2950,27 @@ class LedgerV0616:
     def verify_chain(self) -> dict:
         """Valida toda a cadeia de segmentos arquivados, checkpoints assinados e segmento ativo.
 
-        Contrato fail-closed de estados de âncora e sidecars:
+        Contrato fail-closed da matriz estado <-> sidecars (`I-1`, `H-130`, `H-157`, `H-165`):
           - Valida os 6 estados fechados (`REGISTERED_CLEAN`, `CLEAN_VERIFIED`, `APPROVED`,
             `PENDING`, `RESERVED`, `QUARANTINED_SUPERSEDED`) e seus sidecars
-            (`pending_marker`, `manifest_sidecar`, `approval_record`) antes do replay da cadeia
-            (`H-130`, `H-157`, `H-165`).
-          - `REGISTERED_CLEAN`: proíbe qualquer sidecar (`H-157`).
-          - `CLEAN_VERIFIED`: exige apenas `manifest_sidecar` com `tail_integrity_failed=False`.
-          - `APPROVED`: exige `manifest_sidecar` (`tail_integrity_failed=True`) e `approval_record`
-            assinado via Ed25519 com `approval_digest` idêntico ao da âncora (`H-157`/`H-165`).
-          - `PENDING`: exige `pending_marker` com SHA-256 igual ao `manifest_digest` (`H-130`),
-            `manifest_sidecar` (`tail_integrity_failed=True`) e ausência de `approval_record`,
-            permitindo verificação somente-leitura inclusive de segmento `0` re-ancorado.
-          - `RESERVED` e `QUARANTINED_SUPERSEDED`: falham fechado como estados não-encadeáveis
-            (`I-1`) após validação de sidecars.
+            (`pending_marker`, `manifest_sidecar`, `approval_record`) via helper unificado
+            `_validate_anchor_sidecars_unlocked()` antes do replay da cadeia.
+          - `REGISTERED_CLEAN`: exige ausência de `pending_marker`, `manifest_sidecar` e
+            `approval_record` (`H-157`).
+          - `CLEAN_VERIFIED`: exige apenas `manifest_sidecar` com `tail_integrity_failed=False`
+            e ausência de `pending_marker`/`approval_record` (`H-157`).
+          - `APPROVED`: exige `manifest_sidecar` (`tail_integrity_failed=True`), ausência de
+            `pending_marker`, e `approval_record` sem symlinks, assinado via Ed25519 com
+            `approval_digest` idêntico ao da âncora (`H-157`, `H-165`).
+          - `PENDING`: exige `pending_marker` sem symlinks cujo SHA-256 coincide com o
+            `manifest_digest` (`H-130`), `manifest_sidecar` (`tail_integrity_failed=True`) e
+            ausência de `approval_record`, permitindo verificação somente-leitura inclusive de
+            segmento `0` re-ancorado.
+          - `RESERVED`: rejeita sidecar espúrio (`H-157`) e falha fechado com
+            `I-1: ANCHOR_RESERVED_NOT_INITIALIZED`.
+          - `QUARANTINED_SUPERSEDED`: falha fechado com
+            `I-1: LEDGER_QUARANTINED_SUPERSEDED_NOT_WRITABLE`.
+          - Estados desconhecidos: rejeita com `I-1: UNKNOWN_ANCHOR_STATE`.
         """
         with KernelFileLock(self.lock_path, self.lock_timeout_sec):
             self._invalidate_active_segment_cache()
@@ -2969,7 +2992,7 @@ class LedgerV0616:
             if st == "RESERVED":
                 raise IntegrityError("I-1: ANCHOR_RESERVED_NOT_INITIALIZED")
             if st == "QUARANTINED_SUPERSEDED":
-                raise IntegrityError("I-1: LEDGER_QUARANTINED_SUPERSEDED_NOT_CHAINABLE")
+                raise IntegrityError("I-1: LEDGER_QUARANTINED_SUPERSEDED_NOT_WRITABLE")
             if not os.path.isfile(self.persist_path):
                 raise IntegrityError("LEDGER_FILE_MISSING")
 

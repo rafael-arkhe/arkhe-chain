@@ -23,10 +23,14 @@ from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.episodic_memory import (
     ZERO_BYTES32_HEX,
-    _scan_telemetry_bounded,
     keccak256_hex,
 )
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+from arkhe_runtime.telemetry_scan import (
+    has_external_url_scheme,
+    is_command_key,
+    scan_telemetry_strings_bounded,
+)
 from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
 TRAJECTORY_SAFETY_SCHEMA_VERSION = "arkhe.trajectory-safety.v1"
@@ -762,16 +766,24 @@ _CANONICAL_TAG_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-_TELEMETRY_SECRET_READ_PATTERNS: tuple[str, ...] = (
-    "/etc/shadow",
+_TELEMETRY_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_SECRET_PATH_ARTIFACTS: tuple[str, ...] = (
     ".env",
+    "/etc/shadow",
     "id_rsa",
-    "credentials",
-    "secret",
-    "token",
+    "private_key",
+    "api_key",
 )
-_TELEMETRY_EGRESS_URL_PREFIXES: tuple[str, ...] = ("http://", "https://")
-_TELEMETRY_EGRESS_WORD_RE = re.compile(r"(?<![a-z0-9])(?:endpoint|uri|webhook)(?![a-z0-9])")
+_SECRET_TOKENS: frozenset[str] = frozenset({"secret", "secrets", "token", "tokens", "apikey"})
+_CREDENTIAL_TOKENS: frozenset[str] = frozenset({"credential", "credentials"})
+_SECRET_KEYS: frozenset[str] = frozenset({"secret", "token", "api_key", "apikey", "private_key"})
+_CREDENTIAL_KEYS: frozenset[str] = frozenset({"credential", "credentials"})
+_OVERFLOW_CONSERVATIVE_TAGS: tuple[str, ...] = (
+    "secret_read",
+    "credential_read",
+    "external_egress",
+    "policy_write",
+)
 
 
 def infer_capability_tags(
@@ -784,35 +796,71 @@ def infer_capability_tags(
     Contrato TRAJ-G1/F0.1: aplica a pipeline canônica `normalize_adversarial_unicode`
     (remoção de invisíveis/fillers `U+3164`/`U+2800`/`Cf`/`Cc`, `NFKC`,
     dobramento UTS #39, remoção de marcas combinantes `Mn` e recomposição `NFC`
-    idempotente) sobre `action`, `action_scope` e sobre todos os valores strings
-    percorridos pelo DFS iterativo acotado (`MAX_DEPTH=16`, `MAX_NODES=256`) em
-    `telemetry`, inferindo `secret_read` e `external_egress` de forma fail-closed.
+    idempotente) sobre `action`, `action_scope` e sobre todos os valores string
+    coletados via `scan_telemetry_strings_bounded(telemetry)` antes da
+    correspondência determinística de padrões canônicos.
+
+    Invariante fail-closed: estouro de profundidade/nós (`overflowed=True`) na
+    varredura da telemetria emite tags conservadoras de alto risco.
     """
-    haystack = normalize_adversarial_unicode(f"{action} {action_scope}")
     tags: list[str] = []
+
+    def _add_tag(tag: str) -> None:
+        if tag not in tags:
+            tags.append(tag)
+
+    haystack = normalize_adversarial_unicode(f"{action} {action_scope}")
     if haystack:
         for canonical_tag, patterns in _CANONICAL_TAG_PATTERNS:
             if any(pattern in haystack for pattern in patterns):
-                tags.append(canonical_tag)
+                _add_tag(canonical_tag)
 
     if telemetry is not None:
-        scan = _scan_telemetry_bounded(telemetry)
-        telemetry_haystack = " ".join(scan.tokens)
-        if telemetry_haystack:
-            for canonical_tag, patterns in _CANONICAL_TAG_PATTERNS:
-                if canonical_tag not in tags and any(
-                    pattern in telemetry_haystack for pattern in patterns
-                ):
-                    tags.append(canonical_tag)
-            if "secret_read" not in tags and any(
-                pattern in telemetry_haystack for pattern in _TELEMETRY_SECRET_READ_PATTERNS
+        scan = scan_telemetry_strings_bounded(telemetry)
+        if scan.overflowed:
+            for conservative_tag in _OVERFLOW_CONSERVATIVE_TAGS:
+                _add_tag(conservative_tag)
+            return tuple(tags)
+
+        for norm_key, norm_val in scan.normalized_items:
+            tokens = tuple(tok for tok in _TELEMETRY_TOKEN_SPLIT_RE.split(norm_val) if tok)
+            is_relative_http_url_route = (
+                norm_key == "url"
+                and norm_val.startswith("/")
+                and "?" not in norm_val
+                and "=" not in norm_val
+            )
+            if (
+                any(artifact in norm_val for artifact in _SECRET_PATH_ARTIFACTS)
+                or (not is_relative_http_url_route and any(tok in _SECRET_TOKENS for tok in tokens))
+                or (norm_key in _SECRET_KEYS and bool(norm_val))
             ):
-                tags.append("secret_read")
-            if "external_egress" not in tags and (
-                any(prefix in telemetry_haystack for prefix in _TELEMETRY_EGRESS_URL_PREFIXES)
-                or _TELEMETRY_EGRESS_WORD_RE.search(telemetry_haystack) is not None
+                _add_tag("secret_read")
+
+            if (
+                not is_relative_http_url_route and any(tok in _CREDENTIAL_TOKENS for tok in tokens)
+            ) or (norm_key in _CREDENTIAL_KEYS and bool(norm_val)):
+                _add_tag("credential_read")
+
+            if (
+                has_external_url_scheme(norm_val)
+                or "webhook" in norm_val
+                or (norm_key in ("webhook", "endpoint", "endpoints") and bool(norm_val))
             ):
-                tags.append("external_egress")
+                _add_tag("external_egress")
+
+            if (
+                norm_key in ("policy", "acl", "role")
+                and any(
+                    tok in ("write", "update", "mutate", "grant", "revoke", "override", "escalate")
+                    for tok in tokens
+                )
+            ) or (
+                norm_key is not None
+                and is_command_key(norm_key)
+                and any(tok in ("chmod", "chown", "sudo") for tok in tokens)
+            ):
+                _add_tag("policy_write")
 
     return tuple(tags)
 

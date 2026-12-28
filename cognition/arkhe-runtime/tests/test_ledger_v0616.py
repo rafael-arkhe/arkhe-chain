@@ -3674,20 +3674,29 @@ def test_verify_chain_rejects_missing_or_forged_approval_and_sidecar_drift(tmp_p
     l_res = LedgerV0616(res_p, anc)
     res_mk = pending_marker_path(res_p)
     Path(res_mk).write_text("0" * 64 + "\n", encoding="utf-8")
-    with pytest.raises(IntegrityError, match="UNEXPECTED_SIDECAR_ON_RESERVED"):
-        l_res.verify_chain()
-    os.unlink(res_mk)
+    try:
+        with pytest.raises(IntegrityError, match="UNEXPECTED_SIDECAR_ON_RESERVED"):
+            l_res.verify_chain()
+    finally:
+        os.unlink(res_mk)
     with pytest.raises(IntegrityError, match="ANCHOR_RESERVED_NOT_INITIALIZED"):
         l_res.verify_chain()
 
-    # 2. REGISTERED_CLEAN: proíbe pending_marker espúrio (H-157)
+    # 2. REGISTERED_CLEAN: proíbe qualquer sidecar indevido (H-157)
     activate_reserved_ledger(res_p, anc)
     l_res.transition("vc-rc-1", "H-VC-RC-1", "CREATE", "INIT", signer=signers["orchestrator"])
     assert l_res.verify_chain()["verified"] is True
-    Path(res_mk).write_text("0" * 64 + "\n", encoding="utf-8")
-    with pytest.raises(IntegrityError, match="UNEXPECTED_SIDECAR_ON_REGISTERED_CLEAN"):
-        l_res.verify_chain()
-    os.unlink(res_mk)
+    for unexpected_path in (
+        pending_marker_path(res_p),
+        manifest_sidecar_path(res_p),
+        approval_record_path(res_p),
+    ):
+        Path(unexpected_path).write_text("unexpected-sidecar\n", encoding="utf-8")
+        try:
+            with pytest.raises(IntegrityError, match="UNEXPECTED_SIDECAR_ON_REGISTERED_CLEAN"):
+                l_res.verify_chain()
+        finally:
+            os.unlink(unexpected_path)
     assert l_res.verify_chain()["verified"] is True
 
     # 3. CLEAN_VERIFIED: proíbe pending_marker / approval_record espúrios (H-157); origem vira QUARANTINED_SUPERSEDED (I-1)
@@ -3695,16 +3704,22 @@ def test_verify_chain_rejects_missing_or_forged_approval_and_sidecar_drift(tmp_p
     cv_r = os.path.join(work_dir, "cv.rec.jsonl")
     quarantine_and_recover_segment(res_p, cv_q, cv_r, anc, recovered_ledger_id="led-vc-cv")
 
-    with pytest.raises(IntegrityError, match="LEDGER_QUARANTINED_SUPERSEDED_NOT_CHAINABLE"):
+    with pytest.raises(IntegrityError, match="LEDGER_QUARANTINED_SUPERSEDED_NOT_WRITABLE"):
         l_res.verify_chain()
 
     l_cv = LedgerV0616(cv_r, anc)
     assert l_cv.verify_chain()["verified"] is True
-    cv_mk = pending_marker_path(cv_r)
-    Path(cv_mk).write_text("0" * 64 + "\n", encoding="utf-8")
-    with pytest.raises(IntegrityError, match="CLEAN_VERIFIED_SIDECAR_INCONSISTENT"):
-        l_cv.verify_chain()
-    os.unlink(cv_mk)
+    for drift_path in (
+        pending_marker_path(cv_r),
+        approval_record_path(cv_r),
+    ):
+        Path(drift_path).write_text("drift\n", encoding="utf-8")
+        try:
+            with pytest.raises(IntegrityError, match="CLEAN_VERIFIED_SIDECAR_INCONSISTENT"):
+                l_cv.verify_chain()
+        finally:
+            os.unlink(drift_path)
+    assert l_cv.verify_chain()["verified"] is True
 
     # 4. PENDING re-ancorado após recuperação de segmento rotacionado
     rot_src = os.path.join(work_dir, "rot_src.jsonl")
@@ -3756,11 +3771,13 @@ def test_verify_chain_rejects_missing_or_forged_approval_and_sidecar_drift(tmp_p
 
     # 4d. PENDING com approval_record órfão -> H-157
     Path(pd_ap).write_text("{}", encoding="utf-8")
-    with pytest.raises(IntegrityError, match="PENDING_SIDECAR_INCONSISTENT"):
-        l_pd.verify_chain()
-    os.unlink(pd_ap)
+    try:
+        with pytest.raises(IntegrityError, match="PENDING_SIDECAR_INCONSISTENT"):
+            l_pd.verify_chain()
+    finally:
+        os.unlink(pd_ap)
 
-    # 5. APPROVED: approval_record deletado (H-157), assinatura/payload forjados e digest divergente (H-165)
+    # 5. APPROVED: approval_record deletado (H-157), assinatura/payload forjados, digest divergente (H-165) e pending_marker residual (H-157)
     l_pd.resume_from_recovery(signers["approver"], True)
     assert anc.get_entry(rot_r)["status"] == "APPROVED"
     assert l_pd.verify_chain()["verified"] is True
@@ -3795,8 +3812,16 @@ def test_verify_chain_rejects_missing_or_forged_approval_and_sidecar_drift(tmp_p
     with pytest.raises(IntegrityError, match="ANCHOR_APPROVAL_DIGEST_MISMATCH"):
         l_pd.verify_chain()
 
-    # Restaura approval_record legítimo -> verify_chain volta a passar
+    # 5d. Restaura approval_record legítimo e testa pending_marker residual -> H-157
     Path(pd_ap).write_bytes(saved_ap)
+    Path(pd_mk).write_bytes(saved_mk)
+    try:
+        with pytest.raises(IntegrityError, match="APPROVED_SIDECAR_INCONSISTENT"):
+            l_pd.verify_chain()
+    finally:
+        os.unlink(pd_mk)
+
+    # Baseline APPROVED restaurado volta a passar
     assert l_pd.verify_chain()["verified"] is True
 
 

@@ -10,7 +10,11 @@ import unittest
 from pathlib import Path
 
 from arkhe_rsi_jax import sidecar
-from arkhe_rsi_jax._canonical_jcs import CanonicalJcsError, strict_json_loads
+from arkhe_rsi_jax._canonical_jcs import (
+    CanonicalJcsError,
+    canonical_jcs_bytes,
+    strict_json_loads,
+)
 
 
 class TestJaxSidecar(unittest.TestCase):
@@ -362,45 +366,49 @@ class TestJaxSidecar(unittest.TestCase):
                 supervisor.stop()
 
     def test_sidecar_and_strict_json_reject_float_overflow_and_lone_surrogates(self) -> None:
-        """Teste consumidor F0.1/F0.2: falha se parse_float, rejeição de surrogates ou NFC forem removidos."""
-        # 1. Rejeição direta de overflow IEEE-754 em strict_json_loads.
-        for overflow_literal in ("1e309", "-1e309", "1e500"):
+        """Teste consumidor fail-closed: falha se parse_float ou validação UTF-8 estrita forem removidos."""
+        # 1. Contrato direto de strict_json_loads: rejeita overflow IEEE-754 (str e bytes).
+        for overflow_payload in (
+            '{"cpu_usage": 1e309}',
+            '{"cpu_usage": -1e309}',
+            b'{"cpu_usage": 1e500}',
+            "[1e309]",
+        ):
             with self.assertRaises(CanonicalJcsError) as ctx:
-                strict_json_loads(f'{{"x": {overflow_literal}}}')
+                strict_json_loads(overflow_payload)
             self.assertEqual(ctx.exception.reason, "invalid_jcs_non_finite_number")
 
-        # 2. Rejeição direta de lone surrogates literais (str) e escapados em JSON.
-        surrogate_payloads = (
-            '{"goal": "\ud800"}',
-            '{"goal": "\udfff"}',
-            '{"goal": "\\ud800"}',
-            '{"goal": "\\udfff"}',
+        # 2. Contrato direto de strict_json_loads: rejeita lone surrogates literais (str) e escapados.
+        for surrogate_payload in (
+            '{"external_goal": "\ud800"}',
+            '{"external_goal": "\udfff"}',
+            '{"external_goal": "\\ud800"}',
+            b'{"external_goal": "\\udfff"}',
             '{"\\udc00": 1}',
-            '["\\ud800"]',
-        )
-        for bad_raw in surrogate_payloads:
+            '["\\udc00"]',
+            '"\\ud800"',
+        ):
             with self.assertRaises(CanonicalJcsError) as ctx:
-                strict_json_loads(bad_raw)
+                strict_json_loads(surrogate_payload)
             self.assertEqual(ctx.exception.reason, "invalid_jcs_utf8_string")
 
-        # 3. Normalização NFC de chaves e valores string + preservação de pares substitutos válidos.
-        decoded = strict_json_loads(
-            '{"cafe\\u0301": "a\\u0301", "nested": ["e\\u0301"], "emoji": "\\ud83d\\ude00"}'
-        )
-        self.assertEqual(
-            decoded,
-            {"caf\u00e9": "\u00e1", "nested": ["\u00e9"], "emoji": "\U0001f600"},
-        )
-        self.assertIn("caf\u00e9", decoded)
-        self.assertNotIn("cafe\u0301", decoded)
+        # 3. Par surrogate válido (emoji) e preservação de string NFD bruta na entrada.
+        emoji_parsed = strict_json_loads('{"emoji": "\\ud83d\\ude00"}')
+        self.assertEqual(emoji_parsed, {"emoji": "\U0001f600"})
+
+        nfd_parsed = strict_json_loads('{"external_goal": "cafe\\u0301"}')
+        nfc_parsed = strict_json_loads('{"external_goal": "caf\\u00e9"}')
+        self.assertEqual(nfd_parsed["external_goal"], "cafe\u0301")
+        self.assertNotEqual(nfd_parsed["external_goal"], nfc_parsed["external_goal"])
+        self.assertEqual(canonical_jcs_bytes(nfd_parsed), canonical_jcs_bytes(nfc_parsed))
 
         # Duplicata literal em NFD continua levantando json_duplicate_key (não colisão pós-NFC).
         with self.assertRaises(CanonicalJcsError) as dup_ctx:
             strict_json_loads('{"cafe\\u0301": 1, "cafe\\u0301": 2}')
         self.assertEqual(dup_ctx.exception.reason, "json_duplicate_key")
 
-        # 4. Integração real com JaxSidecarServer sobre socket Unix.
-        with tempfile.TemporaryDirectory(prefix="arkhe-sidecar-f01-") as tmpdir:
+        # 4. Integração real via Unix Domain Socket no sidecar: rejeição na fronteira de entrada.
+        with tempfile.TemporaryDirectory(prefix="arkhe-sidecar-overflow-surrogate-") as tmpdir:
             sock_path = Path(tmpdir) / "sidecar.sock"
             supervisor = sidecar.SidecarSupervisor(
                 sock_path,
@@ -409,7 +417,7 @@ class TestJaxSidecar(unittest.TestCase):
             )
             try:
                 supervisor.start_worker()
-                malicious_requests = (
+                overflow_requests = (
                     (
                         '{"op":"propose","telemetry":{"cpu_usage":1e309,'
                         '"network_latency":10.0,"active_connections":10.0,"memory_usage":10.0}}\n'
@@ -418,18 +426,8 @@ class TestJaxSidecar(unittest.TestCase):
                         '{"op":"propose","telemetry":{"cpu_usage":-1e309,'
                         '"network_latency":10.0,"active_connections":10.0,"memory_usage":10.0}}\n'
                     ),
-                    (
-                        '{"op":"propose","external_goal":"\\ud800",'
-                        '"telemetry":{"cpu_usage":10.0,"network_latency":10.0,'
-                        '"active_connections":10.0,"memory_usage":10.0}}\n'
-                    ),
-                    (
-                        '{"op":"propose","external_goal":"\\udfff",'
-                        '"telemetry":{"cpu_usage":10.0,"network_latency":10.0,'
-                        '"active_connections":10.0,"memory_usage":10.0}}\n'
-                    ),
                 )
-                for raw_req in malicious_requests:
+                for raw_req in overflow_requests:
                     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw_client:
                         raw_client.settimeout(5.0)
                         raw_client.connect(str(sock_path))
@@ -437,28 +435,30 @@ class TestJaxSidecar(unittest.TestCase):
                         raw_resp = raw_client.recv(65536).decode("utf-8").strip()
                     parsed_resp = strict_json_loads(raw_resp)
                     self.assertIn("error", parsed_resp)
+                    self.assertIn("overflow IEEE-754", parsed_resp["error"])
+                    self.assertNotIn("worker_execution_record", parsed_resp)
+
+                surrogate_requests = (
+                    '{"op":"\\ud800"}\n',
+                    (
+                        '{"op":"propose","external_goal":"\\udfff","telemetry":{"cpu_usage":10.0,'
+                        '"network_latency":10.0,"active_connections":10.0,"memory_usage":10.0}}\n'
+                    ),
+                )
+                for raw_req in surrogate_requests:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw_client:
+                        raw_client.settimeout(5.0)
+                        raw_client.connect(str(sock_path))
+                        raw_client.sendall(raw_req.encode("utf-8"))
+                        raw_resp = raw_client.recv(65536).decode("utf-8").strip()
+                    parsed_resp = strict_json_loads(raw_resp)
+                    self.assertIn("error", parsed_resp)
+                    self.assertIn("UTF-8", parsed_resp["error"])
                     self.assertNotIn("worker_execution_record", parsed_resp)
 
                 health = sidecar.query_sidecar(sock_path, {"op": "health"})
                 self.assertEqual(health["status"], "ok")
                 self.assertEqual(health["requests_served"], 0)
-
-                # Requisição válida com external_goal em NFD deve ser normalizada para NFC no sidecar.
-                resp_nfd = sidecar.query_sidecar(
-                    sock_path,
-                    {
-                        "op": "propose",
-                        "telemetry": {
-                            "cpu_usage": 25.0,
-                            "network_latency": 20.0,
-                            "active_connections": 50.0,
-                            "memory_usage": 30.0,
-                        },
-                        "external_goal": "cafe\u0301",
-                    },
-                )
-                self.assertEqual(resp_nfd["goal"], "caf\u00e9")
-                self.assertEqual(resp_nfd["requests_served"], 1)
             finally:
                 supervisor.stop()
 

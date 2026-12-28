@@ -5188,9 +5188,11 @@ def test_serving_gateway_rejects_duplicate_and_nfc_colliding_json_keys() -> None
         '{"x": 1e309}',
         '{"x": -1e309}',
         b'{"x": 1e309}',
+        b'{"x": -1e309}',
         '{"s": "\\ud800"}',
         '{"s": "\ud800"}',
         b'{"s": "\\ud800"}',
+        '{"\\ud800": 1}',
         '{"nested": ["ok", "\\udfff"]}',
     ):
         with pytest.raises(ValueError, match="FAIL_CLOSED"):
@@ -5225,6 +5227,7 @@ def test_serving_gateway_rejects_duplicate_and_nfc_colliding_json_keys() -> None
             'data: {"choices": [{"delta": {"content": "ok", "content": "evil"}}]}',
             'data: {"caf\\u00e9": 1, "cafe\\u0301": 2, "choices": []}',
             'data: {"choices": [], "score": 1e309}',
+            'data: {"choices": [], "score": -1e309}',
             'data: {"choices": [{"delta": {"content": "\\ud800"}}]}',
         ):
             resp = _FakeLineResponse([bad_sse])
@@ -5234,15 +5237,18 @@ def test_serving_gateway_rejects_duplicate_and_nfc_colliding_json_keys() -> None
             assert vllm_exc.value.error_code == "vllm_malformed_chunk"
             assert isinstance(vllm_exc.value.__cause__, ValueError)
 
-        # 3. _iter_ollama_tokens rejeita chunk NDJSON com chave duplicada.
-        ollama_resp = _FakeLineResponse(
-            ['{"message": {"content": "ok"}, "done": false, "done": true}']
-        )
-        with pytest.raises(UpstreamServingError) as ollama_exc:
-            async for _ in UpstreamInferenceProxy._iter_ollama_tokens(ollama_resp):  # type: ignore[arg-type]
-                pass
-        assert ollama_exc.value.error_code == "ollama_malformed_chunk"
-        assert isinstance(ollama_exc.value.__cause__, ValueError)
+        # 3. _iter_ollama_tokens rejeita chunk NDJSON com chave duplicada, overflow IEEE-754 ou surrogate.
+        for bad_ollama in (
+            '{"message": {"content": "ok"}, "done": false, "done": true}',
+            '{"message": {"content": "ok"}, "eval_duration": 1e309, "done": false}',
+            '{"message": {"content": "\\ud800"}, "done": false}',
+        ):
+            ollama_resp = _FakeLineResponse([bad_ollama])
+            with pytest.raises(UpstreamServingError) as ollama_exc:
+                async for _ in UpstreamInferenceProxy._iter_ollama_tokens(ollama_resp):  # type: ignore[arg-type]
+                    pass
+            assert ollama_exc.value.error_code == "ollama_malformed_chunk"
+            assert isinstance(ollama_exc.value.__cause__, ValueError)
 
         # 4. _parse_grounded_regions rejeita payload de visão com chave duplicada.
         dup_vision_json = (

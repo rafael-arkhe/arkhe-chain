@@ -4,8 +4,9 @@ Rastreamento e correção Doppler para sinais de satélites LEO.
 Física:
   Δf = (v_radial / c) × f₀
 
-  LEO (~550 km): v_orbital ≈ 7589 m/s
-  A 1,9 GHz: Δf_max ≈ ±50 kHz (horizonte) → 0 Hz (zênite)
+  LEO (~550 km): v_orbital ≈ 7589 m/s, fator esférico R_earth/r ≈ 0,9205
+  A 1,9 GHz: Δf_max ≈ ±44,3 kHz (horizonte) → 0 Hz (zênite),
+             taxa máxima ≈ 0,611 kHz/s (zênite)
 
   O pipeline aceita qualquer valor real — a janela de busca
   de ±300 kHz cobre tanto a estimativa teórica quanto valores
@@ -159,22 +160,23 @@ def estimate_leo_doppler_max(
     altitude_km: float = 550.0,
 ) -> dict:
     """
-    Estima o desvio Doppler máximo e a taxa Doppler máxima no zênite para um satélite LEO.
+    Estima o desvio Doppler máximo e a taxa máxima para um satélite LEO
+    em órbita circular sobre a Terra esférica.
 
     Cálculo independente — não depende de documentos externos.
 
-    A taxa máxima de variação Doppler ocorre na passagem pelo zênite ($t = 0$)
-    para órbita circular, derivada da distância inclinada
-    $s(t) = \\sqrt{R_{\\oplus}^2 + r^2 - 2 R_{\\oplus} r \\cos(\\omega t)}$:
-    $|d(\\Delta f)/dt|_{t=0} = (R_{\\oplus} / r) \\cdot (v_{\\text{orbital}}^2 / (h \\cdot c)) \\cdot f_0$.
+    Contrato físico (geometria esférica exata, r = R_earth + h):
+      - Desvio máximo no horizonte (elevação 0°, cos θ = R_earth / r):
+        Δf_max = (R_earth / r) × (v_orbital / c) × f₀
+      - Taxa máxima no zênite (t = 0, distância inclinada s = h):
+        |d(Δf)/dt|_max = (R_earth / r) × (v_orbital² / (h × c)) × f₀
 
     Args:
         freq_hz: Frequência da portadora em Hz
         altitude_km: Altitude orbital em km (deve ser estritamente positiva, ``h > 0``)
 
     Returns:
-        Dict com parâmetros Doppler estimados (incluindo ``doppler_rate_hz_per_s``
-        e ``doppler_rate_khz_per_s`` calculados pela fórmula exata no zênite)
+        Dict com parâmetros Doppler estimados
 
     Raises:
         ValueError: Se ``altitude_km <= 0`` (``h <= 0``)
@@ -189,17 +191,17 @@ def estimate_leo_doppler_max(
         raise ValueError(f"altitude_km deve ser positivo (h > 0), recebido: {altitude_km}")
 
     r = R_earth + h
-    v_orbital = np.sqrt(G * M_earth / r)
+    v_orbital = float(np.sqrt(G * M_earth / r))
+    spherical_factor = R_earth / r
 
-    # No horizonte, a componente radial pode atingir até v_orbital
-    # (dependendo do azimute). Usamos o pior caso.
-    delta_f_max = (v_orbital / c) * freq_hz
+    # Geometria esférica exata (órbita circular sobre a Terra esférica):
+    # - No horizonte (elevação 0°), max |ṡ(t)| = (R_earth / r) × v_orbital.
+    delta_f_max = spherical_factor * (v_orbital / c) * freq_hz
 
-    # Taxa de variação Doppler máxima no zênite (t = 0) para órbita circular:
-    # A partir da distância inclinada s(t) = sqrt(R_earth² + r² - 2·R_earth·r·cos(ωt)),
-    # com ω = v_orbital / r, temos s(0) = h, s'(0) = 0 e s''(0) = (R_earth / r) · v_orbital² / h.
-    # Logo |d(Δf)/dt|_{t=0} = (s''(0) / c) · f₀ = (R_earth / r) · (v_orbital² / (h · c)) · f₀.
-    doppler_rate = (R_earth / r) * (v_orbital**2 / (h * c)) * freq_hz
+    # - No zênite (t = 0, distância inclinada s = h),
+    #   s(t) = sqrt(R_earth² + r² - 2·R_earth·r·cos(ωt)) com ω = v_orbital / r,
+    #   resultando em s̈(0) = (R_earth / r) × v_orbital² / h.
+    doppler_rate = spherical_factor * (v_orbital**2 / (h * c)) * freq_hz
 
     return {
         "altitude_km": altitude_km,
@@ -209,7 +211,7 @@ def estimate_leo_doppler_max(
         "doppler_rate_hz_per_s": round(doppler_rate, 1),
         "doppler_rate_khz_per_s": round(doppler_rate / 1e3, 3),
         "carrier_freq_mhz": round(freq_hz / 1e6, 1),
-        "note": "Componente radial máxima no horizonte. No zênite, Δf → 0.",
+        "note": "Geometria esférica exata: Δf máximo no horizonte e taxa máxima no zênite (Δf → 0).",
     }
 
 

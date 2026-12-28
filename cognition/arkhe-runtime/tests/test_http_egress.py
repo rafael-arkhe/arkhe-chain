@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -11,6 +12,7 @@ from typing import Any
 import pytest
 from arkhe_runtime.http_egress import (
     DEFAULT_MAX_RESPONSE_BYTES,
+    FORBIDDEN_IP_NETWORKS,
     FailClosedHttpJsonTransport,
     HttpEgressError,
     HttpJsonTransport,
@@ -192,14 +194,16 @@ def test_http_json_transport_protocol_and_roundtrip() -> None:
         "http://169.254.169.254/latest/meta-data/",
         "https://169.254.169.254/latest/meta-data/",
         "http://[::ffff:169.254.169.254]/latest/meta-data/",
-        "https://10.0.0.1/v1",
-        "https://172.16.0.1/v1",
-        "https://192.168.1.1/v1",
-        "https://100.64.0.1/v1",
-        "https://[fd12:3456::1]/v1",
-        "https://[fd00:ec2::254]/latest/meta-data/",
         "https://[::ffff:10.0.0.1]/v1",
         "https://[::ffff:100.64.0.1]/v1",
+        "https://10.0.0.1/v1",
+        "https://172.16.0.1/v1",
+        "https://100.64.0.1/v1",
+        "https://100.100.100.200/v1",
+        "https://192.168.1.1/v1",
+        "https://[fd12:3456::1]/v1",
+        "https://[fd00:ec2::254]/latest/meta-data/",
+        "https://[64:ff9b::10.0.0.1]/v1",
         "http://example.com/v1/work",
         "https://user:secret@example.com/v1/work",
     ],
@@ -212,7 +216,7 @@ def test_validate_and_post_reject_unsafe_urls(bad_url: str) -> None:
 
 
 def test_fetch_ignores_env_proxy_for_authorization_headers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Contrato fail-closed: egress ignora HTTP_PROXY/HTTPS_PROXY de ambiente e não vaza Authorization."""
+    """Contrato fail-closed: egress ignora HTTP_PROXY/HTTPS_PROXY/ALL_PROXY e não vaza Authorization."""
     proxy_hits: list[dict[str, Any]] = []
 
     class RogueProxyHandler(BaseHTTPRequestHandler):
@@ -288,6 +292,50 @@ def test_fetch_ignores_env_proxy_for_authorization_headers(monkeypatch: pytest.M
         proxy_server.shutdown()
         proxy_server.server_close()
         proxy_thread.join(timeout=5)
+
+
+def test_validate_egress_url_blocks_dns_rebinding_to_private_ip() -> None:
+    """Contrato anti-DNS-rebinding: valida todos os IPs resolvidos em modo fail-closed."""
+    assert len(FORBIDDEN_IP_NETWORKS) <= 8
+
+    # IP público válido é aceito
+    assert (
+        validate_egress_url(
+            "https://api.public.example/v1/work",
+            resolver=lambda _host, _port: ["93.184.216.34"],
+        )
+        == "https://api.public.example/v1/work"
+    )
+
+    # DNS rebinding para RFC1918, CGNAT, IMDSv6, NAT64, IPv4-mapped, loopback ou lista mista/vazia -> fail-closed
+    for resolved_ips in (
+        ["10.0.0.1"],
+        ["100.64.0.1"],
+        ["192.168.1.10"],
+        ["fd00:ec2::254"],
+        ["fd12:3456::1"],
+        ["64:ff9b::10.0.0.1"],
+        ["::ffff:10.0.0.1"],
+        ["127.0.0.1"],
+        ["93.184.216.34", "10.0.0.5"],
+        [],
+    ):
+        with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+            validate_egress_url(
+                "https://rebind.example/v1/work",
+                resolver=lambda _host, _port, ips=resolved_ips: ips,
+            )
+
+    # Falha na resolução DNS (socket.gaierror) -> fail-closed
+    def _failing_resolver(_host: str, _port: int) -> list[str]:
+        raise socket.gaierror("Name or service not known")
+
+    with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+        validate_egress_url("https://unresolvable.example/v1/work", resolver=_failing_resolver)
+
+    # Loopback explícito bloqueado quando allow_loopback_http=False
+    with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+        validate_egress_url("https://127.0.0.1/v1/work", allow_loopback_http=False)
 
 
 def test_post_bounded_json_object_blocks_redirects_oversized_and_bad_responses() -> None:
