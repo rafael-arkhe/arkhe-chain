@@ -1265,6 +1265,36 @@
       "path": "cognition/arkhe-runtime/arkhe_runtime/action_gate_client.py",
       "symbol": "ActionGateClient",
       "symbol_kind": "type"
+    },
+    {
+      "id": "SB-124",
+      "ring": "ring-5",
+      "repo": "quadratic-agi",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "path": "arkhe-linux/verify/arkhe-verify-host/src/lib.rs",
+      "symbol": "OfflineTrustRoot",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-125",
+      "ring": "ring-1",
+      "repo": "quadratic-agi",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "IPC/Unix Socket & MCP",
+      "path": "arkhe-jules/crates/arkhe-jules-verifier/src/lib.rs",
+      "symbol": "SandboxVerifierConfig",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-126",
+      "ring": "ring-0",
+      "repo": "quadratic-agi",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "P2P/Consensus & Signers",
+      "path": "arkhe/crates/arkhe-crypto/src/nonce_store.rs",
+      "symbol": "FileNonceStore",
+      "symbol_kind": "type"
     }
   ]
 }
