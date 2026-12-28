@@ -1937,13 +1937,35 @@ def test_resume_session_with_replay_token_handles_empty_root_lineage_without_ind
     )
 
     # Sem a guarda de tupla vazia, lineage_hashes[-1] lança IndexError: tuple index out of range.
-    resumed = wg_s2.resume_session_with_replay_token(
+    # Com a validação unificada fail-closed contra pre_recovery_self_ref (depth 1 -> 0),
+    # a regressão de profundidade é bloqueada atomicamente sem IndexError.
+    prior_ref = wg_s2._last_self_reference
+    with pytest.raises(
+        SelfReferenceContinuityError,
+        match="FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION",
+    ):
+        wg_s2.resume_session_with_replay_token(
+            token_empty_lineage,
+            session_id="session-root-2",
+            now_unix=2_060,
+        )
+    assert wg_s2._last_self_reference == prior_ref
+
+    # Instância limpa (sem baseline mais profundo) retoma token com lineage_hashes=() sem IndexError.
+    wg_s2_fresh = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-root-2",
+        replay_secret=replay_secret,
+    )
+    resumed = wg_s2_fresh.resume_session_with_replay_token(
         token_empty_lineage,
         session_id="session-root-2",
         now_unix=2_060,
     )
     assert resumed == anchor_1
-    assert wg_s2._last_self_reference == root_env
+    assert wg_s2_fresh._last_self_reference == root_env
 
     # Controle negativo: mesmo com lineage_hashes vazio, se anchor_hash já estiver em prior_lineage, bloqueia ciclo.
     token_cycle = wg_s1.issue_continuity_replay_token(
@@ -2029,7 +2051,7 @@ def test_asm_restore_rejects_cross_instance_cycle_after_process_restart() -> Non
 
     with pytest.raises(
         SelfReferenceContinuityError,
-        match=r"FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:instance_already_in_lineage:instance-alpha",
+        match=r"FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:restore_snapshot:.*instance-alpha",
     ):
         asm_a_restarted.restore_snapshot(snap_b, target_instance_id="instance-alpha")
 
@@ -2841,7 +2863,9 @@ def test_resume_session_with_replay_token_rejects_depth_regression_against_persi
         self_reference=persisted_env,
     )
 
-    def _forge_token(env: SelfReferenceEnvelope, *, target_session: str, token_id: str) -> ContinuityReplayToken:
+    def _forge_token(
+        env: SelfReferenceEnvelope, *, target_session: str, token_id: str
+    ) -> ContinuityReplayToken:
         fields = {
             "token_id": token_id,
             "source_session_id": "inst-2",
@@ -3099,4 +3123,3 @@ def test_asm_restore_snapshot_rejects_self_reference_depth_regression_and_lineag
     assert restored.self_reference.recursion_depth == 5
     assert asm_target._last_self_reference == restored.self_reference
     assert "slot-incoming" in asm_target._slots
-
