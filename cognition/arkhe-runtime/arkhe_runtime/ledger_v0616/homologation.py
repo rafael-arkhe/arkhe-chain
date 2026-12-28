@@ -33,6 +33,7 @@ from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     BLOCKED_NETWORK_FILESYSTEM_PREFIXES,
     BLOCKED_NETWORK_FILESYSTEM_TYPES,
+    DEFAULT_MAX_JSON_BYTES,
     G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION,
     PLATFORM_ATTESTATION_OS_NAMES,
     POLICY_VERSION,
@@ -73,6 +74,10 @@ PLATFORM_NATIVE_PROBE_SCHEMA = "aaca-platform-native-probe-v0.6.17"
 G12_APPROVAL_SIGN_DOMAIN = "aaca-g12-approval-v0.6.17"
 AGI_STATUS_NOT_DEMONSTRATED = "NOT_DEMONSTRATED"
 NETWORK_FS_SUPPORT_STATUS = "NOT_ESTABLISHED"
+
+HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED = "HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED"
+HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA = "HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA"
+HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES = "HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES"
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -2732,12 +2737,29 @@ def inspect_ledger_v0616_baseline(
 # ---------------------------------------------------------------------------
 
 
-def _read_strict_json_object(path: str) -> dict[str, Any]:
+def _read_strict_json_object(
+    path: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+) -> dict[str, Any]:
+    """Lê objeto JSON estrito de arquivo regular com contrato fail-closed.
+
+    Contrato de segurança e complexidade:
+      - Rejeita symlinks no arquivo alvo ou em qualquer diretório ancestral
+        (``HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED``, CWE-59), abrindo com
+        ``O_NOFOLLOW`` quando disponível e exigindo arquivo regular
+        (``stat.S_ISREG``).
+      - Impõe o teto ``max_bytes`` (padrão ``DEFAULT_MAX_JSON_BYTES``) antes da
+        leitura completa em RAM via ``fstat`` e leitura limitada a
+        ``max_bytes + 1`` bytes (``HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES``),
+        mantendo memória em ``O(min(file_size, max_bytes))``.
+      - Decodifica UTF-8 estrito e valida o payload com ``strict_json_loads()``.
+    """
     abs_path = os.path.abspath(path)
     if not os.path.isfile(abs_path):
         raise IntegrityError(f"HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND ({abs_path!r})")
     with open(abs_path, encoding="utf-8") as fh:
-        parsed = strict_json_loads(fh.read())
+        parsed = strict_json_loads(fh.read(), max_bytes=max_bytes)
     if not isinstance(parsed, dict):
         raise IntegrityError(f"HOMOLOGATION_ARTIFACT_MUST_BE_JSON_OBJECT ({abs_path!r})")
     return parsed
@@ -2750,6 +2772,16 @@ def _load_adversarial_coverage_report_dict(data: object) -> AdversarialCoverageR
 
 
 def _resolve_artifact_file(path_or_dir: str, expected_schema: str) -> str:
+    """Resolve arquivo de artefato por caminho direto ou varredura única de diretório.
+
+    Contrato de segurança e complexidade:
+      - Rejeita symlinks no caminho informado, em diretórios ancestrais e em
+        entradas do diretório (``HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED``).
+      - Ao varrer um diretório em ``O(F)`` arquivos JSON ordenados, exige
+        unicidade por ``expected_schema``: múltiplos arquivos com o mesmo
+        schema falham fechado com ``HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA``
+        (eliminando shadowing silencioso por ordem lexicográfica).
+    """
     abs_target = os.path.abspath(path_or_dir)
     if os.path.isfile(abs_target):
         return abs_target
@@ -3032,6 +3064,9 @@ __all__ = [
     "GateDescriptor",
     "GateId",
     "GateVerdict",
+    "HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA",
+    "HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES",
+    "HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED",
     "HOMOLOGATION_SCHEMA",
     "HomologationMatrixReport",
     "MANIFEST_CATALOG",
