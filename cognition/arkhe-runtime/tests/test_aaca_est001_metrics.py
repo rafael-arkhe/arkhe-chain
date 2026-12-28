@@ -497,6 +497,7 @@ def test_ev05_calibration_digest_binding_and_sr_d_collision_fail_closed() -> Non
     for colliding_sr_d in (
         {"reasoning": 0.9, " reasoning ": 0.1},
         {"coding": 0.8, "coding ": 0.8},
+        {"reasoning": INDETERMINATE, "reasoning ": 0.9},
     ):
         with pytest.raises(Est001MetricsContractError) as exc_col:
             Est001MetricsSnapshot(
@@ -565,6 +566,13 @@ def test_ev05_calibration_digest_binding_and_sr_d_collision_fail_closed() -> Non
     assert mismatch_eval.eligible_for_established is False
     assert mismatch_eval.status == "REJECTED_EV05_CALIBRATION_BINDING"
     assert "ev05_calibration_digest_mismatch" in mismatch_eval.reasons
+
+    # Mesmo em THRESHOLD_PENDING_VALIDATION, EV-05 divergente não pode mascarar como HOLD
+    pending_snapshot = aggregate_est001_metrics(**inputs)  # type: ignore[arg-type]
+    pending_mismatch_eval = evaluate_est001_gate_readiness(pending_snapshot, mismatched_manifest)
+    assert pending_mismatch_eval.eligible_for_established is False
+    assert pending_mismatch_eval.status == "REJECTED_EV05_CALIBRATION_BINDING"
+    assert "ev05_calibration_digest_mismatch" in pending_mismatch_eval.reasons
 
     # 5. Vínculo exato com EV-05 aprova elegibilidade a ESTABLISHED
     aligned_manifest = _make_full_ev01_ev20_manifest(

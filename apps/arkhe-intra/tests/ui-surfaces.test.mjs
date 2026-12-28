@@ -37,7 +37,73 @@ import {
   UI_ERROR_FALLBACK,
   validateRecoveryPasswordPair,
 } from '../lib/client.ts';
-import { resolveHomeViewState } from '../lib/home-view-state.mjs';
+import {
+  buildHomeMetricCards,
+  HOME_METRIC_ROUTES,
+  resolveHomeViewState,
+} from '../lib/home-view-state.mjs';
+import { canAccessRoute, ROUTE_ACCESS } from '../lib/types.ts';
+import {
+  advanceRpcIdempotencyStep,
+  buildConformanceReport,
+  buildUsfAuditArtifactBundle,
+  buildUsfViewHref,
+  buildXcfReviewSummaryJson,
+  detectDependencyCycles,
+  evaluateTemporaryCleanup,
+  filterUsfLabs,
+  filterUsfNegVectors,
+  filterXcfFindings,
+  hasActiveUsfListFilters,
+  reconcileQuarantineRecord,
+  resolveNextUsfTabIndex,
+  resolveUsfViewId,
+  simulateAtomicPublish,
+  simulateExecutionEscape,
+  simulateRpcCrashUnknown,
+  simulateRpcValidation,
+  simulateTrustAction,
+  CANONICAL_USF_AC_MATRIX,
+  CANONICAL_USF_LAB_CATALOG,
+  SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
+  TELEMETRY_FRESHNESS_LABELS_PT_BR,
+  USF_AC_MATRIX_AUTHORITY_NOTICE,
+  USF_AC_MATRIX_FREEZE_GATE_LABEL,
+  USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL,
+  USF_CONFINEMENT_DIMENSIONS,
+  USF_CONFORMANCE_PROFILES,
+  USF_FHS_MATRIX,
+  USF_FREEZE_GATE_STATUS,
+  USF_FS_TESTS,
+  USF_INITIAL_LEASES,
+  USF_INITIAL_QUARANTINE,
+  USF_INITIAL_SYSCALL_TRACE,
+  USF_LAB_BY_ID,
+  USF_LABS,
+  USF_LOGICAL_HIERARCHY,
+  USF_NEG_VECTORS,
+  USF_NO_SECURITY_AUTHORITY_LABEL,
+  USF_ORIGINAL_RC4_SOURCE_STATUS,
+  USF_P7_BRIDGE_SCHEMA_VERSION,
+  USF_POLICY_ENGINE_ID,
+  USF_PRINCIPALS,
+  USF_RPC_CRITERIA,
+  USF_RPC_ERROR_CODES,
+  USF_RPC_IDEM_STEPS,
+  USF_TRUST_CRITERIA,
+  USF_TRUST_DOMAINS,
+  USF_VIEW_BY_ID,
+  USF_VIEWS,
+  USF_XCF_BY_ID,
+  USF_XCF_FINDINGS,
+  validateInterfaceContractI5,
+} from '../lib/usf-studio.ts';
+import {
+  canonicalizeUsfJcs,
+  computeUsfAcMatrixJcsSha256,
+  evaluateUsfAcMatrixTelemetryJson,
+  usfRepositorySnapshot,
+} from '../lib/development.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -349,7 +415,9 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   for (const label of [
     'Comparador de revisões',
     'Revisão base',
+    'Inverter revisões',
     'Revisão alvo',
+    'Copiar diff',
     'Unificado',
     'Lado a lado',
     'Somente alterações',
@@ -359,6 +427,18 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   ]) {
     assert.ok(comparatorSrc.includes(label), `RevisionComparator missing pt-BR label: ${label}`);
   }
+
+  // CopyButton on BLAKE3 digests, Copiar diff via formatUnifiedDiffText, and O(1) Map indexing (no O(k^2) findIndex)
+  assert.ok(comparatorSrc.includes('CopyButton'), 'RevisionComparator must use CopyButton for BLAKE3 digests and unified diff');
+  assert.ok(comparatorSrc.includes('value={entry.digest}'), 'VerificationPill must pass full entry.digest to CopyButton');
+  assert.ok(comparatorSrc.includes('formatUnifiedDiffText'), 'RevisionComparator must serialize unified diff via formatUnifiedDiffText');
+  assert.ok(comparatorSrc.includes('new Map'), 'RevisionComparator must index revision entries with new Map');
+  assert.equal(
+    comparatorSrc.includes('.findIndex('),
+    false,
+    'RevisionComparator must not use O(k^2) filter(findIndex) deduplication',
+  );
+  assert.equal(comparatorSrc.includes('comparator-digest-short'), false, 'RevisionComparator must replace static digest <span> with CopyButton');
 
   // Accessible tablist, keyboard navigation, and explicit +/- markers alongside color styling
   assert.ok(comparatorSrc.includes('role="tablist"'), 'RevisionComparator must expose a role="tablist" for layout switching');
@@ -374,6 +454,11 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
     auditoriaCss,
     /\.comparator-select-field select:focus-visible,\s*\.comparator-layout-tabs button:focus-visible,\s*\.comparator-changed-only input:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
     'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for RevisionComparator controls',
+  );
+  assert.match(
+    auditoriaCss,
+    /\.comparator-swap-btn:focus-visible,\s*\.comparator-copy-diff-btn:focus-visible,\s*\.comparator-digest-copy:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
+    'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for swap, copy diff, and digest CopyButton controls',
   );
 
   const tokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
@@ -5197,6 +5282,185 @@ test('resolveHomeViewState fail-closed under dashboard error', () => {
     /dashboard\.isPending\s*\?\s*\(\s*<p\s+className="thinking"/,
     'app/page.tsx não deve manter o ramo aberto dashboard.isPending para a seção de tarefas',
   );
+
+  // 7. Contrato HOME_METRIC_ROUTES congelado (O(1)) e consumo fail-closed em .metrics via buildHomeMetricCards
+  assert.equal(
+    Object.isFrozen(HOME_METRIC_ROUTES),
+    true,
+    'HOME_METRIC_ROUTES deve ser congelado via Object.freeze',
+  );
+  assert.deepEqual(
+    HOME_METRIC_ROUTES,
+    {
+      documents: '/documentos',
+      published: '/documentos?state=published',
+      pending: '#minhas-tarefas',
+    },
+    'HOME_METRIC_ROUTES deve mapear os 3 destinos canônicos da Home',
+  );
+  assert.deepEqual(
+    buildHomeMetricCards({
+      viewKind: 'ready',
+      documentsCount: 1,
+      publishedCount: 1,
+      tasksCount: 1,
+    }).map((card) => card.href),
+    [HOME_METRIC_ROUTES.documents, HOME_METRIC_ROUTES.published, HOME_METRIC_ROUTES.pending],
+    'buildHomeMetricCards deve derivar os 3 hrefs diretamente de HOME_METRIC_ROUTES',
+  );
+  assert.match(
+    homeSrc,
+    /<div\s+className="metrics">[\s\S]*?metricCards\.map\([\s\S]*?card\.interactive\s*\?\s*\(\s*<Link[\s\S]*?href=\{card\.href\}[\s\S]*?\)\s*:\s*\(\s*<div/,
+    'bloco .metrics em app/page.tsx deve renderizar <Link> apenas quando card.interactive (ready) e <div> estático fora de ready',
+  );
+  assert.match(
+    homeSrc,
+    /<section\s+className="panel"\s+id="minhas-tarefas">/,
+    'app/page.tsx deve declarar id="minhas-tarefas" na seção Minhas tarefas para o destino HOME_METRIC_ROUTES.pending',
+  );
+});
+
+test('buildHomeMetricCards fail-closed contract across loading, error and ready states', () => {
+  // 1. Estados não-prontos (loading, error, ausente/inválido) falham fechados com interactive=false e value="–"
+  for (const input of [
+    { viewKind: 'loading', documentsCount: 12, publishedCount: 5, tasksCount: 3 },
+    { viewKind: 'error', documentsCount: 12, publishedCount: 5, tasksCount: 3 },
+    { viewKind: undefined, documentsCount: 0, publishedCount: 0, tasksCount: 0 },
+    undefined,
+  ]) {
+    const cards = buildHomeMetricCards(input);
+    assert.equal(cards.length, 3, 'buildHomeMetricCards deve retornar exatamente 3 descriptors');
+    assert.deepEqual(
+      cards.map((card) => ({
+        id: card.id,
+        label: card.label,
+        value: card.value,
+        href: card.href,
+        interactive: card.interactive,
+      })),
+      [
+        { id: 'documents', label: 'DOCUMENTOS', value: '–', href: '/documentos', interactive: false },
+        {
+          id: 'published',
+          label: 'PUBLICADOS',
+          value: '–',
+          href: '/documentos?state=published',
+          interactive: false,
+        },
+        { id: 'tasks', label: 'PARA VOCÊ', value: '–', href: '#minhas-tarefas', interactive: false },
+      ],
+      'estados fora de ready devem retornar interactive=false e value="–" sem zeros forjados',
+    );
+    for (const card of cards) {
+      assert.equal(typeof card.ariaLabel, 'string');
+      assert.ok(card.ariaLabel.length > 0, 'ariaLabel deve ser não-vazio');
+    }
+  }
+
+  // 2. Estado ready retorna 3 cards interativos com valores formatados (incluindo 0 explícito)
+  assert.deepEqual(
+    buildHomeMetricCards({
+      viewKind: 'ready',
+      documentsCount: 14,
+      publishedCount: 6,
+      tasksCount: 0,
+    }),
+    [
+      {
+        id: 'documents',
+        label: 'DOCUMENTOS',
+        value: '14',
+        href: '/documentos',
+        ariaLabel: 'Documentos: 14. Abrir biblioteca de documentos',
+        interactive: true,
+      },
+      {
+        id: 'published',
+        label: 'PUBLICADOS',
+        value: '6',
+        href: '/documentos?state=published',
+        ariaLabel: 'Publicados: 6. Abrir documentos publicados',
+        interactive: true,
+      },
+      {
+        id: 'tasks',
+        label: 'PARA VOCÊ',
+        value: '0',
+        href: '#minhas-tarefas',
+        ariaLabel: 'Para você: 0 ações pendentes. Ir para Minhas tarefas',
+        interactive: true,
+      },
+    ],
+    'estado ready deve retornar descriptors interativos com hrefs canônicos e contagens válidas',
+  );
+
+  // 3. Contadores inválidos em ready não forjam zeros nem NaN
+  const degradedReady = buildHomeMetricCards({
+    viewKind: 'ready',
+    documentsCount: Number.NaN,
+    publishedCount: -2,
+    tasksCount: null,
+  });
+  assert.deepEqual(
+    degradedReady.map((card) => ({ id: card.id, value: card.value, interactive: card.interactive })),
+    [
+      { id: 'documents', value: '–', interactive: true },
+      { id: 'published', value: '–', interactive: true },
+      { id: 'tasks', value: '–', interactive: true },
+    ],
+    'contadores inválidos em ready devem falhar fechados para "–"',
+  );
+
+  // 4. Consumidor apps/arkhe-intra/app/page.tsx: importa e consome buildHomeMetricCards com <Link> condicional
+  const homeSrc = readFileSync(join(root, 'app/page.tsx'), 'utf8');
+  assert.match(
+    homeSrc,
+    /import\s*\{[^}]*\bbuildHomeMetricCards\b[^}]*\}\s*from\s*['"]@\/lib\/home-view-state\.mjs['"]/,
+    'app/page.tsx deve importar buildHomeMetricCards de @/lib/home-view-state.mjs',
+  );
+  assert.match(
+    homeSrc,
+    /const\s+metricCards\s*=\s*buildHomeMetricCards\(\s*\{[\s\S]*?viewKind:\s*viewState\.kind[\s\S]*?documentsCount:[\s\S]*?publishedCount[\s\S]*?tasksCount:[\s\S]*?\}\s*\)/,
+    'app/page.tsx deve derivar metricCards via buildHomeMetricCards({ viewKind: viewState.kind, ... })',
+  );
+  assert.match(
+    homeSrc,
+    /card\.interactive\s*\?\s*\(\s*<Link[\s\S]*?href=\{card\.href\}[\s\S]*?className="metric-card metric-card--interactive"[\s\S]*?aria-label=\{card\.ariaLabel\}/,
+    'app/page.tsx deve renderizar <Link> acionável com href e aria-label quando card.interactive for verdadeiro',
+  );
+  assert.match(
+    homeSrc,
+    /<div\s+key=\{card\.id\}\s+className="metric-card metric-card--static">/,
+    'app/page.tsx deve renderizar <div> estático não-interativo (sem aria-label proibido em generic) quando card.interactive for falso',
+  );
+  assert.doesNotMatch(
+    homeSrc,
+    /<span>DOCUMENTOS<\/span>/,
+    'app/page.tsx não deve manter os <div> estáticos inline legados em .metrics',
+  );
+  assert.match(
+    homeSrc,
+    /<section\s+className="panel"\s+id="minhas-tarefas">/,
+    'app/page.tsx deve expor id="minhas-tarefas" para o destino #minhas-tarefas do card PARA VOCÊ',
+  );
+
+  // 5. Estilos acessíveis em apps/arkhe-intra/app/base.css (:hover, :focus-visible e alvo >= 24px)
+  const intraBaseCss = readFileSync(join(root, 'app/base.css'), 'utf8');
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*a\.metric-card:hover\s*\{[^}]*border-color:\s*var\(--arkhe-primary\)/,
+    'app/base.css deve estilizar .metrics > a.metric-card:hover com token contratado de contraste',
+  );
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*a\.metric-card:focus-visible\s*\{[^}]*outline:\s*3px\s+solid\s+var\(--arkhe-focus-ring\)/,
+    'app/base.css deve declarar outline: 3px solid var(--arkhe-focus-ring) em .metrics > a.metric-card:focus-visible',
+  );
+  assert.match(
+    intraBaseCss,
+    /\.metrics\s*>\s*\.metric-card\s*\{[^}]*min-height:\s*(?:2[4-9]|[3-9]\d)px/,
+    'app/base.css deve garantir alvo mínimo >= 24px em .metrics > .metric-card',
+  );
 });
 
 test('home dashboard error suppresses false empty states and pending Rekor status', () => {
@@ -5556,6 +5820,83 @@ test('Certificate normaliza query.error via formatUiError sem renderizar alerta 
   );
 });
 
+const RAW_UI_ERROR_PATTERN =
+  /\b(?:cause|err|error)\s+instanceof\s+Error\s*\?|\bString\(\s*(?:cause|err|error)\s*\)/;
+
+test('Componentes de arkhe-intra não expõem cause.message cru nem String(cause)', () => {
+  const fallback = 'Falha ao processar solicitação.';
+  assert.equal(formatUiError(new Error('   '), fallback), fallback);
+  assert.equal(formatUiError(new Error(''), fallback), fallback);
+  assert.equal(formatUiError('  Erro sanitizado  ', fallback), 'Erro sanitizado');
+  assert.equal(formatUiError(null, fallback), fallback);
+  assert.equal(formatUiError({ detail: 'raw' }, fallback), fallback);
+
+  // Varredura linear O(F × S) com regex compilado único sobre todos os .tsx de components/
+  const componentFiles = collectTsx(join(root, 'components'));
+  assert.ok(componentFiles.length > 0, 'apps/arkhe-intra/components deve conter arquivos .tsx');
+  for (const file of componentFiles) {
+    const src = readFileSync(file, 'utf8');
+    const match = RAW_UI_ERROR_PATTERN.exec(src);
+    assert.equal(
+      match,
+      null,
+      `Componente ${file} não deve expor cause.message cru nem String(cause) (encontrado: ${match?.[0]}); use formatUiError`,
+    );
+  }
+
+  // Contrato explícito dos 4 componentes consolidados sobre formatUiError
+  const uiSrc = readFileSync(join(root, 'components/ui.tsx'), 'utf8');
+  assert.match(
+    uiSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/ui.tsx deve importar formatUiError de lib/client',
+  );
+  assert.match(
+    uiSrc,
+    /const\s+resolvedMessage\s*=\s*formatUiError\(\s*error\s*,\s*errorMessage\s*\)\s*;/,
+    'QueryPanelState em components/ui.tsx deve resolver a mensagem via formatUiError(error, errorMessage)',
+  );
+  assert.equal(
+    uiSrc.includes('error instanceof Error && error.message.trim()'),
+    false,
+    'QueryPanelState não deve manter verificação manual error instanceof Error && error.message.trim()',
+  );
+
+  const swapSrc = readFileSync(join(root, 'components/solana-swap-verifier.tsx'), 'utf8');
+  assert.match(
+    swapSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/solana-swap-verifier.tsx deve importar formatUiError de lib/client',
+  );
+  assert.ok(
+    (swapSrc.match(/\bformatUiError\(\s*cause\s*,/g) || []).length >= 4,
+    'components/solana-swap-verifier.tsx deve formatar todos os 4 blocos catch (cause) via formatUiError',
+  );
+
+  const pixSrc = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
+  assert.match(
+    pixSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/pix-verifier.tsx deve importar formatUiError de lib/client',
+  );
+  assert.match(
+    pixSrc,
+    /setError\(\s*formatUiError\(\s*cause\s*,\s*'Falha ao verificar recibo Pix\.'\s*\)\s*\)/,
+    'components/pix-verifier.tsx deve formatar erros via formatUiError(cause, "Falha ao verificar recibo Pix.")',
+  );
+
+  const e02Src = readFileSync(join(root, 'components/e02-verifier.tsx'), 'utf8');
+  assert.match(
+    e02Src,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'components/e02-verifier.tsx deve importar formatUiError de lib/client',
+  );
+  assert.ok(
+    (e02Src.match(/\bformatUiError\(\s*cause\s*,/g) || []).length >= 3,
+    'components/e02-verifier.tsx deve formatar todos os 3 blocos catch (cause) via formatUiError',
+  );
+});
+
 test('Shell status-banner não afirma Rekor não configurado em loading ou error', () => {
   assert.equal(
     resolveShellStatusBannerState({ data: undefined, isError: false }).rekorText,
@@ -5594,6 +5935,531 @@ test('Shell status-banner não afirma Rekor não configurado em loading ou error
     shellSrc.includes('{bannerState.rekorText}'),
     'components/shell.tsx deve renderizar {bannerState.rekorText} derivado do contrato fechado',
   );
+});
+
+test('USF P7 Unified Studio (/usf): rota RBAC, navegação Shell, catálogos canônicos e contratos fail-closed', () => {
+  assert.ok('/usf' in ROUTE_ACCESS, 'ROUTE_ACCESS deve declarar a rota /usf');
+  assert.equal(canAccessRoute('/usf', 'owner'), true, 'owner deve acessar /usf');
+  assert.equal(canAccessRoute('/usf', 'author'), false, 'author não deve acessar /usf');
+  assert.equal(canAccessRoute('/usf', 'reviewer'), false, 'reviewer não deve acessar /usf');
+
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.ok(shellSrc.includes("'/usf'"), 'Shell deve incluir o link /usf');
+  assert.ok(shellSrc.includes('USF P7 Studio'), 'Shell deve exibir o label USF P7 Studio na seção Evolução');
+
+  // Cardinalidade dos catálogos canônicos
+  assert.equal(USF_VIEWS.length, 9, 'USF P7 deve declarar exatamente 9 visões');
+  assert.equal(USF_LABS.length, 25, 'Catálogo canônico deve conter 25 laboratórios (famílias A–F)');
+  assert.equal(USF_CONFINEMENT_DIMENSIONS.length, 13, 'Perfil de confinamento deve declarar 13 dimensões');
+  assert.equal(USF_LOGICAL_HIERARCHY.length, 6, 'Hierarquia /usf/ deve declarar 6 raízes lógicas');
+  assert.equal(USF_FHS_MATRIX.length, 15, 'Matriz FHS deve declarar 15 caminhos');
+  assert.equal(USF_FS_TESTS.length, 14, 'Suíte Filesystem deve declarar 14 testes obrigatórios');
+  assert.equal(USF_NEG_VECTORS.length, 35, 'Suíte UCC deve declarar 35 vetores negativos (NEG-001..035)');
+  assert.equal(USF_CONFORMANCE_PROFILES.length, 6, 'Perfis de conformidade devem cobrir C0..C5');
+  assert.equal(USF_XCF_FINDINGS.length, 9, 'Revisão cruzada deve declarar XCF-001..009');
+  assert.equal(
+    USF_XCF_FINDINGS.filter((f) => f.severity === 'BLOCKER').length,
+    4,
+    'Revisão cruzada deve conter exatamente 4 achados BLOCKER',
+  );
+  assert.equal(USF_PRINCIPALS.length, 8, 'Matriz de identidade deve declarar 8 principals');
+  assert.equal(USF_TRUST_DOMAINS.length, 4, 'Deve declarar 4 trust domains');
+  assert.equal(USF_TRUST_CRITERIA.length, 12, 'Deve declarar TRUST-001..012');
+  assert.equal(USF_RPC_ERROR_CODES.length, 14, 'Deve declarar 14 códigos de erro tipados');
+  assert.equal(USF_RPC_CRITERIA.length, 16, 'Deve declarar RPC-001..016');
+  assert.equal(USF_RPC_IDEM_STEPS.length, 8, 'Máquina de idempotência deve declarar 8 etapas');
+
+  // Filtros e DAG acíclico + detecção de ciclo (Invariante I5)
+  assert.equal(hasActiveUsfListFilters('ALL', ''), false, 'Sem filtro de categoria nem busca deve retornar false');
+  assert.equal(hasActiveUsfListFilters('ALL', '   '), false, 'Busca apenas com espaços não deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('D', ''), true, 'Filtro de categoria diferente de ALL deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('ALL', 'USF-SYS-002'), true, 'Termo de busca preenchido deve ativar filtros');
+  assert.equal(hasActiveUsfListFilters('BLOCKER', 'XCF-001'), true, 'Categoria e busca combinadas devem ativar filtros');
+  assert.equal(filterUsfLabs(USF_LABS, 'D', '').length, 5, 'Família D deve ter 5 laboratórios');
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'ALL', '').length,
+    35,
+    'filterUsfNegVectors sem filtros deve preservar os 35 vetores NEG',
+  );
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'TRUST_POLICY', '').length,
+    9,
+    'filterUsfNegVectors deve filtrar por bucket TRUST_POLICY (9 vetores)',
+  );
+  assert.deepEqual(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'ALL', '  neg-001  ').map((v) => v.id),
+    ['NEG-001'],
+    'filterUsfNegVectors deve normalizar espaços e maiúsculas no termo de busca',
+  );
+  assert.equal(
+    filterUsfNegVectors(USF_NEG_VECTORS, 'RPC_ID', 'termo-inexistente-xyz').length,
+    0,
+    'filterUsfNegVectors deve retornar lista vazia quando nenhum vetor corresponde',
+  );
+  assert.equal(hasActiveUsfListFilters('BLOCKER', '  '), true, 'Categoria ativa com busca em branco deve ativar filtros');
+  assert.equal(detectDependencyCycles(USF_LABS).hasCycle, false, 'DAG canônico não pode conter ciclos');
+  assert.equal(validateInterfaceContractI5('USF-SYS-002', USF_LABS).verdict, 'PASS');
+  const cyclicLabs = USF_LABS.map((lab) =>
+    lab.id === 'USF-SYS-001' ? { ...lab, down: [...lab.down, 'USF-CORE-002'] } : lab,
+  );
+  assert.equal(detectDependencyCycles(cyclicLabs).hasCycle, true, 'Detector deve identificar ciclo sintético');
+  assert.equal(validateInterfaceContractI5('USF-SYS-001', cyclicLabs).verdict, 'REJECTED');
+
+  // Simulação de escape (FS-CONF-001) e limpeza fail-closed de leases (FS-TMP-002)
+  const escaped = simulateExecutionEscape(2, USF_INITIAL_SYSCALL_TRACE);
+  assert.equal(escaped.blockedCount, 3);
+  assert.match(escaped.trace[0].decision, /REJECTED/);
+
+  const activeLease = USF_INITIAL_LEASES.find((l) => l.state === 'ACTIVE');
+  const recLease = USF_INITIAL_LEASES.find((l) => l.state === 'RECONCILIATION_REQUIRED');
+  const quarLease = USF_INITIAL_LEASES.find((l) => l.state === 'QUARANTINED');
+  assert.equal(evaluateTemporaryCleanup(activeLease).allowed, true);
+  assert.equal(evaluateTemporaryCleanup(recLease).allowed, false);
+  assert.equal(evaluateTemporaryCleanup(quarLease).allowed, false);
+
+  // Publicação atômica (FS-ADR-004) e reconciliação WORM
+  const pubOk = simulateAtomicPublish({ name: 'img.bin', digest: 'sha256:aaa', mode: 'SUCCESS', nextQuarantineSeq: 405 });
+  assert.equal(pubOk.outcome, 'PUBLISHED');
+  const pubErr = simulateAtomicPublish({ name: 'img.bin', digest: 'sha256:bad', mode: 'FS-ART-002', nextQuarantineSeq: 405 });
+  assert.equal(pubErr.outcome, 'REJECTED');
+  const pubUnk = simulateAtomicPublish({ name: 'img.bin', digest: 'sha256:unk', mode: 'FS-ART-003', nextQuarantineSeq: 405 });
+  assert.equal(pubUnk.outcome, 'UNKNOWN');
+  assert.equal(pubUnk.quarantineRecord?.state, 'EFFECT_UNKNOWN_QUARANTINED');
+
+  const reconciled = reconcileQuarantineRecord(
+    USF_INITIAL_QUARANTINE,
+    'rec-q-402',
+    'EFFECT_CONFIRMED',
+    'rcpt:sha256:1234',
+  );
+  assert.equal(
+    reconciled.records.find((r) => r.id === 'rec-q-402')?.state,
+    'EFFECT_CONFIRMED',
+  );
+  assert.match(reconciled.wormOperation, /fs\.recovery\.reconcile/);
+
+  // ConformanceReport fail-closed + Sem autoridade de segurança
+  const reportInitial = buildConformanceReport('USF-C4-SECURITY', USF_FS_TESTS, USF_NEG_VECTORS);
+  assert.equal(reportInitial.verdict, 'NOT_CONFORMANT', 'NOT_RUN deve resultar em NOT_CONFORMANT');
+  assert.equal(reportInitial.freeze_gate, USF_FREEZE_GATE_STATUS);
+  assert.equal(reportInitial.authority_engine, USF_POLICY_ENGINE_ID);
+
+  const allFsPass = USF_FS_TESTS.map((t) => ({ ...t, verdict: 'PASS' }));
+  const reportC4MissingNeg = buildConformanceReport('USF-C4-SECURITY', allFsPass, USF_NEG_VECTORS);
+  assert.equal(reportC4MissingNeg.verdict, 'NOT_CONFORMANT', 'C4 exige os 35 vetores NEG em PASS');
+
+  const allNegPass = USF_NEG_VECTORS.map((v) => ({ ...v, verdict: 'PASS' }));
+  const reportC5Pass = buildConformanceReport('USF-C5-INDEPENDENT', allFsPass, allNegPass);
+  assert.equal(reportC5Pass.verdict, 'CONFORMANT');
+  assert.equal(reportC5Pass.freeze_gate, 'NOT_AUTHORIZED', 'UI nunca autoriza Freeze Gate');
+
+  // XCF, Trust e RPC
+  assert.equal(filterXcfFindings(USF_XCF_FINDINGS, 'BLOCKER', '').length, 4);
+  const summaryJson = JSON.parse(buildXcfReviewSummaryJson(USF_XCF_FINDINGS, new Set(['XCF-001'])));
+  assert.equal(summaryJson.ui_authority, USF_NO_SECURITY_AUTHORITY_LABEL);
+  assert.deepEqual(summaryJson.reviewed_ids, ['XCF-001']);
+  assert.match(simulateTrustAction('rotate'), /TRUST-009/);
+  assert.match(simulateTrustAction('revoke'), /REVOKED/);
+  assert.equal(advanceRpcIdempotencyStep(4).step, 5);
+  assert.equal(simulateRpcCrashUnknown().crashedUnknown, true);
+  assert.equal(simulateRpcValidation('ok').accepted, true);
+  assert.equal(simulateRpcValidation('size').code, 'RPC_RESOURCE_LIMIT');
+  assert.equal(simulateRpcValidation('replay').code, 'RPC_REPLAY_DETECTED');
+  assert.equal(simulateRpcValidation('conflict').code, 'RPC_IDEMPOTENCY_CONFLICT');
+
+  // Índices ReadonlyMap O(1) (USF_VIEW_BY_ID, USF_LAB_BY_ID, USF_XCF_BY_ID)
+  assert.equal(USF_VIEW_BY_ID.size, USF_VIEWS.length, 'USF_VIEW_BY_ID deve indexar todas as 9 visões');
+  assert.equal(USF_VIEW_BY_ID.get('workspace')?.id, 'workspace');
+  assert.equal(USF_VIEW_BY_ID.get('rpc')?.id, 'rpc');
+  assert.equal(USF_VIEW_BY_ID.get('inexistente'), undefined);
+
+  assert.equal(USF_LAB_BY_ID.size, USF_LABS.length, 'USF_LAB_BY_ID deve indexar todos os 25 labs');
+  assert.equal(USF_LAB_BY_ID.get('USF-SYS-002')?.id, 'USF-SYS-002');
+  assert.equal(USF_LAB_BY_ID.get('USF-INEXISTENTE'), undefined);
+
+  assert.equal(USF_XCF_BY_ID.size, USF_XCF_FINDINGS.length, 'USF_XCF_BY_ID deve indexar todos os 9 achados XCF');
+  assert.equal(USF_XCF_BY_ID.get('XCF-001')?.id, 'XCF-001');
+  assert.equal(USF_XCF_BY_ID.get('XCF-999'), undefined);
+
+  // Navegação por teclado WAI-ARIA O(1) fail-closed (resolveNextUsfTabIndex)
+  assert.equal(resolveNextUsfTabIndex(0, 'ArrowRight', 9), 1);
+  assert.equal(resolveNextUsfTabIndex(8, 'ArrowRight', 9), 0, 'ArrowRight na última aba deve fazer wrap-around para 0');
+  assert.equal(resolveNextUsfTabIndex(3, 'ArrowLeft', 9), 2);
+  assert.equal(resolveNextUsfTabIndex(0, 'ArrowLeft', 9), 8, 'ArrowLeft na primeira aba deve fazer wrap-around para total - 1');
+  assert.equal(resolveNextUsfTabIndex(4, 'Home', 9), 0);
+  assert.equal(resolveNextUsfTabIndex(4, 'End', 9), 8);
+  assert.equal(resolveNextUsfTabIndex(0, 'Enter', 9), null, 'Tecla não mapeada deve retornar null (fail-closed)');
+  assert.equal(resolveNextUsfTabIndex(0, 'Tab', 9), null);
+  assert.equal(resolveNextUsfTabIndex(0, 'ArrowRight', 0), null, 'total <= 0 deve retornar null');
+  assert.equal(resolveNextUsfTabIndex(0, 'ArrowRight', -3), null);
+  assert.equal(resolveNextUsfTabIndex(-1, 'ArrowRight', 9), null, 'índice negativo deve retornar null');
+  assert.equal(resolveNextUsfTabIndex(9, 'ArrowLeft', 9), null, 'índice fora do limite deve retornar null');
+  assert.equal(resolveNextUsfTabIndex(1.5, 'ArrowRight', 9), null, 'índice não-inteiro deve retornar null');
+  assert.equal(resolveNextUsfTabIndex(Number.NaN, 'Home', 9), null, 'NaN deve retornar null');
+
+  // Superfície app/usf/page.tsx: componentes acessíveis, sem XSS e todas as 9 visões/modais
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.equal(usfPageSrc.includes('dangerouslySetInnerHTML'), false, '/usf não pode usar dangerouslySetInnerHTML');
+  for (const requiredToken of [
+    'ConfirmDialog',
+    'SlideOverDialog',
+    'ArkheDrawer',
+    'CopyButton',
+    'Empty',
+    'SearchFilterField',
+    'LiveStatus',
+    'Notice',
+    'Badge',
+    'QueryPanelState',
+    'filterUsfNegVectors',
+    'hasActiveUsfListFilters',
+    'aria-live="polite"',
+    'Limpar filtros',
+    'USF_NO_SECURITY_AUTHORITY_LABEL',
+    'USF_POLICY_ENGINE_ID',
+    'USF_FREEZE_GATE_STATUS',
+    'Solicitar Execução Isolada',
+    'Contrato de Interface (Invariante I5)',
+    'Envelope Normativo IPC/RPC (12.1)',
+    'Simular tentativa de escape (FS-CONF-001)?',
+    'Solicitar Projeção / Intercâmbio (FS-ADR-002)',
+    'Publicação Atômica de Artefato (FS-ADR-004)',
+    'Reconciliar Registro',
+    'Critérios de Congelamento (Freeze Gate)',
+    'Prévia ConformanceReport (4.9)',
+    'Bloqueadores do Freeze (4)',
+    'Cobertura de Testes Derivados (XCF)',
+    'Delegation Grant Canônico (Seção 2.7)',
+    'Simular Rotação / Revogação',
+    'Erros & Critérios (RPC-001..016)',
+    'Simular Validação RPC',
+    'usf/snapshot',
+    'useRouter',
+    'buildUsfViewHref',
+    'resolveUsfViewId',
+    'resolveNextUsfTabIndex',
+    'tabIndex={activeView === view.id ? 0 : -1}',
+    'onKeyDown',
+    'USF_VIEW_BY_ID',
+    'USF_LAB_BY_ID',
+    'USF_XCF_BY_ID',
+    'buildUsfAuditArtifactBundle',
+    'ORIGINAL_RC4_SOURCE_127ED848',
+  ]) {
+    assert.ok(usfPageSrc.includes(requiredToken), `app/usf/page.tsx deve conter "${requiredToken}"`);
+  }
+  assert.equal(
+    usfPageSrc.includes('USF_VIEWS.find('),
+    false,
+    'app/usf/page.tsx não deve usar lookup linear USF_VIEWS.find(); usar USF_VIEW_BY_ID',
+  );
+  assert.equal(
+    usfPageSrc.includes('USF_LABS.find('),
+    false,
+    'app/usf/page.tsx não deve usar lookup linear USF_LABS.find(); usar USF_LAB_BY_ID',
+  );
+  assert.equal(
+    usfPageSrc.includes('USF_XCF_FINDINGS.find('),
+    false,
+    'app/usf/page.tsx não deve usar lookup linear USF_XCF_FINDINGS.find(); usar USF_XCF_BY_ID',
+  );
+  assert.doesNotMatch(
+    usfPageSrc,
+    /<input\b[^>]*usf-search/,
+    'app/usf/page.tsx não pode usar <input> cru com classe .usf-search',
+  );
+  assert.equal(
+    usfPageSrc.includes('className="usf-search"'),
+    false,
+    'app/usf/page.tsx deve remover className="usf-search" artesanal',
+  );
+  assert.equal(
+    (usfPageSrc.match(/<SearchFilterField\b/g) || []).length,
+    3,
+    'app/usf/page.tsx deve renderizar 3 SearchFilterField (Laboratórios, Vetores NEG e Achados XCF)',
+  );
+  assert.equal(
+    (usfPageSrc.match(/<Empty\b/g) || []).length,
+    3,
+    'app/usf/page.tsx deve renderizar 3 estados vazios <Empty> com recuperação em 1 clique',
+  );
+});
+
+test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, observabilidade e páginas conectadas', () => {
+  // Deep-link fail-closed e pacote de auditoria determinístico
+  assert.equal(resolveUsfViewId('conformance'), 'conformance');
+  assert.equal(resolveUsfViewId('ARTIFACTS'), 'artifacts');
+  assert.equal(resolveUsfViewId('invalida'), 'workspace');
+  assert.equal(resolveUsfViewId(null), 'workspace');
+  assert.equal(buildUsfViewHref('workspace'), '/usf');
+  assert.equal(buildUsfViewHref('trust'), '/usf?view=trust');
+
+  // Snapshot real de schemas/usf/, canon_v1_rc4 e architecture-registry.toml (acesso owner)
+  const payload = usfRepositorySnapshot({ role: 'owner', id: 'owner-1' }, repoRoot);
+  assert.equal(payload.schema_version, USF_P7_BRIDGE_SCHEMA_VERSION);
+  assert.equal(payload.ui_authority, USF_NO_SECURITY_AUTHORITY_LABEL);
+  assert.equal(payload.authority_engine, USF_POLICY_ENGINE_ID);
+  assert.equal(payload.freeze_gate, 'NOT_AUTHORIZED');
+  assert.equal(payload.original_rc4_source_127ed848, USF_ORIGINAL_RC4_SOURCE_STATUS);
+  assert.equal(payload.canonical_labs_count, null);
+  assert.equal(payload.ac_matrix_telemetry.status, 'FAIL_CLOSED_MISSING');
+  assert.equal(payload.ac_matrix_telemetry.snapshot, null);
+  assert.equal(payload.ac_matrix_telemetry.summary, null);
+  assert.equal(payload.schema_registry.all_digests_verified, true);
+  assert.equal(payload.schema_registry.total_schemas, 10);
+  assert.equal(payload.rc4_canon.message_count, 40);
+  assert.equal(payload.rc4_canon.enum_count, 19);
+  assert.equal(payload.rc4_canon.reconstructed_proto_matches_expected, true);
+  assert.equal(payload.rc4_canon.original_rc4_source_127ed848, 'NOT_RECOVERED');
+  assert.equal(payload.rc4_canon.freeze_gate, 'NOT_AUTHORIZED');
+  assert.ok(
+    payload.architecture_registry_crates.some((c) => c.crate_name === 'usf-contracts'),
+    'Snapshot deve incluir crate usf-contracts do architecture-registry.toml',
+  );
+  assert.match(payload.snapshot_digest, /^sha256:[0-9a-f]{64}$/);
+
+  // Fail-closed para papéis não-owner
+  assert.throws(
+    () => usfRepositorySnapshot({ role: 'author', id: 'author-1' }, repoRoot),
+    (err) => err?.status === 403,
+  );
+
+  // Pacote determinístico de auditoria preserva todos os portões normativos
+  const report = buildConformanceReport('USF-C4-SECURITY', USF_FS_TESTS, USF_NEG_VECTORS);
+  const bundle = buildUsfAuditArtifactBundle({
+    activeView: 'conformance',
+    conformanceReport: report,
+    repositorySnapshot: payload,
+  });
+  assert.equal(bundle.schema, 'usf.p7-audit-artifact.v1');
+  assert.equal(bundle.ui_authority, USF_NO_SECURITY_AUTHORITY_LABEL);
+  assert.equal(bundle.authority_engine, USF_POLICY_ENGINE_ID);
+  assert.equal(bundle.freeze_gate, 'NOT_AUTHORIZED');
+  assert.equal(bundle.original_rc4_source_127ed848, 'NOT_RECOVERED');
+  assert.equal(bundle.canonical_labs_count, null);
+  assert.equal(bundle.ac_matrix_telemetry_status, 'FAIL_CLOSED_MISSING');
+  assert.equal(bundle.repository_snapshot?.snapshot_digest, payload.snapshot_digest);
+
+  // Wiring de rota HTTP e telemetria
+  const httpSrc = readFileSync(join(root, 'lib/http.mjs'), 'utf8');
+  assert.ok(httpSrc.includes("path === 'usf/snapshot'"), 'http.mjs deve expor GET /api/usf/snapshot');
+  assert.ok(httpSrc.includes('usfRepositorySnapshot'), 'http.mjs deve delegar para usfRepositorySnapshot');
+  const obsSrc = readFileSync(join(root, 'lib/observability.mjs'), 'utf8');
+  assert.ok(obsSrc.includes("'usf/snapshot'"), 'observability.mjs deve monitorar endpoint usf/snapshot');
+
+  // Conexões cruzadas reais em páginas, componentes, sitemap e rodapé (sem alterar status-banner)
+  const checks = [
+    ['app/page.tsx', "buildUsfViewHref('conformance')"],
+    ['app/auditoria/page.tsx', "buildUsfViewHref('artifacts')"],
+    ['app/verificar/page.tsx', "buildUsfViewHref('conformance')"],
+    ['app/desenvolvimento/page.tsx', "buildUsfViewHref('graph')"],
+    ['app/avaliacoes/page.tsx', "buildUsfViewHref('conformance')"],
+    ['app/credenciais/page.tsx', "buildUsfViewHref('trust')"],
+    ['components/document-detail.tsx', "buildUsfViewHref('artifacts')"],
+    ['app/sitemap.ts', '${BASE_URL}/usf'],
+    ['components/shell.tsx', 'href="/usf"'],
+  ];
+  for (const [relPath, token] of checks) {
+    const src = readFileSync(join(root, relPath), 'utf8');
+    assert.ok(src.includes(token), `${relPath} deve conectar-se ao USF P7 Studio via ${token}`);
+  }
+
+  // Contratos tipados de erro (403/429/503), auditoria estruturada e cobertura axe-core WCAG 2.2 AA
+  const usfStudioSrc = readFileSync(join(root, 'lib/usf-studio.ts'), 'utf8');
+  for (const contractToken of [
+    'export type UsfApiErrorPayload',
+    'export type UsfAuditDeniedEvent',
+    'USF_API_ERROR_CODES',
+    'USF_AUDIT_DENIED_ACTION',
+    'USF_MODAL_EXPORT_A11Y_SPEC',
+    'USF_FORBIDDEN',
+    'USF_RATE_LIMITED',
+    'USF_SNAPSHOT_UNAVAILABLE',
+  ]) {
+    assert.ok(usfStudioSrc.includes(contractToken), `lib/usf-studio.ts deve exportar contrato "${contractToken}"`);
+  }
+  const auditLabelsSrc = readFileSync(join(root, 'lib/audit-labels.mjs'), 'utf8');
+  assert.ok(
+    auditLabelsSrc.includes('usf_snapshot_access_denied'),
+    'lib/audit-labels.mjs deve definir rótulo pt-BR para usf_snapshot_access_denied',
+  );
+  const usfA11ySpecSrc = readFileSync(join(root, 'e2e/usf-a11y.spec.mjs'), 'utf8');
+  for (const a11yToken of ['wcag22aa', 'AxeBuilder', 'Freeze Gate', 'Prévia ConformanceReport', 'Exportar JSON']) {
+    assert.ok(
+      usfA11ySpecSrc.includes(a11yToken),
+      `e2e/usf-a11y.spec.mjs deve cobrir "${a11yToken}" em WCAG 2.2 AA`,
+    );
+  }
+
+  // Sincronização de URL ao clicar nas abas do USF P7 Studio
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.ok(
+    usfPageSrc.includes('useRouter'),
+    'app/usf/page.tsx deve usar useRouter para sincronizar a URL das abas',
+  );
+  assert.ok(
+    usfPageSrc.includes('router.replace(buildUsfViewHref('),
+    'app/usf/page.tsx deve chamar router.replace(buildUsfViewHref(...) ao alternar abas',
+  );
+});
+
+test('USF P7 telemetria viva UsfAcMatrixTelemetryV1: RFC 8785 JCS, TTL fail-closed, disciplina USF-I02 e ausência de contadores estáticos', () => {
+  function makeValidSnapshot(overrides = {}) {
+    const base = {
+      schema_version: SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
+      measured_at_utc: '2026-12-28T03:00:00Z',
+      max_age_seconds: 900,
+      status: 'VERIFIED',
+      normative_gates: {
+        freeze_gate: USF_AC_MATRIX_FREEZE_GATE_LABEL,
+        authority_notice: USF_AC_MATRIX_AUTHORITY_NOTICE,
+        policy_authority_ref: USF_POLICY_ENGINE_ID,
+        original_rc4_source_127ed848: USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL,
+      },
+      ac_gates: CANONICAL_USF_AC_MATRIX.map((spec, idx) => ({
+        ac_id: spec.id,
+        criterion: spec.criterion,
+        expected_evidence: spec.expected_evidence,
+        test_symbol: spec.test_symbol,
+        verdict: 'PASS',
+        evidence_digest: `sha256:${String(idx + 1).padStart(64, '1')}`,
+        summary_pt_br: `Sonda ${spec.id} aprovada.`,
+      })),
+      labs: CANONICAL_USF_LAB_CATALOG.map(([labId, domain], idx) => {
+        const declaredOnly = labId === 'LAB-08' || labId === 'LAB-19';
+        return {
+          lab_id: labId,
+          domain,
+          implemented: !declaredOnly,
+          epistemic_claim: declaredOnly ? 'DECLARED' : 'VERIFIED',
+          verdict: declaredOnly ? 'NOT_RUN' : 'PASS',
+          probe_digest: `sha256:${String(idx + 1).padStart(64, '2')}`,
+          summary_pt_br: declaredOnly
+            ? `${labId} declarado sem execução.`
+            : `${labId} implementado e verificado.`,
+        };
+      }),
+      ...overrides,
+    };
+    return {
+      ...base,
+      jcs_sha256: computeUsfAcMatrixJcsSha256(base),
+    };
+  }
+
+  // 1. VERIFIED dentro do TTL
+  const validSnap = makeValidSnapshot();
+  const verifiedEval = evaluateUsfAcMatrixTelemetryJson(
+    canonicalizeUsfJcs(validSnap),
+    '2026-12-28T03:05:00Z',
+  );
+  assert.equal(verifiedEval.status, 'VERIFIED');
+  assert.equal(verifiedEval.status_label_pt_br, TELEMETRY_FRESHNESS_LABELS_PT_BR.VERIFIED);
+  assert.equal(verifiedEval.age_seconds, 300);
+  assert.equal(verifiedEval.summary?.passed_ac_gates, 16);
+  assert.equal(verifiedEval.summary?.total_labs, 25);
+  assert.equal(verifiedEval.summary?.implemented_labs, 23);
+  assert.equal(verifiedEval.summary?.declared_or_not_run_labs, 2);
+
+  // Integração completa em usfRepositorySnapshot com payload inline verificado
+  const verifiedRepoPayload = usfRepositorySnapshot({ role: 'owner', id: 'owner-1' }, repoRoot, {
+    telemetryJson: canonicalizeUsfJcs(validSnap),
+    nowUtc: '2026-12-28T03:05:00Z',
+  });
+  assert.equal(verifiedRepoPayload.canonical_labs_count, 25);
+  assert.equal(verifiedRepoPayload.ac_matrix_telemetry.status, 'VERIFIED');
+
+  // 2. FAIL_CLOSED_MISSING
+  const missingEval = evaluateUsfAcMatrixTelemetryJson(null, '2026-12-28T03:05:00Z');
+  assert.equal(missingEval.status, 'FAIL_CLOSED_MISSING');
+  assert.equal(missingEval.snapshot, null);
+  assert.equal(missingEval.summary, null);
+
+  // 3. FAIL_CLOSED_EXPIRED (inclusive estouro sub-segundo: +0.001s além de 900s)
+  const expiredEval = evaluateUsfAcMatrixTelemetryJson(
+    canonicalizeUsfJcs(validSnap),
+    '2026-12-28T03:15:00.001Z',
+  );
+  assert.equal(expiredEval.status, 'FAIL_CLOSED_EXPIRED');
+  assert.equal(expiredEval.snapshot, null);
+  assert.equal(expiredEval.summary, null);
+
+  // 4. FAIL_CLOSED_INVALID: jcs_sha256 adulterado
+  const tamperedDigest = { ...validSnap, jcs_sha256: `sha256:${'0'.repeat(64)}` };
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(JSON.stringify(tamperedDigest), '2026-12-28T03:05:00Z').status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 5. FAIL_CLOSED_INVALID: campo extra não permitido
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(
+      JSON.stringify({ ...validSnap, extra_field: 'forbidden' }),
+      '2026-12-28T03:05:00Z',
+    ).status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 6. FAIL_CLOSED_INVALID: chave JSON duplicada
+  const dupKeyJson =
+    '{"schema_version":"usf.telemetry.ac-matrix.v1","schema_version":"usf.telemetry.ac-matrix.v1"}';
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(dupKeyJson, '2026-12-28T03:05:00Z').status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 7. FAIL_CLOSED_INVALID: portão normativo adulterado
+  const tamperedGate = makeValidSnapshot({
+    normative_gates: {
+      freeze_gate: 'Freeze Gate: AUTHORIZED',
+      authority_notice: USF_AC_MATRIX_AUTHORITY_NOTICE,
+      policy_authority_ref: USF_POLICY_ENGINE_ID,
+      original_rc4_source_127ed848: USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL,
+    },
+  });
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(canonicalizeUsfJcs(tamperedGate), '2026-12-28T03:05:00Z')
+      .status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 8. FAIL_CLOSED_INVALID: violação epistêmica USF-I02 (implemented: false com verdict: PASS)
+  const badLabs = validSnap.labs.map(lab =>
+    lab.lab_id === 'LAB-08'
+      ? { ...lab, implemented: false, epistemic_claim: 'VERIFIED', verdict: 'PASS' }
+      : lab,
+  );
+  const badEpistemic = makeValidSnapshot({ labs: badLabs });
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(canonicalizeUsfJcs(badEpistemic), '2026-12-28T03:05:00Z')
+      .status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 9. Guarda anti-regressão: sem contagem estática hardcoded em development.mjs ou page.tsx
+  const devSrc = readFileSync(join(root, 'lib/development.mjs'), 'utf8');
+  assert.equal(
+    /canonical_labs_count\s*:\s*25\b/.test(devSrc),
+    false,
+    'lib/development.mjs não pode reintroduzir canonical_labs_count: 25 estático',
+  );
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.equal(
+    usfPageSrc.includes('<strong>{USF_LABS.length} labs</strong>'),
+    false,
+    'app/usf/page.tsx não pode reintroduzir KPI estático {USF_LABS.length} labs',
+  );
+  for (const requiredToken of [
+    'Telemetria Viva · Matriz AC-01..AC-16',
+    'SCHEMA_USF_AC_MATRIX_TELEMETRY_V1',
+    'isUsfAcMatrixTelemetryVerified',
+    'FAIL_CLOSED_MISSING',
+  ]) {
+    assert.ok(
+      usfPageSrc.includes(requiredToken),
+      `app/usf/page.tsx deve consumir telemetria viva fail-closed ("${requiredToken}")`,
+    );
+  }
 });
 
 

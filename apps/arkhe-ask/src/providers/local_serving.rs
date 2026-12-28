@@ -151,17 +151,35 @@ fn validate_streaming_endpoint(raw_url: &str) -> Result<reqwest::Url, String> {
 ///
 /// Rejeita `"content_filter"`, `"length"` (truncamento por `max_tokens`) e qualquer
 /// valor presente diferente de `"stop"`.
-fn validate_openai_finish_reason(finish_reason: Option<&str>) -> Result<(), String> {
+pub(crate) fn validate_openai_finish_reason(
+    provider: &str,
+    finish_reason: Option<&str>,
+) -> Result<(), String> {
     match finish_reason {
         None | Some("stop") => Ok(()),
-        Some("content_filter") => Err("vllm: resposta bloqueada por filtro de conteúdo".into()),
-        Some("length") => {
-            Err("vllm: geração truncada por limite de tokens (finish_reason=length)".into())
-        }
+        Some("content_filter") => Err(format!(
+            "{provider}: resposta bloqueada por filtro de conteúdo"
+        )),
+        Some("length") => Err(format!(
+            "{provider}: geração truncada por limite de tokens (finish_reason=length)"
+        )),
         Some(other) => Err(format!(
-            "vllm: finish_reason não permitido em inferência grounded: {other}"
+            "{provider}: finish_reason não permitido em inferência grounded: {other}"
         )),
     }
+}
+
+/// Rejeita `tool_calls` não vazios ou malformados em respostas grounded (`O(1)`).
+pub(crate) fn validate_no_tool_calls(
+    provider: &str,
+    tool_calls: Option<&Value>,
+) -> Result<(), String> {
+    if tool_calls.is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty())) {
+        return Err(format!(
+            "{provider}: tool_calls não permitidos em inferência grounded"
+        ));
+    }
+    Ok(())
 }
 
 /// Estima tokens de entrada de forma conservadora em `O(n)` tempo e `O(1)` espaço.
@@ -175,25 +193,26 @@ fn estimate_prompt_tokens(system: &str, user: &str) -> u32 {
     u32::try_from(estimated).unwrap_or(u32::MAX)
 }
 
-/// Valida o orçamento Stage 3 KV (bytes e tokens de contexto) antes do envio HTTP ao vLLM.
-fn validate_vllm_prompt_budget(
+/// Valida o orçamento Stage 3 KV (bytes e tokens de contexto) antes do envio HTTP.
+pub(crate) fn validate_prompt_budget(
+    provider: &str,
     system: &str,
     user: &str,
     max_output_tokens: u32,
     max_context_tokens: u32,
 ) -> Result<(), String> {
     if system.len().saturating_add(user.len()) > MAX_LOCAL_PROMPT_BYTES {
-        return Err("vllm: prompt excede limite de 32 KiB".into());
+        return Err(format!("{provider}: prompt excede limite de 32 KiB"));
     }
     if max_output_tokens >= max_context_tokens {
         return Err(format!(
-            "vllm: max_output_tokens ({max_output_tokens}) deve ser menor que max_context_tokens ({max_context_tokens})"
+            "{provider}: max_output_tokens ({max_output_tokens}) deve ser menor que max_context_tokens ({max_context_tokens})"
         ));
     }
     let estimated_input_tokens = estimate_prompt_tokens(system, user);
     if estimated_input_tokens.saturating_add(max_output_tokens) > max_context_tokens {
         return Err(format!(
-            "vllm: orçamento de contexto KV excedido (entrada estimada {estimated_input_tokens} + max_tokens {max_output_tokens} > max_context_tokens {max_context_tokens})"
+            "{provider}: orçamento de contexto KV excedido (entrada estimada {estimated_input_tokens} + max_tokens {max_output_tokens} > max_context_tokens {max_context_tokens})"
         ));
     }
     Ok(())
@@ -205,16 +224,11 @@ fn parse_openai_non_streaming_content(payload: &Value) -> Result<String, String>
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
         .ok_or_else(|| "vllm: resposta sem choices".to_string())?;
-    validate_openai_finish_reason(choice.get("finish_reason").and_then(Value::as_str))?;
+    validate_openai_finish_reason("vllm", choice.get("finish_reason").and_then(Value::as_str))?;
     let message = choice
         .get("message")
         .ok_or_else(|| "vllm: choice sem objeto message".to_string())?;
-    if message
-        .get("tool_calls")
-        .is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()))
-    {
-        return Err("vllm: tool_calls não permitidos em inferência grounded".into());
-    }
+    validate_no_tool_calls("vllm", message.get("tool_calls"))?;
     let content = message
         .get("content")
         .and_then(Value::as_str)
@@ -486,7 +500,8 @@ impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
         let max_context_tokens = cfg
             .max_context_tokens
             .unwrap_or(DEFAULT_VLLM_CONTEXT_TOKENS);
-        validate_vllm_prompt_budget(
+        validate_prompt_budget(
+            "vllm",
             GROUNDED_SYSTEM_PROMPT,
             &user,
             max_tokens,
@@ -523,7 +538,8 @@ impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
         let max_context_tokens = cfg
             .max_context_tokens
             .unwrap_or(DEFAULT_VLLM_CONTEXT_TOKENS);
-        validate_vllm_prompt_budget(
+        validate_prompt_budget(
+            "vllm",
             GROUNDED_SYSTEM_PROMPT,
             &user,
             max_tokens,
@@ -654,14 +670,9 @@ async fn process_vllm_sse_line(
     else {
         return Ok(false);
     };
-    validate_openai_finish_reason(choice.get("finish_reason").and_then(Value::as_str))?;
+    validate_openai_finish_reason("vllm", choice.get("finish_reason").and_then(Value::as_str))?;
     if let Some(delta) = choice.get("delta") {
-        if delta
-            .get("tool_calls")
-            .is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()))
-        {
-            return Err("vllm: tool_calls não permitidos em inferência grounded".into());
-        }
+        validate_no_tool_calls("vllm", delta.get("tool_calls"))?;
         if let Some(piece) = delta.get("content").and_then(Value::as_str) {
             if !piece.is_empty() {
                 accumulated.push_str(piece);

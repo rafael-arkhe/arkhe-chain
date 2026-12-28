@@ -32,6 +32,7 @@ pub fn validate_evm_rpc_endpoint(raw: &str) -> Result<String, AnchorError> {
 
 /// Configuração do cliente JSON-RPC para `WormGraphCheckpointAnchor.sol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvmAnchorConfig {
     pub rpc_url: String,
     pub contract_address: [u8; 20],
@@ -72,6 +73,7 @@ impl EvmAnchorConfig {
 
 /// Espelho Rust do `CheckpointRecord` armazenado em `WormGraphCheckpointAnchor.sol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OnChainCheckpointRecord {
     pub leaf_count: u64,
     pub mmr_size: u64,
@@ -85,6 +87,7 @@ pub struct OnChainCheckpointRecord {
 
 /// Resultado de uma submissão on-chain bem-sucedida em `WormGraphCheckpointAnchor.sol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvmAnchorSubmission {
     pub tx_hash: String,
     pub block_number: Option<u64>,

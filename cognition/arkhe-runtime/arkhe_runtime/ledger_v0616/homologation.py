@@ -13,10 +13,12 @@ já existentes no subpacote ``arkhe_runtime.ledger_v0616``, sem qualquer uso de
 from __future__ import annotations
 
 import argparse
+import errno
 import math
 import os
 import re
-from collections.abc import Sequence
+import stat
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -25,18 +27,17 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .adversarial_catalog import (
-    ADVERSARIAL_CATALOG_IDS,
     ADVERSARIAL_CATALOG_SCHEMA,
     ADVERSARIAL_CATALOG_TOTAL_CASES,
-    PRIORITY_SUITE_I_IDS,
     AdversarialCoverageReport,
-    AdversarialTestState,
 )
 from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     BLOCKED_NETWORK_FILESYSTEM_PREFIXES,
     BLOCKED_NETWORK_FILESYSTEM_TYPES,
+    DEFAULT_MAX_JSON_BYTES,
     G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION,
+    JSON_DOS_LIMIT_EXCEEDED,
     PLATFORM_ATTESTATION_OS_NAMES,
     POLICY_VERSION,
     AdjudicationError,
@@ -51,7 +52,9 @@ from .contracts import (
 from .crypto_and_locks_v0616 import (
     AuthorityTrustStore,
     PrincipalSigner,
+    assert_safe_path_no_symlinks,
     canonical_bytes,
+    is_pos_int,
     sha256_file,
     sha256_json,
     strict_json_loads,
@@ -76,6 +79,13 @@ PLATFORM_NATIVE_PROBE_SCHEMA = "aaca-platform-native-probe-v0.6.17"
 G12_APPROVAL_SIGN_DOMAIN = "aaca-g12-approval-v0.6.17"
 AGI_STATUS_NOT_DEMONSTRATED = "NOT_DEMONSTRATED"
 NETWORK_FS_SUPPORT_STATUS = "NOT_ESTABLISHED"
+
+HOMOLOGATION_ARTIFACT_MAX_BYTES: int = DEFAULT_MAX_JSON_BYTES
+HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED: str = "SYMLINK_COMPONENT_REJECTED"
+HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE: str = "HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE"
+HOMOLOGATION_ARTIFACT_TOO_LARGE: str = "HOMOLOGATION_ARTIFACT_TOO_LARGE"
+HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA: str = "HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA"
+HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES: str = "HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES"
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -152,18 +162,12 @@ REQUIRED_CLOSING_EVIDENCE_FIELDS: tuple[str, ...] = (
     "summary",
 )
 
-# Códigos de erro fail-closed do carregador JSON de AdversarialCoverageReport (Rank 2:
-# validação restrita ao carregador JSON em homologation.py; não protege chamadas diretas
-# ao construtor AdversarialCoverageReport(...)).
-ADVERSARIAL_REPORT_COUNT_MISMATCH = "ADVERSARIAL_REPORT_COUNT_MISMATCH"
-ADVERSARIAL_REPORT_IDS_MISMATCH = "ADVERSARIAL_REPORT_IDS_MISMATCH"
-ADVERSARIAL_REPORT_PRIORITY_COUNT_MISMATCH = "ADVERSARIAL_REPORT_PRIORITY_COUNT_MISMATCH"
-ADVERSARIAL_REPORT_COVERAGE_RATIO_MISMATCH = "ADVERSARIAL_REPORT_COVERAGE_RATIO_MISMATCH"
-ADVERSARIAL_REPORT_EPISTEMIC_BOUNDARY_INVALID = "ADVERSARIAL_REPORT_EPISTEMIC_BOUNDARY_INVALID"
-ADVERSARIAL_REPORT_SHA256_MISMATCH = "ADVERSARIAL_REPORT_SHA256_MISMATCH"
-
-_PRIORITY_SUITE_I_ID_SET: frozenset[str] = frozenset(PRIORITY_SUITE_I_IDS)
-
+# Códigos canônicos de bloqueio para amarração uniforme ao commit alvo (expected_commit_sha):
+# - ``EVIDENCE_COMMIT_SHA_MISMATCH:<evidence_id>`` para ``EvidenceRecord`` em ``G0–G12``
+#   (incluindo todos os pré-requisitos ``G0–G11``).
+# - ``G11_BENCHMARK_COMMIT_SHA_MISMATCH`` para ``BenchmarkK1K24Report`` em ``G11``.
+EVIDENCE_COMMIT_SHA_MISMATCH_PREFIX = "EVIDENCE_COMMIT_SHA_MISMATCH"
+G11_BENCHMARK_COMMIT_SHA_MISMATCH_CODE = "G11_BENCHMARK_COMMIT_SHA_MISMATCH"
 
 # ---------------------------------------------------------------------------
 # Enums fechados (disciplina epistêmica estrita)
@@ -1785,8 +1789,15 @@ def _validate_evidence_record(record: EvidenceRecord) -> tuple[list[str], bool]:
 def _aggregate_gate_evidence(
     gate_id: GateId,
     records: Sequence[EvidenceRecord],
+    *,
+    expected_commit_sha: str | None = None,
 ) -> tuple[ChecklistItemState, tuple[str, ...], tuple[str, ...], list[str]]:
-    """Agrega evidências de um único gate em O(len(records))."""
+    """Agrega evidências de um único gate em O(len(records)).
+
+    Quando ``expected_commit_sha`` é informado, exige ``rec.commit_sha == expected_commit_sha``
+    em ``O(1)`` por registro, registrando ``EVIDENCE_COMMIT_SHA_MISMATCH:<evidence_id>`` e
+    rebaixando o gate para ``BLOCKED`` (preservando ``TESTED_FAIL`` caso já tenha falhado).
+    """
     evidence_ids: list[str] = []
     artifact_shas: list[str] = []
     reasons: list[str] = []
@@ -1805,6 +1816,10 @@ def _aggregate_gate_evidence(
         rec_reasons, can_close = _validate_evidence_record(rec)
         if rec_reasons:
             reasons.extend(rec_reasons)
+            has_block = True
+
+        if expected_commit_sha is not None and rec.commit_sha != expected_commit_sha:
+            reasons.append(f"{EVIDENCE_COMMIT_SHA_MISMATCH_PREFIX}:{rec.evidence_id or '<sem_id>'}")
             has_block = True
 
         if rec.claimed_state is ChecklistItemState.TESTED_FAIL:
@@ -2254,16 +2269,24 @@ def _evaluate_g11_adversarial_report(
 def _evaluate_g11_benchmark_report(
     effective_state: ChecklistItemState,
     benchmark_report: BenchmarkK1K24Report,
+    *,
+    expected_commit_sha: str | None = None,
 ) -> tuple[ChecklistItemState, list[str], list[str]]:
     """Aplica regras contratuais fail-closed da bateria ``K1–K24`` sobre o gate ``G11``.
 
     Rebaixa ``G11`` para ``TESTED_FAIL`` sempre que ``quadratic_regression_detected`` for
-    ``True`` ou ``not all_passed``, em tempo ``O(K)`` (``K=24``).
+    ``True`` ou ``not all_passed``, em tempo ``O(K)`` (``K=24``). Quando
+    ``expected_commit_sha`` é informado e diverge de ``benchmark_report.commit_sha``,
+    rebaixa ``G11`` para ``BLOCKED`` (preservando ``TESTED_FAIL`` se já falhou) com
+    o código ``G11_BENCHMARK_COMMIT_SHA_MISMATCH``.
     """
     reasons: list[str] = []
     details: list[str] = []
     state = effective_state
 
+    commit_mismatch = (
+        expected_commit_sha is not None and benchmark_report.commit_sha != expected_commit_sha
+    )
     failed_case_ids = [case.case_id for case in benchmark_report.cases if not case.passed]
     if benchmark_report.quadratic_regression_detected or not benchmark_report.all_passed:
         state = ChecklistItemState.TESTED_FAIL
@@ -2281,10 +2304,19 @@ def _evaluate_g11_benchmark_report(
                 )
             elif not benchmark_report.quadratic_regression_detected:
                 details.append("Bateria K1–K24 reprovada fail-closed em G11.")
-    else:
+    elif not commit_mismatch:
         details.append(
             "Bateria de benchmarks e anti-DoS K1–K24 aprovada em G11 "
             "(24/24 casos aprovados, sem regressão quadrática)."
+        )
+
+    if commit_mismatch:
+        if state is not ChecklistItemState.TESTED_FAIL:
+            state = ChecklistItemState.BLOCKED
+        reasons.append(G11_BENCHMARK_COMMIT_SHA_MISMATCH_CODE)
+        details.append(
+            "Bateria K1–K24 bloqueada em G11 por divergência de commit_sha "
+            f"(esperado={expected_commit_sha}, recebido={benchmark_report.commit_sha})."
         )
 
     return state, reasons, details
@@ -2317,9 +2349,12 @@ def evaluate_homologation_matrix(
     """Avalia deterministicamente a matriz de homologação ``G0–G12`` em tempo ``O(G + E + P + K)``.
 
     Rejeita evidência declarada sem ``artifact_sha256`` válido, bloqueia fechamento
-    sem qualquer campo obrigatório, impõe ``NFS/SMB = NOT_ESTABLISHED``, exige as 4
-    plataformas em ``G9`` (ingerindo ``platform_probes`` fail-closed), bloqueia ``G8``
-    quando ``MANIFEST.sha256`` contiver arquivos não manifestados ou falhar, exige
+    sem qualquer campo obrigatório, impõe amarração uniforme ao ``expected_commit_sha``
+    em ``G0–G12`` (emitindo ``EVIDENCE_COMMIT_SHA_MISMATCH:<evidence_id>`` para
+    ``EvidenceRecord`` divergentes e ``G11_BENCHMARK_COMMIT_SHA_MISMATCH`` para
+    ``BenchmarkK1K24Report`` divergente em ``G11``), impõe ``NFS/SMB = NOT_ESTABLISHED``,
+    exige as 4 plataformas em ``G9`` (ingerindo ``platform_probes`` fail-closed), bloqueia
+    ``G8`` quando ``MANIFEST.sha256`` contiver arquivos não manifestados ou falhar, exige
     ``115/115`` sem falhas em ``G11`` quando ``adversarial_report`` for fornecido,
     reprova ``G11`` em caso de falha ou regressão quadrática em ``benchmark_report``,
     bloqueia auto-aprovação em ``G12`` e preserva ``agi_status == "NOT_DEMONSTRATED"``.
@@ -2387,7 +2422,11 @@ def evaluate_homologation_matrix(
 
     for gid in PREREQUISITE_GATE_IDS:
         desc = GATE_CATALOG[gid]
-        base_state, ev_ids, art_shas, reasons = _aggregate_gate_evidence(gid, evidence_by_gate[gid])
+        base_state, ev_ids, art_shas, reasons = _aggregate_gate_evidence(
+            gid,
+            evidence_by_gate[gid],
+            expected_commit_sha=expected_commit_sha,
+        )
         effective_state = base_state
         detail_parts: list[str] = []
 
@@ -2462,7 +2501,9 @@ def evaluate_homologation_matrix(
         # Integração real de G11 com BenchmarkK1K24Report (K1–K24)
         if gid is GateId.G11 and benchmark_report is not None:
             effective_state, g11_bench_reasons, g11_bench_details = _evaluate_g11_benchmark_report(
-                effective_state, benchmark_report
+                effective_state,
+                benchmark_report,
+                expected_commit_sha=expected_commit_sha,
             )
             reasons.extend(g11_bench_reasons)
             detail_parts.extend(g11_bench_details)
@@ -2514,7 +2555,9 @@ def evaluate_homologation_matrix(
     # 4. Avaliação fail-closed de G12 (exige G0–G11 em TESTED_PASS + aprovação independente)
     g12_desc = GATE_CATALOG[GateId.G12]
     g12_base_state, g12_ev_ids, g12_shas, g12_reasons = _aggregate_gate_evidence(
-        GateId.G12, evidence_by_gate[GateId.G12]
+        GateId.G12,
+        evidence_by_gate[GateId.G12],
+        expected_commit_sha=expected_commit_sha,
     )
     non_passing_prereqs = [
         gid
@@ -2746,175 +2789,158 @@ def inspect_ledger_v0616_baseline(
 # Carregadores fail-closed e CLI reproduzível de consolidação da matriz
 # ---------------------------------------------------------------------------
 
+_O_BIN: int = getattr(os, "O_BINARY", 0)
+_O_NOFOLLOW: int = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK: int = getattr(os, "O_NONBLOCK", 0)
 
-def _read_strict_json_object(path: str) -> dict[str, Any]:
-    abs_path = os.path.abspath(path)
-    if not os.path.isfile(abs_path):
-        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND ({abs_path!r})")
-    with open(abs_path, encoding="utf-8") as fh:
-        parsed = strict_json_loads(fh.read())
+
+def _assert_no_symlink_artifact_path(abs_path: str, *, label: str) -> str:
+    """Valida caminho absoluto sem symlinks no alvo ou em ancestrais (CWE-59)."""
+    try:
+        return assert_safe_path_no_symlinks(abs_path, label=label)
+    except IntegrityError as exc:
+        if "SYMLINK" in str(exc) and HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED not in str(exc):
+            raise IntegrityError(
+                f"{HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED} ({label}: {abs_path!r}): {exc}"
+            ) from exc
+        raise
+
+
+def _read_strict_json_object(
+    path: str,
+    *,
+    max_bytes: int = HOMOLOGATION_ARTIFACT_MAX_BYTES,
+) -> dict[str, Any]:
+    """Lê um objeto JSON estrito de artefato local sob contrato fail-closed.
+
+    Contrato de segurança, complexidade e erros esperados (``IntegrityError``):
+      - ``INVALID_PATH_STRING``: caminho ausente, vazio ou contendo byte NUL.
+      - ``SYMLINK_COMPONENT_REJECTED`` (``HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED``):
+        alvo ou qualquer diretório ancestral é symlink (CWE-59, verificado via
+        ``assert_safe_path_no_symlinks()`` e abertura com ``os.O_NOFOLLOW`` / ``ELOOP``).
+      - ``HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND``: arquivo inexistente.
+      - ``HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE``: descritor aberto não é arquivo
+        regular (``not stat.S_ISREG(st.st_mode)`` — ex.: diretório, FIFO ou dispositivo).
+      - ``JSON_DOS_LIMIT_EXCEEDED: HOMOLOGATION_ARTIFACT_TOO_LARGE`` /
+        ``HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES``: tamanho do arquivo (``fstat``)
+        ou bytes lidos (leitura limitada em blocos a ``max_bytes + 1`` bytes,
+        memória ``O(min(file_size, max_bytes))``) excedem ``max_bytes``
+        (padrão ``DEFAULT_MAX_JSON_BYTES`` = 1 MiB) ou ``max_bytes`` é inválido
+        (``INVALID_JSON_MAX_BYTES``).
+      - ``HOMOLOGATION_ARTIFACT_MUST_BE_JSON_OBJECT``: JSON válido cuja raiz não é ``dict``.
+    """
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise IntegrityError("INVALID_PATH_STRING (homologation_artifact)")
+    if not is_pos_int(max_bytes):
+        raise IntegrityError(f"{JSON_DOS_LIMIT_EXCEEDED}: INVALID_JSON_MAX_BYTES ({max_bytes!r})")
+
+    norm_path = _assert_no_symlink_artifact_path(
+        os.path.abspath(path),
+        label="homologation_artifact",
+    )
+
+    open_flags = os.O_RDONLY | _O_BIN | _O_NOFOLLOW | _O_NONBLOCK
+    try:
+        fd = os.open(norm_path, open_flags)
+    except FileNotFoundError as exc:
+        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND ({norm_path!r})") from exc
+    except IsADirectoryError as exc:
+        raise IntegrityError(f"{HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE} ({norm_path!r})") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise IntegrityError(
+                f"{HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED} (homologation_artifact: {norm_path})"
+            ) from exc
+        if exc.errno == errno.ENOENT:
+            raise IntegrityError(f"HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND ({norm_path!r})") from exc
+        if exc.errno == errno.EISDIR:
+            raise IntegrityError(
+                f"{HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE} ({norm_path!r})"
+            ) from exc
+        raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise IntegrityError(f"{HOMOLOGATION_ARTIFACT_NOT_REGULAR_FILE} ({norm_path!r})")
+        if st.st_size > max_bytes:
+            raise IntegrityError(
+                f"{JSON_DOS_LIMIT_EXCEEDED}: {HOMOLOGATION_ARTIFACT_TOO_LARGE} "
+                f"({HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES}: {st.st_size} > {max_bytes}; "
+                f"path={norm_path!r})"
+            )
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw_bytes = b"".join(chunks)
+    finally:
+        os.close(fd)
+
+    if len(raw_bytes) > max_bytes:
+        raise IntegrityError(
+            f"{JSON_DOS_LIMIT_EXCEEDED}: {HOMOLOGATION_ARTIFACT_TOO_LARGE} "
+            f"({HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES}: {len(raw_bytes)} > {max_bytes}; "
+            f"path={norm_path!r})"
+        )
+    try:
+        raw_text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise IntegrityError(f"INVALID_JSON_UTF8 ({norm_path!r})") from exc
+
+    parsed = strict_json_loads(raw_text, max_bytes=max_bytes)
     if not isinstance(parsed, dict):
-        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_MUST_BE_JSON_OBJECT ({abs_path!r})")
+        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_MUST_BE_JSON_OBJECT ({norm_path!r})")
     return parsed
 
 
 def _load_adversarial_coverage_report_dict(data: object) -> AdversarialCoverageReport:
-    if not isinstance(data, dict):
+    if not isinstance(data, Mapping):
         raise IntegrityError("ADVERSARIAL_COVERAGE_REPORT_MUST_BE_DICT")
-    raw_results = data.get("results_by_id")
-    if not isinstance(raw_results, dict):
-        raise IntegrityError("ADVERSARIAL_RESULTS_BY_ID_MUST_BE_DICT")
-    results_by_id: dict[str, AdversarialTestState] = {}
-    expected_passed_ids: list[str] = []
-    expected_failed_ids: list[str] = []
-    expected_blocked_ids: list[str] = []
-    expected_not_started_ids: list[str] = []
-    expected_priority_pass_count = 0
-    for tid in ADVERSARIAL_CATALOG_IDS:
-        raw_st = raw_results.get(tid)
-        try:
-            state = AdversarialTestState(raw_st)
-        except ValueError as exc:
-            raise IntegrityError(f"INVALID_ADVERSARIAL_RESULT_STATE ({tid}={raw_st!r})") from exc
-        results_by_id[tid] = state
-        if state is AdversarialTestState.TESTED_PASS:
-            expected_passed_ids.append(tid)
-            if tid in _PRIORITY_SUITE_I_ID_SET:
-                expected_priority_pass_count += 1
-        elif state is AdversarialTestState.TESTED_FAIL:
-            expected_failed_ids.append(tid)
-        elif state is AdversarialTestState.BLOCKED:
-            expected_blocked_ids.append(tid)
-        else:
-            expected_not_started_ids.append(tid)
-    if set(raw_results.keys()) != set(ADVERSARIAL_CATALOG_IDS):
-        raise IntegrityError("ADVERSARIAL_RESULTS_BY_ID_INCOMPLETE_OR_EXTRA")
-
-    def _str_tuple(field_name: str) -> tuple[str, ...]:
-        raw_list = data.get(field_name)
-        if not isinstance(raw_list, list) or not all(isinstance(x, str) for x in raw_list):
-            raise IntegrityError(f"INVALID_ADVERSARIAL_LIST_FIELD ({field_name})")
-        return tuple(raw_list)
-
-    raw_ratio = data.get("coverage_ratio")
-    if not _is_finite_nonneg_number(raw_ratio):
-        raise IntegrityError(f"INVALID_ADVERSARIAL_COVERAGE_RATIO ({raw_ratio!r})")
-
-    raw_boundary = data.get("epistemic_boundary")
-    if not isinstance(raw_boundary, str) or not raw_boundary.strip():
-        raise IntegrityError(f"{ADVERSARIAL_REPORT_EPISTEMIC_BOUNDARY_INVALID} ({raw_boundary!r})")
-
-    report = AdversarialCoverageReport(
-        total_catalog_cases=data.get("total_catalog_cases"),  # type: ignore[arg-type]
-        executed_real_count=data.get("executed_real_count"),  # type: ignore[arg-type]
-        tested_pass_count=data.get("tested_pass_count"),  # type: ignore[arg-type]
-        tested_fail_count=data.get("tested_fail_count"),  # type: ignore[arg-type]
-        blocked_count=data.get("blocked_count"),  # type: ignore[arg-type]
-        not_started_count=data.get("not_started_count"),  # type: ignore[arg-type]
-        priority_total_count=data.get("priority_total_count"),  # type: ignore[arg-type]
-        priority_pass_count=data.get("priority_pass_count"),  # type: ignore[arg-type]
-        results_by_id=results_by_id,
-        passed_ids=_str_tuple("passed_ids"),
-        failed_ids=_str_tuple("failed_ids"),
-        blocked_ids=_str_tuple("blocked_ids"),
-        not_started_ids=_str_tuple("not_started_ids"),
-        coverage_ratio=float(raw_ratio),
-        report_sha256=data.get("report_sha256"),  # type: ignore[arg-type]
-        epistemic_boundary=raw_boundary,
-        schema=data.get("schema", ""),  # type: ignore[arg-type]
-        policy_version=data.get("policy_version", ""),  # type: ignore[arg-type]
-    )
-
-    expected_tested_pass = len(expected_passed_ids)
-    expected_tested_fail = len(expected_failed_ids)
-    expected_blocked = len(expected_blocked_ids)
-    expected_not_started = len(expected_not_started_ids)
-    expected_executed_real = expected_tested_pass + expected_tested_fail
-    expected_priority_total = len(PRIORITY_SUITE_I_IDS)
-
-    for count_field, actual_count, expected_count in (
-        ("tested_pass_count", report.tested_pass_count, expected_tested_pass),
-        ("tested_fail_count", report.tested_fail_count, expected_tested_fail),
-        ("blocked_count", report.blocked_count, expected_blocked),
-        ("not_started_count", report.not_started_count, expected_not_started),
-        ("executed_real_count", report.executed_real_count, expected_executed_real),
-    ):
-        if actual_count != expected_count:
-            raise IntegrityError(
-                f"{ADVERSARIAL_REPORT_COUNT_MISMATCH} "
-                f"(field={count_field!r}, expected={expected_count}, got={actual_count})"
-            )
-
-    for ids_field, actual_ids, expected_ids in (
-        ("passed_ids", report.passed_ids, tuple(expected_passed_ids)),
-        ("failed_ids", report.failed_ids, tuple(expected_failed_ids)),
-        ("blocked_ids", report.blocked_ids, tuple(expected_blocked_ids)),
-        ("not_started_ids", report.not_started_ids, tuple(expected_not_started_ids)),
-    ):
-        if actual_ids != expected_ids:
-            raise IntegrityError(f"{ADVERSARIAL_REPORT_IDS_MISMATCH} (field={ids_field!r})")
-
-    for prio_field, actual_prio, expected_prio in (
-        ("priority_total_count", report.priority_total_count, expected_priority_total),
-        ("priority_pass_count", report.priority_pass_count, expected_priority_pass_count),
-    ):
-        if actual_prio != expected_prio:
-            raise IntegrityError(
-                f"{ADVERSARIAL_REPORT_PRIORITY_COUNT_MISMATCH} "
-                f"(field={prio_field!r}, expected={expected_prio}, got={actual_prio})"
-            )
-
-    expected_coverage_ratio = round(expected_tested_pass / ADVERSARIAL_CATALOG_TOTAL_CASES, 6)
-    if report.coverage_ratio != expected_coverage_ratio:
-        raise IntegrityError(
-            f"{ADVERSARIAL_REPORT_COVERAGE_RATIO_MISMATCH} "
-            f"(expected={expected_coverage_ratio}, got={report.coverage_ratio})"
-        )
-
-    unsigned_payload = {
-        "schema": report.schema,
-        "policy_version": report.policy_version,
-        "total_catalog_cases": report.total_catalog_cases,
-        "executed_real_count": expected_executed_real,
-        "tested_pass_count": expected_tested_pass,
-        "tested_fail_count": expected_tested_fail,
-        "blocked_count": expected_blocked,
-        "not_started_count": expected_not_started,
-        "priority_total_count": expected_priority_total,
-        "priority_pass_count": expected_priority_pass_count,
-        "passed_ids": expected_passed_ids,
-        "failed_ids": expected_failed_ids,
-        "blocked_ids": expected_blocked_ids,
-        "not_started_ids": expected_not_started_ids,
-        "results_by_id": {tid: results_by_id[tid].value for tid in ADVERSARIAL_CATALOG_IDS},
-        "coverage_ratio": expected_coverage_ratio,
-        "epistemic_boundary": report.epistemic_boundary,
-    }
-    expected_sha256 = sha256_json(unsigned_payload)
-    if report.report_sha256 != expected_sha256:
-        raise IntegrityError(
-            f"{ADVERSARIAL_REPORT_SHA256_MISMATCH} "
-            f"(expected={expected_sha256}, got={report.report_sha256})"
-        )
-
-    return report
+    return AdversarialCoverageReport.from_dict(data)
 
 
 def _resolve_artifact_file(path_or_dir: str, expected_schema: str) -> str:
-    abs_target = os.path.abspath(path_or_dir)
+    """Resolve arquivo de artefato por caminho direto ou varredura única de diretório.
+
+    Contrato de segurança e complexidade:
+      - Rejeita symlinks no caminho informado, em diretórios ancestrais e em
+        entradas do diretório (``HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED``).
+      - Ao varrer um diretório em ``O(F)`` arquivos JSON ordenados, exige
+        unicidade por ``expected_schema``: múltiplos arquivos com o mesmo
+        schema falham fechado com ``HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA``
+        (eliminando shadowing silencioso por ordem lexicográfica).
+    """
+    abs_target = _assert_no_symlink_artifact_path(
+        os.path.abspath(path_or_dir), label="artifact_target"
+    )
     if os.path.isfile(abs_target):
         return abs_target
     if not os.path.isdir(abs_target):
         raise IntegrityError(f"HOMOLOGATION_ARTIFACT_PATH_NOT_FOUND ({abs_target!r})")
+    matches: list[str] = []
     for entry in sorted(os.listdir(abs_target)):
         if not entry.endswith(".json"):
             continue
         candidate = os.path.join(abs_target, entry)
+        if os.path.islink(candidate):
+            raise IntegrityError(f"{HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED} ({candidate!r})")
         if not os.path.isfile(candidate):
             continue
         doc = _read_strict_json_object(candidate)
         if doc.get("schema") == expected_schema:
-            return candidate
+            matches.append(candidate)
+    if len(matches) > 1:
+        raise IntegrityError(
+            f"{HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA} "
+            f"(dir={abs_target!r}, schema={expected_schema!r}, files={matches!r})"
+        )
+    if len(matches) == 1:
+        return matches[0]
     raise IntegrityError(
         f"HOMOLOGATION_ARTIFACT_SCHEMA_NOT_FOUND (dir={abs_target!r}, schema={expected_schema!r})"
     )
@@ -3034,27 +3060,43 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # 1. Ingestão de diretórios de artefatos (--artifacts-dir) com verificação bijetiva de MANIFEST.sha256
     for raw_dir in args.artifacts_dir or ():
-        art_dir = os.path.abspath(raw_dir)
+        art_dir = _assert_no_symlink_artifact_path(os.path.abspath(raw_dir), label="artifacts_dir")
         if not os.path.isdir(art_dir):
             raise IntegrityError(f"HOMOLOGATION_ARTIFACTS_DIR_NOT_FOUND ({art_dir!r})")
         mf_candidate = os.path.join(art_dir, "MANIFEST.sha256")
+        if os.path.islink(mf_candidate):
+            raise IntegrityError(f"{HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED} ({mf_candidate!r})")
         if os.path.isfile(mf_candidate):
             mf_res = verify_v0617_sha256_manifest(art_dir)
             if manifest_verification is None:
                 manifest_verification = mf_res
                 manifest_source_dir = art_dir
         for entry in sorted(os.listdir(art_dir)):
+            full_path = os.path.join(art_dir, entry)
+            if os.path.islink(full_path):
+                raise IntegrityError(f"{HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED} ({full_path!r})")
             if not entry.endswith(".json"):
                 continue
-            full_path = os.path.join(art_dir, entry)
             if not os.path.isfile(full_path):
                 continue
             doc = _read_strict_json_object(full_path)
             schema = doc.get("schema")
-            if schema == ADVERSARIAL_CATALOG_SCHEMA and adversarial_report is None:
+            if schema == ADVERSARIAL_CATALOG_SCHEMA:
+                if adversarial_report is not None:
+                    raise IntegrityError(
+                        f"{HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA} "
+                        f"(schema={ADVERSARIAL_CATALOG_SCHEMA!r}, "
+                        f"existing={adversarial_path!r}, duplicate={full_path!r})"
+                    )
                 adversarial_report = _load_adversarial_coverage_report_dict(doc)
                 adversarial_path = full_path
-            elif schema == BENCHMARK_K1_K24_SCHEMA and benchmark_report is None:
+            elif schema == BENCHMARK_K1_K24_SCHEMA:
+                if benchmark_report is not None:
+                    raise IntegrityError(
+                        f"{HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA} "
+                        f"(schema={BENCHMARK_K1_K24_SCHEMA!r}, "
+                        f"existing={benchmark_path!r}, duplicate={full_path!r})"
+                    )
                 benchmark_report = BenchmarkK1K24Report.from_dict(doc)
                 benchmark_path = full_path
             elif schema == PLATFORM_NATIVE_PROBE_SCHEMA:
@@ -3065,7 +3107,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # 2. Ingestão explícita por flag (sobrescreve ou complementa --artifacts-dir)
     if args.manifest_dir is not None:
-        mf_dir = os.path.abspath(args.manifest_dir)
+        mf_dir = _assert_no_symlink_artifact_path(
+            os.path.abspath(args.manifest_dir), label="manifest_dir"
+        )
         manifest_verification = verify_v0617_sha256_manifest(mf_dir)
         manifest_source_dir = mf_dir
 
@@ -3140,6 +3184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     matrix_report = evaluate_homologation_matrix(
         evidence,
         g12_approval=None,
+        expected_commit_sha=args.commit_sha,
         adversarial_report=adversarial_report,
         manifest_verification=manifest_verification,
         benchmark_report=benchmark_report,
@@ -3183,6 +3228,9 @@ __all__ = [
     "GateDescriptor",
     "GateId",
     "GateVerdict",
+    "HOMOLOGATION_ARTIFACT_DUPLICATE_SCHEMA",
+    "HOMOLOGATION_ARTIFACT_EXCEEDS_MAX_BYTES",
+    "HOMOLOGATION_ARTIFACT_SYMLINK_REJECTED",
     "HOMOLOGATION_SCHEMA",
     "HomologationMatrixReport",
     "MANIFEST_CATALOG",

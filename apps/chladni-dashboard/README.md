@@ -1,33 +1,54 @@
-# Chladni Dashboard v27 — integração local
+# Chladni Dashboard v27 — integração local (`@arkhe/chladni-dashboard`)
 
-Pré-visualização: http://localhost:7475. Iniciar com `pnpm dev:chladni` na raiz. O processo observa o Telegraph existente em 7474 e consulta a saúde do kernel em 8788 com credencial privada exclusivamente no servidor. O navegador e a conta do serviço legado não recebem essa credencial.
+O **Chladni Dashboard** é um painel web local usado para acompanhar, de forma visual e somente leitura, o estado de saúde do kernel Arkhe e a telemetria recebida pelo barramento Telegraph — sem conceder autoridade para aprovar ou executar ações críticas no núcleo do sistema.
 
-O serviço instalado foi identificado em `C:\Program Files\ArkheCathedral`: HTTP 7473 e WebSocket 7474. A versão instalada continua v26.5, com listeners em todas as interfaces. As ACL do Windows impedem esta sessão de substituir esses arquivos. O código revisto para restringir ambos a 127.0.0.1 está em `deployment/`; ainda não foi aplicado.
+Pré-visualização local em `http://127.0.0.1:7475` (veja [`package.json`](package.json)). Inicie a partir da raiz do monorepo com:
 
-## Aplicar ao serviço existente
-
-Numa PowerShell **como Administrador**, executar primeiro:
-
-```powershell
-& 'C:\Users\Lemes\Downloads\Arkhe_AGI_Environment_v0.1\apps\chladni-dashboard\install.ps1' -CheckOnly
+```bash
+pnpm dev:chladni
 ```
 
-Após PASS, executar o mesmo comando sem `-CheckOnly`. O instalador identifica a tarefa existente por suas ações, exige os hashes da versão revista e Node 18+, guarda backup, reinicia apenas o runtime identificado e verifica versão, hashes e os dois listeners. Se houver falha tenta restaurar os arquivos anteriores e reiniciar a tarefa. Não altera ACL nem cria contas ou tarefas. Se não identificar exatamente uma tarefa/processo, aborta antes de alterar arquivos. A aplicação elevada ainda não foi ensaiada neste computador.
+O processo observa o barramento Telegraph em `127.0.0.1:7474` e consulta a saúde do kernel em `127.0.0.1:8788` usando credencial privada exclusivamente no servidor. O navegador e a conta do serviço legado não recebem essa credencial.
 
-Manter o observador 7475 em execução para a saúde agregada do kernel no serviço instalado. Sem o observador, a saúde aparece indisponível; nenhuma autorização é inferida.
+## Serviço legado no Windows e revisão em `deployment/`
+
+Em instalações Windows legadas (`C:\Program Files\ArkheCathedral`), o serviço histórico expõe HTTP na porta `7473` e WebSocket na porta `7474` (v26.5). O código revisto para restringir ambos os listeners a `127.0.0.1` encontra-se em [`deployment/`](deployment/) e é aplicado apenas sob confirmação explícita por meio de [`install.ps1`](install.ps1).
+
+### Aplicar ao serviço existente (Windows)
+
+Em um terminal PowerShell **como Administrador**, na raiz do repositório, execute primeiro a verificação somente leitura:
+
+```powershell
+.\apps\chladni-dashboard\install.ps1 -CheckOnly
+```
+
+Após `PASS`, execute o mesmo comando sem `-CheckOnly`:
+
+```powershell
+.\apps\chladni-dashboard\install.ps1
+```
+
+O instalador identifica a tarefa agendada existente por suas ações, exige os hashes `SHA-256` esperados da versão base, valida Node 18+, cria backup antes de substituir arquivos, reinicia apenas o runtime identificado e verifica versão, hashes e os dois listeners. Em caso de falha, tenta restaurar os arquivos anteriores e reiniciar a tarefa. O script não altera ACLs nem cria contas ou tarefas; se não identificar exatamente uma tarefa e um processo, aborta antes de modificar qualquer arquivo.
+
+Mantenha o observador na porta `7475` em execução para consultar a saúde agregada do kernel no serviço instalado. Sem o observador, a saúde aparece como indisponível e nenhuma autorização é inferida.
 
 ## Fronteiras e estado real
 
-- UI e Telegraph não têm autoridade para autorizar trabalho no kernel. ContainmentGate, identidade AKG-CBOR-v1 e persistência continuam no núcleo Rust/PostgreSQL.
-- Os selos SHA3 e o TemporalChain legados não são provas MMR nem ObjectDigest nativos. A métrica phi é uma referência de inicialização; DSA vem da simulação legada.
-- O barramento atual não publica evidência nativa, WER ou MMR. Esses campos ficam desconhecidos. A verificação criptográfica no navegador não está integrada.
-- Controles enviam comandos legados sem repetir escritas e sem afirmar execução confirmada. Não foram acionados durante a validação para evitar mutações no runtime real.
-- A correção preparada limita origem, interfaces, tamanho/frequência de mensagens, clientes, tópicos e histórico. HTTP aceita apenas leituras dos recursos permitidos, com CSP e validação de Host/Origin. Loopback não substitui autenticação de usuários locais.
+- A interface e o Telegraph **não** têm autoridade para autorizar trabalho no kernel. `ContainmentGate`, identidade `AKG-CBOR-v1` e persistência permanecem no núcleo Rust/PostgreSQL.
+- Os selos `SHA3` e o `TemporalChain` legados não são provas `MMR` nem `ObjectDigest` nativos. A métrica `phi` é uma referência de inicialização e `DSA` vem da simulação legada.
+- O barramento legado não publica evidência nativa, `WER` ou `MMR`; esses campos permanecem desconhecidos. A verificação criptográfica no navegador não está integrada neste painel.
+- Os controles enviam comandos legados sem repetir escritas e sem afirmar execução confirmada.
+- A revisão em [`deployment/`](deployment/) restringe origem, interfaces de rede (`127.0.0.1`), tamanho e frequência de mensagens, clientes, tópicos e histórico. O servidor HTTP aceita apenas leituras dos recursos permitidos, com CSP e validação de `Host`/`Origin`. Loopback não substitui autenticação de usuários locais.
 
-`config/ports.json` na raiz regista as portas dos serviços e `pnpm inspect:ports` faz sondagens locais sem imprimir credenciais. Os serviços do kernel e observabilidade foram alcançados; 3000/3001 são aplicações de desenvolvimento opcionais e estavam paradas.
+O arquivo [`config/ports.json`](../../config/ports.json) na raiz registra as portas dos serviços locais e `pnpm inspect:ports` realiza sondagens locais sem imprimir credenciais.
 
 ## Validação
 
-`pnpm --filter @arkhe/chladni-dashboard test` cobre protocolo, limites numéricos, reconexão, HTTP, isolamento do token e WebSocket real com rejeição de Origin e frames excessivos. A versão corrigida do servidor Telegraph é testada em processo isolado, não instalada sobre o serviço protegido.
+Execute a suíte automatizada e a checagem de orçamento de bundle a partir da raiz do repositório:
 
-A interface foi verificada em navegador com telemetria real e saúde Rust. Os resultados locais estão em `docs/evidence/2026-10-17-execution`. O CI bem-sucedido no commit 241c96e9e915572367ab83143e2aecdd905b6816 antecede este componente e não valida estas alterações. Não houve alteração de migrações SQL nem congelamento de protocolo.
+```bash
+pnpm --filter @arkhe/chladni-dashboard check:budget
+pnpm --filter @arkhe/chladni-dashboard test
+```
+
+A suíte cobre protocolo, limites numéricos, reconexão, servidor HTTP, isolamento de token e WebSocket real com rejeição de `Origin` inválida e frames excessivos. A versão corrigida do servidor Telegraph é testada em processo isolado, sem sobrescrever nenhum serviço instalado.

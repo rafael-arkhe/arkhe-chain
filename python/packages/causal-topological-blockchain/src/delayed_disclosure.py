@@ -11,7 +11,7 @@ Referência: ArXiv:2603.14826. TF-QKD Architecture for Blockchain.
 import hmac
 from dataclasses import dataclass
 
-from wegman_carter import universal_hash_gf128
+from wegman_carter import MAC_KEY_BYTES, MAC_TAG_BYTES, universal_hash_gf128
 
 
 @dataclass
@@ -69,9 +69,16 @@ class DelayedKeyDisclosure:
         if not rec.disclosed:
             return {"status": "key_not_disclosed"}
 
-        h = universal_hash_gf128(rec.k_hash, rec.message)
-        expected = bytes(a ^ b for a, b in zip(h[:32], rec.k_otp[:32]))
-        valid = hmac.compare_digest(expected, rec.mac_vector)
+        if (
+            len(rec.k_hash) != MAC_KEY_BYTES
+            or len(rec.k_otp) != MAC_KEY_BYTES
+            or len(rec.mac_vector) != MAC_TAG_BYTES
+        ):
+            valid = False
+        else:
+            h = universal_hash_gf128(rec.k_hash, rec.message)
+            expected = bytes(a ^ b for a, b in zip(h, rec.k_otp, strict=True))
+            valid = hmac.compare_digest(expected, rec.mac_vector)
 
         return {
             "status": "audited",
