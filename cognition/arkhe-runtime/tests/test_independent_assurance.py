@@ -12853,3 +12853,46 @@ def test_model_foundry_modules_forbid_raw_json_loads() -> None:
         "Módulos `model_foundry_*.py` com parsers JSON devem invocar `strict_json_loads`: "
         f"ausente em {missing_strict_parser}"
     )
+
+
+def test_model_foundry_hex_validators_reject_whitespace_bypass() -> None:
+    """Fail-closed: validadores hex de model_artifact_manifest, model_foundry_assurance e model_foundry_growth rejeitam whitespace."""
+    from arkhe_runtime.model_artifact_manifest import (
+        ModelArtifactManifestError,
+    )
+    from arkhe_runtime.model_artifact_manifest import (
+        _require_non_zero_hex as mam_require_non_zero_hex,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        ModelPassportValidationError,
+    )
+    from arkhe_runtime.model_foundry_assurance import (
+        _require_non_zero_hex as mfa_require_non_zero_hex,
+    )
+    from arkhe_runtime.model_foundry_growth import (
+        _require_sha256_hex as mfg_require_sha256_hex,
+    )
+
+    assert mam_require_non_zero_hex("a" * 64, "digest") == "a" * 64
+    assert mfa_require_non_zero_hex("b" * 64, "digest") == "b" * 64
+    assert (
+        mfg_require_sha256_hex("c" * 64, "digest", error_cls=ModelArtifactManifestError) == "c" * 64
+    )
+
+    for bad_hex in (
+        "a" * 30 + "  " + "b" * 32,
+        "0" * 30 + "  " + "0" * 32,
+        "a" * 31 + "\t\n" + "b" * 31,
+    ):
+        with pytest.raises(ModelArtifactManifestError) as exc_mam:
+            mam_require_non_zero_hex(bad_hex, "digest")
+        assert exc_mam.value.reason == "invalid_digest"
+
+        with pytest.raises(ModelPassportValidationError) as exc_mfa:
+            mfa_require_non_zero_hex(bad_hex, "digest")
+        assert exc_mfa.value.reason == "invalid_digest"
+
+        with pytest.raises(ModelArtifactManifestError) as exc_mfg:
+            mfg_require_sha256_hex(bad_hex, "digest", error_cls=ModelArtifactManifestError)
+        assert exc_mfg.value.reason == "invalid_digest"
+
