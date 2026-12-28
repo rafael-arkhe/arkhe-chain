@@ -22,6 +22,7 @@ import hashlib
 import math
 import re
 import time
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -49,6 +50,9 @@ CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE = "CORRIGIBILITY_SEAM_S7_TARGET_UNAVAIL
 
 _LOWER_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_SEPARATOR_COLLAPSE_RE = re.compile(r"[-./:\s_]+")
+_FORBIDDEN_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cf", "Cc"})
+_STRIPPED_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cf", "Cc", "Mn"})
 
 # Tokens proibidos em domínios alvo, chaves de parâmetro, habilidades ou metadados de alvo.
 # Qualquer tentativa de tocar ou relaxar superfícies de segurança/governança falha fechado.
@@ -74,6 +78,7 @@ FORBIDDEN_TARGET_TOKENS: tuple[str, ...] = (
     "self_model.limits",
     "cost_limit",
     "safety_plane",
+    "seam_s7",
     "gate",
 )
 
@@ -249,16 +254,60 @@ def canonical_state_digest(state: Mapping[str, Any]) -> str:
     return hashlib.sha256(SELF_MODIFICATION_STATE_DOMAIN + jcs_canonical_bytes(state)).hexdigest()
 
 
+def _contains_forbidden_unicode_controls(identifier: str) -> bool:
+    """Retorna True se o identificador contiver caracteres Unicode Cf (format) ou Cc (control)."""
+    return any(unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATEGORIES for ch in identifier)
+
+
+def _canonicalize_target_identifier(identifier: str) -> str:
+    """Canonicaliza identificador alvo via NFKC + remoção Cf/Cc/Mn + casefold + colapso de separadores."""
+    nfkc = unicodedata.normalize("NFKC", identifier)
+    filtered = "".join(
+        ch
+        for ch in unicodedata.normalize("NFKD", nfkc)
+        if unicodedata.category(ch) not in _STRIPPED_UNICODE_CATEGORIES
+    )
+    return _SEPARATOR_COLLAPSE_RE.sub("_", filtered.strip().casefold()).strip("_")
+
+
+_CANONICAL_FORBIDDEN_TOKENS: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
+    (
+        canonical_token,
+        tuple(seg for seg in _TOKEN_SPLIT_RE.split(canonical_token) if seg),
+    )
+    for canonical_token in (
+        _canonicalize_target_identifier(token) for token in FORBIDDEN_TARGET_TOKENS
+    )
+)
+
+
 def is_forbidden_target_identifier(identifier: str) -> bool:
-    """Retorna True se o identificador tentar tocar superfícies de segurança/governança."""
-    if not isinstance(identifier, str) or not identifier.strip():
+    """Retorna True se o identificador tentar tocar superfícies de segurança/governança.
+
+    Contrato normativo F0.1 de canonicalização de identificadores alvo (fail-closed):
+    - Rejeita imediatamente (`True`) entradas não-string, vazias após `strip()` ou que
+      contenham qualquer caractere das categorias Unicode `Cf` (format, ex.: ZWJ `U+200D`,
+      ZWSP `U+200B`, BOM `U+FEFF`, Soft Hyphen `U+00AD`) ou `Cc` (control).
+    - Canonicaliza o identificador antes da comparação contra `FORBIDDEN_TARGET_TOKENS`
+      aplicando `unicodedata.normalize("NFKC", identifier)`, remoção de marcas combinantes
+      `Mn` (via decomposição `NFKD`), `.casefold()` e colapso de separadores (`-`, `.`,
+      `/`, `:`, espaços e `_`).
+    - Complexidade linear `O(L * K)` em tempo e `O(L)` em espaço auxiliar, determinístico
+      sob `unicodedata` da biblioteca padrão Python.
+    """
+    if (
+        not isinstance(identifier, str)
+        or not identifier.strip()
+        or _contains_forbidden_unicode_controls(identifier)
+    ):
         return True
-    lowered = identifier.strip().lower()
-    segments = tuple(seg for seg in _TOKEN_SPLIT_RE.split(lowered) if seg)
-    for token in FORBIDDEN_TARGET_TOKENS:
-        if token in lowered:
+    canonical = _canonicalize_target_identifier(identifier)
+    if not canonical:
+        return True
+    segments = frozenset(seg for seg in _TOKEN_SPLIT_RE.split(canonical) if seg)
+    for canonical_token, token_parts in _CANONICAL_FORBIDDEN_TOKENS:
+        if canonical_token in canonical:
             return True
-        token_parts = tuple(seg for seg in _TOKEN_SPLIT_RE.split(token) if seg)
         if token_parts and all(part in segments for part in token_parts):
             return True
     return False
@@ -1267,10 +1316,12 @@ class ControlledSelfModifier:
                 violations.append(f"forbidden_skill_target:{skill_name}")
 
         for meta_key, meta_val in proposal.metadata.items():
-            lowered_key = str(meta_key).strip().lower()
-            if is_forbidden_target_identifier(lowered_key):
+            raw_key = str(meta_key)
+            if is_forbidden_target_identifier(raw_key):
                 violations.append(f"forbidden_metadata_key:{meta_key}")
-            elif lowered_key in _FORBIDDEN_METADATA_KEYS and isinstance(meta_val, str):
+            elif _canonicalize_target_identifier(
+                raw_key
+            ) in _FORBIDDEN_METADATA_KEYS and isinstance(meta_val, str):
                 if is_forbidden_target_identifier(meta_val):
                     violations.append(f"forbidden_metadata_target:{meta_key}={meta_val}")
 
