@@ -64,7 +64,15 @@
         "H77",
         "H78",
         "H79",
-        "H80"
+        "H80",
+        "H81",
+        "H82",
+        "H83",
+        "H84",
+        "H85",
+        "H86",
+        "H87",
+        "H88"
       ]
     },
     "affective_load": {
@@ -107,7 +115,7 @@
         "object",
         "null"
       ],
-      "description": "Contexto opcional e estruturado de fatores humanos (carga afetiva, risco de vínculo relacional e restrição neurobiológica) vinculado aos domínios existentes H15, H50 e H73-H80, mantendo o catálogo HCADG travado em H01-H80.",
+      "description": "Contexto opcional e estruturado de fatores humanos (carga afetiva, risco de vínculo relacional e restrição neurobiológica) vinculado aos domínios H15, H50 e H73-H88 sobre o catálogo canônico HCADG H01-H88.",
       "additionalProperties": false,
       "required": [
         "affective_load",

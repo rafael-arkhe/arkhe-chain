@@ -75,6 +75,7 @@ from release_governance_contract import (  # noqa: E402
     WINDOWS_MSI_WORKFLOW_REL,
     WINDOWS_RELEASE_WORKFLOW_REL,
 )
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 STATUS_FINGERPRINT_RE = re.compile(r"release-status-fingerprint:\s*`?([0-9a-f]{16,64})`?")
 ACTION_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)", re.MULTILINE)
@@ -1772,7 +1773,10 @@ def check_manifest_file_drift(root: Path, computed_manifest: dict[str, Any]) -> 
     if not manifest_path.is_file():
         return [f"Missing committed release gate manifest: {MANIFEST_REL}"]
     try:
-        committed = json.loads(manifest_path.read_text(encoding="utf-8"))
+        committed = loads_strict_json_object(
+            manifest_path.read_text(encoding="utf-8"),
+            context=MANIFEST_REL,
+        )
     except Exception as exc:
         return [f"Failed to parse {MANIFEST_REL}: {exc}"]
     if committed != computed_manifest:
