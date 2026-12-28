@@ -961,3 +961,193 @@ fn rejects_unknown_fields_in_causal_and_simulation_scenarios() {
         "erro esperado de campo desconhecido em StateIntervention, obteve: {err_sim_iv}"
     );
 }
+
+#[test]
+fn causal_similarity_two_pointers_matches_edge_cases_and_preserves_order_invariance() {
+    use arkhe_world_model::{CausalMechanismSignature, CausalTaskEmbedding};
+    use std::collections::BTreeSet;
+
+    // 1. Grafos sem arestas: similaridade por Jaccard das variáveis causais.
+    let no_edges_ab = CausalTaskEmbedding::from_causal_graph(
+        "no-edges-ab",
+        &CausalGraph {
+            nodes: vec!["A".into(), "B".into()],
+            edges: vec![],
+        },
+        vec![],
+    )
+    .expect("embedding sem arestas válido");
+    let no_edges_bc = CausalTaskEmbedding::from_causal_graph(
+        "no-edges-bc",
+        &CausalGraph {
+            nodes: vec!["B".into(), "C".into()],
+            edges: vec![],
+        },
+        vec![],
+    )
+    .expect("embedding sem arestas válido");
+    assert_eq!(no_edges_ab.causal_similarity_bps(&no_edges_ab), 10_000);
+    // Interseção {B} (1) / União {A, B, C} (3) => 3_333 bps.
+    assert_eq!(no_edges_ab.causal_similarity_bps(&no_edges_bc), 3_333);
+
+    let empty_vars = CausalTaskEmbedding {
+        task_id: "empty-vars".into(),
+        causal_variables: BTreeSet::new(),
+        mechanisms: vec![],
+        feature_signature_bps: vec![],
+        causal_graph_digest: Digest32::ZERO,
+        embedding_digest: Digest32::ZERO,
+    };
+    assert_eq!(empty_vars.causal_similarity_bps(&empty_vars), 0);
+
+    // 2. Sinais opostos e arestas disjuntas -> similaridade 0.
+    let pos_ab = CausalTaskEmbedding::from_causal_graph(
+        "pos-ab",
+        &CausalGraph {
+            nodes: vec!["A".into(), "B".into()],
+            edges: vec![CausalEdge {
+                from: "A".into(),
+                to: "B".into(),
+                weight_bps: 8_000,
+            }],
+        },
+        vec![],
+    )
+    .expect("embedding positivo válido");
+    let neg_ab = CausalTaskEmbedding::from_causal_graph(
+        "neg-ab",
+        &CausalGraph {
+            nodes: vec!["A".into(), "B".into()],
+            edges: vec![CausalEdge {
+                from: "A".into(),
+                to: "B".into(),
+                weight_bps: -8_000,
+            }],
+        },
+        vec![],
+    )
+    .expect("embedding negativo válido");
+    let disjoint_cd = CausalTaskEmbedding::from_causal_graph(
+        "disjoint-cd",
+        &CausalGraph {
+            nodes: vec!["C".into(), "D".into()],
+            edges: vec![CausalEdge {
+                from: "C".into(),
+                to: "D".into(),
+                weight_bps: 8_000,
+            }],
+        },
+        vec![],
+    )
+    .expect("embedding disjunto válido");
+    assert_eq!(pos_ab.causal_similarity_bps(&neg_ab), 0);
+    assert_eq!(pos_ab.causal_similarity_bps(&disjoint_cd), 0);
+    assert_eq!(pos_ab.causal_similarity_bps(&no_edges_ab), 0);
+
+    // 3. Pesos idênticos, divergentes e união parcial (caminho canônico Two Pointers).
+    let base_multi = CausalTaskEmbedding::from_causal_graph(
+        "multi-base",
+        &CausalGraph {
+            nodes: vec!["A".into(), "B".into(), "C".into(), "D".into()],
+            edges: vec![
+                CausalEdge {
+                    from: "A".into(),
+                    to: "B".into(),
+                    weight_bps: 10_000,
+                },
+                CausalEdge {
+                    from: "B".into(),
+                    to: "C".into(),
+                    weight_bps: 6_000,
+                },
+                CausalEdge {
+                    from: "C".into(),
+                    to: "D".into(),
+                    weight_bps: 4_000,
+                },
+            ],
+        },
+        vec![],
+    )
+    .expect("embedding multi-aresta válido");
+    let shifted_multi = CausalTaskEmbedding::from_causal_graph(
+        "multi-shifted",
+        &CausalGraph {
+            nodes: vec!["A".into(), "B".into(), "C".into(), "E".into()],
+            edges: vec![
+                CausalEdge {
+                    from: "A".into(),
+                    to: "B".into(),
+                    weight_bps: 10_000, // idêntico -> 10_000
+                },
+                CausalEdge {
+                    from: "B".into(),
+                    to: "C".into(),
+                    weight_bps: 2_000, // diff=4_000, denom=10_000 -> sim=6_000
+                },
+                CausalEdge {
+                    from: "B".into(),
+                    to: "E".into(),
+                    weight_bps: 5_000, // apenas no segundo -> 0
+                },
+            ],
+        },
+        vec![],
+    )
+    .expect("embedding deslocado válido");
+    // União de 4 arestas: A->B (10_000), B->C (6_000), B->E (0), C->D (0) => 16_000 / 4 = 4_000.
+    assert_eq!(base_multi.causal_similarity_bps(&base_multi), 10_000);
+    assert_eq!(base_multi.causal_similarity_bps(&shifted_multi), 4_000);
+    assert_eq!(shifted_multi.causal_similarity_bps(&base_multi), 4_000);
+
+    // 4. Ordem não canônica em construção manual: causal_similarity_bps preserva invariância de ordem
+    // e verify_integrity rejeita com mechanisms_canonical_order.
+    let mut unordered = shifted_multi.clone();
+    unordered.mechanisms.reverse();
+    assert_eq!(base_multi.causal_similarity_bps(&unordered), 4_000);
+    assert_eq!(unordered.causal_similarity_bps(&base_multi), 4_000);
+    assert_eq!(
+        unordered.verify_integrity(),
+        Err(SimulationError::MissingAlgorithmCardMetadata(
+            "mechanisms_canonical_order".into()
+        ))
+    );
+
+    // 5. Duplicata de (from, to) em construção manual: fallback determinístico (último peso vence)
+    // e verify_integrity rejeita com DuplicateMechanismEdge.
+    let mut dup_sorted = pos_ab.clone();
+    dup_sorted.mechanisms = vec![
+        CausalMechanismSignature {
+            from: "A".into(),
+            to: "B".into(),
+            weight_bps: -8_000,
+        },
+        CausalMechanismSignature {
+            from: "A".into(),
+            to: "B".into(),
+            weight_bps: 8_000,
+        },
+    ];
+    assert_eq!(pos_ab.causal_similarity_bps(&dup_sorted), 10_000);
+    assert_eq!(
+        dup_sorted.verify_integrity(),
+        Err(SimulationError::DuplicateMechanismEdge {
+            from: "A".into(),
+            to: "B".into(),
+        })
+    );
+
+    // Duplicata seguida de elemento fora de ordem preserva precedência de mechanisms_canonical_order.
+    let mut dup_and_unordered = dup_sorted.clone();
+    dup_and_unordered.mechanisms.push(CausalMechanismSignature {
+        from: "A".into(),
+        to: "A".into(),
+        weight_bps: 1_000,
+    });
+    assert_eq!(
+        dup_and_unordered.verify_integrity(),
+        Err(SimulationError::MissingAlgorithmCardMetadata(
+            "mechanisms_canonical_order".into()
+        ))
+    );
+}

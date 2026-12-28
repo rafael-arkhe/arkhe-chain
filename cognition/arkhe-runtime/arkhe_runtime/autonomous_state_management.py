@@ -2739,6 +2739,7 @@ class AutonomousStateManager:
             self._last_self_reference,
             validated_env,
             context="asm_export_snapshot",
+            max_depth=eff_ref_depth,
         )
         serialized_env = serialize_self_reference_envelope(
             validated_env,
@@ -2791,8 +2792,8 @@ class AutonomousStateManager:
             WorkingMemorySnapshot,
             _load_self_reference_primitives,
             deserialize_self_reference_envelope,
-            extract_lineage_instance_ids,
             serialize_self_reference_envelope,
+            validate_cross_instance_handoff_transition,
             validate_state_recursion_guard,
         )
 
@@ -2936,23 +2937,13 @@ class AutonomousStateManager:
                         "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_PREFIX_MISMATCH"
                     )
 
-            lineage_instances = extract_lineage_instance_ids(validated_env.lineage_hashes)
-            if clean_target in lineage_instances:
-                raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
-                    f"instance_already_in_lineage:{clean_target}"
-                )
-
-            if self._last_self_reference is not None:
-                prior_lineage = set(self._last_self_reference.lineage_hashes)
-                if (
-                    validated_env.lineage_hashes
-                    and validated_env.lineage_hashes[-1] in prior_lineage
-                ):
-                    raise SelfReferenceContinuityError(
-                        "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
-                        f"target={clean_target}:reentered_lineage={validated_env.lineage_hashes[-1]}"
-                    )
+            validate_cross_instance_handoff_transition(
+                validated_env,
+                baselines=(self._last_self_reference,),
+                target_instance_id=clean_target,
+                context="restore_snapshot",
+                max_depth=eff_ref_depth,
+            )
 
             serialized_env = serialize_self_reference_envelope(
                 validated_env,

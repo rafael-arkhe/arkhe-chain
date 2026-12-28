@@ -4715,7 +4715,7 @@ def test_orchestrator_couples_constitutional_self_reference_and_rejects_none_or_
 
     forged_env = SelfReferenceEnvelope(
         recursion_depth=0,
-        lineage_hashes=("sha256:forged-orch",),
+        lineage_hashes=(f"test-forged-orch:0x{'1' * 64}",),
         phi_c=0.85,
         declared_effect="simulate",
         constitutional_receipt_digest="sha256:" + "0" * 64,

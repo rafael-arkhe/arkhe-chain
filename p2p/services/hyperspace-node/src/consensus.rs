@@ -14,12 +14,12 @@ use crate::p2p::{
     HyperspaceResponse, P2pError, P2pTimeouts, PeerConnectionPool, PeerPoolKey, SignedP2pFrame,
 };
 use arkhe_afir::AfirVerifier;
+use arkhe_consensus_core::bft_quorum_threshold;
 use arkhe_core::Digest32;
 use arkhe_crypto::{
     CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, ProposalScope,
     RsiAdmissionCertificate,
 };
-use arkhe_hyperspace_sdk::consensus::required_remote_acks_for_peers;
 use arkhe_hyperspace_sdk::{ConsensusError, DagBlock, MysticetiDagState};
 use arkhe_p2p_guard::{
     AfirReplayGuard, AfirReplayPolicy, BoundedWorkerPool, P2pGuardPolicy, ReplayError,
@@ -167,6 +167,13 @@ pub trait ConsensusStateStore: Send + Sync {
         }
         Ok(())
     }
+    /// Remove atomicamente um bloco DAG ainda não confirmado e a raiz ancorada associada
+    /// (caso o `block_hash` coincida) em uma única transação SQLite `BEGIN IMMEDIATE`.
+    fn delete_uncommitted_anchor(
+        &self,
+        block_hash: &Digest32,
+        root: &AnchoredRootEntry,
+    ) -> Result<(), ConsensusStateError>;
     fn health_check(&self) -> Result<(), ConsensusStateError>;
 }
 
@@ -693,6 +700,64 @@ impl ConsensusStateStore for SqliteConsensusStateStore {
                         )
                         .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
                     }
+                }
+            }
+
+            tx.commit()
+                .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+            Ok(())
+        })();
+
+        self.record_health(&result);
+        result
+    }
+
+    fn delete_uncommitted_anchor(
+        &self,
+        block_hash: &Digest32,
+        root: &AnchoredRootEntry,
+    ) -> Result<(), ConsensusStateError> {
+        let result = (|| -> Result<(), ConsensusStateError> {
+            let mut conn = self
+                .conn
+                .lock()
+                .map_err(|_| ConsensusStateError::LockPoisoned)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+
+            tx.execute(
+                "DELETE FROM dag_blocks WHERE block_hash = ?1",
+                params![block_hash.as_bytes().as_slice()],
+            )
+            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+
+            match root {
+                AnchoredRootEntry::Afir {
+                    inference_root,
+                    block_hash: root_block_hash,
+                } => {
+                    tx.execute(
+                        "DELETE FROM anchored_afir_roots WHERE inference_root = ?1 AND block_hash = ?2",
+                        params![
+                            inference_root.as_bytes().as_slice(),
+                            root_block_hash.as_bytes().as_slice()
+                        ],
+                    )
+                    .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+                }
+                AnchoredRootEntry::Mmr {
+                    bagged_peak_hash,
+                    block_hash: root_block_hash,
+                } => {
+                    tx.execute(
+                        "DELETE FROM anchored_mmr_roots WHERE bagged_peak_hash = ?1 AND block_hash = ?2",
+                        params![
+                            bagged_peak_hash.as_bytes().as_slice(),
+                            root_block_hash.as_bytes().as_slice()
+                        ],
+                    )
+                    .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
                 }
             }
 
@@ -1661,6 +1726,73 @@ impl MysticetiConsensusEngine {
         Ok(())
     }
 
+    fn remove_anchored_root_in_memory(&self, entry: &AnchoredRootEntry) {
+        match entry {
+            AnchoredRootEntry::Afir {
+                inference_root,
+                block_hash,
+            } => {
+                if let Ok(mut roots) = self.anchored_afir_roots.lock() {
+                    if roots.get(inference_root) == Some(block_hash) {
+                        roots.remove(inference_root);
+                    }
+                }
+            }
+            AnchoredRootEntry::Mmr {
+                bagged_peak_hash,
+                block_hash,
+            } => {
+                if let Ok(mut roots) = self.anchored_mmr_roots.lock() {
+                    if roots.get(bagged_peak_hash) == Some(block_hash) {
+                        roots.remove(bagged_peak_hash);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rollback_dag_block_in_memory(&self, block_hash: &Digest32, prev_round: u64) {
+        if let Ok(mut dag) = self.dag.lock() {
+            dag.rollback_uncommitted_block(block_hash, prev_round);
+        }
+    }
+
+    /// Executa `delete_uncommitted_anchor` fora dos workers Tokio (`spawn_blocking`) e sem segurar
+    /// locks de consenso, atualizando o estado atômico de saúde do `state_store`.
+    async fn delete_uncommitted_anchor_async(
+        &self,
+        block_hash: Digest32,
+        root: AnchoredRootEntry,
+    ) -> Result<(), ConsensusAdmissionError> {
+        let store = Arc::clone(&self.state_store);
+        let healthy = Arc::clone(&self.state_store_healthy);
+        let result = match tokio::task::spawn_blocking(move || {
+            store.delete_uncommitted_anchor(&block_hash, &root)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(join_err) => Err(ConsensusStateError::Persistence(format!(
+                "tarefa blocking de rollback SQLite interrompida: {join_err}"
+            ))),
+        };
+        healthy.store(result.is_ok(), Ordering::Release);
+        result.map_err(ConsensusAdmissionError::from)
+    }
+
+    async fn rollback_persisted_anchor_async(
+        &self,
+        block_hash: Digest32,
+        prev_round: u64,
+        anchored_root: AnchoredRootEntry,
+    ) {
+        self.remove_anchored_root_in_memory(&anchored_root);
+        let _ = self
+            .delete_uncommitted_anchor_async(block_hash, anchored_root)
+            .await;
+        self.rollback_dag_block_in_memory(&block_hash, prev_round);
+    }
+
     /// Executa `persist_frame_atomic` fora dos workers Tokio (`spawn_blocking`) e sem segurar
     /// locks de consenso, atualizando o estado atômico de saúde do `state_store`.
     async fn persist_frame_atomic_async(
@@ -1683,19 +1815,31 @@ impl MysticetiConsensusEngine {
         result.map_err(ConsensusAdmissionError::from)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn create_and_insert_anchor_block(
         &self,
         anchor: &AnchorPayload,
         replay_entry: Option<ReplayPersistenceEntry>,
     ) -> Result<DagBlock, String> {
+        self.create_and_insert_anchor_block_with_context(anchor, replay_entry)
+            .await
+            .map(|(block, _, _)| block)
+    }
+
+    async fn create_and_insert_anchor_block_with_context(
+        &self,
+        anchor: &AnchorPayload,
+        replay_entry: Option<ReplayPersistenceEntry>,
+    ) -> Result<(DagBlock, u64, AnchoredRootEntry), String> {
         let payload_bytes = serde_json::to_vec(anchor)
             .map_err(|err| format!("falha ao serializar AnchorPayload: {err}"))?;
 
-        let block_result: Result<DagBlock, String> = {
+        let block_result: Result<(DagBlock, u64), String> = {
             let mut dag = self
                 .dag
                 .lock()
                 .map_err(|_| ConsensusAdmissionError::LockPoisoned("dag").to_string())?;
+            let prev_round = dag.current_round;
             let (round, parents) = if dag.current_round == 0 {
                 (1, Vec::new())
             } else if dag.has_author_block_in_round(dag.current_round, &self.node_id) {
@@ -1705,8 +1849,8 @@ impl MysticetiConsensusEngine {
             } else if dag.current_round == 1 {
                 (1, Vec::new())
             } else {
-                let prev_round = dag.current_round - 1;
-                let parent_hashes = dag.sorted_round_parents(prev_round);
+                let prev_parent_round = dag.current_round - 1;
+                let parent_hashes = dag.sorted_round_parents(prev_parent_round);
                 (dag.current_round, parent_hashes)
             };
 
@@ -1719,11 +1863,11 @@ impl MysticetiConsensusEngine {
             );
             dag.insert_block(block.clone())
                 .map_err(|err| err.to_string())?;
-            Ok(block)
+            Ok((block, prev_round))
         };
 
-        let block = match block_result {
-            Ok(block) => block,
+        let (block, prev_round) = match block_result {
+            Ok(result) => result,
             Err(err) => {
                 if let Some(entry) = replay_entry {
                     let _ = self
@@ -1740,12 +1884,20 @@ impl MysticetiConsensusEngine {
             dag_block: Some(block.clone()),
             anchored_root: Some(anchored_root.clone()),
         };
-        self.persist_frame_atomic_async(batch)
-            .await
-            .map_err(|err| err.to_string())?;
-        self.insert_anchored_root_in_memory(&anchored_root)
-            .map_err(|err| err.to_string())?;
-        Ok(block)
+        if let Err(err) = self.persist_frame_atomic_async(batch).await {
+            self.rollback_dag_block_in_memory(&block.block_hash, prev_round);
+            return Err(err.to_string());
+        }
+        if let Err(err) = self.insert_anchored_root_in_memory(&anchored_root) {
+            self.rollback_persisted_anchor_async(
+                block.block_hash,
+                prev_round,
+                anchored_root.clone(),
+            )
+            .await;
+            return Err(err.to_string());
+        }
+        Ok((block, prev_round, anchored_root))
     }
 
     async fn anchor_and_broadcast(
@@ -1761,29 +1913,33 @@ impl MysticetiConsensusEngine {
             }
             return HyperspaceResponse::Rejected { reason };
         }
-        let block = match self
-            .create_and_insert_anchor_block(&anchor, replay_entry)
+        let (block, prev_round, anchored_root) = match self
+            .create_and_insert_anchor_block_with_context(&anchor, replay_entry)
             .await
         {
-            Ok(b) => b,
+            Ok(res) => res,
             Err(reason) => return HyperspaceResponse::Rejected { reason },
         };
+        let block_hash = block.block_hash;
+        let round = block.round;
         let replay_snapshot = match self.replay_snapshot() {
             Ok(snap) => snap,
             Err(err) => {
+                self.rollback_persisted_anchor_async(block_hash, prev_round, anchored_root)
+                    .await;
                 return HyperspaceResponse::Rejected {
                     reason: err.to_string(),
                 };
             }
         };
-        let block_hash = block.block_hash;
-        let round = block.round;
         let peer_acks = match self
             .broadcast_to_peers(&block, &anchor, &replay_snapshot)
             .await
         {
             Ok(acks) => acks,
             Err(reason) => {
+                self.rollback_persisted_anchor_async(block_hash, prev_round, anchored_root)
+                    .await;
                 return HyperspaceResponse::Rejected { reason };
             }
         };
@@ -1894,7 +2050,8 @@ impl MysticetiConsensusEngine {
         }
 
         let total_peers = peers.len();
-        let required_acks = required_remote_acks_for_peers(total_peers);
+        let total_nodes = total_peers.saturating_add(1);
+        let required_acks = bft_quorum_threshold(total_nodes).saturating_sub(1);
         let msg = HyperspaceMessage::DagBlockBroadcast {
             block: block.clone(),
             anchor: anchor.clone(),
@@ -2134,20 +2291,22 @@ impl MysticetiConsensusEngine {
                             } else {
                                 let block_hash = block.block_hash;
                                 let round = block.round;
-                                let insert_result = {
+                                let insert_result: Result<u64, String> = {
                                     self.dag
                                         .lock()
                                         .map_err(|_| {
                                             ConsensusAdmissionError::LockPoisoned("dag").to_string()
                                         })
                                         .and_then(|mut dag| {
+                                            let prev_round = dag.current_round;
                                             dag.insert_block(block.clone())
+                                                .map(|()| prev_round)
                                                 .map_err(|err| err.to_string())
                                         })
                                 };
 
                                 match insert_result {
-                                    Ok(()) => {
+                                    Ok(prev_round) => {
                                         let anchored_root =
                                             Self::anchored_root_entry(&anchor, block_hash);
                                         let batch = FramePersistenceBatch {
@@ -2162,13 +2321,27 @@ impl MysticetiConsensusEngine {
                                                 Ok(()) => {
                                                     HyperspaceResponse::Ack { block_hash, round }
                                                 }
-                                                Err(err) => HyperspaceResponse::Rejected {
+                                                Err(err) => {
+                                                    self.rollback_persisted_anchor_async(
+                                                        block_hash,
+                                                        prev_round,
+                                                        anchored_root,
+                                                    )
+                                                    .await;
+                                                    HyperspaceResponse::Rejected {
+                                                        reason: err.to_string(),
+                                                    }
+                                                }
+                                            },
+                                            Err(err) => {
+                                                self.rollback_dag_block_in_memory(
+                                                    &block_hash,
+                                                    prev_round,
+                                                );
+                                                HyperspaceResponse::Rejected {
                                                     reason: err.to_string(),
-                                                },
-                                            },
-                                            Err(err) => HyperspaceResponse::Rejected {
-                                                reason: err.to_string(),
-                                            },
+                                                }
+                                            }
                                         }
                                     }
                                     Err(reason) => {
@@ -3884,6 +4057,7 @@ mod tests {
         engine.add_trusted_afir_key(afir_kp.public.clone()).unwrap();
         let now = MysticetiConsensusEngine::now_unix_secs();
         let receipt = make_afir_receipt(afir_kp, "sess-quorum-fail", 1, 0x77, b"quorum-fail-root");
+        let inference_root = receipt.inference_root;
         let msg = HyperspaceMessage::SubmitAfirAnchor {
             receipt: Box::new(receipt),
         };
@@ -3906,6 +4080,55 @@ mod tests {
                 "SubmitAfirAnchor sem quórum disponível deve retornar Rejected (fail-closed), obteve: {other:?}"
             ),
         }
+
+        // Guardrail fail-first: após rejeição por ausência de quórum BFT, memória, QueryStatus e SQLite
+        // não podem reter o bloco DAG nem a raiz AFiR como ancorada.
+        assert!(
+            !engine.is_afir_root_anchored(&inference_root).unwrap(),
+            "raiz AFiR rejeitada por falta de quórum não pode permanecer ancorada em memória"
+        );
+        assert_eq!(
+            engine.current_round().unwrap(),
+            0,
+            "current_round deve retornar a 0 após rollback de ancoragem sem quórum"
+        );
+
+        let status_frame = sign_frame(
+            "client-quorum",
+            &client_sk,
+            serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap(),
+            now,
+        );
+        let status_resp = engine.process_authenticated_frame(&status_frame, now).await;
+        match status_resp {
+            HyperspaceResponse::Status {
+                current_round,
+                finalized_blocks,
+                anchored_afir_roots,
+                anchored_mmr_roots,
+                ..
+            } => {
+                assert_eq!(current_round, 0);
+                assert_eq!(finalized_blocks, 0);
+                assert_eq!(anchored_afir_roots, 0);
+                assert_eq!(anchored_mmr_roots, 0);
+            }
+            other => panic!("esperava HyperspaceResponse::Status limpo, obteve: {other:?}"),
+        }
+
+        let snapshot = engine.state_store.load_snapshot().unwrap();
+        assert!(
+            snapshot.dag_blocks.is_empty(),
+            "snapshot SQLite não pode conter blocos DAG sem quórum"
+        );
+        assert!(
+            snapshot.anchored_afir_roots.is_empty(),
+            "snapshot SQLite não pode conter raízes AFiR sem quórum"
+        );
+        assert!(
+            snapshot.anchored_mmr_roots.is_empty(),
+            "snapshot SQLite não pode conter raízes MMR sem quórum"
+        );
     }
 
     #[tokio::test]
@@ -4316,6 +4539,13 @@ mod tests {
                 }
                 self.inner.persist_frame_atomic(batch)
             }
+            fn delete_uncommitted_anchor(
+                &self,
+                block_hash: &Digest32,
+                root: &AnchoredRootEntry,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.delete_uncommitted_anchor(block_hash, root)
+            }
             fn health_check(&self) -> Result<(), ConsensusStateError> {
                 self.inner.health_check()
             }
@@ -4542,6 +4772,13 @@ mod tests {
                     "falha simulada de disco".into(),
                 ))
             }
+            fn delete_uncommitted_anchor(
+                &self,
+                block_hash: &Digest32,
+                root: &AnchoredRootEntry,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.delete_uncommitted_anchor(block_hash, root)
+            }
             fn health_check(&self) -> Result<(), ConsensusStateError> {
                 self.inner.health_check()
             }
@@ -4569,6 +4806,7 @@ mod tests {
         engine.add_trusted_afir_key(afir_pk).unwrap();
 
         let now = MysticetiConsensusEngine::now_unix_secs();
+        let inference_root = arkhe_core::hash_blake3(b"root-fail");
         let r = afir_signer
             .issue_receipt(
                 "sess-fail",
@@ -4578,7 +4816,7 @@ mod tests {
                 "bafk2-fail",
                 arkhe_core::hash_blake3(b"in-fail"),
                 arkhe_core::hash_blake3(b"out-fail"),
-                arkhe_core::hash_blake3(b"root-fail"),
+                inference_root,
             )
             .unwrap();
         let frame = sign_frame(
@@ -4599,6 +4837,241 @@ mod tests {
             !engine.is_state_store_healthy(),
             "falha em persist_frame_atomic deve marcar state_store como indisponível"
         );
+
+        // Guardrail fail-first: falha de persistência atômica não pode deixar bloco fantasma no DAG,
+        // avanço de rodada, raiz ancorada em memória ou registro parcial no SQLite.
+        assert!(
+            !engine.is_afir_root_anchored(&inference_root).unwrap(),
+            "raiz AFiR cuja persistência falhou não pode constar como ancorada"
+        );
+        assert_eq!(
+            engine.current_round().unwrap(),
+            0,
+            "current_round deve permanecer 0 após rollback de falha em persist_frame_atomic"
+        );
+
+        let status_frame = sign_frame(
+            "client-fail",
+            &client_sk,
+            serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap(),
+            now,
+        );
+        let status_resp = engine.process_authenticated_frame(&status_frame, now).await;
+        match status_resp {
+            HyperspaceResponse::Status {
+                current_round,
+                finalized_blocks,
+                anchored_afir_roots,
+                anchored_mmr_roots,
+                ..
+            } => {
+                assert_eq!(current_round, 0);
+                assert_eq!(finalized_blocks, 0);
+                assert_eq!(anchored_afir_roots, 0);
+                assert_eq!(anchored_mmr_roots, 0);
+            }
+            other => panic!("esperava HyperspaceResponse::Status limpo, obteve: {other:?}"),
+        }
+
+        let snapshot = engine.state_store.load_snapshot().unwrap();
+        assert!(
+            snapshot.dag_blocks.is_empty(),
+            "snapshot SQLite deve permanecer vazio após falha em persist_frame_atomic"
+        );
+        assert!(
+            snapshot.anchored_afir_roots.is_empty(),
+            "snapshot SQLite não deve conter raízes AFiR após falha em persist_frame_atomic"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dag_block_broadcast_persist_failure_rolls_back_dag_state() {
+        struct FailingBroadcastStore {
+            inner: SqliteConsensusStateStore,
+        }
+
+        impl ConsensusStateStore for FailingBroadcastStore {
+            fn load_snapshot(&self) -> Result<ConsensusStateSnapshot, ConsensusStateError> {
+                self.inner.load_snapshot()
+            }
+            fn save_committee(
+                &self,
+                committee: &BTreeMap<String, MlDsa65PublicKey>,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.save_committee(committee)
+            }
+            fn append_dag_block(&self, block: &DagBlock) -> Result<(), ConsensusStateError> {
+                self.inner.append_dag_block(block)
+            }
+            fn record_replay_entry(
+                &self,
+                sender: [u8; 32],
+                message_id: [u8; 32],
+                timestamp_secs: u64,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner
+                    .record_replay_entry(sender, message_id, timestamp_secs)
+            }
+            fn prune_replay_entries(&self, cutoff_secs: u64) -> Result<usize, ConsensusStateError> {
+                self.inner.prune_replay_entries(cutoff_secs)
+            }
+            fn put_anchored_afir_root(
+                &self,
+                inference_root: Digest32,
+                block_hash: Digest32,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner
+                    .put_anchored_afir_root(inference_root, block_hash)
+            }
+            fn put_anchored_mmr_root(
+                &self,
+                bagged_peak_hash: Digest32,
+                block_hash: Digest32,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner
+                    .put_anchored_mmr_root(bagged_peak_hash, block_hash)
+            }
+            fn put_admitted_proposal(
+                &self,
+                proposal: &SelfImprovementProposal,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.put_admitted_proposal(proposal)
+            }
+            fn persist_frame_atomic(
+                &self,
+                _batch: FramePersistenceBatch,
+            ) -> Result<(), ConsensusStateError> {
+                Err(ConsensusStateError::Persistence(
+                    "falha simulada de disco em DagBlockBroadcast".into(),
+                ))
+            }
+            fn delete_uncommitted_anchor(
+                &self,
+                block_hash: &Digest32,
+                root: &AnchoredRootEntry,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.delete_uncommitted_anchor(block_hash, root)
+            }
+            fn health_check(&self) -> Result<(), ConsensusStateError> {
+                self.inner.health_check()
+            }
+        }
+
+        let local_pqc = MlDsa65KeyPair::generate();
+        let peer_pqc = MlDsa65KeyPair::generate();
+        let mut committee = BTreeMap::new();
+        committee.insert("val-bcast-local".to_string(), local_pqc.public.clone());
+        committee.insert("val-bcast-peer".to_string(), peer_pqc.public.clone());
+
+        let inner = SqliteConsensusStateStore::in_memory().unwrap();
+        inner.save_committee(&committee).unwrap();
+        let store = Arc::new(FailingBroadcastStore { inner });
+
+        let engine = MysticetiConsensusEngine::with_state_store_and_key_provider(
+            "val-bcast-local".into(),
+            SigningKey::generate(&mut OsRng),
+            AfirReplayPolicy::default(),
+            None,
+            store,
+            Arc::new(crate::keystore::StaticValidatorKeyProvider::from_keypair(
+                &local_pqc,
+            )),
+        )
+        .expect("engine com FailingBroadcastStore");
+
+        let peer_sk = SigningKey::generate(&mut OsRng);
+        engine
+            .add_peer(PeerEndpoint {
+                node_id: "val-bcast-peer".into(),
+                addr: "127.0.0.1:1".parse().unwrap(),
+                pubkey: peer_sk.verifying_key().to_bytes(),
+            })
+            .unwrap();
+        let afir_kp = MlDsa65KeyPair::generate();
+        engine.add_trusted_afir_key(afir_kp.public.clone()).unwrap();
+
+        let now = MysticetiConsensusEngine::now_unix_secs();
+        let receipt = make_afir_receipt(afir_kp, "sess-bcast-fail", 1, 0x55, b"bcast-fail-root");
+        let inference_root = receipt.inference_root;
+        let anchor = AnchorPayload::AfirReceipt(Box::new(receipt));
+        let payload_bytes = serde_json::to_vec(&anchor).unwrap();
+        let block = DagBlock::new_signed(
+            1,
+            "val-bcast-peer".into(),
+            vec![],
+            &payload_bytes,
+            &peer_pqc,
+        );
+        let block_hash = block.block_hash;
+
+        let msg = HyperspaceMessage::DagBlockBroadcast {
+            block,
+            anchor,
+            replay_snapshot: AfirReplaySnapshot::default(),
+        };
+        let frame = sign_frame(
+            "val-bcast-peer",
+            &peer_sk,
+            serde_json::to_vec(&msg).unwrap(),
+            now,
+        );
+
+        let resp = engine.process_authenticated_frame(&frame, now).await;
+        match resp {
+            HyperspaceResponse::Rejected { reason } => {
+                assert!(
+                    reason.contains("falha simulada de disco em DagBlockBroadcast"),
+                    "esperava erro de persistência simulado, obteve: {reason}"
+                );
+            }
+            other => panic!(
+                "falha de persistência em DagBlockBroadcast deve retornar Rejected, obteve {other:?}"
+            ),
+        }
+        assert!(!engine.is_state_store_healthy());
+        assert!(!engine.is_afir_root_anchored(&inference_root).unwrap());
+        assert_eq!(engine.current_round().unwrap(), 0);
+        assert!(
+            !engine.dag.lock().unwrap().blocks.contains_key(&block_hash),
+            "bloco DAG não persistido em DagBlockBroadcast deve sofrer rollback em memória"
+        );
+        let snapshot = engine.state_store.load_snapshot().unwrap();
+        assert!(snapshot.dag_blocks.is_empty());
+        assert!(snapshot.anchored_afir_roots.is_empty());
+    }
+
+    #[test]
+    fn test_sqlite_delete_uncommitted_anchor_removes_block_and_matching_root() {
+        let store = SqliteConsensusStateStore::in_memory().unwrap();
+        let kp = MlDsa65KeyPair::generate();
+        let block = DagBlock::new_signed(1, "val-del".into(), vec![], b"payload-del", &kp);
+        let block_hash = block.block_hash;
+        let inference_root = arkhe_core::hash_blake3(b"afir-del");
+        let root = AnchoredRootEntry::Afir {
+            inference_root,
+            block_hash,
+        };
+
+        store
+            .persist_frame_atomic(FramePersistenceBatch {
+                replay_entry: None,
+                dag_block: Some(block),
+                anchored_root: Some(root.clone()),
+            })
+            .unwrap();
+
+        let before = store.load_snapshot().unwrap();
+        assert_eq!(before.dag_blocks.len(), 1);
+        assert_eq!(
+            before.anchored_afir_roots.get(&inference_root),
+            Some(&block_hash)
+        );
+
+        store.delete_uncommitted_anchor(&block_hash, &root).unwrap();
+
+        let after = store.load_snapshot().unwrap();
+        assert!(after.dag_blocks.is_empty());
+        assert!(after.anchored_afir_roots.is_empty());
     }
 
     #[test]
@@ -4752,6 +5225,15 @@ mod tests {
                 proposal: &SelfImprovementProposal,
             ) -> Result<(), ConsensusStateError> {
                 self.inner.put_admitted_proposal(proposal)
+            }
+
+            fn delete_uncommitted_anchor(
+                &self,
+                block_hash: &Digest32,
+                root: &AnchoredRootEntry,
+            ) -> Result<(), ConsensusStateError> {
+                self.assert_offloaded_and_locks_released("delete_uncommitted_anchor");
+                self.inner.delete_uncommitted_anchor(block_hash, root)
             }
 
             fn health_check(&self) -> Result<(), ConsensusStateError> {
@@ -5698,195 +6180,129 @@ mod tests {
     async fn test_broadcast_to_peers_requires_strict_bft_quorum_for_n7_cluster() {
         use std::time::Duration;
 
-        let afir_kp = MlDsa65KeyPair::generate();
-        let afir_pk = afir_kp.public.clone();
-        let afir_signer = AfirSigner::new(afir_kp);
+        // Cenário N = 7 (1 nó local + 6 peers remotos, f = 2, q = 5):
+        // exige pelo menos 4 acks remotos (1 local + 4 remotos = 5/7).
+        async fn run_n7_broadcast(healthy_remote_peers: usize) -> Result<usize, String> {
+            let afir_kp = MlDsa65KeyPair::generate();
+            let afir_pk = afir_kp.public.clone();
+            let afir_signer = AfirSigner::new(afir_kp);
 
-        // Helper para reservar uma porta fechada (conexão recusada imediatamente).
-        async fn closed_addr() -> SocketAddr {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            drop(listener);
-            addr
-        }
+            let local_kp = MlDsa65KeyPair::generate();
+            let remote_kps: Vec<(String, MlDsa65KeyPair)> = (1..=6)
+                .map(|i| (format!("peer-{i}"), MlDsa65KeyPair::generate()))
+                .collect();
 
-        // --- Cenário 1: apenas 3/6 peers remotos respondem ACK (total 4/7 < 5/7) -> DEVE REJEITAR ---
-        {
-            let kps: Vec<MlDsa65KeyPair> = (0..7).map(|_| MlDsa65KeyPair::generate()).collect();
             let mut validators = BTreeMap::new();
-            for (i, kp) in kps.iter().enumerate() {
-                validators.insert(format!("n7-node-{}", i + 1), kp.public.clone());
+            validators.insert("local-0".to_string(), local_kp.public.clone());
+            for (id, kp) in &remote_kps {
+                validators.insert(id.clone(), kp.public.clone());
             }
 
-            let mut engines = Vec::with_capacity(4);
-            for (i, kp) in kps.into_iter().take(4).enumerate() {
-                let engine = MysticetiConsensusEngine::with_validators(
-                    format!("n7-node-{}", i + 1),
-                    kp,
-                    validators.clone(),
-                )
-                .unwrap();
-                engine.add_trusted_afir_key(afir_pk.clone()).unwrap();
-                engines.push(engine);
-            }
-            let coord = &engines[0];
-            let coord_ep = PeerEndpoint {
-                node_id: "n7-node-1".into(),
+            let timeouts = P2pTimeouts {
+                connect: Duration::from_millis(500),
+                handshake: Duration::from_millis(500),
+                write: Duration::from_millis(500),
+                read: Duration::from_millis(500),
+                idle: Duration::from_secs(5),
+            };
+
+            let local = MysticetiConsensusEngine::with_validators(
+                "local-0".into(),
+                local_kp,
+                validators.clone(),
+            )
+            .unwrap()
+            .with_p2p_timeouts(timeouts);
+            local.add_trusted_afir_key(afir_pk.clone()).unwrap();
+
+            let local_ep = PeerEndpoint {
+                node_id: "local-0".into(),
                 addr: "127.0.0.1:0".parse().unwrap(),
-                pubkey: coord.public_key_bytes(),
+                pubkey: local.public_key_bytes(),
             };
 
             let mut handles = Vec::new();
-            for (idx, peer_engine) in engines.iter().enumerate().skip(1) {
-                peer_engine.add_peer(coord_ep.clone()).unwrap();
-                let (addr, _acc, _reset, h) =
-                    serve_engine_with_accept_counter_and_reset(peer_engine.clone(), Duration::ZERO)
-                        .await;
-                coord
-                    .add_peer(PeerEndpoint {
-                        node_id: format!("n7-node-{}", idx + 1),
-                        addr,
-                        pubkey: peer_engine.public_key_bytes(),
-                    })
-                    .unwrap();
-                handles.push(h);
-            }
+            for (idx, (peer_id, peer_kp)) in remote_kps.into_iter().enumerate() {
+                if idx < healthy_remote_peers {
+                    let remote = MysticetiConsensusEngine::with_validators(
+                        peer_id.clone(),
+                        peer_kp,
+                        validators.clone(),
+                    )
+                    .unwrap()
+                    .with_p2p_timeouts(timeouts);
+                    remote.add_trusted_afir_key(afir_pk.clone()).unwrap();
+                    remote.add_peer(local_ep.clone()).unwrap();
 
-            // 3 peers remotos offline/indisponíveis
-            for idx in 4..7 {
-                let dead_key = SigningKey::generate(&mut OsRng);
-                coord
-                    .add_peer(PeerEndpoint {
-                        node_id: format!("n7-node-{}", idx + 1),
-                        addr: closed_addr().await,
-                        pubkey: dead_key.verifying_key().to_bytes(),
-                    })
-                    .unwrap();
+                    let (addr, _acc, _rst, handle) =
+                        serve_engine_with_accept_counter_and_reset(remote.clone(), Duration::ZERO)
+                            .await;
+                    local
+                        .add_peer(PeerEndpoint {
+                            node_id: peer_id,
+                            addr,
+                            pubkey: remote.public_key_bytes(),
+                        })
+                        .unwrap();
+                    handles.push(handle);
+                } else {
+                    let (bh_addr, bh_pubkey, _acc, bh_handle) = spawn_blackhole_peer().await;
+                    local
+                        .add_peer(PeerEndpoint {
+                            node_id: peer_id,
+                            addr: bh_addr,
+                            pubkey: bh_pubkey,
+                        })
+                        .unwrap();
+                    handles.push(bh_handle);
+                }
             }
 
             let receipt = afir_signer
                 .issue_receipt(
-                    "sess-n7-subquorum",
+                    "sess-n7-bft",
                     1,
                     MysticetiConsensusEngine::now_unix_secs(),
-                    [0x71; 16],
+                    [0x77; 16],
                     "bafk2-blake3-model-weights",
-                    arkhe_core::hash_blake3(b"input-n7-sub"),
-                    arkhe_core::hash_blake3(b"output-n7-sub"),
-                    arkhe_core::hash_blake3(b"n7-afir-subquorum"),
+                    arkhe_core::hash_blake3(b"n7-input"),
+                    arkhe_core::hash_blake3(b"n7-output"),
+                    arkhe_core::hash_blake3(b"n7-afir-root"),
                 )
                 .expect("recibo AFiR válido");
             let anchor = AnchorPayload::AfirReceipt(Box::new(receipt));
             let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
             let block = DagBlock::new_signed(
                 1,
-                "n7-node-1".into(),
+                "local-0".into(),
                 vec![],
                 &anchor_bytes,
-                &coord.block_keypair,
+                &local.block_keypair,
             );
 
-            let res = coord
+            let result = local
                 .broadcast_to_peers(&block, &anchor, &AfirReplaySnapshot::default())
                 .await;
-            assert!(
-                res.is_err(),
-                "cluster N=7 (6 peers remotos) DEVE rejeitar apenas 3/6 ACKs remotos (4/7 total < 5/7), mas obteve {res:?}"
-            );
 
-            for h in handles {
-                h.abort();
+            for handle in handles {
+                handle.abort();
             }
+            result
         }
 
-        // --- Cenário 2: 4/6 peers remotos respondem ACK (total 5/7 == quórum BFT) -> DEVE ACEITAR ---
-        {
-            let kps: Vec<MlDsa65KeyPair> = (0..7).map(|_| MlDsa65KeyPair::generate()).collect();
-            let mut validators = BTreeMap::new();
-            for (i, kp) in kps.iter().enumerate() {
-                validators.insert(format!("n7-node-{}", i + 1), kp.public.clone());
-            }
+        // 3 acks remotos + 1 local = 4/7 (< 5/7): deve falhar fechado com erro de quórum.
+        let sub_quorum_err = run_n7_broadcast(3)
+            .await
+            .expect_err("cluster N=7 não pode aceitar apenas 3 acks remotos (4/7 < 5/7)");
+        assert!(
+            sub_quorum_err.contains("Quórum Mysticeti"),
+            "erro esperado de quórum Mysticeti, obtido: {sub_quorum_err}"
+        );
 
-            let mut engines = Vec::with_capacity(5);
-            for (i, kp) in kps.into_iter().take(5).enumerate() {
-                let engine = MysticetiConsensusEngine::with_validators(
-                    format!("n7-node-{}", i + 1),
-                    kp,
-                    validators.clone(),
-                )
-                .unwrap();
-                engine.add_trusted_afir_key(afir_pk.clone()).unwrap();
-                engines.push(engine);
-            }
-            let coord = &engines[0];
-            let coord_ep = PeerEndpoint {
-                node_id: "n7-node-1".into(),
-                addr: "127.0.0.1:0".parse().unwrap(),
-                pubkey: coord.public_key_bytes(),
-            };
-
-            let mut handles = Vec::new();
-            for (idx, peer_engine) in engines.iter().enumerate().skip(1) {
-                peer_engine.add_peer(coord_ep.clone()).unwrap();
-                let (addr, _acc, _reset, h) =
-                    serve_engine_with_accept_counter_and_reset(peer_engine.clone(), Duration::ZERO)
-                        .await;
-                coord
-                    .add_peer(PeerEndpoint {
-                        node_id: format!("n7-node-{}", idx + 1),
-                        addr,
-                        pubkey: peer_engine.public_key_bytes(),
-                    })
-                    .unwrap();
-                handles.push(h);
-            }
-
-            // 2 peers remotos offline/indisponíveis (tolerância f=2 em N=7)
-            for idx in 5..7 {
-                let dead_key = SigningKey::generate(&mut OsRng);
-                coord
-                    .add_peer(PeerEndpoint {
-                        node_id: format!("n7-node-{}", idx + 1),
-                        addr: closed_addr().await,
-                        pubkey: dead_key.verifying_key().to_bytes(),
-                    })
-                    .unwrap();
-            }
-
-            let receipt = afir_signer
-                .issue_receipt(
-                    "sess-n7-quorum",
-                    2,
-                    MysticetiConsensusEngine::now_unix_secs(),
-                    [0x72; 16],
-                    "bafk2-blake3-model-weights",
-                    arkhe_core::hash_blake3(b"input-n7-ok"),
-                    arkhe_core::hash_blake3(b"output-n7-ok"),
-                    arkhe_core::hash_blake3(b"n7-afir-quorum"),
-                )
-                .expect("recibo AFiR válido");
-            let anchor = AnchorPayload::AfirReceipt(Box::new(receipt));
-            let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
-            let block = DagBlock::new_signed(
-                1,
-                "n7-node-1".into(),
-                vec![],
-                &anchor_bytes,
-                &coord.block_keypair,
-            );
-
-            let acks = coord
-                .broadcast_to_peers(&block, &anchor, &AfirReplaySnapshot::default())
-                .await
-                .expect("cluster N=7 com 4/6 ACKs remotos (5/7 total) deve atingir quórum BFT");
-            assert_eq!(
-                acks, 4,
-                "cluster N=7 exige exatamente 4 ACKs remotos para atingir 5/7"
-            );
-
-            for h in handles {
-                h.abort();
-            }
-        }
+        // 4 acks remotos + 1 local = 5/7: deve atingir quórum BFT estrito e retornar Ok(4).
+        let quorum_acks = run_n7_broadcast(4)
+            .await
+            .expect("cluster N=7 com 4 acks remotos + nó local (5/7) deve concluir");
+        assert_eq!(quorum_acks, 4);
     }
 }

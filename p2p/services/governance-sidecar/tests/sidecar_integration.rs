@@ -1151,6 +1151,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         preference_consistency: None,
         phi_c: Some(0.75),
         declared_effect: Some("run_tests".to_string()),
+        target_jurisdiction: None,
     };
     let ok_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {
@@ -1205,6 +1206,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         preference_consistency: None,
         phi_c: Some(0.75),
         declared_effect: Some("run_tests".to_string()),
+        target_jurisdiction: None,
     };
     let falsified_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {
@@ -1240,6 +1242,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         preference_consistency: None,
         phi_c: Some(0.75),
         declared_effect: Some("run_tests".to_string()),
+        target_jurisdiction: None,
     };
     let oversized_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {
@@ -3128,6 +3131,7 @@ async fn evaluate_weight_proposal_ipc_enforces_strict_phi_c_and_camada0_audit_le
             preference_consistency: None,
             phi_c,
             declared_effect: declared_effect.map(ToString::to_string),
+            target_jurisdiction: None,
         };
 
     struct NegativeCase<'a> {
@@ -3371,4 +3375,100 @@ async fn evaluate_weight_proposal_ipc_enforces_strict_phi_c_and_camada0_audit_le
         last_entry.payload["constitution_sha256"],
         expected_constitution_sha.as_str()
     );
+}
+
+#[test]
+fn test_nostr_constraint_outcomes_tag_rejects_duplicate_and_nfc_keys() {
+    use arkhe_ann_spec::ConvergenceBounds;
+    use governance_sidecar::L4GovernanceGate;
+
+    let telemetry_sk = [0x47u8; 32];
+    let profile = MetacognitiveProfile {
+        metacognitive_accuracy: VerificationOutcome::Pass,
+        error_recovery: VerificationOutcome::Pass,
+    };
+
+    // 1. Chave JSON duplicada na tag Nostr `constraint_outcomes` deve ser rejeitada fail-closed.
+    // Sem `from_strict_json_slice`, `serde_json::from_str` sobrescreveria "fail" por "pass" e permitiria o gate.
+    let (dup_bundle, telemetry_pk) = make_signed_bundle_with_tags(
+        &telemetry_sk,
+        vec![vec![
+            "constraint_outcomes".to_string(),
+            r#"{"safety":"fail","safety":"pass"}"#.to_string(),
+        ]],
+    );
+    let gate =
+        L4GovernanceGate::with_telemetry_policy(ConvergenceBounds::default(), vec![telemetry_pk]);
+    let mut safety_constraints = BTreeMap::new();
+    safety_constraints.insert("safety".to_string(), VerificationOutcome::Pass);
+    let dup_decision = gate.enforce(&profile, &safety_constraints, Some(&dup_bundle));
+    assert!(
+        !dup_decision.allowed,
+        "tag constraint_outcomes com chave JSON duplicada deve ser rejeitada fail-closed"
+    );
+    assert_eq!(dup_decision.action, GateAction::Rollback);
+
+    // 2. Chave fora da forma canônica Unicode NFC (NFD: 'e' + U+0301) deve ser rejeitada fail-closed.
+    let (nfd_bundle, _) = make_signed_bundle_with_tags(
+        &telemetry_sk,
+        vec![vec![
+            "constraint_outcomes".to_string(),
+            "{\"cafe\\u0301\":\"pass\"}".to_string(),
+        ]],
+    );
+    let mut nfd_constraints = BTreeMap::new();
+    nfd_constraints.insert("cafe\u{0301}".to_string(), VerificationOutcome::Pass);
+    let nfd_decision = gate.enforce(&profile, &nfd_constraints, Some(&nfd_bundle));
+    assert!(
+        !nfd_decision.allowed,
+        "tag constraint_outcomes com chave fora da forma canônica NFC deve ser rejeitada"
+    );
+    assert_eq!(nfd_decision.action, GateAction::Rollback);
+    assert!(
+        nfd_decision.reason.contains("NFC"),
+        "motivo deve indicar violação NFC: {}",
+        nfd_decision.reason
+    );
+
+    // 3. Colisão Unicode NFC/NFD ('é' U+00E9 vs 'e' + U+0301) deve ser rejeitada fail-closed.
+    let (collision_bundle, _) = make_signed_bundle_with_tags(
+        &telemetry_sk,
+        vec![vec![
+            "constraint_outcomes".to_string(),
+            "{\"caf\\u00e9\":\"pass\",\"cafe\\u0301\":\"pass\"}".to_string(),
+        ]],
+    );
+    let mut collision_constraints = BTreeMap::new();
+    collision_constraints.insert("caf\u{00e9}".to_string(), VerificationOutcome::Pass);
+    collision_constraints.insert("cafe\u{0301}".to_string(), VerificationOutcome::Pass);
+    let collision_decision =
+        gate.enforce(&profile, &collision_constraints, Some(&collision_bundle));
+    assert!(
+        !collision_decision.allowed,
+        "tag constraint_outcomes com colisão Unicode NFC/NFD deve ser rejeitada"
+    );
+    assert_eq!(collision_decision.action, GateAction::Rollback);
+    assert!(
+        collision_decision.reason.contains("colisão Unicode NFC"),
+        "motivo deve indicar colisão Unicode NFC: {}",
+        collision_decision.reason
+    );
+
+    // 4. Controle positivo: chave canônica NFC sem duplicatas é aceita normalmente.
+    let (valid_nfc_bundle, _) = make_signed_bundle_with_tags(
+        &telemetry_sk,
+        vec![vec![
+            "constraint_outcomes".to_string(),
+            "{\"caf\\u00e9\":\"pass\"}".to_string(),
+        ]],
+    );
+    let mut valid_nfc_constraints = BTreeMap::new();
+    valid_nfc_constraints.insert("caf\u{00e9}".to_string(), VerificationOutcome::Pass);
+    let valid_decision = gate.enforce(&profile, &valid_nfc_constraints, Some(&valid_nfc_bundle));
+    assert!(
+        valid_decision.allowed,
+        "tag constraint_outcomes canônica NFC deve ser aceita: {:?}",
+        valid_decision
+    );
+    assert_eq!(valid_decision.action, GateAction::Continue);
 }

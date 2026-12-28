@@ -537,6 +537,15 @@ def resolve_musicbrainz(
     return info
 
 
+def _build_no_proxy_session():
+    """Cria sessão `requests.Session` fail-closed sem herdar proxies/credenciais do ambiente."""
+    if requests is None:
+        raise RuntimeError("requests não instalado")
+    session = requests.Session()
+    session.trust_env = False
+    return session
+
+
 def lookup_deezer_isrc(isrc: str, cache: ContentCache | None = None) -> dict | None:
     """Consulta a API do Deezer por ISRC com validação anti-SSRF, ISO 3901 e teto de resposta."""
     if not isrc:
@@ -561,8 +570,7 @@ def lookup_deezer_isrc(isrc: str, cache: ContentCache | None = None) -> dict | N
 
     url = f"{base_url}/track/isrc:{normalized_isrc}"
     try:
-        with requests.Session() as session:
-            session.trust_env = False
+        with _build_no_proxy_session() as session:
             resp = LIMITER.retry(
                 lambda: session.get(
                     url,
@@ -768,8 +776,7 @@ def acrcloud_identify(
         data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         base_url = _validate_acrcloud_host(CONFIG["acrcloud_host"])
-        with requests.Session() as session:
-            session.trust_env = False
+        with _build_no_proxy_session() as session:
             resp = LIMITER.retry(
                 lambda: session.post(
                     f"{base_url}/v1/identify",

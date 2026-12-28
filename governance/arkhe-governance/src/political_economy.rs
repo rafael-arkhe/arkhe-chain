@@ -112,7 +112,7 @@ pub enum PoliticalEconomyError {
     MissingDimension { dimension: PowerDimension },
     /// Dimensão informada mais de uma vez no mesmo [`ConcentrationSnapshot`].
     DuplicateDimension { dimension: PowerDimension },
-    /// Valor em `bps` fora do intervalo fechado `[0, 10_000]`.
+    /// Valor em `bps` fora do intervalo fechado `[1, 10_000]`.
     OutOfRangeBps { field: String, value: u32 },
     /// Soma das participações individuais em `bps` difere de `10_000`.
     InvalidSharesSum { expected: u32, actual: u64 },
@@ -157,7 +157,7 @@ impl fmt::Display for PoliticalEconomyError {
             Self::OutOfRangeBps { field, value } => {
                 write!(
                     f,
-                    "valor em bps fora do intervalo [0, {POL_G1_BPS_SCALE}] em {field}: {value}"
+                    "valor em bps fora do intervalo [1, {POL_G1_BPS_SCALE}] em {field}: {value}"
                 )
             }
             Self::InvalidSharesSum { expected, actual } => {
@@ -199,9 +199,9 @@ impl std::error::Error for PoliticalEconomyError {}
 pub struct DimensionConcentration {
     /// Dimensão de poder avaliada.
     pub dimension: PowerDimension,
-    /// Índice Herfindahl-Hirschman (HHI) em pontos-base inteiros (`0..=10_000`).
+    /// Índice Herfindahl-Hirschman (HHI) em pontos-base inteiros (`1..=10_000`).
     pub hhi_bps: u32,
-    /// Participação do maior ator em pontos-base inteiros (`0..=10_000`).
+    /// Participação do maior ator em pontos-base inteiros (`1..=10_000`).
     pub top_actor_share_bps: u32,
     /// Quantidade de participantes considerados no cálculo (`>= 1`).
     pub participant_count: u32,
@@ -234,13 +234,13 @@ impl DimensionConcentration {
                 count: self.participant_count,
             });
         }
-        if self.hhi_bps > POL_G1_BPS_SCALE {
+        if self.hhi_bps == 0 || self.hhi_bps > POL_G1_BPS_SCALE {
             return Err(PoliticalEconomyError::OutOfRangeBps {
                 field: format!("{}.hhi_bps", self.dimension.as_str()),
                 value: self.hhi_bps,
             });
         }
-        if self.top_actor_share_bps > POL_G1_BPS_SCALE {
+        if self.top_actor_share_bps == 0 || self.top_actor_share_bps > POL_G1_BPS_SCALE {
             return Err(PoliticalEconomyError::OutOfRangeBps {
                 field: format!("{}.top_actor_share_bps", self.dimension.as_str()),
                 value: self.top_actor_share_bps,
@@ -450,10 +450,10 @@ pub fn is_allowed_sector(sector: &str) -> bool {
     POL_G1_ALLOWED_SECTORS.contains(&sector)
 }
 
-/// Calcula o índice Herfindahl-Hirschman (HHI) em inteiros `bps` (`0..=10_000`).
+/// Calcula o índice Herfindahl-Hirschman (HHI) em inteiros `bps` (`1..=10_000`).
 ///
 /// Fórmula exata em aritmética inteira com arredondamento half-up:
-/// `HHI_bps = round(sum(s_i^2) / 10_000)` para `s_i` em `[0, 10_000]` com `sum(s_i) == 10_000`.
+/// `HHI_bps = round(sum(s_i^2) / 10_000)` para `s_i` em `[1, 10_000]` com `sum(s_i) == 10_000`.
 pub fn compute_hhi_bps(shares_bps: &[u32]) -> Result<u32, PoliticalEconomyError> {
     if shares_bps.is_empty() {
         return Err(PoliticalEconomyError::EmptyShares);
@@ -462,7 +462,7 @@ pub fn compute_hhi_bps(shares_bps: &[u32]) -> Result<u32, PoliticalEconomyError>
     let mut total: u64 = 0;
     let mut sum_sq: u128 = 0;
     for &share in shares_bps {
-        if share > POL_G1_BPS_SCALE {
+        if share == 0 || share > POL_G1_BPS_SCALE {
             return Err(PoliticalEconomyError::OutOfRangeBps {
                 field: "shares_bps".to_string(),
                 value: share,
@@ -680,6 +680,19 @@ mod tests {
                 field: "shares_bps".to_string(),
                 value: 10_001,
             })
+        );
+    }
+
+    #[test]
+    fn hhi_integer_bps_rejects_zero_share_participant() {
+        let expected_err = PoliticalEconomyError::OutOfRangeBps {
+            field: "shares_bps".to_string(),
+            value: 0,
+        };
+        assert_eq!(compute_hhi_bps(&[10_000, 0]), Err(expected_err.clone()));
+        assert_eq!(
+            DimensionConcentration::from_shares(PowerDimension::Market, &[10_000, 0]),
+            Err(expected_err)
         );
     }
 

@@ -6,6 +6,8 @@ Podman rootless sem rede e registra revisão assinada para exportação.
 
 `/avaliacoes` acrescenta [baseline congelado, tarefas reservadas, comparação e rollback](../../docs/CAPABILITY-EVALUATION.md).
 
+`/usf` expõe o **USF P7 · Unified Studio** (acesso restrito à governança `owner`), conectado em modo somente leitura ao catálogo `schemas/usf/registry.json`, ao perfil `schemas/usf/canon_v1_rc4/` e ao `architecture-registry.toml` via `GET /api/usf/snapshot`, preservando estritamente `Sem autoridade de segurança`, `USF-FND-003`, `Freeze Gate: NOT_AUTHORIZED` e `ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED`.
+
 Implementação das telas de `design/stitch`: portal, hub jurídico, biblioteca,
 visor e assinatura de minuta, confirmação de assinatura, recibo de ancoragem,
 verificação offline e laudo A4. Os números vêm do banco; a instalação começa vazia.
@@ -180,6 +182,7 @@ Mutações exigem `Origin` exatamente igual a `ARKHE_INTRA_ORIGIN` e JSON até 2
 | POST | documents/:id/reconcile | Importar recibo verificado (owner) |
 | GET | documents/:id/export | Exportar pacote de evidência |
 | GET | documents/:id/verify | Reverificar conteúdo, assinaturas e recibo |
+| GET | usf/snapshot | Snapshot determinístico do catálogo `schemas/usf/`, perfil RC4 e crates USF (`owner`, somente leitura) |
 | POST | assistant | Inferência local, sem ferramentas |
 
 Este perfil local tem um único repositório de documentos compartilhado entre as

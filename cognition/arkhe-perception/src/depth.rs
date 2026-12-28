@@ -16,6 +16,10 @@ pub const DEFAULT_DEPTH_MAX_AGE_NS: u64 = DEFAULT_VISION_STALE_THRESHOLD_NS;
 /// Proporção máxima tolerada de pixels inválidos em um `DepthFrame` (50%).
 pub const MAX_INVALID_DEPTH_RATIO: f64 = 0.50;
 
+/// Aresta mínima permitida para downsampling por voxel em metros (0,1 mm),
+/// prevenindo explosão de grade e saturação de índices `i64` em `VoxelKey`.
+pub const MIN_VOXEL_SIZE_M: f32 = 1e-4;
+
 /// Parâmetros intrínsecos pinhole para reprojeção 2D -> 3D de mapas de profundidade.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DepthIntrinsics {
@@ -65,7 +69,7 @@ pub struct DepthFilterConfig {
     pub z_min_m: f32,
     /// Profundidade máxima válida em metros (`z_max > z_min`).
     pub z_max_m: f32,
-    /// Aresta cúbica do voxel de downsampling em metros (`> 0`).
+    /// Aresta cúbica do voxel de downsampling em metros (`>= MIN_VOXEL_SIZE_M`).
     pub voxel_size_m: f32,
     /// Idade máxima tolerada do quadro de profundidade (ns).
     pub max_age_ns: u64,
@@ -99,10 +103,10 @@ impl DepthFilterConfig {
                 "faixa [z_min_m, z_max_m] inválida".into(),
             ));
         }
-        if !self.voxel_size_m.is_finite() || self.voxel_size_m <= 0.0 {
-            return Err(SensorFusionError::InvalidDepthConfig(
-                "voxel_size_m deve ser finito e > 0".into(),
-            ));
+        if !self.voxel_size_m.is_finite() || self.voxel_size_m < MIN_VOXEL_SIZE_M {
+            return Err(SensorFusionError::InvalidDepthConfig(format!(
+                "voxel_size_m deve ser finito e >= {MIN_VOXEL_SIZE_M}"
+            )));
         }
         if !self.max_invalid_ratio.is_finite()
             || self.max_invalid_ratio <= 0.0
@@ -159,12 +163,30 @@ pub struct DepthCloudSummary {
     pub valid_pixels: u32,
     pub invalid_pixels: u32,
     pub point_count: u32,
-    /// Distância euclidiana finita (em metros) até o ponto mais próximo da nuvem.
+    /// Distância euclidiana (em metros) do ponto 3D mais próximo à origem da câmera.
     ///
-    /// Invariante de contrato: retorna sempre um valor finito; quando `point_count == 0`,
-    /// o valor canônico é `0.0` (nunca `+∞` nem `NaN`).
+    /// Contrato finito e fail-closed: assume `0.0` finito quando `point_count == 0`
+    /// (nunca `f32::INFINITY` nem `f32::NAN`), preservando o layout lock-free de
+    /// `DEPTH_CLOUD_SUMMARY_WORDS` (7 palavras `u64`). Consumidores que precisam
+    /// distinguir nuvem vazia de distância medida devem usar [`Self::has_points`]
+    /// ou [`Self::nearest_point_m_checked`].
     pub nearest_point_m: f32,
     pub centroid_m: [f32; 3],
+}
+
+impl DepthCloudSummary {
+    /// Retorna `true` quando o resumo contém ao menos um ponto 3D (`point_count > 0`).
+    #[inline]
+    pub const fn has_points(&self) -> bool {
+        self.point_count > 0
+    }
+
+    /// Retorna a distância do ponto mais próximo em metros quando há pontos válidos
+    /// (`point_count > 0`) e o valor é finito; caso contrário retorna `None`.
+    #[inline]
+    pub fn nearest_point_m_checked(&self) -> Option<f32> {
+        (self.has_points() && self.nearest_point_m.is_finite()).then_some(self.nearest_point_m)
+    }
 }
 
 impl PointCloud3D {
@@ -193,8 +215,13 @@ impl PointCloud3D {
             (0.0, [0.0; 3])
         } else {
             let inv = 1.0 / (self.points.len() as f64);
+            let nearest_f32 = nearest_m as f32;
             (
-                nearest_m as f32,
+                if nearest_f32.is_finite() {
+                    nearest_f32
+                } else {
+                    0.0
+                },
                 [(sx * inv) as f32, (sy * inv) as f32, (sz * inv) as f32],
             )
         };
@@ -574,6 +601,168 @@ mod tests {
                 modality: SensorModality::DepthCloud,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn depth_pointcloud_rejects_voxel_index_overflow_and_keeps_empty_summary_finite() {
+        // 1. PointCloud3D vazia deve gerar DepthCloudSummary finito (nearest_point_m == 0.0),
+        //    sem f32::INFINITY, preservando o layout lock-free de 7 palavras u64.
+        let empty_cloud = PointCloud3D {
+            frame_id: 42,
+            captured_at_ns: 1_234_567,
+            voxel_size_m: 0.05,
+            total_pixels: 4,
+            valid_pixels: 0,
+            invalid_pixels: 4,
+            points: Vec::new(),
+        };
+        let empty_summary = empty_cloud.summary();
+        assert_eq!(empty_summary.point_count, 0);
+        assert!(!empty_summary.has_points());
+        assert_eq!(empty_summary.nearest_point_m, 0.0);
+        assert!(empty_summary.nearest_point_m.is_finite());
+        assert_eq!(empty_summary.nearest_point_m_checked(), None);
+        assert_eq!(empty_summary.centroid_m, [0.0; 3]);
+        let words = empty_summary.to_words();
+        assert_eq!(words.len(), DEPTH_CLOUD_SUMMARY_WORDS);
+        let decoded = DepthCloudSummary::from_words(&words);
+        assert_eq!(decoded, empty_summary);
+        assert!(decoded.nearest_point_m.is_finite());
+        assert_eq!(decoded.nearest_point_m_checked(), None);
+
+        // 2. Nuvem não vazia expõe has_points() == true e nearest_point_m_checked() == Some(dist).
+        let non_empty = PointCloud3D {
+            points: vec![Point3D {
+                x_m: 0.0,
+                y_m: 3.0,
+                z_m: 4.0,
+            }],
+            valid_pixels: 1,
+            invalid_pixels: 3,
+            ..empty_cloud
+        };
+        let non_empty_summary = non_empty.summary();
+        assert!(non_empty_summary.has_points());
+        assert_eq!(non_empty_summary.nearest_point_m_checked(), Some(5.0));
+
+        // 3. quantize_voxel_axis aceita valores além de i32 e fronteiras seguras de i64,
+        //    rejeitando overflow positivo/negativo e valores não finitos.
+        assert_eq!(
+            quantize_voxel_axis(f64::from(i32::MAX) + 1.0, 1.0),
+            Some(i64::from(i32::MAX) + 1)
+        );
+        assert_eq!(
+            quantize_voxel_axis(f64::from(i32::MIN) - 1.0, 1.0),
+            Some(i64::from(i32::MIN) - 1)
+        );
+        assert_eq!(
+            quantize_voxel_axis(MIN_VOXEL_INDEX_F64, 1.0),
+            Some(i64::MIN)
+        );
+        assert!(quantize_voxel_axis(MAX_VOXEL_INDEX_EXCLUSIVE_F64.next_down(), 1.0).is_some());
+        assert_eq!(
+            quantize_voxel_axis(MAX_VOXEL_INDEX_EXCLUSIVE_F64, 1.0),
+            None
+        );
+        assert_eq!(
+            quantize_voxel_axis(MIN_VOXEL_INDEX_F64.next_down(), 1.0),
+            None
+        );
+        assert_eq!(quantize_voxel_axis(f64::INFINITY, 1.0), None);
+        assert_eq!(quantize_voxel_axis(f64::NEG_INFINITY, 1.0), None);
+        assert_eq!(quantize_voxel_axis(f64::NAN, 1.0), None);
+
+        // 4. voxel_size_m abaixo de MIN_VOXEL_SIZE_M falha fechado na validação de configuração.
+        let now_ns = 1_000_000_000u64;
+        let tiny_voxel_cfg = DepthFilterConfig {
+            voxel_size_m: MIN_VOXEL_SIZE_M * 0.5,
+            ..DepthFilterConfig::default()
+        };
+        let nominal_frame = DepthFrame {
+            frame_id: 100,
+            width: 2,
+            height: 1,
+            captured_at_ns: now_ns - 1_000_000,
+            intrinsics: sample_intrinsics(),
+            depth_m: vec![1.0, 1.5],
+        };
+        assert!(matches!(
+            nominal_frame.to_point_cloud(now_ns, &tiny_voxel_cfg),
+            Err(SensorFusionError::InvalidDepthConfig(_))
+        ));
+
+        // 5. Coordenadas acima de i32::MAX (mas dentro de i64) com voxel_size_m == MIN_VOXEL_SIZE_M
+        //    permanecem em voxels distintos sem saturação, enquanto overflow além de i64 falha fechado.
+        let fine_cfg = DepthFilterConfig {
+            z_min_m: 0.20,
+            z_max_m: 10.0,
+            voxel_size_m: MIN_VOXEL_SIZE_M,
+            max_age_ns: 100_000_000,
+            max_skew_ns: 5_000_000,
+            max_invalid_ratio: 0.50,
+        };
+        // u=1, cx=0, z in {4.0, 5.0}, fx=1e-5 => x in {4e5, 5e5} m => x / 1e-4 in {4e9, 5e9} > i32::MAX (cabe em i64).
+        let beyond_i32_frame = DepthFrame {
+            frame_id: 101,
+            width: 2,
+            height: 1,
+            captured_at_ns: now_ns - 1_000_000,
+            intrinsics: DepthIntrinsics {
+                fx: 1e-5,
+                fy: 500.0,
+                cx: -1.0,
+                cy: 0.0,
+            },
+            depth_m: vec![4.0, 5.0],
+        };
+        let beyond_i32_cloud = beyond_i32_frame
+            .to_point_cloud(now_ns, &fine_cfg)
+            .expect("chaves de voxel > i32::MAX dentro da faixa i64 devem suceder sem saturação");
+        assert_eq!(beyond_i32_cloud.points.len(), 2);
+
+        // u=1, cx=0, z=5.0, fx=1e-20 => x = 5e20 m => x / 1e-4 = 5e24 > i64::MAX.
+        let positive_overflow_frame = DepthFrame {
+            frame_id: 102,
+            width: 2,
+            height: 1,
+            captured_at_ns: now_ns - 1_000_000,
+            intrinsics: DepthIntrinsics {
+                fx: 1e-20,
+                fy: 500.0,
+                cx: 0.0,
+                cy: 0.0,
+            },
+            depth_m: vec![1.0, 5.0],
+        };
+        assert!(matches!(
+            positive_overflow_frame.to_point_cloud(now_ns, &fine_cfg),
+            Err(SensorFusionError::OutOfPhysicalBounds {
+                modality: SensorModality::DepthCloud,
+                ..
+            })
+        ));
+
+        // u=0, cx=1, z=5.0, fx=1e-20 => x = -5e20 m => x / 1e-4 = -5e24 < i64::MIN.
+        let negative_overflow_frame = DepthFrame {
+            frame_id: 103,
+            width: 2,
+            height: 1,
+            captured_at_ns: now_ns - 1_000_000,
+            intrinsics: DepthIntrinsics {
+                fx: 1e-20,
+                fy: 500.0,
+                cx: 1.0,
+                cy: 0.0,
+            },
+            depth_m: vec![5.0, 1.0],
+        };
+        assert!(matches!(
+            negative_overflow_frame.to_point_cloud(now_ns, &fine_cfg),
+            Err(SensorFusionError::OutOfPhysicalBounds {
+                modality: SensorModality::DepthCloud,
+                ..
+            })
         ));
     }
 }

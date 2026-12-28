@@ -2,8 +2,211 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "title": "Arkhe Service Chart Values",
   "type": "object",
-  "required": ["admissionPolicy"],
+  "required": ["admissionPolicy", "lifecycle"],
   "properties": {
+    "lifecycle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["terminationGracePeriodSeconds", "preStopSleepSeconds"],
+      "properties": {
+        "terminationGracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 15,
+          "maximum": 300
+        },
+        "preStopSleepSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 15 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 16 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 16 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 17 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 17 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 18 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 18 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 19 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 19 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 20 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 20 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 21 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 21 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 22 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 22 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 23 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 23 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 24 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 24 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 25 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 25 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 26 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 26 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 27 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 27 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 28 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 28 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 29 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 29 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 30 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 30 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 31 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 31 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 32 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 32 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 33 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 33 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 34 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 34 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 35 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 35 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 36 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 36 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 37 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 37 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 38 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 38 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 39 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 39 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 40 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 40 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 41 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 41 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 42 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 42 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 43 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 43 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 44 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 44 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 45 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 45 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 46 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 46 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 47 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 47 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 48 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 48 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 49 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 49 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 50 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 50 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 51 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 51 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 52 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 52 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 53 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 53 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 54 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 54 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 55 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 55 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 56 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 56 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 57 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 57 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 58 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 58 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 59 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 59 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 60 } } }
+        },
+        {
+          "if": { "properties": { "preStopSleepSeconds": { "minimum": 60 } }, "required": ["preStopSleepSeconds"] },
+          "then": { "properties": { "terminationGracePeriodSeconds": { "minimum": 61 } } }
+        }
+      ]
+    },
     "tmpSizeLimit": {
       "type": "string",
       "minLength": 1,

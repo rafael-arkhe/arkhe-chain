@@ -27,7 +27,10 @@ pub use gate::{
     DEFAULT_MAX_ATTESTATION_AGE_SECS, SIGNED_GOVERNANCE_ENVELOPE_DOMAIN,
     SIGNED_GOVERNANCE_ENVELOPE_RECEIPT_DOMAIN, SIGNED_GOVERNANCE_ENVELOPE_VERSION,
 };
-pub use pipeline::{L4GovernancePipeline, L4PipelineError};
+pub use pipeline::{
+    L4GovernancePipeline, L4PipelineError, DEFAULT_MAX_PEER_TELEMETRY_SAMPLES,
+    MAX_PEER_TELEMETRY_SAMPLES,
+};
 pub use proposal::{ProposalVerdict, SelfImprovementProposal};
 pub use reputation::{
     compute_reputation_bps, AgentReputation, AgentReputationTracker, PeerTelemetrySample,
