@@ -7,7 +7,7 @@ use arkhe_runtime::{
     effect_ledger::{EffectLedgerState, QuarantineLedgerStore},
     emergent_aggregator::EmergentPolicyBudget,
     federation::{
-        derive_quarantine_ledger_path, FederationConfig, FederationCoordinator,
+        derive_quarantine_ledger_path, DurabilityProfile, FederationConfig, FederationCoordinator,
         RegionalHubEndpoint, WalQuarantineLedgerStore, DEFAULT_CASCADE_REVOCATION_SLA_MS,
     },
     fleet_quarantine::{
@@ -59,7 +59,10 @@ fn l10_quarantine_controller_consumes_seam_s7_and_blocks_shadow_regressions() {
     std::fs::create_dir_all(&dir).unwrap();
     let wal_path = dir.join("l10_fleet_quarantine.wal.ndjson");
 
-    let ledger = Arc::new(WalQuarantineLedgerStore::open(wal_path).unwrap());
+    let ledger = Arc::new(
+        WalQuarantineLedgerStore::open_with_profile(wal_path, DurabilityProfile::SingleNodeDev)
+            .unwrap(),
+    );
     let isolator = Arc::new(DefaultCredentialIsolator::new());
     let signing_key = SigningKey::from_bytes(&[0x42; 32]);
 
@@ -340,7 +343,10 @@ fn l10_quarantine_persists_committed_seam_s7_across_restart_and_avoids_prefix_co
     }
 
     // Simula reinício do processo: reabre o mesmo WalQuarantineLedgerStore em um novo QuarantineController.
-    let reopened_ledger = Arc::new(WalQuarantineLedgerStore::open(wal_path).unwrap());
+    let reopened_ledger = Arc::new(
+        WalQuarantineLedgerStore::open_with_profile(wal_path, DurabilityProfile::SingleNodeDev)
+            .unwrap(),
+    );
     let reopened_controller = QuarantineController::new(
         reopened_ledger as Arc<dyn QuarantineLedgerStore>,
         runtime_key,
