@@ -460,15 +460,15 @@ a.ent-metric:focus-visible > span {
 .ent-record-copy {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-height: 28px;
-  padding: 4px 10px;
+  padding: 4px 12px;
   border: 1px solid var(--arkhe-input-border);
   border-radius: 6px;
   background: var(--arkhe-surface-lowest);
   color: var(--arkhe-on-surface);
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
 }

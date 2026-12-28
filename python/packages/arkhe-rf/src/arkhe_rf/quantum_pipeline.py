@@ -67,6 +67,7 @@ class QuantumKernel:
     def __init__(self, n_qubits: int = 8, reps: int = 2, seed: int = 0):
         if not QISKIT_AVAILABLE:
             raise ImportError("qiskit necessário. `pip install 'arkhe-rf[quantum]'`")
+        self.seed = int(seed)
         self._rng = np.random.default_rng(seed)
         self.n_qubits = int(n_qubits)
         self.reps = int(reps)

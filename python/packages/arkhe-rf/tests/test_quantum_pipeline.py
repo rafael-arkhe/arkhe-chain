@@ -175,3 +175,20 @@ def test_quantum_classes_preserve_global_numpy_rng_state():
     # Determinismo local preservado via default_rng(seed).
     v2 = VQClassifier(n_qubits=3, reps=1, seed=99)
     assert np.array_equal(v1.theta_, v2.theta_)
+
+
+def test_quantum_classes_do_not_mutate_global_numpy_rng():
+    """Instanciar classes quânticas não pode mutar o estado global legado do NumPy RNG."""
+    np.random.seed(12345)
+    state_before = np.random.get_state()
+
+    QuantumKernel(n_qubits=4, reps=1, seed=0)
+    QuantumSVMPipeline(n_qubits=4, reps=1, seed=0)
+    v1 = VQClassifier(n_qubits=3, reps=1, seed=42)
+    v2 = VQClassifier(n_qubits=3, reps=1, seed=42)
+
+    state_after = np.random.get_state()
+    assert state_before[0] == state_after[0]
+    assert np.array_equal(state_before[1], state_after[1])
+    assert state_before[2:] == state_after[2:]
+    assert np.array_equal(v1.theta_, v2.theta_)
