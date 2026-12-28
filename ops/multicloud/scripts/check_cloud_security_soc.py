@@ -1459,10 +1459,10 @@ def audit_soc_producer_label_parity(
                 PROM_SOC_PRODUCER_LABEL_PARITY_DRIFT,
                 _rel(soc_rules_path, base_dir),
                 (
-                    "Deriva produtor/alerta: `ArkheSocRagChaffPoisoningSpike` deixou de "
-                    "interpolar `$labels.tenant_id` nas anotações enquanto o produtor "
-                    "`apps/arkhe-ask/src/telemetry.rs` exporta `arkhe_rag_chaff_rejections_total` "
-                    'com o label limitado `"tenant_id"`.'
+                    "Deriva produtor/alerta: `ArkheSocRagChaffPoisoningSpike` não interpola "
+                    "`$labels.tenant_id` em suas anotações, mas o produtor "
+                    "`apps/arkhe-ask/src/telemetry.rs` emite `arkhe_rag_chaff_rejections_total` "
+                    'com o label `"tenant_id"`.'
                 ),
             )
         )
