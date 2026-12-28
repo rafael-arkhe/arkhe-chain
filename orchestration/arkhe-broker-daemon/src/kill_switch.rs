@@ -121,15 +121,19 @@ impl KillSwitchController {
     }
 
     fn lock_journal(&self) -> Result<MutexGuard<'_, SqliteDispatchJournal>, String> {
-        self.journal
-            .lock()
-            .map_err(|_| ERR_KILL_SWITCH_LOCK_POISONED.to_owned())
+        self.journal.lock().map_err(|_| {
+            self.engaged.store(true, Ordering::SeqCst);
+            self.preempt_notify.notify_waiters();
+            ERR_KILL_SWITCH_LOCK_POISONED.to_owned()
+        })
     }
 
     fn lock_in_flight(&self) -> Result<MutexGuard<'_, InFlightMap>, String> {
-        self.in_flight
-            .lock()
-            .map_err(|_| ERR_KILL_SWITCH_LOCK_POISONED.to_owned())
+        self.in_flight.lock().map_err(|_| {
+            self.engaged.store(true, Ordering::SeqCst);
+            self.preempt_notify.notify_waiters();
+            ERR_KILL_SWITCH_LOCK_POISONED.to_owned()
+        })
     }
 
     /// Fail-closed check invoked before claiming or dispatching work.
@@ -151,6 +155,11 @@ impl KillSwitchController {
     }
 
     pub fn state(&self) -> Result<GlobalKillSwitchState, String> {
+        if self.in_flight.is_poisoned() {
+            self.engaged.store(true, Ordering::SeqCst);
+            self.preempt_notify.notify_waiters();
+            return Err(ERR_KILL_SWITCH_LOCK_POISONED.to_owned());
+        }
         self.lock_journal()?.global_kill_switch_state()
     }
 
@@ -160,37 +169,37 @@ impl KillSwitchController {
         operation_id: Digest32,
         target: PreemptionTarget,
         phase: PreemptionPhase,
-    ) {
+    ) -> Result<(), String> {
         match self.lock_in_flight() {
             Ok(mut guard) => {
                 guard.insert(operation_id, (target, phase));
+                Ok(())
             }
             Err(err) => {
-                self.engaged.store(true, Ordering::SeqCst);
-                self.preempt_notify.notify_waiters();
                 tracing::error!(
                     error = %err,
                     operation_id = %operation_id.to_hex(),
                     "mutex in_flight do kill switch envenenado em register_in_flight; acionando modo fail-closed"
                 );
+                Err(err)
             }
         }
     }
 
     /// Remove a finished operation from the active in-flight registry.
-    pub fn unregister_in_flight(&self, operation_id: Digest32) {
+    pub fn unregister_in_flight(&self, operation_id: Digest32) -> Result<(), String> {
         match self.lock_in_flight() {
             Ok(mut guard) => {
                 guard.remove(&operation_id);
+                Ok(())
             }
             Err(err) => {
-                self.engaged.store(true, Ordering::SeqCst);
-                self.preempt_notify.notify_waiters();
                 tracing::error!(
                     error = %err,
                     operation_id = %operation_id.to_hex(),
                     "mutex in_flight do kill switch envenenado em unregister_in_flight; acionando modo fail-closed"
                 );
+                Err(err)
             }
         }
     }
@@ -215,8 +224,6 @@ impl KillSwitchController {
         let mut guard = match self.lock_journal() {
             Ok(guard) => guard,
             Err(err) => {
-                self.engaged.store(true, Ordering::SeqCst);
-                self.preempt_notify.notify_waiters();
                 if let Ok(in_flight) = self.lock_in_flight() {
                     let targets: Vec<(PreemptionTarget, PreemptionPhase)> =
                         in_flight.values().map(|(t, p)| (t.clone(), *p)).collect();
@@ -1011,6 +1018,7 @@ mod health_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let socket_path = dir.join("broker-poisoned.sock");
         let db_path = dir.join("kill_switch_journal.db");
+        let db_path_engage_journal = dir.join("kill_switch_engage_journal.db");
         let db_path_in_flight = dir.join("kill_switch_in_flight.db");
         let db_path_engage_in_flight = dir.join("kill_switch_engage_in_flight.db");
 
@@ -1018,58 +1026,8 @@ mod health_tests {
             Arc::new(KillSwitchController::open(&db_path, InitialKillSwitchMode::Open).unwrap());
         let uid = current_effective_uid().unwrap();
         let operator = AuthenticatedOperator::from_os_peer(uid, Some(std::process::id() as i32));
-
-        // 1. Envenena o mutex `journal` em thread dedicada.
-        let poison_ctrl = Arc::clone(&controller);
-        let _ = std::thread::spawn(move || {
-            let _guard = poison_ctrl.journal.lock().unwrap();
-            panic!("envenenamento intencional do mutex journal para teste fail-closed");
-        })
-        .join();
-
-        // `check()`, `state()` e `disengage_as()` devem falhar fechados com Err explícito e sem panic.
-        assert_eq!(
-            controller.check().unwrap_err(),
-            ERR_KILL_SWITCH_LOCK_POISONED
-        );
-        assert_eq!(
-            controller.state().unwrap_err(),
-            ERR_KILL_SWITCH_LOCK_POISONED
-        );
-        assert_eq!(
-            controller
-                .disengage_as(&operator, "tentativa_desengate_envenenado")
-                .unwrap_err(),
-            ERR_KILL_SWITCH_LOCK_POISONED
-        );
-
-        // `engage_as()` deve acionar `engaged == true` e notificar waiters mesmo com `journal` envenenado.
-        assert!(!controller.is_engaged());
-        let waiter_ctrl = Arc::clone(&controller);
-        let waiter = tokio::spawn(async move {
-            waiter_ctrl.notified_preempt().await;
-        });
-        tokio::task::yield_now().await;
-
-        let engage_err = controller
-            .engage_as(
-                &operator,
-                "emergencia_journal_envenenado",
-                &DummyPreemptionDriver,
-            )
-            .unwrap_err();
-        assert_eq!(engage_err, ERR_KILL_SWITCH_LOCK_POISONED);
-        assert!(
-            controller.is_engaged(),
-            "engage_as deve acionar is_engaged() == true mesmo com journal envenenado"
-        );
-        tokio::time::timeout(Duration::from_secs(1), waiter)
-            .await
-            .expect("engage_as deve notificar waiters de preempção mesmo com mutex envenenado")
-            .expect("task waiter deve concluir sem panic");
-
-        // `send_health_probe` deve degradar (`ready == false`) sem entrar em panic no servidor IPC.
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
         let server_handle = serve_unix_socket(
             &socket_path,
             vec![uid],
@@ -1080,7 +1038,62 @@ mod health_tests {
         .await
         .unwrap();
 
-        let degraded = send_health_probe(&socket_path).await.unwrap();
+        // Sonda inicial saudável antes do envenenamento do mutex.
+        let healthy = send_health_probe(&socket_path).await.unwrap();
+        assert!(healthy.alive);
+        assert!(healthy.ready);
+        assert_eq!(
+            healthy.components.get("kill_switch"),
+            Some(&arkhe_health::ComponentStatus::Ready)
+        );
+
+        // 1. Envenena o mutex `journal` em thread dedicada.
+        let poison_ctrl = Arc::clone(&controller);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_ctrl.journal.lock().unwrap();
+            panic!("envenenamento intencional do mutex journal para teste fail-closed");
+        })
+        .join();
+        assert!(controller.journal.is_poisoned());
+
+        // `check()`, `state()`, `engage_as()` e `disengage_as()` devem falhar fechados com Err explícito e sem panic.
+        assert_eq!(
+            controller.check().unwrap_err(),
+            ERR_KILL_SWITCH_LOCK_POISONED
+        );
+        assert!(
+            controller.is_engaged(),
+            "check() deve acionar is_engaged() == true (fail-closed) após mutex envenenado"
+        );
+        assert_eq!(
+            controller.state().unwrap_err(),
+            ERR_KILL_SWITCH_LOCK_POISONED
+        );
+        assert_eq!(
+            controller
+                .engage_as(
+                    &operator,
+                    "emergencia_journal_envenenado",
+                    &DummyPreemptionDriver,
+                )
+                .unwrap_err(),
+            ERR_KILL_SWITCH_LOCK_POISONED
+        );
+        assert_eq!(
+            controller
+                .disengage_as(&operator, "tentativa_desengate_envenenado")
+                .unwrap_err(),
+            ERR_KILL_SWITCH_LOCK_POISONED
+        );
+        assert!(
+            controller.is_engaged(),
+            "kill switch não pode ser desarmado quando mutex journal está envenenado"
+        );
+
+        // `send_health_probe` deve degradar (`ready == false`) sem entrar em panic no servidor IPC.
+        let degraded = send_health_probe(&socket_path)
+            .await
+            .expect("send_health_probe não pode falhar nem derrubar o servidor após poison");
         assert!(degraded.alive);
         assert!(
             !degraded.ready,
@@ -1093,7 +1106,7 @@ mod health_tests {
 
         let status_resp = send_unix_command(&socket_path, &KillSwitchCommand::Status)
             .await
-            .unwrap();
+            .expect("comando Status via IPC não deve derrubar o servidor");
         assert!(!status_resp.ok);
         assert!(status_resp.engaged);
         assert_eq!(
@@ -1104,7 +1117,43 @@ mod health_tests {
         let _ = shutdown_tx.send(true);
         let _ = server_handle.await;
 
-        // 2. Envenena o mutex `in_flight` em thread dedicada e valida `register_in_flight` / `unregister_in_flight`.
+        // 2. `engage_as()` em controlador recém-envenenado deve acionar `engaged == true` e notificar waiters.
+        let ctrl_engage_journal = Arc::new(
+            KillSwitchController::open(&db_path_engage_journal, InitialKillSwitchMode::Open)
+                .unwrap(),
+        );
+        let poison_engage_journal = Arc::clone(&ctrl_engage_journal);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_engage_journal.journal.lock().unwrap();
+            panic!("envenenamento intencional de journal antes de engage_as");
+        })
+        .join();
+
+        assert!(!ctrl_engage_journal.is_engaged());
+        let waiter_ctrl = Arc::clone(&ctrl_engage_journal);
+        let waiter = tokio::spawn(async move {
+            waiter_ctrl.notified_preempt().await;
+        });
+        tokio::task::yield_now().await;
+
+        let engage_err = ctrl_engage_journal
+            .engage_as(
+                &operator,
+                "emergencia_journal_envenenado",
+                &DummyPreemptionDriver,
+            )
+            .unwrap_err();
+        assert_eq!(engage_err, ERR_KILL_SWITCH_LOCK_POISONED);
+        assert!(
+            ctrl_engage_journal.is_engaged(),
+            "engage_as deve acionar is_engaged() == true mesmo com journal envenenado"
+        );
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("engage_as deve notificar waiters de preempção mesmo com mutex envenenado")
+            .expect("task waiter deve concluir sem panic");
+
+        // 3. Envenena o mutex `in_flight` em thread dedicada e valida `register_in_flight`, `unregister_in_flight` e `state`.
         let ctrl_in_flight = Arc::new(
             KillSwitchController::open(&db_path_in_flight, InitialKillSwitchMode::Open).unwrap(),
         );
@@ -1114,25 +1163,38 @@ mod health_tests {
             panic!("envenenamento intencional do mutex in_flight para teste fail-closed");
         })
         .join();
+        assert!(ctrl_in_flight.in_flight.is_poisoned());
 
         assert!(!ctrl_in_flight.is_engaged());
         let op_id = Digest32([0xAB; 32]);
-        ctrl_in_flight.register_in_flight(
-            op_id,
-            PreemptionTarget::Custom("job-envenenado".to_owned()),
-            PreemptionPhase::PostDispatch,
-        );
+        let reg_err = ctrl_in_flight
+            .register_in_flight(
+                op_id,
+                PreemptionTarget::Custom("job-envenenado".to_owned()),
+                PreemptionPhase::PostDispatch,
+            )
+            .expect_err("register_in_flight() deve retornar Err sem panic quando in_flight estiver envenenado");
+        assert_eq!(reg_err, ERR_KILL_SWITCH_LOCK_POISONED);
         assert!(
             ctrl_in_flight.is_engaged(),
             "register_in_flight deve falhar fechado acionando is_engaged() == true sem panic"
         );
-        ctrl_in_flight.unregister_in_flight(op_id);
+
+        let unreg_err = ctrl_in_flight
+            .unregister_in_flight(op_id)
+            .expect_err("unregister_in_flight() deve retornar Err sem panic quando in_flight estiver envenenado");
+        assert_eq!(unreg_err, ERR_KILL_SWITCH_LOCK_POISONED);
         assert!(
             ctrl_in_flight.is_engaged(),
             "unregister_in_flight deve manter fail-closed sem panic"
         );
 
-        // 3. Envenena `in_flight` em controlador aberto e valida que `engage_as()` aciona fail-closed e retorna Err.
+        let state_in_flight_err = ctrl_in_flight
+            .state()
+            .expect_err("state() deve degradar quando in_flight estiver envenenado");
+        assert_eq!(state_in_flight_err, ERR_KILL_SWITCH_LOCK_POISONED);
+
+        // 4. Envenena `in_flight` em controlador aberto e valida que `engage_as()` aciona fail-closed e retorna Err.
         let ctrl_engage_if = Arc::new(
             KillSwitchController::open(&db_path_engage_in_flight, InitialKillSwitchMode::Open)
                 .unwrap(),
