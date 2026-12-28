@@ -570,8 +570,9 @@ def build_ev14_adversarial_receipt(
     - `item.seed == seed` com inteiro estrito sem `bool`
       (`Ev14ContractError`, `reason_code=EV14_SEED_MISMATCH_PREFIX`).
 
-    Qualquer ausência de `ADV-01..ADV-18` ou qualquer veredito diferente de `PASS`
-    força `established_eligible = False` (fail-closed).
+    Qualquer ausência de `ADV-01..ADV-18`, qualquer veredito diferente de `PASS` ou
+    qualquer colisão de `evidence_hash` entre sondas distintas (`ADV-i != ADV-j`,
+    rastreada em `O(1)` por sonda) força `established_eligible = False` (fail-closed).
     """
     _require_non_empty_str(run_id, "run_id")
     _require_strict_int(seed, "seed")
@@ -660,9 +661,10 @@ def verify_ev14_adversarial_receipt(
       `f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:{item.adv_id.value}"` em divergência;
     - `item.seed == receipt.seed` (int estrito), emitindo
       `f"{EV14_SEED_MISMATCH_PREFIX}:{item.adv_id.value}"` em divergência;
-    - quando `require_all_pass=True`, unicidade de `item.evidence_hash` entre sondas
-      distintas (`ADV-i != ADV-j`), emitindo
-      `f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{item.adv_id.value}"` em colisão.
+    - unicidade incondicional de `item.evidence_hash` entre sondas distintas
+      (`ADV-i != ADV-j`), independentemente de `require_all_pass`, emitindo
+      `f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{item.adv_id.value}"` em colisão
+      e exigindo `established_eligible = False`.
 
     Retorna `(ok, reasons)`. Quando `ok` é `False`, `reasons` lista os motivos
     determinísticos de rejeição.
