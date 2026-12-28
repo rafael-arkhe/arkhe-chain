@@ -156,6 +156,41 @@ WHERE tenant_id = $1 \
 ORDER BY COALESCE(settled_at, updated_at) DESC, stripe_invoice_id DESC \
 LIMIT $4";
 
+pub const SQL_SELECT_SUBSCRIPTION_SCD2_HISTORY: &str = "\
+SELECT scd_id, tenant_id, plan_tier, status, mrr_minor, currency, churn_kind, \
+       valid_from, valid_to, is_current \
+FROM dim_tenant_subscription_scd2 \
+WHERE tenant_id = $1 \
+ORDER BY valid_from DESC, scd_id DESC \
+LIMIT $2";
+
+pub const SQL_INSERT_BILLING_REVENUE_EVENT: &str = "\
+INSERT INTO fact_billing_revenue_events \
+  (tenant_id, amount_minor, currency, event_kind, occurred_at, stripe_invoice_id, definition_version) \
+VALUES ($1, $2, $3, $4, $5, $6, $7) \
+RETURNING event_id";
+
+pub const SQL_SELECT_TENANT_MRR_MONTHLY: &str = "\
+SELECT tenant_id, currency, revenue_month, gross_revenue_minor, refund_minor, \
+       med2_reversal_minor, chargeback_minor, net_revenue_minor, event_count \
+FROM v_tenant_mrr_monthly \
+WHERE tenant_id = $1 \
+  AND revenue_month >= $2 \
+  AND revenue_month < $3 \
+ORDER BY revenue_month ASC, currency ASC";
+
+pub const SQL_SELECT_TENANT_RETENTION_COHORT_MONTHLY: &str = "\
+SELECT tenant_id, currency, cohort_month, activity_month, months_since_cohort, \
+       cohort_initial_revenue_minor, retained_net_revenue_minor, net_retention_bps, \
+       active_event_count \
+FROM v_tenant_retention_cohort_monthly \
+WHERE tenant_id = $1 \
+  AND cohort_month >= $2 \
+  AND cohort_month < $3 \
+ORDER BY cohort_month ASC, activity_month ASC, currency ASC";
+
+pub const SQL_REFRESH_REVENUE_ANALYTICS_MVS: &str = "SELECT arkhe_refresh_revenue_analytics_mvs()";
+
 /// Aggregated metered usage bucket for a UTC day (`YYYY-MM-DD`) or month (`YYYY-MM`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UsageBucket {
@@ -1291,4 +1326,202 @@ pub async fn pg_record_tenant_quota_alert_deliveries(
         .iter()
         .map(|d| inserted_keys.remove(&d.idempotency_key))
         .collect())
+}
+
+/// Linha histórica SCD Type 2 de `dim_tenant_subscription_scd2` sob `FORCE ROW LEVEL SECURITY`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TenantSubscriptionScd2Row {
+    pub scd_id: i64,
+    pub tenant_id: String,
+    pub plan_tier: String,
+    pub status: String,
+    pub mrr_minor: i64,
+    pub currency: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub churn_kind: Option<String>,
+    pub valid_from: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<DateTime<Utc>>,
+    pub is_current: bool,
+}
+
+/// Evento financeiro imutável a inserir em `fact_billing_revenue_events` (em centavos `i64`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BillingRevenueEventInput {
+    pub tenant_id: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub event_kind: String,
+    pub occurred_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stripe_invoice_id: Option<String>,
+    pub definition_version: String,
+}
+
+/// Agregado mensal de MRR e receita líquida projetado de `v_tenant_mrr_monthly` (em centavos `i64`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TenantMrrMonthlyRow {
+    pub tenant_id: String,
+    pub currency: String,
+    pub revenue_month: DateTime<Utc>,
+    pub gross_revenue_minor: i64,
+    pub refund_minor: i64,
+    pub med2_reversal_minor: i64,
+    pub chargeback_minor: i64,
+    pub net_revenue_minor: i64,
+    pub event_count: i64,
+}
+
+/// Agregado mensal de retenção por coorte projetado de `v_tenant_retention_cohort_monthly`
+/// (valores inteiros em centavos `i64` e *basis points* `net_retention_bps`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TenantRetentionCohortMonthlyRow {
+    pub tenant_id: String,
+    pub currency: String,
+    pub cohort_month: DateTime<Utc>,
+    pub activity_month: DateTime<Utc>,
+    pub months_since_cohort: i64,
+    pub cohort_initial_revenue_minor: i64,
+    pub retained_net_revenue_minor: i64,
+    pub net_retention_bps: i64,
+    pub active_event_count: i64,
+}
+
+/// Lista o histórico SCD Type 2 de assinaturas de `tenant_id` sob `SET LOCAL app.tenant_id`.
+pub async fn pg_list_subscription_scd2_history(
+    pool: &PgPool,
+    tenant_id: &str,
+    limit: i64,
+) -> Result<Vec<TenantSubscriptionScd2Row>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let rows = sqlx::query(SQL_SELECT_SUBSCRIPTION_SCD2_HISTORY)
+        .bind(tenant_id)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| TenantSubscriptionScd2Row {
+            scd_id: r.get("scd_id"),
+            tenant_id: r.get("tenant_id"),
+            plan_tier: r.get("plan_tier"),
+            status: r.get("status"),
+            mrr_minor: r.get("mrr_minor"),
+            currency: r.get("currency"),
+            churn_kind: r.get("churn_kind"),
+            valid_from: r.get("valid_from"),
+            valid_to: r.get("valid_to"),
+            is_current: r.get("is_current"),
+        })
+        .collect())
+}
+
+/// Registra um evento financeiro append-only em `fact_billing_revenue_events` sob `FORCE RLS`.
+pub async fn pg_record_billing_revenue_event(
+    pool: &PgPool,
+    event: &BillingRevenueEventInput,
+) -> Result<i64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(&event.tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let event_id: i64 = sqlx::query_scalar(SQL_INSERT_BILLING_REVENUE_EVENT)
+        .bind(&event.tenant_id)
+        .bind(event.amount_minor)
+        .bind(&event.currency)
+        .bind(&event.event_kind)
+        .bind(event.occurred_at)
+        .bind(&event.stripe_invoice_id)
+        .bind(&event.definition_version)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(event_id)
+}
+
+/// Consulta séries mensais de MRR/receita líquida de `tenant_id` via view `SECURITY INVOKER`
+/// `v_tenant_mrr_monthly` sob `SET LOCAL app.tenant_id`.
+pub async fn pg_query_tenant_mrr_monthly(
+    pool: &PgPool,
+    tenant_id: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<TenantMrrMonthlyRow>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let rows = sqlx::query(SQL_SELECT_TENANT_MRR_MONTHLY)
+        .bind(tenant_id)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| TenantMrrMonthlyRow {
+            tenant_id: r.get("tenant_id"),
+            currency: r.get("currency"),
+            revenue_month: r.get("revenue_month"),
+            gross_revenue_minor: r.get("gross_revenue_minor"),
+            refund_minor: r.get("refund_minor"),
+            med2_reversal_minor: r.get("med2_reversal_minor"),
+            chargeback_minor: r.get("chargeback_minor"),
+            net_revenue_minor: r.get("net_revenue_minor"),
+            event_count: r.get("event_count"),
+        })
+        .collect())
+}
+
+/// Consulta séries mensais de retenção por coorte de `tenant_id` via view `SECURITY INVOKER`
+/// `v_tenant_retention_cohort_monthly` sob `SET LOCAL app.tenant_id`.
+pub async fn pg_query_tenant_retention_cohort_monthly(
+    pool: &PgPool,
+    tenant_id: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<TenantRetentionCohortMonthlyRow>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let rows = sqlx::query(SQL_SELECT_TENANT_RETENTION_COHORT_MONTHLY)
+        .bind(tenant_id)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| TenantRetentionCohortMonthlyRow {
+            tenant_id: r.get("tenant_id"),
+            currency: r.get("currency"),
+            cohort_month: r.get("cohort_month"),
+            activity_month: r.get("activity_month"),
+            months_since_cohort: r.get("months_since_cohort"),
+            cohort_initial_revenue_minor: r.get("cohort_initial_revenue_minor"),
+            retained_net_revenue_minor: r.get("retained_net_revenue_minor"),
+            net_retention_bps: r.get("net_retention_bps"),
+            active_event_count: r.get("active_event_count"),
+        })
+        .collect())
+}
+
+/// Atualiza concorrentemente as Materialized Views analíticas (`mv_tenant_mrr_monthly` e
+/// `mv_tenant_retention_cohort_monthly`) via `arkhe_refresh_revenue_analytics_mvs()`.
+pub async fn pg_refresh_revenue_analytics_mvs(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(SQL_REFRESH_REVENUE_ANALYTICS_MVS)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
