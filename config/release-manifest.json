@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "9bc97e4e4ab2d5710602a387db820a6d367a3d625faaad3dd1e7feeeeaacf706"
+    "manifest_content_sha256": "5fc9e0b2b9920b3df586da7e7b4c592e896645822cd4aa644c385f05523a76b1"
   },
   "interfaces": [
     {
@@ -205,8 +205,8 @@
           "id": "federation-compose",
           "path": "deploy/federation/docker-compose.yml",
           "kind": "compose-recipe",
-          "sha256": "dcaf39ee2a9efd29f1726c2f8f19dacd0d524b4f1a96b56739f9182448493994",
-          "size_bytes": 8603
+          "sha256": "888b791bd643ebd9abe8b7f3666524dbe80d6e874451ab0b327698911989d732",
+          "size_bytes": 9167
         },
         {
           "id": "federation-runtime-dockerfile",
