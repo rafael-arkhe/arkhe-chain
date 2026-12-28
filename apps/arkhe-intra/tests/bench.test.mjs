@@ -316,7 +316,17 @@ test('shell oculta Evolução de não-owners, remove /bancada e remove botão lo
   const avaliacoesPage = readFileSync(join(appRoot, 'app/avaliacoes/page.tsx'), 'utf8');
   assert.match(
     avaliacoesPage,
-    /user\.data\?\.role\s*===\s*'owner'|resolveGovernanceAccessState\(\s*user\s*\)[\s\S]*accessState\s*===\s*'ready'/,
-    '/avaliacoes must preserve owner defense-in-depth check',
+    /const\s+accessState\s*=\s*resolveGovernanceAccessState\(\s*user\s*\)/,
+    '/avaliacoes deve derivar o estado de acesso via resolveGovernanceAccessState(user)',
+  );
+  assert.match(
+    avaliacoesPage,
+    /const\s+owner\s*=\s*accessState\s*===\s*'ready'/,
+    '/avaliacoes deve derivar acesso de owner a partir de accessState === \'ready\'',
+  );
+  assert.match(
+    avaliacoesPage,
+    /accessState\s*===\s*'forbidden'\s*\?\s*(?:<Notice>Esta avaliação exige uma credencial de governança\.<\/Notice>|<GovernanceAccessNotice\b)/,
+    '/avaliacoes deve tratar explicitamente o estado forbidden impedindo renderização privilegiada para não-owners',
   );
 });
