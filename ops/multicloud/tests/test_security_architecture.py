@@ -2400,5 +2400,147 @@ def test_stride_manifest_sb099_anchors_persistent_risk_ledger() -> None:
         )
 
 
+def test_stride_threat_models_anchor_sb119_to_sb123() -> None:
+    """Teste consumidor fail-closed (Fase 1): exige ancoragem de SB-119..SB-123 de arkhe-chain no manifesto, STRIDE e Matriz Zero-Trust."""
+    manifest_path = ROOT / stride.SECURITY_BOUNDARIES_MANIFEST_REL_PATH
+    manifest = strict_json_loads(manifest_path.read_bytes(), source=str(manifest_path))
+    boundaries_by_id = {
+        entry["id"]: entry
+        for entry in manifest.get("boundaries", [])
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+    }
+
+    expected_entries: dict[str, dict[str, str]] = {
+        "SB-119": {
+            "ring": "ring-5",
+            "repo": "arkhe-chain",
+            "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+            "zero_trust_boundary": "P2P/Consensus & Signers",
+            "path": "p2p/crates/common/arkhe-crypto/src/key_custody.rs",
+            "symbol": "load_mldsa65_keypair_file",
+            "symbol_kind": "function",
+        },
+        "SB-120": {
+            "ring": "ring-5",
+            "repo": "arkhe-chain",
+            "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+            "zero_trust_boundary": "P2P/Consensus & Signers",
+            "path": "kernel/arkhe-consensus-core/src/quorum_cert.rs",
+            "symbol": "ValidatorSet",
+            "symbol_kind": "type",
+        },
+        "SB-121": {
+            "ring": "ring-4",
+            "repo": "arkhe-chain",
+            "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+            "zero_trust_boundary": "Data Plane HTTP/API",
+            "path": "apps/arkhe-ask/src/auth.rs",
+            "symbol": "KeycloakAuth",
+            "symbol_kind": "type",
+        },
+        "SB-122": {
+            "ring": "ring-0",
+            "repo": "arkhe-chain",
+            "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+            "zero_trust_boundary": "Evidence Plane & WormGraph",
+            "path": "kernel/arkhe-kernel/src/photonic_policy.rs",
+            "symbol": "PhotonicPolicyBundleView",
+            "symbol_kind": "type",
+        },
+        "SB-123": {
+            "ring": "ring-2",
+            "repo": "arkhe-chain",
+            "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+            "zero_trust_boundary": "RAG & Cognition Boundary",
+            "path": "cognition/arkhe-runtime/arkhe_runtime/action_gate_client.py",
+            "symbol": "ActionGateClient",
+            "symbol_kind": "type",
+        },
+    }
+
+    # 1. Contrato fechado F0.1 no manifesto declarativo (SB-119..SB-123, fase 1 single-repo)
+    for sb_id, expected in expected_entries.items():
+        actual = boundaries_by_id.get(sb_id)
+        assert actual is not None, (
+            f"Manifesto omitiu a fronteira obrigatória `{sb_id}` ({expected['path']}::{expected['symbol']})."
+        )
+        for field, expected_val in expected.items():
+            assert actual.get(field) == expected_val, (
+                f"{sb_id}.{field} divergente: esperado `{expected_val}`, obtido `{actual.get(field)}`."
+            )
+
+    local_anchors, _ = stride.load_required_surface_anchors(ROOT)
+    expected_local_by_doc: dict[str, list[str]] = {doc: [] for doc in stride.REQUIRED_THREAT_MODELS}
+    for entry in expected_entries.values():
+        expected_local_by_doc[entry["surface"]].append(f"{entry['path']}::{entry['symbol']}")
+
+    for rel_doc, anchors in expected_local_by_doc.items():
+        missing = set(anchors) - set(local_anchors.get(rel_doc, ()))
+        assert not missing, (
+            f"Manifesto[{rel_doc!r}] omitiu âncoras locais SB-119..SB-123: {sorted(missing)}"
+        )
+
+    # 2. Auditoria STRIDE e Matriz Zero-Trust passam no repositório real
+    assert stride.audit_stride_threat_models(ROOT) == []
+    assert soc.audit_security_boundaries_manifest(ROOT) == []
+    assert soc.audit_zero_trust_matrix(ROOT) == []
+
+    matrix_text = (ROOT / soc.ZERO_TRUST_MATRIX_REL_PATH).read_text(encoding="utf-8")
+    boundary_rows = _extract_zero_trust_matrix_boundary_rows(matrix_text)
+    for sb_id, entry in expected_entries.items():
+        row = boundary_rows.get(entry["zero_trust_boundary"], "")
+        assert entry["symbol"] in row, (
+            f"ZERO-TRUST-PKI-PQC-MATRIX.md (linha `{entry['zero_trust_boundary']}`) "
+            f"deve referenciar `{entry['symbol']}` ({sb_id})."
+        )
+
+    # 3. Negativo fail-closed: remover qualquer âncora local SB-119..SB-123 do threat model falha STRIDE
+    for rel_doc, anchors in expected_local_by_doc.items():
+        for anchor in anchors:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _stage_real_repo_copy(Path(tmp))
+                target_doc = repo / rel_doc
+                text = target_doc.read_text(encoding="utf-8")
+                match = stride.STRIDE_FENCE_RE.search(text)
+                assert match is not None
+                payload = json.loads(match.group(1))
+                for threat in payload["threats"]:
+                    refs = threat.get("mitigation_ref")
+                    if isinstance(refs, list):
+                        remaining = [r for r in refs if r != anchor]
+                        threat["mitigation_ref"] = (
+                            remaining
+                            if remaining
+                            else ["ops/multicloud/scripts/check_stride_threat_models.py"]
+                        )
+                    elif refs == anchor:
+                        threat["mitigation_ref"] = [
+                            "ops/multicloud/scripts/check_stride_threat_models.py"
+                        ]
+                target_doc.write_text(
+                    text[: match.start(1)]
+                    + json.dumps(payload, ensure_ascii=False, indent=2)
+                    + text[match.end(1) :],
+                    encoding="utf-8",
+                )
+                findings = stride.audit_stride_threat_models(repo)
+                assert stride.STRIDE_REQUIRED_SURFACE_MISSING in {f.code for f in findings}, (
+                    f"Remover `{anchor}` de `{rel_doc}` deveria emitir "
+                    f"{stride.STRIDE_REQUIRED_SURFACE_MISSING}, obtido: {findings}"
+                )
+
+    # 4. Negativo fail-closed: remover qualquer símbolo SB-119..SB-123 no código emite STRIDE_SYMBOL_NOT_FOUND
+    for anchors in expected_local_by_doc.values():
+        for anchor in anchors:
+            file_part, symbol = anchor.split("::", 1)
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _stage_real_repo_with_mutated_file(Path(tmp), file_part, symbol)
+                findings = stride.audit_stride_threat_models(repo)
+                assert stride.STRIDE_SYMBOL_NOT_FOUND in {f.code for f in findings}, (
+                    f"Remover símbolo `{symbol}` de `{file_part}` deveria emitir "
+                    f"{stride.STRIDE_SYMBOL_NOT_FOUND}, obtido: {findings}"
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
