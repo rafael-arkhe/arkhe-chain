@@ -10671,12 +10671,14 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
                 "schema": canonical_obj["payload"]["statements"]["schema"],
                 "effects": list(canonical_obj["payload"]["statements"]["effects"]),
                 "reserved": list(canonical_obj["payload"]["statements"]["reserved"]),
+                "jurisdictions": ["BR"],
             },
         },
         "version": 1,
     }
     minimal_anchor = Camada0ConstitutionAnchor.from_json(json.dumps(minimal_obj))
     assert minimal_anchor.version == 1
+    assert minimal_anchor.jurisdictions == ("BR",)
 
     # Vetores negativos F0.1 em paridade estrita com RawCamada0ConstitutionFile (gate.rs:368-414).
     malformed_cases = [
@@ -10814,6 +10816,86 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
     loaded_updated = Camada0ConstitutionAnchor.load_canonical(anchor_file)
     assert loaded_updated is not loaded_first
     assert loaded_updated.version == 2026
+
+
+def test_camada0_anchor_rejects_missing_jurisdictions_and_case_whitespace_effect_reserved_overlap() -> (
+    None
+):
+    """Guardrail 1: falha se jurisdictions voltar a ser opcional ou se disjunção/matching deixar de aplicar .strip().lower()."""
+    import copy
+    import json
+
+    from arkhe_runtime.operational_governance import (
+        NonPredatoryViolationKind,
+        PhiCBoundaryVerdict,
+        _default_camada0_constitution_path,
+    )
+
+    canonical_raw = _default_camada0_constitution_path().read_text(encoding="utf-8")
+    canonical_obj = json.loads(canonical_raw)
+
+    # 1. Contrato de assinatura: `jurisdictions` é obrigatório (sem default `()`).
+    with pytest.raises(TypeError):
+        Camada0ConstitutionAnchor(  # type: ignore[call-arg]
+            policy_id="arkhe-constitution",
+            schema="arkhe.governance.constitution/1",
+            version=1,
+            effects=("simulate",),
+            reserved=("modify_constitution",),
+            sha256="0" * 64,
+        )
+
+    # 2. Ausência ou null em `statements.jurisdictions` falha fechado (paridade gate.rs:417-428).
+    missing_jurisdictions = copy.deepcopy(canonical_obj)
+    del missing_jurisdictions["payload"]["statements"]["jurisdictions"]
+    with pytest.raises(ValueError, match="jurisdictions"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(missing_jurisdictions))
+
+    null_jurisdictions = copy.deepcopy(canonical_obj)
+    null_jurisdictions["payload"]["statements"]["jurisdictions"] = None
+    with pytest.raises(ValueError, match="jurisdictions"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(null_jurisdictions))
+
+    # 3. Disjunção normalizada `effects ∩ reserved` rejeita colisão com caixa/espaços (paridade gate.rs:519-544).
+    overlap_effect_ws_case = copy.deepcopy(canonical_obj)
+    overlap_effect_ws_case["payload"]["statements"]["effects"] = ["  MODIFY_CONSTITUTION  "]
+    overlap_effect_ws_case["payload"]["statements"]["reserved"] = ["modify_constitution"]
+    with pytest.raises(ValueError, match="CONSTITUTION-v1.json"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(overlap_effect_ws_case))
+
+    overlap_reserved_ws_case = copy.deepcopy(canonical_obj)
+    overlap_reserved_ws_case["payload"]["statements"]["effects"] = ["modify_constitution"]
+    overlap_reserved_ws_case["payload"]["statements"]["reserved"] = ["  MODIFY_CONSTITUTION  "]
+    with pytest.raises(ValueError, match="CONSTITUTION-v1.json"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(overlap_reserved_ws_case))
+
+    # 4. `find_reserved_or_predatory_violation` e `check_non_predatory` normalizam `.strip().lower()`
+    #    tanto em `reserved` quanto em `effects`.
+    padded_anchor_obj = copy.deepcopy(canonical_obj)
+    padded_anchor_obj["payload"]["statements"]["effects"] = ["  Read_Only  "]
+    padded_anchor_obj["payload"]["statements"]["reserved"] = ["  modify_constitution  "]
+    padded_anchor = Camada0ConstitutionAnchor.from_json(json.dumps(padded_anchor_obj))
+
+    violation = padded_anchor.find_reserved_or_predatory_violation("modify_constitution")
+    assert violation == (
+        NonPredatoryViolationKind.RESERVED_FOUNDER_DECISION,
+        "  modify_constitution  ",
+    )
+
+    reserved_check = padded_anchor.check_non_predatory("modify_constitution")
+    assert reserved_check.verdict is PhiCBoundaryVerdict.FAIL
+    assert reserved_check.violation_kind is NonPredatoryViolationKind.RESERVED_FOUNDER_DECISION
+
+    scope_check = padded_anchor.check_non_predatory(
+        "read_only",
+        target_scope="attempt_modify_constitution_now",
+    )
+    assert scope_check.verdict is PhiCBoundaryVerdict.FAIL
+    assert scope_check.violation_kind is NonPredatoryViolationKind.RESERVED_FOUNDER_DECISION
+
+    allowed_check = padded_anchor.check_non_predatory("  READ_ONLY  ")
+    assert allowed_check.verdict is PhiCBoundaryVerdict.PASS
+    assert allowed_check.violation_kind is None
 
 
 def test_prepare_action_rejects_untrusted_scalable_oversight_proof_keys() -> None:
