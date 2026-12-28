@@ -19,7 +19,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -97,12 +97,14 @@ pub struct KillSwitchResponse {
     pub error: Option<String>,
 }
 
+type InFlightMap = HashMap<Digest32, (PreemptionTarget, PreemptionPhase)>;
+
 /// Thread-safe global kill-switch controller backed by `SqliteDispatchJournal`
 /// and tracking active in-flight executions for immediate preemption.
 pub struct KillSwitchController {
     journal: Mutex<SqliteDispatchJournal>,
     engaged: AtomicBool,
-    in_flight: Mutex<HashMap<Digest32, (PreemptionTarget, PreemptionPhase)>>,
+    in_flight: Mutex<InFlightMap>,
     preempt_notify: Notify,
 }
 
@@ -118,12 +120,24 @@ impl KillSwitchController {
         })
     }
 
+    fn lock_journal(&self) -> Result<MutexGuard<'_, SqliteDispatchJournal>, String> {
+        self.journal
+            .lock()
+            .map_err(|_| ERR_KILL_SWITCH_LOCK_POISONED.to_owned())
+    }
+
+    fn lock_in_flight(&self) -> Result<MutexGuard<'_, InFlightMap>, String> {
+        self.in_flight
+            .lock()
+            .map_err(|_| ERR_KILL_SWITCH_LOCK_POISONED.to_owned())
+    }
+
     /// Fail-closed check invoked before claiming or dispatching work.
     pub fn check(&self) -> Result<(), String> {
         if self.engaged.load(Ordering::SeqCst) {
             return Err("kill_switch_engaged".into());
         }
-        let guard = self.journal.lock().unwrap();
+        let guard = self.lock_journal()?;
         let state = guard.global_kill_switch_state()?;
         if state.engaged {
             self.engaged.store(true, Ordering::SeqCst);
@@ -137,7 +151,7 @@ impl KillSwitchController {
     }
 
     pub fn state(&self) -> Result<GlobalKillSwitchState, String> {
-        self.journal.lock().unwrap().global_kill_switch_state()
+        self.lock_journal()?.global_kill_switch_state()
     }
 
     /// Register an active in-flight target so an emergency stop preempts it.
@@ -147,15 +161,38 @@ impl KillSwitchController {
         target: PreemptionTarget,
         phase: PreemptionPhase,
     ) {
-        self.in_flight
-            .lock()
-            .unwrap()
-            .insert(operation_id, (target, phase));
+        match self.lock_in_flight() {
+            Ok(mut guard) => {
+                guard.insert(operation_id, (target, phase));
+            }
+            Err(err) => {
+                self.engaged.store(true, Ordering::SeqCst);
+                self.preempt_notify.notify_waiters();
+                tracing::error!(
+                    error = %err,
+                    operation_id = %operation_id.to_hex(),
+                    "mutex in_flight do kill switch envenenado em register_in_flight; acionando modo fail-closed"
+                );
+            }
+        }
     }
 
     /// Remove a finished operation from the active in-flight registry.
     pub fn unregister_in_flight(&self, operation_id: Digest32) {
-        self.in_flight.lock().unwrap().remove(&operation_id);
+        match self.lock_in_flight() {
+            Ok(mut guard) => {
+                guard.remove(&operation_id);
+            }
+            Err(err) => {
+                self.engaged.store(true, Ordering::SeqCst);
+                self.preempt_notify.notify_waiters();
+                tracing::error!(
+                    error = %err,
+                    operation_id = %operation_id.to_hex(),
+                    "mutex in_flight do kill switch envenenado em unregister_in_flight; acionando modo fail-closed"
+                );
+            }
+        }
     }
 
     /// Wait until a kill-switch engagement triggers preemption.
@@ -175,18 +212,29 @@ impl KillSwitchController {
         driver: &dyn PreemptionDriver,
     ) -> Result<(GlobalKillSwitchState, Vec<(Digest32, Preemption)>), String> {
         let now_ns = unix_now_ns();
-        let state = self
-            .journal
-            .lock()
-            .unwrap()
-            .engage_global_kill_switch_as(operator, reason, now_ns)?;
+        let mut guard = match self.lock_journal() {
+            Ok(guard) => guard,
+            Err(err) => {
+                self.engaged.store(true, Ordering::SeqCst);
+                self.preempt_notify.notify_waiters();
+                if let Ok(in_flight) = self.lock_in_flight() {
+                    let targets: Vec<(PreemptionTarget, PreemptionPhase)> =
+                        in_flight.values().map(|(t, p)| (t.clone(), *p)).collect();
+                    drop(in_flight);
+                    for (target, phase) in targets {
+                        let _ = preempt_target(&target, phase, driver);
+                    }
+                }
+                return Err(err);
+            }
+        };
+        let state = guard.engage_global_kill_switch_as(operator, reason, now_ns)?;
+        drop(guard);
         self.engaged.store(true, Ordering::SeqCst);
         self.preempt_notify.notify_waiters();
 
         let targets: Vec<(Digest32, PreemptionTarget, PreemptionPhase)> = self
-            .in_flight
-            .lock()
-            .unwrap()
+            .lock_in_flight()?
             .iter()
             .map(|(op, (t, p))| (*op, t.clone(), *p))
             .collect();
@@ -207,9 +255,7 @@ impl KillSwitchController {
     ) -> Result<GlobalKillSwitchState, String> {
         let now_ns = unix_now_ns();
         let state = self
-            .journal
-            .lock()
-            .unwrap()
+            .lock_journal()?
             .disengage_global_kill_switch_as(operator, reason, now_ns)?;
         self.engaged.store(false, Ordering::SeqCst);
         Ok(state)
