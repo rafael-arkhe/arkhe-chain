@@ -196,6 +196,22 @@ export function buildAuditQueryParams(state = {}) {
   return params;
 }
 
+function hasNonEmptyAuditFilterValue(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+export function hasActiveAuditFilters(state = {}) {
+  if (!state || typeof state !== 'object') return false;
+  return (
+    hasNonEmptyAuditFilterValue(state.searchInput) ||
+    hasNonEmptyAuditFilterValue(state.debouncedSearch) ||
+    hasNonEmptyAuditFilterValue(state.actor) ||
+    hasNonEmptyAuditFilterValue(state.action) ||
+    hasNonEmptyAuditFilterValue(state.from) ||
+    hasNonEmptyAuditFilterValue(state.to)
+  );
+}
+
 function formatUtcIsoDate(date) {
   const year = date.getUTCFullYear();
   const month = String(date.getUTCMonth() + 1).padStart(2, '0');
