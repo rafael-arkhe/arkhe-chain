@@ -1,6 +1,7 @@
 use arkhe_anchor_gateway::{
-    build_api_router, AnchorGateway, BitcoinRpcQuorum, GatewayAuth, HttpRfc3161TsaProvider,
-    HttpWitnessSigner, RpcQuorumConfig, WitnessQuorumCollector, WitnessSigner,
+    build_api_router, build_health_registry, AnchorGateway, BitcoinRpcQuorum, GatewayAuth,
+    HttpRfc3161TsaProvider, HttpWitnessSigner, RpcQuorumConfig, WitnessQuorumCollector,
+    WitnessSigner,
 };
 use arkhe_supervisor::{serve_http_with_lifecycle, ShutdownToken};
 use arkhe_verify_core::anchor_attestation::AnchorTrustPolicy;
@@ -10,6 +11,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::json;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -24,10 +26,13 @@ async fn spawn_mock_server(app: Router) -> (String, tokio::task::JoinHandle<()>)
 }
 
 async fn spawn_mock_btc_rpc() -> (String, tokio::task::JoinHandle<()>) {
-    let (base_url, handle) = spawn_mock_server(Router::new().route(
-        "/",
-        post(|| async { Json(json!({ "jsonrpc": "2.0", "id": 1, "result": 850000 })) }),
-    ))
+    let (base_url, handle) = spawn_mock_server(
+        Router::new().route(
+            "/",
+            post(|| async { Json(json!({ "jsonrpc": "2.0", "id": 1, "result": 850000 })) })
+                .head(|| async { StatusCode::OK }),
+        ),
+    )
     .await;
     (format!("{base_url}/"), handle)
 }
@@ -81,7 +86,10 @@ async fn anchor_gateway_readyz_reflects_rpc_and_witness_quorum_and_drains_cleanl
         },
     });
 
-    let health = gateway.build_health_registry();
+    let health = Arc::unwrap_or_clone(build_health_registry(
+        Arc::clone(&gateway),
+        Arc::new(AtomicBool::new(false)),
+    ));
     let app = build_api_router(
         gateway,
         GatewayAuth {
@@ -122,6 +130,7 @@ async fn anchor_gateway_readyz_reflects_rpc_and_witness_quorum_and_drains_cleanl
     assert_eq!(body["components"]["bitcoin_rpc_quorum"], "ready");
     assert_eq!(body["components"]["witness_quorum"], "ready");
     assert_eq!(body["components"]["tsa"], "ready");
+    assert_eq!(body["components"]["draining"], "ready");
     assert_eq!(body["components"]["lifecycle"], "ready");
 
     // 2. Drop one RPC endpoint below min_agreement=2 -> /readyz returns 503
