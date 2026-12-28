@@ -225,7 +225,6 @@ type ReconcileFuture = Pin<Box<dyn Future<Output = Result<(), CalibrationError>>
 type ReconcileFn = Arc<dyn Fn(Digest32) -> ReconcileFuture + Send + Sync>;
 type CohortLockMap = Arc<Mutex<HashMap<Digest32, Weak<tokio::sync::Mutex<()>>>>>;
 
-#[allow(dead_code)]
 fn acquire_cohort_lock(
     locks: &CohortLockMap,
     cohort_digest: Digest32,
@@ -252,7 +251,7 @@ struct SchedulerInner {
     retry_delay: Duration,
     max_concurrent_cohorts: usize,
     state: Mutex<SchedulerState>,
-    cohort_locks: Arc<Mutex<HashMap<Digest32, Arc<tokio::sync::Mutex<()>>>>>,
+    cohort_locks: CohortLockMap,
     wake_notify: Notify,
     idle_notify: Notify,
     reconcile_executions: Arc<AtomicU64>,
@@ -270,7 +269,7 @@ impl CoalescedCohortScheduler {
         debounce_window: Duration,
         retry_delay: Duration,
         max_concurrent_cohorts: usize,
-        cohort_locks: Arc<Mutex<HashMap<Digest32, Arc<tokio::sync::Mutex<()>>>>>,
+        cohort_locks: CohortLockMap,
         reconcile_executions: Arc<AtomicU64>,
         reconcile_fn: ReconcileFn,
     ) -> Self {
@@ -324,16 +323,7 @@ impl CoalescedCohortScheduler {
     }
 
     fn cohort_lock(&self, cohort_digest: Digest32) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self
-            .inner
-            .cohort_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            locks
-                .entry(cohort_digest)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
+        acquire_cohort_lock(&self.inner.cohort_locks, cohort_digest)
     }
 
     #[cfg(test)]
@@ -636,8 +626,7 @@ impl CalibrationProjectionService {
             ));
         }
 
-        let cohort_locks: Arc<Mutex<HashMap<Digest32, Arc<tokio::sync::Mutex<()>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let cohort_locks: CohortLockMap = Arc::new(Mutex::new(HashMap::new()));
         let reconcile_executions = Arc::new(AtomicU64::new(0));
         let worker_store = Arc::clone(&store);
         let worker_min_samples = config.minimum_samples;
@@ -649,13 +638,7 @@ impl CalibrationProjectionService {
             let locks = Arc::clone(&worker_locks);
             let executions = Arc::clone(&worker_executions);
             Box::pin(async move {
-                let lock = {
-                    let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
-                    Arc::clone(
-                        map.entry(cohort_digest)
-                            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-                    )
-                };
+                let lock = acquire_cohort_lock(&locks, cohort_digest);
                 let _guard = lock.lock().await;
                 executions.fetch_add(1, Ordering::Relaxed);
                 reconcile_cohort_store(&store, worker_min_samples, cohort_digest).await?;
@@ -1759,14 +1742,21 @@ mod tests {
         const COHORT_COUNT: usize = 200;
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_c = Arc::clone(&calls);
+        let cohort_locks: CohortLockMap = Arc::new(Mutex::new(HashMap::new()));
+        let worker_locks = Arc::clone(&cohort_locks);
 
-        let scheduler = Arc::new(make_test_scheduler(
+        let scheduler = Arc::new(CoalescedCohortScheduler::new(
             Duration::from_millis(1),
             Duration::from_millis(10),
             4,
-            Arc::new(move |_cohort| {
+            cohort_locks,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(move |cohort| {
                 let calls = Arc::clone(&calls_c);
+                let locks = Arc::clone(&worker_locks);
                 Box::pin(async move {
+                    let lock = acquire_cohort_lock(&locks, cohort);
+                    let _guard = lock.lock().await;
                     calls.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 })
@@ -1775,10 +1765,6 @@ mod tests {
 
         for idx in 0..COHORT_COUNT {
             let cohort = cohort_digest_for_id(&format!("prune-cohort-{idx}")).unwrap();
-            {
-                let lock = scheduler.cohort_lock(cohort);
-                let _guard = lock.lock().await;
-            }
             scheduler.enqueue(cohort);
             scheduler
                 .wait_for_idle(Duration::from_secs(2))
@@ -1787,10 +1773,6 @@ mod tests {
         }
 
         let final_cohort = cohort_digest_for_id("prune-cohort-final").unwrap();
-        {
-            let lock = scheduler.cohort_lock(final_cohort);
-            let _guard = lock.lock().await;
-        }
         scheduler.enqueue(final_cohort);
         scheduler
             .wait_for_idle(Duration::from_secs(2))
@@ -1804,7 +1786,8 @@ mod tests {
             scheduler.active_cohort_lock_count()
         );
 
-        // Concurrent mutual exclusion for the same cohort must remain intact.
+        // Concurrent mutual exclusion for the same cohort must remain intact across
+        // direct cohort_lock callers and background worker reconciliations.
         let shared_cohort = cohort_digest_for_id("prune-cohort-concurrent").unwrap();
         let active = Arc::new(AtomicUsize::new(0));
         let max_active = Arc::new(AtomicUsize::new(0));
