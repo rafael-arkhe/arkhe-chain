@@ -23,6 +23,7 @@ ADVERSARIAL_CATALOG_SCHEMA = "aaca-adversarial-catalog-v0.6.17"
 ADVERSARIAL_CATALOG_TOTAL_CASES = 115
 
 _TEST_ID_RE = re.compile(r"^T-(00[1-9]|0[1-9][0-9]|10[0-9]|11[0-5])$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 ADVERSARIAL_CATALOG_IDS: tuple[str, ...] = tuple(
     f"T-{idx:03d}" for idx in range(1, ADVERSARIAL_CATALOG_TOTAL_CASES + 1)
@@ -102,6 +103,14 @@ def _is_finite_nonneg_number(value: object) -> TypeGuard[int | float]:
     return math.isfinite(val) and val >= 0.0
 
 
+def _validate_optional_commit_sha(commit_sha: object) -> str | None:
+    if commit_sha is None:
+        return None
+    if not isinstance(commit_sha, str) or not _COMMIT_SHA_RE.match(commit_sha):
+        raise IntegrityError(f"INVALID_ADVERSARIAL_COMMIT_SHA ({commit_sha!r})")
+    return commit_sha
+
+
 def _build_unsigned_coverage_payload(
     *,
     schema: str,
@@ -121,9 +130,10 @@ def _build_unsigned_coverage_payload(
     results_by_id: Mapping[str, AdversarialTestState],
     coverage_ratio: float,
     epistemic_boundary: str,
+    commit_sha: str | None = None,
 ) -> dict[str, Any]:
     """Constrói o payload canônico determinístico usado no cálculo de ``report_sha256``."""
-    return {
+    payload: dict[str, Any] = {
         "schema": schema,
         "policy_version": policy_version,
         "total_catalog_cases": total_catalog_cases,
@@ -142,6 +152,9 @@ def _build_unsigned_coverage_payload(
         "coverage_ratio": coverage_ratio,
         "epistemic_boundary": epistemic_boundary,
     }
+    if commit_sha is not None:
+        payload["commit_sha"] = commit_sha
+    return payload
 
 
 class AdversarialTestState(str, Enum):
@@ -273,6 +286,7 @@ class AdversarialCoverageReport:
     epistemic_boundary: str = ADVERSARIAL_DEFAULT_EPISTEMIC_BOUNDARY
     schema: str = ADVERSARIAL_CATALOG_SCHEMA
     policy_version: str = POLICY_VERSION
+    commit_sha: str | None = None
 
     def __post_init__(self) -> None:
         if self.schema != ADVERSARIAL_CATALOG_SCHEMA:
@@ -281,6 +295,7 @@ class AdversarialCoverageReport:
             raise IntegrityError(f"INVALID_ADVERSARIAL_CATALOG_POLICY ({self.policy_version!r})")
         if not isinstance(self.epistemic_boundary, str) or not self.epistemic_boundary.strip():
             raise IntegrityError("INVALID_ADVERSARIAL_EPISTEMIC_BOUNDARY")
+        _validate_optional_commit_sha(self.commit_sha)
 
         for label, value in (
             ("total_catalog_cases", self.total_catalog_cases),
@@ -418,6 +433,7 @@ class AdversarialCoverageReport:
             results_by_id=self.results_by_id,
             coverage_ratio=self.coverage_ratio,
             epistemic_boundary=self.epistemic_boundary,
+            commit_sha=self.commit_sha,
         )
 
     def compute_report_sha256(self) -> str:
@@ -481,6 +497,7 @@ class AdversarialCoverageReport:
             epistemic_boundary=data.get("epistemic_boundary", ""),  # type: ignore[arg-type]
             schema=data.get("schema", ""),  # type: ignore[arg-type]
             policy_version=data.get("policy_version", ""),  # type: ignore[arg-type]
+            commit_sha=_validate_optional_commit_sha(data.get("commit_sha")),
         )
 
 
@@ -563,6 +580,7 @@ def evaluate_adversarial_coverage(
     *,
     catalog: Mapping[str, AdversarialTestCase] | None = None,
     epistemic_boundary: str = ADVERSARIAL_DEFAULT_EPISTEMIC_BOUNDARY,
+    commit_sha: str | None = None,
 ) -> AdversarialCoverageReport:
     """Calcula a cobertura real fail-closed sobre os 115 casos `T-001..T-115` em tempo `O(N + R)`.
 
@@ -571,13 +589,14 @@ def evaluate_adversarial_coverage(
       - Indexação `O(1)` por `test_id` sem varreduras quadráticas.
       - Rejeição fail-closed de IDs desconhecidos, duplicados ou resultados fora de contrato.
       - Casos não executados permanecem explicitamente em `NOT_STARTED` (zero falsos positivos).
-      - Digest determinístico `report_sha256` sobre o payload canônico.
+      - Validação fail-closed de `commit_sha` quando fornecido e digest determinístico `report_sha256`.
     """
     source_catalog = ADVERSARIAL_CATALOG if catalog is None else catalog
     _validate_catalog_mapping(source_catalog)
 
     if not isinstance(epistemic_boundary, str) or not epistemic_boundary.strip():
         raise IntegrityError("INVALID_ADVERSARIAL_EPISTEMIC_BOUNDARY")
+    validated_commit_sha = _validate_optional_commit_sha(commit_sha)
 
     observed: dict[str, AdversarialExecutionResult] = {}
     for item in results:
@@ -636,6 +655,7 @@ def evaluate_adversarial_coverage(
         results_by_id=results_by_id,
         coverage_ratio=coverage_ratio,
         epistemic_boundary=epistemic_boundary,
+        commit_sha=validated_commit_sha,
     )
     report_sha256 = sha256_json(unsigned_payload)
 
@@ -656,6 +676,7 @@ def evaluate_adversarial_coverage(
         coverage_ratio=coverage_ratio,
         report_sha256=report_sha256,
         epistemic_boundary=epistemic_boundary,
+        commit_sha=validated_commit_sha,
     )
 
 
