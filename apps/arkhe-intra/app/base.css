@@ -56,6 +56,19 @@
   flex-wrap: wrap;
 }
 
+.offline-mode-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  background: var(--status-partial-bg);
+  color: var(--status-partial-fg);
+  border-bottom: 1px solid var(--status-partial-border);
+  font-size: 0.875rem;
+  line-height: 1.4;
+}
+
 .banner-secondary {
   display: inline-flex;
   align-items: center;

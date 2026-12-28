@@ -2411,3 +2411,73 @@ export function buildUsfAuditArtifactBundle(input: {
     repository_snapshot: input.repositorySnapshot,
   };
 }
+
+export type UsfConnectivityMode = 'online' | 'offline' | 'unknown';
+export type UsfConnectivityTauStatus = 'ONLINE' | 'HOLD';
+
+export interface UsfConnectivityTauStateInput {
+  readonly online: boolean | null | undefined;
+  readonly serviceWorkerReady?: boolean;
+}
+
+export interface UsfConnectivityTauState {
+  readonly mode: UsfConnectivityMode;
+  readonly tau: UsfConnectivityTauStatus;
+  readonly offline: boolean;
+  readonly apiNetworkOnly: true;
+  readonly labelPtBr: string;
+  readonly detailPtBr: string;
+  readonly liveAnnouncementPtBr: string;
+  readonly tone: 'success' | 'warn';
+}
+
+/**
+ * Resolve o estado epistêmico `τ` de conectividade para o shell e o USF P7 Studio em modo fail-closed.
+ * Quando offline ou indeterminado, rebaixa `τ` para `HOLD` e sinaliza explicitamente que `/api/*`
+ * opera estritamente em modo network-only.
+ */
+export function resolveUsfConnectivityTauState(
+  input: UsfConnectivityTauStateInput,
+): UsfConnectivityTauState {
+  if (input.online === true) {
+    return {
+      mode: 'online',
+      tau: 'ONLINE',
+      offline: false,
+      apiNetworkOnly: true,
+      labelPtBr: 'Conectado · τ: ONLINE',
+      detailPtBr: input.serviceWorkerReady
+        ? 'Shell estático em cache local; chamadas /api/* permanecem estritamente network-only.'
+        : 'Conectado à rede; chamadas /api/* permanecem estritamente network-only.',
+      liveAnnouncementPtBr:
+        'Conectividade restabelecida. Rotas /api/* operam estritamente em modo network-only.',
+      tone: 'success',
+    };
+  }
+  if (input.online === false) {
+    return {
+      mode: 'offline',
+      tau: 'HOLD',
+      offline: true,
+      apiNetworkOnly: true,
+      labelPtBr: 'Modo offline · τ: HOLD',
+      detailPtBr:
+        'Sem conexão de rede. O shell estático permanece acessível, mas /api/* opera em modo network-only estrito e nenhum veredito online é sintetizado.',
+      liveAnnouncementPtBr:
+        'Modo offline ativo (τ: HOLD). Chamadas /api/* estão indisponíveis em modo network-only.',
+      tone: 'warn',
+    };
+  }
+  return {
+    mode: 'unknown',
+    tau: 'HOLD',
+    offline: false,
+    apiNetworkOnly: true,
+    labelPtBr: 'Conectividade indeterminada · τ: HOLD',
+    detailPtBr:
+      'Estado de rede ainda não confirmado. Chamadas /api/* exigem conexão ativa em modo network-only.',
+    liveAnnouncementPtBr: '',
+    tone: 'warn',
+  };
+}
+

@@ -493,4 +493,150 @@ test.describe('Trusted Types — hidratação React 19.3, isolamento cross-realm
       }
     }
   });
+
+  test('expõe /manifest.webmanifest, registra /sw.js na raiz via TrustedScriptURL (app-html) sem violações e sinaliza modo offline', async ({
+    page,
+    context,
+    browserName,
+  }) => {
+    const manifestResponse = await page.request.get('/manifest.webmanifest');
+    expect(manifestResponse.status(), '/manifest.webmanifest deve responder HTTP 200').toBe(200);
+    const manifestJson = await manifestResponse.json();
+    expect(manifestJson.lang).toBe('pt-BR');
+    expect(manifestJson.start_url).toBe('/');
+    expect(manifestJson.scope).toBe('/');
+
+    await page.addInitScript(() => {
+      const violations = [];
+      const swCalls = [];
+      const unhandledErrors = [];
+
+      const recordViolation = (source, event) => {
+        violations.push({
+          source,
+          violatedDirective: event.violatedDirective || '',
+          effectiveDirective: event.effectiveDirective || '',
+          blockedURI: event.blockedURI || '',
+          sample: event.sample || '',
+          disposition: event.disposition || '',
+        });
+      };
+
+      document.addEventListener('securitypolicyviolation', (event) => {
+        recordViolation('document', event);
+      });
+      window.addEventListener('securitypolicyviolation', (event) => {
+        recordViolation('window', event);
+      });
+      window.addEventListener('unhandledrejection', (event) => {
+        const reason = event.reason;
+        unhandledErrors.push({
+          kind: 'unhandledrejection',
+          name: reason?.name || typeof reason,
+          message: reason?.message || String(reason),
+        });
+      });
+
+      if (navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
+        const originalRegister = navigator.serviceWorker.register.bind(navigator.serviceWorker);
+        navigator.serviceWorker.register = function patchedRootRegister(scriptUrl, options) {
+          const isTrustedScriptURL =
+            typeof window.trustedTypes !== 'undefined' &&
+            typeof window.trustedTypes.isScriptURL === 'function' &&
+            window.trustedTypes.isScriptURL(scriptUrl);
+          const entry = {
+            isTrustedScriptURL,
+            scriptUrlText: String(scriptUrl),
+            argType: typeof scriptUrl,
+            scope: options?.scope || null,
+            updateViaCache: options?.updateViaCache || null,
+            errorName: null,
+            errorMessage: null,
+          };
+          swCalls.push(entry);
+          try {
+            const result = originalRegister(scriptUrl, options);
+            return Promise.resolve(result).catch((err) => {
+              entry.errorName = err?.name || 'Error';
+              entry.errorMessage = err?.message || String(err);
+              throw err;
+            });
+          } catch (err) {
+            entry.errorName = err?.name || 'Error';
+            entry.errorMessage = err?.message || String(err);
+            throw err;
+          }
+        };
+      }
+
+      window.__rootSwProbe = {
+        getViolations: () => violations.slice(),
+        getSwCalls: () => swCalls.slice(),
+        getUnhandledErrors: () => unhandledErrors.slice(),
+      };
+    });
+
+    const pageErrors = [];
+    const cspConsoleErrors = [];
+    page.on('pageerror', (err) => {
+      pageErrors.push({ name: err.name, message: err.message });
+    });
+    page.on('console', (msg) => {
+      if (msg.type() === 'error' && /Content Security Policy|TrustedScriptURL|Trusted Types/i.test(msg.text())) {
+        cspConsoleErrors.push(msg.text());
+      }
+    });
+
+    const response = await page.goto('/login', { waitUntil: 'domcontentloaded' });
+    expect(response, 'Resposta ausente em /login').not.toBeNull();
+    expect(response.status(), '/login retornou erro HTTP').toBeLessThan(400);
+    await page.waitForLoadState('networkidle');
+
+    await page.waitForFunction(
+      () => Boolean(window.__rootSwProbe && window.__rootSwProbe.getSwCalls().length >= 1),
+      null,
+      { timeout: 10000 },
+    );
+
+    const probe = await page.evaluate(() => ({
+      hasTrustedTypes: typeof window.trustedTypes !== 'undefined',
+      violations: window.__rootSwProbe ? window.__rootSwProbe.getViolations() : [],
+      swCalls: window.__rootSwProbe ? window.__rootSwProbe.getSwCalls() : [],
+      unhandledErrors: window.__rootSwProbe ? window.__rootSwProbe.getUnhandledErrors() : [],
+    }));
+
+    expect(probe.violations).toEqual([]);
+    expect(cspConsoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    expect(probe.unhandledErrors).toEqual([]);
+
+    const rootCall = probe.swCalls.find((call) => call.scriptUrlText === '/sw.js');
+    expect(rootCall, 'navigator.serviceWorker.register deve ser chamado para /sw.js').toBeTruthy();
+    expect(rootCall.scope).toBe('/');
+    expect(rootCall.updateViaCache).toBe('none');
+    expect(rootCall.errorName).toBeNull();
+    if (browserName === 'chromium' && probe.hasTrustedTypes) {
+      expect(
+        rootCall.isTrustedScriptURL,
+        `registro de /sw.js deve receber TrustedScriptURL no Chromium (recebeu ${rootCall.argType})`,
+      ).toBe(true);
+    }
+
+    // Simula modo offline e confirma sinalização explícita (τ: HOLD) na UI
+    await context.setOffline(true);
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    const offlineBanner = page.getByTestId('offline-mode-banner');
+    await expect(offlineBanner).toBeVisible();
+    await expect(offlineBanner).toHaveAttribute('data-connectivity-tau', 'HOLD');
+    await expect(offlineBanner).toContainText('Modo offline · τ: HOLD');
+    await expect(offlineBanner).toContainText('/api/*');
+
+    if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
+      await page.screenshot({ path: '/tmp/root-sw-offline-banner-chromium.png', fullPage: true });
+    }
+
+    await context.setOffline(false);
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await expect(offlineBanner).toBeHidden();
+  });
 });

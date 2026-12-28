@@ -118,6 +118,7 @@ import {
   SearchFilterField,
 } from '@/components/ui';
 import { ConfirmDialog } from '@/components/confirm-dialog';
+import { useConnectivityState } from '@/components/providers';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 
 const UsfAgiStudio = dynamic(
@@ -186,6 +187,7 @@ const LAB_FAMILIES: ReadonlyArray<{ code: UsfFamilyCode; title: string }> = [
 function UsfUnifiedStudioContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const connectivityState = useConnectivityState();
   const requestedView = resolveUsfViewId(searchParams.get('view'));
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const accessState = resolveGovernanceAccessState(user);
@@ -505,6 +507,14 @@ function UsfUnifiedStudioContent() {
               </span>
               <span className="usf-pill" data-tone="danger">
                 Freeze Gate: {USF_FREEZE_GATE_STATUS}
+              </span>
+              <span
+                className="usf-pill"
+                data-tone={connectivityState.tone}
+                data-connectivity-tau={connectivityState.tau}
+                title={connectivityState.detailPtBr}
+              >
+                {connectivityState.labelPtBr}
               </span>
               <span className="usf-pill">{USF_CONTRACT_VERSION}</span>
             </div>
