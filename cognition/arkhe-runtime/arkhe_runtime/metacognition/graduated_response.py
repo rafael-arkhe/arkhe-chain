@@ -796,6 +796,7 @@ class AuthorityToken:
             from arkhe_runtime.fleet_quarantine import (
                 HUMAN_ESCALATION_INVALID_BUDGET_CODE,
                 HumanEscalationBudgetError,
+                assert_high_autonomy_escalation_decision_clean,
                 coerce_human_escalation_tracker,
             )
 
@@ -830,7 +831,17 @@ class AuthorityToken:
             else:
                 resolved_now_ms = escalation_now_unix_ms
             escalation_decision = escalation_tracker.evaluate(now_unix_ms=resolved_now_ms)
-            if not escalation_decision.allowed:
+            if requires_high_autonomy_budget:
+                try:
+                    assert_high_autonomy_escalation_decision_clean(
+                        escalation_decision,
+                        operation_label="emissão de AuthorityToken",
+                    )
+                except HumanEscalationBudgetError as exc:
+                    raise AuthorityTokenError(
+                        f"authority_token_hold:{exc.reason_code}: {exc}"
+                    ) from exc
+            elif not escalation_decision.allowed:
                 raise AuthorityTokenError(
                     f"authority_token_hold:{escalation_decision.reason_code}: "
                     f"emissão de AuthorityToken bloqueada em HOLD "
