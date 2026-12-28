@@ -286,6 +286,7 @@ fn sign_test_attestation(f: &Fixture) -> arkhe_kernel::SignedConstitutionalAttes
         issued_at: f.ctx.now.saturating_sub(1),
         expires_at: f.ctx.now.saturating_add(60),
         compute_receipt_digest: None,
+        model_attestation_digest: None,
     };
     arkhe_kernel::SignedConstitutionalAttestation::sign(payload, &attestation_signing_key())
         .expect("assinar atestação constitucional de teste")

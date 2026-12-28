@@ -710,7 +710,7 @@ def load_pol_g1_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     schema_path = root / POL_G1_EVIDENCE_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Schema POL-G1 não encontrado: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G1 deve ser objeto JSON: {schema_path}")
     return data
@@ -721,7 +721,7 @@ def load_pol_g2_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     schema_path = root / POL_G2_EVIDENCE_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Schema POL-G2 não encontrado: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G2 deve ser objeto JSON: {schema_path}")
     return data
@@ -732,7 +732,7 @@ def load_pol_g3_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     schema_path = root / POL_G3_EVIDENCE_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Schema POL-G3 não encontrado: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G3 deve ser objeto JSON: {schema_path}")
     return data
@@ -854,7 +854,7 @@ def load_trusted_base_manifest_schema(root: Path = DEFAULT_ROOT) -> dict[str, An
     schema_path = root / TRUSTED_BASE_MANIFEST_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Trusted base manifest schema not found: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Trusted base manifest schema must be a JSON object: {schema_path}")
     return data
@@ -865,7 +865,7 @@ def load_gate0_v2_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     schema_path = root / GATE0_V2_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Gate 0 v2 schema not found: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Gate 0 v2 schema must be a JSON object: {schema_path}")
     return data
@@ -879,7 +879,9 @@ def _matches_json_type(value: Any, expected_type: str) -> bool:
     if expected_type == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if expected_type == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        return not isinstance(value, bool) and (
+            isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+        )
     if expected_type == "string":
         return isinstance(value, str)
     if expected_type == "array":
@@ -1033,8 +1035,37 @@ def _reject_non_finite_json_constant(constant: str) -> Any:
     raise ValueError(f"FAIL_CLOSED: constante JSON não finita proibida: {constant!r}")
 
 
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal numérico JSON em `float` O(1), rejeitando overflow IEEE-754 não finito."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(
+            f"FAIL_CLOSED: literal numérico JSON não finito (overflow IEEE-754) proibido: {token!r}"
+        )
+    return value
+
+
+def _validate_decoded_json_utf8_iterative(root: Any) -> None:
+    """Valida iterativamente em O(N) que toda string decodificada é UTF-8 válida (sem surrogates)."""
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "FAIL_CLOSED: string JSON decodificada com surrogate/UTF-8 inválido "
+                    "proibida em modo estrito."
+                ) from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
 def loads_strict_json(raw_text: str) -> Any:
-    """Desserializa JSON em modo estrito fail-closed (sem chaves duplicadas ou NaN/Infinity)."""
+    """Desserializa JSON em modo estrito fail-closed (sem chaves duplicadas, NaN/Infinity, overflow ou surrogates)."""
     if not isinstance(raw_text, str):
         raise ValueError(
             f"FAIL_CLOSED: entrada JSON estrita deve ser str, obtido {type(raw_text).__name__}"
@@ -1045,11 +1076,14 @@ def loads_strict_json(raw_text: str) -> Any:
         raise ValueError(
             "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida em modo estrito."
         ) from exc
-    return json.loads(
+    parsed = json.loads(
         raw_text,
         object_pairs_hook=_reject_duplicate_json_keys,
         parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_strict_finite_float,
     )
+    _validate_decoded_json_utf8_iterative(parsed)
+    return parsed
 
 
 def load_release_manifest_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
@@ -1057,7 +1091,7 @@ def load_release_manifest_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     schema_path = root / RELEASE_MANIFEST_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Schema do manifesto de release não encontrado: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema do manifesto de release deve ser objeto JSON: {schema_path}")
     return data
