@@ -61,6 +61,7 @@ from arkhe_native import MmrV2, blake3_hex, verify_mmr_v2_inclusion  # noqa: E40
 from scheduler import (  # noqa: E402
     CONSOLIDATION_STABILITY_THRESHOLD,
     CURIOSITY_ANOMALY_TYPES,
+    MEMORIZATION_CUES,
     CuriosityAnomalyPrompt,
     FeynmanGateResult,
     SpacedRepetitionScheduler,
@@ -91,6 +92,8 @@ RETENTION_METHOD_KEYS = (
     "feynman_gate",
     "paradox_tension_exercises",
 )
+ATTEMPT_MEMORIZATION_CUE_KEY = "memorization_cue"
+OVB_CURIOSITY_FIELDS = ("curiosity_hypotheses", "review_closable")
 
 
 def h(*parts):
@@ -364,6 +367,7 @@ def run_session(
     subject: str | None = None,
     student=None,
     resolve_curiosity=True,
+    return_scheduler: bool = False,
 ):
     if policy not in SUPPORTED_POLICIES:
         raise ValueError(f"politica nao suportada: {policy}")
@@ -486,6 +490,8 @@ def run_session(
                 "node_id": node["node_id"],
             }
         )
+    if return_scheduler:
+        return nodes, attempts, leaves, scheduler
     return nodes, attempts, leaves
 
 
@@ -557,6 +563,17 @@ def build_retention_summary(bank, attempts, *, policy: str = "spaced"):
             {a["item_id"] for a in attempts if a["card_state"]["consolidated"]}
         ),
     }
+
+
+def collect_curiosity_hypotheses(scheduler: SpacedRepetitionScheduler) -> list[dict]:
+    """Retorna todas as hipoteses de curiosidade (abertas/resolvidas) em ordem deterministica."""
+    return [
+        prompt.to_dict()
+        for prompt in sorted(
+            scheduler.open_hypotheses.values(),
+            key=lambda p: (p.triggered_at_step, p.item_id),
+        )
+    ]
 
 
 def _is_hypothesis_resolved(hypothesis: dict) -> bool:
@@ -738,6 +755,7 @@ def build_ovb(
             "calibration_summary": cal,
             "retention_methods": retention_summary,
             "curiosity_hypotheses": curiosity_summary,
+            "review_closable": curiosity_summary["can_close_review"],
             "wormgraph_nodes": nodes,
             "attempts": attempts,
         }
@@ -1050,6 +1068,28 @@ def _retention_matches(
     return _is_finite_number(percent_val) and abs(float(percent_val) - expected_percent) <= tol
 
 
+def _memorization_cues_valid(attempts) -> bool:
+    if not isinstance(attempts, list):
+        return False
+    for a in attempts:
+        if not isinstance(a, dict) or ATTEMPT_MEMORIZATION_CUE_KEY not in a:
+            return False
+        erro_nomeado = a.get("erro_nomeado")
+        cue_data = a.get(ATTEMPT_MEMORIZATION_CUE_KEY)
+        if erro_nomeado is None or erro_nomeado == "":
+            if cue_data is not None:
+                return False
+            continue
+        if not isinstance(erro_nomeado, str):
+            return False
+        expected_cue = get_memorization_cue(erro_nomeado)
+        if expected_cue is None or expected_cue.error_class not in MEMORIZATION_CUES:
+            return False
+        if cue_data != expected_cue.to_dict():
+            return False
+    return True
+
+
 def _verify_bound_signature(
     ovb,
     nodes,
@@ -1280,7 +1320,14 @@ def verify(
     )
     if curiosity_attempts_bound_ok:
         expected_curiosity = build_curiosity_hypotheses_summary(attempts)
-        curiosity_hypotheses_ok = ovb.get("curiosity_hypotheses") == expected_curiosity
+        review_closable = ovb.get("review_closable")
+        review_closable_ok = (
+            isinstance(review_closable, bool)
+            and review_closable is expected_curiosity["can_close_review"]
+        )
+        curiosity_hypotheses_ok = (
+            ovb.get("curiosity_hypotheses") == expected_curiosity and review_closable_ok
+        )
     else:
         expected_curiosity = None
         curiosity_hypotheses_ok = False
@@ -1325,6 +1372,7 @@ def verify(
     else:
         retention_recomputed_ok = False
 
+    memorization_cues_ok = memorization_cue_bound_ok and _memorization_cues_valid(attempts)
     header_bound_ok = commits_ok and _header_bound_valid(ovb, parsed_nodes)
     signature_ok = _verify_bound_signature(
         ovb,
@@ -1352,6 +1400,7 @@ def verify(
                 card_state_bound_ok,
                 feynman_counterexample_bound_ok,
                 memorization_cue_bound_ok,
+                memorization_cues_ok,
                 curiosity_hypotheses_ok,
                 review_closure_ok,
                 retention_recomputed_ok,
@@ -1378,6 +1427,7 @@ def verify(
         "card_state_bound_ok": card_state_bound_ok,
         "feynman_counterexample_bound_ok": feynman_counterexample_bound_ok,
         "memorization_cue_bound_ok": memorization_cue_bound_ok,
+        "memorization_cues_ok": memorization_cues_ok,
         "curiosity_hypotheses_ok": curiosity_hypotheses_ok,
         "review_closure_ok": review_closure_ok,
         "retention_recomputed_ok": retention_recomputed_ok,
@@ -1408,8 +1458,13 @@ def main():
         sys.exit("rode `python -I run_slice.py` primeiro")
 
     bank, bank_fp = build_bank(ex_path)
-    nodes, attempts, leaves = run_session(
-        bank, bank_fp, args.n_attempts, seed=args.seed, policy=args.policy
+    nodes, attempts, leaves, _scheduler = run_session(
+        bank,
+        bank_fp,
+        args.n_attempts,
+        seed=args.seed,
+        policy=args.policy,
+        return_scheduler=True,
     )
 
     retention_preview = build_retention_summary(bank, attempts, policy=args.policy)
@@ -1429,6 +1484,7 @@ def main():
     cal = ovb["calibration_summary"]
     retention_summary = ovb["retention_methods"]
     curiosity_summary = ovb["curiosity_hypotheses"]
+    review_closable = ovb["review_closable"]
     report = verify(ovb, trusted_keys=[pub_hex])
 
     out = os.path.join(HERE, "progress")
@@ -1483,6 +1539,7 @@ def main():
         f"{curiosity_summary['total_count']} resolvidas "
         f"(pendentes={curiosity_summary['pending_count']}, status={ovb['status']})"
     )
+    print(f"  review_closable     : {review_closable}")
     print()
     print("CALIBRACAO (a metrica do produto)")
     print(f"  confianca media     : {cal['mean_confidence']}")
