@@ -30,6 +30,11 @@ const FORBIDDEN_PATTERNS = [
     regex: /\btest\.fixme\s*\(/,
     reason: 'test.fixme( mascara regressões; corrija o cenário em vez de adiar',
   },
+  {
+    id: 'cross-app-package-json',
+    regex: /\.\.\/\.\.\/[^/]+\/package\.json/,
+    reason: 'evite resolução cross-workspace via ../../<app>/package.json; declare a dependência no package.json do próprio app',
+  },
 ];
 
 function toPosixRelative(filePath) {
@@ -93,15 +98,16 @@ test('detector de determinismo Playwright falha fechado para todos os padrões p
     'await page.waitForTimeout(250);',
     "test.skip('flaky', async () => {});",
     "test.fixme('pendente', async () => {});",
+    "createRequire(resolve(__dirname, '../../arkhe-enterprise/package.json'));",
   ].join('\n');
   const found = scanPlaywrightSource(badSource, 'bad.spec.ts');
   assert.deepEqual(
     found.map((item) => item.rule),
-    ['networkidle', 'waitForTimeout', 'test.skip(', 'test.fixme('],
+    ['networkidle', 'waitForTimeout', 'test.skip(', 'test.fixme(', 'cross-app-package-json'],
   );
   assert.deepEqual(
     found.map((item) => item.line),
-    [1, 2, 3, 4],
+    [1, 2, 3, 4, 5],
   );
 });
 
@@ -165,7 +171,7 @@ test('contrato test:e2e:lint está acoplado em package.json, Makefile check-cont
   );
 });
 
-test('suítes Playwright não usam networkidle, waitForTimeout, test.skip ou test.fixme', () => {
+test('suítes Playwright não usam networkidle, waitForTimeout, test.skip, test.fixme ou createRequire cross-app', () => {
   const files = discoverPlaywrightFiles(APPS_DIR).sort((a, b) => a.relPosix.localeCompare(b.relPosix));
   assert.ok(
     files.length > 0,
