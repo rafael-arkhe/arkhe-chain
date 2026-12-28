@@ -592,6 +592,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
                 linter.RULE_UNSAFE_ADD_NOT_NULL,
                 linter.RULE_BLOCKING_SET_NOT_NULL,
                 linter.RULE_BLOCKING_ALTER_COLUMN_TYPE,
+                linter.RULE_UNSAFE_DROP_COLUMN,
                 linter.RULE_UNPAGINATED_UPDATE,
                 linter.RULE_DUPLICATE_INDEX_DEFINITION,
                 linter.RULE_UNKNOWN_ALLOW_PRAGMA,
@@ -1037,6 +1038,77 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
                 f"SHA-256 de {path.name} ausente ou divergente em config/migrations.lock.json",
             )
             self.assertEqual(path.parent, storage_dir)
+
+
+class TestZeroDowntimeMigrationsLinter(unittest.TestCase):
+    def test_blocks_drop_column_without_allow_pragma(self) -> None:
+        cases = (
+            "SET lock_timeout = '2s';\nALTER TABLE users DROP COLUMN email;\n",
+            "SET lock_timeout = '2s';\nALTER TABLE users DROP email;\n",
+            "SET lock_timeout = '2s';\nALTER TABLE ONLY public.users DROP COLUMN IF EXISTS email CASCADE;\n",
+            "SET lock_timeout = '2s';\nALTER TABLE users DROP IF EXISTS \"email\" RESTRICT;\n",
+        )
+        for idx, sql in enumerate(cases):
+            findings = linter.lint_migration_text(f"2026122800000{idx}_drop_col.sql", sql)
+            self.assertEqual(
+                [f.rule for f in findings],
+                [linter.RULE_UNSAFE_DROP_COLUMN],
+                f"esperado UNSAFE_DROP_COLUMN para SQL: {sql!r}",
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            mig_dir = repo / "migrations"
+            mig_dir.mkdir(parents=True)
+            (mig_dir / "20261228000099_drop_column.sql").write_text(
+                "SET lock_timeout = '2s';\nALTER TABLE users DROP COLUMN email;\n",
+                encoding="utf-8",
+            )
+            cli = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/check_sql_migrations_zero_downtime.py"),
+                    "--repo-root",
+                    str(repo),
+                    "--migrations-dir",
+                    "migrations",
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cli.returncode, 1)
+            payload = json.loads(cli.stdout)
+            self.assertEqual(payload["status"], "failed")
+            self.assertEqual(
+                [v["rule"] for v in payload["violations"]],
+                [linter.RULE_UNSAFE_DROP_COLUMN],
+            )
+
+    def test_allows_drop_column_with_allow_pragma(self) -> None:
+        sql = (
+            "-- zero-downtime-allow: UNSAFE_DROP_COLUMN\n"
+            "SET lock_timeout = '2s';\n"
+            "ALTER TABLE users DROP COLUMN email;\n"
+            "ALTER TABLE users DROP legacy_name;\n"
+        )
+        findings = linter.lint_migration_text("20261228000010_drop_col_allowed.sql", sql)
+        self.assertEqual(findings, [])
+
+    def test_does_not_flag_non_column_drop_alter_table_clauses(self) -> None:
+        sql = (
+            "SET lock_timeout = '2s';\n"
+            "ALTER TABLE users DROP CONSTRAINT IF EXISTS users_email_key;\n"
+            "ALTER TABLE users ALTER COLUMN email DROP DEFAULT;\n"
+            "ALTER TABLE users ALTER COLUMN email DROP NOT NULL;\n"
+            "ALTER TABLE users ALTER COLUMN full_name DROP EXPRESSION IF EXISTS;\n"
+            "ALTER TABLE users ALTER COLUMN seq_id DROP IDENTITY IF EXISTS;\n"
+            "ALTER TABLE users ADD COLUMN note TEXT DEFAULT 'drop box';\n"
+        )
+        findings = linter.lint_migration_text("20261228000011_safe_alter_drops.sql", sql)
+        self.assertEqual(findings, [])
 
 
 def test_rejects_blocking_index_and_missing_lock_timeout() -> None:
