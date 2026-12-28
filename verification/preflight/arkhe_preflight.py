@@ -27,7 +27,7 @@ CORREÇÕES SOBRE A v22 (fecho):
   P1    Correcção do JSON de teste (hashes literais válidos).
 
 DEPENDÊNCIAS:
-  pip install rfc8785 requests base58 cryptography pydantic scipy encypher-c2pa
+  pip install rfc8785==0.1.4 requests base58 cryptography pydantic scipy encypher-c2pa
 """
 
 import argparse
@@ -201,16 +201,19 @@ def _normalize_nfc(obj):
 
 
 def canonical_bytes(obj) -> bytes:
+    """Serializa `obj` em JSON canônico RFC 8785 (JCS) após normalização NFC (AACA/F0.1).
+
+    Contrato fail-closed (V-01): exige a biblioteca `rfc8785` instalada; quando
+    `rfc8785 is None`, deve lançar `RuntimeError` explícito em vez de recorrer a
+    fallback permissivo `json.dumps` (que diverge de RFC 8785 em floats e ordenação UTF-16).
+    """
     normalized = _normalize_nfc(obj)
-    if rfc8785 is not None:
-        return rfc8785.dumps(normalized)
-    return json.dumps(
-        normalized,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
+    if rfc8785 is None:
+        raise RuntimeError(
+            "FAIL_CLOSED: dependência obrigatória `rfc8785` ausente para canonicalização "
+            "RFC 8785 (JCS); instale `rfc8785==0.1.4` (pip install rfc8785==0.1.4)"
+        )
+    return rfc8785.dumps(normalized)
 
 
 def canonical_sha256(obj) -> str:

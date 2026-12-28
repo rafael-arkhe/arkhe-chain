@@ -1858,7 +1858,7 @@ def parse_growth_certificate_json(raw_json: str) -> GrowthCertificate:
         )
     try:
         parsed = strict_json_loads(raw_json)
-    except F01JcsCanonicalizationError as exc:
+    except (F01JcsCanonicalizationError, ValueError, TypeError) as exc:
         raise GrowthCertificateValidationError(
             f"JSON estrito F0.1 inválido para GrowthCertificate: {exc}",
             reason=REASON_INVALID_STRICT_JSON,
@@ -2412,7 +2412,7 @@ def parse_transformation_contract_json(raw_json: str) -> TransformationContract:
         )
     try:
         parsed = strict_json_loads(raw_json)
-    except F01JcsCanonicalizationError as exc:
+    except (F01JcsCanonicalizationError, ValueError, TypeError) as exc:
         raise TransformationContractValidationError(
             f"JSON estrito F0.1 inválido para TransformationContract: {exc}",
             reason=REASON_INVALID_STRICT_JSON,

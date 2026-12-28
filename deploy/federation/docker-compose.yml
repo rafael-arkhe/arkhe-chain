@@ -24,7 +24,10 @@ services:
     build:
       context: ${ARKHE_REPO_PATH:-../../../arkhe}
       dockerfile: deploy/federation/Dockerfile.arkhe-services
+    read_only: true
+    cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
     entrypoint: ["/usr/local/bin/arkhe-cognition-server"]
     depends_on:
       cert-init:
@@ -49,7 +52,10 @@ services:
     build:
       context: ${ARKHE_REPO_PATH:-../../../arkhe}
       dockerfile: deploy/federation/Dockerfile.arkhe-services
+    read_only: true
+    cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
     entrypoint: ["/usr/local/bin/arkhe-lean-verifier-server"]
     depends_on:
       cert-init:
@@ -76,7 +82,10 @@ services:
     build:
       context: ${ARKHE_REPO_PATH:-../../../arkhe}
       dockerfile: deploy/federation/Dockerfile.arkhe-services
+    read_only: true
+    cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
     entrypoint: ["/usr/local/bin/arkhe-evidence-anchor-server"]
     depends_on:
       cert-init:
@@ -101,7 +110,10 @@ services:
     build:
       context: ../..
       dockerfile: deploy/federation/Dockerfile.arkhe-runtime
+    read_only: true
+    cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -156,7 +168,10 @@ services:
     build:
       context: ../..
       dockerfile: deploy/federation/Dockerfile.arkhe-runtime
+    read_only: true
+    cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
     entrypoint: ["/usr/local/bin/arkhe-safety-gateway"]
     depends_on:
       cert-init:

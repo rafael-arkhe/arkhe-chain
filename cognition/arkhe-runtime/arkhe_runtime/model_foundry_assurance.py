@@ -926,7 +926,7 @@ def parse_model_passport_json(raw_json: str) -> ModelPassport:
         )
     try:
         parsed = strict_json_loads(raw_json)
-    except F01JcsCanonicalizationError as exc:
+    except (F01JcsCanonicalizationError, ValueError, TypeError) as exc:
         raise ModelPassportValidationError(
             f"JSON estrito F0.1 inválido para ModelPassport: {exc}",
             reason=REASON_INVALID_STRICT_JSON,
