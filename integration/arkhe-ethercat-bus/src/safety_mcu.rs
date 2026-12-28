@@ -200,13 +200,53 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
     /// Aplica o desfecho de um ciclo do MCU de segurança ao anel redundante EtherCAT:
     /// sincroniza o estágio do watchdog, aciona preempção idempotente em `DeEnergized`
     /// e retém falhas duplas de enlace (`DoubleLinkLoss`) sob a trava do watchdog hierárquico.
-    #[allow(dead_code, unused_variables)]
     fn apply_mcu_outcome_to_ring(
         &mut self,
         outcome: CycleOutcome,
         requested: &[JointCommand; DOF_COUNT],
     ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
-        todo!("unificar pós-processamento EtherCatMaster")
+        // 4. Apply pre-PWM clamped commands to EtherCAT master or de-energize on contactor open.
+        self.master.set_watchdog_stage(outcome.stage);
+        if outcome.stage == WatchdogStage::DeEnergized || !outcome.contactor_energized {
+            if !self.deenergized_preempted {
+                self.deenergized_preempted = true;
+                self.master.trigger_barrier_preemption(
+                    "mcu-watchdog-deenergized",
+                    SafeStopMode::SafeTorqueOff,
+                    "safety MCU watchdog de-energized safety contactor",
+                );
+            }
+        } else {
+            self.deenergized_preempted = false;
+            let mut clamped_ethercat = [JointCommand::default(); DOF_COUNT];
+            for i in 0..DOF_COUNT {
+                clamped_ethercat[i] = JointCommand {
+                    target_position_rad: self.clamped_scratch[i].position_rad as f32,
+                    target_velocity_rad_s: self.clamped_scratch[i].velocity_radps as f32,
+                    target_torque_nm: self.clamped_scratch[i].torque_nm as f32,
+                    mode: requested[i].mode,
+                };
+            }
+            self.master.set_commands(clamped_ethercat)?;
+        }
+
+        // 5. Exchange PDO frames across the redundant 33-DOF EtherCAT ring.
+        // Em falha dupla de enlace, retém a escalação hierárquica no MCU (10 ms / 500 ms / 2000 ms)
+        // em vez de saltar diretamente para SafeTorqueOff.
+        let ring_report = match self.master.run_pdo_cycle() {
+            Ok(report) => report,
+            Err(MasterError::DoubleLinkLoss { .. }) => {
+                self.double_link_fault_latched = true;
+                self.master.last_ring_report()
+            }
+            Err(err) => return Err(SafetyMcuBusError::Master(err)),
+        };
+
+        Ok(SafetyMcuCycleReport {
+            mcu_outcome: outcome,
+            clamped_commands: self.clamped_scratch,
+            ring_report,
+        })
     }
 
     /// Execute one 1 kHz cycle:
@@ -255,48 +295,7 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
                 }
             };
 
-        // 4. Apply pre-PWM clamped commands to EtherCAT master or de-energize on contactor open.
-        self.master.set_watchdog_stage(outcome.stage);
-        if outcome.stage == WatchdogStage::DeEnergized || !outcome.contactor_energized {
-            if !self.deenergized_preempted {
-                self.deenergized_preempted = true;
-                self.master.trigger_barrier_preemption(
-                    "mcu-watchdog-deenergized",
-                    SafeStopMode::SafeTorqueOff,
-                    "safety MCU watchdog de-energized safety contactor",
-                );
-            }
-        } else {
-            self.deenergized_preempted = false;
-            let mut clamped_ethercat = [JointCommand::default(); DOF_COUNT];
-            for i in 0..DOF_COUNT {
-                clamped_ethercat[i] = JointCommand {
-                    target_position_rad: self.clamped_scratch[i].position_rad as f32,
-                    target_velocity_rad_s: self.clamped_scratch[i].velocity_radps as f32,
-                    target_torque_nm: self.clamped_scratch[i].torque_nm as f32,
-                    mode: requested[i].mode,
-                };
-            }
-            self.master.set_commands(clamped_ethercat)?;
-        }
-
-        // 5. Exchange PDO frames across the redundant 33-DOF EtherCAT ring.
-        // Em falha dupla de enlace, retém a escalação hierárquica no MCU (10 ms / 500 ms / 2000 ms)
-        // em vez de saltar diretamente para SafeTorqueOff.
-        let ring_report = match self.master.run_pdo_cycle() {
-            Ok(report) => report,
-            Err(MasterError::DoubleLinkLoss { .. }) => {
-                self.double_link_fault_latched = true;
-                self.master.last_ring_report()
-            }
-            Err(err) => return Err(SafetyMcuBusError::Master(err)),
-        };
-
-        Ok(SafetyMcuCycleReport {
-            mcu_outcome: outcome,
-            clamped_commands: self.clamped_scratch,
-            ring_report,
-        })
+        self.apply_mcu_outcome_to_ring(outcome, requested)
     }
 
     /// Simulate host SoC power loss / freeze for `elapsed_ms` 1 kHz hardware timer ticks
@@ -368,35 +367,8 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
             }
         };
 
-        if outcome.stage == WatchdogStage::DeEnergized || !outcome.contactor_energized {
-            self.master.trigger_barrier_preemption(
-                "mcu-watchdog-deenergized",
-                SafeStopMode::SafeTorqueOff,
-                "safety MCU watchdog de-energized safety contactor",
-            );
-        } else {
-            let mut clamped_ethercat = [JointCommand::default(); DOF_COUNT];
-            for i in 0..DOF_COUNT {
-                clamped_ethercat[i] = JointCommand {
-                    target_position_rad: self.clamped_scratch[i].position_rad as f32,
-                    target_velocity_rad_s: self.clamped_scratch[i].velocity_radps as f32,
-                    target_torque_nm: self.clamped_scratch[i].torque_nm as f32,
-                    mode: requested[i].mode,
-                };
-            }
-            self.master.set_commands(clamped_ethercat)?;
-        }
-
-        let ring_report = self.master.run_pdo_cycle()?;
-
-        Ok((
-            SafetyMcuCycleReport {
-                mcu_outcome: outcome,
-                clamped_commands: self.clamped_scratch,
-                ring_report,
-            },
-            admit_receipt,
-        ))
+        let report = self.apply_mcu_outcome_to_ring(outcome, requested)?;
+        Ok((report, admit_receipt))
     }
 }
 
