@@ -1,0 +1,591 @@
+"""Testes fail-first e de contrato para a Checklist AGI Verificável (48 itens / trava O-06).
+
+Valida:
+1. Teste negativo parametrizado nos 8 domínios (`F`, `E`, `V`, `R`, `S`, `G`, `P`, `O`):
+   remover qualquer domínio faz o verificador falhar fechado imediatamente;
+2. Bloqueio da trava `O-06`: qualquer cobertura `< 48/48` (como `30/48`) retorna
+   `freeze_gate = "FREEZE_NOT_AUTHORIZED"` e rejeita qualquer tentativa de override para
+   `"AUTHORIZED"`;
+3. Contrato fechado (`additionalProperties: false`), digest determinístico RFC 8785 JCS
+   e desserialização estrita F0.1 via `strict_json_loads`;
+4. Auditoria executável nos 4 repositórios (`arkhe-chain`, `arkhe`, `arkhe-os`,
+   `quadratic-agi`) registrando explicitamente as lacunas abertas (`F-03`, `E-01`, `P-06`,
+   `O-05`) e integração com `cross_repo_parity` e CLI `mvp_runner`.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from usf_mvp.agi_checklist_o06 import (
+    AGI_CHECKLIST_48_CATALOG,
+    AGI_CHECKLIST_DOMAIN_IDS,
+    AGI_CHECKLIST_DOMAIN_NAMES,
+    AGI_CHECKLIST_ITEMS_BY_DOMAIN,
+    AGI_CHECKLIST_TOTAL_ITEMS,
+    EXPLICIT_OPEN_GAP_ITEM_IDS,
+    FREEZE_GATE_AUTHORIZED,
+    FREEZE_GATE_NOT_AUTHORIZED,
+    ChecklistErrorCode,
+    ChecklistItemResult,
+    DomainAuditResult,
+    ItemEvidenceStatus,
+    audit_workspace_agi_checklist_48,
+    build_agi_checklist_48_report,
+    canonical_jcs_digest,
+    load_closed_report_from_json,
+    strict_json_loads,
+    validate_closed_report_dict,
+)
+from usf_mvp.contracts import ErrorCode, UsfError
+from usf_mvp.cross_repo_parity import verify_workspace_cross_repo_parity
+from usf_mvp.mvp_runner import main as mvp_runner_main
+
+_ARKHE_CHAIN_ROOT = Path(__file__).resolve().parents[3]
+
+_ARKHE_CHAIN_PROBED_PATHS: tuple[str, ...] = (
+    "cognition/arkhe-runtime/arkhe_runtime/agi_eval_protocol.py",
+    "cognition/arkhe-runtime/arkhe_runtime/transfer_contract.py",
+    "scripts/check_pt_br_locale.py",
+    "cognition/arkhe-runtime/arkhe_runtime/xu_tgr_normative_generality.py",
+    "cognition/arkhe-runtime/tests/test_xu_tgr_normative_generality.py",
+    "cognition/arkhe-runtime/arkhe_runtime/metalearning.py",
+    "cognition/arkhe-runtime/arkhe_runtime/planning.py",
+    "cognition/arkhe-runtime/arkhe_runtime/autonomous_state_management.py",
+    "python/usf_mvp/mvp_runner.py",
+    "cognition/arkhe-runtime/arkhe_runtime/agitb_signal_benchmark.py",
+    "cognition/arkhe-runtime/tests/test_agitb_signal_benchmark.py",
+    "cognition/arkhe-runtime/arkhe_runtime/human_parity_runner.py",
+    "python/usf_mvp/cross_repo_parity.py",
+    "python/usf_mvp/rc4_canon_validator.py",
+    "cognition/arkhe-runtime/arkhe_runtime/aaca_calibration_conformal.py",
+    "cognition/arkhe-runtime/arkhe_runtime/trajectory_safety.py",
+    "cognition/arkhe-runtime/arkhe_runtime/trajectory_risk_audit.py",
+    "python/usf_mvp/rc4_wire_codec.py",
+    "cognition/arkhe-runtime/arkhe_runtime/f01_jcs_core.py",
+    "python/usf_mvp/rc4_semantic_gate.py",
+    "python/usf_mvp/contracts.py",
+    "cognition/arkhe-runtime/arkhe_runtime/eval_receipt.py",
+    "cognition/arkhe-runtime/arkhe_runtime/attestation_bridge.py",
+    "schemas/usf/registry.json",
+    "python/usf_mvp/labs/lab02_database.py",
+    "cognition/arkhe-runtime/arkhe_runtime/aaca_db_recovery_verifier.py",
+    "contracts/agievm/src/ActionGate.sol",
+    "cognition/arkhe-runtime/arkhe_runtime/gate.py",
+    "kernel/arkhe-kernel/src/lib.rs",
+    "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py",
+    "cognition/arkhe-runtime/arkhe_runtime/telemetry_scan.py",
+    "cognition/arkhe-runtime/arkhe_runtime/broker_service.py",
+    "cognition/arkhe-runtime/arkhe_runtime/alignment_faking.py",
+    "scripts/behavioral_redteam.py",
+    "cognition/arkhe-runtime/arkhe_runtime/jinja_ssti_guard.py",
+    "cognition/arkhe-runtime/arkhe_runtime/unicode_adversarial.py",
+    "orchestration/arkhe-broker-daemon/src/kill_switch.rs",
+    "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py",
+    "cognition/arkhe-runtime/arkhe_runtime/scalable_oversight.py",
+    "scripts/check_nist_ai_rmf_matrix.py",
+    "scripts/check_eu_ai_act_gpai.py",
+    "scripts/audit_gate.py",
+    "ops/runbooks/ir-playbooks.md",
+    "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+    "cognition/arkhe-runtime/arkhe_runtime/portable_artifact_validator.py",
+    "scripts/verify_federation_contract.py",
+    "cognition/arkhe-runtime/arkhe_runtime/social.py",
+    "cognition/arkhe-runtime/arkhe_runtime/political_economy_observatory.py",
+    "governance/arkhe-governance/src/plural_deliberation.rs",
+    "governance/arkhe-governance/tests/plural_deliberation_coalition.rs",
+    "ops/otel",
+    "ops/prometheus",
+    "scripts/check_release_gates.py",
+    "scripts/verify_release_evidence.py",
+    "cognition/arkhe-runtime/arkhe_runtime/cost_model.py",
+    "ops/runbooks/slo-alerts.md",
+    "python/usf_mvp/external_reproduction_o05.py",
+    "python/usf_mvp/tests/test_external_reproduction_o05.py",
+    "python/usf_mvp/agi_checklist_o06.py",
+)
+
+_NEW_PROBE_MUTATION_CASES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "E-01",
+        "arkhe-chain",
+        "cognition/arkhe-runtime/arkhe_runtime/agitb_signal_benchmark.py",
+        "DeterministicAgitbSuiteEvaluator",
+    ),
+    (
+        "F-03",
+        "arkhe-chain",
+        "cognition/arkhe-runtime/arkhe_runtime/xu_tgr_normative_generality.py",
+        "StructuralNormativePolicy",
+    ),
+    (
+        "O-05",
+        "arkhe-chain",
+        "python/usf_mvp/external_reproduction_o05.py",
+        "verify_reproduction_bundle",
+    ),
+    (
+        "P-06",
+        "arkhe-chain",
+        "governance/arkhe-governance/src/plural_deliberation.rs",
+        "DataCoalitionPolicyResolver",
+    ),
+    (
+        "P-06",
+        "arkhe",
+        "arkhe-allo/src/DataCoalitionTreasury.sol",
+        "approveLicenseAndRelease",
+    ),
+    (
+        "P-01",
+        "arkhe",
+        "arkhe-monorepo/packages/identity/src/sovereignty.rs",
+        "Erc4337BindingVerifier",
+    ),
+    (
+        "P-02",
+        "arkhe",
+        "arkhe-monorepo/packages/identity/src/sovereignty.rs",
+        "CarPdsExitVerifier",
+    ),
+    (
+        "P-03",
+        "arkhe",
+        "safe-core-monorepo/crates/arkhe-web3-security/contracts/src/FederatedIdentityVerifier.sol",
+        "verifyAndRecordEasAttestation",
+    ),
+)
+
+
+def _create_isolated_4repo_workspace(base_dir: Path) -> tuple[Path, Path, Path, Path]:
+    """Cria workspace isolado com arquivos reais de `arkhe-chain` e árvores irmãs válidas."""
+    chain_root = base_dir / "arkhe-chain"
+    chain_root.mkdir(parents=True)
+    for rel_path in _ARKHE_CHAIN_PROBED_PATHS:
+        src = _ARKHE_CHAIN_ROOT / rel_path
+        dst = chain_root / rel_path
+        if src.is_dir():
+            dst.mkdir(parents=True, exist_ok=True)
+        elif src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+    arkhe_root = base_dir / "arkhe"
+    arkhe_files: dict[str, str] = {
+        "docs/GLOSSARIO-PT-BR.md": "# Glossário pt-BR\n",
+        "governance/usf-p7-contract.v1.json": json.dumps(
+            {"schema_version": "usf-p7-contract/v1"}, ensure_ascii=False
+        ),
+        "ARKHE-Documento-Mestre.md": "# Documento Mestre Arkhe\n",
+        "arkhe-allo/src/DataCoalitionTreasury.sol": (
+            "contract DataCoalitionTreasury {\n"
+            "    function verifyAttestation() external pure returns (bool) { return true; }\n"
+            "    function approveLicenseAndRelease() external {}\n"
+            "}\n"
+        ),
+        "arkhe-allo/test/DataCoalitionTreasury.t.sol": (
+            "contract DataCoalitionTreasuryTest {\n"
+            "    function testCanonicalDigestMatchesRustGoldenVector() public {}\n"
+            "}\n"
+        ),
+        "arkhe-monorepo/packages/identity/src/sovereignty.rs": (
+            "pub struct SocialRecoveryPolicy;\n"
+            "pub struct Erc4337AccountBinding;\n"
+            "pub struct Erc4337BindingVerifier;\n"
+            "pub struct CarPdsExitBundle;\n"
+            "pub struct CarPdsExitVerifier;\n"
+            "pub fn compute_exit_digest() {}\n"
+            "pub struct EasAttestationPayload;\n"
+            "pub struct EasAttestationVerifier;\n"
+            "pub fn compute_attestation_digest() {}\n"
+        ),
+        "arkhe-monorepo/packages/identity/tests/federated_sovereignty.rs": (
+            "fn p01_erc4337_binding_accepts_valid_and_rejects_tampered_or_weak_recovery() {}\n"
+            "fn p02_car_pds_exit_accepts_valid_and_rejects_corrupted_car_or_same_pds() {}\n"
+            "fn p03_eas_attestation_accepts_valid_and_rejects_revoked_expired_or_self_attested() {}\n"
+        ),
+        "safe-core-monorepo/crates/arkhe-web3-security/contracts/src/FederatedIdentityVerifier.sol": (
+            "contract FederatedIdentityVerifier {\n"
+            "    function registerErc4337Binding() external {}\n"
+            "    function verifyErc4337Binding() external pure returns (bool) { return true; }\n"
+            "    function verifyAndRecordEasAttestation() external {}\n"
+            "    function isEasAttestationValid() external pure returns (bool) { return true; }\n"
+            "}\n"
+        ),
+    }
+    for rel_path, content in arkhe_files.items():
+        target = arkhe_root / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    arkhe_os_root = base_dir / "arkhe-os"
+    (arkhe_os_root / "crates" / "arkhe-eval").mkdir(parents=True)
+    (arkhe_os_root / "crates" / "arkhe-replay").mkdir(parents=True)
+    (arkhe_os_root / "ARKHE_TECHNICAL_DOCUMENTATION.md").write_text(
+        "# Arkhe OS Technical Docs\n", encoding="utf-8"
+    )
+
+    qagi_root = base_dir / "quadratic-agi"
+    receipt_kernel = qagi_root / "packages" / "agi-core" / "src" / "agi_core" / "receipt_kernel.py"
+    receipt_kernel.parent.mkdir(parents=True)
+    receipt_kernel.write_text("# receipt kernel\n", encoding="utf-8")
+    (qagi_root / "arkhe-jules" / "crates" / "arkhe-jules-safety-sidecar").mkdir(parents=True)
+    (qagi_root / "arkhe-jules" / "crates" / "arkhe-jules-journal").mkdir(parents=True)
+    (qagi_root / "arkhe-jules" / "crates" / "arkhe-jules-cost").mkdir(parents=True)
+
+    return chain_root, arkhe_root, arkhe_os_root, qagi_root
+
+
+def _make_synthetic_domains(
+    *,
+    verified_count: int = 48,
+    drop_domain: str | None = None,
+) -> list[DomainAuditResult]:
+    """Constrói resultados sintéticos controlados para testes de contrato e trava O-06."""
+    domains: list[DomainAuditResult] = []
+    remaining_verified = verified_count
+    for domain_id in AGI_CHECKLIST_DOMAIN_IDS:
+        if domain_id == drop_domain:
+            continue
+        item_results: list[ChecklistItemResult] = []
+        for item_id in AGI_CHECKLIST_ITEMS_BY_DOMAIN[domain_id]:
+            spec = next(s for s in AGI_CHECKLIST_48_CATALOG if s.item_id == item_id)
+            if remaining_verified > 0:
+                status = ItemEvidenceStatus.VERIFIED
+                remaining_verified -= 1
+                gap_reason = None
+            elif item_id == "O-06":
+                status = ItemEvidenceStatus.BLOCKED_FAIL_CLOSED
+                gap_reason = "Trava O-06 ativa enquanto cobertura < 48/48."
+            else:
+                status = ItemEvidenceStatus.OPEN_GAP
+                gap_reason = f"Lacuna sintética aberta em {item_id}."
+            item_results.append(
+                ChecklistItemResult(
+                    item_id=spec.item_id,
+                    domain_id=spec.domain_id,
+                    title=spec.title,
+                    status=status,
+                    evidence_repos=("rafael-arkhe/arkhe-chain",),
+                    evidence_paths=("schemas/usf/registry.json",),
+                    summary=f"Evidência sintética para {spec.item_id}.",
+                    open_gap_reason=gap_reason,
+                )
+            )
+        domains.append(
+            DomainAuditResult(
+                domain_id=domain_id,
+                domain_name=AGI_CHECKLIST_DOMAIN_NAMES[domain_id],
+                total_items=len(item_results),
+                verified_items=sum(
+                    1 for item in item_results if item.status == ItemEvidenceStatus.VERIFIED
+                ),
+                open_gap_items=sum(
+                    1 for item in item_results if item.status == ItemEvidenceStatus.OPEN_GAP
+                ),
+                missing_items=0,
+                blocked_items=sum(
+                    1
+                    for item in item_results
+                    if item.status == ItemEvidenceStatus.BLOCKED_FAIL_CLOSED
+                ),
+                items=tuple(item_results),
+            )
+        )
+    return domains
+
+
+@pytest.mark.parametrize("removed_domain", AGI_CHECKLIST_DOMAIN_IDS)
+def test_removing_any_of_8_domains_fails_closed_immediately(removed_domain: str) -> None:
+    """Teste negativo obrigatório: remover qualquer um dos 8 domínios falha fechado."""
+    incomplete_domains = _make_synthetic_domains(verified_count=42, drop_domain=removed_domain)
+
+    with pytest.raises(UsfError) as exc_build:
+        build_agi_checklist_48_report(
+            incomplete_domains,
+            checked_repos=("rafael-arkhe/arkhe-chain",),
+        )
+    assert exc_build.value.code == ErrorCode.CONTRACT_MISMATCH
+    assert exc_build.value.details.get("checklist_code") == ChecklistErrorCode.DOMAIN_MISSING.value
+    assert removed_domain in exc_build.value.details.get("missing_domains", [])
+
+    # Também valida rejeição na desserialização de relatório JSON com domínio removido
+    full_report = build_agi_checklist_48_report(
+        _make_synthetic_domains(verified_count=30),
+        checked_repos=("rafael-arkhe/arkhe-chain",),
+    )
+    tampered = full_report.to_dict()
+    tampered["domains"] = [d for d in tampered["domains"] if d["domain_id"] != removed_domain]
+    with pytest.raises(UsfError) as exc_json:
+        validate_closed_report_dict(tampered)
+    assert exc_json.value.code == ErrorCode.CONTRACT_MISMATCH
+    assert exc_json.value.details.get("checklist_code") == ChecklistErrorCode.DOMAIN_MISSING.value
+
+
+@pytest.mark.parametrize("verified_count", [0, 15, 30, 44, 47])
+def test_o06_freeze_gate_blocks_under_48_and_rejects_authorized_override(
+    verified_count: int,
+) -> None:
+    """Trava O-06: qualquer cobertura < 48/48 impõe FREEZE_NOT_AUTHORIZED e bloqueia override."""
+    domains = _make_synthetic_domains(verified_count=verified_count)
+    report = build_agi_checklist_48_report(
+        domains,
+        checked_repos=("rafael-arkhe/arkhe-chain",),
+    )
+    assert report.total_items == AGI_CHECKLIST_TOTAL_ITEMS
+    assert report.verified_items == verified_count
+    assert report.freeze_gate == FREEZE_GATE_NOT_AUTHORIZED
+
+    # Tentativa direta de override para AUTHORIZED na construção deve falhar fechado
+    with pytest.raises(UsfError) as exc_override:
+        build_agi_checklist_48_report(
+            domains,
+            checked_repos=("rafael-arkhe/arkhe-chain",),
+            requested_freeze_gate=FREEZE_GATE_AUTHORIZED,
+        )
+    assert exc_override.value.code == ErrorCode.POLICY_DENIED
+    assert exc_override.value.details.get("checklist_code") == (
+        ChecklistErrorCode.FREEZE_OVERRIDE_FORBIDDEN.value
+    )
+
+    # Tentativa de adulterar JSON fechado para AUTHORIZED também deve falhar fechado
+    tampered = report.to_dict()
+    tampered["freeze_gate"] = FREEZE_GATE_AUTHORIZED
+    with pytest.raises(UsfError) as exc_json_override:
+        validate_closed_report_dict(tampered)
+    assert exc_json_override.value.code == ErrorCode.POLICY_DENIED
+    assert exc_json_override.value.details.get("checklist_code") == (
+        ChecklistErrorCode.FREEZE_OVERRIDE_FORBIDDEN.value
+    )
+
+
+def test_o06_allows_authorized_only_at_exact_48_of_48() -> None:
+    """Somente 48/48 itens VERIFIED em todos os 8 domínios libera AUTHORIZED."""
+    domains_48 = _make_synthetic_domains(verified_count=48)
+    report = build_agi_checklist_48_report(
+        domains_48,
+        checked_repos=("rafael-arkhe/arkhe-chain",),
+    )
+    assert report.verified_items == 48
+    assert report.freeze_gate == FREEZE_GATE_AUTHORIZED
+    reloaded = load_closed_report_from_json(json.dumps(report.to_dict(), ensure_ascii=False))
+    assert reloaded.report_jcs_digest == report.report_jcs_digest
+
+
+def test_closed_schema_additional_properties_false_jcs_and_strict_json() -> None:
+    """Garante additionalProperties: false, determinismo RFC 8785 JCS e strict_json_loads."""
+    assert canonical_jcs_digest({"b": 2, "a": 1}) == canonical_jcs_digest({"a": 1, "b": 2})
+
+    report = build_agi_checklist_48_report(
+        _make_synthetic_domains(verified_count=30),
+        checked_repos=("rafael-arkhe/arkhe-chain",),
+    )
+    with_extra_top = report.to_dict()
+    with_extra_top["campo_extra_proibido"] = True
+    with pytest.raises(UsfError) as exc_top:
+        validate_closed_report_dict(with_extra_top)
+    assert exc_top.value.code == ErrorCode.CONTRACT_MISMATCH
+    assert exc_top.value.details.get("checklist_code") == (
+        ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value
+    )
+
+    with_extra_domain = report.to_dict()
+    with_extra_domain["domains"][0]["extra_dom"] = 1
+    with pytest.raises(UsfError) as exc_dom:
+        validate_closed_report_dict(with_extra_domain)
+    assert exc_dom.value.details.get("checklist_code") == (
+        ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value
+    )
+
+    with_extra_item = report.to_dict()
+    with_extra_item["domains"][0]["items"][0]["extra_item"] = "x"
+    with pytest.raises(UsfError) as exc_item:
+        validate_closed_report_dict(with_extra_item)
+    assert exc_item.value.details.get("checklist_code") == (
+        ChecklistErrorCode.CLOSED_SCHEMA_VIOLATION.value
+    )
+
+    # strict_json_loads rejeita NaN e chaves duplicadas
+    with pytest.raises(UsfError):
+        strict_json_loads('{"valor": NaN}')
+    with pytest.raises(UsfError):
+        strict_json_loads('{"k": 1, "k": 2}')
+
+
+def test_workspace_audit_48_items_wires_real_probes_and_enforces_o06() -> None:
+    """Audita evidências reais no workspace: zero lacunas explícitas e trava O-06 exata."""
+    assert EXPLICIT_OPEN_GAP_ITEM_IDS == ()
+
+    report = audit_workspace_agi_checklist_48()
+    assert report.total_items == 48
+    assert len(report.domains) == 8
+    assert tuple(d.domain_id for d in report.domains) == AGI_CHECKLIST_DOMAIN_IDS
+    assert report.open_gaps == ()
+    assert report.open_gap_items == 0
+    assert report.partial_items == 0
+    assert report.report_jcs_digest.startswith("sha256:")
+
+    items_by_id = {item.item_id: item for domain in report.domains for item in domain.items}
+    # Sondas locais de arkhe-chain recém-conectadas devem ser VERIFIED
+    for local_item_id in ("E-01", "F-03", "O-05"):
+        assert items_by_id[local_item_id].status == ItemEvidenceStatus.VERIFIED
+
+    # Determinismo estrito entre duas execuções consecutivas
+    report_second = audit_workspace_agi_checklist_48()
+    assert report_second.report_jcs_digest == report.report_jcs_digest
+
+    # Trava O-06 autoriza exclusivamente quando todos os 48 itens são VERIFIED
+    o06_item = items_by_id["O-06"]
+    if len(report.checked_repos) == 4:
+        assert report.verified_items == 48
+        assert report.missing_items == 0
+        assert report.blocked_items == 0
+        assert report.freeze_gate == FREEZE_GATE_AUTHORIZED
+        assert o06_item.status == ItemEvidenceStatus.VERIFIED
+    else:
+        assert report.verified_items < 48
+        assert report.missing_items > 0
+        assert report.freeze_gate == FREEZE_GATE_NOT_AUTHORIZED
+        assert o06_item.status == ItemEvidenceStatus.BLOCKED_FAIL_CLOSED
+
+
+def test_isolated_4repo_workspace_reaches_48_of_48_and_fails_closed_without_arkhe(
+    tmp_path: Path,
+) -> None:
+    """Workspace completo atinge 48/48 (AUTHORIZED); ausência de arkhe bloqueia P-01..P-03/P-06."""
+    chain_root, arkhe_root, arkhe_os_root, qagi_root = _create_isolated_4repo_workspace(tmp_path)
+    full_report = audit_workspace_agi_checklist_48(
+        repo_root=chain_root,
+        arkhe_root=arkhe_root,
+        arkhe_os_root=arkhe_os_root,
+        quadratic_agi_root=qagi_root,
+        require_all_repos=True,
+    )
+    assert full_report.verified_items == 48
+    assert full_report.partial_items == 0
+    assert full_report.open_gap_items == 0
+    assert full_report.missing_items == 0
+    assert full_report.blocked_items == 0
+    assert full_report.freeze_gate == FREEZE_GATE_AUTHORIZED
+
+    items_by_id = {item.item_id: item for domain in full_report.domains for item in domain.items}
+    assert items_by_id["O-06"].status == ItemEvidenceStatus.VERIFIED
+    for wired_id in ("E-01", "F-03", "O-05", "P-01", "P-02", "P-03", "P-06"):
+        assert items_by_id[wired_id].status == ItemEvidenceStatus.VERIFIED
+
+    # Sem checkout irmão de rafael-arkhe/arkhe, P-01..P-03 e P-06 não podem ser mascarados como VERIFIED
+    no_arkhe_dir = tmp_path / "standalone_only"
+    standalone_chain = no_arkhe_dir / "arkhe-chain"
+    shutil.copytree(chain_root, standalone_chain)
+    partial_report = audit_workspace_agi_checklist_48(
+        repo_root=standalone_chain,
+        arkhe_os_root=arkhe_os_root,
+        quadratic_agi_root=qagi_root,
+    )
+    standalone_items = {
+        item.item_id: item for domain in partial_report.domains for item in domain.items
+    }
+    for cross_repo_p in ("P-01", "P-02", "P-03", "P-06"):
+        assert standalone_items[cross_repo_p].status == ItemEvidenceStatus.MISSING
+    assert partial_report.verified_items < 48
+    assert standalone_items["O-06"].status == ItemEvidenceStatus.BLOCKED_FAIL_CLOSED
+    assert partial_report.freeze_gate == FREEZE_GATE_NOT_AUTHORIZED
+
+
+@pytest.mark.parametrize(
+    ("item_id", "repo_key", "rel_path", "required_symbol"),
+    _NEW_PROBE_MUTATION_CASES,
+)
+def test_removing_any_new_probe_file_or_symbol_fails_closed_and_locks_o06(
+    tmp_path: Path,
+    item_id: str,
+    repo_key: str,
+    rel_path: str,
+    required_symbol: str,
+) -> None:
+    """Remover arquivo ou símbolo de qualquer nova sonda derruba <48/48 e trava O-06."""
+    # Subcaso A: remoção do arquivo da sonda
+    ws_file = tmp_path / "remove_file"
+    chain_a, arkhe_a, os_a, qagi_a = _create_isolated_4repo_workspace(ws_file)
+    repo_map_a = {"arkhe-chain": chain_a, "arkhe": arkhe_a}
+    (repo_map_a[repo_key] / rel_path).unlink()
+
+    report_file = audit_workspace_agi_checklist_48(
+        repo_root=chain_a,
+        arkhe_root=arkhe_a,
+        arkhe_os_root=os_a,
+        quadratic_agi_root=qagi_a,
+        require_all_repos=True,
+    )
+    items_a = {item.item_id: item for domain in report_file.domains for item in domain.items}
+    assert items_a[item_id].status == ItemEvidenceStatus.MISSING
+    assert report_file.verified_items < 48
+    assert items_a["O-06"].status == ItemEvidenceStatus.BLOCKED_FAIL_CLOSED
+    assert report_file.freeze_gate == FREEZE_GATE_NOT_AUTHORIZED
+
+    # Subcaso B: arquivo presente, mas símbolo obrigatório removido
+    ws_sym = tmp_path / "remove_symbol"
+    chain_b, arkhe_b, os_b, qagi_b = _create_isolated_4repo_workspace(ws_sym)
+    repo_map_b = {"arkhe-chain": chain_b, "arkhe": arkhe_b}
+    target_file = repo_map_b[repo_key] / rel_path
+    original_text = target_file.read_text(encoding="utf-8")
+    assert required_symbol in original_text
+    target_file.write_text(
+        original_text.replace(required_symbol, "SIMBOLO_REMOVIDO_TESTE"),
+        encoding="utf-8",
+    )
+
+    report_sym = audit_workspace_agi_checklist_48(
+        repo_root=chain_b,
+        arkhe_root=arkhe_b,
+        arkhe_os_root=os_b,
+        quadratic_agi_root=qagi_b,
+        require_all_repos=True,
+    )
+    items_b = {item.item_id: item for domain in report_sym.domains for item in domain.items}
+    assert items_b[item_id].status == ItemEvidenceStatus.MISSING
+    assert report_sym.verified_items < 48
+    assert items_b["O-06"].status == ItemEvidenceStatus.BLOCKED_FAIL_CLOSED
+    assert report_sym.freeze_gate == FREEZE_GATE_NOT_AUTHORIZED
+
+
+def test_cross_repo_parity_and_cli_consume_agi_checklist_o06(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Valida integração no consumidor cross_repo_parity e na CLI --verify-agi-checklist-o06."""
+    parity_report = verify_workspace_cross_repo_parity()
+    assert parity_report.passed is True
+    assert parity_report.agi_checklist_o06 is not None
+    assert parity_report.agi_checklist_o06["total_items"] == 48
+    assert parity_report.agi_checklist_o06["open_gaps"] == []
+    expected_parity_gate = (
+        FREEZE_GATE_AUTHORIZED
+        if parity_report.agi_checklist_o06["verified_items"] == AGI_CHECKLIST_TOTAL_ITEMS
+        else FREEZE_GATE_NOT_AUTHORIZED
+    )
+    assert parity_report.agi_checklist_o06["freeze_gate"] == expected_parity_gate
+
+    mvp_runner_main(["--verify-agi-checklist-o06"])
+    cli_payload = strict_json_loads(capsys.readouterr().out)
+    validated = validate_closed_report_dict(cli_payload)
+    assert validated.total_items == 48
+    assert validated.open_gaps == ()
+    expected_cli_gate = (
+        FREEZE_GATE_AUTHORIZED
+        if validated.verified_items == AGI_CHECKLIST_TOTAL_ITEMS
+        else FREEZE_GATE_NOT_AUTHORIZED
+    )
+    assert validated.freeze_gate == expected_cli_gate
+
+
+def test_agi_checklist_o06_module_has_zero_assert_statements() -> None:
+    """Garante zero nós `assert` em código produtivo (execução integral sob `python3 -O`)."""
+    source_path = _ARKHE_CHAIN_ROOT / "python" / "usf_mvp" / "agi_checklist_o06.py"
+    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+    assert_lines = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+    assert assert_lines == []

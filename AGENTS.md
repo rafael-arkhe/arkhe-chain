@@ -35,7 +35,7 @@ pre-commit run --all-files
 
 ### Manifesto Determinístico Softspace2 (`SOFTSPACE2-MANIFEST.sha256`)
 
-Qualquer edição em `cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py` ou nos módulos `cognition/arkhe-runtime/arkhe_runtime/softspace2_*.py` (e demais arquivos escopados em `SOFTSPACE2_SCOPED_FILES`) exige resselagem determinística de `docs/contracts/SOFTSPACE2-MANIFEST.sha256` antes do commit:
+Qualquer edição em `cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py`, nos módulos `cognition/arkhe-runtime/arkhe_runtime/softspace2_*.py`, em `evidence/arkhe-wormgraph/src/akg_mmr.rs` ou em `formal/spec/Softspace2KvLifecycle.{tla,cfg}` (e demais arquivos escopados em `SOFTSPACE2_SCOPED_FILES`) exige resselagem determinística de `docs/contracts/SOFTSPACE2-MANIFEST.sha256` antes do commit:
 
 ```bash
 python3 scripts/source_manifest.py --scope softspace2 --write
@@ -185,11 +185,10 @@ python3 -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" 
 
 ### TypeScript e Node (`surfaces-and-wasm`, `ptbr-localization`, `preflight-a11y` e `js-lint`)
 
-Workflows de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml`, job `build-and-test` em `.github/workflows/preflight-a11y.yml` e jobs `site-biome`, `melodic-lab-ng-lint`, `preflight-ng-lint`, `enterprise-typecheck`, `enterprise-a11y`, `govtech-typecheck`, `intra-typecheck` e `paybox-typecheck` em `.github/workflows/js-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml`).
+Workflows de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml`, job `build-and-test` em `.github/workflows/preflight-a11y.yml` e jobs `melodic-lab-ng-lint`, `preflight-ng-lint`, `enterprise-typecheck`, `enterprise-a11y`, `govtech-typecheck`, `intra-typecheck` e `paybox-typecheck` em `.github/workflows/js-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml`).
 
-- `site/` utiliza **Biome** (`biome check --error-on-warnings .` e `biome format .`).
 - `apps/melodic-lab` e `apps/preflight` mantêm **Angular ESLint (`ng lint`)**, preservando as regras de acessibilidade de template (`@angular-eslint/template/*` e `arkhe-a11y/no-unpaired-outline-none`).
-- `apps/arkhe-enterprise`, `apps/arkhe-govtech`, `apps/arkhe-intra` e `plugins/paybox` executam verificação estrita de tipos (`tsc --noEmit`).
+- `apps/arkhe-enterprise`, `apps/arkhe-govtech`, `apps/arkhe-intra` (incluindo a landing pública SSR em `/arkhe-chain`) e `plugins/paybox` executam verificação estrita de tipos (`tsc --noEmit`).
 
 ```bash
 pnpm install --frozen-lockfile
@@ -206,8 +205,6 @@ pnpm --filter @arkhe/intra run typecheck
 node packages/i18n-kit/bin/arkhe-i18n.mjs --check
 
 # Lint e formatação padronizados (paridade com .github/workflows/js-lint.yml)
-npm --prefix site run lint
-npm --prefix site run format:check
 pnpm --filter @arkhe/melodic-lab lint
 pnpm --filter @arkhe/preflight-ui lint
 pnpm --filter @arkhe/enterprise typecheck

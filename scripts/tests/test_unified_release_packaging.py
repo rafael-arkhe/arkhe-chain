@@ -13,6 +13,10 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   `config/release-manifest.json` ou `scripts/unified_release_packaging.py` deixar de casar com
   o regex `files:` do hook `unified-release-manifest-check` em `.pre-commit-config.yaml`,
   `test_precommit_hook_tracks_every_manifest_artifact_path` falha imediatamente.
+- Se o hook `unified-release-manifest-check` em `.pre-commit-config.yaml` deixar de usar
+  `language: system`, omitir `Cargo.toml` raiz no filtro `files:`, ou se a execução real do
+  comando `entry` falhar por drift de SHA-256 em `config/release-manifest.json`,
+  `test_precommit_hook_covers_root_cargo_version_and_executes_entry_cleanly` falha imediatamente.
 - Se `--generate --check --manifest <caminho_externo>` voltar a lançar `ValueError` em
   `relative_to(repo_root)`, `test_generate_and_check_supports_external_manifest_path` falha imediatamente.
 - Se `scripts/unified_release_packaging.py --check` for removido de
@@ -22,6 +26,14 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   `NaN`/`Infinity`) ou a dica de remediação de `[RELEASE_MANIFEST_SHA256_MISMATCH]` forem removidos
   de `scripts/unified_release_packaging.py`,
   `test_check_rejects_duplicate_json_keys_and_non_finite_constants_and_emits_remediation_hint`
+  falha imediatamente.
+- Se `loads_strict_json` for removido de `scripts/release_governance_contract.py` ou duplicado em
+  `scripts/unified_release_packaging.py`,
+  `test_strict_json_parser_centralized_in_release_governance_contract` falha imediatamente.
+- Se qualquer endurecimento fail-closed de `packaging/linux/build.py::verify_linux_packages`
+  (JSON estrito em `SHA256SUMS.json`, inventário fechado, bloqueio de segredos/symlinks ou
+  obrigatoriedade de `dpkg-deb`) for removido ou enfraquecido,
+  `test_verify_linux_packages_fails_closed_on_strict_json_inventory_secrets_symlinks_and_missing_dpkg`
   falha imediatamente.
 - Se a flag `--check-paths` ou a indexação `O(F)` / consulta `O(k)` via `set` de caminhos
   rastreados for removida ou deixar de detectar drift em artefatos alterados,
@@ -34,16 +46,30 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   `test_verify_linux_packages_rejects_symlinks_traversal_extra_and_secret_files`,
   `test_verify_linux_packages_requires_strict_parity_between_sums_txt_and_json` e
   `test_verify_linux_packages_fails_closed_when_dpkg_deb_unavailable` falham imediatamente.
+- Se `loads_strict_json` em `scripts/release_governance_contract.py` perder a delegação canônica
+  para `verify_federation_contract.loads_strict_json`, o `parse_float` finito `O(1)`
+  (`1e309`/`-1e309`/`1e1000`) ou a validação iterativa pós-decode `O(N)` contra surrogates UTF-8
+  (`\ud800`/`\udfff`),
+  `test_strict_json_rejects_overflow_and_surrogates_in_parser_and_manifest_verification` falha
+  imediatamente.
+- Se `_matches_json_type` perder `math.isfinite()` para valores `number` em
+  `validate_gate0_payload_v2()`, `test_validate_gate0_payload_v2_rejects_non_finite_floats` falha
+  imediatamente.
+- Se `scripts/release_governance_contract.py` mantiver chamadas `json.loads(...)`/`json.load(...)`
+  nuas (incluindo os 6 loaders de schema),
+  `test_release_governance_contract_ast_forbids_bare_json_loads` falha imediatamente.
 """
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import copy
 import importlib.util
 import io
 import json
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -56,16 +82,22 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import release_governance_contract  # noqa: E402
+import verify_federation_contract  # noqa: E402
 from release_governance_contract import (  # noqa: E402
     ERR_RELEASE_MANIFEST_CONTENT_DIGEST_MISMATCH,
     ERR_RELEASE_MANIFEST_MISSING_INTERFACE_FAMILY,
     ERR_RELEASE_MANIFEST_SHA256_INVALID,
     ERR_RELEASE_MANIFEST_SHA256_MISMATCH,
     ERR_RELEASE_MANIFEST_SHA256_VALIDATION_DISABLED,
+    GATE0_V2_SCHEMA_REL,
     LINUX_PACKAGING_BUILD_REL,
     RELEASE_MANIFEST_REL,
     REQUIRED_RELEASE_INTERFACE_FAMILIES,
     UNIFIED_RELEASE_PACKAGING_SCRIPT_REL,
+    load_gate0_v2_schema,
+    loads_strict_json,
+    validate_gate0_payload_v2,
     validate_release_manifest_contract,
     verify_release_manifest_checksums,
 )
@@ -385,6 +417,76 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
         )
         self.assertIn(sample_path, mutated_uncovered)
 
+    def test_precommit_hook_covers_root_cargo_version_and_executes_entry_cleanly(self) -> None:
+        """Falha se o hook pre-commit omitir `Cargo.toml` raiz, perder `language: system` ou falhar ao executar `entry`."""
+        hook_fields = _load_precommit_hook_fields(PRECOMMIT_HOOK_ID)
+        self.assertIsNotNone(
+            hook_fields,
+            msg=f"Hook `{PRECOMMIT_HOOK_ID}` não encontrado em `.pre-commit-config.yaml`.",
+        )
+        assert hook_fields is not None
+
+        self.assertEqual(
+            hook_fields.get("language"),
+            "system",
+            msg=f"Hook `{PRECOMMIT_HOOK_ID}` deve declarar `language: system` ({hook_fields!r}).",
+        )
+        self.assertEqual(
+            hook_fields.get("pass_filenames"),
+            "false",
+            msg=f"Hook `{PRECOMMIT_HOOK_ID}` deve declarar `pass_filenames: false` ({hook_fields!r}).",
+        )
+        entry = hook_fields.get("entry", "")
+        self.assertEqual(
+            entry,
+            f"python3 {UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --check",
+            msg=f"Comando `entry` inesperado no hook `{PRECOMMIT_HOOK_ID}`: {entry!r}",
+        )
+
+        files_regex = hook_fields.get("files", "")
+        compiled = re.compile(files_regex)
+        for critical_path in (
+            "Cargo.toml",
+            "packaging/core/sdk/arkhe_sdk.py",
+            "orchestration/arkhe-runtime/openapi.json",
+            "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+            "cognition/arkhe-cognition-sdk/Cargo.toml",
+        ):
+            self.assertIsNotNone(
+                compiled.search(critical_path),
+                msg=(
+                    f"O filtro `files:` do hook `{PRECOMMIT_HOOK_ID}` deve cobrir "
+                    f"`{critical_path}`."
+                ),
+            )
+        self.assertIsNone(
+            compiled.search("packaging/core/crates/untracked-sentinel/Cargo.toml"),
+            msg=(
+                f"O filtro `files:` do hook `{PRECOMMIT_HOOK_ID}` deve ancorar `Cargo.toml` "
+                "na raiz sem capturar manifestos Cargo não rastreados."
+            ),
+        )
+
+        cmd = shlex.split(entry)
+        if cmd and cmd[0] == "python3":
+            cmd[0] = sys.executable
+        proc = subprocess.run(
+            cmd,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=(
+                f"Execução do comando `entry` do hook `{PRECOMMIT_HOOK_ID}` falhou "
+                f"(exit={proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}"
+            ),
+        )
+        self.assertIn("PASS:", proc.stdout)
+
     def test_guardrail_preflight_runs_unified_release_manifest_check(self) -> None:
         """Falha se `guardrail_preflight.py::PREFLIGHT_STEPS` omitir `unified_release_packaging.py --check`."""
         preflight = _import_module("guardrail_preflight", GUARDRAIL_PREFLIGHT_SCRIPT_REL)
@@ -508,6 +610,336 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             mismatch_err_text = mismatch_stderr.getvalue()
             self.assertIn(f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]", mismatch_err_text)
             self.assertIn(expected_remediation_cmd, mismatch_err_text)
+
+    def test_strict_json_parser_centralized_in_release_governance_contract(self) -> None:
+        """Falha se `loads_strict_json` for removido do contrato ou duplicado em unified_release_packaging."""
+        self.assertEqual(loads_strict_json('{"ok": true, "n": 1}'), {"ok": True, "n": 1})
+
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED.*duplicada"):
+            loads_strict_json('{"a": 1, "a": 2}')
+
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED.*colisão.*NFC"):
+            loads_strict_json('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(constant=constant):
+                with self.assertRaisesRegex(ValueError, f"FAIL_CLOSED.*{re.escape(constant)}"):
+                    loads_strict_json(f'{{"x": {constant}}}')
+
+        self.assertIs(
+            loads_strict_json,
+            verify_federation_contract.loads_strict_json,
+            msg=(
+                "`scripts/release_governance_contract.py` deve delegar `loads_strict_json` "
+                "diretamente a `verify_federation_contract.loads_strict_json` (AACA/F0.1)."
+            ),
+        )
+        for duplicate_helper in (
+            "_reject_duplicate_json_keys",
+            "_reject_non_finite_json_constant",
+        ):
+            self.assertFalse(
+                hasattr(release_governance_contract, duplicate_helper),
+                msg=(
+                    f"`scripts/release_governance_contract.py` não deve manter cópia paralela "
+                    f"`{duplicate_helper}`."
+                ),
+            )
+
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        self.assertFalse(
+            hasattr(unified, "_loads_strict_json"),
+            msg="`scripts/unified_release_packaging.py` não deve duplicar `_loads_strict_json`.",
+        )
+        self.assertIs(unified.loads_strict_json, loads_strict_json)
+
+    def test_strict_json_rejects_overflow_and_surrogates_in_parser_and_manifest_verification(
+        self,
+    ) -> None:
+        """Falha se `loads_strict_json` ou a verificação do manifesto aceitar overflow IEEE-754 ou surrogates."""
+        for literal in ("1e309", "-1e309", "1e1000"):
+            with self.subTest(overflow_literal=literal):
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    loads_strict_json(f'{{"value": {literal}}}')
+
+        for label, payload in (
+            ("dict_value_high", '{"msg": "\\ud800"}'),
+            ("dict_value_low", '{"msg": "\\udfff"}'),
+            ("nested_list", '{"items": [{"nested": ["ok", "\\udc00"]}]}'),
+            ("dict_key", '{"\\ud800": 1}'),
+            ("root_string", '"\\ud800"'),
+        ):
+            with self.subTest(surrogate_case=label):
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                    loads_strict_json(payload)
+
+        # Par substituto válido (`\ud83d\ude00` -> 😀) e floats finitos permanecem aceitos.
+        self.assertEqual(
+            loads_strict_json('{"emoji": "\\ud83d\\ude00", "score": 0.25}'),
+            {"emoji": "\U0001f600", "score": 0.25},
+        )
+
+        # Validação iterativa O(N) em payload profundamente aninhado sem RecursionError.
+        depth = 400
+        nested_payload = "[" * depth + '"\\ud800"' + "]" * depth
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+            loads_strict_json(nested_payload)
+
+        # Loader de schema migrado deve herdar o mesmo bloqueio fail-closed.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            schema_file = tmp_root / GATE0_V2_SCHEMA_REL
+            schema_file.parent.mkdir(parents=True, exist_ok=True)
+            schema_file.write_text('{"type": "object", "x": 1e309}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                load_gate0_v2_schema(tmp_root)
+
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            base_manifest = tmp_path / "valid-release-manifest.json"
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                gen_rc = unified.main(["--generate", "--manifest", str(base_manifest)])
+            self.assertEqual(gen_rc, 0)
+            valid_raw = base_manifest.read_text(encoding="utf-8")
+
+            for literal in ("1e309", "-1e309"):
+                with self.subTest(manifest_overflow=literal):
+                    bad_raw = re.sub(
+                        r'"artifact_count":\s*\d+',
+                        f'"artifact_count": {literal}',
+                        valid_raw,
+                        count=1,
+                    )
+                    self.assertIn(f'"artifact_count": {literal}', bad_raw)
+                    bad_manifest = tmp_path / f"overflow-{literal}.json"
+                    bad_manifest.write_text(bad_raw, encoding="utf-8")
+                    stderr_buf = io.StringIO()
+                    with (
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(stderr_buf),
+                    ):
+                        rc = unified.main(["--check", "--manifest", str(bad_manifest)])
+                    self.assertEqual(
+                        rc,
+                        1,
+                        msg=f"Manifesto com overflow IEEE-754 ({literal}) deve ser rejeitado.",
+                    )
+                    self.assertIn("FAIL_CLOSED", stderr_buf.getvalue())
+
+            for surrogate_escape in ("\\ud800", "\\udfff"):
+                with self.subTest(manifest_surrogate=surrogate_escape):
+                    bad_raw = valid_raw.replace(
+                        '"schema": "arkhe-release-manifest/v1"',
+                        f'"schema": "arkhe-release-manifest/v1-{surrogate_escape}"',
+                        1,
+                    )
+                    self.assertIn(surrogate_escape, bad_raw)
+                    bad_manifest = tmp_path / f"surrogate-{surrogate_escape[2:]}.json"
+                    bad_manifest.write_text(bad_raw, encoding="utf-8")
+                    stderr_buf = io.StringIO()
+                    with (
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(stderr_buf),
+                    ):
+                        rc = unified.main(["--check", "--manifest", str(bad_manifest)])
+                    self.assertEqual(
+                        rc,
+                        1,
+                        msg=f"Manifesto com escape surrogate ({surrogate_escape}) deve ser rejeitado.",
+                    )
+                    self.assertIn("FAIL_CLOSED", stderr_buf.getvalue())
+
+    def test_validate_gate0_payload_v2_rejects_non_finite_floats(self) -> None:
+        """Falha se `_matches_json_type` / `validate_gate0_payload_v2` aceitar `inf`, `-inf` ou `nan`."""
+        number_schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["score"],
+            "properties": {
+                "score": {"type": "number"},
+            },
+        }
+        self.assertEqual(validate_gate0_payload_v2({"score": 0.5}, schema=number_schema), [])
+        self.assertEqual(validate_gate0_payload_v2({"score": 42}, schema=number_schema), [])
+        self.assertEqual(validate_gate0_payload_v2({"score": 10**400}, schema=number_schema), [])
+        self.assertTrue(validate_gate0_payload_v2({"score": True}, schema=number_schema))
+
+        for bad_float in (float("inf"), float("-inf"), float("nan")):
+            with self.subTest(bad_float=bad_float):
+                errors = validate_gate0_payload_v2({"score": bad_float}, schema=number_schema)
+                self.assertTrue(
+                    errors,
+                    msg=f"`validate_gate0_payload_v2` deve rejeitar float não finito: {bad_float!r}",
+                )
+
+    def test_release_governance_contract_ast_forbids_bare_json_loads(self) -> None:
+        """Guarda AST: proíbe chamadas diretas a `json.loads`/`json.load` em `scripts/release_governance_contract.py`."""
+
+        def _find_json_load_calls(source: str, label: str) -> list[str]:
+            tree = ast.parse(source, filename=label)
+            json_aliases: set[str] = set()
+            direct_load_aliases: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "json":
+                            json_aliases.add(alias.asname or alias.name)
+                elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                    for alias in node.names:
+                        if alias.name in ("loads", "load"):
+                            direct_load_aliases.add(alias.asname or alias.name)
+
+            hits: list[str] = []
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr in ("loads", "load")
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in json_aliases
+                ):
+                    hits.append(f"{label}:{node.lineno}")
+                elif isinstance(func, ast.Name) and func.id in direct_load_aliases:
+                    hits.append(f"{label}:{node.lineno}")
+            return hits
+
+        # Anti-vacuidade: o detector AST deve sinalizar `json.loads` e `from json import loads`.
+        self.assertEqual(
+            _find_json_load_calls("import json\nx = json.loads('{}')\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_json_load_calls("from json import loads as jl\nx = jl('{}')\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+
+        contract_path = ROOT / RELEASE_GOVERNANCE_CONTRACT_REL
+        violations = _find_json_load_calls(
+            contract_path.read_text(encoding="utf-8"),
+            RELEASE_GOVERNANCE_CONTRACT_REL,
+        )
+        self.assertEqual(
+            violations,
+            [],
+            msg=(
+                "Chamadas diretas a `json.loads`/`json.load` proibidas em "
+                f"`{RELEASE_GOVERNANCE_CONTRACT_REL}` (use `loads_strict_json` canônico): "
+                f"{violations}"
+            ),
+        )
+
+    def test_verify_linux_packages_fails_closed_on_strict_json_inventory_secrets_symlinks_and_missing_dpkg(
+        self,
+    ) -> None:
+        """Falha se `verify_linux_packages` aceitar JSON frouxo, inventário aberto, segredos, symlinks ou ausência de `dpkg-deb`."""
+        linux_build = _import_module("arkhe_linux_build", LINUX_PACKAGING_BUILD_REL)
+
+        def _build_fresh(base: Path) -> Path:
+            out_dir = base / "dist"
+            linux_build.build_linux_packages(
+                version="0.1.0",
+                out_dir=out_dir,
+                source_date_epoch=1760000000,
+            )
+            return out_dir
+
+        # 1. JSON estrito: chave duplicada em SHA256SUMS.json deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            sums_json_path = dist / "SHA256SUMS.json"
+            raw = sums_json_path.read_text(encoding="utf-8")
+            dup_raw = raw.replace(
+                '"architecture": "amd64",',
+                '"architecture": "amd64",\n  "architecture": "amd64",',
+                1,
+            )
+            self.assertNotEqual(dup_raw, raw)
+            sums_json_path.write_text(dup_raw, encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 2. JSON estrito: constantes não finitas (NaN/Infinity/-Infinity) em SHA256SUMS.json devem falhar fechado.
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(non_finite_constant=constant), tempfile.TemporaryDirectory() as tmp:
+                dist = _build_fresh(Path(tmp))
+                sums_json_path = dist / "SHA256SUMS.json"
+                raw = sums_json_path.read_text(encoding="utf-8")
+                bad_raw = re.sub(
+                    r'"source_date_epoch":\s*\d+',
+                    f'"source_date_epoch": {constant}',
+                    raw,
+                    count=1,
+                )
+                sums_json_path.write_text(bad_raw, encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                    linux_build.verify_linux_packages(dist)
+
+        # 3. Inventário fechado: arquivo extra não declarado em dist_dir deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            (dist / "unexpected-extra.bin").write_bytes(b"rogue")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 4. Inventário fechado: entrada extra em SHA256SUMS.json ausente em SHA256SUMS deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            sums_json_path = dist / "SHA256SUMS.json"
+            data = json.loads(sums_json_path.read_text(encoding="utf-8"))
+            data["files"]["ghost.deb"] = "a" * 64
+            sums_json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 5. Inventário fechado: entrada duplicada em SHA256SUMS deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            sums_txt_path = dist / "SHA256SUMS"
+            lines = sums_txt_path.read_text(encoding="utf-8").splitlines()
+            sums_txt_path.write_text("\n".join(lines + [lines[0]]) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 6. Bloqueio de segredos: arquivo proibido (ex.: credentials.json) em dist_dir deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            (dist / "credentials.json").write_text('{"token":"secret"}\n', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 7. Bloqueio de symlinks: symlink em dist_dir (ou no manifesto) deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dist = _build_fresh(tmp_path)
+            outside = tmp_path / "outside.txt"
+            outside.write_text("outside\n", encoding="utf-8")
+            (dist / "link.txt").symlink_to(outside)
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dist = _build_fresh(tmp_path)
+            real_json = tmp_path / "real-sums.json"
+            sums_json_path = dist / "SHA256SUMS.json"
+            real_json.write_text(sums_json_path.read_text(encoding="utf-8"), encoding="utf-8")
+            sums_json_path.unlink()
+            sums_json_path.symlink_to(real_json)
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 8. `dpkg-deb` obrigatório: ausência de `dpkg-deb` deve falhar fechado (não pular validação).
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            with mock.patch.object(linux_build.shutil, "which", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED.*dpkg-deb"):
+                    linux_build.verify_linux_packages(dist)
 
     def test_check_paths_detects_tracked_drift_in_ok_and_ignores_untracked(self) -> None:
         """Falha se `--check-paths` ou o índice O(F)/O(k) via `set` for removido ou não detectar drift."""

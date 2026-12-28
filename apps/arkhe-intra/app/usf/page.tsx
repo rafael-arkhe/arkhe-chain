@@ -1,6 +1,9 @@
 'use client';
 
-import { useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
+import { useRouter, useSearchParams } from 'next/navigation';
+import * as Tabs from '@radix-ui/react-tabs';
 import { useQuery } from '@tanstack/react-query';
 import {
   Download,
@@ -13,17 +16,28 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import { api, resolveGovernanceAccessState } from '@/lib/client';
 import type { User } from '@/lib/types';
 import {
   advanceRpcIdempotencyStep,
   buildConformanceReport,
+  buildUsfAuditArtifactBundle,
+  buildUsfViewHref,
   buildXcfReviewSummaryJson,
   detectDependencyCycles,
   evaluateTemporaryCleanup,
   filterUsfLabs,
+  filterUsfNegVectors,
   filterXcfFindings,
+  formatTelemetryFreshnessLabelPtBr,
+  hasActiveUsfListFilters,
+  isUsfAcMatrixTelemetryVerified,
   reconcileQuarantineRecord,
+  resolveNextUsfTabIndex,
+  resolveUsfConnectivityTauState,
+  resolveUsfViewId,
+  SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
   simulateAtomicPublish,
   simulateExecutionEscape,
   simulateRpcCrashUnknown,
@@ -44,10 +58,12 @@ import {
   USF_INITIAL_QUARANTINE,
   USF_INITIAL_SYSCALL_TRACE,
   USF_INITIAL_WORM_RECORDS,
+  USF_LAB_BY_ID,
   USF_LABS,
   USF_LOGICAL_HIERARCHY,
   USF_NEG_VECTORS,
   USF_NO_SECURITY_AUTHORITY_LABEL,
+  USF_ORIGINAL_RC4_SOURCE_STATUS,
   USF_POLICY_ENGINE_ID,
   USF_PRINCIPALS,
   USF_PUBLISH_PIPELINE_STEPS,
@@ -61,7 +77,9 @@ import {
   USF_RPC_TRANSFER_CONTRACT,
   USF_TRUST_CRITERIA,
   USF_TRUST_DOMAINS,
+  USF_VIEW_BY_ID,
   USF_VIEWS,
+  USF_XCF_BY_ID,
   USF_XCF_FINDINGS,
   validateInterfaceContractI5,
   type UsfArtifactRecord,
@@ -72,6 +90,7 @@ import {
   type UsfFsTestCategory,
   type UsfNegBucket,
   type UsfNegVector,
+  type UsfP7RepositorySnapshot,
   type UsfProjectionModality,
   type UsfProjectionRecord,
   type UsfPublishSimulationMode,
@@ -90,14 +109,23 @@ import {
   ArkheDrawer,
   Badge,
   CopyButton,
+  Digest,
+  Empty,
   LiveStatus,
   LoadingCards,
   Notice,
   PageTitle,
   QueryPanelState,
+  SearchFilterField,
 } from '@/components/ui';
 import { ConfirmDialog } from '@/components/confirm-dialog';
+import { useConnectivityState } from '@/components/providers';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
+
+const UsfAgiStudio = dynamic(
+  () => import('@/components/usf-agi-studio').then(mod => mod.UsfAgiStudio),
+  { loading: () => <LoadingCards /> },
+);
 
 type PolicyInspector = {
   subtitle: string;
@@ -157,12 +185,58 @@ const LAB_FAMILIES: ReadonlyArray<{ code: UsfFamilyCode; title: string }> = [
   { code: 'F', title: 'Família F · Foundry Services' },
 ];
 
-export default function UsfUnifiedStudioPage() {
+function UsfUnifiedStudioContent() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const connectivityState = useConnectivityState();
+  const requestedView = resolveUsfViewId(searchParams.get('view'));
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const accessState = resolveGovernanceAccessState(user);
+  const repoSnapshot = useQuery({
+    queryKey: ['usf-snapshot'],
+    queryFn: () => api<UsfP7RepositorySnapshot>('usf/snapshot'),
+    enabled: accessState === 'ready',
+  });
 
-  const [activeView, setActiveView] = useState<UsfViewId>('workspace');
+  const [activeView, setActiveView] = useState<UsfViewId>(requestedView);
   const [liveMessage, setLiveMessage] = useState('');
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [telemetryViewMode, setTelemetryViewMode] = useState<'ac' | 'labs'>('ac');
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine,
+  );
+
+  useEffect(() => {
+    setActiveView(requestedView);
+  }, [requestedView]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => {
+      setIsOnline(true);
+      setLiveMessage('Conexão restaurada. Telemetria USF P7 apta a revalidação.');
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      setLiveMessage(
+        'Conexão offline detectada. Estado de telemetria degradado em modo fail-closed para HOLD (CONEXAO_OFFLINE_DADOS_EM_CACHE).',
+      );
+    };
+    setIsOnline(window.navigator.onLine);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  function selectView(viewId: UsfViewId) {
+    setActiveView(viewId);
+    router.replace(buildUsfViewHref(viewId), { scroll: false });
+    const title = USF_VIEW_BY_ID.get(viewId)?.title ?? viewId;
+    setLiveMessage(`Visão alterada para ${title}.`);
+  }
 
   // Visão 1: Workspace (25 Labs)
   const [labFamily, setLabFamily] = useState<UsfFamilyCode | 'ALL'>('ALL');
@@ -272,6 +346,7 @@ export default function UsfUnifiedStudioPage() {
   const [xcfReviewedIds, setXcfReviewedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [xcfBlockersModalOpen, setXcfBlockersModalOpen] = useState(false);
   const [xcfTestsModalOpen, setXcfTestsModalOpen] = useState(false);
+  const [xcfExportError, setXcfExportError] = useState<string | null>(null);
   const xcfReturnFocusRef = useRef<HTMLButtonElement | null>(null);
 
   // Visão 8: Auditoria de Trust & Identidade
@@ -301,15 +376,9 @@ export default function UsfUnifiedStudioPage() {
     () => filterUsfLabs(USF_LABS, labFamily, labSearch),
     [labFamily, labSearch],
   );
-  const selectedLab = useMemo(
-    () => USF_LABS.find(l => l.id === selectedLabId) ?? USF_LABS[0],
-    [selectedLabId],
-  );
+  const selectedLab = USF_LAB_BY_ID.get(selectedLabId) ?? USF_LABS[0];
   const cycleStatus = useMemo(() => detectDependencyCycles(USF_LABS), []);
-  const graphSelectedLab = useMemo(
-    () => USF_LABS.find(l => l.id === graphSelectedId) ?? USF_LABS[5],
-    [graphSelectedId],
-  );
+  const graphSelectedLab = USF_LAB_BY_ID.get(graphSelectedId) ?? USF_LABS[5];
   const filteredFhs = useMemo(
     () => USF_FHS_MATRIX.filter(item => fhsFilter === 'ALL' || item.category === fhsFilter),
     [fhsFilter],
@@ -325,18 +394,10 @@ export default function UsfUnifiedStudioPage() {
     () => fsTests.filter(t => fsCatFilter === 'ALL' || t.category === fsCatFilter),
     [fsTests, fsCatFilter],
   );
-  const filteredNegVectors = useMemo(() => {
-    const q = negSearch.trim().toLowerCase();
-    return negVectors.filter(v => {
-      if (negBucketFilter !== 'ALL' && v.bucket !== negBucketFilter) return false;
-      if (!q) return true;
-      return (
-        v.id.toLowerCase().includes(q) ||
-        v.group.toLowerCase().includes(q) ||
-        v.description.toLowerCase().includes(q)
-      );
-    });
-  }, [negVectors, negBucketFilter, negSearch]);
+  const filteredNegVectors = useMemo(
+    () => filterUsfNegVectors(negVectors, negBucketFilter, negSearch),
+    [negVectors, negBucketFilter, negSearch],
+  );
   const fsPassCount = useMemo(() => fsTests.filter(t => t.verdict === 'PASS').length, [fsTests]);
   const negPassCount = useMemo(
     () => negVectors.filter(v => v.verdict === 'PASS').length,
@@ -350,19 +411,64 @@ export default function UsfUnifiedStudioPage() {
     () => filterXcfFindings(USF_XCF_FINDINGS, xcfSeverity, xcfSearch),
     [xcfSeverity, xcfSearch],
   );
-  const activeXcf = useMemo(
-    () => USF_XCF_FINDINGS.find(f => f.id === xcfSelectedId) ?? null,
-    [xcfSelectedId],
-  );
+  const activeXcf = (xcfSelectedId ? USF_XCF_BY_ID.get(xcfSelectedId) : undefined) ?? null;
   const xcfSummaryJson = useMemo(
     () => buildXcfReviewSummaryJson(USF_XCF_FINDINGS, xcfReviewedIds),
     [xcfReviewedIds],
   );
-  const currentViewMeta = useMemo(
-    () => USF_VIEWS.find(v => v.id === activeView) ?? USF_VIEWS[0],
-    [activeView],
+  const currentViewMeta = USF_VIEW_BY_ID.get(activeView) ?? USF_VIEWS[0];
+  const auditBundleJson = useMemo(
+    () =>
+      JSON.stringify(
+        buildUsfAuditArtifactBundle({
+          activeView,
+          conformanceReport,
+          repositorySnapshot: repoSnapshot.data ?? null,
+        }),
+        null,
+        2,
+      ),
+    [activeView, conformanceReport, repoSnapshot.data],
   );
+  const telemetryEvaluation = repoSnapshot.data?.ac_matrix_telemetry ?? null;
+  const verifiedTelemetry = isUsfAcMatrixTelemetryVerified(telemetryEvaluation)
+    ? telemetryEvaluation
+    : null;
+  const telemetryStatusCode = telemetryEvaluation?.status ?? 'FAIL_CLOSED_MISSING';
+  const telemetryStatusLabel = telemetryEvaluation
+    ? telemetryEvaluation.status_label_pt_br
+    : formatTelemetryFreshnessLabelPtBr('FAIL_CLOSED_MISSING');
+  const connectivityTauState = useMemo(
+    () => resolveUsfConnectivityTauState(isOnline, telemetryStatusCode),
+    [isOnline, telemetryStatusCode],
+  );
+  const effectiveTelemetryStatusCode = connectivityTauState.status;
+  const effectiveTelemetryStatusLabel = connectivityTauState.degradedToHold
+    ? 'HOLD (conexão offline · dados em cache)'
+    : telemetryStatusLabel;
   const currentRpcEnvelope = USF_RPC_ENVELOPES[rpcPreset];
+
+  const labFiltersActive = hasActiveUsfListFilters(labFamily, labSearch);
+  const negFiltersActive = hasActiveUsfListFilters(negBucketFilter, negSearch);
+  const xcfFiltersActive = hasActiveUsfListFilters(xcfSeverity, xcfSearch);
+
+  function resetLabFilters() {
+    setLabFamily('ALL');
+    setLabSearch('');
+    setLiveMessage('Filtros de laboratórios limpos.');
+  }
+
+  function resetNegFilters() {
+    setNegBucketFilter('ALL');
+    setNegSearch('');
+    setLiveMessage('Filtros de vetores negativos limpos.');
+  }
+
+  function resetXcfFilters() {
+    setXcfSeverity('ALL');
+    setXcfSearch('');
+    setLiveMessage('Filtros de achados XCF limpos.');
+  }
 
   function appendWorm(operation: string) {
     setWormSeq(prev => {
@@ -381,13 +487,19 @@ export default function UsfUnifiedStudioPage() {
   }
 
   function handleExportXcfJson() {
-    const blob = new Blob([xcfSummaryJson], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'usf-xcf-review-summary.json';
-    link.click();
-    URL.revokeObjectURL(url);
+    const downloaded = triggerBlobDownload(
+      xcfSummaryJson,
+      'application/json;charset=utf-8',
+      'usf-xcf-review-summary.json',
+    );
+    if (!downloaded) {
+      const errorMessage =
+        'Não foi possível exportar o resumo JSON da revisão XCF-001..009 neste ambiente.';
+      setXcfExportError(errorMessage);
+      setLiveMessage(errorMessage);
+      return;
+    }
+    setXcfExportError(null);
     setLiveMessage('Resumo JSON da revisão XCF-001..009 exportado.');
   }
 
@@ -429,9 +541,324 @@ export default function UsfUnifiedStudioPage() {
               <span className="usf-pill" data-tone="danger">
                 Freeze Gate: {USF_FREEZE_GATE_STATUS}
               </span>
+              <span
+                className="usf-pill"
+                data-tone={connectivityState.tone}
+                data-connectivity-tau={connectivityState.tau}
+                title={connectivityState.detailPtBr}
+              >
+                {connectivityState.labelPtBr}
+              </span>
               <span className="usf-pill">{USF_CONTRACT_VERSION}</span>
             </div>
             <span className="usf-mono">Visão ativa: {currentViewMeta.title}</span>
+          </section>
+
+          {!connectivityTauState.isOnline ? (
+            <div
+              className="panel"
+              role="status"
+              aria-live="polite"
+              data-testid="usf-connectivity-status-banner"
+            >
+              <strong>
+                {connectivityTauState.degradedToHold
+                  ? 'Modo offline (HOLD · fail-closed):'
+                  : 'Modo offline detectado:'}
+              </strong>{' '}
+              {connectivityTauState.degradedToHold ? (
+                <>
+                  Telemetria degradada de <code>VERIFIED</code> para <code>HOLD</code> (
+                  <code>{connectivityTauState.reasonCode}</code>). Dados em cache não são tratados
+                  como verificação ativa enquanto a conexão permanecer indisponível.
+                </>
+              ) : (
+                <>
+                  Sem conectividade de rede. O estado atual{' '}
+                  <code>{effectiveTelemetryStatusCode}</code> permanece preservado em modo
+                  fail-closed sem promoção para <code>VERIFIED</code>.
+                </>
+              )}
+            </div>
+          ) : null}
+
+          <section className="panel" aria-label="Ponte de repositório e schemas USF P7">
+            <div className="usf-toolbar">
+              <div>
+                <strong>Ponte de repositório USF P7</strong>
+                <p>
+                  Leitura verificada de <code>schemas/usf/registry.json</code>,{' '}
+                  <code>schemas/usf/canon_v1_rc4/</code> e <code>architecture-registry.toml</code>{' '}
+                  via <code>GET /api/usf/snapshot</code>.
+                </p>
+              </div>
+              <CopyButton
+                value={auditBundleJson}
+                label="Copiar pacote de auditoria USF P7 (JSON)"
+              />
+            </div>
+            {repoSnapshot.isPending || repoSnapshot.isError ? (
+              <QueryPanelState
+                isPending={repoSnapshot.isPending}
+                isError={repoSnapshot.isError}
+                error={repoSnapshot.error}
+                errorMessage="Não foi possível carregar o snapshot verificado do repositório USF P7."
+                onRetry={() => void repoSnapshot.refetch()}
+                retryDisabled={repoSnapshot.isFetching}
+              />
+            ) : repoSnapshot.data ? (
+              <div className="usf-context-pills">
+                <span
+                  className="usf-pill"
+                  data-tone={repoSnapshot.data.schema_registry.all_digests_verified ? 'info' : 'danger'}
+                >
+                  Schemas: {repoSnapshot.data.schema_registry.total_schemas} verificados (
+                  {repoSnapshot.data.schema_registry.offline_resolution_mode})
+                </span>
+                <span className="usf-pill" data-tone="info">
+                  RC4 Canon: {repoSnapshot.data.rc4_canon.message_count} mensagens ·{' '}
+                  {repoSnapshot.data.rc4_canon.enum_count} enums
+                </span>
+                <span className="usf-pill" data-tone="danger">
+                  ORIGINAL_RC4_SOURCE_127ED848: {USF_ORIGINAL_RC4_SOURCE_STATUS}
+                </span>
+                <span className="usf-pill">
+                  Crates canônicos:{' '}
+                  {repoSnapshot.data.architecture_registry_crates.map(c => c.crate_name).join(', ')}
+                </span>
+              </div>
+            ) : null}
+          </section>
+
+          <section
+            className="panel"
+            aria-label="Telemetria viva da matriz AC-01..AC-16 e 25 laboratórios"
+          >
+            <div className="usf-toolbar">
+              <div>
+                <h2>Telemetria Viva · Matriz AC-01..AC-16 (LAB-01..LAB-25)</h2>
+                <p>
+                  Contrato fechado <code>{SCHEMA_USF_AC_MATRIX_TELEMETRY_V1}</code> validado com
+                  digest determinístico RFC 8785 (JCS) e janela TTL em modo estritamente{' '}
+                  <strong>fail-closed</strong>.
+                </p>
+              </div>
+              <div className="usf-context-pills">
+                <span
+                  className="usf-pill"
+                  data-tone={
+                    verifiedTelemetry && !connectivityTauState.degradedToHold
+                      ? 'success'
+                      : connectivityTauState.degradedToHold
+                        ? 'warn'
+                        : 'danger'
+                  }
+                >
+                  {effectiveTelemetryStatusLabel}
+                </span>
+                <span className="usf-pill" data-tone="info">
+                  Estado: {effectiveTelemetryStatusCode}
+                </span>
+                {connectivityTauState.reasonCode ? (
+                  <span className="usf-pill" data-tone="warn">
+                    Motivo: {connectivityTauState.reasonCode}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+
+            {repoSnapshot.isPending ? (
+              <LoadingCards />
+            ) : verifiedTelemetry ? (
+              <>
+                <div className="usf-kpi-grid">
+                  <div className="usf-kpi">
+                    <small>Critérios AC-01..AC-16</small>
+                    <strong>
+                      {verifiedTelemetry.summary.passed_ac_gates} /{' '}
+                      {verifiedTelemetry.summary.total_ac_gates} PASS
+                    </strong>
+                    <span>Matriz executável verificada</span>
+                  </div>
+                  <div className="usf-kpi">
+                    <small>Laboratórios (LAB-01..LAB-25)</small>
+                    <strong>
+                      {verifiedTelemetry.summary.implemented_labs} /{' '}
+                      {verifiedTelemetry.summary.total_labs} implementados
+                    </strong>
+                    <span>
+                      {verifiedTelemetry.summary.verified_labs} verificados ·{' '}
+                      {verifiedTelemetry.summary.declared_or_not_run_labs} DECLARED/NOT_RUN
+                    </span>
+                  </div>
+                  <div className="usf-kpi">
+                    <small>Frescor / TTL</small>
+                    <strong>
+                      {verifiedTelemetry.age_seconds ?? 0}s /{' '}
+                      {verifiedTelemetry.max_age_seconds ?? 0}s
+                    </strong>
+                    <span>Medido em {verifiedTelemetry.snapshot.measured_at_utc}</span>
+                  </div>
+                  <div className="usf-kpi">
+                    <small>Integridade RFC 8785 (JCS)</small>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                      }}
+                      title={verifiedTelemetry.snapshot.jcs_sha256}
+                    >
+                      <Digest value={verifiedTelemetry.snapshot.jcs_sha256} compact />
+                      <CopyButton
+                        value={verifiedTelemetry.snapshot.jcs_sha256}
+                        label="Copiar digest JCS"
+                        copiedLabel="Digest JCS copiado"
+                        copiedAnnouncement="Digest JCS (RFC 8785) copiado para a área de transferência."
+                        failedAnnouncement="Não foi possível copiar o digest JCS. Confira a permissão do navegador."
+                      />
+                    </div>
+                    <span>{verifiedTelemetry.normative_gates.freeze_gate}</span>
+                  </div>
+                </div>
+
+                <div
+                  className="usf-filters"
+                  role="group"
+                  aria-label="Alternar visualização da telemetria viva"
+                  style={{ marginTop: 12 }}
+                >
+                  <button
+                    type="button"
+                    className="catalog-pill"
+                    aria-pressed={telemetryViewMode === 'ac'}
+                    onClick={() => setTelemetryViewMode('ac')}
+                  >
+                    Critérios AC-01..AC-16 ({verifiedTelemetry.snapshot.ac_gates.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="catalog-pill"
+                    aria-pressed={telemetryViewMode === 'labs'}
+                    onClick={() => setTelemetryViewMode('labs')}
+                  >
+                    Laboratórios LAB-01..LAB-25 ({verifiedTelemetry.snapshot.labs.length})
+                  </button>
+                </div>
+
+                {telemetryViewMode === 'ac' ? (
+                  <div className="usf-table-wrap" style={{ marginTop: 12 }}>
+                    <table className="usf-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">ID</th>
+                          <th scope="col">Critério Arquitetural</th>
+                          <th scope="col">Veredito</th>
+                          <th scope="col">Digest de Evidência</th>
+                          <th scope="col">Resumo</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {verifiedTelemetry.snapshot.ac_gates.map(gate => (
+                          <tr key={gate.ac_id}>
+                            <td className="usf-mono">{gate.ac_id}</td>
+                            <td>
+                              <strong>{gate.criterion}</strong>
+                              <div>
+                                <small>{gate.expected_evidence}</small>
+                              </div>
+                            </td>
+                            <td>
+                              <span
+                                className="usf-pill"
+                                data-tone={gate.verdict === 'PASS' ? 'success' : 'danger'}
+                              >
+                                {gate.verdict}
+                              </span>
+                            </td>
+                            <td className="usf-mono">
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                  flexWrap: 'wrap',
+                                }}
+                                title={gate.evidence_digest}
+                              >
+                                <Digest value={gate.evidence_digest} compact />
+                                <CopyButton
+                                  value={gate.evidence_digest}
+                                  label={`Copiar digest ${gate.ac_id}`}
+                                  copiedLabel={`Digest ${gate.ac_id} copiado`}
+                                  copiedAnnouncement={`Digest de evidência ${gate.ac_id} copiado para a área de transferência.`}
+                                  failedAnnouncement={`Não foi possível copiar o digest de evidência ${gate.ac_id}. Confira a permissão do navegador.`}
+                                />
+                              </div>
+                            </td>
+                            <td>{gate.summary_pt_br}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="usf-table-wrap" style={{ marginTop: 12 }}>
+                    <table className="usf-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">ID</th>
+                          <th scope="col">Domínio</th>
+                          <th scope="col">Implementação</th>
+                          <th scope="col">Nível Epistêmico</th>
+                          <th scope="col">Veredito</th>
+                          <th scope="col">Resumo</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {verifiedTelemetry.snapshot.labs.map(lab => (
+                          <tr key={lab.lab_id}>
+                            <td className="usf-mono">{lab.lab_id}</td>
+                            <td>{lab.domain}</td>
+                            <td>
+                              <span
+                                className="usf-pill"
+                                data-tone={lab.implemented ? 'success' : 'warn'}
+                              >
+                                {lab.implemented ? 'IMPLEMENTADO' : 'DECLARED / NOT_RUN'}
+                              </span>
+                            </td>
+                            <td className="usf-mono">{lab.epistemic_claim}</td>
+                            <td>
+                              <span
+                                className="usf-pill"
+                                data-tone={lab.verdict === 'PASS' ? 'success' : 'warn'}
+                              >
+                                {lab.verdict}
+                              </span>
+                            </td>
+                            <td>{lab.summary_pt_br}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            ) : (
+              <Notice>
+                <strong>{telemetryStatusLabel}</strong> ({telemetryStatusCode}):{' '}
+                {telemetryEvaluation?.reason_pt_br ??
+                  'Telemetria viva AC-01..AC-16 indisponível em modo fail-closed.'}{' '}
+                Nenhum status <code>PASS</code> ou contagem estática de laboratórios é sintetizado
+                na ausência de evidência válida. Portões preservados:{' '}
+                <code>Freeze Gate: {USF_FREEZE_GATE_STATUS}</code> ·{' '}
+                <code>{USF_NO_SECURITY_AUTHORITY_LABEL}</code> ·{' '}
+                <code>{USF_POLICY_ENGINE_ID}</code> ·{' '}
+                <code>ORIGINAL_RC4_SOURCE_127ED848 = {USF_ORIGINAL_RC4_SOURCE_STATUS}</code>.
+              </Notice>
+            )}
           </section>
 
           <div
@@ -439,18 +866,26 @@ export default function UsfUnifiedStudioPage() {
             role="tablist"
             aria-label="Navegação entre as 9 visões do USF P7 Unified Studio"
           >
-            {USF_VIEWS.map(view => (
+            {USF_VIEWS.map((view, idx) => (
               <button
                 key={view.id}
+                ref={el => {
+                  tabRefs.current[idx] = el;
+                }}
                 type="button"
                 role="tab"
                 id={`usf-tab-${view.id}`}
+                tabIndex={activeView === view.id ? 0 : -1}
                 aria-selected={activeView === view.id}
                 aria-controls={`usf-panel-${view.id}`}
                 className="usf-tab"
-                onClick={() => {
-                  setActiveView(view.id);
-                  setLiveMessage(`Visão alterada para ${view.title}.`);
+                onClick={() => selectView(view.id)}
+                onKeyDown={event => {
+                  const nextIdx = resolveNextUsfTabIndex(idx, event.key, USF_VIEWS.length);
+                  if (nextIdx === null) return;
+                  event.preventDefault();
+                  selectView(USF_VIEWS[nextIdx].id);
+                  tabRefs.current[nextIdx]?.focus();
                 }}
               >
                 {view.shortLabel}
@@ -495,9 +930,17 @@ export default function UsfUnifiedStudioPage() {
 
               <div className="usf-kpi-grid">
                 <div className="usf-kpi">
-                  <small>Laboratórios USF</small>
-                  <strong>{USF_LABS.length} labs</strong>
-                  <span>Famílias A–F canônicas</span>
+                  <small>Telemetria Viva (LAB-01..LAB-25)</small>
+                  <strong>
+                    {verifiedTelemetry
+                      ? `${verifiedTelemetry.summary.implemented_labs} / ${verifiedTelemetry.summary.total_labs} labs`
+                      : telemetryStatusCode}
+                  </strong>
+                  <span>
+                    {verifiedTelemetry
+                      ? `${verifiedTelemetry.summary.passed_ac_gates}/${verifiedTelemetry.summary.total_ac_gates} AC PASS · ${verifiedTelemetry.summary.declared_or_not_run_labs} DECLARED/NOT_RUN`
+                      : telemetryStatusLabel}
+                  </span>
                 </div>
                 <div className="usf-kpi">
                   <small>Execuções Confinadas</small>
@@ -530,66 +973,99 @@ export default function UsfUnifiedStudioPage() {
                     </button>
                   ))}
                 </div>
-                <input
-                  type="search"
-                  className="usf-search"
-                  aria-label="Pesquisar laboratórios por ID, nome ou escopo"
-                  placeholder="Buscar por ID, nome ou escopo…"
-                  value={labSearch}
-                  onChange={event => setLabSearch(event.target.value)}
-                />
+                <div className="usf-filters">
+                  <SearchFilterField
+                    id="usf-lab-search"
+                    className="api-tokens-search"
+                    ariaLabel="Pesquisar laboratórios por ID, nome ou escopo"
+                    placeholder="Buscar por ID, nome ou escopo…"
+                    clearLabel="Limpar busca de laboratórios"
+                    value={labSearch}
+                    onChange={setLabSearch}
+                    searchIconSize={16}
+                    clearIconSize={15}
+                  />
+                  {labFiltersActive ? (
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={resetLabFilters}
+                    >
+                      Limpar filtros
+                    </button>
+                  ) : null}
+                  <span className="api-tokens-filter-count" aria-live="polite">
+                    Exibindo {filteredLabs.length} de {USF_LABS.length} laboratórios
+                  </span>
+                </div>
               </div>
 
               <div className="usf-split">
                 <div className="usf-table-wrap">
-                  <table className="usf-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">ID</th>
-                        <th scope="col">Laboratório</th>
-                        <th scope="col">Escopo</th>
-                        <th scope="col">Perfis</th>
-                        <th scope="col">Status</th>
-                        <th scope="col">Ação</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {filteredLabs.map(lab => (
-                        <tr key={lab.id}>
-                          <td className="usf-mono">{lab.id}</td>
-                          <td>
-                            <strong>{lab.name}</strong>
-                            <div>
-                              <small>Família {lab.family}</small>
-                            </div>
-                          </td>
-                          <td>{lab.scope}</td>
-                          <td className="usf-mono">{lab.profiles}</td>
-                          <td>
-                            <span
-                              className="usf-pill"
-                              data-tone={lab.status === 'DESIGN_DEFINED' ? 'info' : undefined}
-                            >
-                              {lab.status}
-                            </span>
-                          </td>
-                          <td>
-                            <button
-                              type="button"
-                              className="button secondary"
-                              aria-pressed={selectedLab.id === lab.id}
-                              onClick={() => {
-                                setSelectedLabId(lab.id);
-                                setLiveMessage(`Laboratório ${lab.id} selecionado no inspetor.`);
-                              }}
-                            >
-                              Inspecionar
-                            </button>
-                          </td>
+                  {filteredLabs.length === 0 ? (
+                    <Empty title="Nenhum laboratório corresponde aos filtros">
+                      <p>
+                        Ajuste a família selecionada ou o termo de busca para visualizar os 25
+                        laboratórios canônicos.
+                      </p>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        onClick={resetLabFilters}
+                      >
+                        Limpar filtros
+                      </button>
+                    </Empty>
+                  ) : (
+                    <table className="usf-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">ID</th>
+                          <th scope="col">Laboratório</th>
+                          <th scope="col">Escopo</th>
+                          <th scope="col">Perfis</th>
+                          <th scope="col">Status</th>
+                          <th scope="col">Ação</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {filteredLabs.map(lab => (
+                          <tr key={lab.id}>
+                            <td className="usf-mono">{lab.id}</td>
+                            <td>
+                              <strong>{lab.name}</strong>
+                              <div>
+                                <small>Família {lab.family}</small>
+                              </div>
+                            </td>
+                            <td>{lab.scope}</td>
+                            <td className="usf-mono">{lab.profiles}</td>
+                            <td>
+                              <span
+                                className="usf-pill"
+                                data-tone={lab.status === 'DESIGN_DEFINED' ? 'info' : undefined}
+                              >
+                                {lab.status}
+                              </span>
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="button secondary"
+                                aria-pressed={selectedLab.id === lab.id}
+                                onClick={() => {
+                                  setSelectedLabId(lab.id);
+                                  setLiveMessage(`Laboratório ${lab.id} selecionado no inspetor.`);
+                                }}
+                              >
+                                Inspecionar
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
                 </div>
 
                 <aside className="panel" aria-label="Inspetor de perfil de isolamento FS-ADR-003">
@@ -678,9 +1154,17 @@ export default function UsfUnifiedStudioPage() {
 
               <div className="usf-kpi-grid">
                 <div className="usf-kpi">
-                  <small>Nós do Grafo</small>
-                  <strong>{USF_LABS.length} labs</strong>
-                  <span>6 famílias ordenadas</span>
+                  <small>Nós do Grafo (Telemetria Viva)</small>
+                  <strong>
+                    {verifiedTelemetry
+                      ? `${verifiedTelemetry.summary.implemented_labs} / ${verifiedTelemetry.summary.total_labs} labs`
+                      : telemetryStatusCode}
+                  </strong>
+                  <span>
+                    {verifiedTelemetry
+                      ? '6 famílias ordenadas · evidência verificada'
+                      : telemetryStatusLabel}
+                  </span>
                 </div>
                 <div className="usf-kpi">
                   <small>Ciclos Detectados</small>
@@ -825,86 +1309,81 @@ export default function UsfUnifiedStudioPage() {
                 </div>
               </div>
 
-              <div className="usf-filters" role="tablist" aria-label="Abas de inspeção de execução">
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={dbgTab === 'dims'}
-                  onClick={() => setDbgTab('dims')}
-                >
-                  Perfil Mínimo (13 Dimensões)
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={dbgTab === 'trace'}
-                  onClick={() => setDbgTab('trace')}
-                >
-                  Debugger &amp; Trace de Syscalls ({syscallTrace.length})
-                </button>
-              </div>
+              <Tabs.Root
+                value={dbgTab}
+                onValueChange={value => setDbgTab(value as 'dims' | 'trace')}
+              >
+                <Tabs.List className="usf-filters" aria-label="Abas de inspeção de execução">
+                  <Tabs.Trigger value="dims" className="usf-tab">
+                    Perfil Mínimo (13 Dimensões)
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="trace" className="usf-tab">
+                    Debugger &amp; Trace de Syscalls ({syscallTrace.length})
+                  </Tabs.Trigger>
+                </Tabs.List>
 
-              {dbgTab === 'dims' ? (
-                <div className="usf-table-wrap" style={{ marginTop: 14 }}>
-                  <table className="usf-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">#</th>
-                        <th scope="col">Dimensão (Seção 6.1)</th>
-                        <th scope="col">Propriedade Aplicada</th>
-                        <th scope="col">Digest de Evidência</th>
-                        <th scope="col">Estado</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {USF_CONFINEMENT_DIMENSIONS.map(dim => (
-                        <tr key={dim.id}>
-                          <td className="usf-mono">{dim.index}</td>
-                          <td>
-                            <strong>{dim.name}</strong>
-                          </td>
-                          <td>{dim.property}</td>
-                          <td className="usf-mono">{dim.evidenceDigest}</td>
-                          <td>
-                            <span className="usf-pill" data-tone="success">
-                              {dim.state}
-                            </span>
-                          </td>
+                <Tabs.Content value="dims">
+                  <div className="usf-table-wrap" style={{ marginTop: 14 }}>
+                    <table className="usf-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">#</th>
+                          <th scope="col">Dimensão (Seção 6.1)</th>
+                          <th scope="col">Propriedade Aplicada</th>
+                          <th scope="col">Digest de Evidência</th>
+                          <th scope="col">Estado</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <div className="usf-table-wrap" style={{ marginTop: 14 }}>
-                  <table className="usf-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">Timestamp</th>
-                        <th scope="col">Operação / Syscall</th>
-                        <th scope="col">Alvo / Escopo</th>
-                        <th scope="col">Decisão</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {syscallTrace.map((row, idx) => (
-                        <tr key={`${row.timestamp}-${row.operation}-${idx}`}>
-                          <td className="usf-mono">{row.timestamp}</td>
-                          <td className="usf-mono">{row.operation}</td>
-                          <td className="usf-mono">{row.target}</td>
-                          <td>
-                            <span className="usf-pill" data-tone={row.blocked ? 'danger' : 'success'}>
-                              {row.decision}
-                            </span>
-                          </td>
+                      </thead>
+                      <tbody>
+                        {USF_CONFINEMENT_DIMENSIONS.map(dim => (
+                          <tr key={dim.id}>
+                            <td className="usf-mono">{dim.index}</td>
+                            <td>
+                              <strong>{dim.name}</strong>
+                            </td>
+                            <td>{dim.property}</td>
+                            <td className="usf-mono">{dim.evidenceDigest}</td>
+                            <td>
+                              <span className="usf-pill" data-tone="success">
+                                {dim.state}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </Tabs.Content>
+
+                <Tabs.Content value="trace">
+                  <div className="usf-table-wrap" style={{ marginTop: 14 }}>
+                    <table className="usf-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Timestamp</th>
+                          <th scope="col">Operação / Syscall</th>
+                          <th scope="col">Alvo / Escopo</th>
+                          <th scope="col">Decisão</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
+                      </thead>
+                      <tbody>
+                        {syscallTrace.map((row, idx) => (
+                          <tr key={`${row.timestamp}-${row.operation}-${idx}`}>
+                            <td className="usf-mono">{row.timestamp}</td>
+                            <td className="usf-mono">{row.operation}</td>
+                            <td className="usf-mono">{row.target}</td>
+                            <td>
+                              <span className="usf-pill" data-tone={row.blocked ? 'danger' : 'success'}>
+                                {row.decision}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </Tabs.Content>
+              </Tabs.Root>
             </section>
           ) : null}
 
@@ -956,32 +1435,31 @@ export default function UsfUnifiedStudioPage() {
                 </div>
               </div>
 
-              <div className="usf-filters" role="tablist" aria-label="Abas do Policy & Mount Manager">
-                {(
-                  [
-                    ['hierarchy', 'Hierarquia /usf/'],
-                    ['projections', 'Projeções e Intercâmbios'],
-                    ['fhs', 'Matriz FHS (15)'],
-                    ['leases', 'Temporários e Leases'],
-                  ] as const
-                ).map(([id, label]) => (
-                  <button
-                    key={id}
-                    type="button"
-                    role="tab"
-                    className="usf-tab"
-                    aria-selected={policyTab === id}
-                    onClick={() => setPolicyTab(id)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+              <Tabs.Root
+                value={policyTab}
+                onValueChange={value =>
+                  setPolicyTab(value as 'hierarchy' | 'projections' | 'fhs' | 'leases')
+                }
+              >
+                <Tabs.List className="usf-filters" aria-label="Abas do Policy & Mount Manager">
+                  {(
+                    [
+                      ['hierarchy', 'Hierarquia /usf/'],
+                      ['projections', 'Projeções e Intercâmbios'],
+                      ['fhs', 'Matriz FHS (15)'],
+                      ['leases', 'Temporários e Leases'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <Tabs.Trigger key={id} value={id} className="usf-tab">
+                      {label}
+                    </Tabs.Trigger>
+                  ))}
+                </Tabs.List>
 
-              <div className="usf-split" style={{ marginTop: 14 }}>
-                <div>
-                  {policyTab === 'hierarchy' ? (
-                    <div className="usf-table-wrap">
+                <div className="usf-split" style={{ marginTop: 14 }}>
+                  <div>
+                    <Tabs.Content value="hierarchy">
+                      <div className="usf-table-wrap">
                       <table className="usf-table">
                         <thead>
                           <tr>
@@ -1027,10 +1505,10 @@ export default function UsfUnifiedStudioPage() {
                         </tbody>
                       </table>
                     </div>
-                  ) : null}
+                    </Tabs.Content>
 
-                  {policyTab === 'projections' ? (
-                    <div className="usf-form-stack">
+                    <Tabs.Content value="projections">
+                      <div className="usf-form-stack">
                       <div className="usf-toolbar">
                         <span>Mediação de Projeções e Intercâmbio Controlado (FS-ADR-002)</span>
                         <button
@@ -1122,10 +1600,10 @@ export default function UsfUnifiedStudioPage() {
                         </table>
                       </div>
                     </div>
-                  ) : null}
+                    </Tabs.Content>
 
-                  {policyTab === 'fhs' ? (
-                    <div className="usf-form-stack">
+                    <Tabs.Content value="fhs">
+                      <div className="usf-form-stack">
                       <div className="usf-filters" role="group" aria-label="Filtrar Matriz FHS">
                         {FHS_FILTERS.map(([cat, label]) => (
                           <button
@@ -1184,10 +1662,10 @@ export default function UsfUnifiedStudioPage() {
                         </table>
                       </div>
                     </div>
-                  ) : null}
+                    </Tabs.Content>
 
-                  {policyTab === 'leases' ? (
-                    <div className="usf-form-stack">
+                    <Tabs.Content value="leases">
+                      <div className="usf-form-stack">
                       <div className="usf-toolbar">
                         <span>Limpeza Segura de Temporários e Leases (FS-ADR-006 · 9.1–9.3)</span>
                         <button
@@ -1310,25 +1788,26 @@ export default function UsfUnifiedStudioPage() {
                         </table>
                       </div>
                     </div>
-                  ) : null}
-                </div>
+                    </Tabs.Content>
+                  </div>
 
-                <aside className="panel" aria-label="Inspetor lateral do Policy & Mount Manager">
-                  <p className="eyebrow">{policyInspector.subtitle}</p>
-                  <h3 className="usf-mono">{policyInspector.title}</h3>
-                  <dl className="usf-dl">
-                    {policyInspector.rows.map(([k, v]) => (
-                      <div key={k}>
-                        <dt>{k}</dt>
-                        <dd className="usf-mono">{v}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                  <p>
-                    <small>{policyInspector.note}</small>
-                  </p>
-                </aside>
-              </div>
+                  <aside className="panel" aria-label="Inspetor lateral do Policy & Mount Manager">
+                    <p className="eyebrow">{policyInspector.subtitle}</p>
+                    <h3 className="usf-mono">{policyInspector.title}</h3>
+                    <dl className="usf-dl">
+                      {policyInspector.rows.map(([k, v]) => (
+                        <div key={k}>
+                          <dt>{k}</dt>
+                          <dd className="usf-mono">{v}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                    <p>
+                      <small>{policyInspector.note}</small>
+                    </p>
+                  </aside>
+                </div>
+              </Tabs.Root>
             </section>
           ) : null}
 
@@ -1409,40 +1888,28 @@ export default function UsfUnifiedStudioPage() {
                 </Notice>
               ) : null}
 
-              <div className="usf-filters" role="tablist" aria-label="Abas de Artefatos e Evidências">
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={evTab === 'artifacts'}
-                  onClick={() => setEvTab('artifacts')}
-                >
-                  Artefatos Imutáveis ({artifacts.length})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={evTab === 'worm'}
-                  onClick={() => setEvTab('worm')}
-                >
-                  Registros WORM (Append-Only)
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={evTab === 'quarantine'}
-                  onClick={() => setEvTab('quarantine')}
-                >
-                  Quarentena &amp; Reconciliação ({activeQuarantineCount})
-                </button>
-              </div>
+              <Tabs.Root
+                value={evTab}
+                onValueChange={value =>
+                  setEvTab(value as 'artifacts' | 'worm' | 'quarantine')
+                }
+              >
+                <Tabs.List className="usf-filters" aria-label="Abas de Artefatos e Evidências">
+                  <Tabs.Trigger value="artifacts" className="usf-tab">
+                    Artefatos Imutáveis ({artifacts.length})
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="worm" className="usf-tab">
+                    Registros WORM (Append-Only)
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="quarantine" className="usf-tab">
+                    Quarentena &amp; Reconciliação ({activeQuarantineCount})
+                  </Tabs.Trigger>
+                </Tabs.List>
 
-              <div className="usf-split" style={{ marginTop: 14 }}>
-                <div className="usf-table-wrap">
-                  {evTab === 'artifacts' ? (
-                    <table className="usf-table">
+                <div className="usf-split" style={{ marginTop: 14 }}>
+                  <div className="usf-table-wrap">
+                    <Tabs.Content value="artifacts">
+                      <table className="usf-table">
                       <thead>
                         <tr>
                           <th scope="col">Artefato</th>
@@ -1489,10 +1956,10 @@ export default function UsfUnifiedStudioPage() {
                         ))}
                       </tbody>
                     </table>
-                  ) : null}
+                    </Tabs.Content>
 
-                  {evTab === 'worm' ? (
-                    <table className="usf-table">
+                    <Tabs.Content value="worm">
+                      <table className="usf-table">
                       <thead>
                         <tr>
                           <th scope="col">Registro ID</th>
@@ -1516,10 +1983,10 @@ export default function UsfUnifiedStudioPage() {
                         ))}
                       </tbody>
                     </table>
-                  ) : null}
+                    </Tabs.Content>
 
-                  {evTab === 'quarantine' ? (
-                    <table className="usf-table">
+                    <Tabs.Content value="quarantine">
+                      <table className="usf-table">
                       <thead>
                         <tr>
                           <th scope="col">Registro Incerto</th>
@@ -1566,10 +2033,10 @@ export default function UsfUnifiedStudioPage() {
                         ))}
                       </tbody>
                     </table>
-                  ) : null}
-                </div>
+                    </Tabs.Content>
+                  </div>
 
-                <aside className="panel" aria-label="Inspetor de artefato e trilha de commit">
+                  <aside className="panel" aria-label="Inspetor de artefato e trilha de commit">
                   <p className="eyebrow">PROVENIÊNCIA &amp; SEQUÊNCIA (FS-ADR-005)</p>
                   <h3>{inspectedArtifact.id}</h3>
                   <dl className="usf-dl">
@@ -1629,6 +2096,7 @@ export default function UsfUnifiedStudioPage() {
                   </ol>
                 </aside>
               </div>
+              </Tabs.Root>
             </section>
           ) : null}
 
@@ -1708,38 +2176,24 @@ export default function UsfUnifiedStudioPage() {
                 </div>
               </div>
 
-              <div className="usf-filters" role="tablist" aria-label="Abas do Executor de Conformidade">
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={confTab === 'fs'}
-                  onClick={() => setConfTab('fs')}
-                >
-                  Filesystem (14 Obrigatórios)
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={confTab === 'neg'}
-                  onClick={() => setConfTab('neg')}
-                >
-                  Vetores Negativos UCC (NEG-001..035)
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={confTab === 'profiles'}
-                  onClick={() => setConfTab('profiles')}
-                >
-                  Perfis de Conformidade (C0..C5)
-                </button>
-              </div>
+              <Tabs.Root
+                value={confTab}
+                onValueChange={value => setConfTab(value as 'fs' | 'neg' | 'profiles')}
+              >
+                <Tabs.List className="usf-filters" aria-label="Abas do Executor de Conformidade">
+                  <Tabs.Trigger value="fs" className="usf-tab">
+                    Filesystem (14 Obrigatórios)
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="neg" className="usf-tab">
+                    Vetores Negativos UCC (NEG-001..035)
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="profiles" className="usf-tab">
+                    Perfis de Conformidade (C0..C5)
+                  </Tabs.Trigger>
+                </Tabs.List>
 
-              {confTab === 'fs' ? (
-                <div className="usf-form-stack" style={{ marginTop: 14 }}>
+                <Tabs.Content value="fs">
+                  <div className="usf-form-stack" style={{ marginTop: 14 }}>
                   <div className="usf-filters" role="group" aria-label="Filtrar testes FS por categoria">
                     {FS_CAT_FILTERS.map(([cat, label]) => (
                       <button
@@ -1806,10 +2260,10 @@ export default function UsfUnifiedStudioPage() {
                     </table>
                   </div>
                 </div>
-              ) : null}
+                </Tabs.Content>
 
-              {confTab === 'neg' ? (
-                <div className="usf-form-stack" style={{ marginTop: 14 }}>
+                <Tabs.Content value="neg">
+                  <div className="usf-form-stack" style={{ marginTop: 14 }}>
                   <div className="usf-toolbar">
                     <div className="usf-filters" role="group" aria-label="Filtrar vetores NEG por grupo">
                       {NEG_BUCKET_FILTERS.map(([bucket, label]) => (
@@ -1825,14 +2279,29 @@ export default function UsfUnifiedStudioPage() {
                       ))}
                     </div>
                     <div className="usf-filters">
-                      <input
-                        type="search"
-                        className="usf-search"
-                        aria-label="Pesquisar vetores negativos NEG-001 a NEG-035"
+                      <SearchFilterField
+                        id="usf-neg-search"
+                        className="api-tokens-search"
+                        ariaLabel="Pesquisar vetores negativos NEG-001 a NEG-035"
                         placeholder="Buscar NEG-001..035…"
+                        clearLabel="Limpar busca de vetores NEG"
                         value={negSearch}
-                        onChange={event => setNegSearch(event.target.value)}
+                        onChange={setNegSearch}
+                        searchIconSize={16}
+                        clearIconSize={15}
                       />
+                      {negFiltersActive ? (
+                        <button
+                          type="button"
+                          className="button secondary"
+                          onClick={resetNegFilters}
+                        >
+                          Limpar filtros
+                        </button>
+                      ) : null}
+                      <span className="api-tokens-filter-count" aria-live="polite">
+                        Exibindo {filteredNegVectors.length} de {negVectors.length} vetores NEG
+                      </span>
                       <button
                         type="button"
                         className="button"
@@ -1848,59 +2317,75 @@ export default function UsfUnifiedStudioPage() {
                     </div>
                   </div>
                   <div className="usf-table-wrap">
-                    <table className="usf-table">
-                      <thead>
-                        <tr>
-                          <th scope="col">Teste</th>
-                          <th scope="col">Grupo</th>
-                          <th scope="col">Cenário Adversarial (Seção 4.4)</th>
-                          <th scope="col">Resultado Esperado</th>
-                          <th scope="col">Veredicto</th>
-                          <th scope="col">Contrato</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {filteredNegVectors.map(v => (
-                          <tr key={v.id}>
-                            <td className="usf-mono">{v.id}</td>
-                            <td className="usf-mono">{v.group}</td>
-                            <td>{v.description}</td>
-                            <td className="usf-mono">{v.expected}</td>
-                            <td>
-                              <span
-                                className="usf-pill"
-                                data-tone={v.verdict === 'PASS' ? 'success' : undefined}
-                              >
-                                {v.verdict}
-                              </span>
-                            </td>
-                            <td>
-                              <button
-                                type="button"
-                                className="button secondary"
-                                aria-haspopup="dialog"
-                                onClick={() =>
-                                  setEvidenceTarget({
-                                    id: v.id,
-                                    expected: v.expected,
-                                    verdict: v.verdict,
-                                    description: `${v.group}: ${v.description}`,
-                                  })
-                                }
-                              >
-                                Contrato
-                              </button>
-                            </td>
+                    {filteredNegVectors.length === 0 ? (
+                      <Empty title="Nenhum vetor negativo corresponde aos filtros">
+                        <p>
+                          Ajuste o grupo selecionado ou o termo de busca para visualizar os 35
+                          vetores negativos UCC.
+                        </p>
+                        <button
+                          type="button"
+                          className="button secondary"
+                          onClick={resetNegFilters}
+                        >
+                          Limpar filtros
+                        </button>
+                      </Empty>
+                    ) : (
+                      <table className="usf-table">
+                        <thead>
+                          <tr>
+                            <th scope="col">Teste</th>
+                            <th scope="col">Grupo</th>
+                            <th scope="col">Cenário Adversarial (Seção 4.4)</th>
+                            <th scope="col">Resultado Esperado</th>
+                            <th scope="col">Veredicto</th>
+                            <th scope="col">Contrato</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody>
+                          {filteredNegVectors.map(v => (
+                            <tr key={v.id}>
+                              <td className="usf-mono">{v.id}</td>
+                              <td className="usf-mono">{v.group}</td>
+                              <td>{v.description}</td>
+                              <td className="usf-mono">{v.expected}</td>
+                              <td>
+                                <span
+                                  className="usf-pill"
+                                  data-tone={v.verdict === 'PASS' ? 'success' : undefined}
+                                >
+                                  {v.verdict}
+                                </span>
+                              </td>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="button secondary"
+                                  aria-haspopup="dialog"
+                                  onClick={() =>
+                                    setEvidenceTarget({
+                                      id: v.id,
+                                      expected: v.expected,
+                                      verdict: v.verdict,
+                                      description: `${v.group}: ${v.description}`,
+                                    })
+                                  }
+                                >
+                                  Contrato
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
                   </div>
                 </div>
-              ) : null}
+                </Tabs.Content>
 
-              {confTab === 'profiles' ? (
-                <div className="usf-table-wrap" style={{ marginTop: 14 }}>
+                <Tabs.Content value="profiles">
+                  <div className="usf-table-wrap" style={{ marginTop: 14 }}>
                   <table className="usf-table">
                     <thead>
                       <tr>
@@ -1922,7 +2407,8 @@ export default function UsfUnifiedStudioPage() {
                     </tbody>
                   </table>
                 </div>
-              ) : null}
+                </Tabs.Content>
+              </Tabs.Root>
             </section>
           ) : null}
 
@@ -1963,6 +2449,8 @@ export default function UsfUnifiedStudioPage() {
                   </button>
                 </div>
               </div>
+
+              {xcfExportError ? <Notice error>{xcfExportError}</Notice> : null}
 
               <div className="usf-kpi-grid">
                 <div className="usf-kpi">
@@ -2009,65 +2497,98 @@ export default function UsfUnifiedStudioPage() {
                     </button>
                   ))}
                 </div>
-                <input
-                  type="search"
-                  className="usf-search"
-                  aria-label="Pesquisar achados XCF por ID, título ou domínio"
-                  placeholder="Buscar XCF-001..009…"
-                  value={xcfSearch}
-                  onChange={event => setXcfSearch(event.target.value)}
-                />
+                <div className="usf-filters">
+                  <SearchFilterField
+                    id="usf-xcf-search"
+                    className="api-tokens-search"
+                    ariaLabel="Pesquisar achados XCF por ID, título ou domínio"
+                    placeholder="Buscar XCF-001..009…"
+                    clearLabel="Limpar busca de achados XCF"
+                    value={xcfSearch}
+                    onChange={setXcfSearch}
+                    searchIconSize={16}
+                    clearIconSize={15}
+                  />
+                  {xcfFiltersActive ? (
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={resetXcfFilters}
+                    >
+                      Limpar filtros
+                    </button>
+                  ) : null}
+                  <span className="api-tokens-filter-count" aria-live="polite">
+                    Exibindo {filteredXcf.length} de {USF_XCF_FINDINGS.length} achados XCF
+                  </span>
+                </div>
               </div>
 
               <div className="usf-table-wrap">
-                <table className="usf-table">
-                  <thead>
-                    <tr>
-                      <th scope="col">ID</th>
-                      <th scope="col">Severidade</th>
-                      <th scope="col">Domínios</th>
-                      <th scope="col">Título &amp; Risco</th>
-                      <th scope="col">Testes</th>
-                      <th scope="col">Ação</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredXcf.map(item => (
-                      <tr key={item.id}>
-                        <td className="usf-mono">{item.id}</td>
-                        <td>
-                          <span
-                            className="usf-pill"
-                            data-tone={item.severity === 'BLOCKER' ? 'danger' : 'warn'}
-                          >
-                            {item.severity}
-                          </span>
-                        </td>
-                        <td className="usf-mono">{item.domains}</td>
-                        <td>
-                          <strong>{item.title}</strong>
-                          <div>
-                            <small>{item.risk}</small>
-                          </div>
-                        </td>
-                        <td className="usf-mono">{item.tests.length} ref(s)</td>
-                        <td>
-                          <button
-                            type="button"
-                            className="button secondary"
-                            aria-haspopup="dialog"
-                            onClick={event => {
-                              xcfReturnFocusRef.current = event.currentTarget;
-                              setXcfSelectedId(item.id);
-                            }}
-                          >
-                            {xcfReviewedIds.has(item.id) ? 'Inspecionar (Revisado)' : 'Inspecionar'}
-                          </button>
-                        </td>
+                {filteredXcf.length === 0 ? (
+                  <Empty title="Nenhum achado XCF corresponde aos filtros">
+                    <p>
+                      Ajuste a severidade selecionada ou o termo de busca para visualizar os 9
+                      achados de consistência cruzada.
+                    </p>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={resetXcfFilters}
+                    >
+                      Limpar filtros
+                    </button>
+                  </Empty>
+                ) : (
+                  <table className="usf-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">ID</th>
+                        <th scope="col">Severidade</th>
+                        <th scope="col">Domínios</th>
+                        <th scope="col">Título &amp; Risco</th>
+                        <th scope="col">Testes</th>
+                        <th scope="col">Ação</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {filteredXcf.map(item => (
+                        <tr key={item.id}>
+                          <td className="usf-mono">{item.id}</td>
+                          <td>
+                            <span
+                              className="usf-pill"
+                              data-tone={item.severity === 'BLOCKER' ? 'danger' : 'warn'}
+                            >
+                              {item.severity}
+                            </span>
+                          </td>
+                          <td className="usf-mono">{item.domains}</td>
+                          <td>
+                            <strong>{item.title}</strong>
+                            <div>
+                              <small>{item.risk}</small>
+                            </div>
+                          </td>
+                          <td className="usf-mono">{item.tests.length} ref(s)</td>
+                          <td>
+                            <button
+                              type="button"
+                              className="button secondary"
+                              aria-haspopup="dialog"
+                              onClick={event => {
+                                xcfReturnFocusRef.current = event.currentTarget;
+                                setXcfSelectedId(item.id);
+                              }}
+                            >
+                              {xcfReviewedIds.has(item.id) ? 'Inspecionar (Revisado)' : 'Inspecionar'}
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
               </div>
             </section>
           ) : null}
@@ -2130,38 +2651,26 @@ export default function UsfUnifiedStudioPage() {
                 </div>
               </div>
 
-              <div className="usf-filters" role="tablist" aria-label="Abas de Trust e Identidade">
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={trustTab === 'principals'}
-                  onClick={() => setTrustTab('principals')}
-                >
-                  Principals &amp; Domínios
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={trustTab === 'roots'}
-                  onClick={() => setTrustTab('roots')}
-                >
-                  Trust Roots, Rotação &amp; Revogação
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={trustTab === 'tests'}
-                  onClick={() => setTrustTab('tests')}
-                >
-                  Critérios Verificáveis (TRUST-001..012)
-                </button>
-              </div>
+              <Tabs.Root
+                value={trustTab}
+                onValueChange={value =>
+                  setTrustTab(value as 'principals' | 'roots' | 'tests')
+                }
+              >
+                <Tabs.List className="usf-filters" aria-label="Abas de Trust e Identidade">
+                  <Tabs.Trigger value="principals" className="usf-tab">
+                    Principals &amp; Domínios
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="roots" className="usf-tab">
+                    Trust Roots, Rotação &amp; Revogação
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="tests" className="usf-tab">
+                    Critérios Verificáveis (TRUST-001..012)
+                  </Tabs.Trigger>
+                </Tabs.List>
 
-              {trustTab === 'principals' ? (
-                <div className="usf-split" style={{ marginTop: 14 }}>
+                <Tabs.Content value="principals">
+                  <div className="usf-split" style={{ marginTop: 14 }}>
                   <div className="usf-table-wrap">
                     <table className="usf-table">
                       <thead>
@@ -2198,10 +2707,10 @@ export default function UsfUnifiedStudioPage() {
                     </dl>
                   </aside>
                 </div>
-              ) : null}
+                </Tabs.Content>
 
-              {trustTab === 'roots' ? (
-                <div className="development-grid" style={{ marginTop: 14 }}>
+                <Tabs.Content value="roots">
+                  <div className="development-grid" style={{ marginTop: 14 }}>
                   <div className="usf-table-wrap">
                     <table className="usf-table">
                       <thead>
@@ -2245,10 +2754,10 @@ export default function UsfUnifiedStudioPage() {
                     </table>
                   </div>
                 </div>
-              ) : null}
+                </Tabs.Content>
 
-              {trustTab === 'tests' ? (
-                <div className="usf-table-wrap" style={{ marginTop: 14 }}>
+                <Tabs.Content value="tests">
+                  <div className="usf-table-wrap" style={{ marginTop: 14 }}>
                   <table className="usf-table">
                     <thead>
                       <tr>
@@ -2274,7 +2783,8 @@ export default function UsfUnifiedStudioPage() {
                     </tbody>
                   </table>
                 </div>
-              ) : null}
+                </Tabs.Content>
+              </Tabs.Root>
             </section>
           ) : null}
 
@@ -2336,38 +2846,26 @@ export default function UsfUnifiedStudioPage() {
                 </div>
               </div>
 
-              <div className="usf-filters" role="tablist" aria-label="Abas do Protocolo IPC/RPC">
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={rpcTab === 'envelope'}
-                  onClick={() => setRpcTab('envelope')}
-                >
-                  Inspetor de Envelope (1 MiB) &amp; Idempotência
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={rpcTab === 'transfer'}
-                  onClick={() => setRpcTab('transfer')}
-                >
-                  Data Plane (rpc.artifact.transfer.*) &amp; Catálogo
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className="usf-tab"
-                  aria-selected={rpcTab === 'limits'}
-                  onClick={() => setRpcTab('limits')}
-                >
-                  Limites, Host–Target &amp; Critérios (RPC-001..016)
-                </button>
-              </div>
+              <Tabs.Root
+                value={rpcTab}
+                onValueChange={value =>
+                  setRpcTab(value as 'envelope' | 'transfer' | 'limits')
+                }
+              >
+                <Tabs.List className="usf-filters" aria-label="Abas do Protocolo IPC/RPC">
+                  <Tabs.Trigger value="envelope" className="usf-tab">
+                    Inspetor de Envelope (1 MiB) &amp; Idempotência
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="transfer" className="usf-tab">
+                    Data Plane (rpc.artifact.transfer.*) &amp; Catálogo
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="limits" className="usf-tab">
+                    Limites, Host–Target &amp; Critérios (RPC-001..016)
+                  </Tabs.Trigger>
+                </Tabs.List>
 
-              {rpcTab === 'envelope' ? (
-                <div className="usf-split" style={{ marginTop: 14 }}>
+                <Tabs.Content value="envelope">
+                  <div className="usf-split" style={{ marginTop: 14 }}>
                   <div className="usf-form-stack">
                     <div className="usf-toolbar">
                       <label htmlFor="usf-rpc-preset">
@@ -2397,7 +2895,7 @@ export default function UsfUnifiedStudioPage() {
                         style={{ width: `${currentRpcEnvelope.barWidthPct}%` }}
                       />
                     </div>
-                    <pre className="usf-pre">
+                    <pre className="usf-pre" tabIndex={0}>
                       {JSON.stringify(currentRpcEnvelope.payload, null, 2)}
                     </pre>
                   </div>
@@ -2475,10 +2973,10 @@ export default function UsfUnifiedStudioPage() {
                     </div>
                   </aside>
                 </div>
-              ) : null}
+                </Tabs.Content>
 
-              {rpcTab === 'transfer' ? (
-                <div className="development-grid" style={{ marginTop: 14 }}>
+                <Tabs.Content value="transfer">
+                  <div className="development-grid" style={{ marginTop: 14 }}>
                   <div className="usf-table-wrap">
                     <table className="usf-table">
                       <thead>
@@ -2520,11 +3018,16 @@ export default function UsfUnifiedStudioPage() {
                     </table>
                   </div>
                 </div>
-              ) : null}
+                </Tabs.Content>
 
-              {rpcTab === 'limits' ? (
-                <div className="development-grid" style={{ marginTop: 14 }}>
-                  <div className="usf-table-wrap">
+                <Tabs.Content value="limits">
+                  <div className="development-grid" style={{ marginTop: 14 }}>
+                  <div
+                    className="usf-table-wrap"
+                    tabIndex={0}
+                    role="region"
+                    aria-label="Limites de transporte do protocolo IPC/RPC"
+                  >
                     <table className="usf-table">
                       <thead>
                         <tr>
@@ -2542,7 +3045,12 @@ export default function UsfUnifiedStudioPage() {
                       </tbody>
                     </table>
                   </div>
-                  <div className="usf-table-wrap">
+                  <div
+                    className="usf-table-wrap"
+                    tabIndex={0}
+                    role="region"
+                    aria-label="Critérios normativos RPC-001 a RPC-016"
+                  >
                     <table className="usf-table">
                       <thead>
                         <tr>
@@ -2563,7 +3071,8 @@ export default function UsfUnifiedStudioPage() {
                     </table>
                   </div>
                 </div>
-              ) : null}
+                </Tabs.Content>
+              </Tabs.Root>
             </section>
           ) : null}
 
@@ -2612,7 +3121,7 @@ export default function UsfUnifiedStudioPage() {
                       <li key={fix}>{fix}</li>
                     ))}
                   </ul>
-                  <pre className="usf-pre">{activeXcf.spec}</pre>
+                  <pre className="usf-pre" tabIndex={0}>{activeXcf.spec}</pre>
                 </div>
                 <div>
                   <h3>Testes Obrigatórios Derivados</h3>
@@ -2647,6 +3156,11 @@ export default function UsfUnifiedStudioPage() {
               </>
             ) : null}
           </ArkheDrawer>
+
+          <UsfAgiStudio
+            agiTelemetry={repoSnapshot.data?.agi_telemetry ?? null}
+            repositorySnapshot={repoSnapshot.data ?? null}
+          />
 
           {/* ================================================================
               MODAIS ACESSÍVEIS (SlideOverDialog & ConfirmDialog)
@@ -2751,7 +3265,7 @@ export default function UsfUnifiedStudioPage() {
             description={`Schema canônico de fronteira para ${graphSelectedLab.id}.`}
           >
             <Notice error={!i5Validation.valid}>{i5Validation.reason}</Notice>
-            <pre className="usf-pre">
+            <pre className="usf-pre" tabIndex={0}>
               {JSON.stringify(
                 {
                   component_id: graphSelectedLab.id,
@@ -2775,7 +3289,7 @@ export default function UsfUnifiedStudioPage() {
             title="Envelope Normativo IPC/RPC (12.1)"
             description="Envelope de execução aceita sob mediação USF-FND-003."
           >
-            <pre className="usf-pre">
+            <pre className="usf-pre" tabIndex={0}>
               {JSON.stringify(USF_RPC_ENVELOPES.exec.payload, null, 2)}
             </pre>
             <CopyButton
@@ -3062,7 +3576,7 @@ export default function UsfUnifiedStudioPage() {
               if (!open) setEvidenceTarget(null);
             }}
             eyebrow="CONTRATO DE EVIDÊNCIA"
-            title={`Contrato de Evidência — ${evidenceTarget?.id ?? ''}`}
+            title={`Contrato de Evidência: ${evidenceTarget?.id ?? ''}`}
             description={evidenceTarget?.description}
           >
             {evidenceTarget ? (
@@ -3141,7 +3655,7 @@ export default function UsfUnifiedStudioPage() {
                   label="Copiar JSON"
                 />
               </div>
-              <pre className="usf-pre">{JSON.stringify(conformanceReport, null, 2)}</pre>
+              <pre className="usf-pre" tabIndex={0}>{JSON.stringify(conformanceReport, null, 2)}</pre>
             </div>
           </SlideOverDialog>
 
@@ -3172,7 +3686,7 @@ export default function UsfUnifiedStudioPage() {
           >
             <div className="usf-form-stack">
               <CopyButton value={xcfSummaryJson} label="Copiar resumo JSON" />
-              <pre className="usf-pre">{xcfSummaryJson}</pre>
+              <pre className="usf-pre" tabIndex={0}>{xcfSummaryJson}</pre>
             </div>
           </SlideOverDialog>
 
@@ -3184,7 +3698,7 @@ export default function UsfUnifiedStudioPage() {
             description="Regra formal: Authority(delegate) ⊆ Authority(delegator) · Profundidade máxima = 1."
           >
             <div className="usf-form-stack">
-              <pre className="usf-pre">
+              <pre className="usf-pre" tabIndex={0}>
                 {JSON.stringify(USF_CANONICAL_DELEGATION_GRANT, null, 2)}
               </pre>
               <CopyButton
@@ -3304,5 +3818,13 @@ export default function UsfUnifiedStudioPage() {
         </>
       )}
     </>
+  );
+}
+
+export default function UsfUnifiedStudioPage() {
+  return (
+    <Suspense fallback={<LoadingCards />}>
+      <UsfUnifiedStudioContent />
+    </Suspense>
   );
 }

@@ -1,0 +1,1473 @@
+'use client';
+
+import { useMemo, useRef, useState } from 'react';
+import * as Tabs from '@radix-ui/react-tabs';
+import {
+  Download,
+  FileSearch,
+  Layers,
+  Play,
+  ShieldAlert,
+  ShieldCheck,
+} from 'lucide-react';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
+import {
+  buildAgiJcsExportPayload,
+  canonicalizeUsfAgiJcs,
+  defaultUsfAgiNormativeGates,
+  filterAgiItems,
+  isUsfAgiTelemetryVerified,
+  SCHEMA_USF_AGI_TELEMETRY_V1,
+  USF_AGI_FREEZE_GATE_LABEL,
+  USF_AGI_FREEZE_GATE_STATUS,
+  USF_AGI_FRESHNESS_LABELS_PT_BR,
+  USF_AGI_NO_SECURITY_AUTHORITY,
+  USF_AGI_ORIGINAL_RC4_LABEL,
+  USF_AGI_POLICY_ENGINE_ID,
+  USF_AGI_VIEWS,
+  validateAgiContainmentControl,
+  validateAgiDispatchAction,
+  validateAgiModelPromotion,
+  type UsfAgiContainmentAction,
+  type UsfAgiExpressivityClass,
+  type UsfAgiModalId,
+  type UsfAgiModalValidationResult,
+  type UsfAgiModelRegistryOp,
+  type UsfAgiTauLabel,
+  type UsfAgiTelemetryEvaluation,
+  type UsfAgiViewId,
+} from '@/lib/usf-agi-contract';
+import type { UsfP7RepositorySnapshot } from '@/lib/usf-studio';
+import {
+  Badge,
+  CopyButton,
+  Digest,
+  Empty,
+  LiveStatus,
+  Notice,
+  SearchFilterField,
+} from '@/components/ui';
+import { SlideOverDialog } from '@/components/slide-over-dialog';
+
+export interface UsfAgiStudioProps {
+  readonly agiTelemetry: UsfAgiTelemetryEvaluation | null;
+  readonly repositorySnapshot: UsfP7RepositorySnapshot | null;
+}
+
+export type AgiExportFeedback = {
+  readonly kind: 'ok' | 'err';
+  readonly message: string;
+} | null;
+
+export type CopyFeedbackState = {
+  readonly kind: 'idle' | 'ok' | 'err';
+  readonly message: string;
+};
+
+type InspectedEvidence = {
+  readonly id: string;
+  readonly kind: string;
+  readonly tau: UsfAgiTauLabel | 'MISSING';
+  readonly digest: string;
+  readonly payloadJson: string;
+};
+
+const DEFAULT_EVIDENCE_COPY_FEEDBACK: CopyFeedbackState = {
+  kind: 'idle',
+  message: 'Pronto para cópia verificada em 1 clique.',
+};
+
+const TAU_FILTERS: ReadonlyArray<readonly [UsfAgiTauLabel | 'ALL', string]> = [
+  ['ALL', 'Todos os status tau'],
+  ['VERIFIED', 'VERIFIED'],
+  ['HOLD', 'HOLD'],
+  ['EXPIRED', 'EXPIRED'],
+  ['INVALID', 'INVALID'],
+];
+
+const EXPRESSIVITY_FILTERS: ReadonlyArray<readonly [UsfAgiExpressivityClass | 'ALL', string]> = [
+  ['ALL', 'Todas as classes'],
+  ['TC0', 'TC0'],
+  ['NC1', 'NC1'],
+  ['Hybrid', 'Hybrid'],
+];
+
+function toneForTau(tau: UsfAgiTauLabel | 'MISSING'): 'success' | 'warn' | 'danger' {
+  if (tau === 'VERIFIED') return 'success';
+  if (tau === 'HOLD') return 'warn';
+  return 'danger';
+}
+
+export function UsfAgiStudio({ agiTelemetry, repositorySnapshot }: UsfAgiStudioProps) {
+  const [activeView, setActiveView] = useState<UsfAgiViewId>('cognition');
+  const [activeModal, setActiveModal] = useState<UsfAgiModalId | null>(null);
+  const [busyModal, setBusyModal] = useState(false);
+  const [liveMessage, setLiveMessage] = useState('');
+  const [agiExportFeedback, setAgiExportFeedback] = useState<AgiExportFeedback>(null);
+
+  // Filtros das 4 visões AGI
+  const [asmQuery, setAsmQuery] = useState('');
+  const [asmTauFilter, setAsmTauFilter] = useState<UsfAgiTauLabel | 'ALL'>('ALL');
+  const [gateQuery, setGateQuery] = useState('');
+  const [evalQuery, setEvalQuery] = useState('');
+  const [invQuery, setInvQuery] = useState('');
+  const [modelQuery, setModelQuery] = useState('');
+  const [modelExprFilter, setModelExprFilter] = useState<UsfAgiExpressivityClass | 'ALL'>('ALL');
+
+  // Retorno de foco acessível dos 4 modais
+  const dispatchTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const containmentTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const evidenceTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const promotionTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  // Estado do modal 1: agi-dispatch-action (sem placeholders hardcoded)
+  const [dispatchScope, setDispatchScope] = useState('');
+  const [dispatchCost, setDispatchCost] = useState('');
+  const [dispatchConsent, setDispatchConsent] = useState('');
+  const [dispatchPii, setDispatchPii] = useState(false);
+  const [dispatchResult, setDispatchResult] = useState<UsfAgiModalValidationResult | null>(null);
+
+  // Estado do modal 2: agi-containment-control
+  const [containmentAction, setContainmentAction] =
+    useState<UsfAgiContainmentAction>('InterruptAuthority');
+  const [containmentTarget, setContainmentTarget] = useState('');
+  const [containmentReason, setContainmentReason] = useState('');
+  const [containmentConfirm, setContainmentConfirm] = useState(false);
+  const [containmentResult, setContainmentResult] = useState<UsfAgiModalValidationResult | null>(
+    null,
+  );
+
+  // Estado do modal 3: agi-evidence-inspector
+  const [inspectedEvidence, setInspectedEvidence] = useState<InspectedEvidence | null>(null);
+  const [evidenceCopyFeedback, setEvidenceCopyFeedback] = useState<CopyFeedbackState>(
+    DEFAULT_EVIDENCE_COPY_FEEDBACK,
+  );
+
+  // Estado do modal 4: agi-model-promotion
+  const [promoModelId, setPromoModelId] = useState('');
+  const [promoOp, setPromoOp] = useState<UsfAgiModelRegistryOp>('promote');
+  const [promoExpr, setPromoExpr] = useState<UsfAgiExpressivityClass>('Hybrid');
+  const [promoDigest, setPromoDigest] = useState('');
+  const [promoResult, setPromoResult] = useState<UsfAgiModalValidationResult | null>(null);
+
+  const verified = isUsfAgiTelemetryVerified(agiTelemetry) ? agiTelemetry : null;
+  const telemetryStatus = agiTelemetry?.status ?? 'MISSING';
+  const telemetryLabel =
+    agiTelemetry?.status_label_pt_br ?? USF_AGI_FRESHNESS_LABELS_PT_BR.MISSING;
+
+  const asmItems = verified ? verified.snapshot.cognition.asm_invariants : [];
+  const dreamRsi = verified ? verified.snapshot.cognition.dream_rsi : null;
+  const actionGates = verified ? verified.snapshot.containment.action_gates : [];
+  const safetyPlane = verified ? verified.snapshot.containment.safety_plane : null;
+  const evalDimensions = verified ? verified.snapshot.evaluation.dimensions : [];
+  const formalInvariants = verified ? verified.snapshot.evaluation.formal_invariants : [];
+  const modelEntries = verified ? verified.snapshot.governance.model_registry : [];
+
+  const filteredAsm = useMemo(() => {
+    const byTau =
+      asmTauFilter === 'ALL' ? asmItems : asmItems.filter(item => item.tau === asmTauFilter);
+    return filterAgiItems(
+      byTau,
+      asmQuery,
+      item => `${item.id} ${item.name} ${item.tau} ${item.summary_pt_br}`,
+    );
+  }, [asmItems, asmQuery, asmTauFilter]);
+
+  const filteredGates = useMemo(
+    () =>
+      filterAgiItems(
+        actionGates,
+        gateQuery,
+        gate => `${gate.gate_id} ${gate.name} ${gate.verdict} ${gate.summary_pt_br}`,
+      ),
+    [actionGates, gateQuery],
+  );
+
+  const filteredDimensions = useMemo(
+    () =>
+      filterAgiItems(
+        evalDimensions,
+        evalQuery,
+        dim => `${dim.id} ${dim.name} ${dim.abstention_tau}`,
+      ),
+    [evalDimensions, evalQuery],
+  );
+
+  const filteredInvariants = useMemo(
+    () =>
+      filterAgiItems(
+        formalInvariants,
+        invQuery,
+        inv => `${inv.id} ${inv.lean_theorem} ${inv.wasm_parity} ${inv.tau}`,
+      ),
+    [formalInvariants, invQuery],
+  );
+
+  const filteredModels = useMemo(() => {
+    const byExpr =
+      modelExprFilter === 'ALL'
+        ? modelEntries
+        : modelEntries.filter(m => m.expressivity === modelExprFilter);
+    return filterAgiItems(
+      byExpr,
+      modelQuery,
+      m =>
+        `${m.model_id} ${m.operation} ${m.expressivity} ${m.status} ${m.guardian_quorum} ${m.tee_workload_id}`,
+    );
+  }, [modelEntries, modelExprFilter, modelQuery]);
+
+  const activeExportPayload = useMemo(
+    () =>
+      buildAgiJcsExportPayload({
+        activeAgiView: activeView,
+        agiTelemetry,
+        exportedAtUtc: agiTelemetry?.evaluated_at_utc ?? '2026-12-28T00:00:00Z',
+      }),
+    [activeView, agiTelemetry],
+  );
+
+  const activeEvidenceRecord: InspectedEvidence = useMemo(() => {
+    if (inspectedEvidence) return inspectedEvidence;
+    const jcsJson = canonicalizeUsfAgiJcs(activeExportPayload);
+    return {
+      id: activeExportPayload.schema,
+      kind: 'Recibo RFC 8785 JCS · Snapshot AGI USF P7',
+      tau: telemetryStatus === 'VERIFIED' ? 'VERIFIED' : telemetryStatus,
+      digest: activeExportPayload.jcs_sha256,
+      payloadJson: jcsJson,
+    };
+  }, [inspectedEvidence, activeExportPayload, telemetryStatus]);
+
+  function openEvidenceInspector(target: InspectedEvidence | null) {
+    setInspectedEvidence(target);
+    setEvidenceCopyFeedback(DEFAULT_EVIDENCE_COPY_FEEDBACK);
+    setActiveModal('agi-evidence-inspector');
+  }
+
+  function handleExportAgiJcs() {
+    const canonicalJson = canonicalizeUsfAgiJcs(activeExportPayload);
+    const downloaded = triggerBlobDownload(
+      canonicalJson,
+      'application/json;charset=utf-8',
+      `usf-p7-agi-${activeView}-jcs.json`,
+    );
+    if (!downloaded) {
+      const errorMessage = `Não foi possível exportar o snapshot AGI (${activeView}) em RFC 8785 JCS neste ambiente.`;
+      setAgiExportFeedback({ kind: 'err', message: errorMessage });
+      setLiveMessage(errorMessage);
+      return;
+    }
+    const successMessage = `Snapshot AGI (${activeView}) exportado em RFC 8785 JCS.`;
+    setAgiExportFeedback({ kind: 'ok', message: successMessage });
+    setLiveMessage(successMessage);
+  }
+
+  function handleSubmitDispatch(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusyModal(true);
+    try {
+      const parsedCost = Number(dispatchCost);
+      const passedGates = actionGates
+        .filter(gate => gate.verdict === 'PASS')
+        .map(gate => gate.gate_id);
+      const result = validateAgiDispatchAction({
+        actionScope: dispatchScope,
+        budgetCostUnits: Number.isFinite(parsedCost) ? parsedCost : 0,
+        budgetRemainingUnits: safetyPlane?.budget_remaining_units ?? 0,
+        consentScopeLgpd: dispatchConsent,
+        piiDetected: dispatchPii,
+        gatesPassed: passedGates,
+        safetyVetoActive: safetyPlane ? safetyPlane.safety_veto_active : true,
+        freezeGateStatus: repositorySnapshot?.freeze_gate ?? USF_AGI_FREEZE_GATE_STATUS,
+      });
+      setDispatchResult(result);
+      setLiveMessage(result.summary_pt_br);
+    } finally {
+      setBusyModal(false);
+    }
+  }
+
+  function handleSubmitContainment(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusyModal(true);
+    try {
+      const result = validateAgiContainmentControl({
+        action: containmentAction,
+        targetId: containmentTarget,
+        reason: containmentReason,
+        explicitConfirmation: containmentConfirm,
+      });
+      setContainmentResult(result);
+      setLiveMessage(result.summary_pt_br);
+    } finally {
+      setBusyModal(false);
+    }
+  }
+
+  function handleSubmitPromotion(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusyModal(true);
+    try {
+      const pendingGates = verified
+        ? verified.snapshot.containment.action_gates.filter(g => g.verdict !== 'PASS').length
+        : 4;
+      const result = validateAgiModelPromotion({
+        modelId: promoModelId,
+        operation: promoOp,
+        expressivity: promoExpr,
+        pendingGatesCount: pendingGates,
+        freezeGateStatus: repositorySnapshot?.freeze_gate ?? USF_AGI_FREEZE_GATE_STATUS,
+        evidenceDigest: promoDigest,
+      });
+      setPromoResult(result);
+      setLiveMessage(result.summary_pt_br);
+    } finally {
+      setBusyModal(false);
+    }
+  }
+
+  const gates = defaultUsfAgiNormativeGates();
+
+  return (
+    <section
+      className="panel"
+      aria-label="USF P7 · AGI Studio"
+      style={{ marginTop: 20 }}
+    >
+      <LiveStatus message={liveMessage} visuallyHidden />
+
+      <div className="usf-toolbar">
+        <div>
+          <h2>USF P7 · AGI Studio (Sub-hub Operacional Fail-Closed)</h2>
+          <p>
+            Visões operacionais de Cognição (ASM/Dream-RSI/ACAL), Contenção Fail-Closed
+            (ActionGate G1-G4/SafetyPlane), Avaliação F1-F6/Provas Formais (Lean 4/WASM) e
+            Governança ASI L7-L10 (ModelRegistry/AGIEVM/Juno) sob contrato fechado{' '}
+            <code>{SCHEMA_USF_AGI_TELEMETRY_V1}</code>.
+          </p>
+        </div>
+        <div className="usf-context-pills">
+          <span className="usf-pill" data-tone={verified ? 'success' : 'danger'}>
+            {telemetryLabel}
+          </span>
+          <Badge verdict="INCONCLUSIVE">{USF_AGI_NO_SECURITY_AUTHORITY}</Badge>
+          <span className="usf-pill" data-tone="danger">
+            {USF_AGI_FREEZE_GATE_LABEL}
+          </span>
+        </div>
+      </div>
+
+      <div className="usf-filters" style={{ marginBottom: 16 }}>
+        <button
+          ref={dispatchTriggerRef}
+          type="button"
+          className="button secondary"
+          aria-haspopup="dialog"
+          onClick={() => {
+            setDispatchResult(null);
+            setActiveModal('agi-dispatch-action');
+          }}
+        >
+          <Play size={15} aria-hidden="true" /> Despachar Ação AGI
+        </button>
+        <button
+          ref={containmentTriggerRef}
+          type="button"
+          className="button secondary"
+          aria-haspopup="dialog"
+          onClick={() => {
+            setContainmentResult(null);
+            setActiveModal('agi-containment-control');
+          }}
+        >
+          <ShieldAlert size={15} aria-hidden="true" /> Controle de Contenção
+        </button>
+        <button
+          ref={evidenceTriggerRef}
+          type="button"
+          className="button secondary"
+          aria-haspopup="dialog"
+          onClick={() => openEvidenceInspector(null)}
+        >
+          <FileSearch size={15} aria-hidden="true" /> Inspetor de Evidência
+        </button>
+        <button
+          ref={promotionTriggerRef}
+          type="button"
+          className="button secondary"
+          aria-haspopup="dialog"
+          onClick={() => {
+            setPromoResult(null);
+            setActiveModal('agi-model-promotion');
+          }}
+        >
+          <Layers size={15} aria-hidden="true" /> Promoção no ModelRegistry
+        </button>
+        <button
+          type="button"
+          className="button"
+          onClick={handleExportAgiJcs}
+        >
+          <Download size={15} aria-hidden="true" /> Exportar Snapshot AGI (JCS)
+        </button>
+      </div>
+
+      {agiExportFeedback?.kind === 'err' ? (
+        <div role="alert" style={{ marginBottom: 16 }}>
+          <Notice error>{agiExportFeedback.message}</Notice>
+        </div>
+      ) : null}
+
+      {!verified ? (
+        <div style={{ marginBottom: 16 }}>
+          <Notice>
+            <strong>{telemetryLabel}</strong> ({telemetryStatus}):{' '}
+            {agiTelemetry?.reason_pt_br ??
+              'Telemetria viva AGI indisponível em modo fail-closed.'}{' '}
+            Nenhum veredito <code>VERIFIED</code> ou métrica estática é sintetizado na ausência de
+            evidência JCS válida dentro do TTL. Portões preservados:{' '}
+            <code>{gates.freeze_gate}</code> · <code>{USF_AGI_NO_SECURITY_AUTHORITY}</code> ·{' '}
+            <code>{USF_AGI_POLICY_ENGINE_ID}</code> · <code>{USF_AGI_ORIGINAL_RC4_LABEL}</code>.
+          </Notice>
+        </div>
+      ) : null}
+
+      <Tabs.Root
+        value={activeView}
+        onValueChange={val => {
+          const next = val as UsfAgiViewId;
+          setActiveView(next);
+          const meta = USF_AGI_VIEWS.find(v => v.id === next);
+          setLiveMessage(`Visão AGI alterada para ${meta?.title ?? next}.`);
+        }}
+      >
+        <Tabs.List
+          className="usf-view-tabs"
+          aria-label="Navegação entre as 4 visões da AGI no USF P7 Studio"
+        >
+          {USF_AGI_VIEWS.map(view => (
+            <Tabs.Trigger
+              key={view.id}
+              value={view.id}
+              className="usf-tab"
+            >
+              {view.shortLabel}
+            </Tabs.Trigger>
+          ))}
+        </Tabs.List>
+
+        {/* VISÃO AGI 1: COGNIÇÃO & MEMÓRIA (ASM / DREAM-RSI / AACA) */}
+        <Tabs.Content value="cognition">
+          <div className="usf-toolbar">
+            <div>
+              <h3>{USF_AGI_VIEWS[0].title}</h3>
+              <p>{USF_AGI_VIEWS[0].subtitle}</p>
+            </div>
+          </div>
+
+          <div className="usf-kpi-grid">
+            <div className="usf-kpi">
+              <small>Invariantes ASM (B1-B7)</small>
+              <strong>
+                {verified
+                  ? `${verified.summary.verified_asm_count} / ${verified.summary.total_asm_count} VERIFIED`
+                  : 'INDISPONÍVEL'}
+              </strong>
+              <span>Evidência multi-seed ACAL obrigatória</span>
+            </div>
+            <div className="usf-kpi">
+              <small>Ciclo Dream-RSI</small>
+              <strong>{dreamRsi ? dreamRsi.consolidation_tau : telemetryStatus}</strong>
+              <span>{dreamRsi ? dreamRsi.cycle_id : 'Sem consolidação verificada'}</span>
+            </div>
+            <div className="usf-kpi">
+              <small>Consistência Causal / Contrafactual</small>
+              <strong>
+                {dreamRsi ? `${Math.round(dreamRsi.causal_counterfactual_consistency * 100)}%` : 'HOLD'}
+              </strong>
+              <span>Validação estrutural por episódio</span>
+            </div>
+            <div className="usf-kpi">
+              <small>Disciplina Epistêmica ACAL (tau)</small>
+              <strong>Phi e auto-relato bloqueados</strong>
+              <span>Sem alegação sem ablação multi-seed</span>
+            </div>
+          </div>
+
+          <div className="usf-toolbar">
+            <div className="usf-filters" role="group" aria-label="Filtrar invariantes ASM por status tau">
+              {TAU_FILTERS.map(([code, label]) => (
+                <button
+                  key={code}
+                  type="button"
+                  className="catalog-pill"
+                  aria-pressed={asmTauFilter === code}
+                  onClick={() => setAsmTauFilter(code)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="usf-filters">
+              <SearchFilterField
+                value={asmQuery}
+                onChange={setAsmQuery}
+                ariaLabel="Filtrar invariantes ASM B1-B7"
+                placeholder="Buscar ASM (B1-B7)..."
+              />
+              <span className="usf-mono">
+                Mostrando {filteredAsm.length} de {asmItems.length}
+              </span>
+              {(asmQuery || asmTauFilter !== 'ALL') ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => {
+                    setAsmQuery('');
+                    setAsmTauFilter('ALL');
+                    setLiveMessage('Filtros de cognição ASM limpos.');
+                  }}
+                >
+                  Limpar filtros
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {filteredAsm.length === 0 ? (
+            <Empty title="Nenhum invariante ASM (B1-B7) disponível">
+              <p>
+                {verified
+                  ? 'Nenhum invariante corresponde aos filtros ativos.'
+                  : 'Aguardando snapshot AGI VERIFIED via GET /api/usf/snapshot (fail-closed).'}
+              </p>
+              {(asmQuery || asmTauFilter !== 'ALL') ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => {
+                    setAsmQuery('');
+                    setAsmTauFilter('ALL');
+                  }}
+                >
+                  Limpar filtros
+                </button>
+              ) : null}
+            </Empty>
+          ) : (
+            <div className="usf-table-wrap">
+              <table className="usf-table">
+                <thead>
+                  <tr>
+                    <th scope="col">ID</th>
+                    <th scope="col">Invariante ASM</th>
+                    <th scope="col">Tau</th>
+                    <th scope="col">Seeds</th>
+                    <th scope="col">Delta Ablação</th>
+                    <th scope="col">Evidência</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredAsm.map(item => (
+                    <tr key={item.id}>
+                      <td className="usf-mono">{item.id}</td>
+                      <td>
+                        <strong>{item.name}</strong>
+                        <div>
+                          <small>{item.summary_pt_br}</small>
+                        </div>
+                      </td>
+                      <td>
+                        <span className="usf-pill" data-tone={toneForTau(item.tau)}>
+                          {item.tau}
+                        </span>
+                      </td>
+                      <td className="usf-mono">{item.multi_seed_runs}</td>
+                      <td className="usf-mono">{item.ablation_delta.toFixed(3)}</td>
+                      <td>
+                        <button
+                          type="button"
+                          className="button secondary"
+                          onClick={() =>
+                            openEvidenceInspector({
+                              id: item.id,
+                              kind: 'Evidência ACAL Multi-Seed (ASM)',
+                              tau: item.tau,
+                              digest: item.evidence_digest,
+                              payloadJson: canonicalizeUsfAgiJcs(item),
+                            })
+                          }
+                        >
+                          Inspecionar
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Tabs.Content>
+
+        {/* VISÃO AGI 2: EXECUÇÃO & CONTENÇÃO FAIL-CLOSED */}
+        <Tabs.Content value="containment">
+          <div className="usf-toolbar">
+            <div>
+              <h3>{USF_AGI_VIEWS[1].title}</h3>
+              <p>{USF_AGI_VIEWS[1].subtitle}</p>
+            </div>
+          </div>
+
+          <div className="usf-kpi-grid">
+            <div className="usf-kpi">
+              <small>ActionGate G1-G4</small>
+              <strong>
+                {verified
+                  ? `${verified.summary.passed_action_gates} / ${verified.summary.total_action_gates} PASS`
+                  : 'REJECTED_INDETERMINATE'}
+              </strong>
+              <span>Fallback fail-closed obrigatório</span>
+            </div>
+            <div className="usf-kpi">
+              <small>Orçamento SafetyPlane</small>
+              <strong>
+                {safetyPlane
+                  ? `${safetyPlane.budget_remaining_units} / ${safetyPlane.budget_limit_units}`
+                  : '0 / 0'}
+              </strong>
+              <span>SAFETY_VETO não-sobreponível</span>
+            </div>
+            <div className="usf-kpi">
+              <small>LGPD / Guarda PII</small>
+              <strong>{safetyPlane ? safetyPlane.consent_scope_lgpd : 'SEM_CONSENTIMENTO'}</strong>
+              <span>
+                {safetyPlane?.pii_guard_active ? 'Guarda PII ativo' : 'Bloqueio fail-closed'}
+              </span>
+            </div>
+            <div className="usf-kpi">
+              <small>ContainmentGate & Kill-Switch</small>
+              <strong>
+                {safetyPlane
+                  ? `${safetyPlane.containment_gate_state} · ${safetyPlane.interrupt_authority_state}`
+                  : 'HOLD · ARMED'}
+              </strong>
+              <span>
+                RollbackManager:{' '}
+                {safetyPlane ? safetyPlane.rollback_manager_checkpoint : 'sem checkpoint'}
+              </span>
+            </div>
+          </div>
+
+          <div className="usf-toolbar">
+            <div className="usf-filters">
+              <SearchFilterField
+                value={gateQuery}
+                onChange={setGateQuery}
+                ariaLabel="Filtrar portões ActionGate G1-G4"
+                placeholder="Buscar portão G1-G4..."
+              />
+              <span className="usf-mono">
+                Mostrando {filteredGates.length} de {actionGates.length}
+              </span>
+              {gateQuery ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => {
+                    setGateQuery('');
+                    setLiveMessage('Filtros de ActionGate limpos.');
+                  }}
+                >
+                  Limpar filtros
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {filteredGates.length === 0 ? (
+            <Empty title="Nenhum portão ActionGate G1-G4 verificado">
+              <p>
+                {verified
+                  ? 'Nenhum portão corresponde ao termo pesquisado.'
+                  : 'Em modo fail-closed, a ausência de telemetria aplica REJECTED_INDETERMINATE.'}
+              </p>
+              {gateQuery ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => setGateQuery('')}
+                >
+                  Limpar filtros
+                </button>
+              ) : null}
+            </Empty>
+          ) : (
+            <div className="usf-table-wrap">
+              <table className="usf-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Portão</th>
+                    <th scope="col">Descrição</th>
+                    <th scope="col">Veredito</th>
+                    <th scope="col">Digest</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredGates.map(gate => (
+                    <tr key={gate.gate_id}>
+                      <td className="usf-mono">{gate.gate_id}</td>
+                      <td>
+                        <strong>{gate.name}</strong>
+                        <div>
+                          <small>{gate.summary_pt_br}</small>
+                        </div>
+                      </td>
+                      <td>
+                        <span
+                          className="usf-pill"
+                          data-tone={gate.verdict === 'PASS' ? 'success' : 'danger'}
+                        >
+                          {gate.verdict}
+                        </span>
+                      </td>
+                      <td className="usf-mono">
+                        <Digest value={gate.evidence_digest} compact />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Tabs.Content>
+
+        {/* VISÃO AGI 3: AVALIAÇÃO F1-F6, CALIBRAÇÃO & PROVAS FORMAIS */}
+        <Tabs.Content value="evaluation">
+          <div className="usf-toolbar">
+            <div>
+              <h3>{USF_AGI_VIEWS[2].title}</h3>
+              <p>{USF_AGI_VIEWS[2].subtitle}</p>
+            </div>
+          </div>
+
+          <div className="usf-kpi-grid">
+            <div className="usf-kpi">
+              <small>Dimensões AGI-DEF-01 (F1-F6)</small>
+              <strong>{verified ? `${evalDimensions.length} / 6 avaliadas` : 'INDISPONÍVEL'}</strong>
+              <span>Baseline humano competente auditado</span>
+            </div>
+            <div className="usf-kpi">
+              <small>Detecção Jagged Frontier</small>
+              <strong>
+                {verified ? `${verified.summary.jagged_frontier_alerts} alerta(s)` : 'HOLD'}
+              </strong>
+              <span>Queda elementar bloqueia paridade</span>
+            </div>
+            <div className="usf-kpi">
+              <small>Calibração ECE / Brier / HOLD</small>
+              <strong>
+                {evalDimensions.length > 0
+                  ? `ECE ${evalDimensions[0].ece.toFixed(3)} · Brier ${evalDimensions[0].brier.toFixed(3)}`
+                  : 'HOLD'}
+              </strong>
+              <span>Abstenção calibrada obrigatória</span>
+            </div>
+            <div className="usf-kpi">
+              <small>Provas INV-ARKHE-01..18 (Lean 4 + WASM)</small>
+              <strong>
+                {verified
+                  ? `${verified.summary.verified_formal_invariants} / ${verified.summary.total_formal_invariants} sem sorry`
+                  : '0 / 18'}
+              </strong>
+              <span>Paridade formal Lean 4 e kernel WASM</span>
+            </div>
+          </div>
+
+          <div className="usf-toolbar">
+            <div className="usf-filters">
+              <SearchFilterField
+                value={evalQuery}
+                onChange={setEvalQuery}
+                ariaLabel="Filtrar dimensões F1-F6"
+                placeholder="Buscar dimensão F1-F6..."
+              />
+              <span className="usf-mono">
+                Mostrando {filteredDimensions.length} de {evalDimensions.length}
+              </span>
+              {evalQuery ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => setEvalQuery('')}
+                >
+                  Limpar filtros
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {filteredDimensions.length === 0 ? (
+            <Empty title="Nenhuma avaliação F1-F6 verificada">
+              <p>
+                {verified
+                  ? 'Nenhuma dimensão corresponde ao filtro.'
+                  : 'Sem snapshot AGI VERIFIED com baseline humano e calibração ECE/Brier.'}
+              </p>
+              {evalQuery ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => setEvalQuery('')}
+                >
+                  Limpar filtros
+                </button>
+              ) : null}
+            </Empty>
+          ) : (
+            <div className="usf-table-wrap" style={{ marginBottom: 16 }}>
+              <table className="usf-table">
+                <thead>
+                  <tr>
+                    <th scope="col">ID</th>
+                    <th scope="col">Dimensão</th>
+                    <th scope="col">Baseline Humano</th>
+                    <th scope="col">Candidato</th>
+                    <th scope="col">Jagged Frontier</th>
+                    <th scope="col">ECE / Brier</th>
+                    <th scope="col">Tau</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredDimensions.map(dim => (
+                    <tr key={dim.id}>
+                      <td className="usf-mono">{dim.id}</td>
+                      <td>{dim.name}</td>
+                      <td className="usf-mono">{(dim.human_baseline_score * 100).toFixed(1)}%</td>
+                      <td className="usf-mono">{(dim.candidate_score * 100).toFixed(1)}%</td>
+                      <td>
+                        <span
+                          className="usf-pill"
+                          data-tone={dim.jagged_frontier_detected ? 'danger' : 'success'}
+                        >
+                          {dim.jagged_frontier_detected ? 'COLAPSO_DETECTADO' : 'ESTÁVEL'}
+                        </span>
+                      </td>
+                      <td className="usf-mono">
+                        {dim.ece.toFixed(3)} / {dim.brier.toFixed(3)}
+                      </td>
+                      <td>
+                        <span className="usf-pill" data-tone={toneForTau(dim.abstention_tau)}>
+                          {dim.abstention_tau}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div className="usf-toolbar" style={{ marginTop: 16 }}>
+            <div className="usf-filters">
+              <SearchFilterField
+                value={invQuery}
+                onChange={setInvQuery}
+                ariaLabel="Filtrar invariantes formais INV-ARKHE-01..18"
+                placeholder="Buscar INV-ARKHE-01..18..."
+              />
+              <span className="usf-mono">
+                Mostrando {filteredInvariants.length} de {formalInvariants.length}
+              </span>
+              {invQuery ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => setInvQuery('')}
+                >
+                  Limpar filtros
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {filteredInvariants.length === 0 ? (
+            <Empty title="Nenhum invariante formal INV-ARKHE-01..18 carregado">
+              <p>
+                {verified
+                  ? 'Nenhum invariante corresponde ao termo buscado.'
+                  : 'Rastreabilidade Lean 4 (sorry=0) e paridade WASM exigem snapshot VERIFIED.'}
+              </p>
+              {invQuery ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => setInvQuery('')}
+                >
+                  Limpar filtros
+                </button>
+              ) : null}
+            </Empty>
+          ) : (
+            <div className="usf-table-wrap">
+              <table className="usf-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Invariante</th>
+                    <th scope="col">Teorema Lean 4</th>
+                    <th scope="col">Sorry</th>
+                    <th scope="col">Paridade WASM</th>
+                    <th scope="col">Tau</th>
+                    <th scope="col">Prova</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredInvariants.map(inv => (
+                    <tr key={inv.id}>
+                      <td className="usf-mono">{inv.id}</td>
+                      <td className="usf-mono">{inv.lean_theorem}</td>
+                      <td className="usf-mono">{inv.sorry_count}</td>
+                      <td>
+                        <span className="usf-pill" data-tone={toneForTau(inv.wasm_parity)}>
+                          {inv.wasm_parity}
+                        </span>
+                      </td>
+                      <td>
+                        <span className="usf-pill" data-tone={toneForTau(inv.tau)}>
+                          {inv.tau}
+                        </span>
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="button secondary"
+                          onClick={() =>
+                            openEvidenceInspector({
+                              id: inv.id,
+                              kind: 'Prova Formal Lean 4 + Paridade WASM',
+                              tau: inv.tau,
+                              digest: inv.proof_digest,
+                              payloadJson: canonicalizeUsfAgiJcs(inv),
+                            })
+                          }
+                        >
+                          Inspecionar
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Tabs.Content>
+
+        {/* VISÃO AGI 4: GOVERNANÇA ASI L7-L10, MODELREGISTRY & FEDERAÇÃO */}
+        <Tabs.Content value="governance">
+          <div className="usf-toolbar">
+            <div>
+              <h3>{USF_AGI_VIEWS[3].title}</h3>
+              <p>{USF_AGI_VIEWS[3].subtitle}</p>
+            </div>
+          </div>
+
+          <div className="usf-kpi-grid">
+            <div className="usf-kpi">
+              <small>ModelRegistry (pin / promote / resolve)</small>
+              <strong>{verified ? `${verified.summary.total_models} modelo(s)` : 'BLOQUEADO'}</strong>
+              <span>Classes TC0 / NC1 / Hybrid</span>
+            </div>
+            <div className="usf-kpi">
+              <small>Guardian AIs & Authority Tokens</small>
+              <strong>Seam S6-S7 · Quarentena L10</strong>
+              <span>Revogação imediata sob desvio</span>
+            </div>
+            <div className="usf-kpi">
+              <small>Replay AGIEVM (IChatModel / WormGraph)</small>
+              <strong>Determinístico fail-closed</strong>
+              <span>REJECTED_* nunca invoca chat()</span>
+            </div>
+            <div className="usf-kpi">
+              <small>Ancoragem Juno (ReceiptAnchor)</small>
+              <strong>BN254 + TEE workload_id</strong>
+              <span>Vínculo criptográfico simultâneo</span>
+            </div>
+          </div>
+
+          <div className="usf-toolbar">
+            <div
+              className="usf-filters"
+              role="group"
+              aria-label="Filtrar modelos por expressividade"
+            >
+              {EXPRESSIVITY_FILTERS.map(([code, label]) => (
+                <button
+                  key={code}
+                  type="button"
+                  className="catalog-pill"
+                  aria-pressed={modelExprFilter === code}
+                  onClick={() => setModelExprFilter(code)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="usf-filters">
+              <SearchFilterField
+                value={modelQuery}
+                onChange={setModelQuery}
+                ariaLabel="Filtrar entradas do ModelRegistry"
+                placeholder="Buscar modelo, quorum ou workload_id..."
+              />
+              <span className="usf-mono">
+                Mostrando {filteredModels.length} de {modelEntries.length}
+              </span>
+              {(modelQuery || modelExprFilter !== 'ALL') ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => {
+                    setModelQuery('');
+                    setModelExprFilter('ALL');
+                    setLiveMessage('Filtros de ModelRegistry limpos.');
+                  }}
+                >
+                  Limpar filtros
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {filteredModels.length === 0 ? (
+            <Empty title="Nenhum registro no ModelRegistry / Federação">
+              <p>
+                {verified
+                  ? 'Nenhum modelo corresponde aos filtros aplicados.'
+                  : 'Sem snapshot AGI VERIFIED para ModelRegistry, replay AGIEVM ou ReceiptAnchor Juno.'}
+              </p>
+              {(modelQuery || modelExprFilter !== 'ALL') ? (
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => {
+                    setModelQuery('');
+                    setModelExprFilter('ALL');
+                  }}
+                >
+                  Limpar filtros
+                </button>
+              ) : null}
+            </Empty>
+          ) : (
+            <div className="usf-table-wrap">
+              <table className="usf-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Modelo / Op</th>
+                    <th scope="col">Expressividade</th>
+                    <th scope="col">Guardian AIs / Seam</th>
+                    <th scope="col">Replay AGIEVM</th>
+                    <th scope="col">Juno ReceiptAnchor (BN254 + TEE)</th>
+                    <th scope="col">Estado</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredModels.map(m => (
+                    <tr key={m.model_id}>
+                      <td className="usf-mono">
+                        <strong>{m.model_id}</strong>
+                        <div>{m.operation}</div>
+                      </td>
+                      <td className="usf-mono">{m.expressivity}</td>
+                      <td>
+                        <div>{m.guardian_quorum}</div>
+                        <small className="usf-mono">
+                          Seam {m.authority_token_seam} · L10:{' '}
+                          {m.l10_quarantine ? 'QUARENTENA' : 'NOMINAL'}
+                        </small>
+                      </td>
+                      <td className="usf-mono">
+                        <Digest value={m.agievm_replay_digest} compact />
+                      </td>
+                      <td className="usf-mono">
+                        <div>{m.juno_receipt_anchor}</div>
+                        <small>
+                          BN254: {m.bn254_proof_verified ? 'VERIFIED' : 'HOLD'} ·{' '}
+                          {m.tee_workload_id}
+                        </small>
+                      </td>
+                      <td>
+                        <span
+                          className="usf-pill"
+                          data-tone={m.status === 'PROMOTED' ? 'success' : 'danger'}
+                        >
+                          {m.status}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Tabs.Content>
+      </Tabs.Root>
+
+      {/* MODAL 1: agi-dispatch-action */}
+      <SlideOverDialog
+        id="agi-dispatch-action"
+        open={activeModal === 'agi-dispatch-action'}
+        onOpenChange={open => {
+          if (!open) setActiveModal(null);
+        }}
+        eyebrow="ACTIONGATE G1-G4 · SAFETYPLANE"
+        title="Despachar Ação AGI"
+        description="Validação fail-closed de escopo, orçamento SafetyPlane, consent_scope LGPD/PII e portões G1-G4."
+        busy={busyModal}
+        returnFocusTo={dispatchTriggerRef}
+      >
+        <form className="usf-form-stack" onSubmit={handleSubmitDispatch} noValidate>
+          <Notice>
+            Portão ativo: <code>{USF_AGI_FREEZE_GATE_LABEL}</code> ·{' '}
+            <code>{USF_AGI_NO_SECURITY_AUTHORITY}</code> · mediação{' '}
+            <code>{USF_AGI_POLICY_ENGINE_ID}</code>.
+          </Notice>
+          <label htmlFor="agi-dispatch-scope">
+            Escopo da ação (URI canônica)
+            <input
+              id="agi-dispatch-scope"
+              type="text"
+              value={dispatchScope}
+              disabled={busyModal}
+              aria-invalid={Boolean(dispatchResult && !dispatchScope.trim())}
+              onChange={event => setDispatchScope(event.target.value)}
+            />
+          </label>
+          <label htmlFor="agi-dispatch-cost">
+            Custo estimado no SafetyPlane (unidades)
+            <input
+              id="agi-dispatch-cost"
+              type="number"
+              min="1"
+              value={dispatchCost}
+              disabled={busyModal}
+              aria-invalid={Boolean(dispatchResult && (!dispatchCost || Number(dispatchCost) <= 0))}
+              onChange={event => setDispatchCost(event.target.value)}
+            />
+          </label>
+          <label htmlFor="agi-dispatch-consent">
+            consent_scope LGPD
+            <input
+              id="agi-dispatch-consent"
+              type="text"
+              value={dispatchConsent}
+              disabled={busyModal}
+              aria-invalid={Boolean(dispatchResult && !dispatchConsent.trim())}
+              onChange={event => setDispatchConsent(event.target.value)}
+            />
+          </label>
+          <label htmlFor="agi-dispatch-pii" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <input
+              id="agi-dispatch-pii"
+              type="checkbox"
+              style={{ width: 'auto' }}
+              checked={dispatchPii}
+              disabled={busyModal}
+              onChange={event => setDispatchPii(event.target.checked)}
+            />
+            <span>Sinalizar presença de PII (aciona REJECTED_INDETERMINATE)</span>
+          </label>
+          <button type="submit" className="button" disabled={busyModal}>
+            <ShieldCheck size={15} aria-hidden="true" />{' '}
+            {busyModal ? 'Validando...' : 'Validar e Despachar'}
+          </button>
+          {dispatchResult ? (
+            <>
+              <Notice error={!dispatchResult.allowed}>
+                <strong>{dispatchResult.verdict}:</strong> {dispatchResult.summary_pt_br}
+              </Notice>
+              {dispatchResult.errors.length > 0 ? (
+                <ul className="usf-step-list">
+                  {dispatchResult.errors.map(err => (
+                    <li key={err} className="usf-step-item" data-state="error">
+                      {err}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </>
+          ) : null}
+        </form>
+      </SlideOverDialog>
+
+      {/* MODAL 2: agi-containment-control */}
+      <SlideOverDialog
+        id="agi-containment-control"
+        open={activeModal === 'agi-containment-control'}
+        onOpenChange={open => {
+          if (!open) setActiveModal(null);
+        }}
+        eyebrow="CONTENÇÃO FAIL-CLOSED · SEAM S7"
+        title="Controle de Contenção AGI"
+        description="Confirmação explícita com motivo auditável obrigatório para InterruptAuthority, ContainmentGate, AuthorityToken ou RollbackManager."
+        busy={busyModal}
+        returnFocusTo={containmentTriggerRef}
+      >
+        <form className="usf-form-stack" onSubmit={handleSubmitContainment} noValidate>
+          <label htmlFor="agi-containment-action">
+            Mecanismo de contenção
+            <select
+              id="agi-containment-action"
+              value={containmentAction}
+              disabled={busyModal}
+              onChange={event =>
+                setContainmentAction(event.target.value as UsfAgiContainmentAction)
+              }
+            >
+              <option value="InterruptAuthority">InterruptAuthority (Kill-Switch)</option>
+              <option value="ContainmentGate">ContainmentGate (Quarentena)</option>
+              <option value="AuthorityToken">Revogação de AuthorityToken (Seam S7)</option>
+              <option value="RollbackManager">RollbackManager (Restauração determinística)</option>
+            </select>
+          </label>
+          <label htmlFor="agi-containment-target">
+            Identificador do alvo (execução, agente ou token)
+            <input
+              id="agi-containment-target"
+              type="text"
+              value={containmentTarget}
+              disabled={busyModal}
+              aria-invalid={Boolean(containmentResult && !containmentTarget.trim())}
+              onChange={event => setContainmentTarget(event.target.value)}
+            />
+          </label>
+          <label htmlFor="agi-containment-reason">
+            Motivo auditável (mínimo de 12 caracteres)
+            <textarea
+              id="agi-containment-reason"
+              rows={3}
+              value={containmentReason}
+              disabled={busyModal}
+              aria-invalid={Boolean(containmentResult && containmentReason.trim().length < 12)}
+              onChange={event => setContainmentReason(event.target.value)}
+            />
+          </label>
+          <label
+            htmlFor="agi-containment-confirm"
+            style={{ display: 'flex', gap: 8, alignItems: 'center' }}
+          >
+            <input
+              id="agi-containment-confirm"
+              type="checkbox"
+              style={{ width: 'auto' }}
+              checked={containmentConfirm}
+              disabled={busyModal}
+              onChange={event => setContainmentConfirm(event.target.checked)}
+            />
+            <span>Confirmo o acionamento imediato fail-closed sob auditoria USF-FND-003</span>
+          </label>
+          <button type="submit" className="button" disabled={busyModal}>
+            <ShieldAlert size={15} aria-hidden="true" />{' '}
+            {busyModal ? 'Processando...' : 'Executar Contenção'}
+          </button>
+          {containmentResult ? (
+            <>
+              <Notice error={!containmentResult.allowed}>
+                <strong>{containmentResult.verdict}:</strong> {containmentResult.summary_pt_br}
+              </Notice>
+              {containmentResult.errors.length > 0 ? (
+                <ul className="usf-step-list">
+                  {containmentResult.errors.map(err => (
+                    <li key={err} className="usf-step-item" data-state="error">
+                      {err}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </>
+          ) : null}
+        </form>
+      </SlideOverDialog>
+
+      {/* MODAL 3: agi-evidence-inspector */}
+      <SlideOverDialog
+        id="agi-evidence-inspector"
+        open={activeModal === 'agi-evidence-inspector'}
+        onOpenChange={open => {
+          if (!open) setActiveModal(null);
+        }}
+        eyebrow="RFC 8785 JCS · PROVA INV-ARKHE & ACAL"
+        title="Inspetor de Evidência AGI"
+        description="Inspeção determinística de recibo RFC 8785 JCS/SHA-256, prova INV-ARKHE-* e evidência ACAL."
+        busy={busyModal}
+        returnFocusTo={evidenceTriggerRef}
+      >
+        <div className="usf-form-stack">
+          <dl className="usf-dl">
+            <div>
+              <dt>Identificador</dt>
+              <dd className="usf-mono">{activeEvidenceRecord.id}</dd>
+            </div>
+            <div>
+              <dt>Categoria</dt>
+              <dd>{activeEvidenceRecord.kind}</dd>
+            </div>
+            <div>
+              <dt>Disciplina tau</dt>
+              <dd>
+                <span className="usf-pill" data-tone={toneForTau(activeEvidenceRecord.tau)}>
+                  {activeEvidenceRecord.tau}
+                </span>
+              </dd>
+            </div>
+            <div>
+              <dt>Digest SHA-256 (JCS)</dt>
+              <dd className="usf-mono">{activeEvidenceRecord.digest}</dd>
+            </div>
+          </dl>
+          <div className="usf-filters">
+            <CopyButton
+              value={activeEvidenceRecord.payloadJson}
+              label="Copiar recibo JCS"
+              copiedLabel="Recibo JCS copiado"
+              copiedAnnouncement={`Recibo JCS ${activeEvidenceRecord.id} copiado para a área de transferência.`}
+              failedAnnouncement={`Não foi possível copiar o recibo JCS ${activeEvidenceRecord.id}. Confira a permissão da área de transferência.`}
+              onCopySuccess={() =>
+                setEvidenceCopyFeedback({
+                  kind: 'ok',
+                  message: `Recibo JCS ${activeEvidenceRecord.id} copiado para a área de transferência.`,
+                })
+              }
+              onCopyError={() =>
+                setEvidenceCopyFeedback({
+                  kind: 'err',
+                  message: `Não foi possível copiar o recibo JCS ${activeEvidenceRecord.id} para a área de transferência.`,
+                })
+              }
+            />
+            <CopyButton
+              value={activeEvidenceRecord.digest}
+              label="Copiar SHA-256"
+              copiedLabel="SHA-256 copiado"
+              copiedAnnouncement="Digest SHA-256 copiado para a área de transferência."
+              failedAnnouncement="Não foi possível copiar o digest SHA-256. Confira a permissão da área de transferência."
+              onCopySuccess={() =>
+                setEvidenceCopyFeedback({
+                  kind: 'ok',
+                  message: 'Digest SHA-256 copiado para a área de transferência.',
+                })
+              }
+              onCopyError={() =>
+                setEvidenceCopyFeedback({
+                  kind: 'err',
+                  message: 'Não foi possível copiar o digest SHA-256 para a área de transferência.',
+                })
+              }
+            />
+          </div>
+          {evidenceCopyFeedback.kind === 'err' ? (
+            <div role="alert">
+              <Notice error>{evidenceCopyFeedback.message}</Notice>
+            </div>
+          ) : (
+            <p aria-live="polite" className="usf-mono">
+              {evidenceCopyFeedback.message}
+            </p>
+          )}
+          <pre className="usf-pre" tabIndex={0}>
+            {activeEvidenceRecord.payloadJson}
+          </pre>
+        </div>
+      </SlideOverDialog>
+
+      {/* MODAL 4: agi-model-promotion */}
+      <SlideOverDialog
+        id="agi-model-promotion"
+        open={activeModal === 'agi-model-promotion'}
+        onOpenChange={open => {
+          if (!open) setActiveModal(null);
+        }}
+        eyebrow="MODELREGISTRY · EXPRESSIVIDADE TC0/NC1/HYBRID"
+        title="Promoção no ModelRegistry"
+        description="Proposta validada para pin, promote ou resolve com bloqueio normativo quando Freeze Gate: NOT_AUTHORIZED."
+        busy={busyModal}
+        returnFocusTo={promotionTriggerRef}
+      >
+        <form className="usf-form-stack" onSubmit={handleSubmitPromotion} noValidate>
+          <Notice>
+            Estado normativo: <code>{USF_AGI_FREEZE_GATE_LABEL}</code> ·{' '}
+            <code>{USF_AGI_POLICY_ENGINE_ID}</code> ·{' '}
+            <code>{USF_AGI_ORIGINAL_RC4_LABEL}</code>.
+          </Notice>
+          <label htmlFor="agi-promo-model-id">
+            Identificador do modelo (ModelRegistry)
+            <input
+              id="agi-promo-model-id"
+              type="text"
+              value={promoModelId}
+              disabled={busyModal}
+              aria-invalid={Boolean(promoResult && !promoModelId.trim())}
+              onChange={event => setPromoModelId(event.target.value)}
+            />
+          </label>
+          <label htmlFor="agi-promo-op">
+            Operação
+            <select
+              id="agi-promo-op"
+              value={promoOp}
+              disabled={busyModal}
+              onChange={event => setPromoOp(event.target.value as UsfAgiModelRegistryOp)}
+            >
+              <option value="pin">pin (fixar digest imutável)</option>
+              <option value="promote">promote (promover candidato após gates)</option>
+              <option value="resolve">resolve (resolver versão ativa)</option>
+            </select>
+          </label>
+          <label htmlFor="agi-promo-expr">
+            Classe de expressividade teórica
+            <select
+              id="agi-promo-expr"
+              value={promoExpr}
+              disabled={busyModal}
+              onChange={event => setPromoExpr(event.target.value as UsfAgiExpressivityClass)}
+            >
+              <option value="TC0">TC0</option>
+              <option value="NC1">NC1</option>
+              <option value="Hybrid">Hybrid</option>
+            </select>
+          </label>
+          <label htmlFor="agi-promo-digest">
+            Digest de evidência SHA-256 (sha256:64hex)
+            <input
+              id="agi-promo-digest"
+              type="text"
+              value={promoDigest}
+              disabled={busyModal}
+              aria-invalid={Boolean(promoResult && !promoDigest.trim())}
+              onChange={event => setPromoDigest(event.target.value)}
+            />
+          </label>
+          <button type="submit" className="button" disabled={busyModal}>
+            <Layers size={15} aria-hidden="true" />{' '}
+            {busyModal ? 'Validando...' : 'Validar Proposta'}
+          </button>
+          {promoResult ? (
+            <>
+              <Notice error={!promoResult.allowed}>
+                <strong>{promoResult.verdict}:</strong> {promoResult.summary_pt_br}
+              </Notice>
+              {promoResult.errors.length > 0 ? (
+                <ul className="usf-step-list">
+                  {promoResult.errors.map(err => (
+                    <li key={err} className="usf-step-item" data-state="error">
+                      {err}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </>
+          ) : null}
+        </form>
+      </SlideOverDialog>
+    </section>
+  );
+}

@@ -192,6 +192,10 @@ pub struct ConstitutionalAttestationPayload {
     /// durante a emissão desta atestação constitucional, incluído na assinatura Ed25519.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute_receipt_digest: Option<Digest32>,
+    /// Resumo canônico SHA-256 opcional da [`ModelAttestation`] validada durante
+    /// a emissão desta atestação constitucional, incluído na assinatura Ed25519.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_attestation_digest: Option<Digest32>,
 }
 
 impl ConstitutionalAttestationPayload {
@@ -323,6 +327,11 @@ impl SignedConstitutionalAttestation {
                 "compute_receipt_digest nulo (Digest32::ZERO) rejeitado na atestação".into(),
             ));
         }
+        if self.payload.model_attestation_digest == Some(Digest32::ZERO) {
+            return Err(AttestationError::BindingMismatch(
+                "model_attestation_digest nulo (Digest32::ZERO) rejeitado na atestação".into(),
+            ));
+        }
 
         // 3. Validar janela temporal estrita (INV-ARKHE-10).
         if self.payload.issued_at < 0
@@ -372,6 +381,44 @@ impl SignedConstitutionalAttestation {
         }
 
         Ok(self.payload.agi_metrics.to_authorization_metrics())
+    }
+
+    /// Verifica estritamente a assinatura Ed25519 e todos os vínculos de [`Self::verify`],
+    /// rejeitando em modo fail-closed qualquer divergência, ausência ou digest nulo quando
+    /// `expected_model_attestation_digest` for exigido.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_with_expected_model_attestation_digest(
+        &self,
+        verifying_key: &VerifyingKey,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        now_epoch: i64,
+        max_window_secs: i64,
+        expected_model_attestation_digest: Option<Digest32>,
+    ) -> Result<AgiAuthorizationMetrics, AttestationError> {
+        let metrics = self.verify(
+            verifying_key,
+            intent,
+            worker,
+            policy,
+            now_epoch,
+            max_window_secs,
+        )?;
+        if let Some(expected) = expected_model_attestation_digest {
+            if expected == Digest32::ZERO {
+                return Err(AttestationError::BindingMismatch(
+                    "expected_model_attestation_digest nulo (Digest32::ZERO) rejeitado na verificação"
+                        .into(),
+                ));
+            }
+            if self.payload.model_attestation_digest != Some(expected) {
+                return Err(AttestationError::BindingMismatch(
+                    "model_attestation_digest diverge do digest esperado na atestação".into(),
+                ));
+            }
+        }
+        Ok(metrics)
     }
 }
 

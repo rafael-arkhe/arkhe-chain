@@ -29,6 +29,10 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     sha256_jcs_canonical,
 )
+from arkhe_runtime.serving_optimization_contract import (
+    ServingOptimizationContractError,
+    ServingOptimizationProfile,
+)
 
 # ---------------------------------------------------------------------------
 # Constantes canônicas Softspace² (Phase 0, SS-I1..SS-I8, TM-01..TM-08)
@@ -259,9 +263,10 @@ class LocalServingContractBinding:
     model_digest: str
     context_tokens: int
     max_output_tokens: int
+    optimization_profile: ServingOptimizationProfile | None = None
 
     def validate(self) -> None:
-        """Valida pinagem de `model_digest` e limites de contexto em modo fail-closed."""
+        """Valida pinagem de `model_digest`, limites de contexto e `optimization_profile` em modo fail-closed."""
         if self.backend not in SUPPORTED_SERVING_BACKENDS:
             raise KvLifecycleError(
                 f"backend de serving não suportado: {self.backend!r}",
@@ -298,6 +303,24 @@ class LocalServingContractBinding:
                 invariant="SS-I8",
                 mitigation="TM-07",
             )
+        if self.optimization_profile is not None:
+            if not isinstance(self.optimization_profile, ServingOptimizationProfile):
+                raise KvLifecycleError(
+                    "optimization_profile deve ser instância de ServingOptimizationProfile",
+                    invariant="SS-I8",
+                    mitigation="TM-07",
+                )
+            try:
+                self.optimization_profile.validate(
+                    context_tokens=self.context_tokens,
+                    backend=self.backend,
+                )
+            except ServingOptimizationContractError as exc:
+                raise KvLifecycleError(
+                    f"optimization_profile inválido: {exc}",
+                    invariant="SS-I8",
+                    mitigation="TM-07",
+                ) from exc
 
 
 # ---------------------------------------------------------------------------

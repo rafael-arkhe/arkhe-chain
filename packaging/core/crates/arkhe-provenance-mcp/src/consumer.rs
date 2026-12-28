@@ -88,6 +88,16 @@ impl MeterEventConsumer {
                 Ok(MeterOutcome::Appended) => true,
                 Ok(MeterOutcome::Replay) => false,
                 Err(err) => {
+                    if err.to_string().contains("poisoned") {
+                        tracing::error!(
+                            tenant_id = %ev.tenant_id,
+                            idempotency_key = %ev.idempotency_key,
+                            error = %err,
+                            "billing ledger mutex poisoned; nacking meter event (fail-closed)"
+                        );
+                        let _ = msg.nack().await;
+                        return Err(err);
+                    }
                     tracing::warn!(
                         tenant_id = %ev.tenant_id,
                         idempotency_key = %ev.idempotency_key,

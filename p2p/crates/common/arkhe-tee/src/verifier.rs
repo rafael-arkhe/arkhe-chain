@@ -56,6 +56,7 @@ pub const DEFAULT_NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Which collateral was used, and how trustworthy its provenance is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CollateralDecision {
     /// The collateral itself, together with its fetch time and provenance.
     pub cached: CachedCollateral,
@@ -185,6 +186,7 @@ pub fn select_collateral(
 
 /// The outcome of a successful verification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QuoteVerification {
     /// True when `dcap_qvl::verify::verify` accepted the quote.
     ///

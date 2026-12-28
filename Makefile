@@ -1,4 +1,4 @@
-.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap verify-static check-contracts verify-kernel fmt cognition-conformance agi-preflight up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit release-smoke stage2-cuda-regression check-hub-drift
+.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap verify-static check-contracts verify-kernel fmt cognition-conformance agi-preflight up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit release-smoke stage2-cuda-regression check-hub-drift verify-usf-p7
 BASE_REF ?= origin/main
 PYTEST ?= pytest
 RUNTIME_ARGS ?= --engine docker
@@ -96,6 +96,7 @@ check-contracts:
 	python3 contracts/agievm/scripts/export_abis.py --check-breaking $(BASE_REF)
 	python3 contracts/agi-n1/scripts/export_abis.py --check-breaking $(BASE_REF)
 	python3 scripts/verify_federation_contract.py --check-breaking $(BASE_REF)
+	python3 scripts/verify_federated_sovereignty_contract.py --self-check
 	python3 scripts/check_openapi_breaking.py --check-breaking $(BASE_REF)
 	python3 -m unittest scripts/tests/test_failure_modes_table_parity.py -v
 	npm run test:load:budgets
@@ -163,3 +164,11 @@ check-hub-drift:
 			--source local \
 			--repos rafael-arkhe/arkhe-chain; \
 	fi
+
+# Verificação fail-closed da superfície, núcleo, paridade cross-repo e Checklist AGI 48/O-06 USF P7 (schemas/usf, canon_v1_rc4 e tríade F5)
+verify-usf-p7:
+	PYTHONPATH=python $(PYTEST) python/usf_mvp/tests -q
+	PYTHONPATH=python python3 -O -m pytest python/usf_mvp/tests -q
+	PYTHONPATH=python python3 -m usf_mvp.mvp_runner --verify-p7
+	PYTHONPATH=python python3 -m usf_mvp.mvp_runner --verify-cross-repo-parity
+	PYTHONPATH=python python3 -m usf_mvp.mvp_runner --verify-agi-checklist-o06

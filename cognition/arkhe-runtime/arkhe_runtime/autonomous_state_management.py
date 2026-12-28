@@ -2785,7 +2785,17 @@ class AutonomousStateManager:
         max_state_depth: int | None = None,
         max_self_reference_depth: int | None = None,
     ) -> WorkingMemorySnapshot:
-        """Restaura snapshot cross-instância com validação fail-closed e rollback determinístico."""
+        """Restaura snapshot cross-instância com validação fail-closed e rollback determinístico.
+
+        Contrato fail-closed de transição monotônica (`O(L)`):
+        - Rejeita `target_instance_id` já presente em `validated_env.lineage_instances`
+          (`FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE`).
+        - Quando `self._last_self_reference` está estabelecido, valida a transição monotônica
+          via `validate_monotonic_self_reference_transition` com `context="asm_restore_snapshot"`
+          e `target_instance_id=clean_target`, rejeitando regressão de `recursion_depth`
+          (`FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION`), reset de prefixo de linhagem
+          (`FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN`) e ciclos cross-instância.
+        """
         from arkhe_runtime.episodic_memory import (
             WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION,
             SelfReferenceContinuityError,
@@ -2793,6 +2803,7 @@ class AutonomousStateManager:
             _load_self_reference_primitives,
             deserialize_self_reference_envelope,
             serialize_self_reference_envelope,
+            validate_cross_instance_handoff_transition,
             validate_state_recursion_guard,
         )
 
@@ -2936,22 +2947,13 @@ class AutonomousStateManager:
                         "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_PREFIX_MISMATCH"
                     )
 
-            if clean_target in validated_env.lineage_instances:
-                raise SelfReferenceContinuityError(
-                    "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
-                    f"instance_already_in_lineage:{clean_target}"
-                )
-
-            if self._last_self_reference is not None:
-                prior_lineage = set(self._last_self_reference.lineage_hashes)
-                if (
-                    validated_env.lineage_hashes
-                    and validated_env.lineage_hashes[-1] in prior_lineage
-                ):
-                    raise SelfReferenceContinuityError(
-                        "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
-                        f"target={clean_target}:reentered_lineage={validated_env.lineage_hashes[-1]}"
-                    )
+            validate_cross_instance_handoff_transition(
+                validated_env,
+                baselines=(self._last_self_reference,),
+                target_instance_id=clean_target,
+                context="restore_snapshot",
+                max_depth=eff_ref_depth,
+            )
 
             serialized_env = serialize_self_reference_envelope(
                 validated_env,

@@ -348,7 +348,8 @@ async fn custody_router_exposes_prometheus_metrics_and_accepts_w3c_traceparent()
 
 #[tokio::test]
 async fn custody_pool_disables_statement_cache_by_default() {
-    let cfg = arkhe_sql::pool::PgPoolConfig::new(16);
+    let cfg = arkhe_sql::pool::PgPoolConfig::new(16)
+        .with_runtime_env(arkhe_sql::pool::RuntimeDbEnv::Development);
     assert_eq!(cfg.statement_cache_capacity, 0);
 
     let opts = cfg
@@ -359,9 +360,10 @@ async fn custody_pool_disables_statement_cache_by_default() {
         "Pool de arkhe-custody deve desabilitar statement_cache_capacity por padrão, obtido: {opts:?}"
     );
 
-    let default_opts =
-        arkhe_sql::pool::connect_options("postgres://custody:secret@127.0.0.1:6432/custody_db")
-            .expect("connect_options padrão válido");
+    let default_opts = arkhe_sql::pool::connect_options(
+        "postgres://custody:secret@arkhe-postgres-pooler-rw:6432/custody_db",
+    )
+    .expect("connect_options padrão válido");
     assert!(
         format!("{default_opts:?}").contains("statement_cache_capacity: 0"),
         "arkhe_sql::pool::connect_options deve aplicar statement_cache_capacity: 0 por padrão, obtido: {default_opts:?}"

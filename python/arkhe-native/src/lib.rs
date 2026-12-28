@@ -1310,6 +1310,7 @@ impl PyMetacognitiveGate {
             preference_consistency: None,
             phi_c,
             declared_effect,
+            target_jurisdiction: None,
         };
         let inner = match proposal.declared_effect.as_deref() {
             Some(effect) => self

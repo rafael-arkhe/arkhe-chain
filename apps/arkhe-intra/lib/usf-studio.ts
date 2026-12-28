@@ -2,13 +2,17 @@
  * Contratos normativos, catálogos canônicos e funções puras do
  * USF P7 · Unified Studio (`/usf`) em `apps/arkhe-intra`.
  *
- * Princípio normativo: Sem autoridade de segurança — toda decisão
+ * Princípio normativo: Sem autoridade de segurança; toda decisão
  * de política e congelamento é atribuída exclusivamente a `USF-FND-003`.
  */
+
+import type { UsfAgiTelemetryEvaluation } from './usf-agi-contract';
 
 export const USF_NO_SECURITY_AUTHORITY_LABEL = 'Sem autoridade de segurança' as const;
 export const USF_POLICY_ENGINE_ID = 'USF-FND-003' as const;
 export const USF_FREEZE_GATE_STATUS = 'NOT_AUTHORIZED' as const;
+export const USF_ORIGINAL_RC4_SOURCE_STATUS = 'NOT_RECOVERED' as const;
+export const USF_P7_BRIDGE_SCHEMA_VERSION = 'usf.p7-repo-snapshot.v1' as const;
 export const USF_CONTRACT_VERSION = 'USF-FILESYSTEM-HIERARCHY-CONTRACT-v0.2-draft' as const;
 export const USF_CONFORMANCE_SUITE_VERSION = 'USF-UCC-CONFORMANCE-TESTPLAN-v0.1' as const;
 export const USF_HYBRID_SIG_PROFILE = 'USF-HYBRID-SIG-01' as const;
@@ -1452,6 +1456,14 @@ export const USF_RPC_CRITERIA: readonly UsfRpcCriterion[] = [
 ] as const;
 
 /**
+ * Indica em tempo/espaço constantes se há filtro de categoria ativo (diferente de 'ALL')
+ * ou termo de busca não vazio nas listagens do USF Studio.
+ */
+export function hasActiveUsfListFilters(categoryFilter: string, search: string): boolean {
+  return categoryFilter !== 'ALL' || /\S/.test(search);
+}
+
+/**
  * Filtra os 25 laboratórios canônicos por família (A–F ou ALL) e termo de busca.
  */
 export function filterUsfLabs(
@@ -1467,6 +1479,27 @@ export function filterUsfLabs(
       lab.id.toLowerCase().includes(normalized) ||
       lab.name.toLowerCase().includes(normalized) ||
       lab.scope.toLowerCase().includes(normalized)
+    );
+  });
+}
+
+/**
+ * Filtra os vetores negativos UCC (NEG-001..035) por grupo (`bucket` ou `ALL`) e termo de busca.
+ * Complexidade: Tempo O(n), Espaço O(n), sem mutação da entrada.
+ */
+export function filterUsfNegVectors(
+  vectors: readonly UsfNegVector[],
+  bucket: UsfNegBucket | 'ALL',
+  search: string,
+): readonly UsfNegVector[] {
+  const normalized = search.trim().toLowerCase();
+  return vectors.filter(vector => {
+    if (bucket !== 'ALL' && vector.bucket !== bucket) return false;
+    if (!normalized) return true;
+    return (
+      vector.id.toLowerCase().includes(normalized) ||
+      vector.group.toLowerCase().includes(normalized) ||
+      vector.description.toLowerCase().includes(normalized)
     );
   });
 }
@@ -1750,9 +1783,9 @@ export function buildConformanceReport(
       profileId === 'USF-C5-INDEPENDENT'
         ? [
             'Reprodução independente pendente de auditor externo (7 dimensões · XCF-006)',
-            'UI sem autoridade de segurança — Freeze Gate permanece NOT_AUTHORIZED',
+            'UI sem autoridade de segurança: Freeze Gate permanece NOT_AUTHORIZED',
           ]
-        : ['Execução simulada na UI sem autoridade própria — mediação obrigatória em USF-FND-003'],
+        : ['Execução simulada na UI sem autoridade própria: mediação obrigatória em USF-FND-003'],
     executor_principal: 'usf://execution/EXECUTOR/USF-EXEC-001',
     verifier_principal:
       profileId === 'USF-C5-INDEPENDENT'
@@ -1880,3 +1913,639 @@ export function simulateRpcValidation(scenario: UsfRpcValidationScenario): UsfRp
     message: 'REJECT · RPC_IDEMPOTENCY_CONFLICT (RPC-007): payload_digest diverge do registro durável.',
   };
 }
+
+export const SCHEMA_USF_AC_MATRIX_TELEMETRY_V1 = 'usf.telemetry.ac-matrix.v1' as const;
+export const USF_AC_MATRIX_FREEZE_GATE_LABEL = 'Freeze Gate: NOT_AUTHORIZED' as const;
+export const USF_AC_MATRIX_AUTHORITY_NOTICE =
+  'Sem autoridade de segurança · Decisões atribuídas a USF-FND-003' as const;
+export const USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL =
+  'ORIGINAL_RC4_SOURCE_127ED848 = NOT_RECOVERED' as const;
+export const DEFAULT_USF_TELEMETRY_MAX_AGE_SECONDS = 900 as const;
+export const MAX_USF_TELEMETRY_MAX_AGE_SECONDS = 86_400 as const;
+export const CANONICAL_USF_AC_GATE_COUNT = 16 as const;
+export const CANONICAL_USF_LAB_COUNT = 25 as const;
+
+export type TelemetryFreshnessStatus =
+  | 'VERIFIED'
+  | 'FAIL_CLOSED_MISSING'
+  | 'FAIL_CLOSED_EXPIRED'
+  | 'FAIL_CLOSED_INVALID';
+
+export type UsfEvidenceVerdict =
+  | 'PASS'
+  | 'FAIL'
+  | 'INCONCLUSIVE'
+  | 'NOT_RUN'
+  | 'BLOCKED'
+  | 'INVALID';
+
+export type UsfEpistemicClaim = 'DECLARED' | 'IMPLEMENTED' | 'VERIFIED';
+
+export type UsfAcGateSpec = {
+  readonly id: string;
+  readonly criterion: string;
+  readonly expected_evidence: string;
+  readonly test_symbol: string;
+};
+
+export const CANONICAL_USF_AC_MATRIX: readonly UsfAcGateSpec[] = Object.freeze([
+  {
+    id: 'AC-01',
+    criterion: '25 laboratórios possuem identidade canônica',
+    expected_evidence: 'Catálogo validado',
+    test_symbol: 'ac_01_twenty_five_labs_have_canonical_identity_and_closed_catalog',
+  },
+  {
+    id: 'AC-02',
+    criterion: 'Todo laboratório tem perfil de execução',
+    expected_evidence: 'Execution Contract',
+    test_symbol: 'ac_02_every_lab_has_authenticated_execution_contract_profile',
+  },
+  {
+    id: 'AC-03',
+    criterion: 'Dependências estão classificadas',
+    expected_evidence: 'Grafo sem ciclos obrigatórios',
+    test_symbol: 'ac_03_dependencies_classified_and_build_cycles_rejected_fail_closed',
+  },
+  {
+    id: 'AC-04',
+    criterion: 'UCC e PC possuem versionamento',
+    expected_evidence: 'Testes de schema',
+    test_symbol: 'ac_04_ucc_and_pc_enforce_versioned_closed_schemas_and_semver',
+  },
+  {
+    id: 'AC-05',
+    criterion: 'Estados de lifecycle são explícitos',
+    expected_evidence: 'Testes de transição',
+    test_symbol: 'ac_05_lifecycle_states_enforce_explicit_transitions_and_anti_regression',
+  },
+  {
+    id: 'AC-06',
+    criterion: 'A UI não é autoridade de segurança',
+    expected_evidence: 'Testes de autorização no backend',
+    test_symbol: 'ac_06_ui_is_not_security_authority_backend_policy_engine_enforces',
+  },
+  {
+    id: 'AC-07',
+    criterion: 'Execução passa pelo broker',
+    expected_evidence: 'Testes de bypass',
+    test_symbol: 'ac_07_execution_passes_exclusively_through_broker_bypass_blocked',
+  },
+  {
+    id: 'AC-08',
+    criterion: 'Artefatos são endereçados por conteúdo',
+    expected_evidence: 'Testes de digest',
+    test_symbol: 'ac_08_artifacts_are_content_addressed_and_tamper_evident',
+  },
+  {
+    id: 'AC-09',
+    criterion: 'Evidências vinculam artefato e ambiente',
+    expected_evidence: 'Testes de obsolescência',
+    test_symbol: 'ac_09_evidences_bind_artifact_and_environment_and_reject_stale_digests',
+  },
+  {
+    id: 'AC-10',
+    criterion: 'Falhas são contidas',
+    expected_evidence: 'Testes de isolamento',
+    test_symbol: 'ac_10_faults_are_contained_across_fs_timeout_and_vm_budgets',
+  },
+  {
+    id: 'AC-11',
+    criterion: 'API distingue falha e negação',
+    expected_evidence: 'Testes de erro',
+    test_symbol: 'ac_11_api_distinguishes_policy_denial_from_operational_failure',
+  },
+  {
+    id: 'AC-12',
+    criterion: 'UI oferece navegação coerente',
+    expected_evidence: 'Testes de interação',
+    test_symbol: 'ac_12_ui_control_plane_navigation_and_settings_flow_are_coherent',
+  },
+  {
+    id: 'AC-13',
+    criterion: 'Operações importantes geram eventos',
+    expected_evidence: 'Testes de auditabilidade',
+    test_symbol: 'ac_13_critical_operations_emit_monotonic_idempotent_worm_audit_events',
+  },
+  {
+    id: 'AC-14',
+    criterion: 'Revogação é propagada',
+    expected_evidence: 'Testes de credenciais e evidências',
+    test_symbol: 'ac_14_revocation_propagates_across_cascade_lc_and_active_mounts',
+  },
+  {
+    id: 'AC-15',
+    criterion: 'MVP tem fluxo ponta a ponta',
+    expected_evidence: 'Relatório de integração',
+    test_symbol: 'ac_15_mvp_end_to_end_pipeline_lab06_to_lab03_to_lab12_verified',
+  },
+  {
+    id: 'AC-16',
+    criterion: 'Reprodução independente é possível',
+    expected_evidence: 'Relatório de terceiro',
+    test_symbol:
+      'ac_16_independent_reproduction_produces_identical_digests_without_auto_generalization',
+  },
+]);
+
+export const CANONICAL_USF_LAB_CATALOG: ReadonlyArray<readonly [string, string]> = Object.freeze([
+  ['LAB-01', 'Operating System'],
+  ['LAB-02', 'Database'],
+  ['LAB-03', 'Virtual Machine'],
+  ['LAB-04', 'Web Server'],
+  ['LAB-05', 'Game Engine'],
+  ['LAB-06', 'Compiler'],
+  ['LAB-07', 'Programming Language'],
+  ['LAB-08', 'Browser'],
+  ['LAB-09', 'Blockchain'],
+  ['LAB-10', 'Encryption Algorithm'],
+  ['LAB-11', 'CPU Emulator'],
+  ['LAB-12', 'File System'],
+  ['LAB-13', 'Container Runtime'],
+  ['LAB-14', 'Package Manager'],
+  ['LAB-15', 'Shell'],
+  ['LAB-16', 'Window Manager'],
+  ['LAB-17', 'GUI Toolkit'],
+  ['LAB-18', 'Text Editor'],
+  ['LAB-19', 'IDE'],
+  ['LAB-20', 'Version Control System'],
+  ['LAB-21', 'Network Protocol'],
+  ['LAB-22', 'OS Kernel in Assembly'],
+  ['LAB-23', 'Scheduler'],
+  ['LAB-24', 'Memory Allocator'],
+  ['LAB-25', 'Hypervisor'],
+]);
+
+export const TELEMETRY_FRESHNESS_LABELS_PT_BR: Readonly<Record<TelemetryFreshnessStatus, string>> =
+  Object.freeze({
+    VERIFIED: 'VERIFICADO',
+    FAIL_CLOSED_MISSING: 'INDISPONIVEL_FAIL_CLOSED (evidência ausente)',
+    FAIL_CLOSED_EXPIRED: 'INDISPONIVEL_FAIL_CLOSED (evidência expirada)',
+    FAIL_CLOSED_INVALID: 'INDISPONIVEL_FAIL_CLOSED (evidência inválida ou corrompida)',
+  });
+
+export type UsfNormativeGatesSnapshot = {
+  readonly freeze_gate: typeof USF_AC_MATRIX_FREEZE_GATE_LABEL;
+  readonly authority_notice: string;
+  readonly policy_authority_ref: typeof USF_POLICY_ENGINE_ID;
+  readonly original_rc4_source_127ed848: typeof USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL;
+};
+
+export type UsfAcGateTelemetryEntry = {
+  readonly ac_id: string;
+  readonly criterion: string;
+  readonly expected_evidence: string;
+  readonly test_symbol: string;
+  readonly verdict: UsfEvidenceVerdict;
+  readonly evidence_digest: string;
+  readonly summary_pt_br: string;
+};
+
+export type UsfLabTelemetryEntry = {
+  readonly lab_id: string;
+  readonly domain: string;
+  readonly implemented: boolean;
+  readonly epistemic_claim: UsfEpistemicClaim;
+  readonly verdict: UsfEvidenceVerdict;
+  readonly probe_digest: string;
+  readonly summary_pt_br: string;
+};
+
+/**
+ * Contrato fechado de telemetria viva da matriz executável `AC-01..AC-16` (`LAB-01..LAB-25`),
+ * produzido por `rafael-arkhe/arkhe-os#407` (`usf.telemetry.ac-matrix.v1`).
+ */
+export type UsfAcMatrixTelemetryV1 = {
+  readonly schema_version: typeof SCHEMA_USF_AC_MATRIX_TELEMETRY_V1;
+  readonly measured_at_utc: string;
+  readonly max_age_seconds: number;
+  readonly status: TelemetryFreshnessStatus;
+  readonly normative_gates: UsfNormativeGatesSnapshot;
+  readonly ac_gates: readonly UsfAcGateTelemetryEntry[];
+  readonly labs: readonly UsfLabTelemetryEntry[];
+  readonly jcs_sha256: string;
+};
+
+export type UsfAcMatrixTelemetrySummary = {
+  readonly total_ac_gates: number;
+  readonly passed_ac_gates: number;
+  readonly total_labs: number;
+  readonly implemented_labs: number;
+  readonly verified_labs: number;
+  readonly declared_or_not_run_labs: number;
+};
+
+export type UsfAcMatrixTelemetrySource = 'env_file' | 'repo_artifact' | 'inline' | 'none';
+
+/**
+ * Resultado da avaliação estritamente fail-closed de frescor e integridade JCS de
+ * `UsfAcMatrixTelemetryV1`. Quando `status !== 'VERIFIED'`, `snapshot` e `summary`
+ * são obrigatoriamente `null`.
+ */
+export type UsfAcMatrixTelemetryEvaluation = {
+  readonly status: TelemetryFreshnessStatus;
+  readonly status_label_pt_br: string;
+  readonly evaluated_at_utc: string;
+  readonly age_seconds: number | null;
+  readonly max_age_seconds: number | null;
+  readonly reason_pt_br: string;
+  readonly source: UsfAcMatrixTelemetrySource;
+  readonly normative_gates: UsfNormativeGatesSnapshot;
+  readonly summary: UsfAcMatrixTelemetrySummary | null;
+  readonly snapshot: UsfAcMatrixTelemetryV1 | null;
+};
+
+export type UsfAcMatrixTelemetryValidator = (
+  rawJson: string | Uint8Array | null | undefined,
+  nowUtc?: string,
+  source?: UsfAcMatrixTelemetrySource,
+) => UsfAcMatrixTelemetryEvaluation;
+
+export function formatTelemetryFreshnessLabelPtBr(status: TelemetryFreshnessStatus): string {
+  return TELEMETRY_FRESHNESS_LABELS_PT_BR[status];
+}
+
+export function isUsfAcMatrixTelemetryVerified(
+  evaluation: UsfAcMatrixTelemetryEvaluation | null | undefined,
+): evaluation is UsfAcMatrixTelemetryEvaluation & {
+  readonly status: 'VERIFIED';
+  readonly summary: UsfAcMatrixTelemetrySummary;
+  readonly snapshot: UsfAcMatrixTelemetryV1;
+} {
+  return Boolean(
+    evaluation &&
+      evaluation.status === 'VERIFIED' &&
+      evaluation.snapshot !== null &&
+      evaluation.summary !== null,
+  );
+}
+
+export type UsfSchemaRegistryItem = {
+  readonly id: string;
+  readonly file: string;
+  readonly title: string;
+  readonly role: string;
+  readonly expected_sha256: string;
+  readonly actual_sha256: string;
+  readonly verified: boolean;
+};
+
+export type UsfArchitectureCrateRef = {
+  readonly crate_name: string;
+  readonly canonical_path: string;
+  readonly layer: string;
+};
+
+export type UsfP7RepositorySnapshot = {
+  readonly schema_version: typeof USF_P7_BRIDGE_SCHEMA_VERSION;
+  readonly ui_authority: typeof USF_NO_SECURITY_AUTHORITY_LABEL;
+  readonly authority_engine: typeof USF_POLICY_ENGINE_ID;
+  readonly freeze_gate: typeof USF_FREEZE_GATE_STATUS;
+  readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
+  readonly canonical_labs_count: number | null;
+  readonly ac_matrix_telemetry: UsfAcMatrixTelemetryEvaluation;
+  readonly agi_telemetry?: UsfAgiTelemetryEvaluation;
+  readonly schema_registry: {
+    readonly registry_version: string;
+    readonly draft: string;
+    readonly offline_resolution_mode: string;
+    readonly network_fetch_allowed: boolean;
+    readonly contract_schema_count: number;
+    readonly total_schemas: number;
+    readonly all_digests_verified: boolean;
+    readonly entries: readonly UsfSchemaRegistryItem[];
+  };
+  readonly rc4_canon: {
+    readonly profile_version: string;
+    readonly message_count: number;
+    readonly enum_count: number;
+    readonly reconstructed_proto_sha256: string;
+    readonly reconstructed_proto_matches_expected: boolean;
+    readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
+    readonly freeze_gate: typeof USF_FREEZE_GATE_STATUS;
+  };
+  readonly architecture_registry_crates: readonly UsfArchitectureCrateRef[];
+  readonly snapshot_digest: string;
+};
+
+export const USF_API_ERROR_CODES = Object.freeze({
+  FORBIDDEN: 'USF_FORBIDDEN',
+  RATE_LIMITED: 'USF_RATE_LIMITED',
+  SNAPSHOT_UNAVAILABLE: 'USF_SNAPSHOT_UNAVAILABLE',
+} as const);
+
+export type UsfApiErrorCode =
+  (typeof USF_API_ERROR_CODES)[keyof typeof USF_API_ERROR_CODES];
+
+export type UsfApiErrorStatus = 403 | 429 | 503;
+
+/**
+ * Contrato tipado de resposta de erro fail-closed de `GET /api/usf/snapshot`
+ * para os códigos normativos `403`, `429` e `503`.
+ */
+export type UsfApiErrorPayload = {
+  readonly error: string;
+  readonly code: UsfApiErrorCode;
+  readonly status: UsfApiErrorStatus;
+  readonly retryAfterSeconds?: number;
+  readonly ui_authority: typeof USF_NO_SECURITY_AUTHORITY_LABEL;
+  readonly authority_engine: typeof USF_POLICY_ENGINE_ID;
+  readonly freeze_gate: typeof USF_FREEZE_GATE_STATUS;
+  readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
+};
+
+export const USF_AUDIT_DENIED_ACTION = 'usf_snapshot_access_denied' as const;
+
+export type UsfAuditDeniedReason =
+  | 'unauthenticated'
+  | 'non_owner'
+  | 'rate_limited'
+  | 'invalid_schema_path';
+
+/**
+ * Contrato estruturado do evento de auditoria emitido quando um acesso
+ * a `GET /api/usf/snapshot` é negado (`401`, `403` ou `429`).
+ */
+export type UsfAuditDeniedEvent = {
+  readonly event: typeof USF_AUDIT_DENIED_ACTION;
+  readonly route: 'usf/snapshot';
+  readonly method: 'GET';
+  readonly status: 401 | 403 | 429;
+  readonly code: UsfApiErrorCode | 'USF_UNAUTHENTICATED';
+  readonly reason: UsfAuditDeniedReason;
+  readonly actorId: string | null;
+  readonly actorRole: string | null;
+  readonly clientIp: string;
+  readonly ui_authority: typeof USF_NO_SECURITY_AUTHORITY_LABEL;
+  readonly authority_engine: typeof USF_POLICY_ENGINE_ID;
+  readonly freeze_gate: typeof USF_FREEZE_GATE_STATUS;
+  readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
+  readonly timestamp: string;
+};
+
+export type UsfModalExportA11ySpec = {
+  readonly wcagTags: readonly ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
+  readonly requiredNormativeLabels: readonly [
+    typeof USF_NO_SECURITY_AUTHORITY_LABEL,
+    typeof USF_POLICY_ENGINE_ID,
+    typeof USF_FREEZE_GATE_STATUS,
+    typeof USF_ORIGINAL_RC4_SOURCE_STATUS,
+  ];
+  readonly modalTargets: readonly string[];
+  readonly exportActions: readonly string[];
+};
+
+/**
+ * Especificação de acessibilidade WCAG 2.2 AA para os modais e ações
+ * de exportação de `/usf` (consumida pela suíte `axe-core`).
+ */
+export const USF_MODAL_EXPORT_A11Y_SPEC: UsfModalExportA11ySpec = Object.freeze({
+  wcagTags: Object.freeze(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] as const),
+  requiredNormativeLabels: Object.freeze([
+    USF_NO_SECURITY_AUTHORITY_LABEL,
+    USF_POLICY_ENGINE_ID,
+    USF_FREEZE_GATE_STATUS,
+    USF_ORIGINAL_RC4_SOURCE_STATUS,
+  ] as const),
+  modalTargets: Object.freeze([
+    'Contrato v0.2',
+    'Nova execução isolada',
+    'Critérios de Congelamento (Freeze Gate)',
+    'Prévia ConformanceReport (4.9)',
+    'Cobertura de Testes Derivados (XCF)',
+    'Inspeção do achado XCF',
+    'Simular tentativa de escape (FS-CONF-001)?',
+  ] as const),
+  exportActions: Object.freeze([
+    'Copiar pacote de auditoria USF P7 (JSON)',
+    'Copiar JSON',
+    'Copiar resumo JSON',
+    'Exportar JSON',
+  ] as const),
+});
+
+export type UsfAuditArtifactBundle = {
+  readonly schema: 'usf.p7-audit-artifact.v1';
+  readonly ui_authority: typeof USF_NO_SECURITY_AUTHORITY_LABEL;
+  readonly authority_engine: typeof USF_POLICY_ENGINE_ID;
+  readonly freeze_gate: typeof USF_FREEZE_GATE_STATUS;
+  readonly original_rc4_source_127ed848: typeof USF_ORIGINAL_RC4_SOURCE_STATUS;
+  readonly contract_version: typeof USF_CONTRACT_VERSION;
+  readonly active_view: UsfViewId;
+  readonly canonical_labs_count: number | null;
+  readonly ac_matrix_telemetry_status: TelemetryFreshnessStatus;
+  readonly conformance_report: UsfConformanceReport;
+  readonly repository_snapshot: UsfP7RepositorySnapshot | null;
+};
+
+/**
+ * Índices imutáveis O(1) amortizado pré-construídos na carga do módulo (tempo/espaço O(k)).
+ */
+export const USF_VIEW_BY_ID: ReadonlyMap<UsfViewId, UsfViewMeta> = new Map(
+  USF_VIEWS.map(view => [view.id, view]),
+);
+export const USF_LAB_BY_ID: ReadonlyMap<string, UsfLab> = new Map(
+  USF_LABS.map(lab => [lab.id, lab]),
+);
+export const USF_XCF_BY_ID: ReadonlyMap<string, UsfXcfFinding> = new Map(
+  USF_XCF_FINDINGS.map(finding => [finding.id, finding]),
+);
+
+/**
+ * Resolve o parâmetro `?view=` de `/usf` de forma fechada (fallback para `'workspace'`).
+ */
+export function resolveUsfViewId(raw?: string | null): UsfViewId {
+  if (!raw) return 'workspace';
+  const normalized = raw.trim().toLowerCase() as UsfViewId;
+  return USF_VIEW_BY_ID.has(normalized) ? normalized : 'workspace';
+}
+
+/**
+ * Constrói o caminho canônico de deep-link para uma das 9 visões do USF P7 Studio.
+ */
+export function buildUsfViewHref(view: UsfViewId): string {
+  return view === 'workspace' ? '/usf' : `/usf?view=${encodeURIComponent(view)}`;
+}
+
+/**
+ * Resolve o próximo índice de aba WAI-ARIA (roving tabindex) em tempo O(1) e espaço O(1).
+ * Fail-closed: retorna `null` para tecla não mapeada, `total <= 0` ou índice inválido.
+ */
+export function resolveNextUsfTabIndex(
+  currentIndex: number,
+  key: string,
+  total: number,
+): number | null {
+  if (!Number.isInteger(total) || total <= 0) return null;
+  if (!Number.isInteger(currentIndex) || currentIndex < 0 || currentIndex >= total) return null;
+  if (key === 'ArrowRight') return (currentIndex + 1) % total;
+  if (key === 'ArrowLeft') return (currentIndex - 1 + total) % total;
+  if (key === 'Home') return 0;
+  if (key === 'End') return total - 1;
+  return null;
+}
+
+export const USF_OFFLINE_HOLD_REASON_CODE = 'CONEXAO_OFFLINE_DADOS_EM_CACHE' as const;
+
+export type UsfConnectivityEvaluatedStatus =
+  | TelemetryFreshnessStatus
+  | 'HOLD'
+  | 'EXPIRED'
+  | 'INVALID'
+  | 'UNAVAILABLE';
+
+export type UsfConnectivityTauStatus = UsfConnectivityEvaluatedStatus;
+
+export type UsfConnectivityTauState = {
+  readonly status: UsfConnectivityTauStatus;
+  readonly reasonCode: typeof USF_OFFLINE_HOLD_REASON_CODE | null;
+  readonly isOnline: boolean;
+  readonly degradedToHold: boolean;
+};
+
+/**
+ * Resolve o estado epistêmico τ de conectividade do USF P7 Studio em O(1) tempo e espaço.
+ * Regra estritamente fail-closed:
+ * - Se `!isOnline && evaluatedStatus === 'VERIFIED'`, degrada para `{ status: 'HOLD', reasonCode: 'CONEXAO_OFFLINE_DADOS_EM_CACHE' }`.
+ * - Preserva `EXPIRED`, `INVALID`, `UNAVAILABLE`, `FAIL_CLOSED_*` e `HOLD` sem nunca promover para `VERIFIED`.
+ */
+export function resolveUsfConnectivityTauState(
+  isOnline: boolean,
+  evaluatedStatus: UsfConnectivityEvaluatedStatus,
+): UsfConnectivityTauState {
+  const online = Boolean(isOnline);
+  switch (evaluatedStatus) {
+    case 'VERIFIED':
+      if (!online) {
+        return {
+          status: 'HOLD',
+          reasonCode: USF_OFFLINE_HOLD_REASON_CODE,
+          isOnline: false,
+          degradedToHold: true,
+        };
+      }
+      return {
+        status: 'VERIFIED',
+        reasonCode: null,
+        isOnline: true,
+        degradedToHold: false,
+      };
+    case 'HOLD':
+    case 'EXPIRED':
+    case 'INVALID':
+    case 'UNAVAILABLE':
+    case 'FAIL_CLOSED_MISSING':
+    case 'FAIL_CLOSED_EXPIRED':
+    case 'FAIL_CLOSED_INVALID':
+      return {
+        status: evaluatedStatus,
+        reasonCode: null,
+        isOnline: online,
+        degradedToHold: false,
+      };
+    default:
+      return {
+        status: 'UNAVAILABLE',
+        reasonCode: null,
+        isOnline: online,
+        degradedToHold: false,
+      };
+  }
+}
+
+/**
+ * Constrói o pacote JSON determinístico de auditoria USF P7 para exportação no Arkhe-Intra,
+ * preservando estritamente todos os portões normativos ativos e o estado fail-closed da
+ * telemetria viva `AC-01..AC-16`.
+ */
+export function buildUsfAuditArtifactBundle(input: {
+  readonly activeView: UsfViewId;
+  readonly conformanceReport: UsfConformanceReport;
+  readonly repositorySnapshot: UsfP7RepositorySnapshot | null;
+}): UsfAuditArtifactBundle {
+  const telemetry = input.repositorySnapshot?.ac_matrix_telemetry ?? null;
+  const verifiedSummary = isUsfAcMatrixTelemetryVerified(telemetry) ? telemetry.summary : null;
+  return {
+    schema: 'usf.p7-audit-artifact.v1',
+    ui_authority: USF_NO_SECURITY_AUTHORITY_LABEL,
+    authority_engine: USF_POLICY_ENGINE_ID,
+    freeze_gate: USF_FREEZE_GATE_STATUS,
+    original_rc4_source_127ed848: USF_ORIGINAL_RC4_SOURCE_STATUS,
+    contract_version: USF_CONTRACT_VERSION,
+    active_view: input.activeView,
+    canonical_labs_count: verifiedSummary ? verifiedSummary.total_labs : null,
+    ac_matrix_telemetry_status: telemetry?.status ?? 'FAIL_CLOSED_MISSING',
+    conformance_report: input.conformanceReport,
+    repository_snapshot: input.repositorySnapshot,
+  };
+}
+
+export type ShellConnectivityMode = 'online' | 'offline' | 'unknown';
+export type ShellConnectivityTauStatus = 'ONLINE' | 'HOLD';
+
+export interface ShellConnectivityTauStateInput {
+  readonly online: boolean | null | undefined;
+  readonly serviceWorkerReady?: boolean;
+}
+
+export interface ShellConnectivityTauState {
+  readonly mode: ShellConnectivityMode;
+  readonly tau: ShellConnectivityTauStatus;
+  readonly offline: boolean;
+  readonly apiNetworkOnly: true;
+  readonly labelPtBr: string;
+  readonly detailPtBr: string;
+  readonly liveAnnouncementPtBr: string;
+  readonly tone: 'success' | 'warn';
+}
+
+/**
+ * Resolve o estado epistêmico `τ` de conectividade para o shell e o USF P7 Studio em modo fail-closed.
+ * Quando offline ou indeterminado, rebaixa `τ` para `HOLD` e sinaliza explicitamente que `/api/*`
+ * opera estritamente em modo network-only.
+ */
+export function resolveShellConnectivityTauState(
+  input: ShellConnectivityTauStateInput,
+): ShellConnectivityTauState {
+  if (input.online === true) {
+    return {
+      mode: 'online',
+      tau: 'ONLINE',
+      offline: false,
+      apiNetworkOnly: true,
+      labelPtBr: 'Conectado · τ: ONLINE',
+      detailPtBr: input.serviceWorkerReady
+        ? 'Shell estático em cache local; chamadas /api/* permanecem estritamente network-only.'
+        : 'Conectado à rede; chamadas /api/* permanecem estritamente network-only.',
+      liveAnnouncementPtBr:
+        'Conectividade restabelecida. Rotas /api/* operam estritamente em modo network-only.',
+      tone: 'success',
+    };
+  }
+  if (input.online === false) {
+    return {
+      mode: 'offline',
+      tau: 'HOLD',
+      offline: true,
+      apiNetworkOnly: true,
+      labelPtBr: 'Modo offline · τ: HOLD',
+      detailPtBr:
+        'Sem conexão de rede. O shell estático permanece acessível, mas /api/* opera em modo network-only estrito e nenhum veredito online é sintetizado.',
+      liveAnnouncementPtBr:
+        'Modo offline ativo (τ: HOLD). Chamadas /api/* estão indisponíveis em modo network-only.',
+      tone: 'warn',
+    };
+  }
+  return {
+    mode: 'unknown',
+    tau: 'HOLD',
+    offline: false,
+    apiNetworkOnly: true,
+    labelPtBr: 'Conectividade indeterminada · τ: HOLD',
+    detailPtBr:
+      'Estado de rede ainda não confirmado. Chamadas /api/* exigem conexão ativa em modo network-only.',
+    liveAnnouncementPtBr: '',
+    tone: 'warn',
+  };
+}
+

@@ -21,6 +21,17 @@ pub struct PersistedFormalState {
     pub committed_at: i64,
 }
 
+/// Entrada persistida no diário durável de replay (`replay_journal`) junto ao estado formal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayJournalEntry {
+    pub operation_id: Digest32,
+    pub request_identity: Digest32,
+    pub intent_digest: Digest32,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub model_attestation_digest: Option<Digest32>,
+}
+
 /// Instantâneo dos pragmas de durabilidade ativos em uma conexão SQLite do razão.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqliteDurabilitySnapshot {
@@ -114,6 +125,16 @@ pub enum LedgerError {
     ReplayDetected(String),
     #[error("FAIL_CLOSED: política de durabilidade SQLite violada ({0})")]
     DurabilityViolation(String),
+    #[error(
+        "FAIL_CLOSED: violação de integridade do state_digest BLAKE3 para scope={scope} (armazenado={stored}, esperado={expected})"
+    )]
+    StateIntegrityViolation {
+        scope: String,
+        stored: String,
+        expected: String,
+    },
+    #[error("FAIL_CLOSED: violação de faixa de inteiro no campo {field} (valor={value})")]
+    IntegerRangeViolation { field: &'static str, value: String },
 }
 
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
@@ -154,12 +175,31 @@ impl AttestationLedger {
                  request_identity TEXT NOT NULL,
                  intent_digest TEXT NOT NULL,
                  issued_at INTEGER NOT NULL,
-                 expires_at INTEGER NOT NULL
+                 expires_at INTEGER NOT NULL,
+                 model_attestation_digest TEXT
              );",
         )?;
+        Self::ensure_replay_journal_model_attestation_column(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    fn ensure_replay_journal_model_attestation_column(
+        conn: &Connection,
+    ) -> Result<(), LedgerError> {
+        let mut stmt = conn.prepare("PRAGMA table_info(replay_journal);")?;
+        let has_col = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name == "model_attestation_digest");
+        if !has_col {
+            conn.execute_batch(
+                "ALTER TABLE replay_journal ADD COLUMN model_attestation_digest TEXT;",
+            )?;
+        }
+        Ok(())
     }
 
     /// Executa sonda leve de conectividade (`SELECT 1`) sob o mutex do banco SQLite.
@@ -198,6 +238,11 @@ impl AttestationLedger {
         scope: &str,
         genesis: PersistedFormalState,
     ) -> Result<bool, LedgerError> {
+        let safety_e6 = Self::u64_to_sqlite_i64("safety_e6", genesis.state.safety_e6)?;
+        let utility_e6 = Self::u64_to_sqlite_i64("utility_e6", genesis.state.utility_e6)?;
+        let capability_e6 = Self::u64_to_sqlite_i64("capability_e6", genesis.state.capability_e6)?;
+        let violations = Self::u64_to_sqlite_i64("violations", genesis.violations)?;
+
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let existing: Option<i64> = conn
             .query_row(
@@ -216,10 +261,10 @@ impl AttestationLedger {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 scope,
-                i64::try_from(genesis.state.safety_e6).unwrap_or(i64::MAX),
-                i64::try_from(genesis.state.utility_e6).unwrap_or(i64::MAX),
-                i64::try_from(genesis.state.capability_e6).unwrap_or(i64::MAX),
-                i64::try_from(genesis.violations).unwrap_or(i64::MAX),
+                safety_e6,
+                utility_e6,
+                capability_e6,
+                violations,
                 digest.to_hex(),
                 genesis.committed_at,
             ],
@@ -227,15 +272,16 @@ impl AttestationLedger {
         Ok(true)
     }
 
-    /// Lê o último [`PersistedFormalState`] confirmado para `scope`.
+    /// Lê o último [`PersistedFormalState`] confirmado para `scope`, validando de forma
+    /// fail-closed a faixa de inteiros SQLite e a integridade do `state_digest` BLAKE3.
     pub fn latest_formal_state(
         &self,
         scope: &str,
     ) -> Result<Option<PersistedFormalState>, LedgerError> {
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        let row = conn
+        let raw_row = conn
             .query_row(
-                "SELECT safety_e6, utility_e6, capability_e6, violations, committed_at
+                "SELECT safety_e6, utility_e6, capability_e6, violations, state_digest, committed_at
                  FROM committed_formal_state
                  WHERE scope = ?1
                  ORDER BY id DESC
@@ -246,20 +292,45 @@ impl AttestationLedger {
                     let utility: i64 = r.get(1)?;
                     let capability: i64 = r.get(2)?;
                     let violations: i64 = r.get(3)?;
-                    let committed_at: i64 = r.get(4)?;
-                    Ok(PersistedFormalState {
-                        state: AttestedAgiState {
-                            safety_e6: u64::try_from(safety).unwrap_or(0),
-                            utility_e6: u64::try_from(utility).unwrap_or(0),
-                            capability_e6: u64::try_from(capability).unwrap_or(0),
-                        },
-                        violations: u64::try_from(violations).unwrap_or(0),
+                    let stored_digest: String = r.get(4)?;
+                    let committed_at: i64 = r.get(5)?;
+                    Ok((
+                        safety,
+                        utility,
+                        capability,
+                        violations,
+                        stored_digest,
                         committed_at,
-                    })
+                    ))
                 },
             )
             .optional()?;
-        Ok(row)
+
+        let Some((safety, utility, capability, violations, stored_digest, committed_at)) = raw_row
+        else {
+            return Ok(None);
+        };
+
+        let persisted = PersistedFormalState {
+            state: AttestedAgiState {
+                safety_e6: Self::sqlite_i64_to_u64("safety_e6", safety)?,
+                utility_e6: Self::sqlite_i64_to_u64("utility_e6", utility)?,
+                capability_e6: Self::sqlite_i64_to_u64("capability_e6", capability)?,
+            },
+            violations: Self::sqlite_i64_to_u64("violations", violations)?,
+            committed_at,
+        };
+
+        let expected_digest = Self::state_digest(scope, &persisted).to_hex();
+        if stored_digest != expected_digest {
+            return Err(LedgerError::StateIntegrityViolation {
+                scope: scope.to_string(),
+                stored: stored_digest,
+                expected: expected_digest,
+            });
+        }
+
+        Ok(Some(persisted))
     }
 
     /// Verifica se `operation_id` já foi consumido no diário durável (`INV-ARKHE-07`).
@@ -276,6 +347,59 @@ impl AttestationLedger {
         Ok(found.is_some())
     }
 
+    /// Consulta o registro completo de `operation_id` no diário durável de replay
+    /// (`replay_journal`), incluindo `intent_digest` e `model_attestation_digest`.
+    pub fn replay_journal_entry(
+        &self,
+        operation_id: Digest32,
+    ) -> Result<Option<ReplayJournalEntry>, LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let op_hex = operation_id.to_hex();
+        let raw_row = conn
+            .query_row(
+                "SELECT operation_id, request_identity, intent_digest, issued_at, expires_at, model_attestation_digest
+                 FROM replay_journal
+                 WHERE operation_id = ?1",
+                params![op_hex],
+                |r| {
+                    let op: String = r.get(0)?;
+                    let req_id: String = r.get(1)?;
+                    let intent: String = r.get(2)?;
+                    let issued_at: i64 = r.get(3)?;
+                    let expires_at: i64 = r.get(4)?;
+                    let model_digest: Option<String> = r.get(5)?;
+                    Ok((op, req_id, intent, issued_at, expires_at, model_digest))
+                },
+            )
+            .optional()?;
+
+        let Some((op_str, req_str, intent_str, issued_at, expires_at, model_opt)) = raw_row else {
+            return Ok(None);
+        };
+
+        let parse_digest = |field: &str, hex_val: &str| -> Result<Digest32, LedgerError> {
+            Digest32::from_hex(hex_val).map_err(|_| LedgerError::StateIntegrityViolation {
+                scope: format!("replay_journal.{field}"),
+                stored: hex_val.to_string(),
+                expected: "digest hexadecimal de 64 caracteres".into(),
+            })
+        };
+
+        let model_attestation_digest = match model_opt {
+            Some(hex_val) => Some(parse_digest("model_attestation_digest", &hex_val)?),
+            None => None,
+        };
+
+        Ok(Some(ReplayJournalEntry {
+            operation_id: parse_digest("operation_id", &op_str)?,
+            request_identity: parse_digest("request_identity", &req_str)?,
+            intent_digest: parse_digest("intent_digest", &intent_str)?,
+            issued_at,
+            expires_at,
+            model_attestation_digest,
+        }))
+    }
+
     /// Registra atomicamente o consumo de `operation_id` no diário durável de replay
     /// (`INV-ARKHE-07`) e persiste o novo `CommittedFormalState`.
     #[allow(clippy::too_many_arguments)]
@@ -289,6 +413,39 @@ impl AttestationLedger {
         expires_at: i64,
         next_state: PersistedFormalState,
     ) -> Result<(), LedgerError> {
+        self.commit_attestation_with_model_digest_atomically(
+            scope,
+            operation_id,
+            request_identity,
+            intent_digest,
+            issued_at,
+            expires_at,
+            next_state,
+            None,
+        )
+    }
+
+    /// Registra atomicamente o consumo de `operation_id` no diário durável de replay
+    /// (`INV-ARKHE-07`), opcionalmente vinculando `model_attestation_digest` junto ao
+    /// `intent_digest` / `operation_id`, e persiste o novo `CommittedFormalState`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_attestation_with_model_digest_atomically(
+        &self,
+        scope: &str,
+        operation_id: Digest32,
+        request_identity: Digest32,
+        intent_digest: Digest32,
+        issued_at: i64,
+        expires_at: i64,
+        next_state: PersistedFormalState,
+        model_attestation_digest: Option<Digest32>,
+    ) -> Result<(), LedgerError> {
+        let safety_e6 = Self::u64_to_sqlite_i64("safety_e6", next_state.state.safety_e6)?;
+        let utility_e6 = Self::u64_to_sqlite_i64("utility_e6", next_state.state.utility_e6)?;
+        let capability_e6 =
+            Self::u64_to_sqlite_i64("capability_e6", next_state.state.capability_e6)?;
+        let violations = Self::u64_to_sqlite_i64("violations", next_state.violations)?;
+
         let mut conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let tx = conn.transaction()?;
         let op_hex = operation_id.to_hex();
@@ -303,16 +460,18 @@ impl AttestationLedger {
             return Err(LedgerError::ReplayDetected(op_hex));
         }
 
+        let model_digest_hex = model_attestation_digest.map(|d| d.to_hex());
         tx.execute(
             "INSERT INTO replay_journal
-                (operation_id, request_identity, intent_digest, issued_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+                (operation_id, request_identity, intent_digest, issued_at, expires_at, model_attestation_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 op_hex,
                 request_identity.to_hex(),
                 intent_digest.to_hex(),
                 issued_at,
                 expires_at,
+                model_digest_hex,
             ],
         )?;
 
@@ -323,10 +482,10 @@ impl AttestationLedger {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 scope,
-                i64::try_from(next_state.state.safety_e6).unwrap_or(i64::MAX),
-                i64::try_from(next_state.state.utility_e6).unwrap_or(i64::MAX),
-                i64::try_from(next_state.state.capability_e6).unwrap_or(i64::MAX),
-                i64::try_from(next_state.violations).unwrap_or(i64::MAX),
+                safety_e6,
+                utility_e6,
+                capability_e6,
+                violations,
                 digest.to_hex(),
                 next_state.committed_at,
             ],
@@ -334,6 +493,20 @@ impl AttestationLedger {
 
         tx.commit()?;
         Ok(())
+    }
+
+    fn u64_to_sqlite_i64(field: &'static str, value: u64) -> Result<i64, LedgerError> {
+        i64::try_from(value).map_err(|_| LedgerError::IntegerRangeViolation {
+            field,
+            value: value.to_string(),
+        })
+    }
+
+    fn sqlite_i64_to_u64(field: &'static str, value: i64) -> Result<u64, LedgerError> {
+        u64::try_from(value).map_err(|_| LedgerError::IntegerRangeViolation {
+            field,
+            value: value.to_string(),
+        })
     }
 
     fn state_digest(scope: &str, state: &PersistedFormalState) -> Digest32 {

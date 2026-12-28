@@ -15,11 +15,18 @@ import hashlib
 import json
 import math
 import re
+import sys
 import unicodedata
 from collections.abc import Mapping
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, NamedTuple
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json  # noqa: E402
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -710,7 +717,7 @@ def load_pol_g1_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     schema_path = root / POL_G1_EVIDENCE_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Schema POL-G1 não encontrado: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G1 deve ser objeto JSON: {schema_path}")
     return data
@@ -721,7 +728,7 @@ def load_pol_g2_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     schema_path = root / POL_G2_EVIDENCE_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Schema POL-G2 não encontrado: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G2 deve ser objeto JSON: {schema_path}")
     return data
@@ -732,7 +739,7 @@ def load_pol_g3_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     schema_path = root / POL_G3_EVIDENCE_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Schema POL-G3 não encontrado: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G3 deve ser objeto JSON: {schema_path}")
     return data
@@ -854,7 +861,7 @@ def load_trusted_base_manifest_schema(root: Path = DEFAULT_ROOT) -> dict[str, An
     schema_path = root / TRUSTED_BASE_MANIFEST_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Trusted base manifest schema not found: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Trusted base manifest schema must be a JSON object: {schema_path}")
     return data
@@ -865,7 +872,7 @@ def load_gate0_v2_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     schema_path = root / GATE0_V2_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Gate 0 v2 schema not found: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Gate 0 v2 schema must be a JSON object: {schema_path}")
     return data
@@ -879,7 +886,11 @@ def _matches_json_type(value: Any, expected_type: str) -> bool:
     if expected_type == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if expected_type == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and (isinstance(value, int) or math.isfinite(value))
+        )
     if expected_type == "string":
         return isinstance(value, str)
     if expected_type == "array":
@@ -1014,7 +1025,7 @@ def load_release_manifest_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     schema_path = root / RELEASE_MANIFEST_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Schema do manifesto de release não encontrado: {schema_path}")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    data = loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema do manifesto de release deve ser objeto JSON: {schema_path}")
     return data

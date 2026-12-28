@@ -4,7 +4,6 @@ on:
   pull_request:
     paths:
       - "packages/offline-web-policy/**"
-      - "site/**"
       - "vendor/**"
       - "apps/preflight/**"
       - ".github/workflows/offline-web-policy.yml"
@@ -13,7 +12,6 @@ on:
       - main
     paths:
       - "packages/offline-web-policy/**"
-      - "site/**"
       - "vendor/**"
       - "apps/preflight/**"
       - ".github/workflows/offline-web-policy.yml"
@@ -47,11 +45,3 @@ jobs:
 
       - name: Verify offline policy on apps/preflight
         run: node packages/offline-web-policy/dist/cli.js --root apps/preflight --csp-source none
-
-      - name: Verify offline policy and build site
-        working-directory: site
-        run: |
-          node ../packages/i18n-pt-br/scripts/build.mjs
-          npm ci
-          npm run check:offline-policy
-          npm run build

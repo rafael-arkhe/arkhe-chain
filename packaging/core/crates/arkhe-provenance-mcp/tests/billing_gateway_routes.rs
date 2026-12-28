@@ -509,7 +509,10 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
         }
     ));
     assert_eq!(engine.single_use_state(stripe_nonce), None);
-    assert_eq!(ledger.meter_event_count_for_tenant("org-acme-br"), 0);
+    assert_eq!(
+        ledger.meter_event_count_for_tenant("org-acme-br").unwrap(),
+        0
+    );
 
     // Retentativa executa toda a cadeia Candidate Act -> SINGLE_USE -> V1/H5 -> Ring 6 -> G0.
     let stripe_receipt = execute_cobrar_1_real_skeleton(
@@ -547,7 +550,10 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
         .verify_integrity()
         .expect("recibo V1/H5 Stripe deve passar verificação offline");
     assert_eq!(stripe_sink.executed_tx_ids().len(), 1);
-    assert_eq!(ledger.meter_event_count_for_tenant("org-acme-br"), 1);
+    assert_eq!(
+        ledger.meter_event_count_for_tenant("org-acme-br").unwrap(),
+        1
+    );
 
     // Replay do token SINGLE_USE já consumido falha fechado sem cobrar novamente.
     let stripe_replay = execute_cobrar_1_real_skeleton(
@@ -566,7 +572,10 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
         }
     );
     assert_eq!(stripe_sink.executed_tx_ids().len(), 1);
-    assert_eq!(ledger.meter_event_count_for_tenant("org-acme-br"), 1);
+    assert_eq!(
+        ledger.meter_event_count_for_tenant("org-acme-br").unwrap(),
+        1
+    );
 
     // 2. Trilho Pix Automático / MED 2.0 simulado: "Cobrar R$ 1,00" com mandato e E2E BCB.
     let pix_sink = SimulatedPixAutomaticoMed2Sink::new();
@@ -620,7 +629,10 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
         .expect("recibo V1/H5 Pix Automático/MED 2.0 deve passar verificação offline");
     assert_eq!(pix_sink.executed_e2e_ids().len(), 1);
     assert_eq!(engine.v1_journal().len(), 2);
-    assert_eq!(ledger.meter_event_count_for_tenant("org-acme-br"), 2);
+    assert_eq!(
+        ledger.meter_event_count_for_tenant("org-acme-br").unwrap(),
+        2
+    );
 
     // 3. Rejeição fail-closed quando o valor excede o teto do mandato MED 2.0.
     let mut over_cap_act = pix_act.clone();
@@ -954,7 +966,12 @@ fn test_cobrar_1_real_external_verifier_and_pricing_gate() {
     .expect_err("cobrança recusada pelo gate de preço/grandfathering deve falhar fechado");
     assert!(matches!(blocked_err, ChargeError::PricingGateRejected(_)));
     assert!(stripe_sink.executed_tx_ids().is_empty());
-    assert_eq!(ledger.meter_event_count_for_tenant("org-founders-br"), 0);
+    assert_eq!(
+        ledger
+            .meter_event_count_for_tenant("org-founders-br")
+            .unwrap(),
+        0
+    );
 
     // 3. Gate de preço/grandfathering autoriza R$ 1,00 e emite recibo V1/H5 nos dois trilhos.
     let allowed_gate = evaluate_pricing_gate(
@@ -1177,12 +1194,13 @@ fn test_cobrar_1_real_skeleton_records_idempotent_ledger_event() {
     let receipt = execute_cobrar_1_real_skeleton(&engine, &ledger, &act, &token, &sink, now)
         .expect("execução inicial deve registrar LedgerMeterEvent idempotente");
     assert_eq!(sink.executed_tx_ids().len(), 1);
-    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id), 1);
+    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id).unwrap(), 1);
 
     let window_start = DateTime::<Utc>::from_timestamp(now - 1, 0).unwrap();
     let window_end = DateTime::<Utc>::from_timestamp(now + 1, 0).unwrap();
-    let events: Vec<LedgerMeterEvent> =
-        ledger.meter_events_in_window(tenant_id, window_start, window_end);
+    let events: Vec<LedgerMeterEvent> = ledger
+        .meter_events_in_window(tenant_id, window_start, window_end)
+        .unwrap();
     assert_eq!(events.len(), 1);
 
     let recorded = &events[0];
@@ -1205,7 +1223,7 @@ fn test_cobrar_1_real_skeleton_records_idempotent_ledger_event() {
         .record_event(recorded.clone())
         .expect("reenvio idêntico do LedgerMeterEvent deve ser idempotente");
     assert_eq!(replay_outcome, MeterOutcome::Replay);
-    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id), 1);
+    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id).unwrap(), 1);
 
     let mut conflicting = recorded.clone();
     conflicting.receipt_id = "f".repeat(64);
@@ -1224,7 +1242,7 @@ fn test_cobrar_1_real_skeleton_records_idempotent_ledger_event() {
         }
     );
     assert_eq!(sink.executed_tx_ids().len(), 1);
-    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id), 1);
+    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id).unwrap(), 1);
 }
 
 fn invoke_external_v1_h5_verifier(receipt_json: &str) -> (bool, Value) {
@@ -1254,9 +1272,11 @@ fn invoke_external_v1_h5_verifier(receipt_json: &str) -> (bool, Value) {
             .stdin
             .take()
             .expect("stdin do verificador externo indisponível");
-        stdin
-            .write_all(receipt_json.as_bytes())
-            .expect("falha ao enviar recibo JSON ao verificador externo");
+        if let Err(err) = stdin.write_all(receipt_json.as_bytes()) {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                panic!("falha ao enviar recibo JSON ao verificador externo: {err}");
+            }
+        }
     }
 
     let output = child
@@ -1519,5 +1539,143 @@ fn test_external_v1_h5_receipt_verifier_rejects_tampered_payload() {
             .as_str()
             .is_some_and(|s| s.to_lowercase().contains("surrogate"))),
         "erro deve informar rejeição de surrogate UTF-16 isolado: {surrogate_errors:?}"
+    );
+}
+
+#[test]
+fn test_external_v1_h5_receipt_verifier_rejects_oversized_payload_fail_closed() {
+    use arkhe_platform::CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA;
+
+    let max_receipt_bytes = 1_048_576usize;
+    let oversized_payload = format!("{{\"pad\":\"{}\"}}", "a".repeat(max_receipt_bytes));
+    assert!(oversized_payload.len() > max_receipt_bytes);
+
+    let (ok, verdict) = invoke_external_v1_h5_verifier(&oversized_payload);
+    assert!(
+        !ok,
+        "verificador externo deve rejeitar payload acima de MAX_RECEIPT_BYTES com exit code != 0: {verdict}"
+    );
+    assert_eq!(verdict["schema"], CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA);
+    assert_eq!(verdict["status"], "FAIL_CLOSED");
+    assert_eq!(verdict["checks_passed"], json!([]));
+    let errors = verdict["errors"]
+        .as_array()
+        .expect("errors deve ser uma lista JSON para payload acima do limite");
+    assert!(!errors.is_empty(), "lista de erros não pode estar vazia");
+    assert!(
+        errors
+            .iter()
+            .all(|e| e.as_str().is_some_and(|s| s.starts_with("FAIL_CLOSED:"))),
+        "todos os erros devem usar prefixo FAIL_CLOSED: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.as_str().is_some_and(|s| {
+            let lower = s.to_lowercase();
+            lower.contains("limite") && lower.contains("bytes")
+        })),
+        "erro deve mencionar violação do limite máximo de bytes: {errors:?}"
+    );
+}
+
+#[test]
+fn test_cobrar_1_real_skeleton_blocks_when_engine_capacity_reached() {
+    use arkhe_platform::{
+        ChargeCandidateAct, ChargeError, DeterministicChargeEngine, PricingGateDecision, PspRail,
+        Ring6PolicyContext, SimulatedStripeSink, SingleUseChargeToken,
+        WALKING_SKELETON_AMOUNT_MINOR, WALKING_SKELETON_CURRENCY,
+    };
+    use arkhe_provenance_mcp::billing_api::execute_cobrar_1_real_skeleton;
+
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[88u8; 32]);
+    let verifying_key = signing_key.verifying_key();
+    let now = 1_766_530_000i64;
+    let tenant_id = "org-cap-br";
+    let purpose_digest = "d".repeat(64);
+    let ledger = BillingLedger::new();
+    let engine = DeterministicChargeEngine::new(
+        verifying_key,
+        Ring6PolicyContext::cobrar_1_real_default(14, 7),
+    )
+    .with_capacity_limits(4, 1);
+    let sink = SimulatedStripeSink::new();
+    let pricing_gate = PricingGateDecision::allowed(
+        tenant_id,
+        "starter",
+        "cohort-2026-q4-br",
+        "pb-2026-v1",
+        WALKING_SKELETON_CURRENCY,
+        WALKING_SKELETON_AMOUNT_MINOR,
+        false,
+        now - 5,
+    );
+
+    let act_1 = ChargeCandidateAct::cobrar_1_real(
+        "act-cap-route-01",
+        tenant_id,
+        PspRail::Stripe,
+        &purpose_digest,
+        14,
+        7,
+        now - 5,
+        pricing_gate.clone(),
+        None,
+    );
+    let token_1 = SingleUseChargeToken::issue(
+        "30000000000000000000000000000001",
+        &act_1,
+        now - 10,
+        now + 300,
+        "ring6-billing-key-cap",
+        &signing_key,
+    );
+    execute_cobrar_1_real_skeleton(&engine, &ledger, &act_1, &token_1, &sink, now)
+        .expect("primeira cobrança deve suceder dentro do limite de capacidade");
+    assert_eq!(sink.executed_tx_ids().len(), 1);
+    assert_eq!(ledger.meter_event_count_for_tenant(tenant_id).unwrap(), 1);
+
+    let act_2 = ChargeCandidateAct::cobrar_1_real(
+        "act-cap-route-02",
+        tenant_id,
+        PspRail::Stripe,
+        &purpose_digest,
+        14,
+        7,
+        now - 4,
+        pricing_gate,
+        None,
+    );
+    let nonce_2 = "30000000000000000000000000000002";
+    let token_2 = SingleUseChargeToken::issue(
+        nonce_2,
+        &act_2,
+        now - 10,
+        now + 300,
+        "ring6-billing-key-cap",
+        &signing_key,
+    );
+    let err = execute_cobrar_1_real_skeleton(&engine, &ledger, &act_2, &token_2, &sink, now + 1)
+        .expect_err("motor saturado deve falhar fechado antes de liquidar ou gravar no ledger");
+    assert_eq!(
+        err,
+        ChargeError::CapacityLimitExceeded {
+            component: "DeterministicChargeEngine::v1_journal",
+            max_entries: 1,
+        }
+    );
+    assert_eq!(
+        sink.executed_tx_ids().len(),
+        1,
+        "sink PSP não deve liquidar cobrança quando o motor está saturado"
+    );
+    assert_eq!(
+        ledger.meter_event_count_for_tenant(tenant_id).unwrap(),
+        1,
+        "BillingLedger não deve registrar evento quando o motor falha por capacidade"
+    );
+    assert_eq!(
+        engine
+            .single_use_state_checked(nonce_2)
+            .expect("consulta checked do estado SINGLE_USE deve suceder"),
+        None
     );
 }

@@ -2,6 +2,9 @@ services:
   cert-init:
     image: alpine/openssl:3.3.2
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     entrypoint: ["/bin/sh", "/scripts/gen-certs.sh", "/certs"]
     volumes:
       - ./gen-certs.sh:/scripts/gen-certs.sh:ro
@@ -25,6 +28,9 @@ services:
       context: ${ARKHE_REPO_PATH:-../../../arkhe}
       dockerfile: deploy/federation/Dockerfile.arkhe-services
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     entrypoint: ["/usr/local/bin/arkhe-cognition-server"]
     depends_on:
       cert-init:
@@ -50,6 +56,9 @@ services:
       context: ${ARKHE_REPO_PATH:-../../../arkhe}
       dockerfile: deploy/federation/Dockerfile.arkhe-services
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     entrypoint: ["/usr/local/bin/arkhe-lean-verifier-server"]
     depends_on:
       cert-init:
@@ -77,6 +86,9 @@ services:
       context: ${ARKHE_REPO_PATH:-../../../arkhe}
       dockerfile: deploy/federation/Dockerfile.arkhe-services
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     entrypoint: ["/usr/local/bin/arkhe-evidence-anchor-server"]
     depends_on:
       cert-init:
@@ -102,6 +114,9 @@ services:
       context: ../..
       dockerfile: deploy/federation/Dockerfile.arkhe-runtime
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     depends_on:
       postgres:
         condition: service_healthy
@@ -157,6 +172,9 @@ services:
       context: ../..
       dockerfile: deploy/federation/Dockerfile.arkhe-runtime
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     entrypoint: ["/usr/local/bin/arkhe-safety-gateway"]
     depends_on:
       cert-init:

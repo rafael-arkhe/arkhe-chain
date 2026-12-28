@@ -3374,6 +3374,182 @@ def test_quarantine_and_recover_rotated_segment_with_torn_tail_and_approved_resu
     assert rec2_led.verify_writable_state()["event_count"] == 5
 
 
+def test_recovered_rotated_segment_verify_chain_and_subsequent_rotation(tmp_path: Path) -> None:
+    """Guardrail 1 (teste consumidor): valida `base_segment_id` contígua pós-recuperação em `verify_chain()`,
+    rotação subsequente com crash-recovery nos 3 pontos de falha e rejeição fail-closed de lacunas reais."""
+    work_dir = str(tmp_path)
+    signers, ts = make_standard_pki()
+    anc_p = os.path.join(work_dir, "anchor_rot_chain.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+
+    # Caso 1 (APPROVED): rotação -> cauda corrompida -> quarentena/recuperação -> aprovação
+    # -> verify_chain() -> register_evidence() -> rotate_segment() (com crash-recovery)
+    # -> verify_writable_state() -> verify_integrity_read_only() -> verify_chain() -> register_evidence()
+    src_p = os.path.join(work_dir, "rot_chain_src.jsonl")
+    register_new_ledger(src_p, anc, ledger_id="led-rot-chain-src")
+    src_led = LedgerV0616(src_p, anc, max_events_per_segment=4, auto_rotate_segments=False)
+    for idx in range(2):
+        src_led.transition(
+            f"s0-{idx}", f"H-RC-{idx}", "CREATE", "INIT", signer=signers["orchestrator"]
+        )
+    cp1 = src_led.rotate_segment()
+    assert cp1.segment_id == 1
+    assert cp1.ledger_id == "led-rot-chain-src"
+    src_led.register_evidence(
+        "ev-rc-pre-1", "H-RC-0", "SUPPORT", "raw-pre-1", signer=signers["observer"]
+    )
+    write_append_fsync(src_p, b'{"corrupt_tail_rot_chain')
+
+    quar_p = os.path.join(work_dir, "rot_chain.quarantine.jsonl")
+    rec_p = os.path.join(work_dir, "rot_chain.recovered.jsonl")
+    mf = quarantine_and_recover_segment(
+        src_p, quar_p, rec_p, anc, recovered_ledger_id="led-rot-chain-rec"
+    )
+    assert mf["tail_integrity_failed"] is True
+    assert mf["source_ledger_id"] == "led-rot-chain-src"
+    assert mf["recovered_ledger_id"] == "led-rot-chain-rec"
+
+    rec_led = LedgerV0616(rec_p, anc, max_events_per_segment=8, auto_rotate_segments=False)
+    rec_led.resume_from_recovery(signers["approver"], approved=True)
+
+    # verify_chain() imediatamente após aprovação DEVE aceitar SegmentCheckpoint re-ancorado (base_segment_id=0)
+    chain_before_rot = rec_led.verify_chain()
+    assert chain_before_rot["verified"] is True
+    assert chain_before_rot["ledger_id"] == "led-rot-chain-rec"
+    assert chain_before_rot["segment_count"] == 1
+    assert chain_before_rot["active_segment_id"] == 0
+    assert chain_before_rot["total_event_count"] == 3
+    assert len(chain_before_rot["checkpoints"]) == 1
+    assert chain_before_rot["checkpoints"][0]["segment_id"] == 0
+    assert chain_before_rot["checkpoints"][0]["ledger_id"] == "led-rot-chain-rec"
+
+    # Escrita pós-recuperação no segmento base=0
+    rec_led.register_evidence(
+        "ev-rc-post-1", "H-RC-0", "SUPPORT", "raw-post-1", signer=signers["observer"]
+    )
+
+    # Crash-recovery nas 3 fronteiras de rotação durante a primeira rotação pós-recuperação (0 -> 1)
+    with pytest.raises(FaultInjectedError, match="FAULT_INJECTED_AT:AFTER_ROTATION_INTENT"):
+        rec_led.rotate_segment(fault_at="AFTER_ROTATION_INTENT")
+    res_rot_1 = rec_led.reconcile_in_flight_tx()
+    assert res_rot_1["status"] == "ROLLED_BACK_ROTATION_INTENT"
+    assert rec_led.verify_chain()["active_segment_id"] == 0
+
+    with pytest.raises(FaultInjectedError, match="FAULT_INJECTED_AT:AFTER_ARCHIVE_WRITTEN"):
+        rec_led.rotate_segment(fault_at="AFTER_ARCHIVE_WRITTEN")
+    res_rot_2 = rec_led.reconcile_in_flight_tx()
+    assert res_rot_2["status"] == "ROLLED_BACK_ROTATION_INTENT"
+    assert not os.path.exists(archived_segment_path(rec_p, 0))
+    assert rec_led.verify_chain()["active_segment_id"] == 0
+
+    with pytest.raises(
+        FaultInjectedError, match="FAULT_INJECTED_AT:AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR"
+    ):
+        rec_led.rotate_segment(fault_at="AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR")
+    res_rot_3 = rec_led.reconcile_in_flight_tx()
+    assert res_rot_3["status"] == "COMMITTED_ROTATION_INTENT"
+    assert res_rot_3["segment_id"] == 1
+
+    # Verificações completas pós-rotação (base_segment_id=0, arquivado .seg.000000.jsonl, ativo=1)
+    seg0_arch = archived_segment_path(rec_p, 0)
+    assert os.path.isfile(seg0_arch)
+
+    wr_after = rec_led.verify_writable_state()
+    ro_after = rec_led.verify_integrity_read_only()
+    chain_after = rec_led.verify_chain()
+    assert wr_after["verified"] is True and wr_after["event_count"] == 4
+    assert ro_after["verified"] is True and ro_after["event_count"] == 4
+    assert chain_after["verified"] is True
+    assert chain_after["segment_count"] == 2
+    assert chain_after["active_segment_id"] == 1
+    assert chain_after["total_event_count"] == 4
+    assert len(chain_after["checkpoints"]) == 2
+    assert chain_after["checkpoints"][0]["segment_id"] == 0
+    assert chain_after["checkpoints"][0]["ledger_id"] == "led-rot-chain-rec"
+    assert chain_after["checkpoints"][1]["segment_id"] == 1
+    assert chain_after["checkpoints"][1]["ledger_id"] == "led-rot-chain-rec"
+    assert chain_after["checkpoints"][1]["prev_segment_file_sha256"] == sha256_file(seg0_arch)
+
+    # Nova escrita no segmento 1 e segunda rotação pós-recuperação (1 -> 2)
+    rec_led.register_evidence(
+        "ev-rc-post-2", "H-RC-1", "SUPPORT", "raw-post-2", signer=signers["observer"]
+    )
+    cp2 = rec_led.rotate_segment()
+    assert cp2.segment_id == 2
+    assert cp2.ledger_id == "led-rot-chain-rec"
+    chain_seg2 = rec_led.verify_chain()
+    assert chain_seg2["verified"] is True
+    assert chain_seg2["segment_count"] == 3
+    assert chain_seg2["active_segment_id"] == 2
+    assert chain_seg2["total_event_count"] == 5
+
+    # Negativo fail-closed 1: lacuna real na sequência (base_segment_id=0 e base_segment_id+2=2, sem 1)
+    seg1_arch = archived_segment_path(rec_p, 1)
+    seg2_gap = archived_segment_path(rec_p, 2)
+    os.rename(seg1_arch, seg2_gap)
+    try:
+        with pytest.raises(IntegrityError, match="ARCHIVED_SEGMENT_SEQUENCE_GAP"):
+            rec_led.verify_chain()
+        with pytest.raises(IntegrityError, match="ARCHIVED_SEGMENT_SEQUENCE_GAP"):
+            rec_led.verify_writable_state()
+    finally:
+        os.rename(seg2_gap, seg1_arch)
+
+    # Negativo fail-closed 2: remoção do primeiro segmento arquivado (.seg.000000.jsonl)
+    seg0_backup = seg0_arch + ".bak"
+    os.rename(seg0_arch, seg0_backup)
+    try:
+        with pytest.raises(IntegrityError, match="ARCHIVED_SEGMENT_SEQUENCE_GAP"):
+            rec_led.verify_chain()
+        with pytest.raises(IntegrityError, match="ARCHIVED_SEGMENT_SEQUENCE_GAP"):
+            rec_led.verify_writable_state()
+    finally:
+        os.rename(seg0_backup, seg0_arch)
+
+    assert rec_led.verify_chain()["verified"] is True
+
+    # Caso 2 (CLEAN_VERIFIED): recuperação limpa de segmento rotacionado -> verify_chain() -> rotação
+    clean_src_p = os.path.join(work_dir, "rot_clean_src.jsonl")
+    register_new_ledger(clean_src_p, anc, ledger_id="led-rot-clean-src")
+    clean_src_led = LedgerV0616(
+        clean_src_p, anc, max_events_per_segment=4, auto_rotate_segments=False
+    )
+    clean_src_led.transition("cl-0", "H-CL-0", "CREATE", "INIT", signer=signers["orchestrator"])
+    clean_src_led.rotate_segment()
+    clean_src_led.register_evidence(
+        "ev-cl-1", "H-CL-0", "SUPPORT", "raw-cl-1", signer=signers["observer"]
+    )
+    clean_rec_p = os.path.join(work_dir, "rot_clean.recovered.jsonl")
+    mf_clean = quarantine_and_recover_segment(
+        clean_src_p,
+        os.path.join(work_dir, "rot_clean.quarantine.jsonl"),
+        clean_rec_p,
+        anc,
+        recovered_ledger_id="led-rot-clean-rec",
+    )
+    assert mf_clean["tail_integrity_failed"] is False
+
+    clean_rec_led = LedgerV0616(
+        clean_rec_p, anc, max_events_per_segment=4, auto_rotate_segments=False
+    )
+    assert clean_rec_led.verify_chain()["active_segment_id"] == 0
+    clean_rec_led.register_evidence(
+        "ev-cl-2", "H-CL-0", "SUPPORT", "raw-cl-2", signer=signers["observer"]
+    )
+    cp_clean_next = clean_rec_led.rotate_segment()
+    assert cp_clean_next.segment_id == 1
+    assert cp_clean_next.ledger_id == "led-rot-clean-rec"
+    assert clean_rec_led.verify_writable_state()["verified"] is True
+    assert clean_rec_led.verify_integrity_read_only()["verified"] is True
+    clean_chain = clean_rec_led.verify_chain()
+    assert clean_chain["verified"] is True
+    assert clean_chain["segment_count"] == 2
+    assert clean_chain["active_segment_id"] == 1
+
+
 def test_recovered_rotated_segment_never_bricks_on_rotation(tmp_path: Path) -> None:
     """Guardrail #1 (Rank 2): segmento rotacionado recuperado re-ancora em segment_id=0, passa verify_chain() e nunca gera ARCHIVED_SEGMENT_SEQUENCE_GAP ao rotacionar; rotação sem base 0 falha fechado com V0617_ROTATION_REQUIRES_RESEGMENTATION."""
     from arkhe_runtime.ledger_v0616.contracts import V0617_ROTATION_REQUIRES_RESEGMENTATION
@@ -3468,6 +3644,185 @@ def test_recovered_rotated_segment_never_bricks_on_rotation(tmp_path: Path) -> N
     assert not os.path.lexists(rotation_intent_journal_path(legacy_p))
     assert not os.path.lexists(archived_segment_path(legacy_p, 1))
     assert legacy_led.verify_chain()["verified"] is True
+
+
+def test_verify_chain_rejects_missing_or_forged_approval_and_sidecar_drift(tmp_path: Path) -> None:
+    """Guardrail #1: verify_chain() aplica matriz fail-closed de estados e sidecars (H-130/H-157/H-165/I-1) e aceita PENDING re-ancorado."""
+    from arkhe_runtime.ledger_v0616.ledger_v0616 import APPROVAL_SIGN_DOMAIN
+
+    work_dir = str(tmp_path / "verify_chain_sidecar_matrix")
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _build_signers_and_trust_store()
+    approver2 = PrincipalSigner.generate("human-approver-02", "recovery_approver")
+    ts.register_principal(
+        principal_id=approver2.principal_id,
+        public_key_hex=approver2.public_key_hex(),
+        roles=[approver2.role],
+        active=True,
+    )
+    anc = AnchorAuthorityService(
+        os.path.join(work_dir, "anchor_registry.json"),
+        ts,
+        authority_signer=signers["anchor"],
+        allowed_root=work_dir,
+    )
+    anc.initialize_empty_registry()
+
+    # 1. RESERVED: falha fechado (com sidecar espúrio -> H-157; sem sidecar -> I-1)
+    res_p = os.path.join(work_dir, "reserved.jsonl")
+    reserve_new_ledger(res_p, anc, ledger_id="led-vc-reserved")
+    l_res = LedgerV0616(res_p, anc)
+    res_mk = pending_marker_path(res_p)
+    Path(res_mk).write_text("0" * 64 + "\n", encoding="utf-8")
+    try:
+        with pytest.raises(IntegrityError, match="UNEXPECTED_SIDECAR_ON_RESERVED"):
+            l_res.verify_chain()
+    finally:
+        os.unlink(res_mk)
+    with pytest.raises(IntegrityError, match="ANCHOR_RESERVED_NOT_INITIALIZED"):
+        l_res.verify_chain()
+
+    # 2. REGISTERED_CLEAN: proíbe qualquer sidecar indevido (H-157)
+    activate_reserved_ledger(res_p, anc)
+    l_res.transition("vc-rc-1", "H-VC-RC-1", "CREATE", "INIT", signer=signers["orchestrator"])
+    assert l_res.verify_chain()["verified"] is True
+    for unexpected_path in (
+        pending_marker_path(res_p),
+        manifest_sidecar_path(res_p),
+        approval_record_path(res_p),
+    ):
+        Path(unexpected_path).write_text("unexpected-sidecar\n", encoding="utf-8")
+        try:
+            with pytest.raises(IntegrityError, match="UNEXPECTED_SIDECAR_ON_REGISTERED_CLEAN"):
+                l_res.verify_chain()
+        finally:
+            os.unlink(unexpected_path)
+    assert l_res.verify_chain()["verified"] is True
+
+    # 3. CLEAN_VERIFIED: proíbe pending_marker / approval_record espúrios (H-157); origem vira QUARANTINED_SUPERSEDED (I-1)
+    cv_q = os.path.join(work_dir, "cv.quar.jsonl")
+    cv_r = os.path.join(work_dir, "cv.rec.jsonl")
+    quarantine_and_recover_segment(res_p, cv_q, cv_r, anc, recovered_ledger_id="led-vc-cv")
+
+    with pytest.raises(IntegrityError, match="LEDGER_QUARANTINED_SUPERSEDED_NOT_WRITABLE"):
+        l_res.verify_chain()
+
+    l_cv = LedgerV0616(cv_r, anc)
+    assert l_cv.verify_chain()["verified"] is True
+    for drift_path in (
+        pending_marker_path(cv_r),
+        approval_record_path(cv_r),
+    ):
+        Path(drift_path).write_text("drift\n", encoding="utf-8")
+        try:
+            with pytest.raises(IntegrityError, match="CLEAN_VERIFIED_SIDECAR_INCONSISTENT"):
+                l_cv.verify_chain()
+        finally:
+            os.unlink(drift_path)
+    assert l_cv.verify_chain()["verified"] is True
+
+    # 4. PENDING re-ancorado após recuperação de segmento rotacionado
+    rot_src = os.path.join(work_dir, "rot_src.jsonl")
+    register_new_ledger(rot_src, anc, ledger_id="led-vc-rot-src")
+    l_rot = LedgerV0616(rot_src, anc, max_events_per_segment=3, auto_rotate_segments=False)
+    for idx in range(3):
+        l_rot.transition(
+            f"vc-r0-{idx}", f"H-VC-R0-{idx}", "CREATE", "INIT", signer=signers["orchestrator"]
+        )
+    cp_rot = l_rot.rotate_segment()
+    assert cp_rot.segment_id == 1
+    l_rot.transition("vc-r1-0", "H-VC-R1-0", "CREATE", "INIT", signer=signers["orchestrator"])
+    write_append_fsync(rot_src, b'{"corrupt_tail_vc')
+
+    rot_q = os.path.join(work_dir, "rot.quar.jsonl")
+    rot_r = os.path.join(work_dir, "rot.rec.jsonl")
+    quarantine_and_recover_segment(rot_src, rot_q, rot_r, anc, recovered_ledger_id="led-vc-rot-rec")
+    assert anc.get_entry(rot_r)["status"] == "PENDING"
+
+    l_pd = LedgerV0616(rot_r, anc)
+    pd_chain = l_pd.verify_chain()
+    assert pd_chain["verified"] is True
+    assert pd_chain["segment_count"] == 1
+    assert pd_chain["active_segment_id"] == 0
+    assert pd_chain["total_event_count"] == 4
+
+    # 4a. PENDING sem pending_marker -> H-157
+    pd_mk = pending_marker_path(rot_r)
+    pd_mf = manifest_sidecar_path(rot_r)
+    pd_ap = approval_record_path(rot_r)
+    saved_mk = Path(pd_mk).read_bytes()
+    saved_mf = Path(pd_mf).read_bytes()
+
+    os.unlink(pd_mk)
+    with pytest.raises(IntegrityError, match="PENDING_SIDECAR_INCONSISTENT"):
+        l_pd.verify_chain()
+
+    # 4b. PENDING com pending_marker adulterado -> H-130
+    Path(pd_mk).write_bytes(b"f" * 64 + b"\n")
+    with pytest.raises(IntegrityError, match="MARKER_MANIFEST_HASH_MISMATCH"):
+        l_pd.verify_chain()
+    Path(pd_mk).write_bytes(saved_mk)
+
+    # 4c. PENDING sem manifest_sidecar -> H-157
+    os.unlink(pd_mf)
+    with pytest.raises(IntegrityError, match="PENDING_SIDECAR_INCONSISTENT"):
+        l_pd.verify_chain()
+    Path(pd_mf).write_bytes(saved_mf)
+
+    # 4d. PENDING com approval_record órfão -> H-157
+    Path(pd_ap).write_text("{}", encoding="utf-8")
+    try:
+        with pytest.raises(IntegrityError, match="PENDING_SIDECAR_INCONSISTENT"):
+            l_pd.verify_chain()
+    finally:
+        os.unlink(pd_ap)
+
+    # 5. APPROVED: approval_record deletado (H-157), assinatura/payload forjados, digest divergente (H-165) e pending_marker residual (H-157)
+    l_pd.resume_from_recovery(signers["approver"], True)
+    assert anc.get_entry(rot_r)["status"] == "APPROVED"
+    assert l_pd.verify_chain()["verified"] is True
+
+    saved_ap = Path(pd_ap).read_bytes()
+    # 5a. approval_record deletado -> H-157
+    os.unlink(pd_ap)
+    with pytest.raises(IntegrityError, match="APPROVED_SIDECAR_INCONSISTENT"):
+        l_pd.verify_chain()
+
+    # 5b. approval_record adulterado (assinatura Ed25519 inválida / forjada)
+    forged_ap = json.loads(saved_ap.decode("utf-8"))
+    forged_ap["signature_ed25519"] = "00" * 64
+    Path(pd_ap).write_bytes(canonical_bytes(forged_ap))
+    with pytest.raises(IntegrityError):
+        l_pd.verify_chain()
+
+    # 5c. approval_record assinado validamente por approver2 mas com approval_digest diferente da âncora -> H-165
+    resigned_body = {
+        k: v
+        for k, v in json.loads(saved_ap.decode("utf-8")).items()
+        if k not in {"approval_digest", "signature_ed25519"}
+    }
+    resigned_body["approver_principal_id"] = approver2.principal_id
+    resigned_digest = sha256_json(resigned_body)
+    signed_payload = {**resigned_body, "approval_digest": resigned_digest}
+    resigned_ap = {
+        **signed_payload,
+        "signature_ed25519": approver2.sign_obj(APPROVAL_SIGN_DOMAIN, signed_payload),
+    }
+    Path(pd_ap).write_bytes(canonical_bytes(resigned_ap))
+    with pytest.raises(IntegrityError, match="ANCHOR_APPROVAL_DIGEST_MISMATCH"):
+        l_pd.verify_chain()
+
+    # 5d. Restaura approval_record legítimo e testa pending_marker residual -> H-157
+    Path(pd_ap).write_bytes(saved_ap)
+    Path(pd_mk).write_bytes(saved_mk)
+    try:
+        with pytest.raises(IntegrityError, match="APPROVED_SIDECAR_INCONSISTENT"):
+            l_pd.verify_chain()
+    finally:
+        os.unlink(pd_mk)
+
+    # Baseline APPROVED restaurado volta a passar
+    assert l_pd.verify_chain()["verified"] is True
 
 
 if __name__ == "__main__":

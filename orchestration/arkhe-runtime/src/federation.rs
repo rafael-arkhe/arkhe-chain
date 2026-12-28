@@ -90,7 +90,7 @@ use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     env,
     net::SocketAddr,
     sync::{
@@ -101,6 +101,27 @@ use std::{
 };
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
+
+/// Estágio de auditoria correlacionada e registro de bloqueio emitido quando a persistência
+/// local no WAL Seam S7 (`SeamS7AuthorityStore::record_published`) falha após o registro
+/// on-chain do `AuthorityToken`, acionando revogação compensatória imediata fail-closed via
+/// `SeamS7AuthorityPublisher::revoke_authority_token`.
+///
+/// # Garantia de Contrato (Fail-Closed)
+/// - Ao receber `Err(wal_err)` de `record_published`, o coordenador invoca imediatamente
+///   `revoke_authority_token` com os parâmetros exatos do token recém-publicado
+///   (`proposal_hash`, `model_id`, `message_hash`, `signer_key`).
+/// - O desfecho da compensação (sucesso com `revoke_tx_hash` ou falha composta
+///   `wal_err` + `revoke_err`) é registrado em `record_block` e na auditoria correlacionada
+///   (`emit_correlated_audit`) sob este estágio (`seam_s7_publish_compensating_revoke`).
+/// - O método retorna `Err(FederationError::SeamS7PublicationFailed { reason })` preservando
+///   ambos os diagnósticos (`wal_err` e resultado da revogação compensatória), bloqueando o
+///   despacho da Layer 5.
+///
+/// # Limitação Residual Explícita
+/// Esta revogação compensatória não cobre um encerramento abrupto do processo (`SIGKILL` ou
+/// perda de energia) ocorrido entre a confirmação da transação on-chain e a escrita local no WAL.
+pub const SEAM_S7_PUBLISH_COMPENSATING_REVOKE_STAGE: &str = "seam_s7_publish_compensating_revoke";
 
 struct QuorumFanoutOutcome<T, E> {
     /// Successful results sorted in ascending hub-index order.
@@ -244,6 +265,148 @@ fn compute_nearest_rank_percentile_ms(sorted_samples: &[u64], percentile: usize)
     sorted_samples[idx]
 }
 
+/// Limite máximo de instâncias rastreadas simultaneamente na janela de divergência de calibração ACAL.
+pub const MAX_TRACKED_CALIBRATION_INSTANCES: usize = 1024;
+
+/// Limite máximo de amostras retidas na janela deslizante de latência de revogação em cascata Seam S7.
+pub const MAX_CASCADE_LATENCY_SAMPLES: usize = 4096;
+
+/// Rastreador limitado (`O(K)` espaço, `O(log K)` atualização/evicção FIFO, `O(1)` amortizado para
+/// leitura de `min`/`max`) de erros de calibração ACAL entre instâncias federadas.
+#[derive(Debug, Clone)]
+struct BoundedCalibrationTracker {
+    values: HashMap<String, u64>,
+    insertion_order: VecDeque<String>,
+    value_counts: BTreeMap<u64, usize>,
+    max_instances: usize,
+}
+
+impl BoundedCalibrationTracker {
+    /// Cria um rastreador limitado ao teto padrão [`MAX_TRACKED_CALIBRATION_INSTANCES`].
+    fn new() -> Self {
+        Self::with_max_instances(MAX_TRACKED_CALIBRATION_INSTANCES)
+    }
+
+    /// Cria um rastreador com teto explícito (`>= 1`) de instâncias ativas.
+    fn with_max_instances(max_instances: usize) -> Self {
+        let cap = max_instances.max(1);
+        Self {
+            values: HashMap::with_capacity(cap.min(MAX_TRACKED_CALIBRATION_INSTANCES)),
+            insertion_order: VecDeque::with_capacity(cap.min(MAX_TRACKED_CALIBRATION_INSTANCES)),
+            value_counts: BTreeMap::new(),
+            max_instances: cap,
+        }
+    }
+
+    fn decrement_count(counts: &mut BTreeMap<u64, usize>, value: u64) {
+        if let Some(count) = counts.get_mut(&value) {
+            if *count <= 1 {
+                counts.remove(&value);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    /// Registra ou atualiza o erro de calibração (`e6`) de `instance_id` com evicção FIFO determinística.
+    fn record(&mut self, instance_id: String, error_e6: u64) {
+        if let Some(existing) = self.values.get_mut(&instance_id) {
+            let previous = *existing;
+            if previous == error_e6 {
+                return;
+            }
+            *existing = error_e6;
+            Self::decrement_count(&mut self.value_counts, previous);
+            *self.value_counts.entry(error_e6).or_insert(0) += 1;
+            return;
+        }
+
+        while self.values.len() >= self.max_instances {
+            if let Some(oldest_id) = self.insertion_order.pop_front() {
+                if let Some(evicted_val) = self.values.remove(&oldest_id) {
+                    Self::decrement_count(&mut self.value_counts, evicted_val);
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.insertion_order.push_back(instance_id.clone());
+        self.values.insert(instance_id, error_e6);
+        *self.value_counts.entry(error_e6).or_insert(0) += 1;
+    }
+
+    /// Retorna o número atual de instâncias rastreadas na janela limitada.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Retorna a dispersão (`max - min`) em `O(1)` amortizado quando há ao menos 2 instâncias ativas.
+    fn spread(&self) -> Option<u64> {
+        if self.values.len() < 2 {
+            return None;
+        }
+        let min_err = self.value_counts.first_key_value().map(|(&k, _)| k)?;
+        let max_err = self.value_counts.last_key_value().map(|(&k, _)| k)?;
+        Some(max_err.saturating_sub(min_err))
+    }
+}
+
+/// Janela deslizante limitada (`O(1)` inserção, `O(W)` espaço, `O(W log W)` snapshot com `W <= 4096`)
+/// para amostras de latência de revogação em cascata Seam S7.
+#[derive(Debug, Clone)]
+struct BoundedCascadeLatencyWindow {
+    samples: VecDeque<u64>,
+    max_samples: usize,
+    total_recorded: u64,
+}
+
+impl BoundedCascadeLatencyWindow {
+    /// Cria uma janela limitada ao teto padrão [`MAX_CASCADE_LATENCY_SAMPLES`].
+    fn new() -> Self {
+        Self::with_max_samples(MAX_CASCADE_LATENCY_SAMPLES)
+    }
+
+    /// Cria uma janela com teto explícito (`>= 1`) de amostras retidas.
+    fn with_max_samples(max_samples: usize) -> Self {
+        let cap = max_samples.max(1);
+        Self {
+            samples: VecDeque::with_capacity(cap.min(MAX_CASCADE_LATENCY_SAMPLES)),
+            max_samples: cap,
+            total_recorded: 0,
+        }
+    }
+
+    /// Registra uma nova amostra em `O(1)`, descartando a mais antiga quando o teto é atingido.
+    fn record(&mut self, elapsed_ms: u64) {
+        while self.samples.len() >= self.max_samples {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(elapsed_ms);
+        self.total_recorded = self.total_recorded.saturating_add(1);
+    }
+
+    /// Copia e ordena as amostras atualmente retidas (no máximo `W <= 4096`).
+    fn sorted_samples(&self) -> Vec<u64> {
+        let mut sorted: Vec<u64> = self.samples.iter().copied().collect();
+        sorted.sort_unstable();
+        sorted
+    }
+
+    /// Retorna a quantidade de amostras atualmente retidas na janela.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Retorna o total acumulado de amostras registradas desde a criação da janela.
+    #[cfg(test)]
+    fn total_recorded(&self) -> u64 {
+        self.total_recorded
+    }
+}
+
 /// Estado unificado e indivisível da cadeia de auditoria correlacionada (`logical_clock` + `last_audit_hash`).
 #[derive(Debug, Clone, Copy, Default)]
 struct AuditChainState {
@@ -277,7 +440,7 @@ pub struct FederationCoordinator {
     audit_sink: Arc<dyn CorrelatedAuditSink>,
     emergent_aggregator: Arc<dyn EmergentEffectAggregator>,
     acal_monitor: Arc<dyn AcalMonitor>,
-    instance_calibration_errors_e6: Mutex<HashMap<String, u64>>,
+    instance_calibration_errors_e6: Mutex<BoundedCalibrationTracker>,
     max_acal_calibration_error_e6: u64,
     max_cross_instance_calibration_divergence_e6: u64,
     effect_profile: EffectProfile,
@@ -294,7 +457,7 @@ pub struct FederationCoordinator {
     seam_s7_envelope_config: SeamS7EnvelopeConfig,
     seam_s7_prereg_refutation_hash: [u8; 32],
     seam_s7_authority_store: Arc<dyn SeamS7AuthorityStore>,
-    cascade_revocation_latencies_ms: Mutex<Vec<u64>>,
+    cascade_revocation_latencies_ms: Mutex<BoundedCascadeLatencyWindow>,
     fleet_ood_reporter: Option<Arc<dyn FleetOodDemotionReporter>>,
     fleet_ood_policy_id: Option<[u8; 32]>,
     local_workload_identity: WorkloadIdentityBinding,
@@ -442,7 +605,7 @@ impl FederationCoordinator {
                 EmergentPolicyBudget::default(),
             )),
             acal_monitor: Arc::new(AcalMonitorService::new()),
-            instance_calibration_errors_e6: Mutex::new(HashMap::new()),
+            instance_calibration_errors_e6: Mutex::new(BoundedCalibrationTracker::new()),
             max_acal_calibration_error_e6: DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6,
             max_cross_instance_calibration_divergence_e6:
                 DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6,
@@ -460,7 +623,7 @@ impl FederationCoordinator {
             seam_s7_envelope_config: SeamS7EnvelopeConfig::default(),
             seam_s7_prereg_refutation_hash: [0u8; 32],
             seam_s7_authority_store,
-            cascade_revocation_latencies_ms: Mutex::new(Vec::new()),
+            cascade_revocation_latencies_ms: Mutex::new(BoundedCascadeLatencyWindow::new()),
             fleet_ood_reporter: None,
             fleet_ood_policy_id: None,
             local_workload_identity,
@@ -598,7 +761,7 @@ impl FederationCoordinator {
             .cascade_revocation_latencies_ms
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.push(elapsed_ms);
+        guard.record(elapsed_ms);
     }
 
     /// Retorna o snapshot estruturado de percentis (`p50`/`p95`/`p99` + contagem de amostras)
@@ -611,12 +774,11 @@ impl FederationCoordinator {
         } else {
             CASCADE_REVOCATION_SLA_PROFILE_FEDERATED
         };
-        let mut sorted_samples = self
+        let sorted_samples = self
             .cascade_revocation_latencies_ms
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        sorted_samples.sort_unstable();
+            .sorted_samples();
         let sample_count = u64::try_from(sorted_samples.len()).unwrap_or(u64::MAX);
         let p50_ms = compute_nearest_rank_percentile_ms(&sorted_samples, 50);
         let p95_ms = compute_nearest_rank_percentile_ms(&sorted_samples, 95);
@@ -1939,6 +2101,237 @@ impl FederationCoordinator {
             .await;
     }
 
+    /// Publica o `AuthorityToken` no Seam S7 (`register_authority_token_with_envelope`) com
+    /// persistência Write-Ahead (`Pending`) no [`SeamS7AuthorityStore`] antes de qualquer
+    /// chamada on-chain, fechando deterministicamente a janela de token órfão.
+    ///
+    /// - Se `record_pending` falhar, aborta fail-closed sem enviar transação on-chain.
+    /// - Se `register_authority_token_with_envelope` falhar, executa `abort_pending` (melhor
+    ///   esforço com auditoria em erro) e falha fechado.
+    /// - Em caso de falha na confirmação (`record_published`) após publicação on-chain, o token
+    ///   permanece duravelmente registrado como `Pending` no WAL para revogação em cascata
+    ///   (inclusive após reinício), e o coordenador dispara revogação compensatória imediata
+    ///   fail-closed via `SeamS7AuthorityPublisher::revoke_authority_token`, registra o desfecho
+    ///   em `record_block` e `emit_correlated_audit` sob
+    ///   [`SEAM_S7_PUBLISH_COMPENSATING_REVOKE_STAGE`] e retorna
+    ///   `Err(FederationError::SeamS7PublicationFailed { reason })`.
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_seam_s7_authority<S: EvidenceCommitter>(
+        &self,
+        store: &S,
+        correlation_id: &str,
+        policy_digest: Digest32,
+        token_id: &str,
+        proposal_model_id: &str,
+        proposal_digest: [u8; 32],
+        intent_digest: [u8; 32],
+        commit_cert_digest: [u8; 32],
+        now_unix: i64,
+    ) -> Result<(), FederationError> {
+        let seam_s7_model_id = keccak256_bytes(proposal_model_id.as_bytes());
+        let seam_s7_signer_key = self.config.runtime_signing_key.verifying_key().to_bytes();
+        let seam_s7_expires_at =
+            (now_unix.max(0) as u64).saturating_add(self.seam_s7_envelope_config.token_ttl_secs);
+        let seam_s7_envelope = OnChainOperationalEnvelope {
+            model_id: seam_s7_model_id,
+            chain_id: self.seam_s7_envelope_config.chain_id,
+            max_latency_ms: self.seam_s7_envelope_config.max_latency_ms,
+            hardware_profile_hash: self.seam_s7_envelope_config.hardware_profile_hash,
+        };
+        let seam_s7_grant = OnChainAuthorityGrant {
+            proposal_hash: proposal_digest,
+            model_id: seam_s7_model_id,
+            message_hash: intent_digest,
+            signer_key: seam_s7_signer_key,
+            token_digest: commit_cert_digest,
+            expires_at: seam_s7_expires_at,
+            prereg_refutation_hash: self.seam_s7_prereg_refutation_hash,
+        };
+        if let Some(ref publisher) = self.seam_s7_publisher {
+            if let Err(grant_err) = seam_s7_grant.validate() {
+                let err = FederationError::SeamS7PublicationFailed {
+                    reason: grant_err.to_string(),
+                };
+                self.record_block(
+                    store,
+                    correlation_id,
+                    intent_digest,
+                    policy_digest,
+                    "seam_s7_publish",
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
+            let pending_authority = PublishedSeamS7Authority {
+                token_id: token_id.to_string(),
+                proposal_hash: proposal_digest,
+                model_id: seam_s7_model_id,
+                message_hash: intent_digest,
+                signer_key: seam_s7_signer_key,
+                commit_certificate_digest: commit_cert_digest,
+                expires_at: seam_s7_expires_at,
+                prereg_refutation_hash: self.seam_s7_prereg_refutation_hash,
+                envelope: seam_s7_envelope.clone(),
+                tx_hash: String::new(),
+            };
+            // Write-Ahead fail-closed: persiste Pending com fsync ANTES de enviar a transação
+            // on-chain, fechando deterministicamente a janela de token órfão.
+            if let Err(wal_err) = self
+                .seam_s7_authority_store
+                .record_pending(pending_authority.clone())
+            {
+                let err = FederationError::SeamS7PublicationFailed {
+                    reason: format!(
+                        "falha ao persistir registro Pending (Write-Ahead) no WAL Seam S7 antes da publicação on-chain: {wal_err}"
+                    ),
+                };
+                self.record_block(
+                    store,
+                    correlation_id,
+                    intent_digest,
+                    policy_digest,
+                    "seam_s7_publish",
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
+            match publisher
+                .register_authority_token_with_envelope(&seam_s7_grant, &seam_s7_envelope)
+                .await
+            {
+                Ok(tx_hash) => {
+                    let mut published = pending_authority;
+                    published.tx_hash = tx_hash.clone();
+                    if let Err(wal_err) = self
+                        .seam_s7_authority_store
+                        .record_published(published.clone())
+                    {
+                        let revoke_outcome = publisher
+                            .revoke_authority_token(
+                                published.proposal_hash,
+                                published.model_id,
+                                published.message_hash,
+                                published.signer_key,
+                            )
+                            .await;
+                        let (reason, audit_detail) = match revoke_outcome {
+                            Ok(revoke_tx_hash) => {
+                                let _ = self.seam_s7_authority_store.record_revoked(
+                                    &published.token_id,
+                                    current_unix_secs(),
+                                    &revoke_tx_hash,
+                                );
+                                (
+                                    format!(
+                                        "falha ao persistir AuthorityToken no WAL Seam S7: {wal_err}; revogação compensatória on-chain concluída (token_id={}, publish_tx_hash={}, revoke_tx_hash={revoke_tx_hash}, trigger=seam_s7_wal_persist_failed)",
+                                        published.token_id, published.tx_hash
+                                    ),
+                                    format!(
+                                        "compensating_revoke=ok;trigger=seam_s7_wal_persist_failed;token_id={};publish_tx_hash={};revoke_tx_hash={revoke_tx_hash};wal_err={wal_err}",
+                                        published.token_id, published.tx_hash
+                                    ),
+                                )
+                            }
+                            Err(revoke_err) => (
+                                format!(
+                                    "falha ao persistir AuthorityToken no WAL Seam S7: {wal_err}; falha na revogação compensatória on-chain (token_id={}, publish_tx_hash={}, trigger=seam_s7_wal_persist_failed): {revoke_err}; token permanece Pending no WAL para revogação em cascata",
+                                    published.token_id, published.tx_hash
+                                ),
+                                format!(
+                                    "compensating_revoke=err;trigger=seam_s7_wal_persist_failed;token_id={};publish_tx_hash={};wal_err={wal_err};revoke_err={revoke_err}",
+                                    published.token_id, published.tx_hash
+                                ),
+                            ),
+                        };
+                        let err = FederationError::SeamS7PublicationFailed { reason };
+                        self.record_block(
+                            store,
+                            correlation_id,
+                            intent_digest,
+                            policy_digest,
+                            SEAM_S7_PUBLISH_COMPENSATING_REVOKE_STAGE,
+                            err.error_code(),
+                            &audit_detail,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                    let _ = self
+                        .emit_correlated_audit(
+                            correlation_id,
+                            "seam_s7_publish",
+                            intent_digest,
+                            "",
+                            &format!(
+                                "published;token_id={token_id};tx_hash={tx_hash};chain_id={};max_latency_ms={}",
+                                seam_s7_envelope.chain_id, seam_s7_envelope.max_latency_ms
+                            ),
+                        )
+                        .await;
+                }
+                Err(pub_err) => {
+                    let abort_reason = pub_err.to_string();
+                    if let Err(abort_err) = self
+                        .seam_s7_authority_store
+                        .abort_pending(token_id, &abort_reason)
+                    {
+                        tracing::warn!(
+                            token_id = %token_id,
+                            error = %abort_err,
+                            "falha ao registrar abort_pending no WAL Seam S7 após erro de publicação; token permanece Pending para revogação em cascata"
+                        );
+                        let _ = self
+                            .emit_correlated_audit(
+                                correlation_id,
+                                "seam_s7_publish",
+                                intent_digest,
+                                "SEAM_S7_ABORT_PENDING_FAILED",
+                                &format!(
+                                    "abort_pending_failed;token_id={token_id};pub_err={abort_reason};wal_err={abort_err}"
+                                ),
+                            )
+                            .await;
+                    }
+                    let err = FederationError::SeamS7PublicationFailed {
+                        reason: abort_reason,
+                    };
+                    self.record_block(
+                        store,
+                        correlation_id,
+                        intent_digest,
+                        policy_digest,
+                        "seam_s7_publish",
+                        err.error_code(),
+                        &err.to_string(),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
+        } else if self.require_seam_s7_publisher {
+            let err = FederationError::SeamS7PublicationFailed {
+                reason: "strict Seam S7 mode enabled but no SeamS7AuthorityPublisher configured"
+                    .into(),
+            };
+            self.record_block(
+                store,
+                correlation_id,
+                intent_digest,
+                policy_digest,
+                "seam_s7_publish",
+                err.error_code(),
+                &err.to_string(),
+            )
+            .await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Executa o pipeline completo de 5 camadas multi-hub `k-of-n` com quarentena coletiva,
     /// agregação fail-closed de efeitos emergentes e auditoria correlacionada durável.
     ///
@@ -1951,6 +2344,16 @@ impl FederationCoordinator {
     ///
     /// Nenhuma chamada `registerAuthorityTokenWithEnvelope` ou gravação em `WalSeamS7AuthorityStore`
     /// pode ser efetuada se qualquer portão anterior rejeitar a intenção.
+    ///
+    /// # Revogação Compensatória Fail-Closed em Falha de WAL Seam S7
+    ///
+    /// Caso `register_authority_token_with_envelope` retorne `Ok(tx_hash)` mas a persistência local
+    /// via `SeamS7AuthorityStore::record_published` falhe com `Err(wal_err)`, o coordenador executa
+    /// revogação compensatória imediata via `SeamS7AuthorityPublisher::revoke_authority_token`,
+    /// registra o desfecho (sucesso com `revoke_tx_hash` ou falha composta `wal_err` + `revoke_err`)
+    /// em `record_block` e na auditoria correlacionada sob [`SEAM_S7_PUBLISH_COMPENSATING_REVOKE_STAGE`]
+    /// (`seam_s7_publish_compensating_revoke`), e retorna `Err(FederationError::SeamS7PublicationFailed)`
+    /// preservando ambos os diagnósticos sem despachar a Layer 5.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_federated_work<
         R: PolicyResolver,
@@ -2969,203 +3372,18 @@ impl FederationCoordinator {
         // Layer 4.5 -> Seam S7: Publicação off-chain fail-closed do AuthorityToken com
         // OperationalEnvelope somente após aprovação integral de ContainmentGate/InvArkhe17,
         // EmergentEffectAggregator e EvidenceStore, imediatamente antes do despacho da Layer 5.
-        let seam_s7_model_id = keccak256_bytes(proposal.model_id.as_bytes());
-        let seam_s7_signer_key = self.config.runtime_signing_key.verifying_key().to_bytes();
-        let seam_s7_expires_at =
-            (now_unix.max(0) as u64).saturating_add(self.seam_s7_envelope_config.token_ttl_secs);
-        let seam_s7_envelope = OnChainOperationalEnvelope {
-            model_id: seam_s7_model_id,
-            chain_id: self.seam_s7_envelope_config.chain_id,
-            max_latency_ms: self.seam_s7_envelope_config.max_latency_ms,
-            hardware_profile_hash: self.seam_s7_envelope_config.hardware_profile_hash,
-        };
-        let seam_s7_grant = OnChainAuthorityGrant {
-            proposal_hash: proposal_digest,
-            model_id: seam_s7_model_id,
-            message_hash: intent_digest,
-            signer_key: seam_s7_signer_key,
-            token_digest: commit_cert_digest,
-            expires_at: seam_s7_expires_at,
-            prereg_refutation_hash: self.seam_s7_prereg_refutation_hash,
-        };
-        if let Some(ref publisher) = self.seam_s7_publisher {
-            if let Err(grant_err) = seam_s7_grant.validate() {
-                let err = FederationError::SeamS7PublicationFailed {
-                    reason: grant_err.to_string(),
-                };
-                self.record_block(
-                    store,
-                    &correlation_id,
-                    intent_digest,
-                    policy.policy_digest,
-                    "seam_s7_publish",
-                    err.error_code(),
-                    &err.to_string(),
-                )
-                .await;
-                return Err(err);
-            }
-            let pending_authority = PublishedSeamS7Authority {
-                token_id: core_authority_token.token_id.clone(),
-                proposal_hash: proposal_digest,
-                model_id: seam_s7_model_id,
-                message_hash: intent_digest,
-                signer_key: seam_s7_signer_key,
-                commit_certificate_digest: commit_cert_digest,
-                expires_at: seam_s7_expires_at,
-                prereg_refutation_hash: self.seam_s7_prereg_refutation_hash,
-                envelope: seam_s7_envelope.clone(),
-                tx_hash: String::new(),
-            };
-            // Write-Ahead fail-closed: persiste Pending com fsync ANTES de enviar a transação
-            // on-chain, fechando deterministicamente a janela de token órfão.
-            if let Err(wal_err) = self
-                .seam_s7_authority_store
-                .record_pending(pending_authority.clone())
-            {
-                let err = FederationError::SeamS7PublicationFailed {
-                    reason: format!(
-                        "falha ao persistir registro Pending (Write-Ahead) no WAL Seam S7 antes da publicação on-chain: {wal_err}"
-                    ),
-                };
-                self.record_block(
-                    store,
-                    &correlation_id,
-                    intent_digest,
-                    policy.policy_digest,
-                    "seam_s7_publish",
-                    err.error_code(),
-                    &err.to_string(),
-                )
-                .await;
-                return Err(err);
-            }
-            match publisher
-                .register_authority_token_with_envelope(&seam_s7_grant, &seam_s7_envelope)
-                .await
-            {
-                Ok(tx_hash) => {
-                    let mut published = pending_authority;
-                    published.tx_hash = tx_hash.clone();
-                    if let Err(wal_err) = self.seam_s7_authority_store.record_published(published) {
-                        // O token já está duravelmente persistido como Pending no WAL e será
-                        // revogado em cascata por cascade_revoke_seam_s7_authorities /
-                        // revoke_l9_authority (inclusive após reinício). Dispara revogação
-                        // compensatória best-effort imediata e falha fechado.
-                        let revoke_note = match publisher
-                            .revoke_authority_token(
-                                proposal_digest,
-                                seam_s7_model_id,
-                                intent_digest,
-                                seam_s7_signer_key,
-                            )
-                            .await
-                        {
-                            Ok(rev_tx) => {
-                                let _ = self.seam_s7_authority_store.record_revoked(
-                                    &core_authority_token.token_id,
-                                    current_unix_secs(),
-                                    &rev_tx,
-                                );
-                                format!(
-                                    "revogação compensatória imediata executada (tx_hash={rev_tx})"
-                                )
-                            }
-                            Err(rev_err) => {
-                                format!(
-                                    "revogação compensatória imediata falhou ({rev_err}); token permanece Pending no WAL para revogação em cascata"
-                                )
-                            }
-                        };
-                        let err = FederationError::SeamS7PublicationFailed {
-                            reason: format!(
-                                "falha ao confirmar AuthorityToken (Pending -> Published) no WAL Seam S7: {wal_err}; {revoke_note}"
-                            ),
-                        };
-                        self.record_block(
-                            store,
-                            &correlation_id,
-                            intent_digest,
-                            policy.policy_digest,
-                            "seam_s7_publish",
-                            err.error_code(),
-                            &err.to_string(),
-                        )
-                        .await;
-                        return Err(err);
-                    }
-                    let _ = self
-                        .emit_correlated_audit(
-                            &correlation_id,
-                            "seam_s7_publish",
-                            intent_digest,
-                            "",
-                            &format!(
-                                "published;token_id={};tx_hash={tx_hash};chain_id={};max_latency_ms={}",
-                                core_authority_token.token_id,
-                                seam_s7_envelope.chain_id,
-                                seam_s7_envelope.max_latency_ms
-                            ),
-                        )
-                        .await;
-                }
-                Err(pub_err) => {
-                    let abort_reason = pub_err.to_string();
-                    if let Err(abort_err) = self
-                        .seam_s7_authority_store
-                        .abort_pending(&core_authority_token.token_id, &abort_reason)
-                    {
-                        tracing::warn!(
-                            token_id = %core_authority_token.token_id,
-                            error = %abort_err,
-                            "falha ao registrar abort_pending no WAL Seam S7 após erro de publicação; token permanece Pending para revogação em cascata"
-                        );
-                        let _ = self
-                            .emit_correlated_audit(
-                                &correlation_id,
-                                "seam_s7_publish",
-                                intent_digest,
-                                "SEAM_S7_ABORT_PENDING_FAILED",
-                                &format!(
-                                    "abort_pending_failed;token_id={};pub_err={abort_reason};wal_err={abort_err}",
-                                    core_authority_token.token_id
-                                ),
-                            )
-                            .await;
-                    }
-                    let err = FederationError::SeamS7PublicationFailed {
-                        reason: abort_reason,
-                    };
-                    self.record_block(
-                        store,
-                        &correlation_id,
-                        intent_digest,
-                        policy.policy_digest,
-                        "seam_s7_publish",
-                        err.error_code(),
-                        &err.to_string(),
-                    )
-                    .await;
-                    return Err(err);
-                }
-            }
-        } else if self.require_seam_s7_publisher {
-            let err = FederationError::SeamS7PublicationFailed {
-                reason: "strict Seam S7 mode enabled but no SeamS7AuthorityPublisher configured"
-                    .into(),
-            };
-            self.record_block(
-                store,
-                &correlation_id,
-                intent_digest,
-                policy.policy_digest,
-                "seam_s7_publish",
-                err.error_code(),
-                &err.to_string(),
-            )
-            .await;
-            return Err(err);
-        }
+        self.publish_seam_s7_authority(
+            store,
+            &correlation_id,
+            policy.policy_digest,
+            &core_authority_token.token_id,
+            &proposal.model_id,
+            proposal_digest,
+            intent_digest,
+            commit_cert_digest,
+            now_unix,
+        )
+        .await?;
 
         // Layer 5: Execution dispatch.
         let exec_output = executor
@@ -3667,23 +3885,29 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                     self.coordinator.max_acal_calibration_error_e6
                 ));
             }
-            if let Ok(mut guard) = self.coordinator.instance_calibration_errors_e6.lock() {
-                guard.insert(report.instance_id.clone(), att.calibration_error_e6);
-                if guard.len() >= 2 {
-                    let min_err = guard.values().copied().min().unwrap_or(0);
-                    let max_err = guard.values().copied().max().unwrap_or(0);
-                    let spread = max_err.saturating_sub(min_err);
-                    if spread
-                        > self
-                            .coordinator
-                            .max_cross_instance_calibration_divergence_e6
-                    {
-                        quarantine_triggers.push(format!(
-                            "acal_cross_instance_calibration_divergence:spread={spread}>max={}",
-                            self.coordinator
+            match self.coordinator.instance_calibration_errors_e6.lock() {
+                Ok(mut guard) => {
+                    guard.record(report.instance_id.clone(), att.calibration_error_e6);
+                    if let Some(spread) = guard.spread() {
+                        if spread
+                            > self
+                                .coordinator
                                 .max_cross_instance_calibration_divergence_e6
-                        ));
+                        {
+                            quarantine_triggers.push(format!(
+                                "acal_cross_instance_calibration_divergence:spread={spread}>max={}",
+                                self.coordinator
+                                    .max_cross_instance_calibration_divergence_e6
+                            ));
+                        }
                     }
+                }
+                Err(_poisoned) => {
+                    // FAIL_CLOSED: lock envenenado nunca pode ignorar a checagem de divergência ACAL.
+                    quarantine_triggers.push(format!(
+                        "acal_calibration_lock_poisoned:instance={}",
+                        report.instance_id
+                    ));
                 }
             }
         }
@@ -4773,6 +4997,520 @@ mod tests {
                         && msg.contains(ENV_DURABILITY_PROFILE)
             ),
             "esperado AuditSinkFailed com FAIL_CLOSED e ARKHE_DURABILITY_PROFILE, obtido: {err:?}"
+        );
+    }
+
+    #[test]
+    fn bounded_calibration_tracker_evicts_fifo_and_maintains_exact_spread() {
+        let mut tracker = BoundedCalibrationTracker::with_max_instances(3);
+        assert_eq!(tracker.spread(), None);
+
+        tracker.record("inst-1".into(), 100);
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(tracker.spread(), None);
+
+        tracker.record("inst-2".into(), 500);
+        assert_eq!(tracker.len(), 2);
+        assert_eq!(tracker.spread(), Some(400));
+
+        // Atualizar instância existente não infla a fila FIFO nem o total rastreado.
+        tracker.record("inst-1".into(), 200);
+        assert_eq!(tracker.len(), 2);
+        assert_eq!(tracker.spread(), Some(300));
+
+        tracker.record("inst-3".into(), 200);
+        assert_eq!(tracker.len(), 3);
+        assert_eq!(tracker.spread(), Some(300));
+
+        // 4ª instância distinta deve evictar `inst-1` (mais antiga na ordem FIFO), mantendo `inst-2` (500) e `inst-3` (200).
+        tracker.record("inst-4".into(), 250);
+        assert_eq!(tracker.len(), 3);
+        assert_eq!(tracker.spread(), Some(300));
+
+        // 5ª instância distinta deve evictar `inst-2` (500), reduzindo o spread para `250 - 200 = 50`.
+        tracker.record("inst-5".into(), 220);
+        assert_eq!(tracker.len(), 3);
+        assert_eq!(tracker.spread(), Some(50));
+    }
+
+    #[test]
+    fn cascade_revocation_latency_window_stays_bounded_under_high_volume() {
+        let cfg = sample_durability_federation_config(None, Some(DurabilityProfile::SingleNodeDev));
+        let coord = FederationCoordinator::try_new(cfg).expect("coordenador válido");
+
+        let evicted_prefix = 500usize;
+        for _ in 0..evicted_prefix {
+            coord.record_cascade_revocation_latency(10_000);
+        }
+        for i in 1..=(MAX_CASCADE_LATENCY_SAMPLES as u64) {
+            coord.record_cascade_revocation_latency(i % 100 + 1);
+        }
+
+        let (retained_len, total_recorded) = {
+            let guard = coord
+                .cascade_revocation_latencies_ms
+                .lock()
+                .expect("lock de latência íntegro");
+            (guard.len(), guard.total_recorded())
+        };
+        assert_eq!(retained_len, MAX_CASCADE_LATENCY_SAMPLES);
+        assert_eq!(
+            total_recorded,
+            (MAX_CASCADE_LATENCY_SAMPLES + evicted_prefix) as u64
+        );
+
+        let snapshot = coord.cascade_revocation_latency_snapshot();
+        assert_eq!(snapshot.sample_count, MAX_CASCADE_LATENCY_SAMPLES as u64);
+        assert!(snapshot.p50_ms <= snapshot.p95_ms);
+        assert!(snapshot.p95_ms <= snapshot.p99_ms);
+        assert!(
+            snapshot.p99_ms <= 100,
+            "amostras antigas de 10_000ms devem ter sido evictadas da janela limitada; p99={}",
+            snapshot.p99_ms
+        );
+        assert!(snapshot.within_sla);
+    }
+
+    #[tokio::test]
+    async fn report_coherence_poisoned_calibration_lock_triggers_fail_closed_quarantine() {
+        use arkhe_federation_proto::sign_coherence_report;
+        use ed25519_dalek::SigningKey;
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+            SanType,
+        };
+        use tonic::transport::Endpoint;
+
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut ca_dn = DistinguishedName::new();
+        ca_dn.push(DnType::CommonName, "arkhe-poison-test-ca");
+        ca_params.distinguished_name = ca_dn;
+        let ca_key = KeyPair::generate().expect("ca key");
+        let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+        let ca_pem = ca_cert.pem().into_bytes();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let issue_mtls = |dns_name: &str| -> MtlsMaterials {
+            let mut params = CertificateParams::default();
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, dns_name);
+            params.distinguished_name = dn;
+            params.subject_alt_names = vec![
+                SanType::DnsName(dns_name.try_into().expect("dns name")),
+                SanType::DnsName("localhost".try_into().expect("localhost")),
+            ];
+            let key = KeyPair::generate().expect("leaf key");
+            let cert = params.signed_by(&key, &issuer).expect("signed leaf");
+            MtlsMaterials {
+                ca_cert_pem: ca_pem.clone(),
+                cert_pem: cert.pem().into_bytes(),
+                key_pem: key.serialize_pem().into_bytes(),
+            }
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-federation-poison-test-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("criar diretório temporário de auditoria");
+        let audit_path = tmp_dir.join("correlated_audit.ndjson");
+
+        let verifier_key = SigningKey::from_bytes(&[0x51; 32]);
+        let mut cfg = sample_durability_federation_config(
+            Some(audit_path),
+            Some(DurabilityProfile::SingleNodeDev),
+        );
+        cfg.mtls = issue_mtls("runtime.arkhe.local");
+        cfg.quarantine_listen_addr = Some("127.0.0.1:0".parse().expect("loopback addr"));
+        cfg.quarantine_allowed_peers = vec!["runtime.arkhe.local".into()];
+
+        let coord = Arc::new(FederationCoordinator::try_new(cfg.clone()).expect("coordenador"));
+
+        // Envenena deliberadamente o mutex `instance_calibration_errors_e6` via panic em outra thread.
+        let coord_for_panic = Arc::clone(&coord);
+        let panic_res = std::thread::spawn(move || {
+            let _guard = coord_for_panic
+                .instance_calibration_errors_e6
+                .lock()
+                .expect("aquisição inicial do lock");
+            panic!("envenenamento intencional de instance_calibration_errors_e6");
+        })
+        .join();
+        assert!(panic_res.is_err(), "thread de teste deve encerrar em panic");
+        assert!(
+            coord.instance_calibration_errors_e6.is_poisoned(),
+            "mutex de calibração deve estar envenenado"
+        );
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (addr, server_handle) = coord
+            .spawn_quarantine_grpc_server(shutdown_rx)
+            .await
+            .expect("spawn servidor de quarentena")
+            .expect("endereço de quarentena configurado");
+
+        let channel = Endpoint::from_shared(format!("https://{addr}"))
+            .expect("endpoint válido")
+            .tls_config(cfg.mtls.client_tls_config("runtime.arkhe.local"))
+            .expect("tls config")
+            .connect()
+            .await
+            .expect("conexão mTLS com CoordinatorQuarantineService");
+        let mut client = FederationQuarantineServiceClient::new(channel);
+
+        let now = current_unix_secs();
+        let mut report = CoherenceReport {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: "hub-durability-0".into(),
+            region_id: "sa-east-1".into(),
+            instance_id: "inst-poisoned".into(),
+            coherence_score_e6: 950_000,
+            threshold_e6: 750_000,
+            circuit_breaker_tripped: false,
+            reported_at_unix: now,
+            reason: "nominal coherence report under poisoned calibration mutex".into(),
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+            acal_attestation: Some(AcalEpistemicAttestation {
+                tau_label: "DERIVADO".into(),
+                provenance: "in_memory_simulation".into(),
+                ablation_integrity_ok: true,
+                calibration_error_e6: 10_000,
+                attestation_digest: Vec::new(),
+            }),
+            ood_hold_state: OodHoldState::Nominal as i32,
+        };
+        sign_coherence_report(&mut report, &verifier_key);
+
+        let ack = client
+            .report_coherence(report)
+            .await
+            .expect("RPC report_coherence deve retornar QuarantineAck fail-closed")
+            .into_inner();
+        assert!(
+            ack.quarantine_active,
+            "PoisonError em instance_calibration_errors_e6 deve acionar quarentena fail-closed"
+        );
+        assert!(!ack.order_id.is_empty());
+        assert_eq!(ack.ood_hold_state, OodHoldState::Quarantined as i32);
+
+        let order = coord
+            .active_quarantine(now)
+            .expect("NetworkQuarantineOrder ativa deve existir após PoisonError");
+        assert!(
+            order
+                .reason
+                .contains("acal_calibration_lock_poisoned:instance=inst-poisoned"),
+            "motivo da quarentena deve citar acal_calibration_lock_poisoned, obtido: {}",
+            order.reason
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_handle.await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn execute_federated_work_revokes_onchain_authority_when_seam_s7_wal_fails() {
+        use arkhe_lease_distributor::{DistributorError, OnChainOperationalContext};
+
+        #[derive(Default)]
+        struct RecordingEvidenceCommitter {
+            envelopes: Mutex<Vec<CoreEvidenceEnvelope>>,
+        }
+
+        #[async_trait::async_trait]
+        impl EvidenceCommitter for RecordingEvidenceCommitter {
+            async fn append_verified(
+                &self,
+                evidence: CoreEvidenceEnvelope,
+            ) -> Result<Digest32, String> {
+                let hash = evidence.record_hash;
+                self.envelopes.lock().unwrap().push(evidence);
+                Ok(hash)
+            }
+        }
+
+        struct FailingSeamS7WalStore {
+            recorded_token_ids: Mutex<Vec<String>>,
+        }
+
+        impl SeamS7AuthorityStore for FailingSeamS7WalStore {
+            fn record_pending(
+                &self,
+                _authority: PublishedSeamS7Authority,
+            ) -> Result<(), SeamS7AuthorityStoreError> {
+                Ok(())
+            }
+
+            fn abort_pending(
+                &self,
+                _token_id: &str,
+                _reason: &str,
+            ) -> Result<(), SeamS7AuthorityStoreError> {
+                Ok(())
+            }
+
+            fn record_published(
+                &self,
+                authority: PublishedSeamS7Authority,
+            ) -> Result<(), SeamS7AuthorityStoreError> {
+                self.recorded_token_ids
+                    .lock()
+                    .unwrap()
+                    .push(authority.token_id);
+                Err(SeamS7AuthorityStoreError::Persistence(
+                    "ENOSPC: disco cheio ao sincronizar WAL Seam S7".into(),
+                ))
+            }
+
+            fn record_revoked(
+                &self,
+                _token_id: &str,
+                _revoked_at_unix: i64,
+                _tx_hash: &str,
+            ) -> Result<(), SeamS7AuthorityStoreError> {
+                Ok(())
+            }
+
+            fn list_active(
+                &self,
+            ) -> Result<Vec<PublishedSeamS7Authority>, SeamS7AuthorityStoreError> {
+                Ok(Vec::new())
+            }
+
+            fn prune_expired(&self, _now_unix: u64) -> Result<usize, SeamS7AuthorityStoreError> {
+                Ok(0)
+            }
+        }
+
+        type RevokeTuple = ([u8; 32], [u8; 32], [u8; 32], [u8; 32]);
+
+        struct MockSeamS7Publisher {
+            publish_tx_hash: String,
+            revoke_result: Result<String, String>,
+            registered_grants: Mutex<Vec<OnChainAuthorityGrant>>,
+            revoked_calls: Mutex<Vec<RevokeTuple>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SeamS7AuthorityPublisher for MockSeamS7Publisher {
+            async fn register_authority_token_with_envelope(
+                &self,
+                grant: &OnChainAuthorityGrant,
+                _envelope: &OnChainOperationalEnvelope,
+            ) -> Result<String, DistributorError> {
+                self.registered_grants.lock().unwrap().push(grant.clone());
+                Ok(self.publish_tx_hash.clone())
+            }
+
+            async fn enforce_seam_s7_with_envelope(
+                &self,
+                _proposal_hash: [u8; 32],
+                _model_id: [u8; 32],
+                _message_hash: [u8; 32],
+                _signer_key: [u8; 32],
+                _context: &OnChainOperationalContext,
+            ) -> Result<String, DistributorError> {
+                Ok("0xenforce".into())
+            }
+
+            async fn revoke_authority_token(
+                &self,
+                proposal_hash: [u8; 32],
+                model_id: [u8; 32],
+                message_hash: [u8; 32],
+                signer_key: [u8; 32],
+            ) -> Result<String, DistributorError> {
+                self.revoked_calls.lock().unwrap().push((
+                    proposal_hash,
+                    model_id,
+                    message_hash,
+                    signer_key,
+                ));
+                match &self.revoke_result {
+                    Ok(tx_hash) => Ok(tx_hash.clone()),
+                    Err(msg) => Err(DistributorError::Evm(msg.clone())),
+                }
+            }
+        }
+
+        let envelope_cfg = SeamS7EnvelopeConfig {
+            chain_id: 421_614,
+            max_latency_ms: 250,
+            hardware_profile_hash: keccak256_bytes(b"arkhe-hw-profile-compensating-revoke"),
+            token_ttl_secs: 600,
+        };
+        let prereg_hash = keccak256_bytes(b"arkhe-prereg-compensating-revoke");
+        let proposal_digest = [0x11; 32];
+        let intent_digest = [0x22; 32];
+        let commit_cert_digest = [0x33; 32];
+        let policy_digest = Digest32([0x44; 32]);
+        let token_id = "auth-token-seam-s7-wal-fail-001";
+        let model_id_str = "arkhe-model-v1";
+        let expected_model_id = keccak256_bytes(model_id_str.as_bytes());
+        let now_unix = 1_735_000_500;
+
+        // Caso 1: WAL falha após publicação on-chain e revogação compensatória sucede.
+        let publisher_ok = Arc::new(MockSeamS7Publisher {
+            publish_tx_hash: "0xpub_tx_001".into(),
+            revoke_result: Ok("0xrev_tx_001".into()),
+            registered_grants: Mutex::new(Vec::new()),
+            revoked_calls: Mutex::new(Vec::new()),
+        });
+        let wal_store_ok = Arc::new(FailingSeamS7WalStore {
+            recorded_token_ids: Mutex::new(Vec::new()),
+        });
+        let audit_sink_ok = Arc::new(InMemoryCorrelatedAuditSink::new());
+        let evidence_store_ok = RecordingEvidenceCommitter::default();
+
+        let cfg_ok =
+            sample_durability_federation_config(None, Some(DurabilityProfile::SingleNodeDev));
+        let expected_signer_key = cfg_ok.runtime_signing_key.verifying_key().to_bytes();
+        let coordinator_ok = {
+            let _lock = DURABILITY_ENV_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            FederationCoordinator::try_new(cfg_ok).expect("coordenador válido")
+        }
+        .with_audit_sink(audit_sink_ok.clone())
+        .with_seam_s7_publisher(publisher_ok.clone())
+        .with_strict_seam_s7_publishing(true)
+        .with_seam_s7_envelope_config(envelope_cfg.clone())
+        .with_seam_s7_prereg_refutation_hash(prereg_hash)
+        .with_seam_s7_authority_store(wal_store_ok.clone());
+
+        let err_ok = coordinator_ok
+            .publish_seam_s7_authority(
+                &evidence_store_ok,
+                "corr-seam-s7-wal-fail-ok",
+                policy_digest,
+                token_id,
+                model_id_str,
+                proposal_digest,
+                intent_digest,
+                commit_cert_digest,
+                now_unix,
+            )
+            .await
+            .expect_err(
+                "falha no WAL Seam S7 deve abortar fail-closed após revogação compensatória",
+            );
+
+        assert!(
+            matches!(
+                err_ok,
+                FederationError::SeamS7PublicationFailed { ref reason }
+                    if reason.contains("ENOSPC")
+                        && reason.contains(token_id)
+                        && reason.contains("0xpub_tx_001")
+                        && reason.contains("0xrev_tx_001")
+            ),
+            "erro deve preservar diagnóstico do WAL e revoke_tx_hash, obtido: {err_ok:?}"
+        );
+        assert_eq!(
+            wal_store_ok.recorded_token_ids.lock().unwrap().as_slice(),
+            &[token_id]
+        );
+        assert_eq!(publisher_ok.registered_grants.lock().unwrap().len(), 1);
+        assert_eq!(
+            publisher_ok.revoked_calls.lock().unwrap().as_slice(),
+            &[(
+                proposal_digest,
+                expected_model_id,
+                intent_digest,
+                expected_signer_key,
+            )],
+            "revoke_authority_token deve ser chamado exatamente uma vez para o token recém-publicado"
+        );
+        {
+            let blocked_envelopes = evidence_store_ok.envelopes.lock().unwrap();
+            assert_eq!(blocked_envelopes.len(), 1);
+            assert_eq!(blocked_envelopes[0].kind, "federation-blocked");
+        }
+        let audit_records_ok = audit_sink_ok.snapshot();
+        assert_eq!(audit_records_ok.len(), 1);
+        assert_eq!(
+            audit_records_ok[0].stage,
+            SEAM_S7_PUBLISH_COMPENSATING_REVOKE_STAGE
+        );
+        assert_eq!(audit_records_ok[0].error_code, "SEAM_S7_PUBLICATION_FAILED");
+
+        // Caso 2: WAL falha e a revogação compensatória também falha -> ambos os diagnósticos preservados.
+        let publisher_err = Arc::new(MockSeamS7Publisher {
+            publish_tx_hash: "0xpub_tx_002".into(),
+            revoke_result: Err("RPC timeout ao revogar AuthorityToken".into()),
+            registered_grants: Mutex::new(Vec::new()),
+            revoked_calls: Mutex::new(Vec::new()),
+        });
+        let wal_store_err = Arc::new(FailingSeamS7WalStore {
+            recorded_token_ids: Mutex::new(Vec::new()),
+        });
+        let audit_sink_err = Arc::new(InMemoryCorrelatedAuditSink::new());
+        let evidence_store_err = RecordingEvidenceCommitter::default();
+
+        let cfg_err =
+            sample_durability_federation_config(None, Some(DurabilityProfile::SingleNodeDev));
+        let coordinator_err = {
+            let _lock = DURABILITY_ENV_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            FederationCoordinator::try_new(cfg_err).expect("coordenador válido")
+        }
+        .with_audit_sink(audit_sink_err.clone())
+        .with_seam_s7_publisher(publisher_err.clone())
+        .with_strict_seam_s7_publishing(true)
+        .with_seam_s7_envelope_config(envelope_cfg)
+        .with_seam_s7_prereg_refutation_hash(prereg_hash)
+        .with_seam_s7_authority_store(wal_store_err);
+
+        let err_compound = coordinator_err
+            .publish_seam_s7_authority(
+                &evidence_store_err,
+                "corr-seam-s7-wal-fail-compound",
+                policy_digest,
+                "auth-token-seam-s7-wal-fail-002",
+                model_id_str,
+                proposal_digest,
+                intent_digest,
+                commit_cert_digest,
+                now_unix,
+            )
+            .await
+            .expect_err("falha composta WAL + revogação deve retornar SeamS7PublicationFailed");
+
+        assert!(
+            matches!(
+                err_compound,
+                FederationError::SeamS7PublicationFailed { ref reason }
+                    if reason.contains("ENOSPC")
+                        && reason.contains("RPC timeout ao revogar AuthorityToken")
+                        && reason.contains("auth-token-seam-s7-wal-fail-002")
+                        && reason.contains("0xpub_tx_002")
+            ),
+            "erro composto deve preservar wal_err e revoke_err, obtido: {err_compound:?}"
+        );
+        assert_eq!(
+            publisher_err.revoked_calls.lock().unwrap().as_slice(),
+            &[(
+                proposal_digest,
+                expected_model_id,
+                intent_digest,
+                expected_signer_key,
+            )]
+        );
+        let audit_records_err = audit_sink_err.snapshot();
+        assert_eq!(audit_records_err.len(), 1);
+        assert_eq!(
+            audit_records_err[0].stage,
+            SEAM_S7_PUBLISH_COMPENSATING_REVOKE_STAGE
+        );
+        assert_eq!(
+            audit_records_err[0].error_code,
+            "SEAM_S7_PUBLICATION_FAILED"
         );
     }
 

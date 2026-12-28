@@ -1,10 +1,18 @@
 'use client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { registerRootServiceWorker } from '@/lib/service-worker';
+import {
+  resolveShellConnectivityTauState,
+  type ShellConnectivityTauState,
+} from '@/lib/usf-studio';
 
 type AnnounceFn = (message: string) => void;
 
 const LiveAnnouncerContext = createContext<AnnounceFn>(() => {});
+const ConnectivityContext = createContext<ShellConnectivityTauState>(
+  resolveShellConnectivityTauState({ online: null, serviceWorkerReady: false }),
+);
 
 const QUEUE_INTERVAL_MS = 200;
 
@@ -78,6 +86,53 @@ export function useAnnounce(): AnnounceFn {
   return useContext(LiveAnnouncerContext);
 }
 
+function ConnectivityProvider({ children }: { children: React.ReactNode }) {
+  const [online, setOnline] = useState<boolean | null>(null);
+  const [serviceWorkerReady, setServiceWorkerReady] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof navigator === 'undefined') return;
+    let active = true;
+    const syncOnline = () => {
+      setOnline(navigator.onLine);
+    };
+    syncOnline();
+    window.addEventListener('online', syncOnline);
+    window.addEventListener('offline', syncOnline);
+
+    void registerRootServiceWorker()
+      .then(registration => {
+        if (active && registration) {
+          setServiceWorkerReady(true);
+        }
+      })
+      .catch(() => {
+        // Fail-closed: mantém serviceWorkerReady=false em caso de erro de registro
+      });
+
+    return () => {
+      active = false;
+      window.removeEventListener('online', syncOnline);
+      window.removeEventListener('offline', syncOnline);
+    };
+  }, []);
+
+  const connectivityState = useMemo(
+    () => resolveShellConnectivityTauState({ online, serviceWorkerReady }),
+    [online, serviceWorkerReady],
+  );
+
+  return (
+    <ConnectivityContext.Provider value={connectivityState}>
+      {children}
+    </ConnectivityContext.Provider>
+  );
+}
+
+export function useConnectivityState(): ShellConnectivityTauState {
+  return useContext(ConnectivityContext);
+}
+
 export function Providers({ children }: { children: React.ReactNode }) {
   const [client] = useState(
     () =>
@@ -90,7 +145,9 @@ export function Providers({ children }: { children: React.ReactNode }) {
   );
   return (
     <QueryClientProvider client={client}>
-      <LiveAnnouncerProvider>{children}</LiveAnnouncerProvider>
+      <ConnectivityProvider>
+        <LiveAnnouncerProvider>{children}</LiveAnnouncerProvider>
+      </ConnectivityProvider>
     </QueryClientProvider>
   );
 }

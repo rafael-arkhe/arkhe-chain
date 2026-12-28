@@ -205,13 +205,14 @@ pub fn default_statement_cache_capacity() -> usize {
 }
 
 /// Parses `database_url` into [`sqlx::postgres::PgConnectOptions`] applying the configured
-/// `statement_cache_capacity`.
+/// `statement_cache_capacity` and enforcing the shared fail-closed `ARKHE_ENV` vs `DATABASE_URL` guard.
 pub fn parse_pg_connect_options(
     database_url: &str,
     statement_cache_capacity: usize,
 ) -> Result<sqlx::postgres::PgConnectOptions, sqlx::Error> {
-    let opts: sqlx::postgres::PgConnectOptions = database_url.parse()?;
-    Ok(opts.statement_cache_capacity(statement_cache_capacity))
+    arkhe_sql::pool::PgPoolConfig::from_env(1)
+        .with_statement_cache_capacity(statement_cache_capacity)
+        .connect_options(database_url)
 }
 
 /// Resolve a bounded timeout for an external custody/transparency client from environment variables.
@@ -269,9 +270,7 @@ impl PgPoolConfig {
         &self,
         database_url: &str,
     ) -> Result<sqlx::postgres::PgConnectOptions, sqlx::Error> {
-        Ok(database_url
-            .parse::<sqlx::postgres::PgConnectOptions>()?
-            .statement_cache_capacity(self.statement_cache_capacity))
+        parse_pg_connect_options(database_url, self.statement_cache_capacity)
     }
 
     pub fn http_pool_options(&self) -> sqlx::postgres::PgPoolOptions {
@@ -376,9 +375,7 @@ impl DbPoolConfig {
         self,
         database_url: &str,
     ) -> Result<sqlx::postgres::PgConnectOptions, sqlx::Error> {
-        Ok(database_url
-            .parse::<sqlx::postgres::PgConnectOptions>()?
-            .statement_cache_capacity(self.statement_cache_capacity))
+        parse_pg_connect_options(database_url, self.statement_cache_capacity)
     }
 
     pub fn options(self) -> sqlx::postgres::PgPoolOptions {
@@ -390,5 +387,34 @@ impl DbPoolConfig {
     pub async fn connect(self, database_url: &str) -> Result<PgPool, sqlx::Error> {
         let connect_options = self.connect_options(database_url)?;
         self.options().connect_with(connect_options).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pg_connect_options_rejects_staging_url_in_production() {
+        let err = parse_pg_connect_options(
+            "postgres://arkhe:secret@pg-staging.arkhe.internal:5432/arkhe_staging",
+            0,
+        )
+        .expect_err("parse_pg_connect_options deve rejeitar URL de staging em Production");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FAIL_CLOSED") && msg.contains("staging"),
+            "erro esperado de guarda fail-closed de ambiente, obtido: {msg}"
+        );
+
+        let opts = parse_pg_connect_options(
+            "postgres://arkhe:secret@arkhe-postgres-pooler-rw:6432/arkhe",
+            0,
+        )
+        .expect("URL produtiva válida deve ser aceita por parse_pg_connect_options");
+        assert!(
+            format!("{opts:?}").contains("statement_cache_capacity: 0"),
+            "PgConnectOptions deve manter statement_cache_capacity: 0, obtido: {opts:?}"
+        );
     }
 }

@@ -20,6 +20,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinSet;
+use tracing::Instrument;
 
 /// Timeout padrão aplicado a cada sonda individual de dependência (1500 ms).
 pub const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -213,14 +214,17 @@ impl HealthRegistry {
 
         for check in &self.checks {
             let check = Arc::clone(check);
-            set.spawn(async move {
-                let name = check.name().to_string();
-                let status = match tokio::time::timeout(timeout, check.check()).await {
-                    Ok(status) => status,
-                    Err(_) => ComponentStatus::Unavailable,
-                };
-                (name, status)
-            });
+            set.spawn(
+                async move {
+                    let name = check.name().to_string();
+                    let status = match tokio::time::timeout(timeout, check.check()).await {
+                        Ok(status) => status,
+                        Err(_) => ComponentStatus::Unavailable,
+                    };
+                    (name, status)
+                }
+                .in_current_span(),
+            );
         }
 
         while let Some(joined) = set.join_next().await {
@@ -316,5 +320,51 @@ mod tests {
         assert_eq!(json["ready"], false);
         assert_eq!(json["status"], "unavailable");
         assert_eq!(json["components"]["postgres"], "unavailable");
+    }
+
+    #[cfg(feature = "axum")]
+    #[tokio::test]
+    async fn readiness_propagates_active_span_into_spawned_checks() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use tracing::Instrument;
+
+        let _ = arkhe_telemetry::init("arkhe-health-span-test", "info").await;
+        let observed = Arc::new(Mutex::new(Vec::<(&'static str, String)>::new()));
+        let observed_check = Arc::clone(&observed);
+
+        let registry = HealthRegistry::new("test-svc").with_check(AsyncHealthCheck::new(
+            "traced_dep",
+            move || {
+                let observed = Arc::clone(&observed_check);
+                async move {
+                    *observed.lock().unwrap() = arkhe_telemetry::current_w3c_headers();
+                    ComponentStatus::Ready
+                }
+            },
+        ));
+
+        let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+        );
+        let span = tracing::info_span!("test.health_registry.readiness");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        let report = registry.readiness().instrument(span).await;
+        assert!(report.ready);
+
+        let headers = observed.lock().unwrap();
+        let tp = headers
+            .iter()
+            .find(|(name, _)| *name == "traceparent")
+            .map(|(_, val)| val.as_str())
+            .expect("readiness com feature axum deve propagar traceparent para sondas paralelas");
+        assert!(
+            tp.contains(parent_trace_id),
+            "traceparent propagado deve preservar o trace_id pai, obtido: {tp}"
+        );
     }
 }
