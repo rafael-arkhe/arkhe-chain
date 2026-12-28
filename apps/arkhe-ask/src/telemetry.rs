@@ -197,12 +197,20 @@ pub fn record_ask_stream_ttft_ms(ttft_ms: f64, outcome: &'static str) {
         .record(clamped, &[KeyValue::new("outcome", outcome)]);
 }
 
-/// Sincroniza o contador atômico interno de rejeições anti-chaff do `arkhe-rag`
-/// (`arkhe_rag_chaff_rejections_total`) com o registro Prometheus antes da renderização de `/metrics`.
+/// Sincroniza os contadores internos de rejeições anti-chaff do `arkhe-rag` por `tenant_id`
+/// (`arkhe_rag_chaff_rejections_total{tenant_id="..."}`, com teto rígido de cardinalidade
+/// [`arkhe_rag::MAX_TRACKED_CHAFF_TENANTS`] e bucket de overflow `"__other__"`) com o registro
+/// Prometheus antes da renderização de `/metrics`.
 pub fn sync_rag_chaff_rejections_metric() -> u64 {
     describe_ask_metrics();
     let total = arkhe_rag::rag_chaff_rejections_total();
-    metrics::counter!(arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL).absolute(total);
+    for (tenant_id, count) in arkhe_rag::rag_chaff_rejections_by_tenant() {
+        metrics::counter!(
+            arkhe_rag::METRIC_RAG_CHAFF_REJECTIONS_TOTAL,
+            "tenant_id" => tenant_id
+        )
+        .absolute(count);
+    }
     total
 }
 

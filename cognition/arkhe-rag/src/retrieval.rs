@@ -10,7 +10,7 @@ use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
 
@@ -417,6 +417,69 @@ pub const CHAFF_TENANT_UNKNOWN_BUCKET: &str = "unknown";
 
 static RAG_CHAFF_REJECTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug)]
+struct TenantChaffRejectionCounters {
+    max_tracked: usize,
+    counts: BTreeMap<String, u64>,
+}
+
+impl TenantChaffRejectionCounters {
+    fn new(max_tracked: usize) -> Self {
+        Self {
+            max_tracked,
+            counts: BTreeMap::new(),
+        }
+    }
+
+    fn record(&mut self, tenant: &str) {
+        let trimmed = tenant.trim();
+        let key = if trimmed.is_empty() {
+            CHAFF_TENANT_UNKNOWN_BUCKET
+        } else {
+            trimmed
+        };
+
+        if key == CHAFF_TENANT_OVERFLOW_BUCKET {
+            *self
+                .counts
+                .entry(CHAFF_TENANT_OVERFLOW_BUCKET.to_string())
+                .or_insert(0) += 1;
+            return;
+        }
+
+        if let Some(count) = self.counts.get_mut(key) {
+            *count += 1;
+            return;
+        }
+
+        let tracked_count =
+            self.counts.len() - usize::from(self.counts.contains_key(CHAFF_TENANT_OVERFLOW_BUCKET));
+        if tracked_count < self.max_tracked {
+            self.counts.insert(key.to_string(), 1);
+        } else {
+            *self
+                .counts
+                .entry(CHAFF_TENANT_OVERFLOW_BUCKET.to_string())
+                .or_insert(0) += 1;
+        }
+    }
+
+    fn snapshot(&self) -> Vec<(String, u64)> {
+        self.counts
+            .iter()
+            .map(|(tenant, &count)| (tenant.clone(), count))
+            .collect()
+    }
+}
+
+static RAG_CHAFF_REJECTIONS_BY_TENANT: OnceLock<Mutex<TenantChaffRejectionCounters>> =
+    OnceLock::new();
+
+fn rag_chaff_rejections_store() -> &'static Mutex<TenantChaffRejectionCounters> {
+    RAG_CHAFF_REJECTIONS_BY_TENANT
+        .get_or_init(|| Mutex::new(TenantChaffRejectionCounters::new(MAX_TRACKED_CHAFF_TENANTS)))
+}
+
 /// Retorna o valor acumulado do contador `arkhe_rag_chaff_rejections_total`.
 pub fn rag_chaff_rejections_total() -> u64 {
     RAG_CHAFF_REJECTIONS_TOTAL.load(Ordering::Relaxed)
@@ -427,7 +490,10 @@ pub fn rag_chaff_rejections_total() -> u64 {
 /// agregado em [`CHAFF_TENANT_OVERFLOW_BUCKET`] (`"__other__"`) e tenant vazio sanitizado para
 /// [`CHAFF_TENANT_UNKNOWN_BUCKET`] (`"unknown"`).
 pub fn rag_chaff_rejections_by_tenant() -> Vec<(String, u64)> {
-    Vec::new()
+    rag_chaff_rejections_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .snapshot()
 }
 
 fn record_chaff_rejection(
@@ -436,6 +502,10 @@ fn record_chaff_rejection(
     detail: String,
 ) -> ChaffGuardError {
     RAG_CHAFF_REJECTIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    rag_chaff_rejections_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .record(tenant);
     ChaffGuardError {
         tenant: tenant.to_string(),
         reason,
@@ -2789,6 +2859,27 @@ mod tests {
         assert!(
             err_msg.contains("loopback") || err_msg.contains("https") || err_msg.contains("bearer"),
             "erro deve indicar rejeição de política de transporte/bearer (não erro genérico de rede), obteve: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn chaff_rejection_counters_bound_cardinality_and_sanitize_empty_tenant() {
+        let mut counters = TenantChaffRejectionCounters::new(2);
+        counters.record("");
+        counters.record("   ");
+        counters.record("tenant-b");
+        counters.record(" tenant-b ");
+        counters.record("tenant-overflow-1");
+        counters.record("tenant-overflow-2");
+        counters.record("tenant-b");
+
+        assert_eq!(
+            counters.snapshot(),
+            vec![
+                (CHAFF_TENANT_OVERFLOW_BUCKET.to_string(), 2),
+                ("tenant-b".to_string(), 3),
+                (CHAFF_TENANT_UNKNOWN_BUCKET.to_string(), 2),
+            ]
         );
     }
 }
