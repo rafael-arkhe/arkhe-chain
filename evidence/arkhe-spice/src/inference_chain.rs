@@ -996,4 +996,78 @@ mod tests {
             "InferenceChain deve rejeitar campos desconhecidos (F0.1)"
         );
     }
+
+    #[test]
+    fn cached_root_matches_compute_root_across_append_deserialize_and_rollback() {
+        let mut chain = InferenceChain::new();
+        assert_eq!(chain.cached_root(), Digest32::ZERO);
+        assert_eq!(chain.cached_root(), chain.compute_root());
+
+        // Falha fechada ao tentar rollback em cadeia vazia
+        assert_eq!(
+            chain.pop_last_step_with_frontier(Vec::new()),
+            Err(InferenceChainError::EmptyChain)
+        );
+
+        let mut prev_frontiers: Vec<Vec<Option<Digest32>>> = Vec::new();
+        let mut expected_roots: Vec<Digest32> = vec![Digest32::ZERO];
+        let mut prev = sample_digest(b"cached-root-seed");
+
+        for i in 0..17usize {
+            let next = sample_digest(format!("cached-root-step-{i}").as_bytes());
+            prev_frontiers.push(chain.frontier_snapshot());
+            let root = chain.append_step(prev, next);
+            assert_eq!(
+                chain.cached_root(),
+                root,
+                "cached_root deve igualar append_step em N={}",
+                i + 1
+            );
+            assert_eq!(
+                chain.cached_root(),
+                chain.compute_root(),
+                "cached_root deve igualar compute_root em N={}",
+                i + 1
+            );
+            expected_roots.push(root);
+            prev = next;
+        }
+
+        // Após desserialização (frontier vazio), cached_root deve continuar idêntico a compute_root
+        // tanto antes quanto depois de rebuild_frontier()
+        let encoded = serde_json::to_string(&chain).expect("serializar InferenceChain");
+        let mut deserialized: InferenceChain =
+            serde_json::from_str(&encoded).expect("desserializar InferenceChain");
+        assert_eq!(deserialized.cached_root(), deserialized.compute_root());
+        assert_eq!(deserialized.cached_root(), *expected_roots.last().unwrap());
+        deserialized.rebuild_frontier();
+        assert_eq!(deserialized.cached_root(), deserialized.compute_root());
+
+        // Fronteira incompatível com novo comprimento deve falhar fechado sem mutar
+        let len_before_err = chain.len();
+        let root_before_err = chain.cached_root();
+        assert!(matches!(
+            chain.pop_last_step_with_frontier(Vec::new()),
+            Err(InferenceChainError::InvalidProof { .. })
+        ));
+        assert_eq!(chain.len(), len_before_err);
+        assert_eq!(chain.cached_root(), root_before_err);
+
+        // Rollback passo a passo até cadeia vazia (cruzando fronteiras de potência de 2: 16, 8, 4, 2, 1)
+        for step_idx in (0..17usize).rev() {
+            let prev_frontier = prev_frontiers.pop().expect("fronteira anterior");
+            let popped = chain
+                .pop_last_step_with_frontier(prev_frontier)
+                .expect("rollback com fronteira válida deve suceder");
+            assert_eq!(popped.step_index(), step_idx as u64);
+            assert_eq!(chain.len(), step_idx);
+            assert_eq!(
+                chain.cached_root(),
+                chain.compute_root(),
+                "cached_root divergiu de compute_root após rollback para N={step_idx}"
+            );
+            assert_eq!(chain.cached_root(), expected_roots[step_idx]);
+            assert!(chain.verify_chain(&chain.cached_root()).is_ok());
+        }
+    }
 }
