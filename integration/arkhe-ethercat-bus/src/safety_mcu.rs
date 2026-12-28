@@ -134,7 +134,7 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         frame: &CanFdIntentFrame,
         commands: &[JointCommand; DOF_COUNT],
     ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
-        let report = self.step_1khz_cycle(Some(frame), commands)?;
+        let report = self.step_1khz_cycle_unverified(Some(frame), commands)?;
         self.last_requested = *commands;
         Ok(report)
     }
@@ -157,7 +157,7 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         &mut self,
     ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
         let requested = self.last_requested;
-        self.step_1khz_cycle(None, &requested)
+        self.step_1khz_cycle_unverified(None, &requested)
     }
 
     pub fn mcu(&self) -> &SafetyMcuController {
@@ -197,12 +197,23 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         drained
     }
 
-    /// Execute one 1 kHz cycle:
-    /// 1. Advance MCU hardware timer interrupt by 1 ms.
-    /// 2. Run pre-PWM 33-DOF clamps, watchdog escalation, and hardware E-stop check on the MCU.
-    /// 3. Transmit clamped PDO frames over the redundant EtherCAT ring (or command STO
-    ///    if de-energized / E-stop tripped).
+    /// Executa um ciclo legado de 1 kHz sem verificação de amostras de torque em canal duplo (ADR-001).
+    ///
+    /// Restrito a `sim-test-only` e obsoleto: novos chamadores devem utilizar
+    /// [`Self::step_1khz_cycle_verified`].
+    #[cfg(feature = "sim-test-only")]
+    #[deprecated(
+        note = "use `step_1khz_cycle_verified` com amostras de torque em canal duplo (ADR-001)"
+    )]
     pub fn step_1khz_cycle(
+        &mut self,
+        intent_frame: Option<&CanFdIntentFrame>,
+        requested: &[JointCommand; DOF_COUNT],
+    ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
+        self.step_1khz_cycle_unverified(intent_frame, requested)
+    }
+
+    fn step_1khz_cycle_unverified(
         &mut self,
         intent_frame: Option<&CanFdIntentFrame>,
         requested: &[JointCommand; DOF_COUNT],
@@ -302,7 +313,7 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         observed_stages.push(last_stage);
 
         for _ in 0..elapsed_ms {
-            let report = self.step_1khz_cycle(None, last_requested)?;
+            let report = self.step_1khz_cycle_unverified(None, last_requested)?;
             if report.mcu_outcome.stage != last_stage {
                 last_stage = report.mcu_outcome.stage;
                 observed_stages.push(last_stage);
@@ -311,12 +322,19 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         Ok(observed_stages)
     }
 
-    /// Executa um ciclo de 1 kHz exigindo aprovação prévia de `SafetyLayer::verify`
-    /// sobre amostras de torque em canal duplo (ADR-001) para todas as 33 juntas.
+    /// Contrato canônico de ciclo único de 1 kHz verificado, exigindo aprovação prévia de
+    /// `SafetyLayer::verify` sobre amostras de torque em canal duplo (ADR-001) para todas as 33 juntas.
     ///
-    /// Em caso de qualquer violação (freio engajado, E-stop, canal primário/secundário
-    /// inválido, encoder isolado, divergência cruzada, excesso de limite ou TOCTOU),
-    /// dispara preempção imediata `SafeTorqueOff` no anel redundante EtherCAT.
+    /// Invariantes garantidos pelo pipeline unificado:
+    /// 1. Em caso de qualquer violação (freio engajado, E-stop, canal primário/secundário
+    ///    inválido, encoder isolado, divergência cruzada, excesso de limite ou TOCTOU),
+    ///    dispara preempção imediata `SafeTorqueOff` no anel redundante EtherCAT.
+    /// 2. Sincroniza o estágio de watchdog do MCU no mestre EtherCAT (`set_watchdog_stage`).
+    /// 3. Aplica preempção idempotente em `WatchdogStage::DeEnergized` ou contator aberto
+    ///    via latch `deenergized_preempted` (`SafeTorqueOff` único por transição).
+    /// 4. Em perda dupla de enlace (`MasterError::DoubleLinkLoss`), ativa o latch
+    ///    `double_link_fault_latched` e retém a escalação hierárquica no MCU
+    ///    (`10 ms ActiveStop -> 500 ms GuidedFalling -> 2000 ms DeEnergized`).
     pub fn step_1khz_cycle_verified(
         &mut self,
         brake_state: BrakeState,
