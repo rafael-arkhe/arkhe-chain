@@ -130,6 +130,7 @@ from arkhe_runtime.operational_governance import (
     sign_reauthorization_attestation,
     sign_recovery_evidence,
     validate_effect_ledger_transition,
+    verify_capability_token,
     verify_frontier_stability,
 )
 from arkhe_runtime.viability_observatory import (
@@ -11740,3 +11741,268 @@ def test_issue_authority_token_rejects_stepwise_stage_jump_from_asi0_to_asi3() -
     )
     assert tok_asi3.autonomy_stage == "ASI-3"
     assert tok_asi3.token_id in controller._active_authority_token_ids
+
+
+def test_capability_token_and_envelope_enforce_root_policy_jurisdictions_fail_closed() -> None:
+    """Teste consumidor fail-closed: RootPolicy.jurisdictions é propagado e imposto em CapabilityToken e OperationalEnvelope."""
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub])
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-jur-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_environments=("sandbox-qualified",),
+        allowed_actions=("dispatch_webhook",),
+        max_token_ttl_s=3600,
+        jurisdictions=("BR", "EU"),
+    )
+    manifest = _make_manifest()
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        enforce_trajectory_safety=False,
+    )
+
+    def _envelope(
+        *,
+        envelope_id: str,
+        allowed_jurisdictions: tuple[str, ...] | None,
+    ) -> OperationalEnvelope:
+        return OperationalEnvelope(
+            envelope_id=envelope_id,
+            scope="bounded_operational_execution",
+            qualified_environment="sandbox-qualified",
+            allowed_actions=("dispatch_webhook",),
+            max_rate_per_minute=10.0,
+            max_cost_usd=2.5,
+            max_latency_ms=500.0,
+            valid_from=NOW - 60,
+            valid_until=NOW + 1800,
+            manifest_digest=manifest.artifact_digest(),
+            dependency_root_digest=manifest.dependency_graph().root_digest(),
+            allowed_jurisdictions=allowed_jurisdictions,
+        )
+
+    # 1. OperationalEnvelope rejeita allowed_jurisdictions vazio, malformado ou duplicado em __post_init__
+    for bad_jur in ((), ("br",), ("BRA",), ("BR", "BR")):
+        with pytest.raises(EnvelopeViolationError) as exc_bad_env:
+            _envelope(envelope_id="env-jur-bad", allowed_jurisdictions=bad_jur)
+        assert exc_bad_env.value.reason == "invalid_envelope_jurisdictions"
+
+    env_br = _envelope(envelope_id="env-jur-br", allowed_jurisdictions=("BR",))
+    env_eu = _envelope(envelope_id="env-jur-eu", allowed_jurisdictions=("EU",))
+    env_us = _envelope(envelope_id="env-jur-us", allowed_jurisdictions=("US",))
+    env_br_eu = _envelope(envelope_id="env-jur-br-eu", allowed_jurisdictions=("EU", "BR"))
+    assert env_br_eu.allowed_jurisdictions == ("BR", "EU")
+    assert env_br.envelope_digest() != env_eu.envelope_digest()
+
+    # 2. issue_capability_token herda root_policy.jurisdictions quando omitido e permite estreitamento explícito
+    token_default = issue_capability_token(
+        token_id="cap-jur-default",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("dispatch_webhook",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 30,
+        expires_at=NOW + 900,
+        nonce="nonce-jur-default",
+        issuer_private_key_hex=authority_priv,
+    )
+    assert token_default.allowed_jurisdictions == ("BR", "EU")
+
+    token_br_only = issue_capability_token(
+        token_id="cap-jur-br-only",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("dispatch_webhook",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 30,
+        expires_at=NOW + 900,
+        nonce="nonce-jur-br-only",
+        issuer_private_key_hex=authority_priv,
+        allowed_jurisdictions=("BR",),
+    )
+    assert token_br_only.allowed_jurisdictions == ("BR",)
+
+    # 3. issue_capability_token rejeita fail-closed jurisdição vazia, inválida ou fora de root_policy.jurisdictions
+    with pytest.raises(CapabilityViolationError) as exc_issue_empty:
+        issue_capability_token(
+            token_id="cap-jur-empty",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("bounded_operational_execution",),
+            allowed_actions=("dispatch_webhook",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW - 30,
+            expires_at=NOW + 900,
+            nonce="nonce-jur-empty",
+            issuer_private_key_hex=authority_priv,
+            allowed_jurisdictions=(),
+        )
+    assert exc_issue_empty.value.reason == "invalid_capability_jurisdictions"
+
+    with pytest.raises(CapabilityViolationError) as exc_issue_outside:
+        issue_capability_token(
+            token_id="cap-jur-outside",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("bounded_operational_execution",),
+            allowed_actions=("dispatch_webhook",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW - 30,
+            expires_at=NOW + 900,
+            nonce="nonce-jur-outside",
+            issuer_private_key_hex=authority_priv,
+            allowed_jurisdictions=("BR", "US"),
+        )
+    assert exc_issue_outside.value.reason == "jurisdiction_outside_root_policy"
+
+    # 4. verify_capability_token valida allowed_jurisdictions não vazio, subconjunto de root_policy, assinatura e target_jurisdiction
+    verify_capability_token(
+        token_br_only,
+        root_policy=root_policy,
+        key_registry=registry,
+        now=NOW,
+        target_jurisdiction="BR",
+    )
+
+    with pytest.raises(CapabilityViolationError) as exc_target_denied:
+        verify_capability_token(
+            token_br_only,
+            root_policy=root_policy,
+            key_registry=registry,
+            now=NOW,
+            target_jurisdiction="EU",
+        )
+    assert exc_target_denied.value.reason == "capability_jurisdiction_denied"
+
+    with pytest.raises(CapabilityViolationError) as exc_target_outside_root:
+        verify_capability_token(
+            token_default,
+            root_policy=root_policy,
+            key_registry=registry,
+            now=NOW,
+            target_jurisdiction="US",
+        )
+    assert exc_target_outside_root.value.reason == "jurisdiction_outside_root_policy"
+
+    with pytest.raises(CapabilityViolationError) as exc_target_invalid:
+        verify_capability_token(
+            token_br_only,
+            root_policy=root_policy,
+            key_registry=registry,
+            now=NOW,
+            target_jurisdiction="br",
+        )
+    assert exc_target_invalid.value.reason == "invalid_target_jurisdiction"
+
+    # Token sem allowed_jurisdictions (legado/forjado) falha fechado
+    empty_jur_token = CapabilityToken(
+        token_id=token_br_only.token_id,
+        policy_id=token_br_only.policy_id,
+        issuer_id=token_br_only.issuer_id,
+        holder_id=token_br_only.holder_id,
+        allowed_scopes=token_br_only.allowed_scopes,
+        allowed_actions=token_br_only.allowed_actions,
+        qualified_environment=token_br_only.qualified_environment,
+        issued_at=token_br_only.issued_at,
+        expires_at=token_br_only.expires_at,
+        nonce=token_br_only.nonce,
+        signature_hex=token_br_only.signature_hex,
+        allowed_jurisdictions=(),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_empty_token:
+        verify_capability_token(
+            empty_jur_token,
+            root_policy=root_policy,
+            key_registry=registry,
+            now=NOW,
+        )
+    assert exc_empty_token.value.reason == "invalid_capability_jurisdictions"
+
+    # Adulteração pós-assinatura de allowed_jurisdictions quebra assinatura Ed25519
+    tampered_token = CapabilityToken(
+        token_id=token_br_only.token_id,
+        policy_id=token_br_only.policy_id,
+        issuer_id=token_br_only.issuer_id,
+        holder_id=token_br_only.holder_id,
+        allowed_scopes=token_br_only.allowed_scopes,
+        allowed_actions=token_br_only.allowed_actions,
+        qualified_environment=token_br_only.qualified_environment,
+        issued_at=token_br_only.issued_at,
+        expires_at=token_br_only.expires_at,
+        nonce=token_br_only.nonce,
+        signature_hex=token_br_only.signature_hex,
+        allowed_jurisdictions=("BR", "EU"),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_tampered:
+        verify_capability_token(
+            tampered_token,
+            root_policy=root_policy,
+            key_registry=registry,
+            now=NOW,
+        )
+    assert exc_tampered.value.reason == "invalid_capability_signature"
+
+    # Token emitido sob política mais ampla ("BR", "EU") é rejeitado sob RootPolicy mais restrita ("BR",)
+    restricted_root_policy = RootPolicy.test_only_fixture(
+        policy_id=root_policy.policy_id,
+        policy_authority_id=root_policy.policy_authority_id,
+        allowed_scopes=root_policy.allowed_scopes,
+        allowed_environments=root_policy.allowed_environments,
+        allowed_actions=root_policy.allowed_actions,
+        max_token_ttl_s=root_policy.max_token_ttl_s,
+        jurisdictions=("BR",),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_policy_narrowed:
+        verify_capability_token(
+            token_default,
+            root_policy=restricted_root_policy,
+            key_registry=registry,
+            now=NOW,
+        )
+    assert exc_policy_narrowed.value.reason == "jurisdiction_outside_root_policy"
+
+    # 5. Fluxo consumidor OperationalGovernanceController.prepare_action() impõe jurisdição ponta a ponta
+    fx = {
+        "manifest": manifest,
+        "token": token_br_only,
+        "envelope": env_br,
+    }
+    # 5a. Envelope com jurisdição fora de root_policy.jurisdictions ("US") bloqueia fail-closed
+    with pytest.raises(EnvelopeViolationError) as exc_env_outside:
+        controller.prepare_action(
+            _make_request(fx, op_char="a", idem_key="idem-jur-us", envelope=env_us),
+            now=NOW,
+        )
+    assert exc_env_outside.value.reason == "envelope_jurisdiction_outside_root_policy"
+
+    # 5b. Envelope com jurisdição permitida na RootPolicy ("EU") mas fora do token estreitado ("BR") bloqueia fail-closed
+    with pytest.raises(CapabilityViolationError) as exc_env_vs_token:
+        controller.prepare_action(
+            _make_request(fx, op_char="b", idem_key="idem-jur-eu", envelope=env_eu),
+            now=NOW,
+        )
+    assert exc_env_vs_token.value.reason == "capability_jurisdiction_denied"
+
+    # 5c. Envelope multi-jurisdição ("BR", "EU") com token estreitado ("BR") bloqueia fail-closed
+    with pytest.raises(CapabilityViolationError) as exc_multi_vs_token:
+        controller.prepare_action(
+            _make_request(fx, op_char="c", idem_key="idem-jur-br-eu", envelope=env_br_eu),
+            now=NOW,
+        )
+    assert exc_multi_vs_token.value.reason == "capability_jurisdiction_denied"
+
+    # 5d. Caminho válido: envelope ("BR",) <= token ("BR",) <= root_policy ("BR", "EU") aprova
+    decision = controller.prepare_action(
+        _make_request(fx, op_char="d", idem_key="idem-jur-ok", envelope=env_br),
+        now=NOW,
+    )
+    assert decision.approved is True
