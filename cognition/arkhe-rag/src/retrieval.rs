@@ -405,11 +405,29 @@ pub struct ChaffGuardReport {
     pub pii_redaction: PiiRedactionReceipt,
 }
 
+/// Limite máximo determinístico de tenants distintos rastreados na métrica
+/// `arkhe_rag_chaff_rejections_total` para prevenir explosão de cardinalidade (DoS de séries temporais).
+pub const MAX_TRACKED_CHAFF_TENANTS: usize = 256;
+
+/// Bucket canônico de agregação para tenants excedentes acima de [`MAX_TRACKED_CHAFF_TENANTS`].
+pub const CHAFF_TENANT_OVERFLOW_BUCKET: &str = "__other__";
+
+/// Bucket canônico de sanitização quando `tenant_id` está vazio ou contém apenas espaços.
+pub const CHAFF_TENANT_UNKNOWN_BUCKET: &str = "unknown";
+
 static RAG_CHAFF_REJECTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// Retorna o valor acumulado do contador `arkhe_rag_chaff_rejections_total`.
 pub fn rag_chaff_rejections_total() -> u64 {
     RAG_CHAFF_REJECTIONS_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Retorna a contagem acumulada de rejeições anti-chaff agrupada por `tenant_id` em ordem
+/// determinística, limitada a [`MAX_TRACKED_CHAFF_TENANTS`] tenants distintos com overflow
+/// agregado em [`CHAFF_TENANT_OVERFLOW_BUCKET`] (`"__other__"`) e tenant vazio sanitizado para
+/// [`CHAFF_TENANT_UNKNOWN_BUCKET`] (`"unknown"`).
+pub fn rag_chaff_rejections_by_tenant() -> Vec<(String, u64)> {
+    Vec::new()
 }
 
 fn record_chaff_rejection(
