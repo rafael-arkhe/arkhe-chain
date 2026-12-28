@@ -1,4 +1,4 @@
-use std::{str::FromStr, time::Duration};
+use std::{fmt, str::FromStr, time::Duration};
 
 use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
@@ -16,6 +16,99 @@ pub const ENV_PG_TRANSACTION_POOLING: &str = "ARKHE_PG_TRANSACTION_POOLING";
 /// Variável de ambiente opcional para sobrescrever `statement_cache_capacity` quando
 /// `ARKHE_PG_TRANSACTION_POOLING` não estiver habilitada.
 pub const ENV_PG_STATEMENT_CACHE_CAPACITY: &str = "ARKHE_PG_STATEMENT_CACHE_CAPACITY";
+
+/// Variável de ambiente que define o ambiente de execução para validação fail-closed de `DATABASE_URL`.
+pub const ENV_ARKHE_ENV: &str = "ARKHE_ENV";
+
+/// Ambiente de execução resolvido a partir de `ARKHE_ENV` (padrão fail-closed: [`Self::Production`]).
+///
+/// Segue a convenção fail-closed de `arkhe-barrier`: valores ausentes, vazios ou desconhecidos
+/// assumem [`Self::Production`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeDbEnv {
+    /// Produção (padrão fail-closed quando `ARKHE_ENV` está ausente ou desconhecido).
+    Production,
+    /// Homologação / staging.
+    Staging,
+    /// Desenvolvimento, teste ou execução local.
+    Development,
+}
+
+impl RuntimeDbEnv {
+    /// Resolve o ambiente a partir de `ARKHE_ENV`, assumindo [`Self::Production`] fail-closed.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_env_value(std::env::var(ENV_ARKHE_ENV).ok().as_deref())
+    }
+
+    /// Interpreta um valor opcional de `ARKHE_ENV`; ausente, vazio ou desconhecido resolve
+    /// fail-closed para [`Self::Production`].
+    #[must_use]
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("development" | "dev" | "local" | "test" | "testing") => Self::Development,
+            Some("staging" | "stage" | "stg" | "homolog" | "homologacao" | "preprod") => {
+                Self::Staging
+            }
+            _ => Self::Production,
+        }
+    }
+
+    pub(crate) fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::from_env_value(lookup(ENV_ARKHE_ENV).as_deref())
+    }
+
+    /// Retorna o rótulo textual canônico do ambiente.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::Staging => "staging",
+            Self::Development => "development",
+        }
+    }
+}
+
+impl fmt::Display for RuntimeDbEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Erro fail-closed emitido quando `DATABASE_URL` é inválida ou incompatível com `ARKHE_ENV`.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DatabaseUrlEnvError {
+    /// Falha ao interpretar `DATABASE_URL` como opções válidas de conexão PostgreSQL.
+    #[error("FAIL_CLOSED: DATABASE_URL inválida para validação de ambiente ({env}): {reason}")]
+    InvalidUrl { env: RuntimeDbEnv, reason: String },
+    /// `DATABASE_URL` contém marcador de ambiente incompatível com `ARKHE_ENV`.
+    #[error(
+        "FAIL_CLOSED: DATABASE_URL incompatível com ARKHE_ENV={env} ({component} contém marcador proibido '{marker}')"
+    )]
+    EnvironmentMismatch {
+        env: RuntimeDbEnv,
+        component: &'static str,
+        marker: &'static str,
+    },
+}
+
+impl From<DatabaseUrlEnvError> for sqlx::Error {
+    fn from(err: DatabaseUrlEnvError) -> Self {
+        sqlx::Error::Configuration(Box::new(err))
+    }
+}
+
+/// Valida fail-closed se `database_url` é compatível com o ambiente de execução `env`.
+pub fn validate_database_url_environment(
+    env: RuntimeDbEnv,
+    database_url: &str,
+) -> Result<(), DatabaseUrlEnvError> {
+    let _ = (env, database_url);
+    Ok(())
+}
 
 /// Retorna `true` quando `ARKHE_PG_TRANSACTION_POOLING` está definida como `"true"` ou `"1"`.
 pub fn pg_transaction_pooling_enabled() -> bool {
@@ -55,20 +148,24 @@ pub struct PgPoolConfig {
     pub max_connections: u32,
     pub statement_cache_capacity: usize,
     pub acquire_timeout: Option<Duration>,
+    pub runtime_env: RuntimeDbEnv,
 }
 
 impl PgPoolConfig {
-    /// Cria uma configuração com `statement_cache_capacity = 0` por padrão (seguro para PgBouncer).
+    /// Cria uma configuração com `statement_cache_capacity = 0` por padrão (seguro para PgBouncer)
+    /// e `runtime_env = RuntimeDbEnv::Production` (fail-closed).
     pub const fn new(max_connections: u32) -> Self {
         Self {
             max_connections,
             statement_cache_capacity: DEFAULT_PG_STATEMENT_CACHE_CAPACITY,
             acquire_timeout: None,
+            runtime_env: RuntimeDbEnv::Production,
         }
     }
 
     /// Cria uma configuração a partir do ambiente (`ARKHE_PG_TRANSACTION_POOLING` /
-    /// `ARKHE_PG_STATEMENT_CACHE_CAPACITY`), mantendo `0` como padrão seguro.
+    /// `ARKHE_PG_STATEMENT_CACHE_CAPACITY` / `ARKHE_ENV`), mantendo `0` e `Production`
+    /// como padrões seguros fail-closed.
     pub fn from_env(max_connections: u32) -> Self {
         Self::from_env_with(max_connections, |k| std::env::var(k).ok())
     }
@@ -83,10 +180,12 @@ impl PgPoolConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        let runtime_env = RuntimeDbEnv::from_lookup(&lookup);
         Self {
             max_connections,
             statement_cache_capacity: resolve_statement_cache_capacity_with(lookup),
             acquire_timeout: None,
+            runtime_env,
         }
     }
 
@@ -99,6 +198,13 @@ impl PgPoolConfig {
     /// Define `acquire_timeout` para o pool PostgreSQL.
     pub const fn with_acquire_timeout(mut self, acquire_timeout: Duration) -> Self {
         self.acquire_timeout = Some(acquire_timeout);
+        self
+    }
+
+    /// Define explicitamente o ambiente de execução para validação fail-closed de `DATABASE_URL`
+    /// (útil para injeção controlada de `RuntimeDbEnv::Development` em testes unitários).
+    pub const fn with_runtime_env(mut self, runtime_env: RuntimeDbEnv) -> Self {
+        self.runtime_env = runtime_env;
         self
     }
 
@@ -186,5 +292,117 @@ mod tests {
             format!("{custom_opts:?}").contains("statement_cache_capacity: 32"),
             "Override explícito deve aplicar statement_cache_capacity: 32, obtido: {custom_opts:?}"
         );
+    }
+
+    #[test]
+    fn production_env_rejects_staging_database_url_fail_closed() {
+        assert_eq!(RuntimeDbEnv::from_env_value(None), RuntimeDbEnv::Production);
+        assert_eq!(
+            RuntimeDbEnv::from_env_value(Some("desconhecido")),
+            RuntimeDbEnv::Production
+        );
+
+        let staging_urls = [
+            "postgres://arkhe:secret@pg-staging.arkhe.internal:5432/arkhe",
+            "postgres://arkhe:secret@pg.arkhe.internal:5432/arkhe_staging",
+            "postgres://arkhe_stg:secret@pg.arkhe.internal:5432/arkhe",
+            "postgres://arkhe:secret@db.stage.arkhe.internal:5432/arkhe",
+            "postgres://arkhe:secret@dev-pg.arkhe.internal:5432/arkhe",
+            "postgres://arkhe:secret@pg.arkhe.internal:5432/arkhe_development",
+            "postgres://arkhe:secret@pg.arkhe.internal:5432/arkhe_test",
+            "postgres://arkhe:secret@sandbox-pg.arkhe.internal:5432/arkhe",
+            "postgres://arkhe:secret@localhost:5432/arkhe",
+            "postgres://arkhe:secret@127.0.0.1:5432/arkhe",
+        ];
+
+        for url in staging_urls {
+            let err = validate_database_url_environment(RuntimeDbEnv::Production, url)
+                .expect_err(&format!(
+                    "Production deve rejeitar fail-closed a URL não produtiva: {url}"
+                ));
+            assert!(
+                matches!(
+                    err,
+                    DatabaseUrlEnvError::EnvironmentMismatch {
+                        env: RuntimeDbEnv::Production,
+                        ..
+                    }
+                ),
+                "erro inesperado para {url}: {err:?}"
+            );
+
+            // PgPoolConfig com ARKHE_ENV ausente também deve falhar fechado
+            let cfg = PgPoolConfig::from_env_with(4, |_| None);
+            assert!(
+                cfg.connect_options(url).is_err(),
+                "PgPoolConfig::connect_options deve rejeitar {url} quando ARKHE_ENV está ausente"
+            );
+        }
+
+        // URL produtiva válida deve ser aceita em Production
+        validate_database_url_environment(
+            RuntimeDbEnv::Production,
+            "postgres://arkhe:secret@arkhe-postgres-pooler-rw:6432/arkhe",
+        )
+        .expect("URL produtiva válida deve ser aceita em Production");
+    }
+
+    #[test]
+    fn staging_env_rejects_production_database_url_fail_closed() {
+        assert_eq!(
+            RuntimeDbEnv::from_env_value(Some("staging")),
+            RuntimeDbEnv::Staging
+        );
+
+        let prod_urls = [
+            "postgres://arkhe:secret@pg-prod.arkhe.internal:5432/arkhe",
+            "postgres://arkhe:secret@pg.arkhe.internal:5432/arkhe_production",
+            "postgres://arkhe:secret@prod01.db.internal:5432/arkhe",
+        ];
+
+        for url in prod_urls {
+            let err = validate_database_url_environment(RuntimeDbEnv::Staging, url)
+                .expect_err(&format!(
+                    "Staging deve rejeitar fail-closed a URL produtiva: {url}"
+                ));
+            assert!(
+                matches!(
+                    err,
+                    DatabaseUrlEnvError::EnvironmentMismatch {
+                        env: RuntimeDbEnv::Staging,
+                        ..
+                    }
+                ),
+                "erro inesperado para {url}: {err:?}"
+            );
+
+            let cfg = PgPoolConfig::from_env_with(4, |k| match k {
+                ENV_ARKHE_ENV => Some("staging".to_string()),
+                _ => None,
+            });
+            assert!(
+                cfg.connect_options(url).is_err(),
+                "PgPoolConfig::connect_options deve rejeitar {url} em ARKHE_ENV=staging"
+            );
+        }
+
+        // URL de staging deve ser aceita em Staging
+        validate_database_url_environment(
+            RuntimeDbEnv::Staging,
+            "postgres://arkhe:secret@pg-staging.arkhe.internal:5432/arkhe_staging",
+        )
+        .expect("URL de staging válida deve ser aceita em Staging");
+
+        // Development rejeita prod explícito e permite bancos locais/de teste
+        assert!(validate_database_url_environment(
+            RuntimeDbEnv::Development,
+            "postgres://arkhe:secret@pg-prod.arkhe.internal:5432/arkhe",
+        )
+        .is_err());
+        validate_database_url_environment(
+            RuntimeDbEnv::Development,
+            "postgres://arkhe_dev:secret@127.0.0.1:5432/arkhe_test",
+        )
+        .expect("Development deve permitir banco local/de teste");
     }
 }

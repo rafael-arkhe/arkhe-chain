@@ -33,6 +33,13 @@ enum Command {
     SyncManifest,
 }
 
+const MIGRATE_POOL_MAX_CONNECTIONS: u32 = 5;
+
+async fn connect_migration_pool(database_url: &str) -> Result<sqlx::PgPool, sqlx::Error> {
+    let _ = MIGRATE_POOL_MAX_CONNECTIONS;
+    sqlx::PgPool::connect(database_url).await
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -140,5 +147,19 @@ mod tests {
             Command::SyncManifest
         ));
         assert!(Cli::try_parse_from(["arkhe-sql-migrate", "drop-all"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn migrate_rejects_staging_database_url_in_production_env() {
+        let err = connect_migration_pool(
+            "postgres://arkhe:secret@pg-staging.arkhe.internal:5432/arkhe_staging",
+        )
+        .await
+        .expect_err("arkhe-sql-migrate deve rejeitar DATABASE_URL de staging em ambiente Production");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FAIL_CLOSED") && msg.contains("staging"),
+            "erro esperado de validação fail-closed de ambiente, obtido: {msg}"
+        );
     }
 }
