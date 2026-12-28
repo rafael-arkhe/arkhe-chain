@@ -27,7 +27,9 @@ from arkhe_runtime.aaca_calibration_conformal import (
 )
 from arkhe_runtime.aaca_est001_metrics_contracts import (
     DEFAULT_MIN_SAMPLE_COUNT,
+    EV05_CALIBRATION_DIGEST_MISMATCH,
     INDETERMINATE,
+    MISSING_CALIBRATION_AUDIT_DIGEST,
     AutonomyOutcomeRecord,
     DomainOutcomeRecord,
     EnergyEfficiencyRecord,
@@ -491,12 +493,12 @@ def evaluate_est001_gate_readiness(
 
     ev05_ref = manifest.get_artifact(EvidenceClassId.EV_05)
     if snapshot.calibration_audit_digest is None:
-        reasons.append("calibration_audit_digest_missing")
+        reasons.append(MISSING_CALIBRATION_AUDIT_DIGEST)
     elif ev05_ref is not None and not hmac.compare_digest(
         snapshot.calibration_audit_digest,
         ev05_ref.sha256_digest,
     ):
-        reasons.append("ev05_calibration_digest_mismatch")
+        reasons.append(EV05_CALIBRATION_DIGEST_MISMATCH)
 
     if snapshot.threshold_status is ThresholdStatus.THRESHOLD_PENDING_VALIDATION:
         reasons.append("threshold_pending_preregistered_validation")
@@ -524,10 +526,7 @@ def evaluate_est001_gate_readiness(
         status = "REJECTED_INCOMPLETE_EVIDENCE_MANIFEST"
     elif "indeterminate_quantitative_metrics" in reasons:
         status = "REJECTED_INDETERMINATE_METRICS"
-    elif (
-        "calibration_audit_digest_missing" in reasons
-        or "ev05_calibration_digest_mismatch" in reasons
-    ):
+    elif MISSING_CALIBRATION_AUDIT_DIGEST in reasons or EV05_CALIBRATION_DIGEST_MISMATCH in reasons:
         status = "REJECTED_EV05_CALIBRATION_BINDING"
     else:
         status = "REJECTED_THRESHOLD_NOT_VALIDATED"

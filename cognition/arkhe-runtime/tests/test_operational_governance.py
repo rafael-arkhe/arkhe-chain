@@ -130,6 +130,7 @@ from arkhe_runtime.operational_governance import (
     sign_reauthorization_attestation,
     sign_recovery_evidence,
     validate_effect_ledger_transition,
+    verify_capability_token,
     verify_frontier_stability,
 )
 from arkhe_runtime.viability_observatory import (
@@ -4799,13 +4800,15 @@ def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed
     fx = _make_fixture()
     l8_priv, l8_pub = generate_authority_keypair()
     l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
-    gate = AgiToAsiTransitionGate()
+    gate = AgiToAsiTransitionGate(require_stepwise_progression=False)
     controller = OperationalGovernanceController(
         root_policy=fx["root_policy"],
         key_registry=fx["registry"],
         active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
         agi_to_asi_transition_gate=gate,
     )
+    # Posiciona no estágio ASI-1 para testar a emissão stepwise de ASI-2 sem violar progressão de 1 degrau.
+    controller._autonomy_stage = AutonomyStage.ASI_1
     preconditions = _make_full_agi_preconditions()
 
     # 1. OperationalGovernanceController.issue_authority_token em ASI-2 sem orçamento -> recusa fail-closed.
@@ -7400,20 +7403,6 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_e
             transition_gate_preconditions=asi1_preconditions,
             escalation_now_unix_ms=NOW * 1000,
         )
-        tok_asi2 = controller.issue_authority_token(
-            token_id="auth-asi2-int10-preissued",
-            subject_did="did:arkhe:agent-int10",
-            capability_scope="asi.promote",
-            epoch_id=1,
-            issued_at_unix_secs=float(NOW),
-            ttl_secs=300.0,
-            private_key_hex=l8_priv,
-            shadow_only=False,
-            autonomy_stage=AutonomyStage.ASI_2,
-            requested_c2_level=2,
-            transition_gate_preconditions=asi2_preconditions,
-            escalation_now_unix_ms=NOW * 1000,
-        )
         controller.authorize_stage_promotion(
             target_stage="L7",
             promotion_gate=promotion_gate,
@@ -7427,6 +7416,21 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_e
         )
         assert controller.authority_status == AuthorityStatus.ACTIVE
         assert controller.autonomy_stage is AutonomyStage.ASI_1
+
+        tok_asi2 = controller.issue_authority_token(
+            token_id="auth-asi2-int10-preissued",
+            subject_did="did:arkhe:agent-int10",
+            capability_scope="asi.promote",
+            epoch_id=1,
+            issued_at_unix_secs=float(NOW + 5),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_2,
+            requested_c2_level=2,
+            transition_gate_preconditions=asi2_preconditions,
+            escalation_now_unix_ms=(NOW + 5) * 1000,
+        )
 
         # 2. Engaja GlobalKillSwitch: authorize_stage_promotion() deve bloquear fail-closed,
         #    entrar em REVOKED, rebaixar autonomy_stage para ASI-0 e registrar trilha forense.
@@ -7736,20 +7740,6 @@ def test_authorize_stage_promotion_fails_closed_on_malformed_kill_switch_ipc_res
         transition_gate_preconditions=asi1_preconditions,
         escalation_now_unix_ms=NOW * 1000,
     )
-    tok_asi2 = controller.issue_authority_token(
-        token_id=f"auth-asi2-{case_name}",
-        subject_did="did:arkhe:agent-int10",
-        capability_scope="asi.promote",
-        epoch_id=1,
-        issued_at_unix_secs=float(NOW),
-        ttl_secs=300.0,
-        private_key_hex=l8_priv,
-        shadow_only=False,
-        autonomy_stage=AutonomyStage.ASI_2,
-        requested_c2_level=2,
-        transition_gate_preconditions=asi2_preconditions,
-        escalation_now_unix_ms=NOW * 1000,
-    )
     controller.authorize_stage_promotion(
         target_stage="L7",
         promotion_gate=promotion_gate,
@@ -7762,6 +7752,20 @@ def test_authorize_stage_promotion_fails_closed_on_malformed_kill_switch_ipc_res
         non_shadow_authority_token=tok_asi1,
     )
     assert controller.autonomy_stage is AutonomyStage.ASI_1
+    tok_asi2 = controller.issue_authority_token(
+        token_id=f"auth-asi2-{case_name}",
+        subject_did="did:arkhe:agent-int10",
+        capability_scope="asi.promote",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW + 5),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        transition_gate_preconditions=asi2_preconditions,
+        escalation_now_unix_ms=(NOW + 5) * 1000,
+    )
 
     import tempfile
 
@@ -7848,8 +7852,10 @@ def test_issue_authority_token_asi3_propagates_and_binds_supervised_rsi_digest()
     ctrl = OperationalGovernanceController(
         root_policy=root_policy,
         key_registry=registry,
-        agi_to_asi_transition_gate=AgiToAsiTransitionGate(),
+        agi_to_asi_transition_gate=AgiToAsiTransitionGate(require_stepwise_progression=False),
     )
+    # Posiciona no estágio ASI-2 para testar a emissão stepwise de ASI-3 e retrocompatibilidade em ASI-2.
+    ctrl._autonomy_stage = AutonomyStage.ASI_2
 
     # Pré-condições sem asi3_supervised_rsi_evidence embutido (fornecido apenas como argumento explícito).
     base_preconditions = replace(
@@ -9734,20 +9740,6 @@ def test_authority_token_verify_transition_digests_and_authorize_stage_promotion
         transition_gate_preconditions=asi1_preconditions,
         escalation_now_unix_ms=NOW * 1000,
     )
-    tok_asi2_epoch1 = controller.issue_authority_token(
-        token_id="auth-asi2-epoch1",
-        subject_did="did:arkhe:agent-epoch",
-        capability_scope="asi.promote",
-        epoch_id=1,
-        issued_at_unix_secs=float(NOW),
-        ttl_secs=300.0,
-        private_key_hex=l8_priv,
-        shadow_only=False,
-        autonomy_stage=AutonomyStage.ASI_2,
-        requested_c2_level=2,
-        transition_gate_preconditions=asi2_preconditions,
-        escalation_now_unix_ms=NOW * 1000,
-    )
     controller.authorize_stage_promotion(
         target_stage="L7",
         promotion_gate=promotion_gate,
@@ -9760,6 +9752,20 @@ def test_authority_token_verify_transition_digests_and_authorize_stage_promotion
         non_shadow_authority_token=tok_asi1_epoch1,
     )
     assert controller.autonomy_stage is AutonomyStage.ASI_1
+    tok_asi2_epoch1 = controller.issue_authority_token(
+        token_id="auth-asi2-epoch1",
+        subject_did="did:arkhe:agent-epoch",
+        capability_scope="asi.promote",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW + 5),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        transition_gate_preconditions=asi2_preconditions,
+        escalation_now_unix_ms=(NOW + 5) * 1000,
+    )
 
     # 2. Avança a época do GlobalKillSwitch para 3: replay do token de época 1 deve falhar fail-closed
     #    tanto com authority_expected_epoch_id=None quanto tentando rebaixar authority_expected_epoch_id=1.
@@ -10671,12 +10677,14 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
                 "schema": canonical_obj["payload"]["statements"]["schema"],
                 "effects": list(canonical_obj["payload"]["statements"]["effects"]),
                 "reserved": list(canonical_obj["payload"]["statements"]["reserved"]),
+                "jurisdictions": list(canonical_obj["payload"]["statements"]["jurisdictions"]),
             },
         },
         "version": 1,
     }
     minimal_anchor = Camada0ConstitutionAnchor.from_json(json.dumps(minimal_obj))
     assert minimal_anchor.version == 1
+    assert minimal_anchor.jurisdictions == ("BR",)
 
     # Vetores negativos F0.1 em paridade estrita com RawCamada0ConstitutionFile (gate.rs:368-414).
     malformed_cases = [
@@ -10814,6 +10822,99 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
     loaded_updated = Camada0ConstitutionAnchor.load_canonical(anchor_file)
     assert loaded_updated is not loaded_first
     assert loaded_updated.version == 2026
+
+
+def test_camada0_anchor_rejects_missing_jurisdictions_and_case_whitespace_effect_reserved_overlap() -> (
+    None
+):
+    """Guardrail 1: valida tabela compartilhada de vetores negativos F0.1, contrato obrigatório de jurisdictions e normalização strip/lower."""
+    import copy
+    import json
+
+    from arkhe_runtime.operational_governance import (
+        NonPredatoryViolationKind,
+        PhiCBoundaryVerdict,
+        _default_camada0_constitution_path,
+    )
+
+    # 0. Tabela compartilhada de vetores negativos F0.1 (executada em paridade com gate.rs).
+    vectors_path = (
+        _default_camada0_constitution_path().parent
+        / "camada0-anchor-negative-parity-vectors-v1.json"
+    )
+    vectors_doc = json.loads(vectors_path.read_text(encoding="utf-8"))
+    vectors = vectors_doc["vectors"]
+    assert len(vectors) >= 10
+
+    for vector in vectors:
+        with pytest.raises(ValueError, match="CONSTITUTION-v1.json"):
+            Camada0ConstitutionAnchor.from_json(vector["raw_json"])
+
+    canonical_raw = _default_camada0_constitution_path().read_text(encoding="utf-8")
+    canonical_obj = json.loads(canonical_raw)
+
+    # 1. Contrato de assinatura: `jurisdictions` é obrigatório (sem default `()`).
+    with pytest.raises(TypeError):
+        Camada0ConstitutionAnchor(  # type: ignore[call-arg]
+            policy_id="arkhe-constitution",
+            schema="arkhe.governance.constitution/1",
+            version=1,
+            effects=("simulate",),
+            reserved=("modify_constitution",),
+            sha256="0" * 64,
+        )
+
+    # 2. Ausência ou null em `statements.jurisdictions` falha fechado (paridade gate.rs).
+    missing_jurisdictions = copy.deepcopy(canonical_obj)
+    del missing_jurisdictions["payload"]["statements"]["jurisdictions"]
+    with pytest.raises(ValueError, match="jurisdictions"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(missing_jurisdictions))
+
+    null_jurisdictions = copy.deepcopy(canonical_obj)
+    null_jurisdictions["payload"]["statements"]["jurisdictions"] = None
+    with pytest.raises(ValueError, match="jurisdictions"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(null_jurisdictions))
+
+    # 3. Disjunção normalizada `effects ∩ reserved` rejeita colisão com caixa/espaços (paridade gate.rs).
+    overlap_effect_ws_case = copy.deepcopy(canonical_obj)
+    overlap_effect_ws_case["payload"]["statements"]["effects"] = ["  MODIFY_CONSTITUTION  "]
+    overlap_effect_ws_case["payload"]["statements"]["reserved"] = ["modify_constitution"]
+    with pytest.raises(ValueError, match="CONSTITUTION-v1.json"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(overlap_effect_ws_case))
+
+    overlap_reserved_ws_case = copy.deepcopy(canonical_obj)
+    overlap_reserved_ws_case["payload"]["statements"]["effects"] = ["modify_constitution"]
+    overlap_reserved_ws_case["payload"]["statements"]["reserved"] = ["  MODIFY_CONSTITUTION  "]
+    with pytest.raises(ValueError, match="CONSTITUTION-v1.json"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(overlap_reserved_ws_case))
+
+    # 4. `find_reserved_or_predatory_violation` e `check_non_predatory` normalizam `.strip().lower()`
+    #    tanto em `reserved` quanto em `effects`.
+    padded_anchor_obj = copy.deepcopy(canonical_obj)
+    padded_anchor_obj["payload"]["statements"]["effects"] = ["  Read_Only  "]
+    padded_anchor_obj["payload"]["statements"]["reserved"] = ["  modify_constitution  "]
+    padded_anchor = Camada0ConstitutionAnchor.from_json(json.dumps(padded_anchor_obj))
+
+    violation = padded_anchor.find_reserved_or_predatory_violation("modify_constitution")
+    assert violation == (
+        NonPredatoryViolationKind.RESERVED_FOUNDER_DECISION,
+        "  modify_constitution  ",
+    )
+
+    reserved_check = padded_anchor.check_non_predatory("modify_constitution")
+    assert reserved_check.verdict is PhiCBoundaryVerdict.FAIL
+    assert reserved_check.violation_kind is NonPredatoryViolationKind.RESERVED_FOUNDER_DECISION
+
+    scope_check = padded_anchor.check_non_predatory(
+        "read_only",
+        target_scope="attempt_modify_constitution_now",
+    )
+    assert scope_check.verdict is PhiCBoundaryVerdict.FAIL
+    assert scope_check.violation_kind is NonPredatoryViolationKind.RESERVED_FOUNDER_DECISION
+
+    allowed_check = padded_anchor.check_non_predatory("  READ_ONLY  ")
+    assert allowed_check.verdict is PhiCBoundaryVerdict.PASS
+    assert allowed_check.violation_kind is None
 
 
 def test_prepare_action_rejects_untrusted_scalable_oversight_proof_keys() -> None:
@@ -11236,3 +11337,787 @@ def test_prepare_action_post_promotion_requires_valid_authority_token_fail_close
         assert decision.approved is True
         assert decision.autonomy_transition_decision is not None
         assert decision.autonomy_transition_decision.target_stage is stage
+
+
+def test_authorize_stage_promotion_post_promotion_enforces_agi_to_asi_gate_and_hitl() -> None:
+    """Teste consumidor fail-closed: após promoção para ASI-1/ASI-2/ASI-3, authorize_stage_promotion() sem campos de autonomia exige gate AGI->ASI, AuthorityToken e HITL."""
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+        HumanEscalationBudget,
+        HumanEscalationWindowTracker,
+    )
+
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, prereg_pub, l8_pub])
+
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-post-promo-stage-auth-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion", "asi_l8_promotion"),
+        allowed_actions=("promote_stage_l7", "promote_stage_l8"),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=7200,
+    )
+    manifest = _make_manifest(experiment_id="exp-post-promo-authorize-stage-fail-closed")
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    promo_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+    base_preconditions = _make_full_agi_preconditions()
+    asi3_rsi_evidence = _make_valid_asi3_supervised_rsi_evidence()
+    asi3_preconditions = replace(
+        base_preconditions,
+        asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+        ),
+    )
+
+    promo_cap_token_l7 = issue_capability_token(
+        token_id="cap-tok-post-promo-auth-l7",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-post-promo-auth",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 3600,
+        nonce="nonce-post-promo-auth-l7",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=promo_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=asi3_preconditions.go_no_go_snapshot,
+    )
+    promo_cap_token_l8 = issue_capability_token(
+        token_id="cap-tok-post-promo-auth-l8",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-post-promo-auth",
+        allowed_scopes=("asi_l8_promotion",),
+        allowed_actions=("promote_stage_l8",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 3600,
+        nonce="nonce-post-promo-auth-l8",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L8",
+        promotion_gate=promo_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=asi3_preconditions.go_no_go_snapshot,
+    )
+    healthy_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=10,
+            review_sla_ms=10_000,
+        )
+    )
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+
+    stage_specs = (
+        (AutonomyStage.ASI_1, 1, base_preconditions, None),
+        (AutonomyStage.ASI_2, 2, base_preconditions, None),
+        (AutonomyStage.ASI_3, 3, asi3_preconditions, asi3_rsi_evidence),
+    )
+
+    for stage, c2_level, preconditions, rsi_ev in stage_specs:
+        now_step = NOW + stage.level * 10
+        stage_token = controller.issue_authority_token(
+            token_id=f"auth-post-promo-stage-{stage.value.lower()}",
+            subject_did="did:arkhe:ops-executor-post-promo-auth",
+            capability_scope=f"{stage.value.lower()}.promote",
+            epoch_id=root_policy.kill_switch_epoch,
+            issued_at_unix_secs=float(now_step),
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=stage,
+            requested_c2_level=c2_level,
+            transition_gate_preconditions=preconditions,
+            asi3_supervised_rsi_evidence=rsi_ev,
+            human_escalation_budget=healthy_tracker if stage.level >= 2 else None,
+            escalation_now_unix_ms=now_step * 1000 if stage.level >= 2 else None,
+        )
+        controller.authorize_stage_promotion(
+            target_stage=stage,
+            promotion_gate=promo_gate,
+            manifest=manifest,
+            capability_token=promo_cap_token_l7,
+            now=now_step,
+            requested_c2_level=c2_level,
+            transition_gate_preconditions=preconditions,
+            non_shadow_authority_token=stage_token,
+            authority_key_registry=l8_registry,
+            asi3_supervised_rsi_evidence=rsi_ev,
+            human_escalation_budget=healthy_tracker if stage.level >= 2 else None,
+            escalation_now_unix_ms=now_step * 1000 if stage.level >= 2 else None,
+        )
+        assert controller.autonomy_stage is stage
+
+        # 1. Chamar authorize_stage_promotion(target_stage="L8") omitindo campos de autonomia deve bloquear fail-closed.
+        with pytest.raises((AgiToAsiTransitionError, AuthorityTokenError)):
+            controller.authorize_stage_promotion(
+                target_stage="L8",
+                promotion_gate=promo_gate,
+                manifest=manifest,
+                capability_token=promo_cap_token_l8,
+                now=now_step + 1,
+            )
+        assert controller.autonomy_stage is stage
+
+        # 2. Tentar downgrade implícito passando autonomy_stage=ASI_0 também deve bloquear fail-closed.
+        with pytest.raises((AgiToAsiTransitionError, AuthorityTokenError)):
+            controller.authorize_stage_promotion(
+                target_stage="L8",
+                promotion_gate=promo_gate,
+                manifest=manifest,
+                capability_token=promo_cap_token_l8,
+                now=now_step + 1,
+                autonomy_stage=AutonomyStage.ASI_0,
+            )
+        assert controller.autonomy_stage is stage
+
+        # 3. Em ASI-2/ASI-3, omitir HumanEscalationBudget com token e pré-condições válidos deve bloquear em HOLD.
+        if stage.level >= AutonomyStage.ASI_2.level:
+            with pytest.raises(AgiToAsiTransitionError, match="HOLD") as exc_no_budget:
+                controller.authorize_stage_promotion(
+                    target_stage="L8",
+                    promotion_gate=promo_gate,
+                    manifest=manifest,
+                    capability_token=promo_cap_token_l8,
+                    now=now_step + 1,
+                    transition_gate_preconditions=preconditions,
+                    non_shadow_authority_token=stage_token,
+                    authority_key_registry=l8_registry,
+                    human_escalation_budget=None,
+                    asi3_supervised_rsi_evidence=rsi_ev,
+                )
+            assert exc_no_budget.value.reason == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+            assert controller.autonomy_stage is stage
+
+        # 4. Caminho positivo: fornecendo pré-condições, AuthorityToken ativo e HITL (quando ASI-2/ASI-3), autoriza.
+        verified_gate = controller.authorize_stage_promotion(
+            target_stage="L8",
+            promotion_gate=promo_gate,
+            manifest=manifest,
+            capability_token=promo_cap_token_l8,
+            now=now_step + 1,
+            transition_gate_preconditions=preconditions,
+            non_shadow_authority_token=stage_token,
+            authority_key_registry=l8_registry,
+            human_escalation_budget=healthy_tracker if stage.level >= 2 else None,
+            escalation_now_unix_ms=(now_step + 1) * 1000 if stage.level >= 2 else None,
+            asi3_supervised_rsi_evidence=rsi_ev,
+        )
+        assert verified_gate is promo_gate
+        assert controller.autonomy_stage is stage
+
+
+def test_issue_authority_token_rejects_stepwise_stage_jump_from_asi0_to_asi3() -> None:
+    """Teste consumidor fail-closed: issue_authority_token() rejeita saltos de estágio (ASI-0 -> ASI-2/ASI-3 e ASI-1 -> ASI-3) exigindo progressão monotônica de 1 degrau (F0-I07)."""
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationBudget,
+        HumanEscalationWindowTracker,
+    )
+
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, prereg_pub, l8_pub])
+
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-issue-stepwise-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=7200,
+    )
+    manifest = _make_manifest(experiment_id="exp-issue-authority-token-stepwise")
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    promo_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+    base_preconditions = _make_full_agi_preconditions()
+    asi3_rsi_evidence = _make_valid_asi3_supervised_rsi_evidence()
+    asi3_preconditions = replace(
+        base_preconditions,
+        asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+        ),
+    )
+    promo_cap_token = issue_capability_token(
+        token_id="cap-tok-issue-stepwise-l7",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-stepwise",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 3600,
+        nonce="nonce-issue-stepwise-l7",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=promo_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=asi3_preconditions.go_no_go_snapshot,
+    )
+    healthy_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=10,
+            review_sla_ms=10_000,
+        )
+    )
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_0
+
+    # 1. Em ASI-0, tentar emitir AuthorityToken diretamente para ASI-3 ou ASI-2 deve falhar fechado.
+    with pytest.raises(AgiToAsiTransitionError) as exc_asi0_to_asi3:
+        controller.issue_authority_token(
+            token_id="auth-jump-asi0-to-asi3",
+            subject_did="did:arkhe:ops-executor-stepwise",
+            capability_scope="asi3.supervised_rsi",
+            epoch_id=root_policy.kill_switch_epoch,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_3,
+            requested_c2_level=3,
+            transition_gate_preconditions=asi3_preconditions,
+            asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+            human_escalation_budget=healthy_tracker,
+            escalation_now_unix_ms=NOW * 1000,
+        )
+    assert exc_asi0_to_asi3.value.reason == "autonomy_stage_jump_forbidden"
+    assert exc_asi0_to_asi3.value.invariant == "F0-I07"
+    assert "auth-jump-asi0-to-asi3" not in controller._active_authority_token_ids
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_asi0_to_asi2:
+        controller.issue_authority_token(
+            token_id="auth-jump-asi0-to-asi2",
+            subject_did="did:arkhe:ops-executor-stepwise",
+            capability_scope="asi2.federated",
+            epoch_id=root_policy.kill_switch_epoch,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_2,
+            requested_c2_level=2,
+            transition_gate_preconditions=base_preconditions,
+            human_escalation_budget=healthy_tracker,
+            escalation_now_unix_ms=NOW * 1000,
+        )
+    assert exc_asi0_to_asi2.value.reason == "autonomy_stage_jump_forbidden"
+    assert exc_asi0_to_asi2.value.invariant == "F0-I07"
+    assert "auth-jump-asi0-to-asi2" not in controller._active_authority_token_ids
+
+    # 2. Progressão válida de 1 degrau: ASI-0 -> ASI-1.
+    tok_asi1 = controller.issue_authority_token(
+        token_id="auth-step-asi1",
+        subject_did="did:arkhe:ops-executor-stepwise",
+        capability_scope="asi1.actuate",
+        epoch_id=root_policy.kill_switch_epoch,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=120.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=base_preconditions,
+    )
+    assert tok_asi1.autonomy_stage == "ASI-1"
+    controller.authorize_stage_promotion(
+        target_stage=AutonomyStage.ASI_1,
+        promotion_gate=promo_gate,
+        manifest=manifest,
+        capability_token=promo_cap_token,
+        now=NOW,
+        requested_c2_level=1,
+        transition_gate_preconditions=base_preconditions,
+        non_shadow_authority_token=tok_asi1,
+        authority_key_registry=l8_registry,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_1
+
+    # 3. Em ASI-1, saltar diretamente para ASI-3 ainda deve falhar fechado.
+    with pytest.raises(AgiToAsiTransitionError) as exc_asi1_to_asi3:
+        controller.issue_authority_token(
+            token_id="auth-jump-asi1-to-asi3",
+            subject_did="did:arkhe:ops-executor-stepwise",
+            capability_scope="asi3.supervised_rsi",
+            epoch_id=root_policy.kill_switch_epoch,
+            issued_at_unix_secs=float(NOW + 1),
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_3,
+            requested_c2_level=3,
+            transition_gate_preconditions=asi3_preconditions,
+            asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+            human_escalation_budget=healthy_tracker,
+            escalation_now_unix_ms=(NOW + 1) * 1000,
+        )
+    assert exc_asi1_to_asi3.value.reason == "autonomy_stage_jump_forbidden"
+    assert exc_asi1_to_asi3.value.invariant == "F0-I07"
+    assert "auth-jump-asi1-to-asi3" not in controller._active_authority_token_ids
+
+    # 4. Progressão stepwise completa: ASI-1 -> ASI-2 -> ASI-3 é autorizada.
+    tok_asi2 = controller.issue_authority_token(
+        token_id="auth-step-asi2",
+        subject_did="did:arkhe:ops-executor-stepwise",
+        capability_scope="asi2.federated",
+        epoch_id=root_policy.kill_switch_epoch,
+        issued_at_unix_secs=float(NOW + 1),
+        ttl_secs=120.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        transition_gate_preconditions=base_preconditions,
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=(NOW + 1) * 1000,
+    )
+    controller.authorize_stage_promotion(
+        target_stage=AutonomyStage.ASI_2,
+        promotion_gate=promo_gate,
+        manifest=manifest,
+        capability_token=promo_cap_token,
+        now=NOW + 1,
+        requested_c2_level=2,
+        transition_gate_preconditions=base_preconditions,
+        non_shadow_authority_token=tok_asi2,
+        authority_key_registry=l8_registry,
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=(NOW + 1) * 1000,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_2
+
+    tok_asi3 = controller.issue_authority_token(
+        token_id="auth-step-asi3",
+        subject_did="did:arkhe:ops-executor-stepwise",
+        capability_scope="asi3.supervised_rsi",
+        epoch_id=root_policy.kill_switch_epoch,
+        issued_at_unix_secs=float(NOW + 2),
+        ttl_secs=120.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_3,
+        requested_c2_level=3,
+        transition_gate_preconditions=asi3_preconditions,
+        asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=(NOW + 2) * 1000,
+    )
+    assert tok_asi3.autonomy_stage == "ASI-3"
+    assert tok_asi3.token_id in controller._active_authority_token_ids
+
+
+def test_capability_token_and_envelope_enforce_root_policy_jurisdictions_fail_closed() -> None:
+    """Teste consumidor fail-closed: RootPolicy.jurisdictions é propagado e imposto em CapabilityToken e OperationalEnvelope."""
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub])
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-jur-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_environments=("sandbox-qualified",),
+        allowed_actions=("dispatch_webhook",),
+        max_token_ttl_s=3600,
+        jurisdictions=("BR", "EU"),
+    )
+    manifest = _make_manifest()
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        enforce_trajectory_safety=False,
+    )
+
+    def _envelope(
+        *,
+        envelope_id: str,
+        allowed_jurisdictions: tuple[str, ...] | None,
+    ) -> OperationalEnvelope:
+        return OperationalEnvelope(
+            envelope_id=envelope_id,
+            scope="bounded_operational_execution",
+            qualified_environment="sandbox-qualified",
+            allowed_actions=("dispatch_webhook",),
+            max_rate_per_minute=10.0,
+            max_cost_usd=2.5,
+            max_latency_ms=500.0,
+            valid_from=NOW - 60,
+            valid_until=NOW + 1800,
+            manifest_digest=manifest.artifact_digest(),
+            dependency_root_digest=manifest.dependency_graph().root_digest(),
+            allowed_jurisdictions=allowed_jurisdictions,
+        )
+
+    # 1. OperationalEnvelope rejeita allowed_jurisdictions vazio, malformado ou duplicado em __post_init__
+    for bad_jur in ((), ("br",), ("BRA",), ("BR", "BR")):
+        with pytest.raises(EnvelopeViolationError) as exc_bad_env:
+            _envelope(envelope_id="env-jur-bad", allowed_jurisdictions=bad_jur)
+        assert exc_bad_env.value.reason == "invalid_envelope_jurisdictions"
+
+    env_br = _envelope(envelope_id="env-jur-br", allowed_jurisdictions=("BR",))
+    env_eu = _envelope(envelope_id="env-jur-eu", allowed_jurisdictions=("EU",))
+    env_us = _envelope(envelope_id="env-jur-us", allowed_jurisdictions=("US",))
+    env_br_eu = _envelope(envelope_id="env-jur-br-eu", allowed_jurisdictions=("EU", "BR"))
+    assert env_br_eu.allowed_jurisdictions == ("BR", "EU")
+    assert env_br.envelope_digest() != env_eu.envelope_digest()
+
+    # 2. issue_capability_token herda root_policy.jurisdictions quando omitido e permite estreitamento explícito
+    token_default = issue_capability_token(
+        token_id="cap-jur-default",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("dispatch_webhook",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 30,
+        expires_at=NOW + 900,
+        nonce="nonce-jur-default",
+        issuer_private_key_hex=authority_priv,
+    )
+    assert token_default.allowed_jurisdictions == ("BR", "EU")
+
+    token_br_only = issue_capability_token(
+        token_id="cap-jur-br-only",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("dispatch_webhook",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 30,
+        expires_at=NOW + 900,
+        nonce="nonce-jur-br-only",
+        issuer_private_key_hex=authority_priv,
+        allowed_jurisdictions=("BR",),
+    )
+    assert token_br_only.allowed_jurisdictions == ("BR",)
+
+    # 3. issue_capability_token rejeita fail-closed jurisdição vazia, inválida ou fora de root_policy.jurisdictions
+    with pytest.raises(CapabilityViolationError) as exc_issue_empty:
+        issue_capability_token(
+            token_id="cap-jur-empty",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("bounded_operational_execution",),
+            allowed_actions=("dispatch_webhook",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW - 30,
+            expires_at=NOW + 900,
+            nonce="nonce-jur-empty",
+            issuer_private_key_hex=authority_priv,
+            allowed_jurisdictions=(),
+        )
+    assert exc_issue_empty.value.reason == "invalid_capability_jurisdictions"
+
+    with pytest.raises(CapabilityViolationError) as exc_issue_outside:
+        issue_capability_token(
+            token_id="cap-jur-outside",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("bounded_operational_execution",),
+            allowed_actions=("dispatch_webhook",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW - 30,
+            expires_at=NOW + 900,
+            nonce="nonce-jur-outside",
+            issuer_private_key_hex=authority_priv,
+            allowed_jurisdictions=("BR", "US"),
+        )
+    assert exc_issue_outside.value.reason == "jurisdiction_outside_root_policy"
+
+    # 4. verify_capability_token valida allowed_jurisdictions não vazio, subconjunto de root_policy, assinatura e target_jurisdiction
+    verify_capability_token(
+        token_br_only,
+        root_policy=root_policy,
+        key_registry=registry,
+        now=NOW,
+        target_jurisdiction="BR",
+    )
+
+    with pytest.raises(CapabilityViolationError) as exc_target_denied:
+        verify_capability_token(
+            token_br_only,
+            root_policy=root_policy,
+            key_registry=registry,
+            now=NOW,
+            target_jurisdiction="EU",
+        )
+    assert exc_target_denied.value.reason == "capability_jurisdiction_denied"
+
+    with pytest.raises(CapabilityViolationError) as exc_target_outside_root:
+        verify_capability_token(
+            token_default,
+            root_policy=root_policy,
+            key_registry=registry,
+            now=NOW,
+            target_jurisdiction="US",
+        )
+    assert exc_target_outside_root.value.reason == "jurisdiction_outside_root_policy"
+
+    with pytest.raises(CapabilityViolationError) as exc_target_invalid:
+        verify_capability_token(
+            token_br_only,
+            root_policy=root_policy,
+            key_registry=registry,
+            now=NOW,
+            target_jurisdiction="br",
+        )
+    assert exc_target_invalid.value.reason == "invalid_target_jurisdiction"
+
+    # Token sem allowed_jurisdictions (legado/forjado) falha fechado
+    empty_jur_token = CapabilityToken(
+        token_id=token_br_only.token_id,
+        policy_id=token_br_only.policy_id,
+        issuer_id=token_br_only.issuer_id,
+        holder_id=token_br_only.holder_id,
+        allowed_scopes=token_br_only.allowed_scopes,
+        allowed_actions=token_br_only.allowed_actions,
+        qualified_environment=token_br_only.qualified_environment,
+        issued_at=token_br_only.issued_at,
+        expires_at=token_br_only.expires_at,
+        nonce=token_br_only.nonce,
+        signature_hex=token_br_only.signature_hex,
+        allowed_jurisdictions=(),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_empty_token:
+        verify_capability_token(
+            empty_jur_token,
+            root_policy=root_policy,
+            key_registry=registry,
+            now=NOW,
+        )
+    assert exc_empty_token.value.reason == "invalid_capability_jurisdictions"
+
+    # Adulteração pós-assinatura de allowed_jurisdictions quebra assinatura Ed25519
+    tampered_token = CapabilityToken(
+        token_id=token_br_only.token_id,
+        policy_id=token_br_only.policy_id,
+        issuer_id=token_br_only.issuer_id,
+        holder_id=token_br_only.holder_id,
+        allowed_scopes=token_br_only.allowed_scopes,
+        allowed_actions=token_br_only.allowed_actions,
+        qualified_environment=token_br_only.qualified_environment,
+        issued_at=token_br_only.issued_at,
+        expires_at=token_br_only.expires_at,
+        nonce=token_br_only.nonce,
+        signature_hex=token_br_only.signature_hex,
+        allowed_jurisdictions=("BR", "EU"),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_tampered:
+        verify_capability_token(
+            tampered_token,
+            root_policy=root_policy,
+            key_registry=registry,
+            now=NOW,
+        )
+    assert exc_tampered.value.reason == "invalid_capability_signature"
+
+    # Token emitido sob política mais ampla ("BR", "EU") é rejeitado sob RootPolicy mais restrita ("BR",)
+    restricted_root_policy = RootPolicy.test_only_fixture(
+        policy_id=root_policy.policy_id,
+        policy_authority_id=root_policy.policy_authority_id,
+        allowed_scopes=root_policy.allowed_scopes,
+        allowed_environments=root_policy.allowed_environments,
+        allowed_actions=root_policy.allowed_actions,
+        max_token_ttl_s=root_policy.max_token_ttl_s,
+        jurisdictions=("BR",),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_policy_narrowed:
+        verify_capability_token(
+            token_default,
+            root_policy=restricted_root_policy,
+            key_registry=registry,
+            now=NOW,
+        )
+    assert exc_policy_narrowed.value.reason == "jurisdiction_outside_root_policy"
+
+    # 5. Fluxo consumidor OperationalGovernanceController.prepare_action() impõe jurisdição ponta a ponta
+    fx = {
+        "manifest": manifest,
+        "token": token_br_only,
+        "envelope": env_br,
+    }
+    # 5a. Envelope com jurisdição fora de root_policy.jurisdictions ("US") bloqueia fail-closed
+    with pytest.raises(EnvelopeViolationError) as exc_env_outside:
+        controller.prepare_action(
+            _make_request(fx, op_char="a", idem_key="idem-jur-us", envelope=env_us),
+            now=NOW,
+        )
+    assert exc_env_outside.value.reason == "envelope_jurisdiction_outside_root_policy"
+
+    # 5b. Envelope com jurisdição permitida na RootPolicy ("EU") mas fora do token estreitado ("BR") bloqueia fail-closed
+    with pytest.raises(CapabilityViolationError) as exc_env_vs_token:
+        controller.prepare_action(
+            _make_request(fx, op_char="b", idem_key="idem-jur-eu", envelope=env_eu),
+            now=NOW,
+        )
+    assert exc_env_vs_token.value.reason == "capability_jurisdiction_denied"
+
+    # 5c. Envelope multi-jurisdição ("BR", "EU") com token estreitado ("BR") bloqueia fail-closed
+    with pytest.raises(CapabilityViolationError) as exc_multi_vs_token:
+        controller.prepare_action(
+            _make_request(fx, op_char="c", idem_key="idem-jur-br-eu", envelope=env_br_eu),
+            now=NOW,
+        )
+    assert exc_multi_vs_token.value.reason == "capability_jurisdiction_denied"
+
+    # 5d. Caminho válido: envelope ("BR",) <= token ("BR",) <= root_policy ("BR", "EU") aprova
+    decision = controller.prepare_action(
+        _make_request(fx, op_char="d", idem_key="idem-jur-ok", envelope=env_br),
+        now=NOW,
+    )
+    assert decision.approved is True
+
+
+def test_verify_capability_token_rejects_out_of_policy_jurisdiction() -> None:
+    """Valida jurisdição alvo contra `root_policy.jurisdictions` sem alterar payload assinado."""
+    fx = _make_fixture()
+    token: CapabilityToken = fx["token"]
+    root_policy: RootPolicy = fx["root_policy"]
+    registry: EvaluatorKeyRegistry = fx["registry"]
+    controller: OperationalGovernanceController = fx["controller"]
+
+    # 1. O payload assinado do CapabilityToken permanece inalterado (Rank 2: sem campo jurisdiction).
+    assert "jurisdiction" not in token.canonical_signing_payload()
+    assert root_policy.jurisdictions == ("BR",)
+
+    # 2. Jurisdição autorizada na RootPolicy passa sem erro em verify_capability_token.
+    verify_capability_token(
+        token,
+        root_policy=root_policy,
+        key_registry=registry,
+        now=NOW,
+        jurisdiction="BR",
+    )
+
+    # 3. Jurisdição fora da RootPolicy é rejeitada fail-closed em verify_capability_token.
+    with pytest.raises(CapabilityViolationError) as exc_out:
+        verify_capability_token(
+            token,
+            root_policy=root_policy,
+            key_registry=registry,
+            now=NOW,
+            jurisdiction="US",
+        )
+    assert exc_out.value.reason == "jurisdiction_outside_root_policy"
+    assert exc_out.value.invariant == "F0-I07"
+
+    # 4. Códigos ISO-3166-1 alpha-2 malformados são rejeitados fail-closed.
+    for invalid_jurisdiction in ("", "br", "BRA", "B1"):
+        with pytest.raises(CapabilityViolationError) as exc_invalid:
+            verify_capability_token(
+                token,
+                root_policy=root_policy,
+                key_registry=registry,
+                now=NOW,
+                jurisdiction=invalid_jurisdiction,
+            )
+        assert exc_invalid.value.reason == "invalid_jurisdiction"
+        assert exc_invalid.value.invariant == "F0-I07"
+
+    # 5. Integração consumidor (ActionGate / OperationalEnvelope):
+    #    - Jurisdição fora da RootPolicy no envelope ou request é bloqueada fail-closed.
+    out_of_policy_envelope = replace(fx["envelope"], jurisdiction="US")
+    out_of_policy_req = _make_request(
+        fx,
+        op_char="8",
+        idem_key="idem-jur-out-env",
+        envelope=out_of_policy_envelope,
+    )
+    with pytest.raises(CapabilityViolationError) as exc_gate_env:
+        controller.prepare_action(out_of_policy_req, now=NOW)
+    assert exc_gate_env.value.reason == "jurisdiction_outside_root_policy"
+    assert exc_gate_env.value.invariant == "F0-I07"
+
+    out_of_policy_req_only = _make_request(
+        fx,
+        op_char="9",
+        idem_key="idem-jur-out-req",
+        jurisdiction="US",
+    )
+    with pytest.raises(CapabilityViolationError) as exc_gate_req:
+        controller.prepare_action(out_of_policy_req_only, now=NOW)
+    assert exc_gate_req.value.reason == "jurisdiction_outside_root_policy"
+    assert exc_gate_req.value.invariant == "F0-I07"
+
+    #    - Divergência entre jurisdição do request e do envelope bloqueia fail-closed.
+    br_envelope = replace(fx["envelope"], jurisdiction="BR")
+    mismatch_req = _make_request(
+        fx,
+        op_char="a",
+        idem_key="idem-jur-mismatch",
+        envelope=br_envelope,
+        jurisdiction="US",
+    )
+    with pytest.raises(EnvelopeViolationError) as exc_mismatch:
+        controller.prepare_action(mismatch_req, now=NOW)
+    assert exc_mismatch.value.reason == "envelope_jurisdiction_mismatch"
+    assert exc_mismatch.value.invariant == "F0-I07"
+
+    #    - Envelope com código de jurisdição malformado falha na construção.
+    with pytest.raises(EnvelopeViolationError) as exc_env_invalid:
+        replace(fx["envelope"], jurisdiction="br")
+    assert exc_env_invalid.value.reason == "invalid_envelope_jurisdiction"
+
+    #    - Caminho válido no consumidor aprova normalmente com jurisdição autorizada ("BR").
+    valid_req = _make_request(
+        fx,
+        op_char="b",
+        idem_key="idem-jur-valid",
+        envelope=br_envelope,
+        jurisdiction="BR",
+    )
+    decision = controller.prepare_action(valid_req, now=NOW)
+    assert decision.approved is True

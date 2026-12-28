@@ -1614,3 +1614,333 @@ fn mcap_reader_enforces_max_file_bytes_regular_file_and_atomic_write() {
         })
     );
 }
+
+#[test]
+fn mcap_writer_rejects_episode_exceeding_max_file_bytes() {
+    assert_eq!(McapEpisodeWriter::FIXED_TRAILER_BYTES, 115);
+
+    // 1. Limite padrão e clamp fail-closed contra tetos acima de MAX_MCAP_FILE_BYTES.
+    let default_writer =
+        McapEpisodeWriter::new_canonical("ep-max-default").expect("writer padrão válido");
+    assert_eq!(default_writer.max_file_bytes(), MAX_MCAP_FILE_BYTES);
+
+    let clamped_writer =
+        McapEpisodeWriter::with_max_bytes("ep-max-clamp", MAX_MCAP_FILE_BYTES.saturating_add(4096))
+            .expect("writer com clamp válido");
+    assert_eq!(clamped_writer.max_file_bytes(), MAX_MCAP_FILE_BYTES);
+
+    // 2. Limite insuficiente até para cabeçalho inicial + trailer fixo falha fail-closed na construção.
+    let err_too_small_init = McapEpisodeWriter::with_max_bytes("ep-tiny", 64)
+        .err()
+        .expect("limite menor que cabeçalho+trailer deve falhar na construção");
+    assert!(matches!(
+        err_too_small_init,
+        McapReplayError::FileTooLarge { max: 64, .. }
+    ));
+
+    // 3. Mede o tamanho exato de um episódio válido com 1 quadro para testar fronteira exata.
+    let f1 = sample_frame("ep-writer-limit", 1);
+    let f2 = sample_frame("ep-writer-limit", 2);
+    let mut baseline = McapEpisodeWriter::new_canonical("ep-writer-limit").expect("baseline");
+    baseline.record_frame(&f1).expect("gravação baseline");
+    let (one_frame_bytes, one_frame_summary) = baseline.finish().expect("finalização baseline");
+    let exact_one_frame_len = one_frame_bytes.len() as u64;
+
+    // 4. Com limite = exact_one_frame_len - 1, o 1º quadro já é rejeitado fail-closed antes de mutar o buffer.
+    let mut writer_minus_one =
+        McapEpisodeWriter::with_max_bytes("ep-writer-limit", exact_one_frame_len - 1)
+            .expect("construção com limite abaixo de 1 quadro");
+    assert_eq!(
+        writer_minus_one.record_frame(&f1),
+        Err(McapReplayError::FileTooLarge {
+            actual: exact_one_frame_len,
+            max: exact_one_frame_len - 1,
+        })
+    );
+    // Estado permaneceu limpo: nenhum quadro foi gravado, portanto finish() retorna EmptyEpisode.
+    assert_eq!(
+        writer_minus_one.finish(),
+        Err(McapReplayError::EmptyEpisode)
+    );
+
+    // 5. Com limite = exact_one_frame_len, o 1º quadro cabe exatamente, o 2º é rejeitado fail-closed
+    //    e finish() ainda produz um container válido e determinístico dentro do limite.
+    let mut writer_exact =
+        McapEpisodeWriter::with_max_bytes("ep-writer-limit", exact_one_frame_len)
+            .expect("construção com limite exato de 1 quadro");
+    writer_exact
+        .record_frame(&f1)
+        .expect("1º quadro deve caber exatamente no limite");
+    let err_second = writer_exact
+        .record_frame(&f2)
+        .expect_err("2º quadro excede limite e deve falhar fail-closed");
+    assert!(matches!(
+        err_second,
+        McapReplayError::FileTooLarge { actual, max }
+            if max == exact_one_frame_len && actual > exact_one_frame_len
+    ));
+
+    let (bounded_bytes, bounded_summary) = writer_exact
+        .finish()
+        .expect("finish após rejeição do 2º quadro deve permanecer íntegro");
+    assert_eq!(bounded_bytes.len() as u64, exact_one_frame_len);
+    assert_eq!(bounded_summary, one_frame_summary);
+
+    let (replayed, replay_summary) = McapEpisodeReader::from_bytes(bounded_bytes)
+        .replay_frames()
+        .expect("container produzido dentro do limite deve reproduzir integralmente");
+    assert_eq!(replayed, vec![f1]);
+    assert_eq!(replay_summary, one_frame_summary);
+}
+
+fn push_mcap_record(out: &mut Vec<u8>, opcode: u8, body: &[u8]) {
+    out.push(opcode);
+    out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    out.extend_from_slice(body);
+}
+
+fn append_valid_footer(out: &mut Vec<u8>, summary_start: u64) {
+    const OP_FOOTER: u8 = 0x02;
+    let mut footer_prefix = [0u8; 25];
+    footer_prefix[0] = OP_FOOTER;
+    footer_prefix[1..9].copy_from_slice(&20u64.to_le_bytes());
+    footer_prefix[9..17].copy_from_slice(&summary_start.to_le_bytes());
+    footer_prefix[17..25].copy_from_slice(&0u64.to_le_bytes());
+
+    let mut summary_crc_input = Vec::new();
+    summary_crc_input.extend_from_slice(&out[(summary_start as usize)..]);
+    summary_crc_input.extend_from_slice(&footer_prefix);
+    let summary_crc = crc32_ieee(&summary_crc_input);
+
+    out.extend_from_slice(&footer_prefix);
+    out.extend_from_slice(&summary_crc.to_le_bytes());
+}
+
+fn split_mcap_records(mcap: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let end = mcap.len() - MCAP_MAGIC.len();
+    let mut cursor = MCAP_MAGIC.len();
+    let mut records = Vec::new();
+    while cursor < end {
+        let opcode = mcap[cursor];
+        cursor += 1;
+        let len = u64::from_le_bytes(mcap[cursor..cursor + 8].try_into().unwrap()) as usize;
+        cursor += 8;
+        let body = mcap[cursor..cursor + len].to_vec();
+        cursor += len;
+        records.push((opcode, body));
+    }
+    records
+}
+
+fn build_message_body(channel_id: u16, sequence: u32, frame: &RoboticsTelemetryFrame) -> Vec<u8> {
+    let payload = serde_json::to_vec(frame).expect("serialização JSON válida");
+    let mut msg_body = Vec::with_capacity(22 + payload.len());
+    msg_body.extend_from_slice(&channel_id.to_le_bytes());
+    msg_body.extend_from_slice(&sequence.to_le_bytes());
+    msg_body.extend_from_slice(&frame.log_time_ns.to_le_bytes());
+    msg_body.extend_from_slice(&frame.publish_time_ns.to_le_bytes());
+    msg_body.extend_from_slice(&payload);
+    msg_body
+}
+
+#[test]
+fn mcap_reader_rejects_message_after_data_end_and_duplicate_footer() {
+    const OP_HEADER: u8 = 0x01;
+    const OP_FOOTER: u8 = 0x02;
+    const OP_SCHEMA: u8 = 0x03;
+    const OP_MESSAGE: u8 = 0x05;
+    const OP_STATISTICS: u8 = 0x0B;
+    const OP_DATA_END: u8 = 0x0F;
+
+    let frame1 = sample_frame("ep-section-sm", 1);
+    let frame2 = sample_frame("ep-section-sm", 2);
+
+    let mut writer = McapEpisodeWriter::new_canonical("ep-section-sm").expect("writer válido");
+    writer.record_frame(&frame1).expect("gravação frame 1");
+    let (valid_bytes, _) = writer.finish().expect("finalização válida");
+
+    let records = split_mcap_records(&valid_bytes);
+    let header_body = &records.iter().find(|(op, _)| *op == OP_HEADER).unwrap().1;
+    let schema_body = &records.iter().find(|(op, _)| *op == OP_SCHEMA).unwrap().1;
+    let stats_body = &records
+        .iter()
+        .find(|(op, _)| *op == OP_STATISTICS)
+        .unwrap()
+        .1;
+    let forged_msg_body = build_message_body(1, 1, &frame2);
+
+    // 1. Injeção de MCAP_OP_MESSAGE após MCAP_OP_DATA_END (fora do CRC-32 de dados),
+    // com Statistics.message_count=2 e Footer.summary_crc recalculado válido.
+    let mut msg_after_data_end = Vec::new();
+    msg_after_data_end.extend_from_slice(&MCAP_MAGIC);
+    let mut summary_start = 0u64;
+    for (opcode, body) in &records {
+        match *opcode {
+            OP_DATA_END => {
+                // Preserva o DataEnd original (CRC-32 de dados permanece válido).
+                push_mcap_record(&mut msg_after_data_end, OP_DATA_END, body);
+                summary_start = msg_after_data_end.len() as u64;
+                // Injeta mensagem forjada fora da seção Data.
+                push_mcap_record(&mut msg_after_data_end, OP_MESSAGE, &forged_msg_body);
+            }
+            OP_STATISTICS => {
+                let mut updated_stats = body.clone();
+                updated_stats[..8].copy_from_slice(&2u64.to_le_bytes());
+                push_mcap_record(&mut msg_after_data_end, OP_STATISTICS, &updated_stats);
+            }
+            OP_FOOTER => {
+                append_valid_footer(&mut msg_after_data_end, summary_start);
+            }
+            other => push_mcap_record(&mut msg_after_data_end, other, body),
+        }
+    }
+    msg_after_data_end.extend_from_slice(&MCAP_MAGIC);
+
+    assert_eq!(
+        McapEpisodeReader::from_bytes(msg_after_data_end.clone()).replay_frames(),
+        Err(McapReplayError::OutOfOrderRecord {
+            opcode: OP_MESSAGE,
+            expected_section: "summary",
+        })
+    );
+    assert_eq!(
+        McapEpisodeReader::from_bytes_allow_unverified_crc(msg_after_data_end).replay_frames(),
+        Err(McapReplayError::OutOfOrderRecord {
+            opcode: OP_MESSAGE,
+            expected_section: "summary",
+        })
+    );
+
+    // 2. MCAP_OP_FOOTER duplicado (com summary_crc válido) antes do magic final.
+    let (footer_body_start, footer_body_end) = find_mcap_record_body_range(&valid_bytes, OP_FOOTER);
+    assert_eq!(footer_body_end - footer_body_start, 20);
+    let orig_summary_start = u64::from_le_bytes(
+        valid_bytes[footer_body_start..footer_body_start + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let mut dup_footer = valid_bytes[..valid_bytes.len() - MCAP_MAGIC.len()].to_vec();
+    append_valid_footer(&mut dup_footer, orig_summary_start);
+    dup_footer.extend_from_slice(&MCAP_MAGIC);
+
+    assert_eq!(
+        McapEpisodeReader::from_bytes(dup_footer).replay_frames(),
+        Err(McapReplayError::OutOfOrderRecord {
+            opcode: OP_FOOTER,
+            expected_section: "eof",
+        })
+    );
+
+    // 3. MCAP_OP_MESSAGE injetado após MCAP_OP_FOOTER antes do magic final.
+    let mut msg_after_footer = valid_bytes[..valid_bytes.len() - MCAP_MAGIC.len()].to_vec();
+    push_mcap_record(&mut msg_after_footer, OP_MESSAGE, &forged_msg_body);
+    msg_after_footer.extend_from_slice(&MCAP_MAGIC);
+
+    assert_eq!(
+        McapEpisodeReader::from_bytes(msg_after_footer).replay_frames(),
+        Err(McapReplayError::OutOfOrderRecord {
+            opcode: OP_MESSAGE,
+            expected_section: "eof",
+        })
+    );
+
+    // 4. MCAP_OP_SCHEMA e MCAP_OP_DATA_END duplicado na seção Summary.
+    let mut schema_after_data_end = Vec::new();
+    schema_after_data_end.extend_from_slice(&MCAP_MAGIC);
+    let mut sum_start_schema = 0u64;
+    for (opcode, body) in &records {
+        match *opcode {
+            OP_DATA_END => {
+                push_mcap_record(&mut schema_after_data_end, OP_DATA_END, body);
+                sum_start_schema = schema_after_data_end.len() as u64;
+                push_mcap_record(&mut schema_after_data_end, OP_SCHEMA, schema_body);
+            }
+            OP_FOOTER => append_valid_footer(&mut schema_after_data_end, sum_start_schema),
+            other => push_mcap_record(&mut schema_after_data_end, other, body),
+        }
+    }
+    schema_after_data_end.extend_from_slice(&MCAP_MAGIC);
+    assert_eq!(
+        McapEpisodeReader::from_bytes(schema_after_data_end).replay_frames(),
+        Err(McapReplayError::OutOfOrderRecord {
+            opcode: OP_SCHEMA,
+            expected_section: "summary",
+        })
+    );
+
+    let mut dup_data_end = Vec::new();
+    dup_data_end.extend_from_slice(&MCAP_MAGIC);
+    let mut sum_start_dup_de = 0u64;
+    for (opcode, body) in &records {
+        match *opcode {
+            OP_DATA_END => {
+                push_mcap_record(&mut dup_data_end, OP_DATA_END, body);
+                sum_start_dup_de = dup_data_end.len() as u64;
+                let second_crc = crc32_ieee(&dup_data_end);
+                push_mcap_record(&mut dup_data_end, OP_DATA_END, &second_crc.to_le_bytes());
+            }
+            OP_FOOTER => append_valid_footer(&mut dup_data_end, sum_start_dup_de),
+            other => push_mcap_record(&mut dup_data_end, other, body),
+        }
+    }
+    dup_data_end.extend_from_slice(&MCAP_MAGIC);
+    assert_eq!(
+        McapEpisodeReader::from_bytes(dup_data_end).replay_frames(),
+        Err(McapReplayError::OutOfOrderRecord {
+            opcode: OP_DATA_END,
+            expected_section: "summary",
+        })
+    );
+
+    // 5. Registro antes de MCAP_OP_HEADER -> rejeitado na seção esperada "header".
+    let mut schema_before_header = Vec::new();
+    schema_before_header.extend_from_slice(&MCAP_MAGIC);
+    push_mcap_record(&mut schema_before_header, OP_SCHEMA, schema_body);
+    for (opcode, body) in &records {
+        push_mcap_record(&mut schema_before_header, *opcode, body);
+    }
+    schema_before_header.extend_from_slice(&MCAP_MAGIC);
+    assert_eq!(
+        McapEpisodeReader::from_bytes(schema_before_header).replay_frames(),
+        Err(McapReplayError::OutOfOrderRecord {
+            opcode: OP_SCHEMA,
+            expected_section: "header",
+        })
+    );
+
+    // 6. MCAP_OP_HEADER duplicado na seção Data -> rejeitado na seção esperada "data".
+    let mut dup_header = Vec::new();
+    dup_header.extend_from_slice(&MCAP_MAGIC);
+    for (opcode, body) in &records {
+        push_mcap_record(&mut dup_header, *opcode, body);
+        if *opcode == OP_HEADER {
+            push_mcap_record(&mut dup_header, OP_HEADER, header_body);
+        }
+    }
+    dup_header.extend_from_slice(&MCAP_MAGIC);
+    assert_eq!(
+        McapEpisodeReader::from_bytes(dup_header).replay_frames(),
+        Err(McapReplayError::OutOfOrderRecord {
+            opcode: OP_HEADER,
+            expected_section: "data",
+        })
+    );
+
+    // 7. MCAP_OP_STATISTICS antes de MCAP_OP_DATA_END -> rejeitado na seção esperada "data".
+    let mut stats_before_data_end = Vec::new();
+    stats_before_data_end.extend_from_slice(&MCAP_MAGIC);
+    for (opcode, body) in &records {
+        if *opcode == OP_DATA_END {
+            push_mcap_record(&mut stats_before_data_end, OP_STATISTICS, stats_body);
+        }
+        push_mcap_record(&mut stats_before_data_end, *opcode, body);
+    }
+    stats_before_data_end.extend_from_slice(&MCAP_MAGIC);
+    assert_eq!(
+        McapEpisodeReader::from_bytes(stats_before_data_end).replay_frames(),
+        Err(McapReplayError::OutOfOrderRecord {
+            opcode: OP_STATISTICS,
+            expected_section: "data",
+        })
+    );
+}

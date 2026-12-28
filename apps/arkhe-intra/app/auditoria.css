@@ -39,29 +39,9 @@
 }
 
 .auditoria-search {
-  position: relative;
   flex: 1 1 220px;
   min-width: 200px;
-}
-
-.auditoria-search-icon {
-  position: absolute;
-  left: 11px;
-  top: 50%;
-  transform: translateY(-50%);
-  color: var(--arkhe-on-surface-variant);
-  pointer-events: none;
-}
-
-.auditoria-search input {
-  width: 100%;
   margin: 0;
-  padding: 8px 12px 8px 36px;
-  min-height: 38px;
-  border-radius: var(--radius-lg);
-  background: var(--arkhe-surface-lowest);
-  border: 1px solid var(--arkhe-input-border);
-  font-size: 13px;
 }
 
 .auditoria-filter-field {
@@ -763,6 +743,32 @@
   outline-offset: 2px;
 }
 
+.comparator-swap-btn,
+.comparator-copy-diff-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 38px;
+  min-width: 38px;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.comparator-swap-btn:disabled,
+.comparator-copy-diff-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.comparator-swap-btn:focus-visible,
+.comparator-copy-diff-btn:focus-visible,
+.comparator-digest-copy:focus-visible {
+  outline: 3px solid var(--arkhe-focus-ring);
+  outline-offset: 2px;
+}
+
 .comparator-layout-tabs {
   display: inline-flex;
   border: 1px solid var(--arkhe-input-border);
@@ -819,9 +825,24 @@
   font-size: 13px;
 }
 
-.comparator-digest-short {
-  font-size: var(--craft-font-size-min, 13px);
+.comparator-digest-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  min-width: 28px;
+  padding: 4px 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--arkhe-input-border);
+  background: var(--arkhe-surface-lowest);
   color: var(--arkhe-on-surface-variant);
+  font-size: var(--craft-font-size-min, 13px);
+  cursor: pointer;
+}
+
+.comparator-digest-copy:hover {
+  background: var(--arkhe-accent-tint);
+  color: var(--arkhe-on-surface);
 }
 
 .comparator-stats {

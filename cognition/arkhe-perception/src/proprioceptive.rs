@@ -205,6 +205,8 @@ pub enum SensorFusionError {
     StaleDepthFrame { age_ns: u64, max_age_ns: u64 },
     /// Timestamp do quadro de profundidade adiantado além do skew permitido.
     DepthClockSkew { skew_ns: u64, max_skew_ns: u64 },
+    /// Trava interna envenenada detectada em modo fail-closed.
+    LockPoisoned(String),
 }
 
 impl fmt::Display for SensorFusionError {
@@ -299,6 +301,9 @@ impl fmt::Display for SensorFusionError {
             ),
             Self::InvalidDepthConfig(reason) => {
                 write!(f, "FAIL_CLOSED: configuração de profundidade inválida: {reason}")
+            }
+            Self::LockPoisoned(reason) => {
+                write!(f, "FAIL_CLOSED: trava interna envenenada: {reason}")
             }
             Self::NonFiniteDepthPixel { index } => write!(
                 f,

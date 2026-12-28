@@ -5,7 +5,6 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { Suspense, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Search,
   ArrowDownUp,
   Fingerprint,
   Download,
@@ -24,6 +23,7 @@ import {
   AUDIT_DATE_PRESETS,
   buildAuditQueryParams,
   formatAuditResource,
+  hasActiveAuditFilters,
   parseAuditQueryParams,
   resolveAuditDatePreset,
   validateAuditGovernancePemFile,
@@ -41,6 +41,7 @@ import {
   type Dashboard,
   type User,
 } from '@/lib/types';
+import { buildUsfViewHref, USF_FREEZE_GATE_STATUS } from '@/lib/usf-studio';
 import {
   ArkheDrawer,
   Badge,
@@ -52,6 +53,7 @@ import {
   Notice,
   PageTitle,
   QueryPanelState,
+  SearchFilterField,
 } from '@/components/ui';
 import { useAnnounce } from '@/components/providers';
 
@@ -292,7 +294,14 @@ function AuditTrail() {
   const events: AuditEvent[] = data?.events ?? [];
   const integrity = data?.auditIntegrity ?? dashboard.data?.auditIntegrity;
   const verdict = integrity === undefined ? 'INCONCLUSIVE' : integrity ? 'PASS' : 'FAIL';
-  const hasFilters = Boolean(debouncedSearch || actorFilter || actionFilter || fromDate || toDate);
+  const hasFilters = hasActiveAuditFilters({
+    searchInput,
+    debouncedSearch,
+    actor: actorFilter,
+    action: actionFilter,
+    from: fromDate,
+    to: toDate,
+  });
 
   const actorOptions = useMemo(() => {
     const set = new Set<string>(data?.facets.actors ?? []);
@@ -356,6 +365,14 @@ function AuditTrail() {
     if (actorFilter) return `${countLabel} · ${actorFilter}`;
     return `${countLabel} · todo o período`;
   }, [data?.total, fromDate, toDate, actionFilter, actorFilter]);
+
+  function handleSearchChange(nextValue: string) {
+    setSearchInput(nextValue);
+    if (nextValue.trim() === '') {
+      setDebouncedSearch('');
+      setPage(1);
+    }
+  }
 
   function clearFilters() {
     setSearchInput('');
@@ -534,6 +551,9 @@ function AuditTrail() {
       <PageTitle eyebrow="TRANSPARÊNCIA / EVIDÊNCIAS" title="Trilha de auditoria">
         <div className="auditoria-header-actions">
           <Badge verdict={verdict}>Cadeia local</Badge>
+          <Link className="button secondary" href={buildUsfViewHref('artifacts')}>
+            WORM &amp; Artefatos USF P7 ({USF_FREEZE_GATE_STATUS})
+          </Link>
           <button
             ref={exportTriggerRef}
             type="button"
@@ -582,15 +602,16 @@ function AuditTrail() {
       <div className={drawerOpen ? 'auditoria-split has-drawer' : 'auditoria-split'}>
         <div className="auditoria-primary">
           <section aria-label="Filtros da trilha de auditoria" className="panel auditoria-filter-bar">
-            <div className="auditoria-search">
-              <Search size={16} className="auditoria-search-icon" aria-hidden="true" />
-              <input
-                aria-label="Buscar evento, recurso ou digest"
-                placeholder="Buscar evento, recurso ou digest..."
-                value={searchInput}
-                onChange={event => setSearchInput(event.target.value)}
-              />
-            </div>
+            <SearchFilterField
+              className="auditoria-search"
+              value={searchInput}
+              onChange={handleSearchChange}
+              ariaLabel="Buscar evento, recurso ou digest"
+              placeholder="Buscar evento, recurso ou digest..."
+              clearLabel="Limpar busca da auditoria"
+              searchIconSize={16}
+              clearIconSize={15}
+            />
 
             <label className="auditoria-filter-field">
               <span>Responsável:</span>
