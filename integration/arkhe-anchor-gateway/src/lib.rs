@@ -24,8 +24,9 @@ pub use rpc::{
     SolanaAnchorInput, SolanaRpcQuorum,
 };
 pub use server::{
-    build_health_registry, compute_proxy_hmac_hex, router, router_with_health, GatewayAuth,
-    VerifiedClientIdentity, PROXY_HMAC_MAX_SKEW_SECS, PROXY_HMAC_SIG_HEADER, PROXY_HMAC_TS_HEADER,
+    build_api_router, build_health_registry, compute_proxy_hmac_hex, router, router_with_health,
+    GatewayAuth, VerifiedClientIdentity, PROXY_HMAC_MAX_SKEW_SECS, PROXY_HMAC_SIG_HEADER,
+    PROXY_HMAC_TS_HEADER,
 };
 pub use timestamp::{HttpRfc3161TsaProvider, LocalRfc3161TsaProvider, TimestampProvider};
 pub use tls::{
@@ -105,16 +106,34 @@ pub struct AnchorGateway {
 }
 
 impl AnchorGateway {
-    /// Constrói o [`arkhe_health::HealthRegistry`] com sondas de prontidão dos quóruns
-    /// de testemunhas e endpoints RPC configurados.
+    /// Constrói o [`arkhe_health::HealthRegistry`] com sondas assíncronas de prontidão
+    /// para TSA, quórum de testemunhas e endpoints RPC configurados.
     pub fn build_health_registry(self: &Arc<Self>) -> arkhe_health::HealthRegistry {
         let mut registry = arkhe_health::HealthRegistry::new("arkhe-anchor-gateway");
 
-        let witness_ready = self.trust_policy.witness_threshold > 0
-            && self.witness_collector.signers.len() >= self.trust_policy.witness_threshold;
-        registry.register(arkhe_health::SyncHealthCheck::new(
+        let tsa_gw = Arc::clone(self);
+        registry.register(arkhe_health::AsyncHealthCheck::new("tsa", move || {
+            let gw = Arc::clone(&tsa_gw);
+            async move {
+                arkhe_health::ComponentStatus::from_ready(
+                    gw.timestamp_provider.health_check().await,
+                )
+            }
+        }));
+
+        let witness_gw = Arc::clone(self);
+        registry.register(arkhe_health::AsyncHealthCheck::new(
             "witness_quorum",
-            move || witness_ready,
+            move || {
+                let gw = Arc::clone(&witness_gw);
+                async move {
+                    arkhe_health::ComponentStatus::from_ready(
+                        gw.witness_collector
+                            .health_check(gw.trust_policy.witness_threshold)
+                            .await,
+                    )
+                }
+            },
         ));
 
         if let Some(btc) = self.bitcoin_rpc.clone() {
