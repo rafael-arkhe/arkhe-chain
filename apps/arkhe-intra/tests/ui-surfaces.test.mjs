@@ -387,6 +387,7 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   for (const label of [
     'Comparador de revisões',
     'Revisão base',
+    'Inverter revisões',
     'Revisão alvo',
     'Unificado',
     'Lado a lado',
@@ -397,6 +398,14 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
   ]) {
     assert.ok(comparatorSrc.includes(label), `RevisionComparator missing pt-BR label: ${label}`);
   }
+
+  // O(1) Map indexing and O(k) deduplication (no O(k^2) filter+findIndex)
+  assert.ok(comparatorSrc.includes('new Map'), 'RevisionComparator must index revision entries with new Map');
+  assert.equal(
+    comparatorSrc.includes('.findIndex('),
+    false,
+    'RevisionComparator must not use O(k^2) filter(findIndex) deduplication',
+  );
 
   // Accessible tablist, keyboard navigation, and explicit +/- markers alongside color styling
   assert.ok(comparatorSrc.includes('role="tablist"'), 'RevisionComparator must expose a role="tablist" for layout switching');
@@ -412,6 +421,11 @@ test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessi
     auditoriaCss,
     /\.comparator-select-field select:focus-visible,\s*\.comparator-layout-tabs button:focus-visible,\s*\.comparator-changed-only input:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
     'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for RevisionComparator controls',
+  );
+  assert.match(
+    auditoriaCss,
+    /\.comparator-swap-btn:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
+    'auditoria.css must render a visible 3px var(--arkhe-focus-ring) focus ring for Inverter revisões button',
   );
 
   const tokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');

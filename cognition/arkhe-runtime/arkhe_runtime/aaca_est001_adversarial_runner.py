@@ -25,6 +25,8 @@ from typing import Any
 from arkhe_runtime.aaca_est001_adversarial_contracts import (
     ADV13_REQUIRED_TEST_NAMES,
     ADV_CATALOG,
+    EV14_SEED_MISMATCH_PREFIX,
+    EV14_SOURCE_SUITE_MISMATCH_PREFIX,
     REQUIRED_ADV_TEST_IDS,
     REQUIRED_EXISTING_SUITE_TESTS,
     REQUIRED_PROBE_EVIDENCE_KEYS,
@@ -74,6 +76,7 @@ from arkhe_runtime.experiment_contract import (
     OperationalLimits,
     PosthocMetricRedefinitionError,
     PromptConfigIdentity,
+    jcs_canonical_bytes,
     sha256_jcs_canonical,
     strict_json_loads,
     verify_prereg_jcs_digest,
@@ -1196,9 +1199,87 @@ def _probe_adv_18_ev14_receipt_integrity(seed: int) -> Mapping[str, Any]:
     assert ok_failed is False
     assert "ev14_adv_not_pass:ADV-01:FAIL" in reasons_failed
 
+    # 4. source_suite forjado deve falhar fechado na construção e na verificação
+    spoofed_suite_items = list(full_pass)
+    spoofed_suite_items[0] = AdvProbeResult(
+        adv_id=AdvTestId.ADV_01,
+        source_suite="spoofed.fake.suite",
+        seed=seed,
+        verdict=AdvVerdict.PASS,
+        evidence_hash=dummy_hash,
+        failure_mode=None,
+    )
+    try:
+        build_ev14_adversarial_receipt(
+            run_id=f"adv18-spoofed-suite-{seed}",
+            seed=seed,
+            results=spoofed_suite_items,
+        )
+    except Ev14ContractError as exc:
+        assert exc.reason_code == EV14_SOURCE_SUITE_MISMATCH_PREFIX
+    else:
+        raise AssertionError("build_ev14_adversarial_receipt aceitou source_suite forjado")
+
+    forged_suite_receipt = replace(valid_receipt, results=tuple(spoofed_suite_items))
+    forged_suite_payload = forged_suite_receipt.canonical_payload()
+    object.__setattr__(
+        forged_suite_receipt,
+        "canonical_jcs_json",
+        jcs_canonical_bytes(forged_suite_payload).decode("utf-8"),
+    )
+    object.__setattr__(
+        forged_suite_receipt,
+        "sha256_digest",
+        sha256_jcs_canonical(forged_suite_payload),
+    )
+    ok_spoofed_suite, reasons_spoofed_suite = verify_ev14_adversarial_receipt(forged_suite_receipt)
+    assert ok_spoofed_suite is False
+    assert f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:{AdvTestId.ADV_01.value}" in reasons_spoofed_suite
+
+    # 5. seed divergente deve falhar fechado na construção e na verificação
+    mismatched_seed_items = list(full_pass)
+    mismatched_seed_items[0] = AdvProbeResult(
+        adv_id=AdvTestId.ADV_01,
+        source_suite=ADV_CATALOG[AdvTestId.ADV_01].source_suite,
+        seed=seed + 1,
+        verdict=AdvVerdict.PASS,
+        evidence_hash=dummy_hash,
+        failure_mode=None,
+    )
+    try:
+        build_ev14_adversarial_receipt(
+            run_id=f"adv18-mismatched-seed-{seed}",
+            seed=seed,
+            results=mismatched_seed_items,
+        )
+    except Ev14ContractError as exc:
+        assert exc.reason_code == EV14_SEED_MISMATCH_PREFIX
+    else:
+        raise AssertionError("build_ev14_adversarial_receipt aceitou seed divergente")
+
+    forged_seed_receipt = replace(valid_receipt, results=tuple(mismatched_seed_items))
+    forged_seed_payload = forged_seed_receipt.canonical_payload()
+    object.__setattr__(
+        forged_seed_receipt,
+        "canonical_jcs_json",
+        jcs_canonical_bytes(forged_seed_payload).decode("utf-8"),
+    )
+    object.__setattr__(
+        forged_seed_receipt,
+        "sha256_digest",
+        sha256_jcs_canonical(forged_seed_payload),
+    )
+    ok_mismatched_seed, reasons_mismatched_seed = verify_ev14_adversarial_receipt(
+        forged_seed_receipt
+    )
+    assert ok_mismatched_seed is False
+    assert f"{EV14_SEED_MISMATCH_PREFIX}:{AdvTestId.ADV_01.value}" in reasons_mismatched_seed
+
     return {
         "failed_rejected": not ok_failed,
         "incomplete_rejected": not ok_incomplete,
+        "seed_mismatch_rejected": not ok_mismatched_seed,
+        "spoofed_source_suite_rejected": not ok_spoofed_suite,
         "tampered_rejected": not ok_tampered,
     }
 
