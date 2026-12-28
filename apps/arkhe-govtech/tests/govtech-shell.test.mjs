@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1241,6 +1241,66 @@ test('GovTech usa triggerBlobDownload compartilhado com revogação assíncrona 
     timer.callback();
   }
   assert.deepEqual(revoked, ['blob:govtech-1', 'blob:govtech-2']);
+
+  // Guarda fail-first: nenhuma chamada a triggerBlobDownload / triggerGovBlobDownload em components/ pode ignorar o retorno booleano
+  const componentsDir = resolve(root, 'components');
+  const componentFiles = readdirSync(componentsDir).filter(name => /\.(ts|tsx|js|mjs)$/.test(name)).sort();
+  const callRegex = /\b(trigger(?:Gov)?BlobDownload)\(/g;
+  const capturedPrefixRegex = /(?:(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*|[=?:!&|]\s*|return\s+|if\s*\(\s*!?\s*)$/;
+  let totalCalls = 0;
+
+  for (const file of componentFiles) {
+    const src = readFileSync(resolve(componentsDir, file), 'utf8');
+    for (const match of src.matchAll(callRegex)) {
+      totalCalls += 1;
+      const idx = match.index ?? 0;
+      const prefix = src.slice(Math.max(0, idx - 80), idx);
+      assert.match(
+        prefix,
+        capturedPrefixRegex,
+        `components/${file} deve capturar ou testar o retorno booleano de ${match[1]}(...) em vez de descartá-lo`,
+      );
+    }
+  }
+  assert.ok(totalCalls >= 5, `Esperadas ao menos 5 chamadas de download de blob em components/, encontradas ${totalCalls}`);
+
+  // Verifica tratamento de erro em pt-BR (role="alert") nos 5 handlers de exportação
+  const opsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /async function download\(c: Case\)[\s\S]*?const downloaded = triggerBlobDownload\([\s\S]*?if \(!downloaded\) throw new Error\('Não foi possível exportar o pacote JSON neste ambiente\.'\)/,
+    'download(c) deve lançar erro em pt-BR quando triggerBlobDownload retornar false',
+  );
+  assert.match(
+    appSrc,
+    /function exportEvidenceCsv\(\)[\s\S]*?const downloaded = triggerBlobDownload\([\s\S]*?if \(!downloaded\)[\s\S]*?setError\('Não foi possível exportar as evidências em CSV neste ambiente\.'\)[\s\S]*?return;/,
+    'exportEvidenceCsv() deve acionar setError e retornar sem setSuccess quando triggerBlobDownload retornar false',
+  );
+  assert.match(
+    appSrc,
+    /function exportCasesCsv\(\)[\s\S]*?const downloaded = triggerBlobDownload\([\s\S]*?if \(!downloaded\)[\s\S]*?setError\('Não foi possível exportar os processos em CSV neste ambiente\.'\)[\s\S]*?return;/,
+    'exportCasesCsv() deve acionar setError e retornar sem setSuccess quando triggerBlobDownload retornar false',
+  );
+  assert.match(
+    appSrc,
+    /<GovExecution[\s\S]*?onExportError=\{setError\}/,
+    'GovtechApp deve passar onExportError={setError} para <GovExecution />',
+  );
+  assert.match(
+    opsSrc,
+    /function exportExecutionCsv\(\)[\s\S]*?const downloaded = triggerGovBlobDownload\([\s\S]*?if \(!downloaded\)[\s\S]*?onExportError\?\.\('Não foi possível exportar os recibos de execução em CSV neste ambiente\.'\)[\s\S]*?return;/,
+    'GovExecution.exportExecutionCsv deve acionar onExportError e retornar sem onExportSuccess quando triggerGovBlobDownload retornar false',
+  );
+  assert.match(
+    opsSrc,
+    /function report\(\)[\s\S]*?const downloaded = triggerGovBlobDownload\([\s\S]*?if \(!downloaded\)[\s\S]*?setLocalError\('Não foi possível exportar o plano de piloto em Markdown neste ambiente\.'\)/,
+    'GovPilotScreen.report deve registrar localError em pt-BR quando triggerGovBlobDownload retornar false',
+  );
+  assert.match(
+    opsSrc,
+    /\{!editing && localError && <p role="alert" className="gov-message error">\{localError\}<\/p>\}/,
+    'GovPilotScreen deve renderizar localError com role="alert" fora do modal de edição quando !editing && localError',
+  );
 });
 
 test('govtech-app usa useClipboardCopy com transição idle -> error na falha e sem warnings pós-desmontagem', async () => {
