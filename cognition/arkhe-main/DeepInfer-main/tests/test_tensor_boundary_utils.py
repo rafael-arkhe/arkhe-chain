@@ -26,7 +26,11 @@ Compila os headers e fontes C++20 reais (`csrc/tensor_boundary_utils.hpp`, `csrc
   `OwnedEventHandle`, `== 0` para `BorrowedEventView`, tolerância a `cudaErrorCudartUnloading` no
   destrutor, rejeição fail-closed em handle `0`/movido antes de qualquer `reinterpret_cast`/chamada
   CUDA, holder `std::unique_ptr` em `pybind.cpp` e retenção de `graph_owner_` em
-  `EventRecordNodeHandle`.
+  `EventRecordNodeHandle`;
+- `Lockable` (`csrc/utils/lockable.hpp`) e `BlockManagerMutexAcquire` (`csrc/engine/block_manager.hpp`)
+  garantem rollback de `state_manager` quando o segundo lock (`block_manager->lock()`) lança exceção,
+  destrutor `~BlockManagerMutexAcquire() noexcept` via `unlock_nothrow()` sem `std::terminate` mesmo
+  sob erro de `pthread_mutex_unlock`, e ausência de `abort()` em `clock_gettime`.
 """
 
 from __future__ import annotations
@@ -3342,3 +3346,174 @@ def test_prepare_v4_zos_and_block_load_plan_boundaries(tmp_path: Path) -> None:
     assert res_run.returncode == 0, (
         f"Harness prepare_v4/zos/block_load_plan (ASan+UBSan) falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
     )
+
+
+_BLOCK_MANAGER_EXCEPTION_SAFETY_HARNESS_CPP = r"""
+#include <cerrno>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <sys/time.h>
+#include <thread>
+#include <type_traits>
+#include <utility>
+
+#include <torch/extension.h>
+
+namespace py = pybind11;
+
+#include "engine/block_manager.hpp"
+
+static_assert(
+    noexcept(std::declval<BlockManager &>().unlock_nothrow()),
+    "BlockManager::unlock_nothrow() deve ser noexcept");
+static_assert(
+    std::is_nothrow_destructible_v<BlockManagerMutexAcquire>,
+    "~BlockManagerMutexAcquire() deve ser noexcept");
+
+int main() {
+    auto block_manager = std::make_shared<BlockManager>(8);
+    auto state_manager = std::make_shared<BlockManager>(4);
+    std::shared_ptr<BlockManager> null_manager;
+
+    // 1. Caminho positivo: aquisicao e liberacao normal (com e sem state_manager).
+    {
+        BlockManagerMutexAcquire guard(block_manager, state_manager);
+        (void)guard;
+    }
+    if (block_manager->unlock_nothrow() != EPERM || state_manager->unlock_nothrow() != EPERM) {
+        std::cerr << "Esperava ambos os mutexes liberados apos saida normal de escopo\n";
+        return 1;
+    }
+    {
+        BlockManagerMutexAcquire guard_no_state(block_manager, null_manager);
+        (void)guard_no_state;
+    }
+    if (block_manager->unlock_nothrow() != EPERM) {
+        std::cerr << "Esperava block_manager liberado quando state_manager e nulo\n";
+        return 1;
+    }
+
+    // 2. Rollback quando o 2o lock (block_manager->lock()) falha com excecao:
+    //    Com PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP, manter block_manager travado na mesma thread
+    //    faz block_manager->lock() retornar EDEADLK e lancar std::runtime_error imediatamente.
+    //    state_manager DEVE ser liberado no catch (...) sem vazar o lock nem causar deadlock.
+    block_manager->lock();
+    bool second_lock_threw = false;
+    try {
+        BlockManagerMutexAcquire guard(block_manager, state_manager);
+        (void)guard;
+    } catch (const std::runtime_error &) {
+        second_lock_threw = true;
+    }
+    if (!second_lock_threw) {
+        std::cerr << "Esperava std::runtime_error ao falhar o 2o lock (block_manager->lock())\n";
+        block_manager->unlock_nothrow();
+        return 1;
+    }
+
+    // Verifica que state_manager nao ficou travado (mesma thread e outra thread conseguem adquirir).
+    if (state_manager->unlock_nothrow() != EPERM) {
+        std::cerr << "Vazamento de lock: state_manager permaneceu travado apos falha em block_manager->lock()\n";
+        block_manager->unlock_nothrow();
+        return 1;
+    }
+    bool peer_acquired_state = false;
+    std::thread peer([&]() {
+        state_manager->lock();
+        peer_acquired_state = true;
+        state_manager->unlock();
+    });
+    peer.join();
+    if (!peer_acquired_state) {
+        std::cerr << "Thread auxiliar nao conseguiu adquirir state_manager apos rollback\n";
+        block_manager->unlock_nothrow();
+        return 1;
+    }
+    block_manager->unlock();
+
+    // 3. Rollback quando block_manager e nulo: state_manager deve ser liberado sem vazamento.
+    bool null_bm_threw = false;
+    try {
+        BlockManagerMutexAcquire guard(null_manager, state_manager);
+        (void)guard;
+    } catch (const std::runtime_error &) {
+        null_bm_threw = true;
+    }
+    if (!null_bm_threw || state_manager->unlock_nothrow() != EPERM) {
+        std::cerr << "Esperava excecao e liberacao de state_manager quando block_manager e nulo\n";
+        return 1;
+    }
+
+    // 4. Destrutor noexcept quando pthread_mutex_unlock retorna erro (EPERM):
+    //    Desbloquear manualmente antes do fim do escopo forca pthread_mutex_unlock a retornar EPERM
+    //    no destrutor. Antes da correcao isso disparava TORCH_CHECK -> std::terminate().
+    {
+        BlockManagerMutexAcquire guard(block_manager, state_manager);
+        block_manager->unlock();
+        state_manager->unlock();
+    }
+
+    // Confirma que ambos os mutexes permanecem utilizaveis apos o destrutor noexcept registrar o erro.
+    {
+        BlockManagerMutexAcquire guard_after(block_manager, state_manager);
+        (void)guard_after;
+    }
+
+    return 0;
+}
+"""
+
+
+def test_block_manager_mutex_acquire_exception_safety(tmp_path: Path) -> None:
+    """Compila `lockable.hpp` e `block_manager.hpp` reais com ASan/UBSan e valida exception safety.
+
+    Valida rollback de `state_manager` quando o 2o lock (`block_manager->lock()`) falha com excecao,
+    destrutor `~BlockManagerMutexAcquire() noexcept` sob erro de `pthread_mutex_unlock` (`EPERM`)
+    sem `std::terminate()`, e remocao de `abort()` em `Lockable::lock_()`.
+    """
+    compiler = _find_cxx_compiler()
+    stub_inc = tmp_path / "stubs"
+    (stub_inc / "torch").mkdir(parents=True)
+    (stub_inc / "pybind11").mkdir(parents=True)
+
+    (stub_inc / "torch" / "extension.h").write_text(_ENGINE_TORCH_EXTENSION_H, encoding="utf-8")
+    (stub_inc / "pybind11" / "pybind11.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+    (stub_inc / "pybind11" / "numpy.h").write_text("#pragma once\n#include <torch/extension.h>\n", encoding="utf-8")
+
+    harness = tmp_path / "block_manager_exception_safety_harness.cpp"
+    harness.write_text(_BLOCK_MANAGER_EXCEPTION_SAFETY_HARNESS_CPP, encoding="utf-8")
+    binary = tmp_path / "block_manager_exception_safety_harness"
+
+    cmd = [
+        compiler,
+        "-std=c++20",
+        "-O1",
+        "-g",
+        "-fsanitize=address,undefined",
+        "-fno-omit-frame-pointer",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-pthread",
+        "-I",
+        str(stub_inc),
+        "-I",
+        str(_CSRC_DIR),
+        str(harness),
+        "-o",
+        str(binary),
+    ]
+    res_compile = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert res_compile.returncode == 0, f"Falha ao compilar lockable.hpp/block_manager.hpp com ASan/UBSan:\n{res_compile.stderr}"
+
+    res_run = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
+    assert res_run.returncode == 0, f"Harness BlockManagerMutexAcquire falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
+    assert "BlockManagerMutexAcquire destructor failed to unlock block_manager" in res_run.stderr
+    assert "BlockManagerMutexAcquire destructor failed to unlock state_manager" in res_run.stderr
+
+    lockable_src = (_CSRC_DIR / "utils" / "lockable.hpp").read_text(encoding="utf-8")
+    assert "abort()" not in lockable_src
+    assert "TORCH_CHECK(clock_gettime(" in lockable_src
+    assert "int unlock_nothrow_() noexcept" in lockable_src
