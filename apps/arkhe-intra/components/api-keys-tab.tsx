@@ -8,9 +8,11 @@ import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 import {
   DEFAULT_API_KEY_FILTERS,
   filterApiKeys,
+  formatApiKeyPrefixDisplay,
   hasActiveApiKeyFilters,
   loadApiKeyFilters,
   parseApiKeyFiltersFromSearchParams,
+  resolveCopyableApiKeyPrefix,
   saveApiKeyFilters,
   serializeApiKeyFiltersToSearchParams,
   type ApiKeyEnvironmentFilter,
@@ -18,7 +20,7 @@ import {
   type ApiKeyStatusFilter,
 } from '@/lib/api-keys-client.mjs';
 import type { ApiKeySecretSyncStatus, SecretProviderHealth } from '@/lib/types';
-import { Empty, Notice, QueryPanelState, SearchFilterField } from '@/components/ui';
+import { CopyButton, Empty, Notice, QueryPanelState, SearchFilterField } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 
 export type ApiKeyItem = {
@@ -671,7 +673,7 @@ export function ApiKeysTab() {
                 {hasActiveApiKeyFilters(filters) ? (
                   <button
                     type="button"
-                    className="button secondary"
+                    className="button secondary api-tokens-clear-btn"
                     onClick={clearFilters}
                   >
                     Limpar filtros
@@ -709,10 +711,35 @@ export function ApiKeysTab() {
                   <tbody>
                     {filteredKeys.map(item => {
                       const isRevoked = item.status === 'revoked';
+                      const copyablePrefix = resolveCopyableApiKeyPrefix(item.keyPrefix);
                       return (
                         <tr key={item.id} className={isRevoked ? 'is-revoked' : ''}>
                           <td className="api-key-col-name">{item.name}</td>
-                          <td className="api-key-col-mono">{item.keyPrefix}...</td>
+                          <td className="api-key-col-mono" title={copyablePrefix ?? undefined}>
+                            <div className="nonce-id-cell">
+                              <span>{formatApiKeyPrefixDisplay(item.keyPrefix)}</span>
+                              {copyablePrefix ? (
+                                <CopyButton
+                                  value={copyablePrefix}
+                                  ariaLabel={`Copiar prefixo ${copyablePrefix}`}
+                                  title="Copiar prefixo da chave de API"
+                                  copiedAnnouncement={`Prefixo ${copyablePrefix} copiado para a área de transferência.`}
+                                  failedAnnouncement="Não foi possível copiar o prefixo da chave de API."
+                                  className="nonce-copy-btn"
+                                  iconSize={14}
+                                  onCopySuccess={() => setError('')}
+                                  onCopyError={cause =>
+                                    setError(
+                                      formatUiError(
+                                        cause,
+                                        'Não foi possível copiar o prefixo da chave de API. Confira a permissão do navegador.',
+                                      ),
+                                    )
+                                  }
+                                />
+                              ) : null}
+                            </div>
+                          </td>
                           <td className="api-key-col-mono">{item.seat}</td>
                           <td>
                             <div className="api-key-scope-list">
