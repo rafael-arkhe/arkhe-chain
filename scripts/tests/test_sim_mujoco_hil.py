@@ -295,6 +295,68 @@ sys.exit(1)
         with self.assertRaises(ValueError):
             bridge_mod.SafetyDaemonBridge(dummy, max_stderr_bytes=True)  # type: ignore[arg-type]
 
+    def test_perturbation_config_rejects_non_finite_and_invalid_ticks(self) -> None:
+        valid_default = sim_hil.PerturbationConfig()
+        self.assertEqual(valid_default.mass_scale, 1.0)
+        self.assertEqual(valid_default.friction_scale, 1.0)
+        self.assertEqual(valid_default.latency_ms, 0)
+
+        valid_custom = sim_hil.PerturbationConfig(
+            mass_scale=1.25,
+            friction_scale=0.5,
+            latency_ms=4,
+            heartbeat_dropout_at_tick=0,
+            hardware_estop_at_tick=10,
+            over_torque_command_nm=-120.0,
+            over_torque_start_tick=0,
+        )
+        self.assertEqual(valid_custom.over_torque_command_nm, -120.0)
+        self.assertEqual(
+            sim_hil.PerturbationConfig(over_torque_command_nm=0.0).over_torque_command_nm, 0.0
+        )
+
+        invalid_kwargs_cases: tuple[dict[str, Any], ...] = (
+            {"mass_scale": float("nan")},
+            {"mass_scale": float("inf")},
+            {"mass_scale": float("-inf")},
+            {"mass_scale": 0.0},
+            {"mass_scale": -1.0},
+            {"mass_scale": True},
+            {"mass_scale": False},
+            {"friction_scale": float("nan")},
+            {"friction_scale": float("inf")},
+            {"friction_scale": float("-inf")},
+            {"friction_scale": 0.0},
+            {"friction_scale": -0.5},
+            {"friction_scale": True},
+            {"friction_scale": False},
+            {"over_torque_command_nm": float("nan")},
+            {"over_torque_command_nm": float("inf")},
+            {"over_torque_command_nm": float("-inf")},
+            {"over_torque_command_nm": True},
+            {"over_torque_command_nm": False},
+            {"latency_ms": -1},
+            {"latency_ms": True},
+            {"latency_ms": False},
+            {"latency_ms": 1.5},
+            {"heartbeat_dropout_at_tick": -1},
+            {"heartbeat_dropout_at_tick": True},
+            {"heartbeat_dropout_at_tick": False},
+            {"heartbeat_dropout_at_tick": 2.5},
+            {"hardware_estop_at_tick": -1},
+            {"hardware_estop_at_tick": True},
+            {"hardware_estop_at_tick": False},
+            {"hardware_estop_at_tick": 3.5},
+            {"over_torque_start_tick": -1},
+            {"over_torque_start_tick": True},
+            {"over_torque_start_tick": False},
+            {"over_torque_start_tick": 0.5},
+        )
+        for kwargs in invalid_kwargs_cases:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    sim_hil.PerturbationConfig(**kwargs)
+
 
 @unittest.skipIf(mujoco is None, "dependência opcional 'mujoco' não instalada")
 class TestSimMujocoHil(unittest.TestCase):
