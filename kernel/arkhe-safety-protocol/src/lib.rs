@@ -14,6 +14,9 @@ use serde::{
 };
 use std::collections::HashSet;
 use std::fmt;
+use std::fs::File;
+use std::io::{BufRead, Read};
+use std::path::Path;
 use thiserror::Error;
 
 /// Versão canônica do protocolo de segurança IPC.
@@ -80,6 +83,86 @@ pub enum ProtocolError {
     InvalidHeartbeatUpdate(String),
     #[error("regressão de relógio monotônico detectada: anterior={previous_ns} ns > atual={current_ns} ns")]
     ClockFault { previous_ns: u64, current_ns: u64 },
+}
+
+/// Erros fail-closed de leitura limitada de arquivos e linhas (`O(min(M, MAX))`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum BoundedIoError {
+    #[error("falha de I/O ao ler entrada limitada: {0}")]
+    Io(String),
+    #[error("entrada excede o limite máximo permitido de {max_bytes} bytes")]
+    LimitExceeded { max_bytes: u64 },
+    #[error("entrada não contém UTF-8 válido: {0}")]
+    InvalidUtf8(String),
+}
+
+/// Lê um arquivo UTF-8 em disco com teto rígido de `max_bytes` (`O(min(M, max_bytes))`).
+///
+/// Falha fechado com [`BoundedIoError::LimitExceeded`] antes de alocar além do teto
+/// (validando tanto o tamanho reportado em metadados quanto os bytes efetivamente lidos
+/// via [`Read::take`], protegendo contra arquivos crescentes ou FIFOs).
+pub fn read_bounded_file_to_string(path: &Path, max_bytes: u64) -> Result<String, BoundedIoError> {
+    let file = File::open(path).map_err(|e| BoundedIoError::Io(e.to_string()))?;
+    let mut initial_cap = 0usize;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > max_bytes {
+            return Err(BoundedIoError::LimitExceeded { max_bytes });
+        }
+        initial_cap = meta.len().min(64 * 1024) as usize;
+    }
+
+    let mut buf = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| BoundedIoError::Io(e.to_string()))?;
+
+    if (buf.len() as u64) > max_bytes {
+        return Err(BoundedIoError::LimitExceeded { max_bytes });
+    }
+
+    String::from_utf8(buf).map_err(|e| BoundedIoError::InvalidUtf8(e.to_string()))
+}
+
+/// Lê uma única linha UTF-8 delimitada por `\n` (ou EOF) reutilizando `buf`, com teto
+/// rígido de `max_bytes` bytes por linha (`O(min(M, max_bytes))` em tempo e espaço).
+///
+/// - Retorna `Ok(None)` ao atingir EOF (0 bytes lidos).
+/// - Retorna `Err(BoundedIoError::LimitExceeded)` imediatamente caso a linha ultrapasse
+///   `max_bytes` (inclusive quando não houver delimitador `\n`), limpando `buf`.
+/// - Remove o terminador `\n` (e `\r\n`) final de forma compatível com `BufRead::lines()`.
+pub fn read_bounded_line<'a>(
+    reader: &mut impl BufRead,
+    buf: &'a mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Option<&'a str>, BoundedIoError> {
+    buf.clear();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let read_bytes = reader
+        .take(limit)
+        .read_until(b'\n', buf)
+        .map_err(|e| BoundedIoError::Io(e.to_string()))?;
+
+    if read_bytes == 0 {
+        return Ok(None);
+    }
+
+    if read_bytes > max_bytes {
+        buf.clear();
+        return Err(BoundedIoError::LimitExceeded {
+            max_bytes: max_bytes as u64,
+        });
+    }
+
+    if buf.ends_with(b"\n") {
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+    }
+
+    std::str::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| BoundedIoError::InvalidUtf8(e.to_string()))
 }
 
 /// Carimbo de tempo estritamente monotônico em nanossegundos (`CLOCK_MONOTONIC` / `Instant`).
@@ -1223,6 +1306,73 @@ mod tests {
         assert!(matches!(
             tampered.verify(&vk),
             Err(ProtocolError::InvalidSignature(_))
+        ));
+    }
+
+    #[test]
+    fn read_bounded_file_to_string_enforces_limit_and_utf8() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-protocol-bounded-file-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let exact_path = dir.join("exact.txt");
+        std::fs::write(&exact_path, "abcdef").unwrap();
+        assert_eq!(
+            read_bounded_file_to_string(&exact_path, 6).unwrap(),
+            "abcdef"
+        );
+        assert_eq!(
+            read_bounded_file_to_string(&exact_path, 5),
+            Err(BoundedIoError::LimitExceeded { max_bytes: 5 })
+        );
+
+        let invalid_utf8_path = dir.join("invalid.bin");
+        std::fs::write(&invalid_utf8_path, [0xffu8, 0xfe, 0xfd]).unwrap();
+        assert!(matches!(
+            read_bounded_file_to_string(&invalid_utf8_path, 16),
+            Err(BoundedIoError::InvalidUtf8(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_bounded_line_reuses_buffer_and_rejects_oversized_or_invalid_utf8() {
+        use std::io::Cursor;
+
+        let mut cursor = Cursor::new(b"linha-1\nlinha-2\r\nlinha-3".as_slice());
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_bounded_line(&mut cursor, &mut buf, 16).unwrap(),
+            Some("linha-1")
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, &mut buf, 16).unwrap(),
+            Some("linha-2")
+        );
+        assert_eq!(
+            read_bounded_line(&mut cursor, &mut buf, 16).unwrap(),
+            Some("linha-3")
+        );
+        assert_eq!(read_bounded_line(&mut cursor, &mut buf, 16).unwrap(), None);
+
+        // Linha sem '\n' acima do limite falha fechado em O(min(M, MAX)).
+        let oversized = vec![b'x'; 64];
+        let mut oversized_cursor = Cursor::new(oversized.as_slice());
+        assert_eq!(
+            read_bounded_line(&mut oversized_cursor, &mut buf, 16),
+            Err(BoundedIoError::LimitExceeded { max_bytes: 16 })
+        );
+        assert!(buf.is_empty());
+
+        // UTF-8 inválido falha fechado.
+        let mut bad_utf8 = Cursor::new([0xffu8, 0xfe, b'\n'].as_slice());
+        assert!(matches!(
+            read_bounded_line(&mut bad_utf8, &mut buf, 16),
+            Err(BoundedIoError::InvalidUtf8(_))
         ));
     }
 }
