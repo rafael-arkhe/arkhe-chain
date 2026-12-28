@@ -59,6 +59,7 @@ class ICOQKDProtocol:
         self.p_detect_eve = p_detect_eve
         self.detection_threshold = 1
         self.n_detected_total = 0
+        self.seed = seed
         self._rng = rng if rng is not None else np.random.default_rng(seed)
 
     def calibrate_threshold(self, alpha: float = 0.01) -> int:
@@ -69,23 +70,46 @@ class ICOQKDProtocol:
         self.detection_threshold = max(1, k)
         return self.detection_threshold
 
-    def _detection_probability(self, has_eve: bool, eve_strength: float = 0.3) -> float:
+    def _quantum_switch_amplitude(
+        self, phase_control: float, eve_perturbation: float = 0.0
+    ) -> tuple[complex, complex]:
         """
-        Probabilidade de detecção baseada na visibilidade e no ruído do switch.
+        Modela o quantum switch com amplitudes complexas.
 
-        Contrato:
-        - Requer ``0.0 <= eve_strength <= 1.0``.
-        - Sem Eve: ``p_det = p_detect_honest`` (ruído honesto do switch).
-        - Com Eve: compõe ``p_detect_honest`` com ``p_eve_only = 0.5 * eve_strength``
-          via ``1 - (1 - p_detect_honest) * (1 - p_eve_only)``, garantindo
-          monotonicidade ``p_det(Eve) >= p_detect_honest``.
+        α = amplitude de |A antes de B⟩
+        β = amplitude de |B antes de A⟩
+
+        Eve, ao interceptar, introduz uma perturbação de fase
+        que reduz a visibilidade da interferência.
+        """
+        alpha = np.exp(1j * phase_control) / np.sqrt(2)
+        beta = np.exp(-1j * phase_control) / np.sqrt(2)
+
+        if eve_perturbation > 0:
+            alpha = alpha * np.exp(1j * eve_perturbation)
+            beta = beta * np.exp(-1j * eve_perturbation)
+
+        return alpha, beta
+
+    def _detection_probability(
+        self, has_eve: bool, eve_strength: float = 0.3, phase_control: float = 0.0
+    ) -> float:
+        """
+        Probabilidade de detecção derivada da interferência do quantum switch:
+
+            p_det = (1 - (1 - 2 * p_detect_honest) * 2 * Re(α* β)) / 2
+
+        Requer ``0.0 <= eve_strength <= 1.0`` (falha fechada com ``ValueError``)
+        e garante ``p_det ∈ [p_detect_honest, 1.0]``.
         """
         if not (0.0 <= eve_strength <= 1.0):
             raise ValueError(f"eve_strength deve estar em [0.0, 1.0], recebido: {eve_strength}")
-        if not has_eve:
-            return self.p_detect_honest
-        p_eve_only = 0.5 * eve_strength
-        return 1.0 - (1.0 - self.p_detect_honest) * (1.0 - p_eve_only)
+        eve_perturbation = float(eve_strength) * (np.pi / 2.0) if has_eve else 0.0
+        alpha, beta = self._quantum_switch_amplitude(phase_control, eve_perturbation)
+        interference = float(2.0 * np.real(np.conj(alpha) * beta))
+        baseline_visibility = 1.0 - 2.0 * self.p_detect_honest
+        p_det = (1.0 - baseline_visibility * interference) / 2.0
+        return float(np.clip(p_det, self.p_detect_honest, 1.0))
 
     def run_session(
         self,
@@ -94,16 +118,18 @@ class ICOQKDProtocol:
         eve_strength: float = 0.3,
         seed: int | None = None,
         rng: np.random.Generator | None = None,
+        phase_control: float = 0.0,
     ) -> ICOQKDResult:
         """
-        Executa uma sessão de QKD-ICO.
+        Executa uma sessão de QKD-ICO com gerador aleatório isolado.
 
         Args:
             has_eve: se True, Eve está presente
             eve_intercept_prob: fração de qubits interceptados
-            eve_strength: força da perturbação de fase de Eve em [0.0, 1.0]
-            seed: semente opcional para gerador reproduzível desta sessão
+            eve_strength: força normalizada da perturbação de fase de Eve em [0.0, 1.0]
+            seed: semente opcional para reprodutibilidade determinística isolada
             rng: instância opcional de ``np.random.Generator`` para esta sessão
+            phase_control: fase de controle do quantum switch (radianos)
         """
         if seed is not None and rng is not None:
             raise ValueError("Forneça apenas 'seed' ou 'rng', não ambos.")
@@ -114,6 +140,13 @@ class ICOQKDProtocol:
         else:
             session_rng = self._rng
 
+        p_det_honest = self._detection_probability(False, 0.0, phase_control=phase_control)
+        p_det_eve = (
+            self._detection_probability(True, eve_strength, phase_control=phase_control)
+            if has_eve
+            else p_det_honest
+        )
+
         control_measurements = []
         key_bits = []
         n_detected = 0
@@ -121,9 +154,9 @@ class ICOQKDProtocol:
         for _ in range(self.n_qubits):
             # Eve intercepta?
             if has_eve and session_rng.random() < eve_intercept_prob:
-                p_det = self._detection_probability(True, eve_strength)
+                p_det = p_det_eve
             else:
-                p_det = self.p_detect_honest
+                p_det = p_det_honest
 
             # Detecção?
             if session_rng.random() < p_det:

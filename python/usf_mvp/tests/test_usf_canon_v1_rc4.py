@@ -24,6 +24,7 @@ from __future__ import annotations
 import ast
 import copy
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -1475,6 +1476,152 @@ def test_22_strict_provisional_enum_lock_and_authoritative_reconciler() -> None:
             "RECONCILER_UNEXPECTED_REPORT",
             f"relatório de reconciliação inesperado: {diff_rep}",
         )
+
+
+def test_23_graph_dag_large_fanout_lexicographic_parity_and_profile_cache() -> None:
+    """Verifica paridade lexicográfica em DAG fan-out grande (V=2000/E=3997) e contrato de cache."""
+    # 1. Contrato de cache em `load_rc4_normative_profile` (reuso por chave resolvida + invalidação)
+    profile_default = load_rc4_normative_profile()
+    profile_repeat = load_rc4_normative_profile()
+    profile_explicit = load_rc4_normative_profile(default_rc4_schema_dir())
+    require_rc4(
+        profile_default is profile_repeat,
+        "PROFILE_CACHE_NOT_REUSED",
+        "chamadas repetidas a load_rc4_normative_profile() devem reutilizar a instância em cache",
+    )
+    require_rc4(
+        profile_default is profile_explicit,
+        "PROFILE_CACHE_RESOLVED_PATH_MISMATCH",
+        "schema_dir=None e default_rc4_schema_dir() devem compartilhar a mesma entrada de cache",
+    )
+
+    src_profile = default_rc4_schema_dir() / "usf_canon_v1_rc4_normative_profile.json"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_dir_path = Path(tmpdir)
+        tmp_profile = tmp_dir_path / "usf_canon_v1_rc4_normative_profile.json"
+        raw_text = src_profile.read_text(encoding="utf-8")
+        tmp_profile.write_text(raw_text, encoding="utf-8")
+
+        p_tmp_1 = load_rc4_normative_profile(tmp_dir_path)
+        p_tmp_2 = load_rc4_normative_profile(tmp_dir_path)
+        require_rc4(
+            p_tmp_1 is p_tmp_2,
+            "PROFILE_CACHE_TMP_NOT_REUSED",
+            "leitura repetida no mesmo caminho temporário deve reutilizar o cache",
+        )
+
+        # Invalidação por `st_mtime_ns` (mesmo conteúdo e tamanho)
+        st_before = tmp_profile.stat()
+        os.utime(tmp_profile, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 1_000_000))
+        p_tmp_mtime = load_rc4_normative_profile(tmp_dir_path)
+        require_rc4(
+            p_tmp_mtime is not p_tmp_1,
+            "PROFILE_CACHE_MTIME_NOT_INVALIDATED",
+            "alteração em st_mtime_ns deve invalidar a entrada do cache",
+        )
+
+        # Invalidação por `st_size` preservando exatamente o mesmo `st_mtime_ns`
+        st_mtime_ref = tmp_profile.stat()
+        tmp_profile.write_text(raw_text + "\n", encoding="utf-8")
+        os.utime(tmp_profile, ns=(st_mtime_ref.st_atime_ns, st_mtime_ref.st_mtime_ns))
+        p_tmp_size = load_rc4_normative_profile(tmp_dir_path)
+        require_rc4(
+            p_tmp_size is not p_tmp_mtime,
+            "PROFILE_CACHE_SIZE_NOT_INVALIDATED",
+            "alteração em st_size deve invalidar a entrada do cache mesmo com st_mtime_ns igual",
+        )
+
+    # 2. Paridade lexicográfica de Kahn em grafo fan-out grande (V=2000, E=3997)
+    verifier = UsfRc4SemanticGateVerifier(profile_default)
+    ev_ref = _sample_evidence_ref(1)
+    node_count = 2000
+    expected_order = [f"n{i:04d}" for i in range(node_count)]
+    nodes = [
+        {
+            "node_id": nid,
+            "node_type": "COMPONENT",
+            "authority_id": "auth-u",
+            "provenance": ev_ref,
+            "observed_at_ms": 100,
+            "valid_from_ms": 100,
+            "valid_until_ms": 200,
+        }
+        for nid in reversed(expected_order)
+    ]
+
+    # n0000 -> n0001..n1999 (1999 arestas) e n0001 -> n0002..n1999 (1998 arestas) = 3997 arestas
+    edges: list[dict[str, Any]] = []
+    edge_idx = 0
+    for dst_idx in range(node_count - 1, 0, -1):
+        edge_idx += 1
+        edges.append(
+            {
+                "edge_id": f"e{edge_idx:04d}",
+                "relation": "DEPENDS_ON",
+                "source_node_id": "n0000",
+                "target_node_id": f"n{dst_idx:04d}",
+                "authority_id": "auth-u",
+                "provenance": ev_ref,
+                "observed_at_ms": 100,
+                "valid_from_ms": 100,
+                "valid_until_ms": 200,
+            }
+        )
+    for dst_idx in range(node_count - 1, 1, -1):
+        edge_idx += 1
+        edges.append(
+            {
+                "edge_id": f"e{edge_idx:04d}",
+                "relation": "DEPENDS_ON",
+                "source_node_id": "n0001",
+                "target_node_id": f"n{dst_idx:04d}",
+                "authority_id": "auth-u",
+                "provenance": ev_ref,
+                "observed_at_ms": 100,
+                "valid_from_ms": 100,
+                "valid_until_ms": 200,
+            }
+        )
+    require_rc4(
+        len(nodes) == 2000 and len(edges) == 3997,
+        "DAG_BENCH_FIXTURE_SIZE_MISMATCH",
+        f"esperado V=2000/E=3997, obtido V={len(nodes)}/E={len(edges)}",
+    )
+
+    large_dag_proof = {
+        "schema_version": "1.0.0-rc4",
+        "proof_id": "gcp-dag-fanout-2000",
+        "domain_id": "dom-01",
+        "universe_authority_id": "auth-u",
+        "snapshot_id": "snap-fanout-01",
+        "expected_inventory_digest": sha256_bytes(b"exp-2000"),
+        "observed_inventory_digest": sha256_bytes(b"obs-2000"),
+        "automaton_digest": sha256_bytes(b"aut-2000"),
+        "nodes": nodes,
+        "edges": edges,
+        "source_evidence": [ev_ref],
+        "coverage_start_ms": 100,
+        "coverage_end_ms": 200,
+        "signatures": [
+            {
+                "algorithm": "Ed25519",
+                "key_id": "k1",
+                "authority_id": "a1",
+                "signature": b"\x44" * 64,
+            }
+        ],
+        "enumeration_method": "STATIC_DAG_AUDIT",
+        "query_digest": sha256_bytes(b"q-2000"),
+        "result_digest": sha256_bytes(b"r-2000"),
+        "expected_entity_ids": expected_order,
+        "observed_entity_ids": expected_order,
+    }
+    topo_order = verifier.verify_graph_dag_acyclicity(large_dag_proof)
+    require_rc4(
+        topo_order == expected_order,
+        "DAG_LARGE_FANOUT_ORDER_MISMATCH",
+        f"ordem topológica divergente em V=2000/E=3997 (primeiros 5: {topo_order[:5]})",
+    )
 
 
 def run_all_rc4_checks() -> dict[str, Any]:
