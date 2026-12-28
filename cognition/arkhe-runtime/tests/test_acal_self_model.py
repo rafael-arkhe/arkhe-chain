@@ -1244,8 +1244,11 @@ def test_self_model_longitudinal_history_persists_across_wal_restore(tmp_path: P
     assert restored_bounded.longitudinal_history == bounded.longitudinal_history
     assert restored_bounded.max_history_entries == 4
 
-    # Controle negativo fail-closed: histórico adulterado na restauração é rejeitado.
+    # Controle negativo fail-closed: histórico adulterado na restauração é rejeitado sem rasgar estado.
+    pre_tamper_state = restored_bounded.capture_state()
     tampered_snap = dict(bounded_snap)
+    tampered_snap["step_index"] = 999
+    tampered_snap["attention_schema_active"] = False
     tampered_snap["longitudinal_history"] = [
         {
             "run_index": 0,
@@ -1258,6 +1261,7 @@ def test_self_model_longitudinal_history_persists_across_wal_restore(tmp_path: P
     ]
     with pytest.raises(ValueError, match="state_digest"):
         restored_bounded.restore_state(tampered_snap)
+    assert restored_bounded.capture_state() == pre_tamper_state
 
 
 def test_self_model_history_digest_enforces_utf8_nfc_jcs() -> None:
