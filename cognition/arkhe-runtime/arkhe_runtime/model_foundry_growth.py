@@ -825,12 +825,17 @@ def _require_sha256_hex(
             reason=f"invalid_{field_name}",
         )
     try:
-        bytes.fromhex(cleaned)
+        raw = bytes.fromhex(cleaned)
     except ValueError as exc:
         raise error_cls(
             f"Campo '{field_name}' contém caracteres hexadecimais inválidos.",
             reason=f"invalid_{field_name}",
         ) from exc
+    if len(raw) != 32:
+        raise error_cls(
+            f"Campo '{field_name}' contém caracteres hexadecimais inválidos.",
+            reason=f"invalid_{field_name}",
+        )
     return cleaned
 
 

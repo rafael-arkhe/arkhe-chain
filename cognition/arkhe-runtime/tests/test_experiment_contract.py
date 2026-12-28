@@ -4543,3 +4543,49 @@ def test_run_pretraining_steps_gradient_accumulation_equivalence_and_rank_shardi
     assert summary_r0.loss_history != summary_r1.loss_history
     assert summary_r0.rank == 0 and summary_r0.world_size == 2
     assert summary_r1.rank == 1 and summary_r1.world_size == 2
+
+
+def test_experiment_pretraining_isoflop_hex_validators_reject_whitespace_bypass() -> None:
+    """Fail-closed: validadores hex de experiment_contract, pretraining_arch_contract e isoflop rejeitam whitespace."""
+    from dataclasses import replace
+
+    from arkhe_runtime.experiment_contract import ExperimentContractError, _require_hex
+    from arkhe_runtime.isoflop_scaling_fitter import (
+        IsoFlopEmpiricalRunReport,
+        IsoFlopScalingError,
+        verify_isoflop_empirical_report,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        PretrainingArchContractError,
+        _require_hex64,
+    )
+
+    assert _require_hex("a" * 64, 64, "digest") == "a" * 64
+    assert _require_hex64("b" * 64, "digest") == "b" * 64
+
+    bad_hex64_cases = (
+        " " * 64,
+        "a" * 30 + "  " + "b" * 32,
+        "0" * 62 + "  ",
+        "a" * 31 + "\t\n" + "b" * 31,
+        "  " + "a" * 62,
+    )
+    for bad_hex in bad_hex64_cases:
+        with pytest.raises(ExperimentContractError) as exc_exp:
+            _require_hex(bad_hex, 64, "digest")
+        assert exc_exp.value.reason == "invalid_digest"
+
+        with pytest.raises(PretrainingArchContractError) as exc_pre:
+            _require_hex64(bad_hex, "digest")
+        assert exc_pre.value.reason == "invalid_digest"
+
+    base_report = IsoFlopEmpiricalRunReport.from_measurement(
+        predicted_loss=2.15,
+        actual_loss=2.16,
+        forecast_id="fc-isoflop-whitespace-test",
+    )
+    for bad_digest in ("a" * 30 + "  " + "b" * 32, "a" * 31 + "\t\n" + "b" * 31):
+        tampered = replace(base_report, evidence_digest=bad_digest)
+        with pytest.raises(IsoFlopScalingError) as exc_iso:
+            verify_isoflop_empirical_report(tampered)
+        assert exc_iso.value.reason == "invalid_isoflop_empirical_report_digest"

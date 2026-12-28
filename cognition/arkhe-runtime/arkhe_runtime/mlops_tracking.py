@@ -202,12 +202,17 @@ def _require_non_zero_hex(
             reason=f"invalid_{field_name}",
         )
     try:
-        bytes.fromhex(cleaned)
+        raw = bytes.fromhex(cleaned)
     except ValueError as exc:
         raise MlopsTrackingError(
             f"Campo '{field_name}' contém caracteres hexadecimais inválidos.",
             reason=f"invalid_{field_name}",
         ) from exc
+    if len(raw) * 2 != len(cleaned):
+        raise MlopsTrackingError(
+            f"Campo '{field_name}' contém caracteres hexadecimais inválidos.",
+            reason=f"invalid_{field_name}",
+        )
     if cleaned == "0" * len(cleaned):
         raise MlopsTrackingError(
             f"Campo '{field_name}' não pode ser o digest nulo (all-zeros).",
