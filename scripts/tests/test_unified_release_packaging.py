@@ -23,6 +23,9 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   de `scripts/unified_release_packaging.py`,
   `test_check_rejects_duplicate_json_keys_and_non_finite_constants_and_emits_remediation_hint`
   falha imediatamente.
+- Se a flag `--check-paths` ou a indexação `O(F)` / consulta `O(k)` via `set` de caminhos
+  rastreados for removida ou deixar de detectar drift em artefatos alterados,
+  `test_check_paths_detects_tracked_drift_in_ok_and_ignores_untracked` falha imediatamente.
 """
 
 from __future__ import annotations
@@ -496,6 +499,124 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             mismatch_err_text = mismatch_stderr.getvalue()
             self.assertIn(f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]", mismatch_err_text)
             self.assertIn(expected_remediation_cmd, mismatch_err_text)
+
+    def test_check_paths_detects_tracked_drift_in_ok_and_ignores_untracked(self) -> None:
+        """Falha se `--check-paths` ou o índice O(F)/O(k) via `set` for removido ou não detectar drift."""
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        expected_remediation_cmd = "python3 scripts/unified_release_packaging.py --generate --check"
+        tracked_cargo = "cognition/arkhe-cognition-sdk/Cargo.toml"
+        tracked_sdk = "packaging/core/sdk/arkhe_sdk.py"
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            base_manifest = tmp_path / "valid-release-manifest.json"
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                gen_rc = unified.main(["--generate", "--manifest", str(base_manifest)])
+            self.assertEqual(gen_rc, 0)
+            valid_manifest = json.loads(base_manifest.read_text(encoding="utf-8"))
+
+            # 1. Índice O(F) deve retornar `set[str]` contendo todos os caminhos rastreados.
+            tracked_index = unified.collect_tracked_manifest_paths(valid_manifest)
+            self.assertIsInstance(tracked_index, set)
+            self.assertIn(tracked_cargo, tracked_index)
+            self.assertIn(tracked_sdk, tracked_index)
+            self.assertNotIn("README.md", tracked_index)
+
+            # 2. Caminhos não rastreados devem retornar PASS (exit 0) em O(k) sem falso positivo.
+            untracked_stdout = io.StringIO()
+            with (
+                contextlib.redirect_stdout(untracked_stdout),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                untracked_rc = unified.main(
+                    [
+                        "--manifest",
+                        str(base_manifest),
+                        "--check-paths",
+                        "README.md",
+                        "docs/STATUS.md",
+                        "/tmp/outside-repo-sentinel.txt",
+                    ]
+                )
+            self.assertEqual(untracked_rc, 0)
+            self.assertIn("PASS", untracked_stdout.getvalue())
+
+            # 3. Caminhos rastreados íntegros (inclusive ./, separador \ e absoluto) devem passar.
+            tracked_stdout = io.StringIO()
+            with (
+                contextlib.redirect_stdout(tracked_stdout),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                tracked_rc = unified.main(
+                    [
+                        "--manifest",
+                        str(base_manifest),
+                        "--check-paths",
+                        f"./{tracked_cargo}",
+                        tracked_sdk.replace("/", "\\"),
+                        str(ROOT / tracked_cargo),
+                    ]
+                )
+            self.assertEqual(tracked_rc, 0)
+            tracked_out_text = tracked_stdout.getvalue()
+            self.assertIn("PASS", tracked_out_text)
+            self.assertIn(tracked_cargo, tracked_out_text)
+            self.assertIn(tracked_sdk, tracked_out_text)
+
+            # 4. Drift em caminho rastreado deve falhar fechado (exit 1) com código e remediação.
+            drifted_obj = copy.deepcopy(valid_manifest)
+            mutated = False
+            for iface in drifted_obj["interfaces"]:
+                for art in iface["artifacts"]:
+                    if art["path"] == tracked_cargo:
+                        orig = art["sha256"]
+                        art["sha256"] = ("f" if orig[0] != "f" else "e") + orig[1:]
+                        mutated = True
+            self.assertTrue(mutated)
+            drifted_manifest = tmp_path / "drifted-release-manifest.json"
+            drifted_manifest.write_text(
+                json.dumps(drifted_obj, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+            # Caminho não rastreado contra manifesto com drift em outro arquivo segue O(k) -> PASS.
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                unrelated_rc = unified.main(
+                    [
+                        "--manifest",
+                        str(drifted_manifest),
+                        "--check-paths",
+                        "README.md",
+                    ]
+                )
+            self.assertEqual(unrelated_rc, 0)
+
+            # Caminho rastreado com drift deve falhar fechado imediatamente.
+            drift_stderr = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(drift_stderr),
+            ):
+                drift_rc = unified.main(
+                    [
+                        "--manifest",
+                        str(drifted_manifest),
+                        "--check-paths",
+                        "README.md",
+                        tracked_cargo,
+                    ]
+                )
+            self.assertEqual(drift_rc, 1)
+            drift_err_text = drift_stderr.getvalue()
+            self.assertIn(f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]", drift_err_text)
+            self.assertIn(tracked_cargo, drift_err_text)
+            self.assertIn(expected_remediation_cmd, drift_err_text)
 
 
 if __name__ == "__main__":
