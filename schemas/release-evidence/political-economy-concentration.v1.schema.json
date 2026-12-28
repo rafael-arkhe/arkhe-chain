@@ -108,6 +108,7 @@
           },
           "dimensions": {
             "type": "object",
+            "description": "Participação do maior ator (top_actor_share_bps = max(participant_shares_bps[dim])) em cada dimensão obrigatória do segmento, em inteiros bps (1..10000).",
             "additionalProperties": false,
             "required": [
               "market_share_bps",
@@ -116,10 +117,10 @@
               "bargaining_power_index_bps"
             ],
             "properties": {
-              "market_share_bps": { "$ref": "#/$defs/bps_value" },
-              "compute_control_bps": { "$ref": "#/$defs/bps_value" },
-              "data_control_bps": { "$ref": "#/$defs/bps_value" },
-              "bargaining_power_index_bps": { "$ref": "#/$defs/bps_value" }
+              "market_share_bps": { "$ref": "#/$defs/positive_bps_value" },
+              "compute_control_bps": { "$ref": "#/$defs/positive_bps_value" },
+              "data_control_bps": { "$ref": "#/$defs/positive_bps_value" },
+              "bargaining_power_index_bps": { "$ref": "#/$defs/positive_bps_value" }
             }
           },
           "participant_shares_bps": {
@@ -139,7 +140,7 @@
             }
           },
           "hhi_bps": {
-            "$ref": "#/$defs/bps_value"
+            "$ref": "#/$defs/positive_bps_value"
           },
           "methodology_ref": {
             "type": "string",
@@ -174,11 +175,16 @@
       "minimum": 0,
       "maximum": 10000
     },
+    "positive_bps_value": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000
+    },
     "bps_share_list": {
       "type": "array",
       "minItems": 1,
       "items": {
-        "$ref": "#/$defs/bps_value"
+        "$ref": "#/$defs/positive_bps_value"
       }
     }
   }

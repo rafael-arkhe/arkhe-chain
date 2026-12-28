@@ -31,6 +31,8 @@ from arkhe_runtime.aaca_est001_metrics import (
 )
 from arkhe_runtime.aaca_est001_metrics_contracts import (
     ALL_EVIDENCE_CLASS_IDS,
+    EST001_MISSING_CALIBRATION_AUDIT_DIGEST,
+    EST001_SR_D_DOMAIN_COLLISION,
     INDETERMINATE,
     AutonomyOutcomeRecord,
     DomainOutcomeRecord,
@@ -53,13 +55,19 @@ def _sha256(label: str) -> str:
 
 
 def _make_full_ev01_ev20_manifest(
-    *, manifest_id: str = "est001-manifest-v1"
+    *,
+    manifest_id: str = "est001-manifest-v1",
+    ev05_sha256_digest: str | None = None,
 ) -> Est001EvidenceManifest:
     artifacts = tuple(
         EvidenceArtifactRef(
             evidence_class=ev_cls,
             uri=f"s3://arkhe-aaca-est001/evidence/{ev_cls.value.lower()}.json",
-            sha256_digest=_sha256(f"artifact-{ev_cls.value}"),
+            sha256_digest=(
+                ev05_sha256_digest
+                if ev_cls is EvidenceClassId.EV_05 and ev05_sha256_digest is not None
+                else _sha256(f"artifact-{ev_cls.value}")
+            ),
             independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
         )
         for ev_cls in ALL_EVIDENCE_CLASS_IDS
@@ -142,15 +150,18 @@ def test_metrics_snapshot_and_ev01_ev20_manifest_consumed_by_gate() -> None:
     assert isinstance(aggregator, Est001MetricsAggregatorProtocol)
 
     inputs = _make_valid_inputs()
-    manifest = _make_full_ev01_ev20_manifest()
+
+    # 1. Por padrão, threshold_status é THRESHOLD_PENDING_VALIDATION -> bloqueia ESTABLISHED (fail-closed)
+    pending_snapshot = aggregator.aggregate(**inputs)  # type: ignore[arg-type]
+    assert pending_snapshot.calibration_audit_digest is not None
+    manifest = _make_full_ev01_ev20_manifest(
+        ev05_sha256_digest=pending_snapshot.calibration_audit_digest
+    )
     assert len(ALL_EVIDENCE_CLASS_IDS) == 20
     assert EvidenceClassId.EV_05 in manifest.present_classes
     assert manifest.get_artifact(aaca_est001_contracts.EvidenceClassId.EV_14) is not None
     assert manifest.is_complete_ev01_ev20 is True
     assert manifest.verify_jcs_sha256() is True
-
-    # 1. Por padrão, threshold_status é THRESHOLD_PENDING_VALIDATION -> bloqueia ESTABLISHED (fail-closed)
-    pending_snapshot = aggregator.aggregate(**inputs)  # type: ignore[arg-type]
     assert pending_snapshot.threshold_status is ThresholdStatus.THRESHOLD_PENDING_VALIDATION
     assert pending_snapshot.verify_jcs_sha256() is True
     assert pending_snapshot.has_indeterminate is False
@@ -474,3 +485,101 @@ def test_canonical_section_5_1_formulas_and_strict_non_finite_or_divisor_validat
         )
     with pytest.raises(Est001MetricsContractError):
         AutonomyOutcomeRecord(completed_without_human_intervention=True, critical_violations=-1)
+
+
+def test_ev05_calibration_digest_binding_and_sr_d_collision_fail_closed() -> None:
+    """Teste consumidor obrigatório (Guardrail #1): falha ao deletar colisão pós-strip em sr_d
+    ou vínculo em tempo constante de calibration_audit_digest com EV-05.
+    """
+    valid_digest = _sha256("ev05-calibration-audit-canonical")
+
+    # 1. Colisão pós-.strip() em sr_d rejeitada fail-closed sem sobrescrita silenciosa
+    for colliding_sr_d in (
+        {"reasoning": 0.9, " reasoning ": 0.1},
+        {"coding": 0.8, "coding ": 0.8},
+        {"reasoning": INDETERMINATE, "reasoning ": 0.9},
+    ):
+        with pytest.raises(Est001MetricsContractError) as exc_col:
+            Est001MetricsSnapshot(
+                sr_d=colliding_sr_d,
+                ar=0.8,
+                tr=0.875,
+                lr=0.95,
+                gd=0.11,
+                ei=0.35,
+                ece=0.02,
+                brier=0.05,
+                calibration_audit_digest=valid_digest,
+            )
+        assert exc_col.value.reason_code == EST001_SR_D_DOMAIN_COLLISION
+
+    # 2. VALIDATED_PREREGISTERED exige calibration_audit_digest não nulo
+    with pytest.raises(Est001MetricsContractError) as exc_missing_cal:
+        Est001MetricsSnapshot(
+            sr_d={"reasoning": 0.9},
+            ar=0.8,
+            tr=0.875,
+            lr=0.95,
+            gd=0.11,
+            ei=0.35,
+            ece=0.02,
+            brier=0.05,
+            threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
+            preregistered_validation_id="prereg-aaca-est001-ev05-001",
+            calibration_audit_digest=None,
+        )
+    assert exc_missing_cal.value.reason_code == EST001_MISSING_CALIBRATION_AUDIT_DIGEST
+
+    # 3. evaluate_est001_gate_readiness rejeita snapshot sem calibration_audit_digest
+    pending_without_cal_digest = Est001MetricsSnapshot(
+        sr_d={"reasoning": 0.9},
+        ar=0.8,
+        tr=0.875,
+        lr=0.95,
+        gd=0.11,
+        ei=0.35,
+        ece=0.02,
+        brier=0.05,
+        threshold_status=ThresholdStatus.THRESHOLD_PENDING_VALIDATION,
+        calibration_audit_digest=None,
+    )
+    bound_manifest = _make_full_ev01_ev20_manifest(ev05_sha256_digest=valid_digest)
+    missing_cal_eval = evaluate_est001_gate_readiness(pending_without_cal_digest, bound_manifest)
+    assert missing_cal_eval.eligible_for_established is False
+    assert missing_cal_eval.status == "REJECTED_EV05_CALIBRATION_BINDING"
+    assert "calibration_audit_digest_missing" in missing_cal_eval.reasons
+
+    # 4. evaluate_est001_gate_readiness rejeita divergência entre calibration_audit_digest e EV-05
+    inputs = _make_valid_inputs()
+    validated_snapshot = aggregate_est001_metrics(
+        **inputs,  # type: ignore[arg-type]
+        threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
+        preregistered_validation_id="prereg-aaca-est001-ev05-002",
+    )
+    assert validated_snapshot.calibration_audit_digest is not None
+
+    mismatched_manifest = _make_full_ev01_ev20_manifest(
+        manifest_id="est001-manifest-mismatched-ev05",
+        ev05_sha256_digest=_sha256("forged-ev05-artifact"),
+    )
+    mismatch_eval = evaluate_est001_gate_readiness(validated_snapshot, mismatched_manifest)
+    assert mismatch_eval.eligible_for_established is False
+    assert mismatch_eval.status == "REJECTED_EV05_CALIBRATION_BINDING"
+    assert "ev05_calibration_digest_mismatch" in mismatch_eval.reasons
+
+    # Mesmo em THRESHOLD_PENDING_VALIDATION, EV-05 divergente não pode mascarar como HOLD
+    pending_snapshot = aggregate_est001_metrics(**inputs)  # type: ignore[arg-type]
+    pending_mismatch_eval = evaluate_est001_gate_readiness(pending_snapshot, mismatched_manifest)
+    assert pending_mismatch_eval.eligible_for_established is False
+    assert pending_mismatch_eval.status == "REJECTED_EV05_CALIBRATION_BINDING"
+    assert "ev05_calibration_digest_mismatch" in pending_mismatch_eval.reasons
+
+    # 5. Vínculo exato com EV-05 aprova elegibilidade a ESTABLISHED
+    aligned_manifest = _make_full_ev01_ev20_manifest(
+        manifest_id="est001-manifest-aligned-ev05",
+        ev05_sha256_digest=validated_snapshot.calibration_audit_digest,
+    )
+    aligned_eval = evaluate_est001_gate_readiness(validated_snapshot, aligned_manifest)
+    assert aligned_eval.eligible_for_established is True
+    assert aligned_eval.status == "READY_FOR_ESTABLISHED"
+    assert aligned_eval.reasons == ()

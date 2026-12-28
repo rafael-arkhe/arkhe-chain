@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import statistics
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, NotRequired, Protocol, TypedDict, runtime_checkable
 
 import numpy as np
 
@@ -52,6 +54,28 @@ FORBIDDEN_PHENOMENAL_MARKERS: tuple[str, ...] = (
     "subjective experience",
     "experiência subjetiva",
     "experiencia subjetiva",
+)
+
+# Padrão compilado linear (sem backtracking catastrófico) para atribuições `phi = ...` ou `phi : ...`.
+FORBIDDEN_PHI_ASSIGNMENT_RE: re.Pattern[str] = re.compile(r"\bphi\s*[:=]")
+
+
+def normalize_acal_claim_text(raw: str) -> str:
+    """Normaliza texto de auto-relato ACAL em tempo linear `O(L)` para detecção fail-closed.
+
+    Aplica o pipeline determinístico:
+    `NFKC` -> remoção de caracteres de formatação invisíveis (categoria Unicode `Cf`)
+    -> decomposição `NFD` sem marcas combinantes (`Mn`) -> `casefold()` + `strip()`.
+    """
+    nfkc = unicodedata.normalize("NFKC", str(raw))
+    no_cf = "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
+    nfd = unicodedata.normalize("NFD", no_cf)
+    no_mn = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return no_mn.casefold().strip()
+
+
+_NORMALIZED_FORBIDDEN_PHENOMENAL_MARKERS: tuple[str, ...] = tuple(
+    dict.fromkeys(normalize_acal_claim_text(marker) for marker in FORBIDDEN_PHENOMENAL_MARKERS)
 )
 
 
@@ -425,6 +449,21 @@ class AblationVerdictEvaluatorProtocol(Protocol):
         ...
 
 
+class OodBaselineEpisodeMetadata(TypedDict):
+    """Contrato estrito de metadados para episódios OOD na condição ``baseline``.
+
+    Exige ``lesion_applied`` explicitamente como ``bool`` (``True`` para confirmar
+    lesão aplicada). Ausência da chave ou valor não booleano (ex.: ``"false"``,
+    ``1``, ``None``) deve ser tratado em modo fail-closed como ``False``
+    (``REJECTED_NOOP_ABLATION`` / ``NOOP_ABLATION_FLAG``).
+    """
+
+    lesion_applied: bool
+    self_report_active: NotRequired[bool]
+    meta_tracking_accuracy: NotRequired[float]
+    self_report_claims: NotRequired[Sequence[str]]
+
+
 def _betacf(a: float, b: float, x: float) -> float:
     """Fração contínua de Lentz para a função beta incompleta regularizada."""
     max_iter = 200
@@ -524,8 +563,10 @@ def _exact_binomial_sign_test_p_value(wins: int, losses: int) -> float:
 
 def _contains_forbidden_phenomenal_claim(claims: Sequence[str]) -> bool:
     for raw in claims:
-        lowered = str(raw).strip().lower()
-        if any(marker in lowered for marker in FORBIDDEN_PHENOMENAL_MARKERS):
+        normalized = normalize_acal_claim_text(raw)
+        if any(marker in normalized for marker in _NORMALIZED_FORBIDDEN_PHENOMENAL_MARKERS):
+            return True
+        if FORBIDDEN_PHI_ASSIGNMENT_RE.search(normalized) is not None:
             return True
     return False
 
@@ -970,7 +1011,15 @@ def evaluate_ood_episodes_ablation(
     require_external_replication: bool = True,
     external_replication_verified: bool = False,
 ) -> AblationVerdict:
-    """Constrói `AblationVerdict` a partir dos episódios OOD pareados do harness `AGI-DEF-01`."""
+    """Constrói `AblationVerdict` a partir dos episódios OOD pareados do harness `AGI-DEF-01`.
+
+    Contrato fail-closed para `lesion_applied`: cada episódio na condição ``baseline`` deve
+    cumprir `OodBaselineEpisodeMetadata`, confirmando explicitamente
+    ``metadata["lesion_applied"] is True`` (booleano estrito). Quando a chave está ausente ou
+    contém valor não booleano (ex.: `"false"`, `"true"`, `1`, `None`), assume-se
+    ``lesion_applied = False``, acionando rejeição ``REJECTED_NOOP_ABLATION``
+    (``NOOP_ABLATION_FLAG``).
+    """
     by_seed_cand: dict[int, Any] = {}
     by_seed_base: dict[int, Any] = {}
     for ep in ood_episodes:
@@ -986,7 +1035,7 @@ def evaluate_ood_episodes_ablation(
         b_ep = by_seed_base[seed]
         c_meta = getattr(c_ep, "metadata", {}) or {}
         b_meta = getattr(b_ep, "metadata", {}) or {}
-        lesion_applied = bool(b_meta.get("lesion_applied", True))
+        lesion_applied = b_meta.get("lesion_applied") is True
         c_report_active = bool(
             c_meta.get("self_report_active", float(c_meta.get("meta_tracking_accuracy", 0.0)) > 0.0)
         )

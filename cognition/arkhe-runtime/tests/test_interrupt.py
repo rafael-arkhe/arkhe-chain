@@ -2252,7 +2252,7 @@ def test_metacognitive_gate_evaluate_readonly_does_not_mutate_interrupt_authorit
     )
     valid_self_ref = SelfReferenceEnvelope(
         recursion_depth=0,
-        lineage_hashes=("sha256:test-interrupt-ro",),
+        lineage_hashes=(f"test-interrupt-ro:0x{'1' * 64}",),
         phi_c=0.85,
         declared_effect="simulate",
         constitutional_receipt_digest=ro_receipt.receipt_digest,
@@ -2366,7 +2366,7 @@ def test_metacognitive_gate_ditl_recovery_syncs_interrupt_authority():
     )
     valid_self_ref = SelfReferenceEnvelope(
         recursion_depth=0,
-        lineage_hashes=("sha256:test-interrupt-ditl",),
+        lineage_hashes=(f"test-interrupt-ditl:0x{'2' * 64}",),
         phi_c=0.85,
         declared_effect="simulate",
         constitutional_receipt_digest=ditl_receipt.receipt_digest,

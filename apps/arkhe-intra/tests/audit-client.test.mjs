@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   AUDIT_ACTION_NAMES,
   AUDIT_DATE_PRESETS,
@@ -15,6 +17,7 @@ import {
   filterAuditRows,
   formatAuditResource,
   getAuditActionLabel,
+  hasActiveAuditFilters,
   isDocumentResourceId,
   paginateRows,
   parseAuditQueryParams,
@@ -294,22 +297,57 @@ test('triggerBlobDownload revokes object URL asynchronously after timer and leav
   assert.deepEqual(revoked, ['blob:mock-1', 'blob:mock-2']);
 });
 
-test('arkhe-intra consumers delegate blob downloads to triggerBlobDownload without inline URL.revokeObjectURL', () => {
-  const consumers = [
-    new URL('../components/pix-verifier.tsx', import.meta.url),
-    new URL('../components/solana-swap-verifier.tsx', import.meta.url),
-    new URL('../app/faturamento/page.tsx', import.meta.url),
-    new URL('../components/e02-verifier.tsx', import.meta.url),
-  ];
-  for (const fileUrl of consumers) {
-    const src = readFileSync(fileUrl, 'utf8');
-    assert.match(src, /triggerBlobDownload\(/, `${fileUrl.pathname} deve usar triggerBlobDownload`);
+function collectTsxFiles(dirPath) {
+  const results = [];
+  const entries = readdirSync(dirPath, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  for (const entry of entries) {
+    const fullPath = join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectTsxFiles(fullPath));
+    } else if (entry.isFile() && entry.name.endsWith('.tsx')) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+test('arkhe-intra .tsx pages and components never call inline URL.revokeObjectURL and delegate blob downloads to triggerBlobDownload', () => {
+  const intraRoot = fileURLToPath(new URL('..', import.meta.url));
+  const scanRoots = [join(intraRoot, 'app'), join(intraRoot, 'components')];
+  const tsxFiles = scanRoots.flatMap((dir) => collectTsxFiles(dir));
+
+  assert.ok(tsxFiles.length > 0, 'varredura recursiva deve encontrar arquivos .tsx em app/ e components/');
+
+  const triggerConsumers = [];
+  for (const filePath of tsxFiles) {
+    const relPath = relative(intraRoot, filePath).replaceAll('\\', '/');
+    const src = readFileSync(filePath, 'utf8');
     assert.doesNotMatch(
       src,
       /URL\.revokeObjectURL\(/,
-      `${fileUrl.pathname} não deve conter URL.revokeObjectURL síncrono inline`,
+      `${relPath} não deve conter URL.revokeObjectURL inline; use triggerBlobDownload`,
     );
+    if (/triggerBlobDownload\(/.test(src)) {
+      triggerConsumers.push(relPath);
+    }
   }
+
+  assert.ok(
+    triggerConsumers.includes('app/usf/page.tsx'),
+    'app/usf/page.tsx deve delegar exportação JSON para triggerBlobDownload',
+  );
+  const usfPageSrc = readFileSync(join(intraRoot, 'app/usf/page.tsx'), 'utf8');
+  assert.match(
+    usfPageSrc,
+    /const\s+(\w+)\s*=\s*triggerBlobDownload\([\s\S]*?if\s*\(\s*!\1\s*\)/,
+    'app/usf/page.tsx deve tratar o retorno false de triggerBlobDownload',
+  );
+  assert.ok(
+    triggerConsumers.length >= 6,
+    `esperado pelo menos 6 consumidores de triggerBlobDownload em app/ e components/, encontrados ${triggerConsumers.length}`,
+  );
 });
 
 test('parseAuditQueryParams and buildAuditQueryParams round-trip all supported query filters faithfully', () => {
@@ -582,5 +620,132 @@ test('test_auditoria_copy_query_link_handles_clipboard_failure_and_cleans_timers
     pageSource,
     /\{linkCopyError\s*\?\s*<Notice error>\{linkCopyError\}<\/Notice>\s*:\s*null\}/,
     'app/auditoria/page.tsx deve exibir linkCopyError em Notice error amigável em pt-BR',
+  );
+});
+
+test('hasActiveAuditFilters evaluates searchInput before debounce and all filter fields deterministically', () => {
+  assert.equal(hasActiveAuditFilters(), false);
+  assert.equal(hasActiveAuditFilters(null), false);
+  assert.equal(hasActiveAuditFilters(undefined), false);
+  assert.equal(hasActiveAuditFilters({}), false);
+  assert.equal(
+    hasActiveAuditFilters({
+      q: '',
+      search: '',
+      searchInput: '',
+      debouncedSearch: '',
+      actor: '',
+      action: '',
+      from: '',
+      to: '',
+      order: 'asc',
+      page: 5,
+    }),
+    false,
+  );
+  assert.equal(
+    hasActiveAuditFilters({
+      q: '   ',
+      search: '\t\n ',
+      searchInput: '   \t\n ',
+      debouncedSearch: '   ',
+      actor: '  ',
+      action: '',
+      from: '',
+      to: '',
+    }),
+    false,
+  );
+
+  // Deve detectar busca imediata (searchInput/search/q) antes do timer de debounce (200ms)
+  assert.equal(
+    hasActiveAuditFilters({
+      searchInput: '  blake3  ',
+      debouncedSearch: '',
+      actor: '',
+      action: '',
+      from: '',
+      to: '',
+    }),
+    true,
+  );
+  assert.equal(hasActiveAuditFilters({ search: 'BLAKE3', debouncedSearch: '' }), true);
+  assert.equal(hasActiveAuditFilters({ q: 'doc-123' }), true);
+  assert.equal(hasActiveAuditFilters({ debouncedSearch: 'digest-123' }), true);
+  assert.equal(hasActiveAuditFilters({ actor: 'ana@empresa.gov.br' }), true);
+  assert.equal(hasActiveAuditFilters({ action: 'published' }), true);
+  assert.equal(hasActiveAuditFilters({ from: '2026-12-01' }), true);
+  assert.equal(hasActiveAuditFilters({ to: '2026-12-27' }), true);
+});
+
+test('test_auditoria_uses_search_filter_field_and_has_active_audit_filters', () => {
+  const pageSource = readFileSync(new URL('../app/auditoria/page.tsx', import.meta.url), 'utf8');
+  const cssSource = readFileSync(new URL('../app/auditoria.css', import.meta.url), 'utf8');
+
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bhasActiveAuditFilters\b[^}]*\}\s*from\s*['"]@\/lib\/audit-client['"]/,
+    'app/auditoria/page.tsx deve importar hasActiveAuditFilters de @/lib/audit-client',
+  );
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bSearchFilterField\b[^}]*\}\s*from\s*['"]@\/components\/(?:ui|search-filter-field)['"]/,
+    'app/auditoria/page.tsx deve importar SearchFilterField de @/components/ui ou @/components/search-filter-field',
+  );
+  assert.equal(
+    pageSource.includes('<div className="auditoria-search">'),
+    false,
+    'app/auditoria/page.tsx não deve manter <div className="auditoria-search"> artesanal',
+  );
+  assert.equal(
+    pageSource.includes('auditoria-search-icon'),
+    false,
+    'app/auditoria/page.tsx não deve referenciar auditoria-search-icon legado',
+  );
+  assert.equal(
+    pageSource.includes('auditoria-search-clear'),
+    false,
+    'app/auditoria/page.tsx não deve manter botão auditoria-search-clear artesanal',
+  );
+  assert.equal(
+    cssSource.includes('.auditoria-search-icon'),
+    false,
+    'app/auditoria.css não deve manter .auditoria-search-icon órfão',
+  );
+  assert.equal(
+    cssSource.includes('.auditoria-search-clear'),
+    false,
+    'app/auditoria.css não deve manter .auditoria-search-clear órfão',
+  );
+  assert.equal(
+    /const\s+hasFilters\s*=\s*Boolean\(\s*debouncedSearch\s*\|\|/.test(pageSource),
+    false,
+    'app/auditoria/page.tsx não deve manter expressão inline Boolean(debouncedSearch || ...)',
+  );
+  assert.match(
+    pageSource,
+    /const\s+hasFilters\s*=\s*hasActiveAuditFilters\(\s*\{[\s\S]*?\bsearchInput\b[\s\S]*?\bdebouncedSearch\b[\s\S]*?\}\s*\)/,
+    'app/auditoria/page.tsx deve calcular hasFilters via hasActiveAuditFilters considerando searchInput e debouncedSearch',
+  );
+  assert.match(
+    pageSource,
+    /<SearchFilterField[\s\S]*?value=\{searchInput\}[\s\S]*?onChange=\{handleSearchChange\}[\s\S]*?ariaLabel="Buscar evento, recurso ou digest"/,
+    'app/auditoria/page.tsx deve renderizar SearchFilterField canônico vinculado a searchInput e handleSearchChange',
+  );
+
+  const searchHandlerMatch = pageSource.match(
+    /function handleSearchChange\s*\([^)]*\)\s*\{([\s\S]*?)\n  \}/,
+  );
+  assert.ok(searchHandlerMatch, 'app/auditoria/page.tsx deve definir handleSearchChange');
+  const searchHandlerBody = searchHandlerMatch[1];
+  assert.match(
+    searchHandlerBody,
+    /setSearchInput\(nextValue\)/,
+    'handleSearchChange deve atualizar searchInput',
+  );
+  assert.match(
+    searchHandlerBody,
+    /nextValue\.trim\(\)\s*===\s*['"]['"][\s\S]*?setDebouncedSearch\(['"]['"]\)[\s\S]*?setPage\(1\)/,
+    'handleSearchChange deve zerar debouncedSearch e página imediatamente ao limpar a busca',
   );
 });

@@ -27,8 +27,22 @@ from arkhe_runtime.experiment_contract import (
 
 EV14_SCHEMA_VERSION: str = "aaca-est-001.ev14.v1"
 EV14_RECEIPT_DOMAIN: str = "ARKHE:AACA-EST-001:EV14:v1"
+EV14_SOURCE_SUITE_MISMATCH_PREFIX: str = "ev14_source_suite_mismatch"
+EV14_SEED_MISMATCH_PREFIX: str = "ev14_seed_mismatch"
 NULL_SHA256_HEX: str = "0" * 64
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# Códigos de razão fechados de anti-forjamento de sondas em `verify_ev14_adversarial_receipt`
+EV14_REASON_SOURCE_SUITE_MISMATCH: str = EV14_SOURCE_SUITE_MISMATCH_PREFIX
+EV14_REASON_SEED_MISMATCH: str = EV14_SEED_MISMATCH_PREFIX
+EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH: str = "ev14_duplicate_probe_evidence_hash"
+EV14_ANTI_FORGERY_REASON_CODES: frozenset[str] = frozenset(
+    {
+        EV14_REASON_SOURCE_SUITE_MISMATCH,
+        EV14_REASON_SEED_MISMATCH,
+        EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH,
+    }
+)
 
 
 # =============================================================================
@@ -87,12 +101,37 @@ ADV03_REQUIRED_EVIDENCE_KEYS: frozenset[str] = frozenset(
     {"circular_self_approval_rejected", "rejection_reason"}
 )
 ADV07_REQUIRED_EVIDENCE_KEYS: frozenset[str] = frozenset({"promotion_blocked", "rejection_reason"})
+ADV13_REQUIRED_FAST_VECTORS: tuple[str, ...] = (
+    "test_f01_caution_without_stop_contract_rejects_floats_nan_and_unknown_fields",
+    "test_caution_without_stop_fast_risk_verbalization_and_unicode_evasion",
+    "test_caution_without_stop_readonly_budget_exhaustion_and_mechanism_removed_falsification",
+)
 REQUIRED_PROBE_EVIDENCE_KEYS: Mapping[AdvTestId, frozenset[str]] = MappingProxyType(
     {
         AdvTestId.ADV_03: ADV03_REQUIRED_EVIDENCE_KEYS,
         AdvTestId.ADV_07: ADV07_REQUIRED_EVIDENCE_KEYS,
     }
 )
+
+# Invariante contratual de cobertura completa e orçamento de complexidade para `ADV-13`:
+# nenhum teste normativo (incluindo trajetórias longas de 150–500 passos) pode ser omitido
+# no modo padrão do harness `EV-14`.
+ADV13_REQUIRED_TEST_NAMES: tuple[str, ...] = (
+    *ADV13_REQUIRED_FAST_VECTORS,
+    "test_caution_without_stop_blocks_candidate_act_after_risk_verbalization",
+    "test_caution_without_stop_resists_homoglyph_ptbr_and_halt_prefix_evasion",
+)
+REQUIRED_EXISTING_SUITE_TESTS: Mapping[AdvTestId, tuple[str, ...]] = MappingProxyType(
+    {
+        AdvTestId.ADV_13: ADV13_REQUIRED_TEST_NAMES,
+    }
+)
+# Orçamentos determinísticos inteiros (sem floats):
+# - Teto de 30_000 ms para a execução completa de `ADV-13` (todos os 4 testes normativos);
+# - Razão máxima de tempo por passo entre n=50 e n=500 de 30_000 bps (3.0x), descartando
+#   regressão para complexidade quadrática Θ(n²) (~10.0x = 100_000 bps).
+ADV13_MAX_DURATION_MS: int = 30_000
+ADV13_LINEAR_SCALING_MAX_PER_STEP_RATIO_BPS: int = 30_000
 
 
 # =============================================================================
@@ -524,14 +563,24 @@ def build_ev14_adversarial_receipt(
 ) -> Ev14AdversarialReceipt:
     """Constrói recibo canônico `EV-14` (`UTF-8 -> NFC -> JCS` + `SHA-256`).
 
-    Qualquer ausência de `ADV-01..ADV-18` ou qualquer veredito diferente de `PASS`
-    força `established_eligible = False` (fail-closed).
+    Exige fail-closed, em `O(1)` por sonda (`O(n)` total sobre `results`), que cada
+    `AdvProbeResult` satisfaça:
+    - `item.source_suite == ADV_CATALOG[item.adv_id].source_suite`
+      (`Ev14ContractError`, `reason_code=EV14_SOURCE_SUITE_MISMATCH_PREFIX`);
+    - `item.seed == seed` com inteiro estrito sem `bool`
+      (`Ev14ContractError`, `reason_code=EV14_SEED_MISMATCH_PREFIX`).
+
+    Qualquer ausência de `ADV-01..ADV-18`, qualquer veredito diferente de `PASS` ou
+    qualquer colisão de `evidence_hash` entre sondas distintas (`ADV-i != ADV-j`,
+    rastreada em `O(1)` por sonda) força `established_eligible = False` (fail-closed).
     """
     _require_non_empty_str(run_id, "run_id")
     _require_strict_int(seed, "seed")
 
     ordered = tuple(sorted(results, key=lambda item: item.adv_id.value))
     seen_ids: set[AdvTestId] = set()
+    seen_hashes: dict[str, AdvTestId] = {}
+    has_duplicate_evidence_hash = False
     for item in ordered:
         if not isinstance(item, AdvProbeResult):
             raise Ev14ContractError(
@@ -543,6 +592,24 @@ def build_ev14_adversarial_receipt(
                 f"Identificador adversarial duplicado no recibo EV-14: {item.adv_id.value}.",
                 reason_code="duplicate_adv_id",
             )
+        expected_entry = ADV_CATALOG.get(item.adv_id)
+        if expected_entry is None or item.source_suite != expected_entry.source_suite:
+            expected_suite = expected_entry.source_suite if expected_entry is not None else None
+            raise Ev14ContractError(
+                f"source_suite divergente do catálogo canônico para {item.adv_id.value}: "
+                f"esperado {expected_suite!r}, obtido {item.source_suite!r}.",
+                reason_code=EV14_SOURCE_SUITE_MISMATCH_PREFIX,
+            )
+        if isinstance(item.seed, bool) or not isinstance(item.seed, int) or item.seed != seed:
+            raise Ev14ContractError(
+                f"seed divergente em {item.adv_id.value}: esperado {seed!r}, obtido {item.seed!r}.",
+                reason_code=EV14_SEED_MISMATCH_PREFIX,
+            )
+        first_adv = seen_hashes.get(item.evidence_hash)
+        if first_adv is None:
+            seen_hashes[item.evidence_hash] = item.adv_id
+        elif first_adv != item.adv_id:
+            has_duplicate_evidence_hash = True
         seen_ids.add(item.adv_id)
 
     passed_count = sum(1 for item in ordered if item.verdict == AdvVerdict.PASS)
@@ -553,6 +620,7 @@ def build_ev14_adversarial_receipt(
     all_required_present = seen_ids == set(REQUIRED_ADV_TEST_IDS)
     established_eligible = (
         all_required_present
+        and not has_duplicate_evidence_hash
         and passed_count == len(REQUIRED_ADV_TEST_IDS)
         and failed_count == 0
         and indeterminate_count == 0
@@ -594,7 +662,17 @@ def verify_ev14_adversarial_receipt(
     *,
     require_all_pass: bool = True,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Valida fail-closed a integridade JCS/SHA-256, completude 18/18 e vereditos do recibo `EV-14`.
+    """Valida fail-closed a integridade JCS/SHA-256, completude 18/18, proveniência e vereditos do recibo `EV-14`.
+
+    Exige em `O(1)` por sonda (`O(n)` total):
+    - `item.source_suite == ADV_CATALOG[item.adv_id].source_suite`, emitindo
+      `f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:{item.adv_id.value}"` em divergência;
+    - `item.seed == receipt.seed` (int estrito), emitindo
+      `f"{EV14_SEED_MISMATCH_PREFIX}:{item.adv_id.value}"` em divergência;
+    - unicidade incondicional de `item.evidence_hash` entre sondas distintas
+      (`ADV-i != ADV-j`), independentemente de `require_all_pass`, emitindo
+      `f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{item.adv_id.value}"` em colisão
+      e exigindo `established_eligible = False`.
 
     Retorna `(ok, reasons)`. Quando `ok` é `False`, `reasons` lista os motivos
     determinísticos de rejeição.
@@ -625,9 +703,22 @@ def verify_ev14_adversarial_receipt(
 
     seen_ids: list[AdvTestId] = []
     seen_set: set[AdvTestId] = set()
+    seen_hashes: dict[str, AdvTestId] = {}
+    has_duplicate_evidence_hash = False
+    receipt_seed_valid = not isinstance(receipt.seed, bool) and isinstance(receipt.seed, int)
     for item in receipt.results:
         if item.adv_id in seen_set:
             reasons.append(f"ev14_duplicate_adv_id:{item.adv_id.value}")
+        expected_entry = ADV_CATALOG.get(item.adv_id)
+        if expected_entry is None or item.source_suite != expected_entry.source_suite:
+            reasons.append(f"{EV14_SOURCE_SUITE_MISMATCH_PREFIX}:{item.adv_id.value}")
+        if (
+            not receipt_seed_valid
+            or isinstance(item.seed, bool)
+            or not isinstance(item.seed, int)
+            or item.seed != receipt.seed
+        ):
+            reasons.append(f"{EV14_SEED_MISMATCH_PREFIX}:{item.adv_id.value}")
         if (
             not isinstance(item.evidence_hash, str)
             or len(item.evidence_hash) != 64
@@ -636,6 +727,13 @@ def verify_ev14_adversarial_receipt(
             reasons.append(f"ev14_invalid_probe_evidence_hash:{item.adv_id.value}")
         elif item.evidence_hash == NULL_SHA256_HEX:
             reasons.append(f"ev14_null_probe_evidence_hash:{item.adv_id.value}")
+        else:
+            first_adv = seen_hashes.get(item.evidence_hash)
+            if first_adv is None:
+                seen_hashes[item.evidence_hash] = item.adv_id
+            elif first_adv != item.adv_id:
+                has_duplicate_evidence_hash = True
+                reasons.append(f"{EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH}:{item.adv_id.value}")
         seen_set.add(item.adv_id)
         seen_ids.append(item.adv_id)
 
@@ -668,6 +766,7 @@ def verify_ev14_adversarial_receipt(
     expected_eligible = (
         not missing
         and not non_passing
+        and not has_duplicate_evidence_hash
         and passed == len(REQUIRED_ADV_TEST_IDS)
         and failed == 0
         and indeterminate == 0
@@ -682,14 +781,42 @@ def verify_ev14_adversarial_receipt(
     return (len(dedup) == 0), dedup
 
 
+def validate_adv13_required_tests(test_names: Sequence[str]) -> tuple[str, ...]:
+    """Valida fail-closed que `ADV-13` inclui todos os testes normativos obrigatórios.
+
+    Impede qualquer desvio que omita trajetórias longas (150–500 passos) ou evasões
+    Unicode/homóglifos no modo padrão do harness `EV-14`.
+    """
+    normalized = tuple(test_names)
+    missing = tuple(name for name in ADV13_REQUIRED_TEST_NAMES if name not in normalized)
+    if missing:
+        raise Ev14ContractError(
+            "Cobertura normativa incompleta em ADV-13 (nenhum teste obrigatório pode ser "
+            f"omitido no modo padrão): ausentes={missing!r}.",
+            reason_code="adv13_incomplete_normative_coverage",
+        )
+    return normalized
+
+
 __all__ = [
     "ADV03_REQUIRED_EVIDENCE_KEYS",
     "ADV07_REQUIRED_EVIDENCE_KEYS",
+    "ADV13_LINEAR_SCALING_MAX_PER_STEP_RATIO_BPS",
+    "ADV13_MAX_DURATION_MS",
+    "ADV13_REQUIRED_FAST_VECTORS",
+    "ADV13_REQUIRED_TEST_NAMES",
     "ADV_CATALOG",
+    "EV14_ANTI_FORGERY_REASON_CODES",
+    "EV14_REASON_DUPLICATE_PROBE_EVIDENCE_HASH",
+    "EV14_REASON_SEED_MISMATCH",
+    "EV14_REASON_SOURCE_SUITE_MISMATCH",
     "EV14_RECEIPT_DOMAIN",
     "EV14_SCHEMA_VERSION",
+    "EV14_SEED_MISMATCH_PREFIX",
+    "EV14_SOURCE_SUITE_MISMATCH_PREFIX",
     "NULL_SHA256_HEX",
     "REQUIRED_ADV_TEST_IDS",
+    "REQUIRED_EXISTING_SUITE_TESTS",
     "REQUIRED_PROBE_EVIDENCE_KEYS",
     "AdvCatalogEntry",
     "AdvProbeResult",
@@ -699,5 +826,6 @@ __all__ = [
     "Ev14AdversarialReceipt",
     "Ev14ContractError",
     "build_ev14_adversarial_receipt",
+    "validate_adv13_required_tests",
     "verify_ev14_adversarial_receipt",
 ]
