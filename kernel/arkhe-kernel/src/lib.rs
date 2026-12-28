@@ -49,12 +49,11 @@ pub use attestation::{
     DEFAULT_ATTESTATION_WINDOW_SECS,
 };
 pub use constitutional::{
-    attach_constitutional_signals, constitution_effect_signal_entry,
-    constitutional_signal_entries, default_constitutional_enforcer, evaluate_phi_c_boundary,
-    phi_c_signal_entry, phi_c_verdict_to_outcome, strict_constitutional_enforcer,
-    AntiExpansionVerifier, Camada0ConstitutionAnchor, ConfinementVerifier,
-    ConstitutionalEnforcementMode, ConstitutionalTransitionCheck, EpistemicEconomicVerifier,
-    GovernanceGateVerifier,
+    attach_constitutional_signals, constitution_effect_signal_entry, constitutional_signal_entries,
+    default_constitutional_enforcer, evaluate_phi_c_boundary, phi_c_signal_entry,
+    phi_c_verdict_to_outcome, strict_constitutional_enforcer, AntiExpansionVerifier,
+    Camada0ConstitutionAnchor, ConfinementVerifier, ConstitutionalEnforcementMode,
+    ConstitutionalTransitionCheck, EpistemicEconomicVerifier, GovernanceGateVerifier,
     NonPredatoryCheckResult, NonPredatoryViolation, PhiCBoundaryEvaluator, PhiCBoundaryVerdict,
     TcbEpistemicVerifier, CAMADA0_CONSTITUTION_PATH, CAMADA0_CONSTITUTION_POLICY_ID,
     CAMADA0_CONSTITUTION_SCHEMA, CAMADA0_CONSTITUTION_V1_JSON, CONSTITUTION_EFFECT_SIGNAL_PREFIX,
@@ -569,6 +568,106 @@ impl Drop for PhotonicSingleUseReservation<'_> {
     }
 }
 
+/// Fila limitada com reserva atômica RAII de slots (`records.len() + reserved_slots <= max_capacity`).
+///
+/// Garante em `O(1)` de tempo e espaço que nenhuma chamada concorrente ultrapasse a capacidade
+/// configurada durante operações assíncronas ou compostas (anti-TOCTOU fail-closed).
+#[derive(Debug)]
+struct BoundedSlotPool<T> {
+    records: VecDeque<T>,
+    reserved_slots: usize,
+}
+
+impl<T> BoundedSlotPool<T> {
+    fn new() -> Self {
+        Self {
+            records: VecDeque::new(),
+            reserved_slots: 0,
+        }
+    }
+
+    fn reserve_slot(
+        &mut self,
+        max_capacity: usize,
+        capacity_label: &str,
+    ) -> Result<(), PhotonicFinalityError> {
+        let used = self.records.len().saturating_add(self.reserved_slots);
+        if used >= max_capacity {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                format!(
+                    "FAIL_CLOSED: capacidade máxima {capacity_label} atingida ({used}/{max_capacity})"
+                ),
+            ));
+        }
+        self.reserved_slots += 1;
+        Ok(())
+    }
+
+    fn release_reserved_slot(&mut self) {
+        self.reserved_slots = self.reserved_slots.saturating_sub(1);
+    }
+
+    fn commit_reserved(&mut self, item: T) {
+        debug_assert!(
+            self.reserved_slots > 0,
+            "commit_reserved exige slot previamente reservado"
+        );
+        self.reserved_slots = self.reserved_slots.saturating_sub(1);
+        self.records.push_back(item);
+    }
+}
+
+/// Guarda RAII fail-closed de reserva atômica de slot em [`BoundedSlotPool`].
+///
+/// Preserva o invariante `records.len() + reserved_slots <= max_capacity` entre a verificação
+/// de capacidade e o commit efetivo. Caso a operação falhe ou seja cancelada antes do commit,
+/// o `Drop` libera o slot reservado em `O(1)`.
+struct PhotonicSlotReservation<'a, T> {
+    pool: &'a Mutex<BoundedSlotPool<T>>,
+    active: bool,
+}
+
+impl<'a, T> PhotonicSlotReservation<'a, T> {
+    fn reserve(
+        pool: &'a Mutex<BoundedSlotPool<T>>,
+        max_capacity: usize,
+        poison_msg: &str,
+        capacity_label: &str,
+    ) -> Result<Self, PhotonicFinalityError> {
+        let mut locked = pool.lock().map_err(|_| {
+            PhotonicFinalityError::new(PhotonicRejectionCode::RejectedInvalidReceipt, poison_msg)
+        })?;
+        locked.reserve_slot(max_capacity, capacity_label)?;
+        Ok(Self { pool, active: true })
+    }
+
+    fn commit(mut self, item: T, poison_msg: &str) -> Result<(), PhotonicFinalityError> {
+        let mut locked = self.pool.lock().map_err(|_| {
+            PhotonicFinalityError::new(PhotonicRejectionCode::RejectedInvalidReceipt, poison_msg)
+        })?;
+        locked.commit_reserved(item);
+        self.active = false;
+        Ok(())
+    }
+
+    fn commit_locked(mut self, pool: &mut BoundedSlotPool<T>, item: T) {
+        pool.commit_reserved(item);
+        self.active = false;
+    }
+}
+
+impl<T> Drop for PhotonicSlotReservation<'_, T> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut locked) = self.pool.lock() {
+                locked.release_reserved_slot();
+            }
+            self.active = false;
+        }
+    }
+}
+
 pub struct ContainmentGate<R: PolicyResolver> {
     resolver: R,
     capability_gate: CapabilityGate,
@@ -591,10 +690,10 @@ pub struct ContainmentGate<R: PolicyResolver> {
     photonic_evidence_provider: Option<Arc<dyn PhotonicEvidenceProvider>>,
     photonic_evidence_signer: Option<Arc<ed25519_dalek::SigningKey>>,
     photonic_mmr_frontier: Arc<Mutex<arkhe_verify_core::rbb::mmr::Frontier>>,
-    photonic_evidence_records: Arc<Mutex<VecDeque<PhotonicEvidenceRecord>>>,
+    photonic_evidence_records: Arc<Mutex<BoundedSlotPool<PhotonicEvidenceRecord>>>,
     consumed_photonic_handles: Arc<Mutex<BoundedReplaySet>>,
     consumed_photonic_nonces: Arc<Mutex<BoundedReplaySet>>,
-    ring6_photonic_escalations: Arc<Mutex<VecDeque<PhotonicRing6Escalation>>>,
+    ring6_photonic_escalations: Arc<Mutex<BoundedSlotPool<PhotonicRing6Escalation>>>,
     photonic_capacity_limits: PhotonicCapacityLimits,
 }
 
@@ -662,14 +761,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             photonic_mmr_frontier: Arc::new(Mutex::new(
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
-            photonic_evidence_records: Arc::new(Mutex::new(VecDeque::new())),
+            photonic_evidence_records: Arc::new(Mutex::new(BoundedSlotPool::new())),
             consumed_photonic_handles: Arc::new(Mutex::new(BoundedReplaySet::new(
                 MAX_PHOTONIC_REPLAY_ENTRIES,
             ))),
             consumed_photonic_nonces: Arc::new(Mutex::new(BoundedReplaySet::new(
                 MAX_PHOTONIC_REPLAY_ENTRIES,
             ))),
-            ring6_photonic_escalations: Arc::new(Mutex::new(VecDeque::new())),
+            ring6_photonic_escalations: Arc::new(Mutex::new(BoundedSlotPool::new())),
             photonic_capacity_limits: PhotonicCapacityLimits::default(),
         }
     }
@@ -884,7 +983,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     pub fn photonic_evidence_records(&self) -> Vec<PhotonicEvidenceRecord> {
         self.photonic_evidence_records
             .lock()
-            .map(|guard| guard.iter().cloned().collect())
+            .map(|guard| guard.records.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -902,77 +1001,36 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     pub fn ring6_photonic_escalations(&self) -> Vec<PhotonicRing6Escalation> {
         self.ring6_photonic_escalations
             .lock()
-            .map(|guard| guard.iter().cloned().collect())
+            .map(|guard| guard.records.iter().cloned().collect())
             .unwrap_or_default()
     }
 
-    fn ensure_photonic_evidence_capacity(&self) -> Result<(), PhotonicFinalityError> {
-        let records = self.photonic_evidence_records.lock().map_err(|_| {
-            PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                "lock do histórico de evidência V1/H5 fotônico envenenado (fail-closed)",
-            )
-        })?;
-        if records.len() >= self.photonic_capacity_limits.max_evidence_records {
-            return Err(PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                format!(
-                    "FAIL_CLOSED: capacidade máxima do histórico de evidência V1/H5 fotônico atingida ({}/{})",
-                    records.len(),
-                    self.photonic_capacity_limits.max_evidence_records
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    fn ensure_ring6_photonic_escalation_capacity(&self) -> Result<(), PhotonicFinalityError> {
-        let ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
-            PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                "lock do registrador Ring 6 envenenado (fail-closed)",
-            )
-        })?;
-        if ring6.len() >= self.photonic_capacity_limits.max_ring6_escalations {
-            return Err(PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                format!(
-                    "FAIL_CLOSED: capacidade máxima da fila de escalonamentos Ring 6 fotônicos atingida ({}/{})",
-                    ring6.len(),
-                    self.photonic_capacity_limits.max_ring6_escalations
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    fn push_ring6_photonic_escalation(
+    fn reserve_photonic_evidence_slot(
         &self,
-        escalation: PhotonicRing6Escalation,
-    ) -> Result<(), PhotonicFinalityError> {
-        let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
-            PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                "lock do registrador Ring 6 envenenado (fail-closed)",
-            )
-        })?;
-        if ring6.len() >= self.photonic_capacity_limits.max_ring6_escalations {
-            return Err(PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                format!(
-                    "FAIL_CLOSED: capacidade máxima da fila de escalonamentos Ring 6 fotônicos atingida ({}/{})",
-                    ring6.len(),
-                    self.photonic_capacity_limits.max_ring6_escalations
-                ),
-            ));
-        }
-        ring6.push_back(escalation);
-        Ok(())
+    ) -> Result<PhotonicSlotReservation<'_, PhotonicEvidenceRecord>, PhotonicFinalityError> {
+        PhotonicSlotReservation::reserve(
+            &self.photonic_evidence_records,
+            self.photonic_capacity_limits.max_evidence_records,
+            "lock do histórico de evidência V1/H5 fotônico envenenado (fail-closed)",
+            "do histórico de evidência V1/H5 fotônico",
+        )
+    }
+
+    fn reserve_ring6_photonic_escalation_slot(
+        &self,
+    ) -> Result<PhotonicSlotReservation<'_, PhotonicRing6Escalation>, PhotonicFinalityError> {
+        PhotonicSlotReservation::reserve(
+            &self.ring6_photonic_escalations,
+            self.photonic_capacity_limits.max_ring6_escalations,
+            "lock do registrador Ring 6 envenenado (fail-closed)",
+            "da fila de escalonamentos Ring 6 fotônicos",
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn append_photonic_v1_h5_evidence(
         &self,
+        evidence_slot: PhotonicSlotReservation<'_, PhotonicEvidenceRecord>,
         kind: &str,
         act: &OpticalCandidateAct,
         envelope: &PhotonicPolicyEnvelope,
@@ -1046,22 +1104,12 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             causal_parents,
         };
 
-        let mut records = self.photonic_evidence_records.lock().map_err(|_| {
+        let mut pool = self.photonic_evidence_records.lock().map_err(|_| {
             PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedInvalidReceipt,
                 "lock do histórico de evidência V1/H5 fotônico envenenado (fail-closed)",
             )
         })?;
-        if records.len() >= self.photonic_capacity_limits.max_evidence_records {
-            return Err(PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                format!(
-                    "FAIL_CLOSED: capacidade máxima do histórico de evidência V1/H5 fotônico atingida ({}/{})",
-                    records.len(),
-                    self.photonic_capacity_limits.max_evidence_records
-                ),
-            ));
-        }
 
         let (mmr_leaf_index, mmr_root) = {
             let mut frontier = self.photonic_mmr_frontier.lock().map_err(|_| {
@@ -1108,7 +1156,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             public_key_hex: hex::encode(signer.verifying_key().as_bytes()),
         };
 
-        records.push_back(record.clone());
+        evidence_slot.commit_locked(&mut pool, record.clone());
         Ok(record)
     }
 
@@ -1146,7 +1194,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 
         // Passo 2 (fail-closed): tripwire PHOT-I12 (pre-FEC BER trending >1 década/dia -> L2/L3).
         if let Some(tier) = gnmi_sample.evaluate_prefec_ber_tripwire() {
-            self.ensure_ring6_photonic_escalation_capacity()?;
+            let ring6_slot = self.reserve_ring6_photonic_escalation_slot()?;
+            let evidence_slot = self.reserve_photonic_evidence_slot()?;
             let escalation_act = act.ring6_link_degradation_escalation(
                 tier,
                 gnmi_sample.pre_fec_ber_e12,
@@ -1154,6 +1203,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 envelope.now_ns,
             );
             let evidence = self.append_photonic_v1_h5_evidence(
+                evidence_slot,
                 "photonic.tripwire.phot_i12_escalation",
                 act,
                 envelope,
@@ -1162,11 +1212,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 None,
                 Some(tier),
             )?;
-            self.push_ring6_photonic_escalation(PhotonicRing6Escalation {
-                act: escalation_act.clone(),
-                evidence_hash: *evidence.envelope.record_hash.as_bytes(),
-                mmr_leaf_index: evidence.mmr_leaf_index,
-            })?;
+            ring6_slot.commit(
+                PhotonicRing6Escalation {
+                    act: escalation_act.clone(),
+                    evidence_hash: *evidence.envelope.record_hash.as_bytes(),
+                    mmr_leaf_index: evidence.mmr_leaf_index,
+                },
+                "lock do registrador Ring 6 envenenado (fail-closed)",
+            )?;
             return Err(PhotonicFinalityError::with_link_degradation_escalation(
                 format!(
                     "PHOT-I12 disparado: pre-FEC BER trending >1 década/dia (baseline={} atual={} janela={}s); escalado para {} em {}",
@@ -1181,21 +1234,35 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ));
         }
 
-        // Passo 2-bis (fail-closed): garantir capacidade no histórico de evidência V1/H5 antes de
-        // autorizar e efetuar qualquer atuação no sink.
-        self.ensure_photonic_evidence_capacity()?;
+        // Passo 2-bis (fail-closed): reservar atomicamente 1 slot RAII no histórico de evidência
+        // V1/H5 antes de autorizar e efetuar qualquer atuação no sink (anti-TOCTOU).
+        let mut evidence_slot = Some(self.reserve_photonic_evidence_slot()?);
 
         // Passo 3: reutilizar integralmente ActionGate + SafetyPlane + Ring 6 + PhotonicFinalitySink.
         let telemetry = gnmi_sample.to_optical_telemetry();
         let outcome = self
-            .authorize_photonic_act_inner(act, envelope, Some(&telemetry), Some(&gnmi_sample))
+            .authorize_photonic_act_inner(
+                act,
+                envelope,
+                Some(&telemetry),
+                Some(&gnmi_sample),
+                &mut evidence_slot,
+            )
             .await?;
+
+        let evidence_slot = evidence_slot.take().ok_or_else(|| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: reserva RAII de evidência V1/H5 já consumida antes da reconciliação",
+            )
+        })?;
 
         // Passo 4 (fail-closed): reconciliar fingerprint de I/O (network tap) contra egresso autorizado.
         let Some(io_fingerprint) =
             provider.capture_io_fingerprint(act, envelope, &outcome.receipt)?
         else {
             self.append_photonic_v1_h5_evidence(
+                evidence_slot,
                 "photonic.io_fingerprint.missing",
                 act,
                 envelope,
@@ -1211,6 +1278,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         };
         if let Err(err) = io_fingerprint.verify_reconciliation(act, envelope, &outcome.receipt) {
             self.append_photonic_v1_h5_evidence(
+                evidence_slot,
                 "photonic.io_fingerprint.mismatch",
                 act,
                 envelope,
@@ -1224,6 +1292,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 
         // Passo 5: persistir EvidenceEnvelope encadeado no MmrLog (V1/H5) com assinatura Ed25519.
         let evidence = self.append_photonic_v1_h5_evidence(
+            evidence_slot,
             "photonic.finality.v1_h5",
             act,
             envelope,
@@ -1591,6 +1660,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         envelope: &PhotonicPolicyEnvelope,
         telemetry: Option<&OpticalTelemetry>,
         gnmi_sample: Option<&GnmiTelemetrySample>,
+        evidence_slot: &mut Option<PhotonicSlotReservation<'_, PhotonicEvidenceRecord>>,
     ) -> Result<PhotonicExecutionOutcome, PhotonicFinalityError> {
         self.validate_photonic_policy_and_envelope(act, envelope)?;
 
@@ -1631,7 +1701,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ));
         }
         if telemetry.tfln_bias_drift_mv.unsigned_abs() > envelope.max_tfln_bias_drift_mv {
-            self.ensure_ring6_photonic_escalation_capacity()?;
+            let ring6_slot = self.reserve_ring6_photonic_escalation_slot()?;
+            let slot = match evidence_slot.take() {
+                Some(slot) => slot,
+                None => self.reserve_photonic_evidence_slot()?,
+            };
             let escalation_act =
                 act.ring6_bias_drift_escalation(telemetry.tfln_bias_drift_mv, envelope.now_ns);
             let sample = gnmi_sample.cloned().unwrap_or_else(|| GnmiTelemetrySample {
@@ -1647,6 +1721,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 hardware_fingerprint: telemetry.hardware_fingerprint,
             });
             let evidence = self.append_photonic_v1_h5_evidence(
+                slot,
                 PHOTONIC_RING6_BIAS_DRIFT_EVENT,
                 act,
                 envelope,
@@ -1655,11 +1730,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 None,
                 None,
             )?;
-            self.push_ring6_photonic_escalation(PhotonicRing6Escalation {
-                act: escalation_act.clone(),
-                evidence_hash: *evidence.envelope.record_hash.as_bytes(),
-                mmr_leaf_index: evidence.mmr_leaf_index,
-            })?;
+            ring6_slot.commit(
+                PhotonicRing6Escalation {
+                    act: escalation_act.clone(),
+                    evidence_hash: *evidence.envelope.record_hash.as_bytes(),
+                    mmr_leaf_index: evidence.mmr_leaf_index,
+                },
+                "lock do registrador Ring 6 envenenado (fail-closed)",
+            )?;
             return Err(PhotonicFinalityError::with_ring6_escalation(
                 PhotonicRejectionCode::RejectedBiasDrift,
                 format!(
@@ -1912,14 +1990,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             photonic_mmr_frontier: Arc::new(Mutex::new(
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
-            photonic_evidence_records: Arc::new(Mutex::new(VecDeque::new())),
+            photonic_evidence_records: Arc::new(Mutex::new(BoundedSlotPool::new())),
             consumed_photonic_handles: Arc::new(Mutex::new(BoundedReplaySet::new(
                 MAX_PHOTONIC_REPLAY_ENTRIES,
             ))),
             consumed_photonic_nonces: Arc::new(Mutex::new(BoundedReplaySet::new(
                 MAX_PHOTONIC_REPLAY_ENTRIES,
             ))),
-            ring6_photonic_escalations: Arc::new(Mutex::new(VecDeque::new())),
+            ring6_photonic_escalations: Arc::new(Mutex::new(BoundedSlotPool::new())),
             photonic_capacity_limits: PhotonicCapacityLimits::default(),
         }
     }
@@ -1959,14 +2037,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             photonic_mmr_frontier: Arc::new(Mutex::new(
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
-            photonic_evidence_records: Arc::new(Mutex::new(VecDeque::new())),
+            photonic_evidence_records: Arc::new(Mutex::new(BoundedSlotPool::new())),
             consumed_photonic_handles: Arc::new(Mutex::new(BoundedReplaySet::new(
                 MAX_PHOTONIC_REPLAY_ENTRIES,
             ))),
             consumed_photonic_nonces: Arc::new(Mutex::new(BoundedReplaySet::new(
                 MAX_PHOTONIC_REPLAY_ENTRIES,
             ))),
-            ring6_photonic_escalations: Arc::new(Mutex::new(VecDeque::new())),
+            ring6_photonic_escalations: Arc::new(Mutex::new(BoundedSlotPool::new())),
             photonic_capacity_limits: PhotonicCapacityLimits::default(),
         }
     }
