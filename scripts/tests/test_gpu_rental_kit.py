@@ -1195,6 +1195,15 @@ class TestGpuRentalKit(unittest.TestCase):
         self.assertIn("cuda-nsight-compute-12-4", dockerfile)
         self.assertIn("cuda-nsight-systems-12-4", dockerfile)
 
+    def test_dockerfile_gpu_declares_healthcheck(self) -> None:
+        dockerfile = DOCKERFILE_PATH.read_text(encoding="utf-8")
+        self.assertIn("HEALTHCHECK ", dockerfile)
+        self.assertIn("ops/gpu/run_gpu_validation.py", dockerfile)
+        self.assertRegex(
+            dockerfile,
+            r"HEALTHCHECK\s+--interval=30s\s+--timeout=5s\s+--start-period=10s\s+--retries=3\s+CMD\s+",
+        )
+
     def test_nsight_parser_does_not_treat_ffma_per_cycle_as_tflops(self) -> None:
         # Alias enganoso deve ser removido: FFMA/ciclo nao equivale a TFLOP/s.
         self.assertNotEqual(

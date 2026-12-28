@@ -45,20 +45,46 @@
       "verification_entrypoint": "scripts/cognition_conformance.py"
     },
     "provider_deployer_boundary": {
+      "provider_role": "Provedor de modelo GPAI e infraestrutura técnica verificável no repositório rafael-arkhe/arkhe-chain (engenharia de artefatos assinados, documentação técnica Anexo XI/XII, avaliação empírica e controles fail-closed)",
+      "deployer_role": "Implantador downstream que integra o modelo ou runtime em sistemas de IA específicos, responsável por análise de finalidade, classificação de risco de caso de uso, revisão jurídica/DPO e operação de supervisão humana",
       "provider_responsibilities": [
-        "Manter dossiê técnico GPAI (Art. 53(1)(a)/(b)), manifestos de artefatos de modelo assinados com digests imutáveis e escada de avaliação empírica falsificável.",
-        "Fornecer documentação de limites de uso, restrições de segurança (privateRagEnabled=false por padrão, ActionGate/SafetyPlane fail-closed) e proveniência de dados para integradores downstream.",
-        "Executar mitigação proativa de risco sistêmico (TRACE L0–L5, Ring 0–6, red-teaming MITRE ATLAS) e manter procedimento testado de resposta e notificação de incidentes graves."
+        "Manter dossiê técnico atualizado (Anexo XI/XII), manifestos assinados por digest imutável (arkhe.w3.model-artifact-manifest.v1) e avaliação empírica reproduzível.",
+        "Documentar limitações conhecidas, requisitos mínimos de integração segura (ActionGate, SafetyPlane, privateRagEnabled=false) e janelas de retenção/auditoria.",
+        "Publicar avisos de segurança, atualizações de pesos/contratos e alertas de incidentes graves pelos canais versionados de release e segurança."
       ],
       "deployer_responsibilities": [
-        "Verificar aplicabilidade territorial na UE, finalidade específica de uso e classificação de risco (incluindo análise jurídica própria para RH, crédito, saúde ou decisões sobre pessoas conforme docs/AI-SECURITY-CONTROLS.md).",
-        "Designar responsáveis nominais (Jurídico/DPO, controlador/operador LGPD e supervisão humana operacional) e validar controles de produção (identidade, retenção, backups e rotação de segredos).",
-        "Operar dentro dos limites declarados de envelope operacional sem contornar ActionGate, SafetyPlane ou restrições de acesso multi-tenant."
+        "Conduzir revisão jurídica e de DPO quanto à aplicabilidade territorial, papel regulatório e proibição de uso em alto risco (RH, crédito, saúde) sem avaliação própria.",
+        "Manter a fronteira fail-closed na integração (não desabilitar ActionGate, SafetyPlane, filtros ACL/RLS ou privateRagEnabled=false sem evidência de red-team e aprovação).",
+        "Configurar retenção de logs operacionais, gestão de consentimento LGPD/GDPR, supervisão humana efetiva e resposta local a incidentes reportados pelo provedor."
       ],
       "downstream_handoff_boundary": "O repositório rafael-arkhe/arkhe-chain entrega evidência técnica verificável e documentação de integração no papel de provider técnico GPAI (TECHNICAL_EVIDENCE_ONLY); não certifica conformidade jurídica nem assume o papel de deployer ou controlador em casos de uso regulados de alto risco.",
       "reference_docs": [
         "docs/AI-SECURITY-CONTROLS.md",
         "docs/REGULATORY-ALIGNMENT-2026-10-24.md"
+      ],
+      "boundary_references": [
+        "docs/AI-SECURITY-CONTROLS.md",
+        "docs/REGULATORY-ALIGNMENT-2026-10-24.md",
+        "governance/arkhe-governance/src/compliance_card.rs"
+      ]
+    },
+    "downstream_information_package": {
+      "known_limitations": "Escada local-first (10M -> 100M -> 1B) com global_agi_validated=False (NOT_DEMONSTRATED); não há prova formal de resistência semântica a jailbreak e o pacote constitui evidência técnica de engenharia sem alegação de certificação legal.",
+      "integration_requirements": [
+        "Fixação obrigatória por digest criptográfico SHA-256/Ed25519 (rejeição fail-closed de tags mutáveis).",
+        "Execução mediada por ActionGate (G0–G6) e SafetyPlane com capacidade separada de autoridade (F0-I07).",
+        "Isolamento por tenant e ACL verificada em fonte confiável antes da montagem de prompt (privateRagEnabled=false em config/ai-security.json)."
+      ],
+      "retention_and_audit_window": "Logs operacionais minimizados sem conteúdo conversacional por até 30 dias; pisos de guarda auditável no WormGraph (366 dias total / 92 dias imediato) com automatic_deletion=false e tombstones determinísticos LGPD Art. 18, VI.",
+      "update_notification_channel": "GitHub Releases assinados com atestação Cosign OIDC, Security Advisories em rafael-arkhe/arkhe-chain e canal versionado docs/compliance/eu-ai-act-gpai-package.json",
+      "downstream_handoff_artifacts": [
+        "docs/AI-SECURITY-CONTROLS.md",
+        "docs/REGULATORY-ALIGNMENT-2026-10-24.md",
+        "docs/CAPABILITY-EVALUATION.md",
+        "docs/AGI-OBSERVATORY-F0-BASELINE.md",
+        "docs/SECURITY-MODEL.md",
+        "config/ai-security.json",
+        "governance/arkhe-governance/src/compliance_card.rs"
       ]
     },
     "artifacts": [
@@ -223,7 +249,7 @@
       ]
     },
     "incident_response": {
-      "summary": "Playbooks versionados SEV-1/SEV-2/SEV-3 com contenção automática fail-closed (NetworkPolicy deny-all, quarentena L10, emergency.halt=true), preservação forense com SHA-256, regras Falco/Prometheus e ensaio de recuperação",
+      "summary": "Playbooks versionados SEV-1/SEV-2/SEV-3 com contenção automática fail-closed (NetworkPolicy deny-all, quarentena L10, emergency.halt=true), preservação forense com SHA-256, regras Falco/Prometheus, notificação regulatória estruturada em serious_incident_notification (PB-IR-08) e ensaio de recuperação",
       "runbooks_and_controls": [
         "ops/runbooks/ir-playbooks.md",
         "ops/multicloud/scripts/ir_quarantine_forensics.py",
@@ -233,17 +259,36 @@
       ]
     },
     "serious_incident_notification": {
+      "severity_criteria": [
+        "Acionamento de contenção SEV-1 / TRACE L4-L5 (quarentena L10 ativa, falha de prontidão do Safety Sidecar ou emergency.halt=true) com impacto em segurança ou direitos fundamentais.",
+        "Exfiltração confirmada ou bloqueada de credenciais/dados sensíveis via egress DLP (PB-IR-07 / AML.T0024) ou violação de isolamento cross-tenant no RAG.",
+        "Adulteração ou remoção de logs de auditoria/evidências V1/H5 (PB-IR-06) ou comprometimento de integridade/assinatura de artefatos de modelo em produção.",
+        "Interrupção grave e irreversível de infraestrutura crítica ou dano à saúde, segurança ou propriedade causado por falha de controle do modelo GPAI."
+      ],
       "authority_targets": [
         "AI Office (Comissão Europeia — EU AI Act Art. 55(1)(c))",
         "Autoridade Nacional Competente do Estado-Membro da UE",
         "ANPD e Controlador (quando houver incidente envolvendo dados pessoais sob LGPD)"
       ],
       "notification_sla_hours": 24,
+      "authority_channel": "Portal oficial do EU AI Office e autoridade nacional competente de vigilância de mercado designada pelo Jurídico/DPO (notificação inicial sem demora injustificada em <= 24h após confirmação SEV-1, seguida de relatório técnico complementar conforme Art. 55(1)(c) e Art. 73).",
+      "downstream_notification_procedure": "Após triagem e contenção fail-closed (<= 5m em SEV-1), o Incident Commander aciona Jurídico/DPO e publica comunicado técnico sanitizado (sem segredos/PII) em <= 24h aos implantadores downstream via Security Advisory e canal contratual, informando escopo afetado, digests revogados, medidas de mitigação imediata e trilha de verificação forense.",
+      "human_escalation_roles": [
+        "Incident Commander (IC): classifica severidade SEV-1/incidente grave, coordena contenção fail-closed e autoriza comunicação externa.",
+        "SOC Analyst (oncall-soc): conduz triagem MTTD <= 5m, coleta forense com cadeia de custódia SHA-256 e preservação V1/H5.",
+        "SRE / Platform On-Call (oncall-sre): executa isolamento de rede, revogação de digests/credenciais e reconstrução imutável.",
+        "Jurídico / DPO: valida enquadramento regulatório Art. 55(1)(c)/LGPD e submete notificação formal ao EU AI Office e autoridades competentes."
+      ],
       "runbook_path": "ops/runbooks/ir-playbooks.md",
-      "runbook_section": "Notificação de Incidentes Graves (EU AI Act Art. 55(1)(c) / G-06)",
+      "runbook_section": "PB-IR-08: Notificação Regulatória de Incidentes Graves (G-06)",
+      "last_verified_drill_ref": "ops/runbooks/ir-playbooks.md#pb-ir-08-notificação-regulatória-de-incidentes-graves-g-06",
       "drill_test_paths": [
         "ops/multicloud/tests/test_ir_tabletop_chaos.py",
         "scripts/security_recovery_drill.py"
+      ],
+      "executable_drill_refs": [
+        "scripts/security_recovery_drill.py",
+        "ops/multicloud/tests/test_ir_tabletop_chaos.py"
       ],
       "evidence_preservation_requirements": [
         "Pacote forense com cadeia de custódia SHA-256 validado via ops/multicloud/scripts/ir_quarantine_forensics.py --verify-bundle.",
