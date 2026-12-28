@@ -614,7 +614,14 @@ def main():
         nd["timestamp"],
         nd["content"],
     )["node_id"]
-    t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
+    t["agent_identity"] = A.canonical_identity(
+        t["wormgraph_nodes"],
+        bundle_version=t["bundle_version"],
+        subject=t["subject"],
+        policy=t["policy"],
+        exercise_bank_fingerprint=t["exercise_bank_fingerprint"],
+        bank_items=t["bank_items"],
+    )
     r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check(
@@ -637,7 +644,14 @@ def main():
     print("\nviolacao 3: apagar uma tentativa ruim")
     t = copy.deepcopy(ovb)
     t["wormgraph_nodes"] = [nd for nd in t["wormgraph_nodes"] if nd["verdict"] == "Allow"]
-    t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
+    t["agent_identity"] = A.canonical_identity(
+        t["wormgraph_nodes"],
+        bundle_version=t["bundle_version"],
+        subject=t["subject"],
+        policy=t["policy"],
+        exercise_bank_fingerprint=t["exercise_bank_fingerprint"],
+        bank_items=t["bank_items"],
+    )
     r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check("  cadeia de pais quebra", not r["parent_chain_ok"])
@@ -646,7 +660,14 @@ def main():
     t = copy.deepcopy(ovb)
     n = t["wormgraph_nodes"]
     n[2], n[9] = n[9], n[2]
-    t["agent_identity"] = A.canonical_identity(n)
+    t["agent_identity"] = A.canonical_identity(
+        n,
+        bundle_version=t["bundle_version"],
+        subject=t["subject"],
+        policy=t["policy"],
+        exercise_bank_fingerprint=t["exercise_bank_fingerprint"],
+        bank_items=t["bank_items"],
+    )
     r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
 
@@ -761,7 +782,14 @@ def main():
     for x in t["wormgraph_nodes"]:
         new_tree.append(x["node_id"].encode("utf-8"))
     t["mmr_root"] = new_tree.root_hex()
-    t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
+    t["agent_identity"] = A.canonical_identity(
+        t["wormgraph_nodes"],
+        bundle_version=t["bundle_version"],
+        subject=t["subject"],
+        policy=t["policy"],
+        exercise_bank_fingerprint=t["exercise_bank_fingerprint"],
+        bank_items=t["bank_items"],
+    )
     t["trust_root_id"] = "rekor:dryrun:" + A.h(t["mmr_root"])
     t["calibration_summary"] = A.calibration(t["attempts"])
     t["signatures"] = [A.h(f"selfsig|{t['agent_identity']}")]

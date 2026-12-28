@@ -77,6 +77,7 @@ DOM_CARD_STATE = b"ARKHE/LEARN/CARD_STATE/v1"
 DOM_FEYNMAN_CE = b"ARKHE/LEARN/FEYNMAN_CE/v1"
 DOM_MEMORIZATION_CUE = b"ARKHE/LEARN/MEMORIZATION_CUE/v1"
 DOM_CURIOSITY_HYPOTHESIS = b"ARKHE/LEARN/CURIOSITY_HYPOTHESIS/v1"
+DOM_IDENTITY = b"ARKHE/LEARN/IDENTITY/v1"
 STATUS_VERIFIED = "verified"
 STATUS_REVIEW_BLOCKED_OPEN_HYPOTHESES = "review_blocked_open_hypotheses"
 CREATOR_KEY_ID = "arkhe:learn:creator:local"
@@ -340,7 +341,7 @@ def run_session(
     student=None,
     resolve_curiosity=True,
 ):
-    if policy != "spaced":
+    if policy not in SUPPORTED_POLICIES:
         raise ValueError(f"politica nao suportada: {policy}")
 
     student = (
@@ -399,11 +400,13 @@ def run_session(
                 "item_id": item["item_id"],
                 "spec": item["spec"],
                 "tipo": item["tipo"],
+                "erro_nomeado": item["erro_nomeado"],
                 "resposta": "correto" if julga_correto else "incorreto",
                 "confianca": conf,
                 "nonce": nonce,
                 "gabarito": "correto" if item["correto"] else "incorreto",
                 "feynman_gate_passed": feynman_result.passed,
+                "feynman_gate_reason": feynman_result.reason,
                 "card_state_hash": _card_state_hash(card_state_dict),
                 "feynman_counterexample_hash": _feynman_counterexample_hash(feynman_ce),
                 "memorization_cue_hash": _memorization_cue_hash(memorization_cue_dict),
@@ -578,8 +581,28 @@ def resolve_bundle_status(curiosity_hypotheses: dict | None) -> str:
 # ---------------------------------------------------------------------------
 
 
-def canonical_identity(nodes):
-    return h(canon(nodes))
+def canonical_identity(
+    nodes,
+    *,
+    bundle_version: int,
+    subject: str,
+    policy: str,
+    exercise_bank_fingerprint: str,
+    bank_items: int,
+) -> str:
+    return h(
+        DOM_IDENTITY,
+        canon(
+            {
+                "bundle_version": bundle_version,
+                "subject": subject,
+                "policy": policy,
+                "exercise_bank_fingerprint": exercise_bank_fingerprint,
+                "bank_items": bank_items,
+                "wormgraph_nodes": nodes,
+            }
+        ),
+    )
 
 
 def sign_progress_attestation(
@@ -636,7 +659,15 @@ def build_ovb(
     for leaf in leaves:
         mmr_tree.append(leaf)
     mmr_root = mmr_tree.root_hex()
-    agent_identity = canonical_identity(nodes)
+    resolved_subject = subject or f"aluno:simulado:seed{seed}"
+    agent_identity = canonical_identity(
+        nodes,
+        bundle_version=BUNDLE_VERSION,
+        subject=resolved_subject,
+        policy=policy,
+        exercise_bank_fingerprint=bank_fp,
+        bank_items=len(bank),
+    )
     cal = calibration(attempts)
     retention_summary = build_retention_summary(bank, attempts, policy=policy)
     curiosity_summary = build_curiosity_hypotheses_summary(attempts)
@@ -656,7 +687,7 @@ def build_ovb(
     ovb = {
         "bundle_version": BUNDLE_VERSION,
         "status": status,
-        "subject": subject or f"aluno:simulado:seed{seed}",
+        "subject": resolved_subject,
     }
     if include_simulado:
         ovb["SIMULADO"] = "sessao sintetica; nao ha aluno real. Ver docstring."
@@ -682,6 +713,14 @@ def build_ovb(
 
 def _is_strict_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_hex64(value) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
 
 
 def _is_finite_number(value) -> bool:
@@ -787,10 +826,15 @@ def _memorization_cue_bound_valid(a, c) -> bool:
     if cue is not None and not isinstance(cue, dict):
         return False
     erro_nomeado = a.get("erro_nomeado")
-    if erro_nomeado:
+    if erro_nomeado is None or (isinstance(erro_nomeado, str) and not erro_nomeado.strip()):
+        if cue is not None:
+            return False
+    elif isinstance(erro_nomeado, str):
         expected_cue = get_memorization_cue(erro_nomeado)
         if expected_cue is None or cue != expected_cue.to_dict():
             return False
+    else:
+        return False
     return hmac.compare_digest(_memorization_cue_hash(cue), expected_hash)
 
 
@@ -895,11 +939,13 @@ def _retention_matches(
 ) -> bool:
     if not isinstance(actual, dict):
         return False
+    if not isinstance(policy, str) or policy not in SUPPORTED_POLICIES:
+        return False
     expected_flags = _derive_retention_flags(parsed_nodes, nodes, attempts)
     for method_key in RETENTION_METHOD_KEYS:
         if actual.get(method_key) is not expected_flags[method_key]:
             return False
-    if policy is not None and expected_flags["spaced_repetition"] is not (policy == "spaced"):
+    if expected_flags["spaced_repetition"] is not (policy == "spaced"):
         return False
 
     expected_active_count = sum(1 for active in expected_flags.values() if active)
@@ -931,6 +977,8 @@ def _verify_bound_signature(
     nodes,
     trusted_keys: Sequence[str | bytes] | None,
     require_signature: bool,
+    *,
+    expected_identity: str,
 ) -> bool:
     signed_env = ovb.get("signed_attestation")
     if not require_signature and signed_env is None:
@@ -949,6 +997,7 @@ def _verify_bound_signature(
     return (
         hmac.compare_digest(env.attestation.tree_commit, ovb["mmr_root"])
         and hmac.compare_digest(env.attestation.artifact_hash, ovb["agent_identity"])
+        and hmac.compare_digest(env.attestation.artifact_hash, expected_identity)
         and env.attestation.item_count == len(nodes)
     )
 
@@ -977,12 +1026,38 @@ def verify(
         errs.append("wormgraph vazio")
     if ovb.get("bundle_version") != BUNDLE_VERSION:
         errs.append("versao nao suportada")
+    subject = ovb.get("subject")
+    if not isinstance(subject, str) or not subject.strip():
+        errs.append("subject ausente ou invalido")
+    policy = ovb.get("policy")
+    if not isinstance(policy, str) or policy not in SUPPORTED_POLICIES:
+        errs.append("policy ausente ou nao suportada")
+    bank_fp = ovb.get("exercise_bank_fingerprint")
+    if not _is_hex64(bank_fp):
+        errs.append("exercise_bank_fingerprint ausente ou invalido")
+    bank_items = ovb.get("bank_items")
+    if not _is_strict_int(bank_items) or bank_items <= 0:
+        errs.append("bank_items ausente ou invalido")
     if ovb.get("trust_root_id") == CREATOR_KEY_ID:
         errs.append("trust_root_id == creator_key_id (INV-CONSCIOUSNESS-04)")
     if errs:
-        return {"ok": False, "errors": errs}
+        return {
+            "ok": False,
+            "errors": errs,
+            "identity_ok": False,
+            "signature_ok": False,
+            "retention_recomputed_ok": False,
+        }
 
-    identity_ok = canonical_identity(nodes) == ovb["agent_identity"]
+    expected_identity = canonical_identity(
+        nodes,
+        bundle_version=ovb["bundle_version"],
+        subject=subject,
+        policy=policy,
+        exercise_bank_fingerprint=bank_fp,
+        bank_items=bank_items,
+    )
+    identity_ok = hmac.compare_digest(expected_identity, ovb["agent_identity"])
     content_bound = all(nd["state_id"] == h(nd["content"]) for nd in nodes)
     node_ids_ok = all(
         nd["node_id"]
@@ -1085,6 +1160,11 @@ def verify(
                     or a["node_id"] != nd["node_id"]
                     or a["spec"] != c["spec"]
                     or a["tipo"] != c["tipo"]
+                    or (c["erro_nomeado"] is not None and not isinstance(c["erro_nomeado"], str))
+                    or a["erro_nomeado"] != c["erro_nomeado"]
+                    or not isinstance(c["feynman_gate_reason"], str)
+                    or not c["feynman_gate_reason"].strip()
+                    or a["feynman_gate_reason"] != c["feynman_gate_reason"]
                     or a["nonce"] != c["nonce"]
                     or a["resposta"] != c["resposta"]
                     or a["confianca"] != c["confianca"]
@@ -1166,7 +1246,13 @@ def verify(
     else:
         retention_recomputed_ok = False
 
-    signature_ok = _verify_bound_signature(ovb, nodes, trusted_keys, require_signature)
+    signature_ok = _verify_bound_signature(
+        ovb,
+        nodes,
+        trusted_keys,
+        require_signature,
+        expected_identity=expected_identity,
+    )
 
     allows = sum(1 for nd in nodes if nd["verdict"] == "Allow")
     return {
@@ -1223,7 +1309,7 @@ def main():
     parser.add_argument("n_attempts", nargs="?", type=int, default=60, help="numero de tentativas")
     parser.add_argument(
         "--policy",
-        choices=("spaced",),
+        choices=SUPPORTED_POLICIES,
         default="spaced",
         help="politica deterministica de selecao de exercicios",
     )
