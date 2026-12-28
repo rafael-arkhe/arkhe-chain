@@ -344,7 +344,18 @@ def compute_arch_g1_digest(
 def validate_arch_expressivity_declaration(
     declaration: ArchExpressivityDeclaration,
 ) -> ArchExpressivityDeclaration:
-    """Valida em modo fail-closed `ArchExpressivityDeclaration` e aplica regra anti-disfarce."""
+    """Valida em modo fail-closed `ArchExpressivityDeclaration` e aplica regra anti-disfarce.
+
+    Contrato bidirecional ARCH-G1:
+    - Sinais de runtime híbrido (`has_disguised_hybrid_signals(...) == True`) exigem
+      `expressivity_class == HYBRID_EXPLICIT_STATE` (caso contrário,
+      `REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS`).
+    - `expressivity_class == HYBRID_EXPLICIT_STATE` exige
+      `has_disguised_hybrid_signals(...) == True` — ao menos um sinal explícito de
+      ferramenta, memória externa, scratchpad, `external_capabilities` ou família
+      híbrida em `architecture_family` (caso contrário,
+      `REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS`).
+    """
     if not isinstance(declaration, ArchExpressivityDeclaration):
         raise ArchExpressivityContractError(
             "ARCH-G1: declaração deve ser instância válida de ArchExpressivityDeclaration.",
@@ -382,8 +393,8 @@ def validate_arch_expressivity_declaration(
     if parsed_class is ExpressivityClass.HYBRID_EXPLICIT_STATE and not has_hybrid_signals:
         raise ArchExpressivityContractError(
             "ARCH-G1: expressivity_class='HYBRID_EXPLICIT_STATE' exige ao menos um sinal "
-            "explícito de ferramenta externa, memória externa, scratchpad de estado explícito "
-            "ou capacidade externa.",
+            "explícito de ferramenta externa, memória externa, scratchpad de estado explícito, "
+            "external_capabilities ou família híbrida em architecture_family.",
             reason=REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS,
         )
     return declaration
@@ -399,7 +410,15 @@ def validate_expressivity_fields_for_promotion(
     external_capabilities: Sequence[str] = (),
     expected_expressivity_class: ExpressivityClass | str | None = None,
 ) -> list[str]:
-    """Valida campos ARCH-G1 para promoção fail-closed e retorna reason codes canônicos."""
+    """Valida campos ARCH-G1 para promoção fail-closed e retorna reason codes canônicos.
+
+    Contrato bidirecional ARCH-G1:
+    - `OUT_OF_CLASS` é rejeitado com `REASON_ARCH_G1_OUT_OF_CLASS_REJECTED`.
+    - `has_disguised_hybrid_signals(...) == True` exige `HYBRID_EXPLICIT_STATE`
+      (`REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS`).
+    - `HYBRID_EXPLICIT_STATE` exige `has_disguised_hybrid_signals(...) == True`
+      (`REASON_EMPTY_HYBRID_EXPRESSIVITY_CLASS`).
+    """
     reasons: list[str] = []
     parsed_class: ExpressivityClass | None = None
 

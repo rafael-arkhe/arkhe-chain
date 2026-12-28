@@ -3000,6 +3000,96 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 [],
             )
 
+    def test_cargo_lock_rejects_multiple_shas_per_source_repo(self) -> None:
+        """Falha fechado quando Cargo.lock resolve >1 SHA distinto para o mesmo repo rafael-arkhe/*."""
+        rev_a = "a" * 40
+        rev_b = "b" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp) / "arkhe"
+            repo_root.mkdir(parents=True)
+            (repo_root / "Cargo.lock").write_text(
+                "version = 4\n\n"
+                "[[package]]\n"
+                'name = "arkhe-federation-proto"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev={rev_a}#{rev_a}"\n\n'
+                "[[package]]\n"
+                'name = "arkhe-l10n"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev={rev_b}#{rev_b}"\n',
+                encoding="utf-8",
+            )
+            errors = check_architecture_registry.validate_cargo_lock_duplicate_crates(
+                repo_root, "rafael-arkhe/arkhe"
+            )
+            self.assertTrue(
+                any(
+                    "rafael-arkhe/arkhe-chain" in err and rev_a[:12] in err and rev_b[:12] in err
+                    for err in errors
+                ),
+                msg=errors,
+            )
+
+            # Após convergir todos os crates de rafael-arkhe/arkhe-chain para o mesmo SHA, passa limpo.
+            (repo_root / "Cargo.lock").write_text(
+                "version = 4\n\n"
+                "[[package]]\n"
+                'name = "arkhe-federation-proto"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev={rev_a}#{rev_a}"\n\n'
+                "[[package]]\n"
+                'name = "arkhe-l10n"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev={rev_a}#{rev_a}"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                check_architecture_registry.validate_cargo_lock_duplicate_crates(
+                    repo_root, "rafael-arkhe/arkhe"
+                ),
+                [],
+            )
+
+    def test_cargo_lock_rejects_local_and_git_duplicate_crate(self) -> None:
+        """Falha fechado quando Cargo.lock mistura entrada local (sem source) e entrada git+ do mesmo crate."""
+        rev_a = "c" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp) / "arkhe"
+            repo_root.mkdir(parents=True)
+            (repo_root / "Cargo.lock").write_text(
+                "version = 4\n\n"
+                "[[package]]\n"
+                'name = "arkhe-mmr"\n'
+                'version = "0.3.0"\n\n'
+                "[[package]]\n"
+                'name = "arkhe-mmr"\n'
+                'version = "0.3.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe?rev={rev_a}#{rev_a}"\n',
+                encoding="utf-8",
+            )
+            errors = check_architecture_registry.validate_cargo_lock_duplicate_crates(
+                repo_root, "rafael-arkhe/arkhe"
+            )
+            self.assertTrue(
+                any(
+                    "arkhe-mmr" in err and "local" in err.lower() and "git" in err.lower()
+                    for err in errors
+                ),
+                msg=errors,
+            )
+
+            # Após eliminar a cópia Git via [patch], restando apenas o crate local, passa limpo.
+            (repo_root / "Cargo.lock").write_text(
+                'version = 4\n\n[[package]]\nname = "arkhe-mmr"\nversion = "0.3.0"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                check_architecture_registry.validate_cargo_lock_duplicate_crates(
+                    repo_root, "rafael-arkhe/arkhe"
+                ),
+                [],
+            )
+
 
 def test_rejects_git_suffix_in_cargo_toml_and_duplicate_crates_in_cargo_lock() -> None:
     """Wrapper de nível de módulo para invocação direta via pytest."""
@@ -3060,6 +3150,20 @@ def test_reusable_architecture_guard_checks_out_canonical_registry_with_full_his
     CheckArchitectureRegistryTests(
         "test_reusable_architecture_guard_checks_out_canonical_registry_with_full_history"
     ).test_reusable_architecture_guard_checks_out_canonical_registry_with_full_history()
+
+
+def test_cargo_lock_rejects_multiple_shas_per_source_repo() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_cargo_lock_rejects_multiple_shas_per_source_repo"
+    ).test_cargo_lock_rejects_multiple_shas_per_source_repo()
+
+
+def test_cargo_lock_rejects_local_and_git_duplicate_crate() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_cargo_lock_rejects_local_and_git_duplicate_crate"
+    ).test_cargo_lock_rejects_local_and_git_duplicate_crate()
 
 
 if __name__ == "__main__":
