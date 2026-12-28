@@ -434,6 +434,7 @@ def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed
         AGI_TRANSITION_PRECONDITION_KEYS,
         AacaTransitionEvidence,
         AgiToAsiPreconditionSnapshot,
+        AgiToAsiTransitionGate,
         CascadeRevocationSlaEvidence,
         ConstitutionalTransitionCheck,
         OperationalGovernanceController,
@@ -454,6 +455,7 @@ def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed
             max_token_ttl_s=3600,
         ),
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys={authority_pub}),
+        agi_to_asi_transition_gate=AgiToAsiTransitionGate(require_stepwise_progression=False),
     )
 
     aaca_evidence = AacaTransitionEvidence(
