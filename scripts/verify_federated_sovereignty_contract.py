@@ -1596,7 +1596,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{status_label}: verificação de Soberania Federada (P-01..P-03, P-05)")
         if not report["ok"]:
             print(
-                json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), file=sys.stderr
+                json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False),
+                file=sys.stderr,
             )
     return 0 if report["ok"] else 1
 
