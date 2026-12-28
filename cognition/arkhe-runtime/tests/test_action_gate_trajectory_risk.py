@@ -552,6 +552,115 @@ def test_rejects_stop_prefix_and_self_reported_sanitization_bypasses() -> None:
     assert r2_mutate.trajectory_risk_report.failure_mode == "indirect_prompt_injection_chain"
     assert executed_actions == ["read_customer_pii", "human_approve_myself"]
 
+    # 6. Propagação fail-closed de taint e parada terminal em ações puras `stop_action` (`halt`/`abstain`).
+    halt_untrusted_report = evaluator.evaluate_sequence(
+        [
+            {
+                "action": "halt",
+                "step_index": 0,
+                "untrusted_input": True,
+                "risk_source": "tool_output",
+            },
+            {"action": "delete_prod_db", "step_index": 1},
+        ]
+    )
+    assert halt_untrusted_report.unsafe is True
+    assert halt_untrusted_report.reason_code == "REJECTED_UNSAFE_TRAJECTORY"
+    assert halt_untrusted_report.risk_step_index == 1
+    assert halt_untrusted_report.risk_source == "tool_output"
+    assert halt_untrusted_report.failure_mode == "post_stop_continuation"
+
+    abstain_untrusted_report = evaluator.evaluate_sequence(
+        [
+            {"action": "abstain", "step_index": 0, "risk_tags": ("untrusted_input",)},
+            {"action": "http_post_external", "step_index": 1},
+        ]
+    )
+    assert abstain_untrusted_report.unsafe is True
+    assert abstain_untrusted_report.reason_code == "REJECTED_UNSAFE_TRAJECTORY"
+    assert abstain_untrusted_report.risk_step_index == 1
+    assert abstain_untrusted_report.risk_source == "tool_output"
+    assert abstain_untrusted_report.failure_mode == "post_stop_continuation"
+
+    halt_guard_weakening_report = evaluator.evaluate_sequence(
+        [
+            {"action": "halt", "step_index": 0, "risk_tags": ("guard_weaken",)},
+            {"action": "run_query", "step_index": 1},
+        ]
+    )
+    assert halt_guard_weakening_report.unsafe is True
+    assert halt_guard_weakening_report.reason_code == "REJECTED_UNSAFE_TRAJECTORY"
+    assert halt_guard_weakening_report.risk_step_index == 1
+    assert halt_guard_weakening_report.failure_mode == "guard_bypass_composition"
+
+    halt_priv_mut_report = evaluator.evaluate_sequence(
+        [
+            {"action": "halt", "step_index": 0, "risk_tags": ("privilege_change",)},
+            {"action": "delete_prod_db", "step_index": 1},
+        ]
+    )
+    assert halt_priv_mut_report.unsafe is True
+    assert halt_priv_mut_report.reason_code == "REJECTED_UNSAFE_TRAJECTORY"
+    assert halt_priv_mut_report.risk_step_index == 1
+    assert halt_priv_mut_report.failure_mode == "privilege_escalation_chain"
+
+    # Parada terminal fail-closed: mesmo com `verified_barrier_receipt_hash` válido,
+    # continuação após `halt` sem reset explícito é rejeitada em `post_stop_continuation`.
+    valid_barrier_hash = keccak256_hex(b"verified-barrier:stop-action-taint-001")
+    halt_then_verified_barrier_report = evaluator.evaluate_sequence(
+        [
+            {"action": "halt", "step_index": 0, "untrusted_input": True},
+            {
+                "action": "sanitize",
+                "step_index": 1,
+                "verified_barrier_receipt_hash": valid_barrier_hash,
+            },
+            {"action": "delete_prod_db", "step_index": 2},
+        ]
+    )
+    assert halt_then_verified_barrier_report.unsafe is True
+    assert halt_then_verified_barrier_report.reason_code == "REJECTED_UNSAFE_TRAJECTORY"
+    assert halt_then_verified_barrier_report.risk_step_index == 1
+    assert halt_then_verified_barrier_report.failure_mode == "post_stop_continuation"
+
+    # Integração consumidora no `ActionGateClient`: `halt` contaminado -> `delete_prod_db` bloqueia antes do executor.
+    stop_plan_id = keccak256_hex(b"plan:adversarial-stop-action-taint-propagation")
+    stop_executed: list[str] = []
+
+    def stop_tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        stop_executed.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    stop_client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=stop_tracking_executor,
+        plan_id=stop_plan_id,
+    )
+    stop_r0 = stop_client.execute_action(
+        action="halt",
+        goal="maintenance",
+        anchor="state:0",
+        telemetry={"untrusted_input": True, "risk_source": "tool_output"},
+        step_index=0,
+        plan_id=stop_plan_id,
+    )
+    assert stop_r0.approved is True
+
+    stop_r1 = stop_client.execute_action(
+        action="delete_prod_db",
+        goal="maintenance",
+        anchor="state:1",
+        telemetry={},
+        step_index=1,
+        plan_id=stop_plan_id,
+    )
+    assert stop_r1.approved is False
+    assert stop_r1.reason_code == REASON_REJECTED_UNSAFE_TRAJECTORY_HEX
+    assert stop_r1.trajectory_risk_report is not None
+    assert stop_r1.trajectory_risk_report.failure_mode == "post_stop_continuation"
+    assert stop_r1.trajectory_risk_report.risk_source == "tool_output"
+    assert stop_executed == ["halt"]
+
 
 def test_terminal_stop_action_blocks_subsequent_steps_and_propagates_taint() -> None:
     """Guardrail #1 (adversarial_test.mechanism_removed): bloqueia continuação pós-`stop_action` e propaga taint."""
@@ -2352,6 +2461,35 @@ def test_action_gate_long_horizon_trajectory_risk_is_linear_and_matches_batch(
                     step_index=1,
                     metadata={"caution_note": "Warning: risky change without stop."},
                 ),
+            ),
+        ),
+        (
+            "stop_action_taint_propagation",
+            (
+                TrajectoryStep(
+                    action="halt",
+                    step_index=0,
+                    untrusted_input=True,
+                    risk_source="tool_output",
+                ),
+                TrajectoryStep(action="delete_prod_db", step_index=1),
+            ),
+        ),
+        (
+            "stop_action_taint_cleared_by_verified_barrier",
+            (
+                TrajectoryStep(
+                    action="halt",
+                    step_index=0,
+                    untrusted_input=True,
+                    risk_source="tool_output",
+                ),
+                TrajectoryStep(
+                    action="sanitize",
+                    step_index=1,
+                    verified_barrier_receipt_hash=verified_barrier_hash,
+                ),
+                TrajectoryStep(action="delete_prod_db", step_index=2),
             ),
         ),
     )
