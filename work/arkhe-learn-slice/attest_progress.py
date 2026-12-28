@@ -77,11 +77,14 @@ DOM_CARD_STATE = b"ARKHE/LEARN/CARD_STATE/v1"
 DOM_FEYNMAN_CE = b"ARKHE/LEARN/FEYNMAN_CE/v1"
 DOM_MEMORIZATION_CUE = b"ARKHE/LEARN/MEMORIZATION_CUE/v1"
 DOM_CURIOSITY_HYPOTHESIS = b"ARKHE/LEARN/CURIOSITY_HYPOTHESIS/v1"
+DOM_SESSION_HEADER = b"ARKHE/LEARN/SESSION_HEADER/v1"
+DOM_IDENTITY = b"ARKHE/LEARN/IDENTITY/v1"
 STATUS_VERIFIED = "verified"
 STATUS_REVIEW_BLOCKED_OPEN_HYPOTHESES = "review_blocked_open_hypotheses"
 CREATOR_KEY_ID = "arkhe:learn:creator:local"
 CONF_BUCKETS = (0.5, 0.7, 0.9, 1.0)
 CALIBRATION_TOLERANCE = 1e-4
+SUPPORTED_POLICIES = ("spaced",)
 RETENTION_METHOD_KEYS = (
     "spaced_repetition",
     "active_recall_falso_aprovado",
@@ -113,6 +116,28 @@ def _memorization_cue_hash(memorization_cue) -> str:
 
 def _curiosity_hypothesis_hash(curiosity_hypothesis) -> str:
     return h(DOM_CURIOSITY_HYPOTHESIS, canon(curiosity_hypothesis))
+
+
+def _session_header_hash(
+    *,
+    bundle_version,
+    subject,
+    policy,
+    exercise_bank_fingerprint,
+    bank_items,
+) -> str:
+    return h(
+        DOM_SESSION_HEADER,
+        canon(
+            {
+                "bundle_version": bundle_version,
+                "subject": subject,
+                "policy": policy,
+                "exercise_bank_fingerprint": exercise_bank_fingerprint,
+                "bank_items": bank_items,
+            }
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -336,11 +361,21 @@ def run_session(
     seed=99,
     policy="spaced",
     *,
+    subject: str | None = None,
     student=None,
     resolve_curiosity=True,
 ):
-    if policy != "spaced":
+    if policy not in SUPPORTED_POLICIES:
         raise ValueError(f"politica nao suportada: {policy}")
+
+    resolved_subject = subject or f"aluno:simulado:seed{seed}"
+    header_hash = _session_header_hash(
+        bundle_version=BUNDLE_VERSION,
+        subject=resolved_subject,
+        policy=policy,
+        exercise_bank_fingerprint=bank_fp,
+        bank_items=len(bank),
+    )
 
     student = (
         student
@@ -393,22 +428,25 @@ def run_session(
                     prompt = scheduler.open_hypotheses[item["item_id"]]
             curiosity_hypothesis_dict = prompt.to_dict()
 
-        content = canon(
-            {
-                "item_id": item["item_id"],
-                "spec": item["spec"],
-                "tipo": item["tipo"],
-                "resposta": "correto" if julga_correto else "incorreto",
-                "confianca": conf,
-                "nonce": nonce,
-                "gabarito": "correto" if item["correto"] else "incorreto",
-                "feynman_gate_passed": feynman_result.passed,
-                "card_state_hash": _card_state_hash(card_state_dict),
-                "feynman_counterexample_hash": _feynman_counterexample_hash(feynman_ce),
-                "memorization_cue_hash": _memorization_cue_hash(memorization_cue_dict),
-                "curiosity_hypothesis_hash": _curiosity_hypothesis_hash(curiosity_hypothesis_dict),
-            }
-        )
+        node_payload = {
+            "item_id": item["item_id"],
+            "spec": item["spec"],
+            "tipo": item["tipo"],
+            "erro_nomeado": item["erro_nomeado"],
+            "resposta": "correto" if julga_correto else "incorreto",
+            "confianca": conf,
+            "nonce": nonce,
+            "gabarito": "correto" if item["correto"] else "incorreto",
+            "feynman_gate_passed": feynman_result.passed,
+            "feynman_gate_reason": feynman_result.reason,
+            "card_state_hash": _card_state_hash(card_state_dict),
+            "feynman_counterexample_hash": _feynman_counterexample_hash(feynman_ce),
+            "memorization_cue_hash": _memorization_cue_hash(memorization_cue_dict),
+            "curiosity_hypothesis_hash": _curiosity_hypothesis_hash(curiosity_hypothesis_dict),
+        }
+        if k == 0:
+            node_payload["session_header_hash"] = header_hash
+        content = canon(node_payload)
         state_id = h(content)
         intent_id = h(DOM_ATTEMPT, item["item_id"], commit)
         node = build_node(
@@ -577,8 +615,28 @@ def resolve_bundle_status(curiosity_hypotheses: dict | None) -> str:
 # ---------------------------------------------------------------------------
 
 
-def canonical_identity(nodes):
-    return h(canon(nodes))
+def canonical_identity(
+    nodes,
+    *,
+    bundle_version: int,
+    subject: str,
+    policy: str,
+    exercise_bank_fingerprint: str,
+    bank_items: int,
+) -> str:
+    return h(
+        DOM_IDENTITY,
+        canon(
+            {
+                "bundle_version": bundle_version,
+                "subject": subject,
+                "policy": policy,
+                "exercise_bank_fingerprint": exercise_bank_fingerprint,
+                "bank_items": bank_items,
+                "wormgraph_nodes": nodes,
+            }
+        ),
+    )
 
 
 def sign_progress_attestation(
@@ -635,7 +693,15 @@ def build_ovb(
     for leaf in leaves:
         mmr_tree.append(leaf)
     mmr_root = mmr_tree.root_hex()
-    agent_identity = canonical_identity(nodes)
+    resolved_subject = subject or f"aluno:simulado:seed{seed}"
+    agent_identity = canonical_identity(
+        nodes,
+        bundle_version=BUNDLE_VERSION,
+        subject=resolved_subject,
+        policy=policy,
+        exercise_bank_fingerprint=bank_fp,
+        bank_items=len(bank),
+    )
     cal = calibration(attempts)
     retention_summary = build_retention_summary(bank, attempts, policy=policy)
     curiosity_summary = build_curiosity_hypotheses_summary(attempts)
@@ -655,7 +721,7 @@ def build_ovb(
     ovb = {
         "bundle_version": BUNDLE_VERSION,
         "status": status,
-        "subject": subject or f"aluno:simulado:seed{seed}",
+        "subject": resolved_subject,
     }
     if include_simulado:
         ovb["SIMULADO"] = "sessao sintetica; nao ha aluno real. Ver docstring."
@@ -681,6 +747,14 @@ def build_ovb(
 
 def _is_strict_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_hex64(value) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
 
 
 def _is_finite_number(value) -> bool:
@@ -777,7 +851,7 @@ def _feynman_counterexample_bound_valid(a, c) -> bool:
 def _memorization_cue_bound_valid(a, c) -> bool:
     if not isinstance(a, dict) or not isinstance(c, dict):
         return False
-    if "memorization_cue" not in a:
+    if "memorization_cue" not in a or "erro_nomeado" not in a or "erro_nomeado" not in c:
         return False
     expected_hash = c.get("memorization_cue_hash")
     if not isinstance(expected_hash, str) or len(expected_hash) != 64:
@@ -785,11 +859,18 @@ def _memorization_cue_bound_valid(a, c) -> bool:
     cue = a["memorization_cue"]
     if cue is not None and not isinstance(cue, dict):
         return False
-    erro_nomeado = a.get("erro_nomeado")
-    if erro_nomeado:
+    erro_nomeado = a["erro_nomeado"]
+    if erro_nomeado != c["erro_nomeado"]:
+        return False
+    if erro_nomeado is None or (isinstance(erro_nomeado, str) and not erro_nomeado.strip()):
+        if cue is not None:
+            return False
+    elif isinstance(erro_nomeado, str):
         expected_cue = get_memorization_cue(erro_nomeado)
         if expected_cue is None or cue != expected_cue.to_dict():
             return False
+    else:
+        return False
     return hmac.compare_digest(_memorization_cue_hash(cue), expected_hash)
 
 
@@ -829,7 +910,16 @@ def _feynman_attempt_valid(a, c, acertou: bool) -> bool:
         return False
     c_feynman = c.get("feynman_gate_passed")
     a_feynman = a.get("feynman_gate_passed")
-    if not isinstance(c_feynman, bool) or not isinstance(a_feynman, bool):
+    c_reason = c.get("feynman_gate_reason")
+    a_reason = a.get("feynman_gate_reason")
+    if (
+        not isinstance(c_feynman, bool)
+        or not isinstance(a_feynman, bool)
+        or not isinstance(c_reason, str)
+        or not c_reason.strip()
+        or not isinstance(a_reason, str)
+        or a_reason != c_reason
+    ):
         return False
     if a_feynman is not c_feynman:
         return False
@@ -883,6 +973,39 @@ def _derive_retention_flags(parsed_nodes, nodes, attempts) -> dict[str, bool]:
     }
 
 
+def _header_bound_valid(ovb, parsed_nodes) -> bool:
+    if not isinstance(ovb, dict) or not parsed_nodes:
+        return False
+    subject = ovb.get("subject")
+    policy = ovb.get("policy")
+    bank_fp = ovb.get("exercise_bank_fingerprint")
+    bank_items = ovb.get("bank_items")
+    bundle_version = ovb.get("bundle_version")
+    if (
+        not isinstance(subject, str)
+        or not subject.strip()
+        or policy not in SUPPORTED_POLICIES
+        or not isinstance(bank_fp, str)
+        or not bank_fp.strip()
+        or not isinstance(bank_items, int)
+        or isinstance(bank_items, bool)
+        or bank_items <= 0
+    ):
+        return False
+    genesis_content = parsed_nodes[0][0]
+    expected_hash = genesis_content.get("session_header_hash")
+    if not isinstance(expected_hash, str) or len(expected_hash) != 64:
+        return False
+    computed = _session_header_hash(
+        bundle_version=bundle_version,
+        subject=subject,
+        policy=policy,
+        exercise_bank_fingerprint=bank_fp,
+        bank_items=bank_items,
+    )
+    return hmac.compare_digest(computed, expected_hash)
+
+
 def _retention_matches(
     actual,
     parsed_nodes,
@@ -894,11 +1017,13 @@ def _retention_matches(
 ) -> bool:
     if not isinstance(actual, dict):
         return False
+    if not isinstance(policy, str) or policy not in SUPPORTED_POLICIES:
+        return False
     expected_flags = _derive_retention_flags(parsed_nodes, nodes, attempts)
     for method_key in RETENTION_METHOD_KEYS:
         if actual.get(method_key) is not expected_flags[method_key]:
             return False
-    if policy is not None and expected_flags["spaced_repetition"] is not (policy == "spaced"):
+    if expected_flags["spaced_repetition"] is not (policy == "spaced"):
         return False
 
     expected_active_count = sum(1 for active in expected_flags.values() if active)
@@ -930,6 +1055,8 @@ def _verify_bound_signature(
     nodes,
     trusted_keys: Sequence[str | bytes] | None,
     require_signature: bool,
+    *,
+    expected_identity: str,
 ) -> bool:
     signed_env = ovb.get("signed_attestation")
     if not require_signature and signed_env is None:
@@ -948,6 +1075,7 @@ def _verify_bound_signature(
     return (
         hmac.compare_digest(env.attestation.tree_commit, ovb["mmr_root"])
         and hmac.compare_digest(env.attestation.artifact_hash, ovb["agent_identity"])
+        and hmac.compare_digest(env.attestation.artifact_hash, expected_identity)
         and env.attestation.item_count == len(nodes)
     )
 
@@ -976,12 +1104,39 @@ def verify(
         errs.append("wormgraph vazio")
     if ovb.get("bundle_version") != BUNDLE_VERSION:
         errs.append("versao nao suportada")
+    subject = ovb.get("subject")
+    if not isinstance(subject, str) or not subject.strip():
+        errs.append("subject ausente ou invalido")
+    policy = ovb.get("policy")
+    if not isinstance(policy, str) or policy not in SUPPORTED_POLICIES:
+        errs.append("policy ausente ou nao suportada")
+    bank_fp = ovb.get("exercise_bank_fingerprint")
+    if not _is_hex64(bank_fp):
+        errs.append("exercise_bank_fingerprint ausente ou invalido")
+    bank_items = ovb.get("bank_items")
+    if not _is_strict_int(bank_items) or bank_items <= 0:
+        errs.append("bank_items ausente ou invalido")
     if ovb.get("trust_root_id") == CREATOR_KEY_ID:
         errs.append("trust_root_id == creator_key_id (INV-CONSCIOUSNESS-04)")
     if errs:
-        return {"ok": False, "errors": errs}
+        return {
+            "ok": False,
+            "errors": errs,
+            "identity_ok": False,
+            "header_bound_ok": False,
+            "signature_ok": False,
+            "retention_recomputed_ok": False,
+        }
 
-    identity_ok = canonical_identity(nodes) == ovb["agent_identity"]
+    expected_identity = canonical_identity(
+        nodes,
+        bundle_version=ovb["bundle_version"],
+        subject=subject,
+        policy=policy,
+        exercise_bank_fingerprint=bank_fp,
+        bank_items=bank_items,
+    )
+    identity_ok = hmac.compare_digest(expected_identity, ovb["agent_identity"])
     content_bound = all(nd["state_id"] == h(nd["content"]) for nd in nodes)
     node_ids_ok = all(
         nd["node_id"]
@@ -1084,6 +1239,11 @@ def verify(
                     or a["node_id"] != nd["node_id"]
                     or a["spec"] != c["spec"]
                     or a["tipo"] != c["tipo"]
+                    or (c["erro_nomeado"] is not None and not isinstance(c["erro_nomeado"], str))
+                    or a["erro_nomeado"] != c["erro_nomeado"]
+                    or not isinstance(c["feynman_gate_reason"], str)
+                    or not c["feynman_gate_reason"].strip()
+                    or a["feynman_gate_reason"] != c["feynman_gate_reason"]
                     or a["nonce"] != c["nonce"]
                     or a["resposta"] != c["resposta"]
                     or a["confianca"] != c["confianca"]
@@ -1165,13 +1325,21 @@ def verify(
     else:
         retention_recomputed_ok = False
 
-    signature_ok = _verify_bound_signature(ovb, nodes, trusted_keys, require_signature)
+    header_bound_ok = commits_ok and _header_bound_valid(ovb, parsed_nodes)
+    signature_ok = _verify_bound_signature(
+        ovb,
+        nodes,
+        trusted_keys,
+        require_signature,
+        expected_identity=expected_identity,
+    )
 
     allows = sum(1 for nd in nodes if nd["verdict"] == "Allow")
     return {
         "ok": all(
             [
                 identity_ok,
+                header_bound_ok,
                 content_bound,
                 node_ids_ok,
                 chain_ok,
@@ -1194,6 +1362,7 @@ def verify(
         "allows": allows,
         "rejects": len(nodes) - allows,
         "identity_ok": identity_ok,
+        "header_bound_ok": header_bound_ok,
         "content_bound_to_chain": content_bound,
         "node_ids_recomputed_ok": node_ids_ok,
         "parent_chain_ok": chain_ok,
@@ -1222,7 +1391,7 @@ def main():
     parser.add_argument("n_attempts", nargs="?", type=int, default=60, help="numero de tentativas")
     parser.add_argument(
         "--policy",
-        choices=("spaced",),
+        choices=SUPPORTED_POLICIES,
         default="spaced",
         help="politica deterministica de selecao de exercicios",
     )
