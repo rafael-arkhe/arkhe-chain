@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/**"
+      - ".github/dependabot.yml"
       - ".github/workflow-lint-baseline.json"
       - "**/Cargo.toml"
   push:
@@ -11,6 +12,7 @@ on:
       - main
     paths:
       - ".github/workflows/**"
+      - ".github/dependabot.yml"
       - ".github/workflow-lint-baseline.json"
       - "**/Cargo.toml"
   workflow_dispatch:

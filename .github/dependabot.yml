@@ -4,7 +4,87 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     groups:
       github-actions:
         patterns:
           - "*"
+
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      pip-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "docker"
+    directories:
+      - "/.devcontainer"
+      - "/apps/arkhe-ask"
+      - "/apps/arkhe-intra"
+      - "/deploy/federation"
+      - "/integration/arkhe-crm-bridge/receipt-receiver/deploy"
+      - "/kernel/arkhe-chain/testnet/docker"
+      - "/ops/gpu"
+      - "/ops/health-agent"
+      - "/ops/mcp"
+      - "/ops/runtime"
+      - "/ops/solana-swap-firewall"
+      - "/packaging/core/deploy"
+      - "/python/packages/quadratic-agi"
+      - "/testnet/docker"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      docker-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "gomod"
+    directory: "/evidence/aaca-evidence-api"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      gomod-minor:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"

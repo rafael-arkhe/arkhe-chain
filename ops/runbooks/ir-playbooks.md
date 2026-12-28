@@ -344,3 +344,31 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
   2. Restaure o workload a partir de imagem assinada verificada com `automountServiceAccountToken: false` quando o acesso à API Kubernetes não for requerido.
 - **5. Pós-Incidente:**
   1. Endureça regras de egress da `NetworkPolicy` bloqueando explicitamente `169.254.169.254/32` e `fd00:ec2::254/128`, revise RBAC do ServiceAccount e valide conformidade com `python3 ops/multicloud/scripts/check_cloud_security_soc.py`.
+
+---
+
+## PB-IR-08: Notificação Regulatória de Incidentes Graves (G-06)
+
+- **Escopo Regulatório e Epistêmico:** Procedimento operacional canônico (fonte única) para o controle **G-06** / **EU AI Act Art. 55(1)(c)** e espelhamento **NIST AI RMF `MANAGE 4`** (rastreamento, documentação e notificação sem demora injustificada de incidentes graves e medidas corretivas ao EU AI Office, autoridades nacionais competentes, ANPD/Controlador quando houver dados pessoais sob LGPD e implantadores *downstream*). Este runbook constitui evidência técnica de engenharia (`legal_certification_claimed = false`) e não substitui parecer jurídico formal (`docs/AI-SECURITY-CONTROLS.md`).
+- **Severidade Aplicável:** `SEV-1` (obrigatório) e `SEV-2` escalado quando houver indício de impacto sistêmico, comprometimento de integridade ou violação de direitos fundamentais.
+- **Critérios Objetivos de Disparo (Incidente Grave):**
+  1. Acionamento de contenção **SEV-1 / TRACE L4–L5** (`ArkheSocL10QuarantineActive`, `ArkheSocSafetySidecarUnhealthy` ou `emergency.halt=true`) com impacto operacional relevante ou suspeita de contorno de governança (`ActionGate`/`SafetyPlane`).
+  2. Exfiltração confirmada ou bloqueada de credenciais/dados sensíveis via egress DLP (`PB-IR-07` / `ArkheSocAiEgressDlpExfiltrationDetected`) ou vazamento cross-tenant no RAG.
+  3. Remoção ou adulteração de logs de auditoria e evidências criptográficas `V1`/`H5` (`PB-IR-06` / `ArkheSocIndicatorRemovalDetected`) ou comprometimento de integridade/assinatura de artefatos de modelo em produção.
+  4. Qualquer evento com dano grave à saúde, segurança, direitos fundamentais ou interrupção crítica de infraestrutura atribuível a falha do modelo GPAI ou de seus controles *fail-closed*.
+- **Prazos de Notificação (SLA):**
+  - **Contenção Automática Fail-Closed:** `<= 5m` (`300s`, conforme matriz SEV-1).
+  - **Escalação Interna ao Jurídico/DPO e Incident Commander:** `<= 1h` após confirmação da classificação SEV-1/incidente grave.
+  - **Notificação Inicial ao EU AI Office / Autoridade Competente:** `<= 24h` (`notification_sla_hours = 24`) sem demora injustificada, contendo resumo factual, escopo técnico, digests afetados e medidas de contenção já aplicadas (e notificação à ANPD/Controlador quando envolver dados pessoais sob LGPD).
+  - **Notificação aos Implantadores *Downstream*:** `<= 24h` via GitHub Security Advisory e canal contratual registrado em `docs/compliance/eu-ai-act-gpai-package.json`, informando artefatos/digests revogados, limitações temporárias e instruções de mitigação.
+  - **Relatório Técnico Complementar e Pós-Incidente:** em até `48h` úteis (revisão *blameless* e envio de atualização forense consolidada ao regulador e partes afetadas).
+- **Responsabilidades de Escalação Humana:**
+  1. **Incident Commander (IC):** Declara incidente grave, coordena ponte de crise, aprova a nota técnica sanitizada (sem segredos ou PII) e acompanha o cumprimento do SLA de `24h`.
+  2. **SOC Analyst (`oncall-soc`):** Executa triagem (`MTTD <= 5m`), preserva evidências `V1`/`H5` e gera o pacote forense com cadeia de custódia SHA-256 via `ops/multicloud/scripts/ir_quarantine_forensics.py --verify-bundle`.
+  3. **SRE / Platform On-Call (`oncall-sre`):** Mantém o isolamento *fail-closed* (`NetworkPolicy` *deny-all*, quarentena L10, revogação de credenciais e digests) e conduz a reconstrução a partir de artefatos assinados — preservando L5 como estado absorvente (saída apenas mediante auditoria forense e reprovisionamento completo via Ring 6).
+  4. **Jurídico / DPO:** Avalia o enquadramento regulatório (EU AI Act Art. 55(1)(c)/Art. 73 e LGPD quando aplicável) e protocola a notificação formal junto ao EU AI Office, autoridades nacionais competentes e ANPD quando aplicável.
+- **Roteiro de Ensaio Verificável (*Tabletop Drill*):**
+  1. **Validação de contrato e integridade de evidências:** execute `python3 scripts/check_eu_ai_act_gpai.py --check --json` e `python3 scripts/check_nist_ai_rmf_matrix.py` confirmando `status == "PASS"` e integridade dos blocos `provider_deployer_boundary`, `downstream_information_package`, `serious_incident_notification` e paridade NIST `MANAGE 4`.
+  2. **Simulação de contenção e cadeia forense:** execute `python3 ops/multicloud/scripts/ir_quarantine_forensics.py --mode dry-run` (e valide a suíte automatizada `ops/multicloud/tests/test_ir_tabletop_chaos.py`) confirmando geração do pacote forense SHA-256 sanitizado e tempos abaixo do teto `PLAYBOOK_CONTAINMENT_CEILING_SECONDS`.
+  3. **Ensaio de recuperação determinística:** execute `python3 scripts/security_recovery_drill.py` confirmando backup/restore íntegro e verificação criptográfica.
+  4. **Simulação de notificação regulatória e *downstream*:** registre em ata *tabletop* o preenchimento do template de notificação inicial (`incident_id`, timestamp UTC de detecção, critérios disparados, digest afetado, ações de contenção e horários simulados de envio ao EU AI Office e aos implantadores *downstream* dentro da janela de `24h`).

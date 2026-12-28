@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 pub const CLOUD_INVOICE_SCHEMA: &str = "arkhe-invoice/v1";
 pub const STRIPE_METER_EVENT_SCHEMA: &str = "arkhe-stripe-meter-event/v1";
@@ -1019,15 +1019,30 @@ impl BillingLedger {
         Self::default()
     }
 
+    fn lock_ledger_checked(&self) -> anyhow::Result<MutexGuard<'_, LedgerState>> {
+        self.inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("billing_ledger_lock_poisoned"))
+    }
+
+    fn lock_ledger_recovered(&self) -> MutexGuard<'_, LedgerState> {
+        self.inner.lock().unwrap_or_else(|err| {
+            tracing::error!(
+                "lock do BillingLedger envenenado; recuperando guarda em modo degradado somente leitura"
+            );
+            err.into_inner()
+        })
+    }
+
     /// Return the current billing account state for `tenant_id`, if any.
     pub fn get_account(&self, tenant_id: &str) -> Option<TenantBillingAccount> {
-        let guard = self.inner.lock().expect("billing ledger lock");
+        let guard = self.lock_ledger_recovered();
         guard.accounts.get(tenant_id).cloned()
     }
 
     /// Resolve a `tenant_id` from a `stripe_customer_id`, if recorded.
     pub fn tenant_for_customer(&self, stripe_customer_id: &str) -> Option<String> {
-        let guard = self.inner.lock().expect("billing ledger lock");
+        let guard = self.lock_ledger_recovered();
         guard.customer_to_tenant.get(stripe_customer_id).cloned()
     }
 
@@ -1048,7 +1063,7 @@ impl BillingLedger {
         if !is_valid_subscription_status(&account.status) {
             anyhow::bail!("invalid subscription status '{}'", account.status);
         }
-        let mut guard = self.inner.lock().expect("billing ledger lock");
+        let mut guard = self.lock_ledger_checked()?;
         guard.customer_to_tenant.insert(
             account.stripe_customer_id.clone(),
             account.tenant_id.clone(),
@@ -1075,7 +1090,7 @@ impl BillingLedger {
             anyhow::bail!("overall is not a verdict");
         }
         let key = (event.tenant_id.clone(), event.idempotency_key.clone());
-        let mut guard = self.inner.lock().expect("billing ledger lock");
+        let mut guard = self.lock_ledger_checked()?;
         if let Some(&idx) = guard.event_index.get(&key) {
             let existing = &guard.events[idx];
             if existing.seat != event.seat || existing.receipt_id != event.receipt_id {
@@ -1101,7 +1116,7 @@ impl BillingLedger {
         if !valid_id(tenant_id) || stripe_customer_id.is_empty() || stripe_invoice_id.is_empty() {
             anyhow::bail!("tenant_id, stripe_customer_id, and stripe_invoice_id are required");
         }
-        let guard = self.inner.lock().expect("billing ledger lock");
+        let guard = self.lock_ledger_checked()?;
         let mut units_by_seat: BTreeMap<String, u64> = BTreeMap::new();
         for ev in guard.events.iter().filter(|e| e.tenant_id == tenant_id) {
             let entry = units_by_seat.entry(ev.seat.clone()).or_insert(0);
@@ -1145,7 +1160,7 @@ impl BillingLedger {
 
     /// Return up to `limit` unsent meter events (`stripe_usage_record_id.is_none()`).
     pub fn unsent_meter_events(&self, limit: usize) -> Vec<LedgerMeterEvent> {
-        let guard = self.inner.lock().expect("billing ledger lock");
+        let guard = self.lock_ledger_recovered();
         guard
             .events
             .iter()
@@ -1167,7 +1182,7 @@ impl BillingLedger {
         if stripe_usage_record_id.trim().is_empty() {
             anyhow::bail!("stripe_usage_record_id must be non-empty");
         }
-        let mut guard = self.inner.lock().expect("billing ledger lock");
+        let mut guard = self.lock_ledger_checked()?;
         let Some(ev) = guard
             .events
             .iter_mut()
@@ -1189,7 +1204,7 @@ impl BillingLedger {
 
     /// Count total metered units recorded for `tenant_id`.
     pub fn meter_event_count_for_tenant(&self, tenant_id: &str) -> u64 {
-        let guard = self.inner.lock().expect("billing ledger lock");
+        let guard = self.lock_ledger_recovered();
         guard
             .events
             .iter()
@@ -1205,7 +1220,7 @@ impl BillingLedger {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Vec<LedgerMeterEvent> {
-        let guard = self.inner.lock().expect("billing ledger lock");
+        let guard = self.lock_ledger_recovered();
         guard
             .events
             .iter()
@@ -1223,7 +1238,7 @@ impl BillingLedger {
         to: DateTime<Utc>,
         monthly: bool,
     ) -> Vec<(String, u64)> {
-        let guard = self.inner.lock().expect("billing ledger lock");
+        let guard = self.lock_ledger_recovered();
         let mut buckets: BTreeMap<String, u64> = BTreeMap::new();
         for ev in guard
             .events
@@ -1243,7 +1258,7 @@ impl BillingLedger {
 
     /// List settled/recorded invoices for `tenant_id`, newest first.
     pub fn list_invoices_for_tenant(&self, tenant_id: &str) -> Vec<SettledInvoice> {
-        let guard = self.inner.lock().expect("billing ledger lock");
+        let guard = self.lock_ledger_recovered();
         let mut out: Vec<SettledInvoice> = guard
             .invoices
             .values()
@@ -1260,7 +1275,7 @@ impl BillingLedger {
 
     /// List all known tenant billing accounts.
     pub fn list_accounts(&self) -> Vec<TenantBillingAccount> {
-        let guard = self.inner.lock().expect("billing ledger lock");
+        let guard = self.lock_ledger_recovered();
         guard.accounts.values().cloned().collect()
     }
 
@@ -1274,7 +1289,7 @@ impl BillingLedger {
             anyhow::bail!("stripe webhook event id must be non-empty");
         }
         {
-            let guard = self.inner.lock().expect("billing ledger lock");
+            let guard = self.lock_ledger_checked()?;
             if guard.processed_webhooks.contains(&event.id) {
                 let (invoice, account) = match &event.kind {
                     StripeWebhookKind::Invoice(inv) => {
@@ -1318,7 +1333,7 @@ impl BillingLedger {
             }
             StripeWebhookKind::CheckoutSessionCompleted(data) => {
                 {
-                    let guard = self.inner.lock().expect("billing ledger lock");
+                    let guard = self.lock_ledger_checked()?;
                     if guard.processed_webhooks.contains(&event.id) {
                         return Ok(WebhookApplyOutcome::Replayed {
                             invoice: None,
@@ -1338,14 +1353,14 @@ impl BillingLedger {
                     updated_at: Utc::now(),
                 };
                 self.upsert_account(account.clone())?;
-                let mut guard = self.inner.lock().expect("billing ledger lock");
+                let mut guard = self.lock_ledger_checked()?;
                 guard.processed_webhooks.insert(event.id.clone());
                 Ok(WebhookApplyOutcome::Account(account))
             }
             StripeWebhookKind::SubscriptionChanged(data)
             | StripeWebhookKind::SubscriptionDeleted(data) => {
                 {
-                    let guard = self.inner.lock().expect("billing ledger lock");
+                    let guard = self.lock_ledger_checked()?;
                     if guard.processed_webhooks.contains(&event.id) {
                         let existing_acct = data
                             .tenant_id
@@ -1366,7 +1381,7 @@ impl BillingLedger {
                 let tenant_id = match &data.tenant_id {
                     Some(t) if !t.trim().is_empty() => t.clone(),
                     _ => {
-                        let guard = self.inner.lock().expect("billing ledger lock");
+                        let guard = self.lock_ledger_checked()?;
                         guard
                             .customer_to_tenant
                             .get(&data.stripe_customer_id)
@@ -1392,7 +1407,7 @@ impl BillingLedger {
                     updated_at: Utc::now(),
                 };
                 self.upsert_account(account.clone())?;
-                let mut guard = self.inner.lock().expect("billing ledger lock");
+                let mut guard = self.lock_ledger_checked()?;
                 guard.processed_webhooks.insert(event.id.clone());
                 Ok(WebhookApplyOutcome::Account(account))
             }
@@ -1410,7 +1425,7 @@ impl BillingLedger {
             anyhow::bail!("stripe webhook event id must be non-empty");
         }
         {
-            let guard = self.inner.lock().expect("billing ledger lock");
+            let guard = self.lock_ledger_checked()?;
             if guard.processed_webhooks.contains(&event.id) {
                 return Ok(if !event.data.stripe_invoice_id.is_empty() {
                     guard.invoices.get(&event.data.stripe_invoice_id).cloned()
@@ -1425,7 +1440,7 @@ impl BillingLedger {
                 let resolved_tenant = if !event.data.tenant_id.trim().is_empty() {
                     event.data.tenant_id.clone()
                 } else {
-                    let guard = self.inner.lock().expect("billing ledger lock");
+                    let guard = self.lock_ledger_checked()?;
                     guard
                         .customer_to_tenant
                         .get(&event.data.stripe_customer_id)
@@ -1479,7 +1494,7 @@ impl BillingLedger {
                     }
                     _ => unreachable!(),
                 }
-                let mut guard = self.inner.lock().expect("billing ledger lock");
+                let mut guard = self.lock_ledger_checked()?;
                 if !guard.processed_webhooks.insert(event.id.clone()) {
                     return Ok(guard.invoices.get(&event.data.stripe_invoice_id).cloned());
                 }
@@ -1507,7 +1522,7 @@ impl BillingLedger {
             | "customer.subscription.deleted"
             | "customer.subscription.paused"
             | "customer.subscription.resumed" => {
-                let mut guard = self.inner.lock().expect("billing ledger lock");
+                let mut guard = self.lock_ledger_checked()?;
                 if guard.processed_webhooks.contains(&event.id) {
                     return Ok(None);
                 }
@@ -1585,7 +1600,7 @@ impl BillingLedger {
         window_start: Option<DateTime<Utc>>,
         window_end: Option<DateTime<Utc>>,
     ) -> ReconcileReport {
-        let guard = self.inner.lock().expect("billing ledger lock");
+        let guard = self.lock_ledger_recovered();
         let meter_events: Vec<&LedgerMeterEvent> = guard
             .events
             .iter()
@@ -2238,5 +2253,161 @@ mod tests {
                 "expected placeholder/invalid price ID '{bad}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn billing_ledger_poisoned_mutex_fails_writes_and_recovers_reads_without_panic() {
+        let ledger = std::sync::Arc::new(BillingLedger::new());
+        let now = Utc::now();
+
+        let seed_account = TenantBillingAccount {
+            tenant_id: "acme".into(),
+            stripe_customer_id: "cus_poison_1".into(),
+            stripe_subscription_id: Some("sub_poison_1".into()),
+            plan_tier: "pro".into(),
+            status: "active".into(),
+            updated_at: now,
+        };
+        ledger.upsert_account(seed_account.clone()).unwrap();
+
+        let seed_event = LedgerMeterEvent {
+            tenant_id: "acme".into(),
+            seat: "seat-a".into(),
+            idempotency_key: "k-poison-seed".into(),
+            receipt_id: "11".repeat(32),
+            overall: "PASS".into(),
+            units: 1,
+            recorded_at: now,
+            stripe_usage_record_id: None,
+        };
+        ledger.record_event(seed_event.clone()).unwrap();
+
+        // Envenena o Mutex interno provocando panic em uma thread auxiliar segurando o lock.
+        let poisoned = std::sync::Arc::clone(&ledger);
+        let handle = std::thread::spawn(move || {
+            let _guard = poisoned.inner.lock().unwrap();
+            panic!("envenenamento intencional do mutex de BillingLedger para teste");
+        });
+        assert!(handle.join().is_err());
+
+        // Operações falíveis de escrita/faturamento devem falhar de forma explícita (fail-closed).
+        let upsert_err = ledger.upsert_account(seed_account.clone()).unwrap_err();
+        assert!(
+            upsert_err
+                .to_string()
+                .contains("billing_ledger_lock_poisoned"),
+            "upsert_account deve sinalizar billing_ledger_lock_poisoned, obtido: {upsert_err}"
+        );
+
+        let record_err = ledger
+            .record_event(LedgerMeterEvent {
+                idempotency_key: "k-poison-2".into(),
+                ..seed_event.clone()
+            })
+            .unwrap_err();
+        assert!(
+            record_err
+                .to_string()
+                .contains("billing_ledger_lock_poisoned"),
+            "record_event deve sinalizar billing_ledger_lock_poisoned, obtido: {record_err}"
+        );
+
+        let sync_err = ledger
+            .mark_meter_event_synced("acme", "k-poison-seed", "mbur_123")
+            .unwrap_err();
+        assert!(
+            sync_err.to_string().contains("billing_ledger_lock_poisoned"),
+            "mark_meter_event_synced deve sinalizar billing_ledger_lock_poisoned, obtido: {sync_err}"
+        );
+
+        let cfg = cfg();
+
+        let invoice_err = ledger
+            .build_invoice("acme", "cus_poison_1", "in_poison_1", &cfg)
+            .unwrap_err();
+        assert!(
+            invoice_err
+                .to_string()
+                .contains("billing_ledger_lock_poisoned"),
+            "build_invoice deve sinalizar billing_ledger_lock_poisoned, obtido: {invoice_err}"
+        );
+
+        let flat_webhook = StripeWebhookEvent {
+            id: "evt_poison_flat".into(),
+            event_type: "invoice.paid".into(),
+            data: StripeWebhookInvoiceData {
+                tenant_id: "acme".into(),
+                stripe_customer_id: "cus_poison_1".into(),
+                stripe_invoice_id: "in_poison_1".into(),
+                stripe_payment_intent_id: Some("pi_poison_1".into()),
+                amount_paid_minor: 50,
+                currency: "USD".into(),
+                paid_at: Some(now),
+                stripe_subscription_id: None,
+                plan_tier: None,
+                subscription_status: None,
+                hosted_invoice_url: None,
+                invoice_pdf_url: None,
+            },
+        };
+        let webhook_err = ledger.apply_webhook(&flat_webhook, &cfg).unwrap_err();
+        assert!(
+            webhook_err
+                .to_string()
+                .contains("billing_ledger_lock_poisoned"),
+            "apply_webhook deve sinalizar billing_ledger_lock_poisoned, obtido: {webhook_err}"
+        );
+
+        let billing_webhook = StripeBillingWebhookEvent {
+            id: "evt_poison_billing".into(),
+            event_type: "invoice.paid".into(),
+            kind: StripeWebhookKind::Invoice(flat_webhook.data.clone()),
+        };
+        let billing_webhook_err = ledger
+            .apply_billing_webhook(&billing_webhook, &cfg)
+            .unwrap_err();
+        assert!(
+            billing_webhook_err
+                .to_string()
+                .contains("billing_ledger_lock_poisoned"),
+            "apply_billing_webhook deve sinalizar billing_ledger_lock_poisoned, obtido: {billing_webhook_err}"
+        );
+
+        // Leituras infalíveis devem recuperar o guarda sem panic.
+        assert_eq!(
+            ledger.get_account("acme").map(|a| a.stripe_customer_id),
+            Some("cus_poison_1".to_string())
+        );
+        assert_eq!(
+            ledger.tenant_for_customer("cus_poison_1"),
+            Some("acme".to_string())
+        );
+        assert_eq!(ledger.unsent_meter_events(10).len(), 1);
+        assert_eq!(ledger.meter_event_count_for_tenant("acme"), 1);
+        assert_eq!(
+            ledger
+                .meter_events_in_window(
+                    "acme",
+                    now - chrono::Duration::seconds(60),
+                    now + chrono::Duration::seconds(60),
+                )
+                .len(),
+            1
+        );
+        assert_eq!(
+            ledger
+                .meter_usage_buckets_for_tenant(
+                    "acme",
+                    now - chrono::Duration::seconds(60),
+                    now + chrono::Duration::seconds(60),
+                    false,
+                )
+                .len(),
+            1
+        );
+        assert!(ledger.list_invoices_for_tenant("acme").is_empty());
+        assert_eq!(ledger.list_accounts().len(), 1);
+        let report = ledger.reconcile_with_observations("acme", &[], None, None);
+        assert_eq!(report.meter_count, 1);
     }
 }
