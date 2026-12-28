@@ -1,7 +1,7 @@
 'use client';
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import {
   Download,
@@ -20,6 +20,7 @@ import {
   advanceRpcIdempotencyStep,
   buildConformanceReport,
   buildUsfAuditArtifactBundle,
+  buildUsfViewHref,
   buildXcfReviewSummaryJson,
   detectDependencyCycles,
   evaluateTemporaryCleanup,
@@ -167,6 +168,7 @@ const LAB_FAMILIES: ReadonlyArray<{ code: UsfFamilyCode; title: string }> = [
 ];
 
 function UsfUnifiedStudioContent() {
+  const router = useRouter();
   const searchParams = useSearchParams();
   const requestedView = resolveUsfViewId(searchParams.get('view'));
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
@@ -362,9 +364,6 @@ function UsfUnifiedStudioContent() {
     () => filterXcfFindings(USF_XCF_FINDINGS, xcfSeverity, xcfSearch),
     [xcfSeverity, xcfSearch],
   );
-  const hasLabFilters = hasActiveUsfListFilters(labFamily, labSearch);
-  const hasNegFilters = hasActiveUsfListFilters(negBucketFilter, negSearch);
-  const hasXcfFilters = hasActiveUsfListFilters(xcfSeverity, xcfSearch);
   const activeXcf = useMemo(
     () => USF_XCF_FINDINGS.find(f => f.id === xcfSelectedId) ?? null,
     [xcfSelectedId],
@@ -391,6 +390,28 @@ function UsfUnifiedStudioContent() {
     [activeView, conformanceReport, repoSnapshot.data],
   );
   const currentRpcEnvelope = USF_RPC_ENVELOPES[rpcPreset];
+
+  const labFiltersActive = hasActiveUsfListFilters(labFamily, labSearch);
+  const negFiltersActive = hasActiveUsfListFilters(negBucketFilter, negSearch);
+  const xcfFiltersActive = hasActiveUsfListFilters(xcfSeverity, xcfSearch);
+
+  function resetLabFilters() {
+    setLabFamily('ALL');
+    setLabSearch('');
+    setLiveMessage('Filtros de laboratórios limpos.');
+  }
+
+  function resetNegFilters() {
+    setNegBucketFilter('ALL');
+    setNegSearch('');
+    setLiveMessage('Filtros de vetores negativos limpos.');
+  }
+
+  function resetXcfFilters() {
+    setXcfSeverity('ALL');
+    setXcfSearch('');
+    setLiveMessage('Filtros de achados XCF limpos.');
+  }
 
   function appendWorm(operation: string) {
     setWormSeq(prev => {
@@ -526,6 +547,7 @@ function UsfUnifiedStudioContent() {
                 className="usf-tab"
                 onClick={() => {
                   setActiveView(view.id);
+                  router.replace(buildUsfViewHref(view.id), { scroll: false });
                   setLiveMessage(`Visão alterada para ${view.title}.`);
                 }}
               >
@@ -618,14 +640,11 @@ function UsfUnifiedStudioContent() {
                     searchIconSize={16}
                     clearIconSize={15}
                   />
-                  {hasLabFilters ? (
+                  {labFiltersActive ? (
                     <button
                       type="button"
                       className="button secondary"
-                      onClick={() => {
-                        setLabFamily('ALL');
-                        setLabSearch('');
-                      }}
+                      onClick={resetLabFilters}
                     >
                       Limpar filtros
                     </button>
@@ -637,25 +656,22 @@ function UsfUnifiedStudioContent() {
               </div>
 
               <div className="usf-split">
-                {filteredLabs.length === 0 ? (
-                  <Empty title="Nenhum laboratório corresponde aos filtros">
-                    <p>
-                      Ajuste a família selecionada ou o termo de busca para visualizar os 25
-                      laboratórios canônicos.
-                    </p>
-                    <button
-                      type="button"
-                      className="button secondary"
-                      onClick={() => {
-                        setLabFamily('ALL');
-                        setLabSearch('');
-                      }}
-                    >
-                      Limpar filtros
-                    </button>
-                  </Empty>
-                ) : (
-                  <div className="usf-table-wrap">
+                <div className="usf-table-wrap">
+                  {filteredLabs.length === 0 ? (
+                    <Empty title="Nenhum laboratório corresponde aos filtros">
+                      <p>
+                        Ajuste a família selecionada ou o termo de busca para visualizar os 25
+                        laboratórios canônicos.
+                      </p>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        onClick={resetLabFilters}
+                      >
+                        Limpar filtros
+                      </button>
+                    </Empty>
+                  ) : (
                     <table className="usf-table">
                       <thead>
                         <tr>
@@ -704,8 +720,8 @@ function UsfUnifiedStudioContent() {
                         ))}
                       </tbody>
                     </table>
-                  </div>
-                )}
+                  )}
+                </div>
 
                 <aside className="panel" aria-label="Inspetor de perfil de isolamento FS-ADR-003">
                   <p className="eyebrow">INSPETOR DE ISOLAMENTO · FS-ADR-003</p>
@@ -1951,14 +1967,11 @@ function UsfUnifiedStudioContent() {
                         searchIconSize={16}
                         clearIconSize={15}
                       />
-                      {hasNegFilters ? (
+                      {negFiltersActive ? (
                         <button
                           type="button"
                           className="button secondary"
-                          onClick={() => {
-                            setNegBucketFilter('ALL');
-                            setNegSearch('');
-                          }}
+                          onClick={resetNegFilters}
                         >
                           Limpar filtros
                         </button>
@@ -1980,25 +1993,22 @@ function UsfUnifiedStudioContent() {
                       </button>
                     </div>
                   </div>
-                  {filteredNegVectors.length === 0 ? (
-                    <Empty title="Nenhum vetor negativo corresponde aos filtros">
-                      <p>
-                        Ajuste o grupo selecionado ou o termo de busca para visualizar os 35 vetores
-                        negativos UCC.
-                      </p>
-                      <button
-                        type="button"
-                        className="button secondary"
-                        onClick={() => {
-                          setNegBucketFilter('ALL');
-                          setNegSearch('');
-                        }}
-                      >
-                        Limpar filtros
-                      </button>
-                    </Empty>
-                  ) : (
-                    <div className="usf-table-wrap">
+                  <div className="usf-table-wrap">
+                    {filteredNegVectors.length === 0 ? (
+                      <Empty title="Nenhum vetor negativo corresponde aos filtros">
+                        <p>
+                          Ajuste o grupo selecionado ou o termo de busca para visualizar os 35
+                          vetores negativos UCC.
+                        </p>
+                        <button
+                          type="button"
+                          className="button secondary"
+                          onClick={resetNegFilters}
+                        >
+                          Limpar filtros
+                        </button>
+                      </Empty>
+                    ) : (
                       <table className="usf-table">
                         <thead>
                           <tr>
@@ -2046,8 +2056,8 @@ function UsfUnifiedStudioContent() {
                           ))}
                         </tbody>
                       </table>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
               ) : null}
 
@@ -2173,14 +2183,11 @@ function UsfUnifiedStudioContent() {
                     searchIconSize={16}
                     clearIconSize={15}
                   />
-                  {hasXcfFilters ? (
+                  {xcfFiltersActive ? (
                     <button
                       type="button"
                       className="button secondary"
-                      onClick={() => {
-                        setXcfSeverity('ALL');
-                        setXcfSearch('');
-                      }}
+                      onClick={resetXcfFilters}
                     >
                       Limpar filtros
                     </button>
@@ -2191,25 +2198,22 @@ function UsfUnifiedStudioContent() {
                 </div>
               </div>
 
-              {filteredXcf.length === 0 ? (
-                <Empty title="Nenhum achado XCF corresponde aos filtros">
-                  <p>
-                    Ajuste a severidade selecionada ou o termo de busca para visualizar os achados
-                    XCF-001..009.
-                  </p>
-                  <button
-                    type="button"
-                    className="button secondary"
-                    onClick={() => {
-                      setXcfSeverity('ALL');
-                      setXcfSearch('');
-                    }}
-                  >
-                    Limpar filtros
-                  </button>
-                </Empty>
-              ) : (
-                <div className="usf-table-wrap">
+              <div className="usf-table-wrap">
+                {filteredXcf.length === 0 ? (
+                  <Empty title="Nenhum achado XCF corresponde aos filtros">
+                    <p>
+                      Ajuste a severidade selecionada ou o termo de busca para visualizar os 9
+                      achados de consistência cruzada.
+                    </p>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={resetXcfFilters}
+                    >
+                      Limpar filtros
+                    </button>
+                  </Empty>
+                ) : (
                   <table className="usf-table">
                     <thead>
                       <tr>
@@ -2258,8 +2262,8 @@ function UsfUnifiedStudioContent() {
                       ))}
                     </tbody>
                   </table>
-                </div>
-              )}
+                )}
+              </div>
             </section>
           ) : null}
 

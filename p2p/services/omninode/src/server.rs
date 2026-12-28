@@ -4,9 +4,10 @@ use std::time::Instant;
 use arkhe_afir::verifier::AfirReplaySnapshot;
 use arkhe_core::{from_canonical_cbor, Digest32};
 use arkhe_crypto::{MlDsa65PublicKey, MLDSA65_PUBLIC_KEY_LEN};
+pub use arkhe_inference_router::MAX_PERSISTED_CHAIN_STEPS;
 use arkhe_inference_router::{
     verify_prepared_async, AttestationProof, RoutedInferenceEnvelope, RouterPersistedState,
-    SemanticInferenceRouter,
+    RoutingError, SemanticInferenceRouter,
 };
 use arkhe_p2p_guard::{P2pGuardPolicy, PeerAdmissionPolicy};
 use arkhe_spice::{InferenceChain, InferenceStepNode};
@@ -465,6 +466,12 @@ impl OmniNodeServer {
             } => {
                 let prepared = {
                     let router = self.router.read().unwrap_or_else(|e| e.into_inner());
+                    let max_steps = router.max_chain_steps();
+                    if router.chain_len() >= max_steps {
+                        return OmniNodeResponse::Error {
+                            message: RoutingError::ChainCapacityExceeded { max_steps }.to_string(),
+                        };
+                    }
                     router.prepare_verification(input_digest, output_digest)
                 };
                 let expected_chain_len = prepared.expected_chain_len();
@@ -1571,6 +1578,317 @@ mod tests {
         assert!(
             exported.replay_snapshot.sessions.is_empty(),
             "replay_guard deve ser revertido após falha WAL"
+        );
+    }
+
+    #[tokio::test]
+    async fn chain_status_uses_frontier_root_and_route_inference_rejects_above_max_steps() {
+        use crate::storage::{ChunkStorageError, ChunkStore};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleFailStore {
+            fail_saves: AtomicBool,
+            inner: ChunkStorage,
+        }
+
+        impl ChunkStore for ToggleFailStore {
+            fn put_chunk(&self, _cid: &str, _data: &[u8]) -> Result<(), ChunkStorageError> {
+                Ok(())
+            }
+
+            fn get_chunk(&self, _cid: &str) -> Result<Option<Vec<u8>>, ChunkStorageError> {
+                Ok(None)
+            }
+
+            fn health_check(&self) -> Result<(), ChunkStorageError> {
+                Ok(())
+            }
+
+            fn load_router_state(&self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+                self.inner.load_router_state()
+            }
+
+            fn save_router_state(
+                &self,
+                chain_cbor: &[u8],
+                replay_cbor: &[u8],
+            ) -> Result<(), ChunkStorageError> {
+                if self.fail_saves.load(Ordering::SeqCst) {
+                    return Err(ChunkStorageError::Persistence(
+                        "falha transitória simulada WAL".to_string(),
+                    ));
+                }
+                self.inner.save_router_state(chain_cbor, replay_cbor)
+            }
+
+            fn append_router_step(
+                &self,
+                step: &PersistedStepRecord,
+                nonce: Option<&PersistedReplayNonce>,
+            ) -> Result<(), ChunkStorageError> {
+                if self.fail_saves.load(Ordering::SeqCst) {
+                    return Err(ChunkStorageError::Persistence(
+                        "falha transitória simulada WAL".to_string(),
+                    ));
+                }
+                self.inner.append_router_step(step, nonce)
+            }
+
+            fn load_incremental_router_state(
+                &self,
+            ) -> Result<Option<crate::storage::PersistedIncrementalRouterState>, ChunkStorageError>
+            {
+                self.inner.load_incremental_router_state()
+            }
+
+            fn load_legacy_router_state(
+                &self,
+            ) -> Result<Option<(Vec<u8>, Vec<u8>)>, ChunkStorageError> {
+                self.inner.load_legacy_router_state()
+            }
+
+            fn migrate_legacy_router_state(
+                &self,
+                steps: &[PersistedStepRecord],
+                nonces: &[PersistedReplayNonce],
+            ) -> Result<(), ChunkStorageError> {
+                self.inner.migrate_legacy_router_state(steps, nonces)
+            }
+        }
+
+        // Garante que o teto padrão exportado é aplicado por padrão no roteador.
+        assert_eq!(
+            SemanticInferenceRouter::new().max_chain_steps(),
+            MAX_PERSISTED_CHAIN_STEPS
+        );
+
+        let toggle_store = Arc::new(ToggleFailStore {
+            fail_saves: AtomicBool::new(false),
+            inner: ChunkStorage::new(),
+        });
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()])
+            .with_replay_policy_and_clock(ReplayPolicy::new(16, 16, 60, 10), || TEST_NOW)
+            .with_max_chain_steps(2);
+
+        let server = OmniNodeServer::with_router(
+            ChunkStorage::with_store(Arc::clone(&toggle_store) as Arc<dyn ChunkStore>),
+            "/ip4/127.0.0.1/tcp/0".parse().expect("loopback multiaddr"),
+            Keypair::generate_ed25519(),
+            router,
+            Arc::new(PeerAllowlist::new(Vec::new())),
+        );
+
+        // 1. Passo 1: roteia com sucesso e valida paridade entre ChainStatus (cached_root) e compute_root.
+        let in0 = arkhe_core::hash_blake3(b"frontier-in-0");
+        let out0 = arkhe_core::hash_blake3(b"frontier-out-0");
+        let root0 = match server
+            .handle_request(OmniNodeRequest::PreviewNextRoot {
+                input_digest: in0,
+                output_digest: out0,
+            })
+            .await
+        {
+            OmniNodeResponse::NextRoot {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 0);
+                inference_root
+            }
+            other => panic!("esperado NextRoot, obtido: {other:?}"),
+        };
+        let receipt0 = signer
+            .issue_receipt(
+                "sess-frontier",
+                1,
+                TEST_NOW,
+                [0x01; 16],
+                "bafk2-frontier-model",
+                in0,
+                out0,
+                root0,
+            )
+            .expect("recibo 0");
+        match server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-frontier".to_string(),
+                input_digest: in0,
+                output_digest: out0,
+                proof: AttestationProof::Afir(receipt0),
+            })
+            .await
+        {
+            OmniNodeResponse::Routed { envelope } => {
+                assert_eq!(envelope.inference_root, root0);
+            }
+            other => panic!("esperado Routed no passo 1, obtido: {other:?}"),
+        }
+
+        match server.handle_request(OmniNodeRequest::ChainStatus).await {
+            OmniNodeResponse::ChainStatus {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 1);
+                assert_eq!(inference_root, root0);
+                let persisted = server.router.read().unwrap().export_persisted_state();
+                assert_eq!(inference_root, persisted.chain.cached_root());
+                assert_eq!(inference_root, persisted.chain.compute_root());
+            }
+            other => panic!("esperado ChainStatus, obtido: {other:?}"),
+        }
+
+        // 2. Passo 2 com falha transitória WAL: rollback por delta preserva passo 1 e permite reenvio do mesmo nonce.
+        let in1 = arkhe_core::hash_blake3(b"frontier-in-1");
+        let out1 = arkhe_core::hash_blake3(b"frontier-out-1");
+        let root1 = match server
+            .handle_request(OmniNodeRequest::PreviewNextRoot {
+                input_digest: in1,
+                output_digest: out1,
+            })
+            .await
+        {
+            OmniNodeResponse::NextRoot {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 1);
+                inference_root
+            }
+            other => panic!("esperado NextRoot, obtido: {other:?}"),
+        };
+        let receipt1 = signer
+            .issue_receipt(
+                "sess-frontier",
+                2,
+                TEST_NOW,
+                [0x02; 16],
+                "bafk2-frontier-model",
+                in1,
+                out1,
+                root1,
+            )
+            .expect("recibo 1");
+
+        toggle_store.fail_saves.store(true, Ordering::SeqCst);
+        let failed_resp = server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-frontier".to_string(),
+                input_digest: in1,
+                output_digest: out1,
+                proof: AttestationProof::Afir(receipt1.clone()),
+            })
+            .await;
+        assert!(
+            matches!(failed_resp, OmniNodeResponse::Error { ref message } if message.contains("falha transitória simulada WAL")),
+            "falha WAL deve retornar erro fail-closed, obtido: {failed_resp:?}"
+        );
+        match server.handle_request(OmniNodeRequest::ChainStatus).await {
+            OmniNodeResponse::ChainStatus {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 1, "rollback por delta deve manter chain_len=1");
+                assert_eq!(
+                    inference_root, root0,
+                    "rollback por delta deve restaurar frontier root0"
+                );
+            }
+            other => panic!("esperado ChainStatus, obtido: {other:?}"),
+        }
+
+        // Recupera WAL e reenvia o mesmo recibo/nonce: só funciona se o rollback reverteu o nonce.
+        toggle_store.fail_saves.store(false, Ordering::SeqCst);
+        match server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-frontier".to_string(),
+                input_digest: in1,
+                output_digest: out1,
+                proof: AttestationProof::Afir(receipt1),
+            })
+            .await
+        {
+            OmniNodeResponse::Routed { envelope } => {
+                assert_eq!(envelope.inference_root, root1);
+            }
+            other => panic!("reenvio após rollback por delta deve rotear, obtido: {other:?}"),
+        }
+        match server.handle_request(OmniNodeRequest::ChainStatus).await {
+            OmniNodeResponse::ChainStatus {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 2);
+                assert_eq!(inference_root, root1);
+            }
+            other => panic!("esperado ChainStatus, obtido: {other:?}"),
+        }
+
+        // 3. Passo 3 acima de max_chain_steps (=2): rejeição fail-closed sem mutar cadeia nem replay_guard.
+        let in2 = arkhe_core::hash_blake3(b"frontier-in-2");
+        let out2 = arkhe_core::hash_blake3(b"frontier-out-2");
+        let root2 = match server
+            .handle_request(OmniNodeRequest::PreviewNextRoot {
+                input_digest: in2,
+                output_digest: out2,
+            })
+            .await
+        {
+            OmniNodeResponse::NextRoot {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 2);
+                inference_root
+            }
+            other => panic!("esperado NextRoot, obtido: {other:?}"),
+        };
+        let receipt2 = signer
+            .issue_receipt(
+                "sess-frontier",
+                3,
+                TEST_NOW,
+                [0x03; 16],
+                "bafk2-frontier-model",
+                in2,
+                out2,
+                root2,
+            )
+            .expect("recibo 2");
+
+        let capped_resp = server
+            .handle_request(OmniNodeRequest::RouteInference {
+                session_id: "sess-frontier".to_string(),
+                input_digest: in2,
+                output_digest: out2,
+                proof: AttestationProof::Afir(receipt2),
+            })
+            .await;
+        assert!(
+            matches!(
+                capped_resp,
+                OmniNodeResponse::Error { ref message }
+                    if message.contains("Capacidade máxima") && message.contains("2")
+            ),
+            "RouteInference acima do teto deve falhar fechado com ChainCapacityExceeded, obtido: {capped_resp:?}"
+        );
+        match server.handle_request(OmniNodeRequest::ChainStatus).await {
+            OmniNodeResponse::ChainStatus {
+                inference_root,
+                chain_len,
+            } => {
+                assert_eq!(chain_len, 2, "cadeia não deve avançar acima do teto");
+                assert_eq!(inference_root, root1);
+            }
+            other => panic!("esperado ChainStatus, obtido: {other:?}"),
+        }
+        let persisted_final = server.router.read().unwrap().export_persisted_state();
+        assert_eq!(
+            persisted_final.replay_snapshot.sessions["sess-frontier"].len(),
+            2,
+            "replay_guard não deve registrar nonce de inferência rejeitada pelo teto"
         );
     }
 

@@ -1009,6 +1009,49 @@ class ReleaseManifestVerificationResult(NamedTuple):
     errors: tuple[str, ...]
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Constrói objeto JSON em O(N) rejeitando chaves duplicadas (inclusive colisões NFC)."""
+    obj: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida em modo estrito."
+            ) from exc
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in obj or nfc_key in seen_nfc:
+            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada detectada: {key!r}")
+        seen_nfc.add(nfc_key)
+        obj[key] = value
+    return obj
+
+
+def _reject_non_finite_json_constant(constant: str) -> Any:
+    """Rejeita constantes JSON não finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(f"FAIL_CLOSED: constante JSON não finita proibida: {constant!r}")
+
+
+def loads_strict_json(raw_text: str) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (sem chaves duplicadas ou NaN/Infinity)."""
+    if not isinstance(raw_text, str):
+        raise ValueError(
+            f"FAIL_CLOSED: entrada JSON estrita deve ser str, obtido {type(raw_text).__name__}"
+        )
+    try:
+        raw_text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida em modo estrito."
+        ) from exc
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_finite_json_constant,
+    )
+
+
 def load_release_manifest_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     """Carrega `schemas/release-evidence/release-manifest.v1.schema.json`."""
     schema_path = root / RELEASE_MANIFEST_SCHEMA_REL
