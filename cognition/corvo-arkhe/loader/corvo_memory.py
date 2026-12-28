@@ -29,7 +29,7 @@ explicito na chamada, uma decisao por conversa.
 from __future__ import annotations
 
 import argparse
-import json
+import contextlib
 import math
 import os
 import re
@@ -96,7 +96,7 @@ class CorvoMemory:
     # ---- carregamento preguicoso ------------------------------------------
     def _load(self, name):
         path = os.path.join(self.out, "memory", name)
-        return [json.loads(line) for line in open(path, encoding="utf-8")]
+        return list(_iter_strict_jsonl_file(path))
 
     @property
     def atoms(self):
@@ -119,8 +119,9 @@ class CorvoMemory:
     @property
     def index(self):
         if self._index is None:
-            with open(os.path.join(self.out, "memory", "index.json"), encoding="utf-8") as fh:
-                self._index = json.load(fh)["index"]
+            self._index = _read_strict_json_file(os.path.join(self.out, "memory", "index.json"))[
+                "index"
+            ]
             self._df = {w: len(ids) for w, ids in self._index.items()}
         return self._index
 
@@ -218,13 +219,13 @@ class CorvoMemory:
     def exemplars(self, funcao=None, k=10):
         path = os.path.join(self.out, "persona", "exemplars.jsonl")
         out = []
-        for line in open(path, encoding="utf-8"):
-            e = json.loads(line)
-            if funcao and e["funcao"] != funcao:
-                continue
-            out.append(e)
-            if len(out) >= k:
-                break
+        with contextlib.closing(_iter_strict_jsonl_file(path)) as rows:
+            for e in rows:
+                if funcao and e["funcao"] != funcao:
+                    continue
+                out.append(e)
+                if len(out) >= k:
+                    break
         return out
 
     def reasoning_profile(self):
@@ -233,15 +234,13 @@ class CorvoMemory:
 
     # ---- integridade -------------------------------------------------------
     def verify(self):
+        ovb = _read_strict_json_file(os.path.join(self.out, "attest", "ovb.json"))
         import attest
 
-        with open(os.path.join(self.out, "attest", "ovb.json"), encoding="utf-8") as fh:
-            ovb = json.load(fh)
         return attest.verify(ovb)
 
     def identity(self):
-        with open(os.path.join(self.out, "attest", "identity.json"), encoding="utf-8") as fh:
-            return json.load(fh)
+        return _read_strict_json_file(os.path.join(self.out, "attest", "identity.json"))
 
     def stats(self):
         ident = self.identity()
@@ -306,9 +305,9 @@ def main(argv=None):
         for ex in m.exemplars(a.funcao, a.k):
             print(f"[{ex['funcao']:11s} L{ex['ln']}] {ex['text']}")
     elif a.cmd == "verify":
-        print(json.dumps(m.verify(), ensure_ascii=False, indent=2))
+        print(C.dumps_strict_json(m.verify(), indent=2))
     elif a.cmd == "stats":
-        print(json.dumps(m.stats(), ensure_ascii=False, indent=2))
+        print(C.dumps_strict_json(m.stats(), indent=2))
     elif a.cmd == "reasoning":
         print(m.reasoning_profile())
 
