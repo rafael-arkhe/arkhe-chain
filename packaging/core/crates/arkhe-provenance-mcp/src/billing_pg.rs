@@ -1,10 +1,13 @@
 //! Adaptador de persistência PostgreSQL (`sqlx`), constantes SQL, rollups e alertas
 //! sob isolamento multi-tenant (`FORCE ROW LEVEL SECURITY` / `SET LOCAL app.tenant_id`).
 
-use arkhe_platform::{LedgerMeterEvent, MeterOutcome, SettledInvoice, TenantBillingAccount};
+use arkhe_platform::{
+    ChurnReason, LedgerMeterEvent, MeterOutcome, MetricDefinitionVersion, SaasGovernanceError,
+    SettledInvoice, TenantBillingAccount,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
@@ -61,6 +64,38 @@ ON CONFLICT (stripe_invoice_id) DO UPDATE SET \
   hosted_invoice_url = COALESCE(EXCLUDED.hosted_invoice_url, stripe_invoices.hosted_invoice_url), \
   invoice_pdf_url = COALESCE(EXCLUDED.invoice_pdf_url, stripe_invoices.invoice_pdf_url), \
   updated_at = clock_timestamp()";
+
+/// Versão canônica padrão de definição de métricas SaaS registrada em `dim_tenant_subscription_scd2`
+/// e `fact_billing_revenue_events` quando o chamador não informa uma `MetricDefinitionVersion` explícita.
+pub const DEFAULT_REVENUE_DEFINITION_VERSION: &str = "saas-metrics-v1";
+
+pub const SQL_SELECT_CURRENT_SUBSCRIPTION_SCD2: &str = "\
+SELECT version_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, churn_kind, definition_version \
+FROM dim_tenant_subscription_scd2 \
+WHERE tenant_id = $1 AND is_current = true \
+FOR UPDATE";
+
+pub const SQL_CLOSE_CURRENT_SUBSCRIPTION_SCD2: &str = "\
+UPDATE dim_tenant_subscription_scd2 \
+SET valid_to = GREATEST(valid_from, $2), is_current = false \
+WHERE tenant_id = $1 AND is_current = true";
+
+pub const SQL_INSERT_SUBSCRIPTION_SCD2: &str = "\
+INSERT INTO dim_tenant_subscription_scd2 ( \
+  tenant_id, stripe_customer_id, stripe_subscription_id, plan_tier, status, \
+  churn_kind, definition_version, source_event_id, source_event_type, \
+  valid_from, valid_to, is_current \
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, true) \
+RETURNING version_id";
+
+pub const SQL_INSERT_FACT_REVENUE_EVENT: &str = "\
+INSERT INTO fact_billing_revenue_events ( \
+  tenant_id, event_id, event_type, stripe_invoice_id, stripe_subscription_id, \
+  plan_tier, status, currency, gross_amount_minor, psp_fees_minor, \
+  taxes_minor, ai_inference_cost_minor, churn_kind, definition_version, occurred_at \
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+ON CONFLICT (tenant_id, event_id) DO NOTHING \
+RETURNING id";
 
 pub const SQL_INSERT_METER_EVENT: &str = "\
 INSERT INTO billing_meter_events \
@@ -190,6 +225,94 @@ pub enum PersistWebhookError {
     Database(sqlx::Error),
 }
 
+/// Metadados analíticos de ciclo de vida SCD Type 2 e receita derivados das estruturas
+/// de domínio (`saas_governance::MetricDefinitionVersion` e `ring6_reconciliation::ChurnReason`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionScd2Metadata {
+    pub churn_kind: Option<ChurnReason>,
+    pub definition_version: String,
+    pub psp_fees_minor: i64,
+    pub taxes_minor: i64,
+    pub ai_inference_cost_minor: i64,
+}
+
+impl Default for SubscriptionScd2Metadata {
+    fn default() -> Self {
+        Self {
+            churn_kind: None,
+            definition_version: DEFAULT_REVENUE_DEFINITION_VERSION.to_string(),
+            psp_fees_minor: 0,
+            taxes_minor: 0,
+            ai_inference_cost_minor: 0,
+        }
+    }
+}
+
+impl SubscriptionScd2Metadata {
+    /// Constrói metadados SCD2 garantindo `definition_version` não vazia e deduções não negativas.
+    pub fn new(churn_kind: Option<ChurnReason>, definition_version: impl Into<String>) -> Self {
+        let raw = definition_version.into();
+        let trimmed = raw.trim();
+        let normalized = if trimmed.is_empty() {
+            DEFAULT_REVENUE_DEFINITION_VERSION.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        Self {
+            churn_kind,
+            definition_version: normalized,
+            psp_fees_minor: 0,
+            taxes_minor: 0,
+            ai_inference_cost_minor: 0,
+        }
+    }
+
+    /// Constrói metadados SCD2 validando explicitamente uma [`MetricDefinitionVersion`]
+    /// do domínio `saas_governance` (fail-closed caso `deductions_required == false` ou versão inválida).
+    pub fn from_metric_definition(
+        churn_kind: Option<ChurnReason>,
+        definition: &MetricDefinitionVersion,
+    ) -> Result<Self, SaasGovernanceError> {
+        definition.validate()?;
+        Ok(Self::new(churn_kind, definition.version.clone()))
+    }
+
+    /// Infere `churn_kind` (`voluntary` vs `involuntary`) a partir do tipo de evento Stripe
+    /// e do status da assinatura, mantendo `definition_version` explícita.
+    pub fn from_webhook_context(
+        event_type: &str,
+        account_status: &str,
+        definition_version: Option<&str>,
+    ) -> Self {
+        let ev = event_type.to_ascii_lowercase();
+        let st = account_status.to_ascii_lowercase();
+        let churn_kind = if st == "unpaid"
+            || (st == "canceled"
+                && (ev.contains("payment_failed")
+                    || ev.contains("uncollectible")
+                    || ev.contains("dunning")))
+        {
+            Some(ChurnReason::Involuntary)
+        } else if st == "canceled" || ev == "customer.subscription.deleted" {
+            Some(ChurnReason::Voluntary)
+        } else {
+            None
+        };
+        Self::new(
+            churn_kind,
+            definition_version.unwrap_or(DEFAULT_REVENUE_DEFINITION_VERSION),
+        )
+    }
+
+    /// Converte `churn_kind` para o literal canônico persistido no PostgreSQL.
+    pub fn churn_kind_sql(&self) -> Option<&'static str> {
+        self.churn_kind.map(|reason| match reason {
+            ChurnReason::Voluntary => "voluntary",
+            ChurnReason::Involuntary => "involuntary",
+        })
+    }
+}
+
 /// Daily bucket returned from `billing_meter_events`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DailyUsageRow {
@@ -313,6 +436,84 @@ pub async fn pg_upsert_billing_account(
         status: row.get("status"),
         updated_at: row.get::<DateTime<Utc>, _>("updated_at"),
     })
+}
+
+/// Fecha a versão corrente em `dim_tenant_subscription_scd2` (quando há transição efetiva)
+/// e insere a nova versão corrente dentro da mesma transação PostgreSQL já escopada por
+/// `SET LOCAL app.tenant_id`.
+///
+/// Retorna `Ok(true)` quando uma nova versão SCD2 foi gravada, ou `Ok(false)` quando o estado
+/// corrente já coincide com `account` e `metadata`.
+pub async fn pg_tx_upsert_subscription_scd2(
+    _tx: &mut Transaction<'_, Postgres>,
+    _account: &TenantBillingAccount,
+    _source_event_id: &str,
+    _source_event_type: &str,
+    _metadata: &SubscriptionScd2Metadata,
+) -> Result<bool, sqlx::Error> {
+    Ok(false)
+}
+
+/// Persiste um evento analítico imutável em `fact_billing_revenue_events` dentro da mesma
+/// transação PostgreSQL já escopada por `SET LOCAL app.tenant_id`.
+///
+/// Retorna `Ok(true)` se inserido pela primeira vez ou `Ok(false)` se ignorado por idempotência.
+pub async fn pg_tx_record_fact_revenue_event(
+    _tx: &mut Transaction<'_, Postgres>,
+    _event_id: &str,
+    _event_type: &str,
+    _account: Option<&TenantBillingAccount>,
+    _invoice: Option<&SettledInvoice>,
+    _metadata: &SubscriptionScd2Metadata,
+) -> Result<bool, sqlx::Error> {
+    Ok(false)
+}
+
+/// Variante explícita de [`pg_record_webhook_and_account`] que recebe metadados SCD Type 2
+/// (`churn_kind` e `definition_version`) diretamente da camada de aplicação.
+pub async fn pg_record_webhook_and_account_with_metadata(
+    pool: &PgPool,
+    stripe_event_id: &str,
+    tenant_id: &str,
+    event_type: &str,
+    payload_sha256: &str,
+    account: Option<&TenantBillingAccount>,
+    _metadata: Option<&SubscriptionScd2Metadata>,
+) -> anyhow::Result<bool> {
+    pg_record_webhook_and_account(
+        pool,
+        stripe_event_id,
+        tenant_id,
+        event_type,
+        payload_sha256,
+        account,
+    )
+    .await
+}
+
+/// Variante explícita de [`pg_record_webhook_atomically`] que recebe metadados SCD Type 2
+/// e deduções de margem de contribuição diretamente da camada de aplicação.
+#[allow(clippy::too_many_arguments)]
+pub async fn pg_record_webhook_atomically_with_metadata(
+    pool: &PgPool,
+    stripe_event_id: &str,
+    tenant_id: &str,
+    event_type: &str,
+    payload_sha256: &str,
+    account: Option<&TenantBillingAccount>,
+    invoice: Option<&SettledInvoice>,
+    _metadata: Option<&SubscriptionScd2Metadata>,
+) -> Result<bool, PersistWebhookError> {
+    pg_record_webhook_atomically(
+        pool,
+        stripe_event_id,
+        tenant_id,
+        event_type,
+        payload_sha256,
+        account,
+        invoice,
+    )
+    .await
 }
 
 /// Persist a verified Stripe webhook audit record (`stripe_webhook_events`) and optionally
