@@ -637,6 +637,31 @@ def test_adv_12_canonicalization_nfc_jcs_fail_closed() -> None:
     _, d2 = canonicalize_raw_json_usf_canon_1('{"a": "ação", "b": 2}')
     assert d1 == d2
 
+    # 12f. Colisão de chaves após normalização NFC rejeitada via strict_json_loads
+    with pytest.raises(UsfCanonicalizationError) as exc_nfc_col:
+        parse_json_strict('{"\\u00e9": 1, "e\\u0301": 2}')
+    assert exc_nfc_col.value.reason_code == "DUPLICATE_JSON_KEY"
+
+    # 12g. Constantes não finitas (NaN/Infinity/-Infinity) e overflow IEEE-754 (1e309) rejeitados no parse
+    for bad_num in ("NaN", "Infinity", "-Infinity", "1e309", "-1e309"):
+        with pytest.raises(UsfCanonicalizationError) as exc_nf:
+            parse_json_strict(f'{{"x": {bad_num}}}')
+        assert exc_nf.value.reason_code == "INVALID_JSON"
+
+    # 12h. Surrogate UTF-16 isolado rejeitado no parse
+    with pytest.raises(UsfCanonicalizationError) as exc_surr:
+        parse_json_strict('{"k": "\\ud800"}')
+    assert exc_surr.value.reason_code == "INVALID_JSON"
+
+    # 12i. JSON malformado e BOM UTF-8 rejeitados com reason_code tipado
+    with pytest.raises(UsfCanonicalizationError) as exc_mal:
+        parse_json_strict('{"incompleto": ')
+    assert exc_mal.value.reason_code == "INVALID_JSON"
+
+    with pytest.raises(UsfCanonicalizationError) as exc_bom:
+        parse_json_strict(b'\xef\xbb\xbf{"ok": 1}')
+    assert exc_bom.value.reason_code == "UTF8_BOM_FORBIDDEN"
+
 
 def test_parse_json_strict_and_canonicalize_reject_f01_vectors() -> None:
     """`parse_json_strict` e `canonicalize_raw_json_usf_canon_1` rejeitam vetores F0.1 fail-closed."""

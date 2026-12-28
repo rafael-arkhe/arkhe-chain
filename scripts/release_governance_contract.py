@@ -1209,6 +1209,7 @@ def verify_release_manifest_checksums(
         for iface in interfaces:
             if not isinstance(iface, dict):
                 continue
+            family = str(iface.get("family") or "desconhecida")
             for rel_build in iface.get("build_paths", []):
                 if not isinstance(rel_build, str):
                     continue
@@ -1260,8 +1261,9 @@ def verify_release_manifest_checksums(
                         error_codes,
                         errors,
                         ERR_RELEASE_MANIFEST_SHA256_MISMATCH,
-                        f"Divergência de integridade em {rel_path}: esperado sha256={expected_sha} "
-                        f"({expected_size} B), obtido sha256={actual_sha} ({actual_size} B).",
+                        f"Divergência de integridade em {rel_path} (família={family}): "
+                        f"esperado sha256={expected_sha} ({expected_size} B), "
+                        f"obtido sha256={actual_sha} ({actual_size} B).",
                     )
 
     return ReleaseManifestVerificationResult(

@@ -61,6 +61,7 @@ from arkhe_runtime.model_artifact_manifest import (
 from arkhe_runtime.training_dynamics_contract import (
     REASON_DISTRIBUTED_GRAD_ACCUM_MISMATCH,
     REASON_INVALID_TRAINING_DYNAMICS_SPEC,
+    TRAINING_DYNAMICS_INVARIANT,
     TrainingDynamicsContractError,
     TrainingDynamicsSpec,
     validate_training_dynamics,
@@ -534,7 +535,7 @@ class ArchitectureSpec:
             raise PretrainingArchContractError(
                 str(exc),
                 reason=exc.reason,
-                invariant=exc.invariant,
+                invariant=exc.invariant or ARCH_G1_INVARIANT,
             ) from exc
         return ExpressivityClass(expr_dict["expressivity_class"])
 
@@ -563,7 +564,7 @@ class ArchitectureSpec:
             raise PretrainingArchContractError(
                 str(exc),
                 reason=exc.reason,
-                invariant=exc.invariant,
+                invariant=exc.invariant or ARCH_G1_INVARIANT,
             ) from exc
         family = expr_dict["architecture_family"]
         total_params = _require_positive_int(self.total_params, "total_params")
@@ -1213,7 +1214,7 @@ def _validate_scale_tier_and_architecture(
             raise PretrainingArchContractError(
                 str(exc),
                 reason=exc.reason,
-                invariant=exc.invariant,
+                invariant=exc.invariant or ARCH_G1_INVARIANT,
             ) from exc
         if active_params >= total_params:
             raise PretrainingArchContractError(
@@ -1641,7 +1642,7 @@ def validate_arch_optimizer_contract(
             raise PretrainingArchContractError(
                 str(exc),
                 reason=exc.reason,
-                invariant=exc.invariant,
+                invariant=exc.invariant or TRAINING_DYNAMICS_INVARIANT,
             ) from exc
         if (
             contract.distributed_training is not None

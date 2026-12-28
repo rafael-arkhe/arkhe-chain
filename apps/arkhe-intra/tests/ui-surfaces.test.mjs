@@ -6906,6 +6906,20 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     'dimensão com Brier acima de USF_AGI_MAX_BRIER_VERIFIED e abstention_tau=VERIFIED deve retornar INVALID',
   );
 
+  const outOfRangeBrier = makeValidAgiSnapshot({
+    evaluation: {
+      ...validSnap.evaluation,
+      dimensions: validSnap.evaluation.dimensions.map((dim, idx) =>
+        idx === 0 ? { ...dim, brier: 1.2, abstention_tau: 'HOLD' } : dim,
+      ),
+    },
+  });
+  assert.equal(
+    agi.evaluateUsfAgiTelemetryJson(agi.canonicalizeUsfAgiJcs(outOfRangeBrier), '2026-12-28T03:05:00Z').status,
+    'INVALID',
+    'brier fora de [0, 1] deve falhar fechado (INVALID)',
+  );
+
   const badJaggedVerified = makeValidAgiSnapshot({
     evaluation: {
       ...validSnap.evaluation,
@@ -7092,6 +7106,13 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
     'dream_rsi com consistência causal baixa e consolidation_tau=HOLD deve permanecer válido',
   );
 
+  // Projeção semiótica canônica τ em pt-BR (mapUsfAgiTauToCanonical)
+  assert.equal(agi.mapUsfAgiTauToCanonical('VERIFIED'), 'CONFIRMADO');
+  assert.equal(agi.mapUsfAgiTauToCanonical('HOLD'), 'HIPÓTESE');
+  assert.equal(agi.mapUsfAgiTauToCanonical('EXPIRED'), 'NÃO ENCONTRADO');
+  assert.equal(agi.mapUsfAgiTauToCanonical('INVALID'), 'NÃO ENCONTRADO');
+  assert.equal(agi.mapUsfAgiTauToCanonical('MISSING'), 'NÃO ENCONTRADO');
+
   // 2. Validadores fail-closed dos modais
   const dispatchBlockedFreeze = agi.validateAgiDispatchAction({
     actionScope: 'usf://agi/cognition/eval',
@@ -7223,6 +7244,38 @@ test('USF P7 AGI Studio: contrato tipado JCS/TTL, 4 visões AGI, 4 modais fail-c
 
   const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
   assert.ok(usfPageSrc.includes('UsfAgiStudio'), 'app/usf/page.tsx deve montar UsfAgiStudio');
+
+  // 8. Projeção semiótica canônica τ em pt-BR via <TauBadge> e mapUsfAgiTauToCanonical com data-tau-code
+  assert.ok(
+    agiStudioSrc.includes('<TauBadge'),
+    'components/usf-agi-studio.tsx deve renderizar <TauBadge> canônico de @arkhe/ui',
+  );
+  assert.ok(
+    agiStudioSrc.includes('mapUsfAgiTauToCanonical'),
+    'components/usf-agi-studio.tsx deve projetar rótulos tau via mapUsfAgiTauToCanonical',
+  );
+  assert.ok(
+    agiStudioSrc.includes('data-tau-code'),
+    'components/usf-agi-studio.tsx deve preservar o código técnico em data-tau-code para rastreabilidade',
+  );
+  assert.equal(
+    agiStudioSrc.includes('function toneForTau'),
+    false,
+    'components/usf-agi-studio.tsx deve remover o helper legado toneForTau',
+  );
+  for (const rawPattern of [
+    />\s*\{item\.tau\}\s*</,
+    />\s*\{dim\.abstention_tau\}\s*</,
+    />\s*\{inv\.tau\}\s*</,
+    />\s*\{inv\.wasm_parity\}\s*</,
+    />\s*\{activeEvidenceRecord\.tau\}\s*</,
+  ]) {
+    assert.equal(
+      rawPattern.test(agiStudioSrc),
+      false,
+      `components/usf-agi-studio.tsx não deve renderizar ${rawPattern} cru em inglês`,
+    );
+  }
 });
 
 test('USF Telemetria Viva: componente compartilhado <Digest compact> nos campos jcs_sha256 e evidence_digest sem reticências copiáveis', () => {

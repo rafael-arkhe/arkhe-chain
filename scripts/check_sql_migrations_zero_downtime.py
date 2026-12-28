@@ -7,7 +7,7 @@ Bloqueia novas migrações em ``apps/arkhe-ask/migrations/``,
 ``packaging/core/deploy/cloud/migrations/`` e
 ``evidence/aaca-evidence-api/migrations/`` que contenham operações bloqueantes em PostgreSQL:
 
-1. ``MISSING_LOCK_TIMEOUT``: DDL sem ``SET [LOCAL|SESSION] lock_timeout`` positivo (ou ``set_config('lock_timeout', ...)``) antes do primeiro DDL;
+1. ``MISSING_LOCK_TIMEOUT``: DDL sem ``SET [LOCAL|SESSION] lock_timeout`` ou ``set_config('lock_timeout', ...)`` ativo com valor estritamente positivo (``> 0ms``) antes da sentença;
 2. ``NON_CONCURRENT_INDEX``: ``CREATE [UNIQUE] INDEX`` sem ``CONCURRENTLY``;
 3. ``NON_CONCURRENT_DROP_INDEX``: ``DROP INDEX`` sem ``CONCURRENTLY``;
 4. ``BLOCKING_ADD_CONSTRAINT``: ``ALTER TABLE ... ADD CONSTRAINT`` sem ``NOT VALID``;
@@ -34,6 +34,7 @@ import sys
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -180,6 +181,8 @@ RULE_UNPAGINATED_UPDATE = "UNPAGINATED_UPDATE"
 RULE_DUPLICATE_INDEX_DEFINITION = "DUPLICATE_INDEX_DEFINITION"
 RULE_UNKNOWN_ALLOW_PRAGMA = "UNKNOWN_ALLOW_PRAGMA"
 RULE_MISSING_MIGRATIONS_DIR = "MISSING_MIGRATIONS_DIR"
+RULE_FINANCIAL_FLOAT_TYPE = "FINANCIAL_FLOAT_TYPE"
+RULE_MV_MISSING_UNIQUE_INDEX = "MV_MISSING_UNIQUE_INDEX"
 
 KNOWN_RULES: frozenset[str] = frozenset(
     {
@@ -195,6 +198,8 @@ KNOWN_RULES: frozenset[str] = frozenset(
         RULE_DUPLICATE_INDEX_DEFINITION,
         RULE_UNKNOWN_ALLOW_PRAGMA,
         RULE_MISSING_MIGRATIONS_DIR,
+        RULE_FINANCIAL_FLOAT_TYPE,
+        RULE_MV_MISSING_UNIQUE_INDEX,
     }
 )
 RULE_ENUM: frozenset[str] = KNOWN_RULES
@@ -209,13 +214,34 @@ DROP_COLUMN_CONTRACT_MARKER_RE = re.compile(
     r"\b(?:contract|expand(?:[-_\s]+(?:and[-_\s]+contract|migration|phase|ref))?)\b",
     re.IGNORECASE,
 )
-LOCK_TIMEOUT_VALUE_PATTERN = r"[1-9]\d*(?:ms|s|min)?"
 SET_LOCK_TIMEOUT_RE = re.compile(
-    rf"(?:^\s*SET\s+(?:LOCAL\s+|SESSION\s+)?lock_timeout\s*(?:=|TO)\s*"
-    rf"(?:'\s*{LOCK_TIMEOUT_VALUE_PATTERN}\s*'|{LOCK_TIMEOUT_VALUE_PATTERN})\s*$"
-    rf"|\bset_config\s*\(\s*'lock_timeout'\s*,\s*'\s*{LOCK_TIMEOUT_VALUE_PATTERN}\s*'\s*,)",
+    r"(?:^\s*SET\s+(?:(?:LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*|\b(?:pg_catalog\s*\.\s*)?set_config\s*\(\s*'lock_timeout'\s*,)",
     re.IGNORECASE,
 )
+SET_LOCK_TIMEOUT_STMT_RE = re.compile(
+    r"^\s*SET\s+(?:(?:LOCAL|SESSION)\s+)?\"?lock_timeout\"?\s*(?:=|TO)\s*(?P<value>.+?)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+SET_CONFIG_LOCK_TIMEOUT_RE = re.compile(
+    r"\b(?:pg_catalog\s*\.\s*)?set_config\s*\(\s*'lock_timeout'\s*,\s*"
+    r"(?P<value>'[^']*'|[^,)]+?)\s*,\s*"
+    r"(?P<is_local>true|false|'true'|'false'|'t'|'f')\s*\)",
+    re.IGNORECASE,
+)
+RESET_LOCK_TIMEOUT_RE = re.compile(
+    r"^\s*RESET\s+(?:\"?lock_timeout\"?|ALL)\b",
+    re.IGNORECASE,
+)
+LOCK_TIMEOUT_VALUE_RE = re.compile(
+    r"^\s*(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>us|ms|s|min)?\s*$",
+    re.IGNORECASE,
+)
+_LOCK_TIMEOUT_UNIT_MS: dict[str, Decimal] = {
+    "us": Decimal("0.001"),
+    "ms": Decimal("1"),
+    "s": Decimal("1000"),
+    "min": Decimal("60000"),
+}
 DDL_STATEMENT_RE = re.compile(
     r"\b(?:ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|CREATE\s+TABLE|DROP\s+TABLE|TRUNCATE)\b",
     re.IGNORECASE,
@@ -288,6 +314,42 @@ TOP_LEVEL_DML_RE = re.compile(
 )
 PAGINATION_GUARD_RE = re.compile(
     r"\b(?:LIMIT\s+\d+|ctid\b|FOR\s+UPDATE\s+SKIP\s+LOCKED|FETCH\s+FIRST\s+\d+\s+ROWS\s+ONLY)\b",
+    re.IGNORECASE,
+)
+CREATE_TABLE_NAME_RE = re.compile(
+    r"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?"
+    r"(?P<name>\"?[A-Za-z_][A-Za-z0-9_]*\"?)\b",
+    re.IGNORECASE,
+)
+ALTER_TABLE_NAME_RE = re.compile(
+    r"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?"
+    r"(?P<name>\"?[A-Za-z_][A-Za-z0-9_]*\"?)\b",
+    re.IGNORECASE,
+)
+CREATE_MV_NAME_RE = re.compile(
+    r"^\s*CREATE\s+MATERIALIZED\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?"
+    r"(?P<name>\"?[A-Za-z_][A-Za-z0-9_]*\"?)\b",
+    re.IGNORECASE,
+)
+CREATE_UNIQUE_INDEX_TARGET_RE = re.compile(
+    r"\bCREATE\s+UNIQUE\s+INDEX\s+"
+    r"(?:CONCURRENTLY\s+)?"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?\.)?\"?[A-Za-z_][A-Za-z0-9_]*\"?\s+)?"
+    r"ON\s+(?:ONLY\s+)?"
+    r"(?:(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s*\.\s*)?"
+    r"(?P<target>\"?[A-Za-z_][A-Za-z0-9_]*\"?)\b",
+    re.IGNORECASE,
+)
+FINANCIAL_TABLE_NAME_RE = re.compile(
+    r"(?:billing|revenue|invoice|payout|fee|mrr|subscription|scd2|charge|payment|pricing)",
+    re.IGNORECASE,
+)
+FINANCIAL_FLOAT_TYPE_RE = re.compile(
+    r"\b(?:DOUBLE\s+PRECISION|FLOAT8|FLOAT4|FLOAT|DOUBLE|REAL)\b",
     re.IGNORECASE,
 )
 DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
@@ -627,6 +689,51 @@ def _extract_dropped_index_names(stmt_text: str) -> list[str]:
     return names
 
 
+def _parse_lock_timeout_duration_ms(raw_value: str) -> int | None:
+    """Converte literal de duração PostgreSQL em milissegundos positivos (> 0); falha fechado em None."""
+    token = raw_value.strip()
+    if not token:
+        return None
+    if token.startswith("'") or token.endswith("'"):
+        if len(token) < 2 or not (token.startswith("'") and token.endswith("'")):
+            return None
+        token = token[1:-1].strip()
+        if "'" in token:
+            return None
+    if not token or token.upper() == "DEFAULT":
+        return None
+
+    match = LOCK_TIMEOUT_VALUE_RE.match(token)
+    if not match:
+        return None
+
+    unit = (match.group("unit") or "ms").lower()
+    multiplier = _LOCK_TIMEOUT_UNIT_MS.get(unit)
+    if multiplier is None:
+        return None
+
+    try:
+        ms_value = Decimal(match.group("num")) * multiplier
+    except InvalidOperation:
+        return None
+
+    ms_int = int(ms_value)
+    return ms_int if ms_int > 0 else None
+
+
+def _parse_positive_lock_timeout_ms(stmt_text: str) -> int | None:
+    """Extrai duração estritamente positiva (> 0ms) de SET lock_timeout ou set_config('lock_timeout', ...)."""
+    set_match = SET_LOCK_TIMEOUT_STMT_RE.match(stmt_text)
+    if set_match:
+        return _parse_lock_timeout_duration_ms(set_match.group("value"))
+
+    config_matches = list(SET_CONFIG_LOCK_TIMEOUT_RE.finditer(stmt_text))
+    if config_matches:
+        return _parse_lock_timeout_duration_ms(config_matches[-1].group("value"))
+
+    return None
+
+
 def _update_active_indexes(
     filename: str,
     raw_sql: str,
@@ -658,48 +765,12 @@ def lint_migration_text(
     findings: list[LintFinding] = list(pragma_findings)
     active_indexes: dict[str, str] = dict(prior_indexes) if prior_indexes is not None else {}
 
-    first_ddl_idx_stmt = next(
-        (
-            (idx, stmt)
-            for idx, stmt in enumerate(statements)
-            if not CREATE_ROUTINE_RE.search(stmt.text)
-            and not DO_BLOCK_RE.search(stmt.text)
-            and DDL_STATEMENT_RE.search(stmt.text)
-        ),
-        None,
-    )
-    first_ddl_idx = first_ddl_idx_stmt[0] if first_ddl_idx_stmt is not None else None
-    first_ddl_stmt = first_ddl_idx_stmt[1] if first_ddl_idx_stmt is not None else None
-    first_lock_timeout_idx = next(
-        (
-            idx
-            for idx, stmt in enumerate(statements)
-            if not CREATE_ROUTINE_RE.search(stmt.text) and SET_LOCK_TIMEOUT_RE.search(stmt.text)
-        ),
-        None,
-    )
-    has_lock_timeout = (
-        first_lock_timeout_idx is not None
-        and first_ddl_idx is not None
-        and first_lock_timeout_idx < first_ddl_idx
-    )
-    if (
-        first_ddl_stmt is not None
-        and not has_lock_timeout
-        and RULE_MISSING_LOCK_TIMEOUT not in allowed
-    ):
-        findings.append(
-            LintFinding(
-                file=filename,
-                line=first_ddl_stmt.start_line,
-                rule=RULE_MISSING_LOCK_TIMEOUT,
-                message=(
-                    "Migração executa DDL sem declarar 'SET lock_timeout' positivo "
-                    "(ou 'SET LOCAL lock_timeout' / set_config('lock_timeout', ...)) "
-                    "antes do primeiro DDL, podendo bloquear tráfego em produção."
-                ),
-            )
-        )
+    lock_timeout_active = False
+    reported_missing_lock_timeout = False
+
+    created_mvs: dict[str, int] = {}
+    unique_index_targets: set[str] = set()
+    is_cloud_billing_migration = "deploy/cloud/migrations" in filename
 
     for stmt in statements:
         text = stmt.text
@@ -707,6 +778,63 @@ def lint_migration_text(
         # Definições de funções/triggers e blocos DO $$...$$ (ex.: backfill paginado) não são DDL/DML simples de topo.
         if CREATE_ROUTINE_RE.search(text) or DO_BLOCK_RE.search(text):
             continue
+
+        parsed_lock_timeout_ms = _parse_positive_lock_timeout_ms(text)
+        if parsed_lock_timeout_ms is not None and parsed_lock_timeout_ms > 0:
+            lock_timeout_active = True
+            reported_missing_lock_timeout = False
+        elif RESET_LOCK_TIMEOUT_RE.search(text) or SET_LOCK_TIMEOUT_RE.search(text):
+            lock_timeout_active = False
+            reported_missing_lock_timeout = False
+
+        if (
+            DDL_STATEMENT_RE.search(text)
+            and not lock_timeout_active
+            and not reported_missing_lock_timeout
+            and RULE_MISSING_LOCK_TIMEOUT not in allowed
+        ):
+            findings.append(
+                LintFinding(
+                    file=filename,
+                    line=stmt.start_line,
+                    rule=RULE_MISSING_LOCK_TIMEOUT,
+                    message=(
+                        "Migração executa DDL sem 'SET [LOCAL|SESSION] lock_timeout' ou "
+                        "set_config('lock_timeout', ...) ativo com valor positivo (> 0ms) "
+                        "antes da sentença, podendo bloquear tráfego em produção."
+                    ),
+                )
+            )
+            reported_missing_lock_timeout = True
+
+        mv_match = CREATE_MV_NAME_RE.search(text)
+        if mv_match:
+            mv_name = _normalize_index_name(mv_match.group("name"))
+            created_mvs[mv_name] = stmt.start_line
+
+        uniq_target_match = CREATE_UNIQUE_INDEX_TARGET_RE.search(text)
+        if uniq_target_match:
+            unique_index_targets.add(_normalize_index_name(uniq_target_match.group("target")))
+
+        if RULE_FINANCIAL_FLOAT_TYPE not in allowed:
+            table_match = CREATE_TABLE_NAME_RE.search(text) or ALTER_TABLE_NAME_RE.search(text)
+            if table_match:
+                table_name = _normalize_index_name(table_match.group("name"))
+                if is_cloud_billing_migration or FINANCIAL_TABLE_NAME_RE.search(table_name):
+                    masked_stmt = _mask_string_literals(text)
+                    float_match = FINANCIAL_FLOAT_TYPE_RE.search(masked_stmt)
+                    if float_match:
+                        findings.append(
+                            LintFinding(
+                                file=filename,
+                                line=stmt.start_line,
+                                rule=RULE_FINANCIAL_FLOAT_TYPE,
+                                message=(
+                                    f"Tabela financeira `{table_name}` declara tipo de ponto flutuante "
+                                    f"`{float_match.group(0)}`; use valores inteiros em centavos (`bigint`)."
+                                ),
+                            )
+                        )
 
         if (
             RULE_NON_CONCURRENT_INDEX not in allowed
@@ -870,6 +998,21 @@ def lint_migration_text(
                     ),
                 )
             )
+
+    if RULE_MV_MISSING_UNIQUE_INDEX not in allowed:
+        for mv_name, mv_line in created_mvs.items():
+            if mv_name not in unique_index_targets:
+                findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=mv_line,
+                        rule=RULE_MV_MISSING_UNIQUE_INDEX,
+                        message=(
+                            f"Materialized View `{mv_name}` não possui `CREATE UNIQUE INDEX` "
+                            "obrigatório para `REFRESH MATERIALIZED VIEW CONCURRENTLY` (ADR-026)."
+                        ),
+                    )
+                )
 
     return findings
 

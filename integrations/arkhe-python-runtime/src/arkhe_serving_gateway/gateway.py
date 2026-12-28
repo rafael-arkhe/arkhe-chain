@@ -12,6 +12,7 @@ import importlib
 import inspect
 import json
 import math
+import os
 import re
 import struct
 import time
@@ -301,6 +302,66 @@ def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
         parse_float=_parse_strict_finite_float,
     )
     return _reject_lone_surrogates(parsed)
+
+
+_LOOPBACK_WS_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _normalize_ws_origin(raw_origin: str) -> str:
+    """Normaliza e valida uma origem WebSocket (`scheme://host[:port]`) em modo fail-closed."""
+    if not isinstance(raw_origin, str):
+        raise ValueError("FAIL_CLOSED: origem WebSocket deve ser string.")
+    cleaned = raw_origin.strip()
+    if (
+        not cleaned
+        or cleaned.lower() == "null"
+        or "*" in cleaned
+        or any(ch.isspace() for ch in cleaned)
+    ):
+        raise ValueError(f"FAIL_CLOSED: origem WebSocket inválida ({raw_origin!r}).")
+    if cleaned.endswith("/"):
+        cleaned = cleaned[:-1]
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"FAIL_CLOSED: esquema de origem WebSocket proibido ({raw_origin!r}).")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            f"FAIL_CLOSED: credenciais embutidas proibidas na origem WebSocket ({raw_origin!r})."
+        )
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise ValueError(
+            f"FAIL_CLOSED: origem WebSocket não deve conter path, query ou fragment ({raw_origin!r})."
+        )
+    host = (parsed.hostname or "").lower()
+    if not host or "*" in host:
+        raise ValueError(f"FAIL_CLOSED: host ausente na origem WebSocket ({raw_origin!r}).")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(
+            f"FAIL_CLOSED: porta inválida na origem WebSocket ({raw_origin!r})."
+        ) from exc
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    host_fmt = f"[{host}]" if ":" in host else host
+    if port is not None:
+        return f"{scheme}://{host_fmt}:{port}"
+    return f"{scheme}://{host_fmt}"
+
+
+def _default_allowed_ws_origins() -> tuple[str, ...]:
+    """Carrega allowlist opcional de origens WebSocket via `ARKHE_SERVING_ALLOWED_WS_ORIGINS`."""
+    raw = os.environ.get("ARKHE_SERVING_ALLOWED_WS_ORIGINS", "")
+    if not raw.strip():
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _is_loopback_ws_origin(normalized_origin: str) -> bool:
+    """Verifica se uma origem normalizada pertence ao loopback local (`http://127.0.0.1`, `localhost`, `[::1]`)."""
+    parsed = urlsplit(normalized_origin)
+    return parsed.scheme == "http" and (parsed.hostname or "") in _LOOPBACK_WS_ORIGIN_HOSTS
 
 
 def _compute_strong_etag(payload_bytes: bytes) -> str:
@@ -1300,37 +1361,6 @@ class _GuardedWebSocketSession:
             return None
 
 
-def _normalize_ws_origin(raw_origin: str) -> str:
-    """Normaliza e valida um cabeçalho `Origin` HTTP/HTTPS em modo fail-closed (sem curingas/path)."""
-    cleaned = raw_origin.strip()
-    if not cleaned or cleaned == "*" or cleaned.lower() == "null":
-        raise ValueError(f"FAIL_CLOSED: Origin WebSocket inválido ou proibido: {raw_origin!r}")
-    if cleaned.endswith("/"):
-        cleaned = cleaned[:-1]
-    parsed = urlsplit(cleaned)
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(
-            f"FAIL_CLOSED: Origin WebSocket deve usar esquema http/https com host explícito: {raw_origin!r}"
-        )
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError(
-            f"FAIL_CLOSED: Origin WebSocket não pode conter credenciais: {raw_origin!r}"
-        )
-    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
-        raise ValueError(
-            f"FAIL_CLOSED: Origin WebSocket não pode conter path, query ou fragment: {raw_origin!r}"
-        )
-    hostname = (parsed.hostname or "").lower()
-    if not hostname or "*" in hostname:
-        raise ValueError(
-            f"FAIL_CLOSED: Origin WebSocket com host inválido ou curinga: {raw_origin!r}"
-        )
-    port_suffix = f":{parsed.port}" if parsed.port is not None else ""
-    host_rendered = f"[{hostname}]" if ":" in hostname else hostname
-    return f"{scheme}://{host_rendered}{port_suffix}"
-
-
 @dataclass(frozen=True)
 class GatewayConfig:
     """Configuração explícita do gateway de serving FastAPI."""
@@ -1371,7 +1401,7 @@ class GatewayConfig:
     upstream_max_keepalive_connections: int = 20
     upstream_keepalive_expiry_seconds: float = 30.0
     allow_private_upstreams: bool = False
-    allowed_ws_origins: tuple[str, ...] = ()
+    allowed_ws_origins: tuple[str, ...] = field(default_factory=_default_allowed_ws_origins)
     max_ws_message_bytes: int = 262_144
 
     def __post_init__(self) -> None:
@@ -1409,6 +1439,16 @@ class GatewayConfig:
             )
         if self.max_stream_bytes < 1:
             raise ValueError("FAIL_CLOSED: max_stream_bytes deve ser >= 1.")
+        if self.max_ws_message_bytes < 1:
+            raise ValueError("FAIL_CLOSED: max_ws_message_bytes deve ser >= 1.")
+        if isinstance(self.allowed_ws_origins, str):
+            raise ValueError(
+                "FAIL_CLOSED: allowed_ws_origins deve ser uma tupla de origens, não string única."
+            )
+        normalized_ws_origins = tuple(
+            _normalize_ws_origin(origin) for origin in self.allowed_ws_origins
+        )
+        object.__setattr__(self, "allowed_ws_origins", normalized_ws_origins)
         if self.policy_epoch < 1 or self.safety_plane_epoch < 1:
             raise ValueError("FAIL_CLOSED: policy_epoch e safety_plane_epoch devem ser >= 1.")
         if self.tenant_token_budget_per_window < 1:
@@ -1456,16 +1496,6 @@ class GatewayConfig:
                 "FAIL_CLOSED: api_bearer_token é obrigatório por padrão "
                 "(defina allow_insecure_unauthenticated=True apenas em dev/test)."
             )
-        if self.max_ws_message_bytes < 1:
-            raise ValueError("FAIL_CLOSED: max_ws_message_bytes deve ser >= 1.")
-        if isinstance(self.allowed_ws_origins, str):
-            raise ValueError(
-                "FAIL_CLOSED: allowed_ws_origins deve ser uma coleção de origens, não string única."
-            )
-        normalized_origins = tuple(
-            _normalize_ws_origin(origin) for origin in self.allowed_ws_origins
-        )
-        object.__setattr__(self, "allowed_ws_origins", normalized_origins)
 
     def to_tenant_budget_policy(self) -> TenantBudgetPolicy:
         """Converte a configuração dual-epoch do gateway em política tipada GOV1."""
@@ -4728,7 +4758,10 @@ def create_serving_gateway_app(
                 except ValueError:
                     origin_allowed = False
         elif raw_origin is not None:
-            origin_allowed = False
+            try:
+                origin_allowed = _is_loopback_ws_origin(_normalize_ws_origin(raw_origin))
+            except ValueError:
+                origin_allowed = False
 
         if not origin_allowed:
             metrics.inc_ws_rejection(route=route, reason="origin_denied")
@@ -4740,7 +4773,6 @@ def create_serving_gateway_app(
             )
             await websocket.close(code=1008, reason="Origin não autorizado")
             return None
-
         token = (cfg.api_bearer_token or "").strip()
         if not token:
             if not cfg.allow_insecure_unauthenticated:

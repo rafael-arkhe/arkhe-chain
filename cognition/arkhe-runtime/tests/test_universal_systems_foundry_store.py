@@ -111,6 +111,36 @@ class TestCanonicalizationAndDigest:
                 canonicalize_content(payload, CanonicalizationMode.UTF8_NFC_RFC8785_JCS)
             assert exc_surrogate.value.error_code == "ERR_INVALID_UTF8"
 
+    def test_jcs_raw_json_delegates_to_f01_strict_json_loads_for_str_and_bytes(self) -> None:
+        # Colisão de chaves após normalização NFC (str e bytes)
+        nfc_collision = '{"\\u00e9": 1, "e\\u0301": 2}'
+        for payload in (nfc_collision, nfc_collision.encode("utf-8")):
+            with pytest.raises(CanonicalizationError) as exc_col:
+                canonicalize_content(payload, CanonicalizationMode.UTF8_NFC_RFC8785_JCS)
+            assert exc_col.value.error_code == "ERR_DUPLICATE_JSON_KEY"
+
+        # Constantes não finitas e overflow IEEE-754 (str e bytes)
+        for bad_num in ("NaN", "Infinity", "-Infinity", "1e309", "-1e309"):
+            raw = f'{{"v": {bad_num}}}'
+            for payload in (raw, raw.encode("utf-8")):
+                with pytest.raises(CanonicalizationError) as exc_nf:
+                    canonicalize_content(payload, CanonicalizationMode.UTF8_NFC_RFC8785_JCS)
+                assert exc_nf.value.error_code == "ERR_NON_FINITE_FLOAT"
+
+        # Surrogate UTF-16 isolado via escape JSON (str e bytes)
+        surrogate_raw = '{"k": "\\ud800"}'
+        for payload in (surrogate_raw, surrogate_raw.encode("utf-8")):
+            with pytest.raises(CanonicalizationError) as exc_surr:
+                canonicalize_content(payload, CanonicalizationMode.UTF8_NFC_RFC8785_JCS)
+            assert exc_surr.value.error_code == "ERR_INVALID_UTF8"
+
+        # JSON sintaticamente malformado (str e bytes)
+        bad_syntax = '{"k": '
+        for payload in (bad_syntax, bad_syntax.encode("utf-8")):
+            with pytest.raises(CanonicalizationError) as exc_syn:
+                canonicalize_content(payload, CanonicalizationMode.UTF8_NFC_RFC8785_JCS)
+            assert exc_syn.value.error_code == "ERR_INVALID_JSON"
+
 
 class TestImmutableArtifactStore:
     def test_store_satisfies_protocol_and_preserves_immutability(self) -> None:
