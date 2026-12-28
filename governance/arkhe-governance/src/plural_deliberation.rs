@@ -5,11 +5,15 @@
 //! idêntico a `arkhe-reputation` (em `rafael-arkhe/arkhe`) e ao verificador
 //! on-chain `DataCoalitionTreasury.sol` (`IPluralDeliberationVerifier`).
 
-use crate::{policy_bundle::TrustStore, PolicyBinding};
-use arkhe_core::Digest32;
+use crate::{policy_bundle::TrustStore, PolicyBinding, PolicyResolver, PolicyVerdict};
+use arkhe_core::{
+    work::{WorkIntent, WorkIntentType},
+    Digest32,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Versão canônica do schema de atestado de deliberação plural (`P-04`).
@@ -291,4 +295,120 @@ fn ed25519_signing_message(attestation_digest: &[u8; 32]) -> Vec<u8> {
 fn push_abi_u64(buf: &mut Vec<u8>, value: u64) {
     buf.extend_from_slice(&[0u8; 24]);
     buf.extend_from_slice(&value.to_be_bytes());
+}
+
+/// Resolvedor de política para Data Coalitions (`P-06`) que reaproveita
+/// [`PolicyBinding`] e [`PolicyResolver`], exigindo atestado criptográfico
+/// de deliberação plural (`P-04`) para aprovar `SignContract` e `ApproveExpense`.
+#[derive(Debug, Clone)]
+pub struct DataCoalitionPolicyResolver {
+    requirement: PluralDeliberationRequirement,
+    trust_store: TrustStore,
+    attestations: BTreeMap<Digest32, SignedPluralDeliberationAttestation>,
+    now_unix: u64,
+}
+
+impl DataCoalitionPolicyResolver {
+    pub fn new(
+        requirement: PluralDeliberationRequirement,
+        trust_store: TrustStore,
+        now_unix: u64,
+    ) -> Self {
+        Self {
+            requirement,
+            trust_store,
+            attestations: BTreeMap::new(),
+            now_unix,
+        }
+    }
+
+    /// Registra um atestado `P-04` assinado indexado por `proposal_id` (`WorkIntent.target`).
+    pub fn register_attestation(&mut self, signed: SignedPluralDeliberationAttestation) {
+        let key = Digest32(signed.attestation.proposal_id);
+        self.attestations.insert(key, signed);
+    }
+
+    /// Atualiza o relógio lógico de avaliação (Unix seconds).
+    pub fn set_now_unix(&mut self, now_unix: u64) {
+        self.now_unix = now_unix;
+    }
+
+    fn requires_plural_gate(intent: &WorkIntent) -> bool {
+        matches!(
+            intent.intent_type,
+            WorkIntentType::SignContract | WorkIntentType::ApproveExpense
+        )
+    }
+}
+
+impl PolicyResolver for DataCoalitionPolicyResolver {
+    fn required_plural_deliberation(
+        &self,
+        intent: &WorkIntent,
+        _binding: &PolicyBinding,
+    ) -> Option<PluralDeliberationRequirement> {
+        if Self::requires_plural_gate(intent) {
+            Some(self.requirement.clone())
+        } else {
+            None
+        }
+    }
+
+    fn resolve(&self, intent: &WorkIntent, binding: &PolicyBinding) -> PolicyVerdict {
+        if Self::requires_plural_gate(intent) {
+            let Some(signed) = self.attestations.get(&intent.target) else {
+                return PolicyVerdict::Deny(
+                    PluralDeliberationError::MissingAttestation.to_string(),
+                );
+            };
+            return match verify_signed_attestation(
+                signed,
+                intent.target,
+                binding,
+                &self.requirement,
+                &self.trust_store,
+                self.now_unix,
+            ) {
+                Ok(()) => PolicyVerdict::Allow,
+                Err(err) => PolicyVerdict::Deny(err.to_string()),
+            };
+        }
+
+        match intent.intent_type {
+            WorkIntentType::DraftDocument
+            | WorkIntentType::QueryKnowledgeBase
+            | WorkIntentType::Simulate => PolicyVerdict::Allow,
+            _ => PolicyVerdict::Deny(
+                "FAIL_CLOSED: intent protegido fora do escopo de Data Coalition".into(),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_golden_digest_matches_arkhe_reputation_and_solidity() {
+        let att = PluralDeliberationAttestation {
+            schema_version: PLURAL_DELIBERATION_SCHEMA_VERSION.to_string(),
+            proposal_id: [0x11u8; 32],
+            policy_digest: [0x22u8; 32],
+            bridging_score_bps: 7_500,
+            group_count: 3,
+            min_group_support_bps: 6_500,
+            participant_count: 12,
+            dissent_count: 2,
+            dissent_log_hash: [0x33u8; 32],
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            attestation_digest: [0u8; 32],
+        };
+        let digest = att.compute_digest();
+        assert_eq!(
+            hex::encode(digest),
+            "8369672e7b8955586e6ab8c493f7916220947ad355883c2fb0795a8b8a662eed"
+        );
+    }
 }
