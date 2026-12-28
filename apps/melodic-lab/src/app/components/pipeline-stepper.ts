@@ -22,7 +22,7 @@ import { ArkheControlButtonDirective } from '../shared/accessible-control-button
 
         <div class="flex items-center space-x-2">
           <span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
-            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-1.5 animate-pulse"></span>
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-1.5 motion-safe:animate-pulse"></span>
             {{ pipeline.isCustomSession() ? 'Etapas 1–4: não executadas (sessão personalizada) · etapa 5: cálculo local' : 'Etapas 1–4: metadados de exemplo · etapa 5: cálculo local' }}
           </span>
         </div>

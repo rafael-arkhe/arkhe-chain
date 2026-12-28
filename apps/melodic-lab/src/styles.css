@@ -110,3 +110,21 @@ dialog.melodic-dialog::backdrop {
     position: static;
   }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --craft-duration-fast: 0ms;
+    --craft-duration-base: 0ms;
+    --craft-duration-deliberate: 0ms;
+    --craft-skeleton-duration: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+}
