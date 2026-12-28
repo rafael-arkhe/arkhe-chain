@@ -469,6 +469,54 @@ SHA256SUMS_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
     }
 )
 SHA256SUMS_FILE_ENTRY_ALLOWED_KEYS: frozenset[str] = SHA256SUMS_ENTRY_ALLOWED_KEYS
+
+# Contrato fechado F0.1 — PB-IR-08 (Notificação Regulatória de Incidentes Graves / G-06 / EU AI Act Art. 55(1)(c))
+SERIOUS_INCIDENT_NOTIFICATION_FILENAME = "serious_incident_notification.json"
+SERIOUS_INCIDENT_NOTIFICATION_SCHEMA_VERSION = "1.0.0"
+SERIOUS_INCIDENT_PLAYBOOK_ID = "PB-IR-08"
+NOTIFICATION_SLA_HOURS_MAX = 24
+SERIOUS_INCIDENT_EPISTEMIC_STATUS = "TECHNICAL_EVIDENCE_ONLY"
+SERIOUS_INCIDENT_LEGAL_CERTIFICATION_CLAIMED = False
+SERIOUS_INCIDENT_NOTIFICATION_SCHEMA_FIELDS: tuple[str, ...] = (
+    "schema_version",
+    "playbook_id",
+    "incident_id",
+    "detected_at_utc",
+    "notification_sla_hours",
+    "notification_deadline_utc",
+    "triggered_criteria",
+    "affected_digests",
+    "containment_actions",
+    "authority_targets",
+    "downstream_notice_targets",
+    "epistemic_status",
+    "legal_certification_claimed",
+)
+SERIOUS_INCIDENT_NOTIFICATION_ALLOWED_KEYS: frozenset[str] = frozenset(
+    SERIOUS_INCIDENT_NOTIFICATION_SCHEMA_FIELDS
+)
+SERIOUS_INCIDENT_AFFECTED_DIGEST_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "artifact",
+        "sha256",
+    }
+)
+DEFAULT_SERIOUS_INCIDENT_AUTHORITY_TARGETS: tuple[str, ...] = (
+    "AI Office (Comissão Europeia — EU AI Act Art. 55(1)(c))",
+    "Autoridade Nacional Competente do Estado-Membro da UE",
+    "ANPD e Controlador (quando houver incidente envolvendo dados pessoais sob LGPD)",
+)
+DEFAULT_SERIOUS_INCIDENT_DOWNSTREAM_TARGETS: tuple[str, ...] = (
+    "GitHub Security Advisory (implantadores downstream)",
+    "Canal contratual de notificação técnica de implantadores downstream",
+)
+SERIOUS_INCIDENT_NOTIFICATION_MISSING_CODE = "SERIOUS_INCIDENT_NOTIFICATION_MISSING"
+SERIOUS_INCIDENT_FIELD_MISSING_CODE = "SERIOUS_INCIDENT_FIELD_MISSING"
+SERIOUS_INCIDENT_FIELD_INVALID_CODE = "SERIOUS_INCIDENT_FIELD_INVALID"
+SERIOUS_INCIDENT_SLA_EXCEEDED_CODE = "SERIOUS_INCIDENT_SLA_EXCEEDED"
+SERIOUS_INCIDENT_EPISTEMIC_VIOLATION_CODE = "SERIOUS_INCIDENT_EPISTEMIC_VIOLATION"
+SERIOUS_INCIDENT_PII_LEAK_DETECTED_CODE = "SERIOUS_INCIDENT_PII_LEAK_DETECTED"
+SERIOUS_INCIDENT_DIGEST_MISMATCH_CODE = "SERIOUS_INCIDENT_DIGEST_MISMATCH"
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _K8S_NODE_RFC1123_RE = re.compile(
     r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$"
@@ -4976,6 +5024,39 @@ def _build_target_containment_plan(
         entry["audit_anchor"] = AUDIT_ANCHOR_FS_H5_V1
         entry["v1_h5_integrity_check"] = _build_v1_h5_integrity_check(alert)
     return entry
+
+
+def build_serious_incident_notification_packet(
+    *,
+    incident_id: str,
+    detected_at_utc: str,
+    alerts: list[AlertContext] | tuple[AlertContext, ...],
+    containment_actions: list[Any] | tuple[Any, ...],
+    affected_digests: list[dict[str, str]] | tuple[dict[str, str], ...],
+    notification_sla_hours: int = NOTIFICATION_SLA_HOURS_MAX,
+    authority_targets: list[str] | tuple[str, ...] | None = None,
+    downstream_notice_targets: list[str] | tuple[str, ...] | None = None,
+    triggered_criteria: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Constrói pacote determinístico F0.1 de notificação de incidente grave (PB-IR-08)."""
+    raise NotImplementedError(
+        "build_serious_incident_notification_packet() será implementado no Commit 2."
+    )
+
+
+def verify_serious_incident_notification_packet(
+    packet: dict[str, Any],
+    *,
+    findings: list[VerificationFinding] | None = None,
+    bundle_files: dict[str, dict[str, Any]] | None = None,
+    expected_incident_id: str | None = None,
+    expected_detected_at_utc: str | None = None,
+    path_label: str = SERIOUS_INCIDENT_NOTIFICATION_FILENAME,
+) -> list[VerificationFinding]:
+    """Valida em modo fail-closed o pacote PB-IR-08 (contrato F0.1, SLA <= 24h, PII/segredos e SHA-256)."""
+    raise NotImplementedError(
+        "verify_serious_incident_notification_packet() será implementado no Commit 2."
+    )
 
 
 def execute_incident_response(
