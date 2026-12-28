@@ -20,6 +20,7 @@ import lzma
 import math
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -191,21 +192,61 @@ def _reject_non_finite_constant(value: str) -> Any:
     raise ValueError(f"valor JSON nao finito: {value}")
 
 
+def _parse_strict_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"valor JSON nao finito (overflow IEEE-754): {token!r}")
+    return value
+
+
+def _validate_decoded_json_utf8_iterative(root: Any) -> None:
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError("string JSON decodificada com surrogate/UTF-8 invalido") from exc
+        elif isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
     for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError("chave JSON com surrogate/UTF-8 invalido") from exc
+        nfc_key = unicodedata.normalize("NFC", key)
         if key in obj:
             raise ValueError(f"chave JSON duplicada: {key!r}")
+        if nfc_key in seen_nfc:
+            raise ValueError(f"colisao de chaves JSON apos normalizacao NFC: {nfc_key!r}")
+        seen_nfc.add(nfc_key)
         obj[key] = value
     return obj
 
 
 def parse_strict_json(raw: str) -> Any:
-    return json.loads(
+    if not isinstance(raw, str):
+        raise ValueError(f"entrada JSON invalida: esperado str, obtido {type(raw).__name__}")
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("entrada JSON com surrogate/UTF-8 invalido") from exc
+    parsed = json.loads(
         raw,
         parse_constant=_reject_non_finite_constant,
         object_pairs_hook=_reject_duplicate_keys,
+        parse_float=_parse_strict_finite_float,
     )
+    _validate_decoded_json_utf8_iterative(parsed)
+    return parsed
 
 
 def render_v2_source() -> str:
@@ -224,7 +265,7 @@ def render_v2_source() -> str:
     fixtures_lit = json.dumps(fixtures_text)
 
     return f'''
-import hashlib, json, math, platform, time
+import hashlib, json, math, platform, time, unicodedata
 
 t0_all = time.perf_counter()
 
@@ -236,19 +277,48 @@ fixtures_sha = hashlib.sha256(fixtures_txt.encode("utf-8")).hexdigest()
 oracle_ns = {{}}
 exec(oracle_src, oracle_ns)
 evaluate_copresence = oracle_ns["evaluate_copresence"]
-def _strict_loads(raw_text):
-    def _bad_const(val):
-        raise ValueError(f"valor JSON nao finito: {{val}}")
+def _strict_loads(t):
+    def _u(s):
+        try:
+            s.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as e:
+            raise ValueError("UTF-8") from e
 
-    def _no_dups(pairs):
-        obj = {{}}
+    if not isinstance(t, str):
+        raise ValueError("str")
+    _u(t)
+
+    def _nf(x):
+        raise ValueError(f"nao finito: {{x}}")
+
+    def _fl(x):
+        v = float(x)
+        return v if math.isfinite(v) else _nf(x)
+
+    def _nd(pairs):
+        o, sn = {{}}, set()
         for k, v in pairs:
-            if k in obj:
-                raise ValueError(f"chave JSON duplicada: {{k!r}}")
-            obj[k] = v
-        return obj
+            _u(k)
+            n = unicodedata.normalize("NFC", k)
+            if k in o:
+                raise ValueError(f"duplicada: {{k!r}}")
+            if n in sn:
+                raise ValueError(f"NFC: {{n!r}}")
+            sn.add(n)
+            o[k] = v
+        return o
 
-    return json.loads(raw_text, parse_constant=_bad_const, object_pairs_hook=_no_dups)
+    r = json.loads(t, parse_constant=_nf, object_pairs_hook=_nd, parse_float=_fl)
+    st = [r]
+    while st:
+        c = st.pop()
+        if isinstance(c, str):
+            _u(c)
+        elif isinstance(c, dict):
+            st.extend(c.values())
+        elif isinstance(c, list):
+            st.extend(c)
+    return r
 
 
 bundle = _strict_loads(fixtures_txt)
