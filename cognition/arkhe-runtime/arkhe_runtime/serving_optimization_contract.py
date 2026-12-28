@@ -23,6 +23,7 @@ from typing import Any, Literal
 from arkhe_runtime.f01_jcs_core import (
     JCS_MAX_SAFE_INT,
     F01JcsCanonicalizationError,
+    is_strict_sha256_hex,
     jcs_canonical_bytes,
     sha256_jcs_canonical,
     strict_json_loads,
@@ -193,20 +194,6 @@ def _require_finite_number(
 
 def _is_non_empty_trimmed(value: object) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip()
-
-
-def _is_pinned_sha256_digest(value: object) -> bool:
-    if not _is_non_empty_trimmed(value):
-        return False
-    assert isinstance(value, str)
-    hex_part = value[7:] if value.startswith("sha256:") else value
-    if len(hex_part) != 64:
-        return False
-    try:
-        bytes.fromhex(hex_part)
-    except ValueError:
-        return False
-    return True
 
 
 def _validate_closed_mapping(
@@ -615,7 +602,7 @@ class SpeculativeDecodingSpec:
                 invariant="SS-I8",
                 mitigation="TM-07",
             )
-        if not _is_pinned_sha256_digest(self.draft_model_digest):
+        if not is_strict_sha256_hex(self.draft_model_digest, allow_sha256_prefix=True):
             raise ServingOptimizationContractError(
                 "speculative_decoding habilitado exige draft_model_digest SHA-256 pinado "
                 "(formato 'sha256:<64-hex>' ou '<64-hex>'; tags mutáveis são proibidas)",

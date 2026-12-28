@@ -244,14 +244,30 @@ def strict_json_loads(raw: str) -> Any:
     return parsed
 
 
+_LOWER_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+
+
 def is_strict_sha256_hex(
     value: object,
     *,
     allow_sha256_prefix: bool = False,
     allow_0x_prefix: bool = False,
 ) -> bool:
-    """Valida estritamente um digest SHA-256 em 64 caracteres hexadecimais minúsculos ASCII."""
-    raise NotImplementedError("is_strict_sha256_hex pendente de implementação")
+    """Valida estritamente um digest SHA-256 em 64 caracteres hexadecimais minúsculos ASCII.
+
+    Rejeita em modo fail-closed valores não textuais, whitespace (inicial, final ou interno,
+    incluindo espaços, tabs e quebras de linha), caracteres hexadecimais maiúsculos e prefixos
+    duplos ou não autorizados.
+    """
+    if not isinstance(value, str):
+        return False
+    if allow_sha256_prefix and value.startswith("sha256:"):
+        hex_part = value[7:]
+    elif allow_0x_prefix and value.startswith("0x"):
+        hex_part = value[2:]
+    else:
+        hex_part = value
+    return len(hex_part) == 64 and all(ch in _LOWER_HEX_CHARS for ch in hex_part)
 
 
 def sha256_jcs_canonical(payload: Any) -> str:

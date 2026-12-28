@@ -29,6 +29,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     sha256_jcs_canonical,
 )
+from arkhe_runtime.f01_jcs_core import is_strict_sha256_hex
 from arkhe_runtime.serving_optimization_contract import (
     ServingOptimizationContractError,
     ServingOptimizationProfile,
@@ -76,16 +77,6 @@ SUPPORTED_SERVING_BACKENDS: tuple[str, ...] = ("ollama", "vllm", "azure")
 
 def _is_non_empty_trimmed(value: object) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip()
-
-
-def _is_sha256_hex(value: object) -> bool:
-    if not isinstance(value, str) or len(value) != 64:
-        return False
-    try:
-        bytes.fromhex(value)
-    except ValueError:
-        return False
-    return True
 
 
 def _is_27b_4bit_profile(model_profile: str) -> bool:
@@ -179,7 +170,7 @@ class Phase0ClosureGate:
 
     def validate(self) -> None:
         """Valida que todas as decisões `OD-01`–`OD-25` estão fechadas."""
-        if not _is_sha256_hex(self.closure_manifest_sha256):
+        if not is_strict_sha256_hex(self.closure_manifest_sha256):
             raise KvLifecycleError(
                 "closure_manifest_sha256 inválido: esperado digest SHA-256 de 64 hex",
                 invariant="SS-I1",
@@ -371,7 +362,7 @@ class KvBlockId:
                 invariant="SS-I3",
                 mitigation="TM-01",
             )
-        if not _is_sha256_hex(self.content_digest):
+        if not is_strict_sha256_hex(self.content_digest):
             raise KvLifecycleError(
                 "content_digest do KvBlockId deve ser SHA-256 hexadecimal de 64 caracteres",
                 invariant="SS-I3",
