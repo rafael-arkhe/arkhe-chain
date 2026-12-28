@@ -78,6 +78,12 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def parse_strict_json(raw: str, *, context: str = "payload JSON") -> Any:
+    """Desserializa JSON em modo estrito fail-closed AACA/F0.1, emitindo `OciosoError`.
+
+    Rejeita constantes não-finitas (`NaN`, `Infinity`, `-Infinity`), overflow IEEE-754
+    (`1e309`, `-1e309`), chaves duplicadas e colisões Unicode NFC/NFD, bem como
+    surrogates escapados (`\\uD800`..`\\uDFFF`) em chaves ou valores.
+    """
     try:
         return json.loads(
             raw,
