@@ -155,6 +155,7 @@ struct HumanQuorumVotePayload<'a> {
 
 /// Ed25519 signature submitted by a human operator approving a `SelfImprovementProposal`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HumanQuorumSignature {
     pub operator_id: String,
     pub signature_hex: String,
@@ -216,6 +217,7 @@ struct HumanQuorumCertPayload<'a> {
 /// Sidecar-verified human quorum certificate binding human Ed25519 attestations
 /// to a specific `SelfImprovementProposal`, chain, epoch, scope, and evidence hash.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HumanQuorumCertificate {
     pub chain_id: String,
     pub epoch: u64,
@@ -601,5 +603,47 @@ mod tests {
             .unwrap()
             .insert("unknown_lease_field".to_string(), serde_json::json!(true));
         assert!(serde_json::from_value::<GateDecisionLease>(lease_val).is_err());
+    }
+
+    #[test]
+    fn test_human_quorum_structs_deny_unknown_fields() {
+        let sig = HumanQuorumSignature {
+            operator_id: "operador-1".to_string(),
+            signature_hex: "aa".repeat(64),
+        };
+        let mut sig_val = serde_json::to_value(&sig).unwrap();
+        sig_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_sig_field".to_string(), serde_json::json!(1));
+        assert!(
+            serde_json::from_value::<HumanQuorumSignature>(sig_val).is_err(),
+            "HumanQuorumSignature deve rejeitar campos desconhecidos"
+        );
+
+        let cert = HumanQuorumCertificate {
+            chain_id: "arkhe-devnet-1".to_string(),
+            epoch: 7,
+            scope: ProposalScope::ProtectedWeights,
+            proposal_id: "11".repeat(32),
+            new_weights_cid: "bafy-test".to_string(),
+            eval_verdict_hash: "22".repeat(32),
+            evidence_hash: "33".repeat(32),
+            quorum_threshold: 2,
+            attestations: Vec::new(),
+            issued_at: 1_700_000_000,
+            ledger_entry_hash: "44".repeat(32),
+            sidecar_pubkey_hex: "55".repeat(32),
+            sidecar_signature_hex: "66".repeat(64),
+        };
+        let mut cert_val = serde_json::to_value(&cert).unwrap();
+        cert_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_cert_field".to_string(), serde_json::json!(true));
+        assert!(
+            serde_json::from_value::<HumanQuorumCertificate>(cert_val).is_err(),
+            "HumanQuorumCertificate deve rejeitar campos desconhecidos"
+        );
     }
 }

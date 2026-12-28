@@ -16,7 +16,7 @@ import argparse
 import math
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -25,11 +25,9 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .adversarial_catalog import (
-    ADVERSARIAL_CATALOG_IDS,
     ADVERSARIAL_CATALOG_SCHEMA,
     ADVERSARIAL_CATALOG_TOTAL_CASES,
     AdversarialCoverageReport,
-    AdversarialTestState,
 )
 from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
@@ -2746,51 +2744,9 @@ def _read_strict_json_object(path: str) -> dict[str, Any]:
 
 
 def _load_adversarial_coverage_report_dict(data: object) -> AdversarialCoverageReport:
-    if not isinstance(data, dict):
+    if not isinstance(data, Mapping):
         raise IntegrityError("ADVERSARIAL_COVERAGE_REPORT_MUST_BE_DICT")
-    raw_results = data.get("results_by_id")
-    if not isinstance(raw_results, dict):
-        raise IntegrityError("ADVERSARIAL_RESULTS_BY_ID_MUST_BE_DICT")
-    results_by_id: dict[str, AdversarialTestState] = {}
-    for tid in ADVERSARIAL_CATALOG_IDS:
-        raw_st = raw_results.get(tid)
-        try:
-            results_by_id[tid] = AdversarialTestState(raw_st)
-        except ValueError as exc:
-            raise IntegrityError(f"INVALID_ADVERSARIAL_RESULT_STATE ({tid}={raw_st!r})") from exc
-    if set(raw_results.keys()) != set(ADVERSARIAL_CATALOG_IDS):
-        raise IntegrityError("ADVERSARIAL_RESULTS_BY_ID_INCOMPLETE_OR_EXTRA")
-
-    def _str_tuple(field_name: str) -> tuple[str, ...]:
-        raw_list = data.get(field_name)
-        if not isinstance(raw_list, list) or not all(isinstance(x, str) for x in raw_list):
-            raise IntegrityError(f"INVALID_ADVERSARIAL_LIST_FIELD ({field_name})")
-        return tuple(raw_list)
-
-    raw_ratio = data.get("coverage_ratio")
-    if not _is_finite_nonneg_number(raw_ratio):
-        raise IntegrityError(f"INVALID_ADVERSARIAL_COVERAGE_RATIO ({raw_ratio!r})")
-
-    return AdversarialCoverageReport(
-        total_catalog_cases=data.get("total_catalog_cases"),  # type: ignore[arg-type]
-        executed_real_count=data.get("executed_real_count"),  # type: ignore[arg-type]
-        tested_pass_count=data.get("tested_pass_count"),  # type: ignore[arg-type]
-        tested_fail_count=data.get("tested_fail_count"),  # type: ignore[arg-type]
-        blocked_count=data.get("blocked_count"),  # type: ignore[arg-type]
-        not_started_count=data.get("not_started_count"),  # type: ignore[arg-type]
-        priority_total_count=data.get("priority_total_count"),  # type: ignore[arg-type]
-        priority_pass_count=data.get("priority_pass_count"),  # type: ignore[arg-type]
-        results_by_id=results_by_id,
-        passed_ids=_str_tuple("passed_ids"),
-        failed_ids=_str_tuple("failed_ids"),
-        blocked_ids=_str_tuple("blocked_ids"),
-        not_started_ids=_str_tuple("not_started_ids"),
-        coverage_ratio=float(raw_ratio),
-        report_sha256=data.get("report_sha256"),  # type: ignore[arg-type]
-        epistemic_boundary=data.get("epistemic_boundary", ""),  # type: ignore[arg-type]
-        schema=data.get("schema", ""),  # type: ignore[arg-type]
-        policy_version=data.get("policy_version", ""),  # type: ignore[arg-type]
-    )
+    return AdversarialCoverageReport.from_dict(data)
 
 
 def _resolve_artifact_file(path_or_dir: str, expected_schema: str) -> str:

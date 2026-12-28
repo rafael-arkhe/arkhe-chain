@@ -418,6 +418,11 @@ pub struct WalQuarantineLedgerStore {
 impl WalQuarantineLedgerStore {
     /// Abre (ou cria) o WAL de quarentena L10 em `path` sob o perfil padrão [`DurabilityProfile::SingleNodeDev`]
     /// e reidrata todas as entradas persistidas em modo estritamente fail-closed.
+    ///
+    /// Restrito a `#[cfg(test)]`; consumidores de produção devem usar obrigatoriamente
+    /// [`Self::open_with_profile`] com um [`DurabilityProfile`] resolvido via
+    /// [`DurabilityProfile::from_env`].
+    #[cfg(test)]
     pub fn open(path: PathBuf) -> Result<Self, QuarantineLedgerError> {
         Self::open_with_profile(path, DurabilityProfile::SingleNodeDev)
     }
@@ -438,6 +443,10 @@ impl WalQuarantineLedgerStore {
 
     /// Abre um WAL temporário em disco (com `fsync`) para instâncias de teste sem
     /// `correlated_audit_path` explícito, removendo o arquivo ao destruir a instância.
+    ///
+    /// Restrito a `#[cfg(test)]`; consumidores de produção devem usar obrigatoriamente
+    /// [`Self::open_ephemeral_with_profile`].
+    #[cfg(test)]
     pub fn open_ephemeral() -> Result<Self, QuarantineLedgerError> {
         Self::open_ephemeral_with_profile(DurabilityProfile::SingleNodeDev)
     }
@@ -1048,6 +1057,11 @@ pub struct WalSeamS7AuthorityStore {
 impl WalSeamS7AuthorityStore {
     /// Abre (ou cria) o WAL de autoridades Seam S7 em `path` sob [`DurabilityProfile::SingleNodeDev`]
     /// e reidrata todas as entradas persistidas em modo estritamente fail-closed.
+    ///
+    /// Restrito a `#[cfg(test)]`; consumidores de produção devem usar obrigatoriamente
+    /// [`Self::open_with_profile`] com um [`DurabilityProfile`] resolvido via
+    /// [`DurabilityProfile::from_env`].
+    #[cfg(test)]
     pub fn open(path: PathBuf) -> Result<Self, SeamS7AuthorityStoreError> {
         Self::open_with_profile(path, DurabilityProfile::SingleNodeDev)
     }
@@ -1068,6 +1082,10 @@ impl WalSeamS7AuthorityStore {
 
     /// Abre um WAL temporário em disco (com `fsync`) para instâncias de teste sem
     /// `correlated_audit_path` explícito, removendo o arquivo ao destruir a instância.
+    ///
+    /// Restrito a `#[cfg(test)]`; consumidores de produção devem usar obrigatoriamente
+    /// [`Self::open_ephemeral_with_profile`].
+    #[cfg(test)]
     pub fn open_ephemeral() -> Result<Self, SeamS7AuthorityStoreError> {
         Self::open_ephemeral_with_profile(DurabilityProfile::SingleNodeDev)
     }

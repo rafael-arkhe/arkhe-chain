@@ -176,3 +176,19 @@ def test_mask_consumer_engram(metadata: ModelMetadata) -> None:
     kwargs = dict(is_prompt=True, full_len=1024, swa_valid_start=0)
     actual = FlopsEstimator(m, yoco_mode="mask", keep_tokens=KEEP_TOKENS).calc_flops(256, 1024, **kwargs)
     assert actual == _reference_flops(m, 256, 1024, mode="mask", **kwargs)
+
+
+@pytest.mark.parametrize("is_prompt", [True, False], ids=["prefill", "decode"])
+def test_flops_estimator_rejects_zero_ratio(metadata: ModelMetadata, is_prompt: bool) -> None:
+    # Zero compression ratio must fail closed via TORCH_CHECK_GT(ratio, 0)
+    # in calc_kproj_flops (prefill) and floor_prefix (decode/pair terms) instead of SIGFPE.
+    m = copy.deepcopy(metadata)
+    m.kv_compress_ratio_list[0] = 0
+    m.has_packed_kv_list[0] = True
+    m.topk_tokens[0] = max(m.topk_tokens[0], 1)
+    m.indexer_use_kproj_list[0] = True
+    m.shared_layer_metadata.is_index_source_list[0] = True
+    m.shared_layer_metadata.is_index_k_source_list[0] = True
+    estimator = FlopsEstimator(m, yoco_mode="off", keep_tokens=KEEP_TOKENS)
+    with pytest.raises(RuntimeError, match="ratio"):
+        estimator.calc_flops(6, 1024, is_prompt=is_prompt, full_len=1024, swa_valid_start=0)
