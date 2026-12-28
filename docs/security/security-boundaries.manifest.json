@@ -1022,8 +1022,8 @@
       "repo": "arkhe-chain",
       "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
       "zero_trust_boundary": "RAG & Cognition Boundary",
-      "path": "orchestration/arkhe-broker-daemon/src/ap2_payment.rs",
-      "symbol": "ChannelRiskBudget",
+      "path": "orchestration/arkhe-broker-daemon/src/queue.rs",
+      "symbol": "PersistentRiskLedger",
       "symbol_kind": "type"
     },
     {
@@ -1135,6 +1135,166 @@
       "path": "packages/agi-core/src/agi_core/langgraph_contract.py",
       "symbol": "triage_nested_payload",
       "symbol_kind": "function"
+    },
+    {
+      "id": "SB-111",
+      "ring": "ring-5",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "path": "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/homologation.py",
+      "symbol": "verify_g12_approval",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-112",
+      "ring": "ring-6",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "RAG & Cognition Boundary",
+      "path": "cognition/arkhe-runtime/arkhe_runtime/scalable_oversight.py",
+      "symbol": "EvaluatorKeyRegistry",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-113",
+      "ring": "ring-2",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "RAG & Cognition Boundary",
+      "path": "cognition/arkhe-rag/src/citation.rs",
+      "symbol": "SuspiciousUnicodeObfuscation",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-114",
+      "ring": "ring-6",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "P2P/Consensus & Signers",
+      "path": "p2p/services/governance-sidecar/src/quorum.rs",
+      "symbol": "GovernanceEngine",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-115",
+      "ring": "ring-4",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "Data Plane HTTP/API",
+      "path": "integration/arkhe-pix/crates/arkhe-pix-bcb-native/src/x509.rs",
+      "symbol": "CrlOcspRevocationChecker",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-116",
+      "ring": "ring-1",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "IPC/Unix Socket & MCP",
+      "path": "orchestration/arkhe-safety-daemon/src/sim_bridge.rs",
+      "symbol": "SimBridgeSession",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-117",
+      "ring": "ring-4",
+      "repo": "quadratic-agi",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "Data Plane HTTP/API",
+      "path": "arkhe-jules/crates/arkhe-jules-core/src/egress.rs",
+      "symbol": "SafeEgressResolver",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-118",
+      "ring": "ring-2",
+      "repo": "quadratic-agi",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "RAG & Cognition Boundary",
+      "path": "packages/agi-core/src/agi_core/multimodal_eval.py",
+      "symbol": "MultimodalEvalHarness",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-119",
+      "ring": "ring-5",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "P2P/Consensus & Signers",
+      "path": "p2p/crates/common/arkhe-crypto/src/key_custody.rs",
+      "symbol": "load_mldsa65_keypair_file",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-120",
+      "ring": "ring-5",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "P2P/Consensus & Signers",
+      "path": "kernel/arkhe-consensus-core/src/quorum_cert.rs",
+      "symbol": "ValidatorSet",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-121",
+      "ring": "ring-4",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "Data Plane HTTP/API",
+      "path": "apps/arkhe-ask/src/auth.rs",
+      "symbol": "KeycloakAuth",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-122",
+      "ring": "ring-0",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "path": "kernel/arkhe-kernel/src/photonic_policy.rs",
+      "symbol": "PhotonicPolicyBundleView",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-123",
+      "ring": "ring-2",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "RAG & Cognition Boundary",
+      "path": "cognition/arkhe-runtime/arkhe_runtime/action_gate_client.py",
+      "symbol": "ActionGateClient",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-124",
+      "ring": "ring-5",
+      "repo": "quadratic-agi",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "path": "arkhe-linux/verify/arkhe-verify-host/src/lib.rs",
+      "symbol": "OfflineTrustRoot",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-125",
+      "ring": "ring-1",
+      "repo": "quadratic-agi",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "IPC/Unix Socket & MCP",
+      "path": "arkhe-jules/crates/arkhe-jules-verifier/src/lib.rs",
+      "symbol": "SandboxVerifierConfig",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-126",
+      "ring": "ring-0",
+      "repo": "quadratic-agi",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "P2P/Consensus & Signers",
+      "path": "arkhe/crates/arkhe-crypto/src/nonce_store.rs",
+      "symbol": "FileNonceStore",
+      "symbol_kind": "type"
     }
   ]
 }

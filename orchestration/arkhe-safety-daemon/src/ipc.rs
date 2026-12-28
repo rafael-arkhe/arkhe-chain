@@ -1158,6 +1158,7 @@ impl SafetyPlaneEngine {
         }
         let safety_state = inner.safety_state;
         let watchdog_level = inner.watchdog_level;
+        drop(inner);
         let state_label = match safety_state {
             EStopState::Nominal => "nominal",
             EStopState::ActiveStop => "active_stop",
@@ -1171,7 +1172,6 @@ impl SafetyPlaneEngine {
             WatchdogLevel::CertifiedDeEnergized => "certified_de_energized",
             WatchdogLevel::ClockFault => "clock_fault",
         };
-        drop(inner);
         self.metrics.watchdog_ticks_counter.add(
             1,
             &[

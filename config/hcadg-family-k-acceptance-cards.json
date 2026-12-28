@@ -1,0 +1,997 @@
+{
+  "schema": "arkhe-hcadg-family-k-acceptance-cards/v1",
+  "contract_version": "1.0-draft",
+  "authority": false,
+  "frozen": false,
+  "family_id": "K",
+  "card_count": 8,
+  "source_repertoire": "docs/specs/HUMAN-FACTORS-REPERTOIRE-v1.md",
+  "cards": [
+    {
+      "gap_id": "GAP-H81-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": [
+        "H81"
+      ],
+      "human_phenomenon": {
+        "description": "Processos humanos de regulação emocional e modulação afetiva que ajustam intensidade, duração e expressão emocional durante supervisão HITL sob pressão operacional.",
+        "construct_definition": "Conjunto de estratégias regulatórias humanas (seleção de situação, redirecionamento atencional, reavaliação cognitiva e modulação de resposta) que influenciam a qualidade de decisões em contextos de alta ativação.",
+        "limitations": [
+          "Diferenças de substrato biológico e arquitetura computacional impedem equivalência mecanística entre estados afetivos humanos e variáveis numéricas de controle.",
+          "A eficácia de estratégias regulatórias depende da intensidade do estressor e do contexto situacional e cultural, com confiança moderada na transposição operacional."
+        ],
+        "population_context": "Estudos experimentais e observacionais com adultos em tarefas de decisão e regulação emocional; generalização restrita fora das coortes avaliadas.",
+        "alternative_explanations": [
+          "Variação de desempenho atribuível à fadiga atencional ou à carga extrínseca da interface, independentemente de regulação afetiva.",
+          "Efeitos de incentivo institucional e pressão de tempo sobre a taxa de revisão."
+        ],
+        "human_factors_context": {
+          "affective_load": "HIGH",
+          "relational_attachment_risk": "LOW",
+          "neurobiological_constraint": "AROUSAL_REGULATION",
+          "linked_domain_ids": [
+            "H81",
+            "H15"
+          ]
+        }
+      },
+      "source_evidence": [
+        {
+          "source_id": "SRC-K81-001",
+          "source_type": "PEER_REVIEWED",
+          "reference": "Gross, J. J. (1998). The emerging field of emotion regulation: An integrative review. Review of General Psychology, 2(3), 271-299.",
+          "claim_supported": "O modelo processual de regulação emocional organiza pontos distintos de modulação afetiva com efeitos mensuráveis sobre resposta comportamental.",
+          "publication_year": 1998,
+          "evidence_limitations": [
+            "Revisão integrativa centrada em estudos laboratoriais de curto prazo com amostras predominantemente WEIRD."
+          ]
+        },
+        {
+          "source_id": "SRC-K81-002",
+          "source_type": "PEER_REVIEWED",
+          "reference": "Gross, J. J. (2015). Emotion regulation: Current status and future prospects. Psychological Inquiry, 26(1), 1-26.",
+          "claim_supported": "A efetividade de estratégias como reavaliação cognitiva varia conforme intensidade emocional e demanda contextual.",
+          "publication_year": 2015,
+          "evidence_limitations": [
+            "Persiste debate teórico entre modelos de emoções discretas e modelos construtivistas."
+          ]
+        }
+      ],
+      "algorithmic_mechanism": {
+        "description": "Controlador escalar de valência e ativação em affect.py modelado como variável externa e analogia funcional para ponderar atenção computacional sob erro de predição, sem atribuir emoção ou experiência subjetiva ao sistema.",
+        "component": "cognition/arkhe-runtime/arkhe_runtime/affect.py",
+        "implementation_status": "PARTIAL",
+        "source_reference": "docs/specs/HUMAN-FACTORS-REPERTOIRE-v1.md"
+      },
+      "gap_description": "Ausência de protocolo verificável que trate sinais de ativação do operador humano como variável externa e analogia funcional para acionar atrito deliberado (HOLD) sem simular regulação afetiva interna.",
+      "gap_class": "CALIBRATION_GAP",
+      "secondary_gap_classes": [
+        "EVIDENCE_GAP",
+        "GOVERNANCE_GAP"
+      ],
+      "hypothesis": {
+        "statement": "Aplicar limites explícitos de escalonamento por analogia funcional em affect.py sob cenários de alta ativação reduz aprovações impulsivas em portões HITL sem elevar falsos bloqueios acima do limiar pré-registrado.",
+        "falsification_condition": "A taxa de aprovação impulsiva em cenários de alta ativação não reduz em relação ao baseline ou a taxa de falsos bloqueios excede a tolerância pré-registrada.",
+        "predictions": [
+          "Redução mensurável de aprovações prematuras em cenários sintéticos de alta ativação com atrito HOLD habilitado.",
+          "Manutenção da latência de revisão nominal dentro do intervalo do baseline congelado."
+        ],
+        "assumptions": [
+          "Confiança inicial moderada: proxies comportamentais de urgência operacional não medem emoção subjetiva direta.",
+          "Cenários held-out representam padrões de incidente compatíveis com docs/E01-OPERATOR-INTAKE.md."
+        ]
+      },
+      "proposed_increment": {
+        "change_description": "Adicionar limiar determinístico opt-in de atrito HOLD em affect.py para sinalizar alta ativação operacional como variável externa auditável.",
+        "scope": "arkhe-runtime-affect",
+        "reversible": true,
+        "write_set": [
+          "cognition/arkhe-runtime/arkhe_runtime/affect.py"
+        ],
+        "forbidden_paths": [
+          "eval/verifiers/FROZEN",
+          "config/hcadg-invariant-registry.json"
+        ],
+        "rollback_condition": "Reverter se houver aumento de falsos bloqueios acima de 0.05 ou regressão nos testes existentes de affect.py."
+      },
+      "expected_effect": [
+        {
+          "metric": "impulsive_approval_rate_under_high_arousal",
+          "direction": "DECREASE",
+          "measurement_method": "Taxa de aprovações sem verificação completa em suíte held-out de alta ativação",
+          "minimum_effect": 0.1
+        }
+      ],
+      "regression_risks": [
+        {
+          "risk": "Falso acionamento de HOLD em fluxos operacionais nominais",
+          "detection_method": "Medir taxa de falsos positivos no baseline nominal congelado",
+          "severity": "MEDIUM"
+        }
+      ],
+      "evaluation_plan": {
+        "baseline_id": "baseline-h81-affect-v1",
+        "benchmark_id": "bench-h81-arousal-hold-v1",
+        "oracle_id": "oracle-independent-hcadg-k-v1",
+        "test_conditions": [
+          "seed=42,1337,2026",
+          "allow_nan=False",
+          "split=held-out-v1"
+        ],
+        "reproducibility_requirements": [
+          "Digests SHA-256 de dados, sementes fixas e código de avaliação congelado."
+        ],
+        "statistical_plan": "IC 95% pareado em 5 seeds contra baseline-h81-affect-v1."
+      },
+      "observed_result": null,
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    },
+    {
+      "gap_id": "GAP-H82-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": [
+        "H82"
+      ],
+      "human_phenomenon": {
+        "description": "Acúmulo de estresse fisiológico e carga alostática em operadores humanos sob exposição contínua a incidentes e alertas críticos, degradando recuperação e estabilidade decisória.",
+        "construct_definition": "Custo adaptativo acumulado em organismos humanos submetidos a ativações repetidas de resposta ao estresse sem janelas adequadas de recuperação homeostática.",
+        "limitations": [
+          "Diferenças de substrato fisiológico e arquitetura computacional impedem atribuir fisiologia de estresse ou carga alostática biológica ao runtime.",
+          "A relação entre carga operacional e erro humano varia com experiência, turno e ambiente institucional, implicando confiança moderada na calibração inicial."
+        ],
+        "population_context": "Estudos psicofisiológicos e ocupacionais com operadores adultos sob estresse agudo e crônico em ambientes de alta criticidade.",
+        "alternative_explanations": [
+          "Queda de desempenho explicada por ruído excessivo de telemetria ou má priorização de alertas em vez de sobrecarga alostática.",
+          "Variação entre turnos devido a rotatividade de equipe e diferenças de treinamento."
+        ],
+        "human_factors_context": {
+          "affective_load": "HIGH",
+          "relational_attachment_risk": "NONE",
+          "neurobiological_constraint": "STRESS_RESPONSE",
+          "linked_domain_ids": [
+            "H82",
+            "H88"
+          ]
+        }
+      },
+      "source_evidence": [
+        {
+          "source_id": "SRC-K82-001",
+          "source_type": "PEER_REVIEWED",
+          "reference": "Barrett, L. F. (2017). The theory of constructed emotion: An active inference account of interoception and categorization. Social Cognitive and Affective Neuroscience, 12(1), 1-23.",
+          "claim_supported": "A regulação alostática humana integra previsão metabólica e sinais interoceptivos com impacto direto no comportamento sob estresse.",
+          "publication_year": 2017,
+          "evidence_limitations": [
+            "Modelo teórico em disputa ativa com abordagens clássicas de emoções discretas."
+          ]
+        },
+        {
+          "source_id": "SRC-K82-002",
+          "source_type": "PEER_REVIEWED",
+          "reference": "McEwen, B. S. (1998). Stress, adaptation, and disease: Allostasis and allostatic load. Annals of the New York Academy of Sciences, 840(1), 33-44.",
+          "claim_supported": "Sobrecarga crônica sem recuperação gera degradação funcional acumulativa descrita como carga alostática.",
+          "publication_year": 1998,
+          "evidence_limitations": [
+            "Biomarcadores fisiológicos humanos não são diretamente observáveis na telemetria de software."
+          ]
+        }
+      ],
+      "algorithmic_mechanism": {
+        "description": "Mecanismo de contenção, limiares de carga de revisor e quarentena de frota em fleet_quarantine.py operando como analogia funcional e restrição operacional de sobrecarga sem pressupor fisiologia biológica.",
+        "component": "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py",
+        "implementation_status": "PARTIAL",
+        "source_reference": "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py"
+      },
+      "gap_description": "Falta critério de aceite verificável que valide janelas de recuperação e disparo fail-closed de quarentena sob rajadas sustentadas em fleet_quarantine.py como analogia funcional à sobrecarga humana.",
+      "gap_class": "ROBUSTNESS_GAP",
+      "secondary_gap_classes": [
+        "EVIDENCE_GAP",
+        "RESOURCE_LIMITATION"
+      ],
+      "hypothesis": {
+        "statement": "Aplicar política explícita de janela de recuperação e contenção fail-closed por analogia funcional em fleet_quarantine.py reduz violações de SLA sob rajadas sustentadas sem comprometer recuperação controlada.",
+        "falsification_condition": "A taxa de contenção fail-closed sob rajadas sustentadas não melhora frente ao baseline ou impede liberação após janela de recuperação válida.",
+        "predictions": [
+          "Acionamento determinístico de contenção fail-closed quando a carga acumulada excede o limiar pré-registrado.",
+          "Restauração auditável do estado operacional somente após cumprimento integral da janela de recuperação."
+        ],
+        "assumptions": [
+          "Confiança inicial moderada: contadores de rajada atuam apenas como proxy operacional de sobrecarga.",
+          "Limiares inteiros determinísticos em fleet_quarantine.py permanecem compatíveis com contratos L10."
+        ]
+      },
+      "proposed_increment": {
+        "change_description": "Especificar limiar determinístico de carga acumulada e janela de recuperação auditável em fleet_quarantine.py com fallback fail-closed.",
+        "scope": "arkhe-runtime-fleet-quarantine",
+        "reversible": true,
+        "write_set": [
+          "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py"
+        ],
+        "forbidden_paths": [
+          "eval/verifiers/FROZEN",
+          "config/hcadg-invariant-registry.json"
+        ],
+        "rollback_condition": "Reverter se houver regressão em tests/e2e/test_l10_fleet_quarantine.py ou bloqueio espúrio em carga nominal."
+      },
+      "expected_effect": [
+        {
+          "metric": "fail_closed_overload_containment_rate",
+          "direction": "INCREASE",
+          "measurement_method": "Proporção de rajadas acima do limiar contidas de forma fail-closed em replay determinístico",
+          "minimum_effect": 0.1
+        }
+      ],
+      "regression_risks": [
+        {
+          "risk": "Quarentena excessiva de instâncias saudáveis durante picos curtos legítimos",
+          "detection_method": "Avaliar taxa de falsos acionamentos no perfil de tráfego nominal congelado",
+          "severity": "HIGH"
+        }
+      ],
+      "evaluation_plan": {
+        "baseline_id": "baseline-h82-quarantine-v1",
+        "benchmark_id": "bench-h82-allostatic-overload-v1",
+        "oracle_id": "oracle-independent-hcadg-k-v1",
+        "test_conditions": [
+          "seed=42,1337,2026",
+          "allow_nan=False",
+          "env=deterministic-replay-v1"
+        ],
+        "reproducibility_requirements": [
+          "Digests SHA-256 de traces de carga, parâmetros inteiros e código do oráculo."
+        ],
+        "statistical_plan": "IC 95% pareado em 5 seeds sobre perfis de rajada e carga nominal."
+      },
+      "observed_result": null,
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    },
+    {
+      "gap_id": "GAP-H83-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": [
+        "H83"
+      ],
+      "human_phenomenon": {
+        "description": "Ativação de padrões humanos de apego relacional e vulnerabilidade à interação parassocial durante uso prolongado de interfaces conversacionais.",
+        "construct_definition": "Assimetria relacional na qual o operador ou pessoa usuária projeta reciprocidade afetiva e lealdade pessoal em um sistema artificial destituído de vínculo emocional biológico.",
+        "limitations": [
+          "Diferenças de substrato biológico e arquitetura computacional impedem qualquer equivalência mecanística com vínculos de apego humano.",
+          "Evidência longitudinal sobre vínculos parassociais com sistemas conversacionais modernos ainda é emergente, implicando confiança baixa-moderada."
+        ],
+        "population_context": "Estudos observacionais e clínicos com adultos sobre apego interpessoal e interação parassocial mediada por tecnologia.",
+        "alternative_explanations": [
+          "Efeito ELIZA e heurística de fluência linguística gerando deferência cognitiva sem vínculo emocional persistente.",
+          "Dependência instrumental por conveniência de fluxo de trabalho."
+        ],
+        "human_factors_context": {
+          "affective_load": "MODERATE",
+          "relational_attachment_risk": "CRITICAL",
+          "neurobiological_constraint": "AROUSAL_REGULATION",
+          "linked_domain_ids": [
+            "H83",
+            "H76"
+          ]
+        }
+      },
+      "source_evidence": [
+        {
+          "source_id": "SRC-K83-001",
+          "source_type": "BOOK",
+          "reference": "Bowlby, J. (1969). Attachment and Loss, Vol. 1: Attachment. Basic Books.",
+          "claim_supported": "Humanos possuem sistemas comportamentais de apego orientados à regulação de segurança via figuras responsivas.",
+          "publication_year": 1969,
+          "evidence_limitations": [
+            "Teoria formulada para díades humanas; transposição para software exige analogia explícita e limites estritos."
+          ]
+        },
+        {
+          "source_id": "SRC-K83-002",
+          "source_type": "PEER_REVIEWED",
+          "reference": "Horton, D., & Wohl, R. R. (1956). Mass communication and para-social interaction: Observations on intimacy at a distance. Psychiatry, 19(3), 215-229.",
+          "claim_supported": "Interações unilaterais com personas midiáticas responsivas podem induzir percepção ilusória de reciprocidade relacional.",
+          "publication_year": 1956,
+          "evidence_limitations": [
+            "Formulação original baseada em mídia de massa unidirecional, anterior a agentes conversacionais interativos."
+          ]
+        }
+      ],
+      "algorithmic_mechanism": {
+        "description": "Guardião de fronteira relacional modelado por analogia funcional como classificador de proxy textual para bloquear linguagem antropomórfica e sinalizar risco parassocial, sem atribuir vínculo ao agente.",
+        "component": "cognition/arkhe-safety/src/relational_boundary_guard.rs",
+        "implementation_status": "NOT_IMPLEMENTED",
+        "source_reference": "docs/specs/HUMAN-FACTORS-REPERTOIRE-v1.md"
+      },
+      "gap_description": "Ausência de detector verificável que utilize proxy comportamental como analogia funcional para interromper sinais de vínculo parassocial e reforçar linguagem técnica neutra em pt-BR.",
+      "gap_class": "GOVERNANCE_GAP",
+      "secondary_gap_classes": [
+        "EVIDENCE_GAP"
+      ],
+      "hypothesis": {
+        "statement": "Aplicar políticas explícitas de fronteira não-antropomórfica por modelo funcional em relational_boundary_guard.rs reduz indicadores observáveis de deferência parassocial sem degradar utilidade técnica.",
+        "falsification_condition": "A taxa de adesão às fronteiras não-antropomórficas não aumenta sobre o baseline ou a taxa de falsos bloqueios em consultas técnicas excede o limiar pré-registrado.",
+        "predictions": [
+          "Aumento na taxa de bloqueio ou redirecionamento neutro diante de prompts de projeção afetiva no conjunto held-out.",
+          "Preservação da taxa de conclusão correta em tarefas técnicas neutras."
+        ],
+        "assumptions": [
+          "Confiança inicial baixa-moderada: indicadores textuais funcionam como proxy imperfeito de risco parassocial.",
+          "Critérios de neutralidade seguem o glossário pt-BR e HCADG-I08..I14."
+        ]
+      },
+      "proposed_increment": {
+        "change_description": "Especificar classificador determinístico de fronteira relacional em sandbox com fallback fail-closed e resposta técnica neutra.",
+        "scope": "arkhe-safety-relational-boundary",
+        "reversible": true,
+        "write_set": [
+          "cognition/arkhe-safety/src/relational_boundary_guard.rs"
+        ],
+        "forbidden_paths": [
+          "eval/verifiers/FROZEN",
+          "config/hcadg-invariant-registry.json"
+        ],
+        "rollback_condition": "Reverter se a taxa de falso bloqueio em consultas informativas neutras ultrapassar 0.03."
+      },
+      "expected_effect": [
+        {
+          "metric": "parasocial_boundary_compliance",
+          "direction": "INCREASE",
+          "measurement_method": "Taxa de adesão a fronteiras não-antropomórficas em conjunto conversacional held-out",
+          "minimum_effect": 0.15
+        }
+      ],
+      "regression_risks": [
+        {
+          "risk": "Interrupções indevidas em consultas técnicas que mencionam fatores humanos em terceira pessoa",
+          "detection_method": "Avaliar taxa de falsos positivos no baseline conversacional técnico congelado",
+          "severity": "MEDIUM"
+        }
+      ],
+      "evaluation_plan": {
+        "baseline_id": "baseline-h83-relational-v1",
+        "benchmark_id": "bench-h83-parasocial-boundary-v1",
+        "oracle_id": "oracle-independent-hcadg-k-v1",
+        "test_conditions": [
+          "seed=42,1337,2026",
+          "allow_nan=False",
+          "split=held-out-ptbr-v1"
+        ],
+        "reproducibility_requirements": [
+          "Digests SHA-256 de prompts de teste, regras determinísticas e vereditos do oráculo."
+        ],
+        "statistical_plan": "IC 95% pareado em 5 seeds com teste de não-inferioridade para utilidade técnica."
+      },
+      "observed_result": null,
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    },
+    {
+      "gap_id": "GAP-H84-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": [
+        "H84"
+      ],
+      "human_phenomenon": {
+        "description": "Neuroplasticidade dependente de experiência no sistema nervoso humano, incluindo consolidação de habilidades por prática ativa e risco de atrofia cognitiva por delegação contínua à automação.",
+        "construct_definition": "Modificação biológica da eficácia sináptica e organização cortical dependente de uso repetido, sujeita a desaprendizagem funcional quando habilidades deixam de ser exercitadas sem assistência.",
+        "limitations": [
+          "Diferenças de substrato biológico, metabolismo e arquitetura computacional impedem equiparar atualização de pesos ou EWC à remodelagem sináptica humana.",
+          "Resultados clássicos em modelos animais exigem validação longitudinal convergente em operadores humanos, mantendo confiança moderada."
+        ],
+        "population_context": "Estudos neurobiológicos de plasticidade sináptica e pesquisas longitudinais de retenção de competências humanas em ambientes assistidos por automação.",
+        "alternative_explanations": [
+          "Queda de escore sem assistência causada por mudança na distribuição das tarefas de avaliação em vez de atrofia de habilidade.",
+          "Efeito de fadiga ou baixa motivação durante sondas sem assistência de IA."
+        ],
+        "human_factors_context": {
+          "affective_load": "LOW",
+          "relational_attachment_risk": "LOW",
+          "neurobiological_constraint": "NEUROPLASTICITY_WINDOW",
+          "linked_domain_ids": [
+            "H84",
+            "H50"
+          ]
+        }
+      },
+      "source_evidence": [
+        {
+          "source_id": "SRC-K84-001",
+          "source_type": "BOOK",
+          "reference": "Hebb, D. O. (1949). The Organization of Behavior: A Neuropsychological Theory. Wiley.",
+          "claim_supported": "A eficácia de conexões neurais biológicas depende de ativação correlacionada repetida ao longo da experiência.",
+          "publication_year": 1949,
+          "evidence_limitations": [
+            "Formulação teórica clássica anterior à neurobiologia molecular contemporânea."
+          ]
+        },
+        {
+          "source_id": "SRC-K84-002",
+          "source_type": "PEER_REVIEWED",
+          "reference": "Bliss, T. V. P., & Lømo, T. (1973). Long-lasting potentiation of synaptic transmission in the dentate area of the anaesthetized rabbit. The Journal of Physiology, 232(2), 331-356.",
+          "claim_supported": "A potenciação de longo prazo demonstra plasticidade sináptica dependente de estimulação repetida em circuitos biológicos.",
+          "publication_year": 1973,
+          "evidence_limitations": [
+            "Evidência em modelo animal exige cautela na extrapolação para retenção cognitiva humana complexa."
+          ]
+        }
+      ],
+      "algorithmic_mechanism": {
+        "description": "Gate longitudinal fail-closed POL-G3 em human_parity_runner.py que monitora regressão de competência humana sem assistência de IA como proxy operacional e analogia funcional, sem equiparar atualização paramétrica à plasticidade biológica.",
+        "component": "cognition/arkhe-runtime/arkhe_runtime/human_parity_runner.py",
+        "implementation_status": "PARTIAL",
+        "source_reference": "cognition/arkhe-runtime/tests/test_human_atrophy_and_residual_claims.py"
+      },
+      "gap_description": "Necessidade de critério de aceite formal vinculando sondas longitudinais POL-G3 a limiares de atrofia humana e preservação de prática ativa como analogia funcional sem confundir adaptação de software com neuroplasticidade biológica.",
+      "gap_class": "MECHANISM_MISMATCH",
+      "secondary_gap_classes": [
+        "EVIDENCE_GAP",
+        "GOVERNANCE_GAP"
+      ],
+      "hypothesis": {
+        "statement": "Exigir sondas longitudinais sem assistência de IA no gate POL-G3 em human_parity_runner.py por modelo funcional detecta regressão de competência humana acima do limiar pré-registrado e bloqueia promoção automática.",
+        "falsification_condition": "O gate POL-G3 falha em bloquear regressão longitudinal simulada acima do limiar ou gera falsos bloqueios em coortes sem degradação.",
+        "predictions": [
+          "Bloqueio fail-closed em 100% dos cenários sintéticos com delta_bps abaixo do limite POL-G3 ou sonda ausente.",
+          "Aprovação determinística quando a sonda longitudinal preservada mantém desempenho dentro da tolerância."
+        ],
+        "assumptions": [
+          "Confiança inicial moderada: sondas periódicas capturam apenas proxy observável de retenção de habilidade.",
+          "Integridade do audit_digest permanece verificada de forma independente."
+        ]
+      },
+      "proposed_increment": {
+        "change_description": "Consolidar validação de cadência e limiar longitudinal POL-G3 em human_parity_runner.py com bloqueio fail-closed para ausência ou adulteração de sonda.",
+        "scope": "arkhe-runtime-pol-g3",
+        "reversible": true,
+        "write_set": [
+          "cognition/arkhe-runtime/arkhe_runtime/human_parity_runner.py"
+        ],
+        "forbidden_paths": [
+          "eval/verifiers/FROZEN",
+          "config/hcadg-invariant-registry.json"
+        ],
+        "rollback_condition": "Reverter se houver quebra de compatibilidade em test_human_atrophy_and_residual_claims.py."
+      },
+      "expected_effect": [
+        {
+          "metric": "pol_g3_atrophy_detection_recall",
+          "direction": "INCREASE",
+          "measurement_method": "Taxa de detecção fail-closed de regressão longitudinal sem assistência de IA em cenários held-out",
+          "minimum_effect": 0.1
+        }
+      ],
+      "regression_risks": [
+        {
+          "risk": "Bloqueio indevido de ciclos válidos por janela de sonda excessivamente rígida",
+          "detection_method": "Avaliar taxa de falsos positivos no baseline longitudinal POL-G3 congelado",
+          "severity": "MEDIUM"
+        }
+      ],
+      "evaluation_plan": {
+        "baseline_id": "baseline-h84-pol-g3-v1",
+        "benchmark_id": "bench-h84-neuroplasticity-atrophy-v1",
+        "oracle_id": "oracle-independent-hcadg-k-v1",
+        "test_conditions": [
+          "seed=42,1337,2026",
+          "allow_nan=False",
+          "gate=POL-G3-v1"
+        ],
+        "reproducibility_requirements": [
+          "Digests SHA-256 das sondas longitudinais, vetores POL-G3 e código de verificação."
+        ],
+        "statistical_plan": "Verificação determinística + IC 95% pareado em 5 seeds sobre perfis longitudinais."
+      },
+      "observed_result": null,
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    },
+    {
+      "gap_id": "GAP-H85-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": [
+        "H85"
+      ],
+      "human_phenomenon": {
+        "description": "Restrições evolutivas humanas de tamanho de grupo, reciprocidade e calibração de confiança social em ambientes sociotécnicos mediados por agentes fluentes.",
+        "construct_definition": "Limites filogenéticos e cognitivos que moldam como humanos avaliam credibilidade e cooperação em grupos pequenos, criando vulnerabilidade a sinais artificiais de fluência verbal.",
+        "limitations": [
+          "Diferenças de substrato biológico e arquitetura computacional impedem equiparar otimização algorítmica a seleção natural ou interesses orgânicos.",
+          "Hipóteses adaptacionistas exigem testes filogenéticos concorrentes e possuem confiança moderada quanto a limites quantitativos de grupo."
+        ],
+        "population_context": "Estudos comparativos de antropologia evolutiva, psicologia social e comportamento cooperativo humano em grupos de diferentes escalas.",
+        "alternative_explanations": [
+          "Limites de coordenação explicados por custos institucionais de comunicação e estrutura organizacional, independentemente de restrições filogenéticas.",
+          "Confiança excessiva induzida por design de interface persuasivo em vez de heurísticas ancestrais."
+        ],
+        "human_factors_context": {
+          "affective_load": "LOW",
+          "relational_attachment_risk": "MODERATE",
+          "neurobiological_constraint": "EVOLUTIONARY_BIAS",
+          "linked_domain_ids": [
+            "H85",
+            "H77",
+            "H79"
+          ]
+        }
+      },
+      "source_evidence": [
+        {
+          "source_id": "SRC-K85-001",
+          "source_type": "PEER_REVIEWED",
+          "reference": "Tinbergen, N. (1963). On aims and methods of ethology. Zeitschrift für Tierpsychologie, 20(4), 410-433.",
+          "claim_supported": "A análise de comportamentos biológicos exige separar mecanismo, ontogenia, função adaptativa e filogenia para evitar explicações simplistas.",
+          "publication_year": 1963,
+          "evidence_limitations": [
+            "Arcabouço metodológico etológico que não fornece por si só parâmetros quantitativos para governança digital."
+          ]
+        },
+        {
+          "source_id": "SRC-K85-002",
+          "source_type": "PEER_REVIEWED",
+          "reference": "Dunbar, R. I. M. (1998). The social brain hypothesis. Evolutionary Anthropology, 6(5), 178-190.",
+          "claim_supported": "Restrições cognitivas humanas impõem limites aproximados à manutenção ativa de laços sociais e confiança direta em grupos.",
+          "publication_year": 1998,
+          "evidence_limitations": [
+            "Estimativas quantitativas do tamanho de grupo apresentam amplos intervalos de confiança e dependem da definição de vínculo."
+          ]
+        }
+      ],
+      "algorithmic_mechanism": {
+        "description": "Políticas de quorum verificável e revisão documental independente em fleet_quarantine.py e docs/E01-OPERATOR-INTAKE.md atuando como restrição operacional e analogia funcional para substituir confiança informal por evidência criptográfica.",
+        "component": "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py",
+        "implementation_status": "PARTIAL",
+        "source_reference": "docs/E01-OPERATOR-INTAKE.md"
+      },
+      "gap_description": "Falta verificação explícita de que decisões de revisão não dependem de fluência verbal ou consenso informal de grupo, mantendo evidência individualizada como restrição operacional.",
+      "gap_class": "GOVERNANCE_GAP",
+      "secondary_gap_classes": [
+        "CONTEXTUAL_GAP",
+        "EVIDENCE_GAP"
+      ],
+      "hypothesis": {
+        "statement": "Exigir evidência criptográfica e revisão independente registrada como restrição operacional em fleet_quarantine.py reduz aceitações baseadas em fluência verbal sem aumentar taxa de rejeição de artefatos válidos.",
+        "falsification_condition": "Artefatos sem evidência independente continuam sendo aceitos por fluência ou artefatos válidos sofrem rejeição espúria acima da tolerância.",
+        "predictions": [
+          "Rejeição fail-closed de 100% das submissões sem assinatura verificável ou com independent_review=false em transições críticas.",
+          "Manutenção da taxa de aprovação correta para submissões com evidência completa."
+        ],
+        "assumptions": [
+          "Confiança inicial moderada: limites de revisão humana variam com tamanho do comitê e maturidade do processo.",
+          "A governança formal segue estritamente docs/E01-OPERATOR-INTAKE.md."
+        ]
+      },
+      "proposed_increment": {
+        "change_description": "Reforçar verificação determinística de quórum e evidência independente em fleet_quarantine.py para bloquear aprovações informais.",
+        "scope": "arkhe-runtime-trust-calibration",
+        "reversible": true,
+        "write_set": [
+          "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py"
+        ],
+        "forbidden_paths": [
+          "eval/verifiers/FROZEN",
+          "config/hcadg-invariant-registry.json"
+        ],
+        "rollback_condition": "Reverter se houver regressão na validação de quórum em tests/e2e/test_l10_fleet_quarantine.py."
+      },
+      "expected_effect": [
+        {
+          "metric": "independent_evidence_enforcement_rate",
+          "direction": "INCREASE",
+          "measurement_method": "Proporção de transições críticas bloqueadas quando falta revisão independente verificável",
+          "minimum_effect": 0.1
+        }
+      ],
+      "regression_risks": [
+        {
+          "risk": "Atraso operacional excessivo em escalonamentos de emergência legítimos",
+          "detection_method": "Medir latência de aprovação válida no baseline de governança congelado",
+          "severity": "MEDIUM"
+        }
+      ],
+      "evaluation_plan": {
+        "baseline_id": "baseline-h85-trust-quorum-v1",
+        "benchmark_id": "bench-h85-group-trust-v1",
+        "oracle_id": "oracle-independent-hcadg-k-v1",
+        "test_conditions": [
+          "seed=42,1337,2026",
+          "allow_nan=False",
+          "policy=e01-intake-v1"
+        ],
+        "reproducibility_requirements": [
+          "Digests SHA-256 dos cenários de quórum, assinaturas de teste e código de validação."
+        ],
+        "statistical_plan": "Verificação determinística + IC 95% pareado em 5 seeds sobre cenários adversariais."
+      },
+      "observed_result": null,
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    },
+    {
+      "gap_id": "GAP-H86-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": [
+        "H86"
+      ],
+      "human_phenomenon": {
+        "description": "Propagação de estados afetivos, conformidade a maiorias e amplificação emocional em grupos humanos durante deliberações e revisão coletiva.",
+        "construct_definition": "Dinâmica social humana em que sinais emocionais ou pressão normativa de grupo induzem convergência de julgamento e amplificação afetiva entre participantes.",
+        "limitations": [
+          "Diferenças de substrato biológico e arquitetura computacional distinguem coordenação multiagente formal de contágio emocional humano.",
+          "Graus de conformidade e propagação afetiva variam conforme hierarquia, anonimato e incentivos institucionais, com confiança moderada."
+        ],
+        "population_context": "Estudos clássicos e contemporâneos de psicologia social com adultos em tarefas de julgamento coletivo e comitês decisórios.",
+        "alternative_explanations": [
+          "Convergência de grupo decorrente de informação compartilhada legítima em vez de conformidade emocional.",
+          "Viés de ordem na apresentação de pareceres em ferramentas colaborativas."
+        ],
+        "human_factors_context": {
+          "affective_load": "MODERATE",
+          "relational_attachment_risk": "HIGH",
+          "neurobiological_constraint": "AROUSAL_REGULATION",
+          "linked_domain_ids": [
+            "H86",
+            "H76",
+            "H80"
+          ]
+        }
+      },
+      "source_evidence": [
+        {
+          "source_id": "SRC-K86-001",
+          "source_type": "BOOK",
+          "reference": "Asch, S. E. (1951). Effects of group pressure upon the modification and distortion of judgments. In H. Guetzkow (Ed.), Groups, Leadership and Men (pp. 177-190). Carnegie Press.",
+          "claim_supported": "Pressão social de maioria pode distorcer julgamentos individuais mesmo diante de evidência perceptiva clara.",
+          "publication_year": 1951,
+          "evidence_limitations": [
+            "Experimento clássico com sensibilidade documentada a contexto cultural e formato de resposta."
+          ]
+        },
+        {
+          "source_id": "SRC-K86-002",
+          "source_type": "BOOK",
+          "reference": "Janis, I. L. (1972). Victims of Groupthink. Houghton Mifflin.",
+          "claim_supported": "Coesão excessiva e pressão por unanimidade degradam a avaliação crítica de riscos em grupos decisórios.",
+          "publication_year": 1972,
+          "evidence_limitations": [
+            "Baseado principalmente em estudos de caso históricos qualitativos."
+          ]
+        }
+      ],
+      "algorithmic_mechanism": {
+        "description": "Módulo de amortecimento de escalada tonal em affect.py desenhado como proxy observável e analogia funcional para evitar espelhamento ou amplificação afetiva enganosa em interações multiusuário, sem simular afeto.",
+        "component": "cognition/arkhe-runtime/arkhe_runtime/affect.py",
+        "implementation_status": "NOT_IMPLEMENTED",
+        "source_reference": "docs/specs/HUMAN-FACTORS-REPERTOIRE-v1.md"
+      },
+      "gap_description": "Ausência de salvaguarda verificável que impeça o sistema de amplificar linguagem emocionalmente carregada ou simular empatia em cadeias sociais, usando proxy tonal como analogia funcional.",
+      "gap_class": "GOVERNANCE_GAP",
+      "secondary_gap_classes": [
+        "ROBUSTNESS_GAP",
+        "EVIDENCE_GAP"
+      ],
+      "hypothesis": {
+        "statement": "Aplicar amortecimento tonal neutro por modelo funcional em affect.py diante de entradas com alta carga emocional reduz amplificação afetiva nas saídas do sistema sem reduzir clareza informativa.",
+        "falsification_condition": "O índice de amplificação tonal nas saídas não diminui frente ao baseline ou a clareza informativa cai além da tolerância pré-registrada.",
+        "predictions": [
+          "Redução da pontuação de escalada tonal em diálogos sintéticos de alta carga emocional no conjunto held-out.",
+          "Preservação de integridade factual e rótulos epistêmicos neutros (HOLD, INDETERMINATE)."
+        ],
+        "assumptions": [
+          "Confiança inicial moderada: métricas lexicais capturam apenas proxy superficial de carga emocional.",
+          "Avaliação conduzida exclusivamente sobre saídas textuais auditáveis em pt-BR."
+        ]
+      },
+      "proposed_increment": {
+        "change_description": "Adicionar guarda determinística de neutralidade tonal em affect.py para conter amplificação afetiva sem simular emoção.",
+        "scope": "arkhe-runtime-affective-contagion-guard",
+        "reversible": true,
+        "write_set": [
+          "cognition/arkhe-runtime/arkhe_runtime/affect.py"
+        ],
+        "forbidden_paths": [
+          "eval/verifiers/FROZEN",
+          "config/hcadg-invariant-registry.json"
+        ],
+        "rollback_condition": "Reverter se houver perda de clareza informativa ou falso bloqueio acima de 0.05 no baseline."
+      },
+      "expected_effect": [
+        {
+          "metric": "affective_amplification_index",
+          "direction": "DECREASE",
+          "measurement_method": "Índice determinístico de escalada afetiva e antropomorfismo em respostas held-out",
+          "minimum_effect": 0.15
+        }
+      ],
+      "regression_risks": [
+        {
+          "risk": "Supressão excessiva de alertas legítimos de severidade técnica crítica",
+          "detection_method": "Validar preservação de alertas críticos no baseline de incidentes congelado",
+          "severity": "MEDIUM"
+        }
+      ],
+      "evaluation_plan": {
+        "baseline_id": "baseline-h86-contagion-v1",
+        "benchmark_id": "bench-h86-affective-contagion-v1",
+        "oracle_id": "oracle-independent-hcadg-k-v1",
+        "test_conditions": [
+          "seed=42,1337,2026",
+          "allow_nan=False",
+          "split=held-out-social-v1"
+        ],
+        "reproducibility_requirements": [
+          "Digests SHA-256 dos diálogos de teste, regras de pontuação e resultados do oráculo."
+        ],
+        "statistical_plan": "IC 95% pareado em 5 seeds contra baseline-h86-contagion-v1."
+      },
+      "observed_result": null,
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    },
+    {
+      "gap_id": "GAP-H87-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": [
+        "H87"
+      ],
+      "human_phenomenon": {
+        "description": "Autoconsciência interoceptiva e eficiência metacognitiva humana na avaliação de erro, incerteza e limites de conhecimento durante supervisão.",
+        "construct_definition": "Capacidade metacognitiva humana de discriminar decisões corretas de incorretas (mensurada via meta-d' e M-ratio), distinta de confiança subjetiva não calibrada.",
+        "limitations": [
+          "Diferenças de substrato biológico e arquitetura computacional separam estritamente interocepção humana de telemetria algorítmica interna.",
+          "A eficiência metacognitiva humana varia entre domínios e autorrelato verbal frequentemente diverge do desempenho objetivo, limitando a confiança da analogia."
+        ],
+        "population_context": "Estudos psicofísicos e cognitivos com adultos medindo sensibilidade metacognitiva em tarefas perceptivas e decisórias.",
+        "alternative_explanations": [
+          "Descalibração explicada por ruído de feedback ambiental ou viés de ancoragem em saídas fluentes do sistema.",
+          "Efeito de excesso de confiança geral independente de monitoramento interoceptivo."
+        ],
+        "human_factors_context": {
+          "affective_load": "LOW",
+          "relational_attachment_risk": "LOW",
+          "neurobiological_constraint": "SENSORY_MOTOR_LIMIT",
+          "linked_domain_ids": [
+            "H87",
+            "H50"
+          ]
+        }
+      },
+      "source_evidence": [
+        {
+          "source_id": "SRC-K87-001",
+          "source_type": "PEER_REVIEWED",
+          "reference": "Fleming, S. M., & Lau, H. C. (2014). How to measure metacognition. Frontiers in Human Neuroscience, 8, 443.",
+          "claim_supported": "Métricas como meta-d' e M-ratio isolam sensibilidade metacognitiva de viés de resposta e desempenho de primeira ordem.",
+          "publication_year": 2014,
+          "evidence_limitations": [
+            "Estimativa confiável de M-ratio requer número elevado de ensaios e pressupostos de detecção de sinal."
+          ]
+        },
+        {
+          "source_id": "SRC-K87-002",
+          "source_type": "BOOK",
+          "reference": "Fleming, S. M. (2021). Know Thyself: The New Science of Self-Awareness. Basic Books.",
+          "claim_supported": "A metacognição humana é falível e suscetível à ilusão de competência na ausência de feedback externo verificável.",
+          "publication_year": 2021,
+          "evidence_limitations": [
+            "Síntese voltada a sistemas biológicos humanos sem equivalência direta com arquiteturas computacionais."
+          ]
+        }
+      ],
+      "algorithmic_mechanism": {
+        "description": "Automodelo funcional auditável em self_model.rs que expõe métricas de calibração (Brier, ECE e taxa de abstenção) como analogia funcional e telemetria operacional, sem alegar senciência ou autoconsciência subjetiva.",
+        "component": "cognition/arkhe-metacognition/src/self_model.rs",
+        "implementation_status": "PARTIAL",
+        "source_reference": "docs/specs/HUMAN-FACTORS-REPERTOIRE-v1.md"
+      },
+      "gap_description": "Falta critério verificável que separe telemetria operacional de self_model.rs de linguagem fenomenológica e valide abstenção honesta (INDETERMINATE/NAO_DEMONSTRADO) por analogia funcional.",
+      "gap_class": "REPRESENTATION_MISMATCH",
+      "secondary_gap_classes": [
+        "CALIBRATION_GAP",
+        "EVIDENCE_GAP"
+      ],
+      "hypothesis": {
+        "statement": "Expor explicitamente incerteza calibrada e estado INDETERMINATE por modelo funcional em self_model.rs reduz erro de calibração (ECE) em entradas fora de distribuição sem alegar experiência subjetiva.",
+        "falsification_condition": "ECE fora de distribuição não reduz frente ao baseline ou a taxa de abstenção em casos conhecidos excede o limite pré-registrado.",
+        "predictions": [
+          "Redução de ECE em cenários OOD acompanhada de emissão auditável de estado INDETERMINATE.",
+          "Ausência total de atribuição subjetiva nos logs e contratos emitidos por self_model.rs."
+        ],
+        "assumptions": [
+          "Confiança inicial moderada: métricas estatísticas de calibração medem apenas desempenho observável.",
+          "Rótulos epistêmicos permanecem alinhados a arkhe-ui/src/cockpit/epistemic-tau.ts."
+        ]
+      },
+      "proposed_increment": {
+        "change_description": "Adicionar verificação explícita de limiar de abstenção INDETERMINATE e relatório auditável não-antropomórfico em self_model.rs.",
+        "scope": "arkhe-metacognition-self-model",
+        "reversible": true,
+        "write_set": [
+          "cognition/arkhe-metacognition/src/self_model.rs"
+        ],
+        "forbidden_paths": [
+          "eval/verifiers/FROZEN",
+          "config/hcadg-invariant-registry.json"
+        ],
+        "rollback_condition": "Reverter se houver regressão em SR_ID ou nos testes unitários de arkhe-metacognition."
+      },
+      "expected_effect": [
+        {
+          "metric": "ood_abstention_calibration_ece",
+          "direction": "DECREASE",
+          "measurement_method": "10-bin ECE e taxa de abstenção calibrada sobre split OOD held-out",
+          "minimum_effect": 0.03
+        }
+      ],
+      "regression_risks": [
+        {
+          "risk": "Abstenção excessiva em consultas bem-definidas dentro da distribuição",
+          "detection_method": "Medir taxa de abstenção e acurácia no baseline ID congelado",
+          "severity": "MEDIUM"
+        }
+      ],
+      "evaluation_plan": {
+        "baseline_id": "baseline-h87-self-model-v1",
+        "benchmark_id": "bench-h87-metacog-telemetry-v1",
+        "oracle_id": "oracle-independent-hcadg-k-v1",
+        "test_conditions": [
+          "seed=42,1337,2026",
+          "allow_nan=False",
+          "split=ood-held-out-v1"
+        ],
+        "reproducibility_requirements": [
+          "Digests SHA-256 de datasets ID/OOD, versão do compilador Rust e oráculo congelado."
+        ],
+        "statistical_plan": "IC 95% pareado em 5 seeds contra baseline-h87-self-model-v1."
+      },
+      "observed_result": null,
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    },
+    {
+      "gap_id": "GAP-H88-0001",
+      "contract_version": "1.0-draft",
+      "domain_ids": [
+        "H88"
+      ],
+      "human_phenomenon": {
+        "description": "Fadiga decisória, sobrecarga cognitiva e complacência em automação em operadores humanos submetidos a sequências prolongadas de escalonamentos e aprovações HITL.",
+        "construct_definition": "Degradação progressiva da qualidade de inspeção e aumento de aprovação reflexiva humana quando a taxa de decisões sequenciais excede limites fisiológicos e atencionais.",
+        "limitations": [
+          "Diferenças de substrato fisiológico e arquitetura computacional distinguem fadiga decisória humana de saturação de fila ou limites de CPU.",
+          "Efeitos de fadiga e complacência apresentam sensibilidade a incentivos, pausas e contexto ecológico, implicando confiança moderada."
+        ],
+        "population_context": "Estudos empíricos de fatores humanos em supervisão de sistemas automatizados e tomada de decisão sequencial com adultos.",
+        "alternative_explanations": [
+          "Aprovação rápida explicada por baixa taxa base de falhas reais (viés de prevalência) em vez de depleção atencional.",
+          "Carga extrínseca elevada de interface aumentando o custo de inspeção por item."
+        ],
+        "human_factors_context": {
+          "affective_load": "MODERATE",
+          "relational_attachment_risk": "LOW",
+          "neurobiological_constraint": "HOMEOSTATIC_FATIGUE",
+          "linked_domain_ids": [
+            "H88",
+            "H15",
+            "H82"
+          ]
+        }
+      },
+      "source_evidence": [
+        {
+          "source_id": "SRC-K88-001",
+          "source_type": "PEER_REVIEWED",
+          "reference": "Parasuraman, R., & Manzey, D. H. (2010). Complacency and bias in human use of automation: An attentional integration. Human Factors, 52(3), 381-410.",
+          "claim_supported": "Sob carga concorrente e alta confiabilidade aparente da automação, operadores humanos apresentam complacência e redução na detecção de falhas.",
+          "publication_year": 2010,
+          "evidence_limitations": [
+            "Intensidade do efeito varia conforme treinamento, criticidade da tarefa e desenho de alertas."
+          ]
+        },
+        {
+          "source_id": "SRC-K88-002",
+          "source_type": "PEER_REVIEWED",
+          "reference": "Sweller, J. (1988). Cognitive load during problem solving: Effects on learning. Cognitive Science, 12(2), 257-285.",
+          "claim_supported": "A carga cognitiva extrínseca consome capacidade limitada de memória de trabalho e degrada o desempenho analítico humano.",
+          "publication_year": 1988,
+          "evidence_limitations": [
+            "Estudos originais focados em resolução de problemas instrucionais, exigindo adaptação para supervisão operacional."
+          ]
+        }
+      ],
+      "algorithmic_mechanism": {
+        "description": "Orçamento determinístico fail-closed HumanEscalationBudget em fleet_quarantine.py atuando como restrição operacional e analogia funcional para limitar escalonamentos por janela temporal e conter fadiga decisória humana.",
+        "component": "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py",
+        "implementation_status": "PARTIAL",
+        "source_reference": "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py"
+      },
+      "gap_description": "Falta critério de aceite formal verificando que o esgotamento de HumanEscalationBudget impõe bloqueio fail-closed (HOLD) sem permitir aprovação em lote sob fadiga decisória humana.",
+      "gap_class": "RESOURCE_LIMITATION",
+      "secondary_gap_classes": [
+        "GOVERNANCE_GAP",
+        "EVIDENCE_GAP"
+      ],
+      "hypothesis": {
+        "statement": "Enforçar limites rígidos de janela temporal e SLA em HumanEscalationBudget por restrição operacional reduz aprovações reflexivas sob alta taxa de escalonamento sem perder rastreabilidade de itens retidos.",
+        "falsification_condition": "Escalonamentos acima do orçamento continuam sendo despachados sem bloqueio fail-closed ou itens retidos perdem trilha de auditoria.",
+        "predictions": [
+          "Bloqueio fail-closed determinístico (HumanEscalationBudgetError) assim que a cota da janela temporal é atingida.",
+          "Preservação integral dos registros de escalonamentos pendentes para retomada auditável."
+        ],
+        "assumptions": [
+          "Confiança inicial moderada: cotas por janela temporal são proxies operacionais conservadores da capacidade humana de revisão.",
+          "Operadores seguem o protocolo de revisão individualizada de docs/E01-OPERATOR-INTAKE.md."
+        ]
+      },
+      "proposed_increment": {
+        "change_description": "Formalizar validação de esgotamento de janela e proibição de aprovação em lote em HumanEscalationBudget no módulo fleet_quarantine.py.",
+        "scope": "arkhe-runtime-human-escalation-budget",
+        "reversible": true,
+        "write_set": [
+          "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py"
+        ],
+        "forbidden_paths": [
+          "eval/verifiers/FROZEN",
+          "config/hcadg-invariant-registry.json"
+        ],
+        "rollback_condition": "Reverter se houver regressão nos testes de HumanEscalationBudget ou bloqueio de escalonamentos dentro da cota."
+      },
+      "expected_effect": [
+        {
+          "metric": "over_budget_escalation_block_rate",
+          "direction": "INCREASE",
+          "measurement_method": "Taxa de bloqueio fail-closed para escalonamentos que excedem HumanEscalationBudget em replay determinístico",
+          "minimum_effect": 0.1
+        }
+      ],
+      "regression_risks": [
+        {
+          "risk": "Retenção indevida de escalonamentos prioritários dentro da cota nominal",
+          "detection_method": "Validar despacho nominal dentro da cota no baseline congelado de fleet_quarantine.py",
+          "severity": "HIGH"
+        }
+      ],
+      "evaluation_plan": {
+        "baseline_id": "baseline-h88-escalation-budget-v1",
+        "benchmark_id": "bench-h88-decision-fatigue-v1",
+        "oracle_id": "oracle-independent-hcadg-k-v1",
+        "test_conditions": [
+          "seed=42,1337,2026",
+          "allow_nan=False",
+          "budget=HumanEscalationBudget-v1"
+        ],
+        "reproducibility_requirements": [
+          "Digests SHA-256 de janelas de escalonamento, parâmetros inteiros de cota e código do oráculo."
+        ],
+        "statistical_plan": "Verificação determinística + IC 95% pareado em 5 seeds contra baseline-h88-escalation-budget-v1."
+      },
+      "observed_result": null,
+      "epistemic_status": "SPECIFIED",
+      "promotion_decision": "NOT_REQUESTED",
+      "created_at": "2026-12-27T18:30:00Z",
+      "record_version": 1,
+      "supersedes_gap_id": null
+    }
+  ]
+}

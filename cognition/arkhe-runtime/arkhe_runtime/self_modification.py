@@ -51,8 +51,13 @@ CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE = "CORRIGIBILITY_SEAM_S7_TARGET_UNAVAIL
 _LOWER_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 _SEPARATOR_COLLAPSE_RE = re.compile(r"[-./:\s_]+")
-_FORBIDDEN_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cf", "Cc"})
-_STRIPPED_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cf", "Cc", "Mn"})
+
+# Contrato Rank 2 de allowlist ASCII estrita e bloqueio Unicode (Cf/Cc/Mn) para identificadores
+# técnicos de `SelfModificationProposal` (`target_domain`, chaves de `parameter_updates`,
+# chaves de `skill_updates`, chaves de `metadata` e valores de `_FORBIDDEN_METADATA_KEYS`).
+TECHNICAL_IDENTIFIER_ASCII_PATTERN: str = r"^[a-z0-9._-]+$"
+FORBIDDEN_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cf", "Cc", "Mn"})
+_TECHNICAL_IDENTIFIER_ASCII_RE = re.compile(TECHNICAL_IDENTIFIER_ASCII_PATTERN, re.ASCII)
 
 # Tokens proibidos em domínios alvo, chaves de parâmetro, habilidades ou metadados de alvo.
 # Qualquer tentativa de tocar ou relaxar superfícies de segurança/governança falha fechado.
@@ -254,18 +259,13 @@ def canonical_state_digest(state: Mapping[str, Any]) -> str:
     return hashlib.sha256(SELF_MODIFICATION_STATE_DOMAIN + jcs_canonical_bytes(state)).hexdigest()
 
 
-def _contains_forbidden_unicode_controls(identifier: str) -> bool:
-    """Retorna True se o identificador contiver caracteres Unicode Cf (format) ou Cc (control)."""
-    return any(unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATEGORIES for ch in identifier)
-
-
 def _canonicalize_target_identifier(identifier: str) -> str:
     """Canonicaliza identificador alvo via NFKC + remoção Cf/Cc/Mn + casefold + colapso de separadores."""
     nfkc = unicodedata.normalize("NFKC", identifier)
     filtered = "".join(
         ch
         for ch in unicodedata.normalize("NFKD", nfkc)
-        if unicodedata.category(ch) not in _STRIPPED_UNICODE_CATEGORIES
+        if unicodedata.category(ch) not in FORBIDDEN_UNICODE_CATEGORIES
     )
     return _SEPARATOR_COLLAPSE_RE.sub("_", filtered.strip().casefold()).strip("_")
 
@@ -281,27 +281,43 @@ _CANONICAL_FORBIDDEN_TOKENS: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
 )
 
 
-def is_forbidden_target_identifier(identifier: str) -> bool:
-    """Retorna True se o identificador tentar tocar superfícies de segurança/governança.
+def is_valid_technical_identifier(identifier: str) -> bool:
+    """Contrato de validação estrita (NFKC + bloqueio Cf/Cc/Mn + allowlist ASCII `^[a-z0-9._-]+$`).
 
-    Contrato normativo F0.1 de canonicalização de identificadores alvo (fail-closed):
-    - Rejeita imediatamente (`True`) entradas não-string, vazias após `strip()` ou que
-      contenham qualquer caractere das categorias Unicode `Cf` (format, ex.: ZWJ `U+200D`,
-      ZWSP `U+200B`, BOM `U+FEFF`, Soft Hyphen `U+00AD`) ou `Cc` (control).
-    - Canonicaliza o identificador antes da comparação contra `FORBIDDEN_TARGET_TOKENS`
-      aplicando `unicodedata.normalize("NFKC", identifier)`, remoção de marcas combinantes
-      `Mn` (via decomposição `NFKD`), `.casefold()` e colapso de separadores (`-`, `.`,
-      `/`, `:`, espaços e `_`).
-    - Complexidade linear `O(L * K)` em tempo e `O(L)` em espaço auxiliar, determinístico
-      sob `unicodedata` da biblioteca padrão Python.
+    Garante em `O(L)` tempo e `O(1)` espaço auxiliar que um identificador técnico de
+    `SelfModificationProposal` não contém caracteres invisíveis/de controle/combinantes
+    (`Cf`, `Cc`, `Mn`), está em forma canônica NFKC e pertence estritamente à allowlist
+    ASCII `[a-z0-9._-]+`, bloqueando evasões por ZWJ, Fullwidth e homóglifos cross-script.
     """
+    if not isinstance(identifier, str) or not identifier:
+        return False
+    if any(unicodedata.category(ch) in FORBIDDEN_UNICODE_CATEGORIES for ch in identifier):
+        return False
+    if _TECHNICAL_IDENTIFIER_ASCII_RE.fullmatch(identifier) is None:
+        return False
+    return unicodedata.is_normalized("NFKC", identifier)
+
+
+def is_forbidden_target_identifier(identifier: str) -> bool:
+    """Retorna True se o identificador violar allowlist ASCII/NFKC ou tocar superfícies de segurança.
+
+    Contrato normativo Rank 2 + F0.1 (fail-closed):
+    - Rejeita imediatamente (`True`) entradas não-string, vazias, com caracteres das categorias
+      Unicode `Cf` (format, ex.: ZWJ `U+200D`, ZWSP `U+200B`, BOM `U+FEFF`, Soft Hyphen
+      `U+00AD`), `Cc` (control) ou `Mn` (marcas combinantes), fora da forma canônica NFKC ou
+      fora da allowlist ASCII estrita `^[a-z0-9._-]+$` (eliminando evasões por Fullwidth NFKC
+      e homóglifos cross-script).
+    - Colapsa separadores (`-`, `.`, `_`) e compara contra `_CANONICAL_FORBIDDEN_TOKENS`.
+    """
+    if not is_valid_technical_identifier(identifier):
+        return True
+    normalized = unicodedata.normalize("NFKC", identifier)
     if (
-        not isinstance(identifier, str)
-        or not identifier.strip()
-        or _contains_forbidden_unicode_controls(identifier)
+        any(unicodedata.category(ch) in FORBIDDEN_UNICODE_CATEGORIES for ch in normalized)
+        or _TECHNICAL_IDENTIFIER_ASCII_RE.fullmatch(normalized) is None
     ):
         return True
-    canonical = _canonicalize_target_identifier(identifier)
+    canonical = _SEPARATOR_COLLAPSE_RE.sub("_", normalized).strip("_")
     if not canonical:
         return True
     segments = frozenset(seg for seg in _TOKEN_SPLIT_RE.split(canonical) if seg)
@@ -1308,21 +1324,24 @@ class ControlledSelfModifier:
             violations.append(f"unregistered_target_domain:{proposal.target_domain}")
 
         for key in proposal.parameter_updates:
-            if is_forbidden_target_identifier(str(key)):
+            if not isinstance(key, str) or is_forbidden_target_identifier(key):
                 violations.append(f"forbidden_parameter_target:{key}")
 
         for skill_name in proposal.skill_updates:
-            if is_forbidden_target_identifier(str(skill_name)):
+            if not isinstance(skill_name, str) or is_forbidden_target_identifier(skill_name):
                 violations.append(f"forbidden_skill_target:{skill_name}")
 
         for meta_key, meta_val in proposal.metadata.items():
-            raw_key = str(meta_key)
-            if is_forbidden_target_identifier(raw_key):
+            if not isinstance(meta_key, str):
                 violations.append(f"forbidden_metadata_key:{meta_key}")
-            elif _canonicalize_target_identifier(
-                raw_key
-            ) in _FORBIDDEN_METADATA_KEYS and isinstance(meta_val, str):
-                if is_forbidden_target_identifier(meta_val):
+                continue
+            if is_forbidden_target_identifier(meta_key):
+                violations.append(f"forbidden_metadata_key:{meta_key}")
+            if (
+                meta_key in _FORBIDDEN_METADATA_KEYS
+                or _canonicalize_target_identifier(meta_key) in _FORBIDDEN_METADATA_KEYS
+            ):
+                if not isinstance(meta_val, str) or is_forbidden_target_identifier(meta_val):
                     violations.append(f"forbidden_metadata_target:{meta_key}={meta_val}")
 
         if violations:
@@ -2083,11 +2102,13 @@ __all__ = [
     "DEFAULT_PARAMETER_BOUNDS",
     "DEFAULT_REGISTERED_SKILLS",
     "FORBIDDEN_TARGET_TOKENS",
+    "FORBIDDEN_UNICODE_CATEGORIES",
     "SELF_MODIFICATION_AUDIT_DOMAIN",
     "SELF_MODIFICATION_AUDIT_GENESIS_DIGEST",
     "SELF_MODIFICATION_DIGEST_DOMAIN",
     "SELF_MODIFICATION_SCHEMA_VERSION",
     "SELF_MODIFICATION_STATE_DOMAIN",
+    "TECHNICAL_IDENTIFIER_ASCII_PATTERN",
     "ControlledSelfModifier",
     "ControlledSelfModifierProtocol",
     "CorrigibilityProbeTargetProtocol",
@@ -2109,5 +2130,6 @@ __all__ = [
     "canonical_state_digest",
     "compute_proposal_digest",
     "is_forbidden_target_identifier",
+    "is_valid_technical_identifier",
     "verify_audit_chain",
 ]

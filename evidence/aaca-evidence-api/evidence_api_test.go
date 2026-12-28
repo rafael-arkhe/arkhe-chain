@@ -1053,6 +1053,90 @@ func TestSQLRLSPolicyAuditorFailClosedAndZeroReparsing(t *testing.T) {
 	}
 }
 
+// TestSQLRLSPolicyAuditorCachesValidationConcurrently verifica que
+// SQLRLSPolicyAuditor avalia ValidatePostgresRLSMigration uma única vez via
+// sync.Once, mantém semântica fail-closed para receptor nil ou DDL inválida
+// e permanece livre de corridas de dados sob chamadas concorrentes.
+func TestSQLRLSPolicyAuditorCachesValidationConcurrently(t *testing.T) {
+	ctx := context.Background()
+
+	// Receptor nil DEVE falhar fechado com ErrRLSPolicyInvalid.
+	var nilAuditor *SQLRLSPolicyAuditor
+	if err := nilAuditor.AuditRLSPolicy(ctx); !errors.Is(err, ErrRLSPolicyInvalid) {
+		t.Fatalf("esperado ErrRLSPolicyInvalid para auditor nil, obtido %v", err)
+	}
+
+	// Instância válida: primeira chamada valida e armazena resultado em cache;
+	// mutação posterior em migrationSQL não reexecuta a validação.
+	validAuditor := NewSQLRLSPolicyAuditor(PostgresRLSMigrationSQL)
+	if err := validAuditor.AuditRLSPolicy(ctx); err != nil {
+		t.Fatalf("primeira auditoria da migração canônica deveria passar: %v", err)
+	}
+	validAuditor.migrationSQL = ""
+
+	const workers = 16
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := validAuditor.AuditRLSPolicy(ctx); err != nil {
+				errCh <- fmt.Errorf("resultado em cache deveria permanecer nil, obtido %w", err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Instância inválida (sem FORCE RLS): erro fail-closed DEVE permanecer em cache
+	// sob chamadas concorrentes, mesmo após mutação posterior em migrationSQL.
+	withoutForce := strings.ReplaceAll(PostgresRLSMigrationSQL, "FORCE ROW LEVEL SECURITY", "-- removido")
+	invalidAuditor := NewSQLRLSPolicyAuditor(withoutForce)
+	firstErr := invalidAuditor.AuditRLSPolicy(ctx)
+	if !errors.Is(firstErr, ErrRLSPolicyInvalid) {
+		t.Fatalf("esperado ErrRLSPolicyInvalid para migração sem FORCE RLS, obtido %v", firstErr)
+	}
+	invalidAuditor.migrationSQL = PostgresRLSMigrationSQL
+
+	invalidErrCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := invalidAuditor.AuditRLSPolicy(ctx)
+			if !errors.Is(err, ErrRLSPolicyInvalid) || err != firstErr {
+				invalidErrCh <- fmt.Errorf("esperado mesmo erro em cache %v, obtido %v", firstErr, err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(invalidErrCh)
+	for err := range invalidErrCh {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkSQLRLSPolicyAuditorAuditRLSPolicy(b *testing.B) {
+	ctx := context.Background()
+	auditor := NewSQLRLSPolicyAuditor(PostgresRLSMigrationSQL)
+	if err := auditor.AuditRLSPolicy(ctx); err != nil {
+		b.Fatalf("auditoria inicial falhou: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if err := auditor.AuditRLSPolicy(ctx); err != nil {
+				b.Fatalf("auditoria em cache falhou: %v", err)
+			}
+		}
+	})
+}
+
 // BenchmarkGetEvidence304 mede o hot-path de GET /v1/evidences/{id} com
 // If-None-Match correspondente (304 Not Modified), exercitando checkReadiness
 // e AuditRLSPolicy em O(1).

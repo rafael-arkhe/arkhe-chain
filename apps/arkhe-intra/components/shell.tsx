@@ -15,6 +15,7 @@ import {
   Fingerprint,
   Cpu,
   Wrench,
+  Layers,
   LogOut,
   ChevronRight,
   Menu,
@@ -65,6 +66,7 @@ const sections: ReadonlyArray<NavSection> = [
     links: [
       ['/desenvolvimento', 'Desenvolvimento Arkhe', Wrench],
       ['/avaliacoes', 'Avaliações de capacidade', Fingerprint],
+      ['/usf', 'USF P7 Studio', Layers],
     ],
   },
 ];
@@ -475,6 +477,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
         <strong>Arkhe-Intra</strong>
         <span>Espaço de trabalho digital · Evidência antes da autoridade</span>
         <Link href="/verificar">Verificador offline</Link>
+        {canAccessRoute('/usf', user.data.role) ? (
+          <Link href="/usf">USF P7 Studio</Link>
+        ) : null}
         <span>v0.1.0 · Local</span>
       </footer>
     </>
