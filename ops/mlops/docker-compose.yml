@@ -8,6 +8,9 @@ services:
     labels: {io.arkhe.environment: live-v1}
     profiles: ["mlops"]
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: ${ARKHE_MINIO_ROOT_USER:-arkhe-minio}
@@ -29,6 +32,9 @@ services:
     labels: {io.arkhe.environment: live-v1}
     profiles: ["mlops"]
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=128m"]
     command:
       - "mlflow"
       - "server"

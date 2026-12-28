@@ -6,6 +6,9 @@ services:
     container_name: arkhe-solana-swap-gateway
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     environment:
       ARKHE_SOLANA_SWAP_TOKEN: ${ARKHE_SOLANA_SWAP_TOKEN:?ARKHE_SOLANA_SWAP_TOKEN must be set}
       ZEROX_API_KEY: ${ZEROX_API_KEY:-}
@@ -45,6 +48,9 @@ services:
     container_name: arkhe-intra-ui
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     depends_on:
       solana-swap-gateway:
         condition: service_healthy
@@ -52,6 +58,8 @@ services:
       ARKHE_INTRA_ORIGIN: http://127.0.0.1:3003
       ARKHE_SOLANA_SWAP_GATEWAY_URL: http://solana-swap-gateway:8090
       ARKHE_SOLANA_SWAP_TOKEN: ${ARKHE_SOLANA_SWAP_TOKEN:?ARKHE_SOLANA_SWAP_TOKEN must be set}
+    volumes:
+      - arkhe_intra_data:/data
     ports:
       - "127.0.0.1:3003:3003"
     networks:
@@ -62,6 +70,9 @@ services:
     container_name: arkhe-firewall-otel
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     command: ["--config=/etc/otelcol/config.yaml"]
     mem_limit: 320m
     environment:
@@ -78,6 +89,9 @@ services:
     container_name: arkhe-firewall-prometheus
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--enable-feature=exemplar-storage"
@@ -87,6 +101,7 @@ services:
       solana-swap-gateway:
         condition: service_healthy
     volumes:
+      - prometheus_data:/prometheus
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ../prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro
       - ../local:/etc/prometheus/targets:ro
@@ -101,6 +116,9 @@ services:
     container_name: arkhe-firewall-grafana
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     depends_on:
       - prometheus
     environment:
@@ -108,6 +126,7 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Defina GRAFANA_ADMIN_PASSWORD para iniciar o Grafana}
       GF_AUTH_ANONYMOUS_ENABLED: "false"
     volumes:
+      - grafana_data:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
@@ -117,6 +136,9 @@ services:
 
 volumes:
   solana_firewall_data:
+  arkhe_intra_data:
+  prometheus_data:
+  grafana_data:
 
 networks:
   arkhe-firewall:
