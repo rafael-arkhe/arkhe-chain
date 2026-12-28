@@ -63,6 +63,13 @@ import {
   simulateRpcCrashUnknown,
   simulateRpcValidation,
   simulateTrustAction,
+  CANONICAL_USF_AC_MATRIX,
+  CANONICAL_USF_LAB_CATALOG,
+  SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
+  TELEMETRY_FRESHNESS_LABELS_PT_BR,
+  USF_AC_MATRIX_AUTHORITY_NOTICE,
+  USF_AC_MATRIX_FREEZE_GATE_LABEL,
+  USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL,
   USF_CONFINEMENT_DIMENSIONS,
   USF_CONFORMANCE_PROFILES,
   USF_FHS_MATRIX,
@@ -91,7 +98,12 @@ import {
   USF_XCF_FINDINGS,
   validateInterfaceContractI5,
 } from '../lib/usf-studio.ts';
-import { usfRepositorySnapshot } from '../lib/development.mjs';
+import {
+  canonicalizeUsfJcs,
+  computeUsfAcMatrixJcsSha256,
+  evaluateUsfAcMatrixTelemetryJson,
+  usfRepositorySnapshot,
+} from '../lib/development.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -6189,7 +6201,10 @@ test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, ob
   assert.equal(payload.authority_engine, USF_POLICY_ENGINE_ID);
   assert.equal(payload.freeze_gate, 'NOT_AUTHORIZED');
   assert.equal(payload.original_rc4_source_127ed848, USF_ORIGINAL_RC4_SOURCE_STATUS);
-  assert.equal(payload.canonical_labs_count, 25);
+  assert.equal(payload.canonical_labs_count, null);
+  assert.equal(payload.ac_matrix_telemetry.status, 'FAIL_CLOSED_MISSING');
+  assert.equal(payload.ac_matrix_telemetry.snapshot, null);
+  assert.equal(payload.ac_matrix_telemetry.summary, null);
   assert.equal(payload.schema_registry.all_digests_verified, true);
   assert.equal(payload.schema_registry.total_schemas, 10);
   assert.equal(payload.rc4_canon.message_count, 40);
@@ -6221,6 +6236,8 @@ test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, ob
   assert.equal(bundle.authority_engine, USF_POLICY_ENGINE_ID);
   assert.equal(bundle.freeze_gate, 'NOT_AUTHORIZED');
   assert.equal(bundle.original_rc4_source_127ed848, 'NOT_RECOVERED');
+  assert.equal(bundle.canonical_labs_count, null);
+  assert.equal(bundle.ac_matrix_telemetry_status, 'FAIL_CLOSED_MISSING');
   assert.equal(bundle.repository_snapshot?.snapshot_digest, payload.snapshot_digest);
 
   // Wiring de rota HTTP e telemetria
@@ -6284,6 +6301,165 @@ test('USF P7 integração no repositório: deep-links, GET /api/usf/snapshot, ob
     usfPageSrc.includes('router.replace(buildUsfViewHref('),
     'app/usf/page.tsx deve chamar router.replace(buildUsfViewHref(...) ao alternar abas',
   );
+});
+
+test('USF P7 telemetria viva UsfAcMatrixTelemetryV1: RFC 8785 JCS, TTL fail-closed, disciplina USF-I02 e ausência de contadores estáticos', () => {
+  function makeValidSnapshot(overrides = {}) {
+    const base = {
+      schema_version: SCHEMA_USF_AC_MATRIX_TELEMETRY_V1,
+      measured_at_utc: '2026-12-28T03:00:00Z',
+      max_age_seconds: 900,
+      status: 'VERIFIED',
+      normative_gates: {
+        freeze_gate: USF_AC_MATRIX_FREEZE_GATE_LABEL,
+        authority_notice: USF_AC_MATRIX_AUTHORITY_NOTICE,
+        policy_authority_ref: USF_POLICY_ENGINE_ID,
+        original_rc4_source_127ed848: USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL,
+      },
+      ac_gates: CANONICAL_USF_AC_MATRIX.map((spec, idx) => ({
+        ac_id: spec.id,
+        criterion: spec.criterion,
+        expected_evidence: spec.expected_evidence,
+        test_symbol: spec.test_symbol,
+        verdict: 'PASS',
+        evidence_digest: `sha256:${String(idx + 1).padStart(64, '1')}`,
+        summary_pt_br: `Sonda ${spec.id} aprovada.`,
+      })),
+      labs: CANONICAL_USF_LAB_CATALOG.map(([labId, domain], idx) => {
+        const declaredOnly = labId === 'LAB-08' || labId === 'LAB-19';
+        return {
+          lab_id: labId,
+          domain,
+          implemented: !declaredOnly,
+          epistemic_claim: declaredOnly ? 'DECLARED' : 'VERIFIED',
+          verdict: declaredOnly ? 'NOT_RUN' : 'PASS',
+          probe_digest: `sha256:${String(idx + 1).padStart(64, '2')}`,
+          summary_pt_br: declaredOnly
+            ? `${labId} declarado sem execução.`
+            : `${labId} implementado e verificado.`,
+        };
+      }),
+      ...overrides,
+    };
+    return {
+      ...base,
+      jcs_sha256: computeUsfAcMatrixJcsSha256(base),
+    };
+  }
+
+  // 1. VERIFIED dentro do TTL
+  const validSnap = makeValidSnapshot();
+  const verifiedEval = evaluateUsfAcMatrixTelemetryJson(
+    canonicalizeUsfJcs(validSnap),
+    '2026-12-28T03:05:00Z',
+  );
+  assert.equal(verifiedEval.status, 'VERIFIED');
+  assert.equal(verifiedEval.status_label_pt_br, TELEMETRY_FRESHNESS_LABELS_PT_BR.VERIFIED);
+  assert.equal(verifiedEval.age_seconds, 300);
+  assert.equal(verifiedEval.summary?.passed_ac_gates, 16);
+  assert.equal(verifiedEval.summary?.total_labs, 25);
+  assert.equal(verifiedEval.summary?.implemented_labs, 23);
+  assert.equal(verifiedEval.summary?.declared_or_not_run_labs, 2);
+
+  // Integração completa em usfRepositorySnapshot com payload inline verificado
+  const verifiedRepoPayload = usfRepositorySnapshot({ role: 'owner', id: 'owner-1' }, repoRoot, {
+    telemetryJson: canonicalizeUsfJcs(validSnap),
+    nowUtc: '2026-12-28T03:05:00Z',
+  });
+  assert.equal(verifiedRepoPayload.canonical_labs_count, 25);
+  assert.equal(verifiedRepoPayload.ac_matrix_telemetry.status, 'VERIFIED');
+
+  // 2. FAIL_CLOSED_MISSING
+  const missingEval = evaluateUsfAcMatrixTelemetryJson(null, '2026-12-28T03:05:00Z');
+  assert.equal(missingEval.status, 'FAIL_CLOSED_MISSING');
+  assert.equal(missingEval.snapshot, null);
+  assert.equal(missingEval.summary, null);
+
+  // 3. FAIL_CLOSED_EXPIRED (inclusive estouro sub-segundo: +0.001s além de 900s)
+  const expiredEval = evaluateUsfAcMatrixTelemetryJson(
+    canonicalizeUsfJcs(validSnap),
+    '2026-12-28T03:15:00.001Z',
+  );
+  assert.equal(expiredEval.status, 'FAIL_CLOSED_EXPIRED');
+  assert.equal(expiredEval.snapshot, null);
+  assert.equal(expiredEval.summary, null);
+
+  // 4. FAIL_CLOSED_INVALID: jcs_sha256 adulterado
+  const tamperedDigest = { ...validSnap, jcs_sha256: `sha256:${'0'.repeat(64)}` };
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(JSON.stringify(tamperedDigest), '2026-12-28T03:05:00Z').status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 5. FAIL_CLOSED_INVALID: campo extra não permitido
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(
+      JSON.stringify({ ...validSnap, extra_field: 'forbidden' }),
+      '2026-12-28T03:05:00Z',
+    ).status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 6. FAIL_CLOSED_INVALID: chave JSON duplicada
+  const dupKeyJson =
+    '{"schema_version":"usf.telemetry.ac-matrix.v1","schema_version":"usf.telemetry.ac-matrix.v1"}';
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(dupKeyJson, '2026-12-28T03:05:00Z').status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 7. FAIL_CLOSED_INVALID: portão normativo adulterado
+  const tamperedGate = makeValidSnapshot({
+    normative_gates: {
+      freeze_gate: 'Freeze Gate: AUTHORIZED',
+      authority_notice: USF_AC_MATRIX_AUTHORITY_NOTICE,
+      policy_authority_ref: USF_POLICY_ENGINE_ID,
+      original_rc4_source_127ed848: USF_AC_MATRIX_ORIGINAL_RC4_STATUS_LABEL,
+    },
+  });
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(canonicalizeUsfJcs(tamperedGate), '2026-12-28T03:05:00Z')
+      .status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 8. FAIL_CLOSED_INVALID: violação epistêmica USF-I02 (implemented: false com verdict: PASS)
+  const badLabs = validSnap.labs.map(lab =>
+    lab.lab_id === 'LAB-08'
+      ? { ...lab, implemented: false, epistemic_claim: 'VERIFIED', verdict: 'PASS' }
+      : lab,
+  );
+  const badEpistemic = makeValidSnapshot({ labs: badLabs });
+  assert.equal(
+    evaluateUsfAcMatrixTelemetryJson(canonicalizeUsfJcs(badEpistemic), '2026-12-28T03:05:00Z')
+      .status,
+    'FAIL_CLOSED_INVALID',
+  );
+
+  // 9. Guarda anti-regressão: sem contagem estática hardcoded em development.mjs ou page.tsx
+  const devSrc = readFileSync(join(root, 'lib/development.mjs'), 'utf8');
+  assert.equal(
+    /canonical_labs_count\s*:\s*25\b/.test(devSrc),
+    false,
+    'lib/development.mjs não pode reintroduzir canonical_labs_count: 25 estático',
+  );
+  const usfPageSrc = readFileSync(join(root, 'app/usf/page.tsx'), 'utf8');
+  assert.equal(
+    usfPageSrc.includes('<strong>{USF_LABS.length} labs</strong>'),
+    false,
+    'app/usf/page.tsx não pode reintroduzir KPI estático {USF_LABS.length} labs',
+  );
+  for (const requiredToken of [
+    'Telemetria Viva · Matriz AC-01..AC-16',
+    'SCHEMA_USF_AC_MATRIX_TELEMETRY_V1',
+    'isUsfAcMatrixTelemetryVerified',
+    'FAIL_CLOSED_MISSING',
+  ]) {
+    assert.ok(
+      usfPageSrc.includes(requiredToken),
+      `app/usf/page.tsx deve consumir telemetria viva fail-closed ("${requiredToken}")`,
+    );
+  }
 });
 
 

@@ -5149,5 +5149,66 @@ def test_verify_forensic_bundle_rejects_downgraded_alert_severity_on_mandatory_l
         _restore()
 
 
+def test_verify_bundle_rejects_empty_network_policy_name() -> None:
+    """Rejeita network_policy.metadata.name vazio, ausente ou incompatível com DNS-1123."""
+    assert ir.QUARANTINE_NETPOL_NAME_INVALID_CODE == "QUARANTINE_NETPOL_NAME_INVALID"
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    rule = soc_rules["ArkheSocFalcoShellInContainer"]
+    webhook = _build_alertmanager_webhook(
+        rule,
+        namespace="arkhe-prod",
+        pod="arkhe-api-7d9f8c6b4-npnm1",
+        starts_at="2026-12-27T18:30:05Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-netpol-name-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T18:30:00Z",
+            contained_at="2026-12-27T18:30:20Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        orig_plan = (bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8")
+        orig_sums = (bundle_dir / ir.SHA256SUMS_FILENAME).read_text(encoding="utf-8")
+
+        def _restore() -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(orig_plan, encoding="utf-8")
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(orig_sums, encoding="utf-8")
+
+        def _rewrite_plan_and_rehash(doc: dict[str, Any]) -> None:
+            (bundle_dir / "quarantine-plan.json").write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        for bad_name in ("", "   ", "INVALID_UPPER", "-leading-dash", "quarantine-pod\n", "a" * 64):
+            plan = json.loads(orig_plan)
+            plan["network_policy"]["metadata"]["name"] = bad_name
+            _rewrite_plan_and_rehash(plan)
+            res = ir.verify_forensic_bundle(bundle_dir)
+            assert not res.ok, f"network_policy.metadata.name={bad_name!r} deveria falhar."
+            assert ir.QUARANTINE_NETPOL_NAME_INVALID_CODE in {f.code for f in res.findings}
+            _restore()
+
+        # Ausência da chave metadata.name
+        plan = json.loads(orig_plan)
+        plan["network_policy"]["metadata"].pop("name", None)
+        _rewrite_plan_and_rehash(plan)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "network_policy.metadata.name ausente deveria falhar."
+        assert ir.QUARANTINE_NETPOL_NAME_INVALID_CODE in {f.code for f in res.findings}
+        _restore()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4450,18 +4450,19 @@ def validate_pol_g1_bundle(
                                     ),
                                 )
                         else:
-                            if dim in parsed_dims and parsed_dims[dim] not in shares:
+                            max_share_bps = max(shares)
+                            if dim in parsed_dims and parsed_dims[dim] != max_share_bps:
                                 _add_error(
                                     errors,
                                     POL_G1_HHI_MISMATCH,
                                     f"{prefix}.dimensions.{dim}",
                                     (
-                                        f"Valor declarado {dim}={parsed_dims[dim]} bps não consta em "
+                                        f"Valor declarado {dim}={parsed_dims[dim]} bps diverge do "
+                                        f"maior ator (top_actor_share_bps={max_share_bps} bps) em "
                                         f"participant_shares_bps.{dim}"
                                     ),
                                 )
                             dim_hhi_by_dim[dim] = _compute_pol_g1_hhi_bps(shares)
-                            max_share_bps = max(shares)
                             threshold_key = f"max_{dim}"
                             if (
                                 threshold_key in valid_thresholds

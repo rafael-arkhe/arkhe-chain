@@ -103,6 +103,7 @@ RECOVERY_DRILL_INVALID_CODE = "RECOVERY_DRILL_INVALID"
 PROCESS_SOCKET_SNAPSHOT_INVALID_CODE = "PROCESS_SOCKET_SNAPSHOT_INVALID"
 QUARANTINE_NETPOL_SELECTOR_INVALID_CODE = "QUARANTINE_NETPOL_SELECTOR_INVALID"
 QUARANTINE_NETPOL_NAMESPACE_MISMATCH_CODE = "QUARANTINE_NETPOL_NAMESPACE_MISMATCH"
+QUARANTINE_NETPOL_NAME_INVALID_CODE = "QUARANTINE_NETPOL_NAME_INVALID"
 QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE = "QUARANTINE_LABEL_PATCH_TARGET_MISMATCH"
 RUNTIME_HALT_SESSION_REVOCATION_INVALID_CODE = "RUNTIME_HALT_SESSION_REVOCATION_INVALID"
 RUNTIME_SESSION_REVOCATION_ACTION = "revoke_all_active_sessions"
@@ -1136,6 +1137,73 @@ def _plan_entry_target_key(entry: dict[str, Any]) -> tuple[str, str, str]:
     )
 
 
+def _verify_label_patch_entry(
+    label_patch: Any,
+    *,
+    target_entry: Any,
+    rel: str,
+    context_prefix: str,
+    findings: list[VerificationFinding],
+) -> None:
+    """Valida ``label_patch`` (alvo name/namespace, label de quarentena e remoção de seletor Service)."""
+    metadata = label_patch.get("metadata") if isinstance(label_patch, dict) else None
+    patch_name = metadata.get("name") if isinstance(metadata, dict) else None
+    patch_ns = metadata.get("namespace") if isinstance(metadata, dict) else None
+    target_pod = target_entry.get("pod") if isinstance(target_entry, dict) else None
+    target_ns = target_entry.get("namespace") if isinstance(target_entry, dict) else None
+    if (
+        not isinstance(patch_name, str)
+        or not patch_name.strip()
+        or not isinstance(patch_ns, str)
+        or not patch_ns.strip()
+        or not isinstance(target_pod, str)
+        or not target_pod.strip()
+        or not isinstance(target_ns, str)
+        or not target_ns.strip()
+        or patch_name != target_pod
+        or patch_ns != target_ns
+    ):
+        findings.append(
+            VerificationFinding(
+                code=QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE,
+                path=rel,
+                message=(
+                    f"{context_prefix}label_patch.metadata ({patch_ns!r}/{patch_name!r}) "
+                    f"diverge de target ({target_ns!r}/{target_pod!r})."
+                ),
+            )
+        )
+
+    labels = metadata.get("labels") if isinstance(metadata, dict) else None
+    if not isinstance(labels, dict) or labels.get(QUARANTINE_LABEL_KEY) != QUARANTINE_LABEL_VALUE:
+        findings.append(
+            VerificationFinding(
+                code="QUARANTINE_LABEL_MISSING",
+                path=rel,
+                message=(
+                    f"{context_prefix}Patch de quarentena deve definir {QUARANTINE_LABEL_KEY}="
+                    f"{QUARANTINE_LABEL_VALUE}."
+                ),
+            )
+        )
+
+    if (
+        not isinstance(labels, dict)
+        or SERVICE_SELECTOR_LABEL_KEY not in labels
+        or labels.get(SERVICE_SELECTOR_LABEL_KEY) is not None
+    ):
+        findings.append(
+            VerificationFinding(
+                code="SERVICE_SELECTOR_NOT_REMOVED",
+                path=rel,
+                message=(
+                    f"{context_prefix}Patch de quarentena deve remover o seletor de Service "
+                    f"({SERVICE_SELECTOR_LABEL_KEY}: null)."
+                ),
+            )
+        )
+
+
 def _verify_target_containment_entry(
     entry: dict[str, Any],
     findings: list[VerificationFinding],
@@ -1490,66 +1558,13 @@ def _verify_target_containment_entry(
                 )
             )
     elif mode in {"dry-run", "kubernetes", "runtime"}:
-        label_patch = entry.get("label_patch")
-        label_patch_meta = label_patch.get("metadata") if isinstance(label_patch, dict) else None
-        lp_name = label_patch_meta.get("name") if isinstance(label_patch_meta, dict) else None
-        lp_ns = label_patch_meta.get("namespace") if isinstance(label_patch_meta, dict) else None
-        target_pod = target_entry.get("pod") if isinstance(target_entry, dict) else None
-        target_ns = target_entry.get("namespace") if isinstance(target_entry, dict) else None
-        if (
-            not isinstance(lp_name, str)
-            or not lp_name.strip()
-            or not isinstance(target_pod, str)
-            or not target_pod.strip()
-            or lp_name != target_pod
-            or not isinstance(lp_ns, str)
-            or not lp_ns.strip()
-            or not isinstance(target_ns, str)
-            or not target_ns.strip()
-            or lp_ns != target_ns
-        ):
-            findings.append(
-                VerificationFinding(
-                    code=QUARANTINE_LABEL_PATCH_TARGET_MISMATCH_CODE,
-                    path=rel,
-                    message=(
-                        f"{context_prefix}label_patch.metadata ({lp_ns!r}/{lp_name!r}) "
-                        f"diverge de target ({target_ns!r}/{target_pod!r})."
-                    ),
-                )
-            )
-
-        labels = label_patch_meta.get("labels") if isinstance(label_patch_meta, dict) else None
-        if (
-            not isinstance(labels, dict)
-            or labels.get(QUARANTINE_LABEL_KEY) != QUARANTINE_LABEL_VALUE
-        ):
-            findings.append(
-                VerificationFinding(
-                    code="QUARANTINE_LABEL_MISSING",
-                    path=rel,
-                    message=(
-                        f"{context_prefix}Patch de quarentena deve definir {QUARANTINE_LABEL_KEY}="
-                        f"{QUARANTINE_LABEL_VALUE}."
-                    ),
-                )
-            )
-
-        if (
-            not isinstance(labels, dict)
-            or SERVICE_SELECTOR_LABEL_KEY not in labels
-            or labels.get(SERVICE_SELECTOR_LABEL_KEY) is not None
-        ):
-            findings.append(
-                VerificationFinding(
-                    code="SERVICE_SELECTOR_NOT_REMOVED",
-                    path=rel,
-                    message=(
-                        f"{context_prefix}Patch de quarentena deve remover o seletor de Service "
-                        f"({SERVICE_SELECTOR_LABEL_KEY}: null)."
-                    ),
-                )
-            )
+        _verify_label_patch_entry(
+            entry.get("label_patch"),
+            target_entry=target_entry,
+            rel=rel,
+            context_prefix=context_prefix,
+            findings=findings,
+        )
 
         if mode in {"dry-run", "kubernetes"}:
             containment_actions = entry.get("containment_actions")
@@ -1583,7 +1598,22 @@ def _verify_target_containment_entry(
                 )
             else:
                 netpol_meta = netpol.get("metadata")
+                netpol_name = netpol_meta.get("name") if isinstance(netpol_meta, dict) else None
+                if not isinstance(netpol_name, str) or not _K8S_DNS1123_RE.fullmatch(netpol_name):
+                    findings.append(
+                        VerificationFinding(
+                            code=QUARANTINE_NETPOL_NAME_INVALID_CODE,
+                            path=rel,
+                            message=(
+                                f"{context_prefix}NetworkPolicy.metadata.name inválido "
+                                f"({netpol_name!r}); esperado identificador DNS-1123 não vazio."
+                            ),
+                        )
+                    )
                 netpol_ns = netpol_meta.get("namespace") if isinstance(netpol_meta, dict) else None
+                target_ns = (
+                    target_entry.get("namespace") if isinstance(target_entry, dict) else None
+                )
                 if (
                     not isinstance(netpol_ns, str)
                     or not netpol_ns.strip()

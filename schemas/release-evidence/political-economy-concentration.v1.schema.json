@@ -108,6 +108,7 @@
           },
           "dimensions": {
             "type": "object",
+            "description": "Participação do maior ator (top_actor_share_bps = max(participant_shares_bps[dim])) em cada dimensão obrigatória do segmento, em inteiros bps (1..10000).",
             "additionalProperties": false,
             "required": [
               "market_share_bps",

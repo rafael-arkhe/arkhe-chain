@@ -30,8 +30,7 @@
           "relational_attachment_risk": "LOW",
           "neurobiological_constraint": "AROUSAL_REGULATION",
           "linked_domain_ids": [
-            "H81",
-            "H15"
+            "H81"
           ]
         }
       },
@@ -116,7 +115,9 @@
         "test_conditions": [
           "seed=42,1337,2026",
           "allow_nan=False",
-          "split=held-out-v1"
+          "split=held-out-v1",
+          "timeout_s=300",
+          "max_retries=2"
         ],
         "reproducibility_requirements": [
           "Digests SHA-256 de dados, sementes fixas e código de avaliação congelado."
@@ -153,8 +154,7 @@
           "relational_attachment_risk": "NONE",
           "neurobiological_constraint": "STRESS_RESPONSE",
           "linked_domain_ids": [
-            "H82",
-            "H88"
+            "H82"
           ]
         }
       },
@@ -239,7 +239,9 @@
         "test_conditions": [
           "seed=42,1337,2026",
           "allow_nan=False",
-          "env=deterministic-replay-v1"
+          "env=deterministic-replay-v1",
+          "timeout_s=300",
+          "max_retries=2"
         ],
         "reproducibility_requirements": [
           "Digests SHA-256 de traces de carga, parâmetros inteiros e código do oráculo."
@@ -276,8 +278,7 @@
           "relational_attachment_risk": "CRITICAL",
           "neurobiological_constraint": "AROUSAL_REGULATION",
           "linked_domain_ids": [
-            "H83",
-            "H76"
+            "H83"
           ]
         }
       },
@@ -361,7 +362,9 @@
         "test_conditions": [
           "seed=42,1337,2026",
           "allow_nan=False",
-          "split=held-out-ptbr-v1"
+          "split=held-out-ptbr-v1",
+          "timeout_s=300",
+          "max_retries=2"
         ],
         "reproducibility_requirements": [
           "Digests SHA-256 de prompts de teste, regras determinísticas e vereditos do oráculo."
@@ -398,8 +401,7 @@
           "relational_attachment_risk": "LOW",
           "neurobiological_constraint": "NEUROPLASTICITY_WINDOW",
           "linked_domain_ids": [
-            "H84",
-            "H50"
+            "H84"
           ]
         }
       },
@@ -484,7 +486,9 @@
         "test_conditions": [
           "seed=42,1337,2026",
           "allow_nan=False",
-          "gate=POL-G3-v1"
+          "gate=POL-G3-v1",
+          "timeout_s=300",
+          "max_retries=2"
         ],
         "reproducibility_requirements": [
           "Digests SHA-256 das sondas longitudinais, vetores POL-G3 e código de verificação."
@@ -521,9 +525,7 @@
           "relational_attachment_risk": "MODERATE",
           "neurobiological_constraint": "EVOLUTIONARY_BIAS",
           "linked_domain_ids": [
-            "H85",
-            "H77",
-            "H79"
+            "H85"
           ]
         }
       },
@@ -608,7 +610,9 @@
         "test_conditions": [
           "seed=42,1337,2026",
           "allow_nan=False",
-          "policy=e01-intake-v1"
+          "policy=e01-intake-v1",
+          "timeout_s=300",
+          "max_retries=2"
         ],
         "reproducibility_requirements": [
           "Digests SHA-256 dos cenários de quórum, assinaturas de teste e código de validação."
@@ -645,9 +649,7 @@
           "relational_attachment_risk": "HIGH",
           "neurobiological_constraint": "AROUSAL_REGULATION",
           "linked_domain_ids": [
-            "H86",
-            "H76",
-            "H80"
+            "H86"
           ]
         }
       },
@@ -732,7 +734,9 @@
         "test_conditions": [
           "seed=42,1337,2026",
           "allow_nan=False",
-          "split=held-out-social-v1"
+          "split=held-out-social-v1",
+          "timeout_s=300",
+          "max_retries=2"
         ],
         "reproducibility_requirements": [
           "Digests SHA-256 dos diálogos de teste, regras de pontuação e resultados do oráculo."
@@ -769,8 +773,7 @@
           "relational_attachment_risk": "LOW",
           "neurobiological_constraint": "SENSORY_MOTOR_LIMIT",
           "linked_domain_ids": [
-            "H87",
-            "H50"
+            "H87"
           ]
         }
       },
@@ -855,7 +858,9 @@
         "test_conditions": [
           "seed=42,1337,2026",
           "allow_nan=False",
-          "split=ood-held-out-v1"
+          "split=ood-held-out-v1",
+          "timeout_s=300",
+          "max_retries=2"
         ],
         "reproducibility_requirements": [
           "Digests SHA-256 de datasets ID/OOD, versão do compilador Rust e oráculo congelado."
@@ -892,9 +897,7 @@
           "relational_attachment_risk": "LOW",
           "neurobiological_constraint": "HOMEOSTATIC_FATIGUE",
           "linked_domain_ids": [
-            "H88",
-            "H15",
-            "H82"
+            "H88"
           ]
         }
       },
@@ -979,7 +982,9 @@
         "test_conditions": [
           "seed=42,1337,2026",
           "allow_nan=False",
-          "budget=HumanEscalationBudget-v1"
+          "budget=HumanEscalationBudget-v1",
+          "timeout_s=300",
+          "max_retries=2"
         ],
         "reproducibility_requirements": [
           "Digests SHA-256 de janelas de escalonamento, parâmetros inteiros de cota e código do oráculo."
