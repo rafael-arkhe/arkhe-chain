@@ -34,11 +34,50 @@ import math
 import os
 import re
 import sys
+from typing import Any
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "pipeline"))
 
+import contracts as C  # noqa: E402
+
 WORD = re.compile(r"[0-9A-Za-zÀ-ÿ']+")
+
+
+def load_strict_json_file(path: str) -> Any:
+    """Lê e decodifica arquivo JSON sob disciplina F0.1 (`contracts.loads_strict_json`).
+
+    Garante abertura com `with open(...)` (sem vazamento de descritores) e
+    rejeição fail-closed (`SchemaValidationError`) para chaves duplicadas,
+    colisões pós-NFC, `NaN`/`Infinity`/overflow IEEE-754 e surrogates UTF-8.
+    """
+    with open(path, encoding="utf-8") as fh:
+        raw = fh.read()
+    try:
+        return C.loads_strict_json(raw)
+    except C.SchemaValidationError as exc:
+        raise C.SchemaValidationError(f"JSON inválido em {os.path.basename(path)}: {exc}") from exc
+
+
+def load_strict_jsonl_file(path: str) -> list[Any]:
+    """Lê e decodifica arquivo JSONL linha a linha sob disciplina F0.1.
+
+    Mantém complexidade linear O(N) com `with open(...)` e valida todas as
+    linhas não vazias contra `contracts.loads_strict_json`.
+    """
+    records: list[Any] = []
+    with open(path, encoding="utf-8") as fh:
+        for line_no, raw in enumerate(fh, start=1):
+            if not raw.strip():
+                continue
+            try:
+                records.append(C.loads_strict_json(raw))
+            except C.SchemaValidationError as exc:
+                raise C.SchemaValidationError(
+                    f"JSON inválido em {os.path.basename(path)}:{line_no}: {exc}"
+                ) from exc
+    return records
+
 
 # O tokenizador TEM de ser o mesmo que construiu o indice (pipeline/atoms.py
 # usa P.index_tokens). Se este import falhar, a busca degrada em silencio:
